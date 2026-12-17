@@ -227,3 +227,20 @@ def test_open_results_installs_remembered_reuse_state_read_only(initialized_run,
     assert identity.code_identity(module, package_root=pkg_root) == original
     assert ledger.read_bytes() == before
 
+
+
+def test_rejected_reuse_request_does_not_change_ledger(initialized_run, installed_fixture, monkeypatch):
+    from dataclasses import replace
+
+    from haplotype_reconstruction.core.errors import InputError
+    from haplotype_reconstruction.engine import runtime
+
+    _, settings, store = initialized_run
+    reuse.record(store.root, ("evidence",), ())
+    path = Path(store.root) / reuse.DIRECTORY / reuse.LEDGER
+    before = path.read_bytes()
+    monkeypatch.setattr(runtime, "configure_worker", lambda cores: None)
+    requested = replace(settings, execution=replace(settings.execution, reuse_records=("all",)))
+    with pytest.raises((InputError, SettingsError), match="(?i)source|input|vcf|bcf"):
+        run.check_run(requested)
+    assert path.read_bytes() == before

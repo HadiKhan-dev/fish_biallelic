@@ -407,7 +407,9 @@ def test_a11_07_publish_observation_caps_floor_by_grid_high(tmp_path):
             contig="c1",
             cells=1,
             grid_total=scores,
-            units=scores[None, :],
+            # One cell contributes to the pooled fit but cannot pass the 16-cell unit floor.
+            unit_cells=0,
+            units=np.empty((0, len(grid)), dtype=np.float64),
             blocks=(0,),
         ),
     )
@@ -421,6 +423,8 @@ def test_a11_07_publish_observation_caps_floor_by_grid_high(tmp_path):
     saved = saved_pub.payload
     assert saved["outlier_rate_blocks"] <= float(grid[-1]) + 1e-12
     assert_allclose(saved["outlier_rate_blocks"], float(grid[-1]), **TOL)
+    assert saved["two_level"]["cells"] == saved["two_level"]["units"] == 0
+    assert_allclose(saved["two_level"]["rate"], float(grid[0]), **TOL)
 
 
 def test_a12_08_cycle_tie_break_and_replacements_skip_parent():

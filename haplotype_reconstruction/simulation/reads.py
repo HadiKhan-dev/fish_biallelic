@@ -111,8 +111,8 @@ error. Neither the count dispersion (gamma cell factors) nor the dropout tract a
 a segment shows only copy reads (both default off). They come from the stream simulation.sv.collapsed (read seed,
 "reads", sample index) after the exogenous reads.
 
-Structure (simulation/structure.py): a homologue inside a deletion it carries gives no reads (the long-read sampler
-drops its hits; the other samplers' reads at such cells are assigned to homologues at 1/2 and redrawn per homologue),
+Structure (simulation/structure.py): a homologue inside a deletion it carries gives no reads (the molecule samplers
+drop its hits, and independent-site reads at such cells are assigned to homologues at 1/2 and redrawn per homologue),
 and each carried duplication copy adds Poisson reads of its own allele at the per-homologue expected depth. These
 draws use one stream per sample, simulation.sv.reads, after the sampler's own draws.
 
@@ -145,8 +145,10 @@ from numpy.typing import NDArray
 from scipy.special import ndtri
 
 from ..core.errors import SettingsError
-from ..core.kernels import kernel
+from ..core.kernels import kernel, ro_view
+from ..core.positions import insertion_indices
 from ..core.random import stream
+from .artefacts import redraw_balance
 from .design import ReadModel
 from .haplotypes import keyed_stream
 from .parameters import (
@@ -181,7 +183,7 @@ def _fragment_ndtri() -> np.ndarray:
 def _paired_covered_bases(r: int, mean: float, sd: float) -> tuple[int, int, float]:
     """Cached (f_min, f_max, expected covered bases) for the clipped normal paired-end fragment law."""
     f_min = MINIMUM_FRAGMENT_BP
-    f_max = int(math.ceil(mean + FRAGMENT_SD_LIMIT * sd)) + 1
+    f_max = max(f_min, int(math.ceil(mean + FRAGMENT_SD_LIMIT * sd)) + 1)
     lengths = np.clip(np.rint(mean + sd * _fragment_ndtri()), f_min, f_max)
     return f_min, f_max, float(np.mean(np.minimum(lengths, 2 * r)))
 
@@ -275,6 +277,11 @@ class ReadInputs:
     collapsed_totals: NDArray[np.float64] | None = None
     bias_bounds: tuple[NDArray[np.int64], NDArray[np.int64]] | None = None
     cohort_window_alt: tuple[NDArray[np.integer], NDArray[np.integer]] | None = None
+    # Independent-site balance follows each actual diploid emitter, before mixing or adding copy reads.
+    balance_dispersion: float = 0.0
+    balance_samples: tuple[str, ...] = ()
+    # Fragment windows, widths and marker offsets, then the finer read-end index and its width.
+    window_grid: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int] | None = None
 
 
 def precompute_read_aggregates(inputs: ReadInputs) -> ReadInputs:
@@ -305,8 +312,8 @@ def precompute_read_aggregates(inputs: ReadInputs) -> ReadInputs:
     cohort_window_alt: tuple[NDArray[np.integer], NDArray[np.integer]] | None = None
     if model.long_read_mean_bp and model.reference_bias:
         bias_win = int(model.reference_bias_window_bp)
-        lo_b = np.searchsorted(inputs.positions, inputs.positions - bias_win)
-        hi_b = np.searchsorted(inputs.positions, inputs.positions + bias_win, side="right")
+        lo_b = insertion_indices(inputs.positions, inputs.positions - bias_win)
+        hi_b = insertion_indices(inputs.positions, inputs.positions + bias_win, right=True)
         lo_b.setflags(write=False)
         hi_b.setflags(write=False)
         bias_bounds = (lo_b, hi_b)
@@ -340,6 +347,7 @@ def precompute_read_aggregates(inputs: ReadInputs) -> ReadInputs:
         collapsed_totals=collapsed_totals,
         bias_bounds=bias_bounds,
         cohort_window_alt=cohort_window_alt,
+        window_grid=_read_grid(inputs.positions, model),
     )
 
 
@@ -586,11 +594,78 @@ def _accumulate_counts(
     _scatter_add_weights_kernel(dest, np.ascontiguousarray(site, dtype=np.int64), w)
 
 
-def _window_candidates(positions, target, lo: int, span: int, f_max: int, rate: float, rng):
+def _window_grid(positions, lo, span, width):
+    edges = lo + np.arange(0, span, width, dtype=np.int64)
+    widths = np.minimum(width, lo + span - edges)
+    bounds = ro_view(insertion_indices(positions, np.r_[edges, np.int64(lo + span)]))
+    # Long-read windows can contain thousands of markers. An auxiliary index with about
+    # eight markers per bucket costs at most another byte per site, independent of depth.
+    step = min(width, -(-span // max(1, len(positions) // 8)))
+    offsets = bounds
+    if step < width:
+        cuts = lo + np.arange(0, span, step, dtype=np.int64)
+        offsets = ro_view(insertion_indices(positions, np.r_[cuts, np.int64(lo + span)]))
+    return ro_view(edges), ro_view(widths), bounds, offsets, step
+
+
+def _read_grid(positions, model):
+    if not len(positions) or not (model.long_read_mean_bp or model.read_length_bp):
+        return None
+    if model.long_read_mean_bp:
+        width = _long_read_lengths(model)[3]
+    else:
+        width = _paired_covered_bases(model.read_length_bp, model.fragment_mean_bp, model.fragment_sd_bp)[1]
+    lo = int(positions[0]) - width
+    return _window_grid(positions, lo, int(positions[-1]) + 1 - lo, width)
+
+
+@kernel(overloads="i64[1]:ro*3, i64, i64", cache=True, nogil=True)
+def _bracketed_sites(positions, queries, bounds, origin, width):
+    """Search unordered endpoints within bounded bp buckets, one bisection step across a tile at a time."""
+    result = np.empty(len(queries), dtype=np.int64)
+    size = np.empty(128, np.int64)
+    for first in range(0, len(queries), len(size)):
+        stop = min(len(queries), first + len(size))
+        largest = 0
+        for i in range(first, stop):
+            w = (queries[i] - origin) // width
+            if w < 0 or w >= len(bounds) - 1:
+                result[i] = 0 if w < 0 else len(positions)
+                size[i - first] = 0
+                continue
+            result[i] = bounds[w]
+            count = bounds[w + 1] - bounds[w]
+            size[i - first] = count
+            largest = max(largest, count)
+        while largest > 1:
+            for i in range(first, stop):
+                count = size[i - first]
+                if count > 1:
+                    half = count // 2
+                    result[i] += half * int(positions[result[i] + half] < queries[i])
+                    size[i - first] -= half
+            largest -= largest // 2
+        for i in range(first, stop):
+            if size[i - first]:
+                result[i] += int(positions[result[i]] < queries[i])
+    return result
+
+
+def _read_columns(positions, queries, grid):
+    edges, _, _, bounds, step = grid
+    return _bracketed_sites(
+        ro_view(np.ascontiguousarray(positions, dtype=np.int64)),
+        ro_view(np.ascontiguousarray(queries, dtype=np.int64)), bounds, int(edges[0]), int(step)
+    )
+
+
+def _window_candidates(positions, target, lo: int, span: int, f_max: int, rate: float, rng, *, grid=None):
     """Build candidate read count ``n`` and window dict (empty when ``target is None``)."""
     if target is None:
         return int(rng.poisson(rate * span)), {}
-    edges, widths, local, win_first, win_stop = _fragment_envelopes(positions, target, lo, span, f_max, return_bounds=True)
+    edges, widths, local, win_first, win_stop = _fragment_envelopes(
+        positions, target, lo, span, f_max, return_bounds=True, grid=grid
+    )
     per_window = rng.poisson(rate * local * widths)
     return int(per_window.sum()), dict(
         edges=edges,
@@ -669,6 +744,74 @@ def _filter_present_hits(site, owner, donor_at_hit, present, cohort_present, lib
     return here
 
 
+@kernel(overloads="i64[1]:ro", cache=True, nogil=True)
+def _weight_splits(keys):
+    """Index a nondecreasing cumulative weight vector once for all chimera batches.
+
+    The nonnegative float64 keys are in integer order. Split on the highest differing bit,
+    so at most 64 levels are visited even with extreme depth skew or repeated plateaus.
+    For a range [a, b), the first of its b-a-1 slots stores the split, followed by its
+    left and right subtrees. Equal endpoints denote an entire constant range.
+    """
+    tree = np.empty(len(keys), dtype=np.int64)
+    pending = np.empty((65, 3), dtype=np.int64)
+    pending[0, 0], pending[0, 1], pending[0, 2] = 0, len(keys), 0
+    count = 1
+    while count:
+        count -= 1
+        a, b, node = pending[count, 0], pending[count, 1], pending[count, 2]
+        if b - a <= 1:
+            continue
+        differing = keys[a] ^ keys[b - 1]
+        if not differing:
+            tree[node] = -1
+            continue
+        bit = 1
+        while differing > 1:
+            differing >>= 1
+            bit <<= 1
+        mid = a + 1
+        while not (keys[mid] & bit):
+            mid += 1
+        tree[node] = mid
+        pending[count, 0], pending[count, 1], pending[count, 2] = a, mid, node + 1
+        count += 1
+        pending[count, 0], pending[count, 1], pending[count, 2] = mid, b, node + mid - a
+        count += 1
+    return tree
+
+
+@kernel(overloads="f64[1]:ro, i64[1]:ro*2, f64[1]:ro", cache=True, nogil=True)
+def _weighted_windows(weight, tree, offsets, draws):
+    """First cumulative weight strictly above each draw, skipping zero-weight windows."""
+    selected = np.empty(len(draws), dtype=np.int64)
+    for i in range(len(draws)):
+        x = draws[i]
+        # A direct bracket usually suffices. A dense or rounding-adjacent bracket
+        # takes the bounded radix path to respect the exact cumulative float values.
+        bucket = min(int(x / weight[-1] * len(weight)), len(weight) - 1)
+        start, stop = offsets[bucket], offsets[bucket + 1]
+        if (stop - start <= 8 and (not start or weight[start - 1] <= x)
+                and (stop == len(weight) or weight[stop] > x)):
+            while start < stop and weight[start] <= x:
+                start += 1
+            selected[i] = start
+            continue
+        lo, hi, node = 0, len(weight), 0
+        while hi - lo > 1:
+            mid = tree[node]
+            if mid < 0:
+                break
+            if weight[mid] > x:
+                hi = mid
+                node += 1
+            else:
+                node += mid - lo
+                lo = mid
+        selected[i] = lo if weight[lo] > x else hi
+    return selected
+
+
 def _place_reads(g, k, lo, span, windows):
     """(starts, envelopes or None) of k new reads drawn as the sampler draws its own: uniform over the span, or with
     target windows a window chosen in proportion to its envelope x width, uniform within it, with its envelope."""
@@ -678,7 +821,18 @@ def _place_reads(g, k, lo, span, windows):
     if weight is None:
         weight = np.cumsum(windows["local"] * windows["widths"])
         windows["cum_weight"] = weight
-    w = np.minimum(np.searchsorted(weight, g.random(k) * weight[-1], side="right"), len(weight) - 1)
+    draws = g.random(k) * weight[-1]
+    if len(weight) <= 1024:
+        w = np.searchsorted(weight, draws, side="right")
+    else:
+        if "weight_splits" not in windows:
+            windows["weight_splits"] = ro_view(_weight_splits(ro_view(weight.view(np.int64))))
+            cuts = np.linspace(0.0, weight[-1], len(weight) + 1)
+            windows["weight_offsets"] = ro_view(insertion_indices(weight, cuts, right=True))
+        w = _weighted_windows(
+            ro_view(weight), windows["weight_splits"], windows["weight_offsets"], ro_view(draws)
+        )
+    np.minimum(w, len(weight) - 1, out=w)
     return windows["edges"][w] + np.floor(g.random(k) * windows["widths"][w]).astype(np.int64), windows["local"][w]
 
 
@@ -784,6 +938,7 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
     elif out.shape != (stop - first, sites, 2):
         raise ValueError("read counts destination has the wrong shape")
     n_sequenced = len(inputs.hap0)
+    grid = inputs.window_grid if inputs.window_grid is not None else _read_grid(inputs.positions, model)
     # Hoist position-only window decompositions and bias bounds once across all samples in this block.
     region_windows = (
         _sorted_window_inverse(inputs.positions, inputs.model.region_depth_window_bp)
@@ -794,15 +949,16 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
     if inputs.exogenous_allele is not None:
         exo_inside = inputs.exogenous_allele >= 0
         if exo_inside.any():
-            exo_windows = np.unique(inputs.positions[exo_inside] // int(inputs.model.exogenous_window_bp))
+            occupied = inputs.positions[exo_inside] // int(inputs.model.exogenous_window_bp)
+            exo_windows = occupied[np.r_[True, occupied[1:] != occupied[:-1]]]
         else:
             exo_windows = np.empty(0, dtype=np.int64)
     bias_bounds = inputs.bias_bounds
     if bias_bounds is None and inputs.model.long_read_mean_bp and inputs.model.reference_bias:
         bias_win = int(inputs.model.reference_bias_window_bp)
         bias_bounds = (
-            np.searchsorted(inputs.positions, inputs.positions - bias_win),
-            np.searchsorted(inputs.positions, inputs.positions + bias_win, side="right"),
+            insertion_indices(inputs.positions, inputs.positions - bias_win),
+            insertion_indices(inputs.positions, inputs.positions + bias_win, right=True),
         )
     foreign_copy_totals: tuple[NDArray[np.int64], NDArray[np.int64]] | None
     if inputs.foreign_copy_totals is not None:
@@ -923,14 +1079,14 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                 batch_key=(inputs.seed, i), bias_bounds=bias_bounds, sample_state=sample_state,
                 cohort_present=cohort_present if foreign_has_del else None, lib_present=lib_present,
                 cohort_window_alt=inputs.cohort_window_alt, donor_alt_cache=donor_alt_cache,
-                peak_window_sites=peak_window_sites,
+                peak_window_sites=peak_window_sites, grid=grid,
             )
         elif model.read_length_bp:
             counts = sample(
                 *args, target, rng, cohort=cohort, contamination=contamination, duplicate=duplicate,
                 present=present if own_has_del else None, batch_key=(inputs.seed, i),
                 sample_state=sample_state, cohort_present=cohort_present if foreign_has_del else None,
-                lib_present=lib_present, peak_window_sites=peak_window_sites,
+                lib_present=lib_present, peak_window_sites=peak_window_sites, grid=grid,
             )
         else:
             counts = sample(*args, target, rng, sample_state=sample_state)
@@ -940,6 +1096,26 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                 counts, donor_counts = _split_site_contamination(
                     counts, contamination, model, rng, donor_present=lib_present
                 )
+            if inputs.balance_dispersion:
+                # Balance is per library and source. A mix-up or deletion can leave zero own reads.
+                # Use independent streams so donor counts never depend on recipient heterozygosity.
+                sample_id = inputs.balance_samples[i]
+                own_het = own0 != own1
+                if own_has_del:
+                    own_het &= present[0] & present[1]
+                redraw_balance(
+                    counts, counts.sum(axis=1), own_het, inputs.balance_dispersion,
+                    model.heterozygote_alt_probability, keyed_stream("simulation.site_balance", inputs.seed, sample_id, "own"),
+                )
+                if donor_counts is not None:
+                    donor_het = contamination[2] != contamination[3]
+                    if lib_present is not None:
+                        donor_het &= lib_present[0] & lib_present[1]
+                    redraw_balance(
+                        donor_counts, donor_counts.sum(axis=1), donor_het, inputs.balance_dispersion,
+                        model.heterozygote_alt_probability,
+                        keyed_stream("simulation.site_balance", inputs.seed, sample_id, "donor"),
+                    )
         if structure is not None:
             has_own_sv = own_has_del or bool((structure.copies[i] >= 0).any())
             donor_copies = None
@@ -1005,7 +1181,7 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                 counts = counts + _exogenous_counts(
                     inputs.positions, inputs.exogenous_allele, inputs.depth * float(inputs.factor[i]), exo, model,
                     stream("simulation.exogenous_reads", seed=inputs.seed, index=i), duplicate=duplicate,
-                    precomputed_windows=exo_windows,
+                    precomputed_windows=exo_windows, grid=grid,
                 )
         if inputs.collapsed_copies is not None and inputs.collapsed_copies[i].any():
             own_col_scale = (1.0 - share) * (1.0 - foreign_share)
@@ -1014,7 +1190,7 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                     inputs.positions, inputs.collapsed_allele, inputs.collapsed_start, inputs.collapsed_end,
                     inputs.collapsed_copies[i], inputs.depth * float(inputs.factor[i]) / 2 * own_col_scale, model,
                     sv_stream("simulation.sv.collapsed", inputs.seed, "reads", i), target, duplicate=duplicate,
-                    bias_bounds=bias_bounds,
+                    bias_bounds=bias_bounds, grid=grid,
                 )
         if collapsed_totals is not None and share < 1.0:
             foreign_col = (collapsed_totals - inputs.collapsed_copies[i]) / (n_sequenced - 1)
@@ -1023,7 +1199,7 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                     inputs.positions, inputs.collapsed_allele, inputs.collapsed_start, inputs.collapsed_end,
                     foreign_col, inputs.depth * float(inputs.factor[i]) / 2 * (1.0 - share) * foreign_share, model,
                     sv_stream("simulation.sv.collapsed", inputs.seed, "foreign-reads", i), target, duplicate=duplicate,
-                    bias_bounds=bias_bounds,
+                    bias_bounds=bias_bounds, grid=grid,
                 )
         if contamination is not None and inputs.collapsed_copies is not None:
             # The donor's own collapsed copies, at the share of the library that is the donor's.
@@ -1035,7 +1211,7 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                     inputs.positions, inputs.collapsed_allele, inputs.collapsed_start, inputs.collapsed_end,
                     donor_copies, inputs.depth * float(inputs.factor[i]) / 2 * share, model,
                     sv_stream("simulation.sv.collapsed", inputs.seed, "donor-reads", i), target, duplicate=duplicate,
-                    bias_bounds=bias_bounds,
+                    bias_bounds=bias_bounds, grid=grid,
                 )
         if model.uncalled_base_probability:
             counts -= rng.binomial(counts, model.uncalled_base_probability)
@@ -1050,7 +1226,7 @@ _COLLAPSED_MAX_INCIDENCES = 1 << 20
 DONOR_ALT_CACHE_BYTES = 256 << 20
 
 
-def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0, *, precomputed_windows=None):
+def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0, *, precomputed_windows=None, grid=None):
     """REF/ALT counts int64[L, 2] of one sample's exogenous reads (module docstring), from its own stream. duplicate:
     the library's PCR duplicate rate; each exogenous read then has Poisson(d / (1 - d)) duplicates (paired-end)."""
     sites = len(positions)
@@ -1059,7 +1235,10 @@ def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0
     if not inside.any():
         return out
     width = int(model.exogenous_window_bp)
-    windows = np.unique(positions[inside] // width) if precomputed_windows is None else precomputed_windows
+    windows = precomputed_windows
+    if windows is None:
+        occupied = positions[inside] // width
+        windows = occupied[np.r_[True, occupied[1:] != occupied[:-1]]]
     if not len(windows):
         return out
     # Occupied windows are marked conserved independently with probability exogenous_window_fraction, so expected
@@ -1084,7 +1263,7 @@ def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0
         return out
     win_lo = windows * width
     win_n_sites = np.maximum(
-        np.searchsorted(positions, win_lo + width) - np.searchsorted(positions, win_lo), 0
+        insertion_indices(positions, win_lo + width) - insertion_indices(positions, win_lo), 0
     ).astype(np.float64)
     total_win_sites = float(win_n_sites.sum())
     if total_win_sites == 0.0:
@@ -1098,6 +1277,8 @@ def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0
     max_inc = max(1, min(int(READ_BATCH_INCIDENCES), _COLLAPSED_MAX_INCIDENCES))
     depth_counts = np.zeros(sites, dtype=np.int64)
     dup_lam = duplicate / (1.0 - duplicate) if duplicate else 0.0
+    if grid is None:
+        grid = _read_grid(positions, model)
     for start_idx in range(0, n, batch_reads):
         m = min(batch_reads, n - start_idx)
         lo = windows[rng.integers(0, len(windows), size=m)] * width
@@ -1113,7 +1294,7 @@ def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0
         spans = [(np.clip(a, lo, hi), np.clip(b, lo, hi)) for a, b in ends]
         copies = rng.poisson(dup_lam, size=m) if dup_lam else None
         for a, b in spans:
-            first, stop = np.searchsorted(positions, a), np.searchsorted(positions, b)
+            first, stop = _read_columns(positions, a, grid), _read_columns(positions, b, grid)
             keep_idx = np.flatnonzero(stop > first)
             if not len(keep_idx):
                 continue
@@ -1151,7 +1332,8 @@ def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0
 
 
 def _collapsed_counts(
-    positions, allele, start, end, copies, homologue_depth, model, rng, target=None, duplicate=0.0, *, bias_bounds=None
+    positions, allele, start, end, copies, homologue_depth, model, rng, target=None, duplicate=0.0, *, bias_bounds=None,
+    grid=None,
 ):
     """REF/ALT counts int64[L, 2] of one sample's reads from collapsed-paralog copies (structure.py), from its own
     stream. Each carried copy of a segment adds one homologue's depth of reads lying inside the segment, with the
@@ -1176,7 +1358,7 @@ def _collapsed_counts(
     out = np.zeros((sites, 2), dtype=np.int64)
     if sites == 0 or len(start) == 0:
         return out
-    segment = np.searchsorted(start, positions, side="right") - 1
+    segment = insertion_indices(start, positions, right=True) - 1
     inside = (segment >= 0) & (positions < end[np.maximum(segment, 0)])
     if not model.read_length_bp and not model.long_read_mean_bp:
         rate = np.where(inside, copies[np.maximum(segment, 0)] * homologue_depth, 0.0)
@@ -1206,7 +1388,7 @@ def _collapsed_counts(
     active = np.flatnonzero(n > 0)
     n_act = n[active]
     seg_n_sites = np.maximum(
-        np.searchsorted(positions, end[active]) - np.searchsorted(positions, start[active]), 0
+        insertion_indices(positions, end[active]) - insertion_indices(positions, start[active]), 0
     ).astype(np.float64)
     exp_hits = float((seg_n_sites * np.minimum(covered / np.maximum(widths[active], 1.0), 1.0) * n_act).sum())
     if exp_hits == 0.0:
@@ -1266,35 +1448,34 @@ def _collapsed_counts(
         else:
             _accumulate_counts(depth_counts, hits)
 
+    if grid is None:
+        grid = _read_grid(positions, model)
+    cursor = 0
     for b_lo in range(0, total, batch_reads):
         b_hi = min(total, b_lo + batch_reads)
         m = b_hi - b_lo
-        s0 = int(np.searchsorted(seg_ends, b_lo, side="right"))
-        s1 = int(np.searchsorted(seg_ends, b_hi - 1, side="right"))
-        seg_cnt = n_act[s0 : s1 + 1].copy()
-        prev_end = int(seg_ends[s0 - 1]) if s0 > 0 else 0
-        seg_cnt[0] -= b_lo - prev_end
-        seg_cnt[-1] -= int(seg_ends[s1]) - b_hi
-        which = np.repeat(active[s0 : s1 + 1], seg_cnt)
+        s0, seg_cnt = _batch_window_counts(n_act, seg_ends, b_lo, m, cursor)
+        cursor = s0 + len(seg_cnt) - 1
+        which = np.repeat(active[s0 : cursor + 1], seg_cnt)
         lo, hi = start[which], end[which]
         first_start = lo - f_max + np.floor(rng.random(m) * (hi - lo + f_max)).astype(np.int64)
         if model.long_read_mean_bp:
             length = np.clip(np.rint(np.exp(rng.normal(mu, sigma, size=m))), f_min, f_max).astype(np.int64)
-            a = np.searchsorted(positions, np.clip(first_start, lo, hi))
-            b = np.searchsorted(positions, np.clip(first_start + length, lo, hi))
+            a = _read_columns(positions, np.clip(first_start, lo, hi), grid)
+            b = _read_columns(positions, np.clip(first_start + length, lo, hi), grid)
             spans = [(a, b)]
         else:
             length = np.clip(np.rint(rng.normal(mean, sd, size=m)), MINIMUM_FRAGMENT_BP, f_max).astype(np.int64)
             first_end = first_start + np.minimum(length, r)
             second_from = np.maximum(first_start + length - r, first_end)
-            a1 = np.searchsorted(positions, np.clip(first_start, lo, hi))
-            b1 = np.searchsorted(positions, np.clip(first_end, lo, hi))
-            a2 = np.searchsorted(positions, np.clip(second_from, lo, hi))
-            b2 = np.searchsorted(positions, np.clip(first_start + length, lo, hi))
+            a1 = _read_columns(positions, np.clip(first_start, lo, hi), grid)
+            b1 = _read_columns(positions, np.clip(first_end, lo, hi), grid)
+            a2 = _read_columns(positions, np.clip(second_from, lo, hi), grid)
+            b2 = _read_columns(positions, np.clip(first_start + length, lo, hi), grid)
             if prefix is not None:
                 # The paired-end mapping loss of own reads (_mate_mapping_loss), on the copy's alleles.
-                second_full = np.searchsorted(
-                    positions, np.clip(np.maximum(first_start + length - r, first_start), lo, hi)
+                second_full = _read_columns(
+                    positions, np.clip(np.maximum(first_start + length - r, first_start), lo, hi), grid
                 )
                 k = np.stack((prefix[b1] - prefix[a1], prefix[b2] - prefix[second_full]), axis=1).astype(np.float64)
                 lost = rng.random(k.shape) < -np.expm1(-model.reference_bias * k**model.reference_bias_power)
@@ -1431,7 +1612,7 @@ def _region_factors(positions, model, rng, *, precomputed=None):
     return rng.lognormal(-sigma * sigma / 2, sigma, size=n_windows)[inverse]
 
 
-def _fragment_envelopes(positions, target, lo, span, f_max, *, return_bounds: bool = False):
+def _fragment_envelopes(positions, target, lo, span, f_max, *, return_bounds: bool = False, grid=None):
     """Start windows of ``f_max`` bp over [lo, lo + span), with each window's thinning envelope.
 
     A fragment starting in window k covers sites only in [start, start + f_max), inside windows
@@ -1439,10 +1620,8 @@ def _fragment_envelopes(positions, target, lo, span, f_max, *, return_bounds: bo
     fragment can reach. Returns window starts, widths (the last may be shorter) and envelopes;
     a window that reaches no site has envelope zero and draws no fragment.
     """
-    edges = lo + np.arange(0, span, f_max, dtype=np.int64)
-    widths = np.minimum(f_max, lo + span - edges)
-    first = np.searchsorted(positions, edges)
-    stop = np.searchsorted(positions, edges + widths)
+    edges, widths, bounds, _, _ = _window_grid(positions, lo, span, f_max) if grid is None else grid
+    first, stop = bounds[:-1], bounds[1:]
     block = np.zeros(len(edges))
     nonempty = stop > first
     if np.any(nonempty):
@@ -1548,10 +1727,20 @@ def _batch_size(bases_per_read, sites, span, *, positions=None, peak_window_site
     return int(max(1, min(READ_BATCH_READS, READ_BATCH_INCIDENCES // per_read)))
 
 
-def _batch_window_counts(per_window: np.ndarray, window_ends: np.ndarray, a: int, m: int) -> tuple[int, np.ndarray]:
+@kernel(overloads="i64[1]:ro, i64*3", cache=True, nogil=True)
+def _batch_span(ends, cursor, start, stop):
+    """Resume at the previous batch's last window, which may have residual reads."""
+    while ends[cursor] <= start:
+        cursor += 1
+    first = cursor
+    while ends[cursor] < stop:
+        cursor += 1
+    return first, cursor
+
+
+def _batch_window_counts(per_window, window_ends, a, m, cursor=0):
     """Slice ``per_window`` to the exact fragment range ``[a, a + m)``, returning ``(w_lo, counts)``."""
-    w_lo = int(np.searchsorted(window_ends, a, side="right"))
-    w_hi = int(np.searchsorted(window_ends, a + m - 1, side="right"))
+    w_lo, w_hi = _batch_span(ro_view(window_ends), cursor, a, a + m)
     if w_lo == w_hi:
         return w_lo, np.array([m], dtype=np.int64)
     cnts = np.array(per_window[w_lo : w_hi + 1], dtype=np.int64, copy=True)
@@ -1569,21 +1758,22 @@ def _batches(
     first batch, simulation.read_batch(seed, sample index, batch) after it. Starts are uniform over the contig span
     (lo is added by the caller via edges=None) or, with target windows, uniform within each read's window
     (window_ends: the cumulative per-window read counts), with that window's envelope."""
+    cursor = 0
+    if window_ends is not None and per_window is None:
+        per_window = np.diff(window_ends, prepend=0)
     for b, a in enumerate(range(0, n, size)):
         g = rng if b == 0 else stream("simulation.read_batch", seed=batch_key[0], index=batch_key[1], key=b)
         m = min(n, a + size) - a
         if window_ends is None:
             yield (g, m, None, None, None) if return_windows else (g, m, None, None)
         else:
-            if per_window is not None:
-                w_lo, cnts = _batch_window_counts(per_window, window_ends, a, m)
-                w = (
-                    np.full(m, w_lo, dtype=np.int64)
-                    if len(cnts) == 1
-                    else np.repeat(np.arange(w_lo, w_lo + len(cnts), dtype=np.int64), cnts)
-                )
-            else:
-                w = np.searchsorted(window_ends, np.arange(a, a + m), side="right")
+            w_lo, cnts = _batch_window_counts(per_window, window_ends, a, m, cursor)
+            cursor = w_lo + len(cnts) - 1
+            w = (
+                np.full(m, w_lo, dtype=np.int64)
+                if len(cnts) == 1
+                else np.repeat(np.arange(w_lo, cursor + 1, dtype=np.int64), cnts)
+            )
             start = edges[w] + g.integers(0, widths[w])
             env = local[w]
             yield (g, m, start, env, w) if return_windows else (g, m, start, env)
@@ -1926,7 +2116,7 @@ def _fragment_intervals_kernel(positions, win_first, win_stop, w_arr, start, len
 
 def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, rng, *, batch_key, cohort=None,
                      contamination=None, duplicate=0.0, present=None, sample_state=None, cohort_present=None,
-                     lib_present=None, peak_window_sites=None):
+                     lib_present=None, peak_window_sites=None, grid=None):
     """REF/ALT counts int64[L, 2] of one sample under the paired-end fragment sampler, from its own stream (later
     read batches from their own: module docstring, Batches). cohort = (hap0 [N, L], hap1 [N, L], this sample's row)
     and contamination = (share, donor row) or None: a foreign fragment is drawn whole, both mates, from the donor's
@@ -1954,13 +2144,10 @@ def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, r
     if model.count_dispersion:
         disp = rng.gamma(1 / model.count_dispersion, model.count_dispersion, size=sites)
         target = disp if site_factor is None else disp * site_factor
-    n, windows = _window_candidates(pos_c, target, lo, span, f_max, rate, rng)
-    if target is not None:
-        win_first, win_stop = windows["win_first"], windows["win_stop"]
-    else:
-        edges_u = lo + np.arange(0, span, f_max, dtype=np.int64)
-        win_first = np.searchsorted(pos_c, edges_u)
-        win_stop = np.searchsorted(pos_c, np.minimum(edges_u + f_max, lo + span))
+    if grid is None:
+        grid = _window_grid(pos_c, lo, span, f_max)
+    n, windows = _window_candidates(pos_c, target, lo, span, f_max, rate, rng, grid=grid)
+    win_first, win_stop = grid[2][:-1], grid[2][1:]
     has_donor = bool(
         (model.foreign_read_share and cohort is not None and len(cohort[0]) > 1)
         or (contamination is not None and contamination[0] > 0)
@@ -1980,12 +2167,14 @@ def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, r
         target_arr = _EMPTY_F64 if target is None else np.ascontiguousarray(target, dtype=np.float64)
         present_arr = _EMPTY_B2 if present is None else np.ascontiguousarray(present, dtype=np.bool_)
         dup_lam = duplicate / (1.0 - duplicate) if duplicate else 0.0
+        cursor = 0
         for b, a in enumerate(range(0, n, size_b)):
             g = rng if b == 0 else stream("simulation.read_batch", seed=batch_key[0], index=batch_key[1], key=b)
             m = min(n, a + size_b) - a
             if target is not None:
-                w_lo, cnts = _batch_window_counts(windows["per_window"], windows["window_ends"], a, m)
+                w_lo, cnts = _batch_window_counts(windows["per_window"], windows["window_ends"], a, m, cursor)
                 w_hi = w_lo + len(cnts)
+                cursor = w_hi - 1
                 _fragment_own_batch_kernel(
                     g, counts, alt, pos_c, win_first, win_stop, h0_c, h1_c, h0_bias, h1_bias,
                     target_arr, present_arr,
@@ -2376,8 +2565,8 @@ def _long_read_lengths(model):
 def _window_alt_counts(haplotype, positions, window, *, bounds=None):
     """ALT alleles of one homologue within +-window bp of each site (the site included)."""
     if bounds is None:
-        lo = np.searchsorted(positions, positions - window)
-        hi = np.searchsorted(positions, positions + window, side="right")
+        lo = insertion_indices(positions, positions - window)
+        hi = insertion_indices(positions, positions + window, right=True)
     else:
         lo, hi = bounds
     cumulative = np.r_[0, np.cumsum(haplotype, dtype=np.int64)]
@@ -2387,7 +2576,7 @@ def _window_alt_counts(haplotype, positions, window, *, bounds=None):
 def _long_read_sample(hap0, hap1, positions, depth, model, factor, site_factor, rng, context, present=None,
                       cohort=None, *, batch_key, contamination=None, bias_bounds=None, sample_state=None,
                       cohort_present=None, lib_present=None, cohort_window_alt=None, donor_alt_cache=None,
-                      peak_window_sites=None):
+                      peak_window_sites=None, grid=None):
     """REF/ALT counts int64[L, 2] of one sample under the long-read sampler (module docstring), from its own stream
     (later read batches from their own: module docstring, Batches).
 
@@ -2407,13 +2596,15 @@ def _long_read_sample(hap0, hap1, positions, depth, model, factor, site_factor, 
     if model.count_dispersion:
         disp = rng.gamma(1 / model.count_dispersion, model.count_dispersion, size=sites)
         target = disp if site_factor is None else disp * site_factor
-    n, windows = _window_candidates(positions, target, lo, span, f_max, rate, rng)
+    if grid is None:
+        grid = _window_grid(positions, lo, span, f_max)
+    n, windows = _window_candidates(positions, target, lo, span, f_max, rate, rng, grid=grid)
     window_alt = library_alt = bounds = None
     if model.reference_bias:
         window = int(model.reference_bias_window_bp)
         bounds = (
-            (np.searchsorted(positions, positions - window),
-             np.searchsorted(positions, positions + window, side="right"))
+            (insertion_indices(positions, positions - window),
+             insertion_indices(positions, positions + window, right=True))
             if bias_bounds is None
             else bias_bounds
         )
@@ -2449,8 +2640,8 @@ def _long_read_sample(hap0, hap1, positions, depth, model, factor, site_factor, 
             start, length, which, error, donor, envelope, mismapped = _chimera_split(
                 g, start, length, which, error, donor, envelope, model, lo, span, windows)
             m = len(start)
-        first = np.searchsorted(positions, start)
-        stop = np.searchsorted(positions, start + length)
+        first = _read_columns(positions, start, grid)
+        stop = _read_columns(positions, start + length, grid)
         keep_idx = np.flatnonzero(stop > first)
         if not len(keep_idx):
             continue
@@ -2518,8 +2709,14 @@ def _long_read_sample(hap0, hap1, positions, depth, model, factor, site_factor, 
                 extending, strength = context
                 at = (extending[site] >= 0) & (allele == extending[site])
                 indel = np.where(at, np.minimum(1.0, e * (1 - substitution) * model.context_factor * strength[site]), 0.0)
-                lost = 1 - (1 - lost) * (1 - indel * (1 - model.context_convert))
-                other = 1 - (1 - other) * (1 - indel * model.context_convert)
+                survive = 1 - indel * (1 - model.context_convert)
+                lost = 1 - (1 - lost) * survive
+                if model.context_convert:
+                    # Mutually exclusive outcomes of one indel. Conditional on surviving the loss,
+                    # conversion has probability i*c/(1-i*(1-c)). At i=1 all survivors convert.
+                    convert = indel * model.context_convert
+                    convert /= (1 - indel) + convert
+                    other = 1 - (1 - other) * (1 - convert)
             u = g.random(len(site))
             dropped = u < lost
             flipped = ~dropped & (u < lost + (1 - lost) * other)

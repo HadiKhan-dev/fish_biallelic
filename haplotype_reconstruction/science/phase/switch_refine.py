@@ -135,6 +135,9 @@ class CalibrationReference:
     coefficients: np.ndarray
     offsets: np.ndarray
     markers: np.ndarray
+    # Optional task-local cursor, one next cell per sample plus the last coordinate consumed.
+    # The production contig task walks components in order and never shares it across workers.
+    cursor: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +177,7 @@ class SwitchRefineContext:
     parent_states: tuple[ParentHomologues | None, ParentHomologues | None]
     return_parent_state: bool = False
     bin_centers: np.ndarray | None = None
+    bin_cum_morgans: np.ndarray | None = None
     copy_switch_rate: float | None = None
     protected_index: tuple[np.ndarray, np.ndarray, tuple[tuple[float, float], ...]] | None = None
 
@@ -404,6 +408,26 @@ def interior_bin_mask(
     return np.ascontiguousarray(interior, dtype=np.bool_)
 
 
+@kernel(overloads="i64[1]:ro, i32[1]:ro, i64[1], i64*2", parallel=True, cache=True, nogil=True)
+def _advance_marker_bounds(offsets, markers, cursor, abs_lo, abs_hi):
+    """Linear over one ordered sequence of disjoint components, even with skipped (resumed) spans."""
+    size = len(offsets) - 1
+    starts = np.empty(size, dtype=np.int64)
+    stops = np.empty(size, dtype=np.int64)
+    for row in prange(size):
+        idx = cursor[row]
+        end = offsets[row + 1]
+        while idx < end and markers[idx] < abs_lo:
+            idx += 1
+        starts[row] = idx
+        while idx < end and markers[idx] < abs_hi:
+            idx += 1
+        stops[row] = idx
+        cursor[row] = idx
+    cursor[size] = abs_hi
+    return starts, stops
+
+
 @kernel(overloads=_OVERLOADS["_cal_ref_sample_bounds"], parallel=True, cache=True, nogil=True)
 def _cal_ref_sample_bounds(offsets, markers, abs_lo, abs_hi):
     """Per-sample half-open index range ``[starts[n], stops[n])`` where sorted ``markers`` lie in ``[abs_lo, abs_hi)``."""
@@ -577,8 +601,12 @@ def interior_release_epsilon(
         return min(saved, eps_int)
     markers = _readonly_contiguous(cal_ref.markers, np.int32)
     coefficients = _readonly_contiguous(cal_ref.coefficients, np.float64)
+    cursor = getattr(cal_ref, "cursor", None)
     with bounded_team(n_samples):
-        starts, stops = _cal_ref_sample_bounds(offsets, markers, abs_lo_i, abs_hi_i)
+        if cursor is not None and cursor[-1] <= abs_lo_i:
+            starts, stops = _advance_marker_bounds(offsets, markers, cursor, abs_lo_i, abs_hi_i)
+        else:
+            starts, stops = _cal_ref_sample_bounds(offsets, markers, abs_lo_i, abs_hi_i)
     if int((stops - starts).sum()) < min_c:
         return saved
 
@@ -1154,25 +1182,32 @@ def _extract_zone_child_factors(
 
 
 def _boundary_edge_rates(
-    use_site: bool,
-    site_left: int,
-    bin_lo: int,
-    bin_hi: int,
-    fallback_site: int,
+    outside_left: bool,
+    outside_bin: int,
+    inside_site: int,
+    inside_bin: int,
     refine: SwitchRefineContext,
     copy_rate: float | None,
     protected_index: tuple[np.ndarray, np.ndarray, tuple[tuple[float, float], ...]] | None = None,
 ) -> tuple[float, float, float]:
     """Return ``(d_morgans, r_meiosis, rho_copy)`` across one zone-boundary step."""
-    if use_site:
-        d = max(0.0, float(refine.site_cum_morgans[site_left + 1] - refine.site_cum_morgans[site_left]))
-        l_bp, r_bp = float(refine.site_pos[site_left]), float(refine.site_pos[site_left + 1])
+    # The exterior message is centred on a bin, even if it contains other released sites.
+    site_bp = float(refine.site_pos[inside_site])
+    adjacent = inside_site + (-1 if outside_left else 1)
+    have_site = 0 <= adjacent < len(refine.site_pos)
+    if refine.bin_centers is not None:
+        centre = float(refine.bin_centers[outside_bin])
     else:
-        if refine.bin_centers is not None:
-            l_bp, r_bp = float(refine.bin_centers[bin_lo]), float(refine.bin_centers[bin_hi])
-        else:
-            l_bp = r_bp = float(refine.site_pos[fallback_site])
-        d = max(0.0, float(np.sum(refine.bin_distance_morgans[bin_lo:bin_hi])))
+        centre = float(refine.site_pos[adjacent]) if have_site else site_bp
+    l_bp, r_bp = (centre, site_bp) if outside_left else (site_bp, centre)
+    if refine.bin_cum_morgans is not None:
+        d = abs(float(refine.site_cum_morgans[inside_site] - refine.bin_cum_morgans[outside_bin]))
+    elif have_site:
+        # A site-only map without the absolute centre coordinate (direct science callers).
+        d = abs(float(refine.site_cum_morgans[inside_site] - refine.site_cum_morgans[adjacent]))
+    else:
+        lo, hi = min(outside_bin, inside_bin), max(outside_bin, inside_bin)
+        d = max(0.0, float(np.sum(refine.bin_distance_morgans[lo:hi])))
     r = _interval_recomb(l_bp, r_bp, d, refine.protected, protected_index)
     rho = _interval_copy_reset(d, copy_rate) if copy_rate is not None else r
     return d, r, rho
@@ -1261,7 +1296,7 @@ def _zone_gauge_boundaries(
 
     if lo_b > 0:
         d_l, r_l, rho_l = _boundary_edge_rates(
-            s_lo > 0, s_lo - 1, lo_b - 1, bf, 0, refine, copy_rate, protected_index
+            True, lo_b - 1, s_lo, bf, refine, copy_rate, protected_index
         )
 
         steps_l = []
@@ -1301,7 +1336,7 @@ def _zone_gauge_boundaries(
     if hi_b + 1 < B:
         r_tot = np.ascontiguousarray(beta[hi_b + 1] + emissions[hi_b + 1], dtype=np.float64)
         d_r, r_r, rho_r = _boundary_edge_rates(
-            s_hi < m, s_hi - 1, bl, hi_b + 1, m - 1, refine, copy_rate, protected_index
+            False, hi_b + 1, s_hi - 1, bl, refine, copy_rate, protected_index
         )
 
         steps_r = []

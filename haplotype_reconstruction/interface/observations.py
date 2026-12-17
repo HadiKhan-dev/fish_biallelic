@@ -152,10 +152,20 @@ def evaluate_with_truth(run, truth_dir, *, output=None, stages=("available",), c
     reader = RunProducts(run)
     report, tasks, evaluation_reader = plan_evaluation(reader, truth=truth_dir, stages=stages, contigs=contigs)
     if cores > 1 and len(tasks) > 1:
-        from ..engine.graph import Task, TaskKey, run_graph
+        from ..engine.graph import ResourceRequest, Task, TaskKey, run_graph
 
         declarations = tuple(
-            Task(TaskKey("evaluation", "contig", task.contig), evaluate_task, args=(task, evaluation_reader))
+            Task(
+                TaskKey("evaluation", "contig", task.contig),
+                evaluate_task,
+                args=(task, evaluation_reader),
+                resources=ResourceRequest(
+                    working_set_bytes=task.working_set_bytes(
+                        evaluation_reader.truth_sidecar.decoded_bytes(task.contig),
+                        [reader.record_bytes(task.contig, stage) for stage in task.product_names()],
+                    )
+                ),
+            )
             for task in tasks
         )
         result = run_graph(

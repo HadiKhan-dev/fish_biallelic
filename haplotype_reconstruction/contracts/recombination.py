@@ -58,8 +58,8 @@ class JunctionLocus:
     hotspot_ceiling: float = record_field("report")
     mixed_parents: int = record_field("report")
     all_or_none_parents: int = record_field("report")
-    parents: str = record_field("report")
-    children: str = record_field("report")
+    parents: tuple[str, ...] = record_field("report")
+    children: tuple[str, ...] = record_field("report")
     mixing_log_lr: float = record_field("report", units="nats")
     paired_locus: str = record_field("call")
     paired_odd_meioses: int = record_field("report")
@@ -70,6 +70,7 @@ class JunctionLocus:
     interpretation: str = record_field("call")
     nearest_supplied_breakpoint: str = record_field("report")
     breakpoint_distance_bp: float = record_field("report", units="bp")
+    pairing_search: str = record_field("report", default="inactive")
 
 
 @dataclass(frozen=True)

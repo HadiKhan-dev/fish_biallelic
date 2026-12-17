@@ -80,6 +80,20 @@ def block_task_bytes(
     )
 
 
+def _chunk_bytes(chunk, parameters, founders: int, threads: int) -> int:
+    """Peak of the active search plus the full-span arrays awaiting batch publication.
+
+    Padding is unbounded by the discovery-site cap. Each finished block retains
+    calls (int8), probabilities (float64), support (int32), positions and a kept mask.
+    The active block already includes its own release in block_task_bytes.
+    """
+    peak = pending = 0
+    for block in chunk:
+        peak = max(peak, pending + block_task_bytes(block, parameters, founders=founders, threads=threads))
+        pending += (13 * founders + 9) * len(block.positions)
+    return peak
+
+
 def publish_plan(file: CheckpointFile, identity: str, block_spans: np.ndarray) -> int:
     """Publish or check the ordered working-map block spans before any block task executes."""
     spans = np.asarray(block_spans, dtype=np.int64).reshape(-1, 2)
@@ -334,7 +348,7 @@ def discovery_tasks(
                 inputs=block_inputs, outputs=outputs,
                 resources=ResourceRequest(
                     1, max_cores,
-                    max(block_task_bytes(b, parameters, founders=estimated_founders, threads=planned_threads) for b in chunk),
+                    _chunk_bytes(chunk, parameters, estimated_founders, planned_threads),
                     cost=float(sum(max(1, int(np.count_nonzero(b.kept))) for b in chunk)),
                     width=max(1, int(planned_threads)),
                 ),

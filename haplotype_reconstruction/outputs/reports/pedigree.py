@@ -500,7 +500,7 @@ SEARCH_DIAGNOSTICS_COLUMNS = (
     Parent1ScreenRank: parent1 screen rank (1).
     Parent2ScreenRank: parent2 screen rank (1).
     SelectedParentAtScreenBoundary: selected parent at screen boundary (1).
-    M2PanelCapped: the child's admitted M2 pairs exceeded the per-child cap, so its panel is incomplete (1).
+    M2PanelCapped: the number of donors overlapping the child exceeded the parent panel cap (1).
 """
 
 CHROMOSOME_SUMMARY_COLUMNS = (

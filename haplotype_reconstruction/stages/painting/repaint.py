@@ -118,7 +118,7 @@ def run(
             cohort = calibration_records.reference_law(store, reader.manifest, contig, source.loo_frequencies)
             return paint_chromosome(
                 panels, source, parameters, genetic_map,
-                batch_samples=batch, reverse=ties.reverse,
+                batch_samples=batch, follow_task=True, reverse=ties.reverse,
                 # A23-S1: shared contig emission-builder wiring with fine painting.
                 emission_builder=build_emission_builder(
                     file, evidence_identity, cohort, calibration["confidence_correlation"], parameters,

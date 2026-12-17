@@ -385,6 +385,7 @@ def test_gap_refit_and_selection_in_place_mixing_and_release(monkeypatch):
         alive_during_solve.append(ev_ref[0]() is not None)
         return SimpleNamespace(
             iterations=1,
+            relapse_budget_exhausted=False,
             unmasked=np.zeros((2, 2), dtype=np.bool_),
             nondrop_passed=np.zeros((2, 2), dtype=np.bool_),
             recovered=np.zeros((2, 2), dtype=np.bool_),

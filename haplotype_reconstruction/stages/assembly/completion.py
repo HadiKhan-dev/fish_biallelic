@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any
+from weakref import finalize
 
 import numpy as np
 
@@ -119,5 +120,11 @@ def attached_scoring(scoring: np.ndarray | SharedArrayRef) -> Iterator[np.ndarra
     array.flags.writeable = False
     try:
         yield array
-    finally:
+    except BaseException:
+        # Fail-fast team unwinding may leave a sibling in a native call until
+        # the supervisor reaps the worker. Views keep this root ndarray alive.
+        # Never unmap a buffer underneath one, including at interpreter exit.
+        finalize(array, close_shared_memory, (handle,)).atexit = False
+        raise
+    else:
         close_shared_memory((handle,))

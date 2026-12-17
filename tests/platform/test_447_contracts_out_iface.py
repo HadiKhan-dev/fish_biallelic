@@ -2203,15 +2203,12 @@ def test_all_release_family_producers_only_emit_declared_fields():
             "_continue_terminal_family",
             ("continued", "cycle_excluded", "observed_panels", "replay_choices", "stage"),
         ),
+        # Nested unverified_members diagnostics. _verification_records moves founder to
+        # scope, and _unverified_shadow translates combinations to domain_size.
         (
             "haplotype_reconstruction/science/assembly/refinement/count.py",
-            "_count_pass_point.batch_deletion_round",
-            ("batch_decision", "batch_shadow_count_unverified", "batch_shadow_unresolved", "guard_decision", "guard_fit", "guard_founders", "overshoot_guarded", "unresolved"),
-        ),
-        (
-            "haplotype_reconstruction/science/assembly/refinement/count.py",
-            "_count_pass_point.batch_deletion_round",
-            ("batch_shadow_count_unverified", "batch_shadow_unresolved", "unresolved"),
+            "_symmetric_decision",
+            ("combinations", "founder"),
         ),
         (
             "haplotype_reconstruction/science/assembly/refinement/count.py",

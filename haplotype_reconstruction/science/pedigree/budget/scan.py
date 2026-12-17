@@ -76,6 +76,8 @@ class Claims:
     second_set: np.ndarray
     set_risk: np.ndarray
     bins: int | None = None
+    # Per child: candidate panel size, actually scored pairs and whether observed candidates were capped.
+    search_counts: np.ndarray | None = None
 
 
 TYPES = ("pair", "zero", "single", "partial", "unresolved")
@@ -208,10 +210,11 @@ def _select_candidates(dyad, c, n, b_safe, cap):
     Takes the top ``cap // 2`` by oriented compatibility (protecting true parents of prolific
     individuals from being crowded out by zero-error offspring) and fills remaining slots up to
     ``cap`` by lowest unoriented single-parent rate (protecting unoriented/reverse-looking/low-coverage
-    parents). The result is a strict superset of ``top_{cap//2}(oriented) U top_{cap - cap//2}(rate)``.
+    parents). Never split a tied boundary group by name. Return the optimistic lower bound on the
+    error of an unscored pair involving a member of a split final group (2 if none).
     """
     if cap <= 0:
-        return np.empty(0, np.int32), 0
+        return np.empty(0, np.int32), 0, 2.0
     k1 = cap >> 1
     h1_s = np.empty(k1, np.float64)
     h1_j = np.empty(k1, np.int32)
@@ -258,7 +261,24 @@ def _select_candidates(dyad, c, n, b_safe, cap):
             for i in range(sz1):
                 cand[i] = h1_j[i]
             _heapsort_i32(cand, sz1)
-            return cand, sz1
+            return cand, sz1, 2.0
+        # If the oriented cutoff straddles a tie, let the second screen rank *all* its members.
+        # Count in and out of the heap without relying on which sample indices won a tie.
+        threshold = h1_s[0]
+        n_equal = 0
+        for j in range(n):
+            v = dyad[c, j, D_KNOWN]
+            if j != c and v > 0:
+                sc, _ = _oriented_log_compat(dyad, c, j, v, b_safe)
+                if sc == threshold:
+                    n_equal += 1
+        if n_equal > np.sum(h1_s == threshold):
+            keep = 0
+            for i in range(sz1):
+                if h1_s[i] > threshold:
+                    h1_j[keep] = h1_j[i]
+                    keep += 1
+            sz1 = keep
     k2 = cap - sz1
     h2_r = np.empty(k2, np.float64)
     h2_t = np.empty(k2, np.float64)
@@ -330,6 +350,33 @@ def _select_candidates(dyad, c, n, b_safe, cap):
                 h2_o[pos] = neg_lo
                 h2_v[pos] = v
                 h2_j[pos] = np.int32(j)
+    bound = 2.0
+    if sz2 == k2:
+        # A final tie is indivisible. For any omitted member, at most v - incompatible bins
+        # can agree with *any* other donor. Even if every other bin is missing, its smoothed
+        # pair error is at least 0.5 / (1 + compatible). A competitive bound can cost recall
+        # but must not turn a possibly tied winner into an apparently unique parent pair.
+        r0, t0, o0, v0 = h2_r[0], h2_t[0], h2_o[0], h2_v[0]
+        for i in range(sz2):
+            in_cand[h2_j[i]] = np.uint8(1)
+        for j in range(n):
+            if j == c or in_cand[j] != 0 or dyad[c, j, D_KNOWN] != v0:
+                continue
+            incompatible = dyad[c, j, D_INCOMPATIBLE]
+            if (incompatible + 0.5) / (v0 + 1.0) != r0 or dyad[c, j, D_LONGEST_TRACT] / v0 != t0:
+                continue
+            _, neg_lo = _oriented_log_compat(dyad, c, j, v0, b_safe)
+            if neg_lo == o0:
+                bound = 0.5 / (1.0 + v0 - incompatible)
+                break
+        if bound < 2.0:
+            keep = 0
+            for i in range(sz2):
+                if h2_r[i] == r0 and h2_t[i] == t0 and h2_o[i] == o0 and h2_v[i] == v0:
+                    continue
+                h2_j[keep] = h2_j[i]
+                keep += 1
+            sz2 = keep
     m_c = sz1 + sz2
     cand = np.empty(m_c, np.int32)
     for i in range(sz1):
@@ -337,7 +384,7 @@ def _select_candidates(dyad, c, n, b_safe, cap):
     for i in range(sz2):
         cand[sz1 + i] = h2_j[i]
     _heapsort_i32(cand, m_c)
-    return cand, m_c
+    return cand, m_c, bound
 
 
 @kernel(overloads="i16[3]*2, i64[1]", cache=True, nogil=True)
@@ -588,6 +635,7 @@ def _scan_exact_row(
     # each possible donor suffice for all reverse and competitor terms.
     # Accepted best must be unique. No donor may be its own target.
     seen = np.zeros(n, np.bool_)
+    scored = 0
     for p in range(n):
         if p == c:
             continue
@@ -619,6 +667,7 @@ def _scan_exact_row(
                 # KIND_PARTIAL calls cohort-wide whenever any 0-bin sample sits in the VCF.
                 # Universal-exclusion claims (KIND_ZERO, KIND_SINGLE) enforce silence separately.
                 continue
+            scored += 1
             seen[p] = True
             seen[q] = True
             mis = max(0, known - correct - lp_tr - dyad[c, q, D_LONGEST_TRACT])
@@ -645,6 +694,7 @@ def _scan_exact_row(
         pair[c, 0] = pair[c, 1] = -1
         overlap[c] = 0.0
         mismatch[c] = 0.0
+    return scored
 
 
 @kernel(overloads="i64*2, i64[1], i32[1]*2, i16[1]*4, i32[3]", cache=True, nogil=True)
@@ -692,10 +742,12 @@ def _scan_phase2_row(
     """Phase-2 top-M candidate selection and pair scoring for focal sample ``c``."""
     c_obs = obs_cnt[c]
     if c_obs == 0:
-        return
-    cand, m_c = _select_candidates(dyad, c, n, b_safe, cap)
+        return 0, 0
+    cand, m_c, bound = _select_candidates(dyad, c, n, b_safe, cap)
     if m_c < 2:
-        return
+        best[c] = bound  # observed() can still test a singleton's exact containing score
+        return m_c, 0
+    scored = 0
     c_lo = run_off[c]
     c_hi = run_off[c + 1]
     masks0 = np.zeros((m_c, n_words), np.uint64)
@@ -736,6 +788,7 @@ def _scan_phase2_row(
                     correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
             if known == 0:
                 continue
+            scored += 1
             seen_i[ii] = True
             seen_i[jj] = True
             mis = max(0, known - correct - lp_tr - tr_i[jj])
@@ -766,10 +819,15 @@ def _scan_phase2_row(
             containing[c, p] = con_i[ii]
             residual[c, p] = res_i[ii]
             callable_bins[c, p] = cal_i[ii]
-    if second[c] >= 2 or best[c] == second[c]:
+    if second[c] >= 2 or best[c] == second[c] or best[c] >= bound:
         pair[c, 0] = pair[c, 1] = -1
+        # Even with no unique pair, observed() compares the singleton's exact containing
+        # score to best. Require that score to be competitive with the omitted group too.
+        # At equality it can still belong to an optimal (tied) pair.
+        best[c] = min(best[c], bound)
         overlap[c] = 0.0
         mismatch[c] = 0.0
+    return m_c, scored
 
 
 @kernel(
@@ -952,7 +1010,7 @@ def _scan_anchor_tile(
 
 
 @kernel(overloads=OVERLOADS["scan.scan"], cache=True, nogil=True, parallel=True)
-def scan(local, raw, ends, candidate_cap=TRIO_SCAN_CANDIDATE_CAP):
+def scan(local, raw, ends, candidate_cap=TRIO_SCAN_CANDIDATE_CAP, search_counts=None):
     """Scan ordered dyads and best donor pairs (exact when ``N - 1 <= candidate_cap``).
 
     When ``N - 1 > candidate_cap``, restricts phase-2 pair scoring per focal sample ``c`` to at most
@@ -982,11 +1040,15 @@ def scan(local, raw, ends, candidate_cap=TRIO_SCAN_CANDIDATE_CAP):
         residual = np.full((n, n), bins, np.int32)
         callable_bins = np.full((n, n), bins, np.int32)
         for c in prange(n):
-            _scan_exact_row(
+            scored = _scan_exact_row(
                 np.int64(c), np.int64(n), np.int64(bins), np.int64(n_words),
                 obs_cnt, run_off, r_end, r_comp, r_l0, r_l1, r_r0, r_r1,
                 dyad, pair, best, second, containing, overlap, mismatch, residual, callable_bins,
             )
+            if search_counts is not None:
+                search_counts[c, 0] = np.sum(dyad[c, :, D_KNOWN] > 0)
+                search_counts[c, 1] = scored
+                search_counts[c, 2] = 0
         return pair, dyad, best, second, containing, mismatch, overlap, residual, callable_bins
 
     # Phase 1: full O(N^2 R_mean) ordered dyad table so phase 2 can read oriented dyad[j, c].
@@ -998,11 +1060,15 @@ def scan(local, raw, ends, candidate_cap=TRIO_SCAN_CANDIDATE_CAP):
     # Phase 2: per-child top-M candidate selection and O(N M^2 ceil(B / 64)) pair scoring.
     b_safe = max(1, bins)
     for c in prange(n):
-        _scan_phase2_row(
+        size, scored = _scan_phase2_row(
             np.int64(c), np.int64(n), np.int64(bins), np.int64(n_words), np.int64(b_safe), np.int64(cap),
             obs_cnt, run_off, r_end, r_l0, r_l1,
             dyad, pair, best, second, containing, overlap, mismatch, residual, callable_bins,
         )
+        if search_counts is not None:
+            search_counts[c, 0] = size
+            search_counts[c, 1] = scored
+            search_counts[c, 2] = int(np.sum(dyad[c, :, D_KNOWN] > 0) > cap)
 
     # Phase 3: exact tiled O(N^2 (R_mean + ceil(B / 64))) anchor refinement for the <= 2 N reverse
     # pairs (p, c), (q, c) and <= N unique single-donor pairs (c, donor[c]) read by observed/predict.

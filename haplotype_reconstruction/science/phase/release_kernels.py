@@ -801,19 +801,18 @@ def chain_messages(em, T0, T1, TG):
 
 @kernel(overloads=_OVERLOADS["chain_checkpoints"], cache=True, nogil=True)
 def chain_checkpoints(em, T0, T1, TG):
-    """(chk_alpha, chk_beta, post, stride): exact O(sqrt(B)) checkpoints of ``chain_messages`` plus ``post [B, n0, n1]``.
+    """(chk_alpha, chk_beta, post, stride): exact bounded-stride checkpoints of ``chain_messages`` plus ``post [B, n0, n1]``.
 
     ``chk_alpha[ci]`` equals ``alpha[ci * stride]``; ``chk_beta[ci]`` equals ``beta[min(B, (ci + 1) * stride) - 1]``.
-    Cuts ``alpha + beta`` from ``O(B * n0 * n1 * G)`` (133 MiB) to ``O(sqrt(B) * n0 * n1 * G)`` (~2.1 MiB at B=4000, K=30).
+    Cuts ``alpha + beta`` from 133 MiB to ~2.1 MiB at B=4000, K=30. Cap stride at 64 to bound
+    reconstruction of individual cut intervals at 64 bins even on much longer chromosomes.
     """
     B, n0, n1, G = em.shape
     post = np.zeros((B, n0, n1))
     if B == 0:
         return np.empty((0, n0, n1, G)), np.empty((0, n0, n1, G)), post, np.int64(1)
     S = int(T0[0, 1])
-    stride = int(math.sqrt(float(B)))
-    if stride < 1:
-        stride = 1
+    stride = min(64, max(1, int(math.sqrt(float(B)))))
     n_chk = (B + stride - 1) // stride
     chk_alpha = np.empty((n_chk, n0, n1, G))
     chk_beta = np.empty((n_chk, n0, n1, G))

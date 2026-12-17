@@ -1136,3 +1136,22 @@ def test_b010_trim_block_task_and_context_proposal_return_trim(tmp_path):
     np.testing.assert_allclose(persisted[0].posterior_alt, prop.posterior_alt, rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(persisted[0].support, prop.support, rtol=1e-9, atol=1e-10)
     np.testing.assert_array_equal(persisted[0].unknown_slots, prop.unknown_slots)
+
+
+def test_448_selection_byte_flush_preserves_memo_and_block(tmp_path, monkeypatch):
+    evidence, blocks, settings = _selection_fixture(n_samples=4, n_blocks=3, sites_per_block=5)
+    file = _ckpt(tmp_path, "byte_limit")
+    scope = SelectionRecords(file, "c1", "initial", "byte-limit")
+    block_ev = selection_tasks._BlockEvidence(
+        evidence.likelihoods, evidence.observed, evidence.loo_frequencies, False
+    )
+    monkeypatch.setattr(selection_tasks, "_PUBLISH_BYTES", 1)
+    reply = selection_tasks._run_blocks(
+        blocks, settings, block_ev, scope, outlier_rate=0.0, reverse=False, retain_memos=False, return_records=False
+    )
+    assert reply == (0, 1, 2)
+    # Records from one frame share an offset. The small byte allowance forces three distinct frames.
+    offsets = [file.info(scope.key("block", i)).offset for i in reply]
+    assert len(set(offsets)) == 3
+    assert [file.info(scope.key("memo", i)).offset for i in reply] == offsets
+    assert all(scope.load_block(i, memos=True).memo is not None for i in reply)

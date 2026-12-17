@@ -211,6 +211,9 @@ def _cal_site_em(aa, bb, s, l, k, rows, logl, one_ref, one_alt, cohort_ll):
             return one_ref[s, l] if ha == 0 else one_alt[s, l]
         if hb >= 0:
             return one_ref[s, l] if hb == 0 else one_alt[s, l]
+        if aa == bb:
+            # One unresolved MAP bit (posterior 1/2), inherited twice.
+            return np.logaddexp(logl[s, l, 0], logl[s, l, 2]) - math.log(2.0)
         return cohort_ll[s, l]
     if aa < k:
         ha = rows[aa, l]
@@ -423,6 +426,9 @@ def _state_emissions_blas(
         both_known = (ha >= 0) & (hb >= 0)
         one_known = (ha >= 0) ^ (hb >= 0)
         both_undet = (ha < 0) & (hb < 0)
+        diagonal = np.flatnonzero(first_idx == second_idx)
+        both_undet[diagonal] = False
+        shared = np.logaddexp(logl[..., 0], logl[..., 2]) - math.log(2.0)
         dosage = np.where(both_known, ha + hb, -1)
         known_allele = np.where(ha >= 0, ha, hb)
         for bi in range(n_bins):
@@ -440,6 +446,7 @@ def _state_emissions_blas(
                 + cohort_ll[:, lo:hi] @ bu.T.astype(np.float64)
             )
             r_sub = rows[:, lo:hi]
+            em_all[:, bi, diagonal] += shared[:, lo:hi] @ (r_sub < 0).T.astype(np.float64)
             em_all[:, bi, n_pairs : n_pairs + k] = (
                 (one_ref[:, lo:hi] @ (r_sub == 0).T.astype(np.float64)
                  + one_alt[:, lo:hi] @ (r_sub == 1).T.astype(np.float64))
@@ -671,7 +678,10 @@ def assign_states(
         else:
             both_known = (ha_p >= 0) & (hb_p >= 0)
             one_known = (ha_p >= 0) ^ (hb_p >= 0)
-            out_p = cohort_ll[is_pair].copy()
+            same_unknown = (first[is_pair] == second[is_pair])[:, None] & (ha_p < 0)
+            out_p = np.where(
+                same_unknown, np.logaddexp(sub[..., 0], sub[..., 2]) - math.log(2.0), cohort_ll[is_pair]
+            )
             if both_known.any():
                 vals = np.take_along_axis(sub, np.where(both_known, ha_p + hb_p, 0)[..., None], axis=2)[..., 0]
                 out_p = np.where(both_known, vals, out_p)
@@ -702,7 +712,8 @@ def assign_states(
                 else:
                     both_k = (ha_t >= 0) & (hb_t >= 0)
                     one_k = (ha_t >= 0) ^ (hb_t >= 0)
-                    em_t = np.broadcast_to(cohort_ll[s], (len(t_states), length)).copy()
+                    shared = np.logaddexp(logl[s, :, 0], logl[s, :, 2]) - math.log(2.0)
+                    em_t = np.where((ia == ib)[:, None] & (ha_t < 0), shared, cohort_ll[s])
                     if both_k.any():
                         vals = logl[s][sites_idx, np.where(both_k, ha_t + hb_t, 0)]
                         em_t = np.where(both_k, vals, em_t)
@@ -862,29 +873,36 @@ def pooled_terms(terms: Iterable[BlockTerms]) -> tuple[NDArray[np.float64], NDAr
 
 
 def _failure_rate(site_llr: NDArray[np.float64]) -> float:
-    """Maximum-likelihood share s of failed sites by EM over the two-class mixture of site log-likelihood ratios."""
+    """Constrained mixture MLE by the nonincreasing score in the failed-site share."""
     llr = np.asarray(site_llr, dtype=np.float64)
     llr = llr[~np.isnan(llr)]
     if llr.size == 0:
         return 0.0
-    posinf = np.isposinf(llr)
-    finite_or_neginf = llr[~posinf]
-    n_posinf = int(posinf.sum())
-    total_n = int(llr.size)
-    s = _FAILURE_START
+    if not np.any(llr):
+        return _FAILURE_START  # Preserve the previous convention on a completely flat likelihood.
+    # Scale the two component probabilities by their maximum. expm1 keeps the
+    # signed difference accurate near zero and handles both infinities.
+    gap = -np.expm1(-np.abs(llr))
+    delta = np.copysign(gap, llr)
+    base = np.where(llr > 0.0, np.exp(-np.abs(llr)), 1.0)
+
+    def score(s):
+        return float(np.sum(delta / (base + s * delta)))
+
+    lo, hi = _FAILURE_BOUNDS
+    if score(lo) <= 0.0:
+        return lo
+    if score(hi) >= 0.0:
+        return hi
     for _ in range(_FAILURE_ITERATIONS):
-        log_not_s = math.log1p(-s)
-        if finite_or_neginf.size:
-            a = math.log(s) + finite_or_neginf
-            mean_posterior = (float(np.exp(a - np.logaddexp(a, log_not_s)).sum()) + n_posinf) / total_n
+        mid = (lo + hi) / 2.0
+        if score(mid) > 0.0:
+            lo = mid
         else:
-            mean_posterior = 1.0
-        updated = float(np.clip(mean_posterior, *_FAILURE_BOUNDS))
-        if abs(updated - s) < _FAILURE_TOLERANCE:
-            s = updated
+            hi = mid
+        if hi - lo <= _FAILURE_TOLERANCE:
             break
-        s = updated
-    return s
+    return (lo + hi) / 2.0
 
 
 def _solve_profile_mle(counts_row: NDArray[np.float64], u_hi: float = CALIBRATION_LOGIT_MAX) -> float:

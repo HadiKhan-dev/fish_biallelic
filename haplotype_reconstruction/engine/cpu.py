@@ -64,10 +64,11 @@ def thread_team(n: int | None = None, *, cap: int | None = None, default: int | 
     default. Without a count/default, refresh the current claim, capped by useful
     width. Restoration cannot reclaim CPUs returned at a nested boundary.
     """
-    from ..core.kernels import enable_caches
-
     if default is not None:
-        enable_caches()
+        from .runtime import task_boundary
+
+        # Reuse the declaration-version check, including dispatchers imported since the last block.
+        task_boundary()
     old = _numba().get_num_threads()
     if n is not None:
         selected: int | None = n if cap is None else min(int(n), max(1, int(cap)))

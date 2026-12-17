@@ -42,7 +42,7 @@ Cost and scope: O(L · N · 2 · |member set|). These terms describe the unit’
 <a id="ou04"></a>
 ## ou04 Founder VCF: release segments as columns, spans, cells, header
 
-Render each release segment as its declared founder columns over its own inclusive site span. Insert kept panel calls and permitted r5-only common alleles, retaining dots outside a column’s span. Require exact site alignment and kept membership. Emit metadata and column names in contract order, then indexed VCF/BCF records. Chunking changes memory use only; overlapping spans still fill independent columns.
+Render each release segment as its declared founder columns over its own inclusive site span. Insert kept panel calls and permitted r5-only common alleles, retaining dots outside a column’s span. Require exact site alignment and kept membership. Emit metadata and column names in contract order, then indexed VCF/BCF records. Chunking bounds memory. Overlapping spans still fill independent columns. The number of wide VCF/BCF genotype cells equals site count times summed segment founder counts. This can be quadratic in contig length when fragmentation rises proportionally. The writer checks the matrix size before projecting alleles and warns from one billion cells. For panel sites on fragmented releases, `haplotypes export RUN DEST --products samples tracks` gives segment-local founder columns with O(L K) cells and sample calls. The tracks contain panel sites only and omit the extra full-length r5-only fills.
 
 Implementation: [outputs/export/run.py](../../haplotype_reconstruction/outputs/export/run.py), [outputs/export/founders.py](../../haplotype_reconstruction/outputs/export/founders.py).
 
@@ -76,7 +76,7 @@ Parameters: supplied typed inputs and the stage’s [parameter record](../refere
 Cost and scope: O(B K²); O(K²). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="ou07"></a>
-## ou07 Founder track TSVs (tracks product)
+## ou07 Founder track CSVs (tracks product)
 
 **Accretion:** retained with its declared behaviour; see the [accretion register](../developer/accretions.md).
 

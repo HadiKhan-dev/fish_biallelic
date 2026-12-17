@@ -162,6 +162,7 @@ from .parameters import (
 )
 from .reductions import panel_objective
 from .window import _ro_win, capacity, cover, locate, samples_of, site_cost, site_logs
+from .work_limit import WindowWorkLimit
 from .workspace import sample_ranges, sample_threads
 
 
@@ -808,12 +809,14 @@ def _coupled_deletion_bound_excludes(
     seed_key,
     view,
     budget,
+    *,
+    shadow_scores=None,
 ):
-    """Coupled 2-block Lagrangian dual + R_b > K pigeonhole deletion bound (A20-03).
+    """Coupled 2-block dual for the total gain. A round skip also supplies exact shadow scores.
 
-    Eliminates the O(K^4)-O(K^5) cliff on IBD chromosomes (where R_b < K or R_b > K defeats single-block
-    option_scores). Returns (excluded, band_bound, optimistic_score) using the exact same point test,
-    canonical sample order, tie checks, and bootstrap seed stream as count_criterion.deletion_bound_excludes.
+    Unlike a single-block omission, the K-1 edge bound does not apply to a K-path shadow.
+    Without shadow_scores the result describes only the K-1 panel (the dual in isolation).
+    With it, take the minimum with each shadow's exact sequence margin on the same draws.
     """
     blocks = ws.blocks
     target = len(X) - 1
@@ -1005,7 +1008,21 @@ def _coupled_deletion_bound_excludes(
                         target,
                     )
     replicate_bounds = weights @ score_o - u_rep - weights @ norm_o - samples * terms.start - terms.threshold
-    band_bound = float(np.quantile(replicate_bounds, (1.0 - float(rule.bootstrap_level)) / 2.0))
+    tail = (1.0 - float(rule.bootstrap_level)) / 2.0
+    band_bound = float(np.quantile(replicate_bounds, tail))
+    if band_bound > tolerance and shadow_scores is not None:
+        # Release edge scratch before scoring the death class. Lacking a unique sequence
+        # reference, leave the entire family (including budget reporting) to the count round.
+        del f1, fh, b1, bh, c_cross, m_blk, best_tau
+        shadows = shadow_scores()
+        if not shadows:
+            return False, None, optimistic
+        for shadow in shadows:
+            q = score_o - view(shadow)[order]
+            if not q.sum() - terms.threshold > tolerance:
+                return False, None, optimistic
+            np.minimum(replicate_bounds, weights @ q - terms.threshold, out=replicate_bounds)
+        band_bound = float(np.quantile(replicate_bounds, tail))
     return bool(band_bound > tolerance), band_bound, optimistic
 
 
@@ -1376,6 +1393,17 @@ def _shadow(geometry, larger, reference):
     cover = count_geometry.covered_rows(np.asarray(reference, np.int64))
     paths = [count_geometry.shadow_path(path, cover, geometry) for path in larger]
     return np.asarray([path for path, _ in paths], np.int64), sum(lost for _, lost in paths)
+
+
+def _unique_death_shadows(engine, geometry, rows, budget):
+    """At most K exact scores for the coupled shortcut, or no proof for a multi-shadow family."""
+    panels = []
+    for f in _death_class(engine, rows, budget):
+        choices, replaced = _shadow_options(geometry, rows, np.delete(rows, f, axis=0))
+        if not replaced or any(len(options) != 1 for options in choices):
+            return ()
+        panels.append(np.asarray(choices, np.int64).reshape(rows.shape))
+    return _scores_many(engine, panels, budget, "founder_refinement coupled-bound shadows")
 
 
 def _own_sequence(rows):
@@ -1935,6 +1963,19 @@ def _symmetric_decision(
         ),
     )
     detail = dict(detail)
+    # The least-margin member is a representative of the comparison, not of
+    # the work done. An overflow in a different member still needs disclosure.
+    unverified = tuple(
+        dict(
+            founder=int(x[0]),
+            combinations=int(x[4]["combinations"]),
+            combinations_capped=bool(x[4].get("combinations_capped", False)),
+            evaluated=int(x[4]["evaluated"]),
+        )
+        for x in outcomes if x[4].get("count_unverified")
+    )
+    if unverified:
+        detail.update(count_unverified=True, unverified_members=unverified)
     raw_options = [opt for x in outcomes for opt in (x[5] or [x[1]])]
     any_larger = bool(decision.accept_larger or any(opt.accept_larger for opt in raw_options))
     gate_rejected = False
@@ -2186,8 +2227,9 @@ def _fit_many(engine, starts, labels, budget, companions=(), *, fixing_probe_cap
         ):
             if index < len(starts):
                 results[index] = fit
-    except BaseException:
-        # Every child has joined; report a companion's own failure, not an abort it caused in the batch's fits.
+    except WindowWorkLimit:
+        # Recoverable stops drain live calls. Restore the original stop if a
+        # companion caused this abort, but never mask a fatal child as retryable.
         if failures:
             raise failures[0] from None
         raise
@@ -2393,7 +2435,9 @@ def _endpoint_evaluations(
     return tuple(table)
 
 
-def _count_choice(engine, kind, label, X, members, resolved, outcomes, refits, shadow_options, shadow_details, flags):
+def _count_choice(
+    engine, kind, label, X, members, resolved, outcomes, refits, shadow_options, shadow_details, flags, *, eligible=None,
+):
     """Eligible evaluated decision outputs, selected before replaying ordinary history.
 
     Compare F in the caller, then the existing count-margin class separately on
@@ -2406,9 +2450,10 @@ def _count_choice(engine, kind, label, X, members, resolved, outcomes, refits, s
     def panel_of(position, decision):
         return _resulting_panel(X, refits[position].rows, decision.accept_larger)
 
-    _, eligible = _eligible_count_records(
-        X, members, outcomes, refits, shadow_options, shadow_details, reverse=engine.reverse
-    )
+    if eligible is None:
+        _, eligible = _eligible_count_records(
+            X, members, outcomes, refits, shadow_options, shadow_details, reverse=engine.reverse
+        )
     nominal = panel_of(resolved, outcomes[resolved])
     options = {}
     for position, decision, panel in eligible:
@@ -2463,6 +2508,24 @@ def _count_choice(engine, kind, label, X, members, resolved, outcomes, refits, s
     return position, decision, flags
 
 
+def _verification_records(shadows, kind, label, founders):
+    """Count work left unfinished, with each reference's own budget and comparison scale."""
+    for item in shadows:
+        for guard, detail in ((False, item), (True, item.get("guard_shadow"))):
+            if detail is None or not detail.get("count_unverified"):
+                continue
+            scope = dict(
+                kind="deletion_guard" if guard else kind, round=label, candidate=item["candidate"],
+                founders=int(item["guard_founders"] if guard else founders),
+            )
+            if "fit_endpoint" in item:
+                scope["fit_endpoint"] = item["fit_endpoint"]
+            for member in detail.get("unverified_members", (detail,)):
+                yield _unverified_shadow(
+                    member, dict(scope, founder=member["founder"]) if "founder" in member else scope
+                )
+
+
 def _decision(
     kind,
     label,
@@ -2501,20 +2564,7 @@ def _decision(
         criterion=view.record(decision),
         larger_fit=larger_fit,
         smaller_fit=smaller_fit,
-        count_unverified=tuple(
-            _unverified_shadow(
-                item,
-                dict(
-                    kind=kind,
-                    round=label,
-                    candidate=item["candidate"],
-                    founders=int(founders),
-                    **({"fit_endpoint": item["fit_endpoint"]} if "fit_endpoint" in item else {}),
-                ),
-            )
-            for item in extra.get("shadow_alternatives", ())
-            if item.get("count_unverified")
-        ),
+        count_unverified=tuple(_verification_records(extra.get("shadow_alternatives", ()), kind, label, founders)),
         **extra,
     )
 
@@ -3216,6 +3266,7 @@ def _count_pass_point(
                             [*seed_key, label, "deletion"],
                             view,
                             budget,
+                            shadow_scores=lambda: _unique_death_shadows(engine, geometry, X, budget),
                         )
                         if c_opt is not None and c_opt < optimistic:
                             optimistic = c_opt
@@ -3552,100 +3603,98 @@ def _count_pass_point(
         )
         resolved, flags = _tied_resolution(members, pick, outcomes, refits, X, engine, budget)
         flags = _shadow_flags(flags, shadow_details, refits, X)
-        # Guard unconditionally against overshoot when dropping `step >= 2` rows (switch-cost dilution
-        # M * (c(K) - c(target + 1)) can make F(X_K) - F(X_target) + norm_adj fall below C_{target + 1} even
-        # when target + 1 beats target): confirm target + 1 does not beat target under the exact step=1 rule.
-        target = K - step
-        guarded = False
+        # Compare batch margins only against other batch margins. Apply the
+        # adjacent guard to *every* eligible smaller endpoint before selecting
+        # a continuation. Equal fit scores need not imply equal absent rows.
+        _, eligible = _eligible_count_records(
+            X, members, outcomes, refits, shadow_options, shadow_details, reverse=engine.reverse
+        )
         batch_shadow_details = shadow_details
+        guarded_outcomes = dict(outcomes)
+        target = K - step
         if not outcomes[resolved].accept_larger and target + 1 < K:
-            cand_fit = refits[resolved]
-            cand_scores = engine.fit_scores(cand_fit.summary.label, cand_fit.rows, budget)
             guard_fit, guard_scores = _probe_best_fit(
                 X, scores, target + 1, f"{label}.guard", fixing_probe_cap=fix_cap
             )
-            g_dec, _, _, _ = _symmetric_decision(
-                engine,
-                geometry,
-                guard_fit.rows,
-                guard_scores,
-                cand_scores,
-                budget,
-                cost,
-                rule,
-                [*seed_key, label, "deletion_guard"],
-                "deletion",
-                view,
-                gate=gate,
-                smaller_rows=cand_fit.rows,
-                preserve_self_gate=preserve_self_gate,
-            )
-            if g_dec.accept_larger:
-                guarded = True
-                orig_dec = outcomes[resolved]
-                decision = g_dec
-                # Keep outcomes and tie_records strictly scoped to the K -> target batch scale so
-                # tie_decisions_agree and _eligible_count_records never mix target + 1 vs target margins
-                # with K vs target margins; attach the guard verdict alongside the selected row.
-                if tie_records is not None:
-                    idx_res = list(members).index(resolved)
-                    updated_ties = list(tie_records)
-                    updated_ties[idx_res] = dict(
-                        updated_ties[idx_res],
-                        overshoot_guarded=True,
-                        guard_founders=int(target + 1),
-                        guard_accept_larger=bool(g_dec.accept_larger),
-                        guard_margin=float(g_dec.margin),
+            batch_shadow_details = {p: dict(detail) for p, detail in shadow_details.items()}
+            # All members here have the same X, target and bootstrap labels.
+            # Keep a single adjacent fit and one verdict per distinct target.
+            by_endpoint = {}
+            viable = []
+            guarded_choices = []
+            vetoed = {}
+            panel_x = tie_rules.panel_key(X)
+            for p, batch_dec, panel in eligible:
+                if batch_dec.accept_larger:
+                    guarded_choices.append((p, batch_dec, panel))
+                    continue
+                if panel not in by_endpoint:
+                    candidate = refits[p]
+                    candidate_scores = engine.fit_scores(candidate.summary.label, candidate.rows, budget)
+                    observed = []
+                    g_dec, _, _, g_detail = _symmetric_decision(
+                        engine, geometry, guard_fit.rows, guard_scores, candidate_scores, budget, cost, rule,
+                        [*seed_key, label, "deletion_guard"], "deletion", view,
+                        gate=gate, smaller_rows=candidate.rows, preserve_self_gate=preserve_self_gate,
+                        decision_options=observed,
                     )
-                    tie_records = tuple(updated_ties)
-                batch_shadow_details = {p: dict(d) for p, d in shadow_details.items()}
-                # Clear unresolved / count_unverified flags from the overridden K -> target batch shadows so
-                # they never leak into CountDecisionRecord.count_unverified or CountPass.count_unverified.
-                for p, det in list(shadow_details.items()):
-                    if p == resolved:
-                        shadow_details[p] = dict(
-                            det,
-                            unresolved=False,
-                            count_unverified=False,
-                            batch_shadow_unresolved=bool(det.get("unresolved", False)),
-                            batch_shadow_count_unverified=bool(det.get("count_unverified", False)),
-                            overshoot_guarded=True,
-                            guard_founders=int(target + 1),
-                            guard_fit=guard_fit.summary.label,
-                            guard_decision=view.record(g_dec),
-                            batch_decision=view.record(orig_dec),
-                        )
-                    elif det.get("unresolved") or det.get("count_unverified"):
-                        shadow_details[p] = dict(
-                            det,
-                            unresolved=False,
-                            count_unverified=False,
-                            batch_shadow_unresolved=bool(det.get("unresolved", False)),
-                            batch_shadow_count_unverified=bool(det.get("count_unverified", False)),
-                        )
-                pick = resolved
-                smaller = cand_fit
-                smaller_scores = cand_scores
-                shadow_cells = shadow_cells_map[pick]
-                # Reset superseded K -> target decision flags so an unkeyed ambiguous_k family cannot leak
-                # into ancestry / CountPass.unresolved_alternatives when _count_choice is skipped.
-                flags = dict(
-                    flags,
-                    ambiguous_k=bool(g_dec.ambiguous),
-                    unresolved_panels=(),
-                    prior=None,
-                    competitive_fits=tuple(sorted(set(flags.get("competitive_fits", ())) | {smaller.summary.label})),
-                    alternatives=(),
+                    by_endpoint[panel] = g_dec, g_detail, observed
+                g_dec, g_detail, observed = by_endpoint[panel]
+                shadow_details[p].update(
+                    guard_founders=target + 1, guard_fit=guard_fit.summary.label,
+                    guard_decision=view.record(g_dec), guard_shadow=g_detail,
+                    batch_decision=view.record(batch_dec),
                 )
-        if not guarded:
-            resolved, selected_decision, flags = _count_choice(
-                engine, "deletion", label, X, members, resolved, outcomes, refits, shadow_options, shadow_details, flags
-            )
-            pick = resolved
-            smaller = refits[pick]
-            decision = selected_decision
-            smaller_scores = engine.fit_scores(smaller.summary.label, smaller.rows, budget)
-            shadow_cells = shadow_cells_map[pick]
+                if g_dec.accept_larger:
+                    vetoed[p] = g_dec
+                    guarded_outcomes[p] = g_dec
+                    guarded_choices.append((p, g_dec, panel_x))
+                    shadow_details[p]["overshoot_guarded"] = True
+                else:
+                    viable.append(p)
+                    guarded_choices.append((p, batch_dec, panel))
+                    # Opposed adjacent shadow verdicts support both histories.
+                    if g_detail.get("unresolved"):
+                        keeps = [d for d in observed if d.accept_larger]
+                        if keeps:
+                            keep = min(keeps, key=lambda d: (d.margin, d.sequence.loso_margin))
+                            guarded_choices.append((p, keep, panel_x))
+            eligible = guarded_choices
+            if vetoed:
+                # Superseded K -> target flags stay in the endpoint audit. The
+                # adjacent comparison retains its own uncertainty separately.
+                for p, detail in shadow_details.items():
+                    if p in vetoed or not viable:
+                        detail.update(
+                            batch_shadow_unresolved=bool(detail.get("unresolved")),
+                            batch_shadow_count_unverified=bool(detail.get("count_unverified")),
+                            unresolved=False, count_unverified=False,
+                        )
+                if tie_records is not None:
+                    tie_records = tuple(
+                        dict(
+                            item, overshoot_guarded=True, guard_founders=target + 1,
+                            guard_accept_larger=True, guard_margin=float(vetoed[p].margin),
+                        ) if p in vetoed else item
+                        for p, item in zip(members, tie_records, strict=True)
+                    )
+                if viable:
+                    # The smaller-K prior still applies among genuinely distinct
+                    # surviving outcomes. Re-run its switch prior after vetoes.
+                    resolved, flags = _tied_resolution(viable, viable[0], outcomes, refits, X, engine, budget)
+                    flags.update(ambiguous_k=True, prior="smaller_k")
+                else:
+                    flags = dict(
+                        ambiguous_k=bool(guarded_outcomes[resolved].ambiguous), unresolved_panels=(),
+                        prior=None, competitive_fits=(refits[resolved].summary.label,), alternatives=(),
+                    )
+        pick, decision, flags = _count_choice(
+            engine, "deletion", label, X, members, resolved, guarded_outcomes, refits, shadow_options,
+            shadow_details, flags, eligible=eligible,
+        )
+        smaller = refits[pick]
+        smaller_scores = engine.fit_scores(smaller.summary.label, smaller.rows, budget)
+        shadow_cells = shadow_cells_map[pick]
         entry = _decision(
             "deletion",
             label,
@@ -3749,6 +3798,7 @@ def _count_pass_point(
     consecutive_drops = 0
     final_capped = False
     direct_step1_probed = False
+    gallop_exhausted = False
 
     def _run_probe(target: int):
         nonlocal final, X, scores, final_capped, direct_step1_probed
@@ -3828,6 +3878,7 @@ def _count_pass_point(
             if len(X) <= 2 or direct_step1_probed:
                 break
             if reentries >= DELETION_GALLOP_MAX_REENTRIES:
+                gallop_exhausted = True
                 tie_rules.census(
                     "assembly.refine_death_screen",
                     key("gallop_reentry_cap") or "gallop_reentry_cap",
@@ -3845,6 +3896,14 @@ def _count_pass_point(
         final, X, scores = prior_fit, prior_fit.rows, prior_scores
         adopt(final)
     count_unverified = [item for entry in decisions for item in entry.count_unverified]
+    if gallop_exhausted:
+        count_unverified.append(
+            dict(
+                status="count_unverified", count_unverified=True, unresolved_search=True,
+                cause="gallop_reentry_cap", reason="count_unverified", panels=(), representative_prior=None,
+                scope=dict(founders=len(X), target=len(X) - 1, reentries=int(reentries)),
+            )
+        )
     live_panels = {tie_rules.panel_key(X)}
     live_panels.update(panel for family in live for panel in family["panels"])
     unresolved = _uncontinued_families(ancestry, len(X), live_panels)
@@ -3893,8 +3952,9 @@ def _concurrently(budget, functions, concurrent, engine):
             [partial(guarded, function) for function in functions], label="founder_refinement count histories"
         ):
             results[index] = value
-    except BaseException:
-        # Every child has joined (RefinementExecution.concurrent); report the first failure, not an abort it caused.
+    except WindowWorkLimit:
+        # Only a recoverable stop may be a consequence of another history's
+        # abort. An unexpected failure must always reach the supervisor.
         if failures:
             raise failures[0] from None
         raise
@@ -4429,7 +4489,10 @@ def count_pass(
                         dict(panel=terminal_digest(p), K=len(p), F=float(f))
                         for p, f in terminal_panels_of(state).items()
                     ),
-                    unverified_history=bool(state.get("unfinished_budget") or remaining_families(state)),
+                    unverified_history=bool(
+                        state.get("unfinished_budget") or remaining_families(state)
+                        or any(item.get("cause") == "gallop_reentry_cap" for item in point.count_unverified)
+                    ),
                 )
             )
         seen = {h["source_panel"] for h in histories}

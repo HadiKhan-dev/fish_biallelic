@@ -769,7 +769,7 @@ def test_hygiene_shadows_width_bounds_and_prefit_exact_budget(monkeypatch):
 
     fit_calls2 = 0
 
-    def spy_fit2(w, starts, it):
+    def spy_fit2(w, starts, it, *, omissions=None):
         nonlocal fit_calls2
         fit_calls2 += 1
         return one_drop_fit(w, starts, it)

@@ -19,8 +19,11 @@ WINDOW_BYTES = 16 << 20
 _FILES: weakref.WeakKeyDictionary[mmap.mmap, BinaryIO] = weakref.WeakKeyDictionary()
 
 
-def mapped_array(shape, dtype, fill=0, *, root):
-    """A C ndarray backed by an anonymous file under the checkpoint root, initialized in bounded byte windows."""
+def mapped_array(shape, dtype, fill=0, *, root, reserve=False):
+    """An anonymous C array initialized in bounded byte windows.
+
+    With reserve=True callers can fall back on a failed disk reservation before writing to the mapping.
+    """
     dtype = np.dtype(dtype)
     size = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
     if not size:
@@ -28,7 +31,12 @@ def mapped_array(shape, dtype, fill=0, *, root):
     os.makedirs(root, exist_ok=True)
     file = tempfile.TemporaryFile(dir=root)
     try:
-        file.truncate(size)
+        if reserve:
+            if not hasattr(os, "posix_fallocate"):
+                raise OSError("scratch reservation is unavailable")
+            os.posix_fallocate(file.fileno(), 0, size)
+        else:
+            file.truncate(size)
         backing = mmap.mmap(file.fileno(), size)
     except BaseException:
         file.close()

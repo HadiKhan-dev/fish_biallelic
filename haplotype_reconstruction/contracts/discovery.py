@@ -122,9 +122,10 @@ class DiscoveredBlock:
     latent int8[K,L_kept] contains the representative's binary rows; latent_unknown
     marks cells with no positively weighted observed carrier. Released calls are
     conservative across alternatives with distinct known content, always at the
-    winning K. unknown_copies and copies: the selected panel's fractional observed-site-weighted unknown copies
-    (float64) among the 2 copies of every sample with an observed discovery site; 0.0 and 0 for a block without a
-    selected panel (no fitted answer says which copies the panel leaves unexplained).
+    winning K. unknown_copies and copies count fractional observed-site-weighted unknown copies
+    (float64) among the 2 copies of every sample with an observed discovery site. The first winning
+    panel in forward canonical order determines this count even when a tie audit displays another
+    representative. A block without a selected panel contributes 0.0 and 0.
     support is int32, not a posterior. nll is the selected solution's
     fsum negative log likelihood; inf and K=0 denote unresolved search.
     ambiguous/tied_alternatives count the winning set before deduplication and
@@ -212,7 +213,8 @@ class DiscoveryBlockResult:
 class UnexplainedCopyEstimate:
     """A contig's estimate of the unexplained copy's mass w (science.shared.parameters, "The unexplained stretch"),
     the input local selection and the painting read from discovery: the fractional unknown copies and the copies with
-    depth summed over the contig's discovered blocks (DiscoveryBlockResult.unknown_copies, .copies); ``mass`` is
+    depth summed over the contig's discovered blocks (DiscoveryBlockResult.unknown_copies, .copies).
+    Each block uses its forward canonical winner for these counts. The estimate ``mass`` is
     (x + 1/2) / (n + 1) (science.shared.misfit.copy_mass_estimate)."""
 
     unknown_copies: float = record_field("state", units="count")

@@ -12,12 +12,12 @@ The ordered block search uses one allele coding per contig, with the first disti
 <a id="di01"></a>
 ## di01 Block inputs and preparation (genetic-map block partition, informative test, neutral missing cells, canonical sample order, active samples, K ceiling)
 
-Partition each contig's kept sites dynamically on the working genetic map (or the configured genetic map in the observation pilot) into complete non-overlapping `[start, stop)` discovery-block spans covering `[0, L)` from `(positions, genetic_map, site_information, discovery_sites)` using an O(N) chromosome-mirror-symmetric two-ended local peeler (`partition_blocks`):
+Partition each contig's kept sites dynamically on the working genetic map (or the configured genetic map in the observation pilot) into complete non-overlapping `[start, stop)` discovery-block spans covering `[0, L)` from `(positions, genetic_map, site_information, discovery_sites)` using a chromosome-mirror-symmetric two-ended local peeler (`partition_blocks`):
 
-0. **Non-discovery desert pre-split:** pre-split between consecutive discovery sites whenever the intervening span exceeds `max_total_site_factor * max_sites` (`4 * 800`) total contig sites, so sparse non-discovery deserts never force oversized spans.
+0. **Non-discovery desert pre-split:** pre-split between consecutive discovery sites when the index difference between adjacent discovery sites exceeds `max_total_site_factor * max_sites` (`4 * 800`). The bound applies before padding. Midpoint projection and terminal flanks can extend a published block arbitrarily far beyond its discovery sites.
 1. **Hard-desert pre-split and symmetric orphan absorption:** pre-split at any single inter-marker genetic gap wider than `hard_desert_morgans` (`0.05` M = `5.0` cM), then symmetrically absorb any run shorter than `min_sites` (`4`) into whichever adjacent segment has the narrower bounding gap (with symmetric tie handling).
 2. **Descending-gap symmetric soft-desert split:** inside each hard-desert-free segment, recursively split at the widest interior genetic gap exceeding `soft_desert_morgans` (`0.02` M = `2.0` cM) when both resulting sides satisfy `min_sites` and cumulative information at least `soft_desert_info_fraction * min_information_nats` (`0.5 * 25.0` nats per active sample), splitting tied widest gaps symmetrically.
-3. **Symmetric two-ended local peeling and balanced core splitting:** precompute mirror-dual prefix arrays (`m`, `pref_info`, `idx_fwd` and exact mirrors) so every span and information query is O(1) and bit-symmetric under chromosome reversal. Inside each desert-free segment, peel one block simultaneously from each end in O(log N) via binary search respecting `min_sites` (`4`), `min_information_nats` (`25.0` nats per active sample), `target_morgans` (`0.0025` M = `0.25` cM), `max_sites` (`800`), and `max_total_span = max_total_site_factor * max_sites` without coupling coldspot and hotspot ends. Pure coldspot / below-`min_information_nats` cores split symmetrically into balanced cap-respecting blocks; overlapping or under-powered meeting cores either merge symmetrically under `tail_merge_span_factor` (`1.5`), bisect symmetrically, or trisect symmetrically to eliminate crumb cores while strictly enforcing `max_sites` and `max_total_span`.
+3. **Symmetric two-ended local peeling and balanced core splitting:** precompute mirror-dual prefix arrays (`m`, `pref_info`, `idx_fwd` and exact mirrors) so every span and information query is O(1) and bit-symmetric under chromosome reversal. Inside each desert-free segment, peel one block simultaneously from each end in O(log max_sites) via bounded binary search respecting `min_sites` (`4`), `min_information_nats` (`25.0` nats per active sample), `target_morgans` (`0.0025` M = `0.25` cM), `max_sites` (`800`), and `max_total_span = max_total_site_factor * max_sites` without coupling coldspot and hotspot ends. Pure coldspot / below-`min_information_nats` cores split symmetrically into balanced cap-respecting blocks; overlapping or under-powered meeting cores either merge symmetrically under `tail_merge_span_factor` (`1.5`), bisect symmetrically, or trisect symmetrically to eliminate crumb cores while strictly enforcing `max_sites` and `max_total_span`.
 4. **O(B log N) symmetric midpoint projection:** map discovery-site boundaries back to `[0, L)` via binary search, assigning intervening non-discovery sites to the nearer block by genetic midpoint (falling back to exact integer physical midpoint on flat 0-cM intervals, with symmetric midpoint tie handling).
 
 Restrict each block to its informative evidence, neutralise unobserved cells, and use the canonical sample axis. Determine active samples and the founder-count ceiling before proposing panels. Blocks without informative evidence produce no inferred panel; sample labels supply no biological information.
@@ -26,7 +26,7 @@ Implementation: [science/discovery/blocks.py](../../haplotype_reconstruction/sci
 
 Parameters by name: `target_morgans`, `min_information_nats`, `min_sites`, `max_sites`, `hard_desert_morgans`, `soft_desert_morgans`, `soft_desert_info_fraction`, `tail_merge_span_factor`, `max_total_site_factor`, `blocks`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(N L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above. The sample-oriented cost tables are retained for frontier and fractional sweeps. The equivalent site-oriented tables are allocated only if a site-parallel singleton sweep uses them; a one-thread block avoids an additional 40 N L bytes. This changes storage lifetime only, preserving every float64 cost and reduction.
+The evidence preparation costs O(N L). Peeling costs O(B log max_sites) for B blocks. Hard and soft desert operations have additional heap and segment-tree costs in the number of gaps. Admission estimates include full-span arrays of earlier blocks awaiting batch publication. The sample-oriented cost tables are retained for frontier and fractional sweeps. The equivalent site-oriented tables are allocated only if a site-parallel singleton sweep uses them; a one-thread block avoids an additional 40 N L bytes. This changes storage lifetime only, preserving every float64 cost and reduction.
 
 <a id="di02"></a>
 ## di02 Block tie quanta and class/budget primitives (BlockQuanta, tie_classes, whole_class_cut, improves)
@@ -112,7 +112,7 @@ Implementation: [science/discovery/fixed_k/fit.py](../../haplotype_reconstructio
 
 Parameters by name: `max_iterations`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: One fixed-count trajectory family per distinct admitted start, plus permitted collapse refits.
+The recursive duplicate-row refits share a budget of the larger of 16 and twice the number of distinct starts, with a depth limit of the larger of four and the bit length of K. Ordinary moves and shadow merges report exclusions in discovery status. Candidate-bank scores and short fits report the corresponding budget flag. A soft birth or replacement requires its original target K and cannot use a smaller collapsed endpoint.
 
 <a id="di09"></a>
 ## di09 Panel canonical form, keys, deduplication and NLL ordering
@@ -174,22 +174,22 @@ Cost and scope: O(N_a^2 L). These terms describe the unit’s work/storage dimen
 <a id="di14"></a>
 ## di14 Death moves
 
-Generate one deletion start for every founder row. Rank the fixed-row assignment-only NLLs within K and admit the leading whole classes under `death_screen_width`, extending a straddling class through twice that width. Refit admitted starts with both usage schedules. Return admitted starts in their original order before the death/gauge family budget. This predictive screen defines the searched neighbourhood; it is not a bound on a converged endpoint.
+Consider deleting each founder row. Above twice the larger of `DEATH_PRESCREEN_WIDTH` and `death_screen_width`, first screen the deletions together. For each sample and deletion, compare the best surviving constant path with the full-panel emission upper bound less the smallest switch penalty at K−1. When no switch can enter the tie band, use that constant cost. Otherwise use its midpoint with the best zero-switch-penalty cost across bins. The constant and binwise terms use K−1 entry costs. A shadow-merge screen uses the same rule. Rank the surviving fixed-row assignment-only NLLs within K and admit the leading whole classes under `death_screen_width`, extending a straddling class through twice that width. Refit admitted starts with both usage schedules. Return admitted starts in their original order before the death/gauge family budget. This predictive screen defines the searched neighbourhood; it is not a bound on a converged endpoint.
 
 Implementation: [science/discovery/moves.py](../../haplotype_reconstruction/science/discovery/moves.py).
 
 Parameters by name: `death_screen_width`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: Up to K assignment-only scores, O(N B K³) per parent, followed by a K-independent number of admitted full-fit starts, O(I N L K²) with fixed screen width and iteration bound I. Row-collapse descendants in the shared refitter are additional work.
+The simultaneous screen costs O(N B K²) per parent for B bins, plus a fixed-width set of assignment scores and admitted full fits costing O(I N L K²) for iteration bound I.
 
 <a id="di15"></a>
 ## di15 Gauge rewires and death/gauge family admission
 
 Generate gauge rewires, deduplicate each death/gauge start bucket by content, and admit deaths first under the complete-class proposal budget. Use one heuristic cut search at every K and record its use. Keep at most eight times `max_cut_ties` cuts (32 by default): the canonical prefix of the complete found family at its best found weight. Record any truncation as `tie_class_truncated`, cause `gauge_tie_class_truncated`, so it sets search limits and `search_incomplete` and prevents a generated-neighbourhood certificate. Its count is exact for the found family and a lower bound on all cuts at that weight; it does not count certified global maximum cuts. The scope states the weight and retained count. This cut budget is separate from the later whole-class death/gauge start budget. Before the death/gauge family budget, screen deduplicated gauge starts by fixed-row NLL at `gauge_screen_width`, independently of deaths and independently within each K. Keep whole NLL classes through twice the screen width and restore input order for the refit. Record exclusions as `gauge_screen_ranked_truncation`; corresponding death exclusions use `death_screen_ranked_truncation`. These are deliberate ranked-neighbourhood decisions, including omission of an overlarge straddling class after admitted classes, and do not claim an exhaustive fitted neighbourhood. When the leading class itself exceeds twice the width, its first 2 x width members (tie-convention order) are admitted and the tied members left out are recorded as `death_screen_tie_class_at_budget` or `gauge_screen_tie_class_at_budget` (kind `tie_class_at_budget`), a search limit. Fit admitted starts before considering data births, which bypass this screen.
 
-The cut search pins vertex zero on side False and visits the other vertices by descending weighted degree, with index ties following convention d9. Run strictly improving single-vertex searches from every unpinned singleton, an alternating start and `GAUGE_CUT_GW_PLANES` Goemans-Williamson starts; retain the distinct endpoints at the best integer (cross, within) weight. Move gains are initialized once and updated exactly after each move. The endpoints are locally optimal with respect to unpinned vertices; the search does not certify a global maximum.
+The cut search pins vertex zero on side False and visits the other vertices by descending weighted degree, with index ties following convention d9. Run up to `GAUGE_CUT_LOCAL_SWEEPS` improving single-vertex sweeps from each of the highest-degree `GAUGE_CUT_SINGLETON_STARTS` unpinned singletons, an alternating start and `GAUGE_CUT_GW_PLANES` Goemans-Williamson starts; retain the distinct endpoints at the best integer (cross, within) weight. Move gains are initialized once and updated exactly after each move. A sweep cap can stop before local optimality. The search gives no global certificate.
 
-For the GW starts, approximate the max-cut semidefinite relaxation by the Burer-Monteiro mixing method at rank ⌈√(2K)⌉ + 1. Stop after a sweep whose summed squared unit-vector movement is below `GAUGE_CUT_SDP_TOLERANCE`, or after `GAUGE_CUT_SDP_SWEEPS` sweeps. The tolerance is a step-size criterion, not an objective-error bound. Round with 16 random hyperplanes. The private generator uses `GAUGE_CUT_GW_SEED` and CRC-32 of the int64 weights in founder-content order; solve and round in that order, then map back. Production panels have distinct rows sorted by content and remapped assignments. Together with sample-count edge weights, this makes the ordered retained cuts and truncation records invariant to founder/sample input order for distinct founder rows. Equal rows keep input order and are excluded by the distinct-row production contract. Convention d9 reverses both local-search index ties and cut ordering; keeping d9 restores normal behaviour.
+For the GW starts, approximate the max-cut semidefinite relaxation by the Burer-Monteiro mixing method at rank min(8, ⌈√(2K)⌉ + 1). Stop after a sweep whose summed squared unit-vector movement is below `GAUGE_CUT_SDP_TOLERANCE`, or after 2,000 sweeps for K ≤ 16 and 256 sweeps for larger K. The tolerance is a step-size criterion, not an objective-error bound. Round with 16 random hyperplanes. The private generator uses `GAUGE_CUT_GW_SEED` and CRC-32 of the int64 weights in founder-content order; solve and round in that order, then map back. Production panels have distinct rows sorted by content and remapped assignments. Together with sample-count edge weights, this makes the ordered retained cuts and truncation records invariant to founder/sample input order for distinct founder rows. Equal rows keep input order and are excluded by the distinct-row production contract. Convention d9 reverses both local-search index ties and cut ordering; keeping d9 restores normal behaviour.
 
 The SDP only supplies extra valid cuts. Integer local search scores every endpoint exactly; finite or unconverged mixing affects proposal coverage, not the validity of a cut score. Keeping the singleton and alternating starts ensures that adding GW starts cannot lower the best weight found. The tied family and retained prefix may change, so released discovery panels may change. No production SDP certificate or approximation ratio is promised.
 
@@ -197,7 +197,7 @@ Implementation: [science/discovery/moves.py](../../haplotype_reconstruction/scie
 
 Parameters by name: `gauge_screen_width`, `death_screen_width`, `max_cut_ties`, `max_proposals_per_expansion`, `MAX_CUT_CACHE_ENTRIES`, `GAUGE_CUT_GW_PLANES`, `GAUGE_CUT_GW_SEED`, `GAUGE_CUT_SDP_SWEEPS`, `GAUGE_CUT_SDP_TOLERANCE`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: For total integer edge weight W ≤ N, local search costs O(K² + K W) per start, and the K + P starts cost O((K + P)(K² + K W)), P = 16. Mixing costs O(T K² √K), T ≤ 2000; rounding costs O(P K √K). With fixed P and T this is O(K³ + K² W + T K² √K), polynomial with at most cubic K dependence. The complete found family has at most K + P members. Cache eviction changes recomputation only.
+With fixed limits on starts, rank and sweeps, local search and mixing each take O(K²) work per parent.
 
 <a id="di16"></a>
 ## di16 Data births
@@ -208,7 +208,7 @@ Implementation: [science/discovery/moves.py](../../haplotype_reconstruction/scie
 
 Parameters by name: `data_birth_attempts_factor`, `data_birth_children_factor`, `data_birth_tie_budget_factor`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(K); O(K · max_iterations · N K² L / 10); O(N L K³). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+The attempt and distinct-child ceilings grow as O(log K). With I iterations, the fixed-count fitting work is O(I N L K² log K) per expansion.
 
 <a id="di17"></a>
 ## di17 Soft-residual records and dominant-partner routes
@@ -224,7 +224,7 @@ Cost and scope: O(N P L). These terms describe the unit’s work/storage dimensi
 <a id="di18"></a>
 ## di18 Residual grouping (density groups, edge clique cover, per-component size-class budget, lifting)
 
-Group residuals with density geometry and an edge-clique cover, then apply the alternative-size-class budget separately to each connected component. Lift retained groups to sample evidence. The cover represents bounded pairs, not every larger clique; crowding one component cannot consume another’s allowance.
+Group residuals with density geometry and an edge-clique cover, then apply the alternative-size-class budget separately to each connected component. Above `landmark_budget` the Hamming diameter limit applies to the anchors. Lift retained groups to the original records by nearest-anchor membership, including ties. Distances between lifted members may exceed `max_cluster_hamming`. The cover represents bounded pairs, not every larger clique; crowding one component cannot consume another’s allowance.
 
 Implementation: [science/discovery/residual_births.py](../../haplotype_reconstruction/science/discovery/residual_births.py), [science/discovery/_cliques.py](../../haplotype_reconstruction/science/discovery/_cliques.py).
 
@@ -246,7 +246,7 @@ Cost and scope: O(members x L); O(C (K + C) L). These terms describe the unit’
 <a id="di20"></a>
 ## di20 Birth-delete replacements
 
-Use ranked birth classes to generate birth-delete replacements under the existing complete-class replacement budget. Rank the admitted starts by assignment-only NLL within each K, keep leading whole classes under `replacement_screen_width` with a twice-width straddling allowance, and refit in their original order. Record screen exclusions as `replacement_screen_ranked_truncation` (the tied members left out of an overlarge leading class, which admits its first twice-width members: `replacement_screen_tie_class_at_budget`, [DI25](#di25)), in addition to generation omissions. This is a screened neighbourhood, not exhaustive fixed-count search.
+Exclude every member of the frozen parent class before applying the birth-delete replacement budget to ranked birth classes. Rank the admitted starts by assignment-only NLL within each K, keep leading whole classes under `replacement_screen_width` with a twice-width straddling allowance, and refit in their original order. Record screen exclusions as `replacement_screen_ranked_truncation` (the tied members left out of an overlarge leading class, which admits its first twice-width members: `replacement_screen_tie_class_at_budget`, [DI25](#di25)), in addition to generation omissions. This is a screened neighbourhood, not exhaustive fixed-count search.
 
 Implementation: [science/discovery/moves.py](../../haplotype_reconstruction/science/discovery/moves.py).
 
@@ -268,7 +268,7 @@ Cost and scope: O(n K L); O(n log n). These terms describe the unit’s work/sto
 <a id="di22"></a>
 ## di22 Score refresh and exact-score backstop
 
-Refresh panel scores in the declared count-distance order and count exact-score cache misses against the backstop. Keep the score cache unbounded within the search: eviction would change the scientific budget. Preserve the selection classes scored before the backstop stopped refresh.
+Refresh panel scores in the declared count-distance order and count exact-score cache misses against the backstop. Evicting an exact numerical score leaves its key digest in the charged set, so recomputation cannot spend the scientific budget twice. Preserve the selection classes scored before the backstop stopped refresh.
 
 Implementation: [science/discovery/search.py](../../haplotype_reconstruction/science/discovery/search.py).
 
@@ -300,7 +300,7 @@ Implementation: [science/discovery/search.py](../../haplotype_reconstruction/sci
 
 Parameters by name: `expansion_backstop_base`, `expansion_backstop_per_founder`, `beam_width`, `death_screen_width`, `gauge_screen_width`, `soft_birth_screen_width`, `replacement_screen_width`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: The screens bound admitted initial full-fit starts per expansion independently of K for these four phases. With O(R) expansions through highest searched count R, their full-fit component is O(I N L R³) for fixed widths and before row-collapse descendants. This does not make the whole block cubic: scoring all K deletions with full assignment evaluations costs O(N B K³) per expansion and O(N B R⁴) over the ladder. Unscreened data births still admit O(K) starts per expansion, leaving O(I N L R⁴) full-fit work. Replacement enumeration and gauge generation can also contribute quartic work across expansions. Residual geometry and collapse descendants require their own bounds. Frontier partitioning improves a numerical constant, not these powers. The combined candidate still exceeds the cubic design requirement.
+For highest searched count R, O(R) parent expansions each have fixed-width ordinary screens and O(log R) data-birth starts. With I fit iterations, these fits take O(I N L R³ log R) in total. Each simultaneous deletion screen is quadratic in the current count. Fixed-K frontiers group unordered row pairs by the smaller id and label the larger id directly within each bucket. This takes O(P K²) time and storage for P batched panels, additive over memory splits.
 
 <a id="di25"></a>
 ## di25 Search status: limits, omissions, search_incomplete, unresolved, certification
@@ -327,7 +327,7 @@ Cost and scope: O(K L x memberships per founder); O(N L); O(N K L). These terms 
 <a id="di27"></a>
 ## di27 Block product: latent, latent_unknown, tied alternatives, shared calls, unknown_mass
 
-Keep the latent representative separately from released calls and unknown-copy mass. The block also stores its counts: the selected panel's unknown copies (weighting each sample's MAP unknown-copy counts by its observed-site fraction across RLE segments) among the 2 copies of every sample with an observed discovery site (0 and 0 for a block without a selected panel), beside the panel in its published record, so that the contig's estimate of the unexplained copy's mass ([ux01](observation.md#ux01)) is read without decoding the panels. Form shared calls across the winning same-count alternatives, retaining known-content alternatives only where distinct. A tied fit can therefore have no distinct released alternative while its search ambiguity flag remains true.
+Keep the latent representative separately from released calls and unknown-copy mass. The block also stores its counts: the unknown copies of the winning panel first in the forward canonical content order, independent of the displayed tie representative (weighting each sample's MAP unknown-copy counts by its observed-site fraction across RLE segments) among the 2 copies of every sample with an observed discovery site (0 and 0 for a block without a selected panel), beside the panel in its published record, so that the contig's estimate of the unexplained copy's mass ([ux01](observation.md#ux01)) is read without decoding the panels. Form shared calls across the winning same-count alternatives, retaining known-content alternatives only where distinct. A tied fit can therefore have no distinct released alternative while its search ambiguity flag remains true.
 
 Implementation: [science/discovery/release.py](../../haplotype_reconstruction/science/discovery/release.py).
 
@@ -375,7 +375,9 @@ stored product are unchanged; what the context refit reads changes only through 
 The calibration has two terms, fitted once per contig and round on the round's panels.
 
 - Held-out carriers (the confidence map). Given the panel's MAP rows (cells whose stored posterior is exactly 1/2 remain
-  undetermined `-1` and score as cohort draws in both state assignment and partner conditioning), diploid states are
+  undetermined `-1`), two copies of one unresolved row share the same allele and therefore score
+  as an equal mixture of the two homozygotes. Different unresolved rows and unexplained
+  copies retain the cohort approximation. Diploid states are
   row pairs, a row paired with one unexplained copy (the cohort law, [ux01](observation.md#ux01)) paying the entry cost
   `PATH_DIVISOR` x log((1 - w) / (K w)) (unclipped, as discovery's fit) for the contig's estimated mass w, or two
   unexplained copies. When the block's genetic-map coordinates (`positions` + working `genetic_map`, or `morgans`,
@@ -411,7 +413,8 @@ The calibration has two terms, fitted once per contig and round on the round's p
   single-bin calls) is the exact single-site log-likelihood of the unique winning-category state when untied, or the
   uniform tied-state mixture `logmeanexp` over all tied states in that winning category when multiple states fall inside
   the tie band (strictly row-permutation and REF/ALT-swap invariant); the share s of sites outside the panel's model is
-  the maximum-likelihood weight of a two-class mixture over sites (EM), and phi = s e^llr / (s e^llr + 1 - s) is the
+  the maximum-likelihood weight of a two-class mixture over sites. Check the constrained endpoints
+  before bisecting the derivative, retaining the conventional 0.001 for a flat nonempty fit. Then phi = s e^llr / (s e^llr + 1 - s) is the
   site's failure posterior. At a failed site a founder allele is drawn toward the site's cohort ALT frequency f, clipped
   to preserve allele polarity and never increase confidence above P_map.
 

@@ -245,10 +245,10 @@ def _note_omission(omissions, cause, count, scope, count_kind="exact", kind="tie
         omissions.append(dict(kind=kind, cause=cause, count=int(count), scope=scope, count_kind=count_kind))
 
 
-def _unique_seeds(rows):
-    """The union of binary seeds; byte order labels the set and never truncates it."""
+def _unique_seeds(rows, *, reverse: bool):
+    """Distinct binary seeds in admission order for a leading class larger than twice its budget."""
     unique = {np.asarray(row, dtype=np.int8).tobytes(): np.asarray(row, dtype=np.int64) for row in rows}
-    return [unique[key] for key in sorted(unique)]
+    return [unique[key] for key in sorted(unique, reverse=reverse)]
 
 
 def _soft_cluster_seeds(
@@ -302,7 +302,8 @@ def _soft_cluster_seeds(
             mean = sample_sum(alt_fraction[members]) / len(members)
             note_band(counter, "discovery.k1.half_band", mean, 0.5, HALF_BAND)
             group.extend(half_band_rows(mean, marginal).astype(np.int64) for marginal in marginals)
-        group = [row for row in _unique_seeds(group) if row.astype(np.int8).tobytes() not in seen]
+        ordered = _unique_seeds(group, reverse=rev("discovery.k1", reverse=reverse, keep=keep))
+        group = [row for row in ordered if row.astype(np.int8).tobytes() not in seen]
         seen.update(row.astype(np.int8).tobytes() for row in group)
         rows.extend(group)
         classes.extend([size] * len(group))
@@ -357,12 +358,13 @@ def _dosage_seeds(likelihoods, samples, counter=None, *, reverse: bool, keep: tu
     dosages = _dosage_families(likelihoods[samples], counter, "discovery.k1.dosage")
     population_alt = sample_sum(0.5 * likelihoods[..., 1] + likelihoods[..., 2]) / len(likelihoods)
     population_rows = alt_fraction_families(population_alt, False, reverse=reverse, keep=keep)
-    return _unique_seeds(
+    rows = (
         row
         for dosage in dosages
         for population_row in population_rows
         for row in ((dosage == 2) | ((dosage == 1) & population_row[None, :]))
     )
+    return _unique_seeds(rows, reverse=rev("discovery.k1", reverse=reverse, keep=keep))
 
 
 def _most_decisive_class(likelihoods, observed, sample_quantum, *, reverse: bool):
@@ -1800,6 +1802,8 @@ def replacements(
     config: DiscoveryParameters,
     limit: int | None = None,
     omissions: list[dict] | None = None,
+    *,
+    peers: Sequence[FixedKSolution] = (),
 ) -> tuple[tuple[FixedKSolution, ...], int]:
     """Same-K starts: every K + 1 birth with any one row deleted, distinct by the remaining rows, taken by whole
     (birth NLL class, deleted-row usage bucket) classes (best NLL, least-used deleted rows first) while at most
@@ -1807,7 +1811,8 @@ def replacements(
     class is admitted through 2 x limit starts. A larger class is omitted whole, and lower-ranked classes are
     counted separately.
 
-    ``parent``: the K-founder panel; ``births``: its fitted K + 1 children (others are ignored); ``config``:
+    ``parent`` and ``peers``: the frozen K-founder class. Exclude all of them before admission.
+    ``births``: its fitted K + 1 children (others are ignored); ``config``:
     DiscoveryParameters. Fixed-row NLL screening then retains the leading whole classes
     under ``replacement_screen_width`` before the starts are refitted (fit_panels), which updates the workspace's fit
     cache and its fit-schedule, evaluation and sweep counters. Returns (the distinct fitted K-founder children, the
@@ -1838,36 +1843,32 @@ def replacements(
             return [b""] * k_rows
         return [key_bytes[i * width : (i + 1) * width] for i in range(k_rows)]
 
-    parent_row_bytes = _row_slices(parent.key, parent.k)
+    parent_keys = {parent.key, *(peer.key for peer in peers)}
+    parent_row_bytes = [_row_slices(key, parent.k) for key in parent_keys]
     birth_row_bytes = [_row_slices(birth.key, birth.k) for birth in pool]
-    for row_b in parent_row_bytes:
-        if row_b not in row_hashes:
-            row_hashes[row_b] = int.from_bytes(blake2b(row_b, digest_size=20).digest(), "little")
-    for rows_b in birth_row_bytes:
+    for rows_b in (*birth_row_bytes, *parent_row_bytes):
         for row_b in rows_b:
             if row_b not in row_hashes:
                 row_hashes[row_b] = int.from_bytes(blake2b(row_b, digest_size=20).digest(), "little")
     ordered_rows = sorted(row_hashes)
     rank_of = {row_b: rank for rank, row_b in enumerate(ordered_rows)}
     hash_by_rank = [row_hashes[row_b] for row_b in ordered_rows]
-    parent_ranks = tuple(rank_of[row_b] for row_b in parent_row_bytes)
     birth_ranks = [tuple(rank_of[row_b] for row_b in rows_b) for rows_b in birth_row_bytes]
-    all_ranks = [*birth_ranks, parent_ranks]
+    all_ranks = [*birth_ranks, *(tuple(rank_of[row_b] for row_b in rows_b) for rows_b in parent_row_bytes)]
     birth_sigs = []
-    for ranks in birth_ranks:
+    seen: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for index, ranks in enumerate(all_ranks):
         bxor = 0
         bsum = 0
         for rk in ranks:
             rh = hash_by_rank[rk]
             bxor ^= rh
             bsum = (bsum + rh) & mask_160
-        birth_sigs.append((bxor, bsum))
-    pxor = 0
-    psum = 0
-    for rk in parent_ranks:
-        rh = hash_by_rank[rk]
-        pxor ^= rh
-        psum = (psum + rh) & mask_160
+        if index < len(pool):
+            birth_sigs.append((bxor, bsum))
+        else:
+            # A deletion recreating any tied parent must not occupy a proposal slot.
+            seen.setdefault((bxor, bsum), []).append((index, -1))
 
     def _without(b_idx: int, deleted: int) -> tuple[int, ...]:
         ranks = all_ranks[b_idx]
@@ -1876,8 +1877,6 @@ def replacements(
     def _matches(ba: int, da: int, bb: int, db: int) -> bool:
         return _without(ba, da) == _without(bb, db)
 
-    # Seed seen with parent.key so deleting the newly born row never re-emits parent itself (A12-08c).
-    seen: dict[tuple[int, int], list[tuple[int, int]]] = {(pxor, psum): [(-1, -1)]}
     descriptors: list[tuple[FixedKSolution, int]] = []
     scope = f"K={parent.k} birth NLL classes"
     total_distinct = 0
@@ -1981,7 +1980,7 @@ def replacements(
         fit_panels(workspace, starts, config.model.max_iterations),
     )
     children = deduplicate((*refitted, *synchronized), reverse=workspace.reverse)
-    return tuple(child for child in children if child.k == parent.k and child.key != parent.key), omitted
+    return tuple(child for child in children if child.k == parent.k and child.key not in parent_keys), omitted
 
 
 @dataclass(frozen=True)
@@ -2091,7 +2090,7 @@ def ordinary_moves(
     omitted = total - len(retained)
     synchronized, refitted = cast(
         tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...]],
-        fit_panels(workspace, retained, config.model.max_iterations),
+        fit_panels(workspace, retained, config.model.max_iterations, omissions=omissions),
     )
     children: list[FixedKSolution] | tuple[FixedKSolution, ...] = list(
         deduplicate((*refitted, *synchronized), reverse=workspace.reverse)

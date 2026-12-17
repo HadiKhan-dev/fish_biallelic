@@ -884,6 +884,8 @@ class MemoryGovernor:
                 resolved = self._slot(token, hint=slot)
                 if resolved >= 0 and self._ledger.t_state[resolved] == QUEUED:
                     self._ledger.t_state[resolved] = RUNNING
+                    # CPU and transport waits can outlast the entire allocation burst.
+                    self._ledger.t_granted[resolved] = time.monotonic_ns()
                     h[_STARTS] += 1
 
     def suspend(self, token: int) -> None:
@@ -1022,7 +1024,7 @@ class MemoryGovernor:
                 cur = nxt
                 continue
             res = int(t_reserved[slot])
-            age = now_ns - int(t_granted[slot])
+            age = 0 if t_state[slot] == QUEUED else now_ns - int(t_granted[slot])
             if res <= 0 or age >= _RESERVATION_DECAY_NS:
                 if res > 0:
                     t_reserved[slot] = 0

@@ -36,7 +36,7 @@ class ObservationParameters:
     pilot_share: float = field(default=0.01, metadata={"units": "share of blocks",
         "provenance": "About 1 % of every analysed contig's blocks."})
     minimum_contig_blocks: int = field(default=4, metadata={"units": "blocks",
-        "provenance": "At least 4 pilot blocks per analysed contig."})
+        "provenance": "Target at least 4 pilot blocks per analysed contig, subject to the run maximum."})
     minimum_run_blocks: int = field(default=256, metadata={"units": "blocks", "provenance": (
         "At least 256 pilot blocks per run where it has them (ADVICE2 section 8, note of 09:12; sized for the removed "
         "scale test and kept for the rate: its strict fits are a small share of discovery's cost).")})

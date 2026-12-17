@@ -910,6 +910,7 @@ def _prepare_release_context(
     # A28-08: evaluate per-sample bin design effects lazily only on reference windows intersecting switch zones.
     bin_de = _lazy_component_bin_design_effect(inputs)
     site_pos = np.ascontiguousarray(inputs.observations.positions[site_indices], dtype=np.int64)
+    bin_cum = inputs.genetic_map.bin_cum_morgans
     if inputs.genetic_map.site_cum_morgans is not None:
         raw_site_m = np.asarray(inputs.genetic_map.site_cum_morgans, dtype=np.float64)
         if raw_site_m.ndim != 1 or len(raw_site_m) != len(inputs.observations.positions):
@@ -918,11 +919,12 @@ def _prepare_release_context(
             raise InvariantError("PhaseMap.site_cum_morgans length differs from observations.positions")
         site_cum_morgans = np.ascontiguousarray(raw_site_m[site_indices], dtype=np.float64)
     else:
+        bin_cum = np.r_[0.0, np.cumsum(inputs.genetic_map.distance_morgans)]
         site_cum_morgans = component_site_morgans(
             site_pos, inputs.painting.bins.centers, inputs.genetic_map.distance_morgans
         )
-    bin_first = np.searchsorted(site_bins, np.arange(n_bins), side="left").astype(np.int64)
-    bin_last = np.searchsorted(site_bins, np.arange(n_bins), side="right").astype(np.int64)
+    offsets = np.r_[0, np.cumsum(np.bincount(site_bins, minlength=n_bins), dtype=np.int64)]
+    bin_first, bin_last = offsets[:-1], offsets[1:]
     jobs = [
         _release_arguments(
             solved, inputs, sites, breaks, uncertainty, parameters, workspace,
@@ -934,7 +936,7 @@ def _prepare_release_context(
     from .inputs import index_protected
 
     protected_index = index_protected(inputs.genetic_map.protected)
-    return bin_de, site_pos, site_cum_morgans, bin_first, bin_last, jobs, copy_switch_rate, protected_index
+    return bin_de, site_pos, site_cum_morgans, bin_first, bin_last, jobs, copy_switch_rate, protected_index, bin_cum
 
 
 def _sample_releases(
@@ -994,7 +996,7 @@ def _sample_releases(
             if ready is not None and number not in existing_batches:
                 workspace.memo.save((inputs.component, "release", number), ready)
 
-    bin_de, site_pos, site_cum_morgans, bin_first, bin_last, jobs, copy_switch_rate, protected_index = (
+    bin_de, site_pos, site_cum_morgans, bin_first, bin_last, jobs, copy_switch_rate, protected_index, bin_cum = (
         _prepare_release_context(
             solves, inputs, sites, breaks, uncertainties, parameters, workspace,
             bin_edges=bin_edges, site_indices=site_indices, yield_ctx=yield_ctx,
@@ -1056,7 +1058,7 @@ def _sample_releases(
                     None if carry_bp is None else float(carry_bp[n]),
                     p_states,
                     return_parent_state=is_needed_parent,
-                    bin_centers=inputs.painting.bins.centers,
+                    bin_centers=inputs.painting.bins.centers, bin_cum_morgans=bin_cum,
                     copy_switch_rate=copy_switch_rate,
                     protected_index=protected_index,
                 )
@@ -1300,7 +1302,7 @@ def _stream_component_releases(
         saved_wave = [n for n in wave if n in saved_meta]
         if pending_wave:
             assert rel_ctx is not None
-            bin_de, site_pos, site_cum_morgans, bin_first, bin_last, jobs, copy_switch_rate, protected_index = rel_ctx
+            bin_de, site_pos, site_cum_morgans, bin_first, bin_last, jobs, copy_switch_rate, protected_index, bin_cum = rel_ctx
             sub_size = max(1, min(len(pending_wave), _RELEASE_STREAM_BUDGET_BYTES // per_sample_bytes))
             for off in range(0, len(pending_wave), sub_size):
                 sub = pending_wave[off : off + sub_size]
@@ -1323,7 +1325,7 @@ def _stream_component_releases(
                             None if carry_bp is None else float(carry_bp[n]),
                             p_states,
                             return_parent_state=is_needed_parent,
-                            bin_centers=inputs.painting.bins.centers,
+                            bin_centers=inputs.painting.bins.centers, bin_cum_morgans=bin_cum,
                             copy_switch_rate=copy_switch_rate,
                             protected_index=protected_index,
                         )

@@ -553,7 +553,7 @@ def test_ob01_two_level_rate_fallback_ties_floor_and_planted_mixture(rng):
     assert est_tied.one_rate == float(grid[0])
     # Floor = 0.5 / 100 = 0.005 > grid[0] = 1e-6, so outlier_rate is lifted to the floor.
     np.testing.assert_allclose(est_tied.floor, 0.005, rtol=1e-9, atol=1e-10)
-    np.testing.assert_allclose(est_tied.outlier_rate, 0.005, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(est_tied.outlier_rate, float(grid[0]), rtol=1e-9, atol=1e-10)
     # The log-add reduction leaves about 4e-16 nats on this flat surface.
     np.testing.assert_allclose(est_tied.gain, 0.0, rtol=0.0, atol=1e-10)
 

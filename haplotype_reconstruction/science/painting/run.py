@@ -24,7 +24,7 @@ from typing import Protocol
 import numpy as np
 
 from ...contracts.genetic_map import ChromosomeGeneticMap
-from ...contracts.painting import ComponentPainting
+from ...contracts.painting import ComponentPainting, call_frequency
 from ...contracts.panels import ComponentPanel
 from ...contracts.roles import freeze_record_arrays, record_field
 from ...core import ties
@@ -470,6 +470,7 @@ def decode_batch(raw, batch_eligible, batch_observed, informative, states, bins,
         states.n_classes,
         reverse=reverse,
         tie=config.viterbi_tie,
+        distinct_bg=np.abs(states.background_frequency - call_frequency(states.named_alleles)) > hmm.INFORMATIVE_SPREAD,
     )
     chain_raw, chain_model = (raw, model) if confidence is None else (confidence[1], confidence[0])
     own_errors = errors and label is None

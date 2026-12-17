@@ -1393,7 +1393,11 @@ def _segments(n_samples, cells, flagged, config, reach_bp):
     hetlike = np.flatnonzero(_low_log_ratio(k, d, het) <= 0)
     hetlike = hetlike[np.lexsort((position[hetlike], partner[hetlike], sample[hetlike]))]
     pair = sample[hetlike] * (n_samples + 1) + partner[hetlike] + 1
-    weight = _event_weights(pair, position[hetlike], reach_bp)
+    gaps = np.diff(position[hetlike])
+    event = np.cumsum(np.r_[False, (pair[1:] != pair[:-1]) | (gaps >= reach_bp)])[:len(pair)]
+    # If segment gaps are shorter than the sharing range, a segment is a fraction of
+    # exactly one event. Otherwise every segment consists entirely of whole events.
+    partial = np.bincount(event) if config.segment_gap_bp < reach_bp else None
     region = np.ones(len(hetlike), bool)
     region[1:] = (pair[1:] != pair[:-1]) | (np.diff(position[hetlike]) >= config.segment_gap_bp)
     bounds = np.flatnonzero(np.r_[region, True])
@@ -1401,7 +1405,10 @@ def _segments(n_samples, cells, flagged, config, reach_bp):
     stride = int(n_samples) + 1
     segments = []
     for start, stop in zip(bounds[:-1], bounds[1:], strict=False):
-        events = float(weight[start:stop].sum())
+        events = (
+            float(event[stop - 1] - event[start] + 1)
+            if partial is None else float(stop - start) / int(partial[event[start]])
+        )
         s, p = int(sample[hetlike[start]]), int(partner[hetlike[start]])
         if events < config.segment_minimum_events or flagged[s]:
             continue

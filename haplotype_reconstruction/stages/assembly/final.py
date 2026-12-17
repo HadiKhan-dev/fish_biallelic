@@ -89,7 +89,7 @@ class HierarchyState:
 
 
 def macro_contexts(components: Sequence[Any], l1_context: Any) -> list[Any]:
-    """Compute ``macro_context(component, l1_context)`` for every component in O((M + |l1|) log M) when disjoint."""
+    """Bucket refined and unrefined ordered L1 spans in two O(M + |l1|) scans."""
     from haplotype_reconstruction.science.assembly.refinement.run import macro_context
 
     if l1_context is None or not components:
@@ -97,10 +97,25 @@ def macro_contexts(components: Sequence[Any], l1_context: Any) -> list[Any]:
     if all(int(c.start) < int(c.stop) for c in components) and all(
         int(components[i].stop) <= int(components[i + 1].start) for i in range(len(components) - 1)
     ):
-        starts = [int(c.start) for c in components]
+        starts = None
+        previous = pos = -1
+        reset = False
         buckets: list[list[Any]] = [[] for _ in components]
         for item in l1_context:
-            pos = bisect_right(starts, int(item.start)) - 1
+            start = int(item.start)
+            if start < previous:
+                # next_context concatenates two increasing runs, refined first.
+                # Preserve input order for arbitrary nonhierarchical callers too.
+                if reset and starts is None:
+                    starts = [int(c.start) for c in components]
+                reset = True
+                pos = -1
+            previous = start
+            if starts is None:
+                while pos + 1 < len(components) and int(components[pos + 1].start) <= start:
+                    pos += 1
+            else:
+                pos = bisect_right(starts, start) - 1
             if pos >= 0 and int(item.stop) <= int(components[pos].stop):
                 buckets[pos].append(item)
         return [macro_context(c, bucket) if bucket else None for c, bucket in zip(components, buckets, strict=True)]

@@ -11,8 +11,7 @@ Covers:
   ``bins in (1, 63, 64, 65, 130)``, empty component spans, exact ``best == second`` ties,
   canonical ``pair[c, 0] > pair[c, 1]`` ordering, and A26-04 silent-sample preservation.
 - ``_select_candidates`` dual-list heap parity against a pure-Python reference (including exact ties,
-  ``d_known == 0``, extreme orientation scores where ``exp`` overflows/underflows, and strict
-  superset of ``top_{M//2}(oriented) U top_{M - M//2}(unoriented rate)``).
+  ``d_known == 0``, extreme orientation scores where ``exp`` overflows/underflows, and intact cutoff groups).
 - Exact Phase-3 tiled anchor refinement (with ``obs_mask`` and ``dyad`` lower-bound skipping):
   bit-identical ``containing``, ``residual``, and ``callable_bins`` on all ``<= 2 N`` reverse-pair
   entries ``(p, c), (q, c)`` and all ``<= N`` unique single-donor entries ``(c, donor[c])``,
@@ -81,9 +80,13 @@ def _ref_select_candidates(dyad: np.ndarray, c: int, bins: int, cap: int) -> np.
         tract = int(dyad[c, j, D_LONGEST_TRACT]) / v
         log_sc = -32.0 * rate - 32.0 * tract - neg_lo + math.log(v / b_safe)
         scored.append((j, log_sc, rate, tract, neg_lo, v))
-    l1 = {t[0] for t in sorted(scored, key=lambda t: (-t[1], t[0]))[:k1]}
+    def whole_groups(rows, key, quota):
+        ranked = sorted(rows, key=key)
+        return {t[0] for t in ranked[:quota] if len(ranked) <= quota or key(t) < key(ranked[quota])}
+
+    l1 = whole_groups(scored, lambda t: -t[1], k1)
     rem = [t for t in scored if t[0] not in l1]
-    l2 = {t[0] for t in sorted(rem, key=lambda t: (t[2], t[3], t[4], -t[5], t[0]))[: cap - len(l1)]}
+    l2 = whole_groups(rem, lambda t: (t[2], t[3], t[4], -t[5]), cap - len(l1))
     return np.array(sorted(l1 | l2), dtype=np.int32)
 
 
@@ -138,7 +141,7 @@ def test_parameter_and_overload_hygiene():
 
     scan_sigs = set(ped_budget_kernels.OVERLOADS["scan.scan"])
     assert len(scan_sigs) == len(ped_budget_kernels.OVERLOADS["scan.scan"])
-    assert set(sigs(f"i16[3]*2, i64[1], omit({TRIO_SCAN_CANDIDATE_CAP})|i64")) <= scan_sigs
+    assert set(sigs(f"i16[3]*2, i64[1], omit({TRIO_SCAN_CANDIDATE_CAP})|i64, omit(None)|i64[2]")) <= scan_sigs
 
     for rel in (
         "haplotype_reconstruction/science/pedigree/budget/scan.py",
@@ -263,7 +266,7 @@ def test_select_candidates_matches_reference_with_ties_and_extreme_orientation()
 
     for c in (0, 5, 19, 39):
         for cap in (0, 1, 2, 3, 5, 12, 25, n):
-            got, m_c = _call_select(dyad, c, n, bins, cap)
+            got, m_c, _ = _call_select(dyad, c, n, bins, cap)
             ref = _ref_select_candidates(dyad, c, bins, cap)
             assert m_c == len(ref)
             assert_array_equal(got, ref)  # exact: deterministic integer sample indices
@@ -276,7 +279,7 @@ def test_select_candidates_matches_reference_with_ties_and_extreme_orientation()
     dyad_sparse = np.zeros((20, 20, 8), dtype=np.int32)
     for j in (3, 17, 7):
         dyad_sparse[0, j, D_KNOWN] = 50
-    got_sp, m_sp = _call_select(dyad_sparse, 0, 20, 100, 12)
+    got_sp, m_sp, _ = _call_select(dyad_sparse, 0, 20, 100, 12)
     assert m_sp == 3
     assert_array_equal(got_sp, np.array([3, 7, 17], dtype=np.int32))
 
@@ -397,7 +400,14 @@ def test_prolific_f1_trap_and_low_coverage_parent(monkeypatch):
     curves = model_data.tables()
     model = model_data.models()
     cl_pr = budget.predict(local, raw, sizes, 4, curves=curves, model=model)
-    monkeypatch.setattr(budget, "_scan_panel", lambda lo, ra, en: scan.scan(lo, ra, en, lo.shape[0]))
+    order = rng.permutation(n_total)
+    cl_perm = budget.predict(local[order], raw[order], sizes, 4, curves=curves, model=model)
+    assert_array_equal(cl_perm.kind, cl_pr.kind[order])
+    remapped = np.where(cl_perm.edges < 0, -1, order[cl_perm.edges])
+    assert_array_equal(np.sort(remapped, axis=1), np.sort(cl_pr.edges[order], axis=1))
+    assert_array_equal(cl_perm.search_counts, cl_pr.search_counts[order])
+    assert_allclose(cl_perm.risks, cl_pr.risks[order], rtol=RTOL, atol=ATOL)
+    monkeypatch.setattr(budget, "_scan_panel", lambda lo, ra, en, cap, counts: scan.scan(lo, ra, en, lo.shape[0], counts))
     cl_ex = budget.predict(local, raw, sizes, 4, curves=curves, model=model)
     assert_array_equal(cl_pr.kind, cl_ex.kind)
     assert_array_equal(cl_pr.edges, cl_ex.edges)

@@ -2071,15 +2071,19 @@ def _artefact_withhold_site(
 
     site_sum = 0.0
     site_sup = 0.0
+    best_grid = np.full(K, -1, dtype=np.int64)
+    active = 0
     for r in range(K):
         if released[r, j] < 0:
             continue
         best = 0.0
         best_sup = 0.0
+        best_g = 0
         for g in range(G1):
             if a1_acc[r, g] > best:
                 best = a1_acc[r, g]
                 best_sup = a1_sup[r, g]
+                best_g = g
         llr_a1[r, j] = best
         sup_a1[r, j] = math.floor(best_sup + 0.5)
         llr_par[r, j] = par_acc[r]
@@ -2087,8 +2091,42 @@ def _artefact_withhold_site(
         sup_all[r, j] = math.floor(par_sa[r] + 0.5)
         if llr_a1[r, j] > site_row_floor and sup_a1[r, j] >= 1.0:
             site_sum += llr_a1[r, j]
-            site_sup += sup_a1[r, j]
-    pooled = site_sum >= site_sum_llr and site_sup >= min_supporters
+            site_sup += best_sup
+            best_grid[r] = best_g
+            active += 1
+    # Each shared carrier supplies one observation. Split its pair weight evenly between the two
+    # participating hypotheses (mean LLR), and test its combined contribution once for support.
+    # Only overlapping rows require revisiting the likelihood, using the same per-row maximizing rates.
+    if active >= 2:
+        for n in range(N):
+            a, c = lab0[n, b], lab1[n, b]
+            if excluded[n] or a == c or a < 0 or c < 0 or a >= K or c >= K:
+                continue
+            ga, gc = best_grid[a], best_grid[c]
+            pm = pair_mass[n, b]
+            if ga < 0 or gc < 0 or pm <= 0.0:
+                continue
+            ref, alt = np.int64(counts[n, j, 0]), np.int64(counts[n, j, 1])
+            dp = ref + alt
+            if dp <= 0:
+                continue
+            bb_d = (lgamma_conc - math.lgamma(dp + conc)) if use_bb else 0.0
+            lg0, lg1, lg2, _, _, _ = _artefact_genotype_logs(
+                ref, alt, scalars[n, 2], scalars[n, 3], scalars[n, 0], scalars[n, 1],
+                inverse, conc, bb_d, laws[n, j, 0], laws[n, j, 1], eps, allele_misread,
+            )
+            xa, xc = released[a, j], released[c, j]
+            if xa == xc:
+                lb = lg0 if xa == 0 else lg2
+                da = _logaddexp(grid[1, ga] + lg1, grid[0, ga] + lb) - lb
+                dc = _logaddexp(grid[1, gc] + lg1, grid[0, gc] + lb) - lb
+            else:
+                da = (lg0 if xc == 0 else lg2) - lg1
+                dc = (lg0 if xa == 0 else lg2) - lg1
+            avg = 0.5 * (da + dc)
+            site_sum -= pm * avg
+            site_sup += pm * (int(avg > carrier_llr) - int(da > carrier_llr) - int(dc > carrier_llr))
+    pooled = site_sum >= site_sum_llr and math.floor(site_sup + 0.5) >= min_supporters
     slot = gain_slot[j]
     for r in range(K):
         if released[r, j] < 0:

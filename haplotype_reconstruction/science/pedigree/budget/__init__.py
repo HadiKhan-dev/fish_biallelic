@@ -11,7 +11,7 @@ from .graph_release import RELEASE_ERROR, decide, exposure_from_tables, paths
 from .nonpair_scoring import COLUMNS as SECONDARY_COLUMNS  # noqa: F401
 from .nonpair_scoring import PREDICTOR_NAMES as TRANSMIT_NAMES  # noqa: F401
 from .pair_scoring import NAMES as PAIR_NAMES  # noqa: F401
-from .parameters import ER_COVERAGE, KIND_UNRESOLVED, X_SINGLE_DONOR
+from .parameters import ER_COVERAGE, KIND_UNRESOLVED, TRIO_SCAN_CANDIDATE_CAP, X_SINGLE_DONOR
 from .parameters import MODEL_SCHEMA_VERSION as MODEL_SCHEMA_VERSION
 from .preprocessing import occupancy, reduced
 from .scan import BOUNDS, TYPES, Claims, observed
@@ -72,7 +72,8 @@ def predict(local, raw, sizes, n_contigs, *, curves, model):
     b = local.shape[1]
     ends = np.cumsum(sizes, dtype=np.int64)
     flat, reuse = occupancy(raw, ends)
-    stats = _scan_panel(local, raw, ends)
+    counts = np.zeros((n, 3), dtype=np.int64)
+    stats = _scan_panel(local, raw, ends, TRIO_SCAN_CANDIDATE_CAP, counts)
     er = error_rates(raw, ends)
     x = observed(*stats[:7], b, n_contigs, np.ascontiguousarray(er[:, ER_COVERAGE]))
     row = np.arange(n)
@@ -88,4 +89,4 @@ def predict(local, raw, sizes, n_contigs, *, curves, model):
     second, risk = release_sets(
         x, stats[0], stats[1], b, raw, ends, result[0], result[1], curves[7], exp
     )
-    return Claims(*result, second, risk, bins=b)
+    return Claims(*result, second, risk, bins=b, search_counts=counts)

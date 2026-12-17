@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 
 from ...contracts.roles import require_schema
 from ...core.errors import InputError
@@ -17,18 +18,27 @@ _RELEASE_MAX_CORES = 8
 
 def run(root: str, contig: str, *, team: int = 1) -> str:
     """Pass checked typed inputs to assembly's release operation without transforming them."""
-    from ..assembly import records as assembly_records
-    from ..evidence import records as evidence_records
-    from ..painting import records as painting_records
-    from ..refit import records as refit_records
     from . import records
-    from .compute import ReleaseEvidence, ReleaseInputs, execute_release
+    from .compute import execute_release
 
     reader, store = task_inputs(root)
     file = store.contig(contig)
     expected = records.expected(store, reader.manifest, product="release", contig=contig)
-    if read_matching_header(file, expected.key, expected.identity, schemas=expected.schema) is not None:
-        return expected.identity
+    if read_matching_header(file, expected.key, expected.identity, schemas=expected.schema) is None:
+        execute_release(
+            lambda: _load_inputs(reader, file, expected, contig), file, expected.identity, cores=team
+        )
+    return expected.identity
+
+
+def _load_inputs(reader, file, expected, contig):
+    """Materialise products only for the worker holding the publication claim."""
+    from ..assembly import records as assembly_records
+    from ..evidence import records as evidence_records
+    from ..painting import records as painting_records
+    from ..refit import records as refit_records
+    from .compute import ReleaseEvidence, ReleaseInputs
+
     requests = getattr(expected, "upstream_requests", None)
     assembly = (
         reader.require(requests["assembly"], contig)
@@ -88,10 +98,20 @@ def run(root: str, contig: str, *, team: int = 1) -> str:
                 file, expected_identity=evidence_request.identity
             ),
         )
-    execute_release(
-        ReleaseInputs(assembly, painting, refit, evidence), file, expected.identity, cores=team
-    )
-    return expected.identity
+    return ReleaseInputs(assembly, painting, refit, evidence)
+
+
+def _release_bytes(root, contig: str) -> int:
+    """Price upstream payloads after publication, including rebuilt panels and the dense mask."""
+    from ...store.store import CheckpointStore
+
+    file = CheckpointStore(root).contig(contig)
+    keys = ("assembly/completion", "assembly/final", "painting", "founder_refit", "evidence")
+    with file.batch(keys=keys) as reader:
+        sizes = {k: info.decoded_bytes for k in keys if (info := reader.info(k)) is not None}
+    # Whole evidence is an envelope for the projected observations. Prepared panel-sized
+    # arrays are also materialised for painting and refit, alongside the assembly copy.
+    return sum(sizes.values()) + 2 * sizes.get("assembly/completion", 0)
 
 
 def task(key: TaskKey, context: StageRun) -> Task:
@@ -112,5 +132,6 @@ def task(key: TaskKey, context: StageRun) -> Task:
         ),
         outputs=(RecordKey(key.scope, records.RELEASE),),
         resources=ResourceRequest(1, max_cores),
+        working_set_probe=partial(_release_bytes, context.root, key.scope),
         thread_argument="team",
     )

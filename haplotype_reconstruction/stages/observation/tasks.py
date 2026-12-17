@@ -7,6 +7,7 @@ siblings leave, as discovery's blocks do.
 
 from __future__ import annotations
 
+import heapq
 import math
 import os
 from contextlib import ExitStack
@@ -269,9 +270,7 @@ def _contig_block_spans(store, manifest, contig: str, discovery, genetic_map) ->
 
 
 def pilot_counts(store, manifest, observation, maps, *, discovery=None, map_work=map) -> dict[str, int]:
-    """The pilot's block count of every analysed contig: its share of the contig's configured-map blocks, at least
-    the contig minimum, with the run's minimum and maximum spread over contigs in proportion to their blocks (every
-    block when a contig has fewer)."""
+    """Allocate configured-map blocks proportionally, respecting contig minima if the run cap permits."""
     if discovery is None:
         discovery, _ = records.parameters(manifest)
     contigs = included_contigs(manifest)
@@ -292,7 +291,27 @@ def pilot_counts(store, manifest, observation, maps, *, discovery=None, map_work
         )
         ceiling = max(int(observation.minimum_contig_blocks), math.ceil(observation.maximum_run_blocks * share))
         counts[c] = min(n, wanted, ceiling)
-    return counts
+    return _limit_counts(counts, blocks, observation.minimum_contig_blocks, observation.maximum_run_blocks)
+
+
+def _limit_counts(counts, blocks, minimum, maximum):
+    """Reconcile integer round-up with the global budget by proportional largest remainder."""
+    if sum(counts.values()) <= maximum:
+        return counts
+    base = {c: min(n, minimum) for c, n in blocks.items()}
+    if sum(base.values()) > maximum:
+        # Even the minimum is infeasible. Share the budget over those minimum requests.
+        counts = base
+        base = dict.fromkeys(blocks, 0)
+    extra = {c: counts[c] - base[c] for c in blocks}
+    total = sum(extra.values())
+    budget = maximum - sum(base.values())
+    part = {c: divmod(n * budget, total) for c, n in extra.items()}
+    result = {c: base[c] + part[c][0] for c in blocks}
+    remaining = maximum - sum(result.values())
+    for c in heapq.nsmallest(remaining, blocks, key=lambda c: (-part[c][1], c)):
+        result[c] += 1
+    return result
 
 
 def _load_or_publish_counts(store, manifest, observation, maps, *, discovery=None, team: int = 1) -> dict[str, int]:
@@ -403,6 +422,7 @@ def publish_fits(root, contig, fits):
         return dict(
             schema=records.SCHEMA, contig=contig, blocks=tuple(int(fit.block) for fit in done),
             grid_total=total, cells=int(sum(int(fit.cells) for fit in done)),
+            unit_cells=sum(fit.unit_cells for fit in done),
             units=np.ascontiguousarray(np.concatenate([np.zeros((0, len(grid)))] + [fit.units for fit in done])),
             seconds=fsum(s for _, s in fits),
         )
@@ -455,7 +475,8 @@ def publish_observation(root):
                 total += np.asarray(p["grid_total"])
             best = int(np.argmax(total))
             units = np.concatenate([np.asarray(p["units"]).reshape(-1, len(grid)) for p in pilots])
-            two = two_level_rate(units, cells, grid, fallback=float(grid[best]))
+            unit_cells = sum(int(p["unit_cells"]) for p in pilots)
+            two = two_level_rate(units, unit_cells, grid, fallback=float(grid[best]))
             payload.update(
                 outlier_rate_blocks=max(refined_maximum(grid, total, best), min(0.5 / cells, float(grid[-1]))),
                 estimated=True,
@@ -464,6 +485,7 @@ def publish_observation(root):
                 two_level=dict(
                     rate=two.outlier_rate, unexplained_rate=two.unexplained_rate,
                     unexplained_share=two.unexplained_share, gain=two.gain, units=two.units,
+                    cells=two.cells, floor=two.floor,
                 ),
             )
         payload["seconds"] = perf_counter() - began

@@ -80,15 +80,26 @@ def _previous(file):
 
 def run(root: str, output: str, contig: str, full_length: bool, checked=None) -> str:
     """Render checked release products and publish the output selection after its files."""
-    from ...outputs.export.records import ExportConfig, complete
-    from ...outputs.export.task import write
-    from ...store.protocol import publish_output
+    from ...core.files import placement_lock
+    from ...outputs.export.records import ExportConfig
 
     reader, store = _open_run(output, root)
     config = ExportConfig(full_length=full_length)
     identity = records.expected(reader, contig, config, checked=checked)
     file = store.contig(contig)
     destination = Path(output) / "export"
+    # The receipt describes the complete set of files. Serialize conflicting options
+    # from the refreshed receipt through publication, keeping different contigs parallel.
+    with placement_lock(Path(file.path + ".export")):
+        file._refresh_reads()
+        return _publish_contig(reader, file, destination, contig, config, identity)
+
+
+def _publish_contig(reader, file, destination, contig, config, identity):
+    from ...outputs.export.records import complete
+    from ...outputs.export.task import write
+    from ...store.protocol import publish_output
+
     previous = _previous(file)
     if complete(previous, identity, destination):
         return identity

@@ -52,8 +52,9 @@ def partition_blocks(
 ) -> np.ndarray:
     """int64[B, 2]: complete non-overlapping ``[start, stop)`` discovery-block spans covering ``[0, L)``.
 
-    O(N) chromosome-mirror-symmetric two-tier desert-guarded, gap-aware Morgan and information
-    partitioner that strictly enforces ``max_total_span = max_total_site_factor * max_sites``:
+    Chromosome-mirror-symmetric two-tier desert-guarded, gap-aware Morgan and information
+    partitioner. ``max_total_span = max_total_site_factor * max_sites`` bounds the index
+    difference between outermost discovery sites. The final flanks can extend farther.
     1. Splits first at non-discovery deserts ``> max_total_span`` (forbidding any merge across them),
        then pre-splits at hard deserts (``> hard_desert_morgans``) with round-based symmetric
        ``< min_sites`` orphan absorption (minimum bounding gap across orphans; tie-breaking by
@@ -61,7 +62,7 @@ def partition_blocks(
     2. Splits symmetrically at soft deserts (``> soft_desert_morgans``) in descending gap order
        whenever every resulting sub-segment satisfies ``count >= min_sites`` and
        ``info >= soft_desert_info_fraction * min_information_nats``.
-    3. Inside each remaining segment, peels blocks symmetrically from both ends in O(log N) per cut
+    3. Inside each remaining segment, peels blocks symmetrically from both ends in O(log max_sites) per cut
        using precomputed forward/reverse cumulative information and Morgan arrays with ``searchsorted``:
        each end closes independently by its local stopping rule (``min_sites``, ``min_information_nats``,
        ``target_morgans``, ``max_sites``, ``max_total_span``) — never gated by the remaining segment's
@@ -564,11 +565,11 @@ def partition_blocks(
         lo: int,
         hi: int,
     ) -> tuple[int, bool]:
-        """O(log N) exact local peel from ``lo`` inside ``[lo, hi)``. Returns ``(k, closed_by_morgan)``."""
+        """Exact local peel from ``lo`` inside ``[lo, hi)``. Returns ``(k, closed_by_morgan)``."""
         n_loc = hi - lo
         if n_loc <= 1:
             return n_loc, False
-        idx_win = idx_arr[lo:hi]
+        idx_win = idx_arr[lo:min(hi, lo + m_max)]
         max_k_all = int(idx_win.searchsorted(idx_arr[lo] + max_total_span, side="right"))
         max_k = max(1, min(m_max, n_loc, max_k_all))
         min_k = min(m_min, max_k)
@@ -605,11 +606,12 @@ def partition_blocks(
         *,
         use_morgan: bool = False,
     ) -> int:
-        """O(log N) balanced equal-share peel of ``1 / rem`` of ``[lo, hi)`` from ``lo``."""
+        """Balanced equal-share peel of ``1 / rem`` of ``[lo, hi)`` from ``lo``."""
         n_loc = hi - lo
         min_unit = m_min if n_loc >= rem * m_min else 1
         max_k_sym = max(1, (n_loc - (rem - 2) * min_unit) // 2)
-        max_k_all = max(1, int(idx_arr[lo:hi].searchsorted(idx_arr[lo] + max_total_span, side="right")))
+        idx_win = idx_arr[lo:min(hi, lo + m_max, lo + max_k_sym)]
+        max_k_all = max(1, int(idx_win.searchsorted(idx_arr[lo] + max_total_span, side="right")))
         max_k = max(1, min(m_max, max_k_sym, max_k_all))
         min_k = min(min_unit, max_k)
         if min_k >= max_k:
@@ -659,13 +661,13 @@ def partition_blocks(
         return lo + k_l, hi - k_r
 
     def _cap_block_count(lo: int, hi: int) -> int:
-        """Mirror-invariant O(B log N) cap-only block count for a coldspot/cap-limited segment."""
+        """Mirror-invariant O(B log max_sites) cap-only block count for a coldspot/cap-limited segment."""
 
         def _one_dir(idx_arr: np.ndarray, a0: int, b0: int) -> int:
             cnt = 0
             a = a0
             while a < b0:
-                max_k_all = int(idx_arr[a:b0].searchsorted(idx_arr[a] + max_total_span, side="right"))
+                max_k_all = int(idx_arr[a:min(b0, a + m_max)].searchsorted(idx_arr[a] + max_total_span, side="right"))
                 step = max(1, min(m_max, b0 - a, max_k_all))
                 a += step
                 cnt += 1

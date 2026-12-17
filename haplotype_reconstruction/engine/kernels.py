@@ -68,6 +68,7 @@ KERNEL_SCRATCH_FREE_BYTES = 4 << 30
 # The budget leaves room for additional stages and code versions. When a cache is opened, prune idle keys
 # toward this per-host, per-root budget.
 KERNEL_CACHE_BYTES = 2 << 30
+_CACHE_MARKER = ".haplotype-reconstruction-kernel-cache"
 _SNAPSHOT = "cache.tar"
 _MANIFEST = "manifest.pkl"
 _PACKAGE = "haplotype_reconstruction"
@@ -160,7 +161,9 @@ def _prune(root: Path, keep: str) -> None:
     any process (its shared lock, _hold) is never removed; ``keep`` is this process's key. Lock files stay: removing
     one could give two processes different locks for one key."""
     sizes = {
-        entry.name: _cache_bytes(Path(entry.path)) for entry in os.scandir(root) if entry.is_dir(follow_symlinks=False)
+        entry.name: _cache_bytes(Path(entry.path))
+        for entry in os.scandir(root)
+        if entry.is_dir(follow_symlinks=False) and (Path(entry.path) / _CACHE_MARKER).is_file()
     }
     total = sum(sizes.values())
     if total <= KERNEL_CACHE_BYTES:
@@ -182,8 +185,10 @@ def _prune(root: Path, keep: str) -> None:
             os.close(descriptor)
             continue
         try:
-            shutil.rmtree(root / name, ignore_errors=True)
-            total -= sizes[name]
+            # Another pruner may have removed the original directory while we waited.
+            if (root / name / _CACHE_MARKER).is_file():
+                shutil.rmtree(root / name, ignore_errors=True)
+                total -= sizes[name]
         finally:
             os.close(descriptor)  # releases the exclusive lock
 
@@ -340,7 +345,7 @@ def package_cache_key(*, package_root: Path = PACKAGE_ROOT) -> str:
     return _codegen_key(root, _package_source_digest(root))
 
 
-def cache_directory(key: str, base: str | Path | None = None) -> Path:
+def cache_directory(key: str, base: str | Path | None = None, *, prune: bool = True) -> Path:
     """This host's shared kernel cache for ``key`` (package source tree and CPU target: package_cache_key,
     or a closure key from cache_key), created at the explicit runtime boundary and kept for later invocations
     on this host.
@@ -371,12 +376,20 @@ def cache_directory(key: str, base: str | Path | None = None) -> Path:
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     _hold(root / f"{key}.lock")
     directory = root / key
-    directory.mkdir(mode=0o700, exist_ok=True)
-    directory.chmod(0o700)
     try:
-        _prune(root, key)
-    except OSError as error:  # pruning only bounds storage
-        _LOG.warning("could not prune kernel caches in %s: %s", root, error)
+        directory.mkdir(mode=0o700)
+    except FileExistsError:
+        if not directory.is_dir() or directory.is_symlink():
+            raise
+    else:
+        # Only claim directories we created. A cache base may also hold other applications'
+        # files, even an older key-shaped directory with a lock of its own.
+        (directory / _CACHE_MARKER).touch(exist_ok=False)
+    if prune:
+        try:
+            _prune(root, key)
+        except OSError as error:  # pruning only bounds storage
+            _LOG.warning("could not prune kernel caches in %s: %s", root, error)
     return directory
 
 

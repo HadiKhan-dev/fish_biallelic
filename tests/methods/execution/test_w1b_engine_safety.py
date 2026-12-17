@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -894,8 +895,12 @@ def test_b300_worker_group_abort_terminates_retiring_and_narrowed_cleanup(tmp_pa
     group.shared = {}
     group.traffic = {}
     group.transport = _ArrayTransport()
+    group._prefixes = tempfile.TemporaryDirectory(dir=tmp_path)
+    prefix_dir = Path(group._prefixes.name)
+    (prefix_dir / "worker-prefix").write_bytes(b"verified")
 
     group.close(abort=True)
+    assert not prefix_dir.exists()
     assert terminated == [101, 202]
     assert closed_conns == ["active", "retiring"]
 

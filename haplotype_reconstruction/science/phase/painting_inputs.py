@@ -16,6 +16,7 @@ import numpy as np
 
 from ...contracts.painting import PaintedChunk, TrackStatus, coalesce_chunks
 from ...core.errors import InvariantError
+from ...core.positions import coordinate_order, insertion_indices
 from .parameters import EMPTY_COMPONENT_BIN_SITES
 
 
@@ -24,7 +25,7 @@ def component_bin_edges(painted, panel_positions):
     if len(painted.bins.edges) > 1:
         return np.asarray(painted.bins.edges, dtype=np.int64)
     source = np.asarray(panel_positions, dtype=np.int64)
-    return np.unique(np.r_[source[::EMPTY_COMPONENT_BIN_SITES], source[-1] + 1])
+    return np.r_[source[::EMPTY_COMPONENT_BIN_SITES], source[-1] + 1]
 
 
 def _track_changes(before, after, local_keys, bin_index, n_classes, class_of):
@@ -241,10 +242,15 @@ def tie_boundaries(painting, positions, samples, *, map_work=map, solves=None):
         raise InvariantError("guarded tie boundaries read the solves of one painted component")
     if solves is not None and not len(solves) == 2:
         _require_solves(painting[0], solves)
-    for painted in painting:
-        if len(painted.bins.edges) <= 1:
-            continue
+    active = [c for c in painting if len(c.bins.edges) > 1]
+    all_edges = np.concatenate([c.bins.edges for c in active]) if active else np.empty(0, dtype=np.int64)
+    marker_index = insertion_indices(pos, all_edges)
+    base = 0
+    for painted in active:
         edges = np.asarray(painted.bins.edges, dtype=np.int64)
+        edge_index = {int(bp): i for i, bp in enumerate(edges)}
+        edge_markers = marker_index[base:base + len(edges)]
+        base += len(edges)
         local_keys = np.asarray(painted.local_keys)
         classes = painted.states.classes
         n_classes = len(classes)
@@ -283,7 +289,7 @@ def tie_boundaries(painting, positions, samples, *, map_work=map, solves=None):
                 else []
             )
             for left, right in zip(chunks[:-1], chunks[1:], strict=False):
-                b = int(np.searchsorted(edges, right.start, side="right")) - 1
+                b = edge_index[right.start]
                 direct, crossed = (
                     tuple(
                         map(
@@ -308,14 +314,18 @@ def tie_boundaries(painting, positions, samples, *, map_work=map, solves=None):
                 )
                 if direct < crossed:
                     continue
-                index = int(np.searchsorted(pos, right.start, side="left"))
+                index = int(edge_markers[b])
                 if 0 < index < len(pos):
                     boundaries.append(index - 1)
             return boundaries
 
         for sample, boundaries in zip(found, map_work(sample_boundaries, found), strict=True):
             found[sample].extend(boundaries)
-    return {sample: np.unique(np.asarray(values, dtype=np.int64)) for sample, values in found.items()}
+    result = {}
+    for sample, values in found.items():
+        ordered = np.sort(np.asarray(values, dtype=np.int64), kind="stable")
+        result[sample] = ordered[np.r_[True, ordered[1:] != ordered[:-1]]] if values else ordered
+    return result
 
 
 def tie_break_bins(
@@ -327,8 +337,9 @@ def tie_break_bins(
     n_bins = len(bin_edges) - 1
     result = []
     for sample in range(len(parents)):
-        bins = {int(np.searchsorted(bin_edges, positions[index + 1], side="right") - 1) for index in boundaries[sample]}
-        result.append({b for b in bins if 0 < b < n_bins} if np.all(parents[sample] < 0) else set())
+        starts = np.asarray(positions)[np.asarray(boundaries[sample], dtype=np.int64) + 1]
+        bins = insertion_indices(bin_edges, starts, right=True) - 1
+        result.append({int(b) for b in bins if 0 < b < n_bins} if np.all(parents[sample] < 0) else set())
     return tuple(result)
 
 
@@ -345,13 +356,15 @@ def coverage(painting, positions, samples):
     ranges, offsets = [], [0]
     for sample_spans in spans:
         merged = []
-        for left, right in sorted(sample_spans):
+        starts = np.asarray([s[0] for s in sample_spans], dtype=np.int64)
+        for slot in coordinate_order(starts):
+            left, right = sample_spans[slot]
             if merged and left <= merged[-1][1]:
                 merged[-1] = (merged[-1][0], max(right, merged[-1][1]))
             else:
                 merged.append((left, right))
-        for left, right in merged:
-            a, b = np.searchsorted(pos, [left, right], side="left")
+        span = insertion_indices(pos, np.asarray(merged, dtype=np.int64).ravel())
+        for a, b in span.reshape(-1, 2):
             if b > a:
                 ranges.append((int(a), int(b)))
         offsets.append(len(ranges))

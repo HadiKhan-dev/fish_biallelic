@@ -1575,6 +1575,13 @@ def test_prepare_b222_selected_markers_mirror_symmetry_and_strict_monotonicity()
     assert len(idx_z) == 0
     assert_array_equal(cnt_z, np.zeros(3, dtype=np.int64))
 
+    # A stride within a dense bin must not change any following bin's boundaries.
+    # More bins than slots also exercises lookups beyond the stride vector.
+    mixed = np.array([1, 17, 20, 20, 27, 35], dtype=np.int64)
+    indices, sizes = prepare.selected_markers(np.arange(1, 35), mixed, 4)
+    assert_array_equal(sizes, [4, 3, 0, 4, 4])
+    assert_array_equal(indices, [0, 5, 10, 15, 16, 17, 18, 19, 21, 23, 25, 26, 28, 31, 33])
+
 
 # --------------------------------------------------------------------------- model_data.py (B-081)
 

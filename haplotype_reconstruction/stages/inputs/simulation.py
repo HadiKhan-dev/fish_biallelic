@@ -26,6 +26,7 @@ from ...contracts.source import ContigReads
 from ...core.concurrency import threaded_each
 from ...core.digest import json_digest, jsonable
 from ...core.errors import InputError, InvariantError, SettingsError
+from ...core.positions import insertion_indices
 from ...core.random import realise_seed
 from ...engine.graph import Expansion, RecordKey, ResourceRequest, ResultRef, Task, TaskKey
 from ...engine.scheduler import TaskSession
@@ -379,6 +380,7 @@ def _rows_into(
                 heterozygote_alt_probability=het_alt_prob,
                 library_factor=None if inputs.error_factor is None else inputs.error_factor[first:stop],
                 ploidy=ploidy,
+                balance_applied=bool(inputs.balance_dispersion),
             )
             counts[first:stop] = transformed.counts
             assert transformed.missed is not None
@@ -621,7 +623,9 @@ class SimulationSource:
             raise InputError(f"{contig}: no simulated reads")
         require_simulation_schema(record.payload)
         available = record.payload["positions"]
-        columns = np.searchsorted(available, positions)
+        if np.array_equal(available, positions):
+            return np.full(len(positions), "A"), np.full(len(positions), "C"), None
+        columns = insertion_indices(available, positions)
         if np.any(columns >= len(available)) or not np.array_equal(available[columns], positions):
             raise InputError(f"{contig}: requested export positions are not simulated sites")
         return np.full(len(positions), "A"), np.full(len(positions), "C"), None
@@ -638,7 +642,7 @@ class SimulationSource:
         require_simulation_schema(record.payload)
         available = np.asarray(record.payload["positions"], dtype=np.int64)
         positions = np.asarray(positions, dtype=np.int64)
-        sites = np.searchsorted(available, positions)
+        sites = insertion_indices(available, positions)
         if np.any(sites >= len(available)) or not np.array_equal(available[sites], positions):
             raise InvariantError(f"{contig}: requested export positions are not simulated sites")
         by_name = {name: i for i, name in enumerate(tuple(record.payload["sample_ids"]))}

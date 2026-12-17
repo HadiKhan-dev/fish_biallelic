@@ -1383,7 +1383,7 @@ def assign(
 @kernel(
     overloads=(
         "i64, f64[3]:ro, f64[3]:ro, f64[2]:ro*3, f64[2]*3, i32[2], i32[2],"
-        " i64[1]:ro*4, i64[2], i64[1]:ro, i64[1]:ro, f64*3, i64, f64, b[1]:ro"
+        " i64[1]:ro*4, i64[2], i64[1]:ro, i64[1]:ro, f64*2, i64, f64, b[1]:ro"
     ),
     cache=True, nogil=True,
 )
@@ -1391,7 +1391,7 @@ def _death_drop_costs_kernel(
     em_mode, log_probs, unknown_cost_by_sample, c0b, kw_cb, ww_b,
     d_tab, w_tab, k_tab, row_slots, pair_slots,
     bin_starts, bin_stops, bin_cstart, bin_cstop, haplotypes, first, second,
-    min_pen, unknown_entry_cur, unknown_entry_prev, k, tie, uninformative,
+    min_pen, unknown_entry_prev, k, tie, uninformative,
 ):
     """O(N B_hmm K^2) simultaneous pre-screen NLLs for all K single-row deletions.
 
@@ -1407,8 +1407,6 @@ def _death_drop_costs_kernel(
     n_pairs = len(first)
     n_states = n_pairs + k + 1
     st_uu = n_pairs + k
-    add_cur = unknown_entry_cur if unknown_entry_cur >= 0.0 else 0.0
-    drop_cur = -unknown_entry_cur if unknown_entry_cur < 0.0 else 0.0
     add_prev = unknown_entry_prev if unknown_entry_prev >= 0.0 else 0.0
     drop_prev = -unknown_entry_prev if unknown_entry_prev < 0.0 else 0.0
     inv_bins = 1.0 / float(n_bins)
@@ -1417,6 +1415,8 @@ def _death_drop_costs_kernel(
     em = np.empty((n_bins, n_states), dtype=np.float64)
     const_raw = np.empty(n_states, dtype=np.float64)
     bin_sum = np.empty(k, dtype=np.float64)
+    const_best = np.empty(k, dtype=np.float64)
+    certified = np.empty(k, dtype=np.bool_)
     f_d1 = np.empty(k, dtype=np.float64)
     h_col = np.empty(k, dtype=np.int64)
     for s in range(n):
@@ -1472,16 +1472,23 @@ def _death_drop_costs_kernel(
                 ku_idx1 = r
             elif v > ku2:
                 ku2 = v
-        uu_raw = const_raw[st_uu]
-        v_const = kk1 - 2.0 * drop_cur
-        v_ku = ku1 - (add_cur + drop_cur)
-        if v_ku > v_const:
-            v_const = v_ku
-        v_uu = uu_raw - 2.0 * add_cur
-        if v_uu > v_const:
-            v_const = v_uu
-        certified = _is_const_certified(n_bins, min_pen, v_const, m_all, tie)
-        if not certified:
+        # A deleted row can be the sole reason the parent admits a constant path. The
+        # unrestricted emission maxima remain an upper bound for every subset. Test that
+        # bound against each surviving constant optimum, with the K-1 transition costs.
+        need_bins = False
+        uu_prev = const_raw[st_uu] - 2.0 * add_prev
+        for r in range(k):
+            best = (kk_no_a if r == ka else (kk_no_b if r == kb else kk1)) - 2.0 * drop_prev
+            cand_ku = (ku2 if r == ku_idx1 else ku1) - (add_prev + drop_prev)
+            if cand_ku > best:
+                best = cand_ku
+            if uu_prev > best:
+                best = uu_prev
+            const_best[r] = best
+            certified[r] = _is_const_certified(n_bins, min_pen, best, m_all, tie)
+            if not certified[r]:
+                need_bins = True
+        if need_bins:
             for r in range(k):
                 bin_sum[r] = 0.0
             for b in range(n_bins):
@@ -1527,15 +1534,9 @@ def _death_drop_costs_kernel(
                     if b_uu > best:
                         best = b_uu
                     bin_sum[r] += best
-        uu_prev = uu_raw - 2.0 * add_prev
         for r in range(k):
-            best = (kk_no_a if r == ka else (kk_no_b if r == kb else kk1)) - 2.0 * drop_prev
-            cand_ku = (ku2 if r == ku_idx1 else ku1) - (add_prev + drop_prev)
-            if cand_ku > best:
-                best = cand_ku
-            if uu_prev > best:
-                best = uu_prev
-            if certified:
+            best = const_best[r]
+            if certified[r]:
                 totals[r] -= best
             else:
                 totals[r] -= 0.5 * (best + bin_sum[r])
@@ -1565,7 +1566,7 @@ def death_drop_costs(workspace: FixedKWorkspace, haplotypes: np.ndarray) -> np.n
     d_tab = _EMPTY_TABLE if workspace.all_unit else tables.diff1_table
     w_tab = _EMPTY_TABLE if workspace.all_unit else tables.w_table
     k_tab = _EMPTY_TABLE if workspace.all_unit else tables.kw_diff_table
-    penalties = workspace.edge_penalties(k)
+    penalties = workspace.edge_penalties(k - 1)
     min_pen = float(np.min(penalties)) if len(penalties) > 0 else float("inf")
     return _death_drop_costs_kernel(
         _emission_mode(workspace),
@@ -1587,7 +1588,6 @@ def death_drop_costs(workspace: FixedKWorkspace, haplotypes: np.ndarray) -> np.n
         first,
         second,
         min_pen,
-        float(workspace.unknown_entry(k)),
         float(workspace.unknown_entry(k - 1)),
         k,
         float(workspace.a_policy.quantum()),

@@ -798,10 +798,12 @@ def test_p2_18_fill_masked_emissions_lazy_single_eviction_scan(monkeypatch):
 
 
 def test_overloads_and_join_code_roots_unchanged():
-    """Zero undeclared Numba overloads on founder_gate/splice and JOIN_CODE_ROOTS closure remains 85."""
+    """Zero undeclared Numba overloads on founder_gate/splice and the 86-module join closure."""
     target = {fg_mod.__name__, join_splice.__name__}
     for decl in declarations():
         if decl.module in target and decl.overloads:
             undeclared = set(decl.dispatcher.signatures) - set(decl.overloads)
             assert undeclared == set(), f"{decl.module}.{decl.name}: {undeclared}"
-    assert len(dependency_closure(JOIN_CODE_ROOTS)) == 85
+    closure = dependency_closure(JOIN_CODE_ROOTS)
+    assert len(closure) == 86
+    assert "haplotype_reconstruction.core.positions" in closure  # ChromosomeGeneticMap.inverse_morgans

@@ -750,7 +750,12 @@ def test_adv47_05_02_agglomerate_frees_chunked_screen_views(monkeypatch):
 
     def _spy_pi(n_val, lo, hi):
         if not live_at_pairs:
-            live_at_pairs.append(tracemalloc.get_traced_memory()[0])
+            # Only the screen arrays count here. A first Numba call can retain tens
+            # of MiB of LLVM compiler state, unrelated to whether the views survive.
+            arrays = tracemalloc.take_snapshot().filter_traces(
+                (tracemalloc.DomainFilter(True, np.lib.tracemalloc_domain),)
+            )
+            live_at_pairs.append(sum(trace.size for trace in arrays.traces))
         return orig_pi(n_val, lo, hi)
 
     with monkeypatch.context() as mp:

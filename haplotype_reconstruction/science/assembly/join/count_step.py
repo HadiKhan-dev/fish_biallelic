@@ -763,7 +763,7 @@ class CountStep:
         if is_pure and decision.cost.threshold > 0.0:
             # Pure mosaics have q_s == 0 identically, so every replicate has min(m_d, m_q) <= -C_K < 0
             # and ambiguous is always False; skip the 2,000-draw bootstrap.
-            band = [decision.margin, decision.margin]
+            band = None  # The sign is known, but the joint margin can vary between draws.
             ambiguous = False
         else:
             decision = decision.resolve(self.config)
@@ -782,6 +782,8 @@ class CountStep:
             total=_test_record(decision.total),
             sequence=_test_record(decision.sequence),
         )
+        if band is None:
+            record["bootstrap_status"] = "skipped_pure_mosaic"
         if shadow_details is not None and shadow_details["combinations"] > 1:
             record["shadow"] = shadow_details
             record["shadow_ambiguous"] = shadow_details["unresolved"]

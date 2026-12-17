@@ -493,7 +493,12 @@ def _spectral_starts(g: np.ndarray, observed: np.ndarray, weight: np.ndarray, ca
     if n_samples <= 64:
         gram = (c @ c.T) / scale
         gram = 0.5 * (gram + gram.T)
-        eigvals, eigvecs = np.linalg.eigh(gram)
+        if np.trace(gram) <= 0.0:
+            # No contrast identifies an eigenvector. A coordinate basis would single out a sample.
+            eigvals = np.zeros(2, dtype=np.float64)
+            eigvecs = np.zeros((n_samples, 2), dtype=np.float64)
+        else:
+            eigvals, eigvecs = np.linalg.eigh(gram)
     else:
         diag = np.einsum("ij,ij->i", c, c) / scale
         trace = float(diag.sum())

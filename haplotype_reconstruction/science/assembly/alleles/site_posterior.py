@@ -668,6 +668,7 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
     message = np.zeros((n, m))
     total = prior.copy()
     belief = np.empty(m)
+    incoming = np.empty(m)
     field = np.empty(m)
     max_pairs = m * (m - 1) // 2
     use_fac = p_pos.shape[0] == 0 and e_norm.shape[0] > 0
@@ -714,8 +715,11 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
         for sample in range(n):
             if not use[sample]:
                 continue
+            # Freeze all incoming odds before overwriting any outgoing message.
+            # The first cancellation can occur after an earlier bit was updated.
             for j in range(m):
-                belief[j] = _logistic(total[j] - message[sample, j])
+                incoming[j] = total[j] - message[sample, j]
+                belief[j] = _logistic(incoming[j])
             linear = 0.0
             for j in range(m):
                 linear += unaries[sample, j] * belief[j]
@@ -795,7 +799,7 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                         use_sparse = n_sp <= m
                         max_abs_x = 0.0
                         for j in range(m):
-                            ax = abs(total[j] - message[sample, j])
+                            ax = abs(incoming[j])
                             if ax > max_abs_x:
                                 max_abs_x = ax
                         use_lin_pos = sample_lin_ok[sample] and (max_abs_x <= 250.0)
@@ -803,7 +807,7 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                             # Exact non-negative linear O(m^2) path: zero subtraction, zero exp/log, proven no underflow.
                             pref_ul[0] = 0.0
                             for j in range(m):
-                                qj = _logistic(-(total[j] - message[sample, j]))
+                                qj = _logistic(-incoming[j])
                                 q_bel[j] = qj
                                 eu = qj * u_pos[sample, j, 0] + belief[j] * u_pos[sample, j, 1]
                                 eu_lin[j] = eu
@@ -877,7 +881,7 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                                 lu1 = math.log(u1) if u1 > 0.0 else -np.inf
                                 log_u0[j] = lu0
                                 log_u1[j] = lu1
-                                xj = total[j] - message[sample, j]
+                                xj = incoming[j]
                                 lpj = _log_sigmoid(xj)
                                 lqj = _log_sigmoid(-xj)
                                 log_p[j] = lpj
@@ -2232,8 +2236,11 @@ def _symmetric_ball_marginals(
     b, core, active_bit, flips, sizes, radius, log_likelihood, log_prior,
     single, pair, value, cand_b, cand_vals, n_cands, settings, weights, e_norm,
 ):
-    """Exact 0/1-swap-symmetric marginals over the deduplicated union of radius-R balls around all qualifying
-    core centres within ``multimodal_nats`` (eliminating single-ball truncation bias on tied pairs; A37-08)."""
+    """Marginals over a bounded union of balls closed under complementation of the core.
+
+    Each complementary state receives its own likelihood and prior, including any
+    asymmetric evidence from the background or non-core founders.
+    """
     m = len(b)
     c = len(core)
     if c > 60 or radius <= 0:
@@ -2288,11 +2295,7 @@ def _symmetric_ball_marginals(
             if single[i2] < -improvement and pair[i1, i2] >= -improvement:
                 n_centers = _append_unique_mask(center_masks, n_centers, base_mask ^ (np.int64(1) << t1) ^ (np.int64(1) << t2))
 
-    if n_centers == 1:
-        q, shell, boundary, _ = _ball_marginals(b, core, flips, sizes, radius, log_likelihood, log_prior)
-        return q, shell, boundary
-
-    # 3. Disjoint-XOR closure for independent tied pairs/bits within radius (preserves full 0/1-swap symmetry).
+    # 3. Disjoint-XOR closure for independent tied pairs/bits within radius.
     n = len(use)
     b_cur = b.copy()
     base_tmp = np.zeros(n)
@@ -2321,6 +2324,16 @@ def _symmetric_ball_marginals(
                     center_masks[n_centers] = cm
                     n_centers += 1
         p_idx += 1
+
+    # A cap on the original centres must never truncate a complementary pair.
+    # Pair after selection, even for a lone centre or a distant complement.
+    # B(c,R) maps exactly to B(~c,R), so deduplication also preserves symmetry.
+    paired = np.empty(2 * n_centers, np.int64)
+    paired[:n_centers] = center_masks[:n_centers]
+    all_bits = (np.int64(1) << c) - 1
+    for i in range(n_centers):
+        n_centers = _append_unique_mask(paired, n_centers, all_bits ^ center_masks[i])
+    center_masks = paired
 
     # Enumerate union U = union_k B(center_k, radius) via exact core bitmasks.
     count = len(sizes)

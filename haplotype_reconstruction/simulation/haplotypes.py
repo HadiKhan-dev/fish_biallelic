@@ -64,7 +64,9 @@ class Mosaic:
 
 def source_at(mosaic: Mosaic, x_bp: np.ndarray) -> np.ndarray:
     """Stable source IDs at physical positions (a boundary belongs to its right)."""
-    return mosaic.source[np.searchsorted(mosaic.starts, x_bp, side="right") - 1]
+    from ..core.positions import insertion_indices
+
+    return mosaic.source[insertion_indices(mosaic.starts, x_bp, right=True) - 1]
 
 
 def alleles(mosaic: Mosaic, source_alleles: np.ndarray, positions: np.ndarray) -> np.ndarray:
@@ -74,30 +76,53 @@ def alleles(mosaic: Mosaic, source_alleles: np.ndarray, positions: np.ndarray) -
     return result
 
 
+def inherited_flips(inherited, new_flips):
+    """Keep inherited marker flips and cancel each hit by a new flip."""
+    from ..core.positions import coordinate_order, merge_unique
+
+    extra = np.asarray(new_flips, dtype=np.int64)
+    if len(extra) > 1 and np.any(extra[1:] <= extra[:-1]):
+        extra = extra[coordinate_order(extra)]
+        extra = extra[np.r_[True, extra[1:] != extra[:-1]]]
+    if not inherited:
+        return extra.copy()
+    carried = inherited[0] if len(inherited) == 1 else merge_unique(inherited[0], inherited[1])
+    return merge_unique(carried, extra, exclusive=True) if len(extra) else carried
+
+
 def transmit(parent, first: int, crossovers, new_flips, positions) -> Mosaic:
     """Copy parental intervals and their flips, then toggle unique new marker flips.
 
     No alleles or random values are needed. Repeated crossover events toggle twice;
     a terminal crossover can introduce a one-marker final segment.
     """
+    from ..core.positions import insertion_indices, merge_unique
+
     events = np.asarray(crossovers, dtype=np.float64)
-    boundaries = np.unique(np.concatenate((parent[0].starts, parent[1].starts, events)))
-    owner = (first + np.searchsorted(events, boundaries, side="right")) % 2
+    if not len(events):
+        copied = parent[first]
+        if not len(new_flips):
+            return copied
+        flips = inherited_flips([copied.flips], new_flips)
+        return Mosaic(copied.starts, copied.source, copied.founder, flips)
+    boundaries = merge_unique(parent[0].starts, parent[1].starts)
+    if len(events):
+        boundaries = merge_unique(boundaries, events)
+    owner = (first + insertion_indices(events, boundaries, right=True)) % 2
     sources = np.empty(len(boundaries), dtype=np.int32)
     founders = np.empty(len(boundaries), dtype=np.int32)
     inherited = []
     for h, mosaic in enumerate(parent):
         keep = owner == h
-        index = np.searchsorted(mosaic.starts, boundaries[keep], side="right") - 1
+        index = insertion_indices(mosaic.starts, boundaries[keep], right=True) - 1
         sources[keep], founders[keep] = mosaic.source[index], mosaic.founder[index]
         if len(mosaic.flips):
             if positions is None:
                 raise ValueError("marker positions are required to transmit flips")
-            flip_owner = (first + np.searchsorted(events, positions[mosaic.flips], side="right")) % 2
+            flip_owner = (first + insertion_indices(events, positions[mosaic.flips], right=True)) % 2
             inherited.append(mosaic.flips[flip_owner == h])
     keep = np.r_[True, (sources[1:] != sources[:-1]) | (founders[1:] != founders[:-1])]
-    flips = np.concatenate(inherited) if inherited else np.empty(0, dtype=np.int64)
-    flips = np.setxor1d(flips, np.asarray(new_flips, dtype=np.int64))
+    flips = inherited_flips(inherited, new_flips)
     return Mosaic(boundaries[keep], sources[keep], founders[keep], flips)
 
 

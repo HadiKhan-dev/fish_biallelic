@@ -43,8 +43,8 @@ Acceptance uses no pedigree, generation label or truth. Candidates are ranked
 by their summed score gain and considered only when that gain is at least
 ``label_continuity_minimum_switch_gain`` units u. A candidate is
 then decided on painted switches exactly as painting reports them: every
-sample is re-decoded with the painting Viterbi (painting.fidelity, the class x
-fidelity chain) under the candidate labels, and
+sample is re-decoded under the candidate labels, using the read-state path search
+whenever painting carries the read state. In both cases
 its minimum-unordered switch count is compared with the current one. The
 candidate is accepted when the total falls by at least the minimum gain and the
 samples whose count rises (losers) are at most
@@ -74,7 +74,7 @@ functions also lowers the total and leaves those states unchanged.
 Cost. A transposition of rows a and b fixes states involving neither. At each link, compare the best
 unaffected identity term (from one sorted list per sample) with the 4S - 4 affected states: O(links N S^3) per
 iteration, with the maxima of a full S^2 scan. Every candidate check re-decodes all eligible samples under the
-full chain, O(N S'^2 B). An unaffected optimal score alone cannot certify its traceback switch count when
+full chain, O(N S'^2 B) for scalar emissions plus O(N L S^3) for coherent read operators. An unaffected optimal score alone cannot certify its traceback switch count when
 paths tie. Equivalent placements of a transposition are checked once and retain per-sample count changes. The
 workspace can reach tens of GB at K = 30, N = 290-320, so contiguous sample batches bound memory. Quantities
 are per sample except summed gains, accumulated in sample order; batching preserves their arithmetic. Uncached
@@ -96,6 +96,7 @@ from ...contracts.panels import ComponentPanel, relabel_rows
 from ...core import ties
 from ...core.errors import InputError
 from ...core.kernels import kernel, overload_table
+from ...core.positions import insertion_indices
 from . import emissions as evidence_windows
 from . import fidelity, hmm
 from .parameters import PaintingParameters
@@ -701,6 +702,7 @@ def relabel_component(
     census_sink: Callable[[ties.TieCensus], None] | None = None,
     emission_builder: evidence_windows.EmissionBuilder | None = None,
     emission_cache_bytes: int = 0,
+    read_batch_size: Callable[[], int] | None = None,
 ) -> tuple[ComponentPanel, LabelContinuity]:
     """Return (painted panel, outcome): the relabelled panel when that lowers painted switches.
 
@@ -719,8 +721,9 @@ def relabel_component(
     n_selected = len(site_indices)
     links = []
     seen = set()
+    selected_offsets = insertion_indices(site_indices, offsets)
     for span in range(1, len(offsets)):
-        first = int(np.searchsorted(site_indices, offsets[span]))
+        first = int(selected_offsets[span])
         if 0 < first < n_selected and first not in seen:
             seen.add(first)
             links.append((first, span))
@@ -753,6 +756,7 @@ def relabel_component(
         census_sink=census_sink,
         emission_builder=emission_builder,
         emission_cache_bytes=emission_cache_bytes,
+        read_batch_size=read_batch_size,
     )
 
 
@@ -918,6 +922,7 @@ def _relabel_linked(
     census_sink: Callable[[ties.TieCensus], None] | None = None,
     emission_builder=None,
     emission_cache_bytes: int = 0,
+    read_batch_size: Callable[[], int] | None = None,
 ):
     """The relabelling search of a component with link points and movable rows (relabel_component), over
     contiguous batches of ``batch`` samples (every sample at once when ``batch`` covers them). The part emissions do
@@ -1036,13 +1041,52 @@ def _relabel_linked(
     slot_of_bin[slot_bins] = np.arange(len(slot_bins))
     link_slot = slot_of_bin[link_bin]
     link_segment = np.arange(1, len(links) + 1, dtype=np.int64)
-    first_part_of_bin = np.searchsorted(part_bin, np.arange(n_bins), side="left")
-    stop_part_of_bin = np.searchsorted(part_bin, np.arange(n_bins), side="right")
+    offsets_by_bin = np.r_[0, np.cumsum(np.bincount(part_bin, minlength=n_bins))]
+    first_part_of_bin, stop_part_of_bin = offsets_by_bin[:-1], offsets_by_bin[1:]
     link_first_part = first_part_of_bin[link_bin].astype(np.int64)
     link_stop_part = stop_part_of_bin[link_bin].astype(np.int64)
     pairs = np.asarray(
         [(first, second) for index, first in enumerate(movable) for second in movable[index + 1 :]], dtype=np.int64
     )
+
+    use_reads = _is_read_builder(emission_builder)
+
+    def read_spans():
+        # The scalar screen caches whole batches by their starting sample. Whole-bin
+        # read checks are independent of that tiling and can take a new memory lease
+        # between batches. Always resume at the first sample not yet processed.
+        if read_batch_size is None:
+            yield from spans
+            return
+        start = 0
+        while start < n_samples:
+            stop = min(n_samples, start + max(1, read_batch_size()))
+            yield start, stop
+            start = stop
+
+    def read_paths(start, stop, alt, *, both):
+        from . import read_decode
+
+        batch, _, _ = emission_builder(
+            *samples.source(start, stop), slice(start, stop), alt, states.background_frequency,
+            bins.starts, bins.stops, config, window_index=bins.window_index,
+            path_only=True, **samples.columns(start, stop),
+        )
+        return read_decode._label_paths(batch.path_only(), model, capable, False, config.viterbi_tie, both=both)
+
+    def read_switches(alt):
+        # The scalar part screen ranks trials only. Rebuild whole-bin operators for each checked
+        # permutation, preserving sample order and the same pre-relabel copying fit.
+        out = np.zeros(n_samples, dtype=np.int64)
+        for start, stop in read_spans():
+            first, second = read_paths(start, stop, alt, both=True)
+            out[start:stop] = np.minimum(hmm.minimum_switch_counts(first), hmm.minimum_switch_counts(second))
+        out[~eligible] = 0
+        return out
+
+    def permuted_alt(trial):
+        site_segment = np.repeat(part_segment, np.asarray(part_stops) - part_start)
+        return np.ascontiguousarray(samples.alt_probability[trial[site_segment, :-1].T, np.arange(len(site_segment))])
 
     def switches(start, stop, rows, maps, parts=None):
         """Painted switches of the batch's samples ``rows`` (batch positions) under ``maps`` (``parts``: the batch's
@@ -1066,21 +1110,29 @@ def _relabel_linked(
         if not n_winners:
             return 0, 0
         low, high = direction_flank_bins(link_bin, bin_morgans, bin_centers, direction_morgans, direction_max_bp)
-        # winners is strictly ascending (from np.flatnonzero) and spans partition [0, n_samples) in step ``size``.
+        # Winners are strictly ascending. Follow the actual batch boundaries even
+        # when the available team changes after the first winner.
         w_pos = 0
-        while w_pos < n_winners:
-            start, stop = spans[int(winners[w_pos]) // size]
+        alt = permuted_alt(perms) if use_reads else None
+        for start, stop in (read_spans() if use_reads else spans):
+            if w_pos == n_winners:
+                break
+            if winners[w_pos] >= stop:
+                continue
             w_end = w_pos + 1
             while w_end < n_winners and int(winners[w_end]) < stop:
                 w_end += 1
             rows = np.ascontiguousarray(winners[w_pos:w_end] - start, dtype=np.int64)
             w_pos = w_end
-            emissions = _relabelled_emissions(
-                samples.part_emissions(start, stop), rows, part_bin, part_segment, maps, n_bins
-            )
-            paths = fidelity.label_paths(
-                np.ascontiguousarray(emissions), model, capable, reverse=False, tie=config.viterbi_tie
-            )
+            if use_reads:
+                paths = read_paths(start, stop, alt, both=False)[rows]
+            else:
+                emissions = _relabelled_emissions(
+                    samples.part_emissions(start, stop), rows, part_bin, part_segment, maps, n_bins
+                )
+                paths = fidelity.label_paths(
+                    np.ascontiguousarray(emissions), model, capable, reverse=False, tie=config.viterbi_tie
+                )
             for row in range(len(rows)):
                 left, right = paths[row, :, low], paths[row, :, high]
                 found = 0
@@ -1178,8 +1230,14 @@ def _relabel_linked(
     def decoded_changes(trials, current):
         """Painted-switch changes of every trial labelling against ``current``; each batch's part emissions are
         obtained once for all of them."""
+        nonlocal switches_before
         if not trials:
             return []
+        if use_reads:
+            if switches_before is None:
+                current[:] = read_switches(samples.alt_probability)
+                switches_before = int(np.sum(current))
+            return [read_switches(permuted_alt(trial)) - current for trial in trials]
         map_bytes = (len(links) + 1) * (n_states * n_states) * np.dtype(np.int64).itemsize
         map_cap = max(1, _TRIAL_MAPS_BUDGET_BYTES // max(1, map_bytes)) if map_bytes else len(trials)
         trial_maps = [_state_maps(trial, n_states) for trial in trials] if len(trials) <= map_cap else None
@@ -1232,9 +1290,11 @@ def _relabel_linked(
     perms = np.tile(np.arange(n_states, dtype=np.int64), (len(links) + 1, 1))
     maps = _state_maps(perms, n_states)
     current = np.empty(n_samples, dtype=np.int64)
-    for start, stop, parts in samples.units(decode_width):
-        current[start:stop] = switches(start, stop, np.arange(stop - start, dtype=np.int64), maps, parts)
-    switches_before = int(np.sum(current))
+    switches_before = None
+    if not use_reads:
+        for start, stop, parts in samples.units(decode_width):
+            current[start:stop] = switches(start, stop, np.arange(stop - start, dtype=np.int64), maps, parts)
+        switches_before = int(np.sum(current))
     minimum_gain = config.label_continuity_minimum_switch_gain
     maximum_loser_ratio = config.label_continuity_maximum_loser_ratio
     checked = 0
@@ -1373,7 +1433,7 @@ def _relabel_linked(
                     change = ahead.pop(key)
                 else:
                     keys, keys_set, trials = [key], {key}, [make_trial(perms, key)]
-                    if not samples.all_kept:
+                    if not samples.all_kept and not use_reads:
                         # Waiting results reserve look-ahead allowance. An iteration has at most b charged checks
                         # and b - 1 waiting trial decodes: at most 2b - 1 physical trial decodes for b >= 1,
                         # none for b = 0. Look-ahead changes when trials run, not which checks decide a repair.
@@ -1472,7 +1532,7 @@ def _relabel_linked(
         # Identity evidence: a label exchange of two founders' rows makes the carriers of either founder
         # switch at the link (both directions); one shared recombinant lineage switches one way only.
         forward, reverse = winner_directions(
-            winners, maps, first, second, int(np.searchsorted(bins.starts, links[link][0], side="right") - 1)
+            winners, maps, first, second, int(link_bin[link])
         )
         perms = perms.copy()
         perms[link + 1 :, [first, second]] = perms[link + 1 :, [second, first]]
@@ -1516,7 +1576,7 @@ def _relabel_linked(
         segment_maps.append(row_map)
     # Segment of each atomic span: links split the spans into len(links) + 1 runs.
     link_spans = np.asarray([span for _, span in links], dtype=np.int64)
-    span_segment = np.searchsorted(link_spans, np.arange(len(offsets)), side="right")
+    span_segment = insertion_indices(link_spans, np.arange(len(offsets)), right=True)
     row_maps = np.ascontiguousarray(np.asarray(segment_maps, dtype=np.int64)[span_segment])
     relabelled = relabel_rows(panel, row_maps)
 
@@ -1528,13 +1588,14 @@ def _relabel_linked(
         return panel, _outcome("error_capabilities_changed", after=switches_before, **counts)
     switches_after = 0
     new_alt = new_states.alt_probability()
-    # ReadEmissionBuilder skips read-matrix compilation when called with parts=; fidelity.painted_switches uses only
-    # the scalar emissions, so pass whole-bin parts for read-state builders to avoid building and discarding matrices.
-    verify_parts = (
-        {"parts": (bins.starts, bins.stops, np.arange(n_bins, dtype=np.int64))}
-        if _is_read_builder(emission_builder)
-        else {}
-    )
+    if use_reads:
+        # Every accepted change came from a complete read-state decode. The model,
+        # observation grid and background here are fixed. Reuse its counts only when
+        # the materialised panel supplies exactly the same named-class probabilities.
+        verified = current if np.array_equal(new_alt, permuted_alt(perms)) else read_switches(new_alt)
+        if not np.array_equal(verified, current) or int(verified.sum()) >= switches_before:
+            return panel, _outcome("painted_switches_not_lowered", after=switches_before, **counts)
+        return relabelled, _outcome("relabelled", after=int(verified.sum()), row_maps=row_maps, accepted=True, **counts)
     for start, stop in spans:
         new_emissions, _, _ = emission_builder(
             *samples.source(start, stop),
@@ -1545,7 +1606,6 @@ def _relabel_linked(
             bins.stops,
             config,
             window_index=bins.window_index,
-            **verify_parts,
             **samples.columns(start, stop),
         )
         switches_after += int(

@@ -16,9 +16,6 @@ import heapq
 import importlib
 import multiprocessing
 import os
-import re
-import shutil
-import socket
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
@@ -27,8 +24,6 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "haplotype_reconstruction"
-# Matches haplotype_reconstruction.engine.kernels.KERNEL_CACHE_BYTES (2 GiB per host root).
-KERNEL_CACHE_BYTES = 2 << 30
 # Lock file descriptors held shared (LOCK_SH) by this process until exit: lock path -> fd.
 _IN_USE: dict[str, int] = {}
 
@@ -72,77 +67,14 @@ def _hold(lock: Path) -> None:
             pass
 
 
-def _cache_bytes(directory: Path) -> int:
-    total = 0
-    for parent, _, names in os.walk(directory):
-        for name in names:
-            try:
-                total += os.lstat(os.path.join(parent, name)).st_size
-            except FileNotFoundError:
-                pass
-    return total
-
-
-def _prune(root: Path, keep: str, *, max_bytes: int = KERNEL_CACHE_BYTES) -> int:
-    """Remove least-recently-used idle host caches under ``root`` until total size fits ``max_bytes``.
-
-    Acquires ``LOCK_EX | LOCK_NB`` on each candidate's ``<name>.lock`` before ``shutil.rmtree`` so
-    an active cache held by any process (``LOCK_SH`` via ``_hold`` or ``engine.kernels._hold``) is
-    never deleted. Lock files stay in place so concurrent processes always agree on the lock inode.
-    """
-    if not root.is_dir():
-        return 0
-    sizes = {
-        entry.name: _cache_bytes(Path(entry.path))
-        for entry in os.scandir(root)
-        if entry.is_dir(follow_symlinks=False)
-    }
-    total = sum(sizes.values())
-    if total <= max_bytes:
-        return 0
-
-    def last_use(name: str) -> float:
-        try:
-            return os.stat(root / f"{name}.lock").st_mtime
-        except FileNotFoundError:
-            return 0.0
-
-    removed = 0
-    for name in sorted((name for name in sizes if name != keep), key=last_use):
-        if total <= max_bytes:
-            break
-        descriptor = os.open(root / f"{name}.lock", os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:  # active in another process or filesystem without flock: keep it
-            os.close(descriptor)
-            continue
-        try:
-            shutil.rmtree(root / name, ignore_errors=True)
-            total -= sizes[name]
-            removed += 1
-        finally:
-            os.close(descriptor)  # releases LOCK_EX
-    return removed
-
-
 def cache_dir_for_host(key: str | None = None, *, base: Path | None = None, prune: bool = True) -> Path:
-    """Return (and create) the per-host cache directory for ``key``, holding its shared lock and pruning idle caches."""
+    """Share the CLI cache ownership, locking and idle eviction rules."""
     from .runs import scratch
 
-    host = re.sub(r"[^A-Za-z0-9_.-]", "_", socket.gethostname())
     resolved_key = key or suite_cache_key()
-    root = (scratch() / "kernels" if base is None else Path(base)) / host
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _hold(root / f"{resolved_key}.lock")
-    directory = root / resolved_key
-    directory.mkdir(mode=0o700, exist_ok=True)
-    if prune:
-        try:
-            _prune(root, resolved_key)
-        except OSError:  # pruning only bounds storage
-            pass
-    return directory
+    from haplotype_reconstruction.engine.kernels import cache_directory
+
+    return cache_directory(resolved_key, base=scratch() / "kernels" if base is None else base, prune=prune)
 
 
 def kernel_modules() -> list[str]:
@@ -273,6 +205,8 @@ def prepare(cores: int) -> tuple[Path, dict[str, Any]]:
 
     if compiled:
         try:
+            from haplotype_reconstruction.engine.kernels import _prune
+
             _prune(directory.parent, directory.name)
         except OSError:  # pruning only bounds storage
             pass

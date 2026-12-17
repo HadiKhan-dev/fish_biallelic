@@ -22,6 +22,7 @@ Samples are decoded in parallel; a sample's path and sums do not depend on the o
 from __future__ import annotations
 
 import hashlib
+import heapq
 import math
 
 import numpy as np
@@ -47,8 +48,10 @@ def pilot_block_indices(contig: str, n_blocks: int, count: int) -> np.ndarray:
     a choice that depends only on the contig's name and the block indices."""
     n_blocks = max(0, int(n_blocks))
     count = max(0, min(int(count), n_blocks))
-    keys = [hashlib.sha256(f"observation-pilot/{contig}/{index}".encode()).digest() for index in range(n_blocks)]
-    chosen = sorted(range(n_blocks), key=lambda index: keys[index])[:count]
+    def rank(index):
+        return hashlib.sha256(f"observation-pilot/{contig}/{index}".encode()).digest(), index
+
+    chosen = heapq.nsmallest(count, range(n_blocks), key=rank)
     return np.asarray(sorted(chosen), dtype=np.int64)
 
 

@@ -54,7 +54,6 @@ reads, simulated as reads inside the segment by the sample's sampler (simulation
 from __future__ import annotations
 
 import math
-from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -63,7 +62,7 @@ from numpy.typing import NDArray
 from ..contracts.roles import freeze_record_arrays, record_field, schema_field
 from ..core.errors import InputError, SettingsError
 from . import parameters as p
-from .haplotypes import Mosaic, keyed_stream, source_at
+from .haplotypes import Mosaic, inherited_flips, keyed_stream, source_at
 
 __all__ = [
     "KINDS", "StructuralVariant", "StructureModel", "ContigStructure", "StructureTruth", "sv_stream",
@@ -211,41 +210,87 @@ class StructureModel:
         return cls(enabled=True)
 
 
+class _LayoutIndex:
+    """Sparse byte radix tree of accepted coordinates, each with an optional disjoint interval.
+
+    Each occupied prefix stores the bitmap of its next bytes. A predecessor walks up to the
+    first non-empty earlier byte, then down the rightmost path. At most eight levels for
+    int64 bp positions, regardless of the number of variants or the contig span.
+    """
+
+    def __init__(self):
+        self.digits: list[dict[int, int]] = [{} for _ in range(8)]
+        self.ends: dict[int, int] = {}
+
+    def add(self, point, end=None):
+        key = int(point)
+        if end is not None:
+            self.ends[key] = int(end)
+        for level in self.digits:
+            key, digit = divmod(key, 256)
+            seen = level.get(key, 0)
+            level[key] = seen | (1 << digit)
+            if seen:
+                break
+
+    def before(self, stop):
+        """Largest accepted coordinate strictly below stop, or -1."""
+        key = int(stop) - 1
+        for depth, level in enumerate(self.digits):
+            if key < 0:
+                break
+            prefix, digit = divmod(key, 256)
+            earlier = level.get(prefix, 0) & ((2 << digit) - 1)
+            if earlier:
+                key = prefix * 256 + earlier.bit_length() - 1
+                for j in range(depth - 1, -1, -1):
+                    key = key * 256 + self.digits[j][key].bit_length() - 1
+                return key
+            key = prefix - 1
+        return -1
+
+    def overlaps(self, start, end):
+        # Disjoint accepted intervals have increasing ends, so only the last can matter.
+        return self.ends.get(self.before(end), -1) > start
+
+
 def _check_layout(kinds, starts, ends, targets, contig) -> None:
     """Order variants never overlap one another, content variants (deletion, duplication) never overlap one another;
     a duplication's copy never lands inside itself or a deletion, a moved segment's target never inside itself or
     another order variant, and content variants never straddle an order-variant breakpoint. Content variants may lie
     wholly inside order variants."""
-    order = sorted((s, e) for k, s, e in zip(kinds, starts, ends) if k in ORDER)
-    content = sorted((s, e) for k, s, e in zip(kinds, starts, ends) if k not in ORDER)
-    for group, label in ((order, "inversions and misordered segments"), (content, "deletions and duplications")):
-        if any(a[1] > b[0] for a, b in zip(group, group[1:])):
-            raise SettingsError(f"{contig}: structural {label} must not overlap one another")
-    deletions = sorted((s, e) for k, s, e in zip(kinds, starts, ends) if k == DELETION)
-    del_starts = [a for a, _ in deletions]
-    order_starts = [a for a, _ in order]
-    order_bps = sorted({p for s, e in order for p in (s, e)} | {t for k, t in zip(kinds, targets) if k == MOVED})
+    order = _LayoutIndex()
+    content = _LayoutIndex()
+    deletions = _LayoutIndex()
+    order_bps = _LayoutIndex()
+    for k, s, e, t in zip(kinds, starts, ends, targets):
+        if k in ORDER:
+            if order.overlaps(s, e):
+                raise SettingsError(f"{contig}: structural inversions and misordered segments must not overlap one another")
+            order.add(s, e)
+            order_bps.add(s)
+            order_bps.add(e)
+            if k == MOVED:
+                order_bps.add(t)
+        else:
+            if content.overlaps(s, e):
+                raise SettingsError(f"{contig}: structural deletions and duplications must not overlap one another")
+            content.add(s, e)
+            if k == DELETION:
+                deletions.add(s, e)
     for k, s, e, t in zip(kinds, starts, ends, targets):
         if k == DUPLICATION:
             if s < t < e:
                 raise SettingsError(f"{contig}: a duplication's copy cannot lie inside (start, end)")
-            if deletions:
-                idx = bisect_right(del_starts, t) - 1
-                if idx >= 0 and t < deletions[idx][1]:
-                    raise SettingsError(f"{contig}: a duplication's copy cannot lie inside a deletion")
+            if deletions.overlaps(t, int(t) + 1):
+                raise SettingsError(f"{contig}: a duplication's copy cannot lie inside a deletion")
         if k == MOVED:
             if s <= t <= e:
                 raise SettingsError(f"{contig}: a moved segment's target must lie outside [start, end]")
-            if order:
-                idx = bisect_left(order_starts, t) - 1
-                if idx >= 0 and t < order[idx][1]:
-                    raise SettingsError(f"{contig}: a moved segment's target cannot lie inside an order variant")
-        if k not in ORDER and order_bps:
-            bp_idx = bisect_right(order_bps, s)
-            if bp_idx < len(order_bps) and order_bps[bp_idx] < e:
-                raise SettingsError(
-                    f"{contig}: deletions and duplications must not straddle an order-variant breakpoint"
-                )
+            if order.overlaps(t, t):
+                raise SettingsError(f"{contig}: a moved segment's target cannot lie inside an order variant")
+        if k not in ORDER and order_bps.before(e) > s:
+            raise SettingsError(f"{contig}: deletions and duplications must not straddle an order-variant breakpoint")
 
 
 @dataclass(frozen=True)
@@ -288,13 +333,17 @@ class ContigStructure:
         del_idx = np.flatnonzero(self.kind == DELETION).astype(np.int64)
         del_starts = self.start[del_idx].copy()
         if len(del_idx) > 1 and not bool(np.all(del_starts[1:] >= del_starts[:-1])):
-            del_order = np.argsort(del_starts, kind="stable")
+            from ..core.positions import coordinate_order
+
+            del_order = coordinate_order(del_starts)
             del_idx = del_idx[del_order]
             del_starts = del_starts[del_order]
         inv_idx = np.flatnonzero(self.kind == INVERSION).astype(np.int64)
         inv_starts = self.start[inv_idx].copy()
         if len(inv_idx) > 1 and not bool(np.all(inv_starts[1:] >= inv_starts[:-1])):
-            inv_order = np.argsort(inv_starts, kind="stable")
+            from ..core.positions import coordinate_order
+
+            inv_order = coordinate_order(inv_starts)
             inv_idx = inv_idx[inv_order]
             inv_starts = inv_starts[inv_order]
         ord_idx = np.flatnonzero(np.isin(self.kind, ORDER)).astype(np.int64)
@@ -325,6 +374,13 @@ class ContigStructure:
     @property
     def unlinked(self) -> NDArray[np.int64]:
         return self._unlinked_idx
+
+
+def _marker_bounds(positions, starts, ends):
+    """Marker slices for half-open physical intervals, preserving the variant order."""
+    from ..core.positions import insertion_indices
+
+    return insertion_indices(positions, starts), insertion_indices(positions, ends)
 
 
 @dataclass(frozen=True)
@@ -372,8 +428,9 @@ class StructureTruth:
         """bool [N, L, 2]: analysed haplotype cells inside a deletion the haplotype carries."""
         positions = np.asarray(positions)
         out = np.zeros((self.sample_carries.shape[0], len(positions), 2), dtype=bool)
-        for v in np.flatnonzero(self.kind == DELETION):
-            lo, hi = np.searchsorted(positions, [self.start[v], self.end[v]])
+        deleted = np.flatnonzero(self.kind == DELETION)
+        bounds = _marker_bounds(positions, self.start[deleted], self.end[deleted])
+        for v, lo, hi in zip(deleted, *bounds, strict=True):
             out[:, lo:hi, :] |= self.sample_carries[:, None, :, v]
         return out
 
@@ -389,8 +446,7 @@ class StructureTruth:
                 np.empty(0, dtype=np.int64),
                 np.zeros((self.sample_carries.shape[0], 0), dtype=np.bool_),
             )
-        starts = np.searchsorted(positions, self.start[del_idx]).astype(np.int64)
-        ends = np.searchsorted(positions, self.end[del_idx]).astype(np.int64)
+        starts, ends = _marker_bounds(positions, self.start[del_idx], self.end[del_idx])
         carries = np.asarray(self.sample_carries[:, :, del_idx].any(axis=1), dtype=np.bool_)
         return starts, ends, carries
 
@@ -398,8 +454,9 @@ class StructureTruth:
         """bool [F2, L]: cross-founder haplotype cells inside a deletion that founder haplotype carries."""
         positions = np.asarray(positions)
         out = np.zeros((self.founder_carries.shape[0], len(positions)), dtype=bool)
-        for v in np.flatnonzero(self.kind == DELETION):
-            lo, hi = np.searchsorted(positions, [self.start[v], self.end[v]])
+        deleted = np.flatnonzero(self.kind == DELETION)
+        bounds = _marker_bounds(positions, self.start[deleted], self.end[deleted])
+        for v, lo, hi in zip(deleted, *bounds, strict=True):
             out[:, lo:hi] |= self.founder_carries[:, v][:, None]
         return out
 
@@ -407,27 +464,6 @@ class StructureTruth:
 # ---------------------------------------------------------------------------------------------------------------------
 # Drawing a contig's variants and carriers
 # ---------------------------------------------------------------------------------------------------------------------
-
-
-def _fenwick_chmax(tree: list[int], idx: int, val: int) -> None:
-    """Monotonic point max-update on a 1-indexed prefix-max Fenwick tree."""
-    i = idx + 1
-    n = len(tree)
-    while i < n and val > tree[i]:
-        tree[i] = val
-        i += i & -i
-
-
-def _fenwick_pmax(tree: list[int], idx: int) -> int:
-    """Prefix maximum over ``[0, idx]`` (0 when ``idx < 0`` or unset)."""
-    res = 0
-    i = idx + 1
-    while i > 0:
-        v = tree[i]
-        if v > res:
-            res = v
-        i -= i & -i
-    return res
 
 
 def _random_variants(model: StructureModel, rng, first_bp: int, last_bp: int):
@@ -438,19 +474,19 @@ def _random_variants(model: StructureModel, rng, first_bp: int, last_bp: int):
     mb = length / 1e6
     bound_hi = last_bp + 1
     # Draw every candidate first in the exact fixed RNG order (draws never depend on acceptance),
-    # then filter via coordinate-compressed prefix-max Fenwick trees in O(V log V).
+    # then filter via the fixed-width coordinate index in O(V) work and space.
     order_cands: list[tuple[int, int, int, int]] = []
     del_cands: list[tuple[int, int]] = []
     dup_cands: list[tuple[int, int, int]] = []
     for _ in range(int(rng.poisson(model.inversion_rate))):
         span = int(round(length * rng.uniform(model.inversion_span_lo, model.inversion_span_hi)))
-        start = first_bp + int(rng.integers(0, max(1, length - span)))
+        start = first_bp + int(rng.integers(0, max(1, length - span + 1)))
         end = start + span
         if first_bp <= start < end <= bound_hi:
             order_cands.append((INVERSION, start, end, 0))
     for _ in range(int(rng.poisson(model.misorder_rate_per_mb * mb))):
         size = max(1, int(math.ceil(rng.exponential(model.misorder_mean_bp))))
-        start = first_bp + int(rng.integers(0, max(1, length - size)))
+        start = first_bp + int(rng.integers(0, max(1, length - size + 1)))
         kind = (REVERSED, MOVED, UNLINKED)[int(rng.integers(0, 3))]
         target = first_bp + int(rng.integers(0, length))
         end = start + size
@@ -458,19 +494,19 @@ def _random_variants(model: StructureModel, rng, first_bp: int, last_bp: int):
             order_cands.append((kind, start, end, target if kind == MOVED else 0))
     for _ in range(int(rng.poisson(model.small_inversion_rate_per_mb * mb))):
         size = max(1, int(math.ceil(rng.exponential(model.small_inversion_mean_bp))))
-        start = first_bp + int(rng.integers(0, max(1, length - size)))
+        start = first_bp + int(rng.integers(0, max(1, length - size + 1)))
         end = start + size
         if first_bp <= start < end <= bound_hi:
             order_cands.append((INVERSION, start, end, 0))
     for _ in range(int(rng.poisson(model.deletion_rate_per_mb * mb))):
         size = max(1, int(math.ceil(rng.exponential(model.deletion_mean_bp))))
-        start = first_bp + int(rng.integers(0, max(1, length - size)))
+        start = first_bp + int(rng.integers(0, max(1, length - size + 1)))
         end = start + size
         if first_bp <= start < end <= bound_hi:
             del_cands.append((start, end))
     for _ in range(int(rng.poisson(model.duplication_rate_per_mb * mb))):
         size = max(1, int(math.ceil(rng.exponential(model.duplication_mean_bp))))
-        start = first_bp + int(rng.integers(0, max(1, length - size)))
+        start = first_bp + int(rng.integers(0, max(1, length - size + 1)))
         dispersed = rng.random() < model.dispersed_fraction
         target = first_bp + int(rng.integers(0, length)) if dispersed else start + size
         end = start + size
@@ -481,91 +517,45 @@ def _random_variants(model: StructureModel, rng, first_bp: int, last_bp: int):
     starts: list[int] = []
     ends: list[int] = []
     targets: list[int] = []
-    order_bps_set: set[int] = set()
-    if order_cands:
-        o_coords_set: set[int] = set()
-        for kind, start, end, target in order_cands:
-            o_coords_set.add(start)
-            o_coords_set.add(end)
-            if kind == MOVED:
-                o_coords_set.add(target)
-        o_rank = {v: i for i, v in enumerate(sorted(o_coords_set))}
-        order_max = [0] * (len(o_rank) + 1)
-        moved_max = [0] * (len(o_rank) + 1)
-        for kind, start, end, target in order_cands:
-            lo = o_rank[start]
-            hi = o_rank[end]
-            # Overlap with any accepted [s, e) holds iff max_{s <= hi - 1} e > lo.
-            if _fenwick_pmax(order_max, hi - 1) > lo:
+    order = _LayoutIndex()
+    order_bps = _LayoutIndex()
+    for kind, start, end, target in order_cands:
+        # Check the open interior for moved targets. Other accepted breakpoints there
+        # already imply overlap. Touching endpoints are permitted.
+        if order.overlaps(start, end) or order_bps.before(end) > start:
+            continue
+        if kind == MOVED:
+            if start <= target <= end or order.overlaps(target, target):
                 continue
-            # Strictly enclosed moved target t (lo < t < hi) holds iff max_{t <= hi - 1} (t + 1) > lo + 1.
-            if _fenwick_pmax(moved_max, hi - 1) > lo + 1:
-                continue
-            if kind == MOVED:
-                if start <= target <= end:
-                    continue
-                t_rank = o_rank[target]
-                if _fenwick_pmax(order_max, t_rank - 1) > t_rank:
-                    continue
-                _fenwick_chmax(moved_max, t_rank, t_rank + 1)
-                order_bps_set.add(target)
-            _fenwick_chmax(order_max, lo, hi)
-            order_bps_set.add(start)
-            order_bps_set.add(end)
-            kinds.append(kind)
-            starts.append(start)
-            ends.append(end)
-            targets.append(target)
-    order_bps = sorted(order_bps_set)
-    if del_cands or dup_cands:
-        c_coords_set: set[int] = set()
-        for start, end in del_cands:
-            c_coords_set.add(start)
-            c_coords_set.add(end)
-        for start, end, _ in dup_cands:
-            c_coords_set.add(start)
-            c_coords_set.add(end)
-        c_rank = {v: i for i, v in enumerate(sorted(c_coords_set))}
-        content_max = [0] * (len(c_rank) + 1)
-        del_pairs: list[tuple[int, int]] = []
-        for start, end in del_cands:
-            if order_bps:
-                bp_idx = bisect_right(order_bps, start)
-                if bp_idx < len(order_bps) and order_bps[bp_idx] < end:
-                    continue
-            lo = c_rank[start]
-            hi = c_rank[end]
-            if _fenwick_pmax(content_max, hi - 1) > lo:
-                continue
-            _fenwick_chmax(content_max, lo, hi)
-            del_pairs.append((start, end))
-            kinds.append(DELETION)
-            starts.append(start)
-            ends.append(end)
-            targets.append(0)
-        del_pairs.sort()
-        del_starts = [s for s, _ in del_pairs]
-        del_ends = [e for _, e in del_pairs]
-        for start, end, target in dup_cands:
-            if start < target < end:
-                continue
-            if order_bps:
-                bp_idx = bisect_right(order_bps, start)
-                if bp_idx < len(order_bps) and order_bps[bp_idx] < end:
-                    continue
-            lo = c_rank[start]
-            hi = c_rank[end]
-            if _fenwick_pmax(content_max, hi - 1) > lo:
-                continue
-            if del_starts:
-                d_idx = bisect_right(del_starts, target) - 1
-                if d_idx >= 0 and target < del_ends[d_idx]:
-                    continue
-            _fenwick_chmax(content_max, lo, hi)
-            kinds.append(DUPLICATION)
-            starts.append(start)
-            ends.append(end)
-            targets.append(target)
+            order_bps.add(target)
+        order.add(start, end)
+        order_bps.add(start)
+        order_bps.add(end)
+        kinds.append(kind)
+        starts.append(start)
+        ends.append(end)
+        targets.append(target)
+    content = _LayoutIndex()
+    deletions = _LayoutIndex()
+    for start, end in del_cands:
+        if order_bps.before(end) > start or content.overlaps(start, end):
+            continue
+        content.add(start, end)
+        deletions.add(start, end)
+        kinds.append(DELETION)
+        starts.append(start)
+        ends.append(end)
+        targets.append(0)
+    for start, end, target in dup_cands:
+        if start < target < end or order_bps.before(end) > start or content.overlaps(start, end):
+            continue
+        if deletions.overlaps(target, target + 1):
+            continue
+        content.add(start, end)
+        kinds.append(DUPLICATION)
+        starts.append(start)
+        ends.append(end)
+        targets.append(target)
     return kinds, starts, ends, targets
 
 
@@ -598,14 +588,15 @@ def _draw_bernoulli_columns(
                 c1 = min(total_cols, c0 + step)
                 out[s, c0:c1] = rng.random(c1 - c0) < probability
         return out
-    order = np.argsort(selected_cols, kind="stable")
+    from ..core.positions import coordinate_order, insertion_indices
+
+    order = coordinate_order(selected_cols)
     sorted_cols = selected_cols[order]
     chunks: list[tuple[int, np.ndarray | None, np.ndarray | None]] = []
     pos = 0
-    for c0 in range(0, total_cols, step):
-        c1 = min(total_cols, c0 + step)
-        width = c1 - c0
-        end = int(np.searchsorted(sorted_cols, c1, side="left"))
+    limits = np.minimum(np.arange(0, total_cols, step) + step, total_cols)
+    for c0, end in zip(range(0, total_cols, step), insertion_indices(sorted_cols, limits), strict=True):
+        width = min(total_cols - c0, step)
         if end > pos:
             chunks.append((width, sorted_cols[pos:end] - c0, order[pos:end]))
             pos = end
@@ -642,7 +633,9 @@ def draw_structure(model: StructureModel, seed: int, contig: str, first_bp: int,
             raise SettingsError(f"{contig}: structural variant carriers exceed the {total_sources} source haplotypes")
     if not explicit:
         kinds, starts, ends, targets = _random_variants(model, rng, first_bp, last_bp)
-    order = np.argsort(np.asarray(starts, np.int64), kind="stable")
+    from ..core.positions import coordinate_order
+
+    order = coordinate_order(np.asarray(starts, np.int64))
     kind = np.asarray(kinds, np.int8)[order] if kinds else np.empty(0, np.int8)
     start = np.asarray(starts, np.int64)[order] if starts else np.empty(0, np.int64)
     end = np.asarray(ends, np.int64)[order] if ends else np.empty(0, np.int64)
@@ -721,14 +714,15 @@ def filter_crossovers(events, structure: ContigStructure, states: NDArray[np.boo
     A crossover at c lies inside [start, end) when start < c < end (c switches positions >= c). Deletions carried by
     either homologue drop every crossover inside; heterokaryotypic inversions drop an odd number of inside crossovers.
     """
+    from ..core.positions import insertion_indices
+
     events = np.asarray(events, dtype=np.float64)
     if not len(events) or not len(structure):
         return events
     keep = np.ones(len(events), dtype=bool)
     del_idx = structure._del_idx
     if len(del_idx):
-        # Deletions are sorted and pairwise disjoint, so one binary search locates the unique enclosing deletion.
-        pos = np.searchsorted(structure._del_starts, events, side="left") - 1
+        pos = insertion_indices(structure._del_starts, events) - 1
         in_del = (pos >= 0) & (events < structure._del_ends[np.maximum(pos, 0)])
         if in_del.any():
             v = del_idx[pos[in_del]]
@@ -736,18 +730,17 @@ def filter_crossovers(events, structure: ContigStructure, states: NDArray[np.boo
             keep[np.flatnonzero(in_del)[carried]] = False
     inv_idx = structure._inv_idx
     if len(inv_idx) and keep.any():
-        # Inversions are sorted and pairwise disjoint; locate each kept event's unique enclosing inversion in O(log V).
         kept_pos = np.flatnonzero(keep)
         kept_ev = events[kept_pos]
-        pos = np.searchsorted(structure._inv_starts, kept_ev, side="left") - 1
+        pos = insertion_indices(structure._inv_starts, kept_ev) - 1
         in_inv = (pos >= 0) & (kept_ev < structure._inv_ends[np.maximum(pos, 0)])
         if in_inv.any():
             hit_i = pos[in_inv]
             hit_v = inv_idx[hit_i]
             het = states[0, hit_v] != states[1, hit_v]
             if het.any():
-                _, inv_map, counts = np.unique(hit_i[het], return_inverse=True, return_counts=True)
-                odd = (counts & 1)[inv_map].astype(bool)
+                counts = np.bincount(hit_i[het])
+                odd = (counts[hit_i[het]] & 1).astype(bool)
                 if odd.any():
                     keep[kept_pos[np.flatnonzero(in_inv)[np.flatnonzero(het)[odd]]]] = False
     return events[keep]
@@ -774,9 +767,13 @@ def _blocks(structure: ContigStructure, states: NDArray[np.bool_]):
     parts = [np.array([-np.inf], dtype=np.float64), ord_starts, ord_ends]
     if moved_mask.any():
         parts.append(structure.target[ord_idx[moved_mask]].astype(np.float64))
-    lo = np.unique(np.concatenate(parts))
-    ord_a = np.searchsorted(lo, ord_starts, side="left")
-    ord_b = np.searchsorted(lo, ord_ends, side="left")
+    from ..core.positions import coordinate_order, insertion_indices
+
+    lo = np.concatenate(parts)
+    lo = lo[coordinate_order(lo)]
+    lo = lo[np.r_[True, lo[1:] != lo[:-1]]]
+    ord_a = insertion_indices(lo, ord_starts)
+    ord_b = insertion_indices(lo, ord_ends)
     component = np.zeros(len(lo), np.int64)
     reverse = np.zeros(len(lo), bool)
     anchor = lo.copy()
@@ -793,7 +790,8 @@ def _blocks(structure: ContigStructure, states: NDArray[np.bool_]):
             unlinked += 1
             component[a:b] = unlinked
     rank = np.empty(len(lo), np.int64)
-    order = np.lexsort((lo, anchor, component))
+    order = coordinate_order(anchor)  # stable, with lo already sorted
+    order = order[coordinate_order(component[order])]
     sorted_c = component[order]
     changes = np.flatnonzero(sorted_c[1:] != sorted_c[:-1]) + 1
     starts_c = np.r_[0, changes]
@@ -806,32 +804,31 @@ def _owners(points, cuts, layout, first, coins):
     """Homologue (0/1) of each reference point: the component's starting homologue plus the number of crossover cuts
     physically before the point, mod 2. Within a forward block a cut at c precedes points >= c; within a reversed block
     it precedes points < c (the chromosome is traversed backwards there)."""
+    from ..core.positions import coordinate_order, insertion_indices
+
     lo, component, rank, reverse = layout
     points = np.asarray(points, np.float64)
     cuts = np.asarray(cuts, np.float64)
-    bp = np.searchsorted(lo, points, side="right") - 1
+    if np.any(cuts[1:] < cuts[:-1]):
+        cuts = cuts[coordinate_order(cuts)]
+    bp = insertion_indices(lo, points, right=True) - 1
     comp_p = component[bp]
     start = np.where(comp_p == 0, first, np.asarray(coins, np.int64)[np.maximum(comp_p - 1, 0)]
                      if len(coins) else first)
     if not len(cuts) or not len(points):
         return start % 2
-    bc = np.searchsorted(lo, cuts, side="right") - 1
-    off_p = np.where(reverse[bp], -points, points)
-    off_c = np.where(reverse[bc], -cuts, cuts)
-    tie_c = np.where(reverse[bc], 2, 0)
-    key_dtype = np.dtype([("c", np.int64), ("r", np.int64), ("o", np.float64), ("t", np.int8)])
-    cut_keys = np.empty(len(cuts), dtype=key_dtype)
-    cut_keys["c"] = component[bc]
-    cut_keys["r"] = rank[bc]
-    cut_keys["o"] = off_c
-    cut_keys["t"] = tie_c
-    cut_keys.sort()
-    pt_keys = np.empty(len(points), dtype=key_dtype)
-    pt_keys["c"] = comp_p
-    pt_keys["r"] = rank[bp]
-    pt_keys["o"] = off_p
-    pt_keys["t"] = 1
-    before_count = np.searchsorted(cut_keys, pt_keys, side="left") - np.searchsorted(cut_keys["c"], comp_p, side="left")
+    # Count whole preceding blocks in physical order and the partial block in
+    # reference order. Reversal uses strictly greater cuts, including duplicate parity.
+    edges = insertion_indices(cuts, lo)
+    counts = np.diff(edges, append=len(cuts))
+    component_starts = np.r_[0, np.cumsum(np.bincount(component))[:-1]]
+    physical = component_starts[component] + rank
+    physical_counts = np.empty_like(counts)
+    physical_counts[physical] = counts
+    prefix = np.r_[0, np.cumsum(physical_counts)]
+    preceding = prefix[physical] - prefix[component_starts[component]]
+    within = insertion_indices(cuts, points, right=True) - edges[bp]
+    before_count = preceding[bp] + np.where(reverse[bp], counts[bp] - within, within)
     return (start + before_count) % 2
 
 
@@ -839,6 +836,8 @@ def structured_transmit(parent, first: int, crossovers, new_flips, positions, st
     """transmit() under structure: returns (Mosaic, kept crossovers float64, reference-axis switches float64).
 
     ``crossovers``: the released draw (bp, sorted); ``coins``: one starting homologue per unlinked variant."""
+    from ..core.positions import insertion_indices, merge_unique
+
     states = np.stack([homologue_carriers(parent[0], structure), homologue_carriers(parent[1], structure)])
     kept = filter_crossovers(crossovers, structure, states)
     layout = _blocks(structure, states)
@@ -851,7 +850,7 @@ def structured_transmit(parent, first: int, crossovers, new_flips, positions, st
     interior = layout[0][(layout[0] > extent_start) & np.isfinite(layout[0])]
     if extent_end is not None:
         interior = interior[interior <= extent_end]
-    boundaries = np.unique(np.concatenate((parent[0].starts, parent[1].starts, kept, interior)))
+    boundaries = merge_unique(merge_unique(parent[0].starts, parent[1].starts), merge_unique(kept, interior))
     boundaries = boundaries[boundaries >= extent_start]
     if extent_end is not None:
         boundaries = boundaries[boundaries <= extent_end]
@@ -861,7 +860,7 @@ def structured_transmit(parent, first: int, crossovers, new_flips, positions, st
     inherited = []
     for h, mosaic in enumerate(parent):
         mask = owner == h
-        index = np.searchsorted(mosaic.starts, boundaries[mask], side="right") - 1
+        index = insertion_indices(mosaic.starts, boundaries[mask], right=True) - 1
         sources[mask], founders[mask] = mosaic.source[index], mosaic.founder[index]
         if len(mosaic.flips):
             if positions is None:
@@ -870,8 +869,7 @@ def structured_transmit(parent, first: int, crossovers, new_flips, positions, st
             inherited.append(mosaic.flips[_owners(marker, kept, layout, first, coins) == h])
     switches = boundaries[1:][owner[1:] != owner[:-1]]
     keep = np.r_[True, (sources[1:] != sources[:-1]) | (founders[1:] != founders[:-1])]
-    flips = np.concatenate(inherited) if inherited else np.empty(0, dtype=np.int64)
-    flips = np.setxor1d(flips, np.asarray(new_flips, dtype=np.int64))
+    flips = inherited_flips(inherited, new_flips)
     return Mosaic(boundaries[keep], sources[keep], founders[keep], flips), kept, switches.astype(np.float64)
 
 
@@ -893,9 +891,9 @@ def paralog_sites(structure: ContigStructure, positions: NDArray[np.int64]):
     sites)."""
     rng = sv_stream("simulation.sv", structure.seed, structure.contig, "paralog")
     offsets, parts = [0], []
-    for v in range(len(structure)):
+    bounds = _marker_bounds(positions, structure.start, structure.end)
+    for v, (lo, hi) in enumerate(zip(*bounds, strict=True)):
         if structure.kind[v] == DUPLICATION:
-            lo, hi = np.searchsorted(positions, [structure.start[v], structure.end[v]])
             flip = rng.random(hi - lo) < structure.paralog_divergence
             parts.append(lo + np.flatnonzero(flip))
         else:
@@ -928,8 +926,10 @@ def copy_alleles(offspring, structure: ContigStructure, positions, panel_alleles
                 raise InputError("a haplotype names a source outside the structure's carrier table")
             anchor_sources[i, h] = sources
             carries[i, h] = structure.carriers[sources, cols]
-    for v in range(len(structure)):
-        lo, hi = np.searchsorted(positions, [structure.start[v], structure.end[v]])
+    bounds = _marker_bounds(positions, structure.start, structure.end)
+    row_of = np.full(n_sources, -1, np.int64)
+    row_of[panel_ids] = np.arange(len(panel_ids))
+    for v, (lo, hi) in enumerate(zip(*bounds, strict=True)):
         if hi <= lo:
             continue
         if structure.kind[v] == DELETION:
@@ -939,14 +939,9 @@ def copy_alleles(offspring, structure: ContigStructure, positions, panel_alleles
             flips[sites[offsets[v]:offsets[v + 1]] - lo] = 1
             for i, h in np.argwhere(carries[:, :, v]).tolist():
                 source = int(anchor_sources[i, h, v])
-                row = int(np.searchsorted(panel_ids, source))
-                if row >= len(panel_ids) or panel_ids[row] != source:
-                    # A source carried only between markers has no panel row: the copy then takes the source the
-                    # homologue carries at the segment's first marker (always a panel row).
-                    source = int(source_at(offspring[i][h], np.array([float(positions[lo])]))[0])
-                    row = int(np.searchsorted(panel_ids, source))
-                    if row >= len(panel_ids) or panel_ids[row] != source:
-                        raise InputError("a duplication's copy names a source absent from the panel")
+                row = row_of[source]
+                if row < 0:
+                    raise InputError("a duplication's anchor names a source absent from the panel")
                 copies[i, h, lo:hi] = panel_alleles[row, lo:hi] ^ flips
     return present, copies
 
@@ -1089,7 +1084,9 @@ class CollapsedParalogs:
     def index(self, positions: NDArray[np.int64]) -> NDArray[np.int64]:
         """int64 [L]: the segment holding each position, -1 outside every segment."""
         positions = np.asarray(positions, dtype=np.int64)
-        j = np.searchsorted(self.start, positions, side="right") - 1
+        from ..core.positions import insertion_indices
+
+        j = insertion_indices(self.start, positions, right=True) - 1
         inside = (j >= 0) & (positions < self.end[np.maximum(j, 0)]) if len(self) else np.zeros(len(positions), bool)
         return np.where(inside, j, -1).astype(np.int64)
 
@@ -1106,7 +1103,9 @@ def draw_collapsed(model: StructureModel, seed: int, contig: str, first_bp: int,
     starts = first_bp + rng.integers(0, extent, size=n)
     lengths = np.maximum(1, np.rint(rng.exponential(model.collapsed_mean_bp, size=n))).astype(np.int64)
     kept, kept_end, last_end = [], [], first_bp
-    for i in np.argsort(starts, kind="stable"):
+    from ..core.positions import coordinate_order
+
+    for i in coordinate_order(starts):
         a, b = int(starts[i]), min(int(starts[i] + lengths[i]), last_bp + 1)
         if a >= last_end and b > a:
             kept.append(int(i))

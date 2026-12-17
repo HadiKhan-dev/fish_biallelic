@@ -166,12 +166,13 @@ class RateParameters:
     """
 
     site_posterior: float = field(default=0.99, metadata={"provenance": (
-        "Minimum leave-pair-out posterior of a family's parental genotype pair for a site to enter a pair's "
-        "inheritance chain (probability); the pair's chain conditions on that pair exactly.")})
+        "Minimum posterior of a parental genotype pair to select a site (probability), omitting the focal "
+        "siblings' direct likelihoods conditional on the fitted family and population, including all-member "
+        "class weights in the two-source model. Emissions average over every parental genotype pair.")})
     segregation_posterior: float = field(default=0.9, metadata={"provenance": (
-        "Minimum posterior of the same unordered parental pair from the other members alone, both slots latent "
-        "(probability); a sequenced slot's confident false heterozygous calls cannot select sites its children do not "
-        "segregate at.")})
+        "Minimum posterior of that unordered parental pair with both slots latent, omitting the same two direct "
+        "likelihoods (probability). This limits reliance on sequenced parents. With two sources, all-member class "
+        "weights can supply support even without other siblings.")})
     minimum_information: int = field(default=2, metadata={"provenance": (
         "Minimum family information, members - 2 + 2 x sequenced slots (count); a family below it cannot determine its "
         "parents' genotypes without the pair.")})
@@ -200,7 +201,7 @@ class RateParameters:
     bootstrap_seed: int = field(default=417, metadata={
         "provenance": "Fixed seed of the bootstrap draws (integer); the interval is reproducible."})
     minimum_interval_units: int = field(default=5, metadata={"provenance": (
-        "Minimum equal-material units (1-Morgan units of the working map's support axis, DESIGN_417 D5) for the "
+        "Minimum equal-material units (1-Morgan units at the estimated rate over included physical spans) for the "
         "two-level bootstrap (families, then each drawn family's units), else minimum families for a family bootstrap "
         "(count); a bootstrap over fewer units is degenerate and the estimate falls back. Units replace 4.18.1's "
         "chromosomes (owner, 13 Nov 2026: the amount of material decides, never a count of chromosomes); five units "

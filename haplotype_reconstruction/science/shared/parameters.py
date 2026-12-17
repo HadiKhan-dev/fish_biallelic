@@ -151,11 +151,11 @@ CALIBRATION_TERM_EDGES = np.concatenate([[-np.inf], np.arange(-15.0, 15.0001, 0.
 CALIBRATION_LOGIT_MAX = 30.0
 # Numerical likelihood floor (probability) before taking logarithms in panel calibration.
 CALIBRATION_LIKELIHOOD_FLOOR = 1e-300
-# Initial failed-site share s for the two-class EM fit (fraction; the fixed point does not depend on it).
+# Conventional failed-site share s for a completely flat, nonempty likelihood (fraction).
 CALIBRATION_FAILURE_START = 1e-3
-# Maximum EM iterations for the failed-site share fit (iterations).
-CALIBRATION_FAILURE_ITERATIONS = 500
-# Absolute EM convergence tolerance on the failed-site share s (fraction).
+# A half-unit bracket needs at most 46 halvings at this tolerance, with extra steps for binary64.
+CALIBRATION_FAILURE_ITERATIONS = 52
+# Absolute bracket width on the failed-site share s (fraction).
 CALIBRATION_FAILURE_TOLERANCE = 1e-14
 # Lower and upper bounds on the failed-site minority share s (fraction; lower bound keeps log s finite).
 CALIBRATION_FAILURE_BOUNDS = (1e-12, 0.5)

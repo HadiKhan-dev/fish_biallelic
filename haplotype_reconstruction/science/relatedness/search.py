@@ -13,6 +13,7 @@ import numpy as np
 from numba.typed import List
 
 from ...core.concurrency import ThreadSource, thread_count
+from ...core.kernels import kernel
 from .class_kernels import FAMILY_FAMILY
 from .family_kernels import (
     family_loglik_parallel,
@@ -482,104 +483,172 @@ def _band_suffix_best(root: _BandNode | None, bound: float) -> _BandNode | None:
     return best
 
 
-def _agglomerate_loop(part: _Partition, gain: _PairGains, update_merged) -> None:
-    """Shared greedy merge loop over packed upper-triangle ``gain`` using a lazy max-heap plus an AVL suffix tree
-    over pulled pairs (each active pair is moved from ``rest_heap`` into the tree at most once; exact, O(N^2 log N)
-    time and O(N^2) RAM even when merge gains oscillate)."""
-    N = part.N
-    tol = part.parameters.gain_tolerance
-    pos = np.flatnonzero(gain.values > tol)
-    if not len(pos):
-        return
-    alive = [False] * N
-    for fi in part.live():
-        alive[int(fi)] = True
-    ver = [0] * N
-    f_arr = np.searchsorted(gain.offset[1:], pos, side="right")
-    g_arr = f_arr + 1 + pos - gain.offset[f_arr]
-    rest_heap: list[tuple[float, int, int, int, int]] = [
-        (-v, fi, 0, gi, 0)
-        for v, fi, gi in zip(gain.values[pos].tolist(), f_arr.tolist(), g_arr.tolist(), strict=True)
-        if alive[fi] and alive[gi]
-    ]
-    heapq.heapify(rest_heap)
-    key_order = _KeyOrder()
-    fam_tag: list[_KeyTag | None] = [None] * N
-    fam_tag_ver = [-1] * N
+@kernel(overloads="i64*2, i64[2], i64[1]", cache=True, inline="always", nogil=True)
+def _better_pair(i, j, pairs, ranks):
+    """Larger sorted family-key pair, then the first row-major pair for equal keys."""
+    a, b = ranks[pairs[i, 0]], ranks[pairs[i, 1]]
+    c, d = ranks[pairs[j, 0]], ranks[pairs[j, 1]]
+    if max(a, b) != max(c, d):
+        return i if max(a, b) > max(c, d) else j
+    if min(a, b) != min(c, d):
+        return i if min(a, b) > min(c, d) else j
+    return min(i, j)
 
-    def get_tag(fi: int) -> _KeyTag:
-        vf = ver[fi]
-        if fam_tag_ver[fi] != vf:
-            fam_tag[fi] = key_order.tag(part.key(fi))
-            fam_tag_ver[fi] = vf
-        tag = fam_tag[fi]
-        assert tag is not None
-        return tag
 
-    band_root: _BandNode | None = None
-    while True:
-        while band_root is not None:
-            hi_node = _band_max(band_root)
-            if alive[hi_node.f] and alive[hi_node.g] and hi_node.vf == ver[hi_node.f] and hi_node.vg == ver[hi_node.g]:
-                break
-            band_root = _band_delete(band_root, hi_node.key)
-        while rest_heap:
-            _, rf, rvf, rg, rvg = rest_heap[0]
-            if alive[rf] and alive[rg] and rvf == ver[rf] and rvg == ver[rg]:
-                break
-            heapq.heappop(rest_heap)
-        if band_root is None and not rest_heap:
-            break
-        top_band = _band_max(band_root).v if band_root is not None else -np.inf
-        top_rest = -rest_heap[0][0] if rest_heap else -np.inf
-        maximum = top_band if top_band >= top_rest else top_rest
-        if maximum <= tol:
-            break
-        bound = maximum - tol
-        pulled: list[tuple[float, int, int, int, int]] = []
-        while rest_heap and -rest_heap[0][0] >= bound:
-            item = heapq.heappop(rest_heap)
-            _, rf, rvf, rg, rvg = item
-            if alive[rf] and alive[rg] and rvf == ver[rf] and rvg == ver[rg]:
-                pulled.append(item)
-        if band_root is None and len(pulled) == 1:
-            _, f, _, g, _ = pulled[0]
+@kernel(overloads="i64[2], i64[1], i64[2], i64[1], i64[1], i64[1], b", cache=True, nogil=True)
+def _change_offers(tree, state, pairs, ranks, bits, changed, insert):
+    """Insert or remove incident pairs in the compressed radix tree, in dependency order.
+
+    A negative child is the complemented index of a pair. Each fork stores the two
+    children, highest-gain leaf, best-ranked leaf and first differing key bit.
+    State holds the root, next unused fork, free list and current leaf count.
+    """
+    path = np.empty(128, np.int64)
+    for i in changed:
+        if not state[3]:
+            state[0] = ~i
+            state[3] = 1
+            continue
+        node = state[0]
+        depth = 0
+        while node >= 0:
+            path[depth] = node
+            depth += 1
+            split = tree[node, 4]
+            side = (bits[i] >> (split - 64)) & 1 if split >= 64 else (i >> split) & 1
+            node = tree[node, side]
+        if insert:
+            # Descend to one leaf first, then splice just above the differing bit.
+            other = ~node
+            diff = bits[other] ^ bits[i]
+            split = 63
+            if not diff:
+                diff = other ^ i
+                split = -1
+            while diff:
+                diff >>= 1
+                split += 1
+            while depth and tree[path[depth - 1], 4] < split:
+                node = path[depth - 1]
+                depth -= 1
+            fork = state[2]
+            if fork < 0:
+                fork = state[1]
+                state[1] += 1
+            else:
+                state[2] = tree[fork, 0]
+            side = (bits[i] >> (split - 64)) & 1 if split >= 64 else (i >> split) & 1
+            tree[fork, side] = ~i
+            tree[fork, 1 - side] = node
+            tree[fork, 4] = split
+            path[depth] = fork
+            depth += 1
+            state[3] += 1
+            node = ~i
         else:
-            for nv, rf, rvf, rg, rvg in pulled:
-                tf = get_tag(rf)
-                tg = get_tag(rg)
-                rank = (tf, tg, -rf, -rg) if tf.order >= tg.order else (tg, tf, -rf, -rg)
-                band_root = _band_insert(band_root, _BandNode(-nv, rf, rg, rvf, rvg, rank))
-            f = g = -1
-            while band_root is not None:
-                win = _band_suffix_best(band_root, bound)
-                if win is None:
-                    break
-                band_root = _band_delete(band_root, win.key)
-                if alive[win.f] and alive[win.g] and win.vf == ver[win.f] and win.vg == ver[win.g]:
-                    f, g = win.f, win.g
-                    break
-            if f < 0:
-                break
+            state[3] -= 1
+            if not depth:
+                continue
+            depth -= 1
+            fork = path[depth]
+            node = tree[fork, 1] if tree[fork, 0] == ~i else tree[fork, 0]
+            tree[fork, 0] = state[2]
+            state[2] = fork
+        for level in range(depth - 1, -1, -1):
+            fork = path[level]
+            split = tree[fork, 4]
+            side = (bits[i] >> (split - 64)) & 1 if split >= 64 else (i >> split) & 1
+            tree[fork, side] = node
+            left, right = tree[fork, 0], tree[fork, 1]
+            tree[fork, 2] = ~right if right < 0 else tree[right, 2]
+            a = ~left if left < 0 else tree[left, 3]
+            b = ~right if right < 0 else tree[right, 3]
+            tree[fork, 3] = _better_pair(a, b, pairs, ranks)
+            node = fork
+        state[0] = node
+
+
+@kernel(overloads="i64[2], i64[1], i64[2], i64[1], f64[1], f64", cache=True, nogil=True)
+def _winning_offer(tree, state, pairs, ranks, values, tolerance):
+    """Best evidence rank over the inclusive gain suffix, even when its cutoff oscillates."""
+    node = state[0]
+    if node < 0:
+        return ~node
+    best = tree[node, 2]
+    bound = values[best] - tolerance
+    while node >= 0:
+        left, right = tree[node, 0], tree[node, 1]
+        if values[~left if left < 0 else tree[left, 2]] >= bound:
+            other = ~right if right < 0 else tree[right, 3]
+            best = _better_pair(best, other, pairs, ranks)
+            node = left
+        else:
+            node = right
+    return _better_pair(best, ~node, pairs, ranks)
+
+
+def _agglomerate_loop(part: _Partition, gain: _PairGains, update_merged) -> None:
+    """Exact greedy full-sib merges with O(N²) offer work and storage.
+
+    A positive binary64 gain sorts by its bit pattern. Its low word is the
+    unique int64 pair index. Every fork consumes a distinct one of 128 bits.
+    Only edges touching either merged family change, at most 2N per merge.
+    """
+    n = part.N
+    tol = part.parameters.gain_tolerance
+    positive = np.flatnonzero(gain.values > tol)
+    if not len(positive):
+        return
+    live = list(map(int, part.live()))
+    if len(live) < n:
+        alive = np.zeros(n, bool)
+        alive[live] = True
+    pairs = pair_indices(n, 0, len(gain.values))
+    if len(live) < n:
+        positive = positive[alive[pairs[positive]].all(axis=1)]
+    keys = {i: part.key(i) for i in live}
+    order = sorted(set(keys.values()))
+    index = {key: i for i, key in enumerate(order)}
+    ranks = np.zeros(n, dtype=np.int64)
+    for i in live:
+        ranks[i] = index[keys[i]]
+    tree = np.empty((len(gain.values), 5), dtype=np.int64)
+    state = np.array([-1, 0, -1, 0], dtype=np.int64)
+    bits = gain.values.view(np.int64)
+    _change_offers(tree, state, pairs, ranks, bits, positive, True)
+    del positive
+    while state[3]:
+        winner = _winning_offer(tree, state, pairs, ranks, gain.values, tol)
+        f, g = map(int, pairs[winner])
+        others = np.asarray([h for h in live if h != f and h != g], dtype=np.int64)
+        low, high = np.minimum(others, f), np.maximum(others, f)
+        f_edges = gain.offset[low] + high - low - 1
+        small, large = np.minimum(others, g), np.maximum(others, g)
+        g_edges = gain.offset[small] + large - small - 1
+        incident = np.concatenate((f_edges, g_edges, [winner]))
+        removed = incident[gain.values[incident] > tol]
+        _change_offers(tree, state, pairs, ranks, bits, removed, False)
         thread_count(part.threads)
         part.merge(f, g, np.array([-1, -1]))
-        alive[g] = False
-        ver[f] += 1
-        ver[g] += 1
-        gain.row(g)[:] = -np.inf
-        if g > 0:
-            gain.put(np.arange(g, dtype=np.int64), g, -np.inf)
-        others = np.asarray([h for h in part.live() if h != f], dtype=np.int64)
+        gain.values[incident] = -np.inf
         if not len(others):
             break
-        low, high = np.minimum(others, f), np.maximum(others, f)
+        live.remove(g)
+        del keys[g]
+        keys[f] = part.key(f)
+        # Only f moved. Preserve the relative order of all remaining ranks,
+        # including repeated keys. The other live member lists are disjoint.
+        key = keys[f]
+        below = max((int(ranks[h]) for h in others if keys[h] < key), default=-1)
+        equal = next((h for h in others if keys[h] == key), None)
+        if equal is None:
+            ranks[ranks > below] += 1
+            ranks[f] = below + 1
+        else:
+            ranks[f] = ranks[equal]
         update_merged(f, others, low, high)
-        updated = gain.get(low, high)
-        good = np.flatnonzero(updated > tol)
-        if len(good):
-            vf_cur = ver[f]
-            for li, hi_i, v in zip(low[good].tolist(), high[good].tolist(), updated[good].tolist(), strict=True):
-                heapq.heappush(rest_heap, (-v, li, vf_cur if li == f else ver[li], hi_i, vf_cur if hi_i == f else ver[hi_i]))
+        added = f_edges[gain.values[f_edges] > tol]
+        _change_offers(tree, state, pairs, ranks, bits, added, True)
 
 
 def _agglomerate(part: _Partition):
@@ -689,8 +758,8 @@ def _agglomerate_classes(part: _Partition):
         pairs = pair_indices(N, lo, hi)
         gain.values[lo:hi] = part.class_pair_entries(pairs[:, 0], pairs[:, 1])
 
-    def _update_classed(_f, _others, low, high):
-        gain.put(low, high, part.class_pair_entries(low, high))
+    def _update_classed(f, _others, low, high):
+        gain.put(low, high, part.class_pair_entries(low, high, merged=f))
 
     _agglomerate_loop(part, gain, _update_classed)
 

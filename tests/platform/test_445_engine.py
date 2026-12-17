@@ -869,6 +869,7 @@ def test_a04_04_13_worker_group_close_second_sigint_and_nonzero_exit(monkeypatch
     group.shared = {0: {"hr-seg-orphan"}}
     group.traffic = {}
     group.transport = _ArrayTransport()
+    group._prefixes = workers.tempfile.TemporaryDirectory()
 
     with pytest.raises(KeyboardInterrupt, match="second-sigint"):
         group.close(abort=True)
@@ -897,6 +898,7 @@ def test_a04_04_13_worker_group_close_second_sigint_and_nonzero_exit(monkeypatch
     group2.shared = {}
     group2.traffic = {}
     group2.transport = _ArrayTransport()
+    group2._prefixes = workers.tempfile.TemporaryDirectory()
 
     with pytest.raises(RuntimeError, match="worker 602 exited with status 139"):
         group2.close(abort=False)

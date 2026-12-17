@@ -27,6 +27,7 @@ from ...contracts.panels import ComponentPanel, LocalPanel
 from ...contracts.roles import freeze_record_arrays, record_field
 from ...contracts.selection import ContextProposal
 from ...core.kernels import kernel
+from ...core.positions import insertion_indices
 from ...core.ties import census, census_enabled
 from ..assembly.api import (
     INFO_FIELDS,
@@ -248,6 +249,7 @@ def refit_component(
     claim_threads: Callable[[], object] = lambda: None,
     gap_parameters: GapRefitParameters = GapRefitParameters(),
     site_morgans: np.ndarray | None = None,
+    scratch=None,
 ) -> RefitOutputs:
     """(refitted calls, ALT posterior, carrier support, per-bin MAP background-copy counts
     (N, B), site-posterior report, released) of one component's founders ``h`` over its blocks' sites; the refitted
@@ -505,6 +507,7 @@ def refit_component(
             on_cavity_chunk=_on_cavity_chunk if want_chunked else None,
             on_cavity_subbin=_on_cavity_subbin if want_chunked else None,
             stream_budget_bytes=budget_bytes,
+            scratch=scratch,
         )
         unmasked = unmask.unmasked
         carrier_mass = unmask.carrier_mass
@@ -545,6 +548,7 @@ def refit_component(
             on_cavity_subbin=_on_cavity_subbin,
             stream_budget_bytes=budget_bytes,
             count_band_override=BACKGROUND_COUNT_BAND,
+            scratch=scratch,
         )
         unmasked = unmask.unmasked
         assert unmask.slots is not None
@@ -806,13 +810,17 @@ def refit_tasks(
     blocks_sorted = len(first_positions) <= 1 or bool(
         np.all(first_positions[1:] >= first_positions[:-1]) and np.all(last_positions[1:] >= last_positions[:-1])
     )
+    # In the pipeline panels and components are disjoint and ordered. Project the
+    # boundaries once, including any gaps where uninformative blocks were omitted.
+    first_columns = insertion_indices(evidence_positions, first_positions)
+    if blocks_sorted:
+        left = insertion_indices(first_positions, np.asarray([c.positions[0] for c in components]))
+        right = insertion_indices(last_positions, np.asarray([c.positions[-1] for c in components]), right=True)
     tasks, skipped = [], 0
     for index, component in enumerate(components):
         positions = np.asarray(component.positions)
         if blocks_sorted and len(positions) > 0:
-            lo = int(np.searchsorted(first_positions, positions[0], side="left"))
-            hi = int(np.searchsorted(last_positions, positions[-1], side="right"))
-            members = np.arange(lo, hi, dtype=np.intp)
+            members = np.arange(left[index], right[index], dtype=np.intp)
         else:
             members = np.flatnonzero((first_positions >= positions[0]) & (last_positions <= positions[-1]))
         if not len(members):
@@ -844,7 +852,9 @@ def refit_tasks(
         # Mirror-symmetric Morgan gaps between block endpoint midpoints 0.5 * (M[start] + M[stop - 1]).
         intervals_morgans = endpoint_midpoint_intervals(site_morgans, starts, stops)
         rate = float(redraw_rate)
-        columns = np.searchsorted(evidence_positions, positions)
+        columns = np.repeat(first_columns[members] - starts, lengths) + np.arange(len(positions), dtype=np.int64)
+        if np.any(columns >= len(evidence_positions)) or not np.array_equal(evidence_positions[columns], positions):
+            raise ValueError("context block sites are missing from the evidence axis")
         tasks.append(
             ContextRefitTask(
                 index=index,

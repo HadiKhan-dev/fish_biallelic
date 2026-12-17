@@ -83,6 +83,15 @@ __all__ = [
 ]
 
 
+def winning_members(classes, objectives):
+    """Indices still tied before secondary preferences, following the value-first width guard."""
+    members = classes.members(0)
+    if classes.spans[0] > WIDE_CLASS_QUANTA * classes.quantum:
+        best = objectives[classes.winner]
+        return [int(i) for i in members if objectives[i] == best]
+    return members.tolist()
+
+
 def _panel_packed_key(panel: np.ndarray) -> tuple[str, tuple[int, ...], bytes]:
     """Compact exact key of a 2-D integer panel (bit-packed when binary 0/1)."""
     if panel.size == 0 or (int(panel.min()) >= 0 and int(panel.max()) <= 1):
@@ -1732,18 +1741,15 @@ def search_panel(
         # panel) label represents it: this names the same answer independently of noise-scale
         # trial ordering and is not reversed by the tie convention.
         panel_key = trials[winner][0].panel.tobytes()
-        same = [
-            n
-            for n in range(len(trials))
-            if classes.classes[n] == classes.classes[winner] and trials[n][0].panel.tobytes() == panel_key
-        ]
+        leading = winning_members(classes, objectives)
+        same = [n for n in leading if trials[n][0].panel.tobytes() == panel_key]
         if len(same) > 1:
             winner = min(same, key=lambda n: (KIND_ORDER[trials[n][1]], trials[n][3], trials[n][2]))
         # Inside a tie only when the best class holds different founder sets (refits reaching the
         # same canonical panel are one candidate).
         ties.note(
             "ls.winner",
-            inside_tie=len({trials[int(n)][0].panel.tobytes() for n in classes.members(0)}) > 1,
+            inside_tie=len({trials[n][0].panel.tobytes() for n in leading}) > 1,
             wide=classes.wide_classes,
             boundary=len(classes.boundary_gaps),
         )

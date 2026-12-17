@@ -59,7 +59,11 @@ Implementation: [simulation/pedigree.py](../../haplotype_reconstruction/simulati
 
 Parameters by name: `MUTATION_RATE_PER_BP`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(L); O(crossovers); O(generated individuals · L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Sorted parental breakpoints, crossover events and mutation indices are merged directly. Unordered draws
+use stable fixed-width coordinate order. Repeated crossovers toggle by parity, and a new mutation
+cancels an inherited flip at the same marker. For B parental segments, X crossovers, U inherited and
+new flips, and M map knots, transmission and map projection take O(B + X + U + M) time per gamete.
+Projecting the resulting source IDs to all L retained markers takes one additional O(B + X + L) pass.
 
 <a id="ou27"></a>
 ## ou27 Independent-site read sampler
@@ -147,10 +151,12 @@ Implementation: [simulation/reads.py](../../haplotype_reconstruction/simulation/
 
 Parameters by name: `FRAGMENT_QUANTILES`, `MINIMUM_FRAGMENT_BP`, `FRAGMENT_SD_LIMIT`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(N L + candidate fragments + candidate site hits), with per-sample temporary
-storage for candidate fragments/hits. With new effects enabled, the maximum propensity M multiplies
-candidate intensity; extreme site CV or dispersion can increase time/memory substantially. The
-sampler has no truncation cap on these factors. The default path retains its previous costs.
+With W physical start windows, R candidate fragments and H candidate site hits,
+fixed read-length parameters give O(N (L + W) + R + H) work.
+Marker boundaries for the W windows are shared across samples, and consecutive
+batches resume at the last window reached. A separate endpoint index for long windows uses at most
+about one extra byte per marker. Higher site CV or dispersion can increase candidate intensity and
+memory substantially. The sampler places no truncation cap on these factors.
 
 <a id="ou29"></a>
 ## ou29 Truth records: alleles, painting chunks, crossovers, manifest, truth pedigree
@@ -192,7 +198,18 @@ A coalescent source samples two stable source IDs per generation-zero stock indi
 
 The structured SMC′ genealogy is traversed twice with its Generator state restored. The first pass measures branch length separating the carried sources; the second places mutations at the independently selected integer bp sites. An intensity profile multiplies separating length. Count mode chooses the smallest exponential clocks, per-Mb mode uses a finite clock threshold, and supplied positions with zero separating length are recorded as dropped. Flat map intervals receive sites. The reference leaf determines REF coding and is never carried by a cross founder.
 
-Source IDs are stable across contigs. Stored source rows include only IDs carried at retained markers; the row-to-ID mapping accompanies every panel. Stock ages share the source generation-zero clock, an approximation for histories short relative to source coalescence.
+The cascade merges regular cells and boundary cells in physical order. An exact tie of exponential
+clocks goes to the earlier base. If a positive first draw gives too few sites, every fired site
+precedes all remaining clocks. The exponential distribution is memoryless, so a final pass can draw
+fresh residual clocks in chunks and keep only the earliest remaining sites. This changes the sequence
+of random draws in that rare case while preserving the weighted sampling law. A run scan and this
+fallback together take linear work in the physical extent and the number of separating intervals at
+fixed numerical precision. The fallback stores the run ends, one chunk and the current winners.
+
+Source IDs are stable across contigs. The compact panel retains IDs carried at retained markers and
+the source at each inherited duplication anchor. The row-to-ID mapping accompanies every panel.
+Stock ages share the source generation-zero clock, an approximation for histories short relative to
+source coalescence.
 
 Implementation: [stocks.py](../../haplotype_reconstruction/simulation/stocks.py), [source.py](../../haplotype_reconstruction/simulation/source.py), [genealogy.py](../../haplotype_reconstruction/simulation/genealogy.py), [sites.py](../../haplotype_reconstruction/simulation/sites.py).
 
@@ -216,7 +233,7 @@ Implementation: [reads.py](../../haplotype_reconstruction/simulation/reads.py), 
 
 The optional call-set layer (`[simulation.artefacts] enabled = true`, or `preset = "reference_blocks"` for the
 defaults) transforms sampled counts with independent site and sample streams, in model order:
-1. Heterozygous cells receive beta-binomial balance (`balance_dispersion`, the independent-site sampler only, below).
+1. The independent-site sampler draws beta-binomial balance for each heterozygous diploid emitter before mixing.
 2. A share `systematic_sites` of sites are error-prone, each with a per-read rate drawn from Uniform(`systematic_lo`,
    `systematic_hi`) and shared by every sample: at such a site each REF read is read as the ALT base with that rate,
    whatever the cell's genotype (a context error, or low-level mismapping from a similar locus). Every cell keeps its
@@ -232,9 +249,8 @@ defaults) transforms sampled counts with independent site and sample streams, in
 reports the sample reference-homozygous at a variant, and a gVCF-style call set then carries a reference block there.
 No other cell joins a block: a true reference-homozygous cell keeps its own REF and ALT counts, stray ALT reads
 included, whatever their share (there is no minimum ALT fraction for a reference call). Nothing else in the simulator
-sets counts to zero or lowers them because of a cell's genotype or allele fraction, with one redraw: at a true
-heterozygote `balance_dispersion` redraws the ALT/REF split at the cell's own depth (the independent-site sampler's
-overdispersed law; it deletes nothing, is refused with reads, and no realistic preset uses it). Reads lost before
+sets counts to zero or lowers them because of a cell's genotype or allele fraction. The independent-site sampler
+redraws the ALT/REF split at fixed depth within an emitter when `balance_dispersion` is positive. Reads lost before
 counting are physical and act whatever the genotype (whole mates lost at a divergence-dependent rate,
 `reference_bias`; deletions; dropout tracts; depth loss). Truth stores the missed-cell and systematic-site masks before the reads
 completion record.
@@ -245,7 +261,11 @@ of 1 is the 4.15 law). The default 0.02 is the ratio measured in the 52-sample O
 missed against 3.5-4.6% of heterozygotes); at a factor of 1 a missed hom-ALT parent also looks hom-REF and turns
 sites into false must-heterozygous sites.
 
-`balance_dispersion` redraws each heterozygous cell's allele counts on their own. With reads (`read_length_bp` > 0
+The independent-site sampler first splits the library's depth into its own and donor counts. For each source with
+both homologues present and distinct emitting alleles, `balance_dispersion` redraws its counts at its own depth.
+This includes any simulated allele misread on the library's own chromosomes. The `simulation.site_balance` streams
+use the contig's read seed, sample identifier and source role. Extra copies and exogenous reads enter separately.
+Uncalled-base thinning then acts on the mixed counts. With reads (`read_length_bp` > 0
 or `long_read_mean_bp` > 0) it must be 0, and the settings refuse another value: a per-cell redraw makes the reads
 covering the cell report the other homologue's allele there and their own elsewhere, a within-read inconsistency no
 molecule has (the reason the per-hit heterozygote balance was retired, 4.21 D5), and it erases the correlation that
@@ -273,7 +293,7 @@ allele (e `substitution_share` / 3). Three mechanisms act on SNP calls beyond ba
   homopolymer (drawn per site). Reads carrying it suffer an extra indel at the site with probability
   min(1, e (1 - `substitution_share`) `context_factor` s), s a mean-one exponential strength of the site (runs and
   their sequence differ); `context_convert` of those read as the other allele (the aligner places the run boundary
-  on the other base) and the rest give no base. This gives site-specific allele
+  on the other base) and the rest give no base. These outcomes of one indel are mutually exclusive. This gives site-specific allele
   bias shared by every sample.
 - **Reference bias.** A read's base is lost (local clipping or misalignment; a long read is not lost whole for a few
   mismatches, unlike a paired-end mate) with probability
@@ -308,7 +328,10 @@ Implementation: [reads.py](../../haplotype_reconstruction/simulation/reads.py). 
 `LONG_READ_MIN_BP`, `LONG_READ_SIGMA_LIMIT`, `READ_QUALITY_MIN`, `READ_QUALITY_MAX`; settings and units in the
 [settings reference](../reference/settings.md).
 
-Cost and scope: O(N (reads + covered sites)); reads of mean length m cover about m x site density sites each.
+For fixed read-length parameters, the cost is O(N (L + W) + candidate reads + covered sites)
+with W physical start windows. Each molecule endpoint is located inside one bounded bp bucket.
+When chimeras use a depth envelope, placement reuses cumulative weights and a fixed-width index
+across all read batches. The index preserves the exact cumulative probabilities, including flat stretches.
 
 ## Structural rearrangements
 
@@ -327,12 +350,14 @@ Variants are explicit (`variants`, with optional carriers by source haplotype in
 inversions (Poisson `inversion_rate` per contig, span a uniform fraction [`inversion_span_lo`, `inversion_span_hi`] of
 the contig), misordered segments, small inversions, deletions and duplications (Poisson per Mb, exponential lengths);
 a candidate overlapping an accepted one is rejected (order variants never overlap, nor do deletions and
-duplications; a deletion or duplication may lie inside an inversion). Carriers are stable source haplotypes: with a
-coalescent source a variant is a mutation on the source genealogy at its anchor (start; a duplication's target),
-replayed on the same trees as the sites and coded relative to the reference leaf (an inversion the reference carries
-reverses who is inverted; a deletion or duplication the reference carries changes no reference-axis call and has no
-carrier); with a file source each source haplotype carries it with probability `carrier_frequency`. A haplotype
-carries a variant when its source at the anchor does.
+duplications, and a deletion or duplication may lie inside an inversion). Random placement includes the final legal
+start, at which the half-open interval ends one bp beyond the inclusive contig. With a coalescent source the
+simulator replays the site genealogy at the anchor. It codes inversions relative to the reference leaf and draws
+deletions and duplications on branches outside the reference lineage. With a file source each source haplotype
+carries the variant with probability `carrier_frequency`, unless carriers are explicit. A haplotype inherits a
+variant through its source at the anchor. This is the start for a deletion or inversion and the copy target for
+a dispersed duplication. Tandem copies use the last duplicated base. Compaction retains a carried copy's source
+even when the stock segment containing its anchor falls entirely between markers.
 
 Meiosis keeps the released crossover draws and filters and orders them (stocks and cross alike):
 
@@ -355,10 +380,10 @@ Truth (`structure` in the contig truth, absent when off) holds the variants, the
 analysed haplotype, the paralogous sites and, per gamete, the reference-axis switch points (equal to the crossovers
 except around rearrangements). The crossovers in truth are the realised meiotic exchanges. Evaluation scores a
 sample's cells inside a deletion it carries as uncalled and treats founder alleles inside a carried deletion as not
-represented, and adds `called_intervals_at_rearrangement_switch` to the map columns. Read draws for copies and for
-deletions under the independent-site and fragment samplers use stream `simulation.sv.reads` per sample (those
-samplers do not know which homologue a read came from, so each read is assigned at 1/2 and the absent homologue's
-reads removed); the long-read sampler drops an absent homologue's hits directly. Copy reads are independent per site.
+represented, and adds `called_intervals_at_rearrangement_switch` to the map columns. The independent-site sampler
+assigns primary reads to homologues with probability 1/2 at a deletion. Paired-end and long-read samplers drop
+hits on the absent homologue of the actual fragment or read. The per-sample `simulation.sv.reads` stream supplies
+the library's own independent-site deletion draws and extra copy reads. Copy reads are independent per site.
 
 The `cichlid` preset: large inversions on five of 22 chromosomes, each 17-23 Mb and more than half the chromosome,
 polymorphic among lineages and with crossovers suppressed in heterokaryotypes (Blumer et al. 2025, Science 388,
@@ -371,8 +396,12 @@ Implementation: [structure.py](../../haplotype_reconstruction/simulation/structu
 [stocks.py](../../haplotype_reconstruction/simulation/stocks.py). Settings and units are in the
 [settings reference](../reference/settings.md).
 
-Cost and scope: one extra genealogy traversal per contig with a coalescent source; meiosis O(segments x crossovers)
-per gamete; read arrays grow by two int8 and two bool copies of the sample-site axis.
+With V variant candidates, layout filtering takes O(V) work and space. A sparse index of the accepted
+64-bit coordinates uses eight byte levels. Disjoint accepted intervals have increasing ends, so the
+last start before a candidate's end suffices for overlap. A separate breakpoint index rules out
+moved targets inside the candidate. Physical-order prefix counts and within-block cut counts give
+linear work per gamete in V, segments, crossovers and flips. Coalescent sources also replay the
+genealogy at structural anchors. Read arrays grow by two int8 and two bool copies of the sample-site axis.
 
 ### Collapsed paralogs
 
@@ -505,14 +534,15 @@ donor is fixed per library, genome-wide. Two ways to say who and how much:
   individual of an explicit pedigree, for example an outside fish added as an unobserved founder without offspring.
 
 How contamination is drawn:
-- Depth is unchanged: contamination replaces a library's reads. Uniform foreign reads are drawn first, exactly as
+- Contamination replaces a library's primary reads before copy-number effects. Uniform foreign reads are drawn first, exactly as
   the long-read sampler always drew them.
 - Only the donor's two haplotype rows enter a read block.
 - Where the recipient carries a deletion, only its own reads are removed: the paired-end and long-read samplers drop
-  own hits at absent homologues and keep donor hits. The independent-site sampler splits each count into kept own reads and replacement donor reads before the structure, applies the structure (deletion thinning, extra copies) to the own reads only, then adds the donor reads.
+  own hits at absent homologues. All three samplers apply each donor's own deletions to its reads. The
+  independent-site sampler splits each count into kept own and replacement donor reads before structural effects.
 - The recipient's collapsed-paralog copy reads are scaled by (1 - share), and the donor's own collapsed copies add
   reads at the share.
-- Not applied on the donor side: the donor's deletions and its structural duplication copies.
+- Structural duplications also add reads in proportion to each contributing source's share of the library.
 - The truth records each library's realised share and donor (`contamination_share`, `contamination_donor`).
 
 **Sample QC.** Sample QC's contamination test looks for private alleles: a cell counts only when no other library

@@ -19,7 +19,6 @@ from haplotype_reconstruction.evaluation import evaluate as eval_mod
 from haplotype_reconstruction.evaluation.identity import (
     STRATA,
     _component_window_mismatches,
-    _panel_index,
     evaluate_identity_stage,
     prepare_identity_truth,
 )
@@ -423,7 +422,7 @@ def _dense_identity_reference(panels, prepared, flags=None):
     cov_set = np.zeros((founders, windows), dtype=bool)
     sizes = np.zeros(founders + 1, dtype=np.int64)
     for comp, (p_sites, calls) in enumerate(panels):
-        idx = _panel_index(positions, np.asarray(p_sites))
+        idx = np.searchsorted(positions, np.asarray(p_sites))
         occ_w, n_counts, mm = _component_window_mismatches(np.asarray(calls), idx, marker_window[idx], prepared)
         if not len(occ_w) or not len(calls) or not founders:
             continue
@@ -601,25 +600,25 @@ def _ref_random_variants(model: StructureModel, rng, first_bp: int, last_bp: int
 
     for _ in range(int(rng.poisson(model.inversion_rate))):
         span = int(round(length * rng.uniform(model.inversion_span_lo, model.inversion_span_hi)))
-        start = first_bp + int(rng.integers(0, max(1, length - span)))
+        start = first_bp + int(rng.integers(0, max(1, length - span + 1)))
         accept(INVERSION, start, start + span, 0)
     for _ in range(int(rng.poisson(model.misorder_rate_per_mb * mb))):
         size = max(1, int(math.ceil(rng.exponential(model.misorder_mean_bp))))
-        start = first_bp + int(rng.integers(0, max(1, length - size)))
+        start = first_bp + int(rng.integers(0, max(1, length - size + 1)))
         kind = (REVERSED, MOVED, UNLINKED)[int(rng.integers(0, 3))]
         target = first_bp + int(rng.integers(0, length))
         accept(kind, start, start + size, target if kind == MOVED else 0)
     for _ in range(int(rng.poisson(model.small_inversion_rate_per_mb * mb))):
         size = max(1, int(math.ceil(rng.exponential(model.small_inversion_mean_bp))))
-        start = first_bp + int(rng.integers(0, max(1, length - size)))
+        start = first_bp + int(rng.integers(0, max(1, length - size + 1)))
         accept(INVERSION, start, start + size, 0)
     for _ in range(int(rng.poisson(model.deletion_rate_per_mb * mb))):
         size = max(1, int(math.ceil(rng.exponential(model.deletion_mean_bp))))
-        start = first_bp + int(rng.integers(0, max(1, length - size)))
+        start = first_bp + int(rng.integers(0, max(1, length - size + 1)))
         accept(DELETION, start, start + size, 0)
     for _ in range(int(rng.poisson(model.duplication_rate_per_mb * mb))):
         size = max(1, int(math.ceil(rng.exponential(model.duplication_mean_bp))))
-        start = first_bp + int(rng.integers(0, max(1, length - size)))
+        start = first_bp + int(rng.integers(0, max(1, length - size + 1)))
         dispersed = rng.random() < model.dispersed_fraction
         target = first_bp + int(rng.integers(0, length)) if dispersed else start + size
         accept(DUPLICATION, start, start + size, target)

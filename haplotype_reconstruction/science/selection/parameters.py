@@ -18,7 +18,7 @@ from ..shared.copying import COPYING_RATE
 __all__ = [
     "CHAIN_LOW", "CHAIN_HIGH", "PathModelParameters", "PathSearchParameters", "CandidateBankParameters",
     "PathReleaseParameters", "ContextRefitParameters", "SelectionParameters", "FLIP_TIE", "EXACT_FIRST_UPDATE_MAX_K",
-    "FREQ_TAIL_COUNTS_GAIN", "DESCRIPTION_TIE", "DESCRIPTION_MEMO_ENTRIES", "MERGE_EXACT_CODES_PER_ROUND",
+    "DESCRIPTION_TIE", "DESCRIPTION_MEMO_ENTRIES", "MERGE_EXACT_CODES_PER_ROUND",
     "MATCHING_SLACK", "LOG_RATIO_NEAR", "LANE_WIDTH", "LANE_ALIGN", "LANE_MIN_WIDTH", "CHUNK_BLOCKS", "CHUNK_WAVES",
     "CHUNK_FLOOR", "CHUNK_TASKS_PER_CPU", "L2_CHUNK_BLOCKS", "L2_MIN_CHUNK_BLOCKS", "L2_TASKS_PER_CPU",
     "REFIT_BATCH_MAX", "SHARE_REREAD_SECONDS", "SMALL_COHORT_TASKS_PER_CPU", "SMALL_COHORT_CHUNK_BLOCKS",
@@ -229,7 +229,6 @@ CHAIN_LOW = 2.0**-300
 CHAIN_HIGH = 2.0**300
 FLIP_TIE = 2.0**-20 * NOISE_SCALE
 EXACT_FIRST_UPDATE_MAX_K = 16
-FREQ_TAIL_COUNTS_GAIN = 1e-5
 DESCRIPTION_TIE = 1e-9
 DESCRIPTION_MEMO_ENTRIES = 4096
 MERGE_EXACT_CODES_PER_ROUND = 128
@@ -362,9 +361,6 @@ PARAMETER_PROVENANCE = {
     "EXACT_FIRST_UPDATE_MAX_K": (
         "Founder-count threshold 16 for eagerly computing exact conditional statistics on the first frequency update; "
         "controls work only."),
-    "FREQ_TAIL_COUNTS_GAIN": (
-        "Execution-only threshold 1e-5 nats for using COUNTS instead of EXACT during stationary frequency-only EM "
-        "tails before re-checking EXACT near convergence."),
     "DESCRIPTION_TIE": "Relative shortest-description preference slack 1e-9, scaled by max(1, absolute code in nats).",
     "DESCRIPTION_MEMO_ENTRIES": (
         "Resource-only limit of 4096 panel descriptions per context; clearing recomputes exact values."),

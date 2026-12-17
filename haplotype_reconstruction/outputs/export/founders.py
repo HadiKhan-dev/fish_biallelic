@@ -27,6 +27,7 @@ import numpy as np
 
 from ...core.errors import InvariantError
 from ...core.files import atomic_path
+from ...core.positions import insertion_indices
 from ...core.release import writer_release
 from ..reports.tables import write_text_table
 from .records import SiteTable
@@ -138,13 +139,17 @@ def founder_values(sites: SiteTable, panels, release_segments=None) -> list[tupl
     calls at its sites, the common allele at sites removed by r5 alone, -1 elsewhere."""
     rows = sites.positions
     blocks = []
+    # Project all ordered release segments in one scan of the evidence positions.
+    all_positions = np.concatenate([p for p, _ in panels]) if panels else np.empty(0, np.int64)
+    projected = insertion_indices(rows, all_positions)
+    cursor = 0
     for component, (positions, calls) in enumerate(panels):
         positions = np.asarray(positions, dtype=np.int64)
         if not len(positions):
             raise InvariantError(f"{sites.contig}: component {component} has no panel sites")
-        lo = int(np.searchsorted(rows, positions[0], side="left"))
-        hi = int(np.searchsorted(rows, positions[-1], side="right"))
-        columns = np.searchsorted(rows, positions)
+        columns = projected[cursor:cursor + len(positions)]
+        cursor += len(positions)
+        lo, hi = int(columns[0]), int(columns[-1]) + 1
         if (
             np.any(columns >= len(rows))
             or not np.array_equal(rows[np.minimum(columns, len(rows) - 1)], positions)
@@ -355,6 +360,30 @@ def write_founder_vcf(
 
     contig = sites.contig
     panels = [(np.asarray(positions, dtype=np.int64), np.asarray(calls, dtype=np.int8)) for positions, calls in panels]
+    col_offsets: list[int] = []
+    total_cols = 0
+    for _, calls in panels:
+        col_offsets.append(total_cols)
+        total_cols += len(calls)
+    n_rows = len(sites.positions)
+    total_cells = n_rows * total_cols
+    if max_cells is not None and total_cells > max_cells:
+        raise ValueError(
+            f"{contig}: wide founder {file_format.upper()} matrix has {total_cells:,} cells "
+            f"({n_rows:,} sites x {total_cols:,} columns across {len(panels):,} release segments), "
+            f"exceeding max_cells={max_cells:,}; export product 'tracks' for O(L * K) long-format output"
+        )
+    if warn_cells is not None and total_cells >= warn_cells:
+        _LOG.warning(
+            "%s: writing wide founder %s matrix of %s cells (%s sites x %s columns across %s release segments); "
+            "use --products samples tracks for segment-local calls in O(L * K) cells without r5-only fills",
+            contig,
+            file_format.upper(),
+            f"{total_cells:,}",
+            f"{n_rows:,}",
+            f"{total_cols:,}",
+            f"{len(panels):,}",
+        )
     blocks = founder_values(sites, panels, release_segments)
     columns = [vcf_column(component, row) for component, (_, calls) in enumerate(panels) for row in range(len(calls))]
     length = (int(sites.positions[-1]) if len(sites.positions) else 0) if synthetic else sites.contig_length
@@ -408,32 +437,9 @@ def write_founder_vcf(
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO" + ("\tFORMAT\t" + "\t".join(columns) if columns else "") + "\n"
     )
     header = "".join(header_parts)
-    col_offsets: list[int] = []
-    total_cols = 0
-    for _, calls in panels:
-        col_offsets.append(total_cols)
-        total_cols += len(calls)
-    n_rows = len(sites.positions)
-    total_cells = n_rows * total_cols
-    if max_cells is not None and total_cells > max_cells:
-        raise ValueError(
-            f"{contig}: wide founder {file_format.upper()} matrix has {total_cells:,} cells "
-            f"({n_rows:,} sites x {total_cols:,} columns across {len(panels):,} release segments), "
-            f"exceeding max_cells={max_cells:,}; export product 'tracks' for O(L * K) long-format output"
-        )
-    if warn_cells is not None and total_cells >= warn_cells:
-        _LOG.warning(
-            "%s: writing wide founder %s matrix of %s cells (%s sites x %s columns across %s release segments); "
-            "consider product 'tracks' for O(L * K) output on fragmented releases",
-            contig,
-            file_format.upper(),
-            f"{total_cells:,}",
-            f"{n_rows:,}",
-            f"{total_cols:,}",
-            f"{len(panels):,}",
-        )
     # Row ranges with one set of covering components (spans are disjoint in practice; overlaps are handled).
-    boundaries = sorted({0, n_rows, *(lo for lo, _, _ in blocks), *(hi for _, hi, _ in blocks)})
+    bounds = {0, n_rows, *(lo for lo, _, _ in blocks), *(hi for _, hi, _ in blocks)}
+    boundaries = np.sort(np.fromiter(bounds, dtype=np.int64), kind="stable").tolist()
     if file_format == "bcf":
         _write_founder_bcf(path, header, sites, blocks, col_offsets, total_cols, boundaries, threads=threads)
         return

@@ -4,8 +4,8 @@ A component's founder rows are pooled into trajectory classes: rows whose
 inference calls (-1 / 0 / 1) agree at every selected site cannot be told apart
 by any sample and form one class. The HMM state of one homologue (track) is a
 class or BACKGROUND, a haplotype the panel does not represent, whose allele at
-each site is drawn from the Beta(1, 1) posterior mean of the class alleles
-there. A sample's state is an ordered pair of track states.
+each site follows the cohort ALT frequency when supplied and otherwise the
+Beta(1, 1) posterior mean of the class alleles there. A sample's state is an ordered pair of track states.
 
 Selected sites are the component's kept sites where at least one row is called:
 a site without any founder call carries no ancestry evidence (q = 0.5 diagonal
@@ -194,6 +194,28 @@ def _symmetric_bp_split(
     return _split_symmetric_distances(s, e, d_left, d_right, float(dx_span), n_int, float(dx_span))
 
 
+class _MergeStarts:
+    """Dense active edge IDs. A sparse set can scan its whole former table on every merge round."""
+
+    def __init__(self, size):
+        self.slots = [-1] * size
+        self.ids = []
+
+    def add(self, edge):
+        if self.slots[edge] < 0:
+            self.slots[edge] = len(self.ids)
+            self.ids.append(edge)
+
+    def discard(self, edge):
+        slot = self.slots[edge]
+        if slot >= 0:
+            last = self.ids.pop()
+            if slot < len(self.ids):
+                self.ids[slot] = last
+                self.slots[last] = slot
+            self.slots[edge] = -1
+
+
 def _symmetric_coalesce_spans(
     spans: list[tuple[int, int]],
     positions: np.ndarray,
@@ -301,7 +323,7 @@ def _symmetric_coalesce_spans(
     active = [[False] * n_init, [False] * n_init, [False] * n_init]
     lb = [[False] * n_init, [False] * n_init, [False] * n_init]
     is_bad = [[False] * n_init, [False] * n_init]
-    good_starts: list[set[int]] = [set(), set(), set()]
+    good_starts = [_MergeStarts(n_init) for _ in range(3)]
 
     def triad_blocked(u: int, lb_k: list[bool]) -> bool:
         if not lb_k[u]:
@@ -394,17 +416,17 @@ def _symmetric_coalesce_spans(
     propagate(all_nodes, all_nodes)
 
     while True:
-        if good_starts[0]:
+        if good_starts[0].ids:
             layer = 0
-        elif good_starts[1]:
+        elif good_starts[1].ids:
             layer = 1
-        elif good_starts[2]:
+        elif good_starts[2].ids:
             layer = 2
         else:
             break
         lb_k = lb[layer]
         round_merges: list[tuple[int, int]] = []
-        for lo in list(good_starts[layer]):
+        for lo in good_starts[layer].ids:
             # Collect maximal contiguous run of local-best edges and its windows (length = edges + 1).
             nodes = [lo]
             cur = lo

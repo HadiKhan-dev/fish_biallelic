@@ -161,7 +161,7 @@ class SharedStart:
 
 @dataclass(frozen=True)
 class SharedDistance:
-    """Relative parameter distances between successful starts."""
+    """Relative parameter distances with both indices on the original attempted-start axis."""
 
     first: int = record_field("state")
     second: int = record_field("state")
@@ -171,7 +171,10 @@ class SharedDistance:
 
 @dataclass(frozen=True)
 class SharedFitDiagnostics:
-    """All recorded start failures and equivalence decisions; scientific fallback state."""
+    """All indices, including best_successful_start, refer to starts in attempted order.
+
+    successful_start_indices maps the compact stationary_starts axis onto that axis.
+    """
 
     starts: tuple[SharedStart, ...] = record_field("state")
     pairwise_distances: tuple[SharedDistance, ...] = record_field("state")
@@ -222,6 +225,8 @@ class SharedFitDetails:
     )
     shared_fit_warning: str | None = record_field("state", default=None)
     shared_fit_diagnostics: SharedFitDiagnostics | None = record_field("state", default=None)
+    # Exact genotype support during training and prediction. Finite logits initialise interior fits.
+    boundary: str | None = record_field("state", default=None)
 
 
 @dataclass(frozen=True)
@@ -246,7 +251,7 @@ class JointFitDetails:
     hyper_mean: NDArray[np.float64] = record_field("state")
     hyper_variance: NDArray[np.float64] = record_field("state")
     polish_steps: int = record_field("state")
-    polish_converged: bool = record_field("state")
+    polish_converged: bool | None = record_field("state")
     polish_shift: float = record_field("report")
     message: str = record_field("diagnostic")
     iterations: int = record_field("diagnostic")

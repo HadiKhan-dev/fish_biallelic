@@ -40,12 +40,12 @@ _OVERLOADS = overload_table(
             "i32[3], i8[2]:ro, b[2], i64[1]:ro, i64[1]:ro, i64",
         ),
         "_distinguishable": (
-            "i32*3, i64, lit(0)|i64, i8[2], b[2]:?, i64[1], i64[1], i64",
-            "i32*3, i64, lit(0)|i64, i8[2]:ro, b[2]:?, i64[1]:ro, i64[1]:ro, i64",
+            "i32*3, i64, lit(0)|i64, i8[2], b[2]:?, i64[1], i64[1], i64, none|b[1]",
+            "i32*3, i64, lit(0)|i64, i8[2]:ro, b[2]:?, i64[1]:ro, i64[1]:ro, i64, none|b[1]",
         ),
         "switch_interval_masks": (
-            "i32[3], i8[2], b[2]:?, i64[1], i64[1], i64",
-            "i32[3], i8[2]:ro, b[2]:?, i64[1]:ro, i64[1]:ro, i64",
+            "i32[3], i8[2], b[2]:?, i64[1], i64[1], i64, omit(None)|none|b[1]",
+            "i32[3], i8[2]:ro, b[2]:?, i64[1]:ro, i64[1]:ro, i64, omit(None)|none|b[1]",
         ),
         "_bit_count": "i64",
         "combine_candidate_masks": "i64[3], i64[3]",
@@ -190,14 +190,14 @@ def direct_support(paths, named_alleles, informative, bin_starts, bin_stops, bac
 
 @kernel(overloads=_OVERLOADS["_distinguishable"], cache=True, nogil=True)
 def _distinguishable(
-    first, second, partner, sample, bin_index, named_alleles, observed, bin_starts, bin_stops, n_classes
+    first, second, partner, sample, bin_index, named_alleles, observed, bin_starts, bin_stops, n_classes, distinct_bg
 ):
     """True if the pairs (first, partner) and (second, partner) have different genotype laws at a site of the bin
     that the sample observes (read depth > 0), i.e. their emissions can differ there. Discrete: the observed mask and
     the calls, so GL noise cannot move it.
 
-    Different calls (0, 1 or uncalled = -1; BACKGROUND is uncalled everywhere) differ. Equal calls give equal laws,
-    except where both are uncalled and exactly one of the two classes is the partner's own class: two
+    BACKGROUND can have a different ALT frequency from an uncalled named class. Two uncalled
+    states can also differ when exactly one of the two classes is the partner's own class: two
     tracks in one class share one latent allele (no heterozygote), whereas different classes have independent
     latent alleles."""
     first_shared = first == partner and first < n_classes
@@ -209,13 +209,16 @@ def _distinguishable(
         second_call = named_alleles[second, site] if second < n_classes else -1
         if first_call != second_call:
             return True
-        if first_call < 0 and first_shared != second_shared:
-            return True
+        if first_call < 0:
+            if first_shared != second_shared:
+                return True
+            if (first == n_classes) != (second == n_classes) and distinct_bg is not None and distinct_bg[site]:
+                return True
     return False
 
 
 @kernel(overloads=_OVERLOADS["switch_interval_masks"], cache=True, parallel=True, nogil=True)
-def switch_interval_masks(paths, named_alleles, observed, bin_starts, bin_stops, n_classes):
+def switch_interval_masks(paths, named_alleles, observed, bin_starts, bin_stops, n_classes, distinct_bg=None):
     """int64[N, 2, B] candidate states of each track and bin as bit masks.
 
     A track change a -> b of the (gauge-fixed) Viterbi path at the edge after bin e can sit at any
@@ -258,6 +261,7 @@ def switch_interval_masks(paths, named_alleles, observed, bin_starts, bin_stops,
                 bin_starts,
                 bin_stops,
                 n_classes,
+                distinct_bg,
             ):
                 left_edge -= 1
             # Right: bins edge+1 .. right_edge could carry ``before`` (bin next_edge keeps ``after``;
@@ -274,6 +278,7 @@ def switch_interval_masks(paths, named_alleles, observed, bin_starts, bin_stops,
                 bin_starts,
                 bin_stops,
                 n_classes,
+                distinct_bg,
             ):
                 right_edge += 1
             for bin_index in range(left_edge + 1, right_edge + 1):

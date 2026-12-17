@@ -96,8 +96,8 @@ def meiosis_tables(product: Recombination) -> tuple[list, list, list]:
             crossovers.append(
                 {
                     **labels,
-                    "left_bp": int(left),
-                    "right_bp": int(right),
+                    "left_bp": float(left),
+                    "right_bp": float(right),
                     "left_origin_probability": left_support,
                     "right_origin_probability": right_support,
                     "joint_endpoint_probability_lower_bound": max(0.0, left_support + right_support - 1),
@@ -108,7 +108,7 @@ def meiosis_tables(product: Recombination) -> tuple[list, list, list]:
                 }
             )
         for left, right, component in product.edge_callable_spans(edge).tolist():
-            coverage.append({**labels, "left_bp": int(left), "right_bp": int(right), "component_id": int(component)})
+            coverage.append({**labels, "left_bp": float(left), "right_bp": float(right), "component_id": int(component)})
         counts = product.marker_counts[edge]
         meioses.append(
             {
@@ -241,6 +241,7 @@ JUNCTION_COLUMNS = (
     "interpretation",
     "nearest_supplied_breakpoint",
     "breakpoint_distance_bp",
+    "pairing_search",
 )
 """Columns in published order.
 
@@ -265,7 +266,8 @@ JUNCTION_COLUMNS = (
     paired_locus: paired locus (1).
     paired_odd_meioses: paired odd meioses (1).
     pairing_log_lr: pairing log lr (nats).
-    pairing_tests: pairing tests (1).
+    pairing_tests: all possible locus pairs used for the multiplicity correction (1).
+    pairing_search: full, capped, omitted or inactive for this locus (text).
     junction_log_lr: junction log lr (nats).
     flagged: flagged (1).
     interpretation: interpretation (1).
@@ -375,8 +377,8 @@ JUNCTION_MEMBER_COLUMNS = ("contig", "locus", "column", "item", "value")
     contig: contig identifier (text).
     locus: parent junction locus key (text).
     column: parents or children, the original junction-table column (text).
-    item: zero-based semicolon-delimited item position (1).
-    value: original parent k/n entry or child identifier; join with semicolons to recover the cell (text).
+    item: zero-based position in the recorded member sequence (1).
+    value: original parent k/n entry or child identifier, including any literal semicolon (text).
 """
 
 
@@ -386,7 +388,7 @@ def junction_tables(loci):
     for locus in loci:
         row = record_mapping(locus)
         for column in ("parents", "children"):
-            values = row[column].split(";") if row[column] else []
+            values = row[column]
             row[column] = len(values)
             members.extend(
                 dict(contig=row["contig"], locus=row["locus"], column=column, item=i, value=value)

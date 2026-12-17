@@ -561,7 +561,7 @@ class LabelContinuity:
     movable_rows: singleton anchored classes (only these exchange labels);
     switch_unit_nats: median cost of one track change over the bin edges;
     switches_before / switches_after: painted switch totals of the eligible
-        samples before and after (after = before unless accepted);
+        samples before and after (after = before unless accepted, absent for a read-state search without trials);
     candidate_checks: candidates re-decoded during the search;
     moves: accepted moves in search order (also when the final check rejects them);
     row_maps: int64[A, K] applied relabelling (span a, new row k carries old

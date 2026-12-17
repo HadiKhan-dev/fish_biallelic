@@ -185,7 +185,9 @@ def read(source, x):
     if len(bounds) == len(offsets):
         return data[x], counts[x] if lex else counts[0]
     y = len(offsets) - 1 - x if reverse else x
-    t = min(len(bounds) - 2, np.searchsorted(bounds, y, side="right") - 1)
+    # boundaries() starts at zero with regular spacing until the short tail.
+    # The inclusive terminal endpoint belongs to the last segment.
+    t = min(len(bounds) - 2, y // bounds[1])
     a, c = bounds[t], bounds[t + 1]
     if not reverse and y == a:
         return data[t], counts[t] if lex else counts[0]

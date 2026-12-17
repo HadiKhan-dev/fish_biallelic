@@ -622,8 +622,8 @@ else:
 """
 
 
-def test_a02_10_zero_fsync_duplicates_and_multiprocess_group_commit(tmp_path, monkeypatch):
-    # 1. Fresh-process duplicate publish() and bind_layout() execute 0 fsyncs under flock.
+def test_a02_10_recovered_duplicates_and_multiprocess_group_commit(tmp_path, monkeypatch):
+    # 1. A fresh process has no proof of durability. Sync once, then reuse that proof.
     p = tmp_path / "dup.ckpt"
     f = container.CheckpointFile(p, kind="contig", name="c1")
     protocol.publish(f, "k1", "a" * 64, {"v": 1})
@@ -634,14 +634,18 @@ def test_a02_10_zero_fsync_duplicates_and_multiprocess_group_commit(tmp_path, mo
     monkeypatch.setattr(container, "_fsync", lambda fd: (fsync_calls.append(fd), real_fsync(fd))[1])
 
     protocol.publish(f, "k1", "a" * 64, {"v": 1})
-    assert len(fsync_calls) == 0
+    assert len(fsync_calls) == 1
+    protocol.publish(f, "k1", "a" * 64, {"v": 1})
+    assert len(fsync_calls) == 1
 
     st = store_mod.CheckpointStore(tmp_path / "st_bind")
     st.bind_layout()
     container.forget_index(st.run.path)
     fsync_calls.clear()
     st.bind_layout()
-    assert len(fsync_calls) == 0
+    assert len(fsync_calls) == 1
+    st.bind_layout()
+    assert len(fsync_calls) == 1
     monkeypatch.undo()
 
     # 2. Multi-process concurrent publish exercises group commit with conflicts, duplicates, and zero leftovers.

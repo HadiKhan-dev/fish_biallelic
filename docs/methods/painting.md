@@ -144,7 +144,7 @@ Cost and scope: O(n B). These terms describe the unit’s work/storage dimension
 <a id="pr11"></a>
 ## pr11 Switch intervals, combined candidate masks of both conventions, canonical track order
 
-Combine candidate masks from both traceback conventions, identify switch intervals, and assign a canonical track order from unordered masks. The smaller mask supplies the declared gauge representative. Interval ambiguity is preserved, not converted to a confident single-row track.
+Combine candidate masks from both traceback conventions, identify switch intervals, and assign a canonical track order from unordered masks. At observed sites a missing named allele uses the panel frequency and BACKGROUND uses the cohort frequency when supplied. Treat these laws as distinct when they differ by more than the informative precision floor. A pair sharing a missing named allele is also distinct from independent draws. The smaller mask supplies the declared gauge representative. Interval ambiguity is preserved, not converted to a confident single-row track.
 
 Implementation: [science/painting/fidelity.py](../../haplotype_reconstruction/science/painting/fidelity.py).
 
@@ -224,7 +224,7 @@ Cost and scope: O(N B S^2); O(links N (S^2 log S + C^2 S)); O(links N S^3). Thes
 <a id="pr17"></a>
 ## pr17 Label continuity decision: ranking in tie classes, leftmost placement, painted-switch acceptance, competing repairs, iteration
 
-Admit candidates meeting the named switch-gain gate, rank gain tie classes, and move equivalent repairs to their leftmost placement. Test actual painted switch gains and the loser/winner criterion before acceptance. Group the ranked tie peers once per iteration without changing their order or ambiguity rule. Ranked candidates and tie peers share `label_continuity_check_budget` charged checks per iteration. Capability-changing peers are rejected without a decode or charge, even when that budget is spent; cached verdicts also need no charge. An acceptable peer makes its class ambiguous. If a distinct, unchecked, capability-preserving peer remains when the budget is spent, withhold the undecidable repair, end the search, flag `check_budget_reached` (ContinuityBudgetReached in the painting model table), and record `painting.relabel_class_budget`. This conservative outcome can withhold a correct repair whose class needs more checks than the budget. Recompute scores and candidate checks after each accepted repair until none qualifies or `label_continuity_max_moves` (default 256) repairs have been accepted. At the move cap, one screen pass checks whether any candidate still reaches the label-level screen threshold (`label_continuity_minimum_switch_gain` units); if so, the search records `painting.relabel_move_budget` without setting `check_budget_reached` (this is the screen-level check rather than full-model acceptance, so remaining screened candidates can still fail capability or loser-ratio checks) and stops. The 4.44 `N-paint` audit across 17 saved runs, TroMau, and synthetic truth stress tests confirmed zero budget hits (`max_checks = 11 << 64`), 3/3 planted exchanges recovered in 3 checks at `K = 30`, zero false positives on 15–65% shared recombinant lineages, retention of the TroMau `chr7` repair (`gain = 2.26`), and 1/20 crossover tolerance at `label_continuity_maximum_loser_ratio = 0.1`.
+Admit candidates meeting the named switch-gain gate, rank gain tie classes, and move equivalent repairs to their leftmost placement. The score screen uses scalar part emissions. Test actual painted switch gains and the loser/winner criterion before acceptance. For a read-state fit, rebuild the candidate's whole-bin read operators and decode both traceback conventions at the original copying fit. Read-state trial checks are lazy. If no trial needs checking, there is no measured before/after switch count. Refit the copying model after accepting the final repaired panel. Group the ranked tie peers once per iteration without changing their order or ambiguity rule. Ranked candidates and tie peers share `label_continuity_check_budget` charged checks per iteration. Capability-changing peers are rejected without a decode or charge, even when that budget is spent; cached verdicts also need no charge. An acceptable peer makes its class ambiguous. If a distinct, unchecked, capability-preserving peer remains when the budget is spent, withhold the undecidable repair, end the search, flag `check_budget_reached` (ContinuityBudgetReached in the painting model table), and record `painting.relabel_class_budget`. This conservative outcome can withhold a correct repair whose class needs more checks than the budget. Recompute scores and candidate checks after each accepted repair until none qualifies or `label_continuity_max_moves` (default 256) repairs have been accepted. At the move cap, one screen pass checks whether any candidate still reaches the label-level screen threshold (`label_continuity_minimum_switch_gain` units); if so, the search records `painting.relabel_move_budget` without setting `check_budget_reached` (this is the screen-level check rather than full-model acceptance, so remaining screened candidates can still fail capability or loser-ratio checks) and stops. The 4.44 `N-paint` audit across 17 saved runs, TroMau, and synthetic truth stress tests confirmed zero budget hits (`max_checks = 11 << 64`), 3/3 planted exchanges recovered in 3 checks at `K = 30`, zero false positives on 15–65% shared recombinant lineages, retention of the TroMau `chr7` repair (`gain = 2.26`), and 1/20 crossover tolerance at `label_continuity_maximum_loser_ratio = 0.1`.
 
 Implementation: [science/painting/label_continuity.py](../../haplotype_reconstruction/science/painting/label_continuity.py), [core/ties.py](../../haplotype_reconstruction/core/ties.py).
 
@@ -516,9 +516,10 @@ default 0.001. It is not estimated. Zero, or any value below 0.0001, removes the
 shares up to 0.0025
 (see the limitations below).
 
-**Model.** A foreign read is unlabelled, and the foreign class $f$ represents Poisson occupancy (at least one foreign
-read at the site). Its allele at a site is ALT with the cohort ALT frequency (the BACKGROUND allele), drawn
-independently at every site. Each foreign read persists from site to site with the library's read survival $\phi$, and
+**Model.** The foreign class $f$ represents Poisson occupancy (at least one foreign read at the site).
+For a newly arriving foreign read, assign probability `FOREIGN_BACKGROUND_PRIOR` to BACKGROUND, whose
+alleles follow the cohort frequency, and split the rest equally over named labels. A surviving read
+retains its donor identity in the fixed-pair calculation below. Survival follows the library's read survival $\phi$, and
 new foreign reads arrive as $\mathrm{Poisson}(m(1-\phi))$, where the Poisson mean foreign depth is
 $m=2\,\mathrm{share}\,\mathrm{covering}$ (covering per homologue). Writing $p_0=\exp(-m)$, $p_1=1-p_0$,
 $q=\exp[-m(1-\phi)]$ (the probability that no foreign read arrives), $p_{01}=1-q$, and the reversible exit probability
@@ -536,20 +537,14 @@ at every survival $\phi$ and foreign depth $m$.
 
 The genotype likelihood anchors the class's site factor. The factor is the count ratio of replacing one of the
 sample's own bases by an independent donor base, averaged over which read is replaced and over the library's loss
-probability. With $p$ the cohort ALT frequency it is $p\,r_{\mathrm{ALT}}+(1-p)\,r_{\mathrm{REF}}$, the ratios of an
+probability. With $p$ the conditional donor ALT frequency the homozygous replacement ratio is $p\,r_{\mathrm{ALT}}+(1-p)\,r_{\mathrm{REF}}$, the ratios of an
 ALT and a REF donor base. The observation misread probability acts on every molecule before base error, and the
 same raw cohort redraw likelihood enters the numerator and the denominator. A mirror pair swaps the own homologue
 classes and leaves the foreign class in place. Unobserved sites have unit factors.
 
-Heterozygous allele configurations use a donor-neutral factor. This approximation prevents the foreign class from
-substituting for errors in the lumped read-state classes. Without this rule the foreign class stood in for the own
-read state wherever that state is an approximation: the lumped 'balanced' read class redraws its split at every
-site, so a long-read sample with a persistent uneven split (for example two reads on one homologue and six on the
-other across a window) was under-predicted at every heterozygous site, and a foreign read acted as one more
-persistent own read. Its benefit grows with the number of covered heterozygous sites, so it outweighed even a share
-of $10^{-15}$ and results jumped as the share approached zero. A foreign read from a different haplotype still
-carries alleles the sample's genotype lacks wherever the haplotypes differ, so genuine contamination keeps its
-evidence.
+Heterozygous configurations use a one-read shift of the minor-class split, averaging the donor allele
+and the own-read split under separate conditional distributions. A missed allele takes the surviving
+homozygote branch. This factorization approximates their joint posterior.
 
 The libraries that QC A corrected ([Contamination](#contamination)) carry no foreign depth: $m=0$ for them in the
 repaint and in every later consumer of the corrected likelihoods (pedigree preparation and family phase). Their corrected likelihood is already a fitted foreign-read model, with its own
@@ -559,11 +554,13 @@ observed sites. A GL-anchored or unit factor there let the unreachable class dom
 messages on long reads and underflowed the own classes. The correction is site by site, so it does not model a long
 contaminant read that spans many sites.
 
-**Computation.** The foreign class is an ordinary class of the read chain. A bin's read matrix is the ordered
-product of its sites' operators over the own classes and the foreign class, compiled once per label pair with
-distinct alleles in the bin, as at zero share. Copying fits, forward–backward, the path search and family phase
-read the same matrices. Samples deep at every site take the one-class computation and
-use the scalar likelihood.
+**Computation.** For each unordered recipient pair, propagate an untempered donor distribution over the
+component prefix assuming that pair throughout. Compile one scalar foreign factor per site into the
+bin's read matrix. The label chain carries only the total foreign mass across a recipient change.
+Consequently the new pair's factor uses the prefix for that pair, not the actual sequence of earlier
+recipient states. Fixed-pair likelihood checks do not establish exactness for changing recipients.
+The per-site donor loop over K + 1 alternatives for O(K²) pairs costs O(K³), with O(K²) read
+matrices per bin for a fixed number of own classes. Deep samples can bypass the read-state calculation.
 
 The repaint after the founder refit reads the calibration's held-out cohort redraw law, as it does at zero share. From 4.34 the repaint, and nothing before it, reads the likelihoods through the
 [allele-loss channel](observation.md#ob02) at the run's site rates ([refit fr09](refit.md#fr09)): its scalar emissions,
@@ -572,7 +569,7 @@ rate is not identifiable before founders exist).
 4.26 re-fitted that law on the refitted panels when a positive share met changed founder alleles, to keep it
 consistent with its donor label law; with that law gone the re-fit is gone too.
 
-**What the class does.** Known-truth long-read design (30 kb reads, 5× depth, 60 samples, 8 contigs, 41.5 to 41.9
+**Historical comparison (before coherent donor compression).** Known-truth long-read design (30 kb reads, 5× depth, 60 samples, 8 contigs, 41.5 to 41.9
 million called genotypes, 98 true parent edges), at the default share of 0.001. "Per founder" is 4.26's model with
 one foreign state per founder label; its share was estimated, except in the first row, where 0.001 was declared.
 
@@ -588,12 +585,13 @@ edges. Short reads do not need the class: on a paired-end design with 0.3 % fore
 without it and 26,393 with it, with the same 124 parent edges.
 
 **Limitations.**
-- The foreign allele is redrawn at every site. A long foreign read therefore pays the cohort frequency at each site
-  where it disagrees with the sample, where a model that tracked the donor's haplotype would pay once. At 0.1 % and
-  0.25 % this keeps about four fifths of the error reduction of the per-founder model, and one of 49 two-parent
-  children lost its released parents (withheld, not miscalled). In a second simulated cross of the same design the
-  two models released the same edges at both shares (errors 15,526 against 11,281 at 0.1 %, 18,737 against 11,785
-  at 0.25 %).
+- A persistent foreign read spanning a recipient switch can bias switch and genotype support, with possible
+  downstream effects on parentage and phase. In a two-bin stress case, condition on a REF homozygote
+  followed by either homozygote, with switch probability 0.1. Give each bin one REF and one ALT read,
+  base error 0.01, survival one, foreign depth 0.002, opposite homozygous founder labels and BACKGROUND
+  frequency 0.5. Enumerating the persistent donor gives switch probability 0.0365 after averaging over
+  foreign occupancy. The compressed prefix gives 0.1000. This limiting example isolates the approximation
+  and does not measure its frequency. With zero survival this source of dependence vanishes.
 - On clean data the class changed genotype errors by -1.0 % to +4.1 % against a run without it across six designs,
   with identical pedigrees.
 - The share is declared. A share far below the truth leaves foreign reads to the own classes. Above about 0.25 %
@@ -665,7 +663,7 @@ foreign laws give q:
 **Painted genotype law** (4.36). The painted genotype is read from the label pair posterior, not from the released
 classes: at each site, law(g) is the mass of the painting's top faithful pairs (`pair_states` / `pair_masses`) whose
 two states are classes called at the site with ALT dosage g. Pairs naming BACKGROUND or a class uncalled at the site,
-and the remainder 1 - sum(top masses) (other pairs and every panel-error state), name no genotype: the site enters with
+and the remainder 1 - sum(top masses) (other pairs and every panel-error state), name no genotype. A sample without informative observations in that component has zero named mass even when its stored posterior includes named pairs. The site enters with
 weight W = sum_g law(g) <= 1 (it abstains in proportion to the unnamed mass, never renormalised into a call). The
 pair masses are stored in float32, so the law is resolved only to that precision: an entry that leaves W unchanged
 (W + entry rounds to W) names nothing (on known-truth runs nearly every site carried such entries, near 1e-10). A site's

@@ -746,7 +746,7 @@ def test_b032_race_scaling_and_k30_deletions_never_truncated(monkeypatch):
         sols.append(SimpleNamespace(key=key))
         fams.append((key,))
 
-    monkeypatch.setattr(bank, "fit_panels", lambda _ws, _st, _it, with_families=True: (sols, [], fams))
+    monkeypatch.setattr(bank, "fit_panels", lambda _ws, _st, _it, with_families=True, omissions=None: (sols, [], fams))
     raced = bank._race(
         ws,
         starts,
@@ -774,7 +774,7 @@ def test_b032_race_keeps_one_ulp_tie_at_cut_whole_and_guards_wide_class(monkeypa
     score_map = {st.astype(np.int8).tobytes(): sc for st, sc in zip(starts, scores_list, strict=True)}
     assert len(score_map) == 20
 
-    def fake_fit(_ws, cur_starts, _iters, with_families=True):
+    def fake_fit(_ws, cur_starts, _iters, with_families=True, omissions=None):
         sols = [SimpleNamespace(key=st.astype(np.int8).tobytes()) for st in cur_starts]
         return sols, [], [(s.key,) for s in sols]
 

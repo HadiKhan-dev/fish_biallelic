@@ -182,7 +182,7 @@ def _scan_pairs(units, first, second, log_likelihood, share):
 class OutlierEstimate:
     """The two-level estimate and what it rests on."""
 
-    outlier_rate: float  # eps of explained units, at least floor
+    outlier_rate: float  # raw fitted eps of explained units
     unexplained_rate: float  # eps_bad
     unexplained_share: float  # pi
     one_rate: float  # the one-rate maximum on the grid
@@ -196,8 +196,9 @@ class OutlierEstimate:
 def two_level_rate(units: np.ndarray, cells: int, grid: np.ndarray, fallback: float) -> OutlierEstimate:
     """The two-level estimate (module docstring) from unit log likelihoods ``units`` float64[M, G] on ``grid``;
     ``cells`` the observed cells of known states they sum over. Without any unit (a run too small or sparse for the
-    pilot) the estimate is ``fallback`` (the pilot's declared start rate), published with zero units. The floor
-    0.5 / cells is a regularising lower bound against a zero estimate, not a confidence bound."""
+    pilot) the estimate is ``fallback`` (the production caller supplies the one-rate grid maximum).
+    Report the floor min(0.5 / max(cells, 1), grid[-1]) separately so the rates, share
+    and gain describe the same fit. The floor has no role in a zero-unit fallback."""
     units = np.ascontiguousarray(units, dtype=np.float64)
     grid = np.asarray(grid, dtype=np.float64)
     n_cells = int(cells)
@@ -230,6 +231,6 @@ def two_level_rate(units: np.ndarray, cells: int, grid: np.ndarray, fallback: fl
             rate, bad, pi = float(grid[first[best]]), float(grid[second[best]]), float(share[best])
             gain = float(log_likelihood[best] - single[j1])
     return OutlierEstimate(
-        max(rate, floor), bad, pi, float(grid[j1]), floor, n_cells, int(units.shape[0]), gain,
+        rate, bad, pi, float(grid[j1]), floor, n_cells, int(units.shape[0]), gain,
         tuple(float(v) for v in single - single[j1]),
     )

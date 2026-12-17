@@ -21,6 +21,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from ..core.kernels import kernel
+from ..core.positions import insertion_indices
 from .roles import record_field
 
 __all__ = [
@@ -229,7 +230,8 @@ class ChromosomeGeneticMap:
         high = values > morgans[-1]
         if rate == 0 and np.any(low | high):
             raise ValueError("cannot invert coordinates beyond map endpoints with zero fallback rate")
-        right = np.clip(np.searchsorted(morgans, values, side="left"), 0, len(morgans) - 1)
+        right = insertion_indices(morgans, values) if values.ndim == 1 else np.searchsorted(morgans, values)
+        right = np.clip(right, 0, len(morgans) - 1)
         left = np.maximum(right - 1, 0)
         span = morgans[right] - morgans[left]
         fraction = np.divide(values - morgans[left], span, out=np.zeros_like(values), where=span > 0)

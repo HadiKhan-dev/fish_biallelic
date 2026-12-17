@@ -17,7 +17,7 @@ tau = minimum_release_posterior:
 3. else both tracks abstain (LOW_POSTERIOR_ABSTENTION).
 
 Switch intervals. When a sample's data cannot place a switch between classes a and b (a run of bins with
-identical calls at every observed site; painting.hmm.switch_interval_masks), the track's candidates there are
+equal genotype laws at every observed site; painting.hmm.switch_interval_masks), the track's candidates there are
 {a, b}. The release gate takes the smaller qF / qAF mass of the two traceback conventions' Viterbi pairs. A
 released interval track has status SWITCH_INTERVAL, no label or class, and the union of candidate founder rows
 as members (stage 2 includes every class sharing a candidate's local key); members are empty when a candidate
@@ -32,6 +32,7 @@ from __future__ import annotations
 import numpy as np
 
 from ...contracts.painting import TrackStatus
+from .grouping import integer_groups
 from .states import PaintingStates, multi_member_local_states
 
 
@@ -139,7 +140,9 @@ def track_members(
     if np.any(local):
         # One member set per distinct (bin, key): O(N B + B C) overall.
         bins = np.broadcast_to(np.arange(status.shape[2]), status.shape)[local]
-        codes, inverse = np.unique(bins.astype(np.int64) * (n_classes + 1) + classes[local], return_inverse=True)
+        key = bins.astype(np.int64) * (n_classes + 1) + classes[local]
+        first, inverse = integer_groups(key)
+        codes = key[first]
         code_ids = np.empty(len(codes), dtype=np.int32)
         for position, code in enumerate(codes):
             bin_index, key = divmod(int(code), n_classes + 1)
@@ -161,10 +164,10 @@ def track_members(
             else np.broadcast_to(np.asarray(stage_two)[:, None, :], status.shape)
         )[interval]
         # One member set per distinct (bin if stage 2 else -1, mask).
-        keyed = np.stack(
-            [np.where(local_stage, bins, -1).astype(np.int64), np.asarray(masks)[interval].astype(np.int64)], axis=1
-        )
-        codes, inverse = np.unique(keyed, axis=0, return_inverse=True)
+        keys = np.where(local_stage, bins, -1).astype(np.int64)
+        bits = np.asarray(masks)[interval].astype(np.int64)
+        first, inverse = integer_groups(keys, bits)
+        codes = np.column_stack((keys[first], bits[first]))
         code_ids = np.empty(len(codes), dtype=np.int32)
         for position, (bin_index, mask) in enumerate(codes.tolist()):
             candidates = [state for state in range(n_classes + 1) if (mask >> state) & 1]

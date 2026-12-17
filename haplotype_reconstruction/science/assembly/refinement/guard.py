@@ -1295,6 +1295,7 @@ def _shared_savings_impl(
     total_sites,
     mat_site,
     suf_perm,
+    missing_witness=False,
 ):
     """Internal shared_savings returning ``(total, span_lo, span_hi)`` with lazy suffix ``suf_perm``."""
     founders_n = haps.shape[0]
@@ -1353,6 +1354,18 @@ def _shared_savings_impl(
             q_head[qi] = -1
             q_tail[qi] = -1
             in_touched[qi] = False
+    if missing_witness:
+        # Any untraced carrier can be the only matching witness. Debit the
+        # full one-way costs, preserving reciprocal pairs and the per-sample
+        # net-savings cap. No interval outside the traced span is consulted.
+        total = 0.0
+        for i in range(len(rem_sample)):
+            cost = 0.0
+            for e in range(rem_offsets[i], rem_offsets[i + 1]):
+                if one_way[e]:
+                    cost += rem_costs[e]
+            total += min(saved[rem_sample[i]], cost)
+        return total, total_sites, np.int64(0)
     # entries: every transition of every one-way event
     n_entries = 0
     for i in range(len(rem_sample)):
@@ -1576,6 +1589,7 @@ def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal,
         total_sites,
         np.int64(haps.shape[1]),
         np.arange(haps.shape[0], dtype=np.int64),
+        np.bool_(False),
     )
     return total
 

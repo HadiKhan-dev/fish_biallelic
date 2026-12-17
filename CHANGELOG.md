@@ -1,5 +1,47 @@
 # Changelog
 
+## 4.48.0 (17 December 2026)
+
+### Scientific changes
+
+- Corrected the pure-genotype boundary scores in read calibration, including held-out prediction.
+  The sequencing-error model still applies. Site-quality fitting checks the change in posterior
+  clean probability after updating dispersion. A constrained likelihood solve replaces the finite
+  EM loop for the failed-site share. Two copies of an unresolved founder allele share that allele.
+- The observation pilot marginalises unsupported founder bits and observes its global block limit.
+  The diagnostic mixture reports the rates actually scored. The read-loss model uses one coverage
+  discretisation at entry and during propagation.
+- Discovery checks each candidate deletion with the costs and surviving rows of its own panel.
+  Search omissions propagate to certification. Selection checks possible allele changes at each
+  frequency update and applies the documented ordering for wide ties.
+- The founder-count shortcut now requires a separate sequence comparison, including the bootstrap
+  band. Every eligible multi-deletion endpoint passes its own overshoot check. Alternative-panel
+  scoring handles tied orientation, founder order and uncertain count comparisons explicitly.
+- A library contributes at most its carrier weight to the pooled dropout criterion. Pedigree screening
+  handles tied cutoff groups without choosing individual members by name. Family phase corrects
+  the orientation weights, cross-flank junction trials and distances at protected transitions.
+- Painting now checks proposed founder-label exchanges against the full read-state paths. The
+  scalar screen ranks proposals. Both orientations and the per-sample switch changes determine
+  which proposals pass.
+- Simulated balance dispersion follows each actual emitter. Structural copies retain their inherited
+  donor, and short fragments, long-read indels and terminal variant placements use the intended laws.
+  These corrections can change seeded simulated observations.
+
+### Scaling, storage and reports
+
+- Bounded read-sharing reduction buffers while retaining all physical lags. Reused assembly messages
+  across chunks, batched calibration reads and cached oversized rate bootstrap contributions in
+  temporary storage when available. Family merges use an indexed gain band with quadratic offer work.
+- Kept worker reservations while queued and refreshed the CPU shares of the last live nested tasks.
+  Accounted for pending selection payloads, relatedness pairs, external truth and founder release.
+- Painting sizes read batches from the current CPU and memory grants, including after a model-only
+  resume. Continuity checks can change width between batches, skip unused confidence calculations
+  and reuse a completed check when the materialised panel has the same allele probabilities.
+- Restricted cache pruning to marked idle directories. Fixed checkpoint reuse on rejected invocations,
+  recovery of duplicate writes, transient report prerequisites and concurrent founder/sample exports.
+- Clarified what the conditional ancestry fit and compressed foreign-read calculation estimate.
+  Updated search, withholding, junction membership and evaluation reports.
+
 ## 4.47.0 (16 December 2026)
 
 4.47 closes **all `162` raw findings** from the post-`4.46.0` exhaustive scaling audit (**`465 / 465`** production `.py` files, **`226,534`** LOC read `1..EOF`; **`96`** §2 scaling rows + **`66`** Tier-2 adversarial review rows across 8 `T2_ADV_*.md` reports) and all **`16 / 16`** multi-GiB linear `O(L)` peak-RAM outliers (plus the secondary §3 linear-RAM sweep), resolves all **`80 / 80`** actionable findings from **11** independent read-only adversarial reviews (`ADV47-01..11`; `5 P0, 14 P1, 61 P2, 70 INFO`), cuts cold Numba kernel warm-up time **`6.46×`** (`948.3 s → 146.9 s`), and fixes two latent `4.46.0` bugs caught on `h_var_map` before release (**`0`** deferred items; `CHECKPOINT_LAYOUT` remains `"4.15"`, `released-allele-export-v4` preserved):

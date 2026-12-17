@@ -74,7 +74,7 @@ from haplotype_reconstruction.science.assembly.refinement.window import (
 from haplotype_reconstruction.science.assembly.refinement.work_limit import WindowWorkLimit
 from haplotype_reconstruction.science.assembly.refinement.workspace import sample_ranges, sample_threads
 
-from .storage import Windows
+from .storage import Windows, temporary_arrays
 
 SCHEMA = 5
 # The reason of an equal-F family of one fixed-K fit (count._terminal_family); such a family describes the panel
@@ -764,7 +764,7 @@ def _run_exchange_component(
             entries.extend(added)
             rows, panels, latent, added, site_outcome = site_exchange_pass(
                 rows, panels, latent, evidence, kept, hazards, eligible,
-                build, team, reset_rate=config.reset_rate,
+                build, team, reset_rate=config.reset_rate, scratch=temporary_arrays(),
             )
             for round_ in site_outcome["rounds"]:
                 for trial in round_["pricing_disagreements"]:

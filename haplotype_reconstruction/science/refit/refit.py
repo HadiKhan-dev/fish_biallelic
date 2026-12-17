@@ -754,7 +754,7 @@ def _start_gains(calls, first, second, mass_first, mass_second, likelihoods, obs
                  bins):
     """int64 [tiles, classes, bins]: per site tile, the histogram of the single-flip gains of the painted panel's
     called cells by carrier class (_carrier_class), the gains at the painted state (the refit's start), in bins of
-    ``width`` nats from ``low`` (gains outside fall in the end bins). Integer counts summed by tile, so the prior
+    ``width`` nats from ``low`` with a separate zero bin (tails clipped). Integer counts summed by tile, so the prior
     estimated from them is the same on any thread count. The table is _refit_kernel's (same arithmetic)."""
     founders, sites = calls.shape
     samples = first.shape[0]
@@ -796,8 +796,12 @@ def _start_gains(calls, first, second, mass_first, mass_second, likelihoods, obs
                 value = _flip_gain(table, calls[:, site], row)
                 if not np.isfinite(value):
                     continue
-                position = int(math.floor((value - low) / width))
-                histogram[tile, index, min(max(position, 0), bins - 1)] += 1
+                # Exactly neutral evidence has zero score for every discordance coefficient.
+                # Keep the existing half-bin centres for all nonzero gains, symmetrically clipped.
+                centre = bins // 2
+                distance = min(centre, 1 + int(math.floor(min(abs(value), -low) / width)))
+                position = centre + (distance if value > 0.0 else -distance if value < 0.0 else 0)
+                histogram[tile, index, position] += 1
     return histogram
 
 
@@ -1327,8 +1331,8 @@ def withhold_unidentified(calls: np.ndarray, cell_class: np.ndarray, thresholds:
     are the same observation, fr02) keeps local selection's call in the kernel, released at that stage's search level
     (0.85 with two supporters), not at the budget: it is published unknown. A cell without a scoring carrier is not
     scored and keeps its upstream call: the export withholds it unless a painted carrier (pooled member sets
-    included) observes it. The caller keeps every call in the inference panel, the point estimate that the repaint
-    and the family phase read. Elementwise in K and L; independent of which allele is called.
+    included) observes it. The caller also masks every withheld cell in the inference panel read by the repaint
+    and family phase. Elementwise in K and L; independent of which allele is called.
     """
     calls = np.asarray(calls, dtype=np.int8)
     cell_class = np.asarray(cell_class, dtype=np.int64)
@@ -1367,7 +1371,7 @@ def start_gain_histogram(
     bins of GAIN_BIN_WIDTH nats over [-GAIN_LIMIT, GAIN_LIMIT], the classes of the expected carrier counts;
     arguments as refit_alleles."""
     first = np.require(first, dtype=np.int16, requirements=("C", "W"))
-    bins = int(round(2.0 * GAIN_LIMIT / GAIN_BIN_WIDTH))
+    bins = 2 * int(round(GAIN_LIMIT / GAIN_BIN_WIDTH)) + 1
     mass_first, mass_second = _masses(first, mass_first), _masses(first, mass_second)
     lik, obs = _match_lik_obs(likelihoods, observed)
     histogram = _start_gains(
@@ -1431,7 +1435,10 @@ def class_priors(
     ``single_carrier`` gives one-carrier cells (class 0) their own pooled penalty instead of +inf."""
     histogram = np.asarray(histogram, dtype=np.int64)
     classes = histogram.shape[0]
-    centres = -GAIN_LIMIT + (np.arange(histogram.shape[1]) + 0.5) * GAIN_BIN_WIDTH
+    offsets = np.arange(histogram.shape[1]) - 0.5 * (histogram.shape[1] - 1)
+    if histogram.shape[1] % 2:
+        offsets -= 0.5 * np.sign(offsets)
+    centres = offsets * GAIN_BIN_WIDTH
     cells = histogram.sum(axis=1)
     positive = histogram[:, centres > 0].sum(axis=1)
     floor = 0.5 / max(int(cells.sum()), MINIMUM_CLASS_CELLS)

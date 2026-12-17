@@ -116,8 +116,8 @@ How a copy comes to be unexplained is a separate process in each of three forms 
 
 - an absent haplotype, a label of the [copying process](genetic_map.md#cp01) with stationary mass w per copy, a
   sample's two copies independent. w is not declared: it is estimated per contig from discovery's own fits, the
-  Jeffreys share $\hat w = (x + 1/2)/(n + 1)$ of the x unknown copies (each selected panel's observed-site-weighted
-  fractional MAP unknown copies summed with exact `math.fsum`)
+  Jeffreys share $\hat w = (x + 1/2)/(n + 1)$ of the x unknown copies (the observed-site-weighted fractional MAP
+  unknown copies of each block's forward canonical winner, summed with `math.fsum`)
   among the n copies of samples with depth over the contig's discovered blocks (`UnexplainedCopyEstimate`, read
   from discovery's block records without decoding the panels). Discovery and the observation pilot, which run before
   any estimate exists, start from $1/(2N)$, one copy among the cohort's 2N homologues; the MAP share a fit returns
@@ -172,6 +172,10 @@ identity and reads its rate. The rate is a strict-fit discordance rate, conditio
 of the data.
 
 Discovery, local selection and assembly apply the shared observation law on the scale of the evidence likelihoods.
+The run maximum takes precedence when rounded counts exceed it. Allocate slots above the feasible
+contig minima proportionally to remaining requests by largest remainder, breaking exact ties by
+contig name. When even the minima exceed the maximum, apportion the available slots over the minima.
+Within each contig select the smallest keyed block hashes.
 
 The sections below identify semantic units, not separately configurable pipeline steps. [Outputs](../user/outputs.md),
 [record contracts](../reference/records.md) and [costs](../developer/costs.md) describe their public boundaries.
@@ -194,7 +198,9 @@ in log e of the parabola through the three grid points (clipped to the neighbour
 at least 0.5 / cells (a numerical regulariser). A maximum on the grid's lower bound is a legitimate near-zero, published
 `rate_at_floor`; on the upper bound it is censored (the rate is at least that), published `rate_censored`. The raw grid
 maximum is published beside the refined rate, and a two-level fit (a share of units at a second rate) as a diagnostic
-only. The rate never feeds back into the strict fits. Without a decoded cell the strict rate stands (`estimated`
+only. Both diagnostic rates describe the scored grid pair. Its floor uses cells in retained
+units and is reported separately. The decoder marginalises founder alleles marked as lacking
+carrier support. The rate never feeds back into the strict fits. Without a decoded cell the strict rate stands (`estimated`
 false). The strict rate (`strict_outlier_rate = 1e-6`) and grid (`grid_low = 1e-7`, `grid_high = 0.3`, `grid_points = 31`) stay declared (lab444 A-misc): `1e-9`, `1e-7` and `1e-6` yield identical fits on 4/5 runs while `>= 1e-5` leaks discordance (`+2.1x`–`+40x`); 11/12 saved runs peak strictly interior (`indices 12..24/30`, max `1.61e-2`, 19x below `0.3`), `0.5/cells` dominates `1e-7` on ultra-clean `core`, zero known-state cells survive strict decoding at `true_eps = 0.35`, and 31-point parabolic refinement tracks a 401-point continuous MLE within `-1.6%` to `-7.6%` (`< 0.08` nats in log rate).
 
 Implementation: [science/observation/run.py](../../haplotype_reconstruction/science/observation/run.py),

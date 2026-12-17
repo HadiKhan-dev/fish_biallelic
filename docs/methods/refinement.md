@@ -114,6 +114,8 @@ Cost and scope: O(N L K³) per round for O(K) quadratic candidate fits; at most 
 <a id="rc10"></a>
 ## rc10 Optimistic count bounds and round skipping
 
+An adjacent-block bound can tighten the total-gain test by allowing at most K − 1 distinct row pairs per boundary. A sequence shadow still contains K paths and can use K pairs. Before skipping a round by this tighter bound, score the unique nearest shadow for each member of the unrefitted death class. Require positive point margins and a positive lower bootstrap endpoint for the replicate-wise minimum of the total bound and these exact sequence margins. Any tied nearest replacement returns to the ordinary count decision. This adds at most K shadow scores and K unrefitted deletion scores, each O(N L K²), without changing the per-round order.
+
 Build blockwise free-panel scores for every deletion option. Test the deletion bound only when all founders have private cells. The deletion test sums its bound over samples at one option per block, because a K − 1 panel lacks the same row at a block for all its samples. For weights w ≥ 0, sum_s w_s F_s(Y) ≤ sum_b max_o sum_s w_s σ_s(b, o) + sum_s w_s n_s for every K − 1 panel and shadow Y. This bounds the point margin (w = 1) and every bootstrap replicate (w = its draw counts from the decision’s own stream). The bound skips a round only when it proves both the point keep and non-ambiguity and every row of the panel clears the founder gate against its siblings ([AJ37](assembly.md#aj37)). If a best-F restore later reads the adjacent K − 1 fit, a skipped round’s refits run before that comparison, under the round’s label. A certified skip is a recorded rejection, never unverified evidence for changing the count.
 
 Implementation: [science/assembly/refinement/count.py](../../haplotype_reconstruction/science/assembly/refinement/count.py).
@@ -125,16 +127,18 @@ Cost and scope: O(N L R_b^2 x (R_b if constrained)). These terms describe the un
 <a id="rc11"></a>
 ## rc11 Natural-domain admission and refit choice
 
-Refit every eligible deletion candidate: founders without a private cell when present, otherwise every founder. Compare converged endpoint F with the incumbent’s scale and origin content, taking the content-smallest member of the best tie class before the existing tied-verdict resolution. Direction endpoints, symmetric nulls, bootstrap streams, shadow families and decision tie census kinds are unchanged. No unrefitted margin or copy-response ranking limits admission; worker completion order cannot select a candidate.
+Consider founders without a private cell when present, otherwise every founder. Above the deletion screen cap, rank unrefitted deletion scores, retain the configured shortlist with a bounded cutoff class and include eligible self-gate rejections. Compare refitted endpoint F on the incumbent’s scale and resolve the best class using the shared comparison stream.
 
 Implementation: [science/assembly/refinement/count.py](../../haplotype_reconstruction/science/assembly/refinement/count.py).
 
 Parameters by name: `COUNT_FANOUT_BYTES`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(K) candidate fits, O(N L K³) per count round under the quadratic fixed-K work model. A pass has at most (accepted deletions + 1) deletion rounds, hence a quartic worst case; fit iterations, canonical programmes and continuation histories are additional factors. See [costs](../developer/costs.md#natural-domain-count-refits).
+Cost and scope: O(K) unrefitted scores and a bounded number of fixed-count refits per probe. After the configured consecutive drops, galloping and binary search use O(log K) rounds including bounded re-entry. Hitting the re-entry ceiling without a final adjacent comparison records `count_unverified` with cause `gallop_reentry_cap`.
 
 <a id="rc12"></a>
 ## rc12 Symmetric sequence null and shared nearest-shadow family rule
+
+The least-margin reference supplies the representative decision. Every death-class member whose shadow search exceeds its budget contributes a separate `count_unverified` record with its founder, search size and evaluated count.
 
 Build the larger panel’s death class, preferring founders without private cells. For each member use the [shared shadow-family rule](assembly.md#aj33): evaluate the complete nearest-row product only when the total test passes and the product fits the budget; otherwise evaluate the conventional incumbent. A passing total with budget overflow records count_unverified. Share one round stream across members, refits and shadows. Opposed shadow verdicts withhold the larger count while preserving the selected bootstrap band; disagreement between death-class references retains its independent ambiguity rule. Prefix-sharing scores admitted complete families in canonical order. Exact per-sample misses and admitted family vectors enter the component's shared score ledger under the canonical full-panel key, preserving duplicate founders. Later endpoints reuse vectors while recomputing their own total differences, bootstrap bands and decisions. The shared family rule still selects complete evaluation, a single conventional shadow or overflow; caching never expands that domain. Exact decision-key ties use the shared convention when reducing those scores. The shadow-family prior is `smaller_k+nearest_shadow`.
 
@@ -146,6 +150,8 @@ Cost and scope: O(N L K^2). These terms describe the unit’s work/storage dimen
 
 <a id="rc13"></a>
 ## rc13 Tied-refit resolution, endpoint expansion and count-choice selection
+
+For a multi-row deletion, determine margin eligibility at the original batch scale. Share one target-plus-one fit from the same incumbent across the distinct eligible smaller panels. Compare each against that fit before forming continuation options. A veto retains the incumbent on that branch. Other viable smaller panels still enter the usual comparison and continuation. The adjacent guard carries its own criterion and unverified shadow records separately from the superseded batch criteria.
 
 Expand direction-tied endpoints before selecting refits. Evaluate every selected-class member with the same stream; opposing count verdicts retain smaller-panel outcomes, then rank margins and minimise switches among tied resulting panels. Preserve both observed verdict classes of an unresolved shadow family for continuation. Deduplicate option panels while preserving the nominal aggregate outcome, bind the continuation token and adopt its chosen panel. Do not re-add eliminated direction families when an endpoint evaluation table exists.
 
@@ -308,11 +314,21 @@ Cost and scope: The exact attempt has a fixed frontier. Seeded background prepar
 <a id="rs06"></a>
 ## rs06 Shared messages and bounded search storage
 
+Level summaries count one fallback per logical focal solve that reaches path 65, including overflows in canonical
+fixing programmes and reused results. Seeded proposals can change the incumbent. An abandoned work-limited template
+has its own stop record. The optional scan of other kept founders for sequence failures is off during production
+refinement. Its count is null and its log entry reads “not evaluated” when no scan ran.
+
 **Accretion:** Shared max-plus messages reuse unchanged path segments, and storage admission follows the actual problem dimensions and fixed frontier.
 
 After bin t the background-eliminated state consists of K focal values and the maxima of earlier bins. A fixed suffix is max-plus linear in this state, with covector `(beta, gamma, const)`: its value is `max(const, max_c focal[c]+beta[c], max_j maxima[j]+gamma[j])`. One forward and one backward pass of the incumbent produce every unit-boundary state and suffix covector. Advancing each seed from each starting unit scores all its restrictions; advancing each candidate row only across its unit scores all single-unit moves. These scores equal individual path scores, including units containing several bins.
 
 Storage follows the actual sample, founder, row, unit and bin counts. The exact attempt uses 64 kept paths; admission reserves its frontier, gathered emissions, background runs, restrictions and boundary covectors. Live memory may delay execution but never selects a different route or order.
+
+For chunked seeded search the gathered buffers have a 256 MiB allowance with a one-sample minimum. A full-window
+background context contains (B + 1)² + 2K doubles per relevant sample. If these fit alongside at least one sample
+chunk, reserve them first, shrink the chunk accordingly and gather only focal emissions after the initial sweep.
+Otherwise rebuild the contexts as each chunk streams through. Each unit's wish still uses its own boundary messages.
 
 Implementation: [science/assembly/refinement/costs.py](../../haplotype_reconstruction/science/assembly/refinement/costs.py), [science/assembly/refinement/parameters.py](../../haplotype_reconstruction/science/assembly/refinement/parameters.py), [science/assembly/refinement/proposals.py](../../haplotype_reconstruction/science/assembly/refinement/proposals.py), [science/assembly/refinement/seeded_search.py](../../haplotype_reconstruction/science/assembly/refinement/seeded_search.py).
 
@@ -358,6 +374,8 @@ Cost and scope: O(n^2); O(B); O(K^2). These terms describe the unit’s work/sto
 
 <a id="rs10"></a>
 ## rs10 Coarse-move guard decision and lazy lexicographic rescoring
+
+If a carrier's old and new paths have not coalesced by 512 flanking blocks, debit its positive net switch savings. Its unobserved transitions could also be the only witnesses to another carrier's one-way removals. In this case debit every settled carrier's one-way removal costs up to its own net savings, after matching reciprocal excursions. This conservative upper bound can reject an edit that a longer traceback would admit.
 
 For a coarse improving offer, lazily recompute the lexicographic gain and assert bitwise agreement with the plain gain. Only when gain plus switch-cost change crosses the negative guard tolerance, compute shared switch savings and require the residual gain to exceed the acceptance threshold. A rejection continues the ranked walk. Fine moves bypass this guard; the lexicographic-item counter controls safe message-mode reuse, not acceptance.
 
@@ -480,7 +498,7 @@ Cost and scope: O(B K / long_stride); O(N · long_window blocks · K²). These t
 <a id="rs17"></a>
 ## rs17 Bridges (fine-window precursor plus suffix exchange)
 
-Choose each fine-window precursor in the maximum gain band, apply it privately, then examine suffix exchanges across its cuts. Choose the exchange within its band before testing the combined gain; a tied representative can therefore leave no offer. Compare surviving bridge offers by band and the declared tuple key, then verify the selected combined gain. Bridges bypass the coarse-move guard.
+Choose each fine-window precursor in the maximum gain band, apply it privately, then examine suffix exchanges across its cuts. Within the top exchange band retain only members whose combined gain exceeds the acceptance threshold. Choose the first or last surviving pair according to the convention. Compare surviving bridge offers by band and the declared tuple key, then verify the selected combined gain. Bridges bypass the coarse-move guard.
 
 Implementation: [science/assembly/refinement/fit.py](../../haplotype_reconstruction/science/assembly/refinement/fit.py).
 

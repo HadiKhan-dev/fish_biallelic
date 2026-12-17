@@ -368,9 +368,7 @@ semicolons. This recovers their complete former cell text, including item order
 and formatting, without parsing delimiters inside sample identifiers.
 
 `recombination/junction_members.csv` has `contig, locus, column, item, value`.
-`column` is `parents` or `children`; values are the original semicolon-delimited
-text entries. Joining them with semicolons in item order recovers the original
-junction cell exactly. The corresponding cells in `junctions.csv` contain item
+`column` is `parents` or `children`. The ordered values preserve individual identifiers, including literal semicolons. The corresponding cells in `junctions.csv` contain item
 counts. Repeated child names remain repeated.
 
 `founder_refit/excluded_samples.csv` contains `contig, item, sample`: one row
@@ -496,20 +494,20 @@ blank `estimated_error` and candidate risks of `1`, no edges or second-parent se
 
 The per-row `regime` suffix identifies the budgeted release. `pedigree/parent_state_calls.csv` flags
 resolved counts, including second-parent sets. The local winner and displacement diagnostics of a configuration fit are inapplicable.
-`pedigree/search_diagnostics.csv` counts eligible donors and scanned pairs, with `m2_panel_capped` set to `False` under the budgeted release (no score-panel cap).
+`pedigree/search_diagnostics.csv` counts eligible donors, admitted donors with overlapping evidence and pairs with joint observations actually scored for ranking. `m2_panel_capped` is true when more than 128 donors overlap the target. A tied cutoff can leave the admitted panel smaller than 128. Omitted counts include silent donors.
 `pedigree/chromosome_summary.csv` describes the contributing components and markers.
 
 ### Recombination and ties
 
 Map CSVs give bp bin bounds, expected/called crossovers and exposure, rates in
 cM/Mb, effective meioses and cumulative observed cM at the right edge. `recombination/coverage.csv` lists spans between consecutive released markers of
-a followed stretch. These same callable spans define map coverage, called exposure,
+a followed stretch. The chain-centre coordinates in coverage and crossover rows retain fractional bp. The reported outer uncertainty bounds are integer bp. These same callable spans define map coverage, called exposure,
 junction decidability and evaluation; an unresolved or interrupted stretch contributes no span. A called
 crossover lies between centres of consecutive released chain bins; its reported
 uncertainty interval includes both bins' bp bounds. Evaluation reads a true event
 in `(low, high]`, and its boundary rule is stated explicitly in the metrics.
 The joint endpoint lower bound is `max(0, left_probability + right_probability - 1)`.
-`recombination/junctions.csv` uses the 27 `JunctionLocus` fields in order.
+`recombination/junctions.csv` uses the `JunctionLocus` fields in order. `pairing_search` distinguishes full comparison, a capped panel, omission by the cap and inactive loci. A zero score for an omitted locus supplies no evidence about a pairing. `pairing_tests` counts all possible locus pairs for the conservative multiplicity correction.
 `recombination/maps.pdf` has one 9 × 6 inch page per contig in configuration
 order, plotting expected and called rates against Mb and an effective-meiosis staircase.
 
@@ -571,7 +569,7 @@ and identity columns are listed in their own sections.
 | `pedigree/chromosome_summary.csv` | `contig`, `component_count`, `scored_component_count`, `informative_markers`, `omitted_reason`, `configured_morgans` |
 | `recombination/coverage.csv` | `contig`, `parent`, `child`, `parent_slot`, `left_bp`, `right_bp`, `component` |
 | `recombination/crossovers.csv` | `contig`, `parent`, `child`, `parent_slot`, `left_bp`, `right_bp`, `left_origin_probability`, `right_origin_probability`, `joint_endpoint_probability_lower_bound`, `component`, `reported_left_bp`, `reported_right_bp`, `in_reversed_segment` |
-| `recombination/junctions.csv` | `contig`, `locus`, `left_bp`, `right_bp`, `calls_left_bp`, `calls_right_bp`, `calls`, `parents_with_calls`, `odd_meioses`, `decidable_meioses`, `switch_fraction`, `flip_adjusted_switch_fraction`, `hotspot_ceiling`, `mixed_parents`, `all_or_none_parents`, `parents`, `children`, `mixing_log_lr`, `paired_locus`, `paired_odd_meioses`, `pairing_log_lr`, `pairing_tests`, `junction_log_lr`, `flagged`, `interpretation`, `nearest_supplied_breakpoint`, `breakpoint_distance_bp` |
+| `recombination/junctions.csv` | `contig`, `locus`, `left_bp`, `right_bp`, `calls_left_bp`, `calls_right_bp`, `calls`, `parents_with_calls`, `odd_meioses`, `decidable_meioses`, `switch_fraction`, `flip_adjusted_switch_fraction`, `hotspot_ceiling`, `mixed_parents`, `all_or_none_parents`, `parents`, `children`, `mixing_log_lr`, `paired_locus`, `paired_odd_meioses`, `pairing_log_lr`, `pairing_tests`, `junction_log_lr`, `flagged`, `interpretation`, `nearest_supplied_breakpoint`, `breakpoint_distance_bp`, `pairing_search` |
 | `recombination/map.csv` | `contig`, `left_bp`, `right_bp`, `crossover_count`, `exposure_meiosis_bp`, `expected_crossovers`, `called_exposure_meiosis_bp`, `called_rate_c_m_per_mb`, `covered_bp`, `effective_meioses`, `rate_c_m_per_mb`, `c_m_on_covered_bp`, `cumulative_observed_c_m_at_right` |
 | `recombination/meioses.csv` | `contig`, `parent`, `child`, `parent_slot`, `released_chain_bins`, `followed_chain_bins`, `unresolved_chain_bins`, `called_crossovers`, `expected_crossovers`, `exposure_meiosis_bp` |
 | `recombination/summary.csv` | `contig`, `meioses`, `observable_meioses`, `crossovers`, `expected_crossovers`, `unresolved_bins`, `exposure_meiosis_bp`, `covered_bp`, `cumulative_observed_c_m`, `uncovered_bins`, `order_breakpoints`, `order_breakpoint_masked_sites`, `junction_loci`, `junction_loci_flagged`, `family_phase_converged`, `elapsed_seconds` |
@@ -907,8 +905,8 @@ and `recombination/junction_members.csv`. Each has its header even with no items
 ### Painting calibration
 
 The `read sharing (diagnostic)` section of `painting/calibration.json` reports the all-sample library and every
-distinct accepted split membership across the analysed contigs. The small run record
-`painting/read_sharing_diagnostic.json` holds a derivation and the same payload. Each library has its canonical
+distinct accepted split membership across the analysed contigs. It includes the library count fields, T, winning length and approximate conditional p-value. The run record
+`painting/read_sharing_diagnostic.json` holds the derivation and the full diagnostic. Each library has its canonical
 sample indices, publication origins, sample and contributing-contig counts, T, approximate conditional p-value,
 winning length in bp on the run's configured read-state grid and T with each contributing contig omitted. A null value indicates insufficient information.
 The approximate conditional p-value is invalid against regional depth-intensity variation (independent-read

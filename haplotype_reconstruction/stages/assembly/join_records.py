@@ -24,6 +24,7 @@ from haplotype_reconstruction.contracts.panels import PreparedPanel
 from haplotype_reconstruction.contracts.payload import to_payload
 from haplotype_reconstruction.contracts.roles import require_schema
 from haplotype_reconstruction.core.digest import array_digest, json_digest
+from haplotype_reconstruction.science.assembly.evidence import objective_boundaries
 from haplotype_reconstruction.store.container import CheckpointFile
 from haplotype_reconstruction.store.identity import CodeIdentity, code_dependency_identity
 from haplotype_reconstruction.store.protocol import Derivation, NumericalPolicy, publish, resume
@@ -198,41 +199,10 @@ def local_scoring_identity(
     sample_indices = np.asarray(samples, dtype=np.int64)
     n_samples = len(sample_indices)
     probe = scoring if neutral is None else neutral
-    bounds_idx = np.full((n_samples, 2), -1, dtype=np.int64)
+    bounds_idx = objective_boundaries(probe, sample_indices, obj_local + first_i, first_i)
     bounds_val = np.zeros((n_samples, 2, 3), dtype=np.float32)
-    if len(obj_local) and n_samples:
-        obj_abs = obj_local + first_i
-        n_obj = len(obj_abs)
-        chunk_size = 4096
-        for out_i, s in enumerate(sample_indices.tolist()):
-            row_p = probe[s]
-            j_first = -1
-            for start in range(0, n_obj, chunk_size):
-                chunk = obj_abs[start : start + chunk_size]
-                vals = np.asarray(row_p[chunk], dtype=np.float64)
-                ok = ((vals[:, 0] + vals[:, 1] + vals[:, 2]) > 0.0) & ~((vals[:, 0] == vals[:, 1]) & (vals[:, 1] == vals[:, 2]))
-                if np.any(ok):
-                    j_first = int(chunk[int(np.argmax(ok))])
-                    break
-            if j_first < 0:
-                continue
-            j_last = j_first
-            for stop_idx in range(n_obj, 0, -chunk_size):
-                start = max(0, stop_idx - chunk_size)
-                if int(obj_abs[stop_idx - 1]) <= j_first:
-                    break
-                chunk = obj_abs[start:stop_idx]
-                vals = np.asarray(row_p[chunk], dtype=np.float64)
-                ok = ((vals[:, 0] + vals[:, 1] + vals[:, 2]) > 0.0) & ~((vals[:, 0] == vals[:, 1]) & (vals[:, 1] == vals[:, 2]))
-                if np.any(ok):
-                    candidate = int(chunk[len(chunk) - 1 - int(np.argmax(ok[::-1]))])
-                    if candidate > j_first:
-                        j_last = candidate
-                    break
-            bounds_idx[out_i, 0] = j_first - first_i
-            bounds_idx[out_i, 1] = j_last - first_i
-            bounds_val[out_i, 0] = scoring[s, j_first]
-            bounds_val[out_i, 1] = scoring[s, j_last]
+    present = bounds_idx[:, 0] >= 0
+    bounds_val[present] = scoring[sample_indices[present, None], bounds_idx[present] + first_i]
     return json_digest(
         dict(
             base=base_scoring_identity,

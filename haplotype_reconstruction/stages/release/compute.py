@@ -7,6 +7,7 @@ this product. Method: docs/methods/export.md (founder release).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ from haplotype_reconstruction.contracts.assembly import FounderRelease, ReleaseA
 from haplotype_reconstruction.contracts.observations import dense_observed
 from haplotype_reconstruction.contracts.payload import from_payload, to_payload
 from haplotype_reconstruction.core.errors import InvariantError
+from haplotype_reconstruction.core.positions import insertion_indices
 from haplotype_reconstruction.engine.cpu import thread_team
 from haplotype_reconstruction.science.assembly.release import budget_overflow, release_founders, withhold_unobserved
 from haplotype_reconstruction.store.protocol import publish
@@ -85,15 +87,18 @@ def compute_release(inputs: ReleaseInputs, *, cores: int = 1) -> FounderRelease:
     sites = np.asarray(inputs.evidence.positions)
     observed = dense_observed(inputs.evidence.observed)
     original, seen = [], []
+    # Components are disjoint in chromosome order. Merge the sparse positions just once.
+    positions_all = np.concatenate([p.positions for p in panels]) if panels else np.empty(0, np.int64)
+    projection = insertion_indices(sites, positions_all)
+    if np.any(projection >= len(sites)) or not np.array_equal(sites[projection], positions_all):
+        raise InvariantError("founder panel sites are missing from the evidence record")
+    offset = 0
     with thread_team(default=cores):
         for component, panel in zip(painting, panels, strict=False):
             positions = np.asarray(panel.positions, dtype=np.int64)
             calls = np.asarray(panel.released, dtype=np.int8)
-            columns = np.searchsorted(sites, positions)
-            if np.any(columns >= len(sites)) or not np.array_equal(
-                sites[np.minimum(columns, len(sites) - 1)], positions
-            ):
-                raise InvariantError("founder panel sites are missing from the evidence record")
+            columns = projection[offset : offset + len(positions)]
+            offset += len(positions)
             original.append((positions, calls))
             # a carrier observes an allele where its published call (at the shared release posterior) names the row
             seen.append(component.published_view().carrier_observed(positions, columns, observed, len(calls)))
@@ -137,12 +142,14 @@ def compute_release(inputs: ReleaseInputs, *, cores: int = 1) -> FounderRelease:
     )
 
 
-def execute_release(inputs: ReleaseInputs, file: CheckpointFile, identity: str, *, cores: int = 1) -> FounderRelease:
+def execute_release(
+    load_inputs: Callable[[], ReleaseInputs], file: CheckpointFile, identity: str, *, cores: int = 1
+) -> FounderRelease:
     """Publish release once, checking its derivation before every resumed read."""
     return claim_or_load(
         file, RELEASE, identity,
         load=lambda: from_payload(FounderRelease, require_record(file, RELEASE, identity)),
-        compute=lambda: compute_release(inputs, cores=cores),
+        compute=lambda: compute_release(load_inputs(), cores=cores),
         save=lambda result: publish(file, RELEASE, identity, to_payload(result)),
         blocking=True,
     )

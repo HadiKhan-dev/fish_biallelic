@@ -39,7 +39,9 @@ Decision order, per component with at least three founders:
    same carriers (samples outside the carriers are not read).
 3. An anchor is a founder w (not u, not v) that a sample using v at an end of the run pairs with v at the
    neighbouring site outside it; an extended run also keeps its strict run's anchors. Every anchor gives one
-   candidate; an extended candidate equal to an earlier one is dropped.
+   candidate. Drop repeated extensions. At the anchor and span caps, break residual individual-row
+   ties by transforming v, u and w together under allele swap and reversal. Withhold an entire
+   indistinguishable group if it would straddle the cutoff.
 4. The exchange row X, on the run's objective sites: X = v where u = v, X = 1 - w where u != v, uncalled where a
    needed call is missing. Where u != v the pair {w, X} has the dosage of {u, v}; where u = v != w it is one dose
    off and the objective charges it. No allele is estimated from evidence.
@@ -145,10 +147,12 @@ restricted to each retained family with panels. A published fit regenerates the 
 passes then run again, ending when an iteration commits nothing. If a fit fails any publication condition, the
 step discards that iteration's moves, restores the previous rows and families, and ends.
 
-Let S count samples, L count component sites and K count founders. With Qc coarse and Qr refinement chunks,
-the site prices cost O(S [(Qc + Qr) L K^2 + (L / 10) K^3 + C K^2 + R K]) per round, plus request construction
-and sorting. C counts distinct refinement cuts and R counts distinct refinement cut/pair requests. Each chunk
-runs one backward and one forward pass per sample. At most 2K exact trial scores plus the baseline add
+Let S count samples, L count component sites and K count founders. Site pricing costs
+O(S [L K³ + C K² + R K]) per round, plus request construction and sorting. C counts distinct
+refinement cuts and R counts distinct refinement cut/pair requests. Each sample batch keeps its
+backward checkpoints and advances one forward pass across all chunks. The stage uses an anonymous
+mapped array when the 16-byte-per-bracket-position accumulator exceeds 256 MiB. It releases
+completed pages and scans bounded windows to resolve a plateau. At most 2K exact trial scores plus the baseline add
 O(S L K^3) work. Backward messages require eight bytes per cut and unordered state per active worker. The
 backward messages and the refinement request arrays are each chunked to a 1 GiB budget across all threads.
 At K = 30, L = 330,000 and 76 workers, the unchunked messages could use 86.9 GiB. Chunks hold at most 3,797 cuts

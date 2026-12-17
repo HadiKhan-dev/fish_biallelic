@@ -77,6 +77,34 @@ def _bind_wrapper(wrapper: Any, dispatcher: Any) -> None:
     wrapper.py_func = dispatcher.py_func
 
 
+@kernel(overloads="f32[3]:ro, i64[1]:ro, i64[1]:ro, i64, i64[2]", parallel=True, cache=True, nogil=True)
+def _objective_boundaries(probe, samples, sites, first, bounds):
+    """Find each sample's informative endpoints, probing only as far as necessary."""
+    for i in prange(len(samples)):
+        s = samples[i]
+        for left in range(len(sites)):
+            j = sites[left]
+            a, b, c = np.float64(probe[s, j, 0]), np.float64(probe[s, j, 1]), np.float64(probe[s, j, 2])
+            if (a + b) + c > 0.0 and (a != b or b != c):
+                bounds[i, 0] = j - first
+                bounds[i, 1] = j - first
+                for right in range(len(sites) - 1, left, -1):
+                    j = sites[right]
+                    a, b, c = np.float64(probe[s, j, 0]), np.float64(probe[s, j, 1]), np.float64(probe[s, j, 2])
+                    if (a + b) + c > 0.0 and (a != b or b != c):
+                        bounds[i, 1] = j - first
+                        break
+                break
+
+
+def objective_boundaries(probe, samples, sites, first):
+    """Relative first and last informative objective sites per sample, or -1 if none."""
+    bounds = np.full((len(samples), 2), -1, np.int64)
+    if len(sites) and len(samples):
+        _objective_boundaries(ro_view(probe), ro_view(samples), ro_view(sites), first, bounds)
+    return bounds
+
+
 @kernel(
     overloads="f64[3]:ro, b[2]:ro, b[1]:ro, f32[3]:ro, f64*2, f32[3]*2, b[2]",
     parallel=True,

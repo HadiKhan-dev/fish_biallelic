@@ -1389,17 +1389,19 @@ def _gather_sample_chunk(
     start_c,
     end_c,
     upper_c,
+    gather_background,
 ):
     """Gather relevant samples ``index[c0 : c0 + cl]`` into preallocated contiguous chunk buffers."""
     w = len(emissions)
     u_len = upper.shape[0]
-    for i in range(cl):
-        s = index[c0 + i]
-        start_c[i] = start[s]
-        end_c[i] = end[s]
-        if want_upper:
-            for u in range(u_len):
-                upper_c[u, i] = upper[u, s]
+    if gather_background:
+        for i in range(cl):
+            s = index[c0 + i]
+            start_c[i] = start[s]
+            end_c[i] = end[s]
+            if want_upper:
+                for u in range(u_len):
+                    upper_c[u, i] = upper[u, s]
     for u in range(w):
         e = emissions[u]
         bu = e.shape[2]
@@ -1410,8 +1412,9 @@ def _gather_sample_chunk(
             s = index[c0 + i]
             for t in range(bu):
                 bn = b0 + t
-                for j in range(nb):
-                    be_c[i, bn, j] = e[s, bg_pair[u, j], t]
+                if gather_background:
+                    for j in range(nb):
+                        be_c[i, bn, j] = e[s, bg_pair[u, j], t]
                 for ri in range(rows_u):
                     row = cands[o0 + ri]
                     for c in range(k):
@@ -1449,6 +1452,7 @@ def _search_emissions_chunked(
     tol,
     reverse,
     stats,
+    keep_context=False,
 ):
     """Sample-chunked exact equivalent of ``_search_core`` reusing one ``(cs, ...)`` emission buffer.
 
@@ -1469,7 +1473,10 @@ def _search_emissions_chunked(
     upper_full = np.empty((u_len, cs, q))
     empty_upper = np.empty((0, 0, 0), np.float64)
 
-    # Pass 1: incumbent value and per-sample wishes (using the same chunk gather + context).
+    # Background runs and boundary terms are independent of the candidate row.
+    # Keep one compact tuple per chunk when their joint size was reserved.
+    cached_contexts = []
+    # Pass 1: incumbent value and per-sample wishes.
     initial = 0.0
     wish = np.empty((m, width), np.int64)
     order = np.int64(0)
@@ -1507,8 +1514,13 @@ def _search_emissions_chunked(
             start_c,
             end_c,
             upper_c,
+            np.bool_(True),
         )
-        initial += _chunk_initial_value(fe_c, be_c, unit, incumbent, start_c, end_c, fz, bg, penalty)
+        if keep_context:
+            cached_contexts.append(context(be_c, start_c, end_c, fz, bg, penalty))
+            initial += value(fe_c, unit, incumbent, cached_contexts[-1], penalty)
+        else:
+            initial += _chunk_initial_value(fe_c, be_c, unit, incumbent, start_c, end_c, fz, bg, penalty)
         w_c, ord_c = wishes(fe_c, be_c, unit, bins, cands, offsets, incumbent, fz, bg, penalty, start_c, end_c, upper_c)
         wish[c0 : c0 + cl] = w_c
         if ord_c > order:
@@ -1556,8 +1568,9 @@ def _search_emissions_chunked(
             start_c,
             end_c,
             empty_upper,
+            np.bool_(not keep_context),
         )
-        ctx = context(be_c, start_c, end_c, fz, bg, penalty)
+        ctx = cached_contexts[c0 // cs] if keep_context else context(be_c, start_c, end_c, fz, bg, penalty)
         sc_c, valid = interval_scores(fe_c, unit, bins, seeds, incumbent, ctx, penalty)
         scores += sc_c
 
@@ -1616,8 +1629,9 @@ def _search_emissions_chunked(
             start_c,
             end_c,
             empty_upper,
+            np.bool_(not keep_context),
         )
-        ctx = context(be_c, start_c, end_c, fz, bg, penalty)
+        ctx = cached_contexts[c0 // cs] if keep_context else context(be_c, start_c, end_c, fz, bg, penalty)
         for i in range(n_starts):
             cur_h[i] += value(fe_c, unit, cur_rows[i], ctx, penalty)
 
@@ -1724,8 +1738,9 @@ def _search_emissions_chunked(
                     start_c,
                     end_c,
                     empty_upper,
+                    np.bool_(not keep_context),
                 )
-                ctx = context(be_c, start_c, end_c, fz, bg, penalty)
+                ctx = cached_contexts[c0 // cs] if keep_context else context(be_c, start_c, end_c, fz, bg, penalty)
                 for ni in range(n_need):
                     sc_part = unit_scores(fe_c, unit, bins, need_rows[ni], cands, offsets, ctx, penalty, 0.0)
                     for j in range(len(cands)):
@@ -1789,8 +1804,9 @@ def _search_emissions_chunked(
                         start_c,
                         end_c,
                         empty_upper,
+                        np.bool_(not keep_context),
                     )
-                    ctx = context(be_c, start_c, end_c, fz, bg, penalty)
+                    ctx = cached_contexts[c0 // cs] if keep_context else context(be_c, start_c, end_c, fz, bg, penalty)
                     for ni in range(n_need):
                         if need_check[ni]:
                             cand_h[ni] += value(fe_c, unit, cand_step[ni], ctx, penalty)
@@ -1979,7 +1995,11 @@ def _search_emissions_kernel(
                 focal_pair[u, ri, c] = pair_index(row, other)
 
     u_len = upper.shape[0]
-    per_sample = 8 * (total_bins * (rmax * k + nb + total_bins + 2) + q * (2 + u_len))
+    # A context contains B² runs, two length-B margins, the full-run score
+    # and two length-K boundaries. Reserve one chunk of context scratch even
+    # when caching all m contexts, since wishes constructs unit-local runs.
+    context_bytes = 8 * ((total_bins + 1) ** 2 + 2 * k)
+    per_sample = 8 * (total_bins * (rmax * k + nb) + q * (2 + u_len)) + context_bytes
     if budget_bytes > 0 and per_sample > 0:
         cs = budget_bytes // per_sample
         if cs < 1:
@@ -1988,6 +2008,10 @@ def _search_emissions_kernel(
         cs = np.int64(m)
 
     if cs < m and m > 1:
+        remaining = budget_bytes - m * context_bytes
+        keep_context = remaining >= per_sample
+        if keep_context:
+            cs = remaining // per_sample
         return _search_emissions_chunked(
             emissions,
             index,
@@ -2011,6 +2035,7 @@ def _search_emissions_kernel(
             tol,
             np.bool_(reverse),
             stats,
+            np.bool_(keep_context),
         )
 
     # Step 2 (fast path): Allocate and gather ONLY the m relevant samples in cache-friendly contiguous layout.
@@ -2040,6 +2065,7 @@ def _search_emissions_kernel(
         start_s,
         end_s,
         upper_s,
+        np.bool_(True),
     )
 
     return _search_core(

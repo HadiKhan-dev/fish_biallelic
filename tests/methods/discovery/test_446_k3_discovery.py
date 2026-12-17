@@ -440,7 +440,7 @@ def test_u_dis_2_symmetric_tie_frontier_stays_bounded_not_exponential(monkeypatc
 
     monkeypatch.setattr(shadows, "shadow_drop_candidates", lambda h, *_a, **_kw: tuple(range(h.shape[0])) if h.shape[0] > 1 else ())
 
-    def fake_fit_panels(_ws, starts, _it):
+    def fake_fit_panels(_ws, starts, _it, *, omissions=None):
         nonlocal max_starts_seen
         max_starts_seen = max(max_starts_seen, len(starts))
         sols = tuple(

@@ -195,7 +195,8 @@ def run_contig(
             return paint_chromosome(
                 materialise_released(assembly[1], assembly[0]),
                 source, parameters, genetic_map,
-                batch_samples=batch, reverse=ties.reverse, emission_cache_bytes=emission_cache_bytes,
+                batch_samples=batch, follow_task=batch_samples is None,
+                reverse=ties.reverse, emission_cache_bytes=emission_cache_bytes,
                 model_sink=model_sink, census_sink=census_sink if census or ties.census is not None else None,
                 emission_builder=emission_builder(source, batch), progress=progress,
                 robustness_epsilon=robustness_epsilon, allele_misread=allele_misread,

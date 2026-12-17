@@ -40,6 +40,23 @@ from .parameters import LOG_ZERO, FamilyParameters
 _DEFAULT_FAMILY = FamilyParameters()
 
 
+def _batch_ids(mask, *arrays):
+    """Sorted distinct nonnegative IDs in time proportional to this batch, including empty slots."""
+    if len(mask) <= sum(len(a) for a in arrays):
+        for a in arrays:
+            mask[a[a >= 0]] = True
+        ids = np.flatnonzero(mask)
+        mask[ids] = False
+        return ids
+    # Scanning N reusable mask entries per fixed-size pair batch introduces a cubic term.
+    values = np.concatenate(arrays).astype(np.int64, copy=False)
+    values = values[values >= 0]
+    if not len(values):
+        return values
+    values.sort(kind="stable")  # fixed-width integer radix sort
+    return values[np.r_[True, values[1:] != values[:-1]]]
+
+
 class _Partition:
     """Mutable families over the run's samples (family indices are reused once a family empties), with the search's
     kept gains.
@@ -157,11 +174,8 @@ class _Partition:
     def _prepare_held_buf(self, table: np.ndarray, family: np.ndarray, other: np.ndarray | None = None) -> np.ndarray:
         """Populate reusable [capacity, types, types] sums for families appearing in ``family`` (and ``other``)."""
         mask, buf = self._held_scratch(table)
-        mask[family] = True
-        if other is not None:
-            mask[other] = True
-        present = np.flatnonzero(mask)
-        mask[present] = False
+        indices = (family,) if other is None else (family, other)
+        present = _batch_ids(mask, *indices)
         for f in present.tolist():
             buf[f] = table[self.members[f]].sum(axis=0)
         return buf
@@ -196,17 +210,9 @@ class _Partition:
         mask = self._map_mask
         idx_map = self._map_idx
         assert idx_map is not None
-        for arr in arrays:
-            if not len(arr):
-                continue
-            if int(arr.min()) >= 0:
-                mask[arr] = True
-            else:
-                mask[arr[arr >= 0]] = True
-        uniq = np.flatnonzero(mask)
+        uniq = _batch_ids(mask, *arrays)
         if not len(uniq):
             return uniq, [np.require(arr, dtype=np.int64, requirements=("C", "W")) for arr in arrays]
-        mask[uniq] = False
         idx_map[uniq] = np.arange(len(uniq), dtype=np.int64)
         mapped = []
         for arr in arrays:
@@ -220,18 +226,24 @@ class _Partition:
                 )
         return uniq, mapped
 
-    def _member_csr(self, fam_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _member_csr(self, fam_ids: np.ndarray, prepared=None) -> tuple[np.ndarray, np.ndarray, int]:
+        """Index members needed for this batch. A precomputed family occupies an empty slice."""
         member_off = np.empty(len(fam_ids) + 1, dtype=np.int64)
         member_off[0] = 0
         parts: list[list[int]] = []
         pos = 0
+        ready = -1
         for i, fi in enumerate(fam_ids.tolist()):
+            if prepared is not None and fi == prepared[0]:
+                ready = i
+                member_off[i + 1] = pos
+                continue
             mem = self.members[fi]
             parts.append(mem)
             pos += len(mem)
             member_off[i + 1] = pos
         member_ids = np.asarray([c for mem in parts for c in mem], dtype=np.int64)
-        return member_off, member_ids
+        return member_off, member_ids, ready
 
     @staticmethod
     def _class_site_step(n_sites: int, n_fams: int, n_samps: int, n_slots: int, classes: int, g_len: int, width: int) -> int:
@@ -250,7 +262,7 @@ class _Partition:
 
     def _class_values_chunked(
         self, kind, kind_arr, f_chunk, o_chunk, sign_arr, su, sv, sl_chunk, lo: int, hi_idx: int,
-        tab: np.ndarray, tab_tmp: np.ndarray | None,
+        tab: np.ndarray, tab_tmp: np.ndarray | None, prepared=None,
     ) -> np.ndarray | None:
         assert self._child_source is not None
         classes, _, g_len = self.laws.shape
@@ -280,7 +292,7 @@ class _Partition:
         n_fams, n_samps, n_slots = len(fam_ids), len(samp_ids), len(slot_ids)
         site_step = self._class_site_step(n_sites, n_fams, n_samps, n_slots, classes, g_len, width)
         if n_fams:
-            member_off, member_ids = self._member_csr(fam_ids)
+            member_off, member_ids, ready = self._member_csr(fam_ids, prepared)
             s_buf = np.empty((n_fams, site_step, width), dtype=np.float64)
             s_list = List([s_buf[i] for i in range(n_fams)])
         else:
@@ -303,6 +315,8 @@ class _Partition:
             w = c_hi - c_lo
             if s_buf is not None:
                 self._child_source.fill_family_sums(member_off, member_ids, c_lo, c_hi, s_buf)
+                if ready >= 0:
+                    s_buf[ready, :w] = prepared[1][c_lo:c_hi]
             if n_samps:
                 self._child_source.fill_family_sums(samp_off, samp_ids, c_lo, c_hi, c_buf)
             self._fill_slot_chunk(slot_ids, c_lo, c_hi, slot_buf)
@@ -325,7 +339,7 @@ class _Partition:
         return tab_tmp
 
     def _class_half_sib_chunked(
-        self, f_chunk: np.ndarray, s_chunk: np.ndarray, tab: np.ndarray, tab_tmp: np.ndarray | None
+        self, f_chunk: np.ndarray, s_chunk: np.ndarray, tab: np.ndarray, tab_tmp: np.ndarray | None, prepared=None,
     ) -> np.ndarray | None:
         assert self._child_source is not None
         classes, m_sites, g_len = self.laws.shape
@@ -336,7 +350,7 @@ class _Partition:
         fam_ids, (local_f, local_s) = self._compact_nonneg(f_chunk, s_chunk)
         n_fams = len(fam_ids)
         site_step = self._class_site_step(m_sites, n_fams, 0, 0, classes, g_len, width)
-        member_off, member_ids = self._member_csr(fam_ids)
+        member_off, member_ids, ready = self._member_csr(fam_ids, prepared)
         s_buf = np.empty((n_fams, site_step, width), dtype=np.float64)
         s_list = List([s_buf[i] for i in range(n_fams)])
         laws_buf = np.empty((classes, site_step, g_len), dtype=np.float64)
@@ -346,6 +360,8 @@ class _Partition:
             c_hi = min(m_sites, c_lo + site_step)
             w = c_hi - c_lo
             self._child_source.fill_family_sums(member_off, member_ids, c_lo, c_hi, s_buf)
+            if ready >= 0:
+                s_buf[ready, :w] = prepared[1][c_lo:c_hi]
             laws_buf[:, :w, :] = self.laws[:, c_lo:c_hi, :]
             if c_lo == 0:
                 class_half_sib_tasks(s_list, local_f, local_s, laws_buf, 0, w, tab)
@@ -375,7 +391,7 @@ class _Partition:
                 slot_list.append(v)
         slot_ids = np.asarray(slot_list, dtype=np.int64)
         site_step = self._class_site_step(m_sites, 1, 0, len(slot_ids), classes, g_len, width)
-        member_off, member_ids = self._member_csr(np.array([f], dtype=np.int64))
+        member_off, member_ids, _ = self._member_csr(np.array([f], dtype=np.int64))
         s_buf = np.empty((1, site_step, width), dtype=np.float64)
         slot_buf = np.empty((len(slot_ids), site_step, g_len), dtype=np.float64) if len(slot_ids) else np.empty((0, 0, g_len), dtype=np.float64)
         laws_buf = np.empty((classes, site_step, g_len), dtype=np.float64)
@@ -389,7 +405,7 @@ class _Partition:
             class_family_table(s_buf[0], s_buf[0], 0.0, lu, lv, laws_buf, slot_buf, 0, w, chunk_tab)
             table += chunk_tab
 
-    def class_values(self, kind, family, other=None, sign=1.0, slots=None, lo=0, hi=None):
+    def class_values(self, kind, family, other=None, sign=1.0, slots=None, lo=0, hi=None, *, prepared=None):
         """float64 [T]: class-marginal family log-likelihoods of a batch (class_kernels.class_family_tasks) over
         sites [lo, hi): ``kind`` with families (or samples) ``family`` [T], ``other`` [T] where the kind reads it,
         ``sign`` of a sample's terms and ``slots`` [T, 2] (default: both latent). A latent slot is summed over the
@@ -438,7 +454,7 @@ class _Partition:
             if self._chunked_class:
                 tab_tmp = self._class_values_chunked(
                     kind, kind_arr[:m], f_chunk, o_chunk, sign_arr[:m], su, sv, sl_chunk, int(lo), int(hi_idx),
-                    tab, tab_tmp,
+                    tab, tab_tmp, prepared,
                 )
             else:
                 class_family_tasks(
@@ -488,7 +504,7 @@ class _Partition:
         v = np.where(slots[:, 1, None] < 0, self.class_type[None, :], self.sample_type[np.maximum(slots[:, 1], 0)][:, None])
         return held[np.arange(len(family))[:, None, None], u[:, :, None], v[:, None, :]]
 
-    def class_half_sib_gains(self, first, second):
+    def class_half_sib_gains(self, first, second, *, prepared=None):
         """float64 [T]: the half-sib link gains of latent families first[t], second[t] (one shared latent parent,
         each of the three parents marginal over its own class), over all sites."""
         first = np.asarray(first, dtype=np.int64).reshape(-1)
@@ -513,7 +529,7 @@ class _Partition:
             s_chunk = np.require(second[b_lo:b_hi], dtype=np.int64, requirements=("C", "W"))
             tab = tables[:m]
             if self._chunked_class:
-                tab_tmp = self._class_half_sib_chunked(f_chunk, s_chunk, tab, tab_tmp)
+                tab_tmp = self._class_half_sib_chunked(f_chunk, s_chunk, tab, tab_tmp, prepared)
             else:
                 class_half_sib_tasks(self.S, f_chunk, s_chunk, self.laws, 0, self.M, tab)
             tab += prior3
@@ -527,15 +543,29 @@ class _Partition:
             out[b_lo:b_hi] = top + np.log(np.exp(flat - top[:, None]).sum(axis=1)) - self.ll[f_chunk] - self.ll[s_chunk]
         return out
 
-    def class_pair_entries(self, first, second):
+    def class_pair_entries(self, first, second, *, merged=None):
         """float64 [T]: the latent full-sib merge gain of each family pair when positive and above its half-sib link
         gain, else -inf (the agglomeration's entries, exact)."""
         first, second = np.array(first, dtype=np.int64).reshape(-1), np.array(second, dtype=np.int64).reshape(-1)
-        full = self.class_values(FAMILY_FAMILY, first, second) - self.ll[first] - self.ll[second]
+        # After a merge, every pair contains the same growing family. Rebuilding its sum
+        # in each fixed-size batch costs O(N³ M / batch) over a chain of N merges. Store
+        # one sum (440 bytes/site packed) only if the row can span multiple batches.
+        # The other families are disjoint and each occurs once, so each merge now
+        # visits O(N M) member-sites including both full and half-sib evaluations.
+        prepared = None
+        if merged is not None and self._chunked_class and self.M:
+            limit = self._class_batch(2 * self.laws.shape[0] ** 3)
+            if len(first) > limit:
+                assert self._child_source is not None
+                offsets, members, _ = self._member_csr(np.array([merged], dtype=np.int64))
+                table = np.empty((1, self.M, int(self._child_source.width)), dtype=np.float64)
+                self._child_source.fill_family_sums(offsets, members, 0, self.M, table)
+                prepared = merged, table[0]
+        full = self.class_values(FAMILY_FAMILY, first, second, prepared=prepared) - self.ll[first] - self.ll[second]
         entry = np.full(len(first), -np.inf)
         positive = np.flatnonzero(full > self.parameters.gain_tolerance)
         if len(positive):
-            half = self.class_half_sib_gains(first[positive], second[positive])
+            half = self.class_half_sib_gains(first[positive], second[positive], prepared=prepared)
             entry[positive] = np.where(full[positive] > half, full[positive], -np.inf)
         return entry
 
@@ -559,12 +589,11 @@ class _Partition:
                     FAMILY, np.asarray([f]), np.asarray([f]), 1.0, np.asarray([[u, v]]), 0, self.M
                 )[0][: table.shape[0], : table.shape[1]]
             weights = np.exp(table - table.max())
-            a, b = np.unravel_index(int(np.argmax(weights)), weights.shape)
-            # an all-latent family's slots are exchangeable: (a, b) and (b, a) are one class pair
-            mass = weights[a, b] + (weights[b, a] if u < 0 and v < 0 and a != b else 0.0)
-            probability[j] = mass / weights.sum()
             if u < 0 and v < 0:
-                a, b = min(a, b), max(a, b)
+                # Rank unordered events. Each off-diagonal event has two disjoint orders.
+                weights = np.triu(weights) + np.triu(weights.T, k=1)
+            a, b = np.unravel_index(int(np.argmax(weights)), weights.shape)
+            probability[j] = weights[a, b] / weights.sum()
             best[j] = (a if u < 0 else -1, b if v < 0 else -1)
         return best, probability
 

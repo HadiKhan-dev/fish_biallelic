@@ -174,6 +174,7 @@ def canonical_component_inputs(
     phase_map = PhaseMap(
         np.asarray(genetic_map.interval_morgans(bins.centers[:-1], bins.centers[1:]), dtype=np.float64),
         tuple(parameters.protected_for(evidence.contig)),
+        bin_cum_morgans=np.ascontiguousarray(genetic_map.cumulative_morgans(bins.centers), dtype=np.float64),
         site_cum_morgans=np.ascontiguousarray(
             genetic_map.cumulative_morgans(observations.positions), dtype=np.float64
         ),

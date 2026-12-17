@@ -775,7 +775,7 @@ def merge_dropout_shadows(
                 )
                 screened_starts.extend(kept_s)
             starts = screened_starts
-        synchronized, refitted = fit_panels(workspace, starts, max_iterations)
+        synchronized, refitted = fit_panels(workspace, starts, max_iterations, omissions=omissions)
         candidates = refitted if refitted else synchronized
         cached_scores: dict[bytes, PanelScore] = {}
         novel = []

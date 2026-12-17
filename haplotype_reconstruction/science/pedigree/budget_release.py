@@ -157,7 +157,7 @@ def _views(summary, claims, calls, edges, parents, bases, searched):
     second_sets = []
     nan = float("nan")
     eligible = len(calls.state) - 1
-    scored = eligible if searched else 0
+    counts = getattr(claims, "search_counts", None) if searched else None
     for i, raw_kind in enumerate(claims.kind):
         kind = int(raw_kind)
         exact_state = int(calls.state[i])
@@ -249,9 +249,10 @@ def _views(summary, claims, calls, edges, parents, bases, searched):
                 evidence,
             )
         )
+        panel, scored, capped = (0, 0, 0) if counts is None else map(int, counts[i])
         search.append(
             records.SearchDiagnosticView(
-                i, eligible, scored * (scored - 1) // 2, scored, -1, nan, eligible - scored, -1, nan, nan, False
+                i, eligible, scored, panel, -1, nan, eligible - panel, -1, nan, nan, False, bool(capped)
             )
         )
         assessments.append(

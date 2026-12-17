@@ -1355,8 +1355,11 @@ def _error_mixture(W, lam, kap):
     def artefact(rate, shape):
         return _negative_binomial_values(W, lam, kap, lw, rate, shape, special.gammaln(shape))
 
+    def posterior():
+        return _posterior_clean(np.log(pi) + _log_poisson_pmf(W, lam + kap * e0, lw), np.log1p(-pi) + artefact(e1, k))
+
+    wc = posterior()
     for _iteration in range(_MIXTURE_ITERATIONS):
-        wc = _posterior_clean(np.log(pi) + _log_poisson_pmf(W, lam + kap * e0, lw), np.log1p(-pi) + artefact(e1, k))
         pi2 = float(np.clip(wc.mean(), ERROR_MIXTURE_WEIGHT_FLOOR, 1 - ERROR_MIXTURE_WEIGHT_FLOOR))
         e02 = _clean_rate(W, lam, kap, wc, e0)
         wa = 1 - wc
@@ -1376,11 +1379,11 @@ def _error_mixture(W, lam, kap):
             )
         else:
             e12, k2 = (e1, k)
-        change = abs(e02 - e0) / e0 + abs(pi2 - pi) + abs(e12 - e1) / e1
         pi, e0, e1, k = (pi2, e02, e12, k2)
-        if change < ERROR_MIXTURE_RELATIVE_STOP:
+        # Include the new negative-binomial shape in the actual site probabilities.
+        previous, wc = wc, posterior()
+        if np.max(np.abs(wc - previous), initial=0.0) < ERROR_MIXTURE_RELATIVE_STOP:
             break
-    wc = _posterior_clean(np.log(pi) + _log_poisson_pmf(W, lam + kap * e0, lw), np.log1p(-pi) + artefact(e1, k))
     clean = float((wc * (lam + kap * e0)).sum())
     return (
         dict(

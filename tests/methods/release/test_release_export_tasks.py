@@ -159,7 +159,7 @@ def test_release_run_executes_with_reused_assembly_painting_and_minimal_evidence
     captured: dict[str, object] = {}
 
     def _fake_execute(inputs, file, identity, *, cores):
-        captured["inputs"] = inputs
+        captured["inputs"] = inputs()
         captured["identity"] = identity
         captured["cores"] = cores
 

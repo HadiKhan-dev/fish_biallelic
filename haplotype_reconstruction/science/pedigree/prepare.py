@@ -16,9 +16,12 @@ import numpy as np
 from ...contracts.evidence import ContigEvidence
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.likelihoods import gather_likelihoods
+from ...contracts.observations import gather_observed
 from ...contracts.painting import ComponentPainting, Painting, TrackStatus
 from ...contracts.pedigree import PreparedChromosome, PreparedComponent
 from ...core.errors import InputError
+from ...core.positions import insertion_indices
+from ..painting.parameters import INFORMATIVE_SPREAD
 from ..shared.cohort import gather_laws, painting_cohort
 from ..shared.observation import background_likelihoods, mix_likelihoods
 from ..shared.recombination import haldane_fraction
@@ -45,11 +48,11 @@ def selected_markers(
     n_bins = len(bin_edges) - 1
     chosen = []
     counts = np.zeros(n_bins, dtype=np.int64)
+    bin_offsets = insertion_indices(positions, bin_edges)
     for block in range(n_bins):
         if markers_per_bin < 1:
             continue
-        first = int(np.searchsorted(positions, bin_edges[block]))
-        last = int(np.searchsorted(positions, bin_edges[block + 1]))
+        first, last = int(bin_offsets[block]), int(bin_offsets[block + 1])
         count = last - first
         if count < 1:
             continue
@@ -120,7 +123,8 @@ def _prepare_component(
         gl = mix_likelihoods(
             raw_gl, background_likelihoods(raw_gl, gather_laws(cohort, sub)), robustness_epsilon, allele_misread,
         )
-        if bool(np.any((gl[..., 0] != gl[..., 1]) | (gl[..., 1] != gl[..., 2]))):
+        seen = gather_observed(evidence.observed, sub)
+        if bool(np.any(seen & (np.ptp(gl, axis=-1) > INFORMATIVE_SPREAD))):
             has_evidence = True
             break
     if not has_evidence:

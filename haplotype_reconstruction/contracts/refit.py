@@ -23,9 +23,10 @@ class RefitMoveSource(IntEnum):
     PRIMARY = 0
     YIELD_ONLY = 1
     PRIMARY_OVERRIDDEN_BY_YIELD = 2
+    ARTEFACT_WITHHELD = 3
 
 
-MOVE_SOURCE_NAMES = ("primary", "yield_only", "primary_overridden_by_yield")
+MOVE_SOURCE_NAMES = ("primary", "yield_only", "primary_overridden_by_yield", "artefact_withheld")
 
 
 @dataclass(frozen=True)
@@ -35,7 +36,7 @@ class ComponentRefit:
     changed_rows holds int64 row indices.
     gain_nats holds finite primary-refit likelihood gains in nats for PRIMARY moves,
     and NaN for moves decided by the FR10 read-yield loss refit (YIELD_ONLY or
-    PRIMARY_OVERRIDDEN_BY_YIELD).
+    PRIMARY_OVERRIDDEN_BY_YIELD) or the subsequent artefact guard (ARTEFACT_WITHHELD).
     move_source holds optional uint8[Q] RefitMoveSource codes aligned with changed_rows
     (None when absent in older constructed fixtures).
     yield_reversed_alleles counts primary-refit moves that FR10 reversed back to the
@@ -59,6 +60,8 @@ class ComponentRefit:
     yield_rho: NDArray[np.float64] | None = record_field("state", default=None, kw_only=True)
     move_source: NDArray[np.uint8] | None = record_field("report", default=None, kw_only=True)
     yield_reversed_alleles: int = record_field("report", default=0, kw_only=True)
+    changed_inference_alleles: int = record_field("report", default=0, kw_only=True)
+    """Differences from the original inference snapshot, including withheld or newly filled cells."""
 
     panel: ComponentPanel | None = record_field("state", stored=False, default=None)
 

@@ -324,7 +324,8 @@ def test_item4_bank_trim_and_scalar_marginal(monkeypatch):
             key=key,
         )
 
-    def fake_fit(_ws, starts, _it, with_families=True):
+    def fake_fit(_ws, starts, _it, *, with_families, omissions):
+        assert with_families and isinstance(omissions, list)
         sols = [make_sol(st, float(st.sum()) * 0.1 + len(st)) for st in starts]
         return sols, [], [(s.key,) for s in sols]
 

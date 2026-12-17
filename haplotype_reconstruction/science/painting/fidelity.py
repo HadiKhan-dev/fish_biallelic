@@ -1462,12 +1462,13 @@ def _finish_decode_candidates(
     bin_starts,
     bin_stops,
     n_classes,
+    distinct_bg=None,
 ):
     """Turn primary and mirrored Viterbi label paths into canonical-order paths, combined masks and switch counts."""
     decoded = []
     for raw_labels in (primary_labels, secondary_labels):
         paths = hmm.parsimonious_track_order(raw_labels, local_keys, n_classes)
-        masks = hmm.switch_interval_masks(paths, named_alleles, observed, bin_starts, bin_stops, n_classes)
+        masks = hmm.switch_interval_masks(paths, named_alleles, observed, bin_starts, bin_stops, n_classes, distinct_bg)
         decoded.append((paths, masks))
     (paths, primary), (other_paths, secondary) = decoded
     counts = np.minimum(hmm.minimum_switch_counts(paths), hmm.minimum_switch_counts(other_paths))
@@ -1489,6 +1490,7 @@ def decode_candidates(
     *,
     reverse: bool,
     tie: float = VITERBI_TIE,
+    distinct_bg=None,
 ):
     """(paths int32[N, 2, B], candidate masks int64[N, 2, B], switch counts int64[N], the mirrored convention's
     paths int32[N, 2, B]) of one batch: painting.fidelity.decode_candidates for the chain's Viterbi labels (the run's
@@ -1496,7 +1498,7 @@ def decode_candidates(
     return _finish_decode_candidates(
         label_paths(raw, model, capable, reverse=bool(reverse), tie=tie),
         label_paths(raw, model, capable, reverse=not bool(reverse), tie=tie),
-        local_keys, named_alleles, observed, bin_starts, bin_stops, n_classes,
+        local_keys, named_alleles, observed, bin_starts, bin_stops, n_classes, distinct_bg,
     )
 
 

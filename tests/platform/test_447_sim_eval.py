@@ -408,7 +408,7 @@ def test_sites_smc_bp_starts_no_midpoint_overflow_at_2_pow_62(monkeypatch):
 
     monkeypatch.setattr(sites, "_separating_rows", fake_rows)
     starts = np.array([0.0, 0.1, 0.2], dtype=np.float64)
-    bp = sites._smc_bp_starts(extent, _StubMap(), lo, hi, starts, None, None)
+    bp = sites._smc_bp_starts(extent, _StubMap(), lo, hi, starts, None)
     assert_array_equal(bp, [lo, cut_pull, cut_push])
 
 
@@ -599,7 +599,8 @@ def test_end_to_end_bit_exact_parity_against_v446_baseline(monkeypatch):
         "inj_stretch": "e9cdf82e93ef4234623b26499fb38e37772680b7669012a710f5bd9f9b17b025",
         "inj_uniform": "cb07f2c5b4f9806b1212b7d277e86aa807fdeee49ecc59b403e8b745397ca73c",
         "is": "be401703508cfea5a38e1ad8cb1913baed8c6ec98bd66442f48da9d825741e3d",
-        "lr": "465e7aa82a66340c65312cc775a8b353f5a96901d919a201ed27d90e1507f6ae",
+        # The mixed long-read model now converts the declared share of context indels (4.48).
+        "lr": "61295b15a47536e70674d4177db5e850f77373291c063fc325337ee85f16ad53",
         "lr0": "ac4efc2582fce05dc6580c070adfcc5aff1b1e764fc4bf4bacc114def4dce665",
         "pe": "467f69f50087cb99e7d361ec9dc557e2686da5c6e8c7a04ca8992769374a8e85",
         "pe0": "dfedc68eab55561fb531c4635b37b147074a865734f7bc2e64a05ca502b45317",

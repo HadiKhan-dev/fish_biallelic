@@ -375,6 +375,8 @@ def _saw_count_cap(events, since: int, likelihood: float, base_likelihood: float
     ref_base = likelihood if base_likelihood is None else base_likelihood
     for event in events[since:]:
         stage = event.get("stage")
+        if stage == "count_backstop":
+            return True
         if stage == "count_birth" and event.get("birth_cap_reached"):
             return True
         if stage == "count_death" and event.get("pure_drop_backstop"):
@@ -2114,6 +2116,12 @@ class PanelSearch:
             loop.quota = level
             self._set_pool(self._extension_pool(loop.quota, self.selected))
             loop.largest_pool = max(loop.largest_pool, len(self.candidates))
+        # Sticky across resumed sweeps and flat continuations, including the
+        # case where the count event preceded the final stall. A biological
+        # cycle freeze by itself does not indicate a computational backstop.
+        if self.count["count_backstop_reached"]:
+            loop.backstop_reached = True
+            loop.certified = False
         self.count["births_frozen"] = self.births_frozen
         if final_forwards is not None:
             self.count["final_paths_failing_death_test"] = final_census(self, final_forwards)

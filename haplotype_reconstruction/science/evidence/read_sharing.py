@@ -88,9 +88,9 @@ under (F), (H), (S): nothing on Poisson depths (D = 0), up to s_k otherwise.
 
 Lag bins: the fixed edges to 1 kb (the resolution where paired-end sharing varies), then half-octaves to a quarter of
 the contig's span. These, the tested octave below and the rank tolerance are choices of resolution, none fitted to
-data. Every pair of every bin is counted, by prefix sums: ``_pair_sums`` is O(samples x sites x bins); ``_site_sums``
-(the geometry) is O(sites x bins^2) plus two binary searches per bin and tile, with tiles x (bins + 1)^2 floats of
-scratch.
+data. Every pair of every bin is counted, by prefix sums. For B lag bins, N samples and L sites the
+pair sums cost O(N L B), the geometry O(L B²) and the inverse O(B³). B grows logarithmically in physical
+span. A fixed number of stripes bounds the restart and reduction scratch independently of L.
 
 Uncertainty: delete-one-sample jackknife of the whole curve, conditional on b, w and the weights g. It does not hold the
 error of those, nor the model's.
@@ -137,6 +137,10 @@ from .parameters import (
 
 __all__ = ["ReadSharing", "read_sharing", "lag_edges", "FINE_EDGES_BP"]
 
+# Independent work units, shared by all thread counts. Each stripe sweeps all of its consecutive
+# tiles with the same cursors. This bounds both the restart count and the lag-table reduction buffer.
+_REDUCTION_STRIPES = 256
+
 
 def lag_edges(span_bp: int) -> np.ndarray:
     """int64 bin edges (bp): FINE_EDGES_BP, then 1000 x 2^(j/2), up to a quarter of the contig's span."""
@@ -167,6 +171,7 @@ def _pair_sums(depth, share, site_total, positions, edges, out):
         return
     tile = 2048
     n_tiles = (n_sites + tile - 1) // tile
+    stripes = min(_REDUCTION_STRIPES, n_tiles)
     batch_budget = 64_000_000 // max(1, (n_sites + 1) * 8)
     batch_size = min(n_samples, max(1, min(64, batch_budget)))
     for b0 in range(0, n_samples, batch_size):
@@ -183,52 +188,49 @@ def _pair_sums(depth, share, site_total, positions, edges, out):
                 prefixes[bi, s + 1] = prefixes[bi, s] + e
                 sq_acc += e * e
             out[i, 0] = sq_acc
-        tile_sums = np.zeros((n_tiles, nb, n_bins), dtype=np.float64)
-        for t in prange(n_tiles):
-            start = t * tile
-            stop = min(n_sites, start + tile)
-            tw = stop - start
+        stripe_sums = np.zeros((stripes, nb, n_bins), dtype=np.float64)
+        for lane in prange(stripes):
+            start = np.int64(lane) * n_tiles // stripes * tile
+            stop = min(n_sites, (np.int64(lane) + 1) * n_tiles // stripes * tile)
             forward = np.empty(n_edges, dtype=np.int64)
             for k in range(n_edges):
                 p = np.searchsorted(positions, positions[start] + edges[k])
                 forward[k] = p if p > start + 1 else start + 1
-            ptr_tile = np.empty((tw, n_edges), dtype=np.int64)
-            for k in range(n_edges):
-                ptr_tile[0, k] = forward[k]
-            for j in range(1, tw):
-                s = start + j
-                x = positions[s]
-                for k in range(n_edges):
-                    p = forward[k]
-                    if p <= s:
-                        p = s + 1
-                    target = x + edges[k]
-                    while p < n_sites and positions[p] < target:
-                        p += 1
-                    forward[k] = p
-                    ptr_tile[j, k] = p
+            ptr_tile = np.empty((min(tile, n_sites), n_edges), dtype=np.int64)
             acc = np.empty(n_bins, dtype=np.float64)
-            for bi in range(nb):
-                i = b0 + bi
-                si = share[i]
-                for k in range(n_bins):
-                    acc[k] = 0.0
+            for left in range(start, stop, tile):
+                tw = min(tile, stop - left)
                 for j in range(tw):
-                    s = start + j
-                    e = float(depth[i, s]) - si * site_total[s]
-                    p_prev = prefixes[bi, ptr_tile[j, 0]]
+                    s = left + j
+                    x = positions[s]
+                    for k in range(n_edges):
+                        p = max(forward[k], s + 1)
+                        target = x + edges[k]
+                        while p < n_sites and positions[p] < target:
+                            p += 1
+                        forward[k] = p
+                        ptr_tile[j, k] = p
+                for bi in range(nb):
+                    i = b0 + bi
+                    si = share[i]
                     for k in range(n_bins):
-                        p_next = prefixes[bi, ptr_tile[j, k + 1]]
-                        acc[k] += e * (p_next - p_prev)
-                        p_prev = p_next
-                for k in range(n_bins):
-                    tile_sums[t, bi, k] = acc[k]
+                        acc[k] = 0.0
+                    for j in range(tw):
+                        s = left + j
+                        e = float(depth[i, s]) - si * site_total[s]
+                        p_prev = prefixes[bi, ptr_tile[j, 0]]
+                        for k in range(n_bins):
+                            p_next = prefixes[bi, ptr_tile[j, k + 1]]
+                            acc[k] += e * (p_next - p_prev)
+                            p_prev = p_next
+                    for k in range(n_bins):
+                        stripe_sums[lane, bi, k] += acc[k]
         for bi in range(nb):
             i = b0 + bi
             for k in range(n_bins):
                 total = 0.0
-                for t in range(n_tiles):
-                    total += tile_sums[t, bi, k]
+                for t in range(stripes):
+                    total += stripe_sums[t, bi, k]
                 out[i, k + 1] = total
 
 
@@ -307,9 +309,10 @@ def _geometry(positions, b, edges):
 
     X_kj = sum_s sqrt(b_s) H_j(s) B_k(s), H_j(s) and B_k(s) the sums of sqrt(b) and of b over the sites at a lag in bin
     j (k) of s on either side (j = 0: the site itself), and T_j = sum_s sqrt(b_s) H_j(s). M = diag(1 / W1) A. The site
-    sums are accumulated per tile of _TILE_SITES sites and added in tile order (the same result at any thread count)."""
+    sums are accumulated in contiguous stripes and added in the same order at any thread count."""
     n_sites, n_bins = len(positions), len(edges) - 1
-    tiles = max(1, -(-n_sites // _TILE_SITES))
+    tile = max(_TILE_SITES, -(-n_sites // _REDUCTION_STRIPES))
+    tiles = max(1, -(-n_sites // tile))
     cross_tiles = np.zeros((tiles, n_bins + 1, n_bins + 1))
     w1_tiles, w2_tiles = np.zeros((tiles, n_bins + 1)), np.zeros((tiles, n_bins + 1))
     pair_tiles = np.zeros((tiles, n_bins), dtype=np.int64)
@@ -318,7 +321,7 @@ def _geometry(positions, b, edges):
         view = np.ascontiguousarray(array).view()
         view.flags.writeable = False
         frozen.append(view)
-    _site_sums(frozen[0], frozen[1], frozen[2], frozen[3], _TILE_SITES, cross_tiles, w1_tiles, w2_tiles, pair_tiles)
+    _site_sums(frozen[0], frozen[1], frozen[2], frozen[3], tile, cross_tiles, w1_tiles, w2_tiles, pair_tiles)
     cross, w1, w2, pairs = cross_tiles.sum(axis=0), w1_tiles.sum(axis=0), w2_tiles.sum(axis=0), pair_tiles.sum(axis=0)
     total = float(w1[0])
     reach = np.concatenate(([total], 2.0 * w1[1:]))

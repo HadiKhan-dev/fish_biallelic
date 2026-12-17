@@ -1883,7 +1883,7 @@ def test_c14b_all_five_move_regimes_provenance_and_summary(monkeypatch):
     """C14b: refit_chromosome and summary accurately track all 5 move regimes (PRIMARY, YIELD_ONLY,
     PRIMARY_OVERRIDDEN_BY_YIELD, yield_reversed, withheld/unchanged) with NaN yield gains and
     primary-only median_changed_gain_nats."""
-    assert MOVE_SOURCE_NAMES == ("primary", "yield_only", "primary_overridden_by_yield")
+    assert MOVE_SOURCE_NAMES == ("primary", "yield_only", "primary_overridden_by_yield", "artefact_withheld")
     for member in RefitMoveSource:
         assert MOVE_SOURCE_NAMES[int(member)] == member.name.lower()
 
@@ -2144,7 +2144,7 @@ def test_c14b_schema_7_round_trip_schema_6_rejection_and_validation_errors(tmp_p
     with pytest.raises(InvariantError, match="move_source"):
         adapter.decode({"schema": 7, "refit": {**enc["refit"], "components": [{**base_c, "move_source": np.zeros(3, dtype=np.int64)}]}})
     with pytest.raises(InvariantError, match="invalid code"):
-        adapter.decode({"schema": 7, "refit": {**enc["refit"], "components": [{**base_c, "move_source": np.array([0, 1, 3], dtype=np.uint8)}]}})
+        adapter.decode({"schema": 7, "refit": {**enc["refit"], "components": [{**base_c, "move_source": np.array([0, 1, len(MOVE_SOURCE_NAMES)], dtype=np.uint8)}]}})
     with pytest.raises(InvariantError, match="yield_reversed_alleles"):
         adapter.decode({"schema": 7, "refit": {**enc["refit"], "components": [{**base_c, "yield_reversed_alleles": -1}]}})
 

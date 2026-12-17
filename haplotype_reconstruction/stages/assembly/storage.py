@@ -7,8 +7,10 @@ flags or live-memory tests. Numerical fill/read kernels remain in science.
 
 from __future__ import annotations
 
+import tempfile
 import threading
 from dataclasses import dataclass
+from functools import partial
 from types import TracebackType
 from typing import Literal
 
@@ -25,8 +27,14 @@ from haplotype_reconstruction.science.assembly.refinement.window import (
     _fill_logs,
     refill,
 )
+from haplotype_reconstruction.store.mapped import discard_pages, mapped_array
 
-__all__ = ["StoragePlan", "Windows"]
+__all__ = ["StoragePlan", "Windows", "temporary_arrays"]
+
+
+def temporary_arrays():
+    """Anonymous, page-evictable arrays for oversized in-process numerical work."""
+    return partial(mapped_array, root=tempfile.gettempdir()), discard_pages
 
 # Exact kernel capability: evidence, masks, hazards, log buffers, map, costs, metadata.
 WindowBuffers = tuple[

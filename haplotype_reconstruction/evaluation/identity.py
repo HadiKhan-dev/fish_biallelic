@@ -43,6 +43,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..core.errors import InputError
+from ..core.positions import insertion_indices
 from .parameters import (
     COVERAGE_MAX_GAP,
     COVERAGE_MIN_DISTANCE,
@@ -101,13 +102,20 @@ def prepare_identity_truth(truth, counts) -> IdentityTruth:
         diag = np.arange(founders)
         if signed_haplotypes is not None:
             if full_w:
-                blocks = np.ascontiguousarray(
-                    signed_haplotypes[:, :full_end].reshape(founders, full_w, IDENTITY_WINDOW_MARKERS).transpose(1, 0, 2)
-                )
-                dots = np.matmul(blocks, blocks.transpose(0, 2, 1))
-                pw = (float(IDENTITY_WINDOW_MARKERS) - np.rint(dots)) * 0.5
-                pw[:, diag, diag] = np.inf
-                distance[:, :full_w] = pw.min(axis=2).T
+                # Tile the truth-only F x F distance products as well as the K x F panel products.
+                byte_width = 4 * founders * (IDENTITY_WINDOW_MARKERS + founders)
+                tile = max(1, _MISMATCH_CHUNK_BYTES // byte_width)
+                by_window = signed_haplotypes[:, :full_end].reshape(founders, full_w, IDENTITY_WINDOW_MARKERS)
+                for start in range(0, full_w, tile):
+                    stop = min(full_w, start + tile)
+                    blocks = np.ascontiguousarray(by_window[:, start:stop].transpose(1, 0, 2))
+                    pw = np.matmul(blocks, blocks.transpose(0, 2, 1))
+                    np.rint(pw, out=pw)
+                    np.subtract(float(IDENTITY_WINDOW_MARKERS), pw, out=pw)
+                    pw *= 0.5
+                    pw[:, diag, diag] = np.inf
+                    distance[:, start:stop] = pw.min(axis=2).T
+                    del blocks, pw
             if full_w < windows:
                 tail = signed_haplotypes[:, full_end:]
                 tail_w = float(tail.shape[1])
@@ -171,20 +179,22 @@ def copy_counts(painting, positions, founders: int, *, absent: np.ndarray | None
     return counts
 
 
-def _panel_index(positions: np.ndarray, sites: np.ndarray) -> np.ndarray:
-    """Map panel site coordinates onto truth positions, verifying every site is present."""
-    sites_arr = np.asarray(sites, dtype=np.int64)
-    if len(sites_arr) == 0:
-        return np.empty(0, dtype=np.int64)
-    index = np.searchsorted(positions, sites_arr)
-    if np.any(index >= len(positions)) or not np.array_equal(positions[index], sites_arr):
-        raise InputError("founder panel sites are not a subset of truth positions")
-    return index
+def _checked_columns(panels, positions):
+    """Standalone callers need the same subset check as the full founder-stage evaluation."""
+    from .founders import panel_columns
+
+    columns = panel_columns(panels, positions)
+    for (sites, _), index in zip(panels, columns, strict=True):
+        if np.any(index >= len(positions)) or not np.array_equal(positions[index], sites):
+            raise InputError("founder panel sites are not a subset of truth positions")
+    return columns
 
 
-def stratum_counts(panels, matches, truth, counts) -> dict:
+def stratum_counts(panels, matches, truth, counts, *, columns=None) -> dict:
     """Per copy stratum: truth alleles, correct and wrong calls of the one-to-one matched rows, and missing."""
     positions = np.asarray(truth["positions"])
+    if columns is None:
+        columns = _checked_columns(panels, positions)
     haplotypes = truth["haplotypes"]
     classes = np.minimum(counts, 2)
     result = {
@@ -197,7 +207,7 @@ def stratum_counts(panels, matches, truth, counts) -> dict:
     for component, (sites, calls) in enumerate(panels):
         if len(sites) == 0:
             continue
-        index = _panel_index(positions, sites)
+        index = columns[component]
         for row, founder in matched.get(component, ()):
             call = np.asarray(calls[row])
             correct = call == haplotypes[founder, index]
@@ -262,7 +272,7 @@ def _component_window_mismatches(
         w0 = 0
         while w0 < n_kept:
             limit_pos = int(starts[w0]) + max_sites
-            w1 = w0 + int(np.searchsorted(stops[w0:], limit_pos, side="right"))
+            w1 = w0 + int(np.searchsorted(stops[w0:w0 + max_windows], limit_pos, side="right"))
             w1 = max(w0 + 1, min(n_kept, w0 + max_windows, w1))
             base = int(starts[w0])
             end = int(stops[w1 - 1])
@@ -277,7 +287,11 @@ def _component_window_mismatches(
             chunk_counts = cs[:, rel_stops] - cs[:, rel_starts]
             n_counts[:, w0:w1] = chunk_counts
             signed_call = np.where(called, 2 * c_calls.astype(np.int8) - 1, 0).astype(np.float32)
-            st_idx = prepared.signed_haplotypes[:, index[base:end]]
+            axes = index[base:end]
+            if int(axes[-1] - axes[0]) == len(axes) - 1 and np.all(axes[1:] > axes[:-1]):
+                st_idx = prepared.signed_haplotypes[:, axes[0]:axes[-1] + 1]
+            else:
+                st_idx = prepared.signed_haplotypes[:, axes]
             full_mask = rel_lengths == w_size
             full_idx = np.flatnonzero(full_mask)
             if len(full_idx):
@@ -319,14 +333,32 @@ def _component_window_mismatches(
     return occ_w, n_counts, mismatches
 
 
+def _identity_batches(panels, columns, prepared):
+    """Bound row × founder × window scratch without cutting any row's continuity history."""
+    founders = len(prepared.haplotypes)
+    for component, (_, calls) in enumerate(panels):
+        calls_arr = np.asarray(calls)
+        index = columns[component]
+        window = prepared.marker_window[index]
+        if not len(window):
+            continue
+        # Two int32 cubes at peak during partition. Keep only the first two ranks
+        # afterward so the next batch and the membership mask can reuse the space.
+        window_bound = min(prepared.windows, len(window), int(window.max() - window.min()) + 1)
+        rows = max(1, _MISMATCH_CHUNK_BYTES // max(1, 8 * founders * window_bound))
+        for first in range(0, len(calls_arr), rows):
+            yield component, first, calls_arr[first:first + rows], index, window
+
+
 def evaluate_identity_stage(
-    panels, prepared: IdentityTruth, flags=None, *, include_single: bool = True, include_set: bool = True
+    panels, prepared: IdentityTruth, flags=None, *, include_single: bool = True, include_set: bool = True, columns=None
 ) -> tuple[dict, dict]:
-    """Compute identity_counts and/or identity_set_counts in one pass, sharing one mismatch table per component."""
+    """Compute single and set labels together, sharing one mismatch table per batch of rows."""
     positions = prepared.positions
     founders = len(prepared.haplotypes)
     windows = prepared.windows
-    marker_window = prepared.marker_window
+    if columns is None:
+        columns = _checked_columns(panels, positions)
     centre = prepared.centre
     window_class = prepared.window_class
     eligible = prepared.eligible
@@ -362,10 +394,8 @@ def evaluate_identity_stage(
     covered = np.zeros((founders, windows), dtype=bool) if include_set else None
     size_counts = np.zeros(founders + 1, dtype=np.int64) if include_set else None
 
-    for component, (sites, calls) in enumerate(panels):
-        calls_arr = np.asarray(calls)
-        index = _panel_index(positions, np.asarray(sites))
-        occ_w, n_counts, mm = _component_window_mismatches(calls_arr, index, marker_window[index], prepared)
+    for component, first_row, calls_arr, index, window in _identity_batches(panels, columns, prepared):
+        occ_w, n_counts, mm = _component_window_mismatches(calls_arr, index, window, prepared)
         n_rows = len(calls_arr)
         n_occ = len(occ_w)
         if n_occ == 0 or n_rows == 0 or founders == 0:
@@ -373,8 +403,9 @@ def evaluate_identity_stage(
 
         if founders > 1:
             part = np.partition(mm, 1, axis=1)
-            best = part[:, 0, :]
-            second = part[:, 1, :]
+            best = part[:, 0, :].copy()
+            second = part[:, 1, :].copy()
+            del part
         else:
             best = mm[:, 0, :]
             second = None
@@ -397,7 +428,7 @@ def evaluate_identity_stage(
                     pos_occ = np.flatnonzero(labels_occ[row] >= 0)
                     if len(pos_occ) < 2:
                         continue
-                    marks = None if comp_flags is None else comp_flags.get(row)
+                    marks = None if comp_flags is None else comp_flags.get(first_row + row)
                     has_marks = marks is not None and len(marks) > 0
                     labelled = occ_w[pos_occ]
                     row_lbls = labels_occ[row, pos_occ]
@@ -410,7 +441,7 @@ def evaluate_identity_stage(
                     bucket_counts += np.bincount(buckets, minlength=12)
                     if has_marks:
                         assert marks is not None
-                        idx_f = np.searchsorted(marks, centre[w1], side="right")
+                        idx_f = insertion_indices(marks, centre[w1], right=True)
                         is_fl = (idx_f < len(marks)) & (marks[np.minimum(idx_f, len(marks) - 1)] <= centre[w2])
                         single_result["flagged_correct"] += int(np.count_nonzero(is_fl & good))
                         single_result["flagged_wrong"] += int(np.count_nonzero(is_fl & ~good))
@@ -444,7 +475,7 @@ def evaluate_identity_stage(
                             else:
                                 assert marks is not None
                                 w1_hit = w1_s[ok][match_pair]
-                                idx_f = np.searchsorted(marks, centre[w1_hit], side="right")
+                                idx_f = insertion_indices(marks, centre[w1_hit], right=True)
                                 is_fl = (idx_f < len(marks)) & (
                                     marks[np.minimum(idx_f, len(marks) - 1)] <= centre[w2_hit]
                                 )
@@ -464,7 +495,7 @@ def evaluate_identity_stage(
                     n_lab = len(labelled_w)
                     if n_lab < 2:
                         continue
-                    marks = None if comp_flags is None else comp_flags.get(row)
+                    marks = None if comp_flags is None else comp_flags.get(first_row + row)
                     has_marks = marks is not None and len(marks) > 0
                     for idx_i in range(n_lab - 1):
                         w1 = labelled_w[idx_i]
@@ -491,7 +522,7 @@ def evaluate_identity_stage(
                                     cov_single_unflagged[f1, w2] = True
 
         if include_set and covered is not None and size_counts is not None:
-            members_occ = (mm - best[:, None, :] < LABEL_MARGIN) & base_ok[:, None, :]
+            members_occ = (mm < best[:, None, :] + LABEL_MARGIN) & base_ok[:, None, :]
             for row in range(n_rows):
                 m_occ = members_occ[row]  # (F, W_occ)
                 sizes_occ = m_occ.sum(axis=0)
@@ -526,6 +557,7 @@ def evaluate_identity_stage(
                         hit = bridge[:, ok] & (pair_gap[:, w2_ok] == gaps[ok][None, :])
                         if np.any(hit):
                             covered[:, w2_ok] |= hit
+        del mm
 
     if (
         include_single
@@ -612,8 +644,8 @@ def identity_window_diversity(truth, founder_haplotypes) -> dict:
             src = mosaics.source[first:end].tolist()
             if not src:
                 continue
-            lefts = (np.searchsorted(starts, w_starts, side="right") - 1).tolist()
-            rights = np.searchsorted(starts, w_stops, side="left").tolist()
+            lefts = (insertion_indices(starts, w_starts, right=True) - 1).tolist()
+            rights = insertion_indices(starts, w_stops).tolist()
             for w_idx, (l_i, r_i) in enumerate(zip(lefts, rights, strict=True)):
                 l_i = max(0, l_i)
                 if l_i >= r_i:

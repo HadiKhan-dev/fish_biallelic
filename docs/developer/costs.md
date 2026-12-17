@@ -1,6 +1,24 @@
 # Costs
 
-Work and storage below describe the current algorithms. They are algebraic size models, not measured times or bounds on all adaptive search trajectories.
+The table records stage cost models, including historical estimates for earlier search budgets.
+They do not establish a worst-case bound on all adaptive search trajectories.
+
+## Release 4.48 changes
+
+- For read sharing with D lag bins, work in the lag kernels is O(N L D + L D²).
+  D grows with the logarithm of the physical span. All bins remain in the model.
+  Bounded groups of tiles share the reduction storage.
+- The exact assembly hierarchy retains O(L log B) time over B blocks at fixed sample and founder counts.
+  Stopping after a fixed number of levels can leave valid joins unresolved.
+- The family merge index uses O(N²) storage and offer updates. The compressed radix tree uses five int64
+  entries per fork and the packed pair table uses two int64 entries per pair. The remaining family searches
+  have separate limits.
+- Selection reserves one active block and its lazy memo plus 16 MiB for prior publications
+  in multi-block production chunks. Larger batches flush before the next block. Callers retaining
+  all results in memory share the fixed worker allowance and sum variable block estimates.
+- Founder release reads the four upstream products inside the claim and projects sparse sites in chromosome
+  order. Workers take selected snapshots for selection memo and refit chunks. A fresh worker group verifies
+  container payloads again, sharing only the verified immutable prefix among the group's readers.
 
 ## Symbols
 
@@ -20,7 +38,7 @@ Each round fits O(K) candidates, costing O(N L K³) under the quadratic fixed-K 
 
 | Stage | Work | Storage (bytes) | K class | At K = 30 |
 | --- | --- | --- | --- | --- |
-| [evidence](../methods/evidence.md) | GL O(N L); encoding O(N L log L); calibration O(N C) times fixed budgets | joint storage < 33 N L when coded; one-sample O(L + D) planning | no K term | K-independent |
+| [evidence](../methods/evidence.md) | GL O(N L); encoding O(N L) for fixed-width depth keys; calibration O(N C) times fixed budgets | joint storage < 33 N L when coded; one-sample O(L + D) planning | no K term | K-independent |
 | [relatedness.families](../methods/relatedness.md) | O(N² M) screen; O(N² F) per sweep; O(F N M) support | 192 N M concatenate; 64 N M screens | no K term | F is families, not founders |
 | [discovery.fit](../methods/discovery.md) | O(N L K²) trajectory; O(N L K⁴) whole fitting term | 32 N×16384 transition cache; 24 B×1024 N patterns | exemption 0c | K⁴=810000; 50 iterations; ≤2 trajectories/start |
 | [discovery.search](../methods/discovery.md) | O(N L K⁴) fitting; O(N L K³) cavity; O(K³ + K² W + T K² √K) gauge cuts (W≤N, T≤2000) | 18 R L residual; 8 N S tile | exemption 0c | 810000 N L; 16 GW starts at every K; 48/96 replacements; 6 panels/K; 50 iterations |
@@ -68,8 +86,8 @@ For this row S denotes coordinate sweeps and Uu_r denotes uncertified tied candi
 
 ## Evidence dictionary windows
 
-Encoding sorts one sample's L pair keys and repeats bounded searchsorted passes
-against D distinct keys: O(N L log L + sum_n L log D_n), independent of K.
+The compact depth encoder groups fixed-width integer keys and assigns inverse codes in linear
+work per sample, independent of K. Deep counts retain their exact dictionary entries.
 The actual strict joint-byte admission rule includes codes, pair/GL tables,
 metadata and all dense fallback observation fields. It never compares GL bytes alone.
 

@@ -168,7 +168,7 @@ def test_usel1_bank_joint_fit_gated_by_k_src_and_natural_ceiling(monkeypatch):
     def fake_complete(*_args, **_kwargs):
         return (orig,), huge_bank, 0, 0
 
-    def fake_fit(_ws, starts, _iters, with_families=True):
+    def fake_fit(_ws, starts, _iters, with_families=True, omissions=None):
         sols = []
         for st in starts:
             fitted_sizes.append(len(st))
@@ -258,7 +258,7 @@ def test_usel2_neighbours_stream_without_eager_copy_and_match_reverse(monkeypatc
     for rev in (False, True):
         batches: list[list[bytes]] = []
 
-        def fake_fit(_ws, starts, _iters, with_families=True):
+        def fake_fit(_ws, starts, _iters, with_families=True, omissions=None):
             keys = [st.astype(np.int8).tobytes() for st in starts]
             batches.append(keys)
             sols = [
@@ -308,7 +308,7 @@ def test_usel2_nested_tie_set_race_and_candidate_bank_caps(monkeypatch):
     starts = [B.distinct_rows(rng, 2, 16) for _ in range(200)]
     ws = SimpleNamespace(quanta=BlockQuanta.floors())
 
-    def fake_fit(_ws, cur, _it, with_families=True):
+    def fake_fit(_ws, cur, _it, with_families=True, omissions=None):
         sols = [SimpleNamespace(key=st.astype(np.int8).tobytes()) for st in cur]
         return sols, [], [(s.key,) for s in sols]
 
@@ -336,7 +336,7 @@ def test_usel2_nested_tie_set_race_and_candidate_bank_caps(monkeypatch):
         scored_batches.append(len(sols))
         return [SimpleNamespace(solution=s, log_score=-10.0 if s.k == 2 else -20.0) for s in sols]
 
-    def fake_fit_nll(_ws, cur, _it, with_families=True):
+    def fake_fit_nll(_ws, cur, _it, with_families=True, omissions=None):
         sols = [SimpleNamespace(k=len(st), key=st.astype(np.int8).tobytes(), nll=float(idx), haplotypes=st, bin_assignments=None, assignments=None) for idx, st in enumerate(cur)]
         return sols, [], [(s.key,) for s in sols]
 

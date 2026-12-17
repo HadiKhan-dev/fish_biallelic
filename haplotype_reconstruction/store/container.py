@@ -34,7 +34,8 @@ truncates a torn tail, and writes its pre-encoded, pre-checksummed record or bat
 for in-memory payloads) followed by a single ``fdatasync`` before the append lock and ``flock`` are released and
 before the in-process index is updated. Every publisher waits for a sync covering its record before returning.
 Readers take no lock: they index complete, CRC-verified records only and refresh incrementally from the last
-indexed end. Indexes are cached per process.
+indexed end. Graph workers in one worker group share a CRC-verified immutable prefix length under
+a private scratch lock, never a status snapshot. The record index itself stays process-local.
 """
 
 from __future__ import annotations
@@ -658,6 +659,7 @@ class _Window:
         self.start = 0
         self.data = b""
         self.span = _SCAN_WINDOW
+        self.verified_end = 0
 
     def read(self, offset, count):
         if count == 0:
@@ -810,11 +812,12 @@ def _parse_batch(window, offset, expected_seq, path, *, match_last_seq=False):
     toc_bytes = window.read(batch_payload_start + toc_offset, toc_len)
     if toc_bytes is None or zlib.crc32(toc_bytes) != toc_crc:
         raise ValueError(f"{path}: corrupt checkpoint container (corrupt batch TOC at byte {offset})")
-    actual_crc = _crc32_range(window, batch_payload_start, stored_total, zlib.crc32(fixed[_BATCH.size :], header_crc))
-    if actual_crc is None:
-        return None
-    if actual_crc != record_crc:
-        raise ValueError(f"{path}: corrupt checkpoint container (record CRC mismatch at byte {offset})")
+    if end > window.verified_end:
+        actual_crc = _crc32_range(window, batch_payload_start, stored_total, zlib.crc32(fixed[_BATCH.size :], header_crc))
+        if actual_crc is None:
+            return None
+        if actual_crc != record_crc:
+            raise ValueError(f"{path}: corrupt checkpoint container (record CRC mismatch at byte {offset})")
     infos = []
     pos = 0
     expected_rel = 0
@@ -902,11 +905,12 @@ def _parse_record(window, offset, expected_seq, path):
         )
     if key_length < 1 or not (0 <= metadata_offset <= stored):
         raise ValueError(f"{path}: corrupt checkpoint container (invalid record header at byte {offset})")
-    actual_crc = _crc32_range(window, payload_offset, stored, zlib.crc32(rest[key_length:], header_crc))
-    if actual_crc is None:
-        return None
-    if actual_crc != record_crc:
-        raise ValueError(f"{path}: corrupt checkpoint container (record CRC mismatch at byte {offset})")
+    if end > window.verified_end:
+        actual_crc = _crc32_range(window, payload_offset, stored, zlib.crc32(rest[key_length:], header_crc))
+        if actual_crc is None:
+            return None
+        if actual_crc != record_crc:
+            raise ValueError(f"{path}: corrupt checkpoint container (record CRC mismatch at byte {offset})")
     return RecordInfo(
         key=rest[:key_length].decode(),
         seq=seq,
@@ -921,11 +925,58 @@ def _parse_record(window, offset, expected_seq, path):
     ), end
 
 
+_PREFIX_DIRECTORY: str | None = None
+_PREFIX_STAT = struct.Struct("<Qqq")
+
+
+def share_verified_prefixes(directory: str) -> None:
+    """Join the current graph's private, temporary CRC cache in a worker."""
+    global _PREFIX_DIRECTORY
+    _PREFIX_DIRECTORY = directory
+
+
 def _scan(index, fd, size, path):
-    """Index the complete records in [index.end, size); stop at an incomplete one."""
+    """Index complete frames, sharing only a cold scan of immutable bytes among live peers."""
     window = _Window(fd, size)
-    if index.header is None:
+    cold = index.header is None
+    if cold:
         index.header, index.end = _parse_file_header(window, path)
+    if not cold or not index.verified or not _PREFIX_DIRECTORY or size <= _CRC_CHUNK:
+        _scan_frames(index, window, path)
+        return
+    # A container UUID survives a copy, so require the same device and inode as well.
+    # The first reader verifies the full prefix. Peers still parse each header, TOC and
+    # trailer, and verify every payload past that prefix. No checkpoint locks are taken.
+    before = os.fstat(fd)
+    name = f"{before.st_dev}-{before.st_ino}-{index.header['identity']}"
+    with ExitStack() as stack:
+        try:
+            handle = stack.enter_context(open(os.path.join(_PREFIX_DIRECTORY, name), "a+b"))
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            saved = os.pread(handle.fileno(), _PREFIX_STAT.size, 0)
+        except OSError:
+            _scan_frames(index, window, path)
+            return
+        if len(saved) == _PREFIX_STAT.size:
+            end, mtime, ctime = _PREFIX_STAT.unpack(saved)
+            # Same immutable-prefix contract as a local incremental refresh. Reject a
+            # truncation or a same-size rewrite, even on an otherwise identical inode.
+            if end < size or (end == size and (mtime, ctime) == (before.st_mtime_ns, before.st_ctime_ns)):
+                window.verified_end = end
+        _scan_frames(index, window, path)
+        if index.end != size or window.verified_end == size:
+            return
+        after = os.fstat(fd)
+        if after.st_size != size or after.st_ctime_ns != before.st_ctime_ns:
+            return
+        try:
+            os.ftruncate(handle.fileno(), 0)
+            os.write(handle.fileno(), _PREFIX_STAT.pack(index.end, after.st_mtime_ns, after.st_ctime_ns))
+        except OSError:
+            pass  # A missing or partial entry just costs the next worker a complete scan.
+
+
+def _scan_frames(index, window, path):
     while True:
         magic = window.read(index.end, len(_RECORD_MAGIC))
         if magic == _RECORD_MAGIC:
@@ -1311,9 +1362,11 @@ class CheckpointFile:
         with self._refreshed_lock(index):
             return {key: index.records.get(key) for key in keys}
 
-    def _records_snapshot(self):
+    def _records_snapshot(self, keys=None):
         index = _index(self.path)
         with self._refreshed_lock(index):
+            if keys is not None:
+                return {k: index.records[k] for k in keys if k in index.records}, index.verified
             return dict(index.records), index.verified
 
     def _records(self):
@@ -1433,14 +1486,15 @@ class CheckpointFile:
         )
 
     @contextmanager
-    def batch(self):
+    def batch(self, *, keys=None):
         """A reader of many records through one index snapshot and one open handle.
 
         Each info() refreshes the index (a stat) and each read opens the file: per record, two opens and a stat of a
         network filesystem, for thousands of records per selection round (seconds to tens of seconds on a compute
         node). The container is append-only, so the snapshot and the handle stay valid for every record it holds;
         records appended after the snapshot are not seen. One thread per reader (the handle seeks)."""
-        records, verified = self._records_snapshot()
+        # Chunk consumers need only a few keys, even for a container with thousands of blocks.
+        records, verified = self._records_snapshot(keys)
         if not records:
             yield _BatchReader(self, records, None, verified=verified)
             return
@@ -1695,7 +1749,7 @@ class CheckpointFile:
             raise CheckpointMismatch(f"{label}: derivation {actual} differs from expected {expected}")
 
     def _refresh_and_recover_locked(self, fd, index) -> None:
-        """Refresh index from ``fd``, discard a genuine torn tail, and mark existing records durable."""
+        """Refresh the readable prefix and discard a genuine torn tail. Only a sync establishes durability."""
         with index.lock:
             size = self._refresh(index, fd, allow_lock_retry=False)
             if index.header is None:
@@ -1713,7 +1767,6 @@ class CheckpointFile:
                     RuntimeWarning,
                     stacklevel=3,
                 )
-            index.durable_end = max(index.durable_end, index.end)
 
     def _execute_group_locked(
         self,
@@ -1858,6 +1911,10 @@ class CheckpointFile:
         appended: tuple[RecordInfo, ...] = ()
         if to_append:
             appended = self._append_records(fd, index, to_append, None, None)
+        elif any(status == "ok" for _, status, _ in plans):
+            # A writer can die between the trailer and fdatasync. A complete duplicate
+            # must be durable before notifying any peer, even without a new append.
+            self._sync(fd, index, index.end)
 
         # Deliver results to peers only AFTER _append_records (and its durable _sync) has succeeded.
         for req_path, reply_path, done_path, err_msg in corrupt_peers:

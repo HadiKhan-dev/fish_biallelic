@@ -10,6 +10,7 @@ import numpy as np
 
 from ...contracts.likelihoods import CodedLikelihoods
 from ...core.immutable import declare_immutable
+from ...core.positions import radix_order
 from .likelihoods import (
     _ROW_SUM_TOLERANCE,
     COMPACT_GRID_MAX,
@@ -66,22 +67,15 @@ def _keys(counts):
     return (hi << np.uint64(32)) | lo
 
 
-def _sample_plan(counts, size):
-    """One sample's sorted pair keys and exact first-site indices, never N plans."""
-    keys = _keys(counts)
-    keys.sort()
-    keep = np.empty(len(keys), np.bool_)
-    if len(keys):
-        keep[0] = True
-        keep[1:] = keys[1:] != keys[:-1]
-    table_keys = keys[keep]
-    del keys, keep
-    first = np.full(len(table_keys), len(counts), np.int64)
-    for left in range(0, len(counts), size):
-        right = min(len(counts), left + size)
-        indices = np.searchsorted(table_keys, _keys(counts[left:right]))
-        np.minimum.at(first, indices, np.arange(left, right, dtype=np.int64))
-    return table_keys, first
+def _key_plan(keys):
+    """First occurrence of each distinct packed pair in key order, plus inverse codes."""
+    order = radix_order(keys)
+    sorted_keys = keys[order]
+    first = np.ones(len(keys), dtype=np.bool_)
+    first[1:] = sorted_keys[1:] != sorted_keys[:-1]
+    inverse = np.empty(len(keys), dtype=np.int64)
+    inverse[order] = np.cumsum(first) - 1
+    return order[first], inverse
 
 
 def encode_likelihoods(counts, fill, *, statistics=None, dense_result=None, map_work=map):
@@ -100,8 +94,8 @@ def encode_likelihoods(counts, fill, *, statistics=None, dense_result=None, map_
 
     def choose(sample):
         """(distinct pairs, storage width or 0, whether a repeated pair had different GL bits)."""
-        table_keys, first = _sample_plan(counts[sample], size)
-        distinct = len(table_keys)
+        first, inverse = _key_plan(_keys(counts[sample]))
+        distinct = len(first)
         width = storage_width(distinct, sites)
         if not width:
             return distinct, 0, False
@@ -111,7 +105,7 @@ def encode_likelihoods(counts, fill, *, statistics=None, dense_result=None, map_
             right = min(sites, left + size)
             truth = np.empty((1, right - left, 3), np.float64)
             fill(slice(sample, sample + 1), truth, slice(left, right))
-            indices = np.searchsorted(table_keys, _keys(counts[sample, left:right]))
+            indices = inverse[left:right]
             if not np.array_equal(table[0, indices].view(np.uint64), truth[0].view(np.uint64)):
                 return distinct, 0, True
         return distinct, width, False
@@ -161,14 +155,12 @@ def encode_likelihoods(counts, fill, *, statistics=None, dense_result=None, map_
         """Fill one sample's rows of the final arrays (disjoint from every other sample's)."""
         width, row = int(widths[sample]), int(rows[sample])
         if width:
-            keys, first = _sample_plan(counts[sample], size)
+            first, inverse = _key_plan(_keys(counts[sample]))
             begin, end = offsets[sample : sample + 2]
             arrays["pairs"][begin:end] = counts[sample, first]
             fill(slice(sample, sample + 1), arrays["values"][begin:end].reshape(1, -1, 3), first)
             target = arrays[{1: "codes8", 2: "codes16", 4: "codes32"}[width]][row]
-            for left in range(0, sites, size):
-                right = min(sites, left + size)
-                target[left:right] = np.searchsorted(keys, _keys(counts[sample, left:right]))
+            target[:] = inverse
         else:
             fill(slice(sample, sample + 1), arrays["dense"][row : row + 1], slice(None))
 
@@ -185,13 +177,16 @@ def _scan_one_sample(row_ro):
     n_grid, n_tail, deepest = _scan_sample_pairs(row_ro, grid_seen, tail_buf)
     if n_tail == 0:
         tail_unique = _EMPTY_U64
+        inverse = np.empty(0, dtype=np.int64)
     elif n_tail <= _TAIL_BUF_CAP:
-        tail_unique = _ro_view(np.unique(tail_buf[:n_tail]), np.uint64)
+        unique, inverse = np.unique(tail_buf[:n_tail], return_inverse=True)
+        tail_unique = _ro_view(unique, np.uint64)
     else:
         tail_all = np.empty(n_tail, dtype=np.uint64)
         _collect_tail_keys(row_ro, COMPACT_GRID_MAX, tail_all)
-        tail_unique = _ro_view(np.unique(tail_all), np.uint64)
-    return int(n_grid) + len(tail_unique), int(deepest), grid_seen, tail_unique
+        first, inverse = _key_plan(tail_all)
+        tail_unique = _ro_view(tail_all[first], np.uint64)
+    return int(n_grid) + len(tail_unique), int(deepest), grid_seen, tail_unique, inverse
 
 
 def build_likelihoods(counts, error, heterozygote, het_inverse, lookup_depth, *, statistics=None, map_work=map):
@@ -201,7 +196,7 @@ def build_likelihoods(counts, error, heterozygote, het_inverse, lookup_depth, *,
     count pair, distinct pairs are discovered via a 2D lookup grid for common depths (<= 64)
     with tail-only deduplication, GL triples are evaluated and validated once per unique pair
     using the exact same prefix/cell_probabilities arithmetic as ``likelihoods_into``, and
-    codes are written directly via O(1) grid lookup (binary search only for tail counts).
+    codes are written directly via the grid or the tail's inverse permutation.
     """
     counts = np.ascontiguousarray(counts, dtype=np.int32)
     error_arr = np.require(error, dtype=np.float64, requirements=("C", "W"))
@@ -213,13 +208,13 @@ def build_likelihoods(counts, error, heterozygote, het_inverse, lookup_depth, *,
     sizes = np.zeros(n, np.int64)
     deepests = np.zeros(n, np.int64)
     retain_plans = n <= _PLAN_RETENTION_SAMPLES
-    plans: list[tuple[np.ndarray, np.ndarray] | None] = [None] * n
+    plans: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] = [None] * n
 
     def scan(sample):
         row_ro = _ro_view(counts[sample], np.int32)
-        distinct, deepest, grid_seen, tail_unique = _scan_one_sample(row_ro)
+        distinct, deepest, grid_seen, tail_unique, inverse = _scan_one_sample(row_ro)
         width = storage_width(distinct, sites)
-        plan = (grid_seen, tail_unique) if (width and retain_plans and len(tail_unique) <= _PLAN_RETENTION_TAIL) else None
+        plan = (grid_seen, tail_unique, inverse) if (width and retain_plans and len(inverse) <= _PLAN_RETENTION_TAIL) else None
         return distinct, width, deepest, plan
 
     for sample, (distinct, width, deepest, plan) in enumerate(map_work(scan, range(n))):
@@ -273,9 +268,9 @@ def build_likelihoods(counts, error, heterozygote, het_inverse, lookup_depth, *,
         plans[sample] = None
         if width:
             if plan is None:
-                _, _, grid_seen, tail_unique = _scan_one_sample(row_ro)
+                _, _, grid_seen, tail_unique, inverse = _scan_one_sample(row_ro)
             else:
-                grid_seen, tail_unique = plan
+                grid_seen, tail_unique, inverse = plan
             begin, end = int(offsets[sample]), int(offsets[sample + 1])
             pairs_view = arrays["pairs"][begin:end]
             values_view = arrays["values"][begin:end]
@@ -293,7 +288,7 @@ def build_likelihoods(counts, error, heterozygote, het_inverse, lookup_depth, *,
             if bad:
                 raise ValueError("invalid genotype likelihoods")
             target = arrays[{1: "codes8", 2: "codes16", 4: "codes32"}[width]][row]
-            _encode_sample_codes(row_ro, grid_seen, tail_unique, tail_codes, target)
+            _encode_sample_codes(row_ro, grid_seen, inverse, tail_codes, target)
         else:
             bad = _sample_dense_likelihoods_checked(
                 row_ro,

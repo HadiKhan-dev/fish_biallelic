@@ -18,7 +18,6 @@ contigs = ["chr1", "chr2", "chr3"]       # required: the contigs to analyse, in 
 # memory_limit = "auto"
 # serial = true
 # max_contigs = 2
-# batch_queue = "/shared/run/batches"
 
 [genetic_map]
 rate_cm_per_mb = 5.0

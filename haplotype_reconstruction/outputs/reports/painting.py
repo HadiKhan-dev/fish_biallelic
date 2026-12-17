@@ -972,7 +972,8 @@ def _diagnostic_summary(record: Path, diagnostic: Mapping[str, Any]) -> dict[str
         libraries=[
             {
                 key: row[key]
-                for key in ("library", "status", "reach_bp", "max_z", "p_value")
+                for key in ("library", "samples", "active_samples", "contigs", "T",
+                            "winning_length_bp", "approximate_conditional_p")
                 if key in row
             }
             for row in libraries

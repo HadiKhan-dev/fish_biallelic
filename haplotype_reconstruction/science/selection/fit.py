@@ -42,7 +42,6 @@ from .parameters import (
     BATCH_SNAPS_MAX_STEPS,
     EXACT_FIRST_UPDATE_MAX_K,
     FLIP_TIE,
-    FREQ_TAIL_COUNTS_GAIN,
     SNAP_MAX_ITERATIONS,
     TIED_MOVE_MAX_CANDIDATES,
     TRAJECTORY_SELECTION_CAP,
@@ -639,7 +638,8 @@ def fit_fixed(
     objective the caller selects fits by, (panel, frequencies, log likelihood) -> value (the
     context-coded selection objective of a context round). The GEM climbs the context-free objective,
     so it can pass through and then leave a state the selection prefers; with ``selection`` the best
-    state under it along the trajectory (the start and every accepted state) is returned when it beats
+    tracked state (the start and accepted states through TRAJECTORY_SELECTION_CAP panel changes)
+    is returned when it beats
     the endpoint by more than ``search_config.decision_tolerance`` (the outer decisions' tie quantum), its
     frequencies refitted at its fixed panel (frequency-only EM steps, each kept only when the selection
     objective rises; the context code of a fixed panel does not depend on the frequencies). The returned
@@ -662,13 +662,11 @@ def fit_fixed(
     # a start's frequencies are a guess (uniform, or a drop's, merge's or add's rescaling), and flips chosen at them
     # can lead the ascent to a worse fixed point; the first flips use the gains at the first EM frequencies.
     gem = False
-    in_freq_tail = False
     trial_score: float | None
     founder: int | np.integer
     backstop = search_config.update_backstop(len(panel), panel.shape[1])
     for update in range(backstop):
         if gem:
-            in_freq_tail = False
             state = workspace.state(panel, frequencies, FLIPS)
             expected = state["flip_gains"]
             positive = np.where(expected > tolerance, expected, 0.0)
@@ -753,13 +751,11 @@ def fit_fixed(
                     if value > best[0]:
                         best = (value, panel.copy(), frequencies.copy(), score, update)
                 continue
-        # A state without positive expected flip gains: a frequency EM step, then the flip check at the new
-        # frequencies. Once in a stationary frequency-only tail with gain > FREQ_TAIL_COUNTS_GAIN, use COUNTS
-        # (1.8x faster than EXACT) until frequency_gain drops to FREQ_TAIL_COUNTS_GAIN, then re-verify EXACT.
+        # Check flips at each frequency update. A positive gain can appear and disappear
+        # as the frequencies move, even when the preceding update had no improving flips.
         state = workspace.state(panel, frequencies, COUNTS)
         trial_frequencies = _map_frequencies(state, len(panel))
-        use_counts_tail = in_freq_tail and (update + 1 < backstop)
-        level = COUNTS if use_counts_tail else (EXACT if (update or len(panel) <= EXACT_FIRST_UPDATE_MAX_K) else FLIPS)
+        level = EXACT if (update or len(panel) <= EXACT_FIRST_UPDATE_MAX_K) else FLIPS
         trial_score = workspace.state(panel, trial_frequencies, level)["log_likelihood"]
         trial_objective = trial_score + regularizer(panel, trial_frequencies, site_frequency=prepared.site_frequency)
         frequency_gain = 0.0
@@ -771,15 +767,9 @@ def fit_fixed(
                 value = selection(panel, frequencies, score)
                 if value > best[0]:
                     best = (value, panel.copy(), frequencies.copy(), score, update)
-        if use_counts_tail:
-            if frequency_gain > FREQ_TAIL_COUNTS_GAIN:
-                continue
-            in_freq_tail = False
-            level = EXACT
         state = workspace.state(panel, frequencies, level)
         gains = state["flip_gains"]
         if (gains > tolerance).any():
-            in_freq_tail = False
             gem = True  # the next update's joint step uses these statistics
             continue
         # A conditional one-bit improvement can escape a stationary GEM point (checked with the exact marginal
@@ -791,12 +781,10 @@ def fit_fixed(
         cells = [int(cell) for cell in tied_within(exact) if exact.flat[int(cell)] > tolerance]
         if not cells:
             if frequency_gain > tolerance:
-                in_freq_tail = frequency_gain > FREQ_TAIL_COUNTS_GAIN
                 continue
             converged = True
             termination = "conditional_fixed_point"
             break
-        in_freq_tail = False
         trial = trial_score = None
         batch = _batch_escape(panel, frequencies, exact, tolerance, workspace, objective)
         if batch is not None:

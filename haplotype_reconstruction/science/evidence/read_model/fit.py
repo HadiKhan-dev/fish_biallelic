@@ -12,11 +12,8 @@ Candidates, from simplest (the order is the tie rule of the selection):
   kappa (beta-binomial heterozygotes, binomial homozygotes).
 
 Genotype mixtures are fitting nuisances only: they are never returned as genotype priors.
-Optimiser stop reasons (convergence, iteration cap, line-search stop) are recorded as diagnostics
-(``ReadModelFit.success``) and never decide which fit is used. Every L-BFGS-B fit is finished by
-a Newton polish to its stationary point: the optimiser's stopping point depends on its
-path, which rounding-level arithmetic changes (another CPU, BLAS kernel or SIMD path) alter, while the optimum does
-not; successful shared-binomial EM endpoints are likewise finished at stationarity before the
+The joint fit reports its bounded L-BFGS-B status without a Newton polish. Pooled sample
+fits report their own polish status. Shared-binomial starts must pass refinement before the
 endpoint-equivalence and training-likelihood policy is applied. Homozygotes are
 binomial in every candidate; only heterozygotes have an overdispersion parameter.
 """
@@ -260,6 +257,12 @@ def log_predictive(fit: ReadModelFit, depth, alt) -> np.ndarray:
     for sample in range(fit.n_samples):
         hom, het = prefix(error[sample], 0.0, deepest), prefix(heterozygote[sample], inverse, deepest)
         m0, m1 = fit.mixing[sample]
+        if isinstance(fit.details, SharedFitDetails):
+            if fit.details.boundary == "heterozygote":
+                out[sample] = het[0, alt] + het[1, reference] - het[2, depth]
+                continue
+            if fit.details.boundary == "homozygote":
+                m1 = -np.inf
         normaliser = np.logaddexp(np.logaddexp(m0, m1), 0.0)
         l0 = hom[0, alt] + hom[1, reference] - hom[2, depth] + m0 - normaliser
         l1 = het[0, alt] + het[1, reference] - het[2, depth] + m1 - normaliser
@@ -483,7 +486,7 @@ def _fit_pure_het_shared(hist, depth, alt, config: ReadModelParameters):
     e_logit = float(np.clip(logit(e_anchor), *_ERROR_LOGIT_BOUNDS))
     b_logit = float(np.clip(logit(bal), *_BALANCE_LOGIT_BOUNDS))
     n = len(hist)
-    u = np.column_stack((np.full(n, _MIXING_BOUNDS[1], dtype=np.float64), np.zeros(n, dtype=np.float64)))
+    u = np.column_stack((np.full(n, np.inf, dtype=np.float64), np.zeros(n, dtype=np.float64)))
     vec_sym = np.r_[e_logit, b_logit, u.ravel()]
     val, _ = _shared_objective_sym(vec_sym, hist, depth, alt)
     ll = -val * max(1.0, float(hist.sum()))
@@ -530,7 +533,7 @@ def _fit_pure_hom_shared(hist, depth, alt, config: ReadModelParameters):
         local = np.empty((n, 4), dtype=np.float64)
         local[:, 0] = x[0]
         local[:, 1] = 0.0
-        local[:, 2] = _MIXING_BOUNDS[0]
+        local[:, 2] = -np.inf
         local[:, 3] = x[1:]
         val, grad = _objective_sym(local, 0.0, hist, depth, alt, np.zeros(2), np.zeros(2))
         return val, np.r_[grad[:, 0].sum(), grad[:, 3]]
@@ -541,7 +544,7 @@ def _fit_pure_hom_shared(hist, depth, alt, config: ReadModelParameters):
     pt = np.clip(np.asarray(opt.x, float), lo, hi)
     if not np.isfinite(opt.fun) or opt.fun > init_val:
         pt = start
-    u = np.column_stack((np.full(n, _MIXING_BOUNDS[0], dtype=np.float64), pt[1:]))
+    u = np.column_stack((np.full(n, -np.inf, dtype=np.float64), pt[1:]))
     vec_sym = np.r_[pt[0], 0.0, u.ravel()]
     val, _ = _shared_objective_sym(vec_sym, hist, depth, alt)
     ll = -val * max(1.0, float(hist.sum()))
@@ -559,12 +562,17 @@ def _shared_diagnostics(record):
             if name in values:
                 values[name] = tuple(values[name])
         starts.append(SharedStart(**values))
+    successful = tuple(record.get("successful_start_indices", ()))
+    winner = record.get("best_successful_start")
     return SharedFitDiagnostics(
         starts=tuple(starts),
-        pairwise_distances=tuple(SharedDistance(**r) for r in record["pairwise_distances"]),
+        pairwise_distances=tuple(
+            SharedDistance(successful[r["first"]], successful[r["second"]], r["shared"], r["nuisance"])
+            for r in record["pairwise_distances"]
+        ),
         reason=record.get("reason"),
-        successful_start_indices=tuple(record.get("successful_start_indices", ())),
-        best_successful_start=record.get("best_successful_start"),
+        successful_start_indices=successful,
+        best_successful_start=None if winner is None else successful[winner],
         likelihood_tie_nats=record.get("likelihood_tie_nats"),
     )
 
@@ -603,7 +611,11 @@ def _boundary_read_model_fit(
     start_records: list[dict[str, Any]],
 ) -> ReadModelFit:
     """Wrap an exact single-class boundary fit in a ``ReadModelFit`` with start diagnostics."""
-    vector = _sym_vector_to_mixing_vector(boundary_sym)
+    # Score the exact boundary. Only the downstream interior optimiser needs finite starts.
+    boundary = "heterozygote" if boundary_sym[2] > 0 else "homozygote"
+    start = boundary_sym.copy()
+    start[2::2] = np.clip(start[2::2], *_MIXING_BOUNDS)
+    vector = _sym_vector_to_mixing_vector(start)
     diagnostics = [
         dict(
             train_log_likelihood=c["log_likelihood"],
@@ -634,6 +646,7 @@ def _boundary_read_model_fit(
                 )
             ),
             message=boundary_msg,
+            boundary=boundary,
             iterations=0,
             failed_starts=tuple(failed),
             train_log_likelihood=boundary_ll,
@@ -787,8 +800,8 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
     # Invoke exact nested single-class boundary fits ONLY when the converged 3-component optimum
     # sits at a single-class boundary (pure homozygote, pure heterozygote, or collapsed component
     # separation) or hits an unresolved boundary ridge, AND the 3-component likelihood gain over
-    # the nested boundary model stays within the constant Wilks LR tolerance (10 nats, 2*dLL <= 20,
-    # p ~ 4.5e-5 under chi^2_2) — never overriding informative interior fits (e.g. RIL F8 / near-F1).
+    # the nested boundary model stays within the 10-nat decision budget. At a boundary
+    # the absent class has unidentified parameters, so no chi-square p-value is implied.
     _BOUNDARY_LR_NATS = 10.0
     collapsed = (
         min(
@@ -1243,7 +1256,7 @@ def fit_joint(hist, depth, alt, pooled: ReadModelFit, config: ReadModelParameter
             hyper_mean=mean,
             hyper_variance=variance,
             polish_steps=0,
-            polish_converged=bool(result.success),
+            polish_converged=None,
             polish_shift=0.0,
         ),
     )

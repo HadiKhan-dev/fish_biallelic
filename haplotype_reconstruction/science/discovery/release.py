@@ -672,17 +672,21 @@ def materialise(
         support[:, kept_mask] = supporters_kept
         calls[:, kept_mask] = calls_kept
 
-    # D-proc: observed-site-weighted fractional unknown copies across active samples.
+    # D-proc uses the same fixed forward content convention throughout the winning class.
+    # The displayed panel can reverse under a tie audit. Its label must not choose a
+    # different unknown-copy prior for the entire contig when the winning set is the same.
+    calibration = min((solution, *search.alternatives), key=lambda panel: panel.key)
+    calibration_rle = calibration.bin_assignments
     has_depth = observed_kept.any(axis=1)
     copies = 2 * int(np.count_nonzero(has_depth))
-    if sol_rle is not None:
-        u_sum = math.fsum(np.asarray(sol_rle.unknown_float, dtype=np.float64)[has_depth].tolist())
+    if calibration_rle is not None:
+        u_sum = math.fsum(np.asarray(calibration_rle.unknown_float, dtype=np.float64)[has_depth].tolist())
         # Keep u_sum as first argument so an unexpected NaN propagates to DiscoveredBlock.__post_init__ rather than clamping to 0.
         u_copies = min(max(u_sum, 0.0), float(copies))
         u_mass = 1.0 if copies == 0 else u_copies / float(copies)
     else:
-        u_copies = float(int(np.asarray(solution.unknown_slots)[has_depth].sum()))
-        u_mass = unknown_copy_mass(solution.unknown_slots, has_depth)
+        u_copies = float(int(np.asarray(calibration.unknown_slots)[has_depth].sum()))
+        u_mass = unknown_copy_mass(calibration.unknown_slots, has_depth)
 
     return DiscoveredBlock(
         block=int(block),

@@ -186,7 +186,7 @@ def test_a11_13_two_level_rate_zero_exp_newton_matches_reference_bisection():
             np.testing.assert_allclose(est.gain, 0.0, rtol=0.0, atol=1e-10)
         else:
             i_b, j_b, pi_b = best_pair
-            assert est.outlier_rate == max(float(grid[i_b]), est.floor)
+            assert est.outlier_rate == float(grid[i_b])  # raw grid value by construction
             assert est.unexplained_rate == float(grid[j_b])
             np.testing.assert_allclose(est.unexplained_share, pi_b, rtol=1e-9, atol=1e-10)
             np.testing.assert_allclose(est.gain, best_ll - float(single[j1]), rtol=1e-9, atol=1e-9)

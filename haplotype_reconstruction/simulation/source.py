@@ -25,11 +25,12 @@ from ..contracts.genetic_map import ChromosomeGeneticMap
 from ..contracts.roles import freeze_record_arrays, record_field
 from ..contracts.source import ContigReads
 from ..core.errors import InputError, SettingsError
+from ..core.positions import coordinate_order, insertion_indices
 from ..core.random import read_seeds, stream
 from .artefacts import ArtefactModel, ArtefactResult, apply_artefacts
 from .design import ReadModel, observed_indices
 from .genealogy import mutations, separating_intervals_by_bp, separating_length
-from .haplotypes import Extent, Mosaic, alleles, founder_mosaic, source_at
+from .haplotypes import Extent, Mosaic, founder_mosaic, source_at
 from .pedigree import (
     _explicit_pedigree_plan,
     _random_pedigree_plan,
@@ -51,6 +52,7 @@ from .reads import (
 from .sites import draw_site_set, realise_profile, relative_morgans
 from .stocks import stock_founders, stock_record, stock_stream
 from .structure import (
+    DUPLICATION,
     CollapsedParalogs,
     ContigStructure,
     StructureReads,
@@ -199,6 +201,8 @@ class FounderTemplate:
         positions = np.asarray(raw_positions, dtype=np.int64)
         if positions.ndim != 1 or len(positions) == 0 or np.any(np.diff(positions) <= 0):
             raise InputError("founder template positions must be non-empty and increasing")
+        if positions[0] < 1:
+            raise InputError("founder template positions must be 1-based, at least 1 bp")
         if (self.alleles is None) == (self.allele_probabilities is None):
             raise InputError("file source requires exactly one of alleles or allele_probabilities")
         if self.unknown not in ("refuse", "draw"):
@@ -297,21 +301,24 @@ def contig_read_inputs(task: ContigSimulation) -> ReadInputs:
     """The contig's haplotypes, shared read factors and per-sample stream seed (from its task-local stream)."""
     rng = stream("simulation.contig_reads", seed=task.seed)
 
-    # alleles() uses a source-ID-indexed panel; compact rows are remapped without
-    # allocating a total_sources by sites table.
+    # One ID-to-row vector serves all offspring and donors. Segments without retained
+    # markers need no panel row, so validate only sources actually gathered.
+    row_of = np.full(task.panel.total_sources, -1, dtype=np.int32)
+    row_of[task.panel.source_id] = np.arange(len(task.panel.source_id), dtype=np.int32)
+    columns = np.arange(len(task.positions))
+
     def gather(mosaic):
         if not len(task.positions):
             return np.empty(0, np.int8)
         ids = source_at(mosaic, task.positions)
-        rows = np.searchsorted(task.panel.source_id, ids)
-        if np.any(rows >= len(task.panel.source_id)) or np.any(task.panel.source_id[rows] != ids):
+        if np.any(ids < 0) or np.any(ids >= len(row_of)):
             raise InputError("mosaic names a source absent from the panel at a retained marker")
-        # Unretained segments need no compact row. Their arbitrary row zero is
-        # never gathered; all source IDs at retained markers were checked above.
-        segment_rows = np.searchsorted(task.panel.source_id, mosaic.source)
-        segment_rows = np.minimum(segment_rows, len(task.panel.source_id) - 1)
-        compact = Mosaic(mosaic.starts, segment_rows, mosaic.founder, mosaic.flips)
-        return alleles(compact, task.panel.alleles, task.positions)
+        rows = row_of[ids]
+        if np.any(rows < 0):
+            raise InputError("mosaic names a source absent from the panel at a retained marker")
+        values = task.panel.alleles[rows, columns]
+        values[mosaic.flips] ^= 1
+        return values
 
     hap0 = np.array([gather(individual[0]) for individual in task.offspring], dtype=np.int8)
     hap1 = np.array([gather(individual[1]) for individual in task.offspring], dtype=np.int8)
@@ -328,6 +335,10 @@ def contig_read_inputs(task: ContigSimulation) -> ReadInputs:
         hap0, hap1, injected = inject(hap0, hap1, task.read_model.injected_outlier_rate,
                                       task.read_model.injected_outlier_pattern, task.seed, tuple(task.sample_ids))
     inputs = read_inputs(hap0, hap1, task.positions, task.depth, task.read_model, rng)
+    if task.artefacts.enabled and task.artefacts.balance_dispersion:
+        inputs = replace(
+            inputs, balance_dispersion=task.artefacts.balance_dispersion, balance_samples=tuple(task.sample_ids)
+        )
     if task.read_model.depth_cv:
         # Sample depth factor is a library-level genome-wide property keyed by (generating_seed, sample_id).
         inputs = replace(
@@ -417,6 +428,7 @@ def contig_result(
             heterozygote_alt_probability=task.read_model.heterozygote_alt_probability,
             library_factor=inputs.error_factor,
             ploidy=ploidy,
+            balance_applied=bool(inputs.balance_dispersion),
         )
     else:
         transformed = ArtefactResult(counts, None, None)
@@ -531,12 +543,14 @@ def carried_sets(founders, extent, chromosome_map, total_sources):
         relative_morgans(extent, chromosome_map, h.starts[h.starts <= extent.end_bp])
         for h in haplotypes
     ]
-    boundaries = np.unique(np.concatenate([np.array([0.0, length]), *mapped]))
+    boundaries = np.concatenate([np.array([0.0, length]), *mapped])
+    boundaries = boundaries[coordinate_order(boundaries)]
+    boundaries = boundaries[np.r_[True, boundaries[1:] != boundaries[:-1]]]
     if length == 0:
         boundaries = np.array([0.0, 0.0])
     carried = np.zeros((len(boundaries) - 1, total_sources + 1), bool)
     for h, x in zip(haplotypes, mapped, strict=True):
-        ids = h.source[np.searchsorted(x, boundaries[:-1], side="right") - 1]
+        ids = h.source[insertion_indices(x, boundaries[:-1], right=True) - 1]
         carried[np.arange(len(carried)), ids] = True
     return boundaries, carried
 
@@ -546,7 +560,9 @@ def _plateau_carried_sets(founders, extent, chromosome_map, total_sources, lengt
     if not chromosome_map.has_map and chromosome_map.fallback_rate_per_bp > 0:
         return None
     haplotypes = [h for pair in founders for h in pair]
-    starts = np.unique(np.concatenate([h.starts for h in haplotypes]))
+    starts = np.concatenate([h.starts for h in haplotypes])
+    starts = starts[coordinate_order(starts)]
+    starts = starts[np.r_[True, starts[1:] != starts[:-1]]]
     internal = starts[(starts > extent.start_bp) & (starts <= extent.end_bp)]
     if not len(internal):
         return None
@@ -562,7 +578,7 @@ def _plateau_carried_sets(founders, extent, chromosome_map, total_sources, lengt
     return np.r_[0.0, coordinates, length], np.r_[-np.inf, internal, np.inf], carried
 
 
-def coalescent_panel(config, records, founders, extent, chromosome_map, seed, contig):
+def coalescent_panel(config, records, founders, extent, chromosome_map, seed, contig, structure=None):
     """Two genealogy passes, independent profile/site clocks, REF and compact rows."""
     names, parent, split, size = config.source.population_tree()
     populations = np.concatenate([np.full(2 * int(r.sizes[0]), names.index(r.population), np.int64) for r in records])
@@ -644,15 +660,21 @@ def coalescent_panel(config, records, founders, extent, chromosome_map, seed, co
     seen = np.zeros(total, dtype=np.bool_)
     n_pos = len(positions)
     if n_pos:
+        # A copy's donor is inherited at its anchor. That stock segment can fall wholly
+        # between retained markers, so include its row before discarding ancestral alleles.
+        duplications = np.flatnonzero(structure.kind == DUPLICATION) if structure is not None else None
         pos_f: np.ndarray | None = None
         for pair in founders:
             for h in pair:
+                if duplications is not None and len(duplications):
+                    donors = source_at(h, structure.anchor[duplications])
+                    seen[donors[structure.carriers[donors, duplications]]] = True
                 if len(h.starts) == 1:
                     seen[h.source[0]] = True
                 elif len(h.starts) < n_pos:
                     if pos_f is None:
                         pos_f = positions.astype(np.float64, copy=False)
-                    edges = np.searchsorted(pos_f, h.starts, side="left")
+                    edges = insertion_indices(pos_f, h.starts)
                     if edges[0] > 0:
                         seen[h.source[-1]] = True
                     used = np.empty(len(edges), dtype=np.bool_)
@@ -729,7 +751,7 @@ def prepare_contig(config, seed, index, maps, rows, records, order, template=Non
     if records:
         founders = cross_founders(config, records, order, extent, chromosome_map, seed, contig, structure)
     if config.source.kind == "coalescent":
-        panel, dropped = coalescent_panel(config, records, founders, extent, chromosome_map, seed, contig)
+        panel, dropped = coalescent_panel(config, records, founders, extent, chromosome_map, seed, contig, structure)
     elif not records:
         founders = pair_founders([founder_mosaic(extent.start_bp, int(h), int(h)) for h in panel.source_id])
     collapsed = draw_collapsed(
@@ -884,7 +906,7 @@ def _contig_structure(config, seed, contig, extent, chromosome_map, records, pan
         length = float(relative_morgans(extent, chromosome_map, np.array([extent.end_bp]))[0])
 
         def _replay(anchors, uniforms, exclude_leaf: int = -1):
-            order = np.argsort(anchors, kind="stable")
+            order = coordinate_order(np.asarray(anchors))
             x = np.clip(relative_morgans(extent, chromosome_map, np.asarray(anchors, np.float64)[order]), 0, length)
             rng = stock_stream("simulation.source", seed, contig)
             derived = mutations(

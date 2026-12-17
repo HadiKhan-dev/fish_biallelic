@@ -7,7 +7,7 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
-from haplotype_reconstruction.core.errors import SettingsError
+from haplotype_reconstruction.core.errors import InputError, SettingsError
 from haplotype_reconstruction.simulation.design import SimulationConfig, SourceSpec
 from haplotype_reconstruction.simulation.haplotypes import Mosaic, source_at
 from haplotype_reconstruction.simulation.source import prepare_contig
@@ -136,7 +136,7 @@ def test_structured_meiosis_walks_the_physical_order_but_returns_reference_axis_
     assert_array_equal(switches, [10, 12, 20, 35, 40, 55, 60, 70, 75])
 
 
-def test_duplication_uses_target_ancestry_and_falls_back_for_a_source_absent_from_panel():
+def test_duplication_requires_target_ancestry_even_when_no_marker_is_in_the_anchor_segment():
     model = StructureModel(
         paralog_divergence=1,
         variants=(
@@ -147,16 +147,19 @@ def test_duplication_uses_target_ancestry_and_falls_back_for_a_source_absent_fro
     variants = draw_structure(model, 8, "c1", 1, 40, 3)
     positions = np.array([1, 7, 10, 13, 20, 28, 34], dtype=np.int64)
     panel = np.array([[0, 0, 1, 0, 0, 1, 1], [1, 1, 0, 1, 1, 0, 0]], dtype=np.int8)
-    # Source 2 spans the duplication target but no panel marker. The copy draws from source 0 at the first marker.
+    # Source 2 spans the duplication target but no panel marker. Its sequence, not source 0's, defines the copy.
     hidden = Mosaic([1, 24, 25], [0, 2, 0], [0, 2, 0], [])
     parents = [(hidden, mosaic(1))]
     offsets, sites = paralog_sites(variants, positions)
     assert_array_equal(offsets, [0, 2, 2])
     assert_array_equal(sites, [1, 2])
-    present, copied = copy_alleles(parents, variants, positions, panel, np.array([0, 1]), (offsets, sites))
+    with pytest.raises(InputError, match="anchor"):
+        copy_alleles(parents, variants, positions, panel, np.array([0, 1]), (offsets, sites))
+    panel = np.vstack((panel, np.ones(len(positions), dtype=np.int8)))
+    present, copied = copy_alleles(parents, variants, positions, panel, np.array([0, 1, 2]), (offsets, sites))
     assert_array_equal(np.flatnonzero(~present[0, 1]), [5])
     assert present[0, 0].all()
-    assert_array_equal(copied[0, 0], [-1, 1, 0, -1, -1, -1, -1])
+    assert_array_equal(copied[0, 0], [-1, 0, 0, -1, -1, -1, -1])
     assert_array_equal(copied[0, 1], np.full(len(positions), -1))
 
 

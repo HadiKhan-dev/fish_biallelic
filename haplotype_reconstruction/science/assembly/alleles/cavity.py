@@ -1226,7 +1226,7 @@ def _cavity_span_lane(
                     else:
                         _extract_linear_e(log_em, sample, off, pi, sym, all_pos_pi, e_b)
                         _lin_fwd_update(x, e_b, sym)
-                if mode == 0:
+                if mode == 0 or len(out_state):
                     _copy_2d(x, out_state[sample])
             if mode == 1 or mode == 2:
                 if hi == n_sub:
@@ -1269,7 +1269,7 @@ def _cavity_span_lane(
                         _copy_2d(x, predicted[off])
                     _extract_log_e(log_em, sample, off, pi, log_e)
                     _log_fwd_update(x, log_e, log_pi)
-                if mode == 0:
+                if mode == 0 or len(out_state):
                     _copy_2d(x, out_state[sample])
             if mode == 1 or mode == 2:
                 if hi == n_sub:
@@ -1299,20 +1299,18 @@ def _cavity_span_lane(
 
 
 @kernel(
-    overloads="f64[4], f64[1]:ro, i64*3, f64*2, b[1], f64[3]*2, i64[1], f64[3], f64[4], i64*2",
+    overloads="f64[4], f64[1]:ro, i64*3, f64, b[1], f64[3]*2, i64[1], f64[3], f64[4], i64*2, f64[1]*2, f64[2], f64[1], b*2",
     cache=True, parallel=True, nogil=True,
 )
 def _cavity_span_kernel(
-    log_em, intervals_morgans, lo, hi, n_sub, rate, background_mass,
+    log_em, intervals_morgans, lo, hi, n_sub, rate,
     is_log, fwd_in, bwd_in, sel_offs, out_state, out_cav, mode, lanes,
+    pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi,
 ):
     """Exact linear/log diploid redraw continuation over sub-bins ``[lo, hi)`` (``log_em`` has shape ``[N, hi-lo, S, S]``)."""
     n, span, s, _ = log_em.shape
     if n <= 0 or s <= 0:
         return
-    pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi = _prepare_hmm_params(
-        s, background_mass, intervals_morgans, n_sub, rate
-    )
     active = min(n, max(1, lanes))
     keep_span = span if (mode == 2 and span > 0) else 1
     keep_s = s if (mode == 2 and span > 0) else 1
@@ -1329,16 +1327,21 @@ def _cavity_span_kernel(
 def _cavity_span_lanes(
     log_em, intervals_morgans, lo, hi, n_sub, rate, background_mass,
     is_log, fwd_in, bwd_in, sel_offs, out_state, out_cav, mode, lanes,
+    params=None,
 ):
     """Exact linear/log diploid redraw continuation over sub-bins ``[lo, hi)`` (``log_em`` has shape ``[N, hi-lo, S, S]``).
 
     ``mode == 0`` propagates ``fwd_in`` (filtered state after ``lo - 1``; ignored if ``lo == 0``) forward to ``out_state``.
     ``mode == 1`` propagates ``bwd_in`` (beta after stepping back from ``hi``; ignored if ``hi == n_sub``) backward to ``out_state``.
-    ``mode == 2`` computes normalised cavity weights at sorted offsets ``sel_offs`` into ``out_cav``.
+    ``mode == 2`` computes normalised cavity weights at sorted offsets ``sel_offs`` into ``out_cav``
+    and optionally writes the forward continuation (when ``out_state`` is supplied).
     """
+    iv = ro_view(intervals_morgans)
+    if params is None:
+        params = _prepare_hmm_params(log_em.shape[2], float(background_mass), iv, int(n_sub), float(rate))
     return _cavity_span_kernel(
-        log_em, ro_view(intervals_morgans), int(lo), int(hi), int(n_sub), float(rate), float(background_mass),
-        is_log, fwd_in, bwd_in, sel_offs, out_state, out_cav, int(mode), int(lanes),
+        log_em, iv, int(lo), int(hi), int(n_sub), float(rate),
+        is_log, fwd_in, bwd_in, sel_offs, out_state, out_cav, int(mode), int(lanes), *params,
     )
 
 

@@ -261,7 +261,7 @@ def test_b012_polish_joint_holds_zero_read_sample_and_polishes_others():
     joint = read_fit.fit_joint(hist, depth, alt, pooled, config)
 
     assert joint.success
-    assert joint.details.polish_converged
+    assert joint.details.polish_steps == 0 and joint.details.polish_converged is None
     assert np.all(np.isfinite(joint.error_logit))
     assert np.all(np.isfinite(joint.balance_logit))
     assert np.all(np.isfinite(joint.mixing))
@@ -435,7 +435,7 @@ def test_b133_two_level_rate_zero_cells_fallback_and_floor_clamping():
     # Tiny positive cells (cells == 1 -> 0.5 / 1 = 0.5 > grid[-1] = 0.1) -> floor clamped to grid[-1].
     est_tiny = two_level_rate(np.zeros((2, len(grid)), dtype=np.float64), 1, grid, fallback=2e-4)
     assert_allclose(est_tiny.floor, float(grid[-1]), rtol=1e-9, atol=1e-10)
-    assert_allclose(est_tiny.outlier_rate, float(grid[-1]), rtol=1e-9, atol=1e-10)
+    assert_allclose(est_tiny.outlier_rate, float(grid[0]), rtol=1e-9, atol=1e-10)
 
 
 # ---------------------------------------------------------------------------------------------

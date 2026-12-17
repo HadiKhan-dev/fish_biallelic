@@ -12,7 +12,12 @@ def site_windows(site_bin, lo=0, hi=None, window=SITE_WINDOW):
     while lo < hi:
         stop = min(hi, lo + window)
         if stop < hi:
-            stop = min(hi, int(np.searchsorted(site_bin, site_bin[stop - 1], side="right")))
+            # Bound every search to the next window. Oversized bins consume as
+            # many whole windows as they span, never a fresh chromosome scan.
+            value = site_bin[stop - 1]
+            while stop < hi and site_bin[stop] == value:
+                end = min(hi, stop + window)
+                stop += int(np.searchsorted(site_bin[stop:end], value, side="right"))
         yield lo, stop
         lo = stop
 

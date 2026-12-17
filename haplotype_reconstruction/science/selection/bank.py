@@ -314,6 +314,7 @@ def _race(
     reverse: bool = False,
     cap: int | None = None,
     on_cap=None,
+    omissions: list[dict] | None = None,
 ):
     """The ``keep`` starts whose short fits (RACE_PROBE_ITERATIONS fixed-K iterations) reach the best
     selection score (the panel's marginal likelihood), in start order; ties at the cut are kept whole
@@ -335,7 +336,9 @@ def _race(
         def __init__(self, solution):
             self.solution = solution
 
-    synchronized, refitted, families = fit_panels(workspace, starts, RACE_PROBE_ITERATIONS, with_families=True)
+    synchronized, refitted, families = fit_panels(
+        workspace, starts, RACE_PROBE_ITERATIONS, with_families=True, omissions=omissions
+    )
     by_key = {solution.key: solution for solution in (*synchronized, *refitted)}
     if ensure_scored is not None:
         ensure_scored(by_key[key] for family in families for key in family if key in by_key)
@@ -911,6 +914,7 @@ def _bank_search(
 
     def _run_novel(novel_pairs, k: int, require_score: bool):
         novel = []
+        omissions: list[dict] = []
         for sig, panel in novel_pairs:
             fitted_starts.add(sig)
             novel.append(panel)
@@ -962,8 +966,13 @@ def _bank_search(
                 quantum=quanta.nll,
                 reverse=reverse,
                 on_cap=_on_race_cap,
+                omissions=omissions,
             )
-        synchronized, refitted, families = fit_panels(workspace, novel, model.max_iterations, with_families=True)
+        synchronized, refitted, families = fit_panels(
+            workspace, novel, model.max_iterations, with_families=True, omissions=omissions
+        )
+        if omissions:
+            state["budget_bound"] = True
         unique = deduplicate((*synchronized, *refitted), reverse=reverse)
         ck_of = {solution.key: _compact_panel_key(solution.key) for solution in unique}
         if len(novel) == 1:

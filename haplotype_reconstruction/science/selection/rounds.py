@@ -78,6 +78,7 @@ from .search import (
     context_digest,
     fitted_start,
     search_panel,
+    winning_members,
 )
 
 __all__ = ["BlockTask", "select_block", "block_task_bytes", "select_task"]
@@ -125,8 +126,9 @@ def _best_outcome(outcomes, tolerance, ties, *, reverse: bool) -> tuple[SearchOu
     core.ties.reverse_conventions; the release keeps only what all of them agree on)."""
     if len(outcomes) == 1:
         return outcomes[0], []
+    objectives = [outcome.selection_objective for outcome in outcomes]
     classes = tie_classes(
-        [outcome.selection_objective for outcome in outcomes],
+        objectives,
         tolerance,
         secondary=[(len(outcome.fit.panel),) for outcome in outcomes],
         content=[outcome.fit.panel.tobytes() for outcome in outcomes],
@@ -137,9 +139,9 @@ def _best_outcome(outcomes, tolerance, ties, *, reverse: bool) -> tuple[SearchOu
     winner = outcomes[int(classes.order[0])]
     fewest = len(winner.fit.panel)
     tied: dict[bytes, SearchOutcome] = {}
-    for n in classes.order:
+    for n in winning_members(classes, objectives):
         outcome = outcomes[int(n)]
-        if classes.classes[int(n)] == 0 and len(outcome.fit.panel) == fewest:
+        if len(outcome.fit.panel) == fewest:
             tied.setdefault(outcome.fit.panel.tobytes(), outcome)
     ties.note(
         "ls.start.outcome", inside_tie=len(tied) > 1, wide=classes.wide_classes, boundary=len(classes.boundary_gaps)
@@ -456,7 +458,7 @@ def _searched_starts(starts, prepared, config, memo, context, ties, reverse, cen
         motion=DECISION_MOTION,
         reverse=fixed_policy("selection.start.set", tolerance, reverse=reverse).reverse,
     )
-    best = [n for n in range(len(starts)) if classes.classes[n] == 0]
+    best = winning_members(classes, values)
     fewest = min(len(fits[n].panel) for n in best)
     distinct: dict[tuple[bytes, bytes], np.ndarray] = {}
     for n in best:

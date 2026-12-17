@@ -41,6 +41,7 @@ class PilotFit:
     grid: np.ndarray
     cells: int
     rows: int = 0
+    unit_cells: int = 0  # known-state cells in retained units only
 
 
 def pilot_fit(
@@ -89,11 +90,15 @@ def pilot_fit(
         copy=False,
     )
     mass = start_copy_mass(likelihoods.shape[0])  # the mass the fit started from (discovery's start, 1 / (2N))
+    panel = np.asarray(fitted.latent, np.int8)
+    if fitted.latent_unknown is not None:
+        # A binary optimisation placeholder without carrier evidence is not an observed allele.
+        panel = np.where(fitted.latent_unknown, np.int8(-1), panel)
     units, cells = decode_units(
         likelihoods,
         background_likelihoods(likelihoods, cohort_kept),
         observed,
-        np.asarray(fitted.latent, np.int8),
+        panel,
         snps_per_bin=discovery.model.pattern_chunk_sites,
         # the unexplained copy's law: the cells' leave-one-out cohort genotype shares (science.shared.misfit)
         cohort=cohort_kept,
@@ -117,4 +122,4 @@ def pilot_fit(
         grid=grid,
     )
     enough = cells >= observation.unit_cell_threshold(int(likelihoods.shape[1]))
-    return PilotFit(evidence.block, units[enough], units.sum(axis=0), int(cells.sum()), rows)
+    return PilotFit(evidence.block, units[enough], units.sum(axis=0), int(cells.sum()), rows, int(cells[enough].sum()))

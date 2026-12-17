@@ -17,6 +17,7 @@ import numba
 
 from haplotype_reconstruction.core.kernels import enable_caches
 from haplotype_reconstruction.science.assembly.refinement.capabilities import RefinementExecution
+from haplotype_reconstruction.science.assembly.refinement.work_limit import WindowWorkLimit
 
 from ...engine.cpu import fair_claim
 
@@ -91,39 +92,46 @@ class RefinementTeam:
                 numba.set_num_threads(previous)
 
         outcomes: list[Any] = [None] * len(items)
-        failed: dict[int, BaseException] = {}
+        # A window budget stop is an ordinary, recoverable search outcome. Keep
+        # its deterministic first-index semantics. Other errors abort this worker.
+        failed: dict[int, WindowWorkLimit] = {}
         limit = _numba_cap()
         if len(items) <= 1 or limit <= 1 or self.cores <= 1:
             for index, item in enumerate(items):
                 try:
                     outcomes[index] = run(item)
-                except Exception as error:
+                except WindowWorkLimit as error:
                     failed[index] = error
         else:
             pending = list(enumerate(items))
             pending.reverse()
             running: dict[Future[Any], int] = {}
+            fatal: list[BaseException] = []
 
             def launch(fut: Future[Any], item: _T) -> None:
                 try:
                     fut.set_result(run(item))
                 except BaseException as error:
+                    if not isinstance(error, WindowWorkLimit):
+                        fatal.append(error)
                     fut.set_exception(error)
 
             with self._holding(lambda: len(running)):
                 while pending or running:
                     allowed = max(1, min(self.cores, limit))
-                    while pending and len(running) < allowed:
+                    while pending and len(running) < allowed and not fatal:
                         index, item = pending.pop()
                         fut: Future[Any] = Future()
                         running[fut] = index
                         threading.Thread(target=launch, args=(fut, item), daemon=True).start()
+                    if fatal:
+                        raise fatal[0]
                     done, _ = wait(tuple(running), timeout=SHARE_POLL_SECONDS, return_when=FIRST_COMPLETED)
                     for fut in done:
                         index = running.pop(fut)
                         try:
                             outcomes[index] = fut.result()
-                        except Exception as error:
+                        except WindowWorkLimit as error:
                             failed[index] = error
         if failed:
             raise failed[min(failed)]
@@ -158,6 +166,7 @@ class RefinementTeam:
             return
 
         shares = _Shares(min(self.cores, limit), caps)
+        fatal: list[BaseException] = []
 
         def run(index: int, function: Callable[[RefinementExecution], _R], fut: Future[Any]) -> None:
             if not fut.set_running_or_notify_cancel():
@@ -168,8 +177,11 @@ class RefinementTeam:
                 child = _ChildTeam(shares, index)
                 child.sample_work = self.sample_work
                 with child.scope():
-                    fut.set_result((index, function(child)))
+                    value = function(child)
+                fut.set_result((index, value))
             except BaseException as error:
+                if not isinstance(error, WindowWorkLimit):
+                    fatal.append(error)
                 fut.set_exception(error)
             finally:
                 shares.finish(index)
@@ -180,18 +192,25 @@ class RefinementTeam:
         active: set[Future[Any]] = set()
 
         def admit() -> None:
+            if fatal:
+                raise fatal[0]
             with shares.lock:
                 shares.limit = max(1, min(self.cores, limit))
             starting = []
             while pending and shares.reserve(pending[-1][0]):
                 starting.append(pending.pop())
             for pos, (index, fn) in enumerate(starting):
+                if fatal:
+                    for idx_rest, _ in starting[pos:]:
+                        shares.finish(idx_rest)
+                    raise fatal[0]
                 fut: Future[Any] = Future()
                 futures[index] = fut
                 active.add(fut)
                 try:
                     threading.Thread(target=run, args=(index, fn, fut), daemon=True).start()
-                except BaseException:
+                except BaseException as error:
+                    fatal.append(error)
                     shares.finish(index)
                     futures.pop(index, None)
                     active.discard(fut)
@@ -212,6 +231,8 @@ class RefinementTeam:
                         admit()
                     finished = futures.pop(index)
                     active.discard(finished)
+                    if fatal:
+                        raise fatal[0]
                     yield finished.result()
             finally:
                 pending.clear()
@@ -221,9 +242,14 @@ class RefinementTeam:
                     if fut.cancel():
                         shares.finish(idx)
                         futures.pop(idx, None)
-                remaining = [f for f in futures.values() if not f.done()]
-                if remaining:
-                    wait(remaining)
+                # A recoverable stop must finish its live calls before retry.
+                # On a fatal error the supervisor reaps this worker. Waiting
+                # here would hide a later child's failure behind a stalled one.
+                remaining = {f for f in futures.values() if not f.done()}
+                while remaining and not fatal:
+                    _, remaining = wait(remaining, timeout=SHARE_POLL_SECONDS)
+                if fatal:
+                    raise fatal[0]
 
 
 class _Shares:

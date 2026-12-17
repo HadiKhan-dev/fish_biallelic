@@ -74,7 +74,7 @@ Cost and scope: O(K^2). These terms describe the unit’s work/storage dimension
 Before any move, each contig records the histogram of its start-state single-flip gains by carrier class (one carrier,
 2, 3-4, 5-8, 9-16, 17-32, 33 or more, of the expected carrier counts of [fr02](#fr02); one carrier never departs), each
 gain the refit's own: the posterior carriers' cells mixed by their pair masses ([fr08](#fr08)). The run's histograms are summed (integer counts, any
-order), classes pool with the next class of more carriers until a pool holds 4,096 cells (the top class pools
+order). Zero gains use an exact zero bin, preserving their neutral likelihood contribution. Nonzero gains use the symmetric signed bin midpoints. Classes pool with the next class of more carriers until a pool holds 4,096 cells (the top class pools
 downward), and each pool's discordance coefficient c maximises sum log(1 - c + c exp(G)) over its cells on
 [0.5 / max(cells, 4,096), 1/2]; the class penalty is log((1 - c) / c). c is a working coefficient, not the probability
 that a call is wrong. One coefficient per class and run (4.21 A7: the arm frozen by gate G7', ADVICE2 16.2; per contig
@@ -328,10 +328,12 @@ Parameters by name: `YIELD_WINDOWS_BP`, `YIELD_F_ALPHA`, `YIELD_LOSS_THRESHOLD`,
 
 Cost and scope: $O(|W| N L)$ for prefix-sum windows and $O(|W| L (N \cdot \text{YIELD\_EM\_ITERS} + K))$ for simultaneous full-$K$ EM; loss-only refit runs only on the sparse active sites $A \ll L$ with a depressed founder ($O(A N)$) and persists $O(K A)$ sparse yields per component.
 
+**Allelic dropout and paralog withholding (M-B16).** The single-founder dropout gate fits the dropout rate over the fixed grid to one row's carriers. The pooled gate combines rows above the site contribution floor with at least one rounded supporter. If a sample carries two different contributing rows, split its pair mass equally over their fitted log likelihood ratios. Apply the carrier threshold to that mean once and round total supporter mass once after pooling. This is a composite score for competing single-row explanations. It prevents a single aberrant library from supplying two supporters but can reduce sensitivity to concurrent errors on two overlapping founders. The copy-gain and paralog tests remain separate.
+
 <a id="fr06"></a>
 ## fr06 Refit stage, product, records and downstream reach
 
-Publish refit component panels and diagnostics under evidence/painting/parameter identities. Each component keeps two panels: the published calls (evaluation, export and reports read them) and the inference panel, which also holds the one-carrier calls the refit cannot identify ([fr02](#fr02)); the repaint and the family phase read the inference panel. Resume only compatible records. Evaluation reads the original refit axes; export consumes the separate release/withholding view. Pedigree continues to use its pre-refit founders.
+Publish refit component panels and diagnostics under evidence/painting/parameter identities. Each component keeps two panels: the published calls (evaluation, export and reports read them) and the inference panel (the published alleles at kept sites, missing elsewhere). Withholding a one-carrier call removes it from both. Repaint and family phase read the inference panel. The inference-change total includes changes to or from missing. M-B16 artefact withholding has its own move source and is excluded from the FR10 totals. Resume only compatible records. Evaluation reads the original refit axes; export consumes the separate release/withholding view. Pedigree continues to use its pre-refit founders.
 
 Implementation: [stages/refit/tasks.py](../../haplotype_reconstruction/stages/refit/tasks.py), [science/refit/run.py](../../haplotype_reconstruction/science/refit/run.py), [stages/refit/records.py](../../haplotype_reconstruction/stages/refit/records.py), [contracts/refit.py](../../haplotype_reconstruction/contracts/refit.py).
 

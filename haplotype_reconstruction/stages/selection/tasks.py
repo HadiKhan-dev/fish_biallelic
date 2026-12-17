@@ -16,9 +16,11 @@ if TYPE_CHECKING:
     from ...contracts.genetic_map import GeneticMapSet
     from ...core.ties import TieSettings
 
+import tempfile
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, Protocol, cast
 
 import numpy as np
@@ -32,6 +34,8 @@ from ...contracts.panels import ComponentPanel, LocalPanel, materialise_released
 from ...contracts.payload import to_payload
 from ...contracts.selection import ContextProposal, RefitSummary
 from ...core.errors import InvariantError, SettingsError
+from ...core.positions import coordinate_order
+from ...core.sizes import shallow_bytes
 from ...core.ties import TieCount, TieCounts
 from ...engine.cpu import share_reader, thread_team
 from ...engine.lanes import CONTIG_LANE_CORES, minimum_teams
@@ -60,11 +64,13 @@ from ...science.selection.parameters import (
     SHARE_REREAD_SECONDS,
     SMALL_COHORT_CHUNK_BLOCKS,
     SMALL_COHORT_TASKS_PER_CPU,
+    TASK_WORKSPACE_BASE_BYTES,
     SelectionParameters,
 )
 from ...science.selection.rounds import BlockSelection, BlockTask, block_task_bytes, select_task
 from ...science.selection.run import initial_tasks, round_names, round_tasks
 from ...science.shared.observation import background_likelihoods, mix_likelihoods
+from ...store.mapped import discard_pages, mapped_array
 from ...store.progress import UnitProgress
 from ...store.protocol import ClaimBusy, publish_many, read_items
 from ...store.store import CheckpointStore
@@ -116,9 +122,23 @@ class _BlockEvidence:
     search_alleles_reversed: bool = False
 
 
-# Bound concurrent held `.claim` file descriptors and staged memo payloads in unusually large chunks
-# while flushing every ordinary chunk (<= 64 blocks) in one `publish_many` batch.
+# Bound concurrent claim descriptors independently of the staged payload size.
 _PUBLISH_BATCH_MAX = 64
+# Largest decoded l1 batch on the eight 4.47 simulation arms was 1.04 MiB.
+# Allow room for Python containers, then publish before starting another block.
+_PUBLISH_BYTES = 16 << 20
+
+
+def _publication_bytes(payload) -> int:
+    """Retained plain publication objects. Count shared buffers conservatively at each reference."""
+    size = shallow_bytes(payload)
+    if isinstance(payload, np.ndarray):
+        return size if payload.flags.owndata else size + payload.nbytes
+    if isinstance(payload, dict):
+        return size + sum(shallow_bytes(key) + _publication_bytes(value) for key, value in payload.items())
+    if isinstance(payload, (tuple, list)):
+        return size + sum(_publication_bytes(value) for value in payload)
+    return size
 
 
 def _trim_block_task(block: BlockTask, *, keep_witnessed_release: bool = False) -> BlockTask:
@@ -269,8 +289,8 @@ def _run_blocks(
     return_records: bool = True,
 ) -> tuple[BlockSelection, ...] | tuple[int, ...]:
     """Several blocks of one round in one engine task, in turn; each claims its own record and re-reads
-    the task's CPU share, and the chunk's computed memo+block records are published in one batched
-    ``publish_many`` call (one ``flock`` and one durable header sync per chunk)."""
+    the task's CPU share. Publish the chunk together unless retained bytes or claim count
+    require an earlier flush. One block and its memo always publish in the same batch."""
     from ...engine.cpu import current_budget, pool_seat, thread_budget
 
     live_budget = thread_budget() is not None or pool_seat() is not None
@@ -301,9 +321,13 @@ def _run_blocks(
         return tuple(results)
 
     results_batched: list[Any] = []
+    pending_bytes = 0
     with ClaimedBatch(scope.file, max_pending=_PUBLISH_BATCH_MAX) as batch:
         with ExitStack() as memo_stack:
-            memo_reader = memo_stack.enter_context(memo_scope.file.batch()) if isinstance(memo_scope, SelectionRecords) else None
+            memo_reader = None
+            if isinstance(memo_scope, SelectionRecords):
+                keys = tuple(memo_scope.key("memo", block.index) for block in blocks if block.memo is None)
+                memo_reader = memo_stack.enter_context(memo_scope.file.batch(keys=keys))
             for block in blocks:
                 team = max(1, int(current_budget().threads())) if live_budget else max(1, int(threads))
                 key, identity = scope.key("block", block.index), scope.derivation("block", block.index)
@@ -324,7 +348,14 @@ def _run_blocks(
                         reverse=reverse, census_sink=census_sink, threads=team,
                         memo_scope=memo_scope, memo_reader=memo_reader, progress=progress,
                     )
-                    batch.stage(_block_publish_records(scope, result), progress=progress)
+                    entries = _block_publish_records(scope, result)
+                    batch.stage(entries, progress=progress)
+                    if not return_records and len(blocks) > 1:
+                        pending_bytes += _publication_bytes(entries)
+                        if pending_bytes >= _PUBLISH_BYTES:
+                            batch.flush()
+                            pending_bytes = 0
+                    del entries
                     results_batched.append(
                         (result if retain_memos else replace(result, memo=None)) if return_records else block.index
                     )
@@ -373,6 +404,23 @@ def _gather_round(
     if scope is not None:
         scope.complete(indices)
     return tuple(values[index] for index in indices)
+
+
+def _heaviest_first(units, costs):
+    """Stable fixed-width integer passes give descending cost then increasing index in linear work."""
+    indices = np.fromiter((unit.index for unit in units), dtype=np.int64, count=len(units))
+    by_index = coordinate_order(indices)
+    ranked = coordinate_order(-np.asarray(costs, dtype=np.int64)[by_index])
+    return [units[i] for i in by_index[ranked]]
+
+
+def _chunk_bytes(chunk, samples, prior_bytes, return_records):
+    """Charge current scratch plus retained publications and lazy input memo growth."""
+    peaks = [block_task_bytes(b, samples) + 2 * prior_bytes.get(b.index, 0) for b in chunk]
+    if return_records:
+        # Direct callers retain every result, even after an early flush.
+        return sum(peaks) - (len(peaks) - 1) * TASK_WORKSPACE_BASE_BYTES
+    return max(peaks) + (_PUBLISH_BYTES if len(peaks) > 1 else 0)
 
 
 def round_expansion(
@@ -453,8 +501,13 @@ def round_expansion(
     # amortise coordinator turnaround and checkpoint publish lock/fsync overhead. In context-reuse
     # rounds (l2), 4-16-block publish chunks eliminate singleton lock storms; non-critical teamed
     # blocks (lane_team >= 2) group by matching team instead of breaking chunking into singletons.
-    pending.sort(key=lambda block: (-cost(block), block.index))
+    pending = _heaviest_first(pending, [cost(block) for block in pending])
     costs = [cost(block) for block in pending]
+    prior_bytes = {}
+    if isinstance(memo_scope, SelectionRecords):
+        keys = {b.index: memo_scope.key("memo", b.index) for b in pending if b.memo is None}
+        with memo_scope.file.batch(keys=keys.values()) as reader:
+            prior_bytes = {i: info.decoded_bytes for i, key in keys.items() if (info := reader.info(key)) is not None}
     threads = max(1, int(max_threads))
     lane_cores = min(threads, CONTIG_LANE_CORES)
     observed_rows = evidence.observed.shape[0]
@@ -547,7 +600,7 @@ def round_expansion(
                 resources=ResourceRequest(
                     team,
                     max(team, block_threads if small_cohort or len(chunk) == 1 else min(lane_team, block_threads)),
-                    max(block_task_bytes(b, observed_rows) for b in chunk),
+                    _chunk_bytes(chunk, observed_rows, prior_bytes, return_records),
                     cost=weight,
                     width=1 if small_cohort else lane_team,
                 ),
@@ -701,6 +754,7 @@ def _run_refit(
             census_sink=census_sink,
             claim_threads=share_reader(SHARE_REREAD_SECONDS),  # re-read the share between kernels (refits start together, one per CPU)
             site_morgans=task.site_morgans,
+            scratch=(partial(mapped_array, root=tempfile.gettempdir()), discard_pages),
         )
     finished = finish_component(task, output, seen)
     return _trim_refit_finished(finished) if trim else finished
@@ -753,7 +807,7 @@ def _run_refits(
         ]
     results: list[RefitFinished] = []
     with ClaimedBatch(scope.file) as batch:
-        with scope.file.batch() as reader:
+        with scope.file.batch(keys=tuple(scope.key("refit", t.index) for t in tasks)) as reader:
             for task in tasks:
                 with batch.acquire(scope.key("refit", task.index), scope.derivation("refit", task.index)) as needed:
                     if needed is None:
@@ -905,11 +959,11 @@ def context_expansion(
     if len(specs) <= 2 * lane_cores:
         groups = [[spec] for spec in specs]
     else:
-        def refit_cost(spec: ContextRefitTask) -> float:
+        def refit_cost(spec: ContextRefitTask) -> int:
             s = len(spec.h) + 1
-            return float(len(spec.columns) * s * s + spec.cavity_bins * s * s)
+            return (len(spec.columns) + spec.cavity_bins) * s * s
 
-        ordered_specs = sorted(specs, key=lambda spec: (-refit_cost(spec), spec.index))
+        ordered_specs = _heaviest_first(specs, [refit_cost(spec) for spec in specs])
         spec_costs = [refit_cost(spec) for spec in ordered_specs]
         target_groups = max(1, 2 * lane_cores)
         avg_cost = sum(spec_costs) / target_groups

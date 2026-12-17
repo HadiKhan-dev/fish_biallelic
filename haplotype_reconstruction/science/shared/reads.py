@@ -44,6 +44,7 @@ from scipy.stats import binom, norm, poisson
 
 from ...core.concurrency import live_threads
 from ...core.kernels import bounded_team, kernel, overload_table
+from ...core.positions import radix_order
 from ..painting.parameters import READ_TABLE_CACHE_BYTES
 
 if TYPE_CHECKING:
@@ -384,6 +385,7 @@ class ReadTables:
     offsets: int                    # loss offsets o in {0, ..., offsets - 1}
     deep: int                       # deep_depth(minor, deep_tail)
     maximum_loss: float
+    effective_covering: np.ndarray  # rounded and floored per-homologue means by depth bin
     # (survival bins int64[B] ascending, depth tables [D, B, N, N'], class tables [D, B, N, N', C, C]): the same tables
     # in one array each, depth value first (``depth`` and ``classes`` are views of them): a sample's tables are one
     # contiguous slice, read by the kernels without a copy (_stacked_tables)
@@ -616,6 +618,7 @@ def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray,
     depth_bin = np.rint(covering / parameters.depth_step).astype(np.int64)
     depth_values = np.unique(depth_bin)
     depth_index = np.searchsorted(depth_values, depth_bin)
+    effective = np.maximum(depth_values * parameters.depth_step, parameters.minimum_arrival_depth)
     order = sorted(np.unique(survival_bin[1:]))
     cache = {} if cache is None else cache
     lock = nullcontext() if cache_lock is None else cache_lock
@@ -647,7 +650,7 @@ def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray,
 
                 return ReadTables(
                     survival_bin, local_depth_index, nmax, minor, dmap, {}, int(parameters.offsets),
-                    deep, float(parameters.maximum_loss), (order_arr, bd, None),
+                    deep, float(parameters.maximum_loss), effective[d0:d1], (order_arr, bd, None),
                     _class_stream=(len(order), batch_b, build_class_slice),
                 )
         else:
@@ -659,7 +662,7 @@ def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray,
                 )
                 return ReadTables(
                     survival_bin, local_depth_index, nmax, minor, dmap, cmap, int(parameters.offsets),
-                    deep, float(parameters.maximum_loss), (order_arr, bd, bc),
+                    deep, float(parameters.maximum_loss), effective[d0:d1], (order_arr, bd, bc),
                 )
 
         depth_lazy = _LazyBinMap(
@@ -670,33 +673,46 @@ def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray,
         )
         return ReadTables(
             survival_bin, depth_index, nmax, minor, depth_lazy, classes_lazy, int(parameters.offsets),
-            deep, float(parameters.maximum_loss), None, (len(depth_values), batch_d, build_slice),
+            deep, float(parameters.maximum_loss), effective, None, (len(depth_values), batch_d, build_slice),
         )
     big_depth, big_classes, depth_by_bin, classes_by_bin = _materialize_tables(
         depth_values, order, nmax, minor, parameters, cache, cache_bytes, map_work, lock
     )
     return ReadTables(survival_bin, depth_index, nmax, minor, depth_by_bin, classes_by_bin, int(parameters.offsets),
-                      deep, float(parameters.maximum_loss), (order_arr, big_depth, big_classes))
+                      deep, float(parameters.maximum_loss), effective, (order_arr, big_depth, big_classes))
 
 
-def _offset_inputs(depth: np.ndarray, covering: np.ndarray, loss: float, tables: ReadTables):
+def _offset_inputs(depth: np.ndarray, loss: float, tables: ReadTables):
     """(covering depths int64[S, L, O] clamped to the tables, called-depth weights [S, L, O] rescaled per site, start
     law [S, O]) of the offset chain. Log space, rescaled per site by its largest offset weight: a called depth far
     above the tables (a spike of thousands of reads) would otherwise underflow every offset's PMF and zero the
     sample's whole chain; the per-site constant cancels in the normalised forward-backward. A site's weights are a
-    function of its called depth alone: they are evaluated once per depth from 0 to the deepest site (the same
-    elementwise SciPy and NumPy calls) and gathered per site in a Numba kernel (no per-site Python array work)."""
+    function of its called depth alone. Keep the dense lookup when short, otherwise radix-group
+    only the observed depths to avoid allocating a table up to a single extreme observation."""
     loss = float(min(max(loss, 0.0), tables.maximum_loss))      # a probability (ReadSurvival.loss is already clipped)
     offsets = np.arange(tables.offsets)
     depth = np.ascontiguousarray(depth, dtype=np.int64)
-    values = np.arange(int(depth.max()) + 1 if depth.size else 1)
+    peak = int(depth.max()) if depth.size else 0
+    if peak <= max(tables.nmax, depth.size // tables.offsets):
+        values = np.arange(peak + 1)
+        codes = depth
+    else:
+        order = radix_order(depth.ravel().view(np.uint64))
+        sorted_depth = depth.ravel()[order]
+        starts = np.r_[True, sorted_depth[1:] != sorted_depth[:-1]]
+        values = sorted_depth[starts]
+        codes = np.empty_like(depth)
+        codes.ravel()[order] = np.cumsum(starts) - 1
     log_table = binom.logpmf(offsets[None, :], values[:, None] + offsets[None, :], loss)              # [D + 1, O]
     called_table = np.exp(log_table - log_table.max(axis=1, keepdims=True))
     covering_depth = np.empty(depth.shape + (tables.offsets,), dtype=np.int64)
     called = np.empty(depth.shape + (tables.offsets,))
     with bounded_team(depth.shape[0] * _site_blocks(depth.shape[1])):
-        _offset_gather(depth, np.ascontiguousarray(called_table), int(tables.nmax - tables.offsets), covering_depth, called)
-    log_start = poisson.logpmf(covering_depth[:, 0], 2.0 * covering[:, None]) + log_table[depth[:, 0]]
+        _offset_gather(
+            depth, codes, np.ascontiguousarray(called_table), int(tables.nmax - tables.offsets), covering_depth, called
+        )
+    covering = tables.effective_covering[tables.depth_bin]
+    log_start = poisson.logpmf(covering_depth[:, 0], 2.0 * covering[:, None]) + log_table[codes[:, 0]]
     start = np.exp(log_start - log_start.max(axis=1, keepdims=True))     # log space: no underflow at high depth
     return covering_depth, called, start / start.sum(axis=1, keepdims=True)
 
@@ -742,7 +758,7 @@ _OVERLOADS = overload_table(
         "_class_likelihood_bases": "i64[1]*2, f64[1], i64[2], f64[2], i64, f64[4]",
         "_class_likelihoods_blocks": "i64[2]*2, f64[1], f64[3], f64[2], i64[2], f64[4], i64, f64[4]",
         "_compose_kernel": "f64[4], i64[1], f64[4]",
-        "_offset_gather": "i64[2], f64[2], i64, i64[3], f64[3]",
+        "_offset_gather": "i64[2]*2, f64[2], i64, i64[3], f64[3]",
         "_class_flow": "f64[2], i64[1]*2, i64*2, f64[4], f64[2]*2, f64[1]*2, f64[2]",
     }
 )
@@ -823,9 +839,9 @@ def site_laws_fast(posterior, covering_depth, sites, tables):
 
 
 @kernel(overloads=_OVERLOADS["_offset_gather"], cache=True, parallel=True, nogil=True)
-def _offset_gather(depth, called_table, cap, covering_depth, called):
+def _offset_gather(depth, codes, called_table, cap, covering_depth, called):
     """_offset_inputs' per-site arrays: covering_depth[s, l, o] = min(depth, cap) + o, called[s, l, o] =
-    called_table[depth[s, l], o] (the row of the site's called depth; copies of the table's values)."""
+    called_table[codes[s, l], o] (the row of the site's called depth; copies of the table's values)."""
     n_samples, n_sites = depth.shape
     n_offsets = called_table.shape[1]
     blocks = (n_sites + SITE_BLOCK - 1) // SITE_BLOCK
@@ -836,7 +852,7 @@ def _offset_gather(depth, called_table, cap, covering_depth, called):
             clamped = n if n < cap else cap
             for o in range(n_offsets):
                 covering_depth[s, l, o] = clamped + o
-                called[s, l, o] = called_table[n, o]
+                called[s, l, o] = called_table[codes[s, l], o]
 
 
 @kernel(overloads=_OVERLOADS["_log_choose"], cache=True, nogil=True)
@@ -1350,7 +1366,9 @@ def offset_pilot_width(covering: np.ndarray, loss: float, parameters: ReadStateP
     """Finite depth pilot, fixed by the library rather than by execution batches."""
     if loss == 0.0 or not covering.size:
         return parameters.offsets
-    lost_mean = 2.0 * float(covering.max()) * loss
+    # Size the tail for the same rounded arrival mean used by entry and transitions.
+    peak_bin = np.rint(float(covering.max()) / parameters.depth_step)
+    lost_mean = 2.0 * max(peak_bin * parameters.depth_step, parameters.minimum_arrival_depth) * loss
     width = int(poisson.isf(parameters.loss_pilot_tail, lost_mean)) + parameters.loss_pilot_extra_offsets
     return max(parameters.offsets,
                min(parameters.loss_pilot_maximum_offsets, max(parameters.loss_pilot_minimum_offsets, width)))
@@ -1433,7 +1451,7 @@ def _fit_offsets(depth, covering, loss, tables, minimum_offsets, span_tail):
             posterior = np.zeros((n_sites, n_samples, 0), dtype=np.float64)
             covering_depth = np.empty((n_samples, n_sites, 0), dtype=np.int64)
         return posterior, operators, covering_depth
-    covering_depth, called, start = _offset_inputs(depth, covering, loss, tables)
+    covering_depth, called, start = _offset_inputs(depth, loss, tables)
     stream_classes = tables._class_stream is not None
     sindex, dtab, ctab = _stacked_tables(tables, classes=not stream_classes)
     inputs = (np.ascontiguousarray(start), np.ascontiguousarray(called), np.ascontiguousarray(covering_depth),

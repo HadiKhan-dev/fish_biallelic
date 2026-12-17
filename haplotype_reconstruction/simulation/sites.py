@@ -135,10 +135,9 @@ def realise_profile(extent, profile: Profile, rng: np.random.Generator) -> Reali
                 break
             starts.append(x)
             ends.append(x + rng.exponential(profile.masked_mean_bp))
-    # Store a union so membership takes one binary search, including overlapping stretches.
+    # Conditional stretches start at the left boundary. Subsequent starts are increasing.
     ms, me = [], []
-    for i in np.argsort(np.asarray(starts)):
-        a, b = starts[i], ends[i]
+    for a, b in zip(starts, ends, strict=True):
         if me and a <= me[-1]:
             me[-1] = max(me[-1], b)
         else:
@@ -165,7 +164,9 @@ def profile_values(profile, positions):
     with np.errstate(over='ignore', under='ignore', invalid='ignore'):
         m = np.exp(logm)
     if len(profile.mask_starts):
-        idx = np.searchsorted(profile.mask_starts, y, side='right') - 1
+        from ..core.positions import insertion_indices
+
+        idx = insertion_indices(profile.mask_starts, y, right=True) - 1
         masked = (idx >= 0) & (y < profile.mask_ends[np.maximum(idx, 0)])
         m[masked] = 0
     return m
@@ -200,29 +201,37 @@ def _validate_weights(extent, chromosome_map, starts_morgans, S, profile, chunk_
     return int(np.ceil(start)), int(np.floor(end)), starts, sep
 
 
-_INTERVAL_KEY = np.dtype([("morgans", np.float64), ("bp", np.float64)])
+def _separating_rows(extent, chromosome_map, positions, starts, starts_bp):
+    from ..core.positions import coordinate_order, insertion_indices, plateau_indices
 
-
-def _interval_keys(morgans, positions):
-    keys = np.empty(len(morgans), dtype=_INTERVAL_KEY)
-    keys["morgans"], keys["bp"] = morgans, positions
-    return keys
-
-
-def _separating_rows(extent, chromosome_map, positions, starts, keys):
+    if np.any(positions[1:] < positions[:-1]):
+        # A vector of trial points from different inverse-map brackets can be unordered.
+        order = coordinate_order(positions)
+        out = np.empty(len(positions), dtype=np.int64)
+        out[order] = _separating_rows(extent, chromosome_map, positions[order], starts, starts_bp)
+        return out
     x = relative_morgans(extent, chromosome_map, positions)
-    if keys is None:
-        return np.searchsorted(starts, x, side="right") - 1
-    return np.searchsorted(keys, _interval_keys(x, positions), side="right") - 1
+    if starts_bp is None:
+        return insertion_indices(starts, x, right=True) - 1
+    return plateau_indices(starts, starts_bp, x, positions) - 1
 
 
 def weight_chunks(extent, chromosome_map, starts_morgans, S, profile, *, chunk_size=SITE_CHUNK_BP, starts_bp=None):
     """Yield (integer bp, finite nonnegative S*m) in ascending physical order."""
     lo, hi, starts, sep = _validate_weights(extent, chromosome_map, starts_morgans, S, profile, chunk_size, starts_bp)
-    keys = None if starts_bp is None else _interval_keys(starts, starts_bp)
+    row = 0
     for a in range(lo, hi + 1, chunk_size):
         y = np.arange(a, min(a + chunk_size, hi + 1), dtype=np.int64)
-        idx = _separating_rows(extent, chromosome_map, y, starts, keys)
+        # Restrict each projection to its own interval slice. A long interval may span many chunks.
+        end_x = float(relative_morgans(extent, chromosome_map, y[-1]))
+        stop = row + 1
+        while stop < len(starts) and (
+            starts[stop] < end_x or (starts[stop] == end_x and (starts_bp is None or starts_bp[stop] <= y[-1]))
+        ):
+            stop += 1
+        bp = None if starts_bp is None else starts_bp[row:stop]
+        idx = row + _separating_rows(extent, chromosome_map, y, starts[row:stop], bp)
+        row = stop - 1
         with np.errstate(over='ignore', invalid='ignore'):
             w = sep[idx] * profile_values(profile, y)
         if np.any(~np.isfinite(w)):
@@ -361,18 +370,20 @@ def _threshold_compressed(u_vals: np.ndarray, m_counts: np.ndarray, target: floa
 
 
 def _smallest(clocks, positions, count):
+    from ..core.positions import coordinate_order
+
     if len(clocks) <= count:
         return clocks, positions
     cutoff = np.partition(clocks, count - 1)[count - 1]
     before = np.flatnonzero(clocks < cutoff)
     ties = np.flatnonzero(clocks == cutoff)
     # Exact floating ties (including infinities) resolve by physical position.
-    tied = ties[np.argsort(positions[ties])[:count - len(before)]]
+    tied = ties[coordinate_order(positions[ties])[:count - len(before)]]
     chosen = np.concatenate((before, tied))
     return clocks[chosen], positions[chosen]
 
 
-def _smc_bp_starts(extent, chromosome_map, lo: int, hi: int, starts: np.ndarray, starts_bp, keys) -> np.ndarray:
+def _smc_bp_starts(extent, chromosome_map, lo: int, hi: int, starts: np.ndarray, starts_bp) -> np.ndarray:
     """Exact integer bp start in [lo, hi + 1] for each separating interval."""
     n_seg = len(starts)
     bp = np.empty(n_seg, dtype=np.int64)
@@ -400,7 +411,7 @@ def _smc_bp_starts(extent, chromosome_map, lo: int, hi: int, starts: np.ndarray,
     for _step in range(3):
         if not len(cand):
             break
-        rows = _separating_rows(extent, chromosome_map, bp[cand] - 1, starts, keys)
+        rows = _separating_rows(extent, chromosome_map, bp[cand] - 1, starts, starts_bp)
         move = rows >= cand
         if not np.any(move):
             cand = np.empty(0, dtype=np.int64)
@@ -413,7 +424,7 @@ def _smc_bp_starts(extent, chromosome_map, lo: int, hi: int, starts: np.ndarray,
         b_hi = bp[cand].copy()
         while np.any(b_lo < b_hi):
             mid = b_lo + (b_hi - b_lo) // 2
-            rows = _separating_rows(extent, chromosome_map, mid, starts, keys)
+            rows = _separating_rows(extent, chromosome_map, mid, starts, starts_bp)
             go_left = rows >= cand
             b_hi = np.where(go_left, mid, b_hi)
             b_lo = np.where(go_left, b_lo, mid + 1)
@@ -424,7 +435,7 @@ def _smc_bp_starts(extent, chromosome_map, lo: int, hi: int, starts: np.ndarray,
     for _step in range(3):
         if not len(cand):
             break
-        rows = _separating_rows(extent, chromosome_map, bp[cand], starts, keys)
+        rows = _separating_rows(extent, chromosome_map, bp[cand], starts, starts_bp)
         move = rows < cand
         if not np.any(move):
             cand = np.empty(0, dtype=np.int64)
@@ -437,7 +448,7 @@ def _smc_bp_starts(extent, chromosome_map, lo: int, hi: int, starts: np.ndarray,
         b_hi = np.full(len(cand), hi + 1, dtype=np.int64)
         while np.any(b_lo < b_hi):
             mid = b_lo + (b_hi - b_lo) // 2
-            rows = _separating_rows(extent, chromosome_map, mid, starts, keys)
+            rows = _separating_rows(extent, chromosome_map, mid, starts, starts_bp)
             go_right = rows < cand
             b_lo = np.where(go_right, mid + 1, b_lo)
             b_hi = np.where(go_right, b_hi, mid)
@@ -449,19 +460,21 @@ def _split_runs_by_excluded(
     r_starts: np.ndarray, r_counts: np.ndarray, r_vals: np.ndarray, excl: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Remove sorted unique integer positions ``excl`` from sorted disjoint runs ``(r_starts, r_counts, r_vals)``."""
+    from ..core.positions import insertion_indices, merge_unique
+
     if not len(r_starts) or not len(excl):
         return r_starts, r_counts, r_vals
     r_ends = r_starts + r_counts
-    idx = np.searchsorted(r_starts, excl, side="right") - 1
+    idx = insertion_indices(r_starts, excl, right=True) - 1
     hit = (idx >= 0) & (excl < r_ends[np.maximum(idx, 0)])
     if not np.any(hit):
         return r_starts, r_counts, r_vals
     ex = excl[hit]
-    cuts = np.unique(np.concatenate((r_starts, r_ends, ex, ex + 1)))
+    cuts = merge_unique(merge_unique(r_starts, r_ends), merge_unique(ex, ex + 1))
     a, b = cuts[:-1], cuts[1:]
-    orig = np.searchsorted(r_starts, a, side="right") - 1
+    orig = insertion_indices(r_starts, a, right=True) - 1
     in_orig = (orig >= 0) & (a < r_ends[np.maximum(orig, 0)])
-    ex_pos = np.searchsorted(ex, a)
+    ex_pos = insertion_indices(ex, a)
     is_ex = (ex_pos < len(ex)) & (ex[np.minimum(ex_pos, len(ex) - 1)] == a)
     keep = in_orig & ~is_ex
     return a[keep], (b - a)[keep], r_vals[orig[keep]]
@@ -471,10 +484,11 @@ def _exact_runs(
     extent, chromosome_map, lo: int, hi: int, starts: np.ndarray, sep: np.ndarray, profile, excl: np.ndarray, starts_bp
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build exact positive piecewise-constant weight runs ``(starts, counts, vals)`` without per-bp loops."""
+    from ..core.positions import insertion_indices
+
     if lo > hi:
         return np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.float64)
-    keys = None if starts_bp is None else _interval_keys(starts, starts_bp)
-    seg_bp_start = _smc_bp_starts(extent, chromosome_map, lo, hi, starts, starts_bp, keys)
+    seg_bp_start = _smc_bp_starts(extent, chromosome_map, lo, hi, starts, starts_bp)
     spec = profile.specification if isinstance(profile, RealisedProfile) else profile
     excl_in = excl[(excl >= lo) & (excl <= hi)] if len(excl) else excl
 
@@ -503,7 +517,7 @@ def _exact_runs(
 
     dirty = np.zeros(n_cells, dtype=bool)
     if len(profile.mask_starts):
-        m_idx = np.searchsorted(profile.mask_starts, cell_lo, side="right") - 1
+        m_idx = insertion_indices(profile.mask_starts, cell_lo, right=True) - 1
         masked_lo = (m_idx >= 0) & (cell_lo < profile.mask_ends[np.maximum(m_idx, 0)])
         m_val[masked_lo] = 0.0
         for edge_arr in (profile.mask_starts, profile.mask_ends):
@@ -525,7 +539,7 @@ def _exact_runs(
     clean = ~dirty
     c_lo = cell_lo[clean]
     c_cnt = cell_counts[clean]
-    s_idx = np.searchsorted(seg_bp_start, c_lo, side="right") - 1
+    s_idx = insertion_indices(seg_bp_start, c_lo, right=True) - 1
     with np.errstate(over="ignore", invalid="ignore"):
         w_clean = sep[s_idx] * m_val[clean]
     if np.any(~np.isfinite(w_clean)):
@@ -541,13 +555,13 @@ def _exact_runs(
         d_cnt = cell_counts[dirty_idx]
         offsets = np.arange(int(d_cnt.sum()), dtype=np.int64) - np.repeat(np.cumsum(d_cnt) - d_cnt, d_cnt)
         y_d = np.repeat(d_lo, d_cnt) + offsets
-        idx_d = _separating_rows(extent, chromosome_map, y_d, starts, keys)
+        idx_d = _separating_rows(extent, chromosome_map, y_d, starts, starts_bp)
         with np.errstate(over="ignore", invalid="ignore"):
             w_d = sep[idx_d] * profile_values(profile, y_d)
         if np.any(~np.isfinite(w_d)):
             raise InputError("site weights S*m must be finite")
         if len(excl_in):
-            ep = np.searchsorted(excl_in, y_d)
+            ep = insertion_indices(excl_in, y_d)
             is_ex = (ep < len(excl_in)) & (excl_in[np.minimum(ep, len(excl_in) - 1)] == y_d)
             w_d[is_ex] = 0.0
         pos_d = w_d > 0
@@ -556,11 +570,20 @@ def _exact_runs(
             r_counts_parts.append(np.ones(int(np.count_nonzero(pos_d)), dtype=np.int64))
             r_vals_parts.append(w_d[pos_d])
 
-    r_starts = np.concatenate(r_starts_parts) if len(r_starts_parts) > 1 else r_starts_parts[0]
-    r_counts = np.concatenate(r_counts_parts) if len(r_counts_parts) > 1 else r_counts_parts[0]
-    r_vals = np.concatenate(r_vals_parts) if len(r_vals_parts) > 1 else r_vals_parts[0]
-    order = np.argsort(r_starts)
-    return r_starts[order], r_counts[order], r_vals[order]
+    if len(r_starts_parts) == 1:
+        return r_starts_parts[0], r_counts_parts[0], r_vals_parts[0]
+    # Both streams are sorted and disjoint. Each dirty base has its own run.
+    regular, split = r_starts_parts
+    is_split = np.zeros(len(regular) + len(split), dtype=bool)
+    is_split[insertion_indices(regular, split) + np.arange(len(split))] = True
+
+    def merge(parts):
+        out = np.empty(len(is_split), dtype=parts[0].dtype)
+        out[is_split] = parts[1]
+        out[~is_split] = parts[0]
+        return out
+
+    return merge(r_starts_parts), merge(r_counts_parts), merge(r_vals_parts)
 
 
 def _run_hit_probs(threshold, r_vals: np.ndarray) -> np.ndarray:
@@ -603,10 +626,39 @@ def _sample_from_runs(
     return pos, ridx
 
 
+def _remaining_clocks(starts, counts, weights, need, rng):
+    """Finish a short race by memorylessness, with O(need + chunk) scratch.
+
+    Generate at least ``need`` independent residual clocks per full chunk. Retaining the
+    best ``need`` so far therefore costs linear work over the remaining eligible bases.
+    """
+    size = max(SITE_CHUNK_BP, need)
+    best = np.empty(0, np.longdouble)
+    chosen = np.empty(0, np.int64)
+    ends = counts.cumsum()
+    row = 0
+    for left in range(0, int(ends[-1]), size):
+        right = min(left + size, int(ends[-1]))
+        first = row
+        while ends[row] < right:
+            row += 1
+        span = slice(first, row + 1)
+        widths = counts[span].copy()
+        widths[0] -= left - (int(ends[first - 1]) if first else 0)
+        widths[-1] -= int(ends[row]) - right
+        y = np.arange(left, right) + np.repeat(starts[span] - (ends[span] - counts[span]), widths)
+        with np.errstate(over="ignore", under="ignore"):
+            clocks = rng.exponential(size=len(y)).astype(np.longdouble) / np.repeat(weights[span], widths)
+        best, chosen = _smallest(np.concatenate((best, clocks)), np.concatenate((chosen, y)), need)
+    return chosen
+
+
 def _draw_count_from_runs(
     r_starts: np.ndarray, r_counts: np.ndarray, r_vals: np.ndarray, count: int, rng: np.random.Generator
 ) -> np.ndarray:
     """Exact Exp(1)/w top-``count`` weighted race directly on piecewise-constant runs."""
+    from ..core.positions import coordinate_order
+
     picked: list[np.ndarray] = []
     rem_starts, rem_counts, rem_vals = r_starts, r_counts, r_vals
     need = int(count)
@@ -662,13 +714,17 @@ def _draw_count_from_runs(
             _, best_y = _smallest(clocks, pos_fired, need)
             picked.append(best_y)
             break
-        # All fired sites strictly precede every unfired site; keep them and continue by memorylessness.
+        # Fired sites precede every unfired site. Avoid repeatedly scanning and splitting the
+        # runs after a short draw. Residual clocks have their original independent exponential law.
         picked.append(pos_fired)
         need -= n_fired
         rem_starts, rem_counts, rem_vals = _split_runs_by_excluded(
-            rem_starts, rem_counts, rem_vals, np.sort(pos_fired)
+            rem_starts, rem_counts, rem_vals, pos_fired[coordinate_order(pos_fired)]
         )
-    return np.sort(np.concatenate(picked) if len(picked) > 1 else (picked[0] if picked else np.empty(0, np.int64)))
+        picked.append(_remaining_clocks(rem_starts, rem_counts, rem_vals, need, rng))
+        break
+    result = np.concatenate(picked) if picked else np.empty(0, np.int64)
+    return result[coordinate_order(result)]
 
 
 def draw_sites(extent, chromosome_map, starts_morgans, S, profile, mode, rng, *, chunk_size=SITE_CHUNK_BP,
@@ -681,6 +737,8 @@ def draw_sites(extent, chromosome_map, starts_morgans, S, profile, mode, rng, *,
     and never changes the realised site set. Count zero and per_mb endpoints are
     refused by the design.
     """
+    from ..core.positions import coordinate_order
+
     if not isinstance(mode, SiteMode):
         mode = SiteMode(**mode)
     if not isinstance(rng, np.random.Generator):
@@ -693,15 +751,13 @@ def draw_sites(extent, chromosome_map, starts_morgans, S, profile, mode, rng, *,
         y = mode.positions
         if np.any(y < lo) or np.any(y > hi):
             raise InputError('listed positions must be within the extent')
-        keys = None if starts_bp is None else _interval_keys(starts, starts_bp)
-        idx = _separating_rows(extent, chromosome_map, y, starts, keys)
+        idx = _separating_rows(extent, chromosome_map, y, starts, starts_bp)
         keep = sep[idx] > 0
         return y[keep].copy(), y[~keep].copy()
-    excl = (
-        np.unique(np.asarray(exclude_positions, dtype=np.int64))
-        if len(exclude_positions)
-        else np.empty(0, dtype=np.int64)
-    )
+    excl = np.asarray(exclude_positions, dtype=np.int64)
+    if np.any(excl[1:] <= excl[:-1]):
+        excl = excl[coordinate_order(excl)]
+        excl = excl[np.r_[True, excl[1:] != excl[:-1]]]
     r_starts, r_counts, r_vals = _exact_runs(extent, chromosome_map, lo, hi, starts, sep, profile, excl, starts_bp)
     capacity = int(r_counts.sum())
     maximum = float(r_vals.max(initial=0.0))
@@ -717,8 +773,7 @@ def draw_sites(extent, chromosome_map, starts_morgans, S, profile, mode, rng, *,
     p_run = _run_hit_probs(threshold, r_vals)
     k_run = rng.binomial(r_counts, p_run)
     positions, _ = _sample_from_runs(r_starts, r_counts, k_run, rng)
-    positions.sort()
-    return positions, np.empty(0, np.int64)
+    return positions[coordinate_order(positions)], np.empty(0, np.int64)
 
 
 def draw_site_set(extent, chromosome_map, starts_morgans, S, profile, mode, fraction, rng,
@@ -758,10 +813,9 @@ def draw_site_set(extent, chromosome_map, starts_morgans, S, profile, mode, frac
         extent, chromosome_map, np.array([0.0]), np.array([1.0]), profile,
         SiteMode(count=spurious_count), rng, chunk_size=chunk_size, exclude_positions=excluded
     )
-    positions = np.sort(np.concatenate((genealogical, spurious)))
-    if len(spurious):
-        idx = np.searchsorted(spurious, positions)
-        mark = (idx < len(spurious)) & (spurious[np.minimum(idx, len(spurious) - 1)] == positions)
-    else:
-        mark = np.zeros(len(positions), bool)
+    from ..core.positions import insertion_indices, merge_unique
+
+    positions = merge_unique(genealogical, spurious)
+    mark = np.zeros(len(positions), bool)
+    mark[insertion_indices(positions, spurious)] = True
     return positions, mark, dropped

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 from ...science.relatedness import parameters as _rel_params
@@ -49,10 +50,28 @@ def _working_set_bytes(context: StageRun) -> int:
     return _WORKER_BASE_BYTES + cells * _ONE_SOURCE_CHUNKED_CELL_BYTES + chunk_bytes
 
 
+def _ready_bytes(root, contigs, samples: int, model_bytes: int) -> int:
+    """Price the family fit and the two-contig evidence prefetch as separate peaks."""
+    from ...store.store import CheckpointStore
+
+    # Three dense 8-byte pair tables plus their initial snapshots. Allow also the
+    # packed pair screen, active offers and temporary pair indices.
+    pairs = (2 * 3 * 8 + 32) * samples * samples
+    store = CheckpointStore(root)
+    previous = peak = 0
+    for contig in contigs:
+        info = store.contig(contig).info("evidence")
+        current = 0 if info is None else int(info.decoded_bytes)
+        peak = max(peak, previous + current)
+        previous = current
+    return model_bytes + max(pairs, peak)
+
+
 def task(key: Any, context: StageRun) -> Task:
     """Declare the families task with the unchanged live team argument."""
     from .families_task import run_stage
 
+    model_bytes = _working_set_bytes(context)
     return Task(
         key, run_stage,
         args=(context.root, context.resolved, context.maps),
@@ -63,7 +82,10 @@ def task(key: Any, context: StageRun) -> Task:
         ),
         outputs=(RecordKey("run", "relatedness/families"),),
         resources=ResourceRequest(
-            min_cores=1, max_cores=context.cores, working_set_bytes=_working_set_bytes(context),
+            min_cores=1, max_cores=context.cores, working_set_bytes=model_bytes,
+        ),
+        working_set_probe=partial(
+            _ready_bytes, context.root, context.resolved.contigs, len(getattr(context.resolved, "sample_ids", ())), model_bytes
         ),
         thread_argument="team",
     )

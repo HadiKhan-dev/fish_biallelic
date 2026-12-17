@@ -213,12 +213,12 @@ def _label_paths(emissions, model, capable, reverse, tie, *, both):
 
 
 def decode_candidates(emissions: ReadEmissions, model, capable, local_keys, named_alleles, observed, bin_starts,
-                      bin_stops, n_classes, *, reverse: bool, tie: float = VITERBI_TIE):
+                      bin_stops, n_classes, *, reverse: bool, tie: float = VITERBI_TIE, distinct_bg=None):
     """fidelity.decode_candidates through the read-state Viterbi of both conventions."""
     paths_by_direction = _label_paths(emissions, model, capable, reverse, tie, both=True)
     return _finish_decode_candidates(
         paths_by_direction[bool(reverse)], paths_by_direction[not bool(reverse)],
-        local_keys, named_alleles, observed, bin_starts, bin_stops, n_classes,
+        local_keys, named_alleles, observed, bin_starts, bin_stops, n_classes, distinct_bg,
     )
 
 

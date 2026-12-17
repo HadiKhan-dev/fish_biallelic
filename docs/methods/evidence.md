@@ -86,7 +86,8 @@ Cost and scope: O(N M_in). These terms describe the unit’s work/storage dimens
 <a id="ec08"></a>
 ## ec08 r3 homozygote wrong-allele mixture (Poisson clean core vs negative-binomial artefact)
 
-Fit clean Poisson wrong-allele counts against a negative-binomial artefact class on the eligible sites. Preserve the fixed chunk reduction, initialisation, constrained Newton/bracketing steps and mixture stopping rules. Apply the recorded clean-versus-artefact comparison; insufficient or boundary information follows the declared fit branch, not an ad hoc error-rate substitute.
+Fit clean Poisson wrong-allele counts against a negative-binomial artefact class on the eligible sites.
+Measure the largest change in clean probability after updating both rates, the mixture and the shape. Preserve the fixed chunk reduction, initialisation, constrained Newton/bracketing steps and mixture stopping rules. Apply the recorded clean-versus-artefact comparison; insufficient or boundary information follows the declared fit branch, not an ad hoc error-rate substitute.
 
 Implementation: [science/evidence/quality/site_quality.py](../../haplotype_reconstruction/science/evidence/quality/site_quality.py).
 
@@ -236,7 +237,11 @@ Cost and scope: O(N L). These terms describe the unit’s work/storage dimension
 <a id="ec18"></a>
 ## ec18 Shared-binomial fit: EM starts, stationary polish, endpoint equivalence and representative
 
-Sort sample histograms by content, fit all declared shared-binomial starts, and enforce monotonicity, finiteness and stationarity. Polish and compare endpoints with the declared equivalence/representative rule, then restore the sample axis. Distinct unresolved endpoints cause a recorded fallback reason; optimiser success alone is not the decision.
+Sort sample histograms by content, fit all declared shared-binomial starts, and enforce monotonicity, finiteness and stationarity. Polish and compare endpoints with the declared equivalence/representative rule, then restore the sample axis. Distinct unresolved endpoints cause a recorded fallback. All start and pair indices address the original attempted starts.
+
+Pure-heterozygote and pure-homozygote alternatives assign zero probability to the absent genotype class
+in both training and held-out prediction. The error channel remains active. Finite boundary logits
+initialise the sample fits only. The 10-nat selection budget is a decision rule without a chi-square calibration.
 
 Implementation: [science/evidence/read_model/fit.py](../../haplotype_reconstruction/science/evidence/read_model/fit.py).
 
@@ -258,7 +263,7 @@ Cost and scope: O(C). These terms describe the unit’s work/storage dimensions;
 <a id="ec20"></a>
 ## ec20 Joint sample beta-binomial (shared heterozygote concentration)
 
-Start from pooled local effects and jointly fit a shared heterozygote concentration with sample effects. Preserve bound handling and the arrowhead-Hessian Newton polish. Optimiser success is diagnostic; held-out predictive selection decides whether this more complex model is used.
+Start from pooled local effects and jointly fit a shared heterozygote concentration with sample effects. The bounded L-BFGS-B fit reports its own convergence, with no separate Newton step. Held-out prediction determines model selection.
 
 Implementation: [science/evidence/read_model/fit.py](../../haplotype_reconstruction/science/evidence/read_model/fit.py).
 
@@ -299,7 +304,12 @@ For `D` distinct depth pairs and `L` sites, choose the smallest unsigned index t
 
 Each coded pair recovers its counts exactly; `(0,0)` is unobserved. The same code stream and pair table therefore serve GL, counts and flags. Dense fallback rows alone retain separate count and mask arrays. `PairArray` borrows the likelihood source and only its own fallback field. A founder mask adds excluded-row flags without copying a contig mask or changing raw counts/GLs.
 
-Planning retains only distinct-pair cardinalities and widths across samples. Safety checks and final filling rebuild one sample's integer key/first-site plan at a time, preventing N simultaneous plans or duplicated float64 tables. Every proposed codebook is checked against all source GL bits in bounded windows. A repeated pair with different triples forces dense storage. Dense fallback uses the original dense kernel and output allocator. Site/sample QC, model calibration and discovery-depth classification still consume their dense input counts before final encoding; this changes storage, not their kernels or decisions.
+The count-based encoder handles common pairs with a direct grid. For deeper counts it groups packed
+integer keys and records the inverse labels in site order. A stable byte-wise radix order handles
+large tails. Workers only retain small plans across samples. The encoder for externally supplied GLs
+checks each proposed dictionary against all source GL bits in bounded windows. A repeated pair with
+different triples forces dense storage. Site/sample QC, model calibration and discovery-depth
+classification still consume their dense input counts before final encoding.
 
 Explicit gathers materialise identical ordered GL, count and mask slices. Discovery block/window declarations are lazy for both GL and mask. Relatedness frequency and pedigree availability use bounded site gathers; painting uses checkpoint windows. Assembly, pedigree exclusion, refit, phase and painting-report APIs keep consumer-local dense projections where the consumer boundary requires them. No full coded count/mask rows are stored alongside their codebook.
 
@@ -308,7 +318,10 @@ Implementation: [science/evidence/likelihoods.py](../../haplotype_reconstruction
 
 Parameters by name: `lookup_depth`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: likelihood cell evaluation is O(N L) plus per-sample depth-prefix/lookup work. Joint encoding sorts L integer keys per sample and plans/checks/fills codes with searchsorted: O(N L log L + sum_n L log D_n) work, where D_n <= L is that sample's distinct-pair count. Planning scratch is O(L + D_n) for one sample at a time; final joint storage must be strictly smaller than 33 N L bytes. GL/mask projections use an 8 MiB workspace target, at most 2048 sites per tile, with at least one site even when the sample axis alone exceeds that target. Tile size is independent of GL-only storage savings.
+Likelihood cell evaluation and coding take O(N L) work plus per-sample depth-prefix and lookup work.
+Planning scratch is O(L) per active worker. Final joint storage must be strictly smaller than
+33 N L bytes. GL/mask projections use an 8 MiB workspace target, at most 2048 sites per tile, with at
+least one site even when the sample axis alone exceeds that target.
 
 <a id="ec24"></a>
 ## ec24 Discovery sites and per-site empirical genotype information
@@ -467,8 +480,11 @@ Implementation: [science/evidence/read_sharing.py](../../haplotype_reconstructio
 Parameters by name: none is fitted to data. Fixed choices of resolution and numerics: `FINE_EDGES_BP`, `UPPER_Z` and
 the rank tolerances documented in the module.
 
-Cost and scope: O(N L K) for the pair sums and O(L K^2) for the site geometry, K the number of lag bins (about 40);
-samples and tiles of sites in parallel. The statistics act on K + 1 numbers per sample.
+With D lag bins (about 40), pair sums and geometry take O(N L D + L D²) time.
+D grows logarithmically in physical span. Every lag is retained. Independent stripes of consecutive
+sites bound the number of boundary searches and intermediate tables at 256, irrespective of L and
+thread count. Scratch excluding the input depths is O(L + N D + D²) with bounded sample batches.
+The final inversion costs O(D³) and the jackknife projections O(N D²) on the short lag axis.
 
 
 ### Read-sharing working weights in the first omitted octave

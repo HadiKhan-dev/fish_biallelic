@@ -1103,25 +1103,25 @@ def test_b260_structure_layout_and_reads_hoisted_equivalence():
         import math
         for _ in range(int(rng.poisson(model.inversion_rate))):
             span = int(round(length * rng.uniform(model.inversion_span_lo, model.inversion_span_hi)))
-            start = first_bp + int(rng.integers(0, max(1, length - span)))
+            start = first_bp + int(rng.integers(0, max(1, last_bp + 1 - span - first_bp + 1)))
             accept(INVERSION, start, start + span, 0)
         for _ in range(int(rng.poisson(model.misorder_rate_per_mb * mb))):
             size = max(1, int(math.ceil(rng.exponential(model.misorder_mean_bp))))
-            start = first_bp + int(rng.integers(0, max(1, length - size)))
+            start = first_bp + int(rng.integers(0, max(1, last_bp + 1 - size - first_bp + 1)))
             kind = (sim_structure.REVERSED, MOVED, sim_structure.UNLINKED)[int(rng.integers(0, 3))]
             target = first_bp + int(rng.integers(0, length))
             accept(kind, start, start + size, target if kind == MOVED else 0)
         for _ in range(int(rng.poisson(model.small_inversion_rate_per_mb * mb))):
             size = max(1, int(math.ceil(rng.exponential(model.small_inversion_mean_bp))))
-            start = first_bp + int(rng.integers(0, max(1, length - size)))
+            start = first_bp + int(rng.integers(0, max(1, last_bp + 1 - size - first_bp + 1)))
             accept(INVERSION, start, start + size, 0)
         for _ in range(int(rng.poisson(model.deletion_rate_per_mb * mb))):
             size = max(1, int(math.ceil(rng.exponential(model.deletion_mean_bp))))
-            start = first_bp + int(rng.integers(0, max(1, length - size)))
+            start = first_bp + int(rng.integers(0, max(1, last_bp + 1 - size - first_bp + 1)))
             accept(DELETION, start, start + size, 0)
         for _ in range(int(rng.poisson(model.duplication_rate_per_mb * mb))):
             size = max(1, int(math.ceil(rng.exponential(model.duplication_mean_bp))))
-            start = first_bp + int(rng.integers(0, max(1, length - size)))
+            start = first_bp + int(rng.integers(0, max(1, last_bp + 1 - size - first_bp + 1)))
             dispersed = rng.random() < model.dispersed_fraction
             target = first_bp + int(rng.integers(0, length)) if dispersed else start + size
             accept(DUPLICATION, start, start + size, target)

@@ -60,6 +60,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import inspect
+import itertools
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -1621,6 +1622,18 @@ def _row_swap_mirror_digest(row: np.ndarray) -> bytes:
     return d0 if d0 <= d1 else d1
 
 
+def _exchange_orbit(haps, kept, candidate) -> bytes:
+    """A joint key for v, u and w, which together determine the proposed exchange row.
+
+    Transform the three roles together. Transforming w alone can change the trial.
+    """
+    lo, hi = candidate["start"], candidate["stop"]
+    rows = haps[[candidate["v"], candidate["u"], candidate["w"]], lo:hi][:, kept[lo:hi]]
+    flip = np.where(rows >= 0, np.int8(1) - rows, rows)
+    key = min(rows.tobytes(), rows[:, ::-1].tobytes(), flip.tobytes(), flip[:, ::-1].tobytes())
+    return hashlib.sha256(key).digest()
+
+
 def _exchange_round_cap(founders: int) -> int:
     """``O(log K)`` sequential-round backstop for ``exchange_pass`` and ``site_exchange_pass``."""
     return int(_EXCHANGE_MAX_ROUNDS_BASE) + int(_EXCHANGE_MAX_ROUNDS_LOG_FACTOR) * max(
@@ -1686,11 +1699,21 @@ def _cap_exchange_candidates(
                 chosen_g.extend(bucket)
             else:
                 sub_k = kept_mask[start:stop]
-                bucket_sorted = sorted(
-                    bucket,
-                    key=lambda c: _row_swap_mirror_digest(haps_called[int(c["w"]), start:stop][sub_k]),
-                )
-                chosen_g.extend(bucket_sorted[:need])
+
+                def anchor_key(c):
+                    return (
+                        _row_swap_mirror_digest(haps_called[int(c["w"]), start:stop][sub_k]),
+                        _exchange_orbit(haps_called, kept_mask, c),
+                    )
+
+                # Never let numeric founder enumeration split a residual orbit.
+                ranked = sorted(((anchor_key(c), c) for c in bucket), key=lambda item: item[0])
+                for _, tied in itertools.groupby(ranked, key=lambda item: item[0]):
+                    group_members = [item[1] for item in tied]
+                    if len(group_members) > need:
+                        break
+                    chosen_g.extend(group_members)
+                    need -= len(group_members)
                 break
         dropped += len(group) - len(chosen_g)
         after_anchor.extend(chosen_g)
@@ -1725,7 +1748,7 @@ def _cap_exchange_candidates(
                 kept_prefix = np.concatenate([[0], np.cumsum(kept_mask, dtype=np.int64)])
                 n_kept = int(kept_prefix[-1])
 
-            def _span_tie_key(c: dict[str, Any]) -> tuple[bytes, bytes, bytes, int, int]:
+            def _span_tie_key(c: dict[str, Any]) -> tuple[bytes, bytes, bytes, int, int, bytes]:
                 s0, s1 = int(c["start"]), int(c["stop"])
                 v_i, u_i, w_i = int(c["v"]), int(c["u"]), int(c["w"])
                 sub_k = kept_mask[s0:s1]
@@ -1737,15 +1760,17 @@ def _cap_exchange_candidates(
                     _row_swap_mirror_digest(x_row[sub_k]),
                     abs((k0 + k1) - n_kept),
                     -(k1 - k0),
+                    _exchange_orbit(haps_called, kept_mask, c),
                 )
 
-            bucket_sorted = sorted(bucket, key=_span_tie_key)
-            for cand in bucket_sorted:
-                span = int(cand["stop"]) - int(cand["start"])
+            ordered = sorted(((_span_tie_key(c), c) for c in bucket), key=lambda item: item[0])
+            for _, tied in itertools.groupby(ordered, key=lambda item: item[0]):
+                group_members = [item[1] for item in tied]
+                span = sum(int(c["stop"]) - int(c["start"]) for c in group_members)
                 if used + span <= budget_v:
-                    final.append(cand)
+                    final.extend(group_members)
                     used += span
-                    kept_v += 1
+                    kept_v += len(group_members)
         dropped += len(group) - kept_v
     if dropped == 0:
         return found, 0
@@ -2849,6 +2874,7 @@ def _refine_site_groups(
     *,
     is_block_start=None,
     f_before: float = 0.0,
+    scratch=None,
 ):
     """Price the union of each group's exact coarse-grid bracket in bounded chunks and select each group's
     best cut symmetrically (preferring block-boundary cuts on flat plateaus, then plateau midpoint, center
@@ -2859,7 +2885,6 @@ def _refine_site_groups(
     # Production always uses _StreamedPricer; `_price_requests` override is a test-stub-only hook.
     use_streamed = _price_requests is _default_price_requests
     chunk = _stream_chunk_cuts(founders, len(evidence)) if use_streamed else _pricing_chunk_cuts(founders, len(evidence))
-    group_cands: list[list[tuple[int, float, float]]] = [[] for _ in range(len(centres))]
 
     span_start = max(1, int(brackets_lo.min()))
     span_stop = min(len(objective), int(brackets_hi.max()) + 1)
@@ -2915,100 +2940,53 @@ def _refine_site_groups(
                 group_cuts.append((g, rel_idx, p))
         return requested, group_cuts
 
-    multi_s = len(batch_ranges) > 1
-    super_chunks: list[tuple[int, int | None]]
-    if multi_s:
-        max_acc_trials = max(1, int(_REFINE_ACC_BUDGET_BYTES) // 16)
-        super_chunks = []
-        sc_lo = 0
-        sc_hi_last = 0
-        sc_trials = 0
+    # One packed accumulator per cut in each coarse bracket. Adjacent brackets
+    # can share a cut, priced just once per batch through the request grid.
+    # Anonymous stage scratch bounds residency on large grids without restarting
+    # either chromosome recurrence. Direct in-memory callers supply no spill.
+    widths = np.maximum(0, np.asarray(hi_list) - np.asarray(lo_list) + 1)
+    group_offsets = np.concatenate(([0], np.cumsum(widths, dtype=np.int64)))
+    shape = (int(group_offsets[-1]), 2)
+    spilled = scratch is not None and 16 * shape[0] > _REFINE_ACC_BUDGET_BYTES
+    acc = scratch[0](shape, np.float64) if spilled else np.empty(shape, np.float64)
+    peaks = np.full(len(centres), -np.inf)
+    for batch, (s0, s1) in enumerate(batch_ranges):
+        last_batch = batch == len(batch_ranges) - 1
+        pricer = _StreamedPricer(haps_t, evidence[s0:s1], kept, hazards, targets_arr) if use_streamed else None
         for c_idx, (lo, hi, active) in enumerate(_iter_active_chunks()):
-            requested, _ = _build_chunk_request(lo, hi, active)
-            n_trials = int(np.count_nonzero(requested))
-            del requested
-            if n_trials == 0:
+            requested, group_cuts = _build_chunk_request(lo, hi, active)
+            counts = np.count_nonzero(requested, axis=1)
+            cuts = objective[lo:hi][counts > 0]
+            if not len(cuts):
                 continue
-            if sc_trials > 0 and sc_trials + n_trials > max_acc_trials:
-                super_chunks.append((sc_lo, sc_hi_last))
-                sc_lo = c_idx
-                sc_hi_last = c_idx + 1
-                sc_trials = n_trials
+            offsets = np.r_[0, np.cumsum(counts[counts > 0], dtype=np.int64)]
+            req_trials = np.flatnonzero(requested) % pairs
+            if pricer is not None:
+                total, strongest = pricer.price_chunk(c_idx, cuts, offsets, req_trials)
             else:
-                if sc_trials == 0:
-                    sc_lo = c_idx
-                sc_hi_last = c_idx + 1
-                sc_trials += n_trials
-        if sc_trials > 0:
-            super_chunks.append((sc_lo, sc_hi_last))
-        if not super_chunks:
-            return []
-    elif use_streamed:
-        super_chunks = [(0, len(targets_arr))]
-    else:
-        super_chunks = [(0, None)]
-
-    for sc_lo, sc_hi in super_chunks:
-        sc_len = 0 if sc_hi is None else (sc_hi - sc_lo)
-        sc_targets = np.ascontiguousarray(targets_arr[sc_lo:sc_hi], np.int64) if use_streamed else targets_arr
-        acc_totals: list[np.ndarray | None] = [None] * sc_len if multi_s else []
-        acc_tops: list[np.ndarray | None] = [None] * sc_len if multi_s else []
-        for b_i, (s0, s1) in enumerate(batch_ranges):
-            is_last = b_i == len(batch_ranges) - 1
-            if use_streamed:
-                ev_slice = evidence[s0:s1] if multi_s else evidence
-                pricer = _StreamedPricer(haps_t, ev_slice, kept, hazards, sc_targets)
-            else:
-                pricer = None
-            for c_idx, (lo, hi, active) in enumerate(_iter_active_chunks()):
-                if c_idx < sc_lo:
-                    continue
-                if sc_hi is not None and c_idx >= sc_hi:
-                    break
-                local_idx = c_idx - sc_lo
-                requested, group_cuts = _build_chunk_request(lo, hi, active)
-                counts = np.count_nonzero(requested, axis=1)
-                cuts = objective[lo:hi][counts > 0]
-                if not len(cuts):
-                    continue
-                offsets = np.r_[0, np.cumsum(counts[counts > 0], dtype=np.int64)]
-                req_trials = np.flatnonzero(requested) % pairs
-                if pricer is not None:
-                    total, strongest = pricer.price_chunk(local_idx, cuts, offsets, req_trials)
+                total, strongest = _price_requests(
+                    dosages, founders, evidence, kept, hazards, cuts, offsets, req_trials,
+                )
+            lookup = np.empty(requested.shape, np.int64)
+            lookup[requested] = np.arange(len(req_trials), dtype=np.int64)
+            for g, rel_idx, p in group_cuts:
+                trial = lookup[rel_idx, p]
+                dest = int(group_offsets[g]) + lo - lo_list[g] + rel_idx
+                if batch == 0:
+                    acc[dest, 0] = total[trial]
+                    acc[dest, 1] = strongest[trial]
                 else:
-                    # Test-stub-only monkeypatch fallback (production always executes `pricer.price_chunk`).
-                    total, strongest = _price_requests(
-                        dosages, founders, evidence, kept, hazards, cuts, offsets, req_trials,
-                    )
-                if multi_s:
-                    prev_t = acc_totals[local_idx]
-                    if prev_t is None:
-                        acc_totals[local_idx] = total
-                        acc_tops[local_idx] = strongest
-                    else:
-                        prev_t += total
-                        prev_top = acc_tops[local_idx]
-                        assert prev_top is not None
-                        np.maximum(prev_top, strongest, out=prev_top)
-                    if not is_last:
-                        continue
-                    total = acc_totals[local_idx]
-                    strongest = acc_tops[local_idx]
-                    assert total is not None and strongest is not None
-                    acc_totals[local_idx] = None
-                    acc_tops[local_idx] = None
-                deletion = total - strongest
-                gain_grid = np.full(requested.shape, -np.inf)
-                gain_grid[requested] = np.where((total > floor) & (deletion > floor), total, -np.inf)
-                deletion_grid = np.empty(requested.shape)
-                deletion_grid[requested] = deletion
-                for g, rel_idx, p in group_cuts:
-                    gains = gain_grid[rel_idx, p]
-                    for pos in np.flatnonzero(gains > floor).tolist():
-                        r_i = int(rel_idx[pos])
-                        group_cands[g].append((r_i + lo, float(gains[pos]), float(deletion_grid[r_i, p])))
-            del pricer
-        del acc_totals, acc_tops
+                    acc[dest, 0] += total[trial]
+                    acc[dest, 1] = np.maximum(acc[dest, 1], strongest[trial])
+                if last_batch:
+                    gains = acc[dest, 0]
+                    deletion = gains - acc[dest, 1]
+                    passed = (gains > floor) & (deletion > floor)
+                    if np.any(passed):
+                        peaks[g] = max(peaks[g], float(gains[passed].max()))
+                if spilled:
+                    scratch[1](acc[dest[0] : dest[-1] + 1])
+        del pricer
 
     pa, pb = exchange_pairs(founders)
     m_sites = len(objective)
@@ -3027,39 +3005,65 @@ def _refine_site_groups(
         digest_cache[key] = hit
         return hit
 
+    # At most two cuts are closest to a plateau midpoint. Determine the
+    # preferred plateau's endpoints first, then select in bounded windows.
+    # Small brackets keep their one window of ties between the two steps.
+    scan = max(1, _REFINE_ACC_BUDGET_BYTES // 128)
+
+    def _ties_in_group(buffer, g, threshold):
+        for left in range(max(1, lo_list[g]), min(m_sites, hi_list[g] + 1), scan):
+            right = min(m_sites, hi_list[g] + 1, left + scan)
+            base = int(group_offsets[g]) + left - lo_list[g]
+            window = buffer[base : base + right - left]
+            # Unrequested positions have no accumulated value.
+            eligible = allowed[left:right] & (runs[left:right] == runs[centres[g]])
+            rel = np.flatnonzero(eligible)
+            values = window[rel, 0]
+            keep = (values >= threshold) & (values > floor) & (values - window[rel, 1] > floor)
+            if spilled:
+                scratch[1](window)
+            yield rel[keep] + left
+
     winners = []
-    for g, cands in enumerate(group_cands):
-        if not cands:
-            continue
+    for g in np.flatnonzero(np.isfinite(peaks)):
         pair = int(pair_numbers[g])
         a, b = int(pa[pair]), int(pb[pair])
-        peak = max(item[1] for item in cands)
-        tie_q = ties.quantum("refine_F", max(abs(f_before), abs(f_before + peak)))
-        tied = [item for item in cands if item[1] >= peak - tie_q]
-        if is_block_start is not None:
-            boundary_tied = [item for item in tied if bool(is_block_start[item[0]])]
-            pool = boundary_tied if boundary_tied else tied
-        else:
-            pool = tied
-        if len(pool) == 1:
-            cut_idx, val, del_val = pool[0]
-        else:
-            mid2 = pool[0][0] + pool[-1][0]
-            best_dist: tuple[int, int] | None = None
-            best_pool: list[tuple[int, float, float]] = []
-            for item in pool:
-                dist = (abs(2 * item[0] - mid2), abs(2 * item[0] - m_sites))
-                if best_dist is None or dist < best_dist:
-                    best_dist = dist
-                    best_pool = [item]
-                elif dist == best_dist:
-                    best_pool.append(item)
-            if len(best_pool) == 1:
-                cut_idx, val, del_val = best_pool[0]
-            else:
-                cut_idx, val, del_val = min(best_pool, key=lambda item: _lazy_digest(a, b, item[0]))
-        is_bnd = bool(is_block_start[cut_idx]) if is_block_start is not None else False
-        winners.append((a, b, int(objective[cut_idx]), float(val), float(del_val), is_bnd, int(cut_idx)))
+        peak = float(peaks[g])
+        threshold = peak - ties.quantum("refine_F", max(abs(f_before), abs(f_before + peak)))
+        boundary = False
+        leftmost, rightmost = m_sites, -1
+        for tied in _ties_in_group(acc, g, threshold):
+            if is_block_start is not None:
+                on_boundary = tied[is_block_start[tied]]
+                if len(on_boundary) and not boundary:
+                    leftmost, rightmost = m_sites, -1
+                    boundary = True
+                if boundary:
+                    tied = on_boundary
+            if len(tied):
+                leftmost, rightmost = min(leftmost, int(tied[0])), max(rightmost, int(tied[-1]))
+        mid2 = leftmost + rightmost
+        best_dist = (m_sites * 2, m_sites * 2)
+        best_pool: list[int] = []
+        windows = (tied,) if widths[g] <= scan else _ties_in_group(acc, g, threshold)
+        for tied in windows:
+            if boundary:
+                tied = tied[is_block_start[tied]]
+            if len(tied):
+                distances = np.abs(2 * tied - mid2)
+                for cut in tied[distances == distances.min()]:
+                    dist = (abs(2 * int(cut) - mid2), abs(2 * int(cut) - m_sites))
+                    if dist < best_dist:
+                        best_dist, best_pool = dist, [int(cut)]
+                    elif dist == best_dist:
+                        best_pool.append(int(cut))
+        cut_idx = best_pool[0] if len(best_pool) == 1 else min(best_pool, key=lambda cut: _lazy_digest(a, b, cut))
+        pos = int(group_offsets[g]) + cut_idx - lo_list[g]
+        val, max_contribution = acc[pos]
+        if spilled:
+            scratch[1](acc[pos : pos + 1])
+        winners.append((a, b, int(objective[cut_idx]), float(val), float(val - max_contribution), boundary, cut_idx))
+    del acc
 
     if not winners:
         return []
@@ -3099,6 +3103,7 @@ def _priced_site_candidates(
     reset_rate: float = DEFAULT_RESET_RATE,
     is_block_start=None,
     f_before: float | None = None,
+    scratch=None,
 ):
     """Shortlist the best refined sites from eligible runs of passing Morgan-capped coarse cuts."""
     objective = np.flatnonzero(kept)
@@ -3183,6 +3188,7 @@ def _priced_site_candidates(
         pair_numbers,
         is_block_start=block_start_obj,
         f_before=f_base,
+        scratch=scratch,
     )
     return offered, skipped_family, skipped_capacity
 
@@ -3221,6 +3227,7 @@ def site_exchange_pass(
     row_capacity: int = LEAF_ROW_CAPACITY,
     reset_rate: float = DEFAULT_RESET_RATE,
     max_rounds: int | None = None,
+    scratch=None,
 ) -> tuple[np.ndarray, list[PreparedPanel], list[np.ndarray | None], list[tuple], dict[str, Any]]:
     """Offer up to 2K priced cuts per round and commit the best supported gain under the exact objective.
 
@@ -3277,6 +3284,7 @@ def site_exchange_pass(
             capacity_allowed,
             reset_rate=reset_rate,
             is_block_start=block_starts,
+            scratch=scratch,
         )
         record: dict[str, Any] = dict(
             offered=len(offered), scored=0, passing=0,

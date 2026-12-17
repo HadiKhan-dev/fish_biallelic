@@ -1,16 +1,19 @@
 """Estimate one genome-wide recombination rate from full-sib families and decide the working fallback rate (rl20).
 
 Unit: a pair (i, j) of one relatedness family f with parent slots u, v (a sequenced sample or latent). Per site the
-law of the parents' genotype pair leaves the pair out:
+parental law omits the two direct child likelihood terms, conditional on fitted quantities:
 
-    w(G_u, G_v) ∝ slot_u(G_u) slot_v(G_v) prod_{k in f, k != i, j} C_k(G_u, G_v)
+    w(G_u, G_v) ∝ prior_f(G_u, G_v) prod_{k in f, k != i, j} C_k(G_u, G_v)
 
-(slot: a sequenced slot's log genotype posterior or the latent Hardy-Weinberg prior; C: the stage's child terms), so
-site selection uses no read of the pair, whose meioses are independent of the other members'.
+The prior combines sequenced slots' genotype posteriors and latent genotype laws. It holds family assignments,
+the site panel and population frequencies fixed. With two sources, each mixture of slot laws (including the
+both-latent check below) uses class weights fitted to all siblings, including this pair and their composition
+scores. Even with no remaining siblings the pair can influence the check. This is conditional leave-pair-out
+selection on jointly observed sites, without a claim of independence from the pair's reads.
 
 - At least one sequenced slot: the two-indicator chain (I_u, I_v) (whether the pair received the same copy of each
   parent; each flips at 2c per bp) on sites whose most likely parental pair has leave-pair-out posterior >=
-  site_posterior with a heterozygous parent, and that the other members alone (both slots latent) support with
+  site_posterior with a heterozygous parent, and that the other members (conditional prior, both slots latent) support with
   posterior >= segregation_posterior.
 - Both slots latent: the slots are exchangeable, so only both-heterozygous sites are label-free; the exact 3-state IBD
   Markov lumping S = I_u + I_v in {0, 1, 2} (stationary distribution pi = (1/4, 1/2, 1/4), single-parent flip
@@ -24,7 +27,7 @@ site selection uses no read of the pair, whose meioses are independent of the ot
 - Artefact stretches (start rate rho per bp, mean length ell; inside a stretch the emission is the state average).
 - Composite log-likelihood: pairs weighted 1 / (n_f - 1); (eps, rho, ell) are shared nuisances of the data set, fitted
   with c. Inconsistent families are dropped one at a time. The interval is a two-level percentile bootstrap: families
-  with replacement, then each drawn family's chromosomes with replacement (families only with fewer contigs).
+  with replacement, then each drawn family's material units with replacement (families only with too few units).
 
 Method: docs/methods/relatedness.md#rl20.
 """
@@ -33,7 +36,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from functools import cmp_to_key
 
 import numba
 import numpy as np
@@ -65,8 +67,8 @@ def _site_emissions(base, base_kids, Ci, Cj, gi, gj, oi, oj, pos, unit, tau, tau
     observed selected sites; return (n, summed log row maxima).
 
     Selection, from the leave-pair-out parental law w: xor, the (1, 1) posterior >= tau; else the most likely pair has
-    posterior >= tau and a heterozygous parent and, with tau_kids > 0, the other members alone (both slots latent:
-    base_kids) support that unordered pair with posterior >= tau_kids. Emission: the pair's likelihood of each state
+    posterior >= tau and a heterozygous parent and, with tau_kids > 0, the other members (conditional on the prior,
+    both slots latent in base_kids) support that unordered pair with posterior >= tau_kids. Emission: the pair's likelihood of each state
     (I_u I_v = 00, 01, 10, 11) averaged over w; xor stores (e00, (e01 + e10) / 2, e11) in em[:, 0:3]. Rows are
     divided by their maxima."""
     n = 0
@@ -907,12 +909,15 @@ def _tabulate_plans(
     *,
     include_units: bool = True,
     unit_window: tuple[int, int] | None = None,
+    unit_output=None,
 ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray | None], dict[int, np.ndarray]]:
     """Tabulate per-contig [C, E, A, R], per-unit [U_w, E, A, R], and per-pair site counts for ``plans``.
 
     When ``include_units`` is False, skips per-unit buffers (returns None entries in ``unit_tables``) and records
     only exact per-contig totals. When ``unit_window = (w_lo, w_hi)`` is given, tabulates only units in
     ``[w_lo, w_hi)``, skipping contigs disjoint from the window and leaving ``tables``/``sites`` empty.
+    ``unit_output`` optionally supplies a zeroed [F, U_w, E, A, R] array and a callback to release
+    completed windows. Contributions from different contigs can share a material unit.
     """
     rates = _ro_array(rate_grid(parameters) * _PER_BP, np.float64)
     rhos = _ro_array(np.asarray([start / 1e6 for start, _ in parameters.artefacts], dtype=np.float64))
@@ -930,7 +935,8 @@ def _tabulate_plans(
     tables = {f: np.zeros(shape) for f, *_ in plans} if need_tables else {}
     sites = {f: np.zeros(len(pairs)) for f, *_, pairs in plans} if need_tables else {}
     if include_units and plans and w_len > 0:
-        unit_block = np.zeros((len(plans), w_len) + grid_shape, dtype=np.float64)
+        unit_block = (np.zeros((len(plans), w_len) + grid_shape, dtype=np.float64)
+                      if unit_output is None else unit_output[0])
         unit_tables: dict[int, np.ndarray | None] = {f: unit_block[idx] for idx, (f, *_) in enumerate(plans)}
     elif include_units:
         unit_tables = {f: np.zeros((w_len,) + grid_shape, dtype=np.float64) for f, *_ in plans}
@@ -964,14 +970,11 @@ def _tabulate_plans(
             if sub_hi <= sub_lo:
                 continue
             span = sub_hi - sub_lo
-            span_slices = [
-                (sub_lo + s_off, min(max_span, span - s_off), _ro_array(u_slice - (sub_lo + s_off), np.int64))
-                for s_off in range(0, span, max_span)
-            ]
+            single_unit = _ro_array(u_slice - sub_lo, np.int64) if span <= max_span else None
         else:
             if zero_unit_buf is None or len(zero_unit_buf) < M:
                 zero_unit_buf = _ro_array(np.zeros(M, dtype=np.int64))
-            span_slices = [(0, 1, zero_unit_buf[:M])]
+            sub_lo, span, single_unit = 0, 1, zero_unit_buf[:M]
         if child_full is not None:
             C_arg, c_off = child_full, lo
         else:
@@ -1016,9 +1019,12 @@ def _tabulate_plans(
             tau = float(parameters.site_posterior)
             tau_kids = 0.0 if is_xor else float(parameters.segregation_posterior)
             inv_deg = len(rows) - 1
-            contig_acc = np.zeros(grid_shape, dtype=np.float64) if (need_tables and len(span_slices) > 1) else None
+            contig_acc = np.zeros(grid_shape, dtype=np.float64) if (need_tables and span > max_span) else None
             nsites = np.zeros(len(pairs), dtype=np.float64) if need_tables else None
-            for sl_idx, (cur_u0, cur_span, local_unit) in enumerate(span_slices):
+            for s_off in range(0, span, max_span):
+                cur_u0 = sub_lo + s_off
+                cur_span = min(max_span, span - s_off)
+                local_unit = single_unit if single_unit is not None else _ro_array(u_slice - cur_u0, np.int64)
                 pair_chunk = max(1, min(_PAIR_CHUNK, pair_budget // max(1, grid_size * cur_span * 8)))
                 acc = np.zeros(grid_shape + (cur_span,), dtype=np.float64)
                 for start in range(0, len(pairs), pair_chunk):
@@ -1030,14 +1036,17 @@ def _tabulate_plans(
                         chunk, rates, rhos, ells, epss, tau, tau_kids, ll, counted,
                     )
                     acc += ll.sum(0)
-                    if nsites is not None and sl_idx == 0:
+                    if nsites is not None and s_off == 0:
                         nsites[start : start + len(chunk)] = counted
                 acc /= inv_deg
                 if include_units:
                     ut = unit_tables[f]
                     assert ut is not None
                     dst_lo = cur_u0 - w_lo
-                    ut[dst_lo : dst_lo + cur_span] += np.moveaxis(acc, -1, 0)
+                    window = ut[dst_lo : dst_lo + cur_span]
+                    window += np.moveaxis(acc, -1, 0)
+                    if unit_output is not None:
+                        unit_output[1](window)
                 if need_tables:
                     if contig_acc is not None:
                         contig_acc += acc.sum(-1)
@@ -1635,6 +1644,8 @@ def _bootstrap_streamed(
     parameters: RateParameters,
     threads: ThreadSource,
     contig_mask: np.ndarray | None,
+    *,
+    unit_workspace=None,
 ) -> tuple[tuple[float, float], str, int]:
     """Bounded-RAM unit-chunked two-level bootstrap when ``F * U * E * A * R * 8`` exceeds ``_UNIT_TABLE_BUDGET_BYTES``.
 
@@ -1653,7 +1664,27 @@ def _bootstrap_streamed(
     u_step = max(1, budget // max(1, f_step * grid_size * 8))
     n_u = max(1, int(n_units))
 
+    # A unit-window filter bounds the output but the HMM must still traverse each overlapping
+    # contig end to end in both directions. Cache the sufficient tables once when scratch is
+    # available. A contig wider than the pair workspace is still processed in bounded spans.
+    scratch = None if unit_workspace is None else unit_workspace((F, n_u) + grid_shape)
+    if scratch is not None:
+        _tabulate_plans(
+            terms, kept_plans, weights, unit_of, n_u, parameters, threads, contig_mask,
+            include_units=True, unit_window=(0, n_u), unit_output=scratch,
+        )
+    last = None
+
     def _tab_block(f_lo: int, f_hi: int, u_lo: int, u_hi: int) -> np.ndarray:
+        nonlocal last
+        if scratch is not None:
+            # Callers finish each window before requesting the next. A multi-family
+            # window can be strided, so release each contiguous strip independently.
+            if last is not None:
+                for strip in last:
+                    scratch[1](strip)
+            last = scratch[0][f_lo:f_hi, u_lo:u_hi]
+            return last
         sub_plans = kept_plans[f_lo:f_hi]
         _, ut, _ = _tabulate_plans(
             terms, sub_plans, weights, unit_of, n_u, parameters, threads, contig_mask,
@@ -1767,18 +1798,19 @@ def _bootstrap_streamed(
             del blk, fin
         return q_out, fin_out
 
-    def _refine_unit_rank(rank: np.ndarray, bytes_u: np.ndarray) -> tuple[np.ndarray, int]:
-        r_b = rank.astype(">u8").view(np.uint8).reshape(F, 8)
-        b_u = np.ascontiguousarray(bytes_u).view(np.uint8).reshape(F, -1)
+    def _refine_rank(rank: np.ndarray, bytes_u: np.ndarray) -> tuple[np.ndarray, int]:
+        n = len(rank)
+        r_b = rank.astype(">u8").view(np.uint8).reshape(n, 8)
+        b_u = np.ascontiguousarray(bytes_u).view(np.uint8).reshape(n, -1)
         k_u = np.concatenate((r_b, b_u), axis=1)
         v_u = k_u.view(np.dtype((np.void, k_u.shape[1])))[:, 0]
         order = np.argsort(v_u, kind="mergesort")
         s_u = v_u[order]
-        cls = np.empty(F, dtype=np.int64)
+        cls = np.empty(n, dtype=np.int64)
         cls[0] = 0
-        if F > 1:
+        if n > 1:
             cls[1:] = np.cumsum(s_u[1:] != s_u[:-1], dtype=np.int64)
-        out_rank = np.empty(F, dtype=np.int64)
+        out_rank = np.empty(n, dtype=np.int64)
         out_rank[order] = cls
         return out_rank, int(cls[-1]) + 1
 
@@ -1792,7 +1824,7 @@ def _bootstrap_streamed(
             c_hi = min(grid_size, c_lo + c_step_q)
             q_u, _ = _load_unit_cols(raw_u, c_lo, c_hi, want_q=True, want_fin=False)
             assert q_u is not None
-            rank, n_cls = _refine_unit_rank(rank, q_u)
+            rank, n_cls = _refine_rank(rank, q_u)
             del q_u
             if n_cls == F:
                 return np.argsort(rank, kind="mergesort")
@@ -1801,52 +1833,68 @@ def _bootstrap_streamed(
             c_hi = min(grid_size, c_lo + c_step_f)
             _, f_u = _load_unit_cols(raw_u, c_lo, c_hi, want_q=False, want_fin=True)
             assert f_u is not None
-            rank, n_cls = _refine_unit_rank(rank, f_u)
+            rank, n_cls = _refine_rank(rank, f_u)
             del f_u
             if n_cls == F:
                 return np.argsort(rank, kind="mergesort")
         return np.argsort(rank, kind="mergesort")
 
-    def _cmp_tied_units(ua: int, ub: int) -> int:
-        if ua == ub:
-            return 0
-        if F > 0 and grid_size > 0:
-            raw_a, raw_b = int(occupied[ua]), int(occupied[ub])
-            if 4 * F * (grid_size * 9 + 16) <= budget:
-                qa, fa = _load_unit_cols(raw_a, 0, grid_size, want_q=True, want_fin=True)
-                qb, fb = _load_unit_cols(raw_b, 0, grid_size, want_q=True, want_fin=True)
-                assert qa is not None and qb is not None and fa is not None and fb is not None
-                ka = np.concatenate((qa.view(np.uint8).reshape(F, grid_size * 8), fa), axis=1)
-                kb = np.concatenate((qb.view(np.uint8).reshape(F, grid_size * 8), fb), axis=1)
-                del qa, qb, fa, fb
-                va = ka.view(np.dtype((np.void, ka.shape[1])))[:, 0]
-                vb = kb.view(np.dtype((np.void, kb.shape[1])))[:, 0]
-                sa = va[np.argsort(va, kind="mergesort")]
-                sb = vb[np.argsort(vb, kind="mergesort")]
-                diff = np.flatnonzero(sa != sb)
-                if len(diff):
-                    d0 = int(diff[0])
-                    return -1 if sa[d0].tobytes() < sb[d0].tobytes() else 1
-            else:
-                # Stream row-by-row in each unit's exact sorted row order (row-major tuple comparison).
-                order_a = _unit_row_order(raw_a)
-                order_b = _unit_row_order(raw_b)
-                for fa_i, fb_i in zip(order_a.tolist(), order_b.tolist(), strict=True):
-                    ba = _tab_block(fa_i, fa_i + 1, raw_a, raw_a + 1)[0, 0]
-                    bb = _tab_block(fb_i, fb_i + 1, raw_b, raw_b + 1)[0, 0]
-                    fa_fin = np.isfinite(ba).ravel()
-                    fb_fin = np.isfinite(bb).ravel()
-                    qa = np.rint((np.where(fa_fin, ba.ravel(), 0.0) / scale) * 1e8).astype(np.int64)
-                    qb = np.rint((np.where(fb_fin, bb.ravel(), 0.0) / scale) * 1e8).astype(np.int64)
-                    diff = np.flatnonzero(qa != qb)
-                    if len(diff):
-                        d0 = int(diff[0])
-                        return -1 if qa[d0] < qb[d0] else 1
-                    diff_f = np.flatnonzero(fa_fin != fb_fin)
-                    if len(diff_f):
-                        d0 = int(diff_f[0])
-                        return -1 if int(fa_fin[d0]) < int(fb_fin[d0]) else 1
-        return -1 if ua < ub else 1
+    def _rank_rows(rank, rows, *, finite):
+        """Refine a tied group's lexicographic ranks one contiguous grid stripe at a time.
+
+        Encode signed integers as big-endian unsigned values with the sign bit toggled.
+        Comparisons then see the same order as the numeric tuples, using each table once
+        per stripe rather than fetching both tables again inside every sort comparison.
+        """
+        n = len(rows)
+        width = 1 if finite else 8
+        step = max(1, min(grid_size, budget // max(1, 4 * n * width)))
+        for begin in range(0, grid_size, step):
+            end = min(grid_size, begin + step)
+            keys = np.empty((n, end - begin), dtype=np.uint8 if finite else ">u8")
+            for i, (f, u) in enumerate(rows):
+                block = _tab_block(f, f + 1, u, u + 1).reshape(-1)[begin:end]
+                fin = np.isfinite(block)
+                if finite:
+                    keys[i] = fin
+                else:
+                    q = np.rint((np.where(fin, block, 0.) / scale) * 1e8).astype(np.int64)
+                    keys[i] = q.view(np.uint64) ^ np.uint64(1 << 63)
+            rank, classes = _refine_rank(rank, keys)
+            if classes == n:
+                break
+        return rank, classes == n
+
+    def _order_units(group):
+        """Sort tied units by sorted family rows of (quantised values, finite flags)."""
+        n = len(group)
+        raw = occupied[group].tolist()
+        # An unusually large tie can exceed RAM even for the row indices alone.
+        # Retain just one row permutation per unit when possible. Without enough
+        # scratch, recomputing permutations is the bounded-memory fallback.
+        extra = None
+        if n * F * 8 <= budget:
+            permutations = np.empty((n, F), dtype=np.int64)
+        else:
+            extra = None if unit_workspace is None else unit_workspace((n, F))
+            permutations = None if extra is None else extra[0].view(np.int64)
+        if permutations is not None:
+            for i, u in enumerate(raw):
+                permutations[i] = _unit_row_order(u)
+                if extra is not None:
+                    extra[1](permutations[i])
+        rank = np.zeros(n, dtype=np.int64)
+        for j in range(F):
+            rows = [
+                (int(permutations[i, j] if permutations is not None else _unit_row_order(u)[j]), u)
+                for i, u in enumerate(raw)
+            ]
+            rank, unique = _rank_rows(rank, rows, finite=False)
+            if not unique:
+                rank, unique = _rank_rows(rank, rows, finite=True)
+            if unique:
+                break
+        return np.asarray(group)[np.argsort(rank, kind="mergesort")].tolist()
 
     if Cn <= 1:
         unit_order = np.arange(Cn, dtype=np.int64)
@@ -1870,7 +1918,7 @@ def _bootstrap_streamed(
                 if len(sgrp) == 1:
                     u_sorted.append(sgrp[0])
                 else:
-                    u_sorted.extend(sorted(sgrp, key=cmp_to_key(_cmp_tied_units)))
+                    u_sorted.extend(_order_units(sgrp))
         unit_order = np.asarray(u_sorted, dtype=np.int64)
 
     ordered_raw_u = occupied[unit_order]
@@ -1891,24 +1939,17 @@ def _bootstrap_streamed(
                 row_occ[occ_pos[u_lo + k_u]] = int(np.rint((vals / scale) * 1e8).astype(np.int64).sum())
         return tuple(int(v) for v in row_occ[unit_order].tolist())
 
-    def _cmp_tied_fams(fa: int, fb: int) -> int:
-        for raw_u in ordered_raw_u.tolist():
-            ba = _tab_block(fa, fa + 1, raw_u, raw_u + 1)[0, 0]
-            bb = _tab_block(fb, fb + 1, raw_u, raw_u + 1)[0, 0]
-            qa = np.rint((np.where(np.isfinite(ba), ba, 0.0) / scale) * 1e8).astype(np.int64).ravel()
-            qb = np.rint((np.where(np.isfinite(bb), bb, 0.0) / scale) * 1e8).astype(np.int64).ravel()
-            diff = np.flatnonzero(qa != qb)
-            if len(diff):
-                d0 = int(diff[0])
-                return -1 if qa[d0] < qb[d0] else 1
-        for raw_u in ordered_raw_u.tolist():
-            fa_fin = np.isfinite(_tab_block(fa, fa + 1, raw_u, raw_u + 1)[0, 0]).ravel()
-            fb_fin = np.isfinite(_tab_block(fb, fb + 1, raw_u, raw_u + 1)[0, 0]).ravel()
-            diff = np.flatnonzero(fa_fin != fb_fin)
-            if len(diff):
-                d0 = int(diff[0])
-                return -1 if int(fa_fin[d0]) < int(fb_fin[d0]) else 1
-        return -1 if fa < fb else (1 if fa > fb else 0)
+    def _order_families(group):
+        """Sort tied families by all ordered units' quantised values, then all finite flags."""
+        rank = np.zeros(len(group), dtype=np.int64)
+        for finite in (False, True):
+            for u in ordered_raw_u:
+                rank, unique = _rank_rows(rank, [(f, int(u)) for f in group], finite=finite)
+                if unique:
+                    break
+            if unique:
+                break
+        return np.asarray(group)[np.argsort(rank, kind="mergesort")].tolist()
 
     if F <= 1:
         fam_order = np.arange(F, dtype=np.int64)
@@ -1932,7 +1973,7 @@ def _bootstrap_streamed(
                 if len(sgrp) == 1:
                     f_sorted.append(sgrp[0])
                 else:
-                    f_sorted.extend(sorted(sgrp, key=cmp_to_key(_cmp_tied_fams)))
+                    f_sorted.extend(_order_families(sgrp))
         fam_order = np.asarray(f_sorted, dtype=np.int64)
     del q_fu
 
@@ -2101,12 +2142,14 @@ def _same_unit_partition(unit_init: np.ndarray, unit_est: np.ndarray, terms, use
 
 def estimate_rate(
     terms, family: np.ndarray, parents: np.ndarray, parameters: RateParameters = _DEFAULT_RATE, *,
-    threads: ThreadSource = 1, contig_mask: np.ndarray | None = None,
+    threads: ThreadSource = 1, contig_mask: np.ndarray | None = None, unit_workspace=None,
 ) -> RateFit:
     """Fit the genome-wide rate on ``terms`` (a FamilyTerms with positions, scaled likelihoods and observations)
     from the relatedness families (``family`` per sample, ``parents`` per family) and apply the gate.
     ``contig_mask``: the contigs the fit uses (the map-free contigs of a genome that also has map files: the estimate
-    stands in for the fallback rate only); None: every contig. Per-chromosome values of the others are NaN."""
+    stands in for the fallback rate only); None: every contig. Per-chromosome values of the others are NaN.
+    ``unit_workspace(shape)`` optionally provides (zeroed float64 array, window-release callback)
+    when the bootstrap tables exceed RAM budget. None selects exact bounded-window recomputation."""
     rates = rate_grid(parameters)
     contigs = len(terms.chromosome_sites)
     families, plans, class_weights, unit_of_init = _prepare_family_tables(
@@ -2184,7 +2227,7 @@ def estimate_rate(
             else:
                 interval, kind, n_occupied = _bootstrap_streamed(
                     terms, kept_plans, class_weights, boot_unit_of, boot_n_units, X, rates, parameters, threads,
-                    contig_mask,
+                    contig_mask, unit_workspace=unit_workspace,
                 )
     weights = np.asarray([2 * item.members for item in kept], dtype=np.float64)
     sites = float(np.sum(weights * np.asarray([item.sites for item in kept])) / np.sum(weights))

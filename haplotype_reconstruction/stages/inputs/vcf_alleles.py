@@ -65,7 +65,11 @@ def verify(payload: ContigPayload, expected_identity: str) -> None:
 
 def _columns(payload: ContigPayload, positions: np.ndarray) -> np.ndarray:
     requested = np.asarray(positions, dtype=np.int64)
-    columns = np.asarray(np.searchsorted(payload.positions, requested), dtype=np.int64)
+    if np.array_equal(payload.positions, requested):
+        return np.arange(len(requested), dtype=np.int64)
+    from ...core.positions import insertion_indices
+
+    columns = insertion_indices(payload.positions, requested)
     if np.any(columns >= len(payload.positions)) or not np.array_equal(payload.positions[columns], requested):
         raise InputError(f"{payload.contig}: input VCF lacks an exported biallelic SNP")
     return columns

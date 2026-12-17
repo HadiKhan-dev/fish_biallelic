@@ -240,28 +240,19 @@ def _merge_grid_and_tail(grid_map, tail_keys, pairs_out, tail_codes_out):
         ti += 1
 
 
-@kernel(overloads="i32[2]:ro, i32[2], u64[1]:ro, i32[1], u8[1]|u16[1]|u32[1]", cache=True, nogil=True)
-def _encode_sample_codes(row_counts, grid_map, tail_keys, tail_codes, out):
-    """Write per-site codes via O(1) L1-cached 2D grid lookup, binary-searching only rare tail counts."""
+@kernel(overloads="i32[2]:ro, i32[2], i64[1], i32[1], u8[1]|u16[1]|u32[1]", cache=True, nogil=True)
+def _encode_sample_codes(row_counts, grid_map, tail_inverse, tail_codes, out):
+    """The tail was collected in site order. Scatter its labels in the same order."""
     gmax = grid_map.shape[0] - 1
-    n_tail = tail_keys.shape[0]
-    shift32 = np.uint64(32)
+    tail = 0
     for site in range(row_counts.shape[0]):
         r = row_counts[site, 0]
         a = row_counts[site, 1]
         if 0 <= r <= gmax and 0 <= a <= gmax:
             out[site] = grid_map[r, a]
         else:
-            key = (np.uint64(np.uint32(r)) << shift32) | np.uint64(np.uint32(a))
-            lo = np.int64(0)
-            hi = n_tail
-            while lo < hi:
-                mid = (lo + hi) >> 1
-                if tail_keys[mid] < key:
-                    lo = mid + 1
-                else:
-                    hi = mid
-            out[site] = tail_codes[lo]
+            out[site] = tail_codes[tail_inverse[tail]]
+            tail += 1
 
 
 @kernel(overloads="i32[2], f64*3, i64, f64[2], f64", cache=True, nogil=True)

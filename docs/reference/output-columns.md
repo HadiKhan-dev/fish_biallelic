@@ -428,7 +428,7 @@ Source: [`SEARCH_DIAGNOSTICS_COLUMNS`](../../haplotype_reconstruction/outputs/re
 | 9 | `parent1_screen_rank` | parent1 screen rank (1). |
 | 10 | `parent2_screen_rank` | parent2 screen rank (1). |
 | 11 | `selected_parent_at_screen_boundary` | selected parent at screen boundary (1). |
-| 12 | `m2_panel_capped` | the child's admitted M2 pairs exceeded the per-child cap, so its panel is incomplete (1). |
+| 12 | `m2_panel_capped` | the number of donors overlapping the child exceeded the parent panel cap (1). |
 
 ## pedigree/chromosome_summary.csv
 
@@ -555,12 +555,13 @@ Source: [`JUNCTION_COLUMNS`](../../haplotype_reconstruction/outputs/reports/reco
 | 19 | `paired_locus` | paired locus (1). |
 | 20 | `paired_odd_meioses` | paired odd meioses (1). |
 | 21 | `pairing_log_lr` | pairing log lr (nats). |
-| 22 | `pairing_tests` | pairing tests (1). |
+| 22 | `pairing_tests` | all possible locus pairs used for the multiplicity correction (1). |
 | 23 | `junction_log_lr` | junction log lr (nats). |
 | 24 | `flagged` | flagged (1). |
 | 25 | `interpretation` | interpretation (1). |
 | 26 | `nearest_supplied_breakpoint` | nearest supplied breakpoint (1). |
 | 27 | `breakpoint_distance_bp` | breakpoint distance bp (bp). |
+| 28 | `pairing_search` | full, capped, omitted or inactive for this locus (text). |
 
 ## recombination/map.csv
 
@@ -631,8 +632,8 @@ Source: [`JUNCTION_MEMBER_COLUMNS`](../../haplotype_reconstruction/outputs/repor
 | 1 | `contig` | contig identifier (text). |
 | 2 | `locus` | parent junction locus key (text). |
 | 3 | `column` | parents or children, the original junction-table column (text). |
-| 4 | `item` | zero-based semicolon-delimited item position (1). |
-| 5 | `value` | original parent k/n entry or child identifier; join with semicolons to recover the cell (text). |
+| 4 | `item` | zero-based position in the recorded member sequence (1). |
+| 5 | `value` | original parent k/n entry or child identifier, including any literal semicolon (text). |
 
 ## relatedness/families.csv
 
@@ -683,7 +684,7 @@ Source: [`REFIT_SUMMARY_COLUMNS`](../../haplotype_reconstruction/outputs/reports
 | 6 | `changed_alleles` | changed alleles (1). |
 | 7 | `ambiguous_alleles` | ambiguous alleles (1). |
 | 8 | `filled_alleles` | filled alleles (1). |
-| 9 | `changed_inference_alleles` | changed inference alleles (1). |
+| 9 | `changed_inference_alleles` | differences from the incoming inference panel, including changes to or from missing (count). |
 | 10 | `changed_sites` | changed sites (site). |
 | 11 | `median_changed_gain_nats` | median primary-refit likelihood gain over changed alleles with finite primary gain, empty when none exist (nats). |
 | 12 | `excluded_samples` | number of ordered samples in founder_refit/excluded_samples.csv (count). |

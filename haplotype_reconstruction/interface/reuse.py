@@ -180,7 +180,13 @@ def _chosen_stages(ledger: dict[str, Any], asked: tuple[str, ...] | None) -> tup
     return asked
 
 
-def install(checkpoints: str | Path, asked: tuple[str, ...] | None, command: str) -> dict[str, str]:
+def install(
+    checkpoints: str | Path,
+    asked: tuple[str, ...] | None,
+    command: str,
+    *,
+    checked: dict[str, str] | None = None,
+) -> dict[str, str]:
     """Apply the folder's reuse state or the requested stage selection for this invocation.
 
     Returns the remembered source digest of each reused stage. Computing commands persist changes and record uses;
@@ -203,6 +209,8 @@ def install(checkpoints: str | Path, asked: tuple[str, ...] | None, command: str
         before = tuple(ledger["reused"])
         stages = _chosen_stages(ledger, asked)
         pinned = _pin(checkpoints, stages, ledger["stages"])
+        if checked is not None and checked != pinned:
+            raise SettingsError("record reuse changed during prerequisite checks; retry the command")
         if stages or stages != before:
             ledger["reused"] = list(stages)
             ledger["history"].append(

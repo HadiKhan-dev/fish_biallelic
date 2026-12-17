@@ -30,6 +30,7 @@ from numpy.typing import NDArray
 from ..contracts.genetic_map import ChromosomeGeneticMap
 from ..contracts.roles import record_field
 from ..core.errors import InputError
+from ..core.positions import coordinate_order, radix_order
 from ..core.random import child_seeds, stream, structure_stream
 from .design import PedigreeRow, SimulationDesign
 from .haplotypes import Mosaic, transmit
@@ -82,7 +83,8 @@ def _map_crossovers(site_locs, chromosome_map, rng):
     count = int(rng.poisson(distance))
     genetic_start = float(chromosome_map.cumulative_morgans(start))
     coordinates = genetic_start + rng.uniform(0.0, distance, size=count)
-    return np.sort(chromosome_map.inverse_morgans(coordinates))
+    # Monotonicity lets one inverse-map pass serve all crossover draws, including plateaus.
+    return np.asarray(chromosome_map.inverse_morgans(coordinates[coordinate_order(coordinates)]))
 
 
 def _is_exact_int(value: Any) -> bool:
@@ -154,7 +156,8 @@ def gamete(hap_pair, ancestry_pair, site_locs, *, recombination_rate, mutation_r
     if mutation_rate > 0.0 and len(site_locs) > 0:
         n_mut = int(rng.binomial(len(site_locs), min(1.0, float(mutation_rate))))
         if n_mut > 0:
-            mutated = np.sort(rng.choice(len(site_locs), size=n_mut, replace=False)).astype(np.int64)
+            chosen = rng.choice(len(site_locs), size=n_mut, replace=False).astype(np.int64, copy=False)
+            mutated = chosen[radix_order(chosen.view(np.uint64))]
     events = np.asarray(crossovers, dtype=np.float64)
     if structure is not None:
         result, kept, switches = structured_transmit(

@@ -865,7 +865,7 @@ def test_t241_budget_bound_and_next_block_key_on_truncation(monkeypatch):
     obs = np.ones((10, length), dtype=bool)
 
     def _install_fast_bank(mp):
-        def _fake_fit(_ws, starts, _it, with_families=True):
+        def _fake_fit(_ws, starts, _it, with_families=True, omissions=None):
             sols = [_sol_stub(st, 10, float(len(st))) for st in starts]
             return sols, [], [(s.key,) for s in sols]
 
@@ -1121,7 +1121,7 @@ def test_t246_seen_scored_keys_prevents_lru_eviction_recharge(monkeypatch):
     tiny_cache = disc_search._BoundedLRUCache(1, 1 << 20, disc_search._panel_score_bytes)
     seen = {disc_shadows._score_key_digest(child_0.key), disc_shadows._score_key_digest(child_1.key)}
     monkeypatch.setattr(disc_shadows, "shadow_drop_candidates", lambda h, *_a, **_kw: (0, 1) if len(h) == 2 else ())
-    monkeypatch.setattr(disc_shadows, "fit_panels", lambda _ws, _st, _it: ((), (child_0, child_1)))
+    monkeypatch.setattr(disc_shadows, "fit_panels", lambda _ws, _st, _it, omissions=None: ((), (child_0, child_1)))
     monkeypatch.setattr(disc_shadows, "score_solutions", lambda _sws, novel, _act: [PanelScore(s, -5.0, 0.0, 0.0, -5.0) for s in novel])
     om_sh: list[dict] = []
     _merged, added_exact, _, changed = disc_shadows.merge_dropout_shadows(
@@ -1291,7 +1291,7 @@ def test_adv47_06_02_bank_search_trimmed_fallback_preserves_release(monkeypatch,
         sol_new = _make_sol(e_new, 10.0, 0)
         k_p0 = disc_panel.panel_key(p0)
 
-        def _fake_fit(_ws, starts, _it, with_families=True):
+        def _fake_fit(_ws, starts, _it, with_families=True, omissions=None):
             sync, fams = [], []
             for st in starts:
                 if disc_panel.panel_key(st) == k_p0:

@@ -1087,6 +1087,11 @@ class _GraphRun:
         if key in self._ready_in_heap or key not in self.pending:
             return False
         task = self.indexed[key]
+        if task.working_set_probe is not None:
+            estimate = max(task.resources.working_set_bytes, task.working_set_probe())
+            task = self.indexed[key] = replace(
+                task, resources=replace(task.resources, working_set_bytes=estimate), working_set_probe=None
+            )
         owner = self.owners[key]
         is_gather = key in self.gathers
         cost_kind = self._task_kind(task) if task.resources.cost == 0.0 else None
@@ -3074,9 +3079,8 @@ class _GraphRun:
                 release_local_state()
             if self.injected_governor:
                 set_governor(self.previous_governor)
+        # The original order already contains every public key, including precompleted inputs.
+        if not self.retain_intermediates:
+            return {key: self.results[key] for key in self.original_order if key in self.results}
         order = (*self.original_order, *sorted(self.results.keys() - set(self.original_order)))
-        return {
-            key: self.results[key]
-            for key in order
-            if key in self.results and (self.retain_intermediates or key in self.public_keys)
-        }
+        return {key: self.results[key] for key in order if key in self.results}

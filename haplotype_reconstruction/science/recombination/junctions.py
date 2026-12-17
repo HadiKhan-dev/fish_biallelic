@@ -21,7 +21,7 @@ changes; this module adds:
   Mixing statistic: log sup_q L(q) - log sup_{q<=h} L(q) (all-or-none patterns are explained by f). The two
   ends of a displaced or inverted segment switch in the same meioses: the pairing statistic compares y at a
   second locus predicted from the first (up to a discordance probability e) with independent switching there,
-  takes the smaller of the two directions and subtracts log(number of locus pairs tested on the chromosome).
+  takes the smaller of the two directions and subtracts log(number of possible locus pairs on the chromosome).
   Likelihood ratios are conditional on the calls, not calibrated posterior odds. Under the explicit convention
   reversal (the ``reverse`` argument; core.ties) the report's exact ties (best paired locus, profile
   maximum on the switch grid, nearest supplied breakpoint) go to the last candidate instead of the first; the
@@ -42,6 +42,7 @@ from numpy.typing import NDArray
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.recombination import JunctionLocus
 from ...core.kernels import kernel, overload_table
+from ...core.positions import coordinate_order
 from ...core.ties import conv_argmax
 from ..shared.recombination import haldane_fraction
 from .map import _ro
@@ -705,20 +706,24 @@ def _build_pairing_index(dec_bits, odd_bits, pw_off, parent_sizes):
             by_t_loci[p0] = pm_loci[p0]
             by_t_val[p0] = pm_t[p0]
             continue
-        neg_r = np.empty(cnt, np.int64)
-        neg_t = np.empty(cnt, np.int64)
-        for k in range(cnt):
-            neg_r[k] = -pm_r[p0 + k]
-            neg_t[k] = -pm_t[p0 + k]
-        ord_r = np.argsort(neg_r, kind="mergesort")
-        ord_t = np.argsort(neg_t, kind="mergesort")
-        for k in range(cnt):
-            ir = p0 + ord_r[k]
-            by_r_loci[p0 + k] = pm_loci[ir]
-            by_r_val[p0 + k] = pm_r[ir]
-            it = p0 + ord_t[k]
-            by_t_loci[p0 + k] = pm_loci[it]
-            by_t_val[p0 + k] = pm_t[it]
+        # Both thresholds are integers in [0, parent_size]. Stable descending counting
+        # passes preserve locus order within ties without sorting a chromosome per parent.
+        size = parent_sizes[p]
+        for values, loci_out, values_out in ((pm_r, by_r_loci, by_r_val), (pm_t, by_t_loci, by_t_val)):
+            cursor = np.zeros(size + 1, np.int64)
+            for k in range(p0, p1):
+                cursor[values[k]] += 1
+            cur = p0
+            for value in range(size, -1, -1):
+                count = cursor[value]
+                cursor[value] = cur
+                cur += count
+            for k in range(p0, p1):
+                value = values[k]
+                slot = cursor[value]
+                cursor[value] += 1
+                loci_out[slot] = pm_loci[k]
+                values_out[slot] = value
     return (
         u_edge_off,
         u_edge_slot,
@@ -986,7 +991,7 @@ def _estimate_candidate_pairs(
     """Upper bound on unique candidate locus pairs visited by _pairing_best_sparse (stops once > budget).
 
     Counts exact unique unordered pairs ``{u, v}`` (``u != v``) per parent for the ``r_v + t_u > d_p`` or
-    ``r_u + t_v > d_p`` threshold filter (no self-pair or symmetric double-counting) via a Fenwick tree whenever
+    ``r_u + t_v > d_p`` threshold filter (no self-pair or symmetric double-counting) via count buckets whenever
     the ordered-pair bounds bracket ``budget``.
     """
     deg = np.diff(edge_off)
@@ -1010,7 +1015,8 @@ def _estimate_candidate_pairs(
         tv = by_t_val[p0:p1]
         if int(rv[0]) + int(tv[0]) <= dp:
             continue
-        ri_arr = np.searchsorted(-rv, tv - dp, side="left")
+        # r + t > d iff d - r < t. Rank via the bounded parent-size counts.
+        ri_arr = np.r_[0, np.cumsum(np.bincount(dp - rv, minlength=dp + 1))][tv]
         dir_cnt = int(ri_arr.sum())
         if dir_cnt == 0:
             continue
@@ -1025,7 +1031,7 @@ def _estimate_candidate_pairs(
             pending.append((p0, p1, dp, dir_cnt, self_p, ri_arr))
     if est_ub <= budget or not pending:
         return est_ub
-    rank_t = np.empty(n_active, dtype=np.int64)
+    t_of = np.empty(n_active, dtype=np.int64)
     r_of = np.empty(n_active, dtype=np.int64)
     for p0, p1, dp, dir_cnt, self_p, ri_arr in pending:
         cnt = p1 - p0
@@ -1033,29 +1039,20 @@ def _estimate_candidate_pairs(
         rv = by_r_val[p0:p1]
         tl = by_t_loci[p0:p1]
         tv = by_t_val[p0:p1]
-        rank_t[tl] = np.arange(1, cnt + 1, dtype=np.int64)
+        t_of[tl] = tv
         r_of[rl] = rv
-        hi_arr = np.searchsorted(-tv, r_of[tl] - dp, side="left")
-        bit = [0] * (cnt + 1)
+        # The reverse sweep only admits more rows. Count those also meeting the other
+        # directional threshold in O(parent_size) per row. Parent sizes sum to edge count.
+        admitted = [0] * (dp + 1)
         ri = 0
         both_dir = 0
-        r_rank_list = rank_t[rl].tolist()
-        ri_list = ri_arr.tolist()
-        hi_list = hi_arr.tolist()
         for q in range(cnt - 1, -1, -1):
-            target_ri = ri_list[q]
-            if target_ri == 0:
-                continue
+            target_ri = int(ri_arr[q])
             while ri < target_ri:
-                idx = r_rank_list[ri]
-                while idx <= cnt:
-                    bit[idx] += 1
-                    idx += idx & -idx
+                admitted[int(t_of[rl[ri]])] += 1
                 ri += 1
-            idx = hi_list[q]
-            while idx > 0:
-                both_dir += bit[idx]
-                idx -= idx & -idx
+            if ri:
+                both_dir += sum(admitted[dp - int(r_of[tl[q]]) + 1:])
         exact_p = dir_cnt - (both_dir + self_p) // 2
         ub = dir_cnt - self_p
         lb = (ub + 1) // 2
@@ -1078,6 +1075,7 @@ def _best_pairing_scores(
     reverse: bool = False,
     mixing_scores: Sequence[float] | NDArray[np.float64] | None = None,
     max_pairing_loci: int | None = _MAX_PAIRING_LOCI,
+    search_status: np.ndarray | None = None,
 ) -> tuple[NDArray[np.int64], NDArray[np.float64]]:
     """Best positive-score pairing partner and score per locus in O(J) pairing RAM.
 
@@ -1113,6 +1111,8 @@ def _best_pairing_scores(
     active = np.flatnonzero(np.asarray(mixed_parents, dtype=np.int64) > 0).astype(np.int64, copy=False)
     if len(active) < 2:
         return best_j, best_score
+    if search_status is not None:
+        search_status[active] = "full"
     sizes_all = np.diff(parent_offsets)
     keep_p = np.flatnonzero(sizes_all >= 2)
     if len(keep_p) == 0:
@@ -1157,8 +1157,16 @@ def _best_pairing_scores(
                 if mixing_scores is not None
                 else np.zeros(len(active), dtype=np.float64)
             )
-            tie = -active if rev else active
-            keep_u = np.sort(np.lexsort((tie, -mix))[:cap_loci])
+            # Linear selection preserving the report's first/last tie convention at the boundary.
+            threshold = np.partition(mix, len(mix) - cap_loci)[len(mix) - cap_loci]
+            keep = mix > threshold
+            need = cap_loci - int(keep.sum())
+            ties = np.flatnonzero(mix == threshold)
+            keep[ties[-need:] if rev else ties[:need]] = True
+            keep_u = np.flatnonzero(keep)
+            if search_status is not None:
+                search_status[active] = "omitted"
+                search_status[active[keep_u]] = "capped"
             active = active[keep_u]
             dec_bits = np.ascontiguousarray(dec_bits[keep_u], dtype=np.uint64)
             odd_bits = np.ascontiguousarray(odd_bits[keep_u], dtype=np.uint64)
@@ -1284,10 +1292,12 @@ def detect_junctions(
     the report go to the last candidate under the convention reversal (module docstring)."""
     rev = bool(reverse)
     edges = len(parents)
-    members_of = sorted(
-        (int(reported[index, 0]), int(reported[index, 1]), edge, index)
-        for edge in range(edges)
-        for index in range(crossover_offsets[edge], crossover_offsets[edge + 1])
+    # Stable fixed-width integer radix passes keep the original edge/index order within ties.
+    edge_of = np.repeat(np.arange(edges), np.diff(crossover_offsets))
+    order = coordinate_order(reported[:, 1])
+    order = order[coordinate_order(reported[order, 0])]
+    members_of = (
+        (int(reported[index, 0]), int(reported[index, 1]), int(edge_of[index]), int(index)) for index in order
     )
     groups: list[list[Any]] = []
     index: int | np.integer
@@ -1405,8 +1415,8 @@ def detect_junctions(
                 hotspot_ceiling=ceiling,
                 mixed_parents=mixed,
                 all_or_none_parents=all_or_none,
-                parents=";".join(parent_text),
-                children=";".join(children_text),
+                parents=tuple(parent_text),
+                children=tuple(children_text),
                 mixing_log_lr=mixing_log_lr,
                 paired_locus="",
                 paired_odd_meioses=0,
@@ -1417,6 +1427,7 @@ def detect_junctions(
             )
         )
     tests = len(loci) * (len(loci) - 1) // 2
+    search_status = np.full(len(loci), "inactive", dtype="U8")
     best_j, best_score = (
         _best_pairing_scores(
             decidable_all,
@@ -1426,6 +1437,7 @@ def detect_junctions(
             [row["mixed_parents"] for row in rows],
             reverse=rev,
             mixing_scores=[row["mixing_log_lr"] for row in rows],
+            search_status=search_status,
         )
         if len(loci) > 1
         else (None, None)
@@ -1444,6 +1456,7 @@ def detect_junctions(
                 pairing_log_lr=score_ij,
             )
         rows[i]["pairing_tests"] = tests
+        rows[i]["pairing_search"] = str(search_status[i])
     result = []
     min_switch = float(SWITCH_GRID[0])
     for row in rows:

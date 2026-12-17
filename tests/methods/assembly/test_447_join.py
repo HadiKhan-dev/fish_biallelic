@@ -840,8 +840,10 @@ def test_t2_53_54_55_slots_validation_cap_family_and_replay_loop_doc():
 
 @pytest.mark.method_unit("aj01", "aj02")
 def test_447_join_code_roots_overloads_and_hygiene():
-    """JOIN_CODE_ROOTS closure stays 85, zero forbidden imports/tokens, and zero undeclared join overloads."""
-    assert len(dependency_closure(JOIN_CODE_ROOTS)) == 85
+    """JOIN_CODE_ROOTS covers 86 modules with no forbidden imports/tokens or undeclared join overloads."""
+    closure = dependency_closure(JOIN_CODE_ROOTS)
+    assert len(closure) == 86
+    assert "haplotype_reconstruction.core.positions" in closure  # ChromosomeGeneticMap.inverse_morgans
     for py_file in sorted(JOIN_DIR.glob("*.py")):
         text = py_file.read_text()
         assert "types.Array(" not in text, py_file.name

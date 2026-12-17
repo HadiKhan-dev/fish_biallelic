@@ -77,7 +77,7 @@ OK, INFEASIBLE, BACKSTOP = 0, 1, 2
 NO_FLOOR = np.empty(0)
 NO_FLOOR2 = np.empty((0, 0))
 # Focal statuses (the exact hybrid attempt stops on frontier overflow).
-UNCHANGED, CHANGED, FRONTIER_LIMIT, LOST = 0, 1, 2, 3
+UNCHANGED, CHANGED, LOST = 0, 1, 3
 
 # Artifact-only numerical work account; caller supplies an explicit budget, default off.
 WORK_LIMIT = 4
@@ -3836,7 +3836,10 @@ class WindowSolver:
                         dp=bool(dp),
                         frontier=int(frontier),
                         fixing_dps=int(fixing),
-                        fallback=bool(status == FRONTIER_LIMIT),
+                        # Either the original or a restricted programme can
+                        # hit frontier+1. Seeded search returns an ordinary
+                        # CHANGED/UNCHANGED verdict in both cases.
+                        fallback=bool(frontier > HYBRID_FRONTIER),
                         beam_fallback=False,
                         status=int(status),
                         work_limit=False,

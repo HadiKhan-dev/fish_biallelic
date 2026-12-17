@@ -1173,7 +1173,7 @@ def test_adv47_03_01_streamed_refit_readonly_h_zero_undeclared_overloads(monkeyp
 
 
 def test_adv47_03_03_stream_cavity_subbins_budget_accounting(monkeypatch):
-    """ADV47-03-03: _stream_cavity_subbins subtracts 2*depth checkpoints and divides mode==2 remainder by 3."""
+    """Check sample chunking and the one-slice working floor of the streamed cavity pass."""
     h, gl, obs, coh, starts, stops, iv = _make_adv47_refit_data(470303, dup_block=None)
     from haplotype_reconstruction.science.assembly.alleles import cavity
 
@@ -1209,7 +1209,7 @@ def test_adv47_03_03_stream_cavity_subbins_budget_accounting(monkeypatch):
     mode2_chunks = [c for mode, c, _ in seen_calls if mode == 2]
     assert mode2_chunks == [1] * n
 
-    # Tight budget (2 * per_slice) forces recursion across depth>=1 with exact parity and c_span=1 at leaves.
+    # A tight budget forces single-slice slabs. Mode 2 also advances the forward boundary.
     seen_calls.clear()
     emitted_tight: dict[int, np.ndarray] = {}
     gap_refit._stream_cavity_subbins(
@@ -1217,7 +1217,9 @@ def test_adv47_03_03_stream_cavity_subbins_budget_accounting(monkeypatch):
         np.arange(n_sub, dtype=np.int64), lambda sb, sl: emitted_tight.__setitem__(sb, sl.copy()),
         budget=2 * per_slice, claim_threads=lambda: None,
     )
-    assert any(mode == 0 for mode, _, _ in seen_calls) and any(mode == 1 for mode, _, _ in seen_calls)
+    assert any(mode == 1 for mode, _, _ in seen_calls)
+    assert sum(c for mode, c, _ in seen_calls if mode == 2) == n * n_sub
+    assert not any(mode == 0 for mode, _, _ in seen_calls)  # no duplicate forward sweep
     assert all(m <= 1 for mode, _, m in seen_calls if mode == 2)
     for sb in range(n_sub):
         assert_allclose(emitted_tight[sb], cav_ref[:, sb], rtol=_RTOL, atol=_ATOL)
@@ -1343,7 +1345,10 @@ def test_adv47_03_05_cavity_zipper_callback_contract_and_context_refit(monkeypat
 
 
 def test_adv47_03_07_refine_site_groups_super_chunk_acc_bound(monkeypatch):
-    """ADV47-03-07: _refine_site_groups splits active chunks into super-chunks bounding multi_s accumulators."""
+    """Excess accumulators are mapped once, without restarting a sample batch's recurrence."""
+    import weakref
+
+    from haplotype_reconstruction.stages.assembly.storage import temporary_arrays
     rng = np.random.default_rng(470307)
     k, n_sites, n_samples = 4, 24, 5
     haps = rng.integers(0, 2, size=(k, n_sites), dtype=np.int8)
@@ -1372,7 +1377,7 @@ def test_adv47_03_07_refine_site_groups_super_chunk_acc_bound(monkeypatch):
     monkeypatch.setattr(exchange, "_REFINE_ACC_BUDGET_BYTES", 1 << 30)
     ref_multi = exchange._refine_site_groups(haps, ev, kept, haz, obj, kept, runs, centres, blo, bhi, pnums)
 
-    # Cap at 50 trials (800 B); each 4-cut chunk has up to 24 trials so chunks group into super-chunks of <= 2.
+    # Cap at 50 trials (800 B). The full 120-trial accumulator cannot stay resident.
     cap_trials = 50
     monkeypatch.setattr(exchange, "_REFINE_ACC_BUDGET_BYTES", cap_trials * 16)
     orig_pricer_cls = exchange._StreamedPricer
@@ -1391,21 +1396,41 @@ def test_adv47_03_07_refine_site_groups_super_chunk_acc_bound(monkeypatch):
             return super().price_chunk(chunk_idx, cuts, offsets, trials)
 
     monkeypatch.setattr(exchange, "_StreamedPricer", _SpyPricer)
-    got = exchange._refine_site_groups(haps, ev, kept, haz, obj, kept, runs, centres, blo, bhi, pnums)
-    assert pricer_target_lens and max(pricer_target_lens) <= 2
-    assert len(pricer_target_lens) == 3 * 3  # 3 super-chunks * 3 sample batches
-    assert max(pricer_trial_totals) <= cap_trials
+    mapped, discard = temporary_arrays()
+    released = []
+    handles = []
+
+    def allocate(shape, dtype):
+        array = mapped(shape, dtype)
+        handles.extend((weakref.ref(array), weakref.ref(array.base)))
+        return array
+
+    def release(array):
+        handles.append(weakref.ref(array))
+        released.append(array.nbytes)
+        discard(array)
+
+    got = exchange._refine_site_groups(
+        haps, ev, kept, haz, obj, kept, runs, centres, blo, bhi, pnums, scratch=(allocate, release),
+    )
+    assert pricer_target_lens == [5] * 3  # one pass over all five chunks per sample batch
+    assert pricer_trial_totals == [20 * pairs] * 3
+    assert released and max(released) <= cap_trials * 16
+    assert all(ref() is None for ref in handles)
     assert len(got) == len(ref_single) == len(ref_multi)
     for w_g, w_r, w_m in zip(got, ref_single, ref_multi, strict=True):
         assert w_g[:3] == w_r[:3] == w_m[:3]
         assert_allclose(w_g[3:], w_r[3:], rtol=_RTOL, atol=_ATOL)
         assert_allclose(w_g[3:], w_m[3:], rtol=_RTOL, atol=_ATOL)
 
-    # Single-chunk-exceeds-cap still finishes with forward progress (1 chunk per super-chunk).
+    # Even a single chunk exceeding the cap must not trigger a restart.
     pricer_target_lens.clear()
     monkeypatch.setattr(exchange, "_REFINE_ACC_BUDGET_BYTES", 16)
-    got_one = exchange._refine_site_groups(haps, ev, kept, haz, obj, kept, runs, centres, blo, bhi, pnums)
-    assert max(pricer_target_lens) == 1
+    got_one = exchange._refine_site_groups(
+        haps, ev, kept, haz, obj, kept, runs, centres, blo, bhi, pnums, scratch=(allocate, release),
+    )
+    assert pricer_target_lens == [5] * 3
+    assert all(ref() is None for ref in handles)
     assert [w[:3] for w in got_one] == [w[:3] for w in ref_single]
 
     # Disallowed mask (0 requested trials across all chunks) exits cleanly with [].

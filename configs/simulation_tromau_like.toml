@@ -1,10 +1,10 @@
-# A TroMau-like hybrid cross with known truth: three founders from the reference genome's own population and one male
-# from a lineage that split from it, as in the TroMau cross (three A. calliptera females and one Tropheops male, all
-# mapped to the A. calliptera reference). F1 = each female x the male (21, 12 sequenced); F2 = 10 half-sib F1 pairs x 10
-# (116 sequenced; the 50 F2 of the last five pairs have unsequenced parents, so they have no sequenced parent, like the
-# real cross's unsupported samples). Short paired-end reads under the realistic preset, with the mate mapping loss
-# reshaped for a diverged lineage (see docs/methods/simulation.md, "A TroMau-like cross"). 8 x 16 Mb at 5 cM/Mb is
-# 6.4 working Morgans: the pedigree runs in its low-material regime (12 Morgans for the standard release thresholds).
+# A simulated TroMau-like hybrid cross with known founders. Three simulated females are from the reference
+# population and one simulated male is from a diverged lineage. F1 = each female x the male (21, 12 sequenced).
+# F2 = 10 half-sib F1 pairs x 10 (116 sequenced in total). The 50 F2 of the last five pairs have no sequenced
+# parents by design. An unsupported parent in the real cross has unknown status. Short paired-end reads under
+# the realistic preset with the mate mapping loss reshaped for divergence (docs/methods/simulation.md).
+# 8 x 16 Mb at 5 cM/Mb gives 6.4 working Morgans. The pedigree uses its low-material regime
+# (12 Morgans for the standard release thresholds).
 version = 4
 
 [input]

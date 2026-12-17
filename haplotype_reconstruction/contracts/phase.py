@@ -182,6 +182,7 @@ class PhaseMap:
     distance_morgans: np.ndarray = record_field("state", units="Morgans")
     protected: tuple[tuple[int, int], ...] = record_field("state", units="bp")
     site_cum_morgans: np.ndarray | None = record_field("state", units="Morgans", default=None, kw_only=True)
+    bin_cum_morgans: np.ndarray | None = record_field("state", units="Morgans", default=None, kw_only=True)
 
 
 @dataclass(frozen=True)

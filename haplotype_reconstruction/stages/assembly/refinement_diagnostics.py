@@ -20,7 +20,7 @@ _DESCRIPTIONS = {
     "long_beam_binding": "long-repair width",
     "beam_fallbacks": "window beam fallback",
     "beam_truncations": "window beam truncation",
-    "frontier_fallbacks": "frontier cap (incumbent retained)",
+    "frontier_fallbacks": "seeded searches after frontier cap",
 }
 
 

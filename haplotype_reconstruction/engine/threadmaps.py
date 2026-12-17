@@ -152,6 +152,9 @@ def _drive_slots(slots, queued, running, reserve, execute, governor):
                         woke = slots.event.wait(timeout=timeout)
                         if done_queue:
                             break
+                        if not queued and running and slots.budget.live and not woke:
+                            # Long final children can widen at native boundaries as peers return CPUs.
+                            limit = slots.publish()
                         if queued:
                             if slots.budget.live:
                                 new_limit = slots.publish()

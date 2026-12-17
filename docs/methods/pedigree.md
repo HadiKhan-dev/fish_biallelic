@@ -22,7 +22,7 @@ Nominal units follow `unit_morgans` and `tail_morgans` for descriptive reporting
 of nominal units is an input to the trained classifier or a release threshold. Information can still change
 with the number and extent of observations. Short panels may leave many questions unresolved.
 
-Each component restarts its trajectories. Within a bin, paths with identical selected-marker alleles are
+A prepared component needs an observed selected marker whose mixed likelihood spread exceeds the painting precision floor. Each component restarts its trajectories. Within a bin, paths with identical selected-marker alleles are
 pooled into a local class, and unknown painted labels stay unknown. The classifier receives these local
 classes and the corresponding trajectory labels, the component sizes and the number of contributing contigs.
 It can exploit path continuity without treating a pair of identical within-bin haplotypes as distinguishable
@@ -53,7 +53,15 @@ the anchor is one of them, and the other belongs to the reported set. The joint 
 statement. It gives no candidate an individual release probability. When no set can be released, the
 ordinary partial may still name one parent with a count range of one to two.
 
-The model enumerates every pair of eligible donors using bit sets over the jointly observed bins. It retains
+Every eligible donor enters the dyad scan. Pair scoring uses bit sets over the jointly observed bins.
+Above 128 overlapping donors, the oriented screen takes up to 64. If its cutoff splits a tie, the entire
+group goes to the second screen, which fills the remaining places by unoriented rate. If the final cutoff
+would split a group, omit that whole group. A pair involving an omitted tied donor cannot explain more
+than that donor's compatible bins. Withhold the proposed pair if its smoothed error fails to beat the
+optimistic bound 0.5 / (1 + compatible bins). A singleton receives credit for belonging to a best
+pair only if its best containing pair also scores at or below this bound. This can reduce recall.
+The resulting panel is approximate,
+and the reported gap is against other scored pairs. The model retains
 their best residuals, closest competition and evidence by donor. Dyad summaries track missingness,
 contradictions, sharing and switches along candidate paths. Fitted coefficients convert these and ancestry
 features into scores. Further checks compare a proposed individual to competing relatives and test evidence

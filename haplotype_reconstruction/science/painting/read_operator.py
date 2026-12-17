@@ -1838,13 +1838,15 @@ def _compile_coherent_bins(
     has_second, weight2, matrices2, scales2,
     foreign_het_shift,
 ):
-    """Exact rank-1 compressed (C + D)-state coherent foreign read chain compiled into W = C + 1 bin matrices
-    and D5P-corrected log scales (M-B02).
+    """Fixed-recipient-pair coherent foreign read chain compiled into W = C + 1 bin matrices
+    and D5P-corrected log scales (M-B02). Across recipient changes the chain propagates only
+    foreign occupancy. The destination pair supplies its own fixed-pair donor history, an
+    approximation when a foreign read survives across a label switch.
 
     Pass 1 sweeps untempered sites over each bin with the factored (q_own[C], a_for[D]) belief, pre-composed
     unobserved transition runs (A22-P2), and exact +1 foreign-read minor-class shift on unmissed heterozygous
     configurations plus survivor donor ratios on missed allele-loss branches (when ``foreign_het_shift`` is True;
-    balanced foreign hets when False, matching exact (C + D)-state HMM compression). Pass 2 compiles tempered
+    balanced foreign hets when False, matching the untempered fixed-pair (C + D)-state likelihood). Pass 2 compiles tempered
     W x W bin matrices and D5P scales for ``weight`` (and ``weight2`` in the same sweep when ``has_second`` is True).
     Parallel over independent (sample, pair) tasks: bit-identical across thread counts.
     """

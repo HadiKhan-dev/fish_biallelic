@@ -969,7 +969,7 @@ class SearchState:
         self.archive.add(deduplicate(generated, reverse=self.reverse))
         self.refresh(parent_k)
         if not improves(self.selection_value(), baseline, self.quanta.improvement):
-            # Every parent has the same K; replacements depend only on the union of births.
+            # Pool births, excluding the whole frozen parent class before applying the replacement budget.
             children, _ = replacements(
                 self.workspace,
                 parents[0],
@@ -977,6 +977,7 @@ class SearchState:
                 config,
                 self.search.replacement_children_limit(parent_k),
                 omissions=omissions,
+                peers=parents[1:],
             )
             generated.extend(children)
             self.archive.add(children)

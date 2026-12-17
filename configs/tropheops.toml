@@ -16,7 +16,6 @@ vcf = "work/data/fish_vcf_restriped/AcTm.biallelic.bcf.gz"
 # memory_limit = "auto"             # e.g. "200G"; the memory governor slows work down to fit
 # serial = true                     # one contig at a time, each recorded (short allocations)
 # max_contigs = 2                   # finish at most 2 more contigs per invocation; implies serial
-# batch_queue = "/shared/run/batches"  # helpers: haplotypes batch-worker QUEUE
 
 [genetic_map]
 rate_cm_per_mb = 5.0

@@ -5,6 +5,7 @@ Resume is by derivation before reading evidence.
 
 from __future__ import annotations
 
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,12 +15,21 @@ from ...engine.cpu import thread_team
 from ...science.relatedness.parameters import FamilyParameters, RateParameters
 from ...science.relatedness.rate import decide, estimate_rate
 from ...science.relatedness.run import ContigTerms, combine_with_sources, contig_terms, fit_families
+from ...store.mapped import discard_pages, mapped_array
 from ...store.store import CheckpointStore
 from ..framework import claim_and_publish
 from . import families_records as records
 from .evidence_pass import EvidenceArrays, EvidenceInput, bound_inputs, evidence_pass, upstream_identities
 
 __all__ = ["run", "run_stage"]
+
+
+def _rate_scratch(shape):
+    """Reserve the whole anonymous table before writing so lack of space selects exact replay."""
+    try:
+        return mapped_array(shape, np.float64, root=tempfile.gettempdir(), reserve=True), discard_pages
+    except OSError:
+        return None
 
 
 class _ManifestReader:
@@ -99,7 +109,8 @@ def run(
             # fallback rate only); a fully map-free or fully file-covered genome uses every contig.
             free = np.asarray([not item.genetic_map.has_map for item in inputs], dtype=np.bool_)
             fitted = estimate_rate(combined, product.family, product.parents, rate, threads=claim_threads,
-                                   contig_mask=free if free.any() and not free.all() else None)
+                                   contig_mask=free if free.any() and not free.all() else None,
+                                   unit_workspace=_rate_scratch)
         del combined
         estimate = decide(
             fitted,

@@ -164,6 +164,46 @@ def _distinct_byte_rows(rows):
     return order[new], inverse
 
 
+@kernel(overloads="i64[2], i64[1]:ro, i64[1]:ro, i64", cache=True, nogil=True)
+def _distinct_row_pairs(row_inverse, first, second, n_rows):
+    """Group unordered row pairs in linear time and space in the number of occurrences.
+
+    Bucket by the smaller row id. Inside a bucket the larger id directly indexes the label.
+    Each insertion depends on the preceding head and first occurrences share one label,
+    so do this once per frontier before the parallel assignments.
+    """
+    pairs = len(first)
+    size = len(row_inverse) * pairs
+    heads = np.full(n_rows, -1, dtype=np.int64)
+    links = np.empty(size, dtype=np.int64)
+    inverse = np.empty(size, dtype=np.int64)
+    for b in range(len(row_inverse)):
+        for p in range(pairs):
+            i = row_inverse[b, first[p]]
+            j = row_inverse[b, second[p]]
+            lo, hi = min(i, j), max(i, j)
+            slot = b * pairs + p
+            links[slot] = heads[lo]
+            heads[lo] = slot
+            inverse[slot] = hi
+    labels = np.full(n_rows, -1, dtype=np.int64)
+    left = np.empty(size, dtype=np.int64)
+    right = np.empty(size, dtype=np.int64)
+    count = 0
+    for lo in range(n_rows):
+        bucket_start = count
+        slot = heads[lo]
+        while slot >= 0:
+            hi = inverse[slot]
+            if labels[hi] < bucket_start:
+                labels[hi] = count
+                left[count], right[count] = lo, hi
+                count += 1
+            inverse[slot] = labels[hi]
+            slot = links[slot]
+    return left[:count], right[:count], inverse
+
+
 def _batch_chunk_slots(workspace: FixedKWorkspace, batch: np.ndarray, first: np.ndarray, second: np.ndarray):
     """Populate Option 4B chunk tables once for a batch of panels and return (b, n_chunks, state) slots."""
     b_count, k, length = batch.shape
@@ -182,15 +222,7 @@ def _batch_chunk_slots(workspace: FixedKWorkspace, batch: np.ndarray, first: np.
     distinct_row_slots = tables.slots(row_pat_distinct)
     all_row_slots = np.ascontiguousarray(distinct_row_slots[row_inverse].transpose(0, 2, 1), dtype=np.int32)
 
-    n_rows = len(row_first)
-    ra = row_inverse[:, first]
-    rb = row_inverse[:, second]
-    lo = np.minimum(ra, rb)
-    hi = np.maximum(ra, rb)
-    pair_keys = lo * n_rows + hi
-    unique_pairs, pair_inverse = np.unique(pair_keys, return_inverse=True)
-    pair_i = unique_pairs // n_rows
-    pair_j = unique_pairs % n_rows
+    pair_i, pair_j, pair_inverse = _distinct_row_pairs(row_inverse, first, second, len(row_first))
     distinct_pair_pat = np.ascontiguousarray(row_pat_distinct[pair_i] & row_pat_distinct[pair_j], dtype=np.uint8)
     distinct_pair_slots = tables.slots(distinct_pair_pat)
     all_pair_slots = np.ascontiguousarray(

@@ -370,6 +370,30 @@ def _calibrated_reference(store, manifest, contig) -> CalibrationReference | _Sh
     return CalibrationReference(payload["coefficients"], payload["offsets"], payload["markers"])
 
 
+def _indexed_reference(store, manifest, contig, scratch):
+    """Load each row slab once. Scratch backs the two large arrays without a contig-size RAM copy."""
+    from tempfile import TemporaryFile
+
+    ref = _calibrated_reference(store, manifest, contig)
+    if ref is None or not len(ref.offsets) or not ref.offsets[-1]:
+        return ref
+    cursor = np.empty(len(ref.offsets), dtype=np.int64)
+    cursor[:-1] = ref.offsets[:-1]
+    cursor[-1] = 0
+    if isinstance(ref, CalibrationReference):
+        return replace(ref, cursor=cursor)
+    size = int(ref.offsets[-1])
+    scratch.mkdir(parents=True, exist_ok=True)
+    # Slabs are stored in sample order. Anonymous files live only as long as their mappings.
+    with TemporaryFile(dir=scratch) as coeff, TemporaryFile(dir=scratch) as marker:
+        for _, _, _, slab in ref.iter_shards():
+            np.asarray(slab["coefficients"], dtype=np.float64).tofile(coeff)
+            np.asarray(slab["markers"], dtype=np.int32).tofile(marker)
+        coefficients = np.memmap(coeff, mode="r", dtype=np.float64, shape=(size, 4))
+        markers = np.memmap(marker, mode="r", dtype=np.int32, shape=(size,))
+    return CalibrationReference(coefficients, ref.offsets, markers, cursor)
+
+
 class _CalibrationReferenceLoader:
     """Lazy, bounded-lifetime loader for painting/calibration/reference (never pinned past its last component)."""
 
@@ -409,6 +433,11 @@ def _direct_batch_samples(builder: ReadEmissionBuilder, sites: np.ndarray, reque
     span = int(sites[-1]) - int(sites[0]) + 1
     transient = (span * (4 + 5 * offsets + classes * classes) + offsets * offsets) * 8
     table_bytes = n_sites * (max(17 * classes, 4 * classes + 9) + 3) * 8
+    if builder.foreign_read_share:
+        # The robust fallback can include every sample. Own transitions, own laws, observations,
+        # count ratios and the joint occupancy chain are live alongside the original tape.
+        width = classes + 1
+        table_bytes += n_sites * 8 * (classes**2 + 5 * classes + width**2 + width + 20)
     per_sample = max(1, int(part_bytes + max(transient, table_bytes)))
     return max(1, min(int(requested), int(budget) // per_sample))
 
@@ -482,13 +511,8 @@ def _apply_read_state_direct(
     site_corr = painted.transitions.site_correlation
     first_site, last_site = int(sites_arr[0]), int(sites_arr[-1]) + 1
 
-    start = 0
-    n_total = len(emissions)
-    while start < n_total:
-        claimed = max(1, int(claim_threads()))
-        requested = min(n_total - start, max(claimed, 16))
-        width = _direct_batch_samples(builder, sites_arr, requested, budget=PHASE_READ_STATE_BATCH_BYTES)
-        stop = min(n_total, start + width)
+    def project_batch(start, stop):
+        # Keep every temporary, including all fallback copies, scoped to one batch.
         rows = np.arange(start, stop, dtype=np.int64)
         bypass = builder._bypassed(rows, first_site, last_site)
         if not bypass.all():
@@ -586,6 +610,15 @@ def _apply_read_state_direct(
                 )
                 claim_threads()
                 project_tape_read_state(emissions[samples], tape, initial, weight, tape[8])
+
+    start = 0
+    n_total = len(emissions)
+    while start < n_total:
+        claimed = max(1, int(claim_threads()))
+        requested = min(n_total - start, max(claimed, 16))
+        width = _direct_batch_samples(builder, sites_arr, requested, budget=PHASE_READ_STATE_BATCH_BYTES)
+        stop = min(n_total, start + width)
+        project_batch(start, stop)
         start = stop
     claim_threads()
 
@@ -880,6 +913,8 @@ def execute_contig(
         sites = np.searchsorted(evidence.positions, states.positions)
         alt_probability = states.alt_probability()
         if isinstance(builder, ReadEmissionBuilder):
+            # Each disjoint component is projected once. Prior batches will never be reused.
+            builder.cache_bytes = 0
             _apply_read_state_direct(
                 builder, evidence, painted, sites, alt_probability,
                 painting.robustness_epsilon, painting.allele_misread, emissions, claim_threads,
@@ -1087,8 +1122,9 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
         else None
     )
     n_active_components = sum(1 for c in painting.components if len(c.bins.edges) > 1)
+    phase_root = (default_scratch(Path(root)) if scratch is None else Path(scratch)) / "phase" / json_digest(contig)[:16]
     cal_ref_loader = _CalibrationReferenceLoader(
-        partial(_calibrated_reference, store, reader.manifest, contig), n_active_components
+        partial(_indexed_reference, store, reader.manifest, contig, phase_root), n_active_components
     )
     try:
         publish_contig(
@@ -1109,9 +1145,7 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
             read_model=read_model,
             read_carry_bp=read_carry_bp,
             calibration_reference=cal_ref_loader,
-            root=default_scratch(Path(root)) / "phase" / json_digest(contig)[:16]
-            if scratch is None
-            else Path(scratch) / "phase" / json_digest(contig)[:16],
+            root=phase_root,
         )
     finally:
         cal_ref_loader.clear()
@@ -1136,7 +1170,7 @@ def phase_working_set_bytes(file: CheckpointFile, context: StageRun) -> int:
         upstream += int(ref_info.decoded_bytes)
         shard_infos = file.infos(f"{ref_key}/shard/")
         if shard_infos:
-            # interior_release_epsilon streams one reference shard at a time via iter_reference_shards.
+            # _indexed_reference writes one slab at a time to task-local scratch.
             upstream += max(int(si.decoded_bytes) for si in shard_infos)
     manifest = getattr(context, "manifest", None)
     n_samples = len(manifest.get("sample_ids", ())) if isinstance(manifest, Mapping) else 0
@@ -1145,9 +1179,17 @@ def phase_working_set_bytes(file: CheckpointFile, context: StageRun) -> int:
     # Conservative K = 30 design ceiling (AGENTS.md §2.5; S = K + 1 labels plus 2 linked-slot states).
     max_founders = 30
     n_states = max_founders + 3
-    # Compact factorized per-thread release messages (em + alpha + beta_cur/beta + compact T0/T1) for ~1024 bins.
-    per_thread_bytes = 3 * 1024 * n_states * n_states * 2 * 8
-    read_batch = PHASE_READ_STATE_BATCH_BYTES
+    from ...science.painting.parameters import READ_TABLE_CACHE_BYTES
+    from ..painting.records import SUMMARY as PAINTING_SUMMARY
+
+    # Use actual recorded component shapes where available. Before painting, retain the cold
+    # planning envelope. A refined release retains emissions, alpha, beta and posterior arrays.
+    peak_terms = 1024 * n_states * n_states
+    if file.has(PAINTING_SUMMARY):
+        shapes = file.get(PAINTING_SUMMARY, path=("payload",), items=("components",))["components"]
+        peak_terms = max((int(s["bins"]) * (int(s["states"]) + 2)**2 for s in shapes), default=peak_terms)
+    per_thread_bytes = 5 * peak_terms * 2 * 8
+    read_batch = PHASE_READ_STATE_BATCH_BYTES + READ_TABLE_CACHE_BYTES
     if upstream > 0:
         return upstream + min(upstream, RESIDENT_EVIDENCE_BYTES) + read_batch + active_threads * per_thread_bytes
     if n_samples == 0:

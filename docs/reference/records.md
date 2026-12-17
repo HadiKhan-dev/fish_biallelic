@@ -695,7 +695,7 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `weak_label_junctions` | `int` | state | 1 | True | `required` |
 | `deletions_without_sequence` | `int` | state | 1 | True | `required` |
 | `decided_by_sequence_part` | `int` | state | 1 | True | `required` |
-| `hidden_sequence_failures` | `int` | state | 1 | True | `required` |
+| `hidden_sequence_failures` | `int &#124; None` | state | 1 | True | `required` |
 | `ambiguous_count_calls` | `tuple[Mapping[str, Any], ...]` | state | 1 | True | `required` |
 | `work_counters` | `dict[str, Any]` | state | 1 | True | `dict()` |
 
@@ -980,6 +980,7 @@ Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconst
 | `fit_diagnostics` | `SharedFitDiagnostics` | state | 1 | True | `lambda: SharedFitDiagnostics(starts=(), pairwise_distances=())()` |
 | `shared_fit_warning` | `str &#124; None` | state | 1 | True | `None` |
 | `shared_fit_diagnostics` | `SharedFitDiagnostics &#124; None` | state | 1 | True | `None` |
+| `boundary` | `str &#124; None` | state | 1 | True | `None` |
 
 ## evidence.PooledFitDetails
 
@@ -1003,7 +1004,7 @@ Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconst
 | `hyper_mean` | `NDArray[np.float64]` | state | 1 | True | `required` |
 | `hyper_variance` | `NDArray[np.float64]` | state | 1 | True | `required` |
 | `polish_steps` | `int` | state | 1 | True | `required` |
-| `polish_converged` | `bool` | state | 1 | True | `required` |
+| `polish_converged` | `bool &#124; None` | state | 1 | True | `required` |
 | `polish_shift` | `float` | report | 1 | True | `required` |
 | `message` | `str` | diagnostic | 1 | True | `required` |
 | `iterations` | `int` | diagnostic | 1 | True | `required` |
@@ -2017,6 +2018,7 @@ Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruc
 | `distance_morgans` | `np.ndarray` | state | Morgans | True | `required` |
 | `protected` | `tuple[tuple[int, int], ...]` | state | bp | True | `required` |
 | `site_cum_morgans` | `np.ndarray &#124; None` | state | Morgans | True | `None` |
+| `bin_cum_morgans` | `np.ndarray &#124; None` | state | Morgans | True | `None` |
 
 ## phase.PhaseInputIdentities
 
@@ -2278,8 +2280,8 @@ Source: [haplotype_reconstruction/contracts/recombination.py](../../haplotype_re
 | `hotspot_ceiling` | `float` | report | 1 | True | `required` |
 | `mixed_parents` | `int` | report | 1 | True | `required` |
 | `all_or_none_parents` | `int` | report | 1 | True | `required` |
-| `parents` | `str` | report | 1 | True | `required` |
-| `children` | `str` | report | 1 | True | `required` |
+| `parents` | `tuple[str, ...]` | report | 1 | True | `required` |
+| `children` | `tuple[str, ...]` | report | 1 | True | `required` |
 | `mixing_log_lr` | `float` | report | nats | True | `required` |
 | `paired_locus` | `str` | call | 1 | True | `required` |
 | `paired_odd_meioses` | `int` | report | 1 | True | `required` |
@@ -2290,6 +2292,7 @@ Source: [haplotype_reconstruction/contracts/recombination.py](../../haplotype_re
 | `interpretation` | `str` | call | 1 | True | `required` |
 | `nearest_supplied_breakpoint` | `str` | report | 1 | True | `required` |
 | `breakpoint_distance_bp` | `float` | report | bp | True | `required` |
+| `pairing_search` | `str` | report | 1 | True | `'inactive'` |
 
 ## recombination.AppliedBreakpoints
 
@@ -2367,6 +2370,7 @@ Source: [haplotype_reconstruction/contracts/refit.py](../../haplotype_reconstruc
 | `yield_rho` | `NDArray[np.float64] &#124; None` | state | 1 | True | `None` |
 | `move_source` | `NDArray[np.uint8] &#124; None` | report | 1 | True | `None` |
 | `yield_reversed_alleles` | `int` | report | 1 | True | `0` |
+| `changed_inference_alleles` | `int` | report | 1 | True | `0` |
 | `panel` | `ComponentPanel &#124; None` | state | 1 | False | `None` |
 
 ## refit.SiteMiss

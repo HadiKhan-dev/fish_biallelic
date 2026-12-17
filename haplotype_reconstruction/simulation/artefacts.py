@@ -246,6 +246,15 @@ def reference_blocks(counts: NDArray[np.int32], uncalled: NDArray[np.bool_], blo
     return result
 
 
+def redraw_balance(counts, depth, is_het, dispersion, mean_alt, rng):
+    """Redistribute one diploid emitter's reads at its own depth, in place."""
+    cells = is_het & (depth > 0)
+    concentration = (1 - dispersion) / dispersion
+    probability = rng.beta(mean_alt * concentration, (1 - mean_alt) * concentration, int(cells.sum()))
+    alt = rng.binomial(depth[cells], probability)
+    counts[cells, 1], counts[cells, 0] = alt, depth[cells] - alt
+
+
 def apply_artefacts(
     dosage: NDArray[np.int8],
     counts: NDArray[np.int32],
@@ -258,6 +267,7 @@ def apply_artefacts(
     heterozygote_alt_probability: float,
     library_factor: NDArray[np.float64] | None = None,
     ploidy: NDArray[np.int8] | None = None,
+    balance_applied: bool = False,
 ) -> ArtefactResult:
     """Apply the four frozen equations on a full contig and any sample subset.
 
@@ -267,6 +277,8 @@ def apply_artefacts(
     ploidy (int8[N, L] in {0, 1, 2}, or None -> diploid 2 everywhere): deletion-aware copy count of each cell so
     hemizygous (0/-, 1/-) and absent (-/-) cells never receive diploid heterozygote balance or spurious miss flags.
 
+    balance_applied: the site sampler already drew each emitter's balance before mixing.
+    The direct single-emitter counts interface can draw it here at the original depth.
     Inputs are never written; outputs are frozen. pi is explicitly supplied by
     the generating read model. Off state returns a frozen view of the original
     counts and absent masks without copying or constructing any artefact stream.
@@ -306,16 +318,8 @@ def apply_artefacts(
         is_het = (dosage[s] == 1) if ploidy is None else ((ploidy[s] == 2) & (dosage[s] == 1))
         is_hom_alt = (dosage[s] == 2) if ploidy is None else ((ploidy[s] > 0) & (dosage[s] == ploidy[s]))
         is_variant = (dosage[s] >= 1) if ploidy is None else ((ploidy[s] > 0) & (dosage[s] >= 1))
-        if model.balance_dispersion:
-            cells = is_het & (depth > 0)
-            concentration = (1 - model.balance_dispersion) / model.balance_dispersion
-            probability = rng.beta(
-                heterozygote_alt_probability * concentration,
-                (1 - heterozygote_alt_probability) * concentration,
-                int(cells.sum()),
-            )
-            alt = rng.binomial(depth[cells], probability)
-            result[s, cells, 1], result[s, cells, 0] = alt, depth[cells] - alt
+        if model.balance_dispersion and not balance_applied:
+            redraw_balance(result[s], depth, is_het, model.balance_dispersion, heterozygote_alt_probability, rng)
         # A context error reads the ALT base for a REF base with the site's rate, whatever the cell's genotype: REF
         # reads turn into ALT reads, the cell's depth and its other ALT reads (contamination, paralogues) stay.
         cells = shared.systematic_site & (result[s, :, 0] > 0)

@@ -174,21 +174,22 @@ def expand_level(
         by_block = prepared_field_digests(prepared)
         if len(by_block) == len(prepared):
             prepared_digests = by_block
-    identities = {
-        t.index: join_derivation(
-            t,
-            evidence.scoring,
-            evidence_identity=evidence.identity,
-            scoring_identity=evidence.scoring_identity,
-            objective=objective,
-            neutral=evidence.neutral if evidence.corrected else None,
-            code=code,
-            settings_identity=settings_id if t.settings is settings else None,
-            objective_digest=objective_digest,
-            prepared_digests=prepared_digests,
-        ).identity
-        for t in planned.tasks
-    }
+    with thread_team(default=cores):
+        identities = {
+            t.index: join_derivation(
+                t,
+                evidence.scoring,
+                evidence_identity=evidence.identity,
+                scoring_identity=evidence.scoring_identity,
+                objective=objective,
+                neutral=evidence.neutral if evidence.corrected else None,
+                code=code,
+                settings_identity=settings_id if t.settings is settings else None,
+                objective_digest=objective_digest,
+                prepared_digests=prepared_digests,
+            ).identity
+            for t in planned.tasks
+        }
     plan = [(a, b, identities.get(index)) for index, (a, b) in enumerate(planned.partition.ranges)]
     if records is not None and not records.has("plan"):
         records.save("plan", dict(schema=1, batches=plan))

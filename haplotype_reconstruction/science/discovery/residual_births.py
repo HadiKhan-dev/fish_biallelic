@@ -7,7 +7,7 @@ Must not: fit or score panels, read storage, the environment (the clique statist
 BlockDiagnostics option) or a clock, or log.
 Method: docs/methods/discovery.md, units di11 and di17-di19.
 Identity: global groups first, then the sorted partner routes, merged in source order; emission order as below;
-``max_cluster_hamming`` bounds group diameter; ``max_alternative_groups`` and size-class budgets bound admission.
+``max_cluster_hamming`` bounds group diameter before lifting. Alternative-group and size-class budgets bound admission.
 
 For a fitted complete panel, each sample's diplotype posterior over unordered row pairs (a softmax of summed
 log genotype likelihoods, uniform pair prior) gives each row an expected copy count. Every row with at least
@@ -15,8 +15,9 @@ log genotype likelihoods, uniform pair prior) gives each row an expected copy co
 ALT probability is P(GL | subtracted allele + residual allele), normalized over the residual allele. Residual
 strands are called at ``residual_call_probability`` and clustered by missing-aware Hamming distance, globally
 and within each (subtracted row, dominant partner) route. Groups include level-wise HDBSCAN clusters and an
-edge clique cover of noise, wider clusters and tied stragglers of multi-way merges; every group's diameter is
-at most ``max_cluster_hamming``. Each consensus pools responsibility-weighted log odds with one capped vote
+edge clique cover of noise, wider clusters and tied stragglers of multi-way merges. Above the landmark budget
+the distance bound applies to anchors. Lifted members can be farther apart. Each consensus pools
+responsibility-weighted log odds with one capped vote
 per sample. Emission requires distinct and effective sample support, sufficient call coverage and no duplicate
 of the panel or an earlier emission. Emission order is decreasing distinct-sample support, then the hardened
 0/1 row (> 1/2 is ALT, with the population ALT fraction deciding within the ``probability`` band), then source

@@ -355,9 +355,12 @@ def workflow_cut(
         # Likewise the observation pilot needs every analysed contig's evidence and pilot.
         if _key("observation") in selected:
             barrier |= set(graph.closure([_key("observation")]))
+        # Report collectors yield ephemeral results. Keep them with their run-level
+        # writers, checking only their durable inputs on contigs outside the cut.
         selected = {
             k for k in selected
-            if k.scope == "run" or k.scope in scatter_set or (k.stage == "evidence" and k.scope in requested_set) or k in barrier
+            if k.scope == "run" or k.scope in scatter_set or k.stage == "report"
+            or (k.stage == "evidence" and k.scope in requested_set) or k in barrier
         }
         # early relatedness and refits whose inputs are in the cut, to a fixed point: a contig's refit needs the run's
         # priors, which need every analysed contig's histogram (4.21 A7)

@@ -393,6 +393,13 @@ class TruthSidecar:
                 raise InputError("observation settings file digest differs from truth binding")
         self._entries = {entry["contig"]: entry for entry in self.document["contigs"]}
 
+    def decoded_bytes(self, contig: str) -> int:
+        """Budget the uncompressed NPY members without loading the truth arrays."""
+        from zipfile import ZipFile
+
+        with ZipFile(self.root / self._entries[contig]["file"]) as archive:
+            return sum(member.file_size for member in archive.infolist())
+
     def truth(self, contig: str) -> ContigTruth:
         """Verify bytes and axes before returning a frozen shared truth record."""
         if contig not in self._entries:

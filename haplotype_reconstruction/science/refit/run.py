@@ -666,14 +666,14 @@ def refit_chromosome(
                 )
                 del active_labels, active_masses, active_observed
         assert published is not None and inference is not None and yield_moved is not None
+        withheld = None
         if use_yield and component.bins.n_bins > 0:
             # M-B16 (4.45): founder-conditioned allelic dropout and copy-gain / paralog withholding on every called
             # cell, site-miss classes included (science.refit.yield_loss.withhold_artefact_alleles).
-            published_before = published
             lab0, lab1, site_bin, bin_masses = _artefact_carriers(component, panel)
             gain_sites = y_est.gain_sites if y_est.gain_sites is not None else np.zeros(0, dtype=np.int64)
             gain_rho = y_est.gain_rho if y_est.gain_rho is not None else np.ones((n_rows_p, 0), dtype=np.float64)
-            published, inference, _withheld = withhold_artefact_alleles(
+            published, inference, withheld = withhold_artefact_alleles(
                 published,
                 kept,
                 lab0,
@@ -693,11 +693,11 @@ def refit_chromosome(
                 int(config.min_supporters),
                 excluded_rows=yield_excluded,
             )
-            yield_moved |= published != published_before
             del lab0, lab1, site_bin, bin_masses
-        if np.any(yield_moved):
+        final_moved = yield_moved if withheld is None else yield_moved | withheld
+        if np.any(final_moved):
             refit_calls = np.array(refit_calls, dtype=np.int8, copy=True)
-            refit_calls[yield_moved] = published[yield_moved]
+            refit_calls[final_moved] = published[final_moved]
         inference = np.where(kept[None, :], published, -1).astype(np.int8)
         rows, columns = np.nonzero(refit_calls != panel.released)
         pm_at = primary_moved[rows, columns]
@@ -707,14 +707,19 @@ def refit_chromosome(
             np.where(pm_at, int(RefitMoveSource.PRIMARY_OVERRIDDEN_BY_YIELD), int(RefitMoveSource.YIELD_ONLY)),
             int(RefitMoveSource.PRIMARY),
         ).astype(np.uint8)
+        if withheld is not None:
+            move_source[withheld[rows, columns]] = int(RefitMoveSource.ARTEFACT_WITHHELD)
         move_gain = np.asarray(
             [
-                np.nan if is_y else primary_gains.get((r_m, c_m), 0.0)
-                for r_m, c_m, is_y in zip(rows.tolist(), columns.tolist(), ym_at.tolist(), strict=True)
+                np.nan if source != int(RefitMoveSource.PRIMARY) else primary_gains.get((r_m, c_m), 0.0)
+                for r_m, c_m, source in zip(rows.tolist(), columns.tolist(), move_source.tolist(), strict=True)
             ],
             dtype=np.float64,
         )
-        yield_reversed = int(np.count_nonzero(primary_moved & yield_moved & (refit_calls == panel.released)))
+        reversed_by_yield = primary_moved & yield_moved & (refit_calls == panel.released)
+        if withheld is not None:
+            reversed_by_yield &= ~withheld
+        yield_reversed = int(np.count_nonzero(reversed_by_yield))
         filled = panel.released[rows, columns] < 0
         released = refit_calls[rows, columns] >= 0
         index = cell_class[rows, columns].astype(np.int64)
@@ -734,6 +739,7 @@ def refit_chromosome(
                 yield_rho=yield_rho,
                 move_source=move_source,
                 yield_reversed_alleles=yield_reversed,
+                changed_inference_alleles=int(np.count_nonzero(inference != panel.inference)),
             )
         )
     del depth_cache
@@ -793,7 +799,10 @@ def summary(refit: FounderRefit) -> RefitSummary:
             primary_mask = (component.move_source == int(RefitMoveSource.PRIMARY)) & np.isfinite(component.gain_nats)
             if np.any(primary_mask):
                 primary_parts.append(component.gain_nats[primary_mask])
-            yield_changed += int(np.count_nonzero(component.move_source != int(RefitMoveSource.PRIMARY)))
+            yield_changed += int(np.count_nonzero(
+                (component.move_source == int(RefitMoveSource.YIELD_ONLY))
+                | (component.move_source == int(RefitMoveSource.PRIMARY_OVERRIDDEN_BY_YIELD))
+            ))
         else:
             finite_mask = np.isfinite(component.gain_nats)
             if np.any(finite_mask):
@@ -808,9 +817,7 @@ def summary(refit: FounderRefit) -> RefitSummary:
         changed_alleles=total_changed,
         ambiguous_alleles=sum(int(np.sum(c.released[c.changed_rows, c.changed_sites] < 0)) for c in refit.components),
         filled_alleles=sum(int(np.sum(c.filled)) for c in refit.components),
-        changed_inference_alleles=sum(
-            int(np.sum(c.inference[c.changed_rows, c.changed_sites] >= 0)) for c in refit.components
-        ),
+        changed_inference_alleles=sum(c.changed_inference_alleles for c in refit.components),
         changed_sites=sum(len(np.unique(c.changed_sites)) for c in refit.components),
         median_changed_gain_nats=float(np.median(primary_gains)) if len(primary_gains) else None,
         excluded_samples=tuple(refit.excluded_samples),

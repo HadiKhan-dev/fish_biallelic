@@ -81,10 +81,11 @@ def junction_candidates(model: JunctionInputs) -> list[tuple[int, int, int, int]
          the parent's and is never counted) between {a, b} on >= JUNCTION_LINKED_MIN_MEIOSES tracks of
          >= max(JUNCTION_LINKED_MIN_MEIOSES, junction_min_samples) distinct samples, whose count rejects independent
          crossovers: P(Bin(n_elig, theta_m) >= k_tracks) <= exp(JUNCTION_LINKED_LOG_P), n_elig the linked tracks
-         whose parent carries the pair {a, b} on either side of j.
+         for which either cross-flank parental switch can give {a, b}. A conservative upper tail if only one
+         direction qualifies, since each eligible slot is counted once at the full switch probability.
       3. Multi-founder structural breakpoint (co-broken labels, M-B13): on a non-protected edge whose linked meiosis
          switches reject independent crossovers, P(Bin(n_het, theta_m) >= k_edge) <= exp(JUNCTION_LINKED_LOG_P)
-         (n_het the linked tracks with a heterozygous parent on either side), every pair {a, b} of labels each touched
+         (n_het the linked tracks with any label-changing cross-flank switch possible), every pair {a, b} of labels each touched
          by >= JUNCTION_COBROKEN_MIN_SAMPLES distinct switching samples (free, not-a-copy or linked) at edge j.
     """
     X, V, par = model.X, model.V, model.par
@@ -133,7 +134,7 @@ def junction_candidates(model: JunctionInputs) -> list[tuple[int, int, int, int]
     linked_active = [
         key for key, tracks in linked_pair_tracks.items()
         if tracks >= JUNCTION_LINKED_MIN_MEIOSES
-        and len(linked_pair_samples[key] | free_pair.get(key, set())) >= linked_min
+        and len(linked_pair_samples[key]) >= linked_min
     ]
     cobroken = []
     for j, k_edge in edge_linked_tracks.items():
@@ -153,28 +154,29 @@ def junction_candidates(model: JunctionInputs) -> list[tuple[int, int, int, int]
             for n, k, p in slots:
                 if V[n, k, j - 1] < 2 and V[n, k, j] < 2:
                     p0_l, p1_l = int(X[p, 0, j - 1]), int(X[p, 1, j - 1])
-                    left_pair = (p0_l, p1_l) if p0_l <= p1_l else (p1_l, p0_l)
-                    if left_pair in elig:
-                        elig[left_pair] += 1
                     p0_r, p1_r = int(X[p, 0, j]), int(X[p, 1, j])
-                    right_pair = (p0_r, p1_r) if p0_r <= p1_r else (p1_r, p0_r)
-                    if right_pair != left_pair and right_pair in elig:
-                        elig[right_pair] += 1
+                    # Both possible source switches, independent of which (if either) was observed.
+                    cross01 = (p0_l, p1_r) if p0_l < p1_r else (p1_r, p0_l)
+                    cross10 = (p1_l, p0_r) if p1_l < p0_r else (p0_r, p1_l)
+                    if cross01 in elig:
+                        elig[cross01] += 1
+                    if cross10 != cross01 and cross10 in elig:
+                        elig[cross10] += 1
             theta_j = float(theta_m[j - 1])
             for a, b in pairs:
                 key = (j, a, b)
                 tracks = linked_pair_tracks[key]
                 n_elig = elig[(a, b)]
-                if _binom_upper_tail_logp(tracks, max(n_elig, tracks), theta_j) <= JUNCTION_LINKED_LOG_P:
+                if _binom_upper_tail_logp(tracks, n_elig, theta_j) <= JUNCTION_LINKED_LOG_P:
                     total = len(linked_pair_samples[key] | free_pair.get(key, set()))
                     nominated[key] = max(nominated.get(key, 0), total)
         for j, k_edge, hot in cobroken:
             n_het = 0
             for n, k, p in slots:
                 if V[n, k, j - 1] < 2 and V[n, k, j] < 2:
-                    if X[p, 0, j - 1] != X[p, 1, j - 1] or X[p, 0, j] != X[p, 1, j]:
+                    if X[p, 0, j - 1] != X[p, 1, j] or X[p, 1, j - 1] != X[p, 0, j]:
                         n_het += 1
-            if _binom_upper_tail_logp(k_edge, max(n_het, k_edge), float(theta_m[j - 1])) <= JUNCTION_LINKED_LOG_P:
+            if _binom_upper_tail_logp(k_edge, n_het, float(theta_m[j - 1])) <= JUNCTION_LINKED_LOG_P:
                 labels = all_label[j]
                 for i, a in enumerate(hot):
                     for b in hot[i + 1:]:

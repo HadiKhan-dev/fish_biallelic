@@ -640,12 +640,18 @@ def spaced_sites_kernel(sites, pos, reach_bp):
                     elif rn != ln:
                         pick_right = rn > ln
                     else:
+                        asymmetric = False
                         for ii in range((n + 1) // 2):
                             d_r = pos[n - 1] - pos[n - 1 - ii]
                             d_l = pos[ii] - pos[0]
                             if d_r != d_l:
                                 pick_right = d_r > d_l
+                                asymmetric = True
                                 break
+                        if not asymmetric:
+                            # Reflection exchanges the two admissible centres. Neither singleton
+                            # is invariant and taking both would violate the read-sharing spacing.
+                            break
                     out[out_n] = sites[last_t if pick_right else first_t]
                     out_n += 1
                     left_n += 1

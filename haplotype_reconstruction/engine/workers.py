@@ -21,6 +21,7 @@ import os
 import pickle
 import re
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -1162,7 +1163,9 @@ def _round_label(key: Any) -> int:
     return zlib.crc32(name.encode()) & 0x7FFFFFFF
 
 
-def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ...], threshold: int) -> None:
+def _graph_worker(
+    connection: Any, settings: Any, groups: tuple[PoolCounters, ...], threshold: int, prefix_directory: str
+) -> None:
     """Persistent forkserver child; failure is sent once, never respawned in a loop.
 
     Owned shared values are unlinked whenever this loop ends (multiprocessing children skip atexit); a worker
@@ -1174,6 +1177,9 @@ def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ..
     from .cooperation import Deferred, watch_coordinator
 
     watch_coordinator()  # Before bootstrap, unpacking, CPU admission or a scientific call can block.
+    from ..store.container import share_verified_prefixes
+
+    share_verified_prefixes(prefix_directory)
     _OWNER_CHANNEL = connection
     try:
         with bootstrap.signal_boundary(lambda: None):
@@ -2119,6 +2125,7 @@ class WorkerGroup:
         self.authority = LaneAuthority(self.context, cores, lanes, processes, chains)
         self.settings = bootstrap.worker_settings()
         self.threshold = recycle_threshold(processes, recycle_bytes)
+        self._prefixes = tempfile.TemporaryDirectory(prefix="hr-verified-")
         self.handles: list[_WorkerHandle] = []
         # Replaced workers whose announced exit is still in progress, with the monotonic deadline for it.
         self.retiring: list[tuple[_WorkerHandle, float]] = []
@@ -2151,7 +2158,7 @@ class WorkerGroup:
 
         parent, child = self.context.Pipe()
         process = self.context.Process(
-            target=_graph_worker, args=(child, self.settings, self.authority.groups, self.threshold)
+            target=_graph_worker, args=(child, self.settings, self.authority.groups, self.threshold, self._prefixes.name)
         )
         process.daemon = False
         try:
@@ -2458,6 +2465,7 @@ class WorkerGroup:
                 self._unlink_shared()
             finally:
                 self.transport.close()
+                self._prefixes.cleanup()
         if forced:
             _LOG.warning(
                 "%d worker(s) did not stop within %.0f s and were killed; the resource tracker reclaims "

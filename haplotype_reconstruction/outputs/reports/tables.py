@@ -422,7 +422,7 @@ REFIT_SUMMARY_COLUMNS = (
     changed_alleles: changed alleles (1).
     ambiguous_alleles: ambiguous alleles (1).
     filled_alleles: filled alleles (1).
-    changed_inference_alleles: changed inference alleles (1).
+    changed_inference_alleles: differences from the incoming inference panel, including changes to or from missing (count).
     changed_sites: changed sites (site).
     median_changed_gain_nats: median primary-refit likelihood gain over changed alleles with finite primary gain, empty when none exist (nats).
     excluded_samples: number of ordered samples in founder_refit/excluded_samples.csv (count).

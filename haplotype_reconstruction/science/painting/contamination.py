@@ -52,6 +52,8 @@ from numba import prange
 from ...core.concurrency import live_threads
 from ...core.errors import InvariantError
 from ...core.kernels import bounded_team, kernel
+from ...core.positions import insertion_indices
+from .grouping import integer_groups
 from ..shared.alleles import complement_calls
 from ..shared.observation import mix_likelihoods
 from .parameters import (
@@ -183,24 +185,17 @@ class SoftSites:
             and int(depth.min()) >= 0
             and (max_bin + 1) * span * span < (1 << 62)
         ):
-            cells, site = np.unique((bins * span + alt) * span + depth, return_inverse=True)
+            keys = (bins * span + alt) * span + depth
+            first, site = integer_groups(keys)
+            cells = keys[first]
             return (
                 cells // (span * span),
                 ((cells // span) % span).astype(np.float64),
                 (cells % span).astype(np.float64),
                 site.ravel(),
             )
-        keys = np.empty((len(bins), 3), dtype=np.int64)
-        keys[:, 0] = bins
-        keys[:, 1] = alt
-        keys[:, 2] = depth
-        uniq, site = np.unique(keys, axis=0, return_inverse=True)
-        return (
-            np.ascontiguousarray(uniq[:, 0], dtype=np.int64),
-            np.ascontiguousarray(uniq[:, 1], dtype=np.float64),
-            np.ascontiguousarray(uniq[:, 2], dtype=np.float64),
-            site.ravel(),
-        )
+        first, site = integer_groups(bins, alt, depth)
+        return bins[first], alt[first].astype(np.float64), depth[first].astype(np.float64), site
 
     @cached_property
     def _law(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
@@ -598,8 +593,18 @@ class PaintedLawIndex:
         pos = np.asarray(positions, dtype=np.int64)
         self.n_samples = len(painting.sample_ids)
         self.n_sites = len(pos)
-        entries: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
-        if self.n_sites > 0:
+        entries = []
+        # Map the complete ordered stream once. Contiguous tiles below look up only their own
+        # sites, even for a contig split into many disjoint components.
+        self._owner = np.full(self.n_sites, -1, dtype=np.int32)
+        self._slot = np.empty(self.n_sites, dtype=np.int64)
+        if self.n_sites > 0 and painting.components:
+            positions_by_component = [
+                np.asarray(c.states.positions, dtype=np.int64) for c in painting.components if c.bins.n_bins
+            ]
+            if positions_by_component:
+                all_columns = insertion_indices(pos, np.concatenate(positions_by_component))
+            cursor = 0
             for component in painting.components:
                 bins, states = component.bins, component.states
                 if bins.n_bins == 0:
@@ -611,7 +616,8 @@ class PaintedLawIndex:
                 site_positions = np.asarray(states.positions, dtype=np.int64)
                 if not len(site_positions):
                     continue
-                columns = np.searchsorted(pos, site_positions)
+                columns = all_columns[cursor:cursor + len(site_positions)]
+                cursor += len(site_positions)
                 hit = (columns < self.n_sites) & (pos[np.minimum(columns, self.n_sites - 1)] == site_positions)
                 hit_idx = np.flatnonzero(hit)
                 if not len(hit_idx):
@@ -636,12 +642,15 @@ class PaintedLawIndex:
                 # every state's allele per site: classes their call (-1 uncalled), BACKGROUND and unanchored -1
                 state_alleles = np.full((n_classes + 1, named_hit.shape[1]), -1, dtype=np.int8)
                 state_alleles[:n_classes] = named_hit
+                self._owner[hit_cols] = len(entries)
+                self._slot[hit_cols] = np.arange(len(hit_cols))
                 entries.append((
                     hit_cols,
                     np.ascontiguousarray(site_bin, dtype=np.int64),
                     state_alleles,
                     np.asarray(component.pair_states),
                     np.asarray(component.pair_masses),
+                    getattr(component, "eligible", None),
                 ))
         self._components = tuple(entries)
 
@@ -661,11 +670,14 @@ class PaintedLawIndex:
         if n_rows == 0 or width == 0 or not self._components:
             return result
         local_rows = np.arange(n_rows, dtype=np.int64)
-        for hit_cols, site_bin, state_alleles, pair_states, pair_masses in self._components:
-            k0 = 0 if c0 == 0 else int(np.searchsorted(hit_cols, c0, side="left"))
-            k1 = len(hit_cols) if c1 == self.n_sites else int(np.searchsorted(hit_cols, c1, side="left"))
-            if k1 <= k0:
-                continue
+        hits = np.flatnonzero(self._owner[c0:c1] >= 0) + c0
+        if not len(hits):
+            return result
+        owner = self._owner[hits]
+        cuts = np.r_[0, np.flatnonzero(owner[1:] != owner[:-1]) + 1, len(hits)]
+        for lo, hi in zip(cuts[:-1], cuts[1:], strict=True):
+            hit_cols, site_bin, state_alleles, pair_states, pair_masses, eligible = self._components[owner[lo]]
+            k0, k1 = int(self._slot[hits[lo]]), int(self._slot[hits[hi - 1]]) + 1
             loc_cols = np.require(
                 hit_cols[k0:k1] if c0 == 0 else (hit_cols[k0:k1] - c0), dtype=np.int64, requirements=("C", "W")
             )
@@ -676,7 +688,8 @@ class PaintedLawIndex:
                 bin_sel: slice | np.ndarray = slice(b_lo, b_hi)
                 loc_sb = np.require(sb_sub if b_lo == 0 else (sb_sub - b_lo), dtype=np.int64, requirements=("C", "W"))
             else:
-                bin_sel, inv = np.unique(sb_sub, return_inverse=True)
+                first, inv = integer_groups(sb_sub)
+                bin_sel = sb_sub[first]
                 loc_sb = np.require(inv, dtype=np.int64, requirements=("C", "W"))
             sa_sub = np.require(state_alleles[:, k0:k1], dtype=np.int8, requirements=("C", "W"))
             if isinstance(row_sel, slice) or isinstance(bin_sel, slice):
@@ -688,6 +701,10 @@ class PaintedLawIndex:
                 pm_sub = pair_masses[ix]
             ps = np.require(ps_sub, dtype=np.uint8, requirements=("C", "W"))
             pm = np.require(pm_sub, dtype=np.float32, requirements=("C", "W"))
+            if eligible is not None and not np.all(eligible[row_sel]):
+                # The stored posterior includes the prior-only rows. Leave their mass unnamed.
+                pm = pm.copy()
+                pm[~eligible[row_sel]] = 0.0
             with bounded_team(n_rows):
                 _genotype_law_kernel(sa_sub, loc_sb, ps, pm, local_rows, loc_cols, result)
         return result

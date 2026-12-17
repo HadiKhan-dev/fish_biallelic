@@ -62,13 +62,13 @@ Cost and scope: O(E bins + calls). These terms describe the unit’s work/storag
 <a id="rc06"></a>
 ## rc06 Reference-order junction detector (report only)
 
-Group touching/overlapping reported event intervals into loci and require support from enough distinct parents. Compute odd parity and decidability, retaining zero-odd parents. Compare mixture and paired-locus grid scores, with paired scores restricted to edges decidable at both loci and correction over all admitted locus pairs. Apply named report tie conventions to grid maxima, partners and nearest supplied breakpoints. Flag by the inclusive likelihood-ratio threshold; these junction diagnostics never mask or refit the map.
+Group touching/overlapping reported event intervals into loci and require support from enough distinct parents. Compute odd parity and decidability, retaining zero-odd parents. Compare mixture and paired-locus grid scores, with paired scores restricted to edges decidable at both loci and correction over all admitted locus pairs. Apply named report tie conventions to grid maxima, partners and nearest supplied breakpoints. Flag by the inclusive likelihood-ratio threshold. These diagnostics never mask or refit the map. If more than 512 mixed loci exceed the sparse comparison budget, retain the 512 highest mixing scores. Resolve a cutoff tie by locus order under the selected convention. Report each locus as full, capped, omitted or inactive. The multiplicity correction still includes every possible pair.
 
 Implementation: [science/recombination/junctions.py](../../haplotype_reconstruction/science/recombination/junctions.py).
 
 Parameters by name: `minimum_parents`, `hotspot_switch_probability`, `flag_log_likelihood_ratio`, `SWITCH_GRID_SPEC`, `DISCORDANCE_GRID_SPEC`. The fixed profile specifications give inclusive probability endpoints and point counts; flip symmetry bounds switching at 1/2, and the discordance floor allows isolated discordant meioses. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(loci^2 x E); O(loci^2 x parents x grid). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Index building and per-locus work cost O(loci × E) with fixed likelihood grids. Per-parent count buckets cover 0 through the number of transmissions. Pair scoring runs on sparse candidates or a bounded dense panel.
 
 <a id="rc07"></a>
 ## rc07 Recombination stage orchestration, record, identity, rerun and summary

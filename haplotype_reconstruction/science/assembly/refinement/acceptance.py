@@ -2221,6 +2221,7 @@ def _uncredited_switches_impl(
     lo_blk = np.int64(blocks)
     hi_blk = np.int64(0)
     uncoalesced_shared = 0.0
+    missing_witness = False
     width = np.int64(2)
     while len(affected):
         if max_width > 0 and width > max_width:
@@ -2389,6 +2390,8 @@ def _uncredited_switches_impl(
                     n_rem += 1
             elif at_horizon:
                 # Conservatively treat switch savings of samples still uncoalesced at the horizon as shared (ACT-12).
+                # Their missing events can also witness another sample's removed junction.
+                missing_witness = True
                 keep[i] = False
                 sv = switches_s[affected[i]]
                 if sv < 0.0:
@@ -2417,6 +2420,7 @@ def _uncredited_switches_impl(
         total_sites,
         mat_site,
         suf_perm,
+        missing_witness,
     )
     if iv_lo < site_lo:
         site_lo = iv_lo

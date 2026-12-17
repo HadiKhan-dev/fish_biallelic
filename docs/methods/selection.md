@@ -75,7 +75,7 @@ Cost and scope: O(N L K^2); O(N L K^2 (K + L)). These terms describe the unit’
 <a id="ls06"></a>
 ## ls06 Trajectory-best selection with frequency-only refit (context rounds)
 
-Track the earliest strictly best selection state along the fit trajectory. Adopt it only if it clears the endpoint’s decision tolerance. Refit frequencies with the panel fixed, stopping where one EM step would not rise by more than the tolerance, or at the update cap. The returned model objective and context selection objective remain separate.
+Track the earliest strictly best selection state from the start through `TRAJECTORY_SELECTION_CAP` (32) accepted panel changes. Frequency updates within that portion compete too. The final endpoint always competes. This limits cubic context matchings and can omit a later intermediate optimum. Adopt it only if it clears the endpoint’s decision tolerance. Refit frequencies with the panel fixed, stopping where one EM step would not rise by more than the tolerance, or at the update cap. The returned model objective and context selection objective remain separate.
 
 The two refits at a fixed panel, this one and the refit after a run of context snaps ([ls07](#ls07)), are accelerated by squared extrapolation (SQUAREM, Varadhan and Roland 2008, steplength S3): an extrapolated step is stabilised by one EM step and kept only when it is at least as good as the plain EM step. The fixed points are EM's; at low depth, where EM converges slowly, one cycle of three likelihood passes replaces many single steps.
 
@@ -88,7 +88,7 @@ Cost and scope: O(K^3). These terms describe the unit’s work/storage dimension
 <a id="ls07"></a>
 ## ls07 Context snaps (selection-aware one-bit steps after the GEM)
 
-Build exact one-bit gains, exclude flips that would collide rows, and examine matched context pairs in order. Stop if the largest bound does not clear the decision tolerance. Choose content within the top bound band, score the actual trial, and accept only the required selection improvement.
+Use at most the smaller of the update backstop and `SNAP_MAX_ITERATIONS` (32) outer snap steps. Batch trials share a further limit of `BATCH_SNAPS_MAX_CALLS` (32) selection evaluations. Build exact one-bit gains, exclude flips that would collide rows, and examine matched context pairs in order. Stop if the largest bound does not clear the decision tolerance. Choose content within the top bound band, score the actual trial, and accept only the required selection improvement.
 
 The proposals are first taken together, at most one per site (the largest bound; a site whose two largest bounds lie within the decision tolerance keeps its alleles). The edit-code parts of the bounds add (one matched pair's saving grows as its distance falls) but the likelihood parts do not, so the batch is kept only when its recomputed selection gain reaches the largest single bound; otherwise the half with the larger bounds is tried, down to two flips, and then the single step. The frequencies are refitted once a run of steps leaves no proposal (the bounds hold at any fixed frequencies), not after every flip, and the steps resume if the refit creates proposals.
 
@@ -143,7 +143,7 @@ Cost and scope: O(N L K^2 (K + L)). These terms describe the unit’s work/stora
 <a id="ls11"></a>
 ## ls11 Round winner, same-panel representative, climb stop and round backstop
 
-Check the count-dependent round backstop, rank trial objectives in tie classes, and apply count/content/trial-order secondary rules. Choose a stable same-panel proposal representative. Stop unless the winner improves the incumbent by the declared band; a class representative need not be its numerically highest member.
+Check the count-dependent round backstop, rank trial objectives in tie classes, and apply count/content/trial-order secondary rules. Choose a stable same-panel proposal representative from the winning class. A class spanning more than four quanta is value-first, so only exact maxima remain eligible for representation. Apply the same guard when choosing starts, outcomes and released alternatives. Stop unless the winner improves the incumbent by the declared band; a class representative need not be its numerically highest member.
 
 Implementation: [science/selection/search.py](../../haplotype_reconstruction/science/selection/search.py).
 

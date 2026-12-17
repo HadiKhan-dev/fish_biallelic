@@ -32,6 +32,7 @@ import numpy as np
 
 from ..core.errors import InputError
 from ..core.kernels import kernel
+from ..core.positions import insertion_indices
 
 # Long switches: both orientation runs around the change hold at least this many scored sites.
 from .parameters import LONG_SWITCH_MIN_RUN
@@ -245,6 +246,15 @@ def _sample_phase_chunk(
     return n_spans, n_released
 
 
+def _phase_cuts(boundaries, sites):
+    """Interior phase break positions. Released break lists are already ordered."""
+    cuts = np.asarray(boundaries, dtype=np.int64) + 1
+    cuts = cuts[(cuts > 0) & (cuts < sites)]
+    if np.any(cuts[1:] < cuts[:-1]):
+        cuts.sort()
+    return cuts
+
+
 def _fill_chunk_set_ids(
     components: np.ndarray,
     sorted_cuts: np.ndarray,
@@ -264,10 +274,7 @@ def _fill_chunk_set_ids(
     if m > 1:
         np.not_equal(comp[1:], comp[:-1], out=cut[1:])
     if len(sorted_cuts):
-        lo = int(np.searchsorted(sorted_cuts, left, side="left"))
-        hi = int(np.searchsorted(sorted_cuts, right, side="left"))
-        if lo < hi:
-            cut[sorted_cuts[lo:hi] - left] = True
+        cut[sorted_cuts - left] = True
     dest = out[:m]
     np.cumsum(cut, dtype=np.int64, out=dest)
     if offset:
@@ -432,8 +439,7 @@ def released_phase_counts(
         for sample in range(samples):
             source = int(order[sample])
             boundaries = () if phase_breaks is None else phase_breaks[source]
-            cuts = np.asarray(boundaries, dtype=np.int64) + 1
-            cuts = np.sort(cuts[(cuts > 0) & (cuts < sites)]) if len(cuts) else np.empty(0, dtype=np.int64)
+            cuts = _phase_cuts(boundaries, sites)
             _fill_chunk_set_ids(components, cuts, 0, sites, 0, set_ids_buf, cut_buf)
             if undetermined is None:
                 unknown = no_undetermined
@@ -487,8 +493,8 @@ def released_phase_counts(
     for sample in range(samples):
         source = int(order[sample])
         boundaries = () if phase_breaks is None else phase_breaks[source]
-        cuts = np.asarray(boundaries, dtype=np.int64) + 1
-        cuts = np.sort(cuts[(cuts > 0) & (cuts < sites)]) if len(cuts) else np.empty(0, dtype=np.int64)
+        cuts = _phase_cuts(boundaries, sites)
+        edges = insertion_indices(cuts, np.arange(0, sites, chunk_cap, dtype=np.int64))
         sample_merged = None
         del_cursor: list[int] | None = None
         if sorted_dels is not None:
@@ -503,10 +509,13 @@ def released_phase_counts(
         set_offset = 0
         sample_spans: list[np.ndarray] = []
         sample_released: list[np.ndarray] = []
-        for left in range(0, sites, chunk_cap):
+        for chunk, left in enumerate(range(0, sites, chunk_cap)):
             right = min(sites, left + chunk_cap)
             m = right - left
-            set_offset = _fill_chunk_set_ids(components, cuts, left, right, set_offset, set_ids_buf, cut_buf)
+            end_cut = int(edges[chunk + 1]) if chunk + 1 < len(edges) else len(cuts)
+            set_offset = _fill_chunk_set_ids(
+                components, cuts[edges[chunk]:end_cut], left, right, set_offset, set_ids_buf, cut_buf
+            )
             calls_buf[:m] = calls[source, left:right]
             if truth_cols is not None:
                 np.take(truth[sample], truth_cols[left:right], axis=0, out=truth_buf[:m])
@@ -552,8 +561,19 @@ def released_phase_counts(
 
 def n50(lengths) -> int:
     """The N50 of a set of lengths (the length at which the longest ones reach half the total); 0 if empty."""
-    values = np.sort(np.asarray(lengths, dtype=np.int64))[::-1]
-    if len(values) == 0 or values.sum() == 0:
+    values = np.array(lengths, dtype=np.int64, copy=True)
+    remaining = (int(values.sum()) + 1) // 2
+    if not remaining:
         return 0
-    cumulative = np.cumsum(values)
-    return int(values[int(np.searchsorted(cumulative, cumulative[-1] / 2.0))])
+    # Select by span weight. The two halves need only be separated by rank, and
+    # each step discards half the entries regardless of their lengths or ties.
+    while len(values) > 1:
+        mid = len(values) // 2
+        values.partition(mid)
+        long_sum = int(values[mid:].sum())
+        if long_sum >= remaining:
+            values = values[mid:]
+        else:
+            remaining -= long_sum
+            values = values[:mid]
+    return int(values[0])

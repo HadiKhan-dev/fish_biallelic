@@ -483,6 +483,12 @@ def test_act_05_step2_guard_fix_cap_symmetry_and_post_gallop_reentry_bound(monke
     assert len(res_trap.decisions) == expected_rounds
     assert any(ev.key == "gallop_reentry_cap" and ev.values[0] == float(DELETION_GALLOP_MAX_REENTRIES) for ev in events)
 
+    assert any(
+        d["cause"] == "gallop_reentry_cap" and d["scope"]["target"] == len(res_trap.rows) - 1
+        for d in res_trap.count_unverified
+    )
+    assert not any(d["cause"] == "gallop_reentry_cap" for d in res_sym.count_unverified)
+
     # (c) Re-entry into gallop after 2 step-1 drops succeeds and repeats exact.k* when another step>=2 lands.
     X20 = np.array([(i, i) for i in range(20)], dtype=np.int64)
     eng_re = _StubEngine(mono_score, samples=samples, blocks=2, rows_per_block=k0, screen_cap=2, gallop_start=2)

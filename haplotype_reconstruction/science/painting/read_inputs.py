@@ -223,8 +223,8 @@ class ReadEmissionBuilder:
     continuity, the decode and the reference painting): the same arrays, so the read matrices are identical whether a
     build hits or computes them. Inserts that do not fit evict the least recently used entries of OTHER site spans (an
     earlier component's); within one span the batches that fit stay (the builds sweep the batches in order, which
-    would make plain least-recently-used eviction discard every batch before its reuse). The most recent batch's parts
-    are also kept outside the budget, for its deferred confidence matrices. Nothing that depends on the observed
+    would make plain least-recently-used eviction discard every batch before its reuse). The component memory
+    reservation can reduce admission below the contig cache limit. Nothing that depends on the observed
     flags or the tempering weights is cached: the read matrices are built at every call.
 
     A sample BYPASSES the read state (identity read state: one class, unit matrices, so its chain is the emission
@@ -244,9 +244,9 @@ class ReadEmissionBuilder:
     arrival it carries no mass, but its ratios on contaminated reads would still dominate the unreachable classes'
     backward messages and underflow the own classes (long reads, sim_final2 chr13).
 
-    The foreign class has one entry whatever the number of founders: a foreign read is unlabelled, its allele at a
-    site follows the cohort frequency (the BACKGROUND allele row), and it persists until its read leaves the covering
-    pool (the library's survival). It is the last class of the read chain (read_operator.foreign_chain)."""
+    The foreign class has one entry whatever the number of founders. A fixed-recipient-pair sweep over
+    founder and BACKGROUND donors supplies the conditional foreign factor. Only occupancy persists across
+    recipient switches (read_operator.coherent_bin_matrices)."""
 
     def __init__(self, base, counts, positions, survival: reads.ReadSurvival, error_rate, covering, cohort, minor,
                  parameters: ReadStateParameters, confidence_correlation=None, library=None, survivals=None, *,
@@ -291,7 +291,7 @@ class ReadEmissionBuilder:
         self._part_seq = 0
         self._site_entries: dict[str, OrderedDict[tuple[str, str], int]] = {}
         self._site_heap: list[tuple[int, str]] = []
-        self._last = None                       # (key, parts) of the latest computed batch
+        self.table_cache_bytes = READ_TABLE_CACHE_BYTES
         self._last_build_at = None              # bounded single-entry cache for repeated build_at bin slices
         self._deep: OrderedDict[tuple[str, int, int], np.ndarray] = OrderedDict()  # (rows_digest, first, last) -> bool[n]
         self._deep_bytes = 0
@@ -429,7 +429,7 @@ class ReadEmissionBuilder:
 
     def __call__(self, likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts,
                  bin_stops, config, *, robustness_epsilon, site_correlation, parts=None, columns=None,
-                 window_index=None):
+                 window_index=None, path_only=False):
         # ``columns``: a resident copy's contig columns (emissions.contig_columns): ``sites`` then index the copy (the
         # GL gather), and the contig-wide counts, positions and cohort are read at contig_columns(sites, columns)
         w_idx = (
@@ -460,15 +460,21 @@ class ReadEmissionBuilder:
         raw_arr = np.asarray(raw_untemp)
         raw = raw_arr / de_cur[:, None, :] if raw_arr.size else raw_untemp
 
+        # Label-continuity decisions only decode the path strength. Avoid the additional
+        # matrix sweep for a confidence or label-error posterior that will never be read.
         conf_weight = conf_ratio = None
-        if self.confidence_correlation is not None and float(self.confidence_correlation) != float(site_correlation):
+        if not path_only and self.confidence_correlation is not None and (
+            float(self.confidence_correlation) != float(site_correlation)
+        ):
             de_conf = read_design_effect(
                 pos, informative, bin_starts, bin_stops, w_idx, self.confidence_correlation, carry_bp,
             )
             conf_weight = np.ascontiguousarray(1.0 / de_conf, dtype=np.float64)
             conf_ratio = np.ascontiguousarray(de_cur / de_conf, dtype=np.float64)
         label_weight = label_ratio = None
-        if self.label_correlation is not None and float(self.label_correlation) != float(site_correlation) and (
+        if not path_only and self.label_correlation is not None and (
+            float(self.label_correlation) != float(site_correlation)
+        ) and (
             self.confidence_correlation is None or float(self.label_correlation) != float(self.confidence_correlation)
         ):
             de_label = read_design_effect(
@@ -1057,9 +1063,6 @@ class ReadEmissionBuilder:
             self._touch_site_entry(key)
             self._statistics["hits"] += 1
             return hit
-        if self._last is not None and self._last[0] == key:
-            self._statistics["hits"] += 1
-            return self._last[1]
         self._statistics["misses"] += 1
         composed, posterior, posterior_kept, covering_depth, local_sites, tables, ref, alt = self._depth_chain(
             rows, sites, survival)
@@ -1072,7 +1075,6 @@ class ReadEmissionBuilder:
             for offset in range(1, posterior_kept.shape[2]):
                 cond_loss += posterior_kept[:, :, offset].T * (float(offset) / (dp_k + float(offset)))
         parts = composed, laws, class_lik, cond_loss
-        self._last = (key, parts)
         self._store(key, parts)
         return parts
 
@@ -1091,7 +1093,7 @@ class ReadEmissionBuilder:
         covering = self.covering[rows]
         nmax = reads.table_depth(depth, self.minor, parameters)
         tables = reads.build_tables(gaps, survival, covering, nmax, self.minor, parameters, cache=self._tables,
-                                    cache_bytes=READ_TABLE_CACHE_BYTES, map_work=self.map_work or threaded_each)
+                                    cache_bytes=self.table_cache_bytes, map_work=self.map_work or threaded_each)
         local_sites = np.ascontiguousarray(sites - first)
         if adaptive:
             posterior, operators, covering_depth = reads.adaptive_offset_operators(

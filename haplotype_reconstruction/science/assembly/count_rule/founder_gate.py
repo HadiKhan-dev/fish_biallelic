@@ -66,6 +66,7 @@ Method: docs/methods/assembly.md#aj37.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import threading
 from collections import OrderedDict
@@ -2606,23 +2607,80 @@ _bind_wrapper(_z_seq_prescreen_kernel, _z_seq_prescreen_impl)
 # ---------------------------------------------------------------- Python drivers & 4-way canonicalization
 
 
-def _canonical_coded_order(mat: np.ndarray) -> np.ndarray:
-    """int64[R] permutation invariant under 0/1 REF/ALT swap, founder permutation, chromosome mirror, and
-    arbitrary negative latent-ID relabelling (A14-B02 + A14-B09).
+def _copy_roles(mat, alternative):
+    """Resolve equal call patterns without treating the number of an unknown allele as evidence.
+
+    A private unknown has no other occurrence, so two copies differing only in private labels
+    can be exchanged. A shared unknown names a relationship to another row. In that case use
+    the sharing mask, the partner's calls and its panel role as orientation-specific tie keys.
+    Only compare all partners for rows colliding on called content and missingness.
+    """
+    equal = {}
+    for i, row in enumerate(mat):
+        equal.setdefault(np.maximum(row, -1).astype(np.int8).tobytes(), []).append(i)
+    groups = []
+    ambiguous = []
+    for group in equal.values():
+        if len(group) > 1:
+            if all(np.array_equal(mat[i], mat[group[0]]) for i in group[1:]):
+                groups.append(group)
+            else:
+                ambiguous.extend(group)
+    if not ambiguous:
+        return groups, None
+
+    def digest(row):
+        return hashlib.blake2b(row.tobytes(), digest_size=32).digest()
+
+    # Keep O(K²) digests instead of an O(K² L) set of partner masks.
+    partners = []
+    for side, panel in enumerate((mat,) if alternative is None else (mat, alternative)):
+        for i, row in enumerate(panel):
+            norm = np.maximum(row, -1).astype(np.int8)
+            flip = np.where(norm < 0, -1, 1 - norm).astype(np.int8)
+            calls = tuple(digest(x) for x in (norm, norm[::-1], flip, flip[::-1]))
+            partners.append((side, i, row, calls))
+    roles = [((),) * 4] * len(mat)
+    same = {}
+    for i in ambiguous:
+        row = mat[i]
+        unknown = row < 0
+        private = unknown.copy()
+        links = [[] for _ in range(4)]
+        for side, j, partner, calls in partners:
+            if side == 0 and i == j:
+                continue
+            shared = unknown & (row == partner)
+            if np.any(shared):
+                private[shared] = False
+                masks = digest(shared), digest(shared[::-1])
+                for frame, items in enumerate(links):
+                    items.append((side, calls[frame], masks[frame % 2]))
+        roles[i] = tuple(tuple(sorted(items)) for items in links)
+        name = row.copy()
+        name[private] = -1  # coded_leaf uses -2-owner for shared and private IDs.
+        same.setdefault(name.tobytes(), []).append(i)
+    groups.extend(group for group in same.values() if len(group) > 1)
+    return groups, roles
+
+
+def _canonical_coded_orders(mat: np.ndarray, roles=None) -> tuple[np.ndarray, ...]:
+    """Canonical orders under global complementation, chromosome reversal and row permutation.
 
     For each row ``r``, forms the Klein 4-group orbit of ``(norm, cls_size)`` under allele complement (``0 <-> 1``,
     all negatives collapsed to ``-1``) and chromosome reversal, where ``cls_size[r, f]`` is the number of rows in
     ``mat`` sharing negative code ``mat[r, f]`` (0 on called sites). Sorting the 4-tuple orbit yields a strictly
-    4-way invariant row key.
+    invariant primary key. Two different rows can have the same orbit. Break such ties using
+    one orientation of the *entire panel*, keeping every distinct order at the minimum.
     """
     arr = _writable_contiguous(mat, np.int16)
     n_rows = arr.shape[0]
     if n_rows <= 1:
-        return np.arange(n_rows, dtype=np.int64)
+        return (np.arange(n_rows, dtype=np.int64),)
     cls_size, has_neg = _neg_class_sizes_kernel(arr)
     norm = np.where(arr < 0, -1, arr).astype(np.int8)
     flipped = np.where(norm >= 0, 1 - norm, -1).astype(np.int8)
-    keys = []
+    frames = []
     if has_neg:
         for r in range(n_rows):
             nf = norm[r].tobytes()
@@ -2631,15 +2689,37 @@ def _canonical_coded_order(mat: np.ndarray) -> np.ndarray:
             fr = flipped[r, ::-1].tobytes()
             sf = cls_size[r].astype("<i2", copy=False).tobytes()
             sr = cls_size[r, ::-1].astype("<i2", copy=False).tobytes()
-            keys.append(tuple(sorted(((nf, sf), (nr, sr), (ff, sf), (fr, sr)))))
+            frames.append(((nf, sf), (nr, sr), (ff, sf), (fr, sr)))
     else:
         for r in range(n_rows):
             nf = norm[r].tobytes()
             nr = norm[r, ::-1].tobytes()
             ff = flipped[r].tobytes()
             fr = flipped[r, ::-1].tobytes()
-            keys.append(tuple(sorted((nf, nr, ff, fr))))
-    return np.asarray(sorted(range(n_rows), key=keys.__getitem__), dtype=np.int64)
+            frames.append((nf, nr, ff, fr))
+    keys = [tuple(sorted(variants)) for variants in frames]
+    ranked = sorted(range(n_rows), key=keys.__getitem__)
+    if not any(keys[i] == keys[j] for i, j in zip(ranked, ranked[1:], strict=False)):
+        return (np.asarray(ranked, np.int64),)
+    best = None
+    orders = []
+    for orientation in range(4):
+        content = [row[orientation] for row in frames]
+        if roles is not None:
+            content = [(entry, roles[i][orientation]) for i, entry in enumerate(content)]
+        order = sorted(ranked, key=lambda i: (keys[i], content[i]))
+        panel = tuple(content[i] for i in order)
+        if best is None or panel < best:
+            best = panel
+            orders = [order]
+        elif panel == best and order not in orders:
+            orders.append(order)
+    return tuple(np.asarray(order, np.int64) for order in orders)
+
+
+def _canonical_coded_order(mat: np.ndarray) -> np.ndarray:
+    """One representative order, e.g. for constructing a reference traceback."""
+    return _canonical_coded_orders(mat)[0]
 
 
 def _writable_contiguous(arr, dtype) -> np.ndarray:
@@ -2733,6 +2813,52 @@ class _BoundedLRU(OrderedDict):
 def mosaic_evidence_components(
     evidence, columns, kept, partial, hazards, coded, tested, alternative, exclude, floor, workers, *, pi_cache=None
 ):
+    """Use a single panel orientation, averaging residuals over exact orientation symmetries."""
+    _check_max_rows(len(coded), "panel rows")
+    _check_max_rows(len(alternative), "alternative rows")
+    groups, roles = _copy_roles(coded, None if exclude else alternative)
+    # Sharing with an explicit alternative can now determine the order of
+    # otherwise tied rows. The panel-only traceback cache cannot encode it.
+    if roles is not None:
+        pi_cache = None
+    cached = None if pi_cache is None else pi_cache.get("entry")
+    if cached is not None and cached.get("coded_order") is not None:
+        orders = (cached["coded_order"],)
+    else:
+        orders = _canonical_coded_orders(coded, roles)
+    alt_orders = (None,) if exclude else _canonical_coded_orders(alternative, _copy_roles(alternative, coded)[1])
+    # A diploid tie between identical copies can allocate all carriers to the first.
+    # Evaluate the complete copy class even on a single-row query, then share its
+    # evidence equally. A subset query must agree with a cached panel-wide pass.
+    query = np.arange(len(coded), dtype=np.int64) if groups and len(tested) else tested
+    # A cached traceback belongs to just one order. Distinct orders are rare
+    # (e.g. an isolated complementary pair), at most four per panel, and run
+    # sequentially so they share the usual per-call memory allowance.
+    share = pi_cache if len(orders) == 1 else None
+    results = [
+        _mosaic_in_order(
+            evidence, columns, kept, partial, hazards, coded, query, alternative,
+            exclude, floor, workers, order, alt_order, pi_cache=share,
+        )
+        for order in orders for alt_order in alt_orders
+    ]
+    if len(results) == 1:
+        g, sw = results[0]
+    else:
+        g = np.mean([pair[0] for pair in results], axis=0)
+        sw = np.mean([pair[1] for pair in results], axis=0)
+    if query is not tested:
+        for group in groups:
+            g[group] = np.mean(g[group])
+            sw[group] = np.mean(sw[group])
+        return g[tested], sw[tested]
+    return g, sw
+
+
+def _mosaic_in_order(
+    evidence, columns, kept, partial, hazards, coded, tested, alternative, exclude, floor, workers,
+    coded_order, alt_order, *, pi_cache=None,
+):
     """(G_free, sw1) each float64 (T,): canonically orders rows under the 4-way invariant key
     (REF/ALT swap, permutation, mirror, negative-ID relabelling), remaps latent IDs canonically, executes the
     split compiled kernels (``_pi_plus_viterbi_kernel``, ``_accum_strip_kernel``, ``_finalize_site_max_kernel``,
@@ -2764,12 +2890,7 @@ def mosaic_evidence_components(
         return out_g, out_sw
 
     cached_entry = None if pi_cache is None else pi_cache.get("entry")
-    coded_order = None
     if rows > 1:
-        if cached_entry is not None and cached_entry.get("coded_order") is not None:
-            coded_order = cached_entry["coded_order"]
-        else:
-            coded_order = _canonical_coded_order(coded_arr)
         inv_coded = np.empty(rows, dtype=np.int64)
         inv_coded[coded_order] = np.arange(rows, dtype=np.int64)
         coded_canon = np.ascontiguousarray(coded_arr[coded_order], dtype=np.int16).copy()
@@ -2777,7 +2898,6 @@ def mosaic_evidence_components(
         if excl:
             alt_canon = coded_canon
         else:
-            alt_order = _canonical_coded_order(alt_arr)
             alt_canon = np.ascontiguousarray(alt_arr[alt_order], dtype=np.int16).copy()
     else:
         coded_canon = coded_arr.copy()
@@ -2785,7 +2905,6 @@ def mosaic_evidence_components(
         if excl:
             alt_canon = coded_canon
         else:
-            alt_order = _canonical_coded_order(alt_arr)
             alt_canon = np.ascontiguousarray(alt_arr[alt_order], dtype=np.int16).copy()
 
     site_lat_start, site_lat_count, total_lat_slots, has_alt_unk = _canonicalize_latents_kernel(

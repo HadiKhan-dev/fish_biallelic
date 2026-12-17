@@ -13,6 +13,7 @@ import numpy as np
 
 from ...contracts.recombination import RecombinationMap
 from ...core.kernels import kernel, overload_table
+from ...core.positions import coordinate_order, insertion_indices
 
 _OVERLOADS = overload_table(
     {
@@ -24,9 +25,8 @@ _OVERLOADS = overload_table(
         ),
         "add_interval": "f64[1]:?, f64[1], f64*3",
         "_posterior_intervals": "f64[1]:ro, b[1]:ro, f64[1]:ro*2, f64, b, f64[1]:ro*3",
-        "_aggregate_crossovers": "f64[1]:ro, f64[2]:ro, b, f64[1]:ro*2",
-        "_aggregate_spans": "f64[1]:ro, f64[2]:ro",
-        "_aggregate_union": "f64[1]:ro, f64[2]:ro",
+        "_aggregate_crossovers": "f64[1]:ro, f64[2]:ro, i64[1]:ro, f64[1]:ro*3",
+        "_aggregate_spans": "f64[1]:ro, f64[2]:ro, i64[1]:ro",
     }
 )
 
@@ -41,6 +41,24 @@ def _ro(array, dtype):
 _EMPTY_F1 = _ro(np.zeros(0, dtype=np.float64), np.float64)
 
 
+def _unique_coordinates(values):
+    ordered = values[coordinate_order(values)]
+    return ordered[np.r_[True, ordered[1:] != ordered[:-1]]]
+
+
+def _project(axis, queries, values=None):
+    """Upper insertion ranks, or piecewise-linear coordinates with the same clamped tails as interp."""
+    q = np.asarray(queries, dtype=np.float64)
+    ranks = insertion_indices(axis, q, right=True)
+    if values is None:
+        return ranks
+    left = np.maximum(0, ranks - 1)
+    right = np.minimum(ranks, len(axis) - 1)
+    delta = axis[right] - axis[left]
+    slope = np.divide(values[right] - values[left], delta, out=np.zeros_like(q), where=delta > 0)
+    return values[left] + slope * (q - axis[left])
+
+
 def map_bins(positions, components, bin_bp):
     """Map bin edges (bp, float64): equal-width bins spanning [lo, hi] (reversal-symmetric), split at component edges."""
     if len(positions) == 0:
@@ -51,7 +69,7 @@ def map_bins(positions, components, bin_bp):
     n_bins = max(1, int(math.ceil((hi - lo) / float(bin_bp))))
     bins = np.linspace(lo, hi, n_bins + 1, dtype=np.float64)
     changes = np.flatnonzero(components[1:] != components[:-1])
-    return np.unique(np.r_[bins, positions[changes], positions[changes + 1]])
+    return _unique_coordinates(np.r_[bins, positions[changes], positions[changes + 1]])
 
 
 def genetic_knots(positions, chromosome_map):
@@ -62,7 +80,7 @@ def genetic_knots(positions, chromosome_map):
     """
     if not chromosome_map.has_map or len(positions) == 0:
         return None, None
-    knots = np.unique(np.r_[positions[0], chromosome_map.positions_bp, positions[-1]])
+    knots = _unique_coordinates(np.r_[positions[0], chromosome_map.positions_bp, positions[-1]])
     return knots, chromosome_map.cumulative_morgans(knots)
 
 
@@ -174,55 +192,58 @@ def posterior_intervals(
 
 
 @kernel(overloads=_OVERLOADS["_aggregate_crossovers"], cache=True, nogil=True)
-def _aggregate_crossovers(bins, crossovers, has_knots, knots, knot_genetic):
-    """Batch-bin all called crossovers into map bins, handling zero-width intervals cleanly."""
-    counts = np.zeros(len(bins) - 1, dtype=np.float64)
+def _aggregate_crossovers(bins, crossovers, ranks, map_bins_m, map_left_m, map_right_m):
+    """The aggregate input order is retained. Each endpoint and map edge was projected just once."""
+    n = len(bins) - 1
+    counts = np.zeros(n, dtype=np.float64)
+    has_map = len(map_bins_m) > 0
     for row in range(crossovers.shape[0]):
         left = crossovers[row, 0]
         right = crossovers[row, 1]
+        idx = max(0, ranks[row] - 1)
         if right <= left:
-            _add_point(bins, counts, left, 1.0)
-        elif not has_knots:
-            add_interval(bins, counts, left, right, 1.0 / (right - left))
-        else:
-            mass = np.interp(right, knots, knot_genetic) - np.interp(left, knots, knot_genetic)
-            if mass > 0.0:
-                add_genetic_interval(bins, counts, left, right, 1.0 / mass, knots, knot_genetic)
-            else:
-                add_interval(bins, counts, left, right, 1.0 / (right - left))
+            if n and bins[0] <= left <= bins[n]:
+                if idx >= n:
+                    counts[n - 1] += 1.0
+                elif idx > 0 and bins[idx] == left:
+                    counts[idx - 1] += 0.5
+                    counts[idx] += 0.5
+                else:
+                    counts[idx] += 1.0
+            continue
+        length = map_right_m[row] - map_left_m[row] if has_map else 0.0
+        while idx < n and bins[idx] < right:
+            a = max(left, bins[idx])
+            b = min(right, bins[idx + 1])
+            if b > a:
+                if length > 0.0:
+                    ml = map_left_m[row] if a == left else map_bins_m[idx]
+                    mr = map_right_m[row] if b == right else map_bins_m[idx + 1]
+                    counts[idx] += (mr - ml) / length
+                else:
+                    counts[idx] += (b - a) / (right - left)
+            idx += 1
     return counts
 
 
 @kernel(overloads=_OVERLOADS["_aggregate_spans"], cache=True, nogil=True)
-def _aggregate_spans(bins, spans):
-    """Batch-accumulate callable-span exposure across map bins."""
+def _aggregate_spans(bins, spans, ranks):
+    """Exposure and union coverage in one sweep of spans ordered by start coordinate."""
     totals = np.zeros(len(bins) - 1, dtype=np.float64)
+    covered = np.zeros_like(totals)
+    reached = -np.inf
     for row in range(spans.shape[0]):
-        add_interval(bins, totals, spans[row, 0], spans[row, 1], 1.0)
-    return totals
-
-
-@kernel(overloads=_OVERLOADS["_aggregate_union"], cache=True, nogil=True)
-def _aggregate_union(bins, sorted_spans):
-    """Merge lexicographically sorted spans and accumulate union covered bp per map bin."""
-    covered = np.zeros(len(bins) - 1, dtype=np.float64)
-    n = sorted_spans.shape[0]
-    if n == 0:
-        return covered
-    cur_left = sorted_spans[0, 0]
-    cur_right = sorted_spans[0, 1]
-    for row in range(1, n):
-        left = sorted_spans[row, 0]
-        right = sorted_spans[row, 1]
-        if left <= cur_right:
-            if right > cur_right:
-                cur_right = right
-        else:
-            add_interval(bins, covered, cur_left, cur_right, 1.0)
-            cur_left = left
-            cur_right = right
-    add_interval(bins, covered, cur_left, cur_right, 1.0)
-    return covered
+        left, right = spans[row, 0], spans[row, 1]
+        idx = max(0, ranks[row] - 1)
+        while idx < len(totals) and bins[idx] < right:
+            a = max(left, bins[idx])
+            b = min(right, bins[idx + 1])
+            if b > a:
+                totals[idx] += b - a
+                covered[idx] += max(0.0, b - max(a, reached))
+            idx += 1
+        reached = max(reached, right)
+    return totals, covered
 
 
 def aggregate_map(bins, crossovers, callable_spans, expected, exposure, knots, knot_genetic):
@@ -241,20 +262,20 @@ def aggregate_map(bins, crossovers, callable_spans, expected, exposure, knots, k
     sp_arr = np.ascontiguousarray(callable_spans, dtype=np.float64)
     if sp_arr.ndim == 1:
         sp_arr = sp_arr.reshape(0, 3)
-    if knots is None:
-        counts = _aggregate_crossovers(bins_ro, _ro(co_arr, np.float64), False, _EMPTY_F1, _EMPTY_F1)
-    else:
-        counts = _aggregate_crossovers(
-            bins_ro, _ro(co_arr, np.float64), True, _ro(knots, np.float64), _ro(knot_genetic, np.float64)
-        )
-    called_exposure = _aggregate_spans(bins_ro, _ro(sp_arr, np.float64))
+    ranks = _ro(_project(bins_arr, co_arr[:, 0]), np.int64)
+    m_bins = m_left = m_right = _EMPTY_F1
+    if knots is not None:
+        knots = np.asarray(knots, dtype=np.float64)
+        knot_genetic = np.asarray(knot_genetic, dtype=np.float64)
+        m_bins = _ro(_project(knots, bins_arr, knot_genetic), np.float64)
+        m_left = _ro(_project(knots, co_arr[:, 0], knot_genetic), np.float64)
+        m_right = _ro(_project(knots, co_arr[:, 1], knot_genetic), np.float64)
+    counts = _aggregate_crossovers(bins_ro, _ro(co_arr, np.float64), ranks, m_bins, m_left, m_right)
+    sorted_spans = _ro(sp_arr[coordinate_order(sp_arr[:, 0])], np.float64)
+    ranks = _ro(_project(bins_arr, sorted_spans[:, 0]), np.int64)
+    called_exposure, covered = _aggregate_spans(bins_ro, sorted_spans, ranks)
     expected_total = expected.sum(axis=0)
     exposure_total = exposure.sum(axis=0)
-    if len(sp_arr):
-        order = np.lexsort((sp_arr[:, 1], sp_arr[:, 0]))
-        covered = _aggregate_union(bins_ro, _ro(sp_arr[order], np.float64))
-    else:
-        covered = np.zeros_like(exposure_total)
     rate = np.divide(expected_total * 1e8, exposure_total, out=np.full_like(counts, np.nan), where=exposure_total > 0)
     distance = rate * covered / 1e6
     return RecombinationMap(

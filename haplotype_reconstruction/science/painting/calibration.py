@@ -6,9 +6,11 @@ copying model's own site likelihood.
 """
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 from math import fsum
 import numpy as np
 from ...contracts.observations import gather_observed
+from ...core.positions import insertion_indices
 from ..shared.cohort import gather_laws
 from ..shared.observation import _column_indices, background_likelihoods, misread_matrix
 from . import emissions, fidelity
@@ -51,6 +53,14 @@ class HiddenObserved:
     def shape(self):
         return self.source.shape
 
+    @cached_property
+    def _mask(self):
+        # Index only the component's hidden span, never the whole contig per fold/component.
+        first = int(self.hidden[0])
+        mask = np.zeros(int(self.hidden[-1]) - first + 1, dtype=np.bool_)
+        mask[self.hidden - first] = True
+        return mask
+
     def gather(self, samples, columns):
         flags = gather_observed(self.source, columns, samples).copy()
         if self.hidden.dtype == np.bool_:
@@ -61,9 +71,9 @@ class HiddenObserved:
         cols = _column_indices(columns, self.source.shape[1])
         if cols.size == 0:
             return flags
-        pos = np.searchsorted(self.hidden, cols, side="left")
-        hit = pos < self.hidden.size
-        hit[hit] = self.hidden[pos[hit]] == cols[hit]
+        pos = cols - int(self.hidden[0])
+        hit = (pos >= 0) & (pos < len(self._mask))
+        hit[hit] = self._mask[pos[hit]]
         if np.any(hit):
             flags[:, hit] = False
         return flags
@@ -212,7 +222,7 @@ def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emissi
         parts = [blk for k, blk in enumerate(fold_blocks) if (k % folds) == fold]
         if parts:
             hidden_sites = np.concatenate([np.arange(low, high, dtype=np.int64) for low, high in parts])
-            site_bin = np.searchsorted(bins.stops, hidden_sites, side="right").astype(np.int64)
+            site_bin = insertion_indices(bins.stops, hidden_sites, right=True)
         else:
             hidden_sites = np.zeros(0, dtype=np.int64)
             site_bin = np.zeros(0, dtype=np.int64)

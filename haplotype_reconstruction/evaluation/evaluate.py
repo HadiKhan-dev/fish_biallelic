@@ -35,6 +35,7 @@ from ..contracts.pedigree import ParentEdges, PedigreeCalls, SecondParentSet
 from ..contracts.recombination import Recombination
 from ..core.errors import InputError
 from ..core.files import atomic_path
+from ..core.positions import insertion_indices
 from ..results.panels import EVALUATION_STAGES, FOUNDER_STAGES, StagePanel
 from ..simulation.truth import ContigTruth, PedigreeTable, TruthCrossovers
 from .metrics import SAMPLE_COLUMNS
@@ -74,8 +75,9 @@ INTERPRETATION = (
 )
 # Appended to the interpretation only when site QC removed sites, so reports of runs without QC read as before.
 SITE_QC_INTERPRETATION = (
-    " Site QC removed sites (site_qc_removed_sites, per chromosome and summed in totals): every allele, genotype "
-    "and phase count and share is over the kept sites only."
+    " Site QC removed sites (site_qc_removed_sites, per chromosome and summed in totals). Sample allele, "
+    "genotype and phase metrics use the kept sites only. Founder completeness uses every truth marker, "
+    "including removed sites as missing. Founder identity windows use the full truth grid."
 )
 SEGMENT_INTERPRETATION = (
     "set_aligned_errors are sites on a set's minority orientation, switch_errors orientation changes "
@@ -450,7 +452,7 @@ def phase_scores(
     if len(final_positions) < len(positions):
         # Site QC ran on the simulation ([quality] site_filter on): phase is released on the kept sites only, so the
         # truth is scored on that subset and the removed sites are counted, never scored as uncalled.
-        kept = np.minimum(np.searchsorted(positions, final_positions), len(positions) - 1)
+        kept = np.minimum(insertion_indices(positions, final_positions), len(positions) - 1)
         if not np.array_equal(positions[kept], final_positions):
             raise InputError(f"{contig}: final positions are not a subset of the truth positions")
         removed_sites = len(positions) - len(final_positions)
@@ -578,10 +580,11 @@ def score_founder_stage(
     stage: str, stage_panels: Sequence[StagePanel], *, contig: str, prepared_truth: _PreparedFounderTruth
 ) -> tuple[MetricRow, list[MetricRow], list[MetricRow]]:
     """Score one founder stage using precomputed contig truth tables and one shared mismatch pass."""
-    from .founders import evaluate_founders
+    from .founders import evaluate_founders, panel_columns
     from .identity import evaluate_identity_stage, stratum_counts
 
     panels = [(panel.positions, panel.calls) for panel in stage_panels]
+    columns = panel_columns(panels, prepared_truth.positions)
     summary, components, matches = evaluate_founders(
         panels,
         prepared_truth.positions,
@@ -590,11 +593,13 @@ def score_founder_stage(
         contig=contig,
         stage=stage,
         truth_t=prepared_truth.founder_truth_t,
+        columns=columns,
     )
-    for name, values in stratum_counts(panels, matches, prepared_truth.grid, prepared_truth.counts).items():
+    strata = stratum_counts(panels, matches, prepared_truth.grid, prepared_truth.counts, columns=columns)
+    for name, values in strata.items():
         summary.update({f"{name}_copy_{key}": value for key, value in values.items()})
     id_counts, id_set_counts = evaluate_identity_stage(
-        panels, prepared_truth.identity_truth, identity_flags(stage_panels)
+        panels, prepared_truth.identity_truth, identity_flags(stage_panels), columns=columns
     )
     summary.update({f"identity_{key}": value for key, value in id_counts.items()})
     summary.update({f"identity_set_{key}": value for key, value in id_set_counts.items()})

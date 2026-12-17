@@ -38,8 +38,8 @@ class BlockPartitionParameters:
         desert break triggers (prevents tiny fragments on sparse Poisson maps).
     tail_merge_span_factor: merge an under-powered final block into its predecessor when combined
         count <= max_sites and span <= factor * target_morgans (or info <= factor * min_information_nats).
-    max_total_site_factor: safeguard capping total contig sites spanned by one block to
-        factor * max_sites once min_information_nats is satisfied (guards non-discovery deserts).
+    max_total_site_factor: maximum index difference between a block's outermost discovery sites
+        in units of max_sites. Midpoint padding and terminal flanks can extend beyond it.
     """
 
     target_morgans: float = field(default=0.0025, metadata={"units": "Morgans", "provenance": (
@@ -66,8 +66,8 @@ class BlockPartitionParameters:
         "Tail-balancing merge span/information multiplier (dimensionless); merges a small final block into its "
         "predecessor when within this multiple of target/floor.")})
     max_total_site_factor: int = field(default=4, metadata={"units": "multiplier", "provenance": (
-        "Total-site span cap multiple of max_sites once min_information_nats is reached (dimensionless); safeguards "
-        "against long deserts of non-discovery sites.")})
+        "Cap the index difference between outermost discovery sites to this multiple of max_sites. Midpoint "
+        "padding and terminal flanks can extend the output beyond this limit.")})
 
 
 @dataclass(frozen=True)
@@ -112,7 +112,8 @@ class ResidualBirthParameters:
     residual_call_probability: residual strand allele called when its probability reaches this.
     min_residual_joint_known_fraction: residual pairs need this joint-known fraction for a
         finite Hamming distance (else distance 1).
-    max_cluster_hamming: maximum pairwise Hamming distance inside a residual cluster.
+    max_cluster_hamming: maximum pairwise Hamming distance among a group's geometry records
+        (only its anchors for a pool above landmark_budget).
     candidate_call_probability: consensus allele counted as known at this probability.
     min_candidate_known_fraction: a consensus needs this known fraction to be emitted.
     min_dedup_joint_known_fraction, min_dedup_bidirectional_coverage, dedup_hamming_fraction:
@@ -136,8 +137,8 @@ class ResidualBirthParameters:
             "below that evidence level.")})
     max_cluster_hamming: float = field(default=0.10, metadata={"units": "fraction of jointly called sites",
         "provenance": (
-            "Maximum within-cluster residual disagreement (fraction of jointly called sites); bounds residual-group "
-            "diameter.")})
+            "Maximum pairwise residual disagreement (fraction of jointly called sites) before lifting. For a pool "
+            "above landmark_budget this bounds the anchor diameter. Lifted records can be farther apart.")})
     candidate_call_probability: float = field(default=0.90, metadata={"units": "probability", "provenance": (
         "Minimum consensus allele probability counted as known (probability); defines consensus call coverage.")})
     min_candidate_known_fraction: float = field(default=0.80, metadata={"units": "fraction of block sites",

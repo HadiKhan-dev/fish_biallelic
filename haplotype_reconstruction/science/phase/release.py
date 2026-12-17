@@ -18,7 +18,7 @@ the alternatives.
   convention that only they tie to its alleles, so the uncertainty of that order (with one child, the mirrored
   configuration costs only that child's tempered emissions) is no uncertainty about the phase of its sites relative to
   one another. In each interval between its forced breaks other than painting ties, its ordered posteriors are
-  therefore those relative to its frame at the interval's first confidently heterozygous bin (P(heterozygous) >=
+  therefore those relative to its frame at the interval's strongest confidently heterozygous bin (P(heterozygous) >=
   ``phase_posterior``): P(M) post(. | M) + P(M') swap(post(. | M')), where M keeps each label pair's more probable
   orientation at that bin (``frame_mask``; an exact tie keeps the gauge's), M' holds the other orientations and swap
   exchanges the homologues. This is the exact posterior of the phase relative to the anchor: where the chain given M'
@@ -36,7 +36,7 @@ the alternatives.
   ``genotype_posterior``, under that model). The per-site phase calls keep the departure (below).
   Uncertainty about which labels a sample carries does not break its phase where the
   candidate labels carry the same alleles at its sites (the orientation is then still determined). Each partition is
-  anchored at its first confidently heterozygous bin (P(heterozygous) >= ``phase_posterior``) by the gauge "homologue
+  anchored at its strongest confidently heterozygous bin (P(heterozygous) >= ``phase_posterior``) by the gauge "homologue
   0 carries the label ranked first", labels ranked by how closely their panel alleles at the bin match homologue 0 of
   the bin's most probable pair (``anchor_mask``; no decoded label is assumed; where that pair's alleles never differ
   in the bin, by label index); a partition without such a bin releases no phase.
@@ -57,7 +57,7 @@ the alternatives.
 
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -65,6 +65,7 @@ import numpy as np
 
 from ...contracts.phase import ReleaseTables, SampleRelease
 from ...contracts.roles import record_field
+from ...core.positions import insertion_indices
 from ..shared.cohort import dosage_window
 from ..shared.yield_loss import PhaseYieldContext, patch_site_posteriors_yield
 from . import release_kernels as kernels
@@ -332,8 +333,8 @@ def anchor_mask(pair_posterior, labels0, labels1, alleles):
     which a label carries a_x minus the number at which it carries a_y (an unknown allele counts for neither). Equal
     scores keep x first among the labels that score as x and y last among those that score as y (a label carrying a_x
     at every such site is not put before x, which would split x across homologues), otherwise label index. The ranking
-    is a strict total order, so the mask keeps one ordering of every unordered pair of distinct labels: a gauge, which
-    leaves unordered posteriors and genotype calls unchanged, and (x, y) keeps its label order. Ranking by the panel
+    is a strict total order, so the mask keeps one ordering of every unordered pair of distinct labels. Together
+    with half weight on homozygotes in _gauge_messages, this preserves the unordered posterior. Ranking by the panel
     alleles fixes the allele frame where the bin's posterior splits between pairs that share a label in swapped
     sorted positions, which label order would put on opposite homologues. Where a_x and a_y never differ in the bin
     the alleles give no frame and the mask is label order, "homologue 0 carries the smaller label"; where no
@@ -347,6 +348,22 @@ def anchor_mask(pair_posterior, labels0, labels1, alleles):
     if x == y:
         return labels0[:, None] < labels1[None, :]
     return _allele_rank_mask(x, y, S, labels0, labels1, alleles)
+
+
+def _gauge_messages(alpha, beta, order, labels0, labels1):
+    """Anchor factors for a free childless sample with an exchangeable pair of slots.
+
+    Half the mass of each unordered pair survives. For a homozygote both orders are the same state,
+    so halve its weight explicitly. The anchor itself uses weighted alpha and the original beta.
+    The backward extension starts from weighted beta instead, applying the factor exactly once.
+    """
+    same = labels0[:, None] == labels1[None, :]
+    allowed = order | same
+    forward = kernels.restricted(alpha, allowed)
+    backward = beta.copy()
+    forward[same] -= np.log(2.0)
+    backward[same] -= np.log(2.0)
+    return forward, backward, allowed
 
 
 def frame_mask(pair_posterior, labels0, labels1, alleles):
@@ -432,13 +449,16 @@ def _piece_orientation(
     *,
     yield_ctx: PhaseYieldContext | None = None,
     sample: int = 0,
+    site_offsets=None,
 ):
     """The set statistic of the bins [lo_bin, hi_bin), float64 [hi_bin - lo_bin], under their label-pair posteriors
     ``lp`` [hi_bin - lo_bin, S, S]: bin_orientation of the release's site posteriors at no departure (epsilon 0, so
     no genotype law enters), using whole-bin site windows as the workspace bound."""
     bins = hi_bin - lo_bin
-    lo = int(np.searchsorted(site_bin, lo_bin, side="left"))
-    hi = int(np.searchsorted(site_bin, hi_bin, side="left"))
+    if site_offsets is None:
+        lo, hi = np.searchsorted(site_bin, (lo_bin, hi_bin))
+    else:
+        lo, hi = int(site_offsets[lo_bin]), int(site_offsets[hi_bin])
     orientation = np.full(bins, np.nan)
     if hi <= lo:
         return orientation
@@ -494,79 +514,99 @@ def _piece_orientation(
 
 
 class _AnchorIndex:
-    """Static O(C log C) build, O(log C) range-max anchor selector matching the exact 5-tuple tie key."""
+    """Linear-size range maxima, preserving the midpoint and solve-direction tie rules.
+
+    Within a log-sized block, a word holds the decreasing stack at each end position.
+    The surviving bit nearest the left bound is the maximum. Across whole blocks,
+    use a sparse table of maxima, O((B / log B) log B) entries. Save the first and
+    last maximum to locate midpoint ties without a search across the whole contig.
+    """
 
     def __init__(self, candidates: np.ndarray, het_conf: np.ndarray, n_het_sites: np.ndarray, pair_dom: np.ndarray):
-        self._candidates = candidates
-        c_list = candidates.tolist()
-        n_cand = len(c_list)
-        self._size = n_cand
-        if n_cand == 0:
-            self._seg_n = 0
-            self._seg: list[int] = []
-            self._bins_by_rank: list[list[int]] = []
-            return
-        keys = [
-            (round(float(het_conf[b]), 6), int(n_het_sites[b]), round(float(pair_dom[b]), 6))
-            for b in c_list
-        ]
-        unique_keys = sorted(set(keys))
-        rank_of = {key: i for i, key in enumerate(unique_keys)}
-        ranks = [rank_of[key] for key in keys]
-        bins_by_rank: list[list[int]] = [[] for _ in range(len(unique_keys))]
-        for b, r in zip(c_list, ranks, strict=True):
-            bins_by_rank[r].append(b)
-        seg_n = 1
-        while seg_n < n_cand:
-            seg_n <<= 1
-        seg = [-1] * (2 * seg_n)
-        seg[seg_n : seg_n + n_cand] = ranks
-        for i in range(seg_n - 1, 0, -1):
-            left_v = seg[2 * i]
-            right_v = seg[2 * i + 1]
-            seg[i] = left_v if left_v >= right_v else right_v
-        self._seg_n = seg_n
-        self._seg = seg
-        self._bins_by_rank = bins_by_rank
+        bins = candidates.tolist()
+        self._prefix = np.zeros(len(het_conf) + 1, dtype=np.int64)
+        self._prefix[candidates + 1] = 1
+        np.cumsum(self._prefix, out=self._prefix)
+        self._width = max(1, len(bins).bit_length())
+        self._keys = []
+        self._occurrences = []
+        self._masks = []
+        by_key = {}
+        first = last = 0
+        blocks = []
+        # Each mask depends on the previous one. Each position enters and leaves each stack once.
+        for i, b in enumerate(bins):
+            key = round(float(het_conf[b]), 6), int(n_het_sites[b]), round(float(pair_dom[b]), 6)
+            self._keys.append(key)
+            bucket = by_key.setdefault(key, [])
+            self._occurrences.append((bucket, len(bucket)))
+            bucket.append(b)
+            offset = i % self._width
+            base = i - offset
+            if offset == 0:
+                first = last = 0
+            while first and self._keys[base + first.bit_length() - 1] < key:
+                first ^= 1 << (first.bit_length() - 1)
+            while last and self._keys[base + last.bit_length() - 1] <= key:
+                last ^= 1 << (last.bit_length() - 1)
+            first |= 1 << offset
+            last |= 1 << offset
+            self._masks.append((first, last))
+            if offset + 1 == self._width or i + 1 == len(bins):
+                blocks.append(self._within(base, i))
+        self._levels = [blocks]
+        step = 1
+        while len(blocks) > step:
+            blocks = [self._combine(x, y) for x, y in zip(blocks, blocks[step:], strict=False)]
+            self._levels.append(blocks)
+            step *= 2
+
+    def _combine(self, left, right):
+        a, b = self._keys[left[0]], self._keys[right[0]]
+        return left if a > b else right if b > a else (left[0], right[1])
+
+    def _within(self, left, right):
+        offset = left % self._width
+        a, b = self._masks[right]
+        a >>= offset
+        b >>= offset
+        return left + (a & -a).bit_length() - 1, left + (b & -b).bit_length() - 1
 
     def best(self, lo: int, hi: int, rev: bool) -> int:
-        if self._size == 0:
+        left, right = int(self._prefix[lo]), int(self._prefix[hi]) - 1
+        if left > right:
             return -1
-        c_lo = int(np.searchsorted(self._candidates, lo, side="left"))
-        c_hi = int(np.searchsorted(self._candidates, hi, side="left"))
-        if c_lo >= c_hi:
-            return -1
-        seg = self._seg
-        left = c_lo + self._seg_n
-        right = c_hi + self._seg_n
-        best_r = -1
-        while left < right:
-            if left & 1:
-                if seg[left] > best_r:
-                    best_r = seg[left]
-                left += 1
-            if right & 1:
-                right -= 1
-                if seg[right] > best_r:
-                    best_r = seg[right]
-            left >>= 1
-            right >>= 1
-        bucket = self._bins_by_rank[best_r]
-        b_lo = bisect_left(bucket, lo)
-        b_hi = bisect_left(bucket, hi, b_lo)
-        mid2 = lo + hi - 1
-        pos = bisect_left(bucket, (mid2 + 1) // 2, b_lo, b_hi)
-        best_b = -1
-        best_d = 0
-        if pos > b_lo:
-            best_b = bucket[pos - 1]
-            best_d = mid2 - 2 * best_b
-        if pos < b_hi:
-            cand_b = bucket[pos]
-            cand_d = 2 * cand_b - mid2
-            if best_b < 0 or cand_d < best_d or (cand_d == best_d and rev):
-                best_b = cand_b
-        return best_b
+        width = self._width
+        low, high = left // width, right // width
+        if low == high:
+            a, b = self._within(left, right)
+        else:
+            best = self._within(left, (low + 1) * width - 1)
+            length = high - low - 1
+            if length:
+                level = length.bit_length() - 1
+                table = self._levels[level]
+                best = self._combine(best, self._combine(table[low + 1], table[high - (1 << level)]))
+            a, b = self._combine(best, self._within(high * width, right))
+        bucket, start = self._occurrences[a]
+        end = self._occurrences[b][1]
+        mid = lo + hi - 1
+        target = (mid + 1) // 2
+        if bucket[start] >= target:
+            return bucket[start]
+        if bucket[end] < target:
+            return bucket[end]
+        # Gallop from both ends. Cost O(1 + log(1 + smaller side)) sums to O(B)
+        # across the recursive partition because each anchor separates two disjoint subranges.
+        step = 1
+        while start + step < end - step and bucket[start + step] < target <= bucket[end - step]:
+            step *= 2
+        if start + step <= end and bucket[start + step] >= target:
+            pos = bisect_left(bucket, target, start, start + step + 1)
+        else:
+            pos = bisect_left(bucket, target, max(start, end - step), end + 1)
+        before, after = bucket[pos - 1], bucket[pos]
+        return after if before + after < mid or (before + after == mid and rev) else before
 
 
 def _bridged_ties(ties, orientation, tau_s):
@@ -574,10 +614,12 @@ def _bridged_ties(ties, orientation, tau_s):
     certainty (``orientation``, the set statistic under its children-anchored posterior) at the nearest bin with a
     witness site on each side (before the cut's bin, and at or after it) reaches tau_s. A cut without such a bin on one
     side is kept."""
-    informative = np.flatnonzero(~np.isnan(orientation))
+    witnesses = ~np.isnan(orientation)
+    informative = np.flatnonzero(witnesses)
+    prefix = np.r_[0, np.cumsum(witnesses)]
     out = set()
     for c in ties:
-        k = int(np.searchsorted(informative, c, side="left"))
+        k = prefix[min(len(orientation), max(0, int(c)))]
         if 0 < k < len(informative):
             value = min(orientation[informative[k - 1]], orientation[informative[k]])
             bridged = value >= tau_s
@@ -587,16 +629,17 @@ def _bridged_ties(ties, orientation, tau_s):
 
 
 def _bridged_framed_ties(framed_pieces, framed_orientation, ties, cut_set, piece_breaks, tau_s):
-    """Collect painting-tie cuts strictly inside framed pieces that are bridged in ``O((K + M) log K + B)``."""
+    """Collect bridged painting ties strictly inside disjoint framed pieces in O(B + ties)."""
     bridged: set[int] = set()
-    active_ties = sorted({int(c) for c in ties if int(c) in cut_set and int(c) not in piece_breaks})
-    if not active_ties:
+    active = np.zeros(len(framed_orientation), dtype=bool)
+    for c in ties:
+        if int(c) in cut_set and int(c) not in piece_breaks and 0 <= c < len(active):
+            active[int(c)] = True
+    if not np.any(active):
         return bridged
     for p_lo, p_hi in framed_pieces:
-        t_lo = bisect_right(active_ties, p_lo)
-        t_hi = bisect_left(active_ties, p_hi, t_lo)
-        if t_lo < t_hi:
-            shifted = tuple(c - p_lo for c in active_ties[t_lo:t_hi])
+        shifted = np.flatnonzero(active[p_lo + 1:p_hi]) + 1
+        if shifted.size:
             for c_rel in _bridged_ties(shifted, framed_orientation[p_lo:p_hi], tau_s):
                 bridged.add(p_lo + c_rel)
     return bridged
@@ -729,7 +772,11 @@ def release_sample_with_refine(
             y_slot[lo_s:hi_s], y_rho, y_counts, y_err, y_het, y_inv,
         )
 
-    cuts = sorted({int(b) for b in forced if 0 < b < B})
+    def ordered_cuts(cuts):
+        # Fixed-width integer radix sort preserves the canonical bin order.
+        return np.sort(np.fromiter(cuts, dtype=np.int64), kind="stable").tolist()
+
+    cuts = ordered_cuts({int(b) for b in forced if 0 < b < B})
     set_breaks: list[int] = []
     frame_breaks: tuple[int, ...] = ()
     framed_orientation: np.ndarray | None = None
@@ -737,6 +784,8 @@ def release_sample_with_refine(
     if partitioned or framed:
         het_conf = 1.0 - np.einsum("bxx->b", gposts)  # P(the label pair is heterozygous)
         candidates = het_bins[het_conf[het_bins] >= tau_p]  # ascending
+        site_offsets = np.r_[0, np.cumsum(np.bincount(site_bin, minlength=B))]
+        het_offsets = np.r_[0, np.cumsum(map0 != map1)]
         n_het_sites = np.zeros(B, dtype=np.int64)
         if len(site_bin) > 0 and len(candidates) > 0:
             def _count_het_window(bounds):
@@ -805,10 +854,12 @@ def release_sample_with_refine(
                 anchor = _best_anchor(lo_iv, hi_iv)
                 if anchor < 0:
                     continue
-                first_site, end_site = np.searchsorted(site_bin, (anchor, anchor + 1))
+                first_site, end_site = site_offsets[anchor:anchor + 2]
                 mask = anchor_mask(gposts[anchor], labs0[anchor], labs1[anchor], alleles[:, first_site:end_site])
-                last_r = kernels.restricted(cursor.alpha_at(anchor), mask)
                 anc_beta = cursor.beta_at(anchor)
+                last_r, last_bwd, cur_mask = _gauge_messages(
+                    cursor.alpha_at(anchor), anc_beta, mask, labs0[anchor], labs1[anchor]
+                )
                 posts[anchor] = anchored(last_r[None], anc_beta[None], anchor, anchor + 1)[0]
 
                 # Expand RIGHT from anchor + 1 up to hi_iv
@@ -822,9 +873,9 @@ def release_sample_with_refine(
                     lp = anchored(forward, cursor.beta_slice(cur_lo, cur_hi), cur_lo, cur_hi)
                     orientation = _piece_orientation(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
-                        yield_ctx=yctx, sample=n,
+                        yield_ctx=yctx, sample=n, site_offsets=site_offsets,
                     )
-                    tested = het_bins[np.searchsorted(het_bins, cur_lo) : np.searchsorted(het_bins, cur_hi)]
+                    tested = het_bins[het_offsets[cur_lo]:het_offsets[cur_hi]]
                     failing = next(
                         (int(b) for b in tested if het_conf[b] >= tau_g and orientation[b - cur_lo] < tau_s), None
                     )
@@ -839,8 +890,6 @@ def release_sample_with_refine(
                 # Expand LEFT from anchor down to lo_iv
                 left_stop = lo_iv
                 cur_hi = anchor
-                last_bwd = anc_beta
-                cur_mask = mask
                 width = 1
                 while cur_hi > lo_iv:
                     cur_lo = max(lo_iv, cur_hi - width)
@@ -848,9 +897,9 @@ def release_sample_with_refine(
                     lp = anchored(cursor.alpha_slice(cur_lo, cur_hi), backward, cur_lo, cur_hi)
                     orientation = _piece_orientation(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
-                        yield_ctx=yctx, sample=n,
+                        yield_ctx=yctx, sample=n, site_offsets=site_offsets,
                     )
-                    tested = het_bins[np.searchsorted(het_bins, cur_lo) : np.searchsorted(het_bins, cur_hi)]
+                    tested = het_bins[het_offsets[cur_lo]:het_offsets[cur_hi]]
                     failing = next(
                         (int(b) for b in tested[::-1] if het_conf[b] >= tau_g and orientation[b - cur_lo] < tau_s),
                         None,
@@ -869,7 +918,7 @@ def release_sample_with_refine(
                 if left_stop > lo_iv:
                     breaks.append(left_stop)
                     stack.append((lo_iv, left_stop))
-            return sorted(breaks)
+            return ordered_cuts(breaks)
 
         boundaries = [0, *cuts, B]
         intervals = list(zip(boundaries[:-1], boundaries[1:], strict=True))
@@ -906,7 +955,7 @@ def release_sample_with_refine(
                 anchor = _best_anchor(lo_iv, hi_iv)
                 if anchor < 0:
                     continue
-                first_site, end_site = np.searchsorted(site_bin, (anchor, anchor + 1))
+                first_site, end_site = site_offsets[anchor:anchor + 2]
                 mask = frame_mask(gposts[anchor], labs0[anchor], labs1[anchor], alleles[:, first_site:end_site])
                 anc_alpha = cursor.alpha_at(anchor)
                 anc_beta = cursor.beta_at(anchor)
@@ -936,7 +985,7 @@ def release_sample_with_refine(
                 posts[anchor] = anc_p[0]
                 framed_orientation[anchor : anchor + 1] = _piece_orientation(
                     anc_p, site_bin, alleles, gl, flips, tau_g, anchor, anchor + 1, windowed, ctx.allele_misread,
-                    yield_ctx=yctx, sample=n,
+                    yield_ctx=yctx, sample=n, site_offsets=site_offsets,
                 )
 
                 # Expand RIGHT from anchor + 1 up to hi_iv
@@ -955,9 +1004,9 @@ def release_sample_with_refine(
                         lp = _mix(lp, anchored(fwd_min, beta_sl, cur_lo, cur_hi))
                     orient_chunk = _piece_orientation(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
-                        yield_ctx=yctx, sample=n,
+                        yield_ctx=yctx, sample=n, site_offsets=site_offsets,
                     )
-                    tested = het_bins[np.searchsorted(het_bins, cur_lo) : np.searchsorted(het_bins, cur_hi)]
+                    tested = het_bins[het_offsets[cur_lo]:het_offsets[cur_hi]]
                     failing = next(
                         (int(b) for b in tested if het_conf[b] >= tau_g and orient_chunk[b - cur_lo] < tau_s), None
                     )
@@ -992,9 +1041,9 @@ def release_sample_with_refine(
                         lp = _mix(lp, anchored(alpha_sl, bwd_min, cur_lo, cur_hi))
                     orient_chunk = _piece_orientation(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
-                        yield_ctx=yctx, sample=n,
+                        yield_ctx=yctx, sample=n, site_offsets=site_offsets,
                     )
-                    tested = het_bins[np.searchsorted(het_bins, cur_lo) : np.searchsorted(het_bins, cur_hi)]
+                    tested = het_bins[het_offsets[cur_lo]:het_offsets[cur_hi]]
                     failing = next(
                         (int(b) for b in tested[::-1] if het_conf[b] >= tau_g and orient_chunk[b - cur_lo] < tau_s),
                         None,
@@ -1021,7 +1070,7 @@ def release_sample_with_refine(
                 if left_stop > lo_iv:
                     breaks.append(left_stop)
                     stack.append((lo_iv, left_stop))
-            return sorted(breaks), pieces
+            return ordered_cuts(breaks), pieces
 
         intervals = list(zip(boundaries[:-1], boundaries[1:], strict=True))
         released = (
@@ -1063,7 +1112,7 @@ def release_sample_with_refine(
         bridged = _bridged_framed_ties(framed_pieces, framed_orientation, ties, cut_set, piece_breaks, tau_s)
         unbridged_ties = [int(c) for c in ties if int(c) in cut_set and int(c) not in bridged]
         if unbridged_ties:
-            set_breaks = sorted(piece_breaks | set(unbridged_ties))
+            set_breaks = ordered_cuts(piece_breaks | set(unbridged_ties))
             frame_breaks = tuple(set_breaks)
     elif children and not anchored_by_parent and len(ties):
         # Compute bin orientation before site release so unbridged painting tie cuts enter set_breaks.
@@ -1100,6 +1149,11 @@ def release_sample_with_refine(
 
     zone_starts = [s_lo for s_lo, _, _ in zones] if zones else []
     zone_ends = [s_hi for _, s_hi, _ in zones] if zones else []
+    if zones:
+        starts, ends = np.asarray(windows, np.int64).T
+        low = insertion_indices(np.asarray(zone_ends), starts, right=True)
+        high = insertion_indices(np.asarray(zone_starts), ends)
+        zone_bounds = dict(zip(starts, zip(low, high, strict=True), strict=True))
     orient_cache = (
         build_zone_orient_cache(zones, posts, site_bin, frame_breaks)
         if zones and (partitioned or framed)
@@ -1126,8 +1180,7 @@ def release_sample_with_refine(
             if genotype is not ordered:
                 _patch_yield(genotype, prop_bin, win_bin, win_al, win_gl, law, win_fl, left, right)
         if zones:
-            z_lo = bisect_right(zone_ends, left)
-            z_hi = bisect_left(zone_starts, right, z_lo)
+            z_lo, z_hi = zone_bounds[left]
             flips_all, own_state, own_flip = flips
             for s_lo, s_hi, z_gp in zones[z_lo:z_hi]:
                 ov_lo = max(left, s_lo)

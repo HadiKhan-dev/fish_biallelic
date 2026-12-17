@@ -33,6 +33,7 @@ from scipy.optimize import linear_sum_assignment
 
 from ..core.errors import InputError
 from ..core.kernels import kernel
+from ..core.positions import insertion_indices
 
 # Segment-wise row labels: a label switch costs as much as this many allele
 # mismatches, so a row that copies another founder for a segment is charged
@@ -315,6 +316,16 @@ def _compare_counts(counts, missing, represented_counts, sites, order=None):
     return result, matches
 
 
+def panel_columns(panels, positions):
+    """Project every ordered component in one pass over the truth grid, preserving empty components."""
+    if not len(panels):
+        return ()
+    sites = np.concatenate([np.asarray(s, dtype=np.int64) for s, _ in panels])
+    columns = insertion_indices(positions, sites)
+    splits = np.cumsum([len(s) for s, _ in panels], dtype=np.int64)
+    return tuple(np.split(columns, splits[:-1]))
+
+
 def evaluate_founders(
     panels: Sequence[tuple[np.ndarray, np.ndarray]],
     positions: NDArray[np.int64],
@@ -324,6 +335,7 @@ def evaluate_founders(
     contig: str,
     stage: str,
     truth_t: NDArray[np.int8] | None = None,
+    columns: Sequence[NDArray[np.int64]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Compare one stage's founder panels of a chromosome with the true founder haplotypes.
 
@@ -344,6 +356,8 @@ def evaluate_founders(
         raise InputError("require -1/0/1 calls and complete 0/1 founder truth")
     if represented.shape != truth.shape:
         raise InputError("ancestry representation mask has the wrong axes")
+    if columns is None:
+        columns = panel_columns(panels, positions)
     for panel_index, (sites, calls) in enumerate(panels):
         sites = np.asarray(sites, dtype=np.int64)
         calls = np.asarray(calls, dtype=np.int8)
@@ -353,7 +367,7 @@ def evaluate_founders(
             continue
         if len(sites) > 1 and not bool(np.all(sites[1:] > sites[:-1])):
             raise InputError(f"{contig}/{stage}: founder panel sites must be strictly increasing")
-        index = np.searchsorted(positions, sites)
+        index = columns[panel_index]
         if np.any(index >= len(positions)) or not np.array_equal(positions[index], sites):
             raise InputError(f"{contig}: founder truth and reconstruction positions differ")
         if np.any(covered[index]):

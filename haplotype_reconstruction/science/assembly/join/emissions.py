@@ -789,6 +789,35 @@ def _scatter_incomplete_row(acc, alleles, src, row_idx, founders, p0, p1, p2, lo
             p += 1
 
 
+@kernel(overloads="u64[1], i64", cache=True, nogil=True)
+def _mask_order(masks, founders):
+    """Stable unsigned-mask order in at most eight byte passes, including a whole coldspot."""
+    n = len(masks)
+    if n <= 64:  # bounded small bins avoid histogram setup
+        return np.argsort(masks, kind="mergesort")
+    order = np.arange(n, dtype=np.int64)
+    temp = np.empty(n, np.int64)
+    offsets = np.empty(256, np.int64)
+    # Each stable pass uses the preceding pass's order and prefix counts.
+    for shift in range(0, founders, 8):
+        offsets[:] = 0
+        for i in range(n):
+            digit = (masks[i] >> np.uint64(shift)) & np.uint64(255)
+            offsets[digit] += 1
+        cursor = 0
+        for digit in range(256):
+            count = offsets[digit]
+            offsets[digit] = cursor
+            cursor += count
+        for i in range(n):
+            src = order[i]
+            digit = (masks[src] >> np.uint64(shift)) & np.uint64(255)
+            temp[offsets[digit]] = src
+            offsets[digit] += 1
+        order, temp = temp, order
+    return order
+
+
 @kernel(
     overloads="i8[2]:ro, i32[2]:ro, b[1]:ro, b[1]:ro, i64[1]:ro, i64*3",
     cache=True,
@@ -853,7 +882,7 @@ def _prepare_binned_fast(alleles, source_rows, usable, complete, site_bins, foun
         lo = comp_starts[b]
         hi = comp_starts[b + 1]
         if lo < hi:
-            order = np.argsort(comp_masks[lo:hi], kind="mergesort")
+            order = _mask_order(comp_masks[lo:hi], founders)
             local_pat = 0
             prev_m = comp_masks[lo + order[0]]
             pat_masks[n_pats] = prev_m

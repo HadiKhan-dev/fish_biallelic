@@ -3,7 +3,7 @@
 Tasks are plain frozen records carrying importable callables and explicit data.
 The same graph runs in process or through forkserver workers. Results are placed
 by task key, never completion order; worker exceptions/deaths propagate promptly.
-Working-set and scratch estimates are declarations only and never block admission.
+Working-set estimates pace outer admission through soft reservations. Scratch estimates are diagnostic.
 Scheduler owns expansion, admission, elastic shares and resident affinity; this
 module owns task declarations, result references and dependency validation (ENG-20/22).
 """
@@ -79,7 +79,7 @@ class RecordKey:
 
 @dataclass(frozen=True)
 class ResourceRequest:
-    """A CPU range and reported working-set/scratch bytes, never memory reservations."""
+    """A CPU range, soft working-set estimate and diagnostic scratch size in bytes."""
 
     min_cores: int = 1
     max_cores: int = 1
@@ -118,6 +118,8 @@ class Task:
     resources: ResourceRequest = field(default_factory=ResourceRequest)
     affinity: str | None = None
     thread_argument: str | None = None
+    # Read upstream sizes once when dependencies finish, before scheduling the task.
+    working_set_probe: Callable[[], int] | None = None
 
 
 @dataclass(frozen=True)

@@ -90,7 +90,12 @@ class NamespacedFile(CheckpointFile):
             names = _Names(index.records, self)
             return {key: names.get(key) for key in keys}
 
-    def _records_snapshot(self):
+    def _records_snapshot(self, keys=None):
+        if keys is not None:
+            index = _index(self.path)
+            with self._refreshed_lock(index):
+                names = _Names(index.records, self)
+                return {k: info for k in keys if (info := names.get(k)) is not None}, index.verified
         records, verified = super()._records_snapshot()
         return dict(_Names(records, self)), verified
 

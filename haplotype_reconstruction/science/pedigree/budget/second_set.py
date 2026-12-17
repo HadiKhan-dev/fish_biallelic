@@ -215,7 +215,7 @@ def _score_donor_rle(ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca, r_end, r_a, 
 def _make_profile(name: str, *, parallel: bool, doc: str):
     """Build the serial and parallel donor-profile kernels from one body (prange lowers to range when serial)."""
 
-    def _impl(raw, ends, child, anchor):
+    def _impl(raw, ends, child, anchor, runs=None):
         n, b, _ = raw.shape
         coverage = np.zeros(n, np.int64)
         conflicts = np.zeros(n, np.int64)
@@ -223,7 +223,7 @@ def _make_profile(name: str, *, parallel: bool, doc: str):
         worst_cov = np.zeros(n, np.int64)
         if n == 0 or b == 0:
             return coverage, conflicts, worst, worst_cov
-        run_off, r_end, r_comp, r_a, r_b = _build_raw_rle(raw, ends)
+        run_off, r_end, r_comp, r_a, r_b = _build_raw_rle(raw, ends) if runs is None else runs
         ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca = _merge_child_anchor(
             run_off, r_end, r_comp, r_a, r_b, child, anchor, b
         )
@@ -517,10 +517,12 @@ def _propose_core(d, b, raw, ends, kind, edges, exposures):
             scale,
         )
     else:
+        # Same raw panel for each anchor. Keep donor parallelism and share its read-only runs.
+        runs = _build_raw_rle(raw, ends)
         for idx in range(m_targets):
             c = targets[idx]
             a = edges[c, 0]
-            cov, miss, off, worst_cov = _profile_par(raw, ends, c, a)
+            cov, miss, off, worst_cov = _profile_par(raw, ends, c, a, runs)
             _score_target(
                 c,
                 a,

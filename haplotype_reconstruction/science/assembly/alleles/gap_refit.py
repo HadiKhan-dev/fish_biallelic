@@ -56,7 +56,7 @@ from dataclasses import dataclass
 import numpy as np
 from numba import get_num_threads, prange
 
-from ....core.kernels import kernel
+from ....core.kernels import kernel, ro_view
 from ...shared.alleles import complement_calls
 from ...shared.misfit import cohort_law
 from ..parameters import GAP_REFIT_RESCUE_HURT_MASS_RATIO, GAP_REFIT_RESCUE_SITE_FLIP_FLOOR, GapRefitParameters
@@ -70,6 +70,7 @@ from .cavity import (
     _emission_grid,
     _emission_grid_blocks,
     _emission_grid_with_code2_pair,
+    _prepare_hmm_params,
     _wb_rescue_engine_lanes,
     block_recombination_probability,
     build_cavity_subbins,
@@ -716,9 +717,14 @@ def _stream_cavity_subbins(
     *,
     budget: int,
     claim_threads: Callable[[], object],
+    scratch=None,
 ) -> None:
     """Stream exact ``(N, S, S)`` cavity slices for sorted sub-bins ``sel_arr`` in ascending order using
-    recursive midpoint checkpointing via ``_cavity_span_lanes`` (``O(N * B_sub * S^2 * log M)`` time, bounded RAM)."""
+    two levels of backward boundaries and one forward pass. Each bin is visited at most three times.
+
+    ``scratch`` supplies array allocation and page release for excess outer boundaries.
+    With no external scratch (direct numerical calls) these boundaries stay in memory.
+    """
     m_sel = int(len(sel_arr))
     n = int(gl_work.shape[0])
     n_sub = int(len(sub_starts))
@@ -729,6 +735,7 @@ def _stream_cavity_subbins(
     empty_f3 = np.empty((0, 0, 0), dtype=np.float64)
     empty_f4 = np.empty((0, 0, 0, 0), dtype=np.float64)
     empty_i1 = np.empty(0, dtype=np.int64)
+    params = _prepare_hmm_params(s, float(unknown_mass), ro_view(sub_intervals), n_sub, float(rate))
 
     def _run_span(
         lo: int,
@@ -747,7 +754,14 @@ def _stream_cavity_subbins(
         blk_ids = np.arange(span, dtype=np.int64)
         st_s = np.ascontiguousarray(sub_starts[lo:hi], dtype=np.int64)
         sp_s = np.ascontiguousarray(sub_stops[lo:hi], dtype=np.int64)
-        out_state = np.empty((n, s, s), dtype=np.float64) if mode in (0, 1) else empty_f3
+        if mode == 1:
+            out_state = np.empty((n, s, s), dtype=np.float64)
+        elif fwd_in is None:
+            out_state = empty_f3
+        else:
+            # Samples are independent. Each lane reads its incoming boundary before
+            # replacing it, so both the cavity and forward-only passes can reuse it.
+            out_state = fwd_in
         out_cav = np.empty((n, len(sel_offs), s, s), dtype=np.float64) if mode == 2 else empty_f4
         for s0 in range(0, n, c_span):
             s1 = min(n, s0 + c_span)
@@ -761,38 +775,65 @@ def _stream_cavity_subbins(
                 empty_f3 if fwd_in is None else fwd_in[s0:s1],
                 empty_f3 if bwd_in is None else bwd_in[s0:s1],
                 sel_offs,
-                out_state[s0:s1] if mode in (0, 1) else empty_f3,
+                out_state[s0:s1],
                 out_cav[s0:s1] if mode == 2 else empty_f4,
-                mode, lanes,
+                mode, lanes, params,
             )
             del log_em_c
         return out_state if mode in (0, 1) else out_cav
 
-    def _bisect(
-        lo: int, hi: int, e_lo: int, e_hi: int, fwd_lo: np.ndarray | None, bwd_hi: np.ndarray | None, depth: int
-    ) -> None:
-        count = e_hi - e_lo
-        if count == 0:
-            return
-        ckpt_slices = 2 * depth
-        m_leaf = max(1, (budget - ckpt_slices * per_slice_bytes) // per_slice_bytes)
-        if count <= m_leaf or (hi - lo) <= 1:
-            sel_offs = np.ascontiguousarray(sel_arr[e_lo:e_hi] - lo, dtype=np.int64)
-            leaf_cav = _run_span(lo, hi, fwd_lo, bwd_hi, sel_offs, 2, ckpt_slices)
-            for j in range(count):
-                emit(int(sel_arr[e_lo + j]), np.ascontiguousarray(leaf_cav[:, j], dtype=np.float64))
-            return
-        e_mid = e_lo + count // 2
-        mid = int(sel_arr[e_mid])
-        fwd_mid = _run_span(lo, mid, fwd_lo, None, empty_i1, 0, ckpt_slices)
-        bwd_mid = _run_span(mid, hi, None, bwd_hi, empty_i1, 1, ckpt_slices + 1)
-        _bisect(lo, mid, e_lo, e_mid, fwd_lo, bwd_mid, depth + 1)
-        del bwd_mid
-        fwd_lo = None
-        _bisect(mid, hi, e_mid, e_hi, fwd_mid, bwd_hi, depth + 1)
-        del fwd_mid
+    slots = budget // per_slice_bytes
+    if m_sel <= slots:
+        out = _run_span(0, n_sub, None, None, sel_arr, 2, 0)
+        for i, sb in enumerate(sel_arr):
+            emit(int(sb), np.ascontiguousarray(out[:, i]))
+        return
 
-    _bisect(0, n_sub, 0, m_sel, None, None, 0)
+    # One forward slice, one contiguous callback copy, a slab of outputs, its
+    # group's backward boundaries and the kernel's sample chunks. Even for a
+    # tiny budget the working floor is independent of chromosome length.
+    width = max(1, (slots - 2) // 3)
+    group_width = width * width
+    groups = (n_sub + group_width - 1) // group_width
+    shape = (groups - 1, n, s, s)
+    spill = scratch is not None and groups > 1
+    checkpoints = scratch[0](shape, np.float64) if spill else np.empty(shape, np.float64)
+    beta = None
+    for g in range(groups - 1, 0, -1):
+        lo, hi = g * group_width, min(n_sub, (g + 1) * group_width)
+        beta = _run_span(lo, hi, None, beta, empty_i1, 1, 1)
+        checkpoints[g - 1] = beta
+        if spill:
+            scratch[1](checkpoints[g - 1])
+    del beta
+
+    fwd = np.empty((n, s, s), np.float64)  # ignored at lo == 0
+    pos = 0
+    for g in range(groups):
+        start, stop = g * group_width, min(n_sub, (g + 1) * group_width)
+        # Reconstruct this group's boundaries backwards, then consume them
+        # left-to-right. No parent frames or full-chromosome restarts.
+        back = [None if g == groups - 1 else checkpoints[g]]
+        starts = range(start, stop, width)
+        for lo in reversed(starts[1:]):
+            back.append(_run_span(lo, min(lo + width, stop), None, back[-1], empty_i1, 1, 1 + len(back)))
+        for lo in starts:
+            hi = min(lo + width, stop)
+            first = pos
+            while pos < m_sel and sel_arr[pos] < hi:
+                pos += 1
+            if first == pos:
+                _run_span(lo, hi, fwd, None, empty_i1, 0, len(back))
+                back.pop()
+                continue
+            offsets = np.ascontiguousarray(sel_arr[first:pos] - lo, dtype=np.int64)
+            out = _run_span(lo, hi, fwd, back[-1], offsets, 2, len(back) + 1)
+            back.pop()
+            for j, sb in enumerate(sel_arr[first:pos]):
+                emit(int(sb), np.ascontiguousarray(out[:, j]))
+            del out
+        if spill and g < groups - 1:
+            scratch[1](checkpoints[g])
 
 
 def cavity_zipper_unmask(
@@ -816,6 +857,7 @@ def cavity_zipper_unmask(
     on_cavity_subbin: Callable[[int, np.ndarray, UnmaskResult], None] | None = None,
     stream_budget_bytes: int | None = None,
     count_band_override: float | None = None,
+    scratch=None,
 ) -> UnmaskResult:
     """Run iterative cavity-zipper unmasking on one assembled component.
 
@@ -845,11 +887,10 @@ def cavity_zipper_unmask(
       sub-bin order on the final mask with each contiguous ``(N, K+1, K+1)`` cavity slice and the
       returned ``UnmaskResult`` (which carries ``cavity=None`` and populated ``slots`` and
       ``sub_carrier_mass``). On chunked and ``no_unmask`` streaming paths, slices are emitted via
-      midpoint-checkpointed ``_stream_cavity_subbins`` in ``O(N * B_sub * (K+1)^2 * log B_sub)`` time
-      and bounded RAM.
+      ``_stream_cavity_subbins`` using bounded slabs and at most three emission sweeps.
     - ``stream_budget_bytes``: optional positive byte cap clamped to
       ``[1, _CAVITY_GRID_BUDGET_BYTES]`` (default ``_CAVITY_GRID_BUDGET_BYTES``) governing sample
-      chunking and midpoint-checkpoint streaming memory.
+      chunking and slab streaming memory.
     - ``count_band_override``: optional float overriding ``parameters.background_count_band`` when
       computing background-copy ``slots`` in ``_carrier_weights``.
 
@@ -980,7 +1021,7 @@ def cavity_zipper_unmask(
                 h_inf, gl, observed, law, sub_starts, sub_stops, sub_intervals_cw,
                 float(rate), float(unknown_mass), is_log_s, np.arange(n_sub, dtype=np.int64),
                 lambda sb, cav_sb: on_cavity_subbin(sb, cav_sb, res_s),
-                budget=budget_bytes, claim_threads=claim_threads,
+                budget=budget_bytes, claim_threads=claim_threads, scratch=scratch,
             )
         return res_s
 
@@ -1559,7 +1600,7 @@ def cavity_zipper_unmask(
                     h_masked, gl, observed, law, sub_starts, sub_stops, sub_intervals_cw,
                     float(rate), float(unknown_mass), is_log, np.arange(n_sub, dtype=np.int64),
                     lambda sb, cav_sb: on_cavity_subbin(sb, cav_sb, res_stream),
-                    budget=budget_bytes, claim_threads=claim_threads,
+                    budget=budget_bytes, claim_threads=claim_threads, scratch=scratch,
                 )
             else:
                 assert cav is not None
@@ -1992,13 +2033,14 @@ def _refit_unmasked_blocks_chunked(
     nondrop_passed: np.ndarray,
     nondrop_llrs: np.ndarray,
     called_counts: np.ndarray,
+    scratch=None,
 ) -> None:
     """Refit unmasked single-carrier blocks without materializing the full ``(N, B_sub, S, S)`` cavity tensor.
 
     Pass 1 streams sample chunks (``<= _CAVITY_GRID_BUDGET_BYTES``) to compute exact single-carrier dominance
     (and captures ``active_cav`` in place when all unmasked sub-bins fit within budget). Pass 2 runs only when
-    eligible sub-bins were not captured, using a single chunked pass when they fit or recursive midpoint
-    checkpointing via ``_cavity_span_lanes`` (``O(N * B_sub * S^2 * log M_elig)`` time, bounded RAM) otherwise.
+    eligible sub-bins were not captured, using a single chunked pass when they fit or two levels
+    of backward checkpoints with bounded forward replay otherwise.
     """
     k = int(h_inf_work.shape[0])
     s = k + 1
@@ -2080,7 +2122,7 @@ def _refit_unmasked_blocks_chunked(
                 elif lmax == prev:
                     top_cnt[u_idx, r_int] += int(np.count_nonzero(w_col == lmax))
                     top_s[u_idx, r_int] = -1
-        del cav_c
+        del cv, cav_c  # cv is a view that would otherwise retain the previous sample chunk
 
     min_m = float(parameters.single_carrier_min_mass)
     max_m = float(parameters.single_carrier_max_mass)
@@ -2201,7 +2243,7 @@ def _refit_unmasked_blocks_chunked(
     _stream_cavity_subbins(
         h_masked, gl_work, obs_work, law_work, sub_starts, sub_stops, sub_intervals,
         float(rate), float(unknown_mass), is_log, np.asarray(elig_subs_list, dtype=np.int64),
-        _emit_subbin, budget=budget, claim_threads=claim_threads,
+        _emit_subbin, budget=budget, claim_threads=claim_threads, scratch=scratch,
     )
 
 
@@ -2225,6 +2267,7 @@ def gap_refit_component(
     site_morgans: np.ndarray | None = None,
     owns_gl: bool = False,
     owns_cohort: bool = False,
+    scratch=None,
 ) -> GapRefitResult:
     """Run cavity-zipper unmasking + 1-carrier non-dropout refit on one assembled component.
 
@@ -2342,6 +2385,7 @@ def gap_refit_component(
             nondrop_passed,
             nondrop_llrs,
             called_counts,
+            scratch=scratch,
         )
     elif np.any(unmask.unmasked):
         assert unmask.cavity is not None

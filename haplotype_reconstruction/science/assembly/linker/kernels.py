@@ -186,8 +186,8 @@ def _log_sample_counts(a, b, log_t):
     return out
 
 
-@kernel(overloads="f64[2]*3", cache=True, nogil=True)
-def _probability_sample_counts(a, b, log_t):
+@kernel(overloads="f64[2]*4, f64", cache=True, nogil=True)
+def _probability_sample_counts(a, b, log_t, t, top_t):
     """One sample's log edge counts by max-scaled cubic contractions (deterministic reduction order).
 
     When both boundary score matrices ``a`` and ``b`` are symmetric (all BlockScans outputs),
@@ -197,8 +197,6 @@ def _probability_sample_counts(a, b, log_t):
     sym_a = _is_symmetric(a)
     sym_b = _is_symmetric(b)
     both_sym = sym_a and sym_b
-    top_t = np.max(log_t)
-    t = np.exp(log_t - top_t)
     aa = np.exp(a - np.max(a))
     bb = np.exp(b - np.max(b))
     if both_sym:
@@ -286,13 +284,16 @@ def edge_log_counts(s: np.ndarray, r: np.ndarray, log_t: np.ndarray) -> np.ndarr
     samples = s.shape[0]
     left, right = log_t.shape
     per_sample = np.empty((samples, left, right))
-    t_range = np.max(log_t) - np.min(log_t)
+    top_t = np.max(log_t)
+    t_range = top_t - np.min(log_t)
+    # This scale and transition matrix are common to all samples on the edge.
+    t = np.exp(log_t - top_t) if np.isfinite(t_range) else np.empty((0, 0))
     for sample in prange(samples):
         a = s[sample].reshape((left, left))
         b = r[sample].reshape((right, right))
         spread = np.max(a) - np.min(a) + np.max(b) - np.min(b) + 2.0 * t_range
         if np.isfinite(spread) and spread <= _MAX_PRODUCT_LOG_RANGE:
-            per_sample[sample] = _probability_sample_counts(a, b, log_t)
+            per_sample[sample] = _probability_sample_counts(a, b, log_t, t, top_t)
         else:
             per_sample[sample] = _log_sample_counts(a, b, log_t)
     result = np.full((left, right), -np.inf)

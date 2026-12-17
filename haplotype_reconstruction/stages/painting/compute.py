@@ -296,7 +296,8 @@ class _HeadroomLease:
             self.active = False
 
 
-def _size_read_batches(builder, selected, states, bins, samples, requested, extra_strengths, budget, raw_headroom):
+def _size_read_batches(builder, selected, states, bins, samples, requested, extra_strengths, budget, raw_headroom,
+                       *, apply_limits=False):
     """Size batches from a headroom snapshot and return (fit_batch, decode_batch, fits, coalesce, reuse, planned)."""
     labels, count = states.n_states, bins.n_bins
     maximum = max(1, min(samples, requested))
@@ -322,8 +323,8 @@ def _size_read_batches(builder, selected, states, bins, samples, requested, extr
     packed_keep = packed_bytes if packed_bytes <= budget else 0
 
     def _evaluate(parts_bytes: int):
-        cache_growth = min(parts_bytes, cache_free) + table_growth
         usable = max(0, raw_headroom - shared_bytes)
+        cache_growth = min(min(parts_bytes, cache_free) + table_growth, max(0, usable - packed_keep - decode_work))
         headroom = max(0, usable - cache_growth)
         # Prioritize retaining compact compiled fit emissions (fits=True) over reserving the full optional
         # parts cache: dropping fits rebuilds the coherent read operator on every EM iteration (4-5x CPU).
@@ -337,7 +338,7 @@ def _size_read_batches(builder, selected, states, bins, samples, requested, extr
             fits = full or retained + fit_work <= headroom
         work = headroom if full or not fits else headroom - retained
         fit_batch = max(1, min(maximum, work // fit_work))
-        decode_batch = max(1, min(maximum, headroom // decode_work))
+        decode_batch = max(1, min(maximum, (headroom - packed_keep) // decode_work))
         # Reserve a build even when the fitted actions survive, since a resume or relabel can miss them.
         reuse = fits and (1 + extra_strengths) * retained + fit_batch * decode_work + packed_keep <= headroom
         if reuse:
@@ -345,26 +346,37 @@ def _size_read_batches(builder, selected, states, bins, samples, requested, extr
         # The fit coalesces its batches into one array within this workspace.
         coalesce = max(0, work - retained)
         fit_peak = samples * fit_work if full else ((retained if fits else 0) + fit_batch * fit_work)
-        decode_peak = ((1 + extra_strengths) * retained + packed_keep if reuse else 0) + decode_batch * decode_work
+        decode_peak = packed_keep + ((1 + extra_strengths) * retained if reuse else 0) + decode_batch * decode_work
         planned = int(cache_growth + shared_bytes + max(fit_peak, decode_peak))
-        return fit_batch, decode_batch, fits, coalesce, reuse, planned
+        return (fit_batch, decode_batch, fits, coalesce, reuse, planned), cache_growth
 
-    single = _evaluate(one_tiling)
-    if single[4] or single[0] == single[1] or samples <= maximum:
-        return single
-    return _evaluate(2 * one_tiling)
+    plan, growth = _evaluate(one_tiling)
+    if not plan[4] and plan[0] != plan[1] and samples > maximum:
+        plan, growth = _evaluate(2 * one_tiling)
+    if apply_limits:
+        # Optional admission follows the same byte split as the lease. Existing cache entries
+        # are resident already and are excluded from the incremental headroom estimate.
+        tables = min(growth, table_growth)
+        builder.table_cache_bytes = int(stats.get("table_bytes", 0)) + tables
+        builder.cache_bytes = min(builder.cache_bytes, int(stats["bytes"]) + growth - tables)
+    return plan
 
 
 def _read_batches_with_cores(
-    builder, selected, states, bins, samples, requested, extra_strengths, budget, *, lease: _HeadroomLease | None = None
+    builder, selected, states, bins, samples, requested, extra_strengths, budget, *,
+    lease: _HeadroomLease | None = None, follow_task: bool = False,
 ):
     """Atomically read headroom, size batches, record lease, and return (..., granted_cores)."""
     with _locked_headroom_state() as (entries, commit):
         exclude = None if lease is None else lease.token
         live, pending, reserved_total, other_cores, pruned = _prune_and_summarize(entries, exclude_token=exclude)
         raw_headroom, my_cores = _compute_headroom(requested, pending, reserved_total, other_cores)
+        # A task's dispatch width can be stale by the time its panel is ready.
+        # Use exactly the grant that sized this lease, including a smaller grant.
+        width = my_cores if follow_task and thread_budget() is not None else requested
         fit_batch, decode_batch, fits, coalesce, reuse, planned = _size_read_batches(
-            builder, selected, states, bins, samples, requested, extra_strengths, budget, raw_headroom
+            builder, selected, states, bins, samples, width, extra_strengths, budget, raw_headroom,
+            apply_limits=lease is not None,
         )
         if lease is not None:
             pid = os.getpid()
@@ -754,6 +766,7 @@ def paint_chromosome(
     genetic_map: ChromosomeGeneticMap,
     *,
     batch_samples: int = 1,
+    follow_task: bool = False,
     reverse: bool,
     emission_cache_bytes: int = EMISSION_CACHE_MAX_BYTES,
     census_sink: Callable[[ties.TieCensus], None] | None = None,
@@ -778,6 +791,8 @@ def paint_chromosome(
     ``panels``: the final assembly's ComponentPanels in genomic order;
     ``evidence``: the contig's evidence (all samples); ``genetic_map``: the
     contig's ChromosomeGeneticMap; ``reverse``: the run's tie-convention reversal (TieSettings.reverse), required.
+    ``follow_task`` lets graph tasks replace their dispatch batch with the current grant at read-state planning.
+    Direct callers keep their requested batch, subject to available memory.
     Numba kernels use the caller's thread team. ``site_correlation`` is the run's path strength (model fit, label
     continuity and decoding); ``confidence_correlation`` (None = the same) is the run's confidence strength: a second
     fit of the copying model at that strength gives the release posteriors, and later stages read emissions at it.
@@ -848,41 +863,43 @@ def paint_chromosome(
             read_state, _ = _read_state(emission_builder)
             confidence = release_correlation != float(site_correlation)
             lease = _HeadroomLease()
+            cache_ceiling = read_state.cache_bytes if read_state is not None else 0
             try:
                 planned_cores = 1
 
-                def plan(fit_panel, *, requested: int | None = None):
+                def plan(fit_panel):
                     nonlocal planned_cores
-                    req = batch_samples if requested is None else max(batch_samples, int(requested))
                     states, bins = decoding_grid(fit_panel, config, genetic_map)
                     if not bins.n_bins:
                         lease.release()
-                        planned_cores = max(1, req)
-                        return req, req, None, READ_STATE_BATCH_BYTES, False
+                        planned_cores = max(1, batch_samples)
+                        return batch_samples, batch_samples, None, READ_STATE_BATCH_BYTES, False
                     selected = emissions.contig_columns(np.asarray(sites, dtype=np.int64)[states.site_indices], columns)
+                    read_state.cache_bytes = cache_ceiling
                     f_b, d_b, fits_b, coal_b, reuse_b, my_cores = _read_batches_with_cores(
-                        read_state, selected, states, bins, component_likelihoods.shape[0], req,
-                        int(confidence) + int(label_strength), budget, lease=lease,
+                        read_state, selected, states, bins, component_likelihoods.shape[0], batch_samples,
+                        int(confidence) + int(label_strength), budget, lease=lease, follow_task=follow_task,
                     )
                     planned_cores = my_cores
                     return f_b, d_b, fits_b, coal_b, reuse_b
 
                 def maybe_replan(cur_panel):
-                    """A23-B2: when a task widens to more threads than planned, re-plan batch size before decode/fit."""
+                    """Refresh a changed grant before the next phase when no fitted tiling is retained."""
                     nonlocal fit_batch, component_batch, hold_fit, fit_workspace, reuse
-                    if read_state is None or fit_emissions:
+                    if not follow_task or read_state is None or fit_emissions:
                         return
                     cur_budget = thread_budget()
                     if cur_budget is None:
                         return
                     live_cores = max(1, int(cur_budget.threads()))
-                    target_batch = min(component_likelihoods.shape[0], live_cores)
-                    if live_cores > planned_cores and (
-                        planned_cores == 1 or not hold_fit or not reuse or fit_batch < target_batch
-                    ):
-                        fit_batch, component_batch, hold_fit, fit_workspace, reuse = plan(
-                            cur_panel, requested=live_cores,
-                        )
+                    if live_cores != planned_cores:
+                        fit_batch, component_batch, hold_fit, fit_workspace, reuse = plan(cur_panel)
+
+                def read_batch_size():
+                    # A restored path model can enter continuity before other tasks
+                    # have vacated their cores. Check again during the long read sweeps.
+                    maybe_replan(panel)
+                    return component_batch
 
                 if read_state is not None:
                     fit_batch, component_batch, hold_fit, fit_workspace, reuse = plan(panel)
@@ -968,6 +985,10 @@ def paint_chromosome(
                         painted = relabel_rows(panel, outcome.row_maps) if outcome.accepted else panel
                     else:
                         maybe_replan(panel)
+                        continuity_budget = budget
+                        if read_state is not None:
+                            packed = _packed_bytes(panel, component_likelihoods.shape[0], config, genetic_map)
+                            continuity_budget = packed if packed <= budget else 0
                         painted, outcome = relabel_component(
                             panel,
                             component_likelihoods,
@@ -981,7 +1002,9 @@ def paint_chromosome(
                             reverse=reverse,
                             census_sink=census_sink,
                             emission_builder=builder,
-                            emission_cache_bytes=budget,
+                            read_batch_size=read_batch_size if follow_task and read_state is not None else None,
+                            # The continuity screen and release use this space at separate times.
+                            emission_cache_bytes=continuity_budget,
                         )
                         if progress is not None:
                             progress.save(f"c{component_index}/continuity", dict(outcome=to_payload(outcome)))
@@ -1067,6 +1090,9 @@ def paint_chromosome(
                 component_likelihoods = None
                 component_observed = None
             finally:
+                if read_state is not None:
+                    read_state.cache_bytes = cache_ceiling
+                    read_state.table_cache_bytes = READ_TABLE_CACHE_BYTES
                 lease.release()
     return Painting(
         contig=evidence.contig,

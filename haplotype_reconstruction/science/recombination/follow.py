@@ -17,11 +17,13 @@ from ...contracts.phase import PhasedSamples
 from ...contracts.recombination import AppliedBreakpoints, Recombination, RecombinationSummary
 from ...core.errors import InvariantError
 from ...core.kernels import kernel, overload_table
+from ...core.positions import insertion_indices
 from . import junctions as junction_report
 from .junctions import contig_breakpoints
 from .map import (
     _EMPTY_F1,
     _add_point,
+    _project,
     _ro,
     aggregate_map,
     genetic_knots,
@@ -42,7 +44,7 @@ _OVERLOADS = overload_table(
         "_chain_bin_segments": "i64[1]:ro*2, i32[1]:ro",
         "_follow_and_posterior_all": (
             "i8[2]:ro, f32[2]:ro|f64[2]:ro, b[2]:ro, b[1]:ro, "
-            "f64[1]:ro*3, i64[1]:ro, f64[1]:ro, f64, b, f64[1]:ro*3"
+            "f64[1]:ro*3, i64[1]:ro, f64[1]:ro, f64, b, f64[1]:ro*2"
         ),
     }
 )
@@ -93,8 +95,8 @@ def chain_bins(phase, segments, *, bin_edges=None):
     left_i = np.concatenate([e[:-1] for e in edges]).astype(np.int64) if edges else np.zeros(0, dtype=np.int64)
     right_i = np.concatenate([e[1:] for e in edges]).astype(np.int64) if edges else np.zeros(0, dtype=np.int64)
     positions = np.asarray(phase.positions, dtype=np.int64)
-    first = np.searchsorted(positions, left_i, side="left")
-    last = np.searchsorted(positions, right_i, side="left") - 1
+    first = insertion_indices(positions, left_i)
+    last = insertion_indices(positions, right_i) - 1
     segment = _chain_bin_segments(
         _ro(first, np.int64),
         _ro(last, np.int64),
@@ -169,8 +171,7 @@ def _follow_and_posterior_all(
     rate,
     has_map,
     centre_genetic,
-    knots,
-    knot_genetic,
+    bin_genetic,
 ):
     """Fused two-pass follow_chain + posterior_intervals + packed across all edges.
 
@@ -243,10 +244,9 @@ def _follow_and_posterior_all(
                                         if uniform:
                                             expected[edge, idx] += dens * (c - a)
                                         else:
-                                            mass = np.interp(c, knots, knot_genetic) - np.interp(
-                                                a, knots, knot_genetic
-                                            )
-                                            expected[edge, idx] += dens * mass
+                                            ma = centre_genetic[prev_b] if a == l_pos else bin_genetic[idx]
+                                            mc = centre_genetic[b] if c == r_pos else bin_genetic[idx + 1]
+                                            expected[edge, idx] += dens * (mc - ma)
                                         exposure[edge, idx] += c - a
                                     idx += 1
                 else:
@@ -348,7 +348,7 @@ def map_chromosome(
         bins = np.zeros(1, dtype=np.float64)
         knots, knot_genetic = None, None
     has_map = knots is not None
-    centre_genetic = np.interp(centres, knots, knot_genetic) if has_map else _EMPTY_F1
+    centre_genetic = _project(knots, centres, knot_genetic) if has_map else _EMPTY_F1
     rate = float(chromosome_map.fallback_rate_per_bp)
     support_arr = np.asarray(phase.chain_support)
     support_dtype = np.float32 if support_arr.dtype == np.float32 else np.float64
@@ -364,8 +364,7 @@ def map_chromosome(
     segment_ro = _ro(segment, np.int64)
     bins_ro = _ro(bins, np.float64)
     cg_ro = _ro(centre_genetic, np.float64) if has_map else _EMPTY_F1
-    knots_ro = _ro(knots, np.float64) if has_map else _EMPTY_F1
-    kg_ro = _ro(knot_genetic, np.float64) if has_map else _EMPTY_F1
+    bg_ro = _ro(_project(knots, bins, knot_genetic), np.float64) if has_map else _EMPTY_F1
     if n_edges > 0 and n_map_bins > 0 and 16 * n_edges * n_map_bins > _POSTERIOR_MATRIX_BUDGET_BYTES:
         # Chunk over edges so expected + exposure stay <= 256 MiB instead of O(E * B_map) (AUDIT-05:160).
         # Full (B_map,) bin totals feed aggregate_map; Recombination stores (E, 1) per-edge sums, preserving
@@ -401,8 +400,7 @@ def map_chromosome(
                 rate,
                 has_map,
                 cg_ro,
-                knots_ro,
-                kg_ro,
+                bg_ro,
             )
             crossover_offsets[e0 + 1 : e1 + 1] = c_co_off[1:] + co_base
             callable_offsets[e0 + 1 : e1 + 1] = c_sp_off[1:] + sp_base
@@ -447,8 +445,7 @@ def map_chromosome(
             rate,
             has_map,
             cg_ro,
-            knots_ro,
-            kg_ro,
+            bg_ro,
         )
         map_expected = expected
         map_exposure = exposure

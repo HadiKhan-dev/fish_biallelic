@@ -51,16 +51,20 @@ Cost and scope: O(chunks); O(F L). These terms describe the unit’s work/storag
 <a id="ou35"></a>
 ## ou35 Identity continuity assertions and coverage
 
-Label each predicted row independently within fixed truth-marker windows only when call count, error and separation gates pass. Compare consecutive labelled windows and classify continuity by ancestry-copy strata. Coverage uses consecutive eligible truth windows within the maximum gap, requiring one consistent covering row and checking identity flags on the intervening physical interval. It does not enumerate every nearby window pair or relabel founders site by site.
+Label each predicted row independently within fixed truth-marker windows only when call count, error and separation gates pass. Compare consecutive labelled windows and classify continuity by ancestry-copy strata. Coverage uses consecutive eligible truth windows within the maximum gap, requiring one consistent covering row and checking identity flags on the intervening physical interval. A batch of rows keeps each row's entire sequence of windows. Rows in different batches contribute to the same coverage bitmap.
 
 Implementation: [evaluation/identity.py](../../haplotype_reconstruction/evaluation/identity.py).
 
 Parameters by name: `IDENTITY_WINDOW_MARKERS`, `LABEL_MIN_CALLS`, `LABEL_MARGIN`, `COVERAGE_MIN_DISTANCE`, `COVERAGE_MAX_GAP`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(K F L); O(F² · IDENTITY_WINDOW_MARKERS); O(windows · F² · IDENTITY_WINDOW_MARKERS). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Comparing K rows to F true founders takes O(K F L) work. Preparing truth distances costs O(F² L) in window tiles. After preparation, evaluating labels and coverage requires O(F W + L) working storage for W truth windows, plus bounded scratch and inputs. Founder matching, ancestry strata and identity share one projection of each stage's positions onto the truth grid.
 
 <a id="ou36"></a>
 ## ou36 Released-phase metrics: sites, switch events, long switches, sets, N50 and parent groups
+
+The chromosome and totals rows count sample alleles, genotypes and phase on sites that pass site QC.
+Founder completeness measures recovery across the original truth grid. Each omitted site contributes one
+missing allele per truth founder. Identity windows also stay on the original grid.
 
 Score phase only at genotype-correct, called true heterozygotes released phased within a set. Count site-aligned errors by the minority orientation within each set, switch events between consecutive scored sites, and long switches between retained long orientation runs. Unscored sites do not split sets. Separately count truth-free released sets, including wrongly called phased heterozygotes. Pool spans for N50 and group samples by individually named incoming parent edges. Site errors and switch events have different denominators. When site QC ran on the simulation (the realistic presets), phase is released on the kept sites only: the truth is restricted to them, genotype and phase counts cover those sites, and `site_qc_removed_sites` reports how many the filter removed (never scored as uncalled).
 

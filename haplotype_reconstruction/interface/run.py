@@ -136,6 +136,7 @@ class PreparedRun:
     manifest: dict[str, Any] | None
     analysis: AnalysisContigs
     read_only: bool = False
+    checked_reuse: dict[str, str] | None = None
 
 
 def memory_limit(settings: Settings) -> int | None:
@@ -166,7 +167,7 @@ def _existing_store(paths: RunPaths) -> CheckpointStore | None:
 _REUSED: dict[str, tuple[str, ...]] = {}
 
 
-def _apply_record_reuse(paths: RunPaths, settings: Settings, command: str) -> None:
+def _apply_record_reuse(paths: RunPaths, settings: Settings, command: str) -> dict[str, str] | None:
     """Apply the run folder's record-reuse state before any record identity is derived (interface.reuse)."""
     from . import reuse
 
@@ -180,7 +181,19 @@ def _apply_record_reuse(paths: RunPaths, settings: Settings, command: str) -> No
         pin_stage_sources({})
         _REUSED[str(paths.checkpoints)] = ()
         return
-    _REUSED[str(paths.checkpoints)] = tuple(reuse.install(paths.checkpoints, asked, command))
+    # Pin provisionally while checking the source, manifest and graph prerequisites.
+    readonly = command in reuse.READ_ONLY
+    pins = reuse.install(paths.checkpoints, asked, command if readonly else "status")
+    _REUSED[str(paths.checkpoints)] = tuple(pins)
+    return None if readonly or (asked is None and not pins) else pins
+
+
+def _persist_reuse(prepared: PreparedRun, command: str) -> None:
+    if prepared.checked_reuse is not None:
+        from . import reuse
+
+        asked = reuse.requested(prepared.settings.execution.reuse_records)
+        reuse.install(prepared.paths.checkpoints, asked, command, checked=prepared.checked_reuse)
 
 
 def check_run(
@@ -200,7 +213,7 @@ def check_run(
     cores = resolve_cores(settings)
     configure_worker(cores)
     # after the numerical policy: the record-reuse state reads the store, which imports NumPy
-    _apply_record_reuse(paths, settings, command)
+    checked_reuse = _apply_record_reuse(paths, settings, command)
     from ..store.releases import check_directory_release
 
     check_directory_release(paths.output)
@@ -239,7 +252,10 @@ def check_run(
     analysis = AnalysisContigs(tuple(settings.input.contigs), tuple(settings.run.exclude_contigs))
     if command not in {"init", "run"} and manifest is None:
         raise SettingsError(f"{paths.output}: run has not been initialized; use haplotypes init")
-    return PreparedRun(settings, paths, cores, source, parameters, maps, manifest, analysis, read_only=read_only)
+    return PreparedRun(
+        settings, paths, cores, source, parameters, maps, manifest, analysis,
+        read_only=read_only, checked_reuse=checked_reuse,
+    )
 
 
 def _manifest_for(
@@ -305,7 +321,7 @@ def _match_bound_configuration(
     from ..stages.analysis import location
     from ..store.store import CheckpointStore
 
-    store = CheckpointStore(location(store.root, resolved.analysis))
+    store = CheckpointStore(location(store.root, resolved.analysis), nthreads=store.nthreads)
     target_contigs = resolved.analysis.included if contigs is None else tuple(contigs)
     if changed and any(not store.contig(c).has("configuration/recombination") for c in target_contigs):
         raise SettingsError(
@@ -400,6 +416,7 @@ def _initialise(prepared: PreparedRun, *, tie_reverse: bool, tie_keep: tuple[str
                 _match_manifest(manifest, existing)
             if existing is not None:
                 manifest["source"]["reference_vcf"] = existing["source"].get("reference_vcf")
+            _persist_reuse(prepared, "init")
             store.bind_run_manifest(manifest)
             bind_resolved(store.run, resolved)
             _analysis_selection(prepared, resolved.analysis)
@@ -1229,6 +1246,8 @@ def execute(
             if prepared.source is not None and prepared.source.kind == "simulation"
             else ()
         )
+    if command != "init":
+        _persist_reuse(prepared, command)
     # Init reads its source's header and binds the manifest; it runs kernels only when it simulates the source.
     # Warming kernels during observation-only init or an empty cut avoids redundant compile-pool startup.
     warm = (command != "init" and bool(tasks)) or (
@@ -1399,7 +1418,7 @@ def _recorded_run(
     configure_worker(cores)
     paths = RunPaths.from_directory(directory)
     settings = replace(settings, run=replace(settings.run, output=paths.output, checkpoints=paths.checkpoints))
-    _apply_record_reuse(paths, settings, "recombination" if recombination else "read")
+    checked_reuse = _apply_record_reuse(paths, settings, "recombination" if recombination else "read")
     store = _existing_store(paths)
     manifest = None if store is None else store.manifest("run")
     if manifest is None or store is None:
@@ -1447,8 +1466,12 @@ def _recorded_run(
     from ..store.protocol import NumericalPolicy
 
     candidate = dict(manifest, **resolved.manifest(), numerical_policy=jsonable(NumericalPolicy.current()))
-    _match_bound_configuration(candidate, manifest, store, resolved, allow_new_recombination=recombination)
-    return PreparedRun(settings, paths, cores, None, parameters, maps, manifest, resolved.analysis), resolved
+    _match_bound_configuration(
+        candidate, manifest, store.with_threads(cores), resolved, allow_new_recombination=recombination
+    )
+    return PreparedRun(
+        settings, paths, cores, None, parameters, maps, manifest, resolved.analysis, checked_reuse=checked_reuse
+    ), resolved
 
 
 def _load_recorded_settings(
@@ -1715,6 +1738,10 @@ def _check_recombination_bindings(
     from ..store.protocol import read_items
     from ..store.store import CheckpointStore
 
+    # Use a single codec thread per concurrent contig. These checks precede engine startup.
+    from ..store.codec import cpu_threads
+
+    cores = cpu_threads(store.nthreads)
     store = CheckpointStore(location(store.root, resolved.analysis))
     candidate = dict(cast(dict[str, Any], store.manifest("run")), **resolved.manifest())
 
@@ -1738,7 +1765,20 @@ def _check_recombination_bindings(
     # each contig derives its upstream chain (recombination, phase, painting, assembly, selection,
     # discovery readers: envelope reads and decodes); contig after contig this took 20-30 s of a resumed run's start
     # and 165 s of an export of one contig. The checks are independent reads; the first error in contig order wins.
-    _threaded_each(check, resolved.analysis.included if contigs is None else contigs)
+    _check_contigs(check, resolved.analysis.included if contigs is None else contigs, cores)
+
+
+def _check_contigs(check, contigs, cores):
+    """Ordered preflight reads, bounded even before the runtime installs its thread map."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if cores <= 1 or len(contigs) <= 1:
+        for contig in contigs:
+            check(contig)
+        return
+    with ThreadPoolExecutor(max_workers=min(cores, len(contigs))) as pool:
+        for _ in pool.map(check, contigs):
+            pass
 
 
 def _threaded_each(function: Callable[[Any], Any], items: Sequence[Any]) -> list[Any]:
@@ -1787,6 +1827,7 @@ def rerun_recombination(settings: Settings, run_directory: str | Path) -> RunRes
     bound = bind_tasks(graph, cut, _model_actions(prepared, resolved, cut, outputs=outputs), completed=completed)
     tasks = bind_report_tasks(bound)
     preload = tuple(dict.fromkeys((*task_preloads(bound), *preload_modules(tasks))))
+    _persist_reuse(prepared, "recombination")
     _start_runtime(prepared, preload=preload)
     prepared.paths.logs.mkdir(parents=True, exist_ok=True)
     log = prepared.paths.logs / f"recombination_{datetime.now(UTC).strftime('%Y%m%dT%H%M%S_%f')}_{os.getpid()}.log"
