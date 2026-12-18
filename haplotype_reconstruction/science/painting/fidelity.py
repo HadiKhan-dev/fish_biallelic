@@ -52,7 +52,7 @@ from ...core.errors import InvariantError
 from ...core.kernels import kernel, overload_table
 from ...core.numerics import ordered_sum
 from ..shared.parameters import TRACT_LENGTH_BP, TRACT_SHARE
-from . import hmm
+from . import fidelity_blocks, hmm
 from .hmm_core import (
     alloc_chain_outputs,
     build_edge_log_transitions,
@@ -1206,6 +1206,8 @@ def _batch_chain_statistics(
     share: float, eligible: np.ndarray, destination: np.ndarray, *, bin_likelihood: bool = False, stays: bool = False,
 ):
     """Dispatch ``chain_statistics`` to ``read_decode`` for read-state batches, else scalar ``fidelity``."""
+    if isinstance(raw, fidelity_blocks.PackedBatch):
+        raw = raw.ordered()
     if hasattr(raw, "path_only"):
         from .read_decode import chain_statistics as read_chain_statistics
 
@@ -1232,6 +1234,7 @@ def _em_step(
     *,
     estimate_mass: bool,
     on_objective=None,
+    amplitudes: fidelity_blocks.Amplitudes | None = None,
 ) -> tuple[float, float, float, float, float, int]:
     """One exact MAP-EM fixed-point update (E-step across ``raw_batches()`` + coordinate-ascent M-step).
 
@@ -1246,11 +1249,18 @@ def _em_step(
     fidelity_edges = fidelity_table(edge_bp, share, error_rate)
     sample_statistics = []
     tracks = 0
-    for raw, eligible in raw_batches():
-        stats = _batch_chain_statistics(
-            raw, tracks_states, capable, transition, fidelity_edges, share, eligible, destination, stays=True,
-        )
-        sample_statistics.append(stats[:10] + (stats[11], stats[12]))
+    if amplitudes is not None and not fidelity_blocks.safe_geometry(transition, fidelity_edges, share, destination):
+        amplitudes = None
+    for index, (raw, eligible) in enumerate(raw_batches()):
+        event_counts = None
+        if amplitudes is not None:
+            event_counts = amplitudes.statistics(index, raw, transition, fidelity_edges, share, eligible, destination)
+        if event_counts is None:
+            stats = _batch_chain_statistics(
+                raw, tracks_states, capable, transition, fidelity_edges, share, eligible, destination, stays=True,
+            )
+            event_counts = stats[:10] + (stats[11], stats[12])
+        sample_statistics.append(event_counts)
         tracks += 2 * int(np.count_nonzero(eligible))
     if tracks == 0:
         return rate, share, error_rate, mass, math.nan, 0
@@ -1296,6 +1306,7 @@ def _em_step(
 def estimate_chain(
     raw_batches, capable: np.ndarray, morgans: np.ndarray, config, *, site_correlation: float, final_likelihood: bool = False,
     edge_bp: np.ndarray, mass: float, estimate_mass: bool = True,
+    amplitude_cache_bytes: int | None = None,
 ) -> ChainModel:
     """MAP-EM estimate of (r, share, rate, mass) over all eligible samples of a component, with BACKGROUND's
     destination mass ``w`` initialised from ``mass`` (the contig's discovery estimate of the unexplained copy's mass,
@@ -1303,8 +1314,10 @@ def estimate_chain(
     Beta(1 + alpha, 1 + alpha) = Beta(3/2, 3/2) log-prior (half-draw Jeffreys/Krichevsky-Trofimov pseudocount
     alpha = 0.5, whose MAP mode matches the Beta(1/2, 1/2) posterior mean (x + 1/2) / (n + 1)) on stationary draws
     (or held fixed when ``estimate_mass=False``). ``raw_batches()``
-    yields (tempered label emissions float64[n, S*S, B], eligible bool[n]) batch by batch, for every sample; it is
-    called once per update.
+    yields (tempered label emissions float64[n, S*S, B] or PackedBatch, eligible bool[n]) for every sample.
+    It is called once per update. A non-None amplitude budget enables the symmetric
+    scalar E-step on fixed, identically ordered batches. Zero retains no
+    batches between steps. Larger histories use the ordinary checkpointed chain.
 
     From the fixed starting values (PaintingParameters.initial_* and clipped ``mass``), ``estimation_iterations``
     updates run, each an exact forward-backward pass under the current values (chain_statistics) followed by coordinate
@@ -1322,6 +1335,12 @@ def estimate_chain(
     n_labels = len(capable)
     n_classes = n_labels - 1
     tracks_states = track_states(capable)
+    amplitudes = None
+    if (
+        amplitude_cache_bytes is not None and n_classes > 0 and np.all(capable[:-1]) and not capable[-1]
+        and chain_checkpoint_stride(len(morgans) + 1, tracks_states.n_track**2) == 1
+    ):
+        amplitudes = fidelity_blocks.Amplitudes(amplitude_cache_bytes)
     rate = float(np.clip(config.initial_switch_rate, *RATE_BOUNDS))
     edge_bp = np.ascontiguousarray(edge_bp, dtype=np.float64)
     share, error_rate = tract_start() if np.any(capable) else (SHARE_BOUNDS[0], ERROR_RATE_BOUNDS[1])
@@ -1338,12 +1357,13 @@ def estimate_chain(
     for _ in range(int(config.estimation_iterations)):
         next_rate, next_share, next_error_rate, next_mass, map_objective, tracks = _em_step(
             rate, share, error_rate, mass, raw_batches, tracks_states, capable, morgans, edge_bp,
-            estimate_mass=estimate_mass, on_objective=_check_obj,
+            estimate_mass=estimate_mass, on_objective=_check_obj, amplitudes=amplitudes,
         )
         if tracks == 0:
             break
         rate, share, error_rate, mass = next_rate, next_share, next_error_rate, next_mass
         trajectory.append((rate, share, error_rate, map_objective))
+    del amplitudes
     step = float(config.estimate_grid)
     model = model_for(
         morgans,

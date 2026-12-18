@@ -94,9 +94,6 @@ def _read_masks(likelihoods, observed, sites, samples, *_args, cohort, robustnes
     return np.empty(0), flags, informative_sites(mixed, flags)
 
 
-_PHASE_DEPTH_CHUNK_BYTES = 64 << 20
-
-
 class _PairCountsAdapter:
     """Zero-copy wrapper around a resident ``PairArray`` so ``counts[np.ix_(rows, sites)]`` avoids 2D argsort."""
 
@@ -126,114 +123,13 @@ class _PairCountsAdapter:
         return self._src[selection]
 
 
-def _build_read_state_from_counts(
-    base: Callable,
-    file: CheckpointFile,
-    evidence_identity: str,
-    counts_src: Any,
-    positions: np.ndarray,
-    cohort: Any,
-    parameters: PaintingParameters,
-    setup: Mapping[str, Any],
-    *,
-    corrected_rows: tuple[int, ...] = (),
-    allele_misread: float = 0.0,
-) -> ReadEmissionBuilder:
-    """Build ``ReadEmissionBuilder`` directly from already-resident ``evidence.counts`` and ``read_setup``."""
-    from ...contracts.evidence import EvidenceDecisions
-    from ...contracts.observations import PairArray
-    from ...contracts.payload import from_payload
-    from ...core.errors import InvariantError
-    from ...engine.records import record_diagnostic
-    from ...science.painting.read_inputs import ReadEmissionBuilder, split_minor
-    from ...science.shared import reads
-    from ...store.protocol import read_items
-    from ..painting.read_state import _manifest_fixed_error
-
-    found = read_items(file, "evidence", evidence_identity, ("schema", "contig", "decisions"))
-    if found is None:
-        raise InvariantError("the painting's read state requires the evidence decisions")
-    info = found.payload
-    settings = parameters.read_state
-    minor = split_minor(parameters.read_classes)
-    survival = reads.ReadSurvival(**setup["survival"])
-    library, splits = setup["library"], setup["splits"]
-    survivals = [None if law is None else reads.ReadSurvival(**law) for law in setup["survivals"]]
-    laws = [survival if law is None else law for law in survivals]
-    n_samples, n_sites = int(counts_src.shape[0]), int(counts_src.shape[1])
-    model = from_payload(EvidenceDecisions, info["decisions"]).read_model
-    if not model.applied or model.selected is None:
-        resolved_error = _manifest_fixed_error(file)
-        if resolved_error is None:
-            resolved_error = settings.fallback_error
-        error_rate = np.full(n_samples, float(resolved_error))
-        heterozygote = np.full(n_samples, 0.5, dtype=np.float64)
-        het_inverse = 0.0
-    else:
-        fit = model.candidates[model.selected]
-        error_rate, heterozygote = fit.error_and_heterozygote()
-        het_inverse = float(fit.heterozygote_inverse_concentration)
-    lib_arr = np.asarray(library, dtype=np.intp)
-    if len(survivals) > 1 and len(lib_arr):
-        losses = np.array([law.loss for law in laws], dtype=np.float64)
-        loss = losses[lib_arr]
-    else:
-        loss = np.full(n_samples, survival.loss)
-    if n_sites == 0 or n_samples == 0:
-        covering = np.zeros(n_samples, dtype=np.float64)
-        deep_count = int(reads.deep_rows(np.zeros((n_samples, 0), dtype=np.int32), minor, settings.deep_tail).sum())
-    else:
-        # Compute per-sample mean depth and deep-row count in bounded slabs to avoid a full int32[N, L] depth array.
-        row_step = max(1, min(n_samples, _PHASE_DEPTH_CHUNK_BYTES // max(1, n_sites * 12)))
-        mean_depth = np.empty(n_samples, dtype=np.float64)
-        deep_count = 0
-        for r0 in range(0, n_samples, row_step):
-            r1 = min(n_samples, r0 + row_step)
-            blk = (
-                counts_src.gather(slice(r0, r1), slice(None))
-                if hasattr(counts_src, "gather")
-                else np.asarray(counts_src[r0:r1])
-            )
-            d_blk = blk.sum(axis=2, dtype=np.int32)
-            del blk
-            mean_depth[r0:r1] = d_blk.mean(axis=1, dtype=np.float64)
-            deep_count += int(reads.deep_rows(d_blk, minor, settings.deep_tail).sum())
-            del d_blk
-        covering = mean_depth / 2.0 / np.maximum(1.0 - loss, 1.0 - settings.maximum_loss)
-    z_text = f"{settings.detection_z:.3f}" if settings.detection_z is not None else "none"
-    lib_counts = (
-        np.bincount(lib_arr, minlength=len(survivals)) if len(lib_arr) else np.zeros(len(survivals), dtype=np.int64)
-    )
-    record_diagnostic(
-        f"{info['contig']}: painting read state, {parameters.read_classes} classes; libraries "
-        f"{[int(lib_counts[k]) for k in range(len(survivals))]} (candidate splits {splits}); "
-        f"{deep_count} of {n_samples} samples deep at every site; "
-        f"{int(sum(int(lib_counts[k]) for k, law in enumerate(laws) if law.status != 'fitted'))} samples in "
-        f"libraries without read sharing (survival zero, same chain; detection z* {z_text}); "
-        f"covering depth per homologue median "
-        f"{float(np.median(covering)) if len(covering) else 0.0:.2f}; "
-        f"foreign share {parameters.foreign_read_share:g}"
-        + (
-            f" (none for the {len(corrected_rows)} QC A-corrected samples {list(corrected_rows)})"
-            if corrected_rows and parameters.foreign_read_share
-            else ""
-        )
-    )
-    builder_counts: Any = _PairCountsAdapter(counts_src) if isinstance(counts_src, PairArray) else counts_src
-    return ReadEmissionBuilder(
-        base, builder_counts, np.asarray(positions), survival, error_rate, covering, cohort, minor, settings,
-        None, library, survivals, map_work=threaded_each, unit_batches=True, label_correlation=None,
-        foreign_read_share=parameters.foreign_read_share, corrected_rows=corrected_rows,
-        allele_misread=allele_misread, heterozygote=heterozygote, het_inverse=het_inverse,
-    )
-
-
 def read_state_builder(
     painting: Painting,
     evidence: ContigEvidence,
     file: CheckpointFile,
     evidence_identity: str,
     *,
+    painting_identity: str | None = None,
     read_setup: Callable[[], dict | None] | None = None,
     corrected_rows: tuple[int, ...] = (),
 ) -> Callable[[], ReadEmissionBuilder] | None:
@@ -252,28 +148,31 @@ def read_state_builder(
         base = partial(_read_masks, cohort=cohort, allele_misread=painting.allele_misread)
         setup = None if read_setup is None else read_setup()
         counts_src = evidence.counts
+        resident = None
         if (
             setup is not None
             and isinstance(counts_src, (np.ndarray, PairArray))
-            and counts_src.shape[:2] == (len(evidence.sample_ids), len(evidence.positions))
-            and len(counts_src.shape) == 3
-            and counts_src.shape[2] == 2
+            and counts_src.shape == (len(evidence.sample_ids), len(evidence.positions), 2)
         ):
-            builder = _build_read_state_from_counts(
-                base, file, evidence_identity, counts_src, evidence.positions, cohort,
-                painting.parameters, setup, corrected_rows=corrected_rows, allele_misread=painting.allele_misread,
-            )
-        else:
-            builder = stage_builder(
-                base, file, evidence_identity, cohort, None, painting.parameters, unit_batches=True,
-                read_setup=setup, corrected_rows=corrected_rows,
-                allele_misread=painting.allele_misread,
-            )
+            counts = _PairCountsAdapter(counts_src) if isinstance(counts_src, PairArray) else counts_src
+            resident = counts, evidence.positions
+        builder = stage_builder(
+            base, file, evidence_identity, cohort, None, painting.parameters, unit_batches=True,
+            read_setup=setup, corrected_rows=corrected_rows, allele_misread=painting.allele_misread,
+            resident=resident,
+        )
         # The native kernels run one sample-parallel batch and write the parts once. This saves CPU by
         # removing per-sample Python dispatch and the copy into a second batch.
         builder.map_work = None
-        # Phase consumes each batch once. Keep the builder's table cache and skip its reusable site-parts cache.
+        # Phase consumes batches in sequence, so the depth slots can be reused after each projection.
+        # Only raw count support is shared with painting. Corrected likelihoods, cohort and donor
+        # histories are recomputed here, including for samples with a saved support.
         builder.cache_bytes = 0
+        builder.enable_depth_cache()
+        if setup is not None and painting_identity is not None and builder.adaptive_offsets:
+            from ..painting.records import offset_support
+
+            builder.offset_support = offset_support(file, painting_identity)
         return builder
 
     return build
@@ -547,11 +446,11 @@ def _apply_read_state_direct(
                     surv_raw, _ = builder._foreign_survival(rows, sites_arr)
                     surv_a = np.require(surv_raw, dtype=np.float64, requirements=("C", "W"))
                     err_a = np.require(builder.error_rate[rows], dtype=np.float64, requirements=("C", "W"))
-                    apply_gamma = builder._apply_gamma_mask(rows, byp_a)
-                    if bool(np.any(apply_gamma)) and counts_a.size > 0:
+                    gamma_weight = builder.gamma_weights(rows, byp_a)
+                    if bool(np.any(gamma_weight)) and counts_a.size > 0:
                         gamma_site = het_gamma_table(
                             counts_a, seen_a, builder.heterozygote[rows], builder.het_inverse,
-                            apply_gamma, is_override,
+                            gamma_weight > 0.0, is_override, gamma_weight=gamma_weight,
                         )
                     else:
                         gamma_site = np.empty((0, 0), dtype=np.float64)
@@ -601,12 +500,12 @@ def _apply_read_state_direct(
                     miss_a, homozygote_factor,
                 )
                 byp_op = op_inputs[12]
-                apply_gamma = builder._apply_gamma_mask(rows, byp_op)
-                if bool(np.any(apply_gamma)) and op_inputs[8].size == 0:
+                gamma_weight = builder.gamma_weights(rows, byp_op)
+                if bool(np.any(gamma_weight)) and op_inputs[8].size == 0:
                     op_inputs = (*op_inputs[:8], builder.foreign_counts(rows, sites_arr), *op_inputs[9:])
                 tape, initial = site_tape(
                     *op_inputs, het_q=builder.heterozygote[rows], het_inv=builder.het_inverse,
-                    apply_gamma=apply_gamma, is_override=is_override,
+                    apply_gamma=gamma_weight > 0.0, is_override=is_override, gamma_weight=gamma_weight,
                 )
                 claim_threads()
                 project_tape_read_state(emissions[samples], tape, initial, weight, tape[8])
@@ -1104,7 +1003,7 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
 
     identities = PhaseInputIdentities(**expected.inputs)
     evidence, corrected_rows = contamination_stage.corrected_evidence_with_rows(
-        store, reader.manifest, contig, evidence, evidence_identity=identities.evidence,
+        store, reader.manifest, contig, evidence, evidence_identity=identities.evidence, painting=painting,
     )
     # 4.34 / 4.38: the observation law from the refit on (gated conversion/misfit overrides + allele-loss channel)
     evidence = refit_records.missed_evidence(
@@ -1139,7 +1038,7 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
             expected,
             read_builder=read_state_builder(
                 painting, evidence, file, identities.evidence,
-                read_setup=setup_loader, corrected_rows=corrected_rows,
+                painting_identity=identities.painting, read_setup=setup_loader, corrected_rows=corrected_rows,
             ),
             corrected_rows=corrected_rows,
             read_model=read_model,
@@ -1180,6 +1079,7 @@ def phase_working_set_bytes(file: CheckpointFile, context: StageRun) -> int:
     max_founders = 30
     n_states = max_founders + 3
     from ...science.painting.parameters import READ_TABLE_CACHE_BYTES
+    from ..painting.records import OFFSET_WORKING_SET_BYTES
     from ..painting.records import SUMMARY as PAINTING_SUMMARY
 
     # Use actual recorded component shapes where available. Before painting, retain the cold
@@ -1189,7 +1089,7 @@ def phase_working_set_bytes(file: CheckpointFile, context: StageRun) -> int:
         shapes = file.get(PAINTING_SUMMARY, path=("payload",), items=("components",))["components"]
         peak_terms = max((int(s["bins"]) * (int(s["states"]) + 2)**2 for s in shapes), default=peak_terms)
     per_thread_bytes = 5 * peak_terms * 2 * 8
-    read_batch = PHASE_READ_STATE_BATCH_BYTES + READ_TABLE_CACHE_BYTES
+    read_batch = PHASE_READ_STATE_BATCH_BYTES + READ_TABLE_CACHE_BYTES + OFFSET_WORKING_SET_BYTES
     if upstream > 0:
         return upstream + min(upstream, RESIDENT_EVIDENCE_BYTES) + read_batch + active_threads * per_thread_bytes
     if n_samples == 0:

@@ -7,13 +7,25 @@ The sections below identify semantic units, not separately configurable pipeline
 <a id="fp01"></a>
 ## fp01 Component model inputs: bins, reference-window index, labels and tempered pair emissions (cache or recompute)
 
-Build symmetric pair emissions using the painting record’s estimated outlier rate, fixed allele-misread probability, floor, calibrated transition site correlation, and explicit parent reference-window mapping `PhasePainting.window_index: int64[M]` (non-decreasing contiguous `0..W-1` window index per fine bin). Use its packed cache or recompute the same binned emissions and design effect, including empty-information bins; windowed builds partition fine bins into runs of complete reference windows up to `SITE_WINDOW` sites (`_window_chunks`, emitting any single wider window whole) so every bin's reference-window design effect matches the full-component calculation identically. Require painting/pedigree sample alignment. Both solves share these immutable pre-refit emissions; later allele refit does not change this ancestry objective. For samples sharing reads, the confidence-weighted painting matrices supply a [class-message projection](./family_phase.md#read-class-evidence) to the bin emissions.
+Use the fine painting's label order, bin geometry, reference-window indices and calibrated
+confidence correlation. Recompute the symmetric pair scores from the current observation law,
+including corrected libraries, site overrides and allele loss. The cohort prediction excludes
+the scored sample. Painting's original scores cannot be reused because both the observations
+and the cohort prediction can change. Both convention solves share the resulting phase scores.
+
+The windowed calculation keeps each parent reference window intact, even when one window
+exceeds `SITE_WINDOW`. The effective sample size therefore uses the same informative markers
+as a resident calculation. Phase uses the [continuous read weight](painting.md#read-state-tempering)
+and its own [fixed-pair history](family_phase.md#read-class-evidence). It conditions on the
+released pedigree and cannot feed evidence back into painting.
 
 Implementation: [contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py), [science/painting/emissions.py](../../haplotype_reconstruction/science/painting/emissions.py), [science/phase/component.py](../../haplotype_reconstruction/science/phase/component.py), [stages/phase/tasks.py](../../haplotype_reconstruction/stages/phase/tasks.py), [science/phase/painting_inputs.py](../../haplotype_reconstruction/science/phase/painting_inputs.py), [stages/phase/records.py](../../haplotype_reconstruction/stages/phase/records.py).
 
 Parameters by name: `SITE_WINDOW`, `emission_log_floor`, `divisor_grid`, `EMPTY_COMPONENT_BIN_SITES`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(N S^2 B); O(N S^2 L_c). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Cost and scope. For fixed read-class width, a sample takes O(L S²) time without foreign reads
+and up to O(L S³) with donor propagation. The retained scalar scores require O(N B S²)
+space. Active read tables and donor scratch are bounded by the sample batch.
 
 <a id="fp02"></a>
 ## fp02 Edge rates and initial terms (label switch, Haldane meiosis switch with protected resets, not-a-copy entry/exit)

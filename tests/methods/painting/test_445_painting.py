@@ -1315,6 +1315,7 @@ def test_a23_b6_read_state_stage_builder_handles_none_detection_z_and_zero_sites
         },
     )
     setup = {
+        "samples": read_state._sample_summary("c1", decisions, np.empty((2, 0), dtype=np.int32)),
         "library": np.zeros(2, dtype=np.int64),
         "survival": dict(
             grid=np.array([100.0]), weights=np.array([0.0]), loss=0.0, status="none", fitted_loss=0.0, carry_bp=None
@@ -1373,9 +1374,9 @@ def test_a23_p1_paint_chromosome_shares_site_tape_between_path_and_confidence_fi
     calls = []
 
     class _SpyReadBuilder(read_inputs.ReadEmissionBuilder):
-        def __call__(self, *a, **kw):
-            calls.append(kw.get("site_correlation"))
-            return super().__call__(*a, **kw)
+        def _build_coherent_tape(self, rows, *args, **kwargs):
+            calls.append(tuple(rows))
+            return super()._build_coherent_tape(rows, *args, **kwargs)
 
     inner_builder = _SpyReadBuilder(
         base=partial(emissions.tempered_emissions, cohort=cohort),
@@ -1405,8 +1406,8 @@ def test_a23_p1_paint_chromosome_shares_site_tape_between_path_and_confidence_fi
         copy_mass=0.05,
     )
     assert len(painted.components) == 1
-    # Confidence correlation 0.05 was NEVER built via a second builder pass — it reused path's shared site_tape!
-    assert 0.05 not in calls and 0.2 in calls
+    # One pilot supplies both strengths as well as the decode.
+    assert calls == [tuple(range(n_samples))]
 
 
 def test_adv3_05_mass_update_zero_draws_zero_prior_alpha_positive_stays():

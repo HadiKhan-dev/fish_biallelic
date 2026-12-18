@@ -11,7 +11,7 @@ Covers:
    chromosome-mirror, batch-size and thread-count invariance (including strict interior optima across all four
    parameters), direct edge cases (mass=0.0/1.0, estimate_mass=False, n_bins=1, n_classes=0, tracks=0, morgans=0),
    and zero undeclared Numba overloads (with live kernel invocation inside the test).
-4. ``stages/painting/repaint.py`` (N-paint A9): leaves ``ComponentPainting.label_error is None`` while keeping all
+4. The reference decode omits the unused label-error chain. Fine painting with label errors disabled preserves all
    active fields identical, and provenance/docstrings reflect 4.44 decisions (including retired A11 exclusion).
 """
 
@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import ast
 import math
-from dataclasses import replace
 from pathlib import Path
 
 import numba
@@ -761,25 +760,16 @@ def test_zero_undeclared_overloads_in_fidelity_and_read_chain():
 
 
 def test_repaint_disables_label_error_and_preserves_all_active_outputs():
-    """N-paint A9: repaint.py disables dead label_error chain; paint_chromosome(label_errors=False) preserves all active outputs."""
+    """N-paint A9: the reference-grid fit requires no diagnostic label-error strength."""
     repaint_src = (ROOT / "haplotype_reconstruction/stages/painting/repaint.py").read_text()
     tree = ast.parse(repaint_src)
-    # No LABEL_ERROR_CORRELATION import in repaint.py.
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            assert all(alias.name != "LABEL_ERROR_CORRELATION" for alias in node.names)
-    # paint_chromosome and stage_builder calls in repaint.py pass label_errors=False and label_correlation=None.
-    found_label_errors = found_label_corr = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            for kw in node.keywords:
-                if kw.arg == "label_errors":
-                    assert isinstance(kw.value, ast.Constant) and kw.value.value is False
-                    found_label_errors = True
-                if kw.arg == "label_correlation":
-                    assert isinstance(kw.value, ast.Constant) and kw.value.value is None
-                    found_label_corr = True
-    assert found_label_errors and found_label_corr
+    calls = {node.func.id: node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name)}
+    decode_opts = {kw.arg: kw.value for kw in calls["paint_chromosome"].keywords}
+    builder_opts = {kw.arg: kw.value for kw in calls["build_emission_builder"].keywords}
+    assert ast.literal_eval(decode_opts["reference_only"]) is True
+    assert ast.literal_eval(decode_opts["label_errors"]) is False
+    assert ast.literal_eval(builder_opts["label_correlation"]) is None
 
     # Functional equivalence: paint_chromosome with label_errors=False leaves label_error None and preserves all active fields.
     case = B.simulated_component(44450, n_founders=3, n_samples=8, n_sites=80, depth=4.0, switches=1)

@@ -43,8 +43,8 @@ Acceptance uses no pedigree, generation label or truth. Candidates are ranked
 by their summed score gain and considered only when that gain is at least
 ``label_continuity_minimum_switch_gain`` units u. A candidate is
 then decided on painted switches exactly as painting reports them: every
-sample is re-decoded under the candidate labels, using the read-state path search
-whenever painting carries the read state. In both cases
+sample is re-decoded under the candidate labels, rebuilding all affected conditional read histories
+when painting accounts for shared reads. In both cases
 its minimum-unordered switch count is compared with the current one. The
 candidate is accepted when the total falls by at least the minimum gain and the
 samples whose count rises (losers) are at most
@@ -74,7 +74,7 @@ functions also lowers the total and leaves those states unchanged.
 Cost. A transposition of rows a and b fixes states involving neither. At each link, compare the best
 unaffected identity term (from one sorted list per sample) with the 4S - 4 affected states: O(links N S^3) per
 iteration, with the maxima of a full S^2 scan. Every candidate check re-decodes all eligible samples under the
-full chain, O(N S'^2 B) for scalar emissions plus O(N L S^3) for coherent read operators. An unaffected optimal score alone cannot certify its traceback switch count when
+full chain, O(N S'^2 B) for scalar emissions plus O(N L S^3) for projected read histories. An unaffected optimal score alone cannot certify its traceback switch count when
 paths tie. Equivalent placements of a transposition are checked once and retain per-sample count changes. The
 workspace can reach tens of GB at K = 30, N = 290-320, so contiguous sample batches bound memory. Quantities
 are per sample except summed gains, accumulated in sample order; batching preserves their arithmetic. Uncached
@@ -1072,7 +1072,14 @@ def _relabel_linked(
             bins.starts, bins.stops, config, window_index=bins.window_index,
             path_only=True, **samples.columns(start, stop),
         )
-        return read_decode._label_paths(batch.path_only(), model, capable, False, config.viterbi_tie, both=both)
+        if hasattr(batch, "path_only"):
+            return read_decode._label_paths(batch.path_only(), model, capable, False, config.viterbi_tie, both=both)
+        # The pilot rebuilt conditional histories on this entire proposed panel. Recheck both
+        # traceback conventions using those scores, never the independent-marker proposal score.
+        fwd = fidelity.label_paths(batch, model, capable, reverse=False, tie=config.viterbi_tie)
+        if not both:
+            return fwd
+        return fwd, fidelity.label_paths(batch, model, capable, reverse=True, tie=config.viterbi_tie)
 
     def read_switches(alt):
         # The scalar part screen ranks trials only. Rebuild whole-bin operators for each checked

@@ -1,4 +1,4 @@
-"""Publish painting and its optional packed-emission cache independently.
+"""Publish painting and its optional packed-emission and read-depth caches independently.
 
 Reads verify caller-supplied derivations. Four load routes independently select
 reconstructed panels and emissions. Full posteriors are never stored: the product keeps the decoded pair path and
@@ -58,6 +58,10 @@ __all__ = [
 PAINTING = "painting"
 SUMMARY = "painting/summary"
 CACHE = "painting/cache"
+# Raw per-contig ceiling for the adaptive depth widths. The admission estimate
+# includes a gathered batch and a codec buffer alongside the retained arrays.
+OFFSET_CACHE_BYTES = 32 << 20
+OFFSET_WORKING_SET_BYTES = 3 * OFFSET_CACHE_BYTES
 DIAGNOSTICS = "painting/diagnostics"
 IDENTITY = "identity/painting"
 SCHEMA = PAINTING_SCHEMA  # the painting product's payload version (contracts.painting)
@@ -128,17 +132,30 @@ def write(
     *,
     evidence_identity: str | None = None,
     key: str = PAINTING,
+    offset_support: dict[tuple[int, int], np.ndarray] | None = None,
 ) -> None:
     """Publish cache and summary first, scientific product last as the commit record."""
-    publish(
-        file,
-        key + "/cache",
-        identity,
-        {"schema": SCHEMA, "packed_emissions": [component.packed_emissions for component in painting.components]},
-    )
+    cache: dict[str, Any] = {
+        "schema": SCHEMA, "packed_emissions": [component.packed_emissions for component in painting.components]
+    }
+    if offset_support:
+        cache["offset_support"] = offset_support
+    publish(file, key + "/cache", identity, cache)
     publish(file, key + "/summary", identity, to_payload(summary))
     publish(file, "identity/" + key, identity, {"schema": SCHEMA, "identity": identity, "evidence_identity": evidence_identity})
     publish(file, key, identity, Adapter().encode(painting))
+
+
+def offset_support(file: CheckpointFile, identity: str) -> dict[tuple[int, int], np.ndarray]:
+    """Recover optional depth widths under the fine painting's independently checked identity."""
+    cache = read_items(file, CACHE, identity, ("schema", "offset_support"))
+    if cache is None:
+        return {}
+    require_schema(cache.payload, SCHEMA)
+    spans = cache.payload.get("offset_support", {})
+    for widths in spans.values():
+        widths.flags.writeable = False
+    return spans
 
 
 def load(
@@ -156,7 +173,7 @@ def load(
         return None
     payload = dict(record.payload)
     if emissions:
-        cache = resume(file, key + "/cache", identity)
+        cache = read_items(file, key + "/cache", identity, ("schema", "packed_emissions"))
         if cache is not None:
             require_schema(cache.payload, SCHEMA)
             payload["packed_emissions"] = cache.payload["packed_emissions"]
@@ -395,7 +412,7 @@ def result_reader(
         assembly = (tuple(value.prepared), tuple(value.components))
     packed = None
     if emissions and product in ("painting", "reference"):
-        cache = resume(file, request.key + "/cache", expected_identity)
+        cache = read_items(file, request.key + "/cache", expected_identity, ("schema", "packed_emissions"))
         if cache is not None:
             require_schema(cache.payload, SCHEMA)
             packed = tuple(cache.payload["packed_emissions"])

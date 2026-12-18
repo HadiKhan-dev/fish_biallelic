@@ -1,25 +1,35 @@
-"""Lightweight record keys, derivation and reader for the reference-grid repaint (A27-16).
-
-Separated from ``stages.painting.repaint`` so downstream record readers (such as ``stages.pedigree.prepare``)
-can bind and read ``painting/refit_reference`` without pulling ``stages.painting.{compute,tasks,read_state}``
-into their import graph or code-dependency closure.
-"""
+"""Identity and reader for compact pedigree inputs from the corrected reference decode."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
-from ...contracts.roles import require_schema
+from ...contracts.payload import from_payload
+from ...contracts.pedigree import ReferenceProjection
 from ...core.errors import InputError, InvariantError
-from ...store.protocol import NumericalPolicy, read_items, resume
+from ...store.protocol import NumericalPolicy, read_items
 from ...store.store import CheckpointStore
 from ..record_support import DerivationCache, has_contig, stage_derivation, stamp_contigs, stamp_scope, validated_contig
 from . import records
 
 REFIT_REFERENCE = "painting/refit_reference"
-SCHEMA = records.SCHEMA
-_EXPECTED: DerivationCache[records.Reader] = DerivationCache()
+SCHEMA = ReferenceProjection.schema
+
+
+@dataclass(frozen=True)
+class Reader:
+    identity: str
+    product: str
+    key: str = REFIT_REFERENCE
+    schema: int = SCHEMA
+
+    def decode(self, payload: Mapping[str, Any]) -> ReferenceProjection:
+        return from_payload(ReferenceProjection, payload)
+
+
+_EXPECTED: DerivationCache[Reader] = DerivationCache()
 _RUN_KEYS = ("observation", "relatedness/families", "painting/calibration")
 _CONTIG_KEYS = ("input/payload", "evidence", "assembly/final", "painting")
 
@@ -31,13 +41,13 @@ def derivation(
     refit_identity: str,
     contamination_identity: str,
     *,
+    markers_per_bin: int,
     numerical_policy: NumericalPolicy | None = None,
 ) -> str:
-    """The reference-grid repaint's identity: the fine painting's, the founder refit's and the run's
-    contamination decision (4.22 QC A: flagged libraries are decoded on corrected likelihoods)."""
+    """Bind the fine painting, refit, contamination decision and selected-marker support rule."""
     return stage_derivation(
         ("stages.painting.repaint",),
-        dict(product=REFIT_REFERENCE),
+        dict(product=REFIT_REFERENCE, markers_per_bin=markers_per_bin),
         dict(painting=painting_identity, refit=refit_identity, contamination=contamination_identity),
         policy=numerical_policy,
     ).identity
@@ -45,7 +55,7 @@ def derivation(
 
 def _derive_expected(
     store: CheckpointStore, manifest: Mapping[str, Any], *, product: str, contig: str | None = None
-) -> records.Reader:
+) -> Reader:
     from ..refit import records as refit_records
     from . import contamination_records
 
@@ -53,24 +63,25 @@ def _derive_expected(
         painting = records.expected(store, manifest, product="painting", contig=contig)
         refit = refit_records.expected(store, manifest, product="refit", contig=contig)
         if painting is None or refit is None:
-            raise InvariantError("the refit painting requires the painting and the founder refit")
+            raise InvariantError("the reference projection requires the painting and the founder refit")
         contamination = contamination_records.expected(store, manifest, product="contamination")
     identity = derivation(
         painting.identity,
         refit.identity,
         contamination.identity,
+        markers_per_bin=manifest["parameters"]["pedigree"]["preparation"]["markers_per_bin"],
         numerical_policy=NumericalPolicy(**manifest["numerical_policy"]),
     )
-    return records.Reader(identity, product, key=REFIT_REFERENCE)
+    return Reader(identity, product, key=REFIT_REFERENCE)
 
 
 def expected(
     store: CheckpointStore, manifest: Mapping[str, Any], *, product: str, contig: str | None = None
-) -> records.Reader:
+) -> Reader:
     """Rebuild the identity from the checked painting and refit requests; never read it from this
     product's own envelope."""
     if product != "refit_reference":
-        raise InputError(f"unsupported refit painting reader product {product!r}")
+        raise InputError(f"unsupported reference projection reader product {product!r}")
     from ..relatedness.working_map import infers_rate
 
     bound_contig = contig if has_contig(manifest, contig) else None
@@ -95,26 +106,15 @@ def result_reader(
     *,
     product: str,
     contig: str | None = None,
-    panels: bool = True,
-    emissions: bool = True,
-    genotypes: bool = True,
-) -> records.Reader | None:
-    """The published second painting's request (None before it exists). It carries no founder panels: they are the
-    founder refit's (stages.refit.records)."""
-    del panels
+) -> Reader | None:
+    """Request the reference-grid trajectory labels for the pedigree, when published."""
     if product != "refit_reference":
-        raise InputError(f"unsupported refit painting reader product {product!r}")
-    contig = validated_contig(manifest, contig, "refit painting")
+        raise InputError(f"unsupported reference projection product {product!r}")
+    contig = validated_contig(manifest, contig, "reference projection")
     file = store.contig(contig)
     if not file.has(REFIT_REFERENCE):
         return None
     request = expected(store, manifest, product=product, contig=contig)
     if read_items(file, REFIT_REFERENCE, request.identity, ("schema",)) is None:
         return None
-    packed = None
-    if emissions:
-        cache = resume(file, REFIT_REFERENCE + "/cache", request.identity)
-        if cache is not None:
-            require_schema(cache.payload, SCHEMA)
-            packed = tuple(cache.payload["packed_emissions"])
-    return records.Reader(request.identity, product, None, packed, key=REFIT_REFERENCE, genotypes=genotypes)
+    return request

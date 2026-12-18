@@ -53,35 +53,39 @@ hom-REF call against a heterozygous model; at $m=0$ nothing changes.
 
 ## Read-class evidence
 
-Family phase uses painting's foreign-read share and its bin matrices
-at confidence strength. The read factors use the selected sites, QC-corrected
-genotype likelihoods under the [shared observation model](observation.md) and original observation flags. The component entry
-uses the own law just before the first bin, or at site zero if the bin starts
-there. The entry gives the foreign class the probability \(1-e^{-m}\), where \(m\) is twice the share times
-the covering depth per homologue,
-and zero for the libraries QC A corrected: their corrected likelihoods already
-model their foreign reads ([painting](painting.md#foreign-read-class)).
-Each site's P6 exclusion uses the two actual diplotype labels. Reversing the
-diplotype swaps the own homologue groups and leaves the foreign class in place.
-One-class, deep and unshared rows keep their scalar scores exactly.
+Family phase scores the fine painting's candidate pairs using the corrected observations
+and the confidence divisor. It shares the [read weighting](painting.md#read-state-tempering)
+of both painting grids. For fitted carry distance \(c\) in bp the survival weight is
+\(\exp(-500/c)\), with zero as the no-carry limit. At finite carry the heterozygote adjustment
+retains some of the fitted count law. Overridden cells, corrected rows, bypassed rows and
+missing observations receive no adjustment.
 
-For each candidate pair, start the normalized incoming law \(a_{1,p}\) at the
-component entry. At bin \(b\), apply the confidence-strength action to obtain
-\(v = a_{b,p} M_{b,p}\). The emission is the scalar log likelihood plus the
-bin log scale, the operator's output log gauge, and \(\log(\sum_j v_j)\).
-The bin log scale includes painting's D5P correction from the same fixed-pair
-carry. Where D5P applies, the read increment equals the confidence weight
-times the untempered log predictive mass under the incoming law.
-Carry \(a_{b+1,p} = v / \sum_j v_j\) to the next bin. The two homologue orders
-get the same score since both the incoming law and the action are permuted
-together. This scores each observation once along a constant pair. At a
-label change the new pair uses its own hypothetical prefix. Both convention
-solves, junction scoring, uncertainty and release use these emissions.
-See [FP01](./phase.md#fp01) and the [painting read-state model](./painting.md#pr09).
+The phase builder can reuse the depth ranges selected during fine painting when the
+evidence identity, samples and endpoints match. It computes the depth transitions
+with the same bounded tables as painting. Missing ranges use the full support selection.
+All likelihoods and class messages still follow the current observation law. The
+[conditions on reuse](painting.md#conditional-read-history) are the same as for repaint.
 
-The forward predictor applies the same formula at every share, on the painting's compiled bin matrices. With
-\(L\) sites per bin, at most \(K+1\) labels and a fixed class width, the work is \(O(LK^2)\) including the bin
-products.
+For each candidate pair, start from the component's own read-class distribution. With
+foreign reads, give the foreign class entry probability \(1-\exp(-m)\), where \(m\) is
+twice the declared share times the covering depth per homologue. A corrected row has
+zero foreign depth because its likelihoods already account for contamination. With zero
+foreign depth the foreign class is unreachable. A library with no measured carry can
+still have nonzero foreign depth at an individual site.
+
+During the forward sweep, apply the bin's read transition and observation factors to the
+incoming distribution for each pair. Add the confidence-weighted log predictive increment
+to the scalar emission, then normalize the outgoing distribution for the next bin. Swapping
+the two homologues permutes their read classes and preserves donor identity. A single read
+class or an everywhere-deep span uses the scalar score alone.
+
+This calculation assumes a constant recipient pair for its history. When labels change,
+the new pair uses its own hypothetical prefix. The [painting filter](painting.md#conditional-read-history)
+instead transports histories across potential label changes. Phase evaluates the fixed-pair
+scores once for both convention solves, junction scoring, uncertainty and release.
+For a fixed read-class width, \(L\) markers and \(K\) founder classes, the per-sample
+work is \(O(LK^2)\) without donor tracking and \(O(LK^3)\) with a donor distribution
+per recipient pair. See [FP01](phase.md#fp01).
 
 ## Post-solve switch-zone refinement and pedigree uncertainty propagation
 

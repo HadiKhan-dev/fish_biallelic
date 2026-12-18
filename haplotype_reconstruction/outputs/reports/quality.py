@@ -73,7 +73,7 @@ FLAGGED_COLUMNS = (
     at_ceiling: 1 when that fraction sits at the model ceiling, so the library's contamination is at least it (1).
 
 A sample QC flag keeps the library out of founder construction. The separate contamination
-decision governs likelihood correction and downstream tiers from the repaint onward.
+decision governs likelihood correction in the reference decode, pedigree preparation and family phase.
 """
 
 
@@ -262,7 +262,7 @@ CONTAMINATION_COLUMNS = (
     alpha_lower_bound: 1 when no donor is named and own_error sits at its grid top: foreign reads were absorbed as
         error and alpha understates the contamination (the library is marked interpret_with_care) (1).
     z: robust z of alpha over the cohort (1).
-    corrected: 1 when the library's likelihoods are corrected from the repaint on (alpha and z both above their lines).
+    corrected: 1 when the library's likelihoods are corrected from the reference decode onward (alpha and z both above their lines).
     donor: the sequenced library named as the source of the foreign reads, empty when none (text).
     correction_alpha: the foreign read fraction the correction uses: the donor law's when a donor is named (1).
     donor_residual: the best candidate donor's same-homozygote residual; a donor is named at or below its line (1).

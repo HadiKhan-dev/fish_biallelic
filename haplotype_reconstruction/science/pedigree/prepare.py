@@ -1,4 +1,4 @@
-"""Painting + raw evidence -> lean pedigree preparation of one chromosome (PreparedChromosome, schema 10).
+"""Reference projection and corrected evidence -> lean pedigree preparation (PreparedChromosome, schema 10).
 
 Per painted component with observed non-uniform selected-marker evidence: at most ``markers_per_bin`` evenly spaced
 selected markers per painting bin with founder ``named_alleles`` and ``bin_sizes``, the released painted
@@ -10,6 +10,7 @@ Method: docs/methods/pedigree.md#preparation-markers-and-source-factors
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Protocol
 
 import numpy as np
 
@@ -18,7 +19,7 @@ from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.likelihoods import gather_likelihoods
 from ...contracts.observations import gather_observed
 from ...contracts.painting import ComponentPainting, Painting, TrackStatus
-from ...contracts.pedigree import PreparedChromosome, PreparedComponent
+from ...contracts.pedigree import PreparedChromosome, PreparedComponent, ReferenceComponent, ReferenceProjection
 from ...core.errors import InputError
 from ...core.positions import insertion_indices
 from ..painting.parameters import INFORMATIVE_SPREAD
@@ -74,7 +75,7 @@ def selected_markers(
 
 
 def _evidence_sites(evidence_positions: np.ndarray, positions: np.ndarray, *, contig: str = "unknown") -> np.ndarray:
-    indices = np.searchsorted(evidence_positions, positions)
+    indices = insertion_indices(evidence_positions, positions)
     present = indices < len(evidence_positions)
     if len(evidence_positions):
         present &= evidence_positions[np.minimum(indices, len(evidence_positions) - 1)] == positions
@@ -96,6 +97,64 @@ def released_state_classes(painted: ComponentPainting) -> np.ndarray:
     return np.ascontiguousarray(np.transpose(released, (0, 2, 1)).astype(np.int16))
 
 
+class ReferenceEvidence(Protocol):
+    """Resident or windowed observations on the full evidence axis."""
+
+    positions: np.ndarray
+    likelihoods: object
+    observed: object
+    loo_frequencies: np.ndarray
+    search_alleles_reversed: bool
+
+
+def _supported_markers(
+    painted: ComponentPainting,
+    evidence: ReferenceEvidence,
+    config: PreparationParameters,
+    robustness_epsilon: float,
+    allele_misread: float,
+    cohort,
+    contig: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Keep the complete selection iff any selected, observed cell has nonuniform evidence.
+
+    Read at most one chunk at a time. The cohort redraw adds the same term to each
+    genotype after misread, so its contribution cancels in the mixed GL spread.
+    """
+    states = painted.states
+    sites = _evidence_sites(evidence.positions, states.positions, contig=contig)
+    chosen, sizes = selected_markers(states.positions, painted.bins.edges, config.markers_per_bin)
+    for lo in range(0, len(chosen), _EVIDENCE_CHECK_CHUNK):
+        sub = sites[chosen[lo : lo + _EVIDENCE_CHECK_CHUNK]]
+        raw_gl = gather_likelihoods(evidence.likelihoods, sub)
+        gl = mix_likelihoods(
+            raw_gl, background_likelihoods(raw_gl, gather_laws(cohort, sub)), robustness_epsilon, allele_misread,
+        )
+        seen = gather_observed(evidence.observed, sub)
+        if np.any(seen & (np.ptp(gl, axis=-1) > INFORMATIVE_SPREAD)):
+            return chosen, sizes
+    return np.empty(0, dtype=np.int64), np.zeros_like(sizes)
+
+
+def selected_component(
+    painted: ComponentPainting, evidence: ReferenceEvidence, config: PreparationParameters,
+    robustness_epsilon: float, allele_misread: float, cohort, contig: str,
+) -> ReferenceComponent:
+    """Project once onto the selected markers, preserving reference centers and class order."""
+    if len(painted.bins.centers):
+        chosen, sizes = _supported_markers(
+            painted, evidence, config, robustness_epsilon, allele_misread, cohort, contig,
+        )
+    else:
+        chosen = sizes = np.empty(0, dtype=np.int64)
+    return ReferenceComponent(
+        centers=painted.bins.centers,
+        named_alleles=np.ascontiguousarray(painted.states.named_alleles[:, chosen]),
+        bin_sizes=sizes,
+        state_classes=released_state_classes(painted),
+    )
+
+
 def _prepare_component(
     painted: ComponentPainting,
     evidence: ContigEvidence,
@@ -109,71 +168,61 @@ def _prepare_component(
     allele_misread: float = 0.0,
 ) -> PreparedComponent | None:
     """One component's lean pedigree inputs, or None without observed non-uniform selected evidence."""
-    states, bins = painted.states, painted.bins
-    sites = _evidence_sites(evidence.positions, states.positions, contig=contig)
-    chosen, bin_sizes = selected_markers(states.positions, bins.edges, config.markers_per_bin)
-    if not len(chosen):
-        return None
-    marker_sites = sites[chosen]
     claim_threads()
-    has_evidence = False
-    for lo in range(0, len(marker_sites), _EVIDENCE_CHECK_CHUNK):
-        sub = marker_sites[lo : lo + _EVIDENCE_CHECK_CHUNK]
-        raw_gl = gather_likelihoods(evidence.likelihoods, sub)
-        gl = mix_likelihoods(
-            raw_gl, background_likelihoods(raw_gl, gather_laws(cohort, sub)), robustness_epsilon, allele_misread,
-        )
-        seen = gather_observed(evidence.observed, sub)
-        if bool(np.any(seen & (np.ptp(gl, axis=-1) > INFORMATIVE_SPREAD))):
-            has_evidence = True
-            break
-    if not has_evidence:
+    component = selected_component(painted, evidence, config, robustness_epsilon, allele_misread, cohort, contig)
+    return _apply_map(component, chromosome_map)
+
+
+def _apply_map(component: ReferenceComponent, chromosome_map: ChromosomeGeneticMap) -> PreparedComponent | None:
+    if component.named_alleles.shape[1] == 0:
         return None
+    centers = component.centers
     # One meiosis's Haldane recombination fraction between adjacent bin centres, kept within [floor, 1/2].
     theta = np.clip(
-        haldane_fraction(chromosome_map.interval_morgans(bins.centers[:-1], bins.centers[1:])),
+        haldane_fraction(chromosome_map.interval_morgans(centers[:-1], centers[1:])),
         SELECTOR_SWITCH_FLOOR,
         0.5,
     )
-    named_alleles = np.ascontiguousarray(states.named_alleles[:, chosen])
-    state_classes = released_state_classes(painted)
     return PreparedComponent(
-        named_alleles=named_alleles,
-        bin_sizes=bin_sizes,
+        named_alleles=component.named_alleles,
+        bin_sizes=component.bin_sizes,
         selector_switch_probability=np.ascontiguousarray(theta),
-        state_classes=state_classes,
+        state_classes=component.state_classes,
         selector_fallback_bp=np.ascontiguousarray(
-            chromosome_map.fallback_bp(bins.centers[:-1], bins.centers[1:]), dtype=np.float64
+            chromosome_map.fallback_bp(centers[:-1], centers[1:]), dtype=np.float64
         ),
     )
 
 
 def prepare_chromosome(
-    painting: Painting,
-    evidence: ContigEvidence,
+    painting: ReferenceProjection | Painting,
+    evidence: ContigEvidence | None,
     chromosome_map: ChromosomeGeneticMap,
     config: PreparationParameters,
     claim_threads: Callable[[], None] = lambda: None,
 ) -> PreparedChromosome:
     """Lean prepared components (schema 10) of one contig from its painting and evidence, plus configured_morgans."""
-    configured = configured_morgans(chromosome_map, evidence.positions)
-    cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
+    if isinstance(painting, ReferenceProjection):
+        if painting.markers_per_bin != config.markers_per_bin:
+            raise InputError("pedigree marker selection differs from the reference decode")
+        configured = painting.configured_morgans
+        reversed_alleles = painting.search_alleles_reversed
+        cohort = None
+    else:
+        assert evidence is not None
+        configured = configured_morgans(chromosome_map, evidence.positions)
+        reversed_alleles = evidence.search_alleles_reversed
+        cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
     prepared = []
     for painted in painting.components:
-        if painted.states.n_sites == 0 or painted.bins.n_bins == 0:
-            continue
         claim_threads()
-        component = _prepare_component(
-            painted,
-            evidence,
-            painting.robustness_epsilon,
-            chromosome_map,
-            config,
-            claim_threads,
-            contig=painting.contig,
-            cohort=cohort,
-            allele_misread=painting.allele_misread,
-        )
+        if isinstance(painted, ReferenceComponent):
+            component = _apply_map(painted, chromosome_map)
+        else:
+            component = _prepare_component(
+                painted, evidence, painting.robustness_epsilon, chromosome_map, config, claim_threads,
+                contig=painting.contig, cohort=cohort, allele_misread=painting.allele_misread,
+            )
         if component is not None:
             prepared.append(component)
     return PreparedChromosome(
@@ -182,7 +231,7 @@ def prepare_chromosome(
         tuple(prepared),
         None if prepared else OMITTED,
         configured,
-        search_alleles_reversed=evidence.search_alleles_reversed,
+        search_alleles_reversed=reversed_alleles,
     )
 
 

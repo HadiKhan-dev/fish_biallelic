@@ -50,10 +50,7 @@ def prepare_working_set_bytes(store: CheckpointStore, manifest: Mapping[str, Any
     if file.has(prepare.KEY):
         return 0
     paint_info = file.info(REFIT_REFERENCE)
-    ev_info = file.info("evidence")
-    upstream = (0 if paint_info is None else int(paint_info.decoded_bytes)) + (
-        0 if ev_info is None else min(int(ev_info.decoded_bytes), 1 << 30)
-    )
+    upstream = 0 if paint_info is None else int(paint_info.decoded_bytes)
     n_samples = len(manifest.get("sample_ids", ())) if isinstance(manifest, Mapping) else 0
     floor = max(64 << 20, n_samples * (2 << 20))
     if upstream > 0:

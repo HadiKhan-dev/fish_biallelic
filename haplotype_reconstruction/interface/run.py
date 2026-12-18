@@ -984,8 +984,7 @@ def _prerequisites(prepared, resolved, cut):
                 continue
             values[key] = identity
             continue
-        options = {"panels": False, "emissions": False} if key.stage == "repaint" else {}
-        request = results.stage_request(key.stage, contig, round_name=key.round, **options)
+        request = results.stage_request(key.stage, contig, round_name=key.round)
         if results.receipt(request, contig) is None:
             if allow_partial:
                 continue

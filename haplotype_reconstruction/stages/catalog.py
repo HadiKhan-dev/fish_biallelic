@@ -213,7 +213,10 @@ STAGES = {
         "painting",
         owners=("stages.painting.tasks",),
         kernel_roots=("stages.painting.compute", "science.painting.read_inputs", "science.evidence.likelihoods"),
-        kernels=("painting", "evidence.read_model.emission", "shared.cohort", "shared.observation", "shared.reads"),
+        kernels=(
+            "painting", "evidence.read_model.emission", "shared.cohort", "shared.observation", "shared.reads",
+            "shared.depth_tables",
+        ),
         steps=("reconstruct",),
         prefix="painting",
         status=True,
@@ -264,7 +267,7 @@ STAGES = {
         prefix="founder_refit",
     ),
     # 4.22 QC A: per-library contamination. A contig's sufficient statistics after its painting (reconstruct), the
-    # run's decision over every analysed contig (pedigree step), read by the repaint, the pedigree and family phase
+    # run's decision over every analysed contig (pedigree step), read by refit, repaint, pedigree and family phase
     "contamination_cells": Stage(
         "stages.painting.contamination",
         "stages.painting.contamination_records",
@@ -297,15 +300,17 @@ STAGES = {
         status=True,
         panels=("founder_refit",),
     ),
-    # 4.21 P (B1): the reference painting decoded again on the refit founders; the pedigree reads this one. The
-    # refit keeps the original painting as its input: painting -> refit -> repaint -> pedigree, no cycle.
+    # Refit the same projected read model on corrected reference-grid evidence for pedigree preparation.
     "repaint": Stage(
         "stages.painting.repaint",
         "stages.painting.repaint",
         "refit_reference",
         owners=("stages.painting.repaint",),
         kernel_roots=("stages.painting.compute", "science.painting.read_inputs", "science.evidence.likelihoods"),
-        kernels=("painting", "evidence.read_model.emission", "shared.cohort", "shared.observation", "shared.reads"),
+        kernels=(
+            "painting", "evidence.read_model.emission", "shared.cohort", "shared.observation", "shared.reads",
+            "shared.depth_tables",
+        ),
         steps=("pedigree",),
         prefix="painting",
     ),
@@ -347,6 +352,7 @@ STAGES = {
             "shared.cohort",
             "shared.observation",
             "shared.reads",
+            "shared.depth_tables",
             "shared.recombination",
             "shared.yield_loss",
         ),

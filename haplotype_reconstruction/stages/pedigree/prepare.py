@@ -15,7 +15,7 @@ from ...contracts.evidence import ContigEvidence
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.painting import Painting
 from ...contracts.payload import from_payload, to_payload
-from ...contracts.pedigree import ChromosomeSummaryView, PreparedChromosome, PreparedComponent
+from ...contracts.pedigree import ChromosomeSummaryView, PreparedChromosome, PreparedComponent, ReferenceProjection
 from ...contracts.roles import require_schema
 from ...core.errors import InputError
 from ...engine.cpu import claim_threads, thread_team
@@ -99,8 +99,8 @@ def derivation(
 
 
 def run(
-    painting: Painting,
-    evidence: ContigEvidence,
+    painting: ReferenceProjection | Painting,
+    evidence: ContigEvidence | None,
     chromosome_map: ChromosomeGeneticMap,
     parameters: PreparationParameters,
     *,
@@ -173,15 +173,13 @@ def prepare_stored(
 ) -> PreparedReference:
     """Load checked contig inputs, publish lean schema-10 preparation and return only its small cause."""
     from ..evidence import records as evidence_records
-    from ..painting import repaint_records as painting_records  # the painting the pedigree reads (4.21 P)
+    from ..painting import repaint_records
 
     store = CheckpointStore(root, nthreads=threads)
     contig = chromosome_map.contig
     file = store.contig(contig)
-    painted = painting_records.result_reader(
-        store, manifest, product="refit_reference", contig=contig, panels=False, emissions=False,
-    )
-    observed = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
+    painted = repaint_records.result_reader(store, manifest, product="refit_reference", contig=contig)
+    observed = evidence_records.expected(store, manifest, product="evidence", contig=contig)
     if painted is None or observed is None:
         raise InputError(f"pedigree requires painting and evidence for {contig}")
     identity = derivation(
@@ -199,21 +197,12 @@ def prepare_stored(
 
     def _compute() -> PreparedReference:
         painting = _read_request(file, painted)
-        evidence = _read_request(file, observed)
-        if painting.sample_ids != tuple(manifest["sample_ids"]) or evidence.sample_ids != painting.sample_ids:
-            raise InputError("pedigree preparation sample axes differ")
-        # 4.22 QC A: flagged libraries read on contamination-corrected likelihoods. The prepared identity already
-        # binds the run's contamination decision through the painting it reads (the repaint's identity includes it).
-        from ..painting import contamination as contamination_stage
-        from ..refit import records as refit_records
-
-        evidence, corrected_rows = contamination_stage.corrected_evidence_with_rows(
-            store, manifest, contig, evidence, evidence_identity=observed.identity
-        )
-        # 4.34 / 4.38: the observation law from the refit on (gated conversion/misfit overrides + allele-loss channel)
-        evidence = refit_records.missed_evidence(store, manifest, contig, evidence, corrected_rows=corrected_rows)
+        if painting.contig != contig or painting.sample_ids != tuple(manifest["sample_ids"]):
+            raise InputError("pedigree reference axes differ")
+        # The support check already used these corrected observations while the
+        # reference decode had them open. Only its compact projection is needed.
         product = run(
-            painting, evidence, chromosome_map, parameters.preparation,
+            painting, None, chromosome_map, parameters.preparation,
             threads=threads, file=file, identity=identity, _check_existing=False,
         )
         return PreparedReference(contig, identity, product.omitted_reason)

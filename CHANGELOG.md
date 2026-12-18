@@ -1,5 +1,29 @@
 # Changelog
 
+## 4.49.0 (18 December 2026)
+
+### Painting, pedigree and family phase
+
+- Both painting passes propagate read histories across possible founder switches in a preliminary
+  copying calculation. The copying fits share those conditional likelihood increments. This
+  approximation can change founder support, calls, posterior confidence and switch locations.
+- Painting and family phase use the fitted survival over 500 bp to weight the heterozygote
+  count adjustment and the effect of correlated markers continuously across libraries.
+  Family phase retains its fixed-pair history and conditions on the released pedigree.
+- Repaint scores the refitted panel against corrected observations on the reference grid.
+  At gated misfit sites the redraw now uses available fine-painting genotype predictions
+  for the other samples. Corrected libraries retain their contamination-adjusted likelihoods.
+- Pedigree preparation reuses selected-marker support from the reference decode. The
+  reference record omits unused genotype and posterior outputs. Candidate eligibility
+  and the parent release thresholds are unchanged.
+- Reuse raw depth summaries and fitted observation parameters across both grids and phase.
+  Compute the observed-depth transition directly when no reads are lost. Reuse adaptive
+  depth ranges in repaint and phase only where the raw observations and both endpoints still match. Bound
+  table and score caches by the task's memory allowance. Share one-site calculations
+  between matching allele pairs while preserving each pair's own read history.
+- Keep computed painting scores indexed by sample when the CPU grant changes. A new
+  batch can reuse rows from several earlier batches, including at a different strength.
+
 ## 4.48.0 (17 December 2026)
 
 ### Scientific changes

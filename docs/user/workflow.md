@@ -237,11 +237,11 @@ divisor candidates for one contig and fold on eight CPUs. The candidates share
 the same evidence, weight-one emissions and hidden cells. Completed products
 resume by their input identities.
 After calibration, run `reconstruct --contig` again for every analysed contig to
-reuse the assembly and publish its fine/reference painting, its site allele-loss
+reuse the assembly and publish its fine painting, its site allele-loss
 profile and its contamination statistics. Continue with `pedigree`, which fits
 the run's site allele-loss rates, creates and pools the refit histograms, pools the
 contamination statistics, completes the refits,
-and repaints on the refit founders for inference. Then run per-contig `phase`
+and repaints the refitted founders with corrected observations for pedigree inference. Then run per-contig `phase`
 and `report`. The combined `run` command schedules
 this barrier automatically, with every analysed final assembly required before
 calibration and any painting. A fixed singleton robustness or scalar divisor

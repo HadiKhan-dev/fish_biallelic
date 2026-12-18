@@ -29,7 +29,7 @@ from ...contracts.panels import ComponentPanel
 from ...contracts.roles import freeze_record_arrays, record_field
 from ...core import ties
 from ...core.errors import InputError, InvariantError
-from . import emissions, fidelity, hmm
+from . import emissions, fidelity, fidelity_blocks, hmm
 from .emissions import ArraySource, EmissionBuilder
 from .parameters import MAXIMUM_MASK_STATES, PAIR_MASS_TOP, READ_STATE_BATCH_BYTES, PaintingParameters
 from ..shared.parameters import RELEASE_POSTERIOR
@@ -162,8 +162,7 @@ def component_model(
     final_likelihood: bool = False,
     fit_workspace_bytes: int = READ_STATE_BATCH_BYTES,
     emission_sink: Callable | None = None,
-    confidence_sink: Callable | None = None,
-    cached_batches: dict | None = None,
+    amplitude_cache_bytes: int | None = None,
     copy_mass: float,
 ) -> fidelity.ChainModel | None:
     """The component's copying model (r, share, error_rate, mass; painting.fidelity.estimate_chain), estimated from all
@@ -171,13 +170,12 @@ def component_model(
     renames states but leaves their emissions and error capabilities.
 
     The tempered emissions do not depend on (r, share, error_rate, mass), so every EM update reads the same batches. When the stage requests cached
-    packed upper triangles they are built once and unpacked for each update (the same
+    packed upper triangles they are built once and unpacked on demand (the same
     values: the ordered-pair emissions are symmetric), otherwise rebuilt for each update. The cache is released
     before label continuity unless ``emission_sink`` retains the read-state batches for decoding.
     ``fit_workspace_bytes`` limits the forward history when coalescing compiled actions.
-    ``confidence_sink`` receives each un-stripped read-state batch before ``path_only()`` so the stage can
-    materialise a second strength from the same ``site_tape``; ``cached_batches`` supplies pre-materialised
-    batches (keyed by sample start) to reuse without re-running the emission builder."""
+    A managed scalar fit can retain up to ``amplitude_cache_bytes`` of scaled emissions
+    in addition to its working batch. None keeps the ordinary chain."""
     n_samples = likelihoods.shape[0]
     states = build_states(panel.positions, panel.inference, panel.kept, panel.cohort_alt)
     bins = build_bins(states.positions, genetic_map, config)
@@ -188,23 +186,6 @@ def component_model(
     n_states = states.n_states
     n_packed = n_states * (n_states + 1) // 2
     n_tracks = n_states + int(np.count_nonzero(states.anchored))
-    if cached_batches is not None:
-        ordered_starts = sorted(cached_batches)
-        covered = sum(cached_batches[s][3] - cached_batches[s][2] for s in ordered_starts)
-        if covered == n_samples:
-            def _cached_source():
-                for start in ordered_starts:
-                    raw, eligible, *_ = cached_batches[start]
-                    yield raw, eligible
-
-            return fidelity.estimate_chain(
-                _cached_source,
-                error_capable(states),
-                edge_morgans(bins.centers, genetic_map),
-                config, site_correlation=site_correlation, final_likelihood=final_likelihood,
-                edge_bp=np.diff(np.asarray(bins.centers, dtype=np.float64)),
-                mass=copy_mass,
-            )
     batches = _raw_batches(states, bins, likelihoods, observed, sites, config, size, emission_builder, robustness_epsilon, site_correlation)
     if cache_emissions:
         from . import read_chain
@@ -217,8 +198,6 @@ def component_model(
         combined_samples = 0
         for raw, eligible, start, stop, informative, flags in batches():
             if hasattr(raw, "path_only"):
-                if confidence_sink is not None:
-                    confidence_sink((raw, eligible, start, stop, informative, flags))
                 width = raw.matrix_width
                 ws = read_chain.working_set_bytes(n_tracks, bins.n_bins, width, search=False)
                 if (
@@ -274,6 +253,8 @@ def component_model(
                 for eligible, start, stop in spans:
                     if start in held:
                         yield held[start], eligible
+                    elif amplitude_cache_bytes:
+                        yield fidelity_blocks.PackedBatch(packed[start:stop], n_states), eligible
                     else:
                         yield emissions.unpack_emissions(packed[start:stop], n_states), eligible
 
@@ -289,6 +270,7 @@ def component_model(
         config, site_correlation=site_correlation, final_likelihood=final_likelihood,
         edge_bp=np.diff(np.asarray(bins.centers, dtype=np.float64)),
         mass=copy_mass,  # initial BACKGROUND destination mass (contig's discovery estimate; refined per component by MAP-EM)
+        amplitude_cache_bytes=amplitude_cache_bytes,
     )
 
 
@@ -451,7 +433,8 @@ def decode_batch(raw, batch_eligible, batch_observed, informative, states, bins,
     strength, parameters.LABEL_ERROR_CORRELATION) when that strength differs from the release chain's (a second
     forward-backward pass; the release masses stay the release chain's), else from the release pass itself
     (fidelity.release_posteriors). The release chain's PAIR_MASS_TOP largest faithful pair masses (states, masses)
-    follow the direct support."""
+    follow the direct support. When genotypes is absent the reference product needs neither site
+    posteriors nor the top pair summaries. Return None in those two pair slots."""
     # Combine switch intervals from both traceback conventions, canonical track order and faithful-copy
     # release masses of the chain's Viterbi labels.
     if hasattr(raw, "path_only"):                  # read state carried (painting.read_decode)
@@ -476,11 +459,11 @@ def decode_batch(raw, batch_eligible, batch_observed, informative, states, bins,
     own_errors = errors and label is None
     released = (read_decoder_for(chain_raw)).release_posteriors(
         chain_raw, chain_model, capable, batch_paths, other_paths, public_ids, local_keys,
-        errors=own_errors, genotypes=genotypes, pairs=PAIR_MASS_TOP,
+        errors=own_errors, genotypes=genotypes, pairs=0 if genotypes is None else PAIR_MASS_TOP,
     )
     batch_qf, batch_qaf = released[:2]
     pair_index = 4 if own_errors else 2
-    batch_pairs = released[pair_index : pair_index + 2]
+    batch_pairs = (None, None) if genotypes is None else released[pair_index : pair_index + 2]
     laws = () if genotypes is None else (released[-1],)
     if errors and label is not None:
         released = (batch_qf, batch_qaf) + tuple((read_decoder_for(label[1])).release_posteriors(

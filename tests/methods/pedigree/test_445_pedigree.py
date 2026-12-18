@@ -46,6 +46,7 @@ from haplotype_reconstruction.contracts.pedigree import (
     ParentEdges,
     PreparedChromosome,
     PreparedComponent,
+    ReferenceProjection,
 )
 from haplotype_reconstruction.core.digest import json_digest
 from haplotype_reconstruction.core.errors import InputError, SettingsError
@@ -676,7 +677,7 @@ def test_a27_03_derived_cache_respects_editable_sources_and_contig_inode_replace
             numerical_policy=policy,
         )
         publish(cfile, "evidence", ev_id, {"schema": 5})
-        publish(cfile, "painting/refit_reference", p_id, {"schema": 6})
+        publish(cfile, "painting/refit_reference", p_id, {"schema": ReferenceProjection.schema})
         publish(
             cfile,
             prepare_stage.KEY,

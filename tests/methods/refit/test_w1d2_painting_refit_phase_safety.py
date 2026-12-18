@@ -6,6 +6,7 @@ Reproduces and verifies: B-063, B-073 (S=6M), B-075, B-093, B-192, B-193, B-195,
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import get_type_hints
 import warnings
@@ -241,13 +242,15 @@ def test_b075_b202_repaint_refit_and_miss_fit_resource_requests(tmp_path, monkey
     rp_fresh = repaint_stage.task(rp_key, context)
     rf_fresh = refit_tasks.task(rf_key, context)
     assert rp_fresh.resources.max_cores == 16
-    assert rp_fresh.kwargs["cores"] == 16
+    assert rp_fresh.thread_argument == "team"
+    # The scheduler constructs every task before upstream records exist on a fresh graph.
+    cold_context = replace(context, manifest=dict(manifest, sample_ids=[f"s{i}" for i in range(116)]))
+    growth = repaint_stage.task(rp_key, cold_context).resources.working_set_bytes - rp_fresh.resources.working_set_bytes
+    assert growth == 116 * (2 << 20) - (64 << 20)
     assert rf_fresh.resources.max_cores == 16
 
     # Publish STALE records under a different derivation identity ("stale-id").
-    for name in (repaint_stage.REFIT_REFERENCE, repaint_stage.REFIT_REFERENCE + "/summary",
-                 "identity/" + repaint_stage.REFIT_REFERENCE):
-        publish(cfile, name, "stale-repaint-id", {"schema": repaint_stage.SCHEMA})
+    publish(cfile, repaint_stage.REFIT_REFERENCE, "stale-repaint-id", {"schema": repaint_stage.SCHEMA})
     for name in (refit_records.FOUNDER_REFIT, refit_records.SUMMARY, refit_records.IDENTITY):
         publish(cfile, name, "stale-refit-id", {"schema": refit_records.SCHEMA})
 
@@ -257,7 +260,7 @@ def test_b075_b202_repaint_refit_and_miss_fit_resource_requests(tmp_path, monkey
     rp_stale = repaint_stage.task(rp_key, context)
     rf_stale = refit_tasks.task(rf_key, context)
     assert rp_stale.resources.max_cores == 16
-    assert rp_stale.kwargs["cores"] == 16
+    assert rp_stale.resources.working_set_bytes > 0
     assert rf_stale.resources.max_cores == 16
 
     # Expected identities MATCH the stored records -> downgrade cleanly to (1, 1)!
@@ -266,7 +269,7 @@ def test_b075_b202_repaint_refit_and_miss_fit_resource_requests(tmp_path, monkey
     rp_match = repaint_stage.task(rp_key, context)
     rf_match = refit_tasks.task(rf_key, context)
     assert rp_match.resources.max_cores == 1
-    assert rp_match.kwargs["cores"] == 1
+    assert rp_match.resources.working_set_bytes == 0
     assert rf_match.resources.max_cores == 1
 
 

@@ -25,7 +25,7 @@ from ...store.protocol import NumericalPolicy, read_items
 from ...store.store import CheckpointStore
 from ..evidence import records as evidence_records
 from ..inputs.protocol import analysis_contigs, cached_bound_payload_identity
-from ..painting import repaint as painting_records  # the painting the pedigree reads (4.21 P)
+from ..painting import repaint_records as painting_records
 from ..record_support import (
     DerivationCache,
     manifest_policy_and_ties,
@@ -74,7 +74,7 @@ def fitted_assets(folder: Path | None = None) -> str:
 
 
 def contig_causes(store: CheckpointStore, manifest: Mapping[str, Any]) -> dict[str, tuple[str, str, str]]:
-    """Bind repaint, evidence and map headers in O(C) even under editable sources (_SOURCES_FIXED=False)."""
+    """Bind projection, evidence and map headers in O(C) even under editable sources (_SOURCES_FIXED=False)."""
     from ...science.painting.parameters import PaintingParameters
     from ..painting import calibration_records, contamination_records
     from ..painting import records as painting_state_records
@@ -89,7 +89,7 @@ def contig_causes(store: CheckpointStore, manifest: Mapping[str, Any]) -> dict[s
     contamination = contamination_records.expected(store, manifest, product="contamination").identity
     for contig in contigs:
         if not store.contig(contig).has(painting_records.REFIT_REFERENCE):
-            raise InputError(f"the pedigree requires repaint for {contig}")
+            raise InputError(f"the pedigree requires a reference projection for {contig}")
     calibrated = calibration_records.result_reader(store, manifest)
     if calibrated is None:
         raise InvariantError("painting requires run calibration; run haplotypes calibrate after all assemblies")
@@ -188,6 +188,7 @@ def contig_causes(store: CheckpointStore, manifest: Mapping[str, Any]) -> dict[s
             ref_id,
             refit_id,
             contamination,
+            markers_per_bin=manifest["parameters"]["pedigree"]["preparation"]["markers_per_bin"],
             numerical_policy=policy,
         )
         out[c] = (painted, obs_id, wmap)
@@ -205,7 +206,7 @@ def contig_cause(
     from ..refit import records as refit_records
 
     if not store.contig(contig).has(painting_records.REFIT_REFERENCE):
-        raise InputError(f"the pedigree requires repaint for {contig}")
+        raise InputError(f"the pedigree requires a reference projection for {contig}")
     reference = painting_state_records.expected(store, manifest, product="reference", contig=contig)
     refit = refit_records.expected(store, manifest, product="refit", contig=contig)
     observed = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
@@ -215,6 +216,7 @@ def contig_cause(
         reference.identity,
         refit.identity,
         contamination,
+        markers_per_bin=manifest["parameters"]["pedigree"]["preparation"]["markers_per_bin"],
         numerical_policy=NumericalPolicy(**manifest["numerical_policy"]),
     )
     return painted, observed.identity, map_identity(store, manifest, contig)

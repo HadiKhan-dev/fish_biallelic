@@ -34,13 +34,12 @@ from ...core.kernels import bounded_team, kernel
 from ..shared import reads
 from ..shared.cohort import gather_laws
 from ..shared.observation import MissedLikelihoods, background_likelihoods, miss_rates
-from .emissions import contig_columns, gather_sites, read_design_effect, window_design_effect
+from .emissions import contig_columns, gather_sites, read_design_effect, sharing_weight, window_design_effect
 from .parameters import (
     FOREIGN_BACKGROUND_PRIOR,
     READ_STATE_BATCH_BYTES,
     READ_STATE_CACHE_BYTES,
     READ_TABLE_CACHE_BYTES,
-    SHORT_READ_CARRY_REF_BP,
 )
 from .read_chain import working_set_bytes
 from .read_decode import ReadEmissions
@@ -304,6 +303,21 @@ class ReadEmissionBuilder:
         # state. The consumers read C from the arrays (2 minor + 3 = 1: minor = UNIT_MINOR)
         self.unit_batches = bool(unit_batches)
         self._tables = OrderedDict()            # reads.build_tables' cache, kept across the contig's batches
+        self._depth_cache: reads.DepthCache | None = None
+        # Optional fine-to-reference cache of depth pilot widths on complete evidence spans.
+        self.offset_support: dict[tuple[int, int], np.ndarray] = {}
+        self.offset_cache_bytes = 0
+
+    def enable_depth_cache(self) -> None:
+        """Use bounded, support-aware depth tables for this builder's sequential painting batches."""
+        if self._depth_cache is None:
+            self._tables.clear()
+            self._depth_cache = reads.DepthCache(self.covering, self.parameters)
+
+    @property
+    def adaptive_offsets(self) -> bool:
+        """Whether any library uses a depth pilot wider than the base offset support."""
+        return self._max_offsets > self.parameters.offsets
 
     @property
     def foreign_read_share(self) -> bool:
@@ -323,7 +337,7 @@ class ReadEmissionBuilder:
             self._statistics,
             bytes=self._parts_bytes,
             entries=len(self._parts),
-            table_bytes=reads._held_bytes(self._tables),
+            table_bytes=(reads._held_bytes(self._tables) if self._depth_cache is None else self._depth_cache.nbytes),
         )
 
     def sample_bytes(self, sites, n_labels: int, n_bins: int, confidence: bool | int, *, search: bool = True) -> int:
@@ -350,10 +364,10 @@ class ReadEmissionBuilder:
         tracks = 2 * n_labels - 1
         history_rows = 2 if search else 1
         # Strengths share the raw tape (or coherent site tables); tempering happens per bin with zero full copy.
-        # Include gamma_site when any non-corrected library has carry length above SHORT_READ_CARRY_REF_BP.
+        # Any finite positive carry can require a gamma table.
         n_total = self.counts.shape[0]
         has_gamma = n_total > 0 and bool(
-            np.any((~self.corrected) & (self._sample_carry_bp(np.arange(n_total, dtype=np.int64)) > SHORT_READ_CARRY_REF_BP))
+            np.any((~self.corrected) & (self._sample_carry_bp(np.arange(n_total, dtype=np.int64)) > 0.0))
         )
         gamma_bytes = 8 * len(sites) if has_gamma else 0
         tape_bytes = len(sites) * max(ALLELE_FACTOR_ROWS * width, 4 * classes + 9) * 8 + gamma_bytes
@@ -402,11 +416,11 @@ class ReadEmissionBuilder:
         )
         return carries[self.library[rows]]
 
-    def _apply_gamma_mask(self, rows: np.ndarray, bypass: np.ndarray) -> np.ndarray:
-        """bool[n]: long-read, non-corrected, non-bypass samples needing read_model heterozygote anchoring."""
-        return (~self.corrected[rows]) & (~np.asarray(bypass, dtype=np.bool_)) & (
-            self._sample_carry_bp(rows) > SHORT_READ_CARRY_REF_BP
-        )
+    def gamma_weights(self, rows: np.ndarray, bypass: np.ndarray) -> np.ndarray:
+        """Anchor the count law by estimated sharing, excluding corrected and bypassed samples."""
+        weight = sharing_weight(self._sample_carry_bp(rows))
+        weight[self.corrected[rows] | bypass] = 0.0
+        return weight
 
     def _build_coherent_tape(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops,
                              miss=None, homozygote_factor=0.0, is_override=None):
@@ -416,13 +430,13 @@ class ReadEmissionBuilder:
         counts = self.foreign_counts(rows, sites)
         survival, _ = self._foreign_survival(rows, sites)
         background = background_likelihoods(gl, gather_laws(self.cohort, sites, rows))
-        apply_gamma = self._apply_gamma_mask(rows, bypass)
+        gamma_weight = self.gamma_weights(rows, bypass)
         tape, initial = coherent_site_tables(
             (trans_own, law_own, class_lik), observed, alt_rows, gl, background, epsilon, starts, stops,
             counts, self.error_rate[rows], cond_loss, survival, depth, bypass,
             self.allele_misread, miss=miss, homozygote_factor=homozygote_factor,
             het_q=self.heterozygote[rows], het_inv=self.het_inverse,
-            apply_gamma=apply_gamma, is_override=is_override,
+            apply_gamma=gamma_weight > 0.0, is_override=is_override, gamma_weight=gamma_weight,
             background_prior=FOREIGN_BACKGROUND_PRIOR,
         )
         return tape, initial, bypass
@@ -982,12 +996,12 @@ class ReadEmissionBuilder:
         op_inputs = self._operator_inputs(
             rows, sites, gl, observed, alt_rows, epsilon, starts, stops, miss, homozygote_factor,
         )
-        apply_gamma = self._apply_gamma_mask(rows, op_inputs[12])
-        if bool(np.any(apply_gamma)) and op_inputs[8].size == 0:
+        gamma_weight = self.gamma_weights(rows, op_inputs[12])
+        if bool(np.any(gamma_weight)) and op_inputs[8].size == 0:
             op_inputs = (*op_inputs[:8], self.foreign_counts(rows, sites), *op_inputs[9:])
         return site_tape(
             *op_inputs, het_q=self.heterozygote[rows], het_inv=self.het_inverse,
-            apply_gamma=apply_gamma, is_override=is_override,
+            apply_gamma=gamma_weight > 0.0, is_override=is_override, gamma_weight=gamma_weight,
         )
 
     def _operator_inputs(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops, miss=None,
@@ -1078,6 +1092,30 @@ class ReadEmissionBuilder:
         self._store(key, parts)
         return parts
 
+    def _offset_span(self, first, last, tables):
+        """One byte per sample and raw site, keyed by both endpoints of the depth HMM.
+
+        The painting identity fixes depths, library grouping, survival, loss and coverage. Selected
+        sites inside this span only affect composition *after* the fit. Batch nmax is immaterial:
+        min(depth, nmax - offsets) = min(depth, deep + table_depth_margin) at every site in the batch.
+        Resident depth probabilities up to this clamp plus the offsets are independent of table width.
+        Recompute with ordinary tables, which use a different floating-point recurrence.
+        """
+        if tables._resident is None or tables.offsets > np.iinfo(np.uint8).max:
+            return None
+        key = first, last
+        widths = self.offset_support.get(key)
+        if widths is None:
+            samples = self.counts.shape[0]
+            # Include an allowance for the array, index and codec metadata of each disjoint span.
+            cost = samples * (last - first) + 512
+            if cost > self.offset_cache_bytes:
+                return None
+            widths = np.zeros((samples, last - first), dtype=np.uint8)
+            self.offset_support[key] = widths
+            self.offset_cache_bytes -= cost
+        return widths
+
     def _depth_chain(self, rows, sites, survival):
         """(composed operators [L_kept, n, C, C], offset posterior, its kept sites, covering depth, local site
         indices, tables, REF counts, ALT counts at the kept sites) of the samples ``rows`` (one library, none deep) at
@@ -1092,12 +1130,31 @@ class ReadEmissionBuilder:
         gaps = np.diff(self.positions[first:last], prepend=self.positions[first]).astype(np.float64)
         covering = self.covering[rows]
         nmax = reads.table_depth(depth, self.minor, parameters)
-        tables = reads.build_tables(gaps, survival, covering, nmax, self.minor, parameters, cache=self._tables,
-                                    cache_bytes=self.table_cache_bytes, map_work=self.map_work or threaded_each)
+        if self._depth_cache is None:
+            tables = reads.build_tables(gaps, survival, covering, nmax, self.minor, parameters, cache=self._tables,
+                                        cache_bytes=self.table_cache_bytes, map_work=self.map_work or threaded_each)
+        else:
+            tables = self._depth_cache.build(
+                gaps, survival, covering, nmax, self.minor, parameters,
+                cache_bytes=self.table_cache_bytes, map_work=self.map_work or threaded_each,
+            )
         local_sites = np.ascontiguousarray(sites - first)
-        if adaptive:
+        if survival.loss == 0.0 and tables._resident is not None:
+            posterior, operators, covering_depth = reads.observed_depth_operators(depth, tables)
+        elif adaptive:
+            widths = self._offset_span(first, last, tables)
+            # A width is always positive. A zero first column identifies an uncomputed row on
+            # partial resume. Refit that entire batch rather than mixing two support grids.
+            hit = widths is not None and np.all(widths[rows, 0])
+
+            def save(support):
+                widths[rows] = support
+
             posterior, operators, covering_depth = reads.adaptive_offset_operators(
-                depth, covering, survival.loss, tables, self.parameters)
+                depth, covering, survival.loss, tables, self.parameters,
+                saved_support=widths[rows] if hit else None,
+                save_support=save if widths is not None and widths.flags.writeable and not hit else None,
+            )
         else:
             posterior, operators, covering_depth = reads.offset_operators_fast(depth, covering, survival.loss, tables)
         posterior_kept = posterior

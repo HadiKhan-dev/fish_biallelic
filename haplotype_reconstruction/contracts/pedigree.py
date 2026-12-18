@@ -476,6 +476,37 @@ class PedigreePrecheck:
 
 
 @dataclass(frozen=True)
+class ReferenceComponent:
+    """Selected refitted alleles and evidence-level calls in the reference grid.
+
+    state_classes is int16 [N, B, 2] in decoded track order. Each known class
+    indexes a named_alleles row. Unsupported trajectories carry -1.
+    Empty marker columns mean no observed nonuniform selected evidence.
+    """
+
+    centers: np.ndarray = record_field("state", axes=("bins",), units="bp")
+    named_alleles: np.ndarray = record_field("state", axes=("classes", "markers"))
+    bin_sizes: np.ndarray = record_field("state", axes=("bins",), units="markers")
+    state_classes: np.ndarray = record_field("call", axes=("samples", "bins", "tracks"))
+
+    def __post_init__(self) -> None:
+        freeze_record_arrays(self)
+
+
+@dataclass(frozen=True)
+class ReferenceProjection:
+    """Reference-grid inputs to pedigree preparation for one contig, in fine painting sample order."""
+
+    schema: int = schema_field(1)
+    contig: str = record_field("obs")
+    sample_ids: tuple[str, ...] = record_field("obs")
+    components: tuple[ReferenceComponent, ...] = record_field("state")
+    markers_per_bin: int = record_field("state", units="markers")
+    configured_morgans: float = record_field("state", units="Morgans")
+    search_alleles_reversed: bool = record_field("state")
+
+
+@dataclass(frozen=True)
 class PreparedComponent:
     """One painting component prepared for observed-parent pedigree inference (schema 10).
 

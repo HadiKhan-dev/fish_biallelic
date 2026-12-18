@@ -476,7 +476,7 @@ def test_a27_04_contig_causes_linear_expected_calls(monkeypatch):
         "contigs": {c: {} for c in contigs},
         "parameters": {
             "refit": {},
-            "pedigree": {},
+            "pedigree": to_payload(pedigree_records.PedigreeParameters()),
             "painting": to_payload(PaintingParameters()),
         },
         "sample_ids": ["s0", "s1", "s2", "s3"],

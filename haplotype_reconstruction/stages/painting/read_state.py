@@ -15,8 +15,9 @@ from dataclasses import replace
 import numpy as np
 
 from ...contracts.evidence import EvidenceDecisions
+from ...contracts.observations import PairArray
 from ...contracts.payload import from_payload, to_payload
-from ...core.concurrency import threaded_each
+from ...core.concurrency import live_threads, threaded_each
 from ...core.digest import json_digest, jsonable
 from ...core.errors import InvariantError
 from ...engine.records import record_diagnostic
@@ -150,7 +151,7 @@ def _count_inputs(file: CheckpointFile, evidence_identity: str):
         raise InvariantError("the painting's read state requires the evidence decisions")
     counts, positions = np.asarray(arrays["counts"]), np.asarray(arrays["positions"])
     # A23-P4: keep depth in int32 (halves RAM vs default int64 sum) and drop arrays wrapper.
-    depth = counts.sum(axis=2, dtype=np.int32)
+    depth = np.add(counts[..., 0], counts[..., 1], dtype=np.int32)
     return found.payload, counts, positions, depth
 
 
@@ -203,6 +204,31 @@ def _library_laws(file: CheckpointFile, evidence_identity: str, settings):
     return info, counts, positions, depth, survival, library, survivals, splits, laws, strengths
 
 
+def _sample_summary(contig: str, decisions: EvidenceDecisions, depth: np.ndarray) -> dict:
+    """Only raw-count statistics and the fitted observation model survive a change of founder panel.
+
+    Whole-contig minima serve the diagnostic only. The read chain still tests depth on each component's
+    actual span. For a fixed binomial model, resolve the declared error in the consuming stage as usual.
+    """
+    n, length = depth.shape
+    mean_depth = np.zeros(n, dtype=np.float64)
+    minimum_depth = np.zeros(n, dtype=np.int32)
+    if length and n:
+        def reduce_rows(rows):
+            mean_depth[rows] = depth[rows].mean(axis=1, dtype=np.float64)
+            minimum_depth[rows] = depth[rows].min(axis=1)
+
+        step = max(1, -(-n // live_threads()))
+        threaded_each(reduce_rows, (slice(start, start + step) for start in range(0, n, step)))
+    model = decisions.read_model
+    fitted = None
+    if model.applied and model.selected is not None:
+        fit = model.candidates[model.selected]
+        error, heterozygote = fit.error_and_heterozygote()
+        fitted = (error, heterozygote, float(fit.heterozygote_inverse_concentration))
+    return dict(contig=contig, mean_depth=mean_depth, minimum_depth=minimum_depth, fitted=fitted)
+
+
 def contig_read_libraries(file: CheckpointFile, evidence_identity: str, parameters: PaintingParameters) -> tuple:
     """Library summaries, split diagnostics and fitted setup as grouped by the painting's read state. Each library
     dict(library, samples, status: 'fitted' (shares reads) or 'none', max_z: its largest usable-bin excess / SE,
@@ -210,7 +236,7 @@ def contig_read_libraries(file: CheckpointFile, evidence_identity: str, paramete
     (level, sizes, contrast z, survival difference, accepted, the parts' max z and fit status). ``parameters``
     carry the run's z* (with_detection). The last returned item is the fitted library setup for later calibration
     tasks, from exactly the laws used to produce those diagnostics."""
-    _, _, _, _, survival, library, survivals, splits, laws, strengths = _library_laws(
+    info, _, _, depth, survival, library, survivals, splits, laws, strengths = _library_laws(
         file, evidence_identity, parameters.read_state,
     )
     lib_arr = np.asarray(library, dtype=np.intp)
@@ -232,6 +258,7 @@ def contig_read_libraries(file: CheckpointFile, evidence_identity: str, paramete
                     carry_bp=law.carry_bp)
 
     setup = dict(
+        samples=_sample_summary(info["contig"], from_payload(EvidenceDecisions, info["decisions"]), depth),
         library=library, survival=law_payload(survival),
         survivals=tuple(None if law is None else law_payload(law) for law in survivals), splits=splits,
     )
@@ -316,6 +343,20 @@ def _manifest_fixed_error(file: CheckpointFile) -> float | None:
         return None
 
 
+def _resident_counts(counts: PairArray) -> np.ndarray:
+    """Project the already checked dictionary once for the repeated, contiguous painting kernels."""
+    n, sites, _ = counts.shape
+    output = np.empty(counts.shape, dtype=np.int32)
+
+    def project(rows):
+        output[rows] = counts.gather(rows, slice(None))
+
+    # Bound temporary projections to about 8 MiB per active thread or one row.
+    step = max(1, min(-(-n // live_threads()), (8 << 20) // max(1, 8 * sites)))
+    threaded_each(project, (slice(start, start + step) for start in range(0, n, step)))
+    return output
+
+
 def stage_builder(
     base: Callable,
     file: CheckpointFile,
@@ -330,6 +371,7 @@ def stage_builder(
     corrected_rows: tuple[int, ...] = (),
     allele_misread: float = 0.0,
     fixed_error: float | None = None,
+    resident: tuple[object, np.ndarray] | None = None,
 ) -> Callable:
     """The emission builder of one contig's painting: ``base`` unchanged when ``parameters.read_classes`` is 1 (no read
     state), else the read-state builder with 2 minor + 3 = read_classes classes over ``base``'s emissions. Its inputs
@@ -344,10 +386,12 @@ def stage_builder(
     painting's and the calibration's consumers read the class count from the batch; a consumer that assumes
     read_classes classes keeps the default). ``label_correlation``: the label-error strength
     (parameters.LABEL_ERROR_CORRELATION) when an opt-in diagnostic decode of this builder requests the
-    label-error statistic, else None (the default for both fine painting and repaint). The read matrices take the
-    bin-level tempering correction
+    label-error statistic, else None (the production default). The projected pilot consumes the
+    underlying site tables. Ordinary matrix callers use the bin-level correction
     (science.painting.read_factor). When calibration already fitted the libraries, its robustness
-    receipt supplies the same laws and memberships through ``read_setup``. ``corrected_rows``: the samples whose
+    receipt supplies the same laws, memberships and raw sample summaries through ``read_setup``. Painting can
+    project resident dictionary counts once. Phase can supply a lazy resident view for its single pass.
+    ``corrected_rows``: the samples whose
     likelihood rows QC A replaced (contamination.corrected_evidence_with_rows, which every consumer of the corrected
     evidence passes here): they carry no uniform foreign class (ReadEmissionBuilder)."""
     if parameters.read_classes == 1:
@@ -358,14 +402,22 @@ def stage_builder(
         info, counts, positions, depth, survival, library, survivals, splits, laws, _ = _library_laws(
             file, evidence_identity, settings
         )
+        summary = _sample_summary(info["contig"], from_payload(EvidenceDecisions, info["decisions"]), depth)
+        del depth
     else:
-        info, counts, positions, depth = _count_inputs(file, evidence_identity)
+        summary = read_setup["samples"]
+        if resident is not None:
+            counts, positions = resident
+            if isinstance(counts, PairArray):
+                counts = _resident_counts(counts)
+        else:
+            arrays = evidence_records.load_arrays(file, ("counts", "positions"), expected_identity=evidence_identity)
+            counts, positions = arrays["counts"], arrays["positions"]
         survival = reads.ReadSurvival(**read_setup["survival"])
         library, splits = read_setup["library"], read_setup["splits"]
         survivals = [None if law is None else reads.ReadSurvival(**law) for law in read_setup["survivals"]]
         laws = [survival if law is None else law for law in survivals]
-    model = from_payload(EvidenceDecisions, info["decisions"]).read_model
-    if not model.applied or model.selected is None:
+    if summary["fitted"] is None:
         # the evidence stage's fixed binomial model (science.evidence.run: fixed_model(read_model.fixed_error))
         resolved_error = fixed_error if fixed_error is not None else _manifest_fixed_error(file)
         if resolved_error is None:
@@ -374,28 +426,21 @@ def stage_builder(
         heterozygote = np.full(counts.shape[0], 0.5, dtype=np.float64)
         het_inverse = 0.0
     else:
-        fit = model.candidates[model.selected]
-        error_rate, heterozygote = fit.error_and_heterozygote()
-        het_inverse = float(fit.heterozygote_inverse_concentration)
+        error_rate, heterozygote, het_inverse = summary["fitted"]
     lib_arr = np.asarray(library, dtype=np.intp)
     if len(survivals) > 1 and len(lib_arr):
         losses = np.array([law.loss for law in laws], dtype=np.float64)
         loss = losses[lib_arr]
     else:
-        loss = np.full(depth.shape[0], survival.loss)
-    # A23-B6: guard 0-site contigs and None detection_z formatting; free depth right after deep_rows.
-    if depth.shape[1] == 0:
-        covering = np.zeros(depth.shape[0], dtype=np.float64)
-    else:
-        covering = depth.mean(axis=1, dtype=np.float64) / 2.0 / np.maximum(1.0 - loss, 1.0 - settings.maximum_loss)
-    deep = reads.deep_rows(depth, minor, settings.deep_tail)
-    del depth
+        loss = np.full(counts.shape[0], survival.loss)
+    covering = summary["mean_depth"] / 2.0 / np.maximum(1.0 - loss, 1.0 - settings.maximum_loss)
+    deep = summary["minimum_depth"] >= reads.deep_depth(minor, settings.deep_tail)
     z_text = f"{settings.detection_z:.3f}" if settings.detection_z is not None else "none"
     lib_counts = (
         np.bincount(lib_arr, minlength=len(survivals)) if len(lib_arr) else np.zeros(len(survivals), dtype=np.int64)
     )
     record_diagnostic(
-        f"{info['contig']}: painting read state, {parameters.read_classes} classes; libraries "
+        f"{summary['contig']}: painting read state, {parameters.read_classes} classes; libraries "
         f"{[int(lib_counts[k]) for k in range(len(survivals))]} (candidate splits {splits}); "
         f"{int(deep.sum())} of {len(deep)} samples deep at every site; "
         f"{int(sum(int(lib_counts[k]) for k, law in enumerate(laws) if law.status != 'fitted'))} samples in "

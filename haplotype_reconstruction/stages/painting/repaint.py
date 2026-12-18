@@ -1,31 +1,27 @@
-"""Reference-grid painting decoded on the founder refit's founders: the painting the pedigree reads.
+"""Reference-grid pedigree evidence on the refitted founder panel.
 
-Owns stage "repaint": its record key, identity, reader and contig action. Order of the run:
-painting -> founder refit -> repaint -> pedigree. The refit keeps the ORIGINAL painting as its input and never reads
-this product; nothing here feeds back upstream.
-
-The decode runs on the reference-window grid (``reference_grid=True``) using the founder refit's panels (the fine
-painting's panels with the refit's allele changes). Parameters, evidence, working map and run calibration are those of
-the first painting. The fine painting's label-continuity outcome is passed without row maps, because the refit's panels
-already carry them, and the redraw law stays the calibration's reference law.
-
-Record keys/identities/readers live in ``stages.painting.repaint_records`` (A27-16) and are re-exported here for
-backward compatibility.
+Fit the projected read model on the corrected observations with the fine
+painting's label order fixed. Publish only the reference inputs needed for
+pedigree preparation. Phase and refit continue to read the fine painting.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from ...contracts.evidence import ContigEvidence
-from ...contracts.painting import Painting
+from ...contracts.payload import to_payload
+from ...contracts.pedigree import ReferenceProjection
 from ...core.errors import InvariantError
 from ...core.ties import TieSettings
-from ...science.painting.diagnostics import summarise
-from ...store.protocol import mark_complete
+from ...engine.cpu import thread_team
+from ...science.painting.read_inputs import ReadEmissionBuilder
+from ...science.pedigree.reference import for_pedigree
+from ...store.protocol import bound_payload_identity, mark_complete
 from ..framework import RecordKey, ResourceRequest, Task, claim_and_publish, has_matching_record, record_keys
 from ..record_support import stamp_scope
 from . import records
@@ -40,7 +36,7 @@ if TYPE_CHECKING:
     from ..context import StageRun
 
 __all__ = ["REFIT_REFERENCE", "SCHEMA", "derivation", "expected", "result_reader", "run", "task"]
-_OUTPUTS = (REFIT_REFERENCE, REFIT_REFERENCE + "/summary", "identity/" + REFIT_REFERENCE)
+_OUTPUTS = (REFIT_REFERENCE,)
 
 
 def run(
@@ -51,17 +47,14 @@ def run(
     ties: TieSettings,
     *,
     team: int = 1,
-    cores: int = 1,
 ) -> dict[RecordKey, str]:
-    """Paint the contig again, at the reference grid, on the founder refit's founders."""
-    from ...store.protocol import bound_payload_identity
+    """Decode refitted classes with the same calibrated filter as fine painting."""
     from ..discovery import records as discovery_records
     from ..evidence import records as evidence_records
-    from ..inputs.products import required_product, task_inputs
+    from ..inputs.products import task_inputs
     from ..refit import records as refit_records
     from ..relatedness.working_map import working_map
-    from . import calibration_records
-    from . import contamination as contamination_stage
+    from . import calibration_records, contamination
     from .read_state import effective_painting
 
     reader, store = task_inputs(root)
@@ -70,97 +63,110 @@ def run(
         identity = expected(store, reader.manifest, product="refit_reference", contig=contig).identity
         refit_request = reader.request(refit_records, "refit", contig, panels=False)
         reader.require_receipt(refit_request, contig)
-    complete = {name: identity for name in _OUTPUTS}
     progress = _Progress(file, identity, tag="repaint")
-    del cores
 
-    def _build() -> tuple[Painting, str]:
+    def build() -> ReferenceProjection:
         with stamp_scope():
-            refit = required_product(reader, refit_records, "refit", contig)
-            fine = records.expected(store, reader.manifest, product="painting", contig=contig)
-            # A23-P3: skip loading genotype_laws (~200-500 MiB) — missed_evidence never reads them.
-            painted = records.load(file, fine.identity, emissions=False, genotypes=False)
-            if painted is None:
-                raise InvariantError("the refit painting requires the contig's painting")
-            evidence_identity = evidence_records.expected(
-                store, reader.manifest, product="evidence", contig=contig
-            ).identity
-            payload_identity = bound_payload_identity(file)
+            _, decision = contamination.decision(store, reader.manifest)
+            flagged = np.asarray(decision["flagged"], dtype=np.bool_)
+            donor = bool(np.any(np.asarray(decision["donor"])[flagged] >= 0))
+            # SiteMiss stores ordinary, two conversion directions, then misfit
+            # weights. Only the misfit redraw needs the fine dosage distribution
+            # of the other samples. Named donor correction needs it independently.
+            site = refit_records.site_miss(store, reader.manifest, contig)
+            misfit = site is not None and site.has_classes and bool(
+                np.any(site.class_weights[:, 1 + 2 * len(site.conversion_grid):] > 0.0)
+            )
+            fine_request = reader.request(
+                records, "painting", contig, panels=True, emissions=False, genotypes=donor or misfit,
+            )
+            fine = reader.require(fine_request, contig)
+            fine_identity = fine_request.identity
+            del fine_request
+            if fine.contig != contig or fine.sample_ids != tuple(reader.manifest["sample_ids"]):
+                raise InvariantError("reference decode requires matching fine painting sample and contig axes")
+            panels = reader.require(replace(refit_request, painting=fine), contig).panels
+            # The adapter attaches the final painted rows. Applying their permutation
+            # a second time here would exchange the wrong founder trajectories.
+            continuity = tuple(replace(outcome, accepted=False, row_maps=None) for outcome in fine.label_continuity)
+            evidence_id = evidence_records.expected(store, reader.manifest, product="evidence", contig=contig).identity
+            payload_id = bound_payload_identity(file)
             _, calibration = load_calibration_scalars(
                 reader, store, read_classes=resolved.parameters.painting.read_classes
             )
-            base = effective_painting(resolved.parameters.painting, calibration)
-            parameters = replace(base, reference_grid=True)
+            parameters = replace(effective_painting(resolved.parameters.painting, calibration), reference_grid=True)
             genetic_map = working_map(store, reader.manifest, maps, contig)
-            continuity = tuple(replace(outcome, accepted=False, row_maps=None) for outcome in painted.label_continuity)
-            panels = refit.panels
-            del refit
-            # A36-10: size batches to granted team (not cores) to save 6-17 GiB/contig on concurrent lanes.
-            batch = max(1, team)
             read_setup = (
                 calibration_records.read_setup(store, reader.manifest, contig) if parameters.read_classes > 1 else None
             )
             copy_mass = discovery_records.copy_mass(store, reader.manifest, contig).mass
 
-        def compute(source: ContigEvidence | WindowEvidence, corrected_rows: tuple[int, ...] = ()) -> Painting:
-            nonlocal painted
-            if source.payload_identity != payload_identity:
-                raise InvariantError("refit painting evidence payload binding differs")
-            # 4.34 / 4.38: every GL the decode gathers passes gated conversion/misfit overrides and the
-            # allele-loss channel (respecting QC-A corrected_rows)
+        def decode(source: ContigEvidence | WindowEvidence, corrected_rows: tuple[int, ...] = ()) -> ReferenceProjection:
+            nonlocal fine
+            if source.payload_identity != payload_id or source.sample_ids != fine.sample_ids or source.contig != contig:
+                raise InvariantError("refit painting evidence payload or sample axis differs")
             source = refit_records.missed_evidence(
-                store, reader.manifest, contig, source, corrected_rows=corrected_rows, painting=painted,
+                store, reader.manifest, contig, source, corrected_rows=corrected_rows, painting=fine,
             )
-            # A23-P3: release fine painting immediately after missed_evidence before paint_chromosome().
-            painted = None
-            # The redraw law is the run's reference law (the one foreign entry is unlabelled, so no law depends
-            # on the refit's label order).
+            fine = None
             cohort = calibration_records.reference_law(store, reader.manifest, contig, source.loo_frequencies)
-            return paint_chromosome(
+            batch = max(1, team)
+            builder = build_emission_builder(
+                file, evidence_id, cohort, calibration["confidence_correlation"], parameters,
+                batch=batch, allele_misread=calibration["allele_misread"], read_setup=read_setup,
+                corrected_rows=corrected_rows, fixed_error=resolved.parameters.evidence.read_model.fixed_error,
+                label_correlation=None, resident=source if isinstance(source, ContigEvidence) else None,
+            )
+            if isinstance(builder, ReadEmissionBuilder) and builder.adaptive_offsets:
+                builder.offset_support = records.offset_support(file, fine_identity)
+            painted = paint_chromosome(
                 panels, source, parameters, genetic_map,
                 batch_samples=batch, follow_task=True, reverse=ties.reverse,
-                # A23-S1: shared contig emission-builder wiring with fine painting.
-                emission_builder=build_emission_builder(
-                    file, evidence_identity, cohort, calibration["confidence_correlation"], parameters,
-                    batch=batch, allele_misread=calibration["allele_misread"], read_setup=read_setup,
-                    corrected_rows=corrected_rows, fixed_error=resolved.parameters.evidence.read_model.fixed_error,
-                    label_correlation=None,
-                ),
-                progress=progress, label_continuity=continuity,
-                label_errors=False,  # superseded by pair_masses since 4.36 (4.44 N-paint A9)
+                emission_builder=builder,
+                progress=progress, label_continuity=continuity, label_errors=False, reference_only=True,
                 robustness_epsilon=calibration["robustness_epsilon"], allele_misread=calibration["allele_misread"],
                 site_correlation=calibration["path_correlation"],
                 confidence_correlation=calibration["confidence_correlation"], copy_mass=copy_mass,
             )
+            return for_pedigree(painted, source, genetic_map, resolved.parameters.pedigree.preparation)
 
-        _, decided = contamination_stage.decision(store, reader.manifest)
-        if np.any(decided["flagged"]):
-            source, corrected_rows = contamination_stage.corrected_evidence_with_rows(
+        if np.any(flagged):
+            source, corrected_rows = contamination.corrected_evidence_with_rows(
                 store, reader.manifest, contig,
-                evidence_records.load(file, expected_identity=evidence_identity),
-                evidence_identity=evidence_identity,
+                evidence_records.load(file, counts=parameters.read_classes > 1, expected_identity=evidence_id),
+                evidence_identity=evidence_id, painting=fine,
             )
-            result = compute(source, corrected_rows)
-            del source
-        else:
-            with read_evidence(file, evidence_identity) as source:
-                result = compute(source)
-        return result, evidence_identity
+            return decode(source, corrected_rows)
+        with read_evidence(file, evidence_id, coordinates=True) as source:
+            return decode(source)
 
-    claim_and_publish(
-        file, REFIT_REFERENCE, identity, _build,
-        writer=lambda f, key, ident, item: records.write(
-            f, ident, item[0], summarise(item[0]), evidence_identity=item[1], key=key
-        ),
-    )
-    mark_complete(file, "repaint", complete)
-    # A35-09: remove the ephemeral sibling .repaint.partial container once final publication succeeds.
+    with thread_team(default=team):
+        claim_and_publish(file, REFIT_REFERENCE, identity, lambda: to_payload(build()))
+    mark_complete(file, "repaint", {REFIT_REFERENCE: identity})
     progress.remove()
-    return {RecordKey(contig, name): identity for name in complete}
+    return {RecordKey(contig, REFIT_REFERENCE): identity}
+
+
+def _working_set_bytes(context: StageRun, contig: str) -> int:
+    """Reserve the fine/reference inputs and evidence cache before the pilot's dynamic memory lease."""
+    from ...store.store import CheckpointStore
+    from ..refit.records import FOUNDER_REFIT
+
+    file = CheckpointStore(context.root).contig(contig)
+    # A fresh graph binds tasks before these records exist. Match the pedigree
+    # preparation floor of 2 MiB per sample for tracks and per-bin posteriors.
+    manifest = context.manifest
+    samples = manifest.get("sample_ids", ()) if isinstance(manifest, Mapping) else ()
+    n_samples = len(samples) or len(getattr(context.resolved, "sample_ids", ()))
+    keys = ("assembly/completion", "assembly/final", records.PAINTING, FOUNDER_REFIT)
+    sizes = (file.info(key) for key in keys)
+    upstream = sum(int(info.decoded_bytes) for info in sizes if info is not None)
+    cache = evidence_cache_working_set_bytes(context, contig, existing=False)
+    return max(64 << 20, n_samples * (2 << 20), upstream) + cache
 
 
 def task(key: Any, context: StageRun) -> Task:
-    """Declare the second reference decode of one contig."""
+    """Declare a resumable reference-grid decode under the current contig CPU grant."""
     existing = has_matching_record(
         context, key.scope, REFIT_REFERENCE, _OUTPUTS,
         lambda store, manifest: expected(store, manifest, product="refit_reference", contig=key.scope),
@@ -168,9 +174,9 @@ def task(key: Any, context: StageRun) -> Task:
     max_cores = 1 if existing else max(1, int(context.cores))
     return Task(
         key, run, (context.root, key.scope, context.resolved, context.maps, context.ties),
-        kwargs={"cores": max_cores}, outputs=record_keys(key.scope, _OUTPUTS),
+        outputs=record_keys(key.scope, _OUTPUTS),
         resources=ResourceRequest(
-            1, max_cores, working_set_bytes=evidence_cache_working_set_bytes(context, key.scope, existing=existing)
+            1, max_cores, working_set_bytes=0 if existing else _working_set_bytes(context, key.scope)
         ),
         thread_argument="team",
     )

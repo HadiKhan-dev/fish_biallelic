@@ -28,9 +28,12 @@ from ...science.painting import emissions, fidelity
 from ...science.painting.emissions import ArraySource, EmissionBuilder
 from ...science.painting.label_continuity import relabel_component
 from ...science.painting.parameters import (
-    EMISSION_CACHE_MAX_BYTES, LABEL_ERROR_CORRELATION, NOMINAL_WINDOW_SITES, PAIR_MASS_TOP,
+    AMPLITUDE_CACHE_BYTES, EMISSION_CACHE_MAX_BYTES, LABEL_ERROR_CORRELATION, NOMINAL_WINDOW_SITES,
+    PAIR_MASS_TOP, PILOT_CACHE_BYTES,
     READ_STATE_BATCH_BYTES, READ_STATE_CACHE_BYTES, READ_TABLE_CACHE_BYTES, PaintingParameters,
 )
+from ...science.painting.projected import ProjectedBuilder, cache_row_bytes
+from ...science.painting.read_inputs import ReadEmissionBuilder
 from ...science.painting.run import (ComponentDecoding, PaintingEvidence, _raw_batches,
                                       component_model, decoding_grid, decoding_model, decode_batch, release_component)
 from ...science.painting.states import PaintingStates, build_states, build_bins, with_cohort
@@ -296,10 +299,64 @@ class _HeadroomLease:
             self.active = False
 
 
+def _size_projected_batches(builder, selected, states, bins, samples, requested, extra_strengths, budget,
+                            raw_headroom, *, apply_limits):
+    """Budget the pilot, dense scalar decode and optional caches within the current task grant.
+
+    The packed EM triangle, continuity screen and release triangle live at different times. One common
+    ceiling suffices. The pilot cache lives across all three. Transient depth tables and the retained
+    read parts share a single builder across the chromosome.
+    """
+    labels, count = states.n_states, bins.n_bins
+    reads = builder.reads
+    stats = reads.cache_statistics()
+    own = 2 * reads.minor + 3
+    per_sample = builder.sample_bytes(selected, labels, count, extra_strengths) + _decoder_bytes(states, count)
+    # Genotype laws, decoded tracks, pair probabilities, release arrays and masks are sample-wide.
+    fixed = samples * (8 * len(selected) + (64 + 6 * PAIR_MASS_TOP) * count)
+    # One shared int64 allele code per label and site, plus a mismatch flag per site.
+    fixed += len(selected) * (8 * labels + 1)
+    usable = max(0, raw_headroom - fixed)
+    triangle = 8 * samples * (labels * (labels + 1) // 2) * count
+    fits = triangle + per_sample <= usable
+    retained = triangle if fits else 0
+    width = max(1, min(samples, requested, (usable - retained) // per_sample))
+    work = fixed + width * per_sample + retained
+    available = max(0, raw_headroom - work)
+    # Prioritize reusing untempered scores across strengths and the decode, then the depth table.
+    full = samples * cache_row_bytes(len(selected), labels, count)
+    pilot = min(PILOT_CACHE_BYTES, full)
+    scores = min(available, max(0, pilot - builder.used_bytes))
+    available -= scores
+    # A resident table reserves virtual slots. Most class pages may still be untouched and
+    # absent from RSS, so a renewed lease must cover all pages that the next batch can touch.
+    table = min(available, READ_TABLE_CACHE_BYTES)
+    available -= table
+    amplitudes = min(available, AMPLITUDE_CACHE_BYTES, samples * (8 * labels * labels * count + 9))
+    available -= amplitudes
+    tiling = 8 * samples * len(selected) * (own * own + 5 * own + 1)
+    # Once every sample's score fits, a fixed reference panel never reopens the
+    # much larger read tables for these sites. Trial exchanges can still need them.
+    if builder.fixed_panel and builder.used_bytes + scores >= full:
+        parts = 0
+    else:
+        parts = min(available, tiling, max(0, builder.parts_limit - stats["bytes"]))
+    if apply_limits:
+        reads.table_cache_bytes = table
+        reads.cache_bytes = stats["bytes"] + parts
+        builder.cache_bytes = builder.used_bytes + scores
+        builder.amplitude_cache_bytes = amplitudes
+        builder.packed_budget = min(budget, retained)
+    return width, width, fits, 0, False, work + scores + table + amplitudes + parts
+
+
 def _size_read_batches(builder, selected, states, bins, samples, requested, extra_strengths, budget, raw_headroom,
                        *, apply_limits=False):
     """Size batches from a headroom snapshot and return (fit_batch, decode_batch, fits, coalesce, reuse, planned)."""
     labels, count = states.n_states, bins.n_bins
+    if isinstance(builder, ProjectedBuilder):
+        return _size_projected_batches(builder, selected, states, bins, samples, requested, extra_strengths,
+                                       budget, raw_headroom, apply_limits=apply_limits)
     maximum = max(1, min(samples, requested))
     own = 2 * builder.minor + 3
     stats = builder.cache_statistics()
@@ -422,6 +479,7 @@ def decode_component(
     progress: PaintingProgress | None = None,
     progress_key: str = "",
     label_errors: bool = False,
+    reference_only: bool = False,
     fit_emissions: dict | None = None,
     copy_mass: float,
 ) -> ComponentDecoding:
@@ -484,8 +542,8 @@ def decode_component(
             qaf=np.zeros((n_samples, 0)),
             model=None,
             label_error=np.zeros((n_samples, 0, 3), dtype=np.float32) if label_errors else None,
-            pair_states=np.zeros((n_samples, 0, PAIR_MASS_TOP, 2), dtype=np.uint8),
-            pair_masses=np.zeros((n_samples, 0, PAIR_MASS_TOP), dtype=np.float32),
+            pair_states=None if reference_only else np.zeros((n_samples, 0, PAIR_MASS_TOP, 2), dtype=np.uint8),
+            pair_masses=None if reference_only else np.zeros((n_samples, 0, PAIR_MASS_TOP), dtype=np.float32),
         )
     if model is None:
         raise InvariantError("a nonempty painting component requires its assembled-panel model")
@@ -504,13 +562,23 @@ def decode_component(
 
     n_packed = n_states * (n_states + 1) // 2
     packed_bytes = 8 * n_samples * n_packed * n_bins
-    fixed_bytes = packed_bytes if packed_bytes <= emission_cache_bytes else 0
+    fixed_bytes = packed_bytes if not reference_only and packed_bytes <= emission_cache_bytes else 0
     read_state, columns = _read_state(emission_builder)
-    if label_scaled and read_state is not None and read_state.label_correlation is None and n_states > 1:
+    projected = isinstance(read_state, ProjectedBuilder)
+    if label_scaled and read_state is not None and not projected and read_state.label_correlation is None and n_states > 1:
         # Refused here, whatever the memory budget decides about retaining fitted emissions: the per-batch check
         # below sees only rebuilt batches.
         raise InvariantError("the emission builder carries no label-error strength (stage_builder)")
-    if read_state is not None:      # the batch's read matrices, label-independent parts and checkpointed chain state
+    if projected:
+        # Phase builds separate, corrected read evidence. A pilot triangle already includes read history
+        # and cannot be reused as ordinary marker evidence. Keep triangles local to fitting and screening.
+        fixed_bytes = 0
+        selected = emissions.contig_columns(np.asarray(sites, dtype=np.int64), columns)
+        bytes_per_sample = _decoder_bytes(states, n_bins) + read_state.sample_bytes(
+            selected, n_states, n_bins, int(confidence_model is not None) + int(label_scaled),
+        )
+        shared_chain_bytes = 0
+    elif read_state is not None:      # the batch's read matrices, label-independent parts and checkpointed chain state
         selected = emissions.contig_columns(np.asarray(evidence_sites, dtype=np.int64)[states.site_indices], columns)
         bytes_per_sample = (
             _read_decoder_bytes(states, n_bins)
@@ -535,12 +603,14 @@ def decode_component(
     support = np.empty((n_samples, 2, n_bins), dtype=np.bool_)
     eligible = np.empty(n_samples, dtype=np.bool_)
     label_error = np.full((n_samples, n_bins, 3), np.nan, dtype=np.float32) if label_errors else None
-    pair_states = np.empty((n_samples, n_bins, PAIR_MASS_TOP, 2), dtype=np.uint8)
-    pair_masses = np.empty((n_samples, n_bins, PAIR_MASS_TOP), dtype=np.float32)
-    laws = np.empty((n_samples, states.n_sites, 2), dtype=np.float32)
-    site_bin = np.repeat(np.arange(n_bins, dtype=np.int64), bins.stops - bins.starts)
-    dosage_inputs = (site_bin, np.vstack((states.alt_probability(), states.background_frequency)))
-    budget += laws.nbytes + pair_states.nbytes + pair_masses.nbytes
+    pair_states = pair_masses = laws = dosage_inputs = None
+    if not reference_only:
+        pair_states = np.empty((n_samples, n_bins, PAIR_MASS_TOP, 2), dtype=np.uint8)
+        pair_masses = np.empty((n_samples, n_bins, PAIR_MASS_TOP), dtype=np.float32)
+        laws = np.empty((n_samples, states.n_sites, 2), dtype=np.float32)
+        site_bin = np.repeat(np.arange(n_bins, dtype=np.int64), bins.stops - bins.starts)
+        dosage_inputs = (site_bin, np.vstack((states.alt_probability(), states.background_frequency)))
+        budget += laws.nbytes + pair_states.nbytes + pair_masses.nbytes
     # Progress records hold fixed blocks of PROGRESS_BLOCK_SAMPLES samples, so their keys and contents do not depend on
     # the CPU-sized decode batch: a run and its shell workflow publish the same records, and a resume on another node
     # reuses every block it finds. A batch is skipped when all its samples were restored.
@@ -560,8 +630,9 @@ def decode_component(
             support[block:end], eligible[block:end] = saved["support"], saved["eligible"]
             if label_error is not None:
                 label_error[block:end] = saved["label_error"]
-            pair_states[block:end], pair_masses[block:end] = saved["pair_states"], saved["pair_masses"]
-            laws[block:end] = saved["genotype_laws"]
+            if not reference_only:
+                pair_states[block:end], pair_masses[block:end] = saved["pair_states"], saved["pair_masses"]
+                laws[block:end] = saved["genotype_laws"]
             done[block:end] = True
             saved_blocks.add(block)
         restored = {start for start in range(0, n_samples, size) if done[start : min(start + size, n_samples)].all()}
@@ -587,7 +658,17 @@ def decode_component(
             claim_threads(max_threads=stop - start)
         confident = None
         scalar = raw.raw if hasattr(raw, "path_only") else raw          # the label emissions (read state: the scalar part)
-        if confidence_model is not None:
+        if projected and (confidence_model is not None or label_scaled):
+            # The pilot's incoming histories always use path strength. Only the final divisor changes.
+            reads = read_state.reads
+            design = emissions.window_design(
+                reads.positions[selected], informative, bins.starts, bins.stops, bins.window_index,
+                reads._sample_carry_bp(np.arange(start, stop)),
+            )
+            path_divisor = design.divisor(site_correlation)
+        if projected and confidence_model is not None:
+            confident = scalar * (path_divisor / design.divisor(release_correlation))[:, None, :]
+        elif confidence_model is not None:
             held = fit_emissions.get(float(confidence_model.site_correlation))
             if held:
                 if held is not path_fit:
@@ -607,7 +688,9 @@ def decode_component(
                 confident = raw.at_confidence(scaled) if hasattr(raw, "path_only") else scaled
         label = None
         if label_scaled:
-            if hasattr(raw, "path_only"):
+            if projected:
+                labelled = scalar * (path_divisor / design.divisor(LABEL_ERROR_CORRELATION))[:, None, :]
+            elif hasattr(raw, "path_only"):
                 held = fit_emissions.get(float(LABEL_ERROR_CORRELATION))
                 if held:
                     if held is not path_fit:
@@ -653,8 +736,9 @@ def decode_component(
             label=label, genotypes=dosage_inputs,
         )
         batch_paths, batch_masks, batch_switches, batch_qf, batch_qaf, batch_support = decoded[:6]
-        pair_states[start:stop], pair_masses[start:stop] = decoded[6], decoded[7]
-        laws[start:stop] = decoded[-1]
+        if not reference_only:
+            pair_states[start:stop], pair_masses[start:stop] = decoded[6], decoded[7]
+            laws[start:stop] = decoded[-1]
         if label_error is not None:
             label_error[start:stop, :, 0] = decoded[8]
             label_error[start:stop, :, 1:] = np.transpose(decoded[9], (0, 2, 1))
@@ -683,9 +767,11 @@ def decode_component(
                         qaf=qaf[block:end],
                         support=support[block:end],
                         eligible=eligible[block:end],
-                        genotype_laws=laws[block:end],
-                        pair_states=pair_states[block:end],
-                        pair_masses=pair_masses[block:end],
+                        **({} if reference_only else dict(
+                            genotype_laws=laws[block:end],
+                            pair_states=pair_states[block:end],
+                            pair_masses=pair_masses[block:end],
+                        )),
                         **({} if label_error is None else dict(label_error=label_error[block:end])),
                     ),
                 )
@@ -779,6 +865,7 @@ def paint_chromosome(
     site_correlation: float,
     confidence_correlation: float | None = None,
     label_errors: bool = False,
+    reference_only: bool = False,
     copy_mass: float,
 ) -> Painting:
     """Label continuity, then the painting of every component of one chromosome.
@@ -796,6 +883,10 @@ def paint_chromosome(
     Numba kernels use the caller's thread team. ``site_correlation`` is the run's path strength (model fit, label
     continuity and decoding); ``confidence_correlation`` (None = the same) is the run's confidence strength: a second
     fit of the copying model at that strength gives the release posteriors, and later stages read emissions at it.
+    With read inputs, each component fits and decodes on projected conditional likelihood increments.
+    The same pilot is used for both strengths and rebuilt for each proposed label exchange.
+    A reference-only decode needs the evidence release for pedigree. It omits genotype and top-pair
+    summaries, which are only consumed on the original fine painting. The bin grid is set by config.
     A supplied label_continuity fixes the fine painting's
     row outcome: apply it before fitting this resolution's own chain and do not search again. ``emission_builder``
     (None: resident tempered emissions under the evidence's own cohort law, ``evidence.loo_frequencies``).
@@ -854,16 +945,22 @@ def paint_chromosome(
                 on_resident=_maybe_pin_tables if (can_pin_tables and not pinned_tables) else None,
             )
             # From a resident copy the builder reads contig-wide per-site arrays at the copy's contig columns.
-            builder = emission_builder if columns is None else partial(emission_builder, columns=columns)
+            component_builder = emission_builder
+            if isinstance(emission_builder, ReadEmissionBuilder):
+                component_builder = ProjectedBuilder(
+                    emission_builder, genetic_map, copy_mass, site_correlation,
+                    fixed_panel=label_continuity is not None,
+                )
+            builder = component_builder if columns is None else partial(component_builder, columns=columns)
             component_batch = fit_batch = batch_samples
             fit_workspace = READ_STATE_BATCH_BYTES
             hold_fit = None
-            reuse = False
-            fit_emissions = {}
-            read_state, _ = _read_state(emission_builder)
+            read_state, _ = _read_state(component_builder)
+            pilot = read_state if isinstance(read_state, ProjectedBuilder) else None
             confidence = release_correlation != float(site_correlation)
             lease = _HeadroomLease()
-            cache_ceiling = read_state.cache_bytes if read_state is not None else 0
+            cache_owner = pilot.reads if pilot is not None else read_state
+            cache_ceiling = cache_owner.cache_bytes if cache_owner is not None else 0
             try:
                 planned_cores = 1
 
@@ -873,27 +970,27 @@ def paint_chromosome(
                     if not bins.n_bins:
                         lease.release()
                         planned_cores = max(1, batch_samples)
-                        return batch_samples, batch_samples, None, READ_STATE_BATCH_BYTES, False
+                        return batch_samples, batch_samples, None, READ_STATE_BATCH_BYTES
                     selected = emissions.contig_columns(np.asarray(sites, dtype=np.int64)[states.site_indices], columns)
-                    read_state.cache_bytes = cache_ceiling
-                    f_b, d_b, fits_b, coal_b, reuse_b, my_cores = _read_batches_with_cores(
+                    cache_owner.cache_bytes = cache_ceiling
+                    f_b, d_b, fits_b, coal_b, _, my_cores = _read_batches_with_cores(
                         read_state, selected, states, bins, component_likelihoods.shape[0], batch_samples,
                         int(confidence) + int(label_strength), budget, lease=lease, follow_task=follow_task,
                     )
                     planned_cores = my_cores
-                    return f_b, d_b, fits_b, coal_b, reuse_b
+                    return f_b, d_b, fits_b, coal_b
 
                 def maybe_replan(cur_panel):
                     """Refresh a changed grant before the next phase when no fitted tiling is retained."""
-                    nonlocal fit_batch, component_batch, hold_fit, fit_workspace, reuse
-                    if not follow_task or read_state is None or fit_emissions:
+                    nonlocal fit_batch, component_batch, hold_fit, fit_workspace
+                    if not follow_task or read_state is None:
                         return
                     cur_budget = thread_budget()
                     if cur_budget is None:
                         return
                     live_cores = max(1, int(cur_budget.threads()))
                     if live_cores != planned_cores:
-                        fit_batch, component_batch, hold_fit, fit_workspace, reuse = plan(cur_panel)
+                        fit_batch, component_batch, hold_fit, fit_workspace = plan(cur_panel)
 
                 def read_batch_size():
                     # A restored path model can enter continuity before other tasks
@@ -902,55 +999,12 @@ def paint_chromosome(
                     return component_batch
 
                 if read_state is not None:
-                    fit_batch, component_batch, hold_fit, fit_workspace, reuse = plan(panel)
+                    fit_batch, component_batch, hold_fit, fit_workspace = plan(panel)
 
                 def fit(fit_panel, correlation):
                     corr = float(correlation)
-                    # A23-P1: if confidence batches were already materialised from the path pass's shared site_tape,
-                    # fit the confidence model directly without a second site-level pass.
-                    existing_batches = fit_emissions.get(corr) if (reuse and corr == release_correlation and confidence) else None
-                    if existing_batches:
-                        return component_model(
-                            fit_panel, component_likelihoods, component_observed, sites, config, genetic_map,
-                            robustness_epsilon=epsilon, site_correlation=corr, batch_samples=fit_batch,
-                            cache_emissions=True, emission_builder=builder, fit_workspace_bytes=fit_workspace,
-                            cached_batches=existing_batches, copy_mass=copy_mass,
-                        )
                     maybe_replan(fit_panel)
-                    held = {}
-
-                    def keep(batch):
-                        held[batch[2]] = batch
-
-                    conf_sink = None
-                    conf_held = None
-                    if (
-                        reuse
-                        and confidence
-                        and corr == float(site_correlation)
-                        and read_state is not None
-                        and read_state.confidence_correlation is not None
-                        and float(read_state.confidence_correlation) == release_correlation
-                    ):
-                        _, fit_bins = decoding_grid(fit_panel, config, genetic_map)
-                        if fit_bins.n_bins:
-                            conf_held = {}
-
-                            def keep_conf(batch):
-                                raw_b, elig_b, start_b, stop_b, inf_b, flags_b = batch
-                                if raw_b.confidence is not None:
-                                    scaled_c = raw_b.raw * emissions.confidence_scale(
-                                        inf_b, fit_bins.starts, site_correlation, release_correlation, fit_bins.window_index
-                                    )[:, None, :]
-                                    conf_held[start_b] = (
-                                        raw_b.at_confidence(scaled_c), elig_b, start_b, stop_b, inf_b, flags_b
-                                    )
-
-                            conf_sink = keep_conf
-
-                    if reuse:
-                        fit_emissions[corr] = held
-                    fitted = component_model(
+                    return component_model(
                         fit_panel, component_likelihoods, component_observed, sites, config, genetic_map,
                         robustness_epsilon=epsilon, site_correlation=corr, batch_samples=fit_batch,
                         cache_emissions=(
@@ -958,13 +1012,9 @@ def paint_chromosome(
                             if hold_fit is None else hold_fit
                         ),
                         emission_builder=builder, fit_workspace_bytes=fit_workspace,
-                        emission_sink=keep if reuse else None,
-                        confidence_sink=conf_sink,
+                        amplitude_cache_bytes=pilot.amplitude_cache_bytes if pilot is not None else None,
                         copy_mass=copy_mass,
                     )
-                    if conf_held is not None and len(conf_held) == len(held) and len(conf_held) > 0:
-                        fit_emissions[release_correlation] = conf_held
-                    return fitted
 
                 # Progress records (resume after an interruption): the copying model, the label-continuity outcome, any
                 # post-relabelling copying model, and each decoded sample batch, each published as soon as it is final and
@@ -989,6 +1039,8 @@ def paint_chromosome(
                         if read_state is not None:
                             packed = _packed_bytes(panel, component_likelihoods.shape[0], config, genetic_map)
                             continuity_budget = packed if packed <= budget else 0
+                        if pilot is not None:
+                            continuity_budget = min(continuity_budget, pilot.packed_budget)
                         painted, outcome = relabel_component(
                             panel,
                             component_likelihoods,
@@ -1009,9 +1061,10 @@ def paint_chromosome(
                         if progress is not None:
                             progress.save(f"c{component_index}/continuity", dict(outcome=to_payload(outcome)))
                 if label_continuity is None and outcome.accepted:
-                    fit_emissions.clear()
+                    if pilot is not None:
+                        pilot.clear()
                     if read_state is not None:
-                        fit_batch, component_batch, hold_fit, fit_workspace, reuse = plan(painted)
+                        fit_batch, component_batch, hold_fit, fit_workspace = plan(painted)
                     saved = None if progress is None else progress.load(f"c{component_index}/relabelled_model")
                     if saved is not None:
                         model = None if saved["model"] is None else from_payload(fidelity.ChainModel, saved["model"])
@@ -1050,13 +1103,6 @@ def paint_chromosome(
                                 f"c{component_index}/label_model",
                                 dict(model=None if label_model is None else to_payload(label_model)),
                             )
-                if (confidence and not fit_emissions.get(release_correlation)) or (
-                    label_strength and not fit_emissions.get(float(LABEL_ERROR_CORRELATION))
-                ):
-                    # A restored model or coalesced fit buffer has no in-memory actions for the release decode.
-                    fit_emissions.pop(float(site_correlation), None)
-                    fit_emissions.pop(release_correlation, None)
-                    fit_emissions.pop(float(LABEL_ERROR_CORRELATION), None)
                 maybe_replan(painted)
                 decoding = decode_component(
                     painted,
@@ -1069,14 +1115,14 @@ def paint_chromosome(
                     confidence_model=confidence_model,
                     label_model=label_model,
                     robustness_epsilon=epsilon, site_correlation=site_correlation,
-                    emission_cache_bytes=budget,
+                    emission_cache_bytes=budget if pilot is None else pilot.packed_budget,
                     batch_samples=component_batch,
                     reverse=reverse,
                     emission_builder=builder,
                     progress=progress,
                     progress_key=f"c{component_index}",
                     label_errors=label_errors,
-                    fit_emissions=fit_emissions,
+                    reference_only=reference_only,
                     copy_mass=copy_mass,
                 )
                 if decoding.packed_emissions is not None:
@@ -1086,13 +1132,14 @@ def paint_chromosome(
                 # Release-only paths, masks and posterior gates end here, before the next component, as does its resident
                 # evidence copy.
                 del decoding
-                fit_emissions.clear()
                 component_likelihoods = None
                 component_observed = None
             finally:
-                if read_state is not None:
-                    read_state.cache_bytes = cache_ceiling
-                    read_state.table_cache_bytes = READ_TABLE_CACHE_BYTES
+                if pilot is not None:
+                    pilot.clear()
+                if cache_owner is not None:
+                    cache_owner.cache_bytes = cache_ceiling
+                    cache_owner.table_cache_bytes = READ_TABLE_CACHE_BYTES
                 lease.release()
     return Painting(
         contig=evidence.contig,

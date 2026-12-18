@@ -257,11 +257,13 @@ conversion and misfit classes also export sparse gated site overrides at the sam
 `RELEASE_POSTERIOR`, the site's normalized weights over `ordinary` plus whichever of conversion or misfit reached the
 gate are stored in `founder_refit/miss_fit` (`class_sites`, `class_weights`), while allele loss stays on the signed
 loss channel, balance stays out (leaving balance-shifted sites untouched), and family phase's `site_error` stays active.
-Consumers from the founder refit on (refit histogram and moves, repaint, pedigree preparation, and
-family phase) materialize sparse posterior-marginalized likelihoods for those gated sites alone (`site_class_likelihoods`,
-on one shared per-cell log scale, strictly equivariant under swapping REF and ALT, skipping QC-A `corrected_rows` so
-contamination-corrected libraries keep their corrected likelihoods) through `MissedLikelihoods` / `SiteMiss` (zero extra
-reads or cost on clean contigs with no gated sites). The run's record (`founder_refit/miss_fit`) holds
+The refit, reference decode and family phase form sparse likelihoods only at gated sites
+(`site_class_likelihoods`). The misfit redraw uses the fine painting's genotype predictions
+for other samples where available and the evidence fallback elsewhere. Repaint loads those
+predictions even when no donor is named. Conversion alone does not need them. QC-A corrected
+rows keep their replacement likelihoods. All other rows use a shared per-cell log scale
+that respects REF and ALT exchange. Pedigree preparation reuses the selected-marker support
+established during the corrected reference decode. The run's record (`founder_refit/miss_fit`) holds
 $m_1$, the class and component shares, per-class and per-direction site counts and every contig's hard sites with their
 signed rates, loss weights and sparse gated class sites/weights; the refit's histogram and moves, and every later stage,
 read it (their identities bind it), and the report writes `founder_refit/site_miss.csv` (with the lost allele) and

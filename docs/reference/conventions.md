@@ -65,7 +65,7 @@ The name identifies a decision. The kind selects its scale rule; a fixed width i
 | `'discovery.archive'` | `fixed_policy('discovery.archive', self.quanta.nll, reverse=self.reverse)` | [search.py:918](../../haplotype_reconstruction/science/discovery/search.py) |
 | `'discovery.start_screen'` | `fixed_policy('discovery.start_screen', workspace.quanta.nll, reverse=reverse)` | [shadows.py:658](../../haplotype_reconstruction/science/discovery/shadows.py) |
 | `'discovery.selection'` | `fixed_policy('discovery.selection', quantum, reverse=reverse)` | [shadows.py:565](../../haplotype_reconstruction/science/discovery/shadows.py) |
-| `'painting.relabel_rank'` | `ties.policy('painting.relabel_rank', kind='nll', reverse=convention_reverse)` | [label_continuity.py:1324](../../haplotype_reconstruction/science/painting/label_continuity.py) |
+| `'painting.relabel_rank'` | `ties.policy('painting.relabel_rank', kind='nll', reverse=convention_reverse)` | [label_continuity.py:1331](../../haplotype_reconstruction/science/painting/label_continuity.py) |
 | `'selection.bank.race'` | `fixed_policy('selection.bank.race', quantum, reverse=reverse)` | [bank.py:356](../../haplotype_reconstruction/science/selection/bank.py) |
 | `'selection.bank.admission'` | `fixed_policy('selection.bank.admission', quanta.nll, reverse=reverse)` | [bank.py:663](../../haplotype_reconstruction/science/selection/bank.py) |
 | `kind` | `fixed_policy(kind, quantum, reverse=reverse)` | [bank.py:605](../../haplotype_reconstruction/science/selection/bank.py) |

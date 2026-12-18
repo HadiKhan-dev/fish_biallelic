@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import weakref
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -596,7 +597,8 @@ def test_phase_read_state_builder_reuses_resident_counts(tmp_path: Path, monkeyp
     params = PaintingParameters(read_classes=5)
     law = reads_science.no_survival(params.read_state)
     law_dict = dict(grid=law.grid, weights=law.weights, loss=law.loss, status=law.status, fitted_loss=law.fitted_loss, carry_bp=law.carry_bp)
-    setup = dict(library=[0] * n_samples, survival=law_dict, survivals=(law_dict,), splits=[])
+    setup = dict(library=[0] * n_samples, survival=law_dict, survivals=(law_dict,), splits=[],
+                 samples=read_state._sample_summary("c1", decisions, counts.sum(axis=2, dtype=np.int32)))
     painting = SimpleNamespace(parameters=params, allele_misread=0.0, components=())
 
     # Reference via read_state.stage_builder.
@@ -630,7 +632,20 @@ def test_phase_read_state_builder_reuses_resident_counts(tmp_path: Path, monkeyp
         raise AssertionError("evidence_records.load_arrays must not be called when resident counts are reused")
 
     monkeypatch.setattr(evidence_records, "load_arrays", forbid_load_arrays)
-    built = phase_tasks.read_state_builder(painting, ev, file, ev_id, read_setup=lambda: setup)()
+    # Both grids may borrow the checked source. Only the painting grids materialise the contiguous count tensor.
+    repainted = read_state.stage_builder(
+        None, file, ev_id, cohort, None, replace(params, reference_grid=True),
+        read_setup=setup, corrected_rows=(1,), resident=(ev.counts, ev.positions),
+    )
+    np.testing.assert_array_equal(repainted.counts, counts)
+    np.testing.assert_allclose(repainted.covering, counts.sum(axis=2).mean(axis=1) / 2, rtol=RTOL, atol=ATOL)
+    np.testing.assert_array_equal(repainted.corrected, [False, True, False, False])
+
+    # Setting up phase should no longer decode even a slab of paired counts for the depth statistics.
+    with monkeypatch.context() as guard:
+        if use_pair_array:
+            guard.setattr(type(ev.counts), "gather", forbid_load_arrays)
+        built = phase_tasks.read_state_builder(painting, ev, file, ev_id, read_setup=lambda: setup)()
     if not use_pair_array:
         assert built.counts is counts
     np.testing.assert_allclose(built.covering, ref.covering, rtol=RTOL, atol=ATOL)

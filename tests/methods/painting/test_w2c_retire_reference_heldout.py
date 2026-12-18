@@ -41,6 +41,7 @@ from haplotype_reconstruction.core.ties import TieSettings
 from haplotype_reconstruction.science.painting import fidelity, read_decode, run as painting_run
 from haplotype_reconstruction.science.painting.diagnostics import summarise
 from haplotype_reconstruction.science.painting.parameters import PaintingParameters
+from haplotype_reconstruction.science.pedigree.parameters import PedigreeParameters
 from haplotype_reconstruction.science.shared.observation import MissedLikelihoods
 from haplotype_reconstruction.stages.framework import RecordKey, TaskKey
 from haplotype_reconstruction.stages.painting import compute as painting_compute
@@ -247,7 +248,7 @@ def test_records_reference_alias_matches_fine_painting_and_repaint(monkeypatch, 
     manifest = {
         "contigs": [contig],
         "sample_ids": ["s0", "s1"],
-        "parameters": {"painting": to_payload(PaintingParameters())},
+        "parameters": {"painting": to_payload(PaintingParameters()), "pedigree": to_payload(PedigreeParameters())},
         "ties": {"reverse": False, "keep": []},
         "numerical_policy": to_payload(NumericalPolicy.current()),
     }
@@ -283,9 +284,16 @@ def test_records_reference_alias_matches_fine_painting_and_repaint(monkeypatch, 
         ref_alias.identity,
         "refit-id",
         "cont-id",
+        markers_per_bin=PedigreeParameters().preparation.markers_per_bin,
         numerical_policy=NumericalPolicy(**manifest["numerical_policy"]),
     )
     assert rep.identity == via_alias
+    # Marker subsampling can change whether a component is informative.
+    altered = painting_repaint.derivation(
+        fine.identity, "refit-id", "cont-id", markers_per_bin=1,
+        numerical_policy=NumericalPolicy(**manifest["numerical_policy"]),
+    )
+    assert rep.identity != altered
 
     # result_reader returns the fine painting without requiring any painting/reference record on disk.
     panel, evidence, cfg = _sample_panel_and_evidence(n_samples=2, n_sites=20)
@@ -321,7 +329,7 @@ def test_dead_fidelity_kernels_and_robustness_choice_removed_and_zero_undeclared
 
     rng = np.random.default_rng(44301)
     capable = np.array([1, 0, 1, 0], dtype=np.int64)
-    tracks = fidelity.track_states(capable)
+    fidelity.track_states(capable)
     n_labels = len(capable)
 
     # Exercise both multi-bin and 1-bin (0-edge) components, forward and reversed, frozen ChainModel transitions.

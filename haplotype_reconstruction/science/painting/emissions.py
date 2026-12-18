@@ -5,6 +5,7 @@ team through the runtime. Site sums retain ascending order inside whole bins.
 """
 
 from collections import OrderedDict
+from dataclasses import dataclass
 import math
 from typing import Any, Protocol, cast
 
@@ -232,6 +233,37 @@ def window_read_de_symmetric(
     )
 
 
+def sharing_weight(carry_bp: np.ndarray) -> np.ndarray:
+    """Survival across the reference gap, including the zero-carry limit."""
+    exponent = np.full(carry_bp.shape, np.inf)
+    np.divide(SHORT_READ_CARRY_REF_BP, carry_bp, out=exponent, where=(carry_bp > 0) & np.isfinite(carry_bp))
+    return np.exp(-exponent)
+
+
+@dataclass(frozen=True)
+class WindowDesign:
+    """Per sample and fine bin, using the observations of the entire parent reference window."""
+
+    size: np.ndarray
+    effective: np.ndarray
+    weight: np.ndarray
+
+    def divisor(self, correlation: float) -> np.ndarray:
+        ordinary = 1.0 + (self.size - 1.0) * correlation
+        residual = 1.0 + (self.effective - 1.0) * correlation
+        floor = math.sqrt(1.0 + (NOMINAL_WINDOW_SITES - 1) * correlation)
+        target = np.minimum(ordinary, np.maximum(residual, floor))
+        return ordinary + self.weight[:, None] * (target - ordinary)
+
+
+def window_design(positions, informative, starts, stops, window_index, carry_bp):
+    counts = _bin_informative_counts(informative, starts, stops)
+    size = 1.0 + _window_extra_sites(counts, window_index)
+    dispersion = window_read_de_symmetric(positions, informative, starts, stops, window_index, carry_bp)
+    effective = np.maximum(1.0, size / np.maximum(dispersion, 1.0))
+    return WindowDesign(size, effective, sharing_weight(carry_bp))
+
+
 def read_design_effect(
     positions: np.ndarray,
     informative: np.ndarray,
@@ -241,57 +273,20 @@ def read_design_effect(
     correlation: float,
     carry_bp: np.ndarray | None,
 ) -> np.ndarray:
-    """float64[N, B]: smooth residual window design effect for read-state consumers (M-B01).
-
-    For short-read libraries (carry_bp <= SHORT_READ_CARRY_REF_BP = 500 bp, None, or non-finite), returns
-    Kish's window_design_effect bit-for-bit. For long-read libraries (carry_bp > 500 bp), smoothly blends
-    toward min(D_kish, max(D_ess, D_floor(r))) with alpha_lr = 1 - 500 / carry_bp, where
-    n_eff = n_w / D_read(s, w), D_ess = 1 + max(n_eff - 1, 0) * r, and
-    D_floor(r) = sqrt(1 + (NOMINAL_WINDOW_SITES - 1) * r).
-    """
+    """Shared residual design effect for painting and family phase, including zero carry."""
     n_samples, n_sites = informative.shape
     starts = np.asarray(bin_starts, dtype=np.int64)
-    n_bins = len(starts)
-    if n_samples == 0 or n_bins == 0:
-        return np.ones((n_samples, n_bins), dtype=np.float64)
-    if bin_stops is None:
-        stops = np.empty_like(starts)
-        if n_bins > 1:
-            stops[:-1] = starts[1:]
-        stops[-1] = n_sites
-    else:
-        stops = np.asarray(bin_stops, dtype=np.int64)
-    w_idx = np.asarray(window_index, dtype=np.int64)
-    bin_counts = _bin_informative_counts(informative, starts, stops)
-    corr = float(correlation)
-    d_kish = window_design_effect(bin_counts, w_idx, corr)
-    if corr <= 0.0 or carry_bp is None:
-        return d_kish
+    if n_samples == 0 or len(starts) == 0 or correlation == 0.0:
+        return np.ones((n_samples, len(starts)), dtype=np.float64)
+    stops = np.r_[starts[1:], n_sites] if bin_stops is None else np.asarray(bin_stops, dtype=np.int64)
+    if carry_bp is None:
+        return window_design_effect(_bin_informative_counts(informative, starts, stops), window_index, correlation)
     carry = np.asarray(carry_bp, dtype=np.float64)
     if carry.ndim == 0:
         carry = np.broadcast_to(carry, (n_samples,))
     elif carry.shape != (n_samples,):
         raise ValueError(f"carry_bp must have shape ({n_samples},); got {carry.shape}")
-    lr = np.isfinite(carry) & (carry > SHORT_READ_CARRY_REF_BP)
-    if not np.any(lr):
-        return d_kish
-    out = d_kish.copy()
-    lr_rows = np.flatnonzero(lr)
-    carry_lr = np.require(carry[lr_rows], dtype=np.float64, requirements=("C", "W"))
-    inf_lr = np.require(informative[lr_rows], dtype=np.bool_, requirements=("C", "W"))
-    d_read = window_read_de_symmetric(positions, inf_lr, starts, stops, w_idx, carry_lr)
-    w_starts = window_bin_starts(w_idx)
-    w_counts = np.add.reduceat(bin_counts[lr_rows], w_starts, axis=1)
-    w_lens = np.diff(np.r_[w_starts, n_bins])
-    nw_bin = np.repeat(w_counts, w_lens, axis=1).astype(np.float64)
-    n_eff = nw_bin / np.maximum(d_read, 1.0)
-    d_ess = 1.0 + np.maximum(n_eff - 1.0, 0.0) * corr
-    d_floor = math.sqrt(1.0 + float(NOMINAL_WINDOW_SITES - 1) * corr)
-    alpha_lr = (1.0 - SHORT_READ_CARRY_REF_BP / carry_lr)[:, None]
-    d_kish_lr = d_kish[lr_rows]
-    d_lr = np.minimum(d_kish_lr, np.maximum(d_ess, d_floor))
-    out[lr_rows] = (1.0 - alpha_lr) * d_kish_lr + alpha_lr * d_lr
-    return out
+    return window_design(positions, informative, starts, stops, window_index, carry).divisor(correlation)
 
 
 def _bin_informative_counts(

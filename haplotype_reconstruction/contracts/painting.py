@@ -268,7 +268,7 @@ class ComponentPainting:
         continuity); rows of every grid below are its component-local rows.
         None when the product was loaded without panels (records.load(..., assembly=None)).
     states, bins, transitions: the HMM's state alphabet, bins and transition
-        table (pedigree rebuilds its source model from exactly these).
+        table. Pedigree uses evidence releases on the refitted reference grid.
     local_keys: int32[B, S] per-bin allele-equivalence keys of the states.
     eligible: bool[N] the sample has an observed informative GL row at a
         selected site of the component (else it abstains everywhere).
@@ -283,9 +283,8 @@ class ComponentPainting:
     switch_counts: int64[N] minimum unordered track changes of the Viterbi
         path (a pure track swap is gauge, not a switch); 0 if ineligible.
     packed_emissions: float64[N, S (S + 1) / 2, B] upper-triangle binned log
-        emissions (the ordered-pair emissions are symmetric), kept for
-        pedigree preparation when they fit the chromosome's cache budget,
-        else None.
+        emissions when available for scalar callers. The projected fine calculation keeps its
+        scores local to the component and leaves this field empty.
     paths: int8[N, 2, B] the decoded pair path: each track's Viterbi state (class index, BACKGROUND = C) per bin in
         the run's tie convention and the canonical track order (the states every released stage-1 track names);
         -1 for ineligible samples. Family phase reads it inside abstention gaps (guarded tie boundaries, FP11).
@@ -293,12 +292,12 @@ class ComponentPainting:
         largest posterior masses of unordered state pairs (first <= second) with both tracks copying faithfully (the
         masses qF sums), in decreasing mass; 1 - their sum is the remainder (other pairs and every panel-error
         state). The contamination screen reads them as the painted genotype's law, the founder refit as held-out
-        carrier weights (FR08), the pedigree as the label posterior of its junction schedules, and the family phase
+        carrier weights (FR08), and the family phase
         in its site errors and local-phase withholding (4.36).
     published_status: uint8[N, 2, B] and published_member_ids: int32[N, 2, B] (indices into ``member_sets``): the
         published calls, the same release rule at the shared release posterior RELEASE_POSTERIOR (4.36). The
         release above (labels .. member_ids) is at the evidence level minimum_release_posterior and is read by the
-        pedigree's schedules and map-scale frames and the family phase's tie boundaries; user-facing outputs and the
+        pedigree's reference decode and the family phase's tie boundaries; user-facing outputs and the
         founder release read :meth:`published_view`. None in products made without them (every published track is
         then the release).
     """
@@ -330,11 +329,9 @@ class ComponentPainting:
     that the released pair of local classes is wrong and v_t that track t's released label is wrong (dosage-aware for
     two copies of one class), from the untempered chain (science.painting.parameters.LABEL_ERROR_CORRELATION = 0)
     summed over all fidelity states; NaN where nothing is released. A working score, not a calibrated probability.
-    Superseded by ``pair_masses`` in pedigree (4.36) and family phase (science.phase.site_error falls back to
-    ``label_error`` only on legacy records lacking ``pair_masses``). Since 4.44 (N-paint A9) ``stages/painting/repaint.py``
-    leaves ``label_error = None`` (zero active production consumers; 6/6 known-truth designs showed worse blind-spot
-    calibration than ``1 - pair_masses`` and ~30% repaint compute overhead), retaining this optional field for
-    schema-6 checkpoint compatibility and opt-in diagnostic callers."""
+    Family phase uses
+    ``pair_masses``. Pedigree uses only the reference-grid evidence releases. This optional statistic is
+    computed only for diagnostic callers."""
     genotype_laws: NDArray[np.float32] | None = record_field(
         "state",
         units="probability",

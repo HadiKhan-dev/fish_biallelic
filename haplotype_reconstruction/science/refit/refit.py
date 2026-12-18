@@ -1331,7 +1331,7 @@ def withhold_unidentified(calls: np.ndarray, cell_class: np.ndarray, thresholds:
     are the same observation, fr02) keeps local selection's call in the kernel, released at that stage's search level
     (0.85 with two supporters), not at the budget: it is published unknown. A cell without a scoring carrier is not
     scored and keeps its upstream call: the export withholds it unless a painted carrier (pooled member sets
-    included) observes it. The caller also masks every withheld cell in the inference panel read by the repaint
+    included) observes it. The caller also masks every withheld cell in the inference panel read by the reference decode
     and family phase. Elementwise in K and L; independent of which allele is called.
     """
     calls = np.asarray(calls, dtype=np.int8)

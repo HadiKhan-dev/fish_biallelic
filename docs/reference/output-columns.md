@@ -488,7 +488,7 @@ Source: [`CONTAMINATION_COLUMNS`](../../haplotype_reconstruction/outputs/reports
 | 3 | `own_error` | the library's own read error fitted with alpha (1). |
 | 4 | `alpha_lower_bound` | 1 when no donor is named and own_error sits at its grid top: foreign reads were absorbed as |
 | 5 | `z` | robust z of alpha over the cohort (1). |
-| 6 | `corrected` | 1 when the library's likelihoods are corrected from the repaint on (alpha and z both above their lines). |
+| 6 | `corrected` | 1 when the library's likelihoods are corrected from the reference decode onward (alpha and z both above their lines). |
 | 7 | `donor` | the sequenced library named as the source of the foreign reads, empty when none (text). |
 | 8 | `correction_alpha` | the foreign read fraction the correction uses: the donor law's when a donor is named (1). |
 | 9 | `donor_residual` | the best candidate donor's same-homozygote residual; a donor is named at or below its line (1). |

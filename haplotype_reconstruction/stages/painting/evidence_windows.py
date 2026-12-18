@@ -49,14 +49,17 @@ class WindowEvidence:
     observed: ArraySource
     payload_identity: str
     loo_frequencies: np.ndarray
+    positions: np.ndarray | None = None
+    search_alleles_reversed: bool = False
 
 
 @contextmanager
-def read_evidence(file: CheckpointFile, expected: str) -> Iterator[WindowEvidence]:
+def read_evidence(file: CheckpointFile, expected: str, *, coordinates: bool = False) -> Iterator[WindowEvidence]:
     """Verify identity before opening checked evidence windows; never mask founder QC."""
-    found = read_items(
-        file, "evidence", expected, ("schema", "contig", "sample_ids", "payload_identity", "loo_frequencies")
-    )
+    items = ("schema", "contig", "sample_ids", "payload_identity", "loo_frequencies")
+    if coordinates:
+        items += ("positions", "search_alleles_reversed")
+    found = read_items(file, "evidence", expected, items)
     if found is None:
         raise InvariantError("painting requires the evidence record")
     payload = found.payload
@@ -71,6 +74,8 @@ def read_evidence(file: CheckpointFile, expected: str) -> Iterator[WindowEvidenc
             arrays["observed"],
             payload["payload_identity"],
             np.asarray(payload["loo_frequencies"], dtype=np.float32),
+            positions=payload.get("positions"),
+            search_alleles_reversed=payload.get("search_alleles_reversed", False),
         )
 
 

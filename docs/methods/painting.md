@@ -46,6 +46,9 @@ Cost and scope: O(C L_s); O(B S). These terms describe the unit’s work/storage
 <a id="pr04"></a>
 ## pr04 Tempered binned emissions (robust site emission, informative sites and eligibility, design effect, windowed construction, packing)
 
+The independent-marker score forms the starting point for both grids. When reads can span markers,
+the [conditional read calculation](#conditional-read-history) adjusts this score and its divisor.
+
 For each sample/pair/bin, sum robust centred site logs in site order and divide by `1 + max(n_w - 1, 0) r`, where `n_w` is that sample’s informative-site count over the bin's whole parent reference window identified by `PaintingBins.window_index`. Whole-reference storage windows and sample tiles preserve the values, including label-continuity parts of bins. Informative-site counts accumulate in int64. NumPy’s internal int64 input conversion belongs to the sample/window workspace and is bounded by that window. The run-calibrated or fixed divisor `d` converts to Kish's site correlation `r = (d - 1) / (NOMINAL_WINDOW_SITES - 1)` using `NOMINAL_WINDOW_SITES = 100`.
 
 Implementation: [science/painting/emissions.py](../../haplotype_reconstruction/science/painting/emissions.py), [science/painting/hmm.py](../../haplotype_reconstruction/science/painting/hmm.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py).
@@ -108,26 +111,16 @@ Cost and scope: O(N L_s S^2/2); O(N B S'^2); O(B). These terms describe the unit
 
 Decode both conventions with the structured two-track Viterbi recurrence. Apply the same-label/fidelity and label-change candidate rules before centring scores. Ties use the declared Viterbi policy and traceback convention; the decoder does not replace them with a generic argmax.
 
-The read-state search retains one prefix per ordered track pair with its log score and normalized read-class
-vector. Each destination ranks those prefixes using the copying transition and a class contraction with its bin
-operator. The reverse convention transposes both operators and contracts the original first bin against the entry
-class law.
+Both traceback conventions use the same conditional likelihood increments. The [read-history
+filter](#conditional-read-history) runs once in marker order. The estimated model is approximate,
+and Viterbi is exact for its frozen scores under the stated tie convention. Reversing a traceback
+does not reverse the read-history filter. The estimator can consequently respond to the direction
+of the input chromosome.
 
-Two linear copying maxima find the leaders of the total mass and of each class's mass. Each destination
-scores those leaders, itself and the preferred prefix in the scalar copying tie band. The full marginal score
-and declared tie preference select its parent. The largest offered mass is at least $1/D$ of the unrestricted peak
-over the previous bin's retained prefixes, where $D$ is the read class count.
+Cost and scope: O(N B S'^2) for the structured copying search, in addition to the pilot.
+The recorded traceback buffers and checkpointing schedule bound the live work per batch.
 
-Traceback starts from the preferred terminal state. At each edge it contracts the fixed suffix through the current
-bin and scores it against all retained prefixes. The seed parent stays if its score lies in the tie band.
-Each replacement improves the score of the full path with that suffix. This conditional search can miss the global
-marginal optimum.
-
-Cost and scope: for $S'$ track states and fixed own-class width, the search and traceback take $O(S'^2 D + S'^3)$ work per bin
-in addition to the site transfers. Retained prefixes take $O(B S'^2 D)$ space per sample. The decoder uses the
-read-state sample batches.
-
-Implementation: [science/painting/read_chain.py](../../haplotype_reconstruction/science/painting/read_chain.py).
+Implementation: [science/painting/fidelity.py](../../haplotype_reconstruction/science/painting/fidelity.py).
 Parameters by name: `VITERBI_TIE`. See the [parameter reference](../reference/parameters.md) for the tie band.
 
 <a id="pr10"></a>
@@ -183,13 +176,35 @@ Cost and scope: O(N B); O(N B + B C). These terms describe the unit’s work/sto
 
 **Accretion:** retained with its declared behaviour; see the [accretion register](../developer/accretions.md).
 
-Choose resident packed emissions or whole-bin windows using the supplied storage capability and dimension-based workspace plan. When the evidence offers resident copies, each component's evidence at its panel sites (codes and likelihood dictionaries) is read once into memory under the emission budget, whenever the estimate and the decode keep the packed emissions they would keep without it, so that every emission build of the component is an in-memory parallel gather. The copying-model estimate (pr08) reads the same tempered emissions in each of its updates, since they do not depend on (rho, a, b). When their packed form fits the remaining cache budget, they are built once and unpacked for each update. The values are the same: the ordered-pair emissions are written symmetrically. The estimate releases them before label continuity. Label continuity's part emissions are kept for the whole relabelling search under the same budget, because a candidate relabelling only remaps states; each candidate check then re-decodes without rebuilding emissions. When every sample batch's part emissions do not fit, the batches that fit are kept, and the component's selected evidence (each sample's genotype-likelihood codes at the selected sites and its likelihood dictionary, far smaller than the emissions) is read once into memory under the same budget (the leading batches that fit, when the whole copy does not), so that rebuilding a batch is a parallel in-memory gather and emission kernel; one rebuild serves several candidates, the next ones in ranked order being decoded from it after a candidate fails (1, 2, 4, ... per iteration, reserving allowance for decoded results still waiting), and they count as checks only when the search reaches them. The search, its checks and its outcome are the same. Progress records make an interrupted painting resumable: each component's copying model, its label-continuity outcome, any post-relabelling copying model (`c{i}/relabelled_model`) and every decoded sample batch are published as soon as they are final, under the painting's derivation, and a resumed painting reads them instead of recomputing (a restored decode leaves the packed-emission cache out, which later stages rebuild). Decode each sample with identical kernels and site order. Cache presence and batch size affect work only; packed arrays are reconstructible from the recorded model/evidence. Release-only decoding arrays end at the component release boundary; the next component retains only the published product and its original cache entry.
+The stage sizes independent sample batches to the active thread grant and memory headroom.
+It retains untempered pilot scores, observed masks and design quantities within the component budget.
+Within one component the cache indexes scores by founder panel, marker and bin geometry, outlier
+rate and original sample number. A wider, narrower or shifted request reuses all matching rows
+in sample order and scores only contiguous gaps. Each retained run owns its arrays. When the
+remaining budget fits a prefix, it copies only that prefix. With no room, the calculation simply
+continues without storing new rows. A changed panel or marker grid needs new histories. An
+accepted label exchange clears the trial scores before refitting. When the label order is fixed
+and every score fits, the stage can release the much larger per-site read arrays after each
+batch. Partial coverage or a possible exchange still allows their reuse within the lease.
+
+Both copying fits reuse the same untempered scores with separate divisors. When the packed
+upper triangle fits, EM can read it throughout the fit.
+Label verification uses the same budget at a different time. Phase reads its own observations.
+A projected score contains read history and is never stored as a reusable marker likelihood.
+
+At each component the stage checkpoints the initial fit, label outcome, optional refit after an exchange,
+confidence fit and fixed sample blocks of the decode. A restored model can use a new batch size, including
+during label checks. The compact pedigree calculation omits dosage and ranked-pair arrays even in its
+temporary decode records. Both grids preserve sample order during reduction.
 
 Implementation: [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py), [stages/painting/compute.py](../../haplotype_reconstruction/stages/painting/compute.py), [science/painting/run.py](../../haplotype_reconstruction/science/painting/run.py).
 
-Parameters by name: `EMISSION_CACHE_MAX_BYTES`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `EMISSION_CACHE_MAX_BYTES`, `PILOT_CACHE_BYTES`, `AMPLITUDE_CACHE_BYTES`.
+Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(N L_s S^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+For one panel, indexing the cache costs O(N) per complete pass, with O(N (S² B + L_s))
+storage before the memory limit. See [conditional read history](#conditional-read-history) for
+the cost of computing missing rows.
 
 <a id="pr15"></a>
 ## pr15 Label continuity set-up: link points, movable classes, bin parts, capability table, sample batches
@@ -224,7 +239,7 @@ Cost and scope: O(N B S^2); O(links N (S^2 log S + C^2 S)); O(links N S^3). Thes
 <a id="pr17"></a>
 ## pr17 Label continuity decision: ranking in tie classes, leftmost placement, painted-switch acceptance, competing repairs, iteration
 
-Admit candidates meeting the named switch-gain gate, rank gain tie classes, and move equivalent repairs to their leftmost placement. The score screen uses scalar part emissions. Test actual painted switch gains and the loser/winner criterion before acceptance. For a read-state fit, rebuild the candidate's whole-bin read operators and decode both traceback conventions at the original copying fit. Read-state trial checks are lazy. If no trial needs checking, there is no measured before/after switch count. Refit the copying model after accepting the final repaired panel. Group the ranked tie peers once per iteration without changing their order or ambiguity rule. Ranked candidates and tie peers share `label_continuity_check_budget` charged checks per iteration. Capability-changing peers are rejected without a decode or charge, even when that budget is spent; cached verdicts also need no charge. An acceptable peer makes its class ambiguous. If a distinct, unchecked, capability-preserving peer remains when the budget is spent, withhold the undecidable repair, end the search, flag `check_budget_reached` (ContinuityBudgetReached in the painting model table), and record `painting.relabel_class_budget`. This conservative outcome can withhold a correct repair whose class needs more checks than the budget. Recompute scores and candidate checks after each accepted repair until none qualifies or `label_continuity_max_moves` (default 256) repairs have been accepted. At the move cap, one screen pass checks whether any candidate still reaches the label-level screen threshold (`label_continuity_minimum_switch_gain` units); if so, the search records `painting.relabel_move_budget` without setting `check_budget_reached` (this is the screen-level check rather than full-model acceptance, so remaining screened candidates can still fail capability or loser-ratio checks) and stops. The 4.44 `N-paint` audit across 17 saved runs, TroMau, and synthetic truth stress tests confirmed zero budget hits (`max_checks = 11 << 64`), 3/3 planted exchanges recovered in 3 checks at `K = 30`, zero false positives on 15–65% shared recombinant lineages, retention of the TroMau `chr7` repair (`gain = 2.26`), and 1/20 crossover tolerance at `label_continuity_maximum_loser_ratio = 0.1`.
+Admit candidates meeting the named switch-gain gate, rank gain tie classes, and move equivalent repairs to their leftmost placement. The score screen uses scalar part emissions. Test actual painted switch gains and the loser/winner criterion before acceptance. For a read-state fit, rebuild the candidate's conditional read scores over the whole component and decode both traceback conventions at the original copying fit. Read-state trial checks are lazy. If no trial needs checking, there is no measured before/after switch count. Refit the copying model after accepting the final repaired panel. Group the ranked tie peers once per iteration without changing their order or ambiguity rule. Ranked candidates and tie peers share `label_continuity_check_budget` charged checks per iteration. Capability-changing peers are rejected without a decode or charge, even when that budget is spent; cached verdicts also need no charge. An acceptable peer makes its class ambiguous. If a distinct, unchecked, capability-preserving peer remains when the budget is spent, withhold the undecidable repair, end the search, flag `check_budget_reached` (ContinuityBudgetReached in the painting model table), and record `painting.relabel_class_budget`. This conservative outcome can withhold a correct repair whose class needs more checks than the budget. Recompute scores and candidate checks after each accepted repair until none qualifies or `label_continuity_max_moves` (default 256) repairs have been accepted. At the move cap, one screen pass checks whether any candidate still reaches the label-level screen threshold (`label_continuity_minimum_switch_gain` units); if so, the search records `painting.relabel_move_budget` without setting `check_budget_reached` (this is the screen-level check rather than full-model acceptance, so remaining screened candidates can still fail capability or loser-ratio checks) and stops. The 4.44 `N-paint` audit across 17 saved runs, TroMau, and synthetic truth stress tests confirmed zero budget hits (`max_checks = 11 << 64`), 3/3 planted exchanges recovered in 3 checks at `K = 30`, zero false positives on 15–65% shared recombinant lineages, retention of the TroMau `chr7` repair (`gain = 2.26`), and 1/20 crossover tolerance at `label_continuity_maximum_loser_ratio = 0.1`.
 
 Implementation: [science/painting/label_continuity.py](../../haplotype_reconstruction/science/painting/label_continuity.py), [core/ties.py](../../haplotype_reconstruction/core/ties.py).
 
@@ -246,7 +261,7 @@ Cost and scope: O(N B S'^2). These terms describe the unit’s work/storage dime
 <a id="pr19"></a>
 ## pr19 Painting stage order, product, records and views
 
-The stage orchestrates model fitting, label continuity, decoding and release, in that order. It owns checkpoint progress and cache budgets; science computes models and batch results. Publish typed painting and model diagnostics with declared source identities under `painting`. Founder refit, family phase, recombination, exports and evaluation read this fine painting. After the founder refit, the `repaint` stage decodes the refitted panels on the reference-window grid (`reference_grid = True`, `B = W`) under `painting/refit_reference`, bound to the fine painting’s derivation, the refit’s derivation and the run’s contamination decision; pedigree preparation reads this reference-grid repaint, whose per-bin rules retain their reference units. Besides the released tracks, every component keeps its decoded pair path (`ComponentPainting.paths`: each track's Viterbi state in the run's convention and canonical track order, -1 for ineligible samples; family phase reads it inside guarded abstention gaps, [fp11](phase.md#fp11)) and the release chain's top faithful pair masses ([pr12](#pr12)); full posteriors are not stored. It also keeps the published calls beside the evidence release ([pr13](#pr13)). Product schema 6 (`PAINTING_SCHEMA = 6`, carrying `PaintingBins.window_index`).
+The stage orchestrates model fitting, label continuity, decoding and release, in that order. It owns checkpoint progress and cache budgets; science computes models and batch results. Publish typed painting and model diagnostics with declared source identities under `painting`. Founder refit, family phase, recombination, exports and evaluation read this fine painting. After the founder refit, the `repaint` stage decodes the refitted panels on the reference-window grid (`reference_grid = True`, `B = W`) under `painting/refit_reference`, bound to the fine painting’s derivation, the refit’s derivation and the run’s contamination decision; pedigree preparation reads its compact reference-grid evidence, with the original per-window units. See [pedigree input](pedigree.md#reference-projection). Besides the released tracks, each fine component keeps its decoded pair path (`ComponentPainting.paths`: each track's Viterbi state in the run's convention and canonical track order, -1 for ineligible samples; family phase reads it inside guarded abstention gaps, [fp11](phase.md#fp11)) and the release chain's top faithful pair masses ([pr12](#pr12)); full posteriors are not stored. It also keeps the published calls beside the evidence release ([pr13](#pr13)). Product schema 6 (`PAINTING_SCHEMA = 6`, carrying `PaintingBins.window_index`).
 
 Implementation: [contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py), [science/painting/diagnostics.py](../../haplotype_reconstruction/science/painting/diagnostics.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py), [science/painting/run.py](../../haplotype_reconstruction/science/painting/run.py), [stages/painting/records.py](../../haplotype_reconstruction/stages/painting/records.py).
 
@@ -364,27 +379,16 @@ Painting then fits the copying model twice per component when the two divisors d
 path fit (emissions tempered by the path divisor) serves label continuity, decoding,
 candidate masks, switch counts and direct support. The confidence fit (the same estimator
 on emissions tempered by the confidence divisor) serves the release posteriors qF and qAF
-of the decoded labels. Confidence emissions are the path emissions times
-(1 + (n_w - 1) r_path) / (1 + (n_w - 1) r_confidence) per sample and reference window: the
-site floor is applied before tempering, so no second pass over the evidence is needed. The
-published `PaintingTransitions.site_correlation` and the packed emission cache are at the
-confidence strength, which family phase reads. `Painting.emission_divisor` records the confidence divisor and `Painting.path_divisor` the
-path divisor. With equal divisors there is one fit and one set of emissions.
-
-The opt-in label-error diagnostic h = (u, v_0, v_1) (`ComponentPainting.label_error`,
-`fidelity.label_errors`, read from the untempered chain at `LABEL_ERROR_CORRELATION = 0`) is not
-computed by `stages/painting/repaint.py` (opt-in diagnostic only; `N-paint` A9): pedigree and family phase
-read `pair_masses` instead, leaving zero active production consumers, while `h` at `r = 0` had higher
-blind-spot error rates than `1 - pair_masses` on 6/6 known-truth designs and accounted for ~28–33% of
-`repaint` wall and CPU time. `ComponentPainting.label_error` stays optional (`None` in production) for
-schema-6 checkpoint compatibility, and `paint_chromosome(..., label_errors=True)` retains the opt-in
-diagnostic path.
+of the decoded labels. Confidence emissions equal the path emissions multiplied by the ratio
+of their path and confidence divisors. This applies to both grids. The reference decode fits its own
+parameters after correction, with label order fixed from the fine panel. Its release is consumed by
+pedigree preparation. Family phase receives the fine painting’s confidence correlation and constructs
+its own evidence. The optional diagnostic `ComponentPainting.label_error` is disabled in both grids.
 
 With the read state (`read_classes` > 1) both strengths are fixed (`stages/painting/calibration_tasks.py`) and
 no divisor fits run: every analysed contig publishes an empty divisor record. The path divisor is
 `path_divisor` (4). The confidence divisor is `confidence_divisor` (8). It tempers the release posteriors,
-also those of the repainting the pedigree reads, and family phase's confidence-weighted emissions; the
-pedigree's source emissions use the path strength. Until 4.24 it was chosen per run, from
+including the reference-grid evidence for pedigree, and the family phase emissions. Until 4.24 it was chosen per run, from
 1 to 16, by each sample's held-out log probability of a hidden third of every reference window given
 the rest of its data under the read-state chain. On simulations with known truth that criterion chose
 too small a divisor on every design with realistic artefacts or foreign reads. On a 10 kb long-read
@@ -554,15 +558,69 @@ observed sites. A GL-anchored or unit factor there let the unreachable class dom
 messages on long reads and underflowed the own classes. The correction is site by site, so it does not model a long
 contaminant read that spans many sites.
 
-**Computation.** For each unordered recipient pair, propagate an untempered donor distribution over the
-component prefix assuming that pair throughout. Compile one scalar foreign factor per site into the
-bin's read matrix. The label chain carries only the total foreign mass across a recipient change.
-Consequently the new pair's factor uses the prefix for that pair, not the actual sequence of earlier
-recipient states. Fixed-pair likelihood checks do not establish exactness for changing recipients.
-The per-site donor loop over K + 1 alternatives for O(K²) pairs costs O(K³), with O(K²) read
-matrices per bin for a fixed number of own classes. Deep samples can bypass the read-state calculation.
+<a id="conditional-read-history"></a>
+### Conditional read history
 
-The repaint after the founder refit reads the calibration's held-out cohort redraw law, as it does at zero share. From 4.34 the repaint, and nothing before it, reads the likelihoods through the
+Both the initial painting and the corrected reference-grid painting use the same
+[filter](../../haplotype_reconstruction/science/painting/pilot.py). Within a bin, it retains the
+conditional distributions of homologue read classes and donor identity for every unordered
+founder pair. The conditional distribution of own classes given foreign occupancy is also
+tracked. The joint distribution of donor and own class is approximated by their product given
+foreign occupancy. Missing stretches advance these distributions through the composed transitions.
+
+Within a small tile of sites, all recipient pairs with the same ordered allele probabilities
+share the site coefficients. Deterministic REF and ALT calls, unresolved named alleles and
+the background law receive distinct codes. Two copies of a single unresolved named founder
+share one allele draw. Different named founders draw independently even when their
+probabilities match. The filter retains separate read, donor and copying histories for every
+pair. If the unresolved named alleles have different probabilities, it evaluates each pair
+directly.
+
+At a bin boundary, form the preliminary copying transition T = (1 − ρ)I + ρ1πᵀ from the initial
+switch rate, map distance and discovery estimate of background mass. Weight each current pair
+by its path-strength likelihood. For the pair masses and each joint read feature X, propagate
+Tᵀ X T and normalize by the appropriate transported mass. This uses the two sets of marginal
+sums and the grand total. Off-diagonal pairs contribute both orientations, with reflected
+homologue classes and unchanged donor identity. There is no truncation by founder count.
+
+The resulting conditional log likelihood increments adjust the ordinary genotype scores.
+Hold these increments fixed through all eight updates at each strength. The pilot omits
+the fitted fidelity state and conditioning on future data. This can alter confidence around
+recipient switches or long stretches of correlated observations. Exact copying inference on
+the frozen scores does not remove that approximation. A proposed founder exchange changes
+the pilot history and receives a fresh whole-component check.
+
+For L markers, K founder classes, C own-read classes and B bins, per-sample work is
+O(L K²(C² + K) + B K²(C + K)) plus O(B K²) per copying update. Private read history uses
+O(K²(C + K)) space. The memory lease also covers the site tables, scalar emissions and masks.
+The [grouped copying fit](../../haplotype_reconstruction/science/painting/fidelity_blocks.py)
+combines transitions sharing a destination probability on fully anchored panels. The general
+fit handles other panels, checkpointed histories and unsupported numerical ranges.
+A retained batch of scaled emissions can serve successive updates of one strength.
+The fit expands a packed score triangle only on a cache miss or when the general
+calculation needs the ordered scores. Neither strength inherits scaled values from the other.
+The [depth table cache](../../haplotype_reconstruction/science/shared/depth_tables.py) computes
+class transitions for the retained depth supports, using the positive split sum when a
+complement would be numerically unstable.
+
+Calibration records per-sample mean and minimum depth and the fitted error and balance law.
+These depend on raw counts. Both painting grids and phase can reuse them after allele refit or
+contamination correction. The whole-contig minimum is diagnostic. The bypass test still uses
+the actual component span. With zero fitted loss, the unseen depth offset is exactly zero, so
+the resident table supplies the transition between observed depths directly. This simplification
+preserves the chance that the same read covers both markers.
+
+When fitted loss requires an adaptive range of unseen reads, the first pass can save
+the width selected at each raw site. This optional cache uses one byte per sample and
+site, with a 32 MiB limit per contig. A matching fine-painting identity fixes the raw
+counts, library assignments, fitted losses and calibration. Reuse also requires both
+endpoints of the depth process to match and every requested row to be present.
+Changing which interior sites are selected affects how transitions are composed after
+depth fitting. Repaint and phase recalculate the restricted depth posterior, transition flows, site
+likelihoods and their own read histories. A changed span, missing batch, streamed
+table or absent cache triggers a fresh support calculation.
+
+The repaint after the founder refit reads the calibration's held-out cohort redraw law, as it does at zero share. The corrected reference decode reads the likelihoods through the
 [allele-loss channel](observation.md#ob02) at the run's site rates ([refit fr09](refit.md#fr09)): its scalar emissions,
 read-state site factors and release posteriors; the fine painting and the calibration keep $m=0$ (the
 rate is not identifiable before founders exist).
@@ -600,17 +658,23 @@ without it and 26,393 with it, with the same 124 parent edges.
 
 ### Read-state tempering
 
-Each site's read factor is raised to the bin weight $w$, the inverse design effect. The first D5P pass uses a
-backward action to compute the untempered row sums $u_b=M_b(1)\mathbf 1$. The second carries a normalized class
-law $\alpha_b$ for each label pair across bins. It starts at the first bin's entry site, with the foreign class
-at $1-\exp(-m)$. At each bin the tempered action gives $y=\alpha_b M_b(w)$.
-The log correction $w\log(\alpha_b u_b)-\log(\sum y)$ adjusts the bin likelihood and $y/\sum y$ is the next law.
-At unit weight the correction is zero in exact arithmetic. The first pass runs over independent sample and bin
-chunks. The second pass runs over independent sample and label pairs, in bin order for each pair.
+In both painting grids and family phase, library carry distance c in bp gives a weight
+w = exp(−500 / c), with w = 0 when carry is absent. The same formula applies across read lengths.
+For eligible heterozygote observations the likelihood multiplier is (1 − w) + wγ, where γ is
+the ratio of the symmetric binomial probability to the fitted read-model count probability.
+At fixed depth this mixes two normalized laws. At finite carry the adjustment is partial.
+Corrected, overridden, bypassed and missing
+cells receive no heterozygote adjustment.
 
-The pedigree source chain, the map frames and the phase likelihood read the same corrected bin matrices,
-foreign class included.
+For n informative markers in a parent window and site correlation r, define the ordinary divisor
+D = 1 + max(n − 1, 0)r. Let R be the mean, over informative markers i, of the sum over informative
+markers j of exp(−distance(i,j)/c), with unit limit at zero carry. Two ordered scans compute R.
+Set E = 1 + max(n/R − 1, 0)r. The [pilot builder](../../haplotype_reconstruction/science/painting/projected.py)
+uses D + w(min(D, max(E, √(1 + 99r))) − D). This interpolates the residual design effect and
+retains the shared floor. The reference distance is a model choice. The fitted read survival at
+each physical gap still governs the molecule transitions.
 
+The following historical measurements used the earlier read-matrix tempering calculation.
 The baseline on the nine truth designs is the D5 build, whose pedigree source chain already used the correction.
 The updated model removed a quarter to a third of long-read genotype errors (famhs 2.5x went from 1.92 M to 1.43 M,
 and famhs 5x from 210 k to 147 k). At 2.5x the painted switches fell 38 % and the phase switches fell 30 %.
@@ -637,8 +701,11 @@ refit's founders on the reference-window grid (`reference_grid = True`) with the
 parameters, calibration, evidence and map, fitting its own reference-resolution copying
 chain and passing the fine painting's label-continuity outcome without row maps (the
 refit's panels already carry them): `painting/refit_reference`. Pedigree consumes that
-reference-grid repaint; founder refit, phase, recombination, export and evaluation
-consume the fine painting.
+reference-grid evidence. The compact record retains the released class assignments, marker
+evidence and map geometry needed by pedigree preparation. Compute selected-marker support
+while the corrected observations are resident. Refit and correction can change support even
+inside a stable fine path, so a fine-bin center label cannot substitute for this calculation.
+Founder refit, phase, recombination, export and evaluation consume the fine painting.
 
 ## Contamination
 

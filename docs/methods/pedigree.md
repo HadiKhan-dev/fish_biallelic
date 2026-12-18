@@ -15,7 +15,7 @@ The sections below identify semantic units, not separately configurable pipeline
 <a id="material-units"></a>
 ## Material summary
 
-The reference-resolution repaint on the refitted founders supplies the ordered components. The stage records
+The reference-window painting on refitted founders supplies the ordered components. The stage records
 the working map length U over their informative spans. A selector switch probability theta contributes
 `-0.5 * log(1 - 2 * min(theta, 0.499999))` Morgans per boundary. Gaps between components contribute zero.
 Nominal units follow `unit_morgans` and `tail_morgans` for descriptive reporting. Neither U nor the number
@@ -29,6 +29,48 @@ It can exploit path continuity without treating a pair of identical within-bin h
 ancestors. See [the prepared adapter](../../haplotype_reconstruction/stages/pedigree/prepare.py),
 [local class pooling](../../haplotype_reconstruction/science/pedigree/junctions.py) and
 [the view construction](../../haplotype_reconstruction/science/pedigree/budget_release.py).
+
+<a id="reference-projection"></a>
+## Painting the refitted founders for pedigree inference
+
+The [repaint stage](../../haplotype_reconstruction/stages/painting/repaint.py) uses the same
+projected read filter as fine painting. It rebuilds founder trajectory classes and reference
+windows from the refitted inference alleles and working genetic map. A refit can mask or add
+selected markers and split or merge trajectory classes. The refitted panels already
+include the accepted label exchanges from fine painting. Their order is fixed for this fit.
+
+The stage first corrects likelihoods for libraries flagged by contamination screening.
+Those rows skip both the uniform foreign-read contribution and sparse site overrides.
+Other rows use gated conversion or misfit likelihoods where available. For a misfit
+site the redraw uses the other samples' fine painting dosage predictions, as in
+founder refit and family phase, with the evidence frequencies used at unpainted sites.
+This can change the likelihood ratios after normalization. The site-specific allele-loss
+channel then applies to all rows.
+The reference decode uses the run's calibrated redraw law, error parameters, read sharing
+and path and confidence strengths. It fits its own copying and panel-error parameters on
+the reference grid. This lets classes and missingness change after refit or read correction.
+A window spanning a true crossover can still be summarized by a single pair.
+
+The [compact record](../../haplotype_reconstruction/science/pedigree/reference.py)
+`painting/refit_reference` retains the component's selected founder alleles,
+marker counts, original window centers and evidence-level trajectory calls.
+The classifier can use a named or pooled whole-trajectory class. Background, unanchored,
+ambiguous switch intervals, abstentions and purely local allele matches are unknown.
+If either track is unknown, the classifier withholds both at that sample and window.
+The stricter user-facing release threshold is separate. Genotype probabilities and
+top-pair posterior arrays are unnecessary for this record and are omitted.
+
+The reference stage tests selected markers while the corrected observations are still
+open. The final robust redraw adds the same term to every genotype likelihood, so its
+contribution cancels in the spread. The evidence cohort frequencies suffice for this
+check. The record binds the marker limit, stores the supported selection and bin counts,
+and carries the full evidence span in Morgans and the allele coding convention. An
+empty selection omits that component. Pedigree preparation can therefore use the
+record without rereading likelihoods or applying correction a second time.
+
+The pedigree model estimates assertion risks from prepared class trajectories.
+It receives neither the read filter's intermediate scores nor a rescaled posterior.
+Family phase reads the fine painting, refitted founder panel and released parent edges.
 
 <a id="pd17"></a>
 ## pd17 Material reach and the material statement

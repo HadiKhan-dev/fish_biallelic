@@ -27,6 +27,7 @@ from haplotype_reconstruction.engine.graph import Expansion
 from haplotype_reconstruction.science.painting.parameters import PaintingParameters
 from haplotype_reconstruction.science.pedigree import budget_release, prepare as science_prepare
 from haplotype_reconstruction.science.pedigree.material_parameters import MaterialParameters
+from haplotype_reconstruction.science.pedigree.reference import for_pedigree
 from haplotype_reconstruction.science.pedigree.parameters import PedigreeParameters, PreparationParameters
 from haplotype_reconstruction.stages.pedigree import prepare as prepare_stage
 from haplotype_reconstruction.stages.pedigree import records as pedigree_records
@@ -318,7 +319,7 @@ def test_b223_prepare_run_avoids_redundant_encode_decode_roundtrip(tmp_path, mon
     assert resume(file, prepare_stage.KEY, "id-1") is not None
 
 
-def test_b223_prepare_stored_never_loads_packed_emissions_when_read_classes_is_1(tmp_path, monkeypatch):
+def test_b223_prepare_stored_only_reads_reference_projection(tmp_path, monkeypatch):
     painting, evidence, cmap = _synthetic_painting_and_evidence(read_classes=1)
     store = CheckpointStore(tmp_path / "checkpoints")
     store.bind_layout()
@@ -332,43 +333,29 @@ def test_b223_prepare_stored_never_loads_packed_emissions_when_read_classes_is_1
 
     reader_calls: list[dict] = []
 
-    class _FakeReader:
-        def __init__(self, key, identity, value, schema=1):
-            self.key = key
-            self.identity = identity
-            self.value = value
-            self.schema = schema
-            self.items = None
-
-        def decode(self, payload):
-            return self.value
-
     from haplotype_reconstruction.stages.evidence import records as evidence_records
     from haplotype_reconstruction.stages.painting import contamination as contamination_stage
     from haplotype_reconstruction.stages.painting import repaint_records as painting_records
     from haplotype_reconstruction.stages.refit import records as refit_records
 
-    def spy_repaint_reader(s, m, *, product, contig=None, panels=True, emissions=True):
-        reader_calls.append(dict(product=product, contig=contig, panels=panels, emissions=emissions))
-        return _FakeReader("painting/refit_reference", "paint-id", painting, schema=painting.schema)
+    reference = for_pedigree(painting, evidence, cmap, PreparationParameters())
+
+    def spy_repaint_reader(s, m, *, product, contig=None):
+        reader_calls.append(dict(product=product, contig=contig))
+        return painting_records.Reader("paint-id", product)
 
     file = store.contig("chr1")
-    publish(file, "painting/refit_reference", "paint-id", {"schema": painting.schema})
-    publish(file, "evidence", "ev-id", {"schema": evidence_records.SCHEMA})
-
+    publish(file, "painting/refit_reference", "paint-id", to_payload(reference))
     monkeypatch.setattr(painting_records, "result_reader", spy_repaint_reader)
-    monkeypatch.setattr(
-        evidence_records,
-        "result_reader",
-        lambda *a, **k: _FakeReader("evidence", "ev-id", evidence, schema=evidence_records.SCHEMA),
-    )
+    monkeypatch.setattr(evidence_records, "expected", lambda *a, **k: SimpleNamespace(identity="ev-id"))
     monkeypatch.setattr(prepare_stage, "map_identity", lambda *a, **k: "map-id-1")
-    monkeypatch.setattr(
-        contamination_stage,
-        "corrected_evidence_with_rows",
-        lambda *a, **k: (evidence, ()),
-    )
-    monkeypatch.setattr(refit_records, "missed_evidence", lambda *a, **k: evidence)
+
+    def redundant(*a, **kw):
+        pytest.fail("pedigree preparation must not reopen evidence or apply the corrections again")
+
+    monkeypatch.setattr(evidence_records, "result_reader", redundant)
+    monkeypatch.setattr(contamination_stage, "corrected_evidence_with_rows", redundant)
+    monkeypatch.setattr(refit_records, "missed_evidence", redundant)
 
     ref = prepare_stage.prepare_stored(
         str(tmp_path / "checkpoints"),
@@ -378,7 +365,7 @@ def test_b223_prepare_stored_never_loads_packed_emissions_when_read_classes_is_1
         NumericalPolicy.current(),
     )
     assert ref.contig == "chr1" and ref.omitted_reason is None
-    assert reader_calls == [dict(product="refit_reference", contig="chr1", panels=False, emissions=False)]
+    assert reader_calls == [dict(product="refit_reference", contig="chr1")]
 
 
 # --------------------------------------------------------------------------- B-220: Clean Identities & Parallel Wiring
@@ -506,7 +493,7 @@ def test_w2_review_schema9_prepared_reads_across_all_checkpoint_paths(tmp_path, 
     from haplotype_reconstruction.stages.painting import repaint_records
 
     monkeypatch.setattr(repaint_records, "result_reader", lambda *a, **k: SimpleNamespace(identity=causes[0]))
-    monkeypatch.setattr(evidence_records, "result_reader", lambda *a, **k: SimpleNamespace(identity=causes[1]))
+    monkeypatch.setattr(evidence_records, "expected", lambda *a, **k: SimpleNamespace(identity=causes[1]))
     monkeypatch.setattr(prepare_stage, "map_identity", lambda *a, **k: causes[2])
     stored_ref = prepare_stage.prepare_stored(str(store.root), manifest, cmap, params, policy)
     assert stored_ref == ref

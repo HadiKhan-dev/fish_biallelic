@@ -1,9 +1,8 @@
 """Per-library contamination (4.22 QC A): sufficient statistics per contig, the run's decision, corrected evidence.
 
 Owns stages "contamination_cells" (per contig, after its painting) and "contamination" (run-wide, after every analysed
-contig's cells, before the repaint). Order of the run: painting -> contamination_cells -> contamination -> repaint ->
-pedigree -> family phase. The founder refit keeps the uncorrected evidence (known-truth runs: contamination left the
-founders unchanged; it damaged the painting the pedigree reads and the pedigree).
+contig's cells). Founder refit keeps the uncorrected evidence. The pedigree reference decode uses corrected
+observations on the refitted panel. Pedigree preparation and family phase also use corrected likelihoods.
 
 - contamination_cells(c): the contig's painted genotype laws (the painting product's label pair posterior), the
   evidence counts and read model -> each library's population-law cells (g, q bin) and soft sites (split between
@@ -15,12 +14,13 @@ founders unchanged; it damaged the painting the pedigree reads and the pedigree)
   contamination model (donor law when a donor is named, else the population plug-in); unchanged when none is flagged.
 
 Identities: cells bind the painting's and the evidence's; the decision binds every analysed contig's cells. Consumers
-(repaint, pedigree preparation, family phase) bind the decision's identity.
+(reference decode, pedigree preparation, family phase) bind the decision's identity.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -43,6 +43,7 @@ from ..record_support import included_contigs, scoped_map, stamp_scope
 from .contamination_records import CELLS, CONTAMINATION, SCHEMA, decision, expected
 
 if TYPE_CHECKING:
+    from ...contracts.painting import Painting
     from ..configure import ResolvedConfiguration
     from ..context import StageRun
 
@@ -798,12 +799,13 @@ def corrected_evidence(store: CheckpointStore, manifest: Mapping[str, Any], cont
 
 def corrected_evidence_with_rows(
     store: CheckpointStore, manifest: Mapping[str, Any], contig: str, evidence: ContigEvidence,
-    *, evidence_identity: str | None = None,
+    *, evidence_identity: str | None = None, painting: Painting | None = None,
 ) -> tuple[ContigEvidence, tuple[int, ...]]:
     """Return corrected evidence and the sample indices whose likelihoods were replaced.
 
     The donor law uses the donor's painted genotype law, and for its unnamed mass its likelihood row scored under the
     painting's observation law. The replacement rows hold raw GLs for subsequent scoring.
+    A caller with the checked fine painting and its genotype laws can share that read for named donors.
     Derive the evidence record identity here when correction needs it and the caller lacks it.
     """
     from ..evidence import records as evidence_records
@@ -839,10 +841,11 @@ def corrected_evidence_with_rows(
         donor_idx = {j: pos for pos, j in enumerate(donors)}
         painted = None
         if donors:
-            fine = painting_records.expected(store, manifest, product="painting", contig=contig)
-            painting = painting_records.load(file, fine.identity, emissions=False)
             if painting is None:
-                raise InvariantError(f"{contig}: the donor law requires the contig's painting")
+                fine = painting_records.expected(store, manifest, product="painting", contig=contig)
+                painting = painting_records.load(file, fine.identity, emissions=False)
+                if painting is None:
+                    raise InvariantError(f"{contig}: the donor law requires the contig's painting")
             cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
             painted = science.painted_genotype_laws(
                 painting, np.asarray(evidence.positions), rows=donors, search_alleles_reversed=False,
@@ -851,12 +854,19 @@ def corrected_evidence_with_rows(
     donor_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     # Only flagged samples use counts. Donor fallbacks use the original evidence, independently of correction order.
     # Group by donor so donor_cache holds at most one donor at a time while writing corrected_rows[pos] in order.
-    with evidence_records.open_arrays(file, ("counts",), expected_identity=evidence_identity) as arrays:
+    # Repaint and phase already opened the raw counts with the checked genotype dictionary.
+    resident = getattr(evidence, "counts", None)
+    count_source = (
+        nullcontext({"counts": resident})
+        if resident is not None
+        else evidence_records.open_arrays(file, ("counts",), expected_identity=evidence_identity)
+    )
+    with count_source as arrays:
         source = arrays["counts"]
         columns = np.arange(source.shape[1], dtype=np.int64)
         for pos in sorted(range(len(flagged)), key=lambda p: (int(donor[flagged[p]]), p)):
             i = flagged[pos]
-            counts = source.gather(slice(i, i + 1), columns)[0]
+            counts = source[i] if isinstance(source, np.ndarray) else source.gather(slice(i, i + 1), columns)[0]
             alt = counts[:, 1].astype(np.int64)
             depth = counts.sum(axis=1, dtype=np.int64)
             q = science.leave_one_out_frequency(alt, depth, fraction_sum, observed_count)

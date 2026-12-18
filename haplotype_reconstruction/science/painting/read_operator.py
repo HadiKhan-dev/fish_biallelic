@@ -173,7 +173,7 @@ def _het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override, out
             out[s, t] = math.exp(log_g)
 
 
-def het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override=None) -> np.ndarray:
+def het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override=None, *, gamma_weight=None) -> np.ndarray:
     """float64[N, L]: read_model heterozygote anchoring factor gamma(s, t) (exact 1.0 where inactive)."""
     seen_arr = np.require(seen, dtype=np.bool_, requirements=("C", "W"))
     samples, sites = seen_arr.shape
@@ -194,6 +194,11 @@ def het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override=None)
     out = np.empty((samples, sites), dtype=np.float64)
     with bounded_team(samples):
         _het_gamma_table(counts_arr, seen_arr, q_arr, float(het_inv), apply_arr, ov_arr, out)
+    if gamma_weight is not None:
+        # Linear interpolation of the two fixed-depth count laws in probability space.
+        # Disabled, unobserved and overridden cells have ratio one under either law.
+        out *= gamma_weight[:, None]
+        out += 1.0 - gamma_weight[:, None]
     return out
 
 
@@ -866,16 +871,17 @@ def foreign_chain(transition, law, survival, depth):
 
 def site_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss, depth, bypass,
               allele_misread=0.0, chain=None, miss=None, homozygote_factor=0.0, *,
-              het_q=None, het_inv=0.0, apply_gamma=None, is_override=None):
+              het_q=None, het_inv=0.0, apply_gamma=None, is_override=None, gamma_weight=None):
     """Build reusable site tables and the entry law: (tape, float64[n, C]). ``chain``: the class operators and laws
     with the foreign class (foreign_chain) of a builder with a foreign share; the chain then has one class more than
     ``parts``, whose site factor is the foreign read's count ratio. ``miss``: the sites' allele-loss rates (None: 0),
     with ``gl`` already through the channel (science.shared.observation). Optional ``het_q``, ``het_inv``,
-    ``apply_gamma``, ``is_override`` apply read_model heterozygote anchoring gamma(s, t) on active long-read rows
+    ``apply_gamma``, ``is_override`` apply read_model heterozygote anchoring gamma(s, t) on eligible rows
     before miss_class_ratios."""
     return _make_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss, depth, bypass,
                       allele_misread, chain, miss, homozygote_factor,
-                      het_q=het_q, het_inv=het_inv, apply_gamma=apply_gamma, is_override=is_override)
+                      het_q=het_q, het_inv=het_inv, apply_gamma=apply_gamma, is_override=is_override,
+                      gamma_weight=gamma_weight)
 
 
 def _compact_codes(alt: np.ndarray) -> np.ndarray:
@@ -928,7 +934,7 @@ def _code_sites(alt, codes, mismatched):
 
 def _make_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss, depth, bypass,
                allele_misread=0.0, chain=None, miss=None, homozygote_factor=0.0, *,
-               het_q=None, het_inv=0.0, apply_gamma=None, is_override=None):
+               het_q=None, het_inv=0.0, apply_gamma=None, is_override=None, gamma_weight=None):
     transition, law, class_lik = parts
     transition = np.require(transition, dtype=np.float64, requirements=("C", "W"))
     law = np.require(law, dtype=np.float64, requirements=("C", "W"))
@@ -952,7 +958,8 @@ def _make_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts,
         else np.require(miss, dtype=np.float64, requirements=("C", "W"))
     )
     if apply_gamma is not None and bool(np.any(apply_gamma)) and counts.size > 0:
-        gamma_site = het_gamma_table(counts, observed, het_q, het_inv, apply_gamma, is_override)
+        gamma_site = het_gamma_table(counts, observed, het_q, het_inv, apply_gamma, is_override,
+                                     gamma_weight=gamma_weight)
     else:
         gamma_site = np.empty((0, 0), dtype=np.float64)
     _site_factors(class_lik, law, observed, alt, gl, np.require(cohort, dtype=np.float64, requirements=("C", "W")),
@@ -1887,7 +1894,7 @@ def _compile_coherent_bins(
 def coherent_site_tables(
     parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss_site, survival, depth, bypass,
     allele_misread=0.0, miss=None, homozygote_factor=0.0, *,
-    het_q=None, het_inv=0.0, apply_gamma=None, is_override=None,
+    het_q=None, het_inv=0.0, apply_gamma=None, is_override=None, gamma_weight=None,
     background_prior: float = FOREIGN_BACKGROUND_PRIOR,
 ):
     """Build site tables and entry law for the coherent foreign read chain (M-B02 + M-B01 gamma anchoring).
@@ -1923,7 +1930,8 @@ def coherent_site_tables(
     r_ref = np.empty((samples, sites, 4), dtype=np.float64)
     r_alt = np.empty((samples, sites, 4), dtype=np.float64)
     if apply_gamma is not None and bool(np.any(apply_gamma)) and counts.size > 0:
-        gamma_site = het_gamma_table(counts, observed, het_q, het_inv, apply_gamma, is_override)
+        gamma_site = het_gamma_table(counts, observed, het_q, het_inv, apply_gamma, is_override,
+                                     gamma_weight=gamma_weight)
     else:
         gamma_site = np.empty((0, 0), dtype=np.float64)
 

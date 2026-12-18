@@ -130,7 +130,8 @@ painted. After painting, the run pools site allele-loss profiles
 (`miss_profile` to `miss_fit`), per-library contamination statistics
 (`contamination_cells` to `contamination`) and refit gain histograms
 (`refit_histogram` to `refit_priors`), then executes per-contig founder allele
-refit (`refit`) and repaints on the refit founders (`repaint`). The budgeted
+refit (`refit`) and a corrected reference-grid decode (`repaint`) with the same
+projected read model. Only the reference class evidence is retained. The budgeted
 pedigree decision (`pedigree`) consumes relatedness, `repaint` and evidence
 across analysed contigs without a separate screening pass, keeping
 `painting -> refit -> repaint -> pedigree` acyclic. Family phase (`phase`)

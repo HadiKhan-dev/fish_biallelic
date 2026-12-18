@@ -3,12 +3,12 @@ M-B02 (haplotype-coherent foreign read class + conditional depth-HMM loss + fact
 and M-B17 (family_phase & downstream read-state scalar consistency).
 
 Covers:
-- M-B01 read_design_effect / window_read_de_symmetric: exact O(n_w) vs O(n_w^2), short-read <= 500 bp
-  bit-identity with Kish, continuity at 500 -> 500.01 bp, monotonicity in carry_bp and correlation,
+- M-B01 read_design_effect / window_read_de_symmetric: exact O(n_w) vs O(n_w^2), absent carry
+  matches Kish, continuity at 500 -> 500.01 bp, monotonicity in carry_bp and correlation,
   contig-reversal and sample-permutation invariance, and long-read autozygous island SNR.
 - M-B01 gamma het-anchoring: zero phantom het drift (<= 1e-12 nats/site) under bal != 0.5 and het_inv > 0,
   prefix agreement with read_model.emission.prefix[:3], skip guards on corrected_rows / override_sites
-  (full and resident copy) / bypass / short reads, and 0/1 REF/ALT swap invariance.
+  (full and resident copy) / bypass / zero carry, and 0/1 REF/ALT swap invariance.
 - M-B02 coherent foreign chain: exact rank-1 (W=C+1) compression vs brute-force (C+D)-state float64 HMM,
   fhet_shift exactness vs pure-Python reference & D5P w=0.5 scaling, fused two-strength equivalence,
   defeating 150 kb foreign reads on both homozygotes and imbalanced 4:1 heterozygotes at default
@@ -340,8 +340,8 @@ def _compile_problem(prob, weight, *, foreign_het_shift=True, weight2=None):
 # --------------------------------------------------------------------------- 1. M-B01 Residual DE
 
 
-def test_short_read_exact_kish_and_exact_o_nw_read_de():
-    """Short reads (carry_bp <= 500 bp, None, NaN, inf) match Kish bit-for-bit; O(n_w) matches naive O(n_w^2)."""
+def test_zero_carry_kish_and_linear_read_de():
+    """No sharing (carry_bp <= 0, None, NaN, inf) recovers Kish; O(n_w) matches naive O(n_w^2)."""
     rng = np.random.default_rng(44501)
     n_samples, n_sites, n_bins = 6, 180, 12
     positions = np.cumsum(rng.integers(50, 3500, size=n_sites)).astype(np.int64)
@@ -353,10 +353,13 @@ def test_short_read_exact_kish_and_exact_o_nw_read_de():
     corr = 7.0 / (NOMINAL_WINDOW_SITES - 1)
     d_kish = emissions.window_design_effect(counts, w_idx, corr)
 
-    # All non-LR carry values produce bit-for-bit identical Kish DE (exact by construction when alpha_lr == 0).
+    # Only absent carry has zero weight. Positive carry interpolates smoothly through the reference distance.
     short_carries = np.array([0.0, -5.0, 128.4, SHORT_READ_CARRY_REF_BP, np.nan, np.inf], dtype=np.float64)
     d_short = emissions.read_design_effect(positions, informative, starts, stops, w_idx, corr, short_carries)
-    assert_array_equal(d_short, d_kish)
+    # At the zero-carry limit interpolation adds zero by construction.
+    assert_array_equal(d_short[[0, 1, 4, 5]], d_kish[[0, 1, 4, 5]])
+    assert np.all(d_short[2:4] <= d_kish[2:4])
+    assert np.any(d_short[3] < d_kish[3] - 1e-4)
     assert_array_equal(emissions.read_design_effect(positions, informative, starts, stops, w_idx, corr, None), d_kish)
 
     # Exact O(n_w) window_read_de_symmetric vs naive O(n_w^2) double sum.
@@ -465,11 +468,18 @@ def test_zero_phantom_het_drift_and_prefix_agreement():
         counts, seen, np.array([q]), k_inv, np.array([True]), np.array([False]),
     )[0, 0]
     ratio_new = (g1 * float(gamma) * ((1.0 - e) ** dp) / (0.5**dp)) / g0
-    assert abs(math.log(ratio_new)) <= 1e-12
+    # Full anchoring removes the drift. Partial anchoring interpolates the fixed-depth probabilities.
+    assert_allclose(ratio_new, 1., rtol=RTOL, atol=ATOL)
+    for carry in (130., 500., 30_000.):
+        w = math.exp(-SHORT_READ_CARRY_REF_BP / carry)
+        mixed = read_operator.het_gamma_table(
+            counts, seen, np.array([q]), k_inv, np.array([True]), gamma_weight=np.array([w]),
+        )[0, 0]
+        assert_allclose(ratio_old * mixed, (1. - w) * ratio_old + w, rtol=RTOL, atol=ATOL)
 
 
-def test_gamma_skips_corrected_override_resident_and_short_reads():
-    """gamma is exact 1.0 on corrected_rows, override_sites (full & resident copy), bypass, and carry_bp <= 500 bp."""
+def test_gamma_weights_skip_corrected_override_resident_and_bypass():
+    """gamma is exact 1.0 on corrected_rows, override_sites (full & resident copy), bypass, and zero carry."""
     rng = np.random.default_rng(44504)
     n_samples, n_sites = 4, 16
     positions = np.arange(1, n_sites + 1, dtype=np.int64) * 500
@@ -510,8 +520,11 @@ def test_gamma_skips_corrected_override_resident_and_short_reads():
     rows = np.arange(n_samples, dtype=np.int64)
     bypass = builder._bypassed(rows, 0, n_sites)
     assert bool(bypass[3]) and not bool(bypass[:3].any())
-    apply_g = builder._apply_gamma_mask(rows, bypass)
-    assert_array_equal(apply_g, [True, False, False, False])
+    weight = builder.gamma_weights(rows, bypass)
+    apply_g = weight > 0
+    assert_array_equal(apply_g, [True, False, True, False])
+    # Independent limits, with tolerance for elementary function rounding.
+    assert_allclose(weight, [np.exp(-500 / 30000), 0., np.exp(-500 / 130), 0.], rtol=RTOL, atol=ATOL)
 
     # Override detection on full MissedLikelihoods AND resident_columns slice
     gl_base = rng.dirichlet(np.ones(3), size=(n_samples, n_sites))
@@ -548,10 +561,13 @@ def test_gamma_skips_corrected_override_resident_and_short_reads():
         het_inv,
         apply_g,
         mask_res,
+        gamma_weight=weight,
     )
-    assert_array_equal(gamma[1:], 1.0)
-    assert_array_equal(gamma[0, mask_res], 1.0)
+    assert_allclose(gamma[[1, 3]], 1.0, rtol=RTOL, atol=ATOL)
+    assert_allclose(gamma[:, mask_res], 1.0, rtol=RTOL, atol=ATOL)
     assert np.all(np.abs(gamma[0, ~mask_res] - 1.0) > 0.05)
+    # Both eligible rows have identical counts. The change from unit weight scales with survival.
+    assert_allclose((gamma[2] - 1.) * weight[0], (gamma[0] - 1.) * weight[2], rtol=RTOL, atol=ATOL)
 
 
 # --------------------------------------------------------------------------- 3. M-B02 Coherent Foreign Chain
@@ -886,10 +902,13 @@ def test_phase_component_emissions_matches_read_builder_de():
     n_states = painted_c.states.n_states
     assert_allclose(e_res, re_out.raw.reshape(n_samples, n_states, n_states, -1), rtol=RTOL, atol=ATOL)
 
-    # Short-read rows (2, 3) match Kish exactly; long-read rows (0, 1) strictly differ from Kish!
+    # At zero carry the two design effects coincide. Even the 130 bp library has a small
+    # adjustment at these marker spacings. Compare both phase build routes to the same law.
     e_kish = component_emissions(inputs_c, recompute=True, windowed=False, read_carry_bp=None)
-    assert_allclose(e_res[2:], e_kish[2:], rtol=RTOL, atol=ATOL)
-    assert float(np.max(np.abs(e_res[:2] - e_kish[:2]))) > 1e-2
+    assert_allclose(e_res[3], e_kish[3], rtol=RTOL, atol=ATOL)
+    short_shift = float(np.max(np.abs(e_res[2] - e_kish[2])))
+    long_shift = float(np.max(np.abs(e_res[:2] - e_kish[:2])))
+    assert 0 < short_shift < long_shift and long_shift > 1e-2
 
     # corrected_rows refresh on packed_emissions uses read_design_effect consistently
     packed = np.empty((n_samples, n_states * (n_states + 1) // 2, len(painted_c.bins.starts)), dtype=np.float64)
@@ -1133,6 +1152,7 @@ def test_read_emissions_confidence_ratio_build_at_compute_held_and_stage_builder
         ),
     )
     setup = dict(
+        samples=stage_read_state._sample_summary("c1", decisions, counts.sum(axis=2, dtype=np.int32)),
         library=np.zeros(n_samples, dtype=np.int64),
         survival=dict(
             grid=surv_lr.grid, weights=surv_lr.weights, loss=surv_lr.loss,

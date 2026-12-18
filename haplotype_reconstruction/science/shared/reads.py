@@ -46,6 +46,7 @@ from ...core.concurrency import live_threads
 from ...core.kernels import bounded_team, kernel, overload_table
 from ...core.positions import radix_order
 from ..painting.parameters import READ_TABLE_CACHE_BYTES
+from .depth_tables import DepthSlots, slot_bytes
 
 if TYPE_CHECKING:
     from ..painting.parameters import ReadStateParameters
@@ -67,6 +68,7 @@ __all__ = [
     "build_tables",
     "offset_pilot_width",
     "offset_operators_fast",
+    "observed_depth_operators",
     "adaptive_offset_operators",
     "site_laws",
     "compose_operators_fast",
@@ -394,6 +396,68 @@ class ReadTables:
     _stream: tuple | None = None
     # Optional (n_survivals, batch_survival_bins, class_slice_builder) when a single depth bin exceeds budget.
     _class_stream: tuple | None = None
+    # Private to a managed painting builder. The class table is populated on
+    # demand, after the forward/backward pilot has selected the offset support.
+    _resident: DepthSlots | None = None
+
+
+class DepthCache:
+    """One read builder's table slots. A returned batch is borrowed until the next build.
+
+    The caller consumes the batch immediately in _fit_offsets and site laws.
+    Its stacked arrays use slot numbers instead of copying tables into sample
+    order. Other callers of build_tables keep independent, fully populated
+    tables and their ordinary dictionary views.
+    """
+
+    def __init__(self, covering: np.ndarray, parameters: ReadStateParameters):
+        self._limit = len(np.unique(np.rint(covering / parameters.depth_step)))
+        self._slots: DepthSlots | None = None
+        self._grid: tuple | None = None
+
+    @property
+    def nbytes(self) -> int:
+        return 0 if self._slots is None else self._slots.nbytes
+
+    def build(self, gaps, survival, covering, nmax, minor, parameters, *, cache_bytes, map_work):
+        budget = max(0, min(int(cache_bytes), READ_TABLE_CACHE_BYTES))
+        width = int(nmax) + 1
+        count = 2 * int(minor) + 3
+        depth_keys = np.rint(covering / parameters.depth_step).astype(np.int64)
+        depths, indices = np.unique(depth_keys, return_inverse=True)
+        means = np.maximum(depths * parameters.depth_step, parameters.minimum_arrival_depth)
+        bins = survival_bins(gaps, survival, parameters)
+        # The physical turnover grid has a fixed number of possible bins. Sort
+        # just the occupied bin IDs, never all chromosome sites.
+        order = np.asarray(sorted(set(bins[1:])), dtype=np.int64)
+        grid = minor, parameters.survival_step, parameters.depth_step, parameters.minimum_arrival_depth
+        # cls, within, law, split and ordered grid, in addition to the slots.
+        fixed = order.nbytes + 16 * width * (width + count)
+        capacity = min(self._limit, (budget - fixed) // slot_bytes(width, count, len(order)))
+        # The direct recurrence seeds a double Poisson rate of at most 600,
+        # leaving exponent headroom. Extreme arrivals use the PMF-based tables.
+        if not len(order) or not len(depths) or capacity < len(depths) or np.max(means) >= 300.:
+            self._slots = None
+            return build_tables(
+                gaps, survival, covering, nmax, minor, parameters, cache_bytes=0,
+                map_work=map_work, max_table_bytes=max(1, budget),
+            )
+        if (
+            self._slots is None or self._grid != grid or self._slots.nbytes > budget
+            or len(self._slots.law) < width or len(self._slots.means) < len(depths)
+            or not np.array_equal(self._slots.order, order)
+        ):
+            # Drop the old allocation before reserving a larger table.
+            self._slots = None
+            self._slots = DepthSlots(order, _split_tables(int(nmax), int(minor)), capacity)
+            self._grid = grid
+        slots = self._slots
+        sample_slots = slots.load(depths, means, parameters.survival_step)[indices]
+        return ReadTables(
+            bins, sample_slots, nmax, minor, {}, {}, int(parameters.offsets),
+            deep_depth(minor, parameters.deep_tail), float(parameters.maximum_loss), slots.means,
+            (slots.order, slots.both, slots.transitions), _resident=slots,
+        )
 
 
 # Tables computed per item of build_tables' map (dimension-only: no effect on any value).
@@ -751,6 +815,7 @@ _OVERLOADS = overload_table(
         "_offset_messages": "f64[2], f64[3], i64[3], i64[1]*2, f64[4], i64[2], f64[3]*2",
         "_normalise_offset_product": "f64[1]*3, i64, f64[1]*2",
         "_offset_edges": "f64[3], i64[3], i64[1]*2, f64[4], i64[2], f64[3]*3, f64[4], f64[6], f64[2], f64[4]",
+        "_observed_edges": "i64[3], i64[1]*2, f64[6], f64[4]",
         "_offset_operators_chunk": "f64[3], i64[3], i64[1]*2, f64[4], i64[2], f64[3]*3, i64[1], i64, f64[6], f64[2], f64[4]",
         "_site_laws_kernel": "f64[3], i64[3], i64[1], f64[2], f64[3]",
         "_offset_support": "f64[3], i64, f64, i64[2]",
@@ -947,6 +1012,47 @@ def _stacked_tables(tables: ReadTables, depth: bool = True, classes: bool = True
         return index, big_depth if depth else None, big_classes if classes else None
     return (index, np.ascontiguousarray(np.stack([tables.depth[k] for k in keys], axis=1)) if depth else None,
             np.ascontiguousarray(np.stack([tables.classes[k] for k in keys], axis=1)) if classes else None)
+
+
+@kernel(overloads=_OVERLOADS["_observed_edges"], cache=True, parallel=True, nogil=True)
+def _observed_edges(counts, bins, slots, classes, operators):
+    """Gather the single depth-conditioned class matrix for each edge when every covering read is called."""
+    samples, sites, _ = counts.shape
+    width = classes.shape[-1]
+    blocks = (sites + SITE_BLOCK - 1) // SITE_BLOCK
+    for task in prange(samples * blocks):
+        sample, block = task // blocks, task % blocks
+        slot = slots[sample]
+        if block == 0:
+            for x in range(width):
+                for y in range(width):
+                    operators[0, sample, x, y] = 1.0 if x == y else 0.0
+        for site in range(max(1, block * SITE_BLOCK), min(sites, (block + 1) * SITE_BLOCK)):
+            left, right = counts[sample, site - 1, 0], counts[sample, site, 0]
+            b = bins[site]
+            for x in range(width):
+                for y in range(width):
+                    operators[site, sample, x, y] = classes[slot, b, left, right, x, y]
+
+
+def observed_depth_operators(depth: np.ndarray, tables: ReadTables):
+    """Zero-loss painting with resident tables, retaining just the supported offset.
+
+    Bin(o; n + o, 0) places all mass at o = 0. The same holds for the joint offset law even when
+    the depth transition underflows and the ordinary calculation uses independent site marginals.
+    Keep the original depth clamp and the class table's positive-sum fallback for such edges.
+    """
+    samples, sites = depth.shape
+    counts = np.ascontiguousarray(np.minimum(depth, tables.nmax - tables.offsets), dtype=np.int64)
+    counts = counts.reshape(samples, sites, 1)
+    bins, _, classes = _stacked_tables(tables)
+    assert tables._resident is not None
+    tables._resident.fill(counts, bins, tables.depth_bin, np.empty((0, 0), dtype=np.int64))
+    width = classes.shape[-1]
+    operators = np.empty((sites, samples, width, width))
+    with bounded_team(samples * _site_blocks(sites)):
+        _observed_edges(counts, bins, tables.depth_bin, classes, operators)
+    return np.ones((sites, samples, 1)), operators, counts
 
 
 @kernel(overloads=_OVERLOADS["_class_flow"], cache=True, nogil=True)
@@ -1374,7 +1480,7 @@ def offset_pilot_width(covering: np.ndarray, loss: float, parameters: ReadStateP
                min(parameters.loss_pilot_maximum_offsets, max(parameters.loss_pilot_minimum_offsets, width)))
 
 
-def _fit_offsets(depth, covering, loss, tables, minimum_offsets, span_tail):
+def _fit_offsets(depth, covering, loss, tables, minimum_offsets, span_tail, *, saved_support=None, save_support=None):
     n_samples, n_sites = depth.shape
     adaptive = minimum_offsets < tables.offsets
     _, n_classes, _, law = _split_tables(tables.nmax, tables.minor)
@@ -1467,16 +1573,22 @@ def _fit_offsets(depth, covering, loss, tables, minimum_offsets, span_tail):
         posterior = np.empty((n_sites, n_samples, width))
         with bounded_team(2 * n_samples):
             _offset_messages(*inputs, support, fwd, bwd)
+        if tables._resident is not None and len(operators):
+            tables._resident.fill(covering_depth, sindex, inputs[4], support)
         with bounded_team(n_samples * _site_blocks(n_sites)):
             _offset_edges(*inputs[1:], support, fwd, bwd, posterior, pairwise, class_tables, law_arr, operators)
         return posterior
 
-    if adaptive:
+    if adaptive and saved_support is not None:
+        support = np.ascontiguousarray(saved_support, dtype=np.int64)
+    elif adaptive:
         pilot = fit(support, tables.offsets, no_edges, no_classes, no_law, no_edges)
         support = np.empty((n_samples, n_sites), dtype=np.int64)
         with bounded_team(n_samples * _site_blocks(n_sites)):
             _offset_support(pilot, minimum_offsets, span_tail, support)
         del pilot
+        if save_support is not None:
+            save_support(support)
     operators = np.empty((n_sites, n_samples, n_classes, n_classes))
     # Depths still use the pilot's table clip. The subsequent kernels need only the retained offsets.
     width = int(support.max()) if adaptive else tables.offsets
@@ -1516,13 +1628,16 @@ def offset_operators_fast(depth: np.ndarray, covering: np.ndarray, loss: float, 
 
 
 def adaptive_offset_operators(depth: np.ndarray, covering: np.ndarray, loss: float, tables: ReadTables,
-                              parameters: ReadStateParameters):
+                              parameters: ReadStateParameters, *, saved_support=None, save_support=None):
     """Condition the pilot depth path on site supports and consume one joint edge law at a time.
 
     The pilot only needs site marginals to select the supports. Recompute the restricted joint path law before
     mixing its class operators, then return those operators, the retained marginals and their covering depths.
+    Only the preliminary per-site widths are reusable on a matching resident depth grid. A streamed
+    table builds its own supports in each depth group.
     """
-    return _fit_offsets(depth, covering, loss, tables, parameters.offsets, parameters.loss_span_tail)
+    return _fit_offsets(depth, covering, loss, tables, parameters.offsets, parameters.loss_span_tail,
+                        saved_support=saved_support, save_support=save_support)
 
 
 @kernel(overloads=_OVERLOADS["_class_likelihood_slots"], cache=True, parallel=True, nogil=True)

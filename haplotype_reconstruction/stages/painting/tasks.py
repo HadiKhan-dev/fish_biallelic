@@ -23,6 +23,7 @@ from ...core.ties import TieCensus, TieSettings
 from ...science.painting.diagnostics import ModelTrajectory, PaintingDiagnostics, summarise
 from ...science.painting.fidelity import ChainModel
 from ...science.painting.parameters import EMISSION_CACHE_MAX_BYTES, PaintingParameters
+from ...science.painting.read_inputs import ReadEmissionBuilder
 from ...store.container import CheckpointFile
 from ...store.protocol import mark_complete, publish
 from ..context import StageRun
@@ -49,6 +50,8 @@ from .evidence_windows import (
 from .read_state import stage_builder
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from ...contracts.genetic_map import GeneticMapSet
     from ..configure import ResolvedConfiguration
 
@@ -99,8 +102,9 @@ def build_emission_builder(
     corrected_rows: tuple[int, ...] = (),
     fixed_error: float | None = None,
     label_correlation: float | None = None,
+    resident: ContigEvidence | None = None,
 ) -> Callable[..., Any]:
-    """Shared contig emission-builder wiring used by both fine painting and reference-grid repaint (A23-S1)."""
+    """Build read inputs for either painting grid. The component supplies its pilot map and initial copying mass."""
     base = partial(
         _at_batch_boundary,
         partial(windowed_emissions, sample_tile=batch, cohort=cohort, allele_misread=allele_misread),
@@ -119,6 +123,7 @@ def build_emission_builder(
         corrected_rows=corrected_rows,
         allele_misread=allele_misread,
         fixed_error=fixed_error,
+        resident=(resident.counts, resident.positions) if resident is not None and resident.counts is not None else None,
     )
 
 
@@ -159,6 +164,7 @@ def run_contig(
         return build_emission_builder(
             file, evidence_identity, cohort, confidence_correlation, parameters,
             batch=batch, allele_misread=allele_misread, read_setup=read_setup, fixed_error=fixed_error,
+            resident=source if isinstance(source, ContigEvidence) else None,
         )
 
     def _finish() -> None:
@@ -176,6 +182,7 @@ def run_contig(
     def _compute() -> Painting:
         trajectories: list[ModelTrajectory] = []
         events: list[TieCensus] = []
+        offset_support: dict[tuple[int, int], np.ndarray] = {}
 
         def census_sink(event: TieCensus) -> None:
             if census:
@@ -192,13 +199,17 @@ def run_contig(
             # A36-10: size batches to the granted thread team (not max_threads/cores) so 2+ concurrent
             # contig lanes do not double per-contig batch RAM (+6-17 GiB/contig) for zero speedup.
             batch = max(1, threads if batch_samples is None else batch_samples)
+            builder = emission_builder(source, batch)
+            if isinstance(builder, ReadEmissionBuilder) and builder.adaptive_offsets:
+                builder.offset_support = offset_support
+                builder.offset_cache_bytes = records.OFFSET_CACHE_BYTES
             return paint_chromosome(
                 materialise_released(assembly[1], assembly[0]),
                 source, parameters, genetic_map,
                 batch_samples=batch, follow_task=batch_samples is None,
                 reverse=ties.reverse, emission_cache_bytes=emission_cache_bytes,
                 model_sink=model_sink, census_sink=census_sink if census or ties.census is not None else None,
-                emission_builder=emission_builder(source, batch), progress=progress,
+                emission_builder=builder, progress=progress,
                 robustness_epsilon=robustness_epsilon, allele_misread=allele_misread,
                 site_correlation=site_correlation, confidence_correlation=confidence_correlation,
                 copy_mass=copy_mass,
@@ -213,7 +224,8 @@ def run_contig(
         diagnostics = to_payload(PaintingDiagnostics(trajectories=tuple(trajectories), census=tuple(events)))
         diagnostics.update(wall_seconds=time.perf_counter() - wall, cpu_seconds=time.process_time() - cpu)
         publish(file, records.DIAGNOSTICS, expected, diagnostics)
-        records.write(file, expected, result, summarise(result), evidence_identity=evidence_identity)
+        records.write(file, expected, result, summarise(result), evidence_identity=evidence_identity,
+                      offset_support=offset_support)
         _finish()
         return result
 
@@ -287,19 +299,25 @@ _EVIDENCE_WINDOW_GROUPS = 7
 
 
 def evidence_cache_working_set_bytes(context: StageRun, contig: str, *, existing: bool) -> int:
-    """Estimate resident ArrayReader cache bytes held by painting/repaint from O(1) metadata (ADV47-10-01)."""
+    """Reserve evidence readers and optional depth support for painting and repaint."""
     if existing:
         return 0
     from ...store import slices as store_slices
     from ...store.store import CheckpointStore
 
     ceiling = min(_EVIDENCE_WINDOW_GROUPS, int(store_slices._MAX_CACHE_GROUPS)) * int(store_slices.CACHE_BYTES)
+    parameters = getattr(getattr(context, "resolved", None), "parameters", None)
+    painting = getattr(parameters, "painting", None)
+    offsets = records.OFFSET_WORKING_SET_BYTES if getattr(painting, "read_classes", 1) > 1 else 0
     root = getattr(context, "root", None)
     if root is not None and os.path.isdir(root):
         info = CheckpointStore(root).contig(contig).info("evidence")
         if info is not None and int(info.decoded_bytes) > 0:
-            return min(ceiling, int(info.decoded_bytes))
-    return ceiling
+            # Disjoint spans store at most one byte per sample-site cell. Even the
+            # most compact evidence representation stores at least one code per cell.
+            decoded = int(info.decoded_bytes)
+            return min(ceiling, decoded) + min(3 * decoded, offsets)
+    return ceiling + offsets
 
 
 def task(key: Any, context: StageRun) -> Task:

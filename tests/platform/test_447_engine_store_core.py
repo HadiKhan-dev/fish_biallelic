@@ -1361,7 +1361,9 @@ def test_adv47_10_01_slices_peak_budget_no_hoarding_and_forwarding(
         (256 << 20) + (1 << 30)
     )
     assert painting_tasks.task(TaskKey("painting", "contig", "c1"), ctx_empty).resources.working_set_bytes == 7 * (1 << 30)
-    assert repaint.task(TaskKey("repaint", "contig", "c1"), ctx_empty).resources.working_set_bytes == 7 * (1 << 30)
+    # The reference decode reserves both an evidence cache and panel storage.
+    projection_bytes = repaint.task(TaskKey("repaint", "contig", "c1"), ctx_empty).resources.working_set_bytes
+    assert projection_bytes == 7 * (1 << 30) + (64 << 20)
     # With a small on-disk evidence record, working_set_bytes shrinks to decoded_bytes.
     st_root = tmp_path / "small_run"
     st_cf = store_mod.CheckpointStore(st_root).contig("c1")
@@ -1372,7 +1374,7 @@ def test_adv47_10_01_slices_peak_budget_no_hoarding_and_forwarding(
         (256 << 20) + dec
     )
     assert painting_tasks.task(TaskKey("painting", "contig", "c1"), ctx_small).resources.working_set_bytes == dec
-    assert repaint.task(TaskKey("repaint", "contig", "c1"), ctx_small).resources.working_set_bytes == dec
+    assert repaint.task(TaskKey("repaint", "contig", "c1"), ctx_small).resources.working_set_bytes == dec + (64 << 20)
     # Resumed painting/repaint reports 0 working_set_bytes.
     assert painting_tasks.evidence_cache_working_set_bytes(ctx_small, "c1", existing=True) == 0
 

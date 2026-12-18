@@ -95,6 +95,10 @@ READ_STATE_BATCH_BYTES = 16 << 30
 # value) pairs (science/shared/reads.py build_tables), kept across a contig's sample batches; about 0.5 MB per pair
 # at the deepest tables. A table is a function of its key alone, so values never depend on it.
 READ_TABLE_CACHE_BYTES = 1 << 30
+# Optional per-component ceilings in bytes, further limited by the current memory grant.
+# The pilot caches scalar scores and masks, the copying fit caches scaled probabilities for one strength.
+PILOT_CACHE_BYTES = 1 << 30
+AMPLITUDE_CACHE_BYTES = 1 << 29
 # Probability-product floor (dimensionless): fold the product into its log below this value;
 # factors below it are logged directly, so bin aggregation never underflows.
 EMISSION_RESCALE_BELOW = 1e-150
@@ -104,10 +108,8 @@ EMISSION_RESCALE_BELOW = 1e-150
 # reference window; confidence_divisor = 8 -> r = 7/99, 14.1 effective sites per reference window). Applied to each
 # variable-size Morgan/physical reference window via D = 1 + max(n_w - 1, 0) * r.
 NOMINAL_WINDOW_SITES = 100
-# Reference short-read carry length (bp) below which read_design_effect equals Kish's window_design_effect identically
-# (preserving bit-identity on short paired-end libraries, typically 125-150 bp) and above which long-read ESS plus the
-# parameter-free sqrt(1 + (NOMINAL_WINDOW_SITES - 1) * r) residual dispersion floor and read_model heterozygote
-# anchoring engage smoothly (alpha_lr = max(0, 1 - SHORT_READ_CARRY_REF_BP / carry_bp)).
+# Reference gap in bp. Both painting grids and family phase weight the count-law and effective-size
+# adjustments by estimated read survival across this gap.
 SHORT_READ_CARRY_REF_BP = 500.0
 # Prior mass assigned to the cohort-frequency (BACKGROUND) donor state in the coherent foreign read chain
 # (probability); the remaining 1 - FOREIGN_BACKGROUND_PRIOR is distributed uniformly across the K named panel founders.
@@ -116,9 +118,8 @@ FOREIGN_BACKGROUND_PRIOR = 0.05
 # Site correlation (dimensionless; divisor 1 + r (NOMINAL_WINDOW_SITES - 1) = 1) of the opt-in diagnostic chain
 # from which the legacy label-error statistic h = (u, v_0, v_1) is read when explicitly requested
 # (fidelity.label_errors; paint_chromosome(..., label_errors=True)). Superseded in production by pair_masses (4.36
-# pedigree, family phase); audited in 4.44 (N-paint A9): h at r = 0 showed higher blind-spot rates than
-# 1 - pair_masses on 6/6 known-truth designs and had zero active production consumers, so stages/painting/repaint.py
-# disables it (saving ~28-33% repaint compute) while retaining this constant for opt-in diagnostic callers.
+# family phase). In the 4.44 audit h at r = 0 showed higher blind-spot rates than 1 - pair_masses
+# on six known-truth designs.
 LABEL_ERROR_CORRELATION = 0.0
 # Per-library contamination (4.22 QC A, science/painting/contamination.py). Ordinarily a library is corrected when its
 # population-law alpha (read fraction of foreign DNA) is at least CONTAMINATION_ALPHA_FLOOR above the cohort's median
@@ -430,10 +431,8 @@ class PaintingParameters:
     path_divisor: with the read state (read_classes > 1), the path strength's fixed full-reference-window divisor
         (painting/read_calibration.py path_divisor); without it the path divisor is calibrated from divisor_grid.
     confidence_divisor: with the read state, the confidence strength's fixed full-reference-window divisor
-        (painting/read_calibration.py confidence_divisor): it tempers the release posteriors (also those of the
-        repainting the pedigree reads) and family phase's confidence-weighted emissions; the pedigree's source
-        emissions use the path strength. Without the read state the confidence divisor is calibrated from
-        divisor_grid.
+        (painting/read_calibration.py confidence_divisor): it tempers both painting grids and the family
+        phase emissions. Without the read state the confidence divisor is calibrated from divisor_grid.
     """
 
     read_classes: int = field(default=5, metadata={**_SI, "units": "classes",
@@ -508,7 +507,7 @@ class PaintingParameters:
         "Genetic-span ceiling 0.50 cM (0.005 M; H11 sparse guard) bounding mirror-symmetric coalescing of sparse fine "
         "painting bins (< min_bin_sites) inside their parent reference window.")})
     reference_window_morgans: float = field(default=0.002, metadata={**_SF, "units": "Morgans", "provenance": (
-        "Maximum genetic width of a reference window for evidence tempering and pedigree reference painting (0.20 cM; "
+        "Maximum genetic width of a reference window for evidence tempering and pedigree reference decode (0.20 cM; "
         "Wave 0C H12: avoids 30 kb long-read leakage that doubled genotype errors at 0.10 cM).")})
     reference_window_max_bp: int = field(default=200_000, metadata={**_SI, "units": "bp", "provenance": (
         "Physical upper bound on dense reference windows (200 kb; Wave 0C H12): bounds window physical span under "
@@ -621,7 +620,8 @@ __all__ = [
     "SHARE_BOUNDS", "ERROR_RATE_BOUNDS", "MASS_BOUNDS", "MASS_PRIOR_ALPHA", "RATE_GRID_POINTS", "GOLDEN_STEPS",
     "FIDELITY_RATE_STARTS", "MINIMUM_SWITCH_PROBABILITY", "INFORMATIVE_SPREAD", "VITERBI_TIE", "MAXIMUM_MASK_STATES",
     "EMISSION_CACHE_MAX_BYTES", "WINDOW_BYTES", "READ_STATE_CACHE_BYTES", "READ_STATE_BATCH_BYTES",
-    "READ_TABLE_CACHE_BYTES", "CONTAMINATION_ALPHA_GRID", "CONTAMINATION_GOLDEN_STEPS", "CONTAMINATION_ERROR_GRID",
+    "READ_TABLE_CACHE_BYTES", "PILOT_CACHE_BYTES", "AMPLITUDE_CACHE_BYTES",
+    "CONTAMINATION_ALPHA_GRID", "CONTAMINATION_GOLDEN_STEPS", "CONTAMINATION_ERROR_GRID",
     "CONTAMINATION_Q_BINS", "CONTAMINATION_PROBABILITY_FLOOR", "CONTAMINATION_NORMAL_MAD_SCALE", "RATE_LIMIT",
     "RATE_FLOOR", "MISREAD_STARTS", "SANDWICH_WINDOWS_BP", "RATE_SCORE_TOLERANCE", "MATERIAL_RATE_DIFFERENCE",
     "PROFILE_NLL_RISE",

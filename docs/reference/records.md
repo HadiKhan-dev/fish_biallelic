@@ -1885,6 +1885,31 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `samples` | `int` | obs | 1 | True | `required` |
 | `basis` | `str` | diagnostic | 1 | True | `required` |
 
+## pedigree.ReferenceComponent
+
+Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
+
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `centers` | `np.ndarray` | state | bp | True | `required` |
+| `named_alleles` | `np.ndarray` | state | 1 | True | `required` |
+| `bin_sizes` | `np.ndarray` | state | markers | True | `required` |
+| `state_classes` | `np.ndarray` | call | 1 | True | `required` |
+
+## pedigree.ReferenceProjection
+
+Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
+
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `1` |
+| `contig` | `str` | obs | 1 | True | `required` |
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `components` | `tuple[ReferenceComponent, ...]` | state | 1 | True | `required` |
+| `markers_per_bin` | `int` | state | markers | True | `required` |
+| `configured_morgans` | `float` | state | Morgans | True | `required` |
+| `search_alleles_reversed` | `bool` | state | 1 | True | `required` |
+
 ## pedigree.PreparedComponent
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
