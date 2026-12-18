@@ -149,14 +149,10 @@ def test_b279_contextual_omissions_annotates_residual_group_and_landmark_without
 
 
 def test_b269_painting_contamination_and_observation_fit_constants_centralized():
-    # Active contamination refinement steps preserved at 40, distinct from copying-rate GOLDEN_STEPS = 60.
-    assert painting_parameters.GOLDEN_STEPS == 60
-    assert painting_parameters.CONTAMINATION_GOLDEN_STEPS == 40
-    assert painting_contamination.CONTAMINATION_GOLDEN_STEPS == 40
-    assert not hasattr(painting_contamination, "GOLDEN_STEPS")
-
-    assert painting_contamination.ALPHA_GRID is painting_parameters.CONTAMINATION_ALPHA_GRID
-    assert painting_contamination.ERROR_GRID is painting_parameters.CONTAMINATION_ERROR_GRID
+    # The continuous contamination fit uses the stage bounds and the safeguarded solver's step limit.
+    assert painting_contamination._SOLVER_STEPS == painting_parameters.CONTAMINATION_SOLVER_STEPS
+    assert painting_contamination.ALPHA_BOUNDS is painting_parameters.CONTAMINATION_ALPHA_BOUNDS
+    assert painting_contamination.ERROR_BOUNDS is painting_parameters.CONTAMINATION_ERROR_BOUNDS
     assert painting_contamination.Q_BINS == painting_parameters.CONTAMINATION_Q_BINS == 257
     assert painting_contamination._PROBABILITY_FLOOR == painting_parameters.CONTAMINATION_PROBABILITY_FLOOR == 1e-12
     assert painting_contamination._NORMAL_MAD_SCALE == painting_parameters.CONTAMINATION_NORMAL_MAD_SCALE == 1.4826

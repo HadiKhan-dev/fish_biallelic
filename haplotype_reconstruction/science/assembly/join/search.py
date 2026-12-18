@@ -64,6 +64,11 @@ from ..count_rule import criterion as count_criterion
 from ..count_rule import geometry as count_geometry
 from ..count_rule.parameters import BIRTH_SETS
 from ..parameters import (
+    COUNT_BACKSTOP_LOG_BASE,
+    COUNT_BACKSTOP_LOG_SCALE,
+    SEED_STEP_BACKSTOP,
+    SWEEP_BACKSTOP_LOG_BASE,
+    SWEEP_BACKSTOP_LOG_SCALE,
     EXPLORATORY_PENALTY_FRACTION,
     MAX_BRANCHES,
     POOL_EXTENDED_DOUBLINGS,
@@ -149,13 +154,6 @@ BEAM_RUNS_KEPT = 4
 # Pure cache cap on exact minimum_switch_count lookups per search (omitted entries recompute identically).
 _SWITCH_COUNTS_KEPT = 1024
 _DIGEST_MASK = (1 << 256) - 1
-# O(log K) / O(1) reported search backstops (replacing O(K) SWEEP_BACKSTOP_* and COUNT_BACKSTOP_* so
-# integrated search + beam + seed refits stay <= O(K^3 log K); to consolidate into assembly/parameters.py).
-_SWEEP_BACKSTOP_LOG_BASE = 24
-_SWEEP_BACKSTOP_LOG_SCALE = 12
-_COUNT_BACKSTOP_LOG_BASE = 8
-_COUNT_BACKSTOP_LOG_SCALE = 4
-_SEED_STEP_BACKSTOP = 8
 # O(log K) per-pass exact-scoring caps in best_improvement (never expected to bind on normal batches).
 _CERTIFY_MAX_SCORES_BASE = 256
 _CERTIFY_MAX_SCORES_LOG = 64
@@ -367,7 +365,7 @@ def _bin_inputs(blocks, genetic_map, config):
 
 
 def _saw_birth_trap(events, since: int) -> bool:
-    return any(e.get("trap_indicators", 0) > 0 for e in events[since:] if e.get("stage") == "count_birth")
+    return any(e.get("traps_confirmed", 0) > 0 for e in events[since:] if e.get("stage") == "count_birth")
 
 
 def _saw_count_cap(events, since: int, likelihood: float, base_likelihood: float | None = None) -> bool:
@@ -706,12 +704,12 @@ class PanelSearch:
         self.birth_sets = BIRTH_SETS
         self.forwards_kept = FORWARDS_KEPT
         self._cache_lock = threading.Lock()
-        self.sweep_forwards = None  # (panel, exclusion forwards, removal scores) of the last sweep
+        self.sweep_forwards = None  # (panel, exclusion forwards) of the last sweep
         self.born: set[Path] = set()
         self.births_frozen = False
         log_k = math.ceil(math.log2(max(2, max(self.block_sizes))))
-        self.sweep_backstop = _SWEEP_BACKSTOP_LOG_BASE + _SWEEP_BACKSTOP_LOG_SCALE * log_k
-        self.count_backstop = _COUNT_BACKSTOP_LOG_BASE + _COUNT_BACKSTOP_LOG_SCALE * log_k
+        self.sweep_backstop = SWEEP_BACKSTOP_LOG_BASE + SWEEP_BACKSTOP_LOG_SCALE * log_k
+        self.count_backstop = COUNT_BACKSTOP_LOG_BASE + COUNT_BACKSTOP_LOG_SCALE * log_k
         # Canonical panel states held after the start and after every count change (count-cycle guard).
         self.count_states: set[PanelKey] = set()
         self.events: list[dict[str, Any]] = []
@@ -731,6 +729,7 @@ class PanelSearch:
             cycles=0,
             cycles_undecided=0,
             trap_indicators=0,
+            traps_confirmed=0,
             seed_refits=0,
             ladder_births=0,
             final_paths_failing_death_test=None,
@@ -1244,7 +1243,7 @@ class PanelSearch:
         splice_table = None
         if has_splice:
             g_last = (
-                np.ascontiguousarray(forwards.forward[:, forwards.total_bins - 1], dtype=np.float64)
+                np.ascontiguousarray(forwards.scores, dtype=np.float64)
                 if forwards.total_bins > 0
                 else None
             )
@@ -1269,7 +1268,7 @@ class PanelSearch:
             replacing = moves.kind == REPLACE
             bounds[replacing & ~np.isin(moves.first_removed, list(slots))] = np.inf
         elif len(panel) > 0:
-            uncovered = ~np.any(forwards.index >= 0, axis=0)
+            uncovered = ~np.any(forwards.uses, axis=0)  # rows no sample's best path needs
             if np.any(uncovered):
                 threshold, bound_eps = improvement_cutoff(-2.0 * panel_ll)
                 single_row = (moves.second_removed < 0) & (moves.first_removed >= 0)
@@ -1360,13 +1359,11 @@ class PanelSearch:
                     found = refit_scores.get(shared)
                 if found is not None:
                     return found
-            if "removal" not in cache:
-                cache["removal"] = forwards.removal_scores()
             self.claim()
             # The bound's original slot is useful only for the same unique replacement.
             bound = sample_bounds.get(move) if move_row == row else None
             values, scored_samples = forwards.replacement_scores(
-                row, self.rows([added_path])[0], self.rows(canonical), cache["removal"], bound
+                row, self.rows([added_path])[0], self.rows(canonical), forwards.removal_scores([row]), bound
             )
             sparse["scores"] += 1
             sparse["samples"] += scored_samples
@@ -1496,10 +1493,11 @@ class PanelSearch:
             or not self.sweep_forwards[1].wanted[founder]
         ):
             forwards = self.panel_forwards(panel, wanted=wanted)
-            self.sweep_forwards = (panel_tuple, forwards, forwards.removal_scores())
+            self.sweep_forwards = (panel_tuple, forwards)
         self.claim()
-        values, _ = self.sweep_forwards[1].replacement_scores(
-            founder, self.rows([added_path])[0], self.rows(tie_rules.sort_panel(trial)), self.sweep_forwards[2]
+        forwards = self.sweep_forwards[1]
+        values, _ = forwards.replacement_scores(
+            founder, self.rows([added_path])[0], self.rows(tie_rules.sort_panel(trial)), forwards.removal_scores([founder])
         )
         return values, True
 
@@ -2033,7 +2031,7 @@ class PanelSearch:
             # Same-count certified and count-quiescent: duplicate-seed births only if the stall's
             # prior birth pass saw trap indicators (skip redundant deaths/birth on unchanged panel).
             if stall_trap and not self.births_frozen:
-                if loop.seed_steps < _SEED_STEP_BACKSTOP:
+                if loop.seed_steps < SEED_STEP_BACKSTOP:
                     loop.seed_steps += 1
                     events_before = len(self.events)
                     ll_before = self.likelihood

@@ -15,8 +15,8 @@ and sample-switch tables of one painted chromosome.
                                whether the founder identity across its link is identified
   sample_segments.csv          the released painting per sample: runs of bins with one release (status, named
                                founder row, candidate rows), switch intervals included
-  painting_model.csv           per component: the estimated copying model (ancestry-change rate, panel-error
-                               entry and exit, the emissions' site correlation)
+  painting_model.csv           per component: the estimated copying model (reset rate per Morgan, panel-error
+                               share and mean run length in bp, the emission and path divisors)
 
 Carrier support uses released named painting tracks intersected with positive read depth: it is
 painting-dependent, not independent lineage evidence or a phasing probability, and samples are correlated.
@@ -926,8 +926,8 @@ SAMPLE_SWITCH_COLUMNS = (
     PaintedSwitches: painted switches (1).
     CohortMedianSwitches: cohort median switches (1).
     SwitchesOverCohortMedian: painted switches divided by the cohort median; NaN if median is not positive (1).
-    ContaminationTier: the library's contamination tier: clean, corrected or interpret_with_care (quality/
-        contamination.csv; 4.22); present when the run's contamination decision is published (text).
+    ContaminationTier: the library's contamination tier, clean, corrected or interpret_with_care, as in
+        quality/contamination.csv; present when the run's contamination decision is published (text).
 """
 
 CALIBRATION_DIVISOR_COLUMNS = (

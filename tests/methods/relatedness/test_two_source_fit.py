@@ -24,7 +24,7 @@ def test_source_fit_recovers_differentiation_and_emits_normalized_family_inputs(
     gl[~observed] = 1.0
     parameters = FamilyParameters(
         source_populations=2, source_fit_sites=72, source_starts=4,
-        source_iterations=25, source_site_iterations=4, source_chunk=20,
+        source_iterations=25, source_site_iterations=4,
     )
     inputs = []
     for sites in (slice(0, 50), slice(50, 96)):

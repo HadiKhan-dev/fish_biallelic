@@ -158,6 +158,22 @@ def test_identity_is_semantic_not_the_file(tmp_path):
     assert changed != a
 
 
+@pytest.mark.parametrize("cm", [0, 3.5])
+def test_wholly_flat_map_warns_and_preserves_the_supplied_knots(tmp_path, cm):
+    path = tmp_path / "flat.map"
+    path.write_text(
+        f"c1 a {cm} 100\nc1 b {cm} 200\nc1 c {cm} 300\n"
+        "c2 a 0 100\nc2 b 0 200\nc2 c 1 300\n"
+    )
+    with pytest.warns(UserWarning, match="c1.*same cM") as notices:
+        maps = load_genetic_maps(path, default_rate_cm_per_mb=5.0)
+    assert len(notices) == 1
+    # The map inside the knots and its 1 Mb tail have different rates.
+    flat = maps.for_contig("c1")
+    assert_allclose([flat.interval_morgans(100, 300), flat.interval_morgans(300, 1_000_300)],
+                    [0.0, 0.05], atol=1e-10, rtol=1e-9)
+
+
 def test_loader_formats(tmp_path):
     shapeit = tmp_path / "chr7.txt"
     shapeit.write_text("position COMBINED_rate(cM/Mb) Genetic_Map(cM)\n100 1.0 0.0\n200100 1.0 0.2\n")
@@ -178,6 +194,7 @@ def test_loader_formats(tmp_path):
         ("chromosome\tposition_bp\tmap_cm\nc\t100\t0.3\nc\t200\t0.2\n", "nondecreasing"),
         ("chromosome\tposition_bp\tmap_cm\nc\t100\tnan\nc\t200\t0.2\n", "finite"),
         ("c\t100\t0.3\n", "expected four-column"),
+        ("c a 0 100\n", "at least two knots"),
         ("chromosome\tposition_bp\tmap_cm\n", "no records"),
     ],
 )

@@ -18,6 +18,8 @@ from ..framework import Expansion, Task, TaskKey, RecordKey, ResourceRequest, Re
 from ..inputs.protocol import _location_cache_key, _record_token_key
 from . import records
 
+MANIFEST_FILE = "manifest.json"
+_REPLACING = "replacing:"  # identity prefix of a receipt whose files are being replaced
 _OPEN_RUN_CACHE_MAX = 16
 _OPEN_RUN_CACHE: OrderedDict[tuple[Any, ...], tuple[Results, CheckpointStore]] = OrderedDict()
 _OPEN_RUN_LOCK = threading.Lock()
@@ -105,11 +107,12 @@ def _publish_contig(reader, file, destination, contig, config, identity):
         return identity
     if previous is not None and previous.identity != identity:
         # Withhold the old receipt during replacement while keeping its list for stale-file retirement.
-        replacing = f"replacing:{identity}"
+        replacing = f"{_REPLACING}{identity}"
         publish_output(
             file, records.KEY, replacing,
             dict(schema=previous.schema, identity=replacing, entry=dict(previous.entry)), supersede=True,
         )
+    _withdraw_manifest(destination)
     record = write(reader, destination, contig, config, identity, previous, map_work=map_writers)
     publish_output(
         file,
@@ -119,6 +122,18 @@ def _publish_contig(reader, file, destination, contig, config, identity):
         supersede=True,
     )
     return identity
+
+
+def _withdraw_manifest(destination: Path) -> None:
+    """Remove the run's manifest before a file it lists changes; the gather writes it again once every contig is
+    current. The contig's receipt is withdrawn first and the gather rechecks receipts under the same lock, so an
+    interrupted or concurrent export leaves no manifest rather than one that describes a mixture of exports."""
+    from ...core.files import placement_lock
+
+    manifest = destination / MANIFEST_FILE
+    destination.mkdir(parents=True, exist_ok=True)
+    with placement_lock(manifest):
+        manifest.unlink(missing_ok=True)
 
 
 def _resume_or_render(key, root, output, full_length, checked, cores):
@@ -173,7 +188,11 @@ def manifest_part(
 
 
 def write_manifest(root: str, output: str, contigs: tuple[str, ...], full_length: bool, parts=None) -> list[Path]:
-    """Publish the manifest after ordered, independently checked chromosome parts."""
+    """Publish the manifest after ordered, independently checked chromosome parts.
+
+    The receipts are read again under the manifest's lock: a contig that another invocation began to replace after its
+    part was checked fails here instead of being certified."""
+    from ...core.files import placement_lock
     from ...outputs.export.records import ExportConfig
     from ...outputs.export.run import write_founder_identity, write_manifest as publish_manifest
 
@@ -189,19 +208,26 @@ def write_manifest(root: str, output: str, contigs: tuple[str, ...], full_length
         )
     # An empty analysed-contig selection publishes an empty manifest (zip(*()) cannot unpack two sequences).
     entries, flags = zip(*parts, strict=True) if parts else ((), ())
-    flags_path = write_founder_identity(
-        Path(output) / "export", reader, contigs, config.products, collected=flags
-    )
-    publish_manifest(
-        Path(output) / "export",
-        Path(root),
-        synthetic=reader.synthetic,
-        reference=reader.manifest["source"].get("reference_vcf"),
-        contigs=list(entries),
-        settings=config,
-        analysis=reader.analysis.document() if reader.analysis.excluded else None,
-    )
-    manifest_path = Path(output) / "export" / "manifest.json"
+    destination = Path(output) / "export"
+    destination.mkdir(parents=True, exist_ok=True)
+    manifest_path = destination / MANIFEST_FILE
+    with placement_lock(manifest_path):
+        for contig, entry in zip(contigs, entries, strict=True):
+            file = store.contig(contig)
+            file._refresh_reads()
+            current = _previous(file)
+            if current is None or current.identity.startswith(_REPLACING) or dict(current.entry) != dict(entry):
+                raise SettingsError(f"{contig}: export changed while its manifest was being written; run again")
+        flags_path = write_founder_identity(destination, reader, contigs, config.products, collected=flags)
+        publish_manifest(
+            destination,
+            Path(root),
+            synthetic=reader.synthetic,
+            reference=reader.manifest["source"].get("reference_vcf"),
+            contigs=list(entries),
+            settings=config,
+            analysis=reader.analysis.document() if reader.analysis.excluded else None,
+        )
     return [manifest_path] if flags_path is None else [flags_path, manifest_path]
 
 

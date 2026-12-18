@@ -18,8 +18,8 @@ Source: [`SAMPLE_COLUMNS`](../../haplotype_reconstruction/outputs/reports/eviden
 | 6 | `minor_cells` | minor cells (count). |
 | 7 | `near_private_cells` | near private cells (count). |
 | 8 | `lrt` | lrt (nats). |
-| 9 | `foreign_fraction` | foreign fraction (1). |
-| 10 | `foreign_fraction_at_ceiling` | 1 when the fraction is at the model ceiling, so the true fraction is at least it (1). |
+| 9 | `foreign_fraction` | fitted foreign-allele amplitude a, the share of the library's reads at an eligible site that show the foreign allele; NA when the fit gives a foreign component no weight. It is not the share of foreign reads: foreign reads at share alpha give a = alpha / 2 where the donor is heterozygous for the allele (the same-population donor model) and a = alpha where it is homozygous (a fixed difference). The two detection limits below are read shares under those two models, 2 x amplitude and 1 x amplitude (1). |
+| 10 | `foreign_fraction_at_ceiling` | 1 when the amplitude is at the model ceiling, so the true amplitude is at least it (1). |
 | 11 | `detection_floor` | smallest foreign-allele amplitude tested: max(minimum fraction / 2, 2 x clean error) (1). |
 | 12 | `detection_limit_same_population` | Library-specific foreign read fraction at 80% power under the same-population donor model, uncalibrated (1). |
 | 13 | `detection_limit_same_population_capped` | 1 if the model power target is unattained in the amplitude range and the reported fraction is the cap (flag). |
@@ -43,8 +43,8 @@ Source: [`SEGMENT_COLUMNS`](../../haplotype_reconstruction/outputs/reports/evide
 | 1 | `contig` | contig identifier (text). |
 | 2 | `sample` | sample identifier (text). |
 | 3 | `partner` | QC partner identifier; - when absent (text). |
-| 4 | `start` | inclusive segment start (bp). |
-| 5 | `end` | exclusive segment end (bp). |
+| 4 | `start` | position of the segment's first event cell, inclusive (bp). |
+| 5 | `end` | position of the segment's last event cell, inclusive: the segment is the closed interval [start, end] (bp). |
 | 6 | `events` | events (1). |
 | 7 | `cells` | cells (1). |
 | 8 | `minor_read_fraction` | minor read fraction (1). |
@@ -127,13 +127,13 @@ Source: [`MODEL_COLUMNS`](../../haplotype_reconstruction/outputs/reports/paintin
 | 7 | `error_capable_classes` | error capable classes (1). |
 | 8 | `reset_rate_per_morgan` | the copying process's estimated reset rate per Morgan per track (Morgan^-1). |
 | 9 | `error_share` | the panel-error chain's stationary share of anchored track length in error runs (1). |
-| 10 | `error_run_mean_bp` | the mean length of an error run that keeps its label, 1 / ((1 - share) x rate); empty without an |
+| 10 | `error_run_mean_bp` | the mean length of an error run that keeps its label, 1 / ((1 - share) x rate); empty without an error state (bp). |
 | 11 | `site_correlation` | fitted within-site emission correlation (1). |
 | 12 | `robustness_epsilon` | estimated run genotype-outlier mixture mass (probability). |
-| 13 | `emission_divisor` | confidence divisor per full reference window (calibrated without the read state, the fixed |
-| 14 | `path_divisor` | path divisor per full reference window (calibrated without the read state, the fixed |
+| 13 | `emission_divisor` | confidence divisor per full reference window (calibrated without the read state, the fixed PaintingParameters.confidence_divisor with it): the strength of the release posteriors and of family phase's confidence-weighted emissions (1). |
+| 14 | `path_divisor` | path divisor per full reference window (calibrated without the read state, the fixed PaintingParameters.path_divisor with it): the strength the labels were decoded at (1). |
 | 15 | `eligible_samples` | eligible samples (1). |
-| 16 | `continuity_budget_reached` | label continuity's search ended at its per-iteration check budget: |
+| 16 | `continuity_budget_reached` | label continuity's search ended at its per-iteration check budget: candidates ranked below the budget were not checked (bool). |
 
 ## painting/founder_support.csv
 
@@ -227,7 +227,7 @@ Source: [`SAMPLE_SWITCH_COLUMNS`](../../haplotype_reconstruction/outputs/reports
 | 5 | `painted_switches` | painted switches (1). |
 | 6 | `cohort_median_switches` | cohort median switches (1). |
 | 7 | `switches_over_cohort_median` | painted switches divided by the cohort median; NaN if median is not positive (1). |
-| 8 | `contamination_tier` | the library's contamination tier: clean, corrected or interpret_with_care (quality/ |
+| 8 | `contamination_tier` | the library's contamination tier, clean, corrected or interpret_with_care, as in quality/contamination.csv; present when the run's contamination decision is published (text). |
 
 ## painting/calibration_divisor.csv
 
@@ -322,7 +322,7 @@ Source: [`RELATIONSHIPS_COLUMNS`](../../haplotype_reconstruction/outputs/reports
 | 6 | `inference_status` | inference status (1). |
 | 7 | `release_evidence` | release evidence (1). |
 | 8 | `relationship_basis` | prepared_paintings for the observed-parent decision (text). |
-| 9 | `contamination_tier` | worst contamination tier among the sample and its called parents: clean, corrected or |
+| 9 | `contamination_tier` | worst contamination tier among the sample and its called parents: clean, corrected or interpret_with_care, as in quality/contamination.csv (text). |
 
 `parent_slot_basis` is inserted immediately after `parent2` when the typed view carries slot assignment: `unordered`, `single` or `none`. The slots do not imply sex.
 
@@ -345,7 +345,7 @@ Source: [`PARTIAL_RELATIONSHIPS_COLUMNS`](../../haplotype_reconstruction/outputs
 | 11 | `observed_parent_count_maximum` | observed parent count maximum (1). |
 | 12 | `release_evidence` | release evidence (1). |
 | 13 | `relationship_basis` | prepared_paintings for the observed-parent decision (text). |
-| 14 | `contamination_tier` | worst contamination tier among the sample and its called parents: clean, corrected or |
+| 14 | `contamination_tier` | worst contamination tier among the sample and its called parents: clean, corrected or interpret_with_care, as in quality/contamination.csv (text). |
 
 `parent_slot_basis` is inserted immediately after `parent2` when the typed view carries slot assignment: `unordered`, `single` or `none`. The slots do not imply sex.
 
@@ -361,7 +361,7 @@ Source: [`COMPLETE_RELATIONSHIPS_COLUMNS`](../../haplotype_reconstruction/output
 | 4 | `parent_state` | released M0/M1/M2 state label (text). |
 | 5 | `observed_parent_count` | released sequenced-parent count; unresolved values remain NaN (1). |
 | 6 | `inference_status` | inference status (1). |
-| 7 | `contamination_tier` | worst contamination tier among the sample and its called parents: clean, corrected or |
+| 7 | `contamination_tier` | worst contamination tier among the sample and its called parents: clean, corrected or interpret_with_care, as in quality/contamination.csv (text). |
 
 `parent_slot_basis` is inserted immediately after `parent2` when the typed view carries slot assignment: `unordered`, `single` or `none`. The slots do not imply sex.
 
@@ -441,7 +441,7 @@ Source: [`CHROMOSOME_SUMMARY_COLUMNS`](../../haplotype_reconstruction/outputs/re
 | 3 | `scored_component_count` | scored component count (1). |
 | 4 | `informative_markers` | informative markers (1). |
 | 5 | `omitted_reason` | omitted reason (1). |
-| 6 | `configured_morgans` | configured working-map Morgans of [0, the contig's last evidence position]: its fixed weight in |
+| 6 | `configured_morgans` | working-map length of [0, the contig's last evidence position], fixed before any genotype is read; a description of the contig, not a weight in the budgeted decision (Morgans). |
 
 ## parent slot columns
 
@@ -474,8 +474,8 @@ Source: [`FLAGGED_COLUMNS`](../../haplotype_reconstruction/outputs/reports/quali
 | 1 | `sample` | sample identifier (text). |
 | 2 | `contigs_flagged` | contigs on which the sample QC flagged the library (count). |
 | 3 | `contigs_assessed` | contigs on which the sample QC ran for the library (count). |
-| 4 | `max_foreign_fraction` | largest fitted foreign fraction over the flagged contigs (1). |
-| 5 | `at_ceiling` | 1 when that fraction sits at the model ceiling, so the library's contamination is at least it (1). |
+| 4 | `max_foreign_fraction` | largest fitted foreign-allele amplitude (foreign_fraction of quality/samples.csv, not a share of foreign reads) over the flagged contigs (1). |
+| 5 | `at_ceiling` | 1 when that amplitude sits at the model ceiling, so the true amplitude is at least it (1). |
 
 ## quality/contamination.csv
 
@@ -486,7 +486,7 @@ Source: [`CONTAMINATION_COLUMNS`](../../haplotype_reconstruction/outputs/reports
 | 1 | `sample` | sample identifier (text). |
 | 2 | `alpha` | estimated read fraction of foreign DNA under the cohort-frequency law (1). |
 | 3 | `own_error` | the library's own read error fitted with alpha (1). |
-| 4 | `alpha_lower_bound` | 1 when no donor is named and own_error sits at its grid top: foreign reads were absorbed as |
+| 4 | `alpha_lower_bound` | 1 when a corrected library has no named donor and own_error is 2 % or more: foreign reads may have been absorbed as error, so alpha may understate the contamination (the library is marked interpret_with_care) (1). |
 | 5 | `z` | robust z of alpha over the cohort (1). |
 | 6 | `corrected` | 1 when the library's likelihoods are corrected from the reference decode onward (alpha and z both above their lines). |
 | 7 | `donor` | the sequenced library named as the source of the foreign reads, empty when none (text). |
@@ -572,16 +572,16 @@ Source: [`MAP_COLUMNS`](../../haplotype_reconstruction/outputs/reports/recombina
 | 1 | `contig` | contig identifier (text). |
 | 2 | `left_bp` | left coordinate of this map bin, span or crossover interval; see the table definition (bp). |
 | 3 | `right_bp` | right coordinate of this map bin, span or crossover interval; see the table definition (bp). |
-| 4 | `crossover_count` | crossover count (count). |
-| 5 | `exposure_meiosis_bp` | informative transmission exposure (meiosis bp). |
-| 6 | `expected_crossovers` | expected crossovers (1). |
-| 7 | `called_exposure_meiosis_bp` | callable transmission exposure (meiosis bp). |
-| 8 | `called_rate_c_m_per_mb` | called rate c m per mb (1). |
-| 9 | `covered_bp` | covered bp (bp). |
-| 10 | `effective_meioses` | observable transmission exposure divided by covered bases (count). |
-| 11 | `rate_c_m_per_mb` | rate c m per mb (1). |
-| 12 | `c_m_on_covered_bp` | c m on covered bp (bp). |
-| 13 | `cumulative_observed_c_m_at_right` | cumulative observed genetic distance at the right bin edge (cM). |
+| 4 | `crossover_count` | called crossovers in the bin; a call whose interval spans several bins is divided among them in proportion to the interval's genetic length on the working map, or to its physical length where the map gives the interval no genetic length (count). |
+| 5 | `exposure_meiosis_bp` | followed sequence in the bin, summed over meioses: the bases between consecutive released markers of one followed stretch, counted once for each meiosis that follows them (meiosis bp). |
+| 6 | `expected_crossovers` | expected crossovers in the bin, given the called parity of each marker interval and the working map's genetic length of that interval (count). |
+| 7 | `called_exposure_meiosis_bp` | sequence of the callable spans (coverage.csv) in the bin, summed over meioses (meiosis bp). |
+| 8 | `called_rate_c_m_per_mb` | crossover_count x 1e8 / called_exposure_meiosis_bp, the rate from called crossovers alone; an even number of crossovers between two markers is not counted; empty without exposure (cM/Mb). |
+| 9 | `covered_bp` | sequence of the bin covered by the callable span of at least one meiosis (bp). |
+| 10 | `effective_meioses` | exposure_meiosis_bp / covered_bp, the mean number of meioses that observe a covered base (count). |
+| 11 | `rate_c_m_per_mb` | expected_crossovers x 1e8 / exposure_meiosis_bp. It is conditional on the working map (the supplied map, or the fallback rate where there is none), which sets the expected count of each marker interval; empty without exposure (cM/Mb). |
+| 12 | `c_m_on_covered_bp` | rate_cM_per_Mb x covered_bp / 1e6, the genetic length of the bin's covered sequence (cM). |
+| 13 | `cumulative_observed_c_m_at_right` | cM_on_covered_bp summed from the contig's first bin through this one; sequence without coverage adds nothing (cM). |
 
 ## recombination/meioses.csv
 
@@ -607,20 +607,20 @@ Source: [`SUMMARY_COLUMNS`](../../haplotype_reconstruction/outputs/reports/recom
 | Position | Column | Meaning and unit |
 |---|---|---|
 | 1 | `contig` | contig identifier (text). |
-| 2 | `meioses` | meioses (1). |
-| 3 | `observable_meioses` | observable meioses (1). |
-| 4 | `crossovers` | crossovers (bp,bp,probability,probability,index). |
-| 5 | `expected_crossovers` | expected crossovers (1). |
-| 6 | `unresolved_bins` | unresolved bins (1). |
-| 7 | `exposure_meiosis_bp` | informative transmission exposure (meiosis bp). |
-| 8 | `covered_bp` | covered bp (bp). |
-| 9 | `cumulative_observed_c_m` | cumulative observed c m (cM). |
-| 10 | `uncovered_bins` | uncovered bins (1). |
-| 11 | `order_breakpoints` | order breakpoints (1). |
-| 12 | `order_breakpoint_masked_sites` | order breakpoint masked sites (1). |
-| 13 | `junction_loci` | junction loci (1). |
-| 14 | `junction_loci_flagged` | junction loci flagged (1). |
-| 15 | `family_phase_converged` | family phase converged (1). |
+| 2 | `meioses` | parent-to-child transmissions of the pedigree followed on the contig (count). |
+| 3 | `observable_meioses` | meioses with at least one callable span (count). |
+| 4 | `crossovers` | called crossovers, the number of the contig's rows in crossovers.csv (count). |
+| 5 | `expected_crossovers` | expected crossovers summed over the map bins (count). |
+| 6 | `unresolved_bins` | chain bins inside followed stretches that have no released homologue (count). |
+| 7 | `exposure_meiosis_bp` | followed sequence summed over meioses (meiosis bp). |
+| 8 | `covered_bp` | sequence covered by the callable span of at least one meiosis (bp). |
+| 9 | `cumulative_observed_c_m` | genetic length of the covered sequence, the last cumulative value of map.csv (cM). |
+| 10 | `uncovered_bins` | map bins without exposure (count). |
+| 11 | `order_breakpoints` | supplied order breakpoints and reversed segments applied to the contig (count). |
+| 12 | `order_breakpoint_masked_sites` | sites masked around those breakpoints (count). |
+| 13 | `junction_loci` | reference-order junction loci reported for the contig (count). |
+| 14 | `junction_loci_flagged` | junction loci that are flagged (count). |
+| 15 | `family_phase_converged` | whether family phase converged on the contig (bool). |
 | 16 | `elapsed_seconds` | recorded runtime, empty when the run record does not supply it (s). |
 
 ## recombination/junction_members.csv
@@ -643,11 +643,11 @@ Source: [`FAMILY_COLUMNS`](../../haplotype_reconstruction/outputs/reports/relate
 |---|---|---|
 | 1 | `sample` | sample identifier (text). |
 | 2 | `family` | canonical dense family rank, ordered by smallest member (1). |
-| 3 | `family_support` | fraction of chromosomes supporting this sample-family assignment (1). |
+| 3 | `family_support` | share of the support units on which this family is the sample's best placement, each unit weighted by its working-map length. A unit is about one Morgan of the family sites' working map pooled over the contigs in configured order, so it can cross a chromosome boundary; the share is not a count of chromosomes (1). |
 | 4 | `parent_slot1` | first slot sample whose genotypes serve the family model as a parent's would; may be a parent, child, sib or another close relative; empty for a latent slot (text). |
-| 5 | `parent_slot1_support` | fraction of nonempty support units on which the first slot sample beats its latent replacement; parent calls, direction and their support belong to the pedigree stage (1). |
+| 5 | `parent_slot1_support` | share of the support units, weighted by their working-map length, on which the first slot sample beats its latent replacement; parent calls, direction and their support belong to the pedigree stage (1). |
 | 6 | `parent_slot2` | second slot sample whose genotypes serve the family model as a parent's would; may be a parent, child, sib or another close relative; empty for a latent slot (text). |
-| 7 | `parent_slot2_support` | fraction of nonempty support units on which the second slot sample beats its latent replacement; the two directions tie for a one-member family (1). |
+| 7 | `parent_slot2_support` | share of the support units, weighted by their working-map length, on which the second slot sample beats its latent replacement; the two directions tie for a one-member family (1). |
 
 ## relatedness/half_sib_links.csv
 
@@ -747,7 +747,7 @@ Source: [`SITE_MISS_FIT_COLUMNS`](../../haplotype_reconstruction/outputs/reports
 | 13 | `misfit_sites` | sites whose normalized site-misfit class weight is at least one half (site). |
 | 14 | `balance_sites` | sites whose normalized balance-shift weight (both deficits) is at least one half (site). |
 | 15 | `share_iterations` | Newton steps of the share fit at the chosen rate (1). |
-| 16 | `share_kkt_gap` | the share fit's simplex KKT gap at the chosen rate, max_g dl/dx_g - x . grad l per site (0 at the |
+| 16 | `share_kkt_gap` | the share fit's simplex KKT gap at the chosen rate, max_g dl/dx_g - x . grad l per site (0 at the maximum) (1). |
 | 17 | `share_guard_reached` | whether the share fit of any rate reached its Newton-step guard (bool). |
 | 18 | `homozygote_factor` | the observation law's homozygote loss factor f (the lost allele's homozygote) (1). |
 

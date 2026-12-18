@@ -22,7 +22,7 @@ Covers all 10 assigned items without changing scientific outputs:
 9. count_rule/criterion.py: deletion_bound_excludes skips copy when order is identity, chunks column
    gathering across blocks via _summed_optimum(..., cols=...), and supports sample_indices=.
 10. hierarchy/costs.py: batch_memory_bytes matches certify.forwards_budget_bytes metadata term,
-    proposals._NOVELTY_CHUNK_BYTES, BIRTH_SETS * certify._BIRTH_CACHE_BYTES, 2 * tensor_budget_mb
+    proposals._NOVELTY_CHUNK_BYTES, BIRTH_SETS * certify._BIRTH_CACHE_BYTES, tensor_budget_mb
     for objective.painting_both, and POOL_EXTENDED_DOUBLINGS + concurrent refit_seeds scratch.
 """
 
@@ -561,10 +561,10 @@ def test_hierarchy_costs_reconciles_forwards_novelty_birth_painting_and_extended
         cfg = JoinParameters(tensor_budget_mb=tensor_mb, paths_per_endpoint=paths_per_ep)
         return JoinTask(0, comps, prepared, samples, JoinSettings(LinkerParameters(), cfg, CountRuleParameters(), 0.5, False, gm))
 
-    # 2 * tensor_budget_mb for objective.painting_both.
+    # One chunk of kept forward scores for objective.painting_both.
     m1 = batch_memory_bytes(_task(4), max_cores=1)
     m2 = batch_memory_bytes(_task(12), max_cores=1)
-    assert m2 - m1 == 2 * (12 - 4) * (1024**2)
+    assert m2 - m1 == (12 - 4) * (1024**2)
 
     # Includes BIRTH_SETS * certify._BIRTH_CACHE_BYTES (256 MiB) for multi-block tasks with samples > 0.
     assert m1 > BIRTH_SETS * join_certify._BIRTH_CACHE_BYTES
@@ -573,11 +573,11 @@ def test_hierarchy_costs_reconciles_forwards_novelty_birth_painting_and_extended
     assert batch_memory_bytes(t1, max_cores=1) < (16 << 20)
 
     # Uses POOL_EXTENDED_DOUBLINGS (q = 1024) rather than POOL_QUOTA_DOUBLINGS (q = 256) and
-    # forwards_bytes includes the certify.forwards_budget_bytes metadata term samples * rows * (9 + 2 * rows).
+    # forwards_bytes includes the certify.forwards_budget_bytes metadata and score term samples * (8 + rows * (18 + 2 * rows)).
     assert POOL_EXTENDED_DOUBLINGS > POOL_QUOTA_DOUBLINGS
     stub_search = SimpleNamespace(samples=n_samples, total_bins=sum(math.ceil(0.001 / 0.0005) for _ in range(blocks)), block_sizes=(k, k))
     fb = join_certify.forwards_budget_bytes(stub_search, default_kept=FORWARDS_KEPT)
-    assert fb == FORWARDS_KEPT * (8 * n_samples * stub_search.total_bins * (k + 2) + n_samples * k * (9 + 2 * k))
+    assert fb == FORWARDS_KEPT * (8 * n_samples * stub_search.total_bins * (k + 2) + n_samples * (8 + k * (18 + 2 * k)))
     assert join_proposals._NOVELTY_CHUNK_BYTES == (64 << 20)
     # Doubling paths_per_endpoint increases pool_bytes by extended_quota delta when replace/novelty are saturated.
     mp16 = batch_memory_bytes(_task(4, paths_per_ep=16), max_cores=1)

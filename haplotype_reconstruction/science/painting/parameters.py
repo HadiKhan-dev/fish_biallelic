@@ -39,8 +39,12 @@ MASS_BOUNDS = (1e-6, 0.95)
 # prevents boundary collapse on clean crosses while staying invariant to bin resolution, and passed 15-scenario
 # truth-check and 20 kb error-tract falsification.
 MASS_PRIOR_ALPHA = 0.5
-RATE_GRID_POINTS = 241
-GOLDEN_STEPS = 60
+# Log-spaced reset rates across RATE_BOUNDS for the initial scan before bounded Brent refinement.
+# The scan brackets the best sampled peak of a potentially multimodal objective.
+RESET_RATE_SCAN_POINTS = 61
+# Maximum safeguarded Newton steps for the concave BACKGROUND mass update within MASS_BOUNDS.
+# The derivative bracket also permits geometric bisection when a Newton step leaves the interval.
+MASS_NEWTON_STEPS = 40
 # Deterministic starts of the panel-error M-step's local search (fidelity.fidelity_update): log-spaced total rates
 # across ERROR_RATE_BOUNDS at the previous share, beside the previous values and the moment start. At a saturated rate
 # (every edge's switch probability 1) the objective is flat in the rate, so a search from there alone cannot move.
@@ -134,9 +138,9 @@ LABEL_ERROR_CORRELATION = 0.0
 # corrected library, alpha 0.0101 with a named donor, keeps its correction; at an excess of 0.01 it would lose it).
 # The relative floor was not re-run end to end (owner's ruling, 23 Nov). On five known-truth
 # runs (~560 clean, 15 contaminated libraries at 2-30 %) the rule flagged no clean library and 14 of 15 contaminated
-# ones (the miss: a nominal 2 % library whose realized share was ~1 %, which changed no pedigree call). At a cohort
-# median of zero, the excess floor also supplies a fallback MAD for large shares, with a likelihood gain over the
-# zero-alpha reference required (see population_flags).
+# ones (the miss: a nominal 2 % library whose realized share was ~1 %, which changed no pedigree call). When the
+# cohort spread is zero (more than half of the cohort at one value) no z exists: the excess floor then stands with
+# the fit's own likelihood gains, over alpha = 0 and over the zero-alpha reference (see population_flags).
 # The best sequenced donor is named when its same-homozygote residual (foreign minor reads where library and donor are the
 # same homozygote, per unit of donor alpha) is at most CONTAMINATION_DONOR_RESIDUAL: true donors gave 0.001-0.016 and
 # stand-ins for an unsequenced source (founders standing in for an outside fish) 0.079-0.213 on known truth; a
@@ -149,22 +153,43 @@ CONTAMINATION_ALPHA_FLOOR = 0.008
 CONTAMINATION_Z_FLOOR = 4.0
 CONTAMINATION_DONOR_RESIDUAL = 0.04
 CONTAMINATION_CARE_ALPHA = 0.05
-# Profile grid of contamination read fraction alpha: 0, then 48 geometric points in [1e-3, 0.5] (dimensionless fraction).
-CONTAMINATION_ALPHA_GRID = np.concatenate(([0.0], np.geomspace(1e-3, 0.5, 48)))
-# Golden-section refinement steps inside one CONTAMINATION_ALPHA_GRID bracket (steps; distinct from GOLDEN_STEPS = 60,
-# which refines the 241-point copying-rate grid; 40 steps shrinks an alpha bracket by phi^-40 ~= 4.3e-9).
-CONTAMINATION_GOLDEN_STEPS = 40
-# Own read-error profile grid jointly profiled with alpha: 14 geometric points in [1e-5, 2e-2] (probability).
-CONTAMINATION_ERROR_GRID = np.geomspace(1e-5, 2e-2, 14)
+# Domain of the contamination read fraction alpha (dimensionless fraction of a library's reads): a library with more
+# foreign than own reads is a sample mix-up, which the painting, not this fit, has to see.
+CONTAMINATION_ALPHA_BOUNDS = (0.0, 0.5)
+# Domain of the library's own read error e (probability that a read of a homozygote shows the other allele), fitted
+# continuously with alpha in every contamination fit (population law, its alpha = 0 reference, donor ranking and donor
+# law; 4.50). The floor keeps the logarithms finite for a library without one minor read. The top is the model's own
+# limit, not a tuned value: at e = 1/2 a homozygote's reads carry no genotype. Up to 4.49 e was profiled on 14
+# geometric points in [1e-5, 2e-2] while alpha was solved continuously; alpha then absorbed whatever own error lay
+# between two grid points or above the top (a clean library at 1.45 % own error was fitted at 0.96 % foreign reads and
+# corrected).
+CONTAMINATION_ERROR_BOUNDS = (1e-5, 0.5)
+# Own error from which a corrected library without a named donor is marked "alpha is a lower bound" (probability):
+# foreign reads that do not follow the cohort frequency (one unsequenced source) are fitted as own error, so a large
+# own error beside a positive alpha means the foreign share may be larger than alpha. 0.02 is the level at which 4.49
+# gave the mark (its grid top), kept so that the mark names the same libraries.
+CONTAMINATION_ABSORBED_ERROR = 0.02
+# Bracketed Newton solves of the contamination fits: most steps of one solve (steps; each step at least halves the
+# bracket or is a Newton step inside it, so 64 steps reach the resolution from any bracket in [0, 1]) and the
+# resolution at which a solve stops (alpha: absolute; own error: relative).
+CONTAMINATION_SOLVER_STEPS = 64
+CONTAMINATION_SOLVER_RESOLUTION = 1e-12
+# EM over the genotypes of the sites whose painted law is split (population law and its per-genotype reference): most
+# steps, and the gain of the marginal log likelihood, relative to 1 + its magnitude, below which EM has converged. At
+# rate r the likelihood still to gain is at most the last gain x r / (1 - r): with the split sites a tenth of the
+# information, 1e-12 leaves alpha within 1e-6 of the maximum.
+CONTAMINATION_EM_STEPS = 200
+CONTAMINATION_EM_TOLERANCE = 1e-12
+# Log-spaced own errors scanned over CONTAMINATION_ERROR_BOUNDS for the alpha = 0 reference of a library with split
+# sites, before bounded Brent refinement between the best point's neighbours (points; neighbour ratio 1.6, finer than
+# the 1.8 of the 4.49 grid, so the bracket holds the maximum wherever that grid found it).
+CONTAMINATION_ERROR_SCAN_POINTS = 24
 # Symmetric foreign ALT probability bins for population cells: 257 points b / 256 in [0, 1] with 0.5 at bin 128 (bins).
 CONTAMINATION_Q_BINS = 257
 # Numerical probability floor for contamination binomial log likelihoods (probability).
 CONTAMINATION_PROBABILITY_FLOOR = 1e-12
 # Normal-consistency scale factor converting cohort MAD to standard deviation units (dimensionless).
 CONTAMINATION_NORMAL_MAD_SCALE = 1.4826
-for _grid in (CONTAMINATION_ALPHA_GRID, CONTAMINATION_ERROR_GRID):
-    _grid.setflags(write=False)
-del _grid
 
 # Joint observation-rate calibration controls (science/painting/observation_fit.py).
 # Upper bound of the joint genotype-redraw and per-allele misread rate domain (probability).
@@ -293,7 +318,7 @@ class ReadStateParameters:
         "Largest intermittent loss the model uses. A covariance fit above one starts at zero loss and may be corrected "
         "by the nearby-depth check.")})
     deep_tail: float = field(default=1e-12, metadata={**_SF, "units": "probability", "provenance": (
-        "Tail probability of the deep covering depth (42, 47, 52 reads at minor 0, 1, 2): at and above it the split "
+        "Tail probability of the deep covering depth (41, 47, 52 reads at minor 0, 1, 2): at and above it the split "
         "class is 'balanced', so tables and per-site work stay fixed at any depth.")})
     table_minimum_depth: int = field(default=24, metadata={**_SI, "units": "reads",
         "provenance": "Smallest covering-depth range of the tables."})
@@ -545,9 +570,10 @@ class PaintingParameters:
         "-50 (bit-identical against -700 everywhere; minimum mixed log likelihood is -14.8 nats under evidence LOO and "
         "-21.1 nats under painting LOO, >= 29 nats margin).")})
     minimum_release_posterior: float = field(default=0.9, metadata={**_SF, "units": "probability", "provenance": (
-        "Evidence level (probability) of the release read by the pedigree's schedules and the family phase's tie "
-        "boundaries, which absorb label errors in their own models (the contamination screen, the founder refit and "
-        "the pedigree's label errors read the label-pair posterior, 4.36); not user-facing: the published calls use "
+        "Evidence level (probability) of the release read by pedigree preparation (the released classes of its "
+        "reference decode) and the family phase's tie boundaries. The contamination screen, the founder refit and "
+        "the family phase's site errors read the label-pair posterior; the pedigree reads no posterior, its "
+        "reference decode stores none. Not user-facing: the published calls use "
         "RELEASE_POSTERIOR (docs/methods/release.md). Moving the 4.35 readers to the budget instead made the "
         "contamination screen flag a clean parent on one design (correct parent edges 33 to 28) and raised phase sets "
         "8-45 % on known truth (4.36).")})
@@ -617,11 +643,13 @@ class PaintingParameters:
 
 __all__ = [
     "PaintingParameters", "ReadStateParameters", "NOMINAL_WINDOW_SITES", "EMISSION_RESCALE_BELOW", "RATE_BOUNDS",
-    "SHARE_BOUNDS", "ERROR_RATE_BOUNDS", "MASS_BOUNDS", "MASS_PRIOR_ALPHA", "RATE_GRID_POINTS", "GOLDEN_STEPS",
+    "SHARE_BOUNDS", "ERROR_RATE_BOUNDS", "MASS_BOUNDS", "MASS_PRIOR_ALPHA", "RESET_RATE_SCAN_POINTS", "MASS_NEWTON_STEPS",
     "FIDELITY_RATE_STARTS", "MINIMUM_SWITCH_PROBABILITY", "INFORMATIVE_SPREAD", "VITERBI_TIE", "MAXIMUM_MASK_STATES",
     "EMISSION_CACHE_MAX_BYTES", "WINDOW_BYTES", "READ_STATE_CACHE_BYTES", "READ_STATE_BATCH_BYTES",
     "READ_TABLE_CACHE_BYTES", "PILOT_CACHE_BYTES", "AMPLITUDE_CACHE_BYTES",
-    "CONTAMINATION_ALPHA_GRID", "CONTAMINATION_GOLDEN_STEPS", "CONTAMINATION_ERROR_GRID",
+    "CONTAMINATION_ALPHA_BOUNDS", "CONTAMINATION_ERROR_BOUNDS", "CONTAMINATION_ABSORBED_ERROR",
+    "CONTAMINATION_SOLVER_STEPS", "CONTAMINATION_SOLVER_RESOLUTION", "CONTAMINATION_EM_STEPS",
+    "CONTAMINATION_EM_TOLERANCE", "CONTAMINATION_ERROR_SCAN_POINTS",
     "CONTAMINATION_Q_BINS", "CONTAMINATION_PROBABILITY_FLOOR", "CONTAMINATION_NORMAL_MAD_SCALE", "RATE_LIMIT",
     "RATE_FLOOR", "MISREAD_STARTS", "SANDWICH_WINDOWS_BP", "RATE_SCORE_TOLERANCE", "MATERIAL_RATE_DIFFERENCE",
     "PROFILE_NLL_RISE",

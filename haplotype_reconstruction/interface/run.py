@@ -68,23 +68,24 @@ def run_paths(settings: Settings) -> RunPaths:
 
 
 def resolve_cores(settings: Settings) -> int:
-    """Resolve auto to affinity and reject any explicit ceiling outside it."""
-    from ..engine.runtime import affinity_cpus
+    """Apply the automatic CPU budget or check an explicit ceiling against affinity."""
+    from ..engine.runtime import affinity_cpus, automatic_cpus
 
-    available = affinity_cpus()
-    value = settings.execution.cores
-    if value != "auto" and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+    cores = settings.execution.cores
+    if cores == "auto":
+        return automatic_cpus()
+    if isinstance(cores, bool) or not isinstance(cores, int) or cores < 1:
         raise SettingsError("[execution] cores must be auto or a positive integer")
-    cores = available if settings.execution.cores == "auto" else int(settings.execution.cores)
-    if not 1 <= cores <= available:
+    available = affinity_cpus()
+    if cores > available:
         raise ResourceError(f"[execution] cores = {cores} exceeds the CPU affinity ({available})")
     return cores
 
 
 def error_report(error: BaseException, args: argparse.Namespace) -> Path:
     """Atomically write an internal-error traceback and return the report path."""
-    if getattr(args, "command", None) == "observations":
-        # observations requires a new or empty --output directory; never poison it with logs/ on failure.
+    if getattr(args, "command", None) in ("observations", "copy"):
+        # observations requires a new or empty --output directory, and copy never writes to the run it reads.
         directory = Path(tempfile.gettempdir()) / "haplotypes-errors"
     else:
         target = getattr(args, "output", None) or getattr(args, "run_directory", None)

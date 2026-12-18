@@ -1,5 +1,6 @@
-"""Execution must not change results: the same simulated input run scattered, stopped-and-resumed, on two cores or
-contig by contig gives the same released products as one wide `haplotypes run` (AGENTS 2.3; docs/user/workflow.md).
+"""Execution must not change results: the same simulated input run scattered, stopped-and-resumed, on two cores,
+contig by contig or continued from a copy of its earlier stages gives the same released products as one wide
+`haplotypes run` (AGENTS 2.3; docs/user/workflow.md).
 
 Discrete content is compared exactly, floating content within support.compare's tolerance. One test per variant and
 product family, so a failure names what diverged and xdist spreads the comparisons.
@@ -10,7 +11,7 @@ import pytest
 from haplotype_reconstruction.results.panels import FOUNDER_STAGES
 from support.compare import differences
 
-VARIANTS = ("equiv_scatter", "equiv_resume", "equiv_cores2", "equiv_serial")
+VARIANTS = ("equiv_scatter", "equiv_resume", "equiv_cores2", "equiv_serial", "equiv_copy")
 CONTIGS = ("chr1", "chr2", "chr3")
 PER_CONTIG = ("evidence_summary", "sites", "release", "founders", "painting", "phase", "recombination")
 GENOME_WIDE = (

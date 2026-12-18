@@ -22,6 +22,7 @@ from ..results.reader import Results
 from ..stages.analysis import output_directory
 from ..stages.catalog import STAGES
 from ..store.status_index import completed_stages
+from .copy_run import receipt
 
 __all__ = ["run_status", "format_status"]
 
@@ -157,6 +158,7 @@ def run_status(
         paths = RunPaths.from_directory(directory)
         root = paths.checkpoints if checkpoints is None else Path(checkpoints).expanduser().resolve()
         report["checkpoints"] = str(root)
+        report["copied_from"] = receipt(directory)
         report["records"] = _records(directory)
         if not directory.is_dir() or not root.is_dir():
             raise OSError(f"{directory}: no initialized run directory")
@@ -277,6 +279,9 @@ def format_status(report: dict[str, Any]) -> str:
                 + " > ".join(f"{stage['stage']} {stage.get('contig') or ''}".strip() for stage in row["active_stages"])
             )
     lines.append(f"Checkpoints: {report['checkpoints']}")
+    if copied := report.get("copied_from"):
+        which = "" if copied["all_contigs"] else f" ({', '.join(copied['contigs'])})"
+        lines.append(f"  copied from {copied['source']} up to {copied['through']}{which}, {copied['copied_utc']}")
     reused = report.get("records_reused") or {}
     reused_stages = reused.get("stages") or []
     reused_uses = int(reused.get("uses") or 0)

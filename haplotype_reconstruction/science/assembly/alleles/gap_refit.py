@@ -61,6 +61,8 @@ from ...shared.alleles import complement_calls
 from ...shared.misfit import cohort_law
 from ..parameters import GAP_REFIT_RESCUE_HURT_MASS_RATIO, GAP_REFIT_RESCUE_SITE_FLIP_FLOOR, GapRefitParameters
 from .cavity import (
+    _RESCUE_REDUCTION_BYTES,
+    _ZERO_RUN_SLAB_BYTES,
     CavitySubbins,
     _build_active_block_classes,
     _carrier_weights,
@@ -79,7 +81,7 @@ from .cavity import (
     _cavity_block_stats as _cavity_block_stats_base,
 )
 from .parameters import TINY_LIKELIHOOD, SitePosteriorParameters
-from .site_posterior import INFO_MULTIMODAL, guard_withholds, site_release_marginals
+from .site_posterior import INFO_FIELDS, INFO_MULTIMODAL, guard_withholds, site_release_marginals
 
 # Defaults of GapRefitParameters.rescue_site_flip_floor / rescue_hurt_mass_ratio (v4.45.0 M-B06 Part A), re-exported
 # for direct callers of the rescue kernels; meaning, units and rationale live in ``science/assembly/parameters.py``.
@@ -95,6 +97,7 @@ __all__ = [
     "component_multiplicity",
     "local_row_multiplicity",
     "cavity_zipper_unmask",
+    "cavity_workspace_bytes",
     "non_dropout_llr",
     "single_carrier_block_calls",
     "gap_refit_component",
@@ -526,6 +529,78 @@ def _cavity_sample_chunk_size(
     per_bin_words = (2 * s_int * s_int + s_int + 2) if include_em_full else (s_int * s_int)
     per_sample = 8 * int(n_sub) * per_bin_words
     return max(1, min(int(n), int(budget_bytes) // per_sample))
+
+
+def cavity_workspace_bytes(
+    samples: int, sites: int, blocks: int, founders: int, threads: int = 1, *, zero_distances: bool = True
+) -> int:
+    """Planned peak additional bytes of one cavity refit of a component: N samples, ``sites`` sites, ``blocks``
+    cavity bins B (sub-bins), K founders (S = K + 1 states), on ``threads`` threads. It is the selection refit
+    task's admission figure, so it follows the route the refit takes and charges what that route holds at once:
+
+    - site-linear arrays: the component's genotype-likelihood (3 doubles), cohort-law (2 doubles) and observed-mask
+      slices per sample and site, the two per-founder posterior and support arrays, the released calls, shells
+      for a block and a sub-bin, each site's posterior report, boundary, withheld count and two tie bands,
+      plus background slot counts per sub-bin and block;
+    - the 4-D arrays, by the same chunk rule as the code (``_cavity_sample_chunk_size`` at
+      ``_CAVITY_GRID_BUDGET_BYTES``, 256 MiB). Whole grids while emissions, cavity and the code-2 terms of all
+      samples fit: two (N, B, S, S) arrays, (S + 2) doubles per sample and bin, and the dirty-block cache
+      (``_DIRTY_EM_CACHE_BYTES`` at most). One whole cavity array plus one sample chunk of emission, cavity and
+      code-2 terms while the cavity array alone still fits. Otherwise the largest of one such sample chunk, one
+      cavity-only sample chunk and the streamed pass (the budget, or five (N, S, S) slices when those are larger).
+      A chunk never holds less than one sample, so beyond 256 MiB per sample this term grows with B (it is linear in
+      chromosome length, never in N x B);
+    - the kernels' lane buffers: two (B, S, S) arrays (predicted message and emissions) per active lane, lanes being
+      the smaller of the samples processed at once and the threads; the merged log emissions of a slab of samples
+      when the chain has zero-distance runs (``cavity._ZERO_RUN_SLAB_BYTES`` or one sample per lane, at most the
+      samples processed at once). Unmerged retries use that same budget. The rescue pass instead uses reduction
+      buffers (8 MiB with a floor of one sample). Reserve the larger of the two temporary payloads;
+    - the site posterior's per-thread work, about K^2 + 8 K + 16 doubles per sample (quadratic terms, positive
+      terms, messages and fields).
+
+    With a strictly positive map (``zero_distances=False``) the merged slab cannot be used.
+    Not charged: the streamed pass's backward checkpoints, ((groups - 1), N, S, S), which a task writes to the run's
+    scratch and releases page by page; a direct call without scratch keeps them in memory.
+    """
+    n = max(0, int(samples))
+    bins = max(0, int(blocks))
+    k = max(0, int(founders))
+    n_sites = max(0, int(sites))
+    s = k + 1
+    lanes_max = max(1, int(threads))
+    cell = 8 * bins * s * s  # one sample's (B, S, S) slice
+    code2 = 8 * bins * (s + 2)  # one sample's code-2 terms
+    whole = _cavity_sample_chunk_size(n, bins, s, _CAVITY_GRID_BUDGET_BYTES, include_em_full=True)
+    cavity_only = _cavity_sample_chunk_size(n, bins, s, _CAVITY_GRID_BUDGET_BYTES, include_em_full=False)
+    # A whole-grid plan already has a spare grid for reductions once the unmasker returns.
+    # Streaming instead reduces one cavity-only chunk to carrier probabilities. The row sum,
+    # column sum and their sum can coexist (_carrier_marginals). Budget that payload separately
+    # because freed HMM scratch can still be resident when the shape of the chunks changes.
+    carrier_reductions = 0
+    if whole >= n:
+        grids = n * (2 * cell + code2) + min(_DIRTY_EM_CACHE_BYTES, n * cell)
+        at_once = n
+    elif cavity_only >= n:
+        grids = n * cell + whole * (2 * cell + code2)
+        at_once = n
+    else:
+        streamed = max(_CAVITY_GRID_BUDGET_BYTES, 5 * 8 * n * s * s)
+        grids = max(whole * (2 * cell + code2), cavity_only * cell, streamed)
+        at_once = cavity_only
+        carrier_reductions = 3 * 8 * cavity_only * bins * k
+    lanes = min(at_once, lanes_max)
+    merged = min(at_once * cell, max(cell * lanes, _ZERO_RUN_SLAB_BYTES)) if zero_distances else 0
+    # Rescue's six bin statistics and one site-flip sum per founder need at most one cell per
+    # sample, founder and site for flips. Even the smallest chunk can require more than 8 MiB.
+    per_sample = 8 * k * (6 * bins + n_sites)
+    rescue = 0 if bins == 0 else min(n * per_sample, max(per_sample, _RESCUE_REDUCTION_BYTES))
+    kernels = 2 * cell * lanes + max(merged, rescue)
+    slices = n * n_sites * (3 * 8 + 2 * 8 + 1)
+    site_work = lanes_max * 8 * n * (k * k + 8 * k + 16)
+    # The widest block and sub-bin are each bounded by the component's site count.
+    outputs = ((4 * 8 + 1) * k + 8 * (INFO_FIELDS + 4)) * n_sites
+    slots = 2 * n * bins  # int8 background copies, sub-bins and at most as many blocks
+    return slices + grids + kernels + carrier_reductions + site_work + outputs + slots
 
 
 def _wb_flip_layout(

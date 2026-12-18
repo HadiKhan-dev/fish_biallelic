@@ -25,9 +25,10 @@ def _identity(roots, options, inputs):
         elif isinstance(value, dict) and value and all(
             isinstance(record, RecordKey) and isinstance(identity, str) for record, identity in value.items()
         ):
-            # Normalize single-entry RecordKey receipts (e.g. live pedigree {RecordKey('run','pedigree'): hex})
-            # to match the bare str identity returned by _prerequisites() on resume/report.
-            if len(value) == 1:
+            # A live task returns {RecordKey: identity} for each record it published, while _prerequisites() gives a
+            # resumed task's single identity. Records sharing one identity (painting's three, pedigree's one)
+            # are that same receipt; records with different identities stay listed.
+            if len(set(value.values())) == 1:
                 receipts.append((key, next(iter(value.values()))))
             else:
                 receipts.append((key, sorted(value.items())))

@@ -2,8 +2,8 @@
 
 The rule compares a larger panel (K founders) and a smaller one (K - 1) through per-sample score differences d. A
 founder is a path through the span's prepared rows: its code is sum_b log R_b; the panel is an unordered set
-(log K!), K has prior 1 / (K (K + 1)) and each sample's start pair is uniform over the K (K + 1) / 2 unordered
-pairs. So the larger panel wins iff sum_s (d_s - t_K) > C_K, with t_K = log((K + 1) / (K - 1)) when the objective
+(log K!), K has prior 1 / (K (K + 1)) and each sample's two chromosome copies start independently, uniform over the K
+founders (P_start = 1 / K^2). So the larger panel wins iff sum_s (d_s - t_K) > C_K, with t_K = 2 log(K / (K - 1)) when the objective
 starts free (``include_start=True``, the join) and t_K = 0 when the objective's normaliser already carries the start
 prior (``include_start=False``, founder refinement), and C_K = sum_b log R_b - log(K (K - 1) / (K + 1)); the sequence
 part q pays C_K alone; the leave-one-sample-out margin (first largest d removed with its start term) is a diagnostic.
@@ -30,7 +30,7 @@ CONFIG = CountRuleParameters(bootstrap_resamples=200)
 def reference_score(per_sample, founders, path_code):
     """The two-part code score of a panel: sum_s [F_s + log P_start(K)] + log P(X | K) + log P(K)."""
     k = founders
-    start = math.log(2.0 / (k * (k + 1)))
+    start = -2.0 * math.log(k)
     panel = math.lgamma(k + 1) - k * path_code
     prior = -math.log(k * (k + 1))
     return float(np.sum(per_sample)) + len(per_sample) * start + panel + prior
@@ -39,7 +39,7 @@ def reference_score(per_sample, founders, path_code):
 def reference_margin(d, founders, path_code, start=True):
     k = founders
     threshold = path_code - math.log(k * (k - 1) / (k + 1))
-    charge = len(d) * math.log((k + 1) / (k - 1)) if start else 0.0
+    charge = len(d) * 2.0 * math.log(k / (k - 1)) if start else 0.0
     return float(np.sum(d)) - charge - threshold
 
 
@@ -55,7 +55,9 @@ def test_count_cost_terms(founders):
     cost = criterion.FounderCode(12.5).at(founders)
     assert cost.founders == founders
     assert_allclose(cost.threshold, 12.5 - math.log(founders * (founders - 1) / (founders + 1)), rtol=RTOL)
-    assert_allclose(cost.start, math.log((founders + 1) / (founders - 1)), rtol=RTOL)
+    # The join's start charge is the ratio of the one start prior both stages use, P_start(K) = 1 / K^2 (refinement
+    # carries it as -2 log K per sample inside its scores).
+    assert_allclose(cost.start, 2.0 * math.log(founders) - 2.0 * math.log(founders - 1), rtol=RTOL)
 
 
 @pytest.mark.parametrize("founders", [2, 3, 7, 30])

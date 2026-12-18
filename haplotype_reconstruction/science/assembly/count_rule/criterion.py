@@ -19,13 +19,16 @@ use for their founder counts (science/discovery/marginal.py, science/selection/p
   so a founder that survives every level pays its contig's path code once. The panel is an unordered set of K
   paths: log P(X | K) = log K! - K sum_b log R_b.
 * K prior P(K) = 1 / (K (K + 1)), discovery's.
-* P_start(K) = 1 / (K (K + 1) / 2): the copying model's start state, uniform over the unordered founder pairs.
-  Join scores start every sample free (no start cost), so ``t_K = log((K + 1) / (K - 1))`` enters here
+* P_start(K) = 1 / K^2: a sample's two chromosome copies start independently, each uniform over the K founders. The
+  join and founder refinement charge this one start term, wherever their objectives put it. Only the start term is
+  shared: the join's scores carry no stay terms and price a switch at the K of its blocks, refinement's carry both
+  at the panel's K.
+  Join scores start every sample free (no start cost), so ``t_K = 2 log(K / (K - 1))`` enters here
   (``FounderCode.at(K, include_start=True)``); founder refinement's ``map_normalisers`` already includes the
   per-sample ``-2 log K`` start prior in ``F_s``, so refinement passes ``include_start=False`` (``t_K = 0``).
   Switches are priced by the objectives' own switch cost.
 
-So X+ beats X- iff sum_s (d_s - t_K) > C_K with t_K = log((K + 1) / (K - 1)) (the start-prior ratio) and
+So X+ beats X- iff sum_s (d_s - t_K) > C_K with t_K = 2 log(K / (K - 1)) (the start-prior ratio) and
 C_K = sum_b log R_b - log(K (K - 1) / (K + 1)) (the path code, the set's log K and the K prior's ratio)
 (:class:`CountCost`, margins in nats).
 
@@ -34,7 +37,9 @@ C_K = sum_b log R_b - log(K (K - 1) / (K + 1)) (the path code, the set's log K a
 must pay C_K by itself (sum_s q_s > C_K; X+^sigma has K founders, so no start term), where the shadow X+^sigma
 replaces the decided founder's private sequence by the nearest rows of the panel it is compared with
 (:mod:`.geometry`): a founder owns sequence, and switch savings alone (which a recombinant of the other founders
-would give) never justify one. The rule is the same for deletions and additions. A founder carried by few samples is
+would give) never justify one. The rule is the same for deletions and additions. One route is outside it: a
+duplicate-seed refit of the join re-links the incumbent's own rows, so a path it adds is tested on the total gain
+against the incumbent and not on sequence (docs/methods/assembly.md#aj23). A founder carried by few samples is
 kept when their evidence pays its code: in a cross, a founder segment transmitted to few offspring is real, so no
 sample-count requirement is imposed. The leave-one-sample-out margins (the sample of largest difference removed, with
 its start term) are reported as diagnostics.
@@ -77,7 +82,7 @@ CRITERION = "path_code+sequence"
 class CountCost:
     """The code terms of one count decision between K and K - 1 founders (nats).
 
-    founders: K; threshold: C_K = path code - log(K (K - 1) / (K + 1)); start: t_K = log((K + 1) / (K - 1)),
+    founders: K; threshold: C_K = path code - log(K (K - 1) / (K + 1)); start: t_K = 2 log(K / (K - 1)),
     charged once per informative sample on the total gain (the start-prior ratio).
     """
 
@@ -95,13 +100,13 @@ class FounderCode:
     def at(self, founders: int, *, include_start: bool = True) -> CountCost:
         """The code terms of a decision between ``founders`` (K >= 2) and K - 1 founders.
 
-        ``include_start``: include t_K = log((K + 1) / (K - 1)) for an objective whose samples start free (the join).
+        ``include_start``: include t_K = 2 log(K / (K - 1)) for an objective whose samples start free (the join).
         Founder refinement's per-sample scores F_s already include map_normalisers' -2 log K start prior, so
         refinement passes include_start=False (t_K = 0.0) to avoid double-charging the start prior."""
         k = int(founders)
         if k < 2:
             raise ValueError("a count decision compares K >= 2 founders with K - 1")
-        start = math.log((k + 1.0) / (k - 1.0)) if include_start else 0.0
+        start = 2.0 * math.log(k / (k - 1.0)) if include_start else 0.0
         return CountCost(k, float(self.path) - math.log(k * (k - 1) / (k + 1.0)), start)
 
 

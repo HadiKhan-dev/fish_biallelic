@@ -214,10 +214,12 @@ class SearchParameters:
     max_cut_ties: the gauge-cut budget is eight times this value (32 by default). Keep the
         canonical prefix of the found best-weight family and report any truncation as a search limit.
         The later whole-class death/gauge start budget is separate.
-    data_birth_attempts_factor: data births fit at most max(16, 2(K + 1)) x this many starts (the
-        attempt budget).
-    data_birth_children_factor: data births stop once (K + 1) x this many distinct complete
-        children exist (3).
+    data_birth_attempts_factor: data births fit at most this many times the base attempt budget, which is
+        max(16, 2(K + 1)) starts capped at max(16, 6 x ceil(log2(K + 1))). The cap binds from K = 12; at K = 30
+        the default budget is 3 x 30 = 90 starts (``data_birth_attempts``).
+    data_birth_children_factor: data births stop once this many times the base child count of distinct
+        complete children exist; the base is K + 1 capped at max(8, 3 x ceil(log2(K + 1))). The cap binds from
+        K = 12; at K = 30 the default is 3 x 15 = 45 children (``data_birth_children``).
     data_birth_tie_budget_factor: data-birth tie groups (samples tied on excess NLL and observed
         sites) union distinct seeds before admission; a whole group is omitted (reported as
         "data_birth_tie_class_at_budget") when its starts would exceed this multiple of the attempt
@@ -288,13 +290,16 @@ class SearchParameters:
     max_cut_ties: int = field(default=4, metadata={"units": "cuts (retained family budget 8x = 32)", "provenance": (
         "One eighth of the retained gauge-cut family budget (cuts); keep a canonical prefix of up to 32 cuts by "
         "default and report any truncated best-found tie class.")})
-    data_birth_attempts_factor: int = field(default=3, metadata={"units": "multiplier of max(16, 2(K+1)) starts",
+    data_birth_attempts_factor: int = field(default=3, metadata={"units": "multiplier of the base attempt budget",
         "provenance": (
-            "Multiplier of max(16, 2(K+1)) data-birth starts (dimensionless); scales the per-call attempt budget.")})
-    data_birth_children_factor: int = field(default=3, metadata={"units": "multiplier of (K+1) children",
+            "Multiplier of the base attempt budget of one data-birth call (dimensionless). The base is "
+            "max(16, 2(K+1)) starts, capped at max(16, 6 x ceil(log2(K+1))): the cap binds from K = 12, and at "
+            "K = 30 the default budget is 3 x 30 = 90 starts.")})
+    data_birth_children_factor: int = field(default=3, metadata={"units": "multiplier of the base child count",
         "provenance": (
-            "Multiplier of K+1 distinct data-birth children (dimensionless); stops a call after enough complete "
-            "children exist.")})
+            "Multiplier of the base number of distinct complete data-birth children after which a call stops "
+            "(dimensionless). The base is K+1, capped at max(8, 3 x ceil(log2(K+1))): the cap binds from K = 12, and "
+            "at K = 30 the default is 3 x 15 = 45 children.")})
     data_birth_tie_budget_factor: int = field(default=2, metadata={"units": "multiple of the attempt budget (hard cap)",
         "provenance": (
             "Hard-cap multiplier of the data-birth attempt budget (dimensionless); omits an overlarge tied start group "

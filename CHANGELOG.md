@@ -1,5 +1,80 @@
 # Changelog
 
+## 4.50.0 (18 December 2026)
+
+### Read evidence and contamination
+
+- The joint beta-binomial fit re-estimates the cohort means of read error and
+  heterozygote balance along with the sample effects and concentration. It retains
+  the pooled variances. This can change model selection and genotype likelihoods,
+  especially where overdispersion had been attributed to read error.
+- Contamination fitting optimises each library's own error continuously from
+  0.00001 to 0.5. On a flat likelihood it reports the smallest compatible foreign
+  share. If the cohort median absolute deviation is zero, the excess must still
+  reach 0.8 percentage points and pass both likelihood checks. Shares, donor
+  assignments and corrections can change. A source outside the cohort may be
+  absorbed into the fitted error rate and escape detection.
+- The map reader warns when all knots on a contig have the same cumulative cM.
+  It retains the supplied distances, including zero-length intervals.
+
+### Discovery and refinement
+
+- Discovery chooses allele coding and site order from the block evidence before
+  searching. This can change tied candidates, founder counts and calls. Sites
+  where no sample distinguishes the alleles remain uncalled.
+- The shared-junction guard now checks long repairs even without a coarser
+  assembly context. This can prevent a shared crossover from being copied into a
+  founder. In two saved components it removed one spurious founder switch each
+  at a combined cost of four additional allele errors.
+- Refinement reuses scores and avoids repeating work in window searches.
+  Discovery reuses emission tiles, and refitting skips redundant transitions
+  across bins at identical genetic positions and accounts for its slab,
+  rescue, and streamed reduction buffers in memory planning. Single-CPU joins
+  run short tasks directly and check for additional CPUs as the batch proceeds.
+
+### Simulation
+
+- Paired-end read sampling now uses the same random draws with or without injected genotype
+  changes, including PCR duplicates and fragments from donors. Reference bias can still change
+  mapping of a mate that overlaps a changed allele. The sampling distribution is unchanged,
+  but a fixed seed can generate different reads compared with 4.49.
+
+### Publication and run state
+
+- Automatic CPU selection respects visible Linux cgroup quotas and process
+  affinity. A fractional quota rounds up. Explicit CPU limits still use affinity.
+- Removed unused refinement record fields, search constants, the unused phase
+  calibration cap and the unused relatedness parameter `source_chunk`. Phase
+  calibration continues to stream all eligible interior reference cells.
+- A pipeline export removes its manifest before replacing any file and writes it again only when
+  every chromosome is current. An interrupted replacement no longer leaves the earlier manifest
+  beside a mixture of old and new files.
+- When the memory watchdog stops a stalled run, that invocation is recorded as failed.
+- Oversized arrays in relatedness, selection, assembly and phase use the run's scratch directory and
+  reserve their space first. A full filesystem gives an error naming the directory and size.
+- `haplotypes report` reuses the painting, pair-sharing and tie tables written by `haplotypes run`.
+- `haplotypes copy RUN NEW --through STAGE [--contigs ...]` makes a new run folder holding a run's
+  results up to a chosen stage, for the whole run or for chosen contigs. The original is only read.
+- `--reuse-records` for `init` also covers the simulated data, so a simulated run can be continued
+  after an edit to code that its simulator shares.
+
+### Assembly join
+
+- The join charges its switch penalty for each chromosome copy that changes founder, as founder
+  refinement does. It charged one penalty even when both copies changed at once. Join scores, founder
+  counts and selected panels can change.
+- The founder-count test charges one start prior in the join and in refinement: a sample's two
+  chromosome copies start independently, each uniform over the K founders. The join had used a
+  prior uniform over unordered founder pairs. Its charge per sample for a K-th founder rises from
+  log((K + 1) / (K - 1)) to 2 log(K / (K - 1)), by 0.288, 0.118 and 0.065 nats at K = 2, 3 and 4.
+  Founder counts and selected panels can change.
+- A join endpoint that duplicates a seed and holds more paths than the incumbent panel must pass
+  the count test against that incumbent, not only against its own cheapest deletion.
+- Measured on simulations: one of 196 saved joins changes (a duplicate founder removed, none lost).
+  In 7 of 288 small fixtures with a rare true founder at K = 2 to 4 the join no longer adds it.
+  Final panels on ten chromosomes keep every founder; allele errors and label switches move by a
+  breakpoint or two in either direction on three of them.
+
 ## 4.49.0 (18 December 2026)
 
 ### Painting, pedigree and family phase

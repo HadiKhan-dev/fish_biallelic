@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import tempfile
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -24,10 +25,11 @@ from .evidence_pass import EvidenceArrays, EvidenceInput, bound_inputs, evidence
 __all__ = ["run", "run_stage"]
 
 
-def _rate_scratch(shape):
+def _rate_scratch(shape, root=None):
     """Reserve the whole anonymous table before writing so lack of space selects exact replay."""
+    root = tempfile.gettempdir() if root is None else root
     try:
-        return mapped_array(shape, np.float64, root=tempfile.gettempdir(), reserve=True), discard_pages
+        return mapped_array(shape, np.float64, root=root, reserve=True), discard_pages
     except OSError:
         return None
 
@@ -49,6 +51,7 @@ def run(
     *,
     reverse: bool = False,
     team: int = 1,
+    scratch: str | None = None,
 ) -> str:
     """Compute/publish once or reuse the same scientific record; return its derivation."""
     from ...contracts.payload import to_payload
@@ -110,7 +113,7 @@ def run(
             free = np.asarray([not item.genetic_map.has_map for item in inputs], dtype=np.bool_)
             fitted = estimate_rate(combined, product.family, product.parents, rate, threads=claim_threads,
                                    contig_mask=free if free.any() and not free.all() else None,
-                                   unit_workspace=_rate_scratch)
+                                   unit_workspace=partial(_rate_scratch, root=scratch))
         del combined
         estimate = decide(
             fitted,
@@ -127,7 +130,8 @@ def run(
     )
 
 
-def run_stage(root, resolved, maps, *, reverse=False, team=1):
+def run_stage(root, resolved, maps, *, reverse=False, team=1, scratch=None):
     """Construct bound evidence inputs for the production graph entry."""
     inputs = bound_inputs(root, resolved, maps, team=team)
-    return run(root, inputs, resolved.sample_ids, resolved.parameters.relatedness, reverse=reverse, team=team)
+    return run(root, inputs, resolved.sample_ids, resolved.parameters.relatedness, reverse=reverse, team=team,
+               scratch=scratch)

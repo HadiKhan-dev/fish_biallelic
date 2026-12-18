@@ -1,7 +1,7 @@
 """Choose exact joint evidence storage from actual byte costs, without a setting.
 
-The dense GL kernels also fill bounded sample/site projections. Packing
-copies their bits. A repeated depth pair with different GL bits forces dense.
+The count-based model gives the same likelihood for every occurrence of
+a depth pair within a sample. The compact layout stores that triple once.
 """
 
 from __future__ import annotations
@@ -26,10 +26,6 @@ from .likelihoods import (
 
 # Storage policy only. GL + two int32 depths + bool mask cost 33 bytes/cell.
 ROW_METADATA_BYTES = 17
-# Sites per window of exact-value checking and code writing (memory bound only): about 3 MB of float64 GLs per
-# thread. Large windows amortize Python overhead under the GIL: on chr1 at 0.5x with 112 threads, 8,192 sites
-# took 3.7 s versus 1.0 s at 131,072.
-CHECK_SITES = 131_072
 _TAIL_BUF_CAP = 1024
 _PLAN_RETENTION_SAMPLES = 512
 _PLAN_RETENTION_TAIL = 4096
@@ -60,13 +56,6 @@ def storage_width(distinct, sites):
     return width if width and 32 * distinct + width * sites + ROW_METADATA_BYTES < 33 * sites else 0
 
 
-def _keys(counts):
-    """One unsigned row; mask via uint32 so negative int32 values never sign-extend into upper bits."""
-    hi = counts[:, 0].astype(np.uint32).astype(np.uint64)
-    lo = counts[:, 1].astype(np.uint32).astype(np.uint64)
-    return (hi << np.uint64(32)) | lo
-
-
 def _key_plan(keys):
     """First occurrence of each distinct packed pair in key order, plus inverse codes."""
     order = radix_order(keys)
@@ -76,98 +65,6 @@ def _key_plan(keys):
     inverse = np.empty(len(keys), dtype=np.int64)
     inverse[order] = np.cumsum(first) - 1
     return order[first], inverse
-
-
-def encode_likelihoods(counts, fill, *, statistics=None, dense_result=None, map_work=map):
-    """Losslessly encode dense projections supplied by fill(samples, out, columns).
-
-    Choose each sample before allocating final storage. Retain only cardinalities
-    and widths across samples, then rebuild one sample plan at a time while filling
-    final arrays. No N-sample plans or duplicate float64 tables survive allocation
-    (the caller bounds concurrent items in ``map_work``). The exact-value safety
-    check uses bounded site windows. Dense fallback reuses the dense output, after planning scratch dies.
-    """
-    n, sites = counts.shape[:2]
-    widths = np.zeros(n, np.uint8)
-    sizes = np.zeros(n, np.int64)
-    size = CHECK_SITES
-
-    def choose(sample):
-        """(distinct pairs, storage width or 0, whether a repeated pair had different GL bits)."""
-        first, inverse = _key_plan(_keys(counts[sample]))
-        distinct = len(first)
-        width = storage_width(distinct, sites)
-        if not width:
-            return distinct, 0, False
-        table = np.empty((1, distinct, 3), np.float64)
-        fill(slice(sample, sample + 1), table, first)
-        for left in range(0, sites, size):
-            right = min(sites, left + size)
-            truth = np.empty((1, right - left, 3), np.float64)
-            fill(slice(sample, sample + 1), truth, slice(left, right))
-            indices = inverse[left:right]
-            if not np.array_equal(table[0, indices].view(np.uint64), truth[0].view(np.uint64)):
-                return distinct, 0, True
-        return distinct, width, False
-
-    nonconstant = []
-    for sample, (distinct, width, mismatch) in enumerate(map_work(choose, range(n))):
-        sizes[sample] = distinct
-        widths[sample] = width
-        if mismatch:
-            nonconstant.append(sample)
-    # A mixed container's maps also describe dense rows. Do not keep a container
-    # whose overhead would outweigh its total saving, even if one row could code.
-    encoded = int(np.sum(np.where(widths, 32 * sizes + widths.astype(np.int64) * sites, 33 * sites)))
-    if widths.any() and encoded + 17 * n + 8 >= 33 * n * sites:
-        widths.fill(0)
-    if statistics is not None:
-        statistics.update(distinct_pairs=sizes.tolist(), index_bytes=widths.tolist(), nonconstant_fallback=nonconstant)
-    if not widths.any():
-        if dense_result is not None:
-            return dense_result()
-        out = np.empty((n, sites, 3), np.float64)
-        fill(slice(None), out, slice(None))
-        declare_immutable(out)
-        return out
-    rows = np.empty(n, np.int64)
-    offsets = np.zeros(n + 1, np.int64)
-    offsets[1:] = np.cumsum(np.where(widths, sizes, 0))
-    arrays = {
-        name: np.empty((int(np.count_nonzero(widths == width)), sites), dtype)
-        for width, name, dtype in ((1, "codes8", np.uint8), (2, "codes16", np.uint16), (4, "codes32", np.uint32))
-    }
-    arrays.update(
-        widths=widths,
-        rows=rows,
-        offsets=offsets,
-        pairs=np.empty((int(offsets[-1]), 2), np.int32),
-        values=np.empty((int(offsets[-1]), 3), np.float64),
-        dense=np.empty((int(np.count_nonzero(widths == 0)), sites, 3), np.float64),
-    )
-    next_row = {width: 0 for width in (0, 1, 2, 4)}
-    for sample in range(n):
-        width = int(widths[sample])
-        rows[sample] = next_row[width]
-        next_row[width] += 1
-
-    def write(sample):
-        """Fill one sample's rows of the final arrays (disjoint from every other sample's)."""
-        width, row = int(widths[sample]), int(rows[sample])
-        if width:
-            first, inverse = _key_plan(_keys(counts[sample]))
-            begin, end = offsets[sample : sample + 2]
-            arrays["pairs"][begin:end] = counts[sample, first]
-            fill(slice(sample, sample + 1), arrays["values"][begin:end].reshape(1, -1, 3), first)
-            target = arrays[{1: "codes8", 2: "codes16", 4: "codes32"}[width]][row]
-            target[:] = inverse
-        else:
-            fill(slice(sample, sample + 1), arrays["dense"][row : row + 1], slice(None))
-
-    list(map_work(write, range(n)))
-    for array in arrays.values():
-        declare_immutable(array)
-    return CodedLikelihoods(sites, **arrays)
 
 
 def _scan_one_sample(row_ro):
@@ -229,7 +126,7 @@ def build_likelihoods(counts, error, heterozygote, het_inverse, lookup_depth, *,
     if widths.any() and encoded + 17 * n + 8 >= 33 * n * sites:
         widths.fill(0)
     if statistics is not None:
-        statistics.update(distinct_pairs=sizes.tolist(), index_bytes=widths.tolist(), nonconstant_fallback=[])
+        statistics.update(distinct_pairs=sizes.tolist(), index_bytes=widths.tolist())
     if not widths.any():
         plans.clear()
         # Reuse the dense Numba output allocation at high depth; this path creates no second GL array.

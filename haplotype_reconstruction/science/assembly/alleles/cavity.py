@@ -45,7 +45,6 @@ __all__ = [
     "_cavity_block_rescue_lanes",
     "_cavity_block_rescue",
     "block_recombination_probability",
-    "cavity_workspace_bytes",
 ]
 
 # Numerical floor for zero-span blocks and exact Haldane recombination ceiling (1/2) for the
@@ -1146,14 +1145,190 @@ def _carrier_weights_lanes_py(weights, intervals_morgans, rate, background_mass,
     return slots
 
 
+# Samples whose zero-distance runs are collapsed at once (bytes of their collapsed log emissions; execution grain
+# only: the slab is never smaller than one sample per lane).
+_ZERO_RUN_SLAB_BYTES = 32 << 20
+
+
+def _zero_run_plan(intervals_morgans, rate, background_mass, s, bins):
+    """``(run starts int64[B'], intervals float64[B' - 1])`` of the chain whose bins joined by zero-distance edges
+    are merged into runs, or None when there is no such edge or the merged chain is not one the linear recurrences
+    cover (a prior or a positive edge below ``_MIN_EDGE_FLOOR``, a negative or non-finite distance)."""
+    if bins < 2 or s < 1:
+        return None
+    morgans = np.asarray(intervals_morgans, dtype=np.float64)[: bins - 1]
+    u = float(rate) * morgans
+    zero = u == 0.0
+    if not bool(zero.any()):
+        return None
+    if s == 1:
+        min_pos_pi = 1.0
+    else:
+        positive = [p for p in ((1.0 - float(background_mass)) / (s - 1), float(background_mass)) if p > 0.0]
+        if not positive:
+            return None
+        min_pos_pi = min(positive)
+    if min_pos_pi < _MIN_EDGE_FLOOR:
+        return None
+    rest = u[~zero]
+    if rest.size and not bool(np.all((rest > 0.0) & (-np.expm1(-rest) * min_pos_pi >= _MIN_EDGE_FLOOR))):
+        return None
+    starts = np.concatenate((np.zeros(1, dtype=np.int64), np.flatnonzero(~zero).astype(np.int64) + 1))
+    return starts, np.ascontiguousarray(morgans[~zero])
+
+
+@kernel(overloads="f64[4], i64[1]:ro, f64[4], i64", cache=True, parallel=True, nogil=True)
+def _collapse_zero_runs(log_em, run_starts, out, lanes):
+    """out[sample, r] = sum of the log emissions of run r's bins (bins [run_starts[r], run_starts[r + 1]))."""
+    n, bins, s, _ = log_em.shape
+    runs = run_starts.shape[0]
+    active = min(n, max(1, lanes))
+    for lane in prange(active):
+        for sample in range(lane, n, active):
+            for r in range(runs):
+                lo = run_starts[r]
+                hi = run_starts[r + 1] if r + 1 < runs else bins
+                for i in range(s):
+                    for j in range(s):
+                        out[sample, r, i, j] = log_em[sample, lo, i, j]
+                for b in range(lo + 1, hi):
+                    for i in range(s):
+                        for j in range(s):
+                            out[sample, r, i, j] += log_em[sample, b, i, j]
+
+
+@kernel(
+    overloads="f64[4], f64[4], i64[1]:ro, i8[2], b[1], f64, i8[2], i64",
+    cache=True, parallel=True, nogil=True,
+)
+def _expand_zero_runs(weights, run_cavity, run_starts, run_slots, is_log, background_mass, slots, lanes):
+    """Overwrite ``weights`` (log emissions) with each bin's cavity weights from its run's (``run_cavity``, the
+    cavity of the merged chain, which leaves out the whole run): a bin's cavity adds the log emissions of the run's
+    other bins, in the log domain, and is normalised. Every bin of a run has the run's posterior, hence its slot.
+    Samples flagged in ``is_log`` are left untouched for the caller."""
+    n, bins, s, _ = weights.shape
+    runs = run_starts.shape[0]
+    active = min(n, max(1, lanes))
+    for lane in prange(active):
+        finite_sum = np.empty((s, s), dtype=np.float64)
+        excluded = np.empty((s, s), dtype=np.int64)
+        base = np.empty((s, s), dtype=np.float64)
+        tmp = np.empty((s, s), dtype=np.float64)
+        for sample in range(lane, n, active):
+            if is_log[sample]:
+                continue
+            for r in range(runs):
+                lo = run_starts[r]
+                hi = run_starts[r + 1] if r + 1 < runs else bins
+                if hi - lo == 1:
+                    for i in range(s):
+                        for j in range(s):
+                            weights[sample, lo, i, j] = run_cavity[sample, r, i, j]
+                    slots[sample, lo] = run_slots[sample, r]
+                    continue
+                for i in range(s):
+                    for j in range(s):
+                        cv = run_cavity[sample, r, i, j]
+                        base[i, j] = math.log(cv) if cv > 0.0 else -np.inf
+                        finite_sum[i, j] = 0.0
+                        excluded[i, j] = 0
+                for b in range(lo, hi):
+                    for i in range(s):
+                        for j in range(s):
+                            v = weights[sample, b, i, j]
+                            if v == -np.inf:
+                                excluded[i, j] += 1
+                            else:
+                                finite_sum[i, j] += v
+                for b in range(lo, hi):
+                    top = -np.inf
+                    for i in range(s):
+                        for j in range(s):
+                            x = -np.inf
+                            if base[i, j] != -np.inf:
+                                v = weights[sample, b, i, j]
+                                if v == -np.inf:
+                                    if excluded[i, j] == 1:
+                                        x = base[i, j] + finite_sum[i, j]
+                                elif excluded[i, j] == 0:
+                                    x = base[i, j] + (finite_sum[i, j] - v)
+                            tmp[i, j] = x
+                            if x > top:
+                                top = x
+                    if math.isfinite(top):
+                        tot = 0.0
+                        for i in range(s):
+                            for j in range(s):
+                                ev = math.exp(tmp[i, j] - top)
+                                tmp[i, j] = ev
+                                tot += ev
+                        inv = 1.0 / tot
+                        for i in range(s):
+                            for j in range(s):
+                                weights[sample, b, i, j] = tmp[i, j] * inv
+                    else:
+                        # The log-space route's value for a bin without finite cavity mass (not reached after a
+                        # linear pass over the merged chain, which needs positive mass in every run).
+                        for i in range(s):
+                            pi_i = background_mass if i == s - 1 else (1.0 - background_mass) / max(1, s - 1)
+                            for j in range(s):
+                                pi_j = background_mass if j == s - 1 else (1.0 - background_mass) / max(1, s - 1)
+                                weights[sample, b, i, j] = 1.0 if s == 1 else pi_i * pi_j
+                    slots[sample, b] = run_slots[sample, r]
+
+
 def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out=None):
-    """Overwrite ``weights`` (log emissions on entry) with normalised cavity weights; return MAP background slots."""
+    """Overwrite ``weights`` (log emissions on entry) with normalised cavity weights; return MAP background slots.
+
+    Bins joined by zero-distance edges share one hidden state. Such runs are merged (their log emissions summed), the
+    merged chain goes through the same kernel, and each bin's cavity is rebuilt from its run's in the log domain
+    (``_expand_zero_runs``): the weights are those of the log-space recurrences over the unmerged chain, which a
+    zero-distance edge otherwise forces on every sample, at the cost of the linear ones. A sample that needs the
+    log-space route on the merged chain is redone on the unmerged chain, as is every chain ``_zero_run_plan``
+    declines."""
     write_is_log = is_log_out is not None
     log_buf = is_log_out if write_is_log else np.empty(0, dtype=np.bool_)
-    return _carrier_weights_kernel(
-        weights, ro_view(intervals_morgans), float(rate), float(background_mass), float(count_band),
-        int(lanes), log_buf, write_is_log,
-    )
+    n, bins, s, _ = weights.shape
+    iv_ro = ro_view(intervals_morgans)
+    plan = _zero_run_plan(intervals_morgans, rate, background_mass, s, bins) if n > 0 else None
+    if plan is None:
+        return _carrier_weights_kernel(
+            weights, iv_ro, float(rate), float(background_mass), float(count_band), int(lanes), log_buf, write_is_log,
+        )
+    run_starts, run_intervals = plan
+    run_starts = ro_view(run_starts)
+    run_intervals = ro_view(run_intervals)
+    runs = len(run_starts)
+    lanes = max(1, int(lanes))
+    slab = max(lanes, _ZERO_RUN_SLAB_BYTES // max(1, 8 * runs * s * s))
+    slots = np.empty((n, bins), dtype=np.int8)
+    unused = np.empty(0, dtype=np.bool_)
+    for s0 in range(0, n, slab):
+        s1 = min(n, s0 + slab)
+        block = weights[s0:s1]
+        merged = np.empty((s1 - s0, runs, s, s), dtype=np.float64)
+        _collapse_zero_runs(block, run_starts, merged, lanes)
+        flags = np.zeros(s1 - s0, dtype=np.bool_)
+        run_slots = _carrier_weights_kernel(
+            merged, run_intervals, float(rate), float(background_mass), float(count_band), lanes, flags, True,
+        )
+        _expand_zero_runs(block, merged, run_starts, run_slots, flags, float(background_mass), slots[s0:s1], lanes)
+        del merged
+        redo = np.flatnonzero(flags)
+        if len(redo):
+            # A failed sample needs its full unmerged grid. Reuse the slab budget even for very few runs.
+            retry_size = max(lanes, _ZERO_RUN_SLAB_BYTES // max(1, 8 * bins * s * s))
+            for lo in range(0, len(redo), retry_size):
+                rows = redo[lo : lo + retry_size]
+                again = np.ascontiguousarray(block[rows])
+                slots[s0 + rows] = _carrier_weights_kernel(
+                    again, iv_ro, float(rate), float(background_mass), float(count_band), lanes, unused, False,
+                )
+                block[rows] = again
+                del again
+        if write_is_log:
+            is_log_out[s0:s1] = flags
+    return slots
 
 
 _carrier_weights_lanes.kernel_declaration = _carrier_weights_kernel.kernel_declaration  # type: ignore[attr-defined]
@@ -1710,6 +1885,10 @@ def _build_active_block_classes(active_blocks, blk_sub_starts, blk_sub_stops, cl
     return active_idx, start_sub_to_active, end_sub_to_active, cls_offsets, mem_offsets, cls_members, n_active, max_span
 
 
+# Maximum reduction payload per simultaneous rescue chunk, with a floor of one sample.
+_RESCUE_REDUCTION_BYTES = 8 << 20
+
+
 @kernel(overloads="i64*6", cache=True, nogil=True)
 def _rescue_chunk_plan(n, n_sub, s, lanes, per_lane_pred, per_sample_buf):
     """Choose ``(lane_cap, chunk)`` bounding scratch to ``active * n_sub * S^2 * 8`` and reduction buffers to 8 MiB."""
@@ -1719,9 +1898,9 @@ def _rescue_chunk_plan(n, n_sub, s, lanes, per_lane_pred, per_sample_buf):
     scratch_budget = 8 * active * n_sub * s * s
     per_lane_total = per_lane_pred + per_sample_buf
     lane_cap = max(1, min(active, scratch_budget // per_lane_total if per_lane_total > 0 else active))
-    buf_cap = min(8 << 20, scratch_budget - lane_cap * per_lane_pred)
+    buf_cap = min(_RESCUE_REDUCTION_BYTES, scratch_budget - lane_cap * per_lane_pred)
     target_chunk = n if per_sample_buf <= 0 else (1 if buf_cap <= 0 else max(1, min(64, buf_cap // per_sample_buf)))
-    chunk = lane_cap if (target_chunk < lane_cap and lane_cap * per_sample_buf <= (8 << 20)) else target_chunk
+    chunk = lane_cap if (target_chunk < lane_cap and lane_cap * per_sample_buf <= _RESCUE_REDUCTION_BYTES) else target_chunk
     chunk = min(n, chunk)
     return min(lane_cap, chunk), chunk
 
@@ -2239,31 +2418,3 @@ def _cavity_block_rescue(
         log_em, em_full, em_unc, em_self_c2, sub_recomb, intervals_morgans, rate, background_mass,
         blk_sub_starts, blk_sub_stops, active_blocks, class_id, lanes, unmasked_sub, em_c2_c2,
     )
-
-
-def cavity_workspace_bytes(samples: int, sites: int, blocks: int, founders: int, threads: int = 1) -> int:
-    """Pinned legacy upper-bound workspace estimate for the cavity-zipper HMM (in bytes).
-
-    Accounts for GL + cohort-law + mask slices, two ``(N, B_sub, S, S)`` 4D grids (``em_full`` and ``cav``),
-    ``em_unc`` + ``em_self_c2`` (``s + 1``), one ``(B_sub, S, S)`` buffer per active thread, and refit outputs.
-
-    Note (AUDIT-02:155): the exact formula below is pinned by
-    ``test_b171_cavity_workspace_bytes_includes_cohort_law_and_b_sub`` and
-    ``test_b172_cavity_workspace_bytes_preserved`` and is intentionally preserved verbatim for compatibility.
-    Relative to the legacy unchunked peak it omits ``em_c2_c2`` (``s + 1`` vs ``s + 2``), the second per-lane
-    scratch buffer (``predicted`` + ``e_all`` in ``_carrier_weights_lanes``, ``1x`` vs ``2x``), and concurrent
-    ``site_posterior`` scratch (``~21 MB/thread``, ``~1.6 GB`` at ``T=76, N=2500, K=30`` after v4.47.0
-    factorization; ``~13.3 GB`` combined unchunked gap prior to v4.47.0). In v4.47.0 both ``gap_refit``
-    (``I47-12b``) and ``context_refit`` (``I47-13f``) stream 4D cavity grids in sample chunks bounded by
-    ``256 MiB``, cutting actual 4D grid RAM from ``153.8 GB`` / ``76.9 GB`` to ``<= 256 MiB`` and
-    ``_carrier_weights_lanes`` peak scratch at ``B_sub=4000, K=30, T=76`` from ``4.67 GB`` to ``~234.6 MiB``
-    (``include_em_full=True``, ``c_s=4``) or ``~469.2 MiB`` (``include_em_full=False``, ``c_s=8``).
-    """
-    s = int(founders) + 1
-    active = min(int(samples), max(1, int(threads)))
-    slices = int(samples) * int(sites) * (3 * 8 + 2 * 8 + 1)
-    grids = 2 * 8 * int(samples) * int(blocks) * s * s
-    code2 = 8 * int(samples) * int(blocks) * (s + 1)
-    scratch = 8 * int(blocks) * s * s * active
-    outputs = 3 * 8 * int(founders) * int(sites)
-    return slices + grids + code2 + scratch + outputs

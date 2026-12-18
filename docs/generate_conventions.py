@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import re
 import sys
 from pathlib import Path
 
@@ -18,6 +19,28 @@ TARGET = ROOT / "docs/reference/conventions.md"
 
 def cell(value: str) -> str:
     return " ".join(value.split()).replace("|", "&#124;")
+
+
+_STREAM_NAME = re.compile(r"simulation\.[a-z_.]+")
+
+
+def keyed_streams() -> list[str]:
+    """Names of the simulation streams built by ``simulation.haplotypes.keyed_stream``.
+
+    They are the stream-name string constants of the simulation modules that ``core.random.STREAMS`` does not list.
+    """
+    core: set[str] = set()
+    for node in ast.parse((PACKAGE / "core/random.py").read_text()).body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            target = node.target if isinstance(node, ast.AnnAssign) else node.targets[0]
+            if isinstance(target, ast.Name) and target.id == "STREAMS":
+                core = set(ast.literal_eval(node.value))
+    names: set[str] = set()
+    for path in sorted((PACKAGE / "simulation").glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and _STREAM_NAME.fullmatch(node.value):
+                names.add(node.value)
+    return sorted(names - core)
 
 
 def render() -> str:
@@ -91,6 +114,19 @@ def render() -> str:
             if isinstance(target, ast.Name) and target.id == "STREAMS":
                 for name in ast.literal_eval(node.value):
                     lines.append(f"| `{name}` |")
+    lines += [
+        "",
+        (
+            "The streams above are built from explicit seeds and indices, and their names are not hashed into a "
+            "seed. The simulation streams below are built by `keyed_stream`: the stream name and its semantic key "
+            "are hashed together (SHA-256 of their JSON list) into the entropy words that follow the realised seed, "
+            "so renaming one of them changes its draws."
+        ),
+        "",
+        "| Keyed stream |",
+        "|---|",
+        *(f"| `{name}` |" for name in keyed_streams()),
+    ]
     lines += [
         "",
         (

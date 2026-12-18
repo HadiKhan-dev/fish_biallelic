@@ -6,7 +6,7 @@ Selection refits local copying panels with a regularised dictionary objective, t
 
 The sections below identify semantic units, not separately configurable pipeline steps. [Outputs](../user/outputs.md), [record contracts](../reference/records.md) and [costs](../developer/costs.md) describe their public boundaries.
 
-The candidate bank, path search and tie consensus use the contig allele coding defined by discovery. Allele calls and ALT probabilities return in the input coding. The memo uses the search coding across rounds.
+The candidate bank, path search and tie consensus use one allele coding per contig (the first distinct input nucleotide pair in alphabetical order, the evidence stage's `search_alleles_reversed`); discovery itself codes each site of a block by its cohort-major allele ([di01](discovery.md#di01)). Allele calls and ALT probabilities return in the input coding. The memo uses the search coding across rounds.
 
 
 <a id="ls01"></a>
@@ -36,7 +36,7 @@ Cost and scope: O(N L K^2); O(K S). These terms describe the unit’s work/stora
 <a id="ls03"></a>
 ## ls03 Regularised objective J (dictionary code, K prior, frequency prior)
 
-Add the description code, founder-count prior and frequency prior to the likelihood. Without context the description is the code of the panel's rows as an unordered set of haplotypes drawn from the cohort: each row's alleles under the block's cohort ALT frequencies, minus log K! ([the unexplained copy](observation.md#ux01): a founder row and an unexplained sample copy read one law). An allele the data do not determine is priced at the cohort's more frequent allele: the prior's log odds enter the one-bit gains, so the fit moves an undetermined allele there. The frequency term is the log density of a Dirichlet(1 + 1/K) prior on the copy frequencies, whose MAP is the frequency step's one extra count spread uniformly. Without context the objective is the marginal-likelihood criterion of discovery's panel score ([di10](discovery.md#di10)) at the MAP frequencies. Different counts or claimable context rows must be compared with the full selection objective. A likelihood gain alone is insufficient.
+Add the description code, founder-count prior and frequency prior to the likelihood. Without context the description is the code of the panel's rows as an unordered set of haplotypes drawn from the cohort: each row's alleles under the block's cohort ALT frequencies, minus log K! ([the unexplained copy](observation.md#ux01): a founder row and an unexplained sample copy read one law). An allele the data do not determine is priced at the cohort's more frequent allele: the prior's log odds enter the one-bit gains, so the fit moves an undetermined allele there. The frequency term is the log density of a Dirichlet(1 + 1/K) prior on the copy frequencies, whose MAP is the frequency step's one extra count spread uniformly. Without context the objective is discovery's panel score ([di10](discovery.md#di10)) plus this frequency term, the mean over the K rows of log(K f) at the MAP frequencies f. The term is zero when every row has frequency 1/K and negative otherwise: -0.33 nats for K = 4 and frequencies (0.55, 0.25, 0.15, 0.05). Discovery's score has no such term, so the two scores are not one criterion, and two panels within a fraction of a nat can be ordered differently by them. They also reach the price of an allele without an observed carrier by different routes: discovery prices it at the cohort's more frequent allele whatever value its fit left there, while this objective prices the allele the panel holds, which the fit has moved to the more frequent one. Different counts or claimable context rows must be compared with the full selection objective. A likelihood gain alone is insufficient.
 
 Implementation: [science/selection/objective.py](../../haplotype_reconstruction/science/selection/objective.py).
 
@@ -233,7 +233,7 @@ Cost and scope: Fixed-count discovery fits and one forward pass per admitted sou
 <a id="ls19"></a>
 ## ls19 Bank neighbourhood search by the marginal likelihood and the add-row bank
 
-Fit the completed bank as an initial source, select its best admitted entries by their marginal likelihood (the score discovery's search and the path objective read; no BIC), then visit deletion, addition and replacement neighbours in the declared order. Reselect after each round. Stop at insufficient improvement or the count-dependent round/score budget, retaining explicit budget diagnostics.
+Fit the completed bank as an initial source, select its best admitted entries by discovery's panel score ([di10](discovery.md#di10), the marginal likelihood discovery's search reads; no BIC), then visit deletion, addition and replacement neighbours in the declared order. Reselect after each round. Stop at insufficient improvement or the count-dependent round/score budget, retaining explicit budget diagnostics. The path search that follows ranks panels by the selection objective of [ls03](#ls03), which adds its frequency term to this score.
 
 A neighbour round proposes every drop, every add of a bank row and every single-row replacement, so its size grows with the bank, which grows at low depth. A round with more than `RACE_MIN_STARTS` (24) novel starts races them: each is fitted for `RACE_PROBE_ITERATIONS` (3) fixed-K iterations, and only the `RACE_KEEP` (16) starts whose short fits reach the best marginal-likelihood selection score (ties at the cut kept whole) are fitted to convergence. The short fits share the workspace's cached transitions with the full fits that follow. This is a stated approximation: a start whose short fit ranks low is not fitted further.
 
@@ -260,6 +260,14 @@ Cost and scope: O(K). These terms describe the unit’s work/storage dimensions;
 ## ls21 Release rule (one-bit probability, favourable carriers, support) and release reuse
 
 Compute exact per-founder/site evidence from the copying posterior. Count favourable observed carriers with the strict gain rule, then apply inclusive probability/support thresholds. Invoke context rescue only afterwards. Reuse an incumbent release only when panel/frequencies and the absence of current/prior context rescue satisfy the complete predicate.
+
+Three quantities describe the confidence in a founder allele, and they are not interchangeable.
+
+- The release probability is the posterior of the panel's allele against its one-bit flip given the reads alone: the logistic function of minus the flip's exact data gain, without the founder prior. The rule above applies `min_call_probability` and the supporter rule to this quantity. The released calls are what is published and what the stages after assembly read.
+- The stored posterior (the panel's `alt_probability`) comes from the fit's final expectation step. Its flip gain adds the founder prior's log odds at the site ([ls03](#ls03)), so where the cohort's ALT allele is rare an ALT allele has a lower stored posterior than release probability. For an allele private to one of K founders, at cohort frequency 1/(2K), the prior log odds are -log(2K - 1): -3.1 nats at K = 12 and -4.1 nats at K = 30. A flip with a data gain of -3.95 nats and a prior change of +2.93 nats has release probability 0.98 and stored posterior 0.73.
+- Assembly's reading ([prepared panels](assembly.md#prepared-panels)) is the stored posterior after its calibration against held-out carriers and failed sites ([di30](discovery.md#di30)), read at `min_call_probability` with no supporter rule.
+
+Neither set of calls contains the other. An allele can be released and still be unknown to assembly: in the example the release probability is above the default level of 0.85 and the stored posterior, 0.73 before calibration, is below it. Assembly can also read an allele that the release withheld for lack of supporters or of release probability.
 
 Implementation: [science/selection/release.py](../../haplotype_reconstruction/science/selection/release.py).
 

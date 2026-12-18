@@ -56,7 +56,7 @@ Ties (fits are in canonical founder order, so founder indices are content ranks)
 is the content-smallest member (deleted founder's path, or sorted tuple of deleted paths for
 batch probes) of the best tie class of endpoint F, using tie_rules.quantum("refine_F", F).
 Evaluate the other members with the same symmetric null and bootstrap stream, retaining their
-endpoint and shadow families. The best-F keep and restore compare F with max(TOL, quantum).
+endpoint and shadow families. The best-F keep compares F with max(TOL, quantum); nothing is restored from it.
 Refinement never increases K: fixed-K fits preserve K and count rounds only delete rows.
 Each count round scores O(K) unrefitted deletions and fits O(1) screened candidates
 (O(N L K^3) per round, since fixed-K fitting is O(N L K^3) with factored dominance caching;
@@ -70,8 +70,10 @@ only when it proves the decision and its non-ambiguity for every candidate (a de
 bootstrap band through count_criterion.deletion_bound_excludes' replicate-wise bound). The count rule
 reads the informative samples only (workspace.count_samples, the count tests' S): every
 other sample's F_s is exactly 0 for every panel. The decisions choose K; the panel kept at that
-K is the best-F converged fit computed at K during the pass (with the restored panel's adjacent-K
-deletion comparison reported, and the call flagged ambiguous when it fails its own deletion test).
+K is the end of the adopted deletions. The best-F converged fit computed at K during the pass is
+only a candidate of the terminal comparison (_terminal_candidates), which reads the returned
+panel's own F tie class (_terminal_family): a same-K fit above that class is not adopted, no
+panel is restored.
 The chosen K is the working set of the next join; deletion stops at K = 2.
 
 Incoming roots (count_pass): a whole-span family of the join gives alternative starting panels of equal join
@@ -81,9 +83,9 @@ adopted (the corresponding founder at each round, _corresponding_founder), re-co
 ends at its own panel of the nominal pass's final count (_replayed_root). Its terminal enters the
 ordinary terminal comparison, so a tie between roots that survives the pass is still released as a
 family. A root whose panels meet the nominal root's is the nominal history from there on. A root of
-another count, a root without an unambiguous founder correspondence, a root one of whose fits ends in
-tied endpoints (those are alternatives only a complete pass continues), and every root when the nominal
-pass restored a best-F panel run their own complete pass.
+another count, a root without an unambiguous founder correspondence, and a root one of whose fits ends in
+tied endpoints (those are alternatives only a complete pass continues) run their own complete pass, as
+does every root when the nominal pass's returned panel is not the end of its adopted deletions.
 """
 
 from __future__ import annotations
@@ -110,6 +112,7 @@ from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.core.kernels import kernel, ro_view
 
+from ..pairs import founder_maxima, transition
 from .. import orders as tie_rules
 from ..count_rule import criterion as count_criterion
 from ..count_rule import geometry as count_geometry
@@ -141,12 +144,10 @@ from .objective import (
     centred,
     forward_sites,
     forward_sites_direct,
-    founder_maxima,
     pair_code7,
     pair_dosages,
     row_max,
     selected_alleles,
-    transition,
     unordered_pairs,
 )
 from .overloads import overloads_for
@@ -161,7 +162,7 @@ from .parameters import (
     incoming_panel_cap,
 )
 from .reductions import panel_objective
-from .window import _ro_win, capacity, cover, locate, samples_of, site_cost, site_logs
+from .window import _ro_win, capacity, cover, held, held_site, locate, samples_of, site_cost, site_logs
 from .work_limit import WindowWorkLimit
 from .workspace import sample_ranges, sample_threads
 
@@ -210,9 +211,10 @@ def _emit_scan_mapped(row, Rn, ec, flat_dos, row_off, col_map):
         q += K - a
 
 
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
-def _forward_sites_mapped(row, flat_dos, dos_base, full_states, col_map, win, s, j0, j1, R, e):
-    """forward_sites() reading from a flat ``O(R_b^2 * L_b)`` block dosage buffer via ``col_map``."""
+@kernel(overloads=(), cache=True, nogil=True)
+def _forward_sites_mapped_reference(row, flat_dos, dos_base, full_states, col_map, win, s, j0, j1, R, e):
+    """_forward_sites_mapped() through the per-site accessors: the route of a stretch the window does not hold,
+    and the reference of the direct route."""
     K = len(R)
     Rn = np.empty(K)
     ec = np.empty(7)
@@ -231,6 +233,34 @@ def _forward_sites_mapped(row, flat_dos, dos_base, full_states, col_map, win, s,
         for x in range(K):
             R[x] = Rn[x]
         scanned = True
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _forward_sites_mapped(row, flat_dos, dos_base, full_states, col_map, win, s, j0, j1, R, e):
+    """forward_sites() reading from a flat ``O(R_b^2 * L_b)`` block dosage buffer via ``col_map``. A stretch the
+    window holds (window.held) is read column by column; the values and their order are
+    _forward_sites_mapped_reference()'s."""
+    k, step, r = held(win, s, j0, j1)
+    if step == 0:
+        _forward_sites_mapped_reference(row, flat_dos, dos_base, full_states, col_map, win, s, j0, j1, R, e)
+    else:
+        K = len(R)
+        Rn = np.empty(K)
+        ec = np.empty(7)
+        costs = win[7]
+        scanned = False
+        for j in range(j0, j1):
+            if held_site(win, r, k, ec):
+                c = costs[r, k]
+                row_off = dos_base + (j - j0) * full_states
+                if c < np.inf:
+                    _fused_step_mapped(row, c, R, Rn, ec, flat_dos, row_off, col_map, scanned)
+                else:
+                    _emit_scan_mapped(row, Rn, ec, flat_dos, row_off, col_map)
+                for x in range(K):
+                    R[x] = Rn[x]
+                scanned = True
+            k += step
 
 
 @kernel(overloads=(), cache=True, nogil=True)
@@ -737,8 +767,9 @@ def _dual_boundary_savings(row_off, f1, f_hom, b1, b_hom, c_cross, target, n_ite
 
 
 @kernel(overloads=(), cache=True, parallel=True, nogil=True)
-def _pair_replicates_upper(weights, m_a, m_b, f1_a, fh_a, b1_b, bh_b, cs, tau, target):
-    """Exact replicate-wise upper bound on [b, b+2) for all bootstrap weight rows `weights[r, s] >= 0`."""
+def _pair_replicates_upper_reference(weights, m_a, m_b, f1_a, fh_a, b1_b, bh_b, cs, tau, target):
+    """_pair_replicates_upper() with one scalar sum per (replicate, edge) over the samples, read from a
+    sample-major excess table with a stride of one table row per term: the reference of the chunked kernel."""
     replicates, samples = weights.shape
     ra = f1_a.shape[0]
     rb = b1_b.shape[0]
@@ -794,6 +825,108 @@ def _pair_replicates_upper(weights, m_a, m_b, f1_a, fh_a, b1_b, bh_b, cs, tau, t
             if top_val[k_i] > 0.0:
                 b_tot += top_val[k_i]
         out[r] = b_tot
+    return out
+
+
+# The replicate sums of one adjacent block pair read an excess table of S x E doubles (E = R_b R_{b+1} edges: 900 at
+# 30 rows a block, 3,600 at 60) once per bootstrap replicate. The table is laid out in chunks of whole edges of
+# PAIR_EDGE_BYTES each (S x chunk doubles, a block that stays in a core's second-level cache), and a thread takes
+# PAIR_REPLICATE_GROUP replicates through one chunk before the next, so a chunk is brought in once per group, not
+# once per replicate. Both set time only: every edge's sum adds the same products in the same sample order
+# whatever the chunking. The padding of the last chunk adds less than PAIR_EDGE_BYTES to the table.
+PAIR_EDGE_BYTES = 256 << 10
+PAIR_REPLICATE_GROUP = 32
+
+
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _pair_replicates_upper(weights, m_a, m_b, f1_a, fh_a, b1_b, bh_b, cs, tau, target):
+    """Exact replicate-wise upper bound on [b, b+2) for all bootstrap weight rows `weights[r, s] >= 0`.
+
+    excess[chunk, s, i] holds edge chunk * width + i of sample s. For one replicate and one chunk the samples are
+    the outer loop (zero weights skipped) and the chunk's edges the inner one, each edge with its own accumulator:
+    both arrays are read with unit stride and the inner loop is a vector update. An edge's sum is still
+    w[r, s] * excess[s, e] added in sample order, the value of _pair_replicates_upper_reference(), and edges enter
+    the top-`target` list in edge order as there."""
+    replicates, samples = weights.shape
+    ra = f1_a.shape[0]
+    rb = b1_b.shape[0]
+    n_edges = ra * rb
+    k_top = target if target < n_edges else n_edges
+    chunk = PAIR_EDGE_BYTES // (8 * max(1, samples))
+    if chunk > n_edges:
+        chunk = n_edges
+    if chunk < 1:
+        chunk = 1
+    n_chunks = (n_edges + chunk - 1) // chunk
+    base_s = np.empty(samples, np.float64)
+    excess = np.empty((max(1, n_chunks), samples, chunk), np.float64)
+    for s in range(samples):
+        c_val = cs[s]
+        c2 = 2.0 * c_val
+        t_s = tau[s]
+        t2 = 2.0 * t_s
+        base_s[s] = m_a[s] + m_b[s] - c2 + t2
+        c_i = 0
+        off = 0
+        for u in range(ra):
+            do = f1_a[u, s]
+            dho = fh_a[u, s]
+            for v in range(rb):
+                wv = 0.5 * (do + b1_b[v, s]) + c_val
+                if wv < 0.0:
+                    wv = 0.0
+                hv = dho + bh_b[v, s] + c2
+                if hv < 0.0:
+                    hv = 0.0
+                ex1 = wv - t_s
+                ex2 = hv - t2
+                ex = ex1 if ex1 > ex2 else ex2
+                excess[c_i, s, off] = ex if ex > 0.0 else 0.0
+                off += 1
+                if off == chunk:
+                    off = 0
+                    c_i += 1
+    out = np.empty(replicates, np.float64)
+    groups = (replicates + PAIR_REPLICATE_GROUP - 1) // PAIR_REPLICATE_GROUP
+    for g in prange(groups):
+        r0 = g * PAIR_REPLICATE_GROUP
+        r1 = min(replicates, r0 + PAIR_REPLICATE_GROUP)
+        acc = np.empty(chunk, np.float64)
+        top = np.empty((r1 - r0, max(1, k_top)), np.float64)
+        for ri in range(r1 - r0):
+            for k_i in range(k_top):
+                top[ri, k_i] = -1.0
+        for ch in range(n_chunks):
+            width = min(chunk, n_edges - ch * chunk)
+            block = excess[ch]
+            for r in range(r0, r1):
+                for i in range(width):
+                    acc[i] = 0.0
+                for s in range(samples):
+                    w_rs = weights[r, s]
+                    if w_rs != 0.0:
+                        for i in range(width):
+                            acc[i] += w_rs * block[s, i]
+                if k_top > 0:
+                    top_val = top[r - r0]
+                    for i in range(width):
+                        ev = acc[i]
+                        if ev > top_val[k_top - 1]:
+                            pos = k_top - 1
+                            while pos > 0 and ev > top_val[pos - 1]:
+                                top_val[pos] = top_val[pos - 1]
+                                pos -= 1
+                            top_val[pos] = ev
+        for r in range(r0, r1):
+            b_tot = 0.0
+            for s in range(samples):
+                w_rs = weights[r, s]
+                if w_rs != 0.0:
+                    b_tot += w_rs * base_s[s]
+            for k_i in range(k_top):
+                if top[r - r0, k_i] > 0.0:
+                    b_tot += top[r - r0, k_i]
+            out[r] = b_tot
     return out
 
 
@@ -3917,7 +4050,6 @@ def _count_pass_point(
         final_fit=final.summary.label,
         weak_junctions=final.weak_junctions,
         ambiguous=any(d.ambiguous for d in decisions),
-        best_f_replacement=None,
         live_alternatives=live,
         unresolved_alternatives=unresolved,
         continuation_families=tuple(ancestry),
@@ -4135,8 +4267,8 @@ def count_pass(
 
     def nominal_history(team):
         initial = run(engine, start, seed_key, nominal_path, team=team)
-        # The returned panel must be the end of the adopted deletions: a restored best-F panel has no such path.
-        replayable = initial.best_f_replacement is None and np.array_equal(initial.rows, nominal_path.end)
+        # The returned panel must be the end of the adopted deletions.
+        replayable = np.array_equal(initial.rows, nominal_path.end)
         nominal_path.companions = []
         for stepped in advanced.values():
             if replayable:

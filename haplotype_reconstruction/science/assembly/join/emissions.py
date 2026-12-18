@@ -645,7 +645,7 @@ def base_switch_penalties(
 ) -> np.ndarray:
     """Per-edge copying-model switch penalties float64[total_bins] (nats; entry 0 is 0.0).
 
-    Entry ``t`` (``1 <= t < total_bins``) prices a state change across edge ``(t - 1) -> t`` at
+    Entry ``t`` (``1 <= t < total_bins``) prices one homologue's change of path across edge ``(t - 1) -> t`` at
     ``path_strength(corrected) * switch_cost(reset_probability(d_t, reset_rate), K)`` (default
     ``reset_rate = COPYING_RATE``), where ``d_t = max(0.0, bin_morgans[t] - bin_morgans[t - 1])``
     (floored via ``RESET_PROBABILITY_FLOOR`` in :func:`science.shared.copying.reset_probability`)

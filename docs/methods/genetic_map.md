@@ -7,7 +7,7 @@ The sections below identify semantic units, not separately configurable pipeline
 <a id="ec27"></a>
 ## ec27 Genetic map: piecewise-linear cumulative map, fallback rate, files, identity, Haldane fraction
 
-Validate strictly increasing map positions and nondecreasing cumulative cM without sorting or repair. Interpolate cumulative Morgans between knots and extend both tails continuously at the fallback rate; use direct interval distance when map-free. The common Haldane function uses expm1 to evaluate the small-distance recombination fraction without cancellation.
+Validate strictly increasing map positions and nondecreasing cumulative cM without sorting or repair. Interpolate cumulative Morgans between knots and extend both tails continuously at the fallback rate; use direct interval distance when map-free. A map whose cumulative cM is the same at every knot of a contig is valid and is not replaced by the fallback rate: every interval inside the knots has zero genetic length, and the fallback rate acts only beyond the first and the last knot. A four-column file with 0 in every cM row, a common placeholder, is one example. The loader warns on contigs with two or more knots all at the same cM and keeps the supplied map. The common Haldane function uses expm1 to evaluate the small-distance recombination fraction without cancellation.
 
 
 Implementation: [contracts/genetic_map.py](../../haplotype_reconstruction/contracts/genetic_map.py), [stages/inputs/genetic_map.py](../../haplotype_reconstruction/stages/inputs/genetic_map.py), [stages/configure.py](../../haplotype_reconstruction/stages/configure.py).
@@ -63,8 +63,7 @@ Every stage that prices a change reads this model.
     (`length_reference_morgans = 0.015` M, `length_reference_sites = 2000` sites: dense WGS and zero-recombination
     coldspots remain governed purely by `L_M / length_reference_morgans`, while sparse arrays with fewer than `2000`
     sites are protected against Morgan penalty inflation; exploratory painting uses half the unmultiplied per-edge
-    penalty). The join charges one penalty per change of a sample's unordered pair between bins, whether one homologue
-    changes or both.
+    penalty). The join charges it for each homologue that changes between bins, as founder refinement does.
   - *The refinement surrogate* ([rc03](refinement.md#rc03), [rs05](refinement.md#rs05)) keeps prepared blocks within
     $0.25$ cM as one surrogate bin (splitting wider blocks symmetrically into up to 4 sub-bins) and uses one scalar
     Potts penalty per component: assembly's path strength times `c(rho, K)` at the median Morgan gap between adjacent
@@ -73,9 +72,10 @@ Every stage that prices a change reads this model.
 - **Proposal horizon of the join.** Transitions may skip components while the expected resets inside them, r times
   their mean span in Morgans, stay within the tolerance.
 
-In the join and the refinement surrogate, charging one penalty for an unordered-pair state change is an approximation
-of the per-homologue model (and the surrogate's scalar Potts penalty stands for every edge of the component to rank
-proposals, before exact site-level scoring). The factor 4 is an empirical constant: with c alone on uncorrected
+In the refinement surrogate, charging one penalty for an unordered-pair state change is an approximation of the
+per-homologue model, and its scalar Potts penalty stands for every edge of the component; it ranks proposals only,
+before exact site-level scoring. The join's move bounds use the same one-penalty form as an upper bound on its
+per-homologue score. The factor 4 is an empirical constant: with c alone on uncorrected
 evidence the join failed on truth (one catastrophic relink); 2, 4 and 8 times c could not be ranked on designs of six
 to eight founder haplotypes, where single chromosome-scale junctions decide the totals; discovery and the surrogate
 were compared at 1 and 4 times c.

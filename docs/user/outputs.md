@@ -14,7 +14,10 @@ semantics and encodings that those tables cannot express.
 ## Coordinates, ordering and text
 
 Positions are 1-based input SNP coordinates. Painting intervals labelled
-`start, end` are half-open `[start, end)`. Recombination call intervals use
+`start, end` (`painting/sample_segments.csv`) are half-open `[start, end)`. The
+inherited segments of `quality/segments.csv` are closed `[start, end]`: both
+columns are positions of event cells, the first and the last of the segment.
+Recombination call intervals use
 `(left, right]`; reported uncertainty intervals have the additional meaning below.
 A founder **row** is a panel haplotype; a VCF **row** is a genomic site.
 
@@ -128,7 +131,13 @@ slot assignment and parental origin are different claims. Parent slots carry no
 sex labels.
 
 Header order is file format, htslib PASS, source, writer release, contig, GT, PS, then full-length
-FILTER/site-set/omission lines, the simulation note when appropriate, and columns.
+FILTER/site-set/omission lines, the simulation note when appropriate, one `##contamination` line for
+each library whose likelihoods the run corrected for contamination, and columns.
+A contamination line reads `##contamination=<ID=SAMPLE,Tier=...,Alpha=...,Donor=...,AlphaLowerBound=...>`.
+`Tier` is `corrected` or `interpret_with_care`. `Alpha` is the share of foreign reads the correction
+used, the `correction_alpha` column of `quality/contamination.csv`. `Donor` is the sequenced library
+named as the source, or `.` when none is named. `AlphaLowerBound` is 0 or 1 as in that table. A run
+that corrected no library writes no such line, so a file without them holds no corrected sample.
 Observed [full sample](../examples/full.samples.header.vcf.txt) and
 [kept sample](../examples/kept.samples.header.vcf.txt) headers are captured from real
 produced files. Full and kept files each have one VCFv4.2 declaration and an
@@ -144,6 +153,10 @@ when its **last written position** is below 2^29; otherwise it gets a CSI index
 Data and index are created before placement; obsolete index types are removed.
 
 ## D3: export manifest
+
+A run removes `export/manifest.json` before it replaces any exported file and writes it
+again once every chromosome is current. If it is missing, the export is incomplete: run the
+same command again to finish it.
 
 `export/manifest.json` has schema `released-allele-export-v4`. Its ordered top-level
 keys are `schema`, `release` (the package release that wrote the export),
@@ -268,12 +281,25 @@ background or unanchored; abstention) and sum to 1. The shares are relative to t
 founders that assembly could not separate count as one row.
 
 Switch ratios use the median over samples painted in at least one component,
-without generation groups; a nonpositive median gives an empty ratio. Model
-`error_run_bins_keeping_label` is reciprocal error-exit probability, empty at zero.
+without generation groups; a nonpositive median gives an empty ratio.
+In `painting/painting_model.csv`, `reset_rate_per_morgan` is the estimated rate r at
+which a track redraws its label, per Morgan. A redraw can return the same label, so a
+track on a label with destination probability p changes label at the lower rate
+r (1 - p) per Morgan; with six equally likely labels that is 5/6 of r. The reset rate
+is not a crossover rate. `error_share` is the share of anchored track length inside
+panel-error runs, and `error_run_mean_bp` is the mean length in bp of a run that keeps
+its label, 1 / ((1 - `error_share`) x the chain's rate per bp); it is empty when the
+component has no error state. For example a share of 0.01 and a rate of 0.0001 per bp
+give 1 / (0.99 x 0.0001) = 10,101 bp. `emission_divisor` and `path_divisor` are the
+confidence and path divisors per full reference window: the first sets the strength of
+the release posteriors, the second the strength at which the labels were decoded.
+`continuity_budget_reached` is true when label continuity stopped at its check budget
+in some iteration, so lower-ranked candidates were not checked.
 Assembly-search rows describe each recorded final-assembly join search: its event
 records in order, then one closing record. Every row starts with `level`,
 `first_variant_1based`, `last_variant_1based` (the joined batch's level and its first
-and last variant, 1-based). Columns are the first-seen union of the records' fields,
+and last variant, 1-based) and `assembly_search_row` (the row's zero-based ordinal
+within the contig, the key of the [collection tables](#collection-tables)). Columns are the first-seen union of the records' fields,
 so a field absent from a record is blank. An event record has a `stage` field naming
 its kind (`beam_covering_proposals`, `linker_em`, `join_replay`, `parent_shadow_join`,
 `count_death`, `count_birth`, `count_seed`, `count_revisit`, `count_backstop`,
@@ -288,7 +314,11 @@ count step's tallies), `count_exact_scores`, `count_exact_sample_scores`,
 `pool_sizes` (original, final, largest), `certified`, `backstop_reached`,
 `pool_backstop`, `tie_events`, `work_counters`. `sweeps` counts
 tier-1 sweeps plus accepted tier-2 moves; `certified` means that no move improves
-the panel and the count rule is quiescent at every rung; `backstop_reached` and
+the panel and the count rule is quiescent at every rung. Births that duplicate a
+selected founder are tried only at steps with a confirmed trap: in `count`,
+`trap_indicators` is the most paths without sequence of their own that one step
+nominated on a score bound, and `traps_confirmed` counts the steps where one of
+them passed on its exact score. `backstop_reached` and
 `pool_backstop` mean that the search stopped at a backstop and is not certified.
 The search and count rules are described from [AJ14](../methods/assembly.md#aj14)
 to [AJ25](../methods/assembly.md#aj25). List and dictionary values are JSON. Work counters are diagnostics; measured whole-join
@@ -360,7 +390,7 @@ are grouped by table and column, then parent-row input order.
 | `candidate_sets` | `parent1_candidates`, `parent2_candidates` | Sample name |
 | `candidate_sets` | `configuration_candidates` | List of zero, one or two parent names |
 
-To reconstruct tuple text for a candidate or exclusion cell, form a tuple of
+To reconstruct tuple text for a candidate cell, form a tuple of
 decoded items and use Python `repr`; configuration items become inner tuples.
 Brace-set cells join decoded names with commas inside braces. Support,
 and evidence-configuration cells join decoded items with
@@ -511,6 +541,27 @@ The joint endpoint lower bound is `max(0, left_probability + right_probability -
 `recombination/maps.pdf` has one 9 × 6 inch page per contig in configuration
 order, plotting expected and called rates against Mb and an effective-meiosis staircase.
 
+Units of `recombination/map.csv`: both rates are crossovers per meiosis and base, scaled to
+cM/Mb, so one expected crossover in 1,000,000 followed meiosis-bp is 100 cM/Mb.
+`c_m_on_covered_bp` is a genetic length in cM, `rate_c_m_per_mb` x `covered_bp` / 1,000,000,
+and the cumulative column adds it up along the contig. In `recombination/summary.csv`,
+`crossovers` is the number of called crossovers (the contig's rows of
+`recombination/crossovers.csv`) and `expected_crossovers` is the sum of the map's expected counts.
+
+`rate_c_m_per_mb` is conditional on the working map; it is not an independent estimate of it.
+Between two released markers the data give only whether the number of crossovers is odd or
+even. The expected number given that parity is computed from the working map's genetic length
+of the interval: the supplied map, or `[genetic_map] rate_cm_per_mb` where there is none.
+Where released markers are close together the working map hardly matters. Across long
+unreleased stretches the reported rate moves towards the working map's own rate. Under the
+Poisson model the method uses, with a true rate of 2 cM/Mb and a working rate of 5 cM/Mb, the
+expected reported rate is 2.05 cM/Mb when consecutive released markers are 250 kb apart and
+2.96 cM/Mb when they are 5 Mb apart. `called_rate_c_m_per_mb` counts called crossovers only, so
+the working map does not set its level (the map only divides a call among the bins its
+interval spans). It misses every even number of crossovers between two markers: its expected
+value is 1.99 and 1.81 cM/Mb in the same two cases. Read the two rates together, with `unresolved_chain_bins`
+of `recombination/meioses.csv`, before interpreting a difference in rate between regions.
+
 `ties/summary.json` has these keys, in order:
 
 | Key | Meaning |
@@ -534,42 +585,54 @@ The run-level quality, painting and recombination tables retain their headers
 when empty. A contig with no rows contributes no rows; a contig where sample QC
 did not run contributes no quality table part. Optional unavailable products
 remain absent. Refit/phase summaries constructed without rows remain a single
-newline with no header. Pedigree emptiness follows each view: many tables are
-headerless, while exclusion evidence and evidence summary retain their columns;
-slot/guard additions follow their view. An empty available table does not imply
-a zero-valued scientific estimate.
+newline with no header. Pedigree emptiness follows each view: an empty
+relationship, candidate-set, search-diagnostics or chromosome-summary table is
+headerless, while the other pedigree tables retain their columns (an empty
+`pedigree/second_parent_sets.csv` is its header line). An empty available table
+does not imply a zero-valued scientific estimate.
 
 <!-- output-columns:start -->
 ### Complete report column inventory
 
-Columns below are in publication order. Optional pedigree suffixes and dynamic
-assembly-search columns follow the rules immediately below; evaluation, tracks
-and identity columns are listed in their own sections.
+Columns below are in publication order and agree with the generated
+[column dictionary](../reference/output-columns.md), which adds each column's meaning and
+unit. Conditional pedigree columns and dynamic assembly-search columns follow the rules
+immediately below the table; evaluation, tracks and identity columns are listed in their
+own sections.
 
 | Table | Columns |
 |---|---|
 | `quality/samples.csv` | `contig`, `sample`, `observed_cells`, `eligible_cells`, `eligible_windows`, `minor_cells`, `near_private_cells`, `lrt`, `foreign_fraction`, `foreign_fraction_at_ceiling`, `detection_floor`, `detection_limit_same_population`, `detection_limit_same_population_capped`, `detection_limit_divergent`, `detection_limit_divergent_capped`, `c_pop`, `foreign_share`, `artefact_share`, `artefact_peak`, `heterozygote_fit`, `heterozygote_dispersion`, `error_fit`, `flagged` |
 | `quality/segments.csv` | `contig`, `sample`, `partner`, `start`, `end`, `events`, `cells`, `minor_read_fraction`, `partner_minor_read_fraction` |
+| `quality/flagged_libraries.csv` | `sample`, `contigs_flagged`, `contigs_assessed`, `max_foreign_fraction`, `at_ceiling` |
+| `quality/contamination.csv` | `sample`, `alpha`, `own_error`, `alpha_lower_bound`, `z`, `corrected`, `donor`, `correction_alpha`, `donor_residual`, `tier` |
 | `painting/sample_segments.csv` | `contig`, `sample`, `component`, `track`, `start`, `end`, `status`, `label`, `rows` |
 | `painting/label_continuity.csv` | `contig`, `component`, `atomic_span`, `position`, `row_a`, `row_b`, `score_gain_switches`, `painted_switch_change`, `winners`, `losers`, `winners_ato_b`, `winners_bto_a`, `identity` |
-| `painting/painting_model.csv` | `contig`, `component`, `first_variant_1based`, `last_variant_1based`, `bins`, `states`, `error_capable_classes`, `switch_rate_per_morgan`, `error_entry`, `error_exit`, `error_run_bins_keeping_label`, `site_correlation`, `robustness_epsilon`, `eligible_samples` |
+| `painting/painting_model.csv` | `contig`, `component`, `first_variant_1based`, `last_variant_1based`, `bins`, `states`, `error_capable_classes`, `reset_rate_per_morgan`, `error_share`, `error_run_mean_bp`, `site_correlation`, `robustness_epsilon`, `emission_divisor`, `path_divisor`, `eligible_samples`, `continuity_budget_reached` |
 | `painting/founder_support.csv` | `contig`, `component`, `founder`, `first_variant_1based`, `last_variant_1based`, `break_before`, `break_after`, `marker_count`, `called_alleles`, `missing_alleles`, `observed_carrier_samples`, `called_sites_without_observed_named_carrier`, `minimum_observed_carriers`, `mean_observed_carriers`, `observed_pooled_candidate_samples`, `mean_observed_pooled_candidates`, `called_sites_without_observed_named_or_pooled_candidate`, `support_basis` |
 | `painting/founder_support_windows.csv` | `contig`, `component`, `founder`, `first_variant_1based`, `last_variant_1based`, `marker_count`, `called_alleles`, `missing_alleles`, `called_sites_without_observed_named_carrier`, `mean_observed_carriers`, `mean_observed_pooled_candidates`, `called_sites_without_observed_named_or_pooled_candidate` |
-| `painting/assembly_search.csv (prefix)` | `contig`, `level`, `first_variant_1based`, `last_variant_1based` |
+| `painting/assembly_search.csv (prefix)` | `contig`, `level`, `first_variant_1based`, `last_variant_1based`, `assembly_search_row` |
+| `painting/assembly_search_items.csv` | `contig`, `assembly_search_row`, `column`, `item`, `value` |
+| `painting/assembly_search_shadow_alternatives.csv` | `contig`, `assembly_search_row`, `level`, `first_variant_1based`, `last_variant_1based`, `alternative`, `value` |
 | `painting/founder_counts.csv` | `contig`, `component`, `first_variant_1based`, `last_variant_1based`, `founder_rows`, `founder_count_ambiguous`, `undecided_count_cycles`, `count_step_founders_before`, `count_step_ambiguous_decisions`, `count_step_decisions`, `join_count_cycles`, `join_undecided_cycles`, `join_ambiguous_count_calls`, `feedback_join_count_cycles`, `feedback_join_undecided_cycles`, `feedback_join_ambiguous_count_calls` |
-| `painting/sample_switches.csv` | `contig`, `sample_index`, `sample`, `painted_components`, `painted_switches`, `cohort_median_switches`, `switches_over_cohort_median` |
-| `pedigree/budget_assessment.csv` | `sample`, `assertion`, `release_error_budget`, `estimated_error`, `pair_risk`, `zero_risk`, `single_risk`, `partial_risk`, `set_size`, `set_risk`, `regime` |
-| `pedigree/second_parent_sets.csv` | `sample`, `anchor`, `candidate`, `set_size`, `set_risk`, `regime` |
-| `pedigree/relationships.csv` | `sample`, `parent1`, `parent2`, `parent_state`, `observed_parent_count`, `inference_status`, `release_evidence`, `relationship_basis` |
-| `pedigree/partial_relationships.csv` | `sample`, `parent1`, `parent2`, `parent_state`, `observed_parent_count`, `inference_status`, `parent1_supported`, `parent2_supported`, `exact_configuration_resolved`, `observed_parent_count_minimum`, `observed_parent_count_maximum`, `release_evidence`, `relationship_basis` |
-| `pedigree/complete_relationships.csv` | `sample`, `parent1`, `parent2`, `parent_state`, `observed_parent_count`, `inference_status` |
+| `painting/sample_switches.csv` | `contig`, `sample_index`, `sample`, `painted_components`, `painted_switches`, `cohort_median_switches`, `switches_over_cohort_median`, `contamination_tier` |
+| `painting/calibration_divisor.csv` | `contig`, `divisor`, `fold`, `log_predictive_density`, `path_score`, `cells`, `selected`, `selected_path` |
+| `painting/pair_sharing.csv` | `sample_a`, `sample_b`, `ibd0`, `ibd1`, `ibd2`, `named_morgans`, `coverage`, `candidates`, `unidentified`, `abstained` |
+| `painting/pair_sharing_chromosomes.csv` | `contig`, `sample_a`, `sample_b`, `ibd0`, `ibd1`, `ibd2`, `named_morgans`, `coverage`, `candidates`, `unidentified`, `abstained` |
+| `pedigree/budget_assessment.csv` | `sample`, `assertion`, `release_error_budget`, `estimated_error`, `pair_risk`, `zero_risk`, `single_risk`, `partial_risk`, `set_size`, `set_risk` |
+| `pedigree/second_parent_sets.csv` | `sample`, `anchor`, `candidate`, `set_size`, `set_risk` |
+| `pedigree/relationships.csv` | `sample`, `parent1`, `parent2`, `parent_state`, `observed_parent_count`, `inference_status`, `release_evidence`, `relationship_basis`, `contamination_tier` |
+| `pedigree/partial_relationships.csv` | `sample`, `parent1`, `parent2`, `parent_state`, `observed_parent_count`, `inference_status`, `parent1_supported`, `parent2_supported`, `exact_configuration_resolved`, `observed_parent_count_minimum`, `observed_parent_count_maximum`, `release_evidence`, `relationship_basis`, `contamination_tier` |
+| `pedigree/complete_relationships.csv` | `sample`, `parent1`, `parent2`, `parent_state`, `observed_parent_count`, `inference_status`, `contamination_tier` |
 | `pedigree/candidate_sets.csv` | `sample`, `parent_state`, `observed_parent_count`, `parent1`, `parent2`, `parent1_candidates`, `parent2_candidates`, `configuration_candidates`, `exact_configuration_resolved`, `inference_status`, `parent1_supported`, `parent2_supported`, `observed_parent_count_minimum`, `observed_parent_count_maximum`, `final_state_call`, `release_evidence` |
 | `pedigree/parent_state_calls.csv` | `sample`, `selected_parent_state`, `local_winner_parent_state`, `observed_parent_count`, `local_observed_parent_count`, `inference_status`, `dag_displaced`, `graph_conflict`, `order_restricted`, `graph_direction_resolved_alternative`, `selected_parent_role_probability`, `released_state_call`, `final_state_call`, `release_evidence` |
 | `pedigree/search_diagnostics.csv` | `sample`, `eligible_parents`, `scored_m2_pairs`, `m2_panel_parents`, `screen_boundary_rank`, `screen_boundary_gap`, `omitted_parent_count`, `strongest_omitted_parent`, `parent1_screen_rank`, `parent2_screen_rank`, `selected_parent_at_screen_boundary`, `m2_panel_capped` |
 | `pedigree/chromosome_summary.csv` | `contig`, `component_count`, `scored_component_count`, `informative_markers`, `omitted_reason`, `configured_morgans` |
+| `pedigree/cell_items.csv` | `source_table`, `sample`, `parent`, `child`, `column`, `item`, `value` |
 | `recombination/coverage.csv` | `contig`, `parent`, `child`, `parent_slot`, `left_bp`, `right_bp`, `component` |
 | `recombination/crossovers.csv` | `contig`, `parent`, `child`, `parent_slot`, `left_bp`, `right_bp`, `left_origin_probability`, `right_origin_probability`, `joint_endpoint_probability_lower_bound`, `component`, `reported_left_bp`, `reported_right_bp`, `in_reversed_segment` |
 | `recombination/junctions.csv` | `contig`, `locus`, `left_bp`, `right_bp`, `calls_left_bp`, `calls_right_bp`, `calls`, `parents_with_calls`, `odd_meioses`, `decidable_meioses`, `switch_fraction`, `flip_adjusted_switch_fraction`, `hotspot_ceiling`, `mixed_parents`, `all_or_none_parents`, `parents`, `children`, `mixing_log_lr`, `paired_locus`, `paired_odd_meioses`, `pairing_log_lr`, `pairing_tests`, `junction_log_lr`, `flagged`, `interpretation`, `nearest_supplied_breakpoint`, `breakpoint_distance_bp`, `pairing_search` |
+| `recombination/junction_members.csv` | `contig`, `locus`, `column`, `item`, `value` |
 | `recombination/map.csv` | `contig`, `left_bp`, `right_bp`, `crossover_count`, `exposure_meiosis_bp`, `expected_crossovers`, `called_exposure_meiosis_bp`, `called_rate_c_m_per_mb`, `covered_bp`, `effective_meioses`, `rate_c_m_per_mb`, `c_m_on_covered_bp`, `cumulative_observed_c_m_at_right` |
 | `recombination/meioses.csv` | `contig`, `parent`, `child`, `parent_slot`, `released_chain_bins`, `followed_chain_bins`, `unresolved_chain_bins`, `called_crossovers`, `expected_crossovers`, `exposure_meiosis_bp` |
 | `recombination/summary.csv` | `contig`, `meioses`, `observable_meioses`, `crossovers`, `expected_crossovers`, `unresolved_bins`, `exposure_meiosis_bp`, `covered_bp`, `cumulative_observed_c_m`, `uncovered_bins`, `order_breakpoints`, `order_breakpoint_masked_sites`, `junction_loci`, `junction_loci_flagged`, `family_phase_converged`, `elapsed_seconds` |
@@ -577,18 +640,26 @@ and identity columns are listed in their own sections.
 | `relatedness/half_sib_links.csv` | `family_a`, `family_b`, `gain` |
 | `simulation/truth_pedigree.csv` | `sample`, `cohort`, `parent1`, `parent2` |
 | `founder_refit/summary.csv` | `contig`, `components`, `founder_rows`, `sites`, `called_alleles`, `changed_alleles`, `ambiguous_alleles`, `filled_alleles`, `changed_inference_alleles`, `changed_sites`, `median_changed_gain_nats`, `excluded_samples`, `guard_sites`, `yield_changed_alleles`, `yield_reversed_alleles` |
+| `founder_refit/excluded_samples.csv` | `contig`, `item`, `sample` |
+| `founder_refit/site_miss.csv` | `contig`, `position`, `direction`, `rate`, `loss_weight` |
+| `founder_refit/site_miss_fit.csv` | `hard_rate`, `ordinary_share`, `loss_share`, `conversion_share`, `misfit_share`, `balance_share`, `log_likelihood`, `eligible_sites`, `hard_sites`, `alt_loss_sites`, `ref_loss_sites`, `conversion_sites`, `misfit_sites`, `balance_sites`, `share_iterations`, `share_kkt_gap`, `share_guard_reached`, `homozygote_factor` |
 | `family_phase/summary.csv` | `contig`, `samples`, `sites`, `components`, `sweeps`, `settled`, `objective`, `junction_candidates`, `withheld_joins`, `tie_breaks`, `called_alleles`, `phased_heterozygotes`, `unphased_heterozygotes`, `phase_sets`, `elapsed_seconds` |
 | `ties/decisions.csv` | `contig`, `stage`, `records`, `kind`, `decisions`, `inside_tie`, `wide`, `boundary` |
 
-Relationship/candidate tables insert `parent_slot_basis` after `parent2` when
-available. Exclusion evidence appends `log_e_lower`, `log_e_upper`, `log_e_exact`;
-exclusion diagnostics appends `weakest_exclusion_log_e_lower`,
-`weakest_exclusion_log_e_upper`, `weakest_exclusion_log_e_exact`. These suffixes
-retain their lower/upper/exact meaning.
+Three pedigree columns are conditional. The relationship and candidate tables
+(`relationships`, `partial_relationships`, `complete_relationships`, `candidate_sets`)
+insert `parent_slot_basis` immediately after `parent2` when their rows carry a slot
+assignment. `contamination_tier` is written in the three relationship tables and in
+`painting/sample_switches.csv` when the run published its contamination decision. Every
+pedigree table of the budgeted release except `pedigree/cell_items.csv` ends with
+`regime`. A finished run therefore writes `pedigree/relationships.csv` with these columns:
+`sample`, `parent1`, `parent2`, `parent_slot_basis`, `parent_state`, `observed_parent_count`, `inference_status`, `release_evidence`, `relationship_basis`, `contamination_tier`, `regime`.
 
 Assembly-search columns are the first-seen union across contigs as well as
 records. Its prefix is always present. The closing-record fields and their
-meaning are listed above; event-specific columns are:
+meaning are listed above. The event-specific columns are the fields of the event
+kinds a run recorded, so their set differs between runs and the file's own header
+is the authority. They include:
 
 `accepted`, `alternatives`, `branch_k`, `branch_ll`, `certified`, `change`, `changes`, `complete`, `continued`, `cycle_excluded`, `cycle_excluded_panels`, `exact`, `kind`, `minimum_switches`, `objective`, `observed_panels`, `panel`, `panel_size`, `panels`, `proposed_paths`, `reason`, `replay_choices`, `representative_prior`, `represented_paths`, `resolved`, `source`, `source_choices`, `source_decision`, `source_replay_complete`, `source_search_certified`, `stage`, `status`, `survivors`, `unresolved_search`, `values`.
 

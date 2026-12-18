@@ -3,9 +3,14 @@
 For sample n and site s, with probability r, the ORDERED genotype (h0, h1) of the sample at the site is replaced by a
 draw from the ordered cohort law (q0; q1 / 2, q1 / 2; q2) of the simulated cohort at that site (q the genotype shares of
 the analysed samples' original haplotypes). Both read samplers then read the replaced alleles: the independent-site
-sampler draws its counts from the replaced genotype; the fragment sampler keeps its fragments, their homologue
-assignment and depths, and every fragment covering s reads the replaced allele of its own homologue (cross-site allele
-noise preserved). A redraw that returns the same genotype is part of the model.
+sampler draws its counts from the replaced genotype. The paired sampler keeps its fragments, their homologue
+assignments and error draws, and every retained fragment covering s reads the
+replaced allele of its own homologue (cross-site allele noise preserved). A redraw that returns the same genotype is
+part of the model.
+
+In paired sampling the draws for mapping, duplicates and base errors do not depend on genotype. With reference
+bias, a replacement can still change whether a mate aligns and hence the observations at other sites it covers.
+The guarantee applies to the fragment sampler with fixed geometry, targets, physical presence and donor choices.
 
 Patterns (``ReadModel.injected_outlier_pattern``) at the setting r:
 * uniform: every sample and site at r;

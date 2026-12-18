@@ -37,6 +37,10 @@ Kernels read the log evidence and switch costs of a sample-site through a window
 (window.py: a stretch of sites held in memory, anything else computed on the spot with the same
 arithmetic), never through whole-component arrays; a whole-component kernel runs stretch by stretch,
 covering each before it reads it. Window boundaries preserve the per-site arithmetic and recursion order.
+The site recursions test once per stretch of a sample whether the window holds it (window.held) and then
+read its columns directly; a stretch the window does not hold goes through the per-site accessors
+(the *_reference kernels, which are also the reference the tests compare the direct route with). Both
+routes take the same values through the same steps in the same order.
 
 Site steps. Forward (carried) messages take the transition entering the site, then emit; backward
 (stored) messages emit, then take the transition entering the site. A sample's first informative
@@ -61,9 +65,10 @@ from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel, ro_view
 
+from ..pairs import finish_transition, founder_maxima
 from .emissions import CENTER
 from .overloads import overloads_for
-from .window import _ro_win, capacity, cover, locate, site_cost, site_logs, sites_of
+from .window import _ro_win, capacity, cover, held, held_site, locate, site_cost, site_logs, sites_of
 
 # Largest pair-dosage strip (sites x states int8) allocated by chunked panel scoring
 # (matches messages.DOSAGE_BYTES so pair tables stay L3-resident and concurrent waves fit memory).
@@ -204,21 +209,6 @@ def row_max(row):
     return m0
 
 
-@kernel(overloads=overloads_for(__name__, "transition"), cache=True, inline="always", nogil=True)
-def transition(row, c, R):
-    """One site's per-homologue transition on unordered states, in place (module docstring):
-    row{a, b} = max(row{a, b}, max(R[a], R[b]) - c, G - 2c). c = +inf (no preceding informative
-    site) leaves the row unchanged. R: float64 (K,) scratch (K = len(R)). O(Q + K).
-
-    The founder maxima come from contiguous row segments (states {a, b >= a}) and their
-    columns, with branch-free max selects (bitwise the plain scan's values, 1.6x-2.2x
-    faster at K = 6-30)."""
-    if not c < np.inf:
-        return
-    founder_maxima(row, R)
-    finish_transition(row, c, R)
-
-
 @kernel(overloads=overloads_for(__name__, "lex_better"), cache=True, inline="always", nogil=True)
 def lex_better(v, k, w, l):
     """(v, k) beats (w, l) lexicographically: higher score, then lower switch cost."""
@@ -270,24 +260,6 @@ def emit(row, dos, i, e):
     the seven codes, window.site_logs), every state."""
     for q in range(len(row)):
         row[q] += e[dos[i, q]] - CENTER
-
-
-@kernel(overloads=overloads_for(__name__, "founder_maxima"), cache=True, inline="always", nogil=True)
-def founder_maxima(row, R):
-    """R[x] = the maximum of row over the states containing founder x: transition()'s scan (row
-    segments {a, b >= a} and their columns, in that order)."""
-    K = len(R)
-    for x in range(K):
-        R[x] = -np.inf
-    q = 0
-    for a in range(K):
-        m = R[a]
-        for t in range(K - a):
-            v = row[q + t]
-            m = max(m, v)
-            R[a + t] = max(R[a + t], v)
-        R[a] = m
-        q += K - a
 
 
 @kernel(overloads=overloads_for(__name__, "centred"), cache=True, inline="always", nogil=True)
@@ -346,30 +318,10 @@ def emit_scan(row, Rn, ec, dos, i):
         q += K - a
 
 
-@kernel(overloads=overloads_for(__name__, "finish_transition"), cache=True, inline="always", nogil=True)
-def finish_transition(row, c, R):
-    """transition() given R = the founder maxima of row (c finite)."""
-    K = len(R)
-    G = R[0]
-    for x in range(1, K):
-        G = max(G, R[x])
-    both = G - 2.0 * c
-    q = 0
-    for a in range(K):
-        ra = R[a]
-        for t in range(K - a):
-            row[q + t] = max(max(row[q + t], max(ra, R[a + t]) - c), both)
-        q += K - a
-
-
-@kernel(overloads=overloads_for(__name__, "forward_sites"), cache=True, inline="always", nogil=True)
-def forward_sites(row, dos, lo, win, s, j0, j1, R, e):
-    """Carry sample s's forward message row over sites [j0, j1) of the window's orientation: per
-    informative site the transition entering it (its switch cost) then its emission (dosage rows
-    dos[j - lo]). R: (K,) and e: (7,) scratch.
-
-    Each site's transition and emission run as one pass (fused_step) that also takes
-    the founder maxima the next site's transition reads; bitwise transition() then emit()."""
+@kernel(overloads=(), cache=True, nogil=True)
+def forward_sites_reference(row, dos, lo, win, s, j0, j1, R, e):
+    """forward_sites() through the per-site accessors (locate, site_logs, site_cost): the route of a stretch
+    the window does not hold, and the reference of the direct route."""
     K = len(R)
     Rn = np.empty(K)
     ec = np.empty(7)
@@ -389,14 +341,44 @@ def forward_sites(row, dos, lo, win, s, j0, j1, R, e):
         scanned = True
 
 
-@kernel(overloads=overloads_for(__name__, "backward_sites"), cache=True, inline="always", nogil=True)
-def backward_sites(row, dos, lo, win, s, j0, j1, R, e):
-    """Carry sample s's backward (stored-convention) row over sites [j0, j1) from right to left:
-    per informative site its emission, then the transition entering it.
+@kernel(overloads=overloads_for(__name__, "forward_sites"), cache=True, inline="always", nogil=True)
+def forward_sites(row, dos, lo, win, s, j0, j1, R, e):
+    """Carry sample s's forward message row over sites [j0, j1) of the window's orientation: per
+    informative site the transition entering it (its switch cost) then its emission (dosage rows
+    dos[j - lo]). R: (K,) and e: (7,) scratch.
 
-    A site's transition is completed in the same pass as the next site's emission
-    (fused_step), which also takes that site's founder maxima; the last transition is completed
-    alone. Bitwise emit() then transition() per site."""
+    Each site's transition and emission run as one pass (fused_step) that also takes
+    the founder maxima the next site's transition reads; bitwise transition() then emit().
+
+    A stretch the window holds (window.held) is read column by column: the residency and orientation
+    tests of the per-site accessors are made once, and the loop holds only the steps. The values and
+    their order are forward_sites_reference()'s."""
+    k, step, r = held(win, s, j0, j1)
+    if step == 0:
+        forward_sites_reference(row, dos, lo, win, s, j0, j1, R, e)
+    else:
+        K = len(R)
+        Rn = np.empty(K)
+        ec = np.empty(7)
+        costs = win[7]
+        scanned = False
+        for j in range(j0, j1):
+            if held_site(win, r, k, ec):
+                c = costs[r, k]
+                if c < np.inf:
+                    fused_step(row, c, R, Rn, ec, dos, j - lo, scanned)
+                else:
+                    emit_scan(row, Rn, ec, dos, j - lo)
+                for x in range(K):
+                    R[x] = Rn[x]
+                scanned = True
+            k += step
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def backward_sites_reference(row, dos, lo, win, s, j0, j1, R, e):
+    """backward_sites() through the per-site accessors: the route of a stretch the window does not hold,
+    and the reference of the direct route."""
     K = len(R)
     Rn = np.empty(K)
     ec = np.empty(7)
@@ -418,6 +400,42 @@ def backward_sites(row, dos, lo, win, s, j0, j1, R, e):
         owed_c = c
     if owed:
         finish_transition(row, owed_c, R)
+
+
+@kernel(overloads=overloads_for(__name__, "backward_sites"), cache=True, inline="always", nogil=True)
+def backward_sites(row, dos, lo, win, s, j0, j1, R, e):
+    """Carry sample s's backward (stored-convention) row over sites [j0, j1) from right to left:
+    per informative site its emission, then the transition entering it.
+
+    A site's transition is completed in the same pass as the next site's emission
+    (fused_step), which also takes that site's founder maxima; the last transition is completed
+    alone. Bitwise emit() then transition() per site. A held stretch is read column by column
+    (forward_sites); the values and their order are backward_sites_reference()'s."""
+    k, step, r = held(win, s, j0, j1)
+    if step == 0:
+        backward_sites_reference(row, dos, lo, win, s, j0, j1, R, e)
+    else:
+        K = len(R)
+        Rn = np.empty(K)
+        ec = np.empty(7)
+        costs = win[7]
+        owed = False
+        owed_c = 0.0
+        k += (j1 - 1 - j0) * step
+        for j in range(j1 - 1, j0 - 1, -1):
+            if held_site(win, r, k, ec):
+                if owed:
+                    fused_step(row, owed_c, R, Rn, ec, dos, j - lo, True)
+                else:
+                    emit_scan(row, Rn, ec, dos, j - lo)
+                for x in range(K):
+                    R[x] = Rn[x]
+                c = costs[r, k]
+                owed = c < np.inf
+                owed_c = c
+            k -= step
+        if owed:
+            finish_transition(row, owed_c, R)
 
 
 @kernel(overloads=overloads_for(__name__, "lex_founder_maxima"), cache=True, inline="always", nogil=True)
@@ -540,12 +558,10 @@ def lex_emit_scan(row, cst, Rn, Rcn, ec, dos, i):
         q += K - a
 
 
-@kernel(overloads=overloads_for(__name__, "forward_sites_lex"), cache=True, inline="always", nogil=True)
-def forward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
-    """forward_sites() with the lexicographic switch costs.
-
-    Each site's transition and emission run as one pass (lex_fused_step) that also takes the
-    founder maxima the next site's transition reads; bitwise transition_lex() then emit()."""
+@kernel(overloads=(), cache=True, nogil=True)
+def forward_sites_lex_reference(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
+    """forward_sites_lex() through the per-site accessors: the route of a stretch the window does not hold,
+    and the reference of the direct route."""
     K = len(R)
     Rn = np.empty(K)
     Rcn = np.empty(K)
@@ -569,13 +585,44 @@ def forward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
         scanned = True
 
 
-@kernel(overloads=overloads_for(__name__, "backward_sites_lex"), cache=True, inline="always", nogil=True)
-def backward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
-    """backward_sites() with the lexicographic switch costs.
+@kernel(overloads=overloads_for(__name__, "forward_sites_lex"), cache=True, inline="always", nogil=True)
+def forward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
+    """forward_sites() with the lexicographic switch costs.
 
-    A site's transition is completed in the same pass as the next site's emission
-    (lex_fused_step), which also takes that site's founder maxima; the last transition is completed alone.
-    Bitwise emit() then transition_lex() per site."""
+    Each site's transition and emission run as one pass (lex_fused_step) that also takes the
+    founder maxima the next site's transition reads; bitwise transition_lex() then emit(). A held
+    stretch is read column by column (forward_sites); the values and their order are
+    forward_sites_lex_reference()'s."""
+    k, step, r = held(win, s, j0, j1)
+    if step == 0:
+        forward_sites_lex_reference(row, cst, dos, lo, win, s, j0, j1, R, Rc, e)
+    else:
+        K = len(R)
+        Rn = np.empty(K)
+        Rcn = np.empty(K)
+        ec = np.empty(7)
+        costs = win[7]
+        scanned = False
+        for j in range(j0, j1):
+            if held_site(win, r, k, ec):
+                c = costs[r, k]
+                if c < np.inf:
+                    if not scanned:
+                        lex_founder_maxima(row, cst, R, Rc)
+                    lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, j - lo, True)
+                else:
+                    lex_emit_scan(row, cst, Rn, Rcn, ec, dos, j - lo)
+                for x in range(K):
+                    R[x] = Rn[x]
+                    Rc[x] = Rcn[x]
+                scanned = True
+            k += step
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def backward_sites_lex_reference(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
+    """backward_sites_lex() through the per-site accessors: the route of a stretch the window does not hold,
+    and the reference of the direct route."""
     K = len(R)
     Rn = np.empty(K)
     Rcn = np.empty(K)
@@ -599,6 +646,43 @@ def backward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
         owed_c = c
     if owed:
         lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, 0, False)
+
+
+@kernel(overloads=overloads_for(__name__, "backward_sites_lex"), cache=True, inline="always", nogil=True)
+def backward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
+    """backward_sites() with the lexicographic switch costs.
+
+    A site's transition is completed in the same pass as the next site's emission
+    (lex_fused_step), which also takes that site's founder maxima; the last transition is completed alone.
+    Bitwise emit() then transition_lex() per site. A held stretch is read column by column
+    (forward_sites); the values and their order are backward_sites_lex_reference()'s."""
+    k, step, r = held(win, s, j0, j1)
+    if step == 0:
+        backward_sites_lex_reference(row, cst, dos, lo, win, s, j0, j1, R, Rc, e)
+    else:
+        K = len(R)
+        Rn = np.empty(K)
+        Rcn = np.empty(K)
+        ec = np.empty(7)
+        costs = win[7]
+        owed = False
+        owed_c = 0.0
+        k += (j1 - 1 - j0) * step
+        for j in range(j1 - 1, j0 - 1, -1):
+            if held_site(win, r, k, ec):
+                if owed:
+                    lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, j - lo, True)
+                else:
+                    lex_emit_scan(row, cst, Rn, Rcn, ec, dos, j - lo)
+                for x in range(K):
+                    R[x] = Rn[x]
+                    Rc[x] = Rcn[x]
+                c = costs[r, k]
+                owed = c < np.inf
+                owed_c = c
+            k -= step
+        if owed:
+            lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, 0, False)
 
 
 @kernel(overloads=overloads_for(__name__, "normalise"), cache=True, inline="always", nogil=True)
@@ -669,8 +753,53 @@ score_dosages.overloads = _score_dosages_kernel.overloads  # type: ignore[attr-d
 
 
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
-def forward_sites_direct(row, haps, col0, win, s, j0, j1, R, e):
-    """Fused forward site step over ``[j0, j1)`` computing ``pair_code7`` directly from ``haps[:, j - col0]``."""
+def _direct_step(row, c, R, Rn, ec, haps, jj, scanned):
+    """One informative site of forward_sites_direct(): the fused transition (cost c finite) or the emission alone,
+    with pair_code7 taken from ``haps[:, jj]``, then R = the emitted row's founder maxima."""
+    K = len(R)
+    if c < np.inf:
+        if not scanned:
+            founder_maxima(row, R)
+        overall = R[0]
+        for x in range(1, K):
+            overall = max(overall, R[x])
+        both = overall - 2.0 * c
+        for x in range(K):
+            Rn[x] = -np.inf
+        q = 0
+        for a in range(K):
+            ra = R[a]
+            m = Rn[a]
+            ha = haps[a, jj]
+            for t in range(K - a):
+                v = max(max(row[q + t], max(ra, R[a + t]) - c), both) + ec[pair_code7(ha, haps[a + t, jj])]
+                row[q + t] = v
+                m = max(m, v)
+                Rn[a + t] = max(Rn[a + t], v)
+            Rn[a] = m
+            q += K - a
+    else:
+        for x in range(K):
+            Rn[x] = -np.inf
+        q = 0
+        for a in range(K):
+            m = Rn[a]
+            ha = haps[a, jj]
+            for t in range(K - a):
+                v = row[q + t] + ec[pair_code7(ha, haps[a + t, jj])]
+                row[q + t] = v
+                m = max(m, v)
+                Rn[a + t] = max(Rn[a + t], v)
+            Rn[a] = m
+            q += K - a
+    for x in range(K):
+        R[x] = Rn[x]
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def forward_sites_direct_reference(row, haps, col0, win, s, j0, j1, R, e):
+    """forward_sites_direct() through the per-site accessors: the route of a stretch the window does not hold,
+    and the reference of the direct route."""
     K = len(R)
     Rn = np.empty(K)
     ec = np.empty(7)
@@ -681,45 +810,29 @@ def forward_sites_direct(row, haps, col0, win, s, j0, j1, R, e):
             continue
         centred(e, ec)
         c = site_cost(win, s, f, k, r)
-        jj = j - col0
-        if c < np.inf:
-            if not scanned:
-                founder_maxima(row, R)
-            overall = R[0]
-            for x in range(1, K):
-                overall = max(overall, R[x])
-            both = overall - 2.0 * c
-            for x in range(K):
-                Rn[x] = -np.inf
-            q = 0
-            for a in range(K):
-                ra = R[a]
-                m = Rn[a]
-                ha = haps[a, jj]
-                for t in range(K - a):
-                    v = max(max(row[q + t], max(ra, R[a + t]) - c), both) + ec[pair_code7(ha, haps[a + t, jj])]
-                    row[q + t] = v
-                    m = max(m, v)
-                    Rn[a + t] = max(Rn[a + t], v)
-                Rn[a] = m
-                q += K - a
-        else:
-            for x in range(K):
-                Rn[x] = -np.inf
-            q = 0
-            for a in range(K):
-                m = Rn[a]
-                ha = haps[a, jj]
-                for t in range(K - a):
-                    v = row[q + t] + ec[pair_code7(ha, haps[a + t, jj])]
-                    row[q + t] = v
-                    m = max(m, v)
-                    Rn[a + t] = max(Rn[a + t], v)
-                Rn[a] = m
-                q += K - a
-        for x in range(K):
-            R[x] = Rn[x]
+        _direct_step(row, c, R, Rn, ec, haps, j - col0, scanned)
         scanned = True
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def forward_sites_direct(row, haps, col0, win, s, j0, j1, R, e):
+    """Fused forward site step over ``[j0, j1)`` computing ``pair_code7`` directly from ``haps[:, j - col0]``.
+    A held stretch is read column by column (forward_sites); the values and their order are
+    forward_sites_direct_reference()'s."""
+    k, step, r = held(win, s, j0, j1)
+    if step == 0:
+        forward_sites_direct_reference(row, haps, col0, win, s, j0, j1, R, e)
+    else:
+        K = len(R)
+        Rn = np.empty(K)
+        ec = np.empty(7)
+        costs = win[7]
+        scanned = False
+        for j in range(j0, j1):
+            if held_site(win, r, k, ec):
+                _direct_step(row, costs[r, k], R, Rn, ec, haps, j - col0, scanned)
+                scanned = True
+            k += step
 
 
 @kernel(overloads=overloads_for(__name__, "score_direct"), cache=True, parallel=True, nogil=True)
@@ -756,9 +869,25 @@ score_direct.kernel_declaration = _score_direct_kernel.kernel_declaration  # typ
 score_direct.overloads = _score_direct_kernel.overloads  # type: ignore[attr-defined]
 
 
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _switches_step(row, count, c, R, Rc, Rn, Rcn, ec, dos, i, scanned):
+    """One informative site of the (score, -switch count) recursion: the fused transition (cost c finite, one
+    switch per changed homologue) or the emission alone, then (R, Rc) = the emitted row's founder maxima."""
+    if c < np.inf:
+        if not scanned:
+            lex_founder_maxima(row, count, R, Rc)
+        _lex_fused_step_inc(row, count, c, np.int64(1), R, Rc, Rn, Rcn, ec, dos, i, True)
+    else:
+        lex_emit_scan(row, count, Rn, Rcn, ec, dos, i)
+    for x in range(len(R)):
+        R[x] = Rn[x]
+        Rc[x] = Rcn[x]
+
+
 @kernel(overloads=(), cache=True, nogil=True)
-def _score_switches_sample(rows, counts, s, s0, dos, lo, hi, win, founders):
-    """Advance one sample's lexicographic (score, -switch count) row over ``[lo, hi)``."""
+def _score_switches_sample_reference(rows, counts, s, s0, dos, lo, hi, win, founders):
+    """_score_switches_sample() through the per-site accessors: the route of a stretch the window does not
+    hold, and the reference of the direct route."""
     row = rows[s - s0]
     count = counts[s - s0]
     R = np.empty(founders)
@@ -774,16 +903,32 @@ def _score_switches_sample(rows, counts, s, s0, dos, lo, hi, win, founders):
             continue
         centred(e, ec)
         c = site_cost(win, s, f, k, r)
-        if c < np.inf:
-            if not scanned:
-                lex_founder_maxima(row, count, R, Rc)
-            _lex_fused_step_inc(row, count, c, np.int64(1), R, Rc, Rn, Rcn, ec, dos, j - lo, True)
-        else:
-            lex_emit_scan(row, count, Rn, Rcn, ec, dos, j - lo)
-        for x in range(founders):
-            R[x] = Rn[x]
-            Rc[x] = Rcn[x]
+        _switches_step(row, count, c, R, Rc, Rn, Rcn, ec, dos, j - lo, scanned)
         scanned = True
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _score_switches_sample(rows, counts, s, s0, dos, lo, hi, win, founders):
+    """Advance one sample's lexicographic (score, -switch count) row over ``[lo, hi)``. A held stretch is read
+    column by column (forward_sites); the values and their order are _score_switches_sample_reference()'s."""
+    k, step, r = held(win, s, lo, hi)
+    if step == 0:
+        _score_switches_sample_reference(rows, counts, s, s0, dos, lo, hi, win, founders)
+    else:
+        row = rows[s - s0]
+        count = counts[s - s0]
+        R = np.empty(founders)
+        Rc = np.empty(founders, np.int64)
+        Rn = np.empty(founders)
+        Rcn = np.empty(founders, np.int64)
+        ec = np.empty(7)
+        costs = win[7]
+        scanned = False
+        for j in range(lo, hi):
+            if held_site(win, r, k, ec):
+                _switches_step(row, count, costs[r, k], R, Rc, Rn, Rcn, ec, dos, j - lo, scanned)
+                scanned = True
+            k += step
 
 
 @kernel(overloads=overloads_for(__name__, "score_switches_direct"), cache=True, parallel=True, nogil=True)
@@ -920,22 +1065,23 @@ __all__ = [
     "selected_alleles",
     "pair_dosages",
     "row_max",
-    "transition",
     "lex_better",
     "transition_lex",
     "emit",
-    "founder_maxima",
     "centred",
     "fused_step",
     "emit_scan",
-    "finish_transition",
     "forward_sites",
+    "forward_sites_reference",
     "backward_sites",
+    "backward_sites_reference",
     "lex_founder_maxima",
     "lex_fused_step",
     "lex_emit_scan",
     "forward_sites_lex",
+    "forward_sites_lex_reference",
     "backward_sites_lex",
+    "backward_sites_lex_reference",
     "normalise",
     "score_dosages",
     "score_direct",

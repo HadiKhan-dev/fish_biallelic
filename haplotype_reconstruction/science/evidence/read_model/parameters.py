@@ -9,8 +9,9 @@ from dataclasses import dataclass, field
 class ReadModelParameters:
     """Held-out calibration of the observed-AD read model (``evidence/read_model``).
 
-    Fitting uses every kept site, cells of depth 1..``maximum_fit_depth``, and four physical folds of
-    ``fold_window_bp`` windows (folds 0/1 fit, folds 2/3 are held out). The candidates are nested:
+    Fitting uses every kept site, cells of depth 1..``maximum_fit_depth``, and a split of each contig's physical span
+    into mirrored held-out / training / training / held-out cycles whose quarters are about ``fold_window_bp`` wide
+    (the outer quarter at each end is held out; docs/methods/evidence.md#ec17). The candidates are nested:
     shared binomial (EM from ``em_starts``), pooled sample binomial and sample beta-binomial
     heterozygotes (joint concentration); homozygotes are binomial. A more complex candidate is
     selected when its held-out log-likelihood gain is positive (a model choice, not a release: the held-out gain is an
@@ -28,8 +29,11 @@ class ReadModelParameters:
         "Largest cell depth included in calibration (reads); bounds the fitted histograms without filtering deeper "
         "cells from likelihood application.")})
     fold_window_bp: int = field(default=1_000_000, metadata={"provenance": (
-        "Physical window width for the four-fold calibration cycle (base pairs); keeps linked sites together in "
-        "training or held-out stretches.")})
+        "Nominal quarter width of the calibration split (base pairs). A contig's span of kept sites holds "
+        "max(1, (span + 2 x this) // (4 x this)) mirrored held-out / training / training / held-out cycles, counted "
+        "from each end towards the midpoint, with quarters of span / (4 x cycles) bp; a span below six windows has one "
+        "cycle (outer quarters held out, central half training). Keeps linked sites together in training or held-out "
+        "stretches.")})
     em_starts: tuple[tuple[float, float], ...] = field(default=((0.02, 0.5), (0.01, 0.35), (0.01, 0.65), (0.08, 0.35), (0.08, 0.65)), metadata={
         "provenance": (
             "Initial shared-model pairs of error probability and heterozygote ALT fraction (probabilities); supplies "

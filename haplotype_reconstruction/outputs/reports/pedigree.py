@@ -342,7 +342,7 @@ RELATIONSHIPS_COLUMNS = (
     ReleaseEvidence: release evidence (1).
     RelationshipBasis: prepared_paintings for the observed-parent decision (text).
     ContaminationTier: worst contamination tier among the sample and its called parents: clean, corrected or
-        interpret_with_care (quality/contamination.csv; 4.22) (text).
+        interpret_with_care, as in quality/contamination.csv (text).
 """
 
 PARTIAL_RELATIONSHIPS_COLUMNS = (
@@ -377,7 +377,7 @@ PARTIAL_RELATIONSHIPS_COLUMNS = (
     ReleaseEvidence: release evidence (1).
     RelationshipBasis: prepared_paintings for the observed-parent decision (text).
     ContaminationTier: worst contamination tier among the sample and its called parents: clean, corrected or
-        interpret_with_care (quality/contamination.csv; 4.22) (text).
+        interpret_with_care, as in quality/contamination.csv (text).
 """
 
 COMPLETE_RELATIONSHIPS_COLUMNS = (
@@ -398,7 +398,7 @@ COMPLETE_RELATIONSHIPS_COLUMNS = (
     ObservedParentCount: released sequenced-parent count; unresolved values remain NaN (1).
     InferenceStatus: inference status (1).
     ContaminationTier: worst contamination tier among the sample and its called parents: clean, corrected or
-        interpret_with_care (quality/contamination.csv; 4.22) (text).
+        interpret_with_care, as in quality/contamination.csv (text).
 """
 
 CANDIDATE_SETS_COLUMNS = (
@@ -513,8 +513,8 @@ CHROMOSOME_SUMMARY_COLUMNS = (
     ScoredComponentCount: scored component count (1).
     InformativeMarkers: informative markers (1).
     OmittedReason: omitted reason (1).
-    ConfiguredMorgans: configured working-map Morgans of [0, the contig's last evidence position]: its fixed weight in
-        the Mendelian exclusion e-value (Morgans).
+    ConfiguredMorgans: working-map length of [0, the contig's last evidence position], fixed before any genotype is
+        read; a description of the contig, not a weight in the budgeted decision (Morgans).
 """
 
 PARENT_SLOT_COLUMNS = ("ParentSlotBasis",)

@@ -23,7 +23,8 @@ from haplotype_reconstruction.contracts.assembly import JoinSettings, JoinTask
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
 from haplotype_reconstruction.core.ties import SharedCounter, TieSettings
-from haplotype_reconstruction.science.assembly.count_rule.criterion import founder_code
+from haplotype_reconstruction.science.assembly.count_rule.criterion import CountCost, founder_code
+from haplotype_reconstruction.science.assembly.count_rule.criterion import _test as margin_test
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.join.emissions import EmissionLayout
 from haplotype_reconstruction.science.assembly.parameters import JoinParameters, LinkerParameters
@@ -42,9 +43,16 @@ def random_layout(rng, samples, founders, bins, *, low=-3.0, high=0.5):
     return layout
 
 
+def copies_changed(states):
+    """Homologues (0, 1 or 2) that change between every two unordered path pairs, in their better matching."""
+    return np.array(
+        [[min((a != x) + (c != y), (a != y) + (c != x)) for x, y in states] for a, c in states], dtype=np.float64
+    )
+
+
 def viterbi(layout, rows, penalty):
     """Reference join objective: per sample, the best sum of binned emissions over unordered pairs of panel paths
-    minus ``penalties[t]`` per change of the pair across edge (t - 1) -> t (free start). Plain NumPy, vectorised
+    minus ``penalties[t]`` per homologue that changes path across edge (t - 1) -> t (free start). Plain NumPy, vectorised
     over samples; accepts a scalar, (B - 1)-edge vector, or B-bin penalty vector."""
     from haplotype_reconstruction.science.assembly.join.emissions import as_penalties
 
@@ -52,6 +60,7 @@ def viterbi(layout, rows, penalty):
     penalties = as_penalties(penalty, layout.total_bins)
     k, blocks = rows.shape
     states = [(a, c) for a in range(k) for c in range(a, k)]
+    changes = copies_changed(states)
     score = None
     global_t = 0
     for j in range(blocks):
@@ -60,8 +69,8 @@ def viterbi(layout, rows, penalty):
             if score is None:
                 score = emissions[:, :, t].copy()
             else:
-                switch = score.max(axis=1, keepdims=True) - penalties[global_t]
-                score = np.maximum(score, switch) + emissions[:, :, t]
+                entered = (score[:, :, None] - penalties[global_t] * changes).max(axis=1)
+                score = entered + emissions[:, :, t]
             global_t += 1
     return score.max(axis=1)
 
@@ -220,3 +229,11 @@ def tier1_records(summary):
 
 def tier2_records(summary):
     return [event for event in summary.events if event.get("stage") is None and event.get("tier") == 2]
+
+
+def free_growth_test(scores, base, size, incumbent):
+    """CountStep.growth_test with a zero charge, for stubbed searches whose subject is the seed route's bookkeeping
+    (settle order, caps, caches) and not the count test: a larger seed endpoint passes when its total gain over the
+    incumbent is positive."""
+    gains = np.asarray(scores, np.float64) - np.asarray(base, np.float64)
+    return margin_test(gains, CountCost(int(size), 0.0, 0.0), True)

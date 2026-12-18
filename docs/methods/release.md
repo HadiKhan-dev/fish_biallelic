@@ -69,6 +69,15 @@ released bins of a design but 30 to 98 % of its wrong released pairs (long reads
 20,977). The published calls are what users read: the painting tables, the pair sharing and the founder export's
 carrier rule.
 
+Wide bins can exceed the error budget. In a separate comparison of 22 simulated chromosomes,
+1,989 of 4,739,566 scorable published pairs (0.042%) disagreed with the true ancestry at one or more
+selected sites. In bins spanning more than 0.1 cM from first to last selected site, 365 of 151,652
+pairs (0.241%) disagreed, above the nominal 0.1%. This comparison required two individually named
+tracks and excluded 11,224 pairs whose founder identities could not be mapped. The two sparse
+low-depth designs contributed most of the wide bins. Publication still uses the bin posterior.
+The figures describe painting ancestry across each bin. Family phase uses separate site-level
+evidence near switches.
+
 The contamination screen reads the label pair posterior instead (its painted genotype law, 4.36; painting.md,
 Contamination).
 The founder refit reads the decoded pairs with their posterior masses ([fr08](refit.md#fr08), 4.36).

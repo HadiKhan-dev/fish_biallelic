@@ -7,7 +7,7 @@ Covers:
    and chromosome-mirror symmetry, ``gap_refit._CAVITY_GRID_BUDGET_BYTES`` alone triggering streaming,
    chunked ``_sum_carried_subbin_mass``, and bounded 4D allocation).
 2. ``science/assembly/alleles/cavity.py`` (AUDIT-02:155):
-   pinned ``cavity_workspace_bytes`` formula compatibility and updated documentation.
+   sample-chunked ``cavity_workspace_bytes`` estimates and updated documentation.
 3. ``science/assembly/alleles/site_posterior.py`` (AUDIT-02:151):
    factorized on-demand ``p_pos`` (``_feedback_positive_terms_factorized``), single-sample ``log_p_pair``
    and ``log_u0/log_u1`` scratch, and compact ``int32 (N, m)`` ``nz_pa/nz_pb`` across sparse, boundary,
@@ -310,24 +310,43 @@ def test_item1_refit_component_census_and_single_block_and_empty(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Item 2: cavity_workspace_bytes pinned contract + docstring
+# Item 2: cavity_workspace_bytes follows the sample-chunked and streamed routes
 # ---------------------------------------------------------------------------
 
 
-def test_item2_cavity_workspace_bytes_contract_and_doc():
-    """cavity_workspace_bytes preserves its pinned formula and documents AUDIT-02:155 + v4.47.0 streaming."""
-    n, l_sites, b_sub, k, threads = 120, 8000, 32, 30, 4
+def test_item2_cavity_workspace_bytes_follows_the_chunked_routes():
+    """Beyond the 256 MiB grid budget the refit streams its 4-D arrays in sample chunks, and the admission figure
+    charges those chunks, never whole (N, B_sub, S, S) arrays (all comparisons are integer arithmetic)."""
+    n, l_sites, b_sub, k, threads = 2500, 20_000, 4000, 30, 76
     s = k + 1
-    expected = (
-        n * l_sites * (3 * 8 + 2 * 8 + 1)
-        + 2 * 8 * n * b_sub * s * s
-        + 8 * n * b_sub * (s + 1)
-        + 8 * b_sub * s * s * min(n, threads)
-        + 3 * 8 * k * l_sites
+    cell = 8 * b_sub * s * s  # one sample's (B_sub, S, S) slice: 30.8 MB
+    budget = gap_refit._CAVITY_GRID_BUDGET_BYTES
+    assert n * cell > 64 << 30  # one whole array would be 76.9 GB
+
+    def transient(samples, bins):
+        total = gap_refit.cavity_workspace_bytes(samples, l_sites, bins, k, threads)
+        slots = 2 * samples * bins
+        return total - samples * l_sites * (3 * 8 + 2 * 8 + 1) - (33 * k + 8 * 14) * l_sites - slots
+
+    site_work = threads * 8 * n * (k * k + 8 * k + 16)
+    lanes = gap_refit._cavity_sample_chunk_size(n, b_sub, s, budget, include_em_full=False)
+    assert lanes == 8
+    # One chunk of 4-D arrays within the budget, two (B_sub, S, S) buffers per kernel lane and the chunk's merged
+    # zero-distance runs (one more per lane here), and the site posterior's per-thread work. The merged slab exceeds rescue scratch.
+    sums = 3 * 8 * lanes * b_sub * k  # carrier marginal row, column and sum arrays
+    assert transient(n, b_sub) == budget + 3 * cell * lanes + site_work + sums
+    # More samples add site slices, slot counts and site-posterior work.
+    assert transient(2 * n, b_sub) - transient(n, b_sub) == site_work
+    # One sample's arrays beyond the budget: the chunk is that one sample (emission and cavity slices and its
+    # code-2 terms) on one lane (two buffers and its merged runs), so the figure grows with the bins of one sample,
+    # not with N x B_sub.
+    wide = 10 * b_sub
+    assert 10 * cell > budget
+    assert transient(n, wide) == 2 * 10 * cell + 8 * wide * (s + 2) + 3 * 10 * cell + site_work + 3 * 8 * wide * k
+    # The task figure is this account.
+    assert context_refit.refit_task_bytes(n, l_sites, b_sub, k, threads) == gap_refit.cavity_workspace_bytes(
+        n, l_sites, b_sub, k, threads
     )
-    assert cavity.cavity_workspace_bytes(n, l_sites, b_sub, k, threads) == expected
-    doc = cavity.cavity_workspace_bytes.__doc__ or ""
-    assert "AUDIT-02:155" in doc and "256 MiB" in doc and "test_b172" in doc
 
 
 # ---------------------------------------------------------------------------

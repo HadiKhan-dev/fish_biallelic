@@ -183,7 +183,6 @@ def test_b020_ancestry_fit_is_sample_perm_01_swap_and_mirror_invariant():
         source_starts=4,
         source_iterations=40,
         source_site_iterations=8,
-        source_chunk=25,
     )
     base_terms = _pack_terms(gl, obs, coords)
     base = ancestry.fit_sources(base_terms, params)
@@ -566,7 +565,7 @@ def test_b020_ancestry_subsample_respects_limit_and_mirror_symmetry_with_many_co
     gl, obs, coords = _two_source_terms(rng)
     params7 = FamilyParameters(
         source_populations=2, source_fit_sites=60, source_starts=7, source_iterations=40,
-        source_site_iterations=8, source_chunk=25,
+        source_site_iterations=8,
     )
     base = ancestry.fit_sources(_pack_terms(gl, obs, coords), params7)
     assert len(base.start_logliks) == 7

@@ -7,8 +7,8 @@ V_s) the kernels give, per sample,
   (|F| <= 2). G^{-F} = G at every bin iff at every bin some maximising state avoids F (induction
   over the Potts recursion: surviving states see the same switch base). The forward records, per
   bin, the vertex covers of size <= 2 of its maximiser set, so G^{-F} is recomputed only where F
-  covers the maximisers at some bin; this is exact, also under ties. The count step reads
-  V_s(P minus f) for every row f from them;
+  covers the maximisers at some bin; this is exact, also under ties. They bound
+  the join score from above: they price a change of both copies once, the score prices each copy;
 * the two-region bound: an upper bound on the value of the panel with the paths F removed and new
   paths H (|H| <= 2) added. Runs through the unchanged states A (pairs of retained paths) are
   bounded by telescoped increments of G^{-F} (the A-only programme can take its best prefix and
@@ -47,7 +47,7 @@ from haplotype_reconstruction.core.kernels import bounded_team, kernel
 from ..parameters import SPARSE_ABSOLUTE, SPARSE_RELATIVE
 from .emissions import as_penalties, pair_index
 from .kernels import overloads_for
-from .objective import column_sums, forward, max_range, pair_lists, score_samples, widest_block
+from .objective import column_sums, forward, max_range, pair_lists, score_removals, score_sample, score_samples, scores_and_uses, widest_block
 from .splice import _splice_pair_tables, fill_splice_sample
 
 # Paths per birth_bounds call (per-sample values of one call are held at once).
@@ -1183,7 +1183,10 @@ def structural_bounds(
                 rows,
                 penalties,
                 total_bins,
-                forward_values[s_idx, total_bins - 1],
+                score_sample(
+                    flat, block_start, block_haps, block_bins, rows, p_first, p_second, penalties, s_idx,
+                    np.empty((widest, len(p_first))),
+                ),
                 p_first,
                 p_second,
                 touch,
@@ -1299,6 +1302,45 @@ def birth_bounds(
                     prefix_v[block + 1, z] = buffer[z]
             result[sample, i - start] = max_range(prefix_v[blocks], 0, k + 1, prefix_a[blocks])
     return result
+
+
+@kernel(overloads=overloads_for(__name__, "screen_births"), cache=True, parallel=True, nogil=True)
+def screen_births(flat, block_start, block_haps, block_bins, rows, penalties, paths, base, bounds, tolerance, limit):
+    """(passes bool[n], samples scored int64[n]): whether sum_s max(V_s(P + paths[i]) - base[s], 0) exceeds ``limit``.
+
+    bounds float64[S, n] are upper bounds on V_s(P + paths[i]) (birth_bounds). Samples are scored exactly from the
+    loosest bound down; each score replaces that sample's bound, and a path is settled as soon as the scored gains
+    exceed the limit or the scored gains plus the remaining bounds cannot. Bounds within ``tolerance[s]`` of base[s]
+    count as no gain, as everywhere in the count step."""
+    k, blocks = rows.shape
+    count = len(paths)
+    first, second = pair_lists(np.ones(k + 1, np.bool_))
+    widest = widest_block(block_bins)
+    passes = np.zeros(count, dtype=np.bool_)
+    scored = np.zeros(count, dtype=np.int64)
+    for i in prange(count):
+        panel = np.empty((k + 1, blocks), np.int64)
+        panel[:k] = rows
+        panel[k] = paths[i]
+        gathered = np.empty((widest, len(first)))
+        excess = np.empty(len(base))
+        left = 0.0
+        for s in range(len(base)):
+            over = bounds[s, i] - base[s]
+            excess[s] = over if over > tolerance[s] else 0.0
+            left += excess[s]
+        gain = 0.0
+        for s in np.argsort(-excess):
+            if excess[s] == 0.0 or gain > limit or gain + left <= limit:
+                break
+            value = score_sample(
+                flat, block_start, block_haps, block_bins, panel, first, second, penalties, s, gathered
+            )
+            gain += max(value - base[s], 0.0)
+            left -= excess[s]
+            scored[i] += 1
+        passes[i] = gain > limit
+    return passes, scored
 
 
 @kernel(overloads=overloads_for(__name__, "_region_retreat"), cache=True, nogil=True)
@@ -1707,6 +1749,10 @@ class PanelForwards:
     G^{-f}; second, pairs: the covers that route two-row exclusions (region_source).
     births: per-sample birth bounds by local path (bytes key), shared between the count step
     and the pool bounds of this panel (and, by the search, between panels of one path set).
+
+    Those arrays price a change of one or both copies once, so what is built from them bounds the join score, which
+    prices every changed copy. The exact values are scores float64[S] = V_s(P), uses bool[S, K] (removing an unused
+    row leaves V_s unchanged; objective.scores_and_uses) and removal_scores().
     """
 
     def __init__(self, layout, rows, penalty, total_bins, wanted=None, *, _precomputed=None):
@@ -1726,7 +1772,12 @@ class PanelForwards:
                 self.recomputed_per_sample,
                 self.births,
                 self._births_lock,
+                self.scores,
+                self.uses,
+                self._removal_source,
             ) = _precomputed
+            self._removal = None
+            self._removal_lock = threading.Lock()
             return
         self.layout = layout
         self.rows = np.ascontiguousarray(rows, dtype=np.int64)
@@ -1756,6 +1807,10 @@ class PanelForwards:
         self.recomputed_per_sample = len(flat) / max(1, singles.shape[0])
         self.births = {}
         self._births_lock = threading.Lock()
+        self.scores, self.uses = scores_and_uses(*layout.arrays(), self.rows, self.penalty, layout.samples)
+        self._removal = None  # removal_scores(), filled by column when first read
+        self._removal_lock = threading.Lock()
+        self._removal_source = None  # (canonical forwards, slot -> its row, slot is its only copy) after project()
 
     def with_exclusions(self, wanted=None) -> PanelForwards:
         """Return a PanelForwards whose single exclusions cover ``wanted`` (None: all rows).
@@ -1811,6 +1866,9 @@ class PanelForwards:
                 recomputed,
                 self.births,
                 self._births_lock,
+                self.scores,
+                self.uses,
+                self._removal_source,
             ),
         )
 
@@ -1830,12 +1888,16 @@ class PanelForwards:
         second_t = np.zeros((samples, k, k), dtype=np.bool_)
         pairs_t = np.zeros((samples, k, k), dtype=np.bool_)
         wanted_t = np.ones(k, dtype=np.bool_)
+        uses_t = np.zeros((samples, k), dtype=np.bool_)
+        unique_t = np.zeros(k, dtype=np.bool_)
         if k > 0:
             orig_arr = np.asarray(orig, dtype=np.int64)
             unique_slot = np.asarray([mult[c] == 1 for c in orig], dtype=np.bool_)
             if np.any(unique_slot):
                 u_pos = np.flatnonzero(unique_slot)
                 u_src = orig_arr[u_pos]
+                unique_t[u_pos] = True
+                uses_t[:, u_pos] = self.uses[:, u_src]
                 singles_t[:, u_pos] = self._singles[:, u_src]
                 if wanted is None:
                     keep_u = np.ones(len(u_pos), dtype=np.bool_)
@@ -1876,21 +1938,48 @@ class PanelForwards:
                 recomputed,
                 self.births,
                 self._births_lock,
+                self.scores,
+                uses_t,
+                (self, np.asarray(orig, dtype=np.int64), unique_t),
             ),
         )
 
-    def removal_scores(self):
-        """Exact per-sample V_s(P minus f) for every wanted row f (samples x k; NaN elsewhere)."""
-        last = self.forward.shape[1] - 1
-        if last < 0:
-            values = np.full(self.index.shape, -np.inf, dtype=np.float64)
-        else:
-            values = np.repeat(self.forward[:, last : last + 1], self.index.shape[1], axis=1)
-            mask = self.index >= 0
-            values[mask] = self.excluded[self.index[mask], last]
-        if not np.all(self.wanted):
-            values[:, ~self.wanted] = np.nan
-        return values
+    def removal_scores(self, founders=None):
+        """Exact per-sample V_s(P minus f), samples x k, of the wanted rows among ``founders`` (None: all of them); NaN
+        in columns no call has asked for. V_s(P) where the row is unused or has another copy in the panel, else the
+        score of the remaining rows. The array is shared and filled on demand: callers must not write to it."""
+        ask = np.zeros(self.uses.shape[1], dtype=np.bool_)
+        ask[slice(None) if founders is None else np.asarray(founders, dtype=np.int64)] = True
+        return self._removal_columns(ask & self.wanted)
+
+    def _removal_columns(self, ask):
+        """removal_scores() of the rows in the mask ``ask``, whether or not their exclusions are ``wanted``."""
+        samples, k = self.uses.shape
+        with self._removal_lock:
+            if self._removal is None:
+                self._removal = np.full((samples, k), np.nan)
+                self._removal_known = np.zeros(k, dtype=np.bool_)
+            at = np.flatnonzero(ask & ~self._removal_known)
+            if len(at):
+                values = np.repeat(self.scores[:, None], len(at), axis=1)
+                if self._removal_source is not None:
+                    source, orig, unique = self._removal_source
+                    own = np.flatnonzero(unique[at])
+                    if len(own):
+                        columns = orig[at[own]]
+                        of_source = np.zeros(source.uses.shape[1], dtype=np.bool_)
+                        of_source[columns] = True
+                        values[:, own] = source._removal_columns(of_source)[:, columns]
+                else:
+                    sample, column = np.nonzero(self.uses[:, at])
+                    if len(sample):
+                        with bounded_team(len(sample)):
+                            values[sample, column] = score_removals(
+                                *self.layout.arrays(), self.rows, self.penalty, sample.astype(np.int64), at[column]
+                            )
+                self._removal[:, at] = values
+                self._removal_known[at] = True
+            return self._removal
 
     def birth_values(self, paths, offsets, *, cache: bool = True, max_cache_bytes: int = _BIRTH_CACHE_BYTES):
         """Per-sample birth bounds (samples x paths) of local paths, by birth_bounds over the
@@ -2086,7 +2175,7 @@ class PanelForwards:
         P minus f is contained in P', so lower_s = V_s(P minus f) <= V_s(P') <= U_s (the move's
         two-region bound). V_s(P') is computed (score_samples of a sample subset) only where U_s
         exceeds lower_s; elsewhere the new path's states never exceed the running maximum of
-        P minus f, so V_s(P') = lower_s exactly. sample_bounds (optional): the move's per-sample
+        P minus f, so V_s(P') = lower_s within SPARSE_RELATIVE. sample_bounds (optional): the move's per-sample
         bounds from the bulk bounds of its neighbourhood, which equal U_s or exceed it, up to float
         rounding (a 1e-6 relative margin covers it); U_s is recomputed only where they leave the
         comparison open, so the scored samples are those of the full comparison. Returns
@@ -2131,9 +2220,12 @@ class PanelForwards:
 
 
 def forwards_entry_bytes(entry: Any) -> int:
-    """Estimated retained array bytes of a cached ``PanelForwards`` entry (0 for array-less test stubs)."""
+    """Estimated retained array bytes of a cached ``PanelForwards`` entry (0 for array-less test stubs). A projected
+    entry shares ``forward`` and ``excluded`` with the panel it was projected from and keeps that panel alive for its
+    removal scores; the shared arrays are counted in each entry that holds them, so the sum never undercounts them."""
     total = 0
-    for name in ("forward", "excluded", "index", "_singles", "pairs", "second"):
+    names = ("forward", "excluded", "index", "_singles", "pairs", "second", "scores", "uses", "_removal", "_removal_known")
+    for name in names:
         arr = getattr(entry, name, None)
         if isinstance(arr, np.ndarray):
             total += int(arr.nbytes)
@@ -2151,7 +2243,7 @@ def forwards_budget_bytes(search: Any, default_kept: int = 3) -> int:
     sizes = getattr(search, "block_sizes", getattr(layout, "founders", ()) if layout is not None else ())
     max_k = max((int(x) for x in sizes), default=1)
     kept = max(1, int(default_kept))
-    return kept * (8 * samples * total_bins * (max_k + 2) + samples * max_k * (9 + 2 * max_k))
+    return kept * (8 * samples * total_bins * (max_k + 2) + samples * (8 + max_k * (18 + 2 * max_k)))
 
 
 def trim_forwards_cache(search: Any, *, max_entries: int | None = None, default_kept: int = 3) -> None:
@@ -2186,6 +2278,7 @@ def trim_forwards_cache(search: Any, *, max_entries: int | None = None, default_
 __all__ = [
     "PanelForwards",
     "birth_bounds",
+    "screen_births",
     "column_sums",
     "forward_covers",
     "leading_shared",

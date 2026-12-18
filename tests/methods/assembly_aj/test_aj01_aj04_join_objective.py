@@ -187,7 +187,7 @@ def test_switch_penalty_is_the_path_strength_of_the_view_times_the_copying_cost_
 
 
 @pytest.mark.method_unit("aj03")
-def test_switch_prior_is_the_fewest_pair_changes_among_exact_score_maxima():
+def test_switch_prior_is_the_fewest_homologue_changes_among_exact_score_maxima():
     layout = EmissionLayout(3, [2], [3])
     rows = np.array([[0], [1]], dtype=np.int64)
     emissions = np.array(
@@ -200,15 +200,16 @@ def test_switch_prior_is_the_fewest_pair_changes_among_exact_score_maxima():
     layout.block(0)[:] = emissions
     penalty = 4.0
     paths = np.array(list(itertools.product(range(3), repeat=3)))
-    changes = np.count_nonzero(paths[:, 1:] != paths[:, :-1], axis=1)
+    # Codes 0, 1, 2 are the pairs {0, 0}, {0, 1}, {1, 1}: their difference is the number of homologues that change.
+    changes = np.abs(np.diff(paths, axis=1)).sum(axis=1)
     values = emissions[:, paths, np.arange(3)].sum(axis=-1) - penalty * changes
     best = values.max(axis=1)
-    counts = np.min(np.where(values == best[:, None], changes, 4), axis=1)
+    counts = np.min(np.where(values == best[:, None], changes, 5), axis=1)
     # Integer-valued emissions and penalties have exact sums at these sizes.
     penalties = as_penalties(penalty, layout.total_bins)
     assert_array_equal(panel_scores(layout, rows, penalties), best)
     assert_array_equal(minimum_switches(*layout.arrays(), rows, penalties, 3), counts)
-    assert_array_equal(counts, [1, 0, 0])
+    assert_array_equal(counts, [2, 0, 0])
 
 
 @pytest.mark.method_unit("aj04")

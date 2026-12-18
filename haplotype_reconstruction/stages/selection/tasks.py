@@ -16,11 +16,9 @@ if TYPE_CHECKING:
     from ...contracts.genetic_map import GeneticMapSet
     from ...core.ties import TieSettings
 
-import tempfile
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import Any, Protocol, cast
 
 import numpy as np
@@ -70,7 +68,7 @@ from ...science.selection.parameters import (
 from ...science.selection.rounds import BlockSelection, BlockTask, block_task_bytes, select_task
 from ...science.selection.run import initial_tasks, round_names, round_tasks
 from ...science.shared.observation import background_likelihoods, mix_likelihoods
-from ...store.mapped import discard_pages, mapped_array
+from ...store.mapped import scratch_arrays
 from ...store.progress import UnitProgress
 from ...store.protocol import ClaimBusy, publish_many, read_items
 from ...store.store import CheckpointStore
@@ -654,7 +652,14 @@ def _shares_likelihood_memory(gl: np.ndarray, likelihoods: Any) -> bool:
     return False
 
 
-_REFIT_MIX_CHUNK_BYTES = 64 << 20
+# Limit the simultaneous redraw background and mixed GL arrays during context preparation.
+_REFIT_MIX_CHUNK_BYTES = 4 << 20
+
+
+def _refit_input_bytes(samples: int, sites: int) -> int:
+    """Peak while gathering dense GLs or converting the float32 cohort law, then mixing in chunks."""
+    cells = max(0, int(samples)) * max(0, int(sites))
+    return max(48 * cells, 40 * cells + min(_REFIT_MIX_CHUNK_BYTES, 32 * cells))
 
 
 def _mix_refit_gl_in_place(
@@ -704,6 +709,7 @@ def _run_refit(
     threads: int = 1,
     scope: SelectionRecords | None = None,
     trim: bool = False,
+    scratch: str | None = None,
 ) -> RefitFinished:
     """Gather one component's private evidence and finish it on its allocated team."""
     if scope is not None:
@@ -717,7 +723,7 @@ def _run_refit(
             load=_load,
             compute=lambda: _run_refit(
                 task, likelihoods, observed, cohort, outlier_rate=outlier_rate, allele_misread=allele_misread,
-                reverse=reverse, census_sink=census_sink, threads=threads, trim=trim,
+                reverse=reverse, census_sink=census_sink, threads=threads, trim=trim, scratch=scratch,
             ),
             save=scope.save_refit,
         )
@@ -732,10 +738,14 @@ def _run_refit(
         or _shares_likelihood_memory(gl, likelihoods)
     ):
         gl = np.array(gl, dtype=np.float64, copy=True, order="C")
-    law = np.asarray(cohort[:, task.columns], dtype=np.float64)
+    # Advanced column indexing is site-major. Gather in sample order once for the background kernel and
+    # cohort_law(copy=False) so the refit does not retain a second full cohort law.
+    law = np.ascontiguousarray(cohort[:, task.columns], dtype=np.float64)
     _mix_refit_gl_in_place(gl, law, outlier_rate, allele_misread, reverse_alleles=bool(task.search_alleles_reversed))
     if task.search_alleles_reversed:
-        law = law[..., ::-1]  # the homozygote shares (q0, q2) in the reversed coding
+        # Private gather. Reverse the two homozygote shares with at most one sample's scratch.
+        for row in law:
+            row[:] = row[:, ::-1]
     seen = np.ascontiguousarray(observed[:, task.columns])
     with thread_team(default=threads):
         output = refit_component(
@@ -754,7 +764,7 @@ def _run_refit(
             census_sink=census_sink,
             claim_threads=share_reader(SHARE_REREAD_SECONDS),  # re-read the share between kernels (refits start together, one per CPU)
             site_morgans=task.site_morgans,
-            scratch=(partial(mapped_array, root=tempfile.gettempdir()), discard_pages),
+            scratch=scratch_arrays(scratch),
         )
     finished = finish_component(task, output, seen)
     return _trim_refit_finished(finished) if trim else finished
@@ -786,6 +796,7 @@ def _run_refits(
     threads: int = 1,
     scope: SelectionRecords | None = None,
     trim: bool = False,
+    scratch: str | None = None,
 ) -> list[RefitFinished]:
     """Run a batch of small context-refit components and publish all computed results in one `publish_many`."""
     if scope is None or not isinstance(scope, SelectionRecords):
@@ -802,6 +813,7 @@ def _run_refits(
                 threads=threads,
                 scope=scope,
                 trim=trim,
+                scratch=scratch,
             )
             for task in tasks
         ]
@@ -819,7 +831,7 @@ def _run_refits(
                         continue
                     res = _run_refit(
                         task, likelihoods, observed, cohort, outlier_rate=outlier_rate, allele_misread=allele_misread,
-                        reverse=reverse, census_sink=census_sink, threads=threads, trim=trim,
+                        reverse=reverse, census_sink=census_sink, threads=threads, trim=trim, scratch=scratch,
                     )
                     batch.stage((_refit_publish_entry(scope, res),))
                     results.append(res)
@@ -922,6 +934,7 @@ def context_expansion(
     census_sink: CensusSink | None = None,
     max_threads: int = 1,
     trim_return: bool = False,
+    scratch: str | None = None,
 ) -> Expansion:
     """Declare independent refit components after making the kept-site mask once.
 
@@ -955,13 +968,15 @@ def context_expansion(
         search_alleles_reversed=getattr(evidence, "search_alleles_reversed", False),
     )
     lane_cores = min(max(1, int(max_threads)), CONTIG_LANE_CORES)
+    # Compute the sub-bin geometry once for both group weights and memory admission.
+    layouts = {spec.index: spec.cavity_layout() for spec in specs}
     groups: list[list[ContextRefitTask]]
     if len(specs) <= 2 * lane_cores:
         groups = [[spec] for spec in specs]
     else:
         def refit_cost(spec: ContextRefitTask) -> int:
             s = len(spec.h) + 1
-            return (len(spec.columns) + spec.cavity_bins) * s * s
+            return (len(spec.columns) + layouts[spec.index][0]) * s * s
 
         ordered_specs = _heaviest_first(specs, [refit_cost(spec) for spec in specs])
         spec_costs = [refit_cost(spec) for spec in ordered_specs]
@@ -982,7 +997,7 @@ def context_expansion(
                 group_weights.append(weight)
     shared_kwargs = dict(
         outlier_rate=outlier_rate, allele_misread=allele_misread, reverse=reverse,
-        census_sink=census_sink, scope=scope, trim=trim_return,
+        census_sink=census_sink, scope=scope, trim=trim_return, scratch=scratch,
     )
     task_list: list[Task] = []
     for group in groups:
@@ -992,7 +1007,13 @@ def context_expansion(
         first_arg: Any = batch_specs[0] if single else batch_specs
         outputs = () if scope is None else record_keys(contig, [scope.key("refit", spec.index) for spec in batch_specs])
         working = max(
-            refit_task_bytes(observed.shape[0], len(spec.columns), spec.cavity_bins, len(spec.h), max_threads)
+            max(
+                _refit_input_bytes(observed.shape[0], len(spec.columns)),
+                refit_task_bytes(
+                    observed.shape[0], len(spec.columns), layouts[spec.index][0], len(spec.h), max_threads,
+                    zero_distances=layouts[spec.index][1],
+                ),
+            )
             for spec in batch_specs
         )
         task_list.append(
@@ -1033,6 +1054,7 @@ class SelectionSession:
     reverse: bool = False
     max_threads: int = 1
     census_sink: CensusSink | None = None
+    scratch: str | None = None  # the run's scratch base for oversized arrays
 
 
 @dataclass(frozen=True)
@@ -1098,6 +1120,7 @@ def _expand_refit(state: RoundState, assembled: AssemblyResult | AssemblyProduct
         reverse=session.reverse,
         census_sink=session.census_sink,
         max_threads=session.max_threads,
+        scratch=session.scratch,
         trim_return=True,
     )
     return _chain_expansion(expansion, "context_ready", session.contig, scope.round_name, _after_refit, state)
@@ -1282,6 +1305,7 @@ def run(
     ties: TieSettings,
     *,
     cores: int = 1,
+    scratch: str | None = None,
 ) -> Expansion | dict[RecordKey, str]:
     """Expand precisely one selection round, consuming the preceding context assembly."""
     from ..discovery import records as discovery_records
@@ -1320,6 +1344,7 @@ def run(
         manifest=reader.manifest,
         outlier_rate=observation_records.outlier_rate_blocks(reader, store),
         allele_misread=observation_records.allele_misread(),
+        scratch=scratch,
     )
     child = selection_round_task(
         session,
@@ -1339,5 +1364,5 @@ def task(key, context: StageRun) -> Task:
     return Task(
         key, run,
         (context.root, key.scope, key.round, context.resolved, context.maps, context.ties),
-        kwargs={"cores": context.cores}, resources=ResourceRequest(1, context.cores),
+        kwargs={"cores": context.cores, "scratch": context.scratch}, resources=ResourceRequest(1, context.cores),
     )

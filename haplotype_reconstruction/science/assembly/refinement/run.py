@@ -250,8 +250,12 @@ def _polish(engine, result, budget, *, concurrent: bool = True):
     equal-F family follow the count pass's own terminal rule (count._terminal_family). K is never
     changed. Returns (the CountPass with the polished panel, the polish fits appended to its fits; the polish
     record: the count pass's final fit and F, the polished F and gain, the polish fits' labels). The count pass's
-    decisions, bands and best-F restoration were taken on the pre-polish panel and are not re-evaluated
-    (count_reevaluated False)."""
+    decisions and bands were taken on the pre-polish panel and are not re-evaluated (count_reevaluated False).
+
+    Alternatives are not always polished as they stand: when the decided panel's polish changed it, its edits
+    are first copied onto an alternative under the conditions of _warm_start_alternative, and with two or more
+    alternatives under ``concurrent`` the most different one is polished alone before the others
+    (docs/methods/refinement.md#rc19)."""
     panels = [np.asarray(result.rows, np.int64)]
     seen = {tie_rules.panel_key(panels[0])}
     for family in result.live_alternatives:
@@ -536,8 +540,9 @@ def refine_component(
         map_probability_floor=settings.config.map_probability_floor,
         leaves=view.leaves,
     )
-    # Deterministic bootstrap streams per component and decision (positions, size).
-    seed_key = [int(panels[0].positions[0]), int(panels[-1].positions[-1]), int(blocks), int(founders)]
+    # Deterministic bootstrap streams per component and decision: the span's content key and sizes, never its
+    # coordinates, so a chromosome read from its other end draws the same resamples.
+    seed_key = [geometry.stream_key(), int(blocks), int(founders)]
     alternative_starts, retained = _refinement_inputs(component, incoming)
     window_bytes, polish_bytes = component_store_bytes(
         len(engine.windows.templates), max(len(panel) for panel in (start_rows, *alternative_starts))
@@ -648,7 +653,6 @@ def refine_component(
         fits=result.fits,
         ambiguous=result.ambiguous,
         final_fit=result.final_fit,
-        best_f_replacement=result.best_f_replacement,
         weak_label_junctions=result.weak_junctions,
         tie_events=_tie_record(counter),
         alternatives=_final_alternatives(result),
@@ -675,7 +679,7 @@ def summarise(level, min_sites_per_bin, refinements, elapsed_seconds) -> LevelSu
     """The level census from its components' refinements."""
     # All components of this level have completed; release strong references to l1_context tuples (T2-64).
     clear_macro_context_cache()
-    fits = nonconverged = replacements = 0
+    fits = nonconverged = 0
     without_sequence = sequence_rejected = weak = fallbacks = 0
     hidden: int | None = None
     unevaluated = False
@@ -710,20 +714,6 @@ def summarise(level, min_sites_per_bin, refinements, elapsed_seconds) -> LevelSu
                         band=decision.band,
                     )
                 )
-        replaced = item.best_f_replacement
-        if replaced is not None:
-            replacements += 1
-            if replaced.ambiguous:
-                test = replaced.own_deletion_test or {}
-                ambiguous.append(
-                    dict(
-                        component=item.component,
-                        kind="best_f_restored_deletion",
-                        round=test.get("round"),
-                        margin=test.get("margin"),
-                        band=test.get("band"),
-                    )
-                )
     return LevelSummary(
         level=int(level),
         min_sites_per_bin=int(min_sites_per_bin),
@@ -735,7 +725,6 @@ def summarise(level, min_sites_per_bin, refinements, elapsed_seconds) -> LevelSu
         mean_sweeps=float(np.mean(sweeps)) if sweeps else 0.0,
         max_frontier=max(frontiers or [0]),
         frontier_fallbacks=fallbacks,
-        best_f_replacements=replacements,
         weak_label_junctions=weak,
         deletions_without_sequence=without_sequence,
         decided_by_sequence_part=sequence_rejected,

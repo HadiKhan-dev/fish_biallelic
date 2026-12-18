@@ -75,7 +75,7 @@ def task(key: Any, context: StageRun) -> Task:
     return Task(
         key, run_stage,
         args=(context.root, context.resolved, context.maps),
-        kwargs={"reverse": bool(context.manifest["ties"]["reverse"])},
+        kwargs={"reverse": bool(context.manifest["ties"]["reverse"]), "scratch": context.scratch},
         inputs=(
             *(RecordKey(c, "evidence") for c in context.resolved.contigs),
             RecordKey("run", "observation"),

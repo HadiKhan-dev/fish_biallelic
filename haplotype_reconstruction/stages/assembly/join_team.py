@@ -5,12 +5,16 @@ that width does not limit the number of independent refits the task can execute.
 """
 
 from collections.abc import Callable, Iterable, Sequence
+from time import monotonic
 from typing import TypeVar, cast
 
 from haplotype_reconstruction.engine.cpu import claim_threads, current_budget, thread_team
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")
+# Seconds between live share reads in one sequential batch. Short tasks need no thread handoff, and long batches
+# can still expand when other workers release their CPUs. A new batch always reads the share immediately.
+_RECHECK_SECONDS = 0.05
 
 
 def task_cpu_ceiling(default: int) -> int:
@@ -34,33 +38,40 @@ class JoinTeam:
         # could claim their siblings' CPUs at a nested kernel boundary.
         return claim_threads(max_threads=self.sample_width)
 
-    def thread_map(self, function: Callable[[_T], _R], items: Iterable[_T]) -> list[_R]:
-        items = list(items)
+    def _ordered(self, function: Callable[[_T], _R], items: Sequence[_T], label: str) -> list[_R]:
+        """Run on this thread while it holds one CPU, then lend any wider share to the remaining children."""
+        budget = current_budget()
         results: list[_R | None] = [None] * len(items)
+        done = 0
+        # The sample kernel width can be one even when several children may run. Read the full allowance.
+        if len(items) > 1 and budget.threads() <= 1:
+            with thread_team(1):
+                next_read = monotonic() + _RECHECK_SECONDS
+                for i, item in enumerate(items):
+                    if monotonic() >= next_read:
+                        if budget.threads() > 1:
+                            break
+                        next_read = monotonic() + _RECHECK_SECONDS
+                    results[i] = function(item)
+                    done += 1
+            if done == len(items):
+                return cast(list[_R], results)
 
         def run(item: _T) -> _R:
             with thread_team(cap=self.sample_width):
                 return function(item)
 
-        for index, result in current_budget().concurrent(
-            [lambda child, item=item: run(item) for item in items], label="assembly join refits"
+        for index, result in budget.concurrent(
+            [lambda child, item=item: run(item) for item in items[done:]], label=label
         ):
-            results[index] = result
+            results[done + index] = result
         return cast(list[_R], results)
 
+    def thread_map(self, function: Callable[[_T], _R], items: Iterable[_T]) -> list[_R]:
+        return self._ordered(function, list(items), "assembly join refits")
+
     def run_tasks(self, tasks: Sequence[Callable[[_T], _R]], workspace: _T) -> tuple[_R, ...]:
-        """Run linker tasks concurrently on child thread teams and return results in submission order."""
-        items = tuple(tasks)
-        if len(items) <= 1:
-            return tuple(task(workspace) for task in items)
-        results: list[_R | None] = [None] * len(items)
-
-        def run(task: Callable[[_T], _R]) -> _R:
-            with thread_team(cap=self.sample_width):
-                return task(workspace)
-
-        for index, result in current_budget().concurrent(
-            [lambda child, task=task: run(task) for task in items], label="assembly linker"
-        ):
-            results[index] = result
-        return tuple(cast(list[_R], results))
+        """Run linker tasks on the available team and return results in submission order."""
+        if len(tasks) <= 1:
+            return tuple(task(workspace) for task in tasks)
+        return tuple(self._ordered(lambda task: task(workspace), tasks, "assembly linker"))

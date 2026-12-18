@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import shutil
 import zipfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -33,7 +34,7 @@ from typing import Any
 from ..core.errors import SettingsError
 from ..core.files import atomic_path
 
-__all__ = ["stage_names", "requested", "install", "worker_install", "record", "state"]
+__all__ = ["stage_names", "requested", "install", "worker_install", "record", "state", "copy_state"]
 
 DIRECTORY = "code"  # matches store.store.CODE_DIRECTORY without eagerly importing NumPy
 LEDGER = "ledger.json"
@@ -163,7 +164,11 @@ def _pin(checkpoints: str | Path, stages: Iterable[str], remembered: dict[str, s
             raise SettingsError(
                 f"reuse_records: remembered pedigree snapshot is missing model assets: {', '.join(absent)}"
             )
-    pin_stage_sources({stage: snapshots[remembered[stage]] for stage in stages})
+    pins = {stage: snapshots[remembered[stage]] for stage in stages}
+    if "init" in pins:
+        # Initialisation also writes the simulated data, whose identity binds the simulator under stages.inputs.
+        pins["inputs"] = pins["init"]
+    pin_stage_sources(pins)
     return {stage: remembered[stage] for stage in stages}
 
 
@@ -233,6 +238,27 @@ def _announce(pinned: dict[str, str]) -> None:
         "not the installed code (reuse_records; stop with --reuse-records none)",
         flush=True,
     )
+
+
+def copy_state(source: str | Path, destination: str | Path, stages: Iterable[str]) -> dict[str, str]:
+    """Give a copied run folder the remembered sources and reuse state of the stages it holds.
+
+    ``--reuse-records all`` on the copy then accepts exactly the copied records. Returns each stage's source digest."""
+    ledger = state(source)
+    held = set(stages)
+    remembered = {name: digest for name, digest in ledger["stages"].items() if name in held}
+    directory = _directory(destination)
+    directory.mkdir(parents=True, exist_ok=True)
+    for digest in sorted(set(remembered.values())):
+        path = _directory(source) / f"{digest}.zip"
+        if not path.is_file():
+            raise SettingsError(f"{path}: the remembered sources of a copied stage are missing")
+        shutil.copyfile(path, directory / path.name)
+    _write(
+        directory / LEDGER,
+        dict(ledger, stages=remembered, reused=[name for name in ledger["reused"] if name in remembered]),
+    )
+    return remembered
 
 
 def worker_install(checkpoints: str, stages: tuple[str, ...]) -> None:

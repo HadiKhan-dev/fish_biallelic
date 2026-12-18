@@ -96,6 +96,7 @@ def run(
     ties: TieSettings,
     *,
     cores: int = 1,
+    scratch: str | None = None,
 ) -> Expansion | dict[RecordKey, str]:
     """Expand one assembly context/final role from checked selected panels and founder evidence."""
     from ...science.assembly.run import AssemblyInputs, Role
@@ -261,6 +262,7 @@ def run(
             context_level_count,
             capability,
             ties, child_key, task_cpu_ceiling(cores), storage=storage, gap_refit=gap_refit,
+            scratch=scratch,
         )
         child = assembly_task(session)
         return gather_expansion(
@@ -277,5 +279,5 @@ def task(key, context: StageRun) -> Task:
     return Task(
         key, run,
         (context.root, key.scope, key.round, context.resolved, context.maps, context.ties),
-        kwargs={"cores": context.cores}, resources=ResourceRequest(1, context.cores),
+        kwargs={"cores": context.cores, "scratch": context.scratch}, resources=ResourceRequest(1, context.cores),
     )

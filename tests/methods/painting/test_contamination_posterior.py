@@ -217,12 +217,15 @@ def test_split_law_does_not_look_like_contamination():
     mixture = model.fit_population(cells_alt, cells_ref, 0.5, soft)
     plug = model.fit_population(*_plug_in_cells(alt, depth, law, q), 0.5)
     assert mixture.alpha < CONTAMINATION_ALPHA_FLOOR / 2
-    assert plug.alpha > 0.1
+    # The plug-in's hom-REF cell holds the het sites' ALT reads: half the reads of half its sites. With the own
+    # error continuous (4.50) that reads as an own error of a quarter (4.49, own error capped at 2 %: as more than
+    # 10 % foreign reads); either way the plug-in misreads a clean library.
+    assert max(plug.alpha, plug.error) > 0.1
 
 
 def test_em_reaches_the_maximum_of_the_marginal_likelihood():
-    """EM over the soft sites' genotypes ends at the maximum of the marginal likelihood over the error grid and a fine
-    alpha grid around it."""
+    """EM over the soft sites' genotypes ends at the maximum of the marginal likelihood: no point of a dense own-error
+    grid crossed with a fine alpha grid around the fit beats it."""
     rng = np.random.default_rng(23)
     alt, depth, law, q = _clean_split_library(rng, alpha=0.03, n_sites=3000)
     law[:1000] = [0.9, 0.1, 0.0]  # mix concentrated and even laws
@@ -238,11 +241,16 @@ def test_em_reaches_the_maximum_of_the_marginal_likelihood():
     assert em.alpha > 0.01
     # the fit reports the marginal likelihood at its own alpha and error (rtol 1e-9: the same sums, another order)
     np.testing.assert_allclose(em.log_likelihood, marginal(em.alpha, em.error), rtol=1e-9)
-    alphas = np.union1d(model.ALPHA_GRID, np.linspace(max(0.0, em.alpha - 0.005), em.alpha + 0.005, 201))
-    best = max(marginal(a, e) for e in model.ERROR_GRID for a in alphas)
-    # no grid point beats the EM fit beyond the golden section's resolution (1e-3 log-likelihood units, iterative fit)
+    alphas = np.union1d(np.linspace(*model.ALPHA_BOUNDS, 26), np.linspace(max(0.0, em.alpha - 0.005), em.alpha + 0.005, 41))
+    errors = np.union1d(np.geomspace(*model.ERROR_BOUNDS, 40), em.error * np.linspace(0.8, 1.25, 31))
+    best = max(marginal(a, e) for e in errors for a in alphas)
+    # no grid point beats the EM fit beyond its convergence (1e-3 log-likelihood units, an iterative fit)
     assert best <= em.log_likelihood + 1e-3
-    np.testing.assert_allclose(em.log_likelihood_null, max(marginal(0.0, e) for e in model.ERROR_GRID), rtol=1e-9)
+    # the alpha = 0 reference is the maximum over the own error: at least every point of a 0.5 %-spaced grid, and
+    # within that grid's resolution of its best point (1e-3 log-likelihood units, far above the curvature x step^2)
+    dense = max(marginal(0.0, e) for e in np.geomspace(*model.ERROR_BOUNDS, 2001))
+    assert dense <= em.log_likelihood_null + 1e-6
+    assert em.log_likelihood_null <= dense + 1e-3
 
 
 def test_split_law_still_detects_contamination():
@@ -254,10 +262,8 @@ def test_split_law_still_detects_contamination():
 
 
 def test_zero_alpha_reference_only_where_the_flag_reads_it():
-    from haplotype_reconstruction.science.painting.parameters import CONTAMINATION_Z_FLOOR
-
-    floor = model.support_floor(CONTAMINATION_ALPHA_FLOOR, CONTAMINATION_Z_FLOOR)
-    for alpha in (0.02, 0.1):  # below and above the zero-median fallback's large-excess bound
+    floor = CONTAMINATION_ALPHA_FLOOR
+    for alpha in (0.002, 0.1):  # below and above the alpha floor, from which the zero-spread fallback reads it
         alt, depth, law, q = _clean_split_library(np.random.default_rng(17), alpha=alpha, n_sites=3000)
         cells_alt, cells_ref, soft = model.population_cells(alt, depth, law, q)
         full = model.fit_population(cells_alt, cells_ref, 0.5, soft)

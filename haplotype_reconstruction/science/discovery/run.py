@@ -13,12 +13,12 @@ from ...contracts.roles import record_field
 from ...core.concurrency import ThreadSource
 from ...core.errors import InvariantError
 from ...core.progress import Progress
-from ..shared.alleles import complement_calls
 from ..shared.copying import reset_probability, typical_bin_gap
 from ..shared.observation import background_likelihoods, mix_likelihoods
 from ...core.ties import inverse_permutation, run_sample_order
 from .diagnostics import BlockDiagnostics
 from .panel import FixedKSolution, restricted
+from .presentation import block_presentation
 from .parameters import DiscoveryParameters
 from .release import DiscoveredBlock, materialise
 from .fixed_k.workspace import bin_layout
@@ -37,6 +37,9 @@ class BlockEvidence:
     sample_ids: the samples' names: the search runs in the run's canonical
     sample order (core.ties.run_sample_order), so its result does not depend on the input order.
     None means the evidence is already in canonical order.
+    search_alleles_reversed: the contig's supplied allele coding (stages.evidence); discovery uses it only at a site
+    where no cell distinguishes the two alleles, every other site being coded by the block's own evidence
+    (presentation.block_presentation).
     """
 
     block: int = record_field("obs", axes=(), units="block", dtype="int")
@@ -206,6 +209,10 @@ def discover_block(
 
     The input is unchanged. Returned arrays belong to this result. Configuration,
     thread team and convention are explicit; no resources or clocks are consulted.
+    The block is searched and released on its canonical presentation (presentation.py) and returned in the input's
+    allele coding and site order: exchanging REF and ALT at any subset of sites complements the returned alleles at
+    those sites, mirroring the block (sites, and ``intervals``, reversed) mirrors them, and neither changes the
+    founder count, the founder row order, the paths or the ambiguity flags.
     ``map_work`` is ordered, with one native thread per concurrently scored candidate. ``progress``: the block's
     partial-progress capability (core.progress): its search snapshots its state at expansion boundaries
     (search.SearchState.run) and a resumed block continues from the saved one.
@@ -230,6 +237,22 @@ def discover_block(
     if not observed_kept.any():
         return None
     cohort_kept = None if evidence.cohort is None else np.ascontiguousarray(evidence.cohort[:, kept_idx], dtype=np.float64)
+    # The search and the release run on the block's canonical presentation (presentation.py): every site coded with
+    # its cohort-major allele as 0 and the sites read in the canonical direction, so no key, order, seed family or
+    # default of the search reads which allele the input calls REF or in which direction the contig is written.
+    # The presentation is taken from the likelihoods at face value and applied before the outlier mixing: every
+    # labelling and direction of the same evidence then gives the search bit-identical arrays.
+    presentation = block_presentation(
+        likelihoods_kept,
+        observed_kept,
+        sample_ids=evidence.sample_ids,
+        supplied_exchange=evidence.search_alleles_reversed,
+        reverse=reverse,
+        keep=keep,
+    )
+    likelihoods_kept, observed_kept, cohort_kept, intervals = presentation.present(
+        likelihoods_kept, observed_kept, cohort_kept, intervals
+    )
     if outlier_rate > 0.0 or allele_misread > 0.0:
         if cohort_kept is None:
             raise InvariantError("a block scored with outliers needs its sites' cohort genotype frequencies")
@@ -239,13 +262,6 @@ def discover_block(
             outlier_rate,
             allele_misread,
         )
-    # Use one source-independent allele frame for all discovery keys, including
-    # ordering and exact identity of different panels. Reverse only the allele axis.
-    if evidence.search_alleles_reversed:
-        likelihoods_kept = np.ascontiguousarray(likelihoods_kept[..., ::-1])
-        # The unexplained copy's law in the search's allele frame (homozygote shares swap with the alleles).
-        if cohort_kept is not None:
-            cohort_kept = np.ascontiguousarray(cohort_kept[..., ::-1])
     result = search_block(
         likelihoods_kept,
         observed_kept,
@@ -264,8 +280,8 @@ def discover_block(
     product = materialise(
         evidence.block,
         evidence.site_start,
-        evidence.positions,
-        kept,
+        presentation.sites(evidence.positions),
+        presentation.sites(kept),
         likelihoods_kept,
         observed_kept,
         result,
@@ -274,15 +290,7 @@ def discover_block(
         cohort_kept,
         kept_only=True,
     )
-    if evidence.search_alleles_reversed:
-        product = replace(
-            product,
-            latent=complement_calls(product.latent),
-            calls=complement_calls(product.calls),
-            alt_probability=1.0 - product.alt_probability,
-            tied_panels=tuple(complement_calls(panel) for panel in product.tied_panels),
-        )
-    return product
+    return presentation.restore(product, evidence.positions, kept)
 
 
 __all__ = [

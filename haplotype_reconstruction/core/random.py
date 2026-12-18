@@ -2,12 +2,24 @@
 
 Count bootstrap keys use default JSON spacing and SHA-256 first eight bytes,
 not the canonical digest encoding. Refinement's key is
-[first_position, last_position, B, incoming_K, label, kind]; joins use
-('join_count', kind, sorted(seed_panel)). Completion folds use a deterministic
+[span, B, incoming_K, label, kind]; joins use ('join_count', kind, span, K), where
+span is the content key of the decision's blocks (RowGeometry.stream_key: no coordinate,
+direction or REF/ALT label enters it). Completion folds use a deterministic
 content-hash rule, with no random stream. NumPy streams are PCG64. The simulation structure
-uses Python's Mersenne Twister seeded by a draw from its master. No name is hashed
-into a seed: doing so would change the science. Callers retain each generator across
-its sequence of draws; retries reconstruct it from the same semantic key.
+uses Python's Mersenne Twister seeded by a draw from its master. Callers retain each
+generator across its sequence of draws; retries reconstruct it from the same semantic key.
+
+Two naming schemes exist. The streams of STREAMS below are built by ``stream`` from
+explicit seeds and indices, and none of their names is hashed into a seed. Thirteen further
+simulation streams are built by ``simulation.haplotypes.keyed_stream``, which hashes the
+stream name together with its semantic key (SHA-256 of their JSON list) into the entropy
+words that follow the realised seed; renaming one of them changes its draws. They are
+simulation.stock, simulation.stock.gamete, simulation.source, simulation.sites and
+simulation.profile (simulation/stocks.py); simulation.sv, simulation.sv.gamete,
+simulation.sv.reads and simulation.sv.collapsed (simulation/structure.py);
+simulation.sample_depth and simulation.site_balance (simulation/reads.py);
+simulation.artefact.sites and simulation.artefact.sample (simulation/parameters.py).
+The generated conventions page lists both sets (docs/generate_conventions.py).
 """
 
 from __future__ import annotations
@@ -83,8 +95,8 @@ def _seed_json_default(value: Any) -> Any:
 def bootstrap_seed(seed_key: Any) -> int:
     """Return the unsigned little-endian 64-bit seed of a JSON decision key.
 
-    Refinement passes [first_position, last_position, B, incoming_K, label, kind];
-    joins pass ('join_count', kind, sorted(seed_panel)) through the same stream.
+    Refinement passes [span, B, incoming_K, label, kind]; joins pass
+    ('join_count', kind, span, K) through the same stream (span: RowGeometry.stream_key).
     The same key must be reused by every member/refit/shadow of a count decision.
     """
     text = json.dumps(seed_key, sort_keys=True, default=_seed_json_default)

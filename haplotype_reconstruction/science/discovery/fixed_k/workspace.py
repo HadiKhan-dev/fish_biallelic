@@ -43,6 +43,7 @@ from ...shared.parameters import PATH_DIVISOR
 from ..blocks import chunk_layout, edge_penalties, hmm_bin_layout
 from ..panel import lexicographic_row_order
 from ..parameters import FixedKModelParameters
+from .assign import _ASSIGN_KEEP_BYTES, _ASSIGN_TILE
 
 # Cache bounds by entry count and cumulative payload bytes across assignments, transitions, and fits.
 FIT_CACHE_ENTRIES = 4096
@@ -578,6 +579,9 @@ def search_bytes(
     dp_slabs = max(4, int(threads))
     # Per-thread DP scratch (em/alpha/beta across up to length bins) + dynamic RLE output + thread-scaled frontier cap.
     dp_scratch = 3 * 8 * n_states * length * dp_slabs + 34 * n + n * n_states
+    # The tiled certificate keeps a whole bin-by-state-by-sample tile per active worker only when it fits.
+    # There can be fewer bins than sites, so an oversized site upper bound still needs the full cap.
+    dp_scratch += max(1, int(threads)) * min(_ASSIGN_KEEP_BYTES, 8 * length * n_states * _ASSIGN_TILE)
     frontier_cap = max(32 << 20, (4 << 20) * max(1, int(threads)))
     transient = max(64 << 20, dp_scratch + frontier_cap)
     return tables + patterns + caches + membership + transient
@@ -620,9 +624,11 @@ class FixedKWorkspace:
         return self.threads
 
     def unknown_entry(self, k: int) -> float:
-        """Nats a state pays for each unknown copy it holds at the first bin, and at a switch for each unknown copy
-        it holds beyond its source's (per-edge known->unknown transition costs are clamped non-negative):
-        PATH_DIVISOR * log((1 - w) / (K w)), valid for either sign."""
+        """Signed prior odds of an unknown copy against one of the K rows, PATH_DIVISOR * log((1 - w) / (K w)) nats.
+
+        The decoder charges them as add = max(odds, 0) and drop = max(-odds, 0): a state with u unknown copies pays
+        u * add + (2 - u) * drop at the first bin, and a change of the unknown count by du across an edge pays
+        add * max(0, du) + drop * max(0, -du). Negative odds are therefore never a credit (fixed_k/assign.py)."""
         w = self.unknown_copy_mass
         return PATH_DIVISOR * math.log((1.0 - w) / (int(k) * w))
 

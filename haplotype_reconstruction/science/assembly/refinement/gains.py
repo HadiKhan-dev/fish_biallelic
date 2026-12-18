@@ -23,12 +23,12 @@ from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel, ro_view
 
+from ..pairs import founder_maxima
 from .messages import DOSAGE_BYTES, segments
 from .objective import (
     centred,
     forward_sites,
     forward_sites_lex,
-    founder_maxima,
     lex_founder_maxima,
     normalise,
     pair_code7,
@@ -37,7 +37,7 @@ from .objective import (
 )
 from .overloads import overloads_for
 from .parameters import GAIN_CARRY_BYTES, GAIN_PATCH_BYTES
-from .window import _ro_win, capacity, cover, locate, samples_of, site_cost, site_logs
+from .window import _ro_win, capacity, cover, held, held_site, locate, samples_of, site_cost, site_logs
 
 
 @kernel(overloads=overloads_for(__name__, "pair_index"), cache=True, nogil=True)
@@ -344,28 +344,60 @@ def _emit_scan_focal(row, Rn, ec, base_dos, base_i, cand_patch, patch_i, focal):
         q += span
 
 
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
-def _dense_blocks_focal(base_dos, base_lo, cand_patch, patch_base, focal, win, offsets, row, R, e, b0, b1, s, scale):
-    """dense_blocks() reading untouched pairs from shared base_dos and the K touched pairs from cand_patch."""
+@kernel(overloads=(), cache=True, nogil=True)
+def _focal_sites_reference(base_dos, base_lo, cand_patch, patch_lo, focal, win, row, R, e, j0, j1, s):
+    """One block's sites [j0, j1) of _dense_blocks_focal() through the per-site accessors: the route of a block
+    the window does not hold, and the reference of the direct route."""
     K = len(R)
     Rn = np.empty(K)
     ec = np.empty(7)
+    scanned = False
+    for j in range(j0, j1):
+        f, k, r = locate(win, s, j)
+        if not site_logs(win, s, f, k, r, e):
+            continue
+        centred(e, ec)
+        c = site_cost(win, s, f, k, r)
+        if c < np.inf:
+            _fused_step_focal(row, c, R, Rn, ec, base_dos, j - base_lo, cand_patch, j - patch_lo, focal, scanned)
+        else:
+            _emit_scan_focal(row, Rn, ec, base_dos, j - base_lo, cand_patch, j - patch_lo, focal)
+        for x in range(K):
+            R[x] = Rn[x]
+        scanned = True
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _dense_blocks_focal(base_dos, base_lo, cand_patch, patch_base, focal, win, offsets, row, R, e, b0, b1, s, scale):
+    """dense_blocks() reading untouched pairs from shared base_dos and the K touched pairs from cand_patch.
+    A block the window holds (window.held) is read column by column; the values and their order are
+    _focal_sites_reference()'s."""
+    K = len(R)
+    Rn = np.empty(K)
+    ec = np.empty(7)
+    costs = win[7]
     patch_lo = offsets[b0] - patch_base
     for b in range(b0, b1):
-        scanned = False
-        for j in range(offsets[b], offsets[b + 1]):
-            f, k, r = locate(win, s, j)
-            if not site_logs(win, s, f, k, r, e):
-                continue
-            centred(e, ec)
-            c = site_cost(win, s, f, k, r)
-            if c < np.inf:
-                _fused_step_focal(row, c, R, Rn, ec, base_dos, j - base_lo, cand_patch, j - patch_lo, focal, scanned)
-            else:
-                _emit_scan_focal(row, Rn, ec, base_dos, j - base_lo, cand_patch, j - patch_lo, focal)
-            for x in range(K):
-                R[x] = Rn[x]
-            scanned = True
+        j0 = offsets[b]
+        j1 = offsets[b + 1]
+        k, step, r = held(win, s, j0, j1)
+        if step == 0:
+            _focal_sites_reference(base_dos, base_lo, cand_patch, patch_lo, focal, win, row, R, e, j0, j1, s)
+        else:
+            scanned = False
+            for j in range(j0, j1):
+                if held_site(win, r, k, ec):
+                    c = costs[r, k]
+                    if c < np.inf:
+                        _fused_step_focal(
+                            row, c, R, Rn, ec, base_dos, j - base_lo, cand_patch, j - patch_lo, focal, scanned
+                        )
+                    else:
+                        _emit_scan_focal(row, Rn, ec, base_dos, j - base_lo, cand_patch, j - patch_lo, focal)
+                    for x in range(K):
+                        R[x] = Rn[x]
+                    scanned = True
+                k += step
         scale += normalise(row)
     return scale
 
@@ -514,36 +546,76 @@ def _lex_emit_scan_focal(row, cst, Rn, Rcn, ec, base_dos, base_i, cand_patch, pa
         q += span
 
 
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
-def _dense_blocks_lex_focal(
-    base_dos, base_lo, cand_patch, patch_base, focal, win, offsets, row, cnt, R, Rc, e, b0, b1, s, scale
-):
-    """dense_blocks_lex() reading untouched pairs from shared base_dos and the K touched pairs from cand_patch."""
+@kernel(overloads=(), cache=True, nogil=True)
+def _focal_sites_lex_reference(base_dos, base_lo, cand_patch, patch_lo, focal, win, row, cnt, R, Rc, e, j0, j1, s):
+    """One block's sites [j0, j1) of _dense_blocks_lex_focal() through the per-site accessors: the route of a
+    block the window does not hold, and the reference of the direct route."""
     K = len(R)
     Rn = np.empty(K)
     Rcn = np.empty(K)
     ec = np.empty(7)
+    scanned = False
+    for j in range(j0, j1):
+        f, k, r = locate(win, s, j)
+        if not site_logs(win, s, f, k, r, e):
+            continue
+        centred(e, ec)
+        c = site_cost(win, s, f, k, r)
+        if c < np.inf:
+            if not scanned:
+                lex_founder_maxima(row, cnt, R, Rc)
+            _lex_fused_step_focal(
+                row, cnt, c, R, Rc, Rn, Rcn, ec, base_dos, j - base_lo, cand_patch, j - patch_lo, focal
+            )
+        else:
+            _lex_emit_scan_focal(row, cnt, Rn, Rcn, ec, base_dos, j - base_lo, cand_patch, j - patch_lo, focal)
+        for x in range(K):
+            R[x] = Rn[x]
+            Rc[x] = Rcn[x]
+        scanned = True
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _dense_blocks_lex_focal(
+    base_dos, base_lo, cand_patch, patch_base, focal, win, offsets, row, cnt, R, Rc, e, b0, b1, s, scale
+):
+    """dense_blocks_lex() reading untouched pairs from shared base_dos and the K touched pairs from cand_patch.
+    A block the window holds (window.held) is read column by column; the values and their order are
+    _focal_sites_lex_reference()'s."""
+    K = len(R)
+    Rn = np.empty(K)
+    Rcn = np.empty(K)
+    ec = np.empty(7)
+    costs = win[7]
     patch_lo = offsets[b0] - patch_base
     for b in range(b0, b1):
-        scanned = False
-        for j in range(offsets[b], offsets[b + 1]):
-            f, k, r = locate(win, s, j)
-            if not site_logs(win, s, f, k, r, e):
-                continue
-            centred(e, ec)
-            c = site_cost(win, s, f, k, r)
-            if c < np.inf:
-                if not scanned:
-                    lex_founder_maxima(row, cnt, R, Rc)
-                _lex_fused_step_focal(
-                    row, cnt, c, R, Rc, Rn, Rcn, ec, base_dos, j - base_lo, cand_patch, j - patch_lo, focal
-                )
-            else:
-                _lex_emit_scan_focal(row, cnt, Rn, Rcn, ec, base_dos, j - base_lo, cand_patch, j - patch_lo, focal)
-            for x in range(K):
-                R[x] = Rn[x]
-                Rc[x] = Rcn[x]
-            scanned = True
+        j0 = offsets[b]
+        j1 = offsets[b + 1]
+        k, step, r = held(win, s, j0, j1)
+        if step == 0:
+            _focal_sites_lex_reference(
+                base_dos, base_lo, cand_patch, patch_lo, focal, win, row, cnt, R, Rc, e, j0, j1, s
+            )
+        else:
+            scanned = False
+            for j in range(j0, j1):
+                if held_site(win, r, k, ec):
+                    c = costs[r, k]
+                    if c < np.inf:
+                        if not scanned:
+                            lex_founder_maxima(row, cnt, R, Rc)
+                        _lex_fused_step_focal(
+                            row, cnt, c, R, Rc, Rn, Rcn, ec, base_dos, j - base_lo, cand_patch, j - patch_lo, focal
+                        )
+                    else:
+                        _lex_emit_scan_focal(
+                            row, cnt, Rn, Rcn, ec, base_dos, j - base_lo, cand_patch, j - patch_lo, focal
+                        )
+                    for x in range(K):
+                        R[x] = Rn[x]
+                        Rc[x] = Rcn[x]
+                    scanned = True
+                k += step
         scale += normalise(row)
     return scale
 

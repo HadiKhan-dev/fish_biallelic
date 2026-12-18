@@ -32,6 +32,7 @@ from haplotype_reconstruction.science.assembly.join import search as join_search
 from haplotype_reconstruction.stages.assembly.join_records import JOIN_CODE_ROOTS
 from haplotype_reconstruction.store.identity import dependency_closure
 from tests.methods.assembly.test_446_k3_join import _make_counter, _reference_settle_pure_seq
+from tests.methods.assembly_aj._builders import free_growth_test
 from tests.methods.assembly_aj.test_aj12_aj28_search import make_search
 
 # Continuous tolerance well above float64 ULP/reduction drift (~1e-13) and well below scientific scale (AGENTS.md §2.6).
@@ -399,7 +400,7 @@ def test_t2_51_refit_and_pure_drop_caps_clear_certified(monkeypatch):
                     fired[0] = True
                     s.events.append(dict(stage="count_death", pure_mosaic=True, pure_drop_backstop=True))
                     return True
-                s.events.append(dict(stage="count_birth", trap_indicators=0))
+                s.events.append(dict(stage="count_birth", traps_confirmed=0))
                 return False
 
             monkeypatch.setattr(join_search, "count_step", _cs)
@@ -407,7 +408,7 @@ def test_t2_51_refit_and_pure_drop_caps_clear_certified(monkeypatch):
             monkeypatch.setattr(
                 join_search,
                 "count_step",
-                lambda s, *_a, **_kw: s.events.append(dict(stage="count_birth", trap_indicators=1)) or False,
+                lambda s, *_a, **_kw: s.events.append(dict(stage="count_birth", traps_confirmed=1)) or False,
             )
             if mode == "seed_survivor_cap":
                 monkeypatch.setattr(
@@ -897,6 +898,7 @@ def test_adv47_03_02_settle_batching_and_hierarchy_costs(monkeypatch):
         ns = dict(
             selected=selected,
             likelihood=0.0,
+            baseline_scores=np.zeros(2),
             count_steps=1,
             count={"seed_refits": 0},
             events=[],
@@ -906,7 +908,7 @@ def test_adv47_03_02_settle_batching_and_hierarchy_costs(monkeypatch):
             forwards_cache=cache,
             forwards_kept=forwards_kept,
             _cache_lock=threading.Lock(),
-            counter=SimpleNamespace(settle=fake_settle),
+            counter=SimpleNamespace(settle=fake_settle, growth_test=free_growth_test),
             concurrent=fake_concurrent,
             class_winner=lambda _k, cands, *_a, **_kw: cands[0],
             panel_link=lambda _p: 0.0,
@@ -929,7 +931,7 @@ def test_adv47_03_02_settle_batching_and_hierarchy_costs(monkeypatch):
 
     # Byte-budget override tighter than forwards_kept shrinks settle_batch while keeping identical order/result.
     k_born = n_seeds + 1
-    one_bytes = 8 * 100 * 50 * (k_born + 1) + 100 * k_born * (9 + 2 * k_born)
+    one_bytes = 8 * 100 * 50 * (k_born + 1) + 100 * (8 + k_born * (18 + 2 * k_born))
     bs_2, ord_2, _, best_2, nc_2 = _run_with(6, cache_bytes=2 * one_bytes + 32, samples=100, total_bins=50)
     assert bs_2 == [2, 2, 2, 2, 2]
     assert ord_2 == ord_3 and nc_2 == nc_3 and best_2[1] == best_3[1]

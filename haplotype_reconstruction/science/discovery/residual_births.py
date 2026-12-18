@@ -65,6 +65,8 @@ __all__ = [
     "soft_candidates",
     "sample_sum",
     "scalar_log_floored",
+    "allele_lean",
+    "cell_alt_fraction",
     "alt_fraction_rule",
     "alt_fraction_families",
     "half_band_rows",
@@ -94,6 +96,9 @@ PARTNER_BAND = tie_quantum(0.0, "probability")
 MASS_BAND = tie_quantum(0.0, "probability")
 # Values within this band of 1/2 count as 1/2. A consensus in the band uses the population ALT fraction; a
 # population fraction also in the band takes the exact-equality decision: REF for "> 1/2", ALT for ">= 1/2".
+# REF and ALT are here the alleles 0 and 1 of the block's presentation (presentation.py): 0 is the cohort-major
+# allele, and a site whose cohort is balanced is coded by its first leaning sample, so neither default reads the
+# input's REF/ALT label.
 HALF_BAND = tie_quantum(0.0, "probability")
 
 
@@ -164,10 +169,28 @@ def sample_sum(values: np.ndarray) -> np.ndarray:
     return _sample_sum_2d(values.reshape((values.shape[0], -1))).reshape(values.shape[1:])
 
 
+def allele_lean(likelihoods: np.ndarray) -> np.ndarray:
+    """float64[...]: x - 1/2 of every cell of float64[..., 3] genotype likelihoods of any positive scale, x the
+    cell's expected ALT-allele fraction under its normalised likelihoods, (L1 / 2 + L2) / (L0 + L1 + L2):
+    (L2 - L0) / (2 ((L0 + L2) + L1)). The likelihoods the search scores are outlier-mixed and do not sum to 1
+    (science.shared.observation.mix_likelihoods), so the fraction is normalised here. Exchanging a cell's alleles
+    negates its lean exactly (the same operations on exchanged operands), and a cell with L0 == L2 (every
+    unobserved cell) has lean exactly 0."""
+    hom_ref, het, hom_alt = likelihoods[..., 0], likelihoods[..., 1], likelihoods[..., 2]
+    denom = 2.0 * ((hom_ref + hom_alt) + het)
+    return np.divide(hom_alt - hom_ref, denom, out=np.zeros_like(denom, dtype=np.float64), where=denom > 0.0)
+
+
+def cell_alt_fraction(likelihoods: np.ndarray) -> np.ndarray:
+    """float64[...]: every cell's expected ALT-allele fraction under its normalised likelihoods (1/2 + allele_lean),
+    the probability the population-half and consensus hardening rules compare with 1/2."""
+    return 0.5 + allele_lean(likelihoods)
+
+
 def hardening_fallback(likelihoods: np.ndarray, *, reverse: bool = False, keep: tuple[str, ...] = ()) -> np.ndarray:
     """ALT/REF row hardening uses the population ALT fraction when within HALF_BAND of 1/2; a population fraction
     within HALF_BAND of 1/2 chooses ALT under the >= 1/2 rule."""
-    marginal = sample_sum(0.5 * likelihoods[:, :, 1] + likelihoods[:, :, 2]) / len(likelihoods)
+    marginal = sample_sum(cell_alt_fraction(likelihoods)) / len(likelihoods)
     return alt_fraction_rule(marginal, True, reverse=reverse, keep=keep)
 
 
@@ -175,7 +198,7 @@ def hardening_fallbacks(
     likelihoods: np.ndarray, *, reverse: bool = False, keep: tuple[str, ...] = ()
 ) -> tuple[np.ndarray, ...]:
     """Complete population-half fallback family for soft proposal starts."""
-    marginal = sample_sum(0.5 * likelihoods[:, :, 1] + likelihoods[:, :, 2]) / len(likelihoods)
+    marginal = sample_sum(cell_alt_fraction(likelihoods)) / len(likelihoods)
     return alt_fraction_families(marginal, True, reverse=reverse, keep=keep)
 
 

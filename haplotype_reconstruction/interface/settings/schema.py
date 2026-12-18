@@ -74,8 +74,12 @@ class RunSection:
         "str",
         "Stop cleanly after this stage: relatedness (every contig's evidence and "
         "the genome-wide relatedness product recorded; run it once before shards), discovery, "
-        "or painting (per-contig work done, later genome-wide stages not started); empty runs "
-        "everything.",
+        "or painting; empty runs everything. A stop after painting also runs every later step whose "
+        "inputs are complete inside the cut. When every analysed contig is in the run, these are the "
+        "run-wide contamination decision, the site-miss fit and the refit priors, then each contig's "
+        "founder refit and repaint; pedigree and family phase do not start. When the run covers only "
+        "some contigs (for example under max_contigs), the run-wide fits that need every analysed "
+        "contig do not start either.",
         ("", "relatedness", "discovery", "painting"),
         affects_results=False,
     )
@@ -84,7 +88,11 @@ class RunSection:
 @dataclass(frozen=True)
 class ExecutionSection:
     cores: int | str = setting(
-        "auto", "cores", "Total CPU ceiling (processes x threads); auto = CPU affinity.", affects_results=False
+        "auto",
+        "cores",
+        "Total CPU ceiling (processes x threads). Auto uses CPU affinity limited by the visible Linux cgroup "
+        "CPU quota rounded up. Explicit ceilings must fit the affinity mask.",
+        affects_results=False,
     )
     contig_lanes: int | str = setting(
         "auto",
@@ -384,8 +392,10 @@ class SimulationReadsSection:
     )
     exogenous_read_share: float = setting(
         generating.EXOGENOUS_READ_SHARE, "float",
-        "Other-species contamination: mean share of a contaminated sample's mapped reads that are exogenous (each "
-        "contaminated sample draws this x Exponential(1)); 0 = off. Any sampler."
+        "Other-species contamination: mean target share of a contaminated sample's read-site observations that are "
+        "exogenous (each contaminated sample draws this x Exponential(1)); 0 = off. Any sampler. The share sets the "
+        "expected exogenous depth at the sites of conserved windows; it is not a count of molecules, and the "
+        "realised share varies with sampling."
     )
     exogenous_sample_fraction: float = setting(
         generating.EXOGENOUS_SAMPLE_FRACTION, "float", "Probability that a sample is contaminated (genome-wide)."
@@ -451,7 +461,8 @@ class SimulationReadsSection:
         "ten, at ten times the others' rate r / 1.9; the cohort mean is the rate only when a tenth is heavy; rate at "
         "most 0.19); clustered (runs of five consecutive sites); misspecified (half forced heterozygous); stretch "
         "(unexplained stretches of one homologue: geometric runs of 200 sites on average whose alleles are drawn from "
-        "the cohort's allele frequencies; the rate is the share of each homologue inside one).",
+        "the cohort's allele frequencies; the rate is the probability that a cell has a stretch on either of its "
+        "two homologues, so each homologue is inside one with probability 1 - sqrt(1 - rate), about half the rate).",
         ("uniform", "heterogeneous", "clustered", "misspecified", "stretch"),
     )
     allele_misread: float = setting(

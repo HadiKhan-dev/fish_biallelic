@@ -4300,7 +4300,7 @@ def accept_pass(
     costs of the panel's K in this orientation (stages.assembly.storage.Windows.view; the pass covers the stretch
     ahead of its junction as it moves). props: the content proposals
     {junction: [(MOVE_FINE | MOVE_COARSE, end block, founder, rows)]}. guarded: the shared-junction
-    guard applies to coarse moves (a search with an L1 context). Every pass scores founder exchanges
+    guard applies to coarse moves (searches with L1 context and every long repair). Every pass scores founder exchanges
     at each junction as well as the content proposals. start_fwd / start_fcnt: the
     forward messages (and counts) of X itself in this orientation, if known; until the first
     accepted move the carried forward message is read from them. budget: the live thread share

@@ -296,16 +296,26 @@ MAP_COLUMNS = (
 
     left_bp: left coordinate of this map bin, span or crossover interval; see the table definition (bp).
     right_bp: right coordinate of this map bin, span or crossover interval; see the table definition (bp).
-    crossover_count: crossover count (count).
-    exposure_meiosis_bp: informative transmission exposure (meiosis bp).
-    expected_crossovers: expected crossovers (1).
-    called_exposure_meiosis_bp: callable transmission exposure (meiosis bp).
-    called_rate_cM_per_Mb: called rate c m per mb (1).
-    covered_bp: covered bp (bp).
-    effective_meioses: observable transmission exposure divided by covered bases (count).
-    rate_cM_per_Mb: rate c m per mb (1).
-    cM_on_covered_bp: c m on covered bp (bp).
-    cumulative_observed_cM_at_right: cumulative observed genetic distance at the right bin edge (cM).
+    crossover_count: called crossovers in the bin; a call whose interval spans several bins is divided among them in
+        proportion to the interval's genetic length on the working map, or to its physical length where the map
+        gives the interval no genetic length (count).
+    exposure_meiosis_bp: followed sequence in the bin, summed over meioses: the bases between consecutive released
+        markers of one followed stretch, counted once for each meiosis that follows them (meiosis bp).
+    expected_crossovers: expected crossovers in the bin, given the called parity of each marker interval and the
+        working map's genetic length of that interval (count).
+    called_exposure_meiosis_bp: sequence of the callable spans (coverage.csv) in the bin, summed over meioses
+        (meiosis bp).
+    called_rate_cM_per_Mb: crossover_count x 1e8 / called_exposure_meiosis_bp, the rate from called crossovers alone;
+        an even number of crossovers between two markers is not counted; empty without exposure (cM/Mb).
+    covered_bp: sequence of the bin covered by the callable span of at least one meiosis (bp).
+    effective_meioses: exposure_meiosis_bp / covered_bp, the mean number of meioses that observe a covered base
+        (count).
+    rate_cM_per_Mb: expected_crossovers x 1e8 / exposure_meiosis_bp. It is conditional on the working map (the
+        supplied map, or the fallback rate where there is none), which sets the expected count of each marker
+        interval; empty without exposure (cM/Mb).
+    cM_on_covered_bp: rate_cM_per_Mb x covered_bp / 1e6, the genetic length of the bin's covered sequence (cM).
+    cumulative_observed_cM_at_right: cM_on_covered_bp summed from the contig's first bin through this one; sequence
+        without coverage adds nothing (cM).
 """
 
 MEIOSIS_COLUMNS = (
@@ -353,20 +363,20 @@ SUMMARY_COLUMNS = (
 """Columns in published order.
 
     contig: contig identifier (text).
-    meioses: meioses (1).
-    observable_meioses: observable meioses (1).
-    crossovers: crossovers (bp,bp,probability,probability,index).
-    expected_crossovers: expected crossovers (1).
-    unresolved_bins: unresolved bins (1).
-    exposure_meiosis_bp: informative transmission exposure (meiosis bp).
-    covered_bp: covered bp (bp).
-    cumulative_observed_cM: cumulative observed c m (cM).
-    uncovered_bins: uncovered bins (1).
-    order_breakpoints: order breakpoints (1).
-    order_breakpoint_masked_sites: order breakpoint masked sites (1).
-    junction_loci: junction loci (1).
-    junction_loci_flagged: junction loci flagged (1).
-    family_phase_converged: family phase converged (1).
+    meioses: parent-to-child transmissions of the pedigree followed on the contig (count).
+    observable_meioses: meioses with at least one callable span (count).
+    crossovers: called crossovers, the number of the contig's rows in crossovers.csv (count).
+    expected_crossovers: expected crossovers summed over the map bins (count).
+    unresolved_bins: chain bins inside followed stretches that have no released homologue (count).
+    exposure_meiosis_bp: followed sequence summed over meioses (meiosis bp).
+    covered_bp: sequence covered by the callable span of at least one meiosis (bp).
+    cumulative_observed_cM: genetic length of the covered sequence, the last cumulative value of map.csv (cM).
+    uncovered_bins: map bins without exposure (count).
+    order_breakpoints: supplied order breakpoints and reversed segments applied to the contig (count).
+    order_breakpoint_masked_sites: sites masked around those breakpoints (count).
+    junction_loci: reference-order junction loci reported for the contig (count).
+    junction_loci_flagged: junction loci that are flagged (count).
+    family_phase_converged: whether family phase converged on the contig (bool).
     elapsed_seconds: recorded runtime, empty when the run record does not supply it (s).
 """
 

@@ -12,6 +12,7 @@ Step sequences (all through the real command line, real pools and checkpoints):
   to completion: every documented clean stop followed by a resume.
 - ``cores2``: `run --cores 2` (thread- and worker-count invariance against a wide run).
 - ``serial``: `run --serial` (one contig at a time).
+- ``copy``: `run --stop-after painting` into `first/`, `copy --through selection` of it, then `run` on the copy.
 - ``swap``: `observations`, REF/ALT swap of `observations.bcf`, then two VCF-route runs (`orig/` and `swap/`).
 """
 
@@ -109,6 +110,11 @@ class Design:
             for stop in ("relatedness", "discovery", "painting"):
                 step("run", config, *common, "--stop-after", stop)
             step("run", config, *common)
+        elif self.steps == "copy":
+            first = directory / "first"
+            step("run", config, "--output", first, *common, "--stop-after", "painting")
+            step("copy", first, run, "--through", "selection", "--cores", cores)
+            step("run", run / "config.toml", *common)
         elif self.steps == "scatter":
             # Omit --checkpoints so config.toml keeps the default relative OUTPUT/checkpoints across atomic rename.
             # Run independent per-contig scatter steps concurrently across contigs, separated by the run-wide barriers,
@@ -319,6 +325,7 @@ DESIGNS = {
     "equiv_resume": Design("equiv_resume", **_EQUIV, steps="resume", cost=1.5),
     "equiv_cores2": Design("equiv_cores2", **_EQUIV, steps="cores2", cost=3.0),
     "equiv_serial": Design("equiv_serial", **_EQUIV, steps="serial"),
+    "equiv_copy": Design("equiv_copy", **_EQUIV, steps="copy", cost=1.5),
     # Standing REF/ALT swap test: biased short reads through observations -> swap -> two VCF-route runs.
     # 2 x 65 Mb = 6.50 nominal Morgans keeps the pedigree in the assessable low_material regime (~5.7 informative Morgans);
     # 1100 sites/contig meets site_quality.minimum_calibration_sites (1000) so site QC runs on every contig.

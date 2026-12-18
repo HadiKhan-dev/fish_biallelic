@@ -114,7 +114,7 @@ class JoinParameters:
     length_reference_sites: sparse-array site reference matching the legacy physical scale so
         sparse arrays with < length_reference_sites sites do not suffer Morgan penalty explosion
         while dense WGS and zero-recombination coldspots remain governed by length_reference_morgans.
-    tensor_budget_mb: memory of one chunk of painting back pointers (MiB).
+    tensor_budget_mb: memory of the forward scores one chunk of paintings keeps (MiB).
     """
 
     paths_per_endpoint: int = field(default=16, metadata={**_SI, "units": "paths/endpoint",
@@ -141,7 +141,7 @@ class JoinParameters:
         "arrays with < 2000 sites do not suffer 9-10x Morgan penalty explosion while dense WGS and 20 Mb "
         "zero-recombination coldspots remain governed purely by length_reference_morgans = 0.015.")})
     tensor_budget_mb: int = field(default=256, metadata={**_sm("int64", role="diagnostic"), "units": "MiB",
-        "provenance": "Painting back-pointer chunks have a 256 MiB memory allowance."})
+        "provenance": "The forward scores kept for painting tracebacks have a 256 MiB memory allowance per chunk of samples."})
 
     def __post_init__(self) -> None:
         for name in ("paths_per_endpoint", "full_scores_per_kind", "min_bin_sites", "length_reference_sites",
@@ -238,8 +238,16 @@ def path_strength(corrected: bool) -> float:
 EXPLORATORY_PENALTY_FRACTION = 0.5
 POOL_QUOTA_DOUBLINGS = 4
 POOL_EXTENDED_DOUBLINGS = 6
-SWEEP_BACKSTOP_BASE = 100
-SWEEP_BACKSTOP_PER_ROW = 20
+# Base term of the reported cumulative sweep limit (base + scale * ceil(log2(max(2, largest input row count)))).
+SWEEP_BACKSTOP_LOG_BASE = 24
+# Logarithmic scale of the cumulative sweep limit (84 sweeps at 30 input rows).
+SWEEP_BACKSTOP_LOG_SCALE = 12
+# Base term of the reported count-change limit (decisions and seed swaps; 28 at 30 rows).
+COUNT_BACKSTOP_LOG_BASE = 8
+# Logarithmic scale of the count-change limit (decisions and seed swaps).
+COUNT_BACKSTOP_LOG_SCALE = 4
+# Limit duplicate-seed steps independently of the panel size.
+SEED_STEP_BACKSTOP = 8
 MAX_BRANCHES = 4
 IMPROVEMENT_ABSOLUTE = 1e-8
 IMPROVEMENT_RELATIVE = 1e-9

@@ -15,7 +15,7 @@ from tests.methods.execution._builders import fresh_python, result_of
 pytestmark = pytest.mark.method_unit("eng-13")
 
 WORKFLOW = {"run", "init", "evidence", "relatedness", "reconstruct", "calibrate", "pedigree", "phase", "report"}
-OTHERS = {"status", "recombination", "evaluate", "observations", "export", "example"}
+OTHERS = {"status", "recombination", "evaluate", "observations", "export", "example", "copy"}
 
 
 def _subcommands():

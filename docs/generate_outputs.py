@@ -55,6 +55,35 @@ FILES = {
 }
 
 
+_ENTRY = re.compile(r"^(\s+)(\w+):\s*(.*)$")
+
+
+def field_meanings(doc: str) -> dict[str, str]:
+    """Column descriptions of a schema docstring.
+
+    An entry is an indented ``Name: text`` line. Lines that follow it with a deeper indentation continue its text and
+    are joined to it with single spaces, so a description may span several lines. A blank line, or a line that is
+    neither an entry nor a continuation, ends the entry.
+    """
+    meanings: dict[str, str] = {}
+    name, indent = None, 0
+    for line in doc.splitlines():
+        if not line.strip():
+            name = None
+            continue
+        depth = len(line) - len(line.lstrip())
+        if name is not None and depth > indent:
+            meanings[name] = f"{meanings[name]} {line.strip()}".strip()
+            continue
+        match = _ENTRY.match(line)
+        if match:
+            name, indent = match.group(2), depth
+            meanings[name] = match.group(3).strip()
+        else:
+            name = None
+    return meanings
+
+
 def columns():
     for path in sorted(REPORTS.glob("*.py")):
         body = ast.parse(path.read_text()).body
@@ -79,7 +108,7 @@ def columns():
                 and isinstance(body[index + 1].value, ast.Constant)
             ):
                 doc = str(body[index + 1].value.value)
-            meanings = dict(re.findall(r"^\s+(\w+):\s*(.+)$", doc, re.MULTILINE))
+            meanings = field_meanings(doc)
             normalized_names = [column_name(name) for name in names]
             normalized_meanings = {column_name(name): meaning for name, meaning in meanings.items()}
             if path.stem in ("painting", "evidence", "recombination") and "contig" not in normalized_names:

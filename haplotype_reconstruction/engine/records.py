@@ -487,6 +487,24 @@ def _active():
     return record if record is not None and record.pid == os.getpid() else None
 
 
+def record_abrupt_failure(message: str) -> None:
+    """Mark this process's run record failed just before a hard exit, taking no lock.
+
+    ``finish`` waits on the record lock and the memory ledger, which a stalled run may never release. This rewrites
+    the last published document instead; ``_finished`` turns away later periodic publications."""
+    record = _active()
+    if record is None:
+        return
+    record._finished = True
+    document = json.loads(record.path.read_text())
+    now = datetime.now(UTC).isoformat()
+    document.update(
+        state="failed", error=message, finished_utc=now, updated_utc=now, wall_seconds=time.monotonic() - record.start
+    )
+    with atomic_path(record.path) as temporary:
+        temporary.write_text(json.dumps(document, indent=2) + "\n")
+
+
 def record_task_failure(key, error: BaseException) -> None:
     """Attach a known failed task to the coordinator's operational record."""
     record = _active()

@@ -6,9 +6,11 @@ ordered allele posteriors (kernels.site_posteriors): given its label pair, each 
 allele except for a flip with that allele's conditional uncertainty (allele_evidence.py: the sample's direct
 own-read term is removed with the fitted carriers, panel and empirical prior held fixed; indirect own-read
 influence on those fitted quantities remains),
-the pair departs from the alleles with probability eps (the run's outlier rate, estimated at the painting calibration:
-a redraw from the site's cohort genotype frequencies, science.shared.observation), and its own reads at the site weigh
-the alternatives.
+each homologue departs from its allele independently with probability 1 - sqrt(1 - eps), so that at least one of the
+two departs with probability eps (the run's outlier rate, estimated at the painting calibration), a departing
+homologue drawing its allele from the site's cohort ALT frequency q2 + q1 / 2 (release_kernels._flip_pair; not a
+redraw of the whole genotype from the cohort genotype frequencies), and its own reads at the site weigh the
+alternatives.
 
 - Genotypes come from the unanchored posterior (the homologue-order gauge does not change unordered genotypes). A
   genotype is called where its posterior reaches ``genotype_posterior``; otherwise both alleles are unknown.

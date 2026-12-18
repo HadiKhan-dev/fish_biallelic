@@ -12,6 +12,7 @@ import numba
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
+from support import rate_reference
 
 from haplotype_reconstruction.contracts.genetic_map import GeneticMapSet
 from haplotype_reconstruction.core.errors import InvariantError
@@ -444,7 +445,8 @@ def test_b133_two_level_rate_zero_cells_fallback_and_floor_clamping():
 
 
 def test_b017_chain_loglik_no_zero_division_at_duplicate_pos_rho0_eps0():
-    """_chain_loglik at d == 0, rho == 0, eps == 0 with contradictory emissions returns -inf without ZeroDivisionError."""
+    """The rate chain at d == 0, rho == 0, eps == 0 with contradictory emissions returns -inf without
+    ZeroDivisionError (plain oracle; relatedness/test_450_rate_window_oracle.py holds the shipped kernel to it)."""
     # Two sites at the exact same position (d == 0) with opposite definite emissions, followed by a second unit.
     em_xor = np.array(
         [[1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.5, 0.5, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5]],
@@ -453,7 +455,7 @@ def test_b017_chain_loglik_no_zero_division_at_duplicate_pos_rho0_eps0():
     x = np.array([1000.0, 1000.0, 2000.0, 3000.0], dtype=np.float64)
     u = np.array([0, 0, 1, 1], dtype=np.int64)
     out = np.zeros(2, dtype=np.float64)
-    ll = rate_module._chain_loglik(em_xor, x, u, 4, 1e-8, 0.0, 20_000.0, True, 0.0, out)
+    ll = rate_reference.chain_loglik(em_xor, x, u, 4, 1e-8, 0.0, 20_000.0, True, 0.0, out)
     assert ll == -np.inf and out[0] == -np.inf and out[1] == -np.inf
 
     # Same for the 4-state (two-indicator) chain.
@@ -462,7 +464,7 @@ def test_b017_chain_loglik_no_zero_division_at_duplicate_pos_rho0_eps0():
         dtype=np.float64,
     )
     out4 = np.zeros(2, dtype=np.float64)
-    ll4 = rate_module._chain_loglik(em_4, x, u, 4, 1e-8, 0.0, 20_000.0, False, 0.0, out4)
+    ll4 = rate_reference.chain_loglik(em_4, x, u, 4, 1e-8, 0.0, 20_000.0, False, 0.0, out4)
     assert ll4 == -np.inf and out4[0] == -np.inf and out4[1] == -np.inf
 
     # _exclude_inconsistent handles -inf at (e=0, a=0) without producing (-inf) - (-inf) = NaN.
@@ -670,6 +672,7 @@ def test_b274_relatedness_task_declares_observation_input():
         maps=None,
         manifest={"ties": {"reverse": False}},
         cores=4,
+        scratch=None,
     )
     t = relatedness_tasks.task(TaskKey("relatedness", "families", "run"), ctx)
     assert RecordKey("run", "observation") in t.inputs

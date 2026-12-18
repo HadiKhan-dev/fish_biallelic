@@ -65,3 +65,63 @@ def test_docs_environment_outputs_links_and_workflow_pass(tmp_path):
         "checker.check_environment(); checker.check_docstring_links(); "
         "checker.check_outputs(); checker.check_workflow_commands()",
     )
+
+
+def _run_script(tmp_path: Path, script: str) -> None:
+    result = subprocess.run(
+        [sys.executable, "-P", "-c", script],
+        cwd=ROOT, capture_output=True, text=True, timeout=300, env=_doc_env(tmp_path),
+    )
+    assert result.returncode == 0, (result.stdout[-6000:] + result.stderr[-6000:])
+
+
+def test_output_column_descriptions_keep_continuation_lines(tmp_path):
+    """A column description that spans several docstring lines reaches the output-columns page whole."""
+    _run_script(
+        tmp_path,
+        "import sys\n"
+        "sys.path.insert(0, 'docs')\n"
+        "import generate_outputs as go\n"
+        "doc = '''Columns of a table.\n"
+        "\n"
+        "    First: one line (cM).\n"
+        "    Second: a description that starts here\n"
+        "        and continues on a deeper line (cM/Mb).\n"
+        "    Third: after a continuation.\n"
+        "\n"
+        "    Not a column description\n"
+        "    '''\n"
+        "expected = {\n"
+        "    'First': 'one line (cM).',\n"
+        "    'Second': 'a description that starts here and continues on a deeper line (cM/Mb).',\n"
+        "    'Third': 'after a continuation.',\n"
+        "}\n"
+        "found = go.field_meanings(doc)\n"
+        "assert found == expected, found\n",
+    )
+
+
+def test_conventions_page_lists_every_keyed_simulation_stream(tmp_path):
+    """The conventions page names the simulation streams whose name is hashed into their key, and only those."""
+    _run_script(
+        tmp_path,
+        "import sys\n"
+        "sys.path.insert(0, 'docs')\n"
+        "import generate_conventions as gc\n"
+        "from haplotype_reconstruction.core.random import STREAMS\n"
+        "from haplotype_reconstruction.simulation import parameters, structure\n"
+        "expected = [\n"
+        "    'simulation.artefact.sample', 'simulation.artefact.sites', 'simulation.profile',\n"
+        "    'simulation.sample_depth', 'simulation.site_balance', 'simulation.sites', 'simulation.source',\n"
+        "    'simulation.stock', 'simulation.stock.gamete', 'simulation.sv', 'simulation.sv.collapsed',\n"
+        "    'simulation.sv.gamete', 'simulation.sv.reads',\n"
+        "]\n"
+        "found = gc.keyed_streams()\n"
+        "assert found == expected, found\n"
+        "assert not set(found) & set(STREAMS)\n"
+        "assert set(structure.STREAMS) <= set(found)\n"
+        "assert {parameters.ARTEFACT_SITE_STREAM, parameters.ARTEFACT_SAMPLE_STREAM} <= set(found)\n"
+        "page = gc.render()\n"
+        "missing = [name for name in (*STREAMS, *found) if f'| `{name}` |' not in page]\n"
+        "assert not missing, missing\n",
+    )

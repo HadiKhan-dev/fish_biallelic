@@ -532,7 +532,6 @@ def test_r3b_gallop_and_binary_search_30_to_15_and_serialization(monkeypatch):
         fits=tuple(res.fits),
         ambiguous=bool(res.ambiguous),
         final_fit=res.final_fit,
-        best_f_replacement=None,
         weak_label_junctions=(),
         elapsed_seconds=0.1,
         tie_events=None,
@@ -703,7 +702,6 @@ def test_r3b_symmetry_fast_path_and_stepped_replay():
         final_fit="r2.del1_3",
         weak_junctions=(),
         ambiguous=False,
-        best_f_replacement=None,
     )
     replayed = count._SteppedReplay(eng, alt_ok, path).finish(dummy_point, team)
     assert replayed is not None and replayed is not count._MERGED

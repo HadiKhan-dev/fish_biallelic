@@ -560,7 +560,7 @@ def test_a37_09_a09_06_sample_quality_mirror_bounds_and_tie_invariant():
 
 def test_a09_05_a09_07_a09_10_read_model_and_likelihoods_and_compact():
     """_polish_step rejects uphill steps; fit_shared converges on 100%-het F1 cohorts;
-    select returns None on zero exposure; likelihoods handles depth=50,000 spikes; compact._keys masks int32."""
+    select returns None on zero exposure; likelihoods handles depth=50,000 spikes; the compact pair scanner masks int32."""
 
     # A09-05: _polish_step must reject non-descent (predicted <= 0) uphill step.
     def quad(x):
@@ -619,10 +619,11 @@ def test_a09_05_a09_07_a09_10_read_model_and_likelihoods_and_compact():
         exp_p /= exp_p.sum()
         assert_allclose(got[0, 2], exp_p, **_TOL)
 
-    # A09-10: compact._keys must not collide on negative int32 via sign extension.
+    # A09-10: sign extension of a negative ALT depth must not collapse distinct tail keys.
     neg_pairs = np.array([[5, -1], [0, -1], [5, 1]], dtype=np.int32)
-    keys = compact._keys(neg_pairs)
-    assert len(set(keys.tolist())) == 3
+    neg_pairs.flags.writeable = False
+    distinct, _, _, keys, _ = compact._scan_one_sample(neg_pairs)
+    assert distinct == 3 and len(keys) == 2
 
 
 def test_a09_08_a09_09_a09_15_records_slices_and_mirror_search_alleles(tmp_path):

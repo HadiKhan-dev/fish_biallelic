@@ -24,6 +24,7 @@ Invariant: evaluated completeness is distinct from fitting the enumeration budge
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -59,6 +60,25 @@ class RowGeometry:
         self._nearest_options: OrderedDict[tuple[int, int, tuple[int, ...]], tuple[int, ...]] = OrderedDict()
         self._row_distances: OrderedDict[tuple[int, int], tuple[int, ...]] = OrderedDict()
         self._distance_slots = 0
+        self._stream_key: str | None = None
+
+    def stream_key(self) -> str:
+        """Content key of this span for the count bootstrap: a digest of its layout (per site: the block's rows and
+        sites, and how many rows call it). Reading the chromosome from its other end, shifting its coordinates or
+        exchanging REF and ALT at any site leaves it unchanged, so none of them changes a decision's draws."""
+        if self._stream_key is None:
+            layout = np.vstack([np.empty((0, 3), np.int64), *(
+                np.column_stack((
+                    np.full(calls.shape[1], calls.shape[0]), np.full(calls.shape[1], calls.shape[1]),
+                    np.count_nonzero(calls >= 0, axis=0),
+                )).astype(np.int64) for calls in self.calls
+            )])
+            mirrored = layout[::-1]
+            differs = np.argwhere(layout != mirrored)
+            if len(differs) and mirrored[tuple(differs[0])] < layout[tuple(differs[0])]:
+                layout = mirrored
+            self._stream_key = hashlib.sha256(np.ascontiguousarray(layout).tobytes()).hexdigest()[:16]
+        return self._stream_key
 
     @classmethod
     def from_panels(cls, panels, *, reverse: bool = False) -> RowGeometry:

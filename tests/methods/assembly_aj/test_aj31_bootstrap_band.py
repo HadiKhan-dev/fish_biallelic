@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
+from haplotype_reconstruction.science.assembly.count_rule.geometry import RowGeometry
 from haplotype_reconstruction.science.assembly.count_rule import criterion
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.join.count_step import PendingDecision
@@ -111,7 +112,7 @@ def test_shadow_family_shares_draws_and_reuses_identical_vectors(seed):
 
 def test_pending_decision_resolves_to_the_reference_decision_lazily():
     larger, smaller, shadow = scores(5)
-    seed_panel = [(1, 0), (0, 2)]
+    stream = ("span", 2)
     total = criterion._test(larger - smaller, OTHER, True)
     sequence = criterion._test(larger - shadow, OTHER, False)
     pending = PendingDecision(
@@ -121,13 +122,40 @@ def test_pending_decision_resolves_to_the_reference_decision_lazily():
         total,
         sequence,
         OTHER,
-        (larger, smaller, shadow, tuple(seed_panel), None),
+        (larger, smaller, shadow, stream, None),
     )
     reference = criterion.decide(larger, smaller, shadow, OTHER, kind="addition", config=CONFIG,
-                                 seed_key=("join_count", "addition", sorted(seed_panel)))
+                                 seed_key=("join_count", "addition", *stream))
     resolved = pending.resolve(CONFIG)
     assert resolved == reference  # same inputs and the same keyed stream: equal by construction
     assert pending.resolve(CONFIG) is resolved  # resolved once; later reads see the same record
     withheld = pending.withheld()
     assert not withheld.accept_larger
     assert withheld.resolve(CONFIG).band == resolved.band  # withholding never changes the band
+
+
+def test_span_key_ignores_direction_coordinates_and_allele_labels():
+    rng = np.random.default_rng(4)
+    calls = [rng.integers(-1, 2, size=(k, sites)).astype(np.int8) for k, sites in ((3, 7), (4, 5), (2, 9))]
+    key = RowGeometry(calls).stream_key()
+    assert RowGeometry([block[:, ::-1] for block in calls[::-1]]).stream_key() == key  # read from the other end
+    swapped = [np.where(block < 0, block, 1 - block) for block in calls]
+    assert RowGeometry(swapped).stream_key() == key
+    assert RowGeometry([block[::-1] for block in calls]).stream_key() == key  # row order follows allele content
+    # Another span's layout gives another stream.
+    assert RowGeometry(calls[:2]).stream_key() != key
+    assert RowGeometry([calls[1], calls[0], calls[2]]).stream_key() != key
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_mirrored_span_draws_the_same_band(seed):
+    larger, smaller, shadow = scores(40 + seed)
+    rng = np.random.default_rng(seed)
+    calls = [rng.integers(-1, 2, size=(3, 6)).astype(np.int8) for _ in range(4)]
+    keys = [RowGeometry(calls).stream_key(), RowGeometry([block[:, ::-1] for block in calls[::-1]]).stream_key()]
+    bands = [
+        criterion.decide(larger, smaller, shadow, COST, kind="deletion", config=CONFIG,
+                         seed_key=[key, 4, 3, "L2", "deletion"]).band
+        for key in keys
+    ]
+    assert bands[0] == bands[1]  # one key, one stream: equal by construction

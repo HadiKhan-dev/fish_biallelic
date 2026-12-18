@@ -16,7 +16,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 from haplotype_reconstruction.contracts.assembly import JoinInputs
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.core import ties
-from haplotype_reconstruction.science.assembly.alleles import cavity
+from haplotype_reconstruction.science.assembly.alleles import cavity, gap_refit
 from haplotype_reconstruction.science.assembly.alleles import site_posterior as sp
 from haplotype_reconstruction.science.assembly.count_rule import criterion
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
@@ -31,7 +31,7 @@ from haplotype_reconstruction.science.shared.emissions import (
     predictive_likelihood,
     robust_log_likelihood,
 )
-from tests.methods.assembly_aj._builders import random_layout, viterbi
+from tests.methods.assembly_aj._builders import copies_changed, random_layout, viterbi
 from tests.methods.assembly_aj.test_aj01_aj04_join_objective import component
 from tests.methods.assembly_aj.test_aj12_aj28_search import FOUNDERS, PATHS, install_panel, join_inputs, make_search
 
@@ -242,7 +242,7 @@ def test_b284_dead_fields_removed_and_ambiguous_seed_birth_counted(monkeypatch):
         s2.counter,
         "birth",
         lambda panel, pool, forwards, base, key=None: (
-            dict(kind="birth", panel_size=len(panel), pool=len(pool), novel=0, survivors=0, exact=0, accepted=None, trap_indicators=1),
+            dict(kind="birth", panel_size=len(panel), pool=len(pool), novel=0, survivors=0, exact=0, accepted=None, trap_indicators=1, traps_confirmed=1),
             None,
             None,
             1,
@@ -370,17 +370,29 @@ def test_b048_cavity_emission_kernels_exact_with_sparse_observations(k):
         assert set(disp.overloads).issubset(set(disp.kernel_declaration.overloads))
 
 
-def test_b172_cavity_workspace_bytes_preserved():
+def test_b172_cavity_workspace_bytes_whole_grid_route():
+    """A component whose emission, cavity and code-2 arrays fit the 256 MiB grid budget is charged what the unchunked
+    refit holds at once (integer arithmetic, exact by construction)."""
     n, l_sites, b_sub, k, threads = 120, 8000, 32, 30, 4
     s = k + 1
+    cell = 8 * b_sub * s * s  # one sample's (B_sub, S, S) slice
+    assert n * (2 * cell + 8 * b_sub * (s + 2)) <= 256 << 20
     expected = (
-        n * l_sites * (3 * 8 + 2 * 8 + 1)
-        + 2 * 8 * n * b_sub * s * s
-        + 8 * n * b_sub * (s + 1)
-        + 8 * b_sub * s * s * min(n, threads)
-        + 3 * 8 * k * l_sites
+        n * l_sites * (3 * 8 + 2 * 8 + 1)  # GL, cohort law, observed mask
+        + 2 * n * cell  # emission and cavity arrays
+        + 8 * n * b_sub * (s + 2)  # code-2 terms
+        + min(64 << 20, n * cell)  # dirty-block cache
+        + 2 * cell * min(n, threads)  # predicted message and emissions of each kernel lane
+        + min(n * cell, max(cell * min(n, threads), 32 << 20))  # merged zero-distance runs of one slab of samples
+        # The smaller rescue reductions are released before this merged slab is needed.
+        + threads * 8 * n * (k * k + 8 * k + 16)  # site posterior work
+        + (33 * k + 8 * 14) * l_sites  # calls, posterior, support, two shells and site diagnostics
+        + 2 * n * b_sub  # sub-bin and block background counts
     )
-    assert cavity.cavity_workspace_bytes(n, l_sites, b_sub, k, threads) == expected
+    assert gap_refit.cavity_workspace_bytes(n, l_sites, b_sub, k, threads) == expected
+    # Without zero distances the 8 MiB rescue scratch is the larger temporary allocation.
+    positive = gap_refit.cavity_workspace_bytes(n, l_sites, b_sub, k, threads, zero_distances=False)
+    assert expected - positive == n * cell - (8 << 20)
 
 
 # ---------------------------------------------------------------------------
@@ -597,28 +609,25 @@ def test_b050_duplicate_seed_pass0_reuses_sample_bounds_for_slot_k(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# B-174: paint int16 backpointers & minimum_switches _gather_states
+# B-174: painting and minimum_switches
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("k", [2, 8, 30])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_b174_paint_int16_and_minimum_switches_match_reference(k, reverse):
+def test_b174_paint_and_minimum_switches_match_reference(k, reverse):
     rng = np.random.default_rng(1740 + k + (100 if reverse else 0))
     samples = 7
     layout = random_layout(rng, samples, [k, k, k], [4, 3, 5])
     rows = np.column_stack([rng.permutation(k) for _ in range(3)]).astype(np.int64)
     penalties = emissions.as_penalties(2.1, layout.total_bins)
 
-    # Independent NumPy reference traceback (with exact same band policy as objective.paint).
-    from haplotype_reconstruction.core.ties import ASSEMBLY_QUANTA
-
-    rel = float(ASSEMBLY_QUANTA["paint"][1])
+    # Independent dynamic programme over all pairs of states: moving between two pairs costs the penalty per homologue
+    # that changes. Continuous random emissions leave one best path per sample, which both conventions must return.
     first, second = objective.pair_lists(np.ones(k, dtype=np.bool_))
-    pairs = len(first)
-    codes = first * k + second
-    total = layout.total_bins
-    ref_paths = np.empty((samples, total), dtype=np.int32)
+    codes, total = first * k + second, layout.total_bins
+    changes = copies_changed(list(zip(first.tolist(), second.tolist())))
+    ref_paths, ref_switches = np.empty((samples, total), dtype=np.int32), np.zeros(samples, dtype=np.int64)
     for s in range(samples):
         em_seq = np.concatenate(
             [
@@ -626,57 +635,22 @@ def test_b174_paint_int16_and_minimum_switches_match_reference(k, reverse):
                 for b in range(3)
             ],
             axis=1,
-        )  # (pairs, total)
-        cur = em_seq[:, 0].copy()
-        bp = np.empty((total, pairs), dtype=np.int64)
+        )
+        score, source = em_seq[:, 0].copy(), np.zeros((total, len(first)), dtype=np.int64)
         for t in range(1, total):
-            best = float(np.max(cur))
-            band = rel * max(1.0, abs(best))
-            order_z = range(pairs - 1, -1, -1) if reverse else range(pairs)
-            src = next(z for z in order_z if cur[z] >= best - band)
-            sw_base = best - penalties[t]
-            stay = cur + em_seq[:, t]
-            sw = sw_base + em_seq[:, t]
-            bp[t] = np.where(stay >= sw - band, np.arange(pairs), src)
-            cur = np.maximum(stay, sw)
-        best = float(np.max(cur))
-        band = rel * max(1.0, abs(best))
-        order_z = range(pairs - 1, -1, -1) if reverse else range(pairs)
-        st = next(z for z in order_z if cur[z] >= best - band)
-        ref_paths[s, total - 1] = codes[st]
-        for t in range(total - 1, 0, -1):
-            st = int(bp[t, st])
-            ref_paths[s, t - 1] = codes[st]
+            entered = score[:, None] - penalties[t] * changes
+            source[t] = entered.argmax(axis=0)
+            score = entered.max(axis=0) + em_seq[:, t]
+        state = int(score.argmax())
+        for t in range(total - 1, -1, -1):
+            ref_paths[s, t] = codes[state]
+            if t:
+                ref_switches[s] += int(changes[source[t, state], state])
+                state = int(source[t, state])
 
     got_paths = objective.painting(layout, rows, penalties, 10.0, lambda: None, reverse=reverse)
     assert_array_equal(got_paths, ref_paths)
-
-    # Check minimum_switches against exact Viterbi (for k <= 8) and non-negative finite invariants at k=30.
-    got_sw = objective.minimum_switches(*layout.arrays(), rows, penalties, samples)
-    assert got_sw.shape == (samples,) and np.all(got_sw >= 0) and np.all(got_sw < total)
-    if k <= 8:
-        # Independent exact DP for minimum switches
-        ref_sw = np.empty(samples, dtype=np.int64)
-        for s in range(samples):
-            em_seq = np.concatenate(
-                [
-                    layout.block(b)[s, [emissions.pair_index(int(rows[a, b]), int(rows[c, b])) for a, c in zip(first, second)], :]
-                    for b in range(3)
-                ],
-                axis=1,
-            )
-            vals = em_seq[:, 0].copy()
-            cnts = np.zeros(pairs, dtype=np.int64)
-            for t in range(1, total):
-                best = float(np.max(vals))
-                fewest = int(np.min(cnts[vals == best]))
-                sw = best - penalties[t]
-                take_sw = (sw > vals) | ((sw == vals) & (fewest + 1 < cnts))
-                vals = np.where(take_sw, sw, vals) + em_seq[:, t]
-                cnts = np.where(take_sw, fewest + 1, cnts)
-            best = float(np.max(vals))
-            ref_sw[s] = int(np.min(cnts[vals == best]))
-        assert_array_equal(got_sw, ref_sw)
+    assert_array_equal(objective.minimum_switches(*layout.arrays(), rows, penalties, samples), ref_switches)
 
     assert set(objective.paint.overloads).issubset(set(objective.paint.kernel_declaration.overloads))
     assert set(objective.minimum_switches.overloads).issubset(
@@ -684,14 +658,14 @@ def test_b174_paint_int16_and_minimum_switches_match_reference(k, reverse):
     )
 
 
-def test_b174_painting_chunks_use_int16_footprint():
-    # At K = 30 (465 pairs), 500 bins: int16 backptr = 465 * 500 * 2 = 465,000 B/sample (~0.44 MiB),
-    # whereas int32 was 930,000 B/sample (~0.89 MiB). With budget 1.0 MiB, chunk = 2 (2 claims for 4 samples).
+def test_b174_painting_chunks_fit_the_forward_score_budget():
+    # K = 30 (465 pairs), 500 bins: the kept float64 scores and founder maxima take 8 x 500 x 495 = 1.98 MB a sample,
+    # so 4 MiB holds 2 samples and 4 samples take 2 chunks (one claim each).
     rng = np.random.default_rng(1749)
     layout = random_layout(rng, 4, [30], [500])
     rows = np.arange(30, dtype=np.int64)[:, None]
     claims = []
-    objective.painting(layout, rows, 1.5, 1.0, lambda: claims.append(1))
+    objective.painting(layout, rows, 1.5, 4.0, lambda: claims.append(1))
     assert len(claims) == 2
 
 

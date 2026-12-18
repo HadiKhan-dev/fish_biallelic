@@ -29,8 +29,11 @@ class PedigreeCalls:
     """One relationship view over the run's samples.
 
     state:   int8 [N] observed-parent count 0/1/2, or UNRESOLVED (-1).
-    parents: int64 [N, 2] parent sample indices, NO_PARENT (-1) for an empty or unresolved slot;
-             parent order is arbitrary (sample-array order of the configuration).
+    parents: int64 [N, 2] parent sample indices, NO_PARENT (-1) for an empty or unresolved slot.
+             The slot order is a canonical label (science.pedigree.slots): of two observed parents the one with
+             more observed sites comes first, compared contig by contig in configured order, and the sample name
+             decides only between identical count vectors; a single observed parent is in slot 0. A slot carries
+             no biological role (neither maternal nor paternal).
     status:  inference status per sample (e.g. "released_one_observed_parent").
     """
 

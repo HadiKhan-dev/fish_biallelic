@@ -61,14 +61,17 @@ class CountCensus:
     bootstrap band contains zero; births_frozen: a count cycle froze births; start_size: K at
     the start; cycles: deletions of a path an addition of this search created; cycles_undecided:
     such cycles that began with a decided deletion and closed ambiguously; trap_indicators: the
-    most chimera-trap indicators of one birth step; seed_refits: duplicate-seed refits run;
+    most births of one step without sequence of their own whose score bound passed the total test;
+    traps_confirmed: the birth steps where one of those passed on its exact score, which starts the
+    duplicate-seed refits; seed_refits: duplicate-seed refits run;
     ladder_births: births accepted at a pool-saturation rung; final_paths_failing_death_test:
     final paths that would fail their own death test (None when the search stopped at the sweep
     backstop).
     state_revisits: count steps that would have returned to a panel this search already
     held after a count change (a count cycle through births, deaths and seed swaps; births and seed
-    swaps then stop); count_backstop_reached: the search reached COUNT_BACKSTOP count changes and
-    stopped births and seed swaps (reported, never expected).
+    swaps then stop); count_backstop_reached: the search reached its count backstop, 8 + 4 h count changes with
+    h = ceil(log2(max(2, largest input row count))) (join/search.py), and stopped births and seed swaps (reported,
+    never expected).
     """
 
     decisions: int = record_field("state", axes=(), units="1", dtype="int64", default=0)
@@ -84,6 +87,7 @@ class CountCensus:
     cycles: int = record_field("state", axes=(), units="1", dtype="int64", default=0)
     cycles_undecided: int = record_field("state", axes=(), units="1", dtype="int64", default=0)
     trap_indicators: int = record_field("state", axes=(), units="1", dtype="int64", default=0)
+    traps_confirmed: int = record_field("state", axes=(), units="1", dtype="int64", default=0)
     seed_refits: int = record_field("state", axes=(), units="1", dtype="int64", default=0)
     ladder_births: int = record_field("state", axes=(), units="1", dtype="int64", default=0)
     final_paths_failing_death_test: int | None = record_field(
@@ -115,7 +119,8 @@ class JoinSummary:
     backstop (ladder_extended: the ladder climbed beyond 256);
     count: the count step's tallies; count_exact_scores / count_exact_sample_scores:
     exact scores the count step made; pool_original / pool_final / pool_largest: candidate pool
-    sizes; certified: no move improves the panel and the count rule is quiescent at every rung;
+    sizes; certified: no move improves the panel and the count rule is quiescent at every rung, where
+    duplicate-seed births are tried only at steps with a confirmed trap (count.traps_confirmed);
     backstop_reached / pool_backstop: the search stopped at a backstop (not certified).
     tie_events: core.ties.TieCounter record of the join's tie-class decisions (beam cuts and search choices):
     {kind: {decisions, inside_tie, wide, boundary}}.

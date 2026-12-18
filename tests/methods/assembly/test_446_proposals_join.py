@@ -30,6 +30,7 @@ from haplotype_reconstruction.science.assembly.join import (
 from haplotype_reconstruction.science.assembly.linker.em import Transitions
 from haplotype_reconstruction.science.assembly.refinement import proposals
 from haplotype_reconstruction.stages.assembly import join_records
+from tests.methods.assembly_aj._builders import free_growth_test
 
 # Tolerance well above float64 rounding/reduction drift (~1e-13) and well below scientific scale (AGENTS.md §2.6).
 FLOAT_TOL = dict(rtol=1e-9, atol=1e-10)
@@ -564,13 +565,14 @@ def test_settle_dedup_converged_seeds_mirror_and_score_sensitivity(monkeypatch):
         s = SimpleNamespace(
             selected=selected,
             likelihood=2.0,
+            baseline_scores=np.array([1.0, 1.0]),
             count_steps=1,
             count={"seed_refits": 0},
             events=[],
             tie_lock=threading.Lock(),
             seed_families={},
             tie_settings=TieSettings(reverse=reverse, census=census),
-            counter=SimpleNamespace(settle=settle_fn),
+            counter=SimpleNamespace(settle=settle_fn, growth_test=free_growth_test),
             concurrent=lambda fn, items: [fn(i) for i in items],
             class_winner=lambda _k, cands, *_a, **_kw: cands[0],
             panel_link=lambda _p: 0.0,

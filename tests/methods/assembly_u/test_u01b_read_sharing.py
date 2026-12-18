@@ -261,17 +261,13 @@ def test_the_rule_exchanges_with_ref_and_alt(rng):
 
 def test_coded_and_dense_inputs_take_the_same_correction(rng):
     from haplotype_reconstruction.science.assembly.evidence import DEPTH_ROWS
-    from haplotype_reconstruction.science.evidence.compact import encode_likelihoods
+    from tests.support.likelihoods import coded_likelihoods
 
     samples, sites = DEPTH_ROWS + 5, 200  # two sample batches
     counts = rng.integers(0, 3, size=(samples, sites, 2)).astype(np.int32)
     table = rng.dirichlet([1.0, 1.0, 1.0], size=(3, 3))
     dense = table[counts[..., 0], counts[..., 1]]
-
-    def fill(rows, out, columns):
-        out[...] = dense[rows][:, columns]
-
-    coded = encode_likelihoods(counts, fill)
+    coded = coded_likelihoods(counts, dense)
     assert not isinstance(coded, np.ndarray), "fixture must exercise the coded layout"
     observed = counts.sum(axis=2) > 0
     kept = rng.random(sites) < 0.9

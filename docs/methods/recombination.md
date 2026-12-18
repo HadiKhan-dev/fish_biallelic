@@ -42,6 +42,8 @@ Cost and scope: O(M); O(E M). These terms describe the unit’s work/storage dim
 
 Build map bins from the first/last site and segment changes. For each nonreset marker interval, use called parity with the Poisson/Haldane conditional count: even and odd intervals have distinct expectations. Spread expected counts by supplied genetic mass, or uniformly in physical distance when no positive mass exists. An odd zero-mass interval still contributes a crossover. Exposure is one meiosis per covered base. These are conditional bridge interpolations, not chain-posterior means.
 
+The expected count of an interval is conditional on the working map. Let lambda be the interval's genetic length in Morgans on that map: the supplied map inside its knots, and the fallback rate times the physical distance beyond them and on a contig without a map. An interval of even parity adds lambda tanh(lambda) expected crossovers and an interval of odd parity adds lambda / tanh(lambda), which tends to 1 as lambda tends to 0. The reported rate is this one conditional expectation; no map is fitted to the parities and nothing is iterated. It is unbiased when the working map is right. While lambda is small it depends on the working map only through terms of order lambda squared. As lambda grows both expectations tend to lambda, so across long stretches without a released marker the reported rate tends to the working map's own rate. Under the Poisson model, with a true rate of 2 cM/Mb and a working rate of 5 cM/Mb, the expected reported rate is 2.05 cM/Mb for markers 250 kb apart and 2.96 cM/Mb for markers 5 Mb apart. Sparse parities do not identify a rate in every fine map bin, whatever the estimator. The called rate of [rc05](#rc05) uses the parities alone: the working map does not set its level, and it misses every even number of crossovers within an interval (1.99 and 1.81 cM/Mb expected in the same two cases). Reports keep both rates so that the two can be compared.
+
 Implementation: [science/recombination/map.py](../../haplotype_reconstruction/science/recombination/map.py).
 
 Parameters by name: `bin_bp`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
@@ -52,6 +54,8 @@ Cost and scope: O(markers x bins touched); O(E bins). These terms describe the u
 ## rc05 Map aggregation and map units
 
 Sum expected counts and exposure over edges in the declared array reduction order. Derive rate from expected crossovers per meiosis-base and retain NaN where exposure is absent. Integrate only covered physical length for observed cumulative cM; distribute called events separately for the called-rate table.
+
+Units: exposure is in meiosis-bp, so expected crossovers divided by exposure is crossovers per meiosis and base, that is Morgans per bp; multiplying by 1e8 gives cM/Mb (one crossover per 1,000,000 meiosis-bp is 100 cM/Mb). The called rate is the called crossovers of the bin times 1e8 divided by the callable exposure, also in cM/Mb. The genetic length of a bin's covered sequence is its rate times its covered bp divided by 1e6, in cM, and the cumulative column sums that length along the contig. The summary's crossover count is the number of called crossovers.
 
 Implementation: [science/recombination/map.py](../../haplotype_reconstruction/science/recombination/map.py).
 

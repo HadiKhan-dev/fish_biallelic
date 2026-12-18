@@ -71,9 +71,8 @@ from .hmm_core import (
 )
 from .parameters import (
     EM_DECREASE_NATS, EM_DECREASE_RELATIVE, ERROR_RATE_BOUNDS, FIDELITY_RATE_STARTS,
-    GOLDEN_STEPS as GOLDEN_STEPS,
-    MASS_BOUNDS, MASS_PRIOR_ALPHA, MINIMUM_SWITCH_PROBABILITY, RATE_BOUNDS,
-    RATE_GRID_POINTS as RATE_GRID_POINTS, SHARE_BOUNDS, VITERBI_TIE,
+    MASS_BOUNDS, MASS_NEWTON_STEPS, MASS_PRIOR_ALPHA, MINIMUM_SWITCH_PROBABILITY, RATE_BOUNDS,
+    RESET_RATE_SCAN_POINTS, SHARE_BOUNDS, VITERBI_TIE,
 )
 from .transitions import destination_law, reset_probabilities, track_transition
 
@@ -955,7 +954,7 @@ def mass_update(
         else:
             lo, hi = low, high
             w = float(min(hi, max(lo, a_d / (a_d + b_d)))) if (a_d + b_d) > 0.0 else math.sqrt(lo * hi)
-            for _ in range(40):
+            for _ in range(MASS_NEWTON_STEPS):
                 g, h = derivs(w)
                 if g > 0.0:
                     lo = w
@@ -1030,7 +1029,7 @@ def rate_update(
             return float(previous)
         return low
 
-    grid = np.linspace(math.log(low), math.log(high), 61)
+    grid = np.linspace(math.log(low), math.log(high), RESET_RATE_SCAN_POINTS)
     values = [objective(float(x)) for x in grid]
     best = int(np.argmax(values))
     lo, hi = float(grid[max(0, best - 1)]), float(grid[min(len(grid) - 1, best + 1)])

@@ -571,7 +571,7 @@ def execute_contig(
     from ...science.shared.yield_loss import PhaseYieldContext, build_state_yield_table
     from ...science.phase.window import site_windows
     from ...science.shared.cohort import painting_cohort
-    from ...store.mapped import discard_pages, mapped_array
+    from ...store.mapped import discard_pages, scratch_array
     from .parameters import PHASE_RELEASE_BATCH
     from .records import canonical_component_inputs, validate_canonical_inputs
 
@@ -613,7 +613,7 @@ def execute_contig(
     )
 
     def allocate(shape: tuple[int, ...], fill: Any, *, dtype: Any) -> np.ndarray:
-        return mapped_array(shape, dtype, fill, root=root)
+        return scratch_array(shape, dtype, fill, root=root)
 
     budget = current_budget()
 
@@ -738,7 +738,7 @@ def execute_contig(
         shape = (len(observations.sample_ids), len(indices), 3)
         likelihoods = observations.likelihoods
         if windowed:
-            output = mapped_array(shape, np.float32, root=root)
+            output = scratch_array(shape, np.float32, root=root)
             windows = tuple(site_windows(site_bins))
         else:
             output = np.empty(shape, dtype=np.float32)

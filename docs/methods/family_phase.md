@@ -97,8 +97,8 @@ into the block solver:
    pair switch edge in either solve a chromosome-mirror-symmetric flank starting at `INTERIOR_SWITCH_DISTANCE` (`2`)
    bins on each side and expanding outward from the edge midpoint until both `INTERIOR_MARGIN_MORGANS` (`0.002` M =
    `0.20` cM) and `INTERIOR_MARGIN_MIN_SITES` (`50` sites) are covered, capped at `INTERIOR_MARGIN_MAX_SITES` (`512`
-   sites) per flank on $\Delta M = 0$ coldspots. Surviving interior cells are deterministically strided per sample with
-   sample-staggered phase to at most `CAL_REF_MAX_CELLS` cells. Maximising the 1-D concave common-rate
+   sites) per flank on $\Delta M = 0$ coldspots. Every surviving interior cell enters the fit: the cells are streamed
+   in place and none is skipped. Maximising the 1-D concave common-rate
    likelihood at painting's saved allele-misread rate yields an interior departure rate \(\varepsilon_{\mathrm{int}}\),
    and the site release uses \(\varepsilon_{\mathrm{rel}} = \min(\varepsilon_{\mathrm{saved}}, \varepsilon_{\mathrm{int}})\).
    This removes within-window crossover inflation from \(\varepsilon_{\mathrm{saved}}\) on sparse panels while
@@ -116,10 +116,10 @@ into the block solver:
    on $\Delta M = 0$ coldspots. Exact site genetic coordinates come directly from `PhaseMap.site_cum_morgans` (evaluated
    on each site's physical position via the component genetic map, falling back to `component_site_morgans` only when
    absent), preserving sharp recombination hotspots and exact span lengths. Inside each zone, a checkpointed
-   (`_CHECKPOINT_STRIDE = 128`) exact cap-free site-level forward-backward pass propagates all $n_0 \times n_1$ ordered
+   (`_CHECKPOINT_STRIDE = 512`) exact cap-free site-level forward-backward pass propagates all $n_0 \times n_1$ ordered
    slot pairs in $O(W n_0 n_1)$ time using the diagonal-plus-rank-2 structure of both free-slot and linked-slot
    transition matrices (with automatic full-zone log-domain fallback on underflow or zero-mass states), localising
-   within-bin breakpoints and emitting strictly leave-one-site-out posteriors without active-state truncation or
+   within-bin breakpoints and emitting conditional leave-one-site-out posteriors without active-state truncation or
    residual-mass rescaling:
    - *Free slots (`kind == 0`, both unlinked zones and the unlinked slot of a half-linked zone)* advance left/right
      boundary messages (forward on the left, exact adjoint backward on the right; `ldest[:, None] + ldest[None, :]` when
@@ -140,13 +140,20 @@ into the block solver:
      homologue marginals in $O(W S^2)$ via `contract_site_zone_meiosis`.
    For parents with children (`G = 2`), left and right boundary messages couple through the exact \(2 \times 2\)
    log-space gauge transition product across the zone and mix sectors by their leave-one-site-out partition weights.
-   Site emissions temper by the capped local design effect \(\min(\mathrm{DE}_{\mathrm{bin}}, \mathrm{DE}_{\mathrm{read}})\)
+   Site emissions temper by the larger local design effect \(\max(\mathrm{DE}_{\mathrm{bin}}, \mathrm{DE}_{\mathrm{read}})\)
    computed from the fitted exponential read-sharing carry length, falling back to \(\mathrm{DE}_{\mathrm{bin}}\) when
    read sharing is unmeasured. Linked children inherit parental site-level marginals across parental switch zones and
    compose them with their own meiosis switch zones; gauge and children-framed samples project site-level posteriors
    bin-locally onto each bin's anchored orientation (falling back only for pairs absent from that bin to immediate
    within-segment neighbours without crossing phase-set breaks, unbridged tie cuts, or unanchored partitions).
    Every reduction is strictly equivariant under REF/ALT allele exchange and invariant to worker thread count.
+
+   **Limit of the exclusion.** The zone pass leaves out the sample's focal observation conditional on its inputs.
+   A linked child's reads can still influence the parental label weights through that child's fitted transmission
+   path. The child then uses those weights in both the zone emission and the conversion from copying states to
+   label pairs. The exact forward-backward calculation for this conditional chain therefore approximates the
+   joint family posterior. Dividing out the child's factor at one bin would still leave evidence from neighbouring
+   bins and uncertainty about which homologue was copied.
 
 ## Per-founder read-yield channel (FR10)
 

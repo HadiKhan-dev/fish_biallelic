@@ -8,8 +8,9 @@ Candidates, from simplest (the order is the tie rule of the selection):
   empirical-Bayes normal measurement-error approximation (diagonal Laplace: each sample's
   uncertainty from the observed profile Hessian of its own likelihood; hyperparameters from
   training data only), binomial genotype kernels;
-* ``sample_joint``: those effects refitted jointly with one shared heterozygote concentration
-  kappa (beta-binomial heterozygotes, binomial homozygotes).
+* ``sample_joint``: those effects and their cohort means refitted jointly with one shared
+  heterozygote concentration kappa (beta-binomial heterozygotes, binomial homozygotes).
+  The between-sample variances remain fixed at the pooled estimates.
 
 Genotype mixtures are fitting nuisances only: they are never returned as genotype priors.
 The joint fit reports its bounded L-BFGS-B status without a Newton polish. Pooled sample
@@ -233,13 +234,6 @@ def joint_objective(vector, hist, depth, alt, mean, variance):
     """Per-sample (logit e, logit balance, mixing 0, mixing 1) and one shared log kappa."""
     local = vector[:-1].reshape(len(hist), 4)
     value, gradients = _objective(local, np.exp(-vector[-1]), hist, depth, alt, mean, variance)
-    return value, np.r_[gradients[:, :4].ravel(), gradients[:, 4].sum()]
-
-
-def _joint_objective_sym(vector_sym, hist, depth, alt, mean, variance):
-    """Per-sample (logit e, logit balance, u_het, u_skew) and one shared log kappa."""
-    local = vector_sym[:-1].reshape(len(hist), 4)
-    value, gradients = _objective_sym(local, float(np.exp(-vector_sym[-1])), hist, depth, alt, mean, variance)
     return value, np.r_[gradients[:, :4].ravel(), gradients[:, 4].sum()]
 
 
@@ -1199,61 +1193,84 @@ def fit_pooled_samples(hist, depth, alt, shared: ReadModelFit, *, map_work=map) 
     )
 
 
-def _local_bounds(mean, variance, n):
-    """Per-sample box constraints; an effect with zero prior variance is fixed at its mean."""
-    per_sample = [_ERROR_LOGIT_BOUNDS, _BALANCE_LOGIT_BOUNDS, _MIXING_BOUNDS, _MIXING_BOUNDS]
+def _joint_locals(vector, n, varying):
+    """Unpack [mean logits (2), log kappa, varying logits by effect, mixture logits by sample]."""
+    local = np.empty((n, 4))
+    local[:, :2] = vector[:2]
+    stop = 3 + len(varying) * n
+    local[:, varying] = vector[3:stop].reshape(len(varying), n).T
+    local[:, 2:] = vector[stop:].reshape(n, 2)
+    return local
+
+
+def _joint_objective_sym(vector, hist, depth, alt, variance, varying, scale):
+    """Penalised mean negative log likelihood and gradient, with re-estimated cohort means."""
+    n = len(hist)
+    local = _joint_locals(vector, n, varying)
+    value, gradients = _objective_sym(local, float(np.exp(-vector[2])), hist, depth, alt, vector[:2], variance)
+    result = np.empty_like(vector)
+    # A zero-variance effect has one coordinate shared by all samples. For a varying effect the
+    # cohort mean occurs only in the quadratic penalty, whose derivative opposes the local one.
     for j in range(2):
-        if variance[j] == 0:
-            per_sample[j] = (mean[j], mean[j])
-    return per_sample * n
+        if variance[j] > 0.0:
+            result[j] = -(local[:, j] - vector[j]).sum() / (variance[j] * scale)
+        else:
+            result[j] = gradients[:, j].sum()
+    result[2] = gradients[:, 4].sum()
+    stop = 3 + len(varying) * n
+    result[3:stop] = gradients[:, varying].T.ravel()
+    result[stop:] = gradients[:, 2:4].ravel()
+    return value, result
 
 
 def fit_joint(hist, depth, alt, pooled: ReadModelFit, config: ReadModelParameters) -> ReadModelFit:
-    """Pooled sample effects refitted with one shared heterozygote concentration.
+    """Fit error, balance and one shared heterozygote concentration on the training histograms.
 
-    Starts from the pooled sample-binomial fit and kappa = ``initial_heterozygote_concentration``;
-    the empirical-Bayes prior of the pooled fit is kept. Uses the caller's Numba team.
+    The pooled binomial fit provides the starting values and fixed variances of the two sample
+    effects. A point mass still allows the common level to move under the beta-binomial likelihood.
+    Positive variances penalise sample deviations from the re-estimated means. Uses the caller's
+    Numba team for the per-sample likelihoods and derivatives.
     """
     n = len(hist)
     details = cast(PooledFitDetails, pooled.details)
-    mean = np.asarray(details.hyper_mean)
     variance = np.asarray(details.hyper_variance)
-    pooled_local = pooled.local().copy()
+    varying = np.flatnonzero(variance > 0.0)
+    pooled_local = pooled.local()
     u_het, u_skew = _mixing_to_sym(pooled_local[:, 2], pooled_local[:, 3])
-    local_init = np.column_stack(
-        (
-            pooled_local[:, 0],
-            pooled_local[:, 1],
-            np.clip(u_het, *_MIXING_BOUNDS),
-            np.clip(u_skew, *_MIXING_BOUNDS),
-        )
-    )
-    initial = np.r_[local_init.ravel(), np.log(config.initial_heterozygote_concentration)]
-    bounds = _local_bounds(mean, variance, n) + [_LOG_CONCENTRATION_BOUNDS]
+    mixing_init = np.clip(np.column_stack((u_het, u_skew)), *_MIXING_BOUNDS)
+    initial = np.r_[
+        details.hyper_mean, np.log(config.initial_heterozygote_concentration),
+        pooled_local[:, varying].T.ravel(), mixing_init.ravel(),
+    ]
+    effects = (_ERROR_LOGIT_BOUNDS, _BALANCE_LOGIT_BOUNDS)
+    bounds = [*effects, _LOG_CONCENTRATION_BOUNDS]
+    for j in varying:
+        bounds.extend([effects[j]] * n)
+    bounds.extend([_MIXING_BOUNDS] * (2 * n))
+    scale = max(1.0, float(np.asarray(hist).sum()))
     result = minimize(
         _joint_objective_sym,
         initial,
-        args=(hist, depth, alt, mean, variance),
+        args=(hist, depth, alt, variance, varying, scale),
         jac=True,
         method="L-BFGS-B",
         bounds=bounds,
         options=_JOINT_FIT_OPTIONS,
     )
-    polished = np.asarray(result.x, float)
-    local_sym = polished[:-1].reshape(n, 4)
+    vector = np.asarray(result.x, dtype=np.float64)
+    local_sym = _joint_locals(vector, n, varying)
     m0, m1 = _sym_to_mixing(local_sym[:, 2], local_sym[:, 3])
-    mixing = np.column_stack((m0, m1))
     return ReadModelFit(
         name=SAMPLE_JOINT,
         error_logit=local_sym[:, 0],
         balance_logit=local_sym[:, 1],
-        log_concentration=float(polished[-1]),
-        mixing=mixing,
+        log_concentration=float(vector[2]),
+        mixing=np.column_stack((m0, m1)),
         success=bool(result.success),
         details=JointFitDetails(
             message=str(result.message),
             iterations=int(result.nit),
-            hyper_mean=mean,
+            hyper_mean=vector[:2].copy(),
             hyper_variance=variance,
             polish_steps=0,
             polish_converged=None,

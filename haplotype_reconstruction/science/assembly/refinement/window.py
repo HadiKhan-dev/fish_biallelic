@@ -16,6 +16,9 @@ they are read:
   holds the site, otherwise computed on the spot by the same arithmetic (`site_values`, `cost_value`).
   Both routes use the same operations in the same order, so windows change time and
   memory only;
+- a kernel that walks a stretch of sites of one sample asks `held` once whether the window holds the whole
+  stretch with its orientation's costs, and then reads its columns directly (`held_site`, `win[7][row, column]`):
+  the same values as the per-site accessors, without their residency and orientation tests at every site;
 - kernels `cover` the stretch they are about to read: a window that does not hold it is refilled
   (the overlap with what it held is moved, not recomputed).
 
@@ -65,7 +68,7 @@ from numba.core.errors import NumbaWarning
 
 from haplotype_reconstruction.core.kernels import kernel, ro_view
 
-from .emissions import centred_likelihoods, predictive_likelihood, robust_log_likelihood
+from .emissions import CENTER, centred_likelihoods, predictive_likelihood, robust_log_likelihood
 from .overloads import overloads_for
 
 # `_lookup_cost_index` enters `objmode` strictly on the slow cold-miss path (outside `prange`)
@@ -293,6 +296,57 @@ def site_cost(win, s, f, k, r):
     if k >= 0 and meta[COST_ORIENT] == (1 if win[9] else 0):
         return win[7][r, k]
     return cost_value(win[0], win[1], win[3], np.int64(s), f, meta[FOUNDERS], win[9])
+
+
+@kernel(overloads=overloads_for(__name__, "held"), inline="always", nogil=True)
+def held(win, s, j0, j1):
+    """(column of site j0, column step, row) when the window holds every site of [j0, j1) (window orientation)
+    of sample s together with the switch costs of that orientation: site j is then column + (j - j0) * step
+    (step -1 in the reversed orientation) and the stretch can be read without a test per site (held_site,
+    win[7][row, column]). Step 0 when a site, the sample or the orientation's costs are not held, or the stretch
+    is empty: read it through locate(). These are locate()'s and site_cost()'s tests, made once for the stretch."""
+    meta = win[8]
+    none = np.int64(0)
+    r = np.int64(s) - meta[FIRST]
+    if j1 <= j0 or r < 0 or s >= meta[LAST]:
+        return none, none, none
+    if win[9]:
+        if meta[COST_ORIENT] != 1:
+            return none, none, none
+        k0 = meta[SITES] - 1 - np.int64(j0) - meta[BASE]
+        if k0 >= meta[LENGTH] or meta[SITES] - np.int64(j1) - meta[BASE] < 0:
+            return none, none, none
+        return k0, np.int64(-1), r
+    if meta[COST_ORIENT] != 0:
+        return none, none, none
+    k0 = np.int64(j0) - meta[BASE]
+    if k0 < 0 or np.int64(j1) - meta[BASE] > meta[LENGTH]:
+        return none, none, none
+    return k0, np.int64(1), r
+
+
+@kernel(overloads=overloads_for(__name__, "held_site"), inline="always", nogil=True)
+def held_site(win, r, k, ec):
+    """ec[code] = the log evidence of the pair codes of row r at held column k (from held()) minus CENTER: the
+    values site_logs() then objective.centred() give; False (ec untouched) where the site is skipped. Codes 3-6
+    are set only at partial sites, the only sites where a panel's pair codes reach them."""
+    logs = win[4]
+    e0 = logs[r, k, 0]
+    e1 = logs[r, k, 1]
+    e2 = logs[r, k, 2]
+    if e0 == 0.0 and e1 == 0.0 and e2 == 0.0:
+        return False
+    ec[0] = e0 - CENTER
+    ec[1] = e1 - CENTER
+    ec[2] = e2 - CENTER
+    slot = win[6][k]
+    if slot >= 0:
+        plogs = win[5]
+        ec[3] = plogs[r, slot, 0] - CENTER
+        ec[4] = plogs[r, slot, 1] - CENTER
+        ec[5] = plogs[r, slot, 2] - CENTER
+        ec[6] = plogs[r, slot, 3] - CENTER
+    return True
 
 
 @kernel(overloads=overloads_for(__name__, "skipped"), inline="always", nogil=True)
@@ -1424,6 +1478,8 @@ __all__ = [
     "locate",
     "site_logs",
     "site_cost",
+    "held",
+    "held_site",
     "skipped",
     "capacity",
     "samples_of",

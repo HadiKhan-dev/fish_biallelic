@@ -1922,6 +1922,13 @@ def _fragment_own_batch_kernel(
             if b1 <= a1 and b2 <= a2:
                 continue
             ow = g.integers(0, 2)
+            # The fragment's sites before reference bias. Every draw below is made for these, whatever alleles
+            # they carry, so the stream does not depend on genotypes: a run with replaced genotypes keeps the
+            # fragments, homologues, duplicates and error variates of the run without them.
+            a1_all = a1
+            b1_all = b1
+            a2_all = a2
+            b2_all = b2
             if ref_bias > 0.0:
                 if s2_full_bp >= f_end:
                     s2_full = a2
@@ -1946,26 +1953,34 @@ def _fragment_own_batch_kernel(
                 k2 = 0
                 for p in range(s2_full, b2):
                     k2 += hb[p]
-                if k1 > 0 and g.random() < -math.expm1(-ref_bias * (float(k1) ** ref_pow)):
+                u1 = g.random()
+                u2 = g.random()
+                if k1 > 0 and u1 < -math.expm1(-ref_bias * (float(k1) ** ref_pow)):
                     a2 = s2_full
                     b1 = a1
-                if k2 > 0 and g.random() < -math.expm1(-ref_bias * (float(k2) ** ref_pow)):
+                if k2 > 0 and u2 < -math.expm1(-ref_bias * (float(k2) ** ref_pow)):
                     b2 = a2
-            if b1 <= a1 and b2 <= a2:
-                continue
             mark = g.random() if has_target else 0.0
             dup_n = g.poisson(dup_lam) if dup_lam > 0.0 else 0
             for seg in range(2):
-                p_lo = a1 if seg == 0 else a2
-                p_hi = b1 if seg == 0 else b2
+                p_lo = a1_all if seg == 0 else a2_all
+                p_hi = b1_all if seg == 0 else b2_all
                 for p in range(p_lo, p_hi):
                     if has_target and mark >= target[p] / env:
                         continue
                     if has_present and not present[ow, p]:
                         continue
+                    flip = False
+                    flips = 0
+                    if error_rate > 0.0:
+                        flip = g.random() < error_rate
+                        if dup_n > 0:
+                            flips = g.binomial(dup_n, error_rate)
+                    if not ((a1 <= p and p < b1) or (a2 <= p and p < b2)):
+                        continue  # a mate lost to reference bias: its draws are made, its sites are not read
                     a = int(h0[p]) if ow == 0 else int(h1[p])
                     is_het = (h0[p] != h1[p]) and ((not has_present) or (present[0, p] and present[1, p]))
-                    if (not is_het) and error_rate > 0.0 and g.random() < error_rate:
+                    if flip and not is_het:
                         a = 1 - a
                     counts[p] += 1
                     alt[p] += a
@@ -1974,7 +1989,6 @@ def _fragment_own_batch_kernel(
                         if is_het or error_rate <= 0.0:
                             alt[p] += dup_n * a
                         else:
-                            flips = g.binomial(dup_n, error_rate)
                             alt[p] += (dup_n - flips) if a == 1 else flips
 
 
@@ -2123,7 +2137,8 @@ def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, r
     homologue, with the sampler's geometry, mapping loss and thinning (_read_donors). duplicate: the library's PCR
     duplicate rate d; each sequenced fragment then has Poisson(d / (1 - d)) duplicates (a share d of all reads), left
     in: a duplicate repeats its parent's mapping, retention and alleles with the parent's errors, and adds its own
-    independent errors (drawn after every other draw of the batch, only when d > 0). present: bool [2, L] or None;
+    independent errors. Draws are indexed by fragment and site before mapping loss, including at heterozygous
+    sites where the base errors are ignored. present: bool [2, L] or None;
     when given, the sample's own hits at a homologue's absent cells (a carried deletion) are removed here; donor hits
     are likewise filtered against cohort_present / lib_present when given."""
     sites = len(hap0)
@@ -2216,8 +2231,11 @@ def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, r
             donor_h = None if donor is None else donor[frag_idx]
             env_h = None if envelope is None else envelope[frag_idx]
             intervals = ((a1, b1), (a2, b2))
+            # Expand the original non-overlapping coverage. Replacements can change whether a mate
+            # aligns, but must not move any subsequent random draw, even if neither mate aligns.
+            mapped = None
             if alt_prefix is not None:
-                intervals = _mate_mapping_loss(
+                mapped = _mate_mapping_loss(
                     intervals, pos_c, None, None, r, which_h, alt_prefix, model, g,
                     donor=donor_h, cohort=cohort, contamination=contamination,
                     second_full=s2_full, cohort_present=cohort_present, lib_present=lib_present,
@@ -2252,8 +2270,7 @@ def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, r
                         )
                 g_e = g if err_rng is None else err_rng
                 allele ^= (~het) & (g_e.random(len(site)) < model.error_rate)
-                _accumulate_counts(counts, site)
-                _accumulate_counts(alt, site, allele)
+                copies = alt_dup = None
                 if duplicate:
                     if draw_dup:
                         copies = g.poisson(duplicate / (1.0 - duplicate), size=len(frag_idx))[fragment]
@@ -2261,13 +2278,25 @@ def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, r
                         assert dup_per_frag is not None
                         copies = dup_per_frag[fragment]
                     if copies.any():
-                        _accumulate_counts(counts, site, copies)
-                        alt_dup = np.where(het, copies * allele, 0)
-                        hom = (~het) & (copies > 0)
-                        if hom.any():
-                            flips = g.binomial(copies[hom], model.error_rate)
-                            alt_dup[hom] = np.where(allele[hom] == 1, copies[hom] - flips, flips)
-                        _accumulate_counts(alt, site, alt_dup)
+                        repeated = copies > 0
+                        flips = g.binomial(copies[repeated], model.error_rate)
+                        flips[het[repeated]] = 0
+                        alt_dup = copies * allele
+                        alt_dup[repeated] += np.where(allele[repeated] == 1, -flips, flips)
+                if mapped is not None:
+                    # A surviving second mate can still read the overlap after loss of the first.
+                    (left1, right1), (left2, right2) = mapped
+                    aligned = ((site >= left1[fragment]) & (site < right1[fragment])) | (
+                        (site >= left2[fragment]) & (site < right2[fragment])
+                    )
+                    site, allele = site[aligned], allele[aligned]
+                    if alt_dup is not None:
+                        copies, alt_dup = copies[aligned], alt_dup[aligned]
+                _accumulate_counts(counts, site)
+                _accumulate_counts(alt, site, allele)
+                if alt_dup is not None:
+                    _accumulate_counts(counts, site, copies)
+                    _accumulate_counts(alt, site, alt_dup)
 
             if total_hits <= max_inc:
                 site_parts, hap_parts, fragment_parts = [], [], []

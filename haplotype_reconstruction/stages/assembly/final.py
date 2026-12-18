@@ -72,6 +72,7 @@ class AssemblySession:
     storage: SharedEvidence | None = None
     # The final role's post-exchange cavity-zipper gap refit (stages.assembly.gap_refit.GapRefitSource), or None.
     gap_refit: Any = None
+    scratch: str | None = None  # the run's scratch base for oversized arrays
 
 
 @dataclass(frozen=True)
@@ -325,7 +326,9 @@ def run_exchange(
         contexts = macro_contexts(components, l1_context)
         scoring = session.inputs.evidence.scoring if session.storage is None else session.storage.scoring_ref
         with attached_scoring(scoring) as view:
-            result = exchange_components(components, prepared, view, contexts, settings, alternatives, team)
+            result = exchange_components(
+                components, prepared, view, contexts, settings, alternatives, team, scratch=session.scratch
+            )
     else:
         result = (tuple(components), empty_exchange(components), tuple(alternatives))
 
@@ -340,6 +343,7 @@ def run_exchange(
             gap_refit,
             reverse=session.ties.reverse,
             team=team,
+            scratch=session.scratch,
         )
     return result
 

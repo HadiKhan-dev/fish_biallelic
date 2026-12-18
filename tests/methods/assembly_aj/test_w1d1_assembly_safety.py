@@ -14,7 +14,7 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from haplotype_reconstruction.core.errors import InvariantError, SettingsError
-from haplotype_reconstruction.science.assembly.alleles import cavity, site_posterior as sp
+from haplotype_reconstruction.science.assembly.alleles import cavity, gap_refit, site_posterior as sp
 from haplotype_reconstruction.science.assembly.count_rule import criterion
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.evidence import AssemblyEvidence
@@ -29,7 +29,7 @@ from haplotype_reconstruction.science.assembly.refinement.polish_cache import (
     SharedGains,
     digest,
 )
-from haplotype_reconstruction.science.evidence.compact import encode_likelihoods
+from tests.support.likelihoods import coded_likelihoods
 from haplotype_reconstruction.science.selection import context_refit, search as sel_search
 from haplotype_reconstruction.stages.assembly.team import RefinementTeam
 
@@ -343,17 +343,13 @@ def test_b046_carrier_weights_s_le_1_does_not_divide_by_zero():
 
 def test_b171_cavity_workspace_bytes_includes_cohort_law_and_b_sub():
     n, l_sites, b_blocks, b_sub, k, threads = 50, 4000, 10, 40, 8, 2
-    s = k + 1
-    active = min(n, max(1, threads))
-    expected_without_cohort = (
-        n * l_sites * (3 * 8 + 1)
-        + 2 * 8 * n * b_sub * s * s
-        + 8 * n * b_sub * (s + 1)
-        + 8 * b_sub * s * s * active
-        + 3 * 8 * k * l_sites
-    )
-    got_sub = cavity.cavity_workspace_bytes(n, l_sites, b_sub, k, threads)
-    assert got_sub == expected_without_cohort + 16 * n * l_sites
+    got_sub = gap_refit.cavity_workspace_bytes(n, l_sites, b_sub, k, threads)
+    # Site-linear terms (integer arithmetic, exact by construction): per sample and site the GL (3 doubles), the
+    # cohort law (2 doubles) and the observed mask (1 byte); per founder and site two output doubles, two shell doubles and a call,
+    # plus the per-site diagnostics.
+    # Both lengths put the rescue reductions at the same cap.
+    twice = gap_refit.cavity_workspace_bytes(n, 2 * l_sites, b_sub, k, threads)
+    assert twice - got_sub == n * l_sites * (3 * 8 + 2 * 8 + 1) + (33 * k + 8 * (sp.INFO_FIELDS + 4)) * l_sites
     assert context_refit.refit_task_bytes(n, l_sites, b_blocks, k, threads, cavity_bins=b_sub) == got_sub
     assert context_refit.refit_task_bytes(n, l_sites, b_sub, k, threads) == got_sub
     assert got_sub > context_refit.refit_task_bytes(n, l_sites, b_blocks, k, threads)
@@ -634,12 +630,10 @@ def test_b167_evidence_borrow_preserves_zero_background_falsification_mask():
 
     # Also test CodedLikelihoods path with borrow=True and zero-background cell!
     counts = np.ones((n, l_sites, 2), dtype=np.int32)
+    # Every random GL is distinct. Give each one a different key so this really exercises coded access.
+    counts[:, :, 0] = np.arange(1, l_sites + 1)
     counts[1, 3] = [0, 0]
-
-    def fill(samples, out, columns):
-        out[...] = bad_ll[samples][:, columns]
-
-    coded = encode_likelihoods(counts, fill)
+    coded = coded_likelihoods(counts, bad_ll)
     view_coded = AssemblyEvidence.from_likelihoods(
         positions, coded, observed, kept_all, "coded", loo=bad_loo, outlier_rate=0.01
     )

@@ -223,7 +223,7 @@ These options are off by default; a configuration that does not name them draws 
 
 **Regional depth per sample.** With `region_depth_cv` > 0, every sample has an independent mean-one lognormal factor per occupied window of `region_depth_window_bp`, drawn from that sample's own regional stream and multiplied into its site intensities before its reads are sampled. It represents the slow, library-specific variation of depth along a chromosome.
 
-**Sites of a call set.** `[simulation.sites] variant_against = "reference"` places sites on the branches that separate the carried sources or separate them from the reference haplotype, so positions where the whole cohort differs from the reference appear at their genealogical rate; the default `"cohort"` keeps only sites that segregate among the cross's founders. `spurious_fraction` = s adds positions with no true variant: with an exact `count` they are round(s x count) of the total, otherwise round(g s / (1 - s)) for g genealogical sites; they are drawn by a second race with the profile's weights alone, carry the reference allele in every source, and are marked in the truth (`spurious`).
+**Sites of a call set.** `[simulation.sites] variant_against = "reference"` places sites on the branches that separate the carried sources or separate them from the reference haplotype, so positions where the whole cohort differs from the reference appear at their genealogical rate; the default `"cohort"` keeps only sites that segregate among the cross's founders. `spurious_fraction` = s adds positions with no true variant: with an exact `count` they are round(s x count) of the total, otherwise round(g s / (1 - s)) for g genealogical sites; they are drawn by a second race with the profile's weights alone, carry the reference allele in every source, and are marked in the truth (`spurious`). Reads at such a position are drawn as at any reference-homozygous cell, so an ALT read appears there only through the base-error rate (25 ALT reads in one all-REF check at 1 % error), or where the position coincides by chance with a systematic-error site, which is drawn on an independent stream. A spurious site is therefore a reference-only null: it tests that sites without variant evidence do no harm, and it is not a model of a false-positive call that reads support. Calls of that kind are simulated by the systematic-error sites and by the paralogous sequence variants of collapsed copies described below, and a statement about convincing false positives has to be measured on those truth-marked sites.
 
 The preset `short_read_cohort` and the reference configuration `configs/cohort_callset.toml` set these and the paired-end sampler to resemble a 290-sample short-read cohort at a median depth of about 7.5. Their heterozygote balance (a per-cell ALT probability of 0.48 and the artefact layer's per-cell redraw of 0.026 until 4.21) is now the read-level mate mapping loss (`reference_bias` 0.07, power 2), not refitted to that cohort. The generated statistics vary between realisations: on 3 Mb the site-depth correlation at 150-400 bp differs between seeds by 0.1 or more, so compare several seeds rather than one.
 
@@ -492,9 +492,15 @@ A sample is contaminated with probability `exogenous_sample_fraction` (default 1
 stream `simulation.exogenous_level` keyed by the generating seed and the sample identifier, so the same sample has the
 same share on every contig. Its share of mapped reads is `exogenous_read_share` x Exponential(1) (libraries differ
 widely in handling contamination), clipped to `EXOGENOUS_SHARE_LIMIT`. Mapping filters are part of the share: it is
-the share that maps. All of a sample's exogenous reads fall in the conserved windows, so their depth there is
-depth x sample factor x s / (1 - s) x (span of the sites / conserved bp): at s = 0.02 and 3% of windows about two thirds
-of the endogenous depth. Reads follow the sampler's geometry (paired mates, long reads, or independent sites for the
+the share that maps. All of a sample's exogenous reads fall in the conserved windows, so their expected depth at a
+site of a conserved window is depth x sample factor x retention x s / ((1 - s) x `exogenous_window_fraction`), with s
+the sample's drawn share and retention the expected share of read-site observations that survive the two site-loss
+processes, (1 - `site_loss_fraction` / 2) x (1 - `site_loss_fine_fraction` / 2). The window fraction stands for the
+conserved share of the sites, since each occupied window is conserved independently with that probability; the
+formula does not use the span of the sites or the conserved base pairs. At s = 0.02 and a window fraction of 0.03 this
+is about two thirds of the endogenous depth before the retention factor. The share is thus a target for the expected
+share of read-site observations, not of molecules, and the realised share of a sample varies with read sampling and
+with the other loss processes. Reads follow the sampler's geometry (paired mates, long reads, or independent sites for the
 independent-site sampler); a read overlapping a window keeps only its part inside it (it fails to align beyond), and
 starts are drawn so that every window position has the same expected depth. They carry no sequencing error and come
 from the sample's own stream `simulation.exogenous_reads` after its other draws (before the uncalled-base loss, which
@@ -764,20 +770,36 @@ missed calls the painting rate is 0.001 and D3 does not appear (2,555 and 2,512 
 A validation option (`injected_outlier_rate`, `injected_outlier_pattern`; 4.21, ADVICE2 11.4): for sample n and site
 s, with probability r, the ORDERED genotype of the sample at the site is replaced by a draw from the ordered cohort law
 (q0; q1/2, q1/2; q2) of the simulated cohort at the site, before any read is drawn. The independent-site sampler draws
-its counts from the replaced genotype; the fragment sampler keeps its fragments, their homologue assignment and
-depths, and every fragment covering the site reads the replaced allele of its own homologue (cross-site allele noise
+its counts from the replaced genotype. The paired sampler keeps its fragments, their homologue assignments and
+error draws. Every retained fragment covering the site reads the replaced allele of its own homologue (cross-site allele noise
 preserved). A redraw that returns the same genotype is part of the model. Patterns at the setting r: uniform;
 heterogeneous (each sample heavy with probability about one in ten, by a hash of the sample identifier, not a fixed
 quota; heavy samples at 10 r_low and the rest at r_low, r_low = r / 1.9, so the cohort mean is r only when exactly a
 tenth is heavy: with H heavy of N it is r (1 + 9 H / N) / 1.9; r at most 0.19); clustered (runs of five consecutive
 sites starting with probability r / 5 per sample and site, each site of a run replaced by its own draw; away from the
 ends a site is replaced with probability 1 - (1 - r / 5)^5, slightly below r); misspecified (half of the replacements
-forced heterozygous); stretch (per homologue, runs starting with probability r / 200 per site and of geometric length
-with mean 200 sites, inside which that homologue's allele is redrawn from the cohort ALT allele frequency: a
-sample-specific unexplained stretch of one copy, [the unexplained copy](observation.md#ux01)). Each sample draws from its own stream (`simulation.injected_outliers`) and the law is the whole
+forced heterozygous); stretch (per homologue, a stationary process of runs of geometric length with mean 200 sites:
+with hazard h = -log(1 - r) / 2, a Poisson(h) number of runs already cover the first site and new runs start at a
+Poisson rate of h / 200 per later site; inside a run that homologue's allele is redrawn from the cohort ALT allele
+frequency: a sample-specific unexplained stretch of one copy, [the unexplained copy](observation.md#ux01). Each
+homologue is inside a run with probability 1 - sqrt(1 - r), about r / 2, and a cell has a run on either homologue,
+which is what the mask records, with probability r at every site including the first. At r = 0.1 the start rate is
+0.00026 per site and homologue and each homologue is covered with probability 0.051. The rate r is the masked share,
+not the share of changed alleles: a redraw often returns the allele the homologue already had). Each sample draws from its own stream (`simulation.injected_outliers`) and the law is the whole
 analysed cohort's, so the cohort is injected in one call; a rate of zero draws nothing. With the independent-site
 sampler a replaced genotype also changes the random assignment of other cells' allele counts (their depths stay), so
-two runs of one seed differ outside the mask as well; the fragment sampler keeps the other cells' observations. Truth keeps the original alleles (ancestry), the replaced alleles and the mask. Two readings,
+two runs of one seed differ outside the mask as well.
+
+For paired reads, holding the seed, positions, target probabilities and physical presence fixed keeps the
+fragment geometry, homologue and donor choices, duplicate counts and error variates matched. This holds with
+positive base error and in libraries with donors. Both samplers of paired fragments draw errors for the sites
+covered before mapping loss and apply them only at homozygous cells. Without reference bias, changing the input
+alleles leaves the paired sampler's depth and all observations outside the changed sites unchanged. With reference
+bias, an altered allele can affect alignment of a whole mate. Other sites on that mate can therefore change too.
+An overlap contributes at most once if either mate aligns. This guarantee concerns paired sampling before any
+later call-set artefacts.
+
+Truth keeps the original alleles (ancestry), the replaced alleles and the mask. Two readings,
 never pooled: (R) the replacement is a read artefact, every evaluation against the original alleles; (M) it is a real
 deviation, founders and ancestry against the original, released genotypes and phase against the replaced alleles.
 

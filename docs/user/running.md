@@ -97,6 +97,14 @@ is applied. A plateau is a zero-distance interval, not missing map information.
 A supplied map interpolates between knots; `[genetic_map] rate_cm_per_mb` supplies
 unmapped contigs and the tails outside the knots.
 
+Check the cM column before using a four-column PLINK file. Many such files carry 0 in every
+row as a placeholder for an unknown genetic position. The file is then read as a real map in
+which the whole contig between its first and last knot has zero genetic length: no
+recombination is allowed there, and only the tails outside the knots take the fallback rate
+(0.05 Morgans for the next 1 Mb at the default 5 cM/Mb). The loader warns when all knots
+on a contig have the same cM and keeps the supplied map. For a contig without a known map,
+leave it out of the map file so that the fallback rate applies to all of it.
+
 Genetic coordinates determine the copying and transmission transitions. Both `veto` (the default)
 and `ignore` keep the configured map. With `adopt`, [relatedness](../methods/relatedness.md#rl20) can
 update the fallback rate before discovery. This can change the paintings and therefore the evidence for
@@ -201,6 +209,54 @@ refused with the list. `all` means every stage the run folder remembers sources 
 - Nothing checks that the edit left the results unchanged. A run made with the override is reproducible only as
   far as that judgement holds; for a result that must be reproducible from the released code, run it afresh.
 
+The `init` stage includes the simulated data of a simulation run.
+
+### Copying a run up to an earlier stage
+
+A run folder never replaces a record, so it cannot be taken back to an earlier stage. `copy` makes a new run folder
+that holds a run's results up to the stage you name, and only reads the original:
+
+```sh
+haplotypes copy run redo --through discovery
+haplotypes run redo/config.toml
+```
+
+The stages are `init`, `evidence`, `relatedness`, `discovery`, `selection`, `assembly`, `painting`, `refit`,
+`pedigree`, `phase` and `recombination`; without `--through` the copy holds every recorded stage. The copy has the
+original's settings with its own output path and is independent of it. A stop point the original was given
+(`--stop-after`) is not copied: the copy runs to the end unless you name one again. The command prints how to continue.
+
+Name contigs to copy only their results:
+
+```sh
+haplotypes copy run chr20_redo --through discovery --contigs chr20
+haplotypes reconstruct chr20_redo/config.toml --contig chr20
+```
+
+The other contigs then bring only the records that these results were computed from. A run pools some estimates over
+its contigs: the observation pilot (read by discovery), the painting calibration, the founder refit's priors and the
+pedigree. A copy of one contig up to `discovery` therefore also holds the evidence and pilot fits of every contig,
+and one up to `painting` their assemblies. It is still the same run: `haplotypes run` on it computes whatever is
+missing for every contig.
+
+A run that was last made with `run.exclude_contigs` keeps that contig selection in its copy, so `haplotypes run` on
+the copy continues the same selection. The exception is a copy of only contigs that the selection leaves out: it
+has nothing of the selection and analyses every contig.
+
+To continue with changed code, add `--reuse-records all` to the first command on the copy. It accepts the copied
+records as they are and computes later stages with the installed code; the copy prints this when the records were made
+by other code. Two stop points need care, because one package's code is used on both sides of them: selection also
+runs assembly code, and painting's package also holds the contamination decision and the repaint. After a change to
+assembly code copy through `discovery`, and after a change to painting or refit code copy through `assembly`.
+
+- The source may be unfinished or still running. The copy holds what was recorded, and the command names each contig
+  whose chosen stage was unfinished.
+- Tables, exports, logs and invocation records are not copied; the next command on the copy writes its own.
+  `copied_from.json` and `haplotypes status` say where a copy came from.
+- The new folder appears only when the copy is complete.
+- If the original's mapping settings were changed with `haplotypes recombination`, continue a copy that ends before
+  `recombination` with the original settings, or use `haplotypes recombination` once its phase is complete.
+
 `status` reports durable products and recorded progress without decoding large
 scientific payloads or reading the task log. It checks completion certificates
 against committed container headers: every referenced record must still be the
@@ -276,7 +332,16 @@ Its reports and exports are in `RUN/analyses/<included-set digest>/`; the direct
 list the configured, included and excluded contigs. Earlier sets remain readable and changing back reuses their
 products. `status` lists the current set and that set's workflow markers.
 `RUN/analysis_selection.json` owns the active selection. Ordinary shards keep
-`RUN/config.toml` unchanged; it describes the initialized settings. Workflow
+`RUN/config.toml` unchanged; it describes the initialized settings. Those settings include the
+limits of the command that initialised the run: `[run] stop_after`, `[execution] max_contigs`
+and the resource settings (cores, contig lanes, memory limit, scratch). None of them changes a
+result, and the file is kept exactly as written so that the run stays reproducible. A later
+`haplotypes run RUN/config.toml` therefore applies the same limits again: a run initialised
+with `--stop-after relatedness` stops after relatedness each time, and one initialised with a
+contig limit finishes at most that many more contigs in each invocation. To carry the run to the end, run the original
+configuration without the limit (`haplotypes run cross.toml --cores 8`), or override the saved
+value on the command line (`--set 'run.stop_after=""'`, `--set 'execution.max_contigs=0'`).
+Workflow
 commands using that recorded file, and the recorded-run commands, read the active
 selection from JSON unless explicitly overridden. External configurations and
 Python Settings objects specify their own selection. Use the same `--set` on

@@ -75,10 +75,10 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
     proxy site; its concurrent gap fits keep forward and backward pair messages (2 x 8 S K_b^2 per
     block and gap). The search keeps float64 Morgan-binned emissions (S, K_b * (K_b + 1) // 2, m_b)
     with their static totals (counted 1.25 times: the batch's peak is close to it when it dominates),
-    an int32 painting (S, sum m_b), forward and reverse painting back pointers bounded by
-    2 x tensor_budget_mb (``objective.painting_both`` allocates both ``back_fwd`` and ``back_rev``), up to
+    an int32 painting (S, sum m_b), one painting chunk's float64 forward scores (the larger of
+    tensor_budget_mb and one sample per thread), one sample's forward scores per thread (``objective.scores_and_uses``), up to
     FORWARDS_KEPT cached exclusion-forward entries (matching ``certify.forwards_budget_bytes``, including
-    per-entry metadata ``S * K * (9 + 2 * K)``), up to BIRTH_SETS cached birth-value tables of at most
+    per-entry metadata and exact scores ``S * (8 + K * (18 + 2 * K))``), up to BIRTH_SETS cached birth-value tables of at most
     ``certify._BIRTH_CACHE_BYTES`` each (during ``refit_seeds``, stale non-active ``births_by_set`` keys
     are pruned and retained entries are trimmed to the partitioned budget before raising ``birth_sets``
     so total retained ``births_by_set`` stays strictly ``<= _BIRTH_CACHE_BYTES = 64 MiB`` throughout
@@ -129,8 +129,8 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
         founders.append(component.founders)
     bin_counts = _component_bins(task)
     span = sum(site_counts)
-    # objective.painting_both allocates both forward and reverse back-pointer tables (2 x tensor_budget_mb).
-    total = 2 * config.tensor_budget_mb * 1024**2 + 2 * 12 * samples * span
+    # objective.painting_both keeps one chunk's forward scores (tensor_budget_mb); both tracebacks read them.
+    total = config.tensor_budget_mb * 1024**2 + 2 * 12 * samples * span
     total_bins = 0
     for sites, haps, bins in zip(site_counts, founders, bin_counts, strict=True):
         proxy_sites = min(sites, max_sites)
@@ -163,6 +163,10 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
     widest_bins = max(bin_counts) if bin_counts else 1
     # Certify per-thread scratch in _structural_bounds_sample + exact-splice totals buffer + replace_bounds (A36-16).
     dp_tables_bytes = 8 * blocks * (rows * rows + 2 * rows * (rows + 1)) + 8 * rows * n_pairs
+    # objective.scores_and_uses keeps one sample's forward scores per thread (a panel of 2 rows or more; one block too).
+    kept_forward_bytes = threads * 8 * total_bins * (n_pairs + rows)
+    # A painting chunk holds at least one sample per thread, which can pass tensor_budget_mb (objective._paint_chunks).
+    total += max(0, kept_forward_bytes - config.tensor_budget_mb * 1024**2)
     splice_row_bytes = 8 * b_slots * queries
     splice_buf_bytes = (
         min(samples * splice_row_bytes, max(splice_row_bytes, join_splice._SPLICE_BUFFER_BYTES)) + splice_row_bytes
@@ -199,8 +203,8 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
         + refit_workers * (splice_buf_bytes + replace_chunk_bytes + kept_bounds_bytes)
         + replace_scratch_bytes
     )
-    # Matches certify.forwards_budget_bytes (including per-entry metadata samples * rows * (9 + 2 * rows)).
-    forwards_bytes = FORWARDS_KEPT * (8 * samples * total_bins * (rows + 2) + samples * rows * (9 + 2 * rows))
+    # Matches certify.forwards_budget_bytes (including per-entry metadata and exact scores, samples * (8 + rows * (18 + 2 * rows))).
+    forwards_bytes = FORWARDS_KEPT * (8 * samples * total_bins * (rows + 2) + samples * (8 + rows * (18 + 2 * rows)))
     # candidate_novelty subtracts and clamps in place, holding 1 chunk <= _NOVELTY_CHUNK_BYTES (64 MiB).
     novelty_chunk_bytes = (
         min(32 * samples * blocks * rows * extended_quota, max(8 * samples, join_proposals._NOVELTY_CHUNK_BYTES))
@@ -214,6 +218,7 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
     pool_bytes = POOL_BYTES_PER_PATH_PAIR * blocks * extended_quota * rows * rows if blocks > 1 else 0
     total += (
         forwards_bytes
+        + kept_forward_bytes
         + certify_bytes
         + novelty_chunk_bytes
         + birth_cache_bytes

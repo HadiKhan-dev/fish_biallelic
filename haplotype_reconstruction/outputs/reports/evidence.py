@@ -121,8 +121,13 @@ SAMPLE_COLUMNS = (
     minor_cells: minor cells (count).
     near_private_cells: near private cells (count).
     lrt: lrt (nats).
-    foreign_fraction: foreign fraction (1).
-    foreign_fraction_at_ceiling: 1 when the fraction is at the model ceiling, so the true fraction is at least it (1).
+    foreign_fraction: fitted foreign-allele amplitude a, the share of the library's reads at an eligible site that
+        show the foreign allele; NA when the fit gives a foreign component no weight. It is not the share of foreign
+        reads: foreign reads at share alpha give a = alpha / 2 where the donor is heterozygous for the allele (the
+        same-population donor model) and a = alpha where it is homozygous (a fixed difference). The two detection
+        limits below are read shares under those two models, 2 x amplitude and 1 x amplitude (1).
+    foreign_fraction_at_ceiling: 1 when the amplitude is at the model ceiling, so the true amplitude is at least it
+        (1).
     detection_floor: smallest foreign-allele amplitude tested: max(minimum fraction / 2, 2 x clean error) (1).
     detection_limit_same_population: Library-specific foreign read fraction at 80% power under the same-population donor model, uncalibrated (1).
     detection_limit_same_population_capped: 1 if the model power target is unattained in the amplitude range and the reported fraction is the cap (flag).
@@ -152,8 +157,8 @@ SEGMENT_COLUMNS = (
 
     sample: sample identifier (text).
     partner: QC partner identifier; - when absent (text).
-    start: inclusive segment start (bp).
-    end: exclusive segment end (bp).
+    start: position of the segment's first event cell, inclusive (bp).
+    end: position of the segment's last event cell, inclusive: the segment is the closed interval [start, end] (bp).
     events: events (1).
     cells: cells (1).
     minor_read_fraction: minor read fraction (1).

@@ -69,8 +69,9 @@ FLAGGED_COLUMNS = (
     sample: sample identifier (text).
     contigs_flagged: contigs on which the sample QC flagged the library (count).
     contigs_assessed: contigs on which the sample QC ran for the library (count).
-    max_foreign_fraction: largest fitted foreign fraction over the flagged contigs (1).
-    at_ceiling: 1 when that fraction sits at the model ceiling, so the library's contamination is at least it (1).
+    max_foreign_fraction: largest fitted foreign-allele amplitude (foreign_fraction of quality/samples.csv, not a
+        share of foreign reads) over the flagged contigs (1).
+    at_ceiling: 1 when that amplitude sits at the model ceiling, so the true amplitude is at least it (1).
 
 A sample QC flag keeps the library out of founder construction. The separate contamination
 decision governs likelihood correction in the reference decode, pedigree preparation and family phase.
@@ -259,8 +260,8 @@ CONTAMINATION_COLUMNS = (
     sample: sample identifier (text).
     alpha: estimated read fraction of foreign DNA under the cohort-frequency law (1).
     own_error: the library's own read error fitted with alpha (1).
-    alpha_lower_bound: 1 when no donor is named and own_error sits at its grid top: foreign reads were absorbed as
-        error and alpha understates the contamination (the library is marked interpret_with_care) (1).
+    alpha_lower_bound: 1 when a corrected library has no named donor and own_error is 2 % or more: foreign reads may
+        have been absorbed as error, so alpha may understate the contamination (the library is marked interpret_with_care) (1).
     z: robust z of alpha over the cohort (1).
     corrected: 1 when the library's likelihoods are corrected from the reference decode onward (alpha and z both above their lines).
     donor: the sequenced library named as the source of the foreign reads, empty when none (text).

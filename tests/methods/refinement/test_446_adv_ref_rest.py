@@ -327,7 +327,7 @@ def test_p1_4_r3b_exit_refits_capped_final_and_probes_direct_step1(monkeypatch):
     path = count._DeletionPath(start=ref0, steps=[("r2", (4, 5), ref4)])
     dummy = count.CountPass(
         rows=ref4, scores=np.zeros(samples), F=0.0, founders_before=6, fits=(), decisions=(),
-        final_fit="exact.k4", weak_junctions=(), ambiguous=False, best_f_replacement=None,
+        final_fit="exact.k4", weak_junctions=(), ambiguous=False,
     )
     replayed = count._SteppedReplay(eng_rep, alt0, path).finish(dummy, team)
     assert replayed is not None and replayed is not count._MERGED

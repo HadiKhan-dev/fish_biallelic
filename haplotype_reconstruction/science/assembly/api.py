@@ -12,10 +12,10 @@ from .alleles.cavity import (
     _carrier_weights_lanes as cavity_carrier_weights_lanes,
     _emission_grid as cavity_emission_grid,
     build_cavity_subbins,
-    cavity_workspace_bytes,
     endpoint_midpoint_intervals,
 )
 from .alleles.gap_refit import (
+    cavity_workspace_bytes,
     cavity_zipper_unmask,
     local_row_multiplicity,
     single_carrier_block_calls,

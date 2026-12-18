@@ -793,7 +793,10 @@ def _offer_gain(
     blocked_included: bool = False,
 ):
     """(gain, target) of filling family f's free slot k with sample p on the current partition: for a member, p
-    first moves to its best other placement (target; -1 a new family). None when the offer no longer applies."""
+    first moves to its best other placement (target; -1 a new family). None when the offer no longer applies.
+
+    A member's gain is the joint gain of the move and the slot, and the caller charges the penalty once on that sum:
+    neither part has to exceed the penalty alone (docs/methods/relatedness.md#rl10)."""
     other = int(part.slots[f][1 - k])
     if member:
         if part.of[p] != f or len(part.members[f]) < 2:

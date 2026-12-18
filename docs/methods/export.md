@@ -53,7 +53,7 @@ Cost and scope: O(M · (C + K_active)). These terms describe the unit’s work/s
 <a id="ou05"></a>
 ## ou05 Sample phase VCF: GT:PS encoding, phase sets, unphased and filtered sites
 
-Restore input sample order and encode released genotype alleles with GT:PS. A phased set begins at its first kept site, not necessarily a heterozygote; unphased sites use a missing PS without terminating the set. Component/set boundaries determine later PS values. Filtered rows are wholly missing. An unphased genotype is written in ascending allele order, missing first (`0/1`, `./1`), because its order conveys no phase assertion. Phased cells keep their released allele order.
+Restore input sample order and encode released genotype alleles with GT:PS. A phased set begins at its first kept site, not necessarily a heterozygote; unphased sites use a missing PS without terminating the set. Component/set boundaries determine later PS values. Filtered rows are wholly missing. An unphased genotype is written in ascending allele order, missing first (`0/1`, `./1`), because its order conveys no phase assertion. Phased cells keep their released allele order. The header carries one `##contamination=<ID=...,Tier=...,Alpha=...,Donor=...,AlphaLowerBound=...>` line for each library whose contamination the run corrected, placed immediately before the `#CHROM` line; a run that corrected no library writes no such line. `Alpha` is the read fraction the correction used, the `correction_alpha` of `quality/contamination.csv`.
 
 
 Implementation: [outputs/export/run.py](../../haplotype_reconstruction/outputs/export/run.py), [outputs/export/samples.py](../../haplotype_reconstruction/outputs/export/samples.py).
@@ -91,7 +91,7 @@ Cost and scope: O(K L). These terms describe the unit’s work/storage dimension
 <a id="ou08"></a>
 ## ou08 Export orchestration: manifest, record identity, resume, index and atomic placement
 
-Declare one formatting task per selected contig and reuse an export only when its identity and every listed file match. Place data/index files before publishing completion, remove superseded files only after successful rendering and order manifest entries by configured contig. Choose CSI versus TBI from the last written position. Standalone export requires an empty destination and consumes checked released records; it has no source --vcf option.
+Declare one formatting task per selected contig and reuse an export only when its identity and every listed file match. Withdraw the run manifest before the first replacement and recheck every chromosome's receipt, under the manifest's lock, when writing it again. Place data/index files before publishing completion, remove superseded files only after successful rendering and order manifest entries by configured contig. Choose CSI versus TBI from the last written position. Standalone export requires an empty destination and consumes checked released records; it has no source --vcf option.
 
 Implementation: [outputs/export/records.py](../../haplotype_reconstruction/outputs/export/records.py), [outputs/export/run.py](../../haplotype_reconstruction/outputs/export/run.py), [outputs/export/task.py](../../haplotype_reconstruction/outputs/export/task.py), [interface/cli.py](../../haplotype_reconstruction/interface/cli.py).
 

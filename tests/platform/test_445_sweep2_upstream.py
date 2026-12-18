@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
+from support import rate_reference
 
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap, GeneticMapSet
 from haplotype_reconstruction.contracts.selection import ContextProposal
@@ -46,7 +47,6 @@ from haplotype_reconstruction.science.evidence.read_model import emission as rm_
 from haplotype_reconstruction.science.evidence.read_model import fit as rm_fit
 from haplotype_reconstruction.science.evidence.read_model.parameters import ReadModelParameters
 from haplotype_reconstruction.science.relatedness import parameters as rel_params
-from haplotype_reconstruction.science.relatedness import rate as rel_rate
 from haplotype_reconstruction.science.relatedness import run as rel_run
 from haplotype_reconstruction.science.relatedness import search as rel_search
 from haplotype_reconstruction.science.selection import objective as sel_obj
@@ -106,7 +106,8 @@ def test_adv_final_f5_optimal_matching_support_finite_scale_with_inf_edges():
 
 
 def test_adv_final_f6_rate_chain_loglik_rho_zero_ell_edge_cases():
-    """F6: _chain_loglik guards rho == 0.0 identically to pair_tables, avoiding ZeroDivisionError at ell=0 or inf."""
+    """F6: the rate chain oracle guards rho == 0.0 as the shipped pair tables do, avoiding ZeroDivisionError at
+    ell=0 or inf (the shipped kernel at these values: relatedness/test_450_rate_window_oracle.py)."""
     rng = np.random.default_rng(44506)
     n = 25
     em = rng.uniform(0.1, 1.0, size=(n, 4))
@@ -114,10 +115,10 @@ def test_adv_final_f6_rate_chain_loglik_rho_zero_ell_edge_cases():
     unit = np.repeat(np.arange(5, dtype=np.int64), 5)
     for xor in (False, True):
         out_ref = np.zeros(5, dtype=np.float64)
-        ll_ref = rel_rate._chain_loglik(em, pos, unit, n, 1e-8, 0.0, 10_000.0, xor, 0.01, out_ref)
+        ll_ref = rate_reference.chain_loglik(em, pos, unit, n, 1e-8, 0.0, 10_000.0, xor, 0.01, out_ref)
         for ell in (0.0, math.inf):
             out = np.zeros(5, dtype=np.float64)
-            ll = rel_rate._chain_loglik(em, pos, unit, n, 1e-8, 0.0, ell, xor, 0.01, out)
+            ll = rate_reference.chain_loglik(em, pos, unit, n, 1e-8, 0.0, ell, xor, 0.01, out)
             assert math.isfinite(ll)
             assert_allclose(ll, ll_ref, **TOL)
             assert_allclose(out, out_ref, **TOL)
@@ -164,15 +165,15 @@ def test_a10_b10_three_state_ibd_lumping_exactness_mirror_and_pair_tables():
             out4 = np.zeros(n_units, dtype=np.float64)
             out3 = np.zeros(n_units, dtype=np.float64)
             out3_rev = np.zeros(n_units, dtype=np.float64)
-            ll4 = rel_rate._chain_loglik(em4, pos, unit, n, 2e-8, rho, ell, False, eps, out4)
-            ll3 = rel_rate._chain_loglik(em3, pos, unit, n, 2e-8, rho, ell, True, eps, out3)
-            ll3_rev = rel_rate._chain_loglik(em3_rev, pos_rev, unit_rev, n, 2e-8, rho, ell, True, eps, out3_rev)
+            ll4 = rate_reference.chain_loglik(em4, pos, unit, n, 2e-8, rho, ell, False, eps, out4)
+            ll3 = rate_reference.chain_loglik(em3, pos, unit, n, 2e-8, rho, ell, True, eps, out3)
+            ll3_rev = rate_reference.chain_loglik(em3_rev, pos_rev, unit_rev, n, 2e-8, rho, ell, True, eps, out3_rev)
             assert_allclose(ll3, ll4, **TOL)
             assert_allclose(out3, out4, **TOL)
             assert_allclose(ll3, ll3_rev, **TOL)
             assert_allclose(out3, out3_rev[::-1], **TOL)
 
-    # 3. pair_tables agrees with _chain_loglik across grid and is mirror-symmetric (label-free xor=True).
+    # 3. The shipped pair tables (rate._pair_tables_window) are mirror-symmetric (label-free xor=True).
     n_m = 40
     pos_m = np.sort(rng.uniform(1e4, 5e7, size=n_m))
     pos_mr = np.ascontiguousarray(pos_m[-1] + pos_m[0] - pos_m[::-1])
@@ -187,14 +188,10 @@ def test_a10_b10_three_state_ibd_lumping_exactness_mirror_and_pair_tables():
     rhos = np.array([0.0, 1e-6], dtype=np.float64)
     ells = np.array([50_000.0, 200_000.0], dtype=np.float64)
     epss = np.array([0.0, 0.01], dtype=np.float64)
-    ll_f = np.zeros((1, 2, 2, 2, n_units), dtype=np.float64)
-    ll_r = np.zeros((1, 2, 2, 2, n_units), dtype=np.float64)
-    ns_f = np.zeros(1, dtype=np.float64)
-    ns_r = np.zeros(1, dtype=np.float64)
-    rel_rate.pair_tables(
-        True, base, base, C_arr, g_arr, obs_arr, pos_m, unit_m, pairs, rates, rhos, ells, epss, 0.0, 0.0, ll_f, ns_f
+    ll_f, ns_f = rate_reference.production_tables(
+        True, base, base, C_arr, g_arr, obs_arr, pos_m, unit_m, pairs, rates, rhos, ells, epss, 0.0, 0.0, n_units
     )
-    rel_rate.pair_tables(
+    ll_r, ns_r = rate_reference.production_tables(
         True,
         np.ascontiguousarray(base[::-1]),
         np.ascontiguousarray(base[::-1]),
@@ -210,8 +207,7 @@ def test_a10_b10_three_state_ibd_lumping_exactness_mirror_and_pair_tables():
         epss,
         0.0,
         0.0,
-        ll_r,
-        ns_r,
+        n_units,
     )
     assert ns_f[0] == ns_r[0] and ns_f[0] > 0
     assert_allclose(ll_f, ll_r[..., ::-1], **TOL)

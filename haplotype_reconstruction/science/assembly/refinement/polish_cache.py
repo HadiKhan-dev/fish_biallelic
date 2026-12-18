@@ -16,7 +16,8 @@ import numpy as np
 
 from haplotype_reconstruction.core.kernels import kernel
 
-from .objective import pair_founders, transition
+from ..pairs import transition
+from .objective import pair_founders
 from .parameters import LONG_CORRECTION_MIN, LONG_WINDOW_MAX
 
 

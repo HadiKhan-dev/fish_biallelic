@@ -277,8 +277,6 @@ INTERIOR_SWITCH_DISTANCE = 2
 INTERIOR_MARGIN_MORGANS = 0.002
 INTERIOR_MARGIN_MIN_SITES = 50
 INTERIOR_MARGIN_MAX_SITES = 512
-# Deterministic striding cap for per-contig interior departure calibration on painting's reference cells (cells).
-CAL_REF_MAX_CELLS = 1_000_000
 # Minimum interior calibration cells required before replacing painting's saved outlier rate (cells).
 CAL_REF_MIN_CELLS = 64
 # Lower bound of the 1-D concave interior departure solver, matching painting's observation_fit domain (probability).

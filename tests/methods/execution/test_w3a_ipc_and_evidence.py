@@ -822,14 +822,14 @@ def test_b041_evidence_kernels_compile_only_declared_overloads():
     """All Numba kernels in science.assembly.evidence dispatch strictly to declared float32 overloads."""
     from haplotype_reconstruction.science.assembly import evidence as evidence_mod
     from haplotype_reconstruction.science.assembly.evidence import AssemblyEvidence, ReadMemory
-    from haplotype_reconstruction.science.evidence.compact import encode_likelihoods
+    from tests.support.likelihoods import coded_likelihoods
 
     rng = np.random.default_rng(44)
     n_samples, n_sites = 6, 40
     counts = rng.integers(0, 3, size=(n_samples, n_sites, 2)).astype(np.int32)
     table = rng.dirichlet([1.0, 1.0, 1.0], size=(3, 3))
     dense = table[counts[..., 0], counts[..., 1]]
-    coded = encode_likelihoods(counts, lambda s, out, cols: out.__setitem__(..., dense[s][:, cols]))
+    coded = coded_likelihoods(counts, dense)
     observed = counts.sum(axis=2) > 0
     loo = rng.dirichlet([2.0, 2.0, 2.0], size=(n_samples, n_sites))[:, :, [0, 2]].astype(np.float32)
     positions = np.arange(n_sites, dtype=np.int64)

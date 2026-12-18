@@ -1199,7 +1199,8 @@ class SweepEngine:
         return values, book
 
     def _run_polish_accept(
-        self, X, F, budget, convention, props, win, record, pass_label, fwd, bwd, fcnt, bcnt, bscale, *, include_counts
+        self, X, F, budget, convention, props, win, record, pass_label, fwd, bwd, fcnt, bcnt, bscale, *,
+        guarded, include_counts
     ):
         """Run one exact polish acceptance pass, update ``record``, verify rescoring, and return ``(Y, scores, gain)``."""
         Xo = np.ascontiguousarray(X, np.int64).copy()
@@ -1211,7 +1212,7 @@ class SweepEngine:
             bscale,
             props,
             win,
-            self.guarded,
+            guarded,
             budget,
             start_fwd=fwd,
             start_fcnt=fcnt,
@@ -1286,6 +1287,7 @@ class SweepEngine:
             fcnt,
             bcnt,
             bscale,
+            guarded=self.guarded,
             include_counts=True,
         )
         return Y, scores, actual, record, fine
@@ -1477,7 +1479,7 @@ class SweepEngine:
         with budget.scope(threads):
             haps = orient.haps(X)
         gains, book = self._score_with_book(X, haps, orient, win, fwd, bwd, bscale, cands, stores, budget)
-        del book
+        del book, haps
         groups = {}
         for (a, c, k, r), gain in zip(cands, gains, strict=False):
             if gain > TOL:
@@ -1491,11 +1493,17 @@ class SweepEngine:
         record["repaired"] = len(best)
         if not best:
             return None, None, 0.0, record
+        # A long edit can absorb a shared crossover even without L1 context.
+        # Only a positive offer needs switch costs. Keep the caller's plain
+        # messages intact for the bridge and subsequent sweeps.
+        if bcnt is None:
+            fwd, bwd, fcnt, bcnt, _, bscale = self._full_messages(X, True, budget)
         props = {}
         for (a, c, k), (_, r) in sorted(best.items()):
             props.setdefault(a, []).append((MOVE_COARSE, c, k, r))
         Y, scores, actual = self._run_polish_accept(
-            X, F, budget, convention, props, win, record, "long repair", fwd, bwd, fcnt, bcnt, bscale, include_counts=False
+            X, F, budget, convention, props, win, record, "long repair", fwd, bwd, fcnt, bcnt, bscale,
+            guarded=True, include_counts=False,
         )
         return Y, scores, actual, record
 

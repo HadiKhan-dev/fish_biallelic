@@ -29,7 +29,9 @@ def _add_run_options(command):
     command.add_argument("--vcf", help="Input VCF/BCF with FORMAT/AD ([input] vcf).")
     command.add_argument("--output", help="Run directory ([run] output).")
     command.add_argument("--checkpoints", help="Checkpoint directory ([run] checkpoints).")
-    command.add_argument("--cores", type=int, help="CPU ceiling ([execution] cores; default: affinity).")
+    command.add_argument(
+        "--cores", type=int, help="CPU ceiling ([execution] cores). Auto respects affinity and Linux CPU quotas."
+    )
     command.add_argument(
         "--memory-limit",
         help="Capacity for measured job memory pressure, e.g. 200G (binary units) "
@@ -82,6 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
         "phase and recombination maps for experimental crosses.",
     )
     from .. import __version__
+    from ..stages.catalog import COPY_STAGES
 
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -130,6 +133,25 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--checkpoints", type=Path)
     status.add_argument("--contigs", nargs="+")
     status.add_argument("--json", action="store_true", help="Print the report as JSON.")
+
+    copy = commands.add_parser(
+        "copy",
+        help="Copy a run up to a chosen stage into a new run folder; the original is only read.",
+    )
+    copy.add_argument("run_directory", type=Path, metavar="RUN")
+    copy.add_argument("destination", type=Path, metavar="NEW", help="New or empty run directory.")
+    copy.add_argument(
+        "--through",
+        choices=tuple(name for name, _ in COPY_STAGES),
+        default=COPY_STAGES[-1][0],
+        help="Last stage to keep (default: every recorded stage).",
+    )
+    copy.add_argument(
+        "--contigs",
+        nargs="+",
+        help="Keep the results of these contigs only, with the records of other contigs that they were computed from.",
+    )
+    copy.add_argument("--cores", type=int)
 
     recombination = commands.add_parser(
         "recombination",
@@ -319,6 +341,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _command_workflow(args)
     if args.command == "status":
         return _command_status(args)
+    if args.command == "copy":
+        from .copy_run import copy_command
+
+        return copy_command(args)
     if args.command == "recombination":
         return _command_recombination(args)
     if args.command == "example":

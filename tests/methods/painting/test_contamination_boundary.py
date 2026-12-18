@@ -30,12 +30,14 @@ def _decide(clean, candidate):
     )
 
 
-@pytest.mark.parametrize(("share", "flag"), [(0.02, False), (0.25, True)])
-def test_large_contamination_with_zero_cohort_median(share, flag):
+@pytest.mark.parametrize(("share", "flag"), [(0.004, False), (0.02, True), (0.25, True)])
+def test_contamination_with_zero_cohort_median(share, flag):
+    """A cohort whose clean libraries all fit exactly 0 has no spread (MAD 0, z 0): the library's own likelihood
+    decides at the alpha floor (4.50; up to 4.49 an excess of 4.7 % was demanded, so a 2 % mixture went unflagged)."""
     columns = np.array([50, 200])
     depth = 20_000
     q = model.Q_CENTRES[columns]
-    error = model.ERROR_GRID[9]
+    error = 0.002
     clean = _fit(0, columns, np.zeros_like(q), depth)
     candidate = _fit(0, columns, np.rint(depth * ((1 - share) * error + share * q)), depth)
 
@@ -51,7 +53,14 @@ def test_constant_genotype_read_bias_is_not_contamination(genotype, reference, p
     clean = _fit(genotype, columns, np.full(len(columns), round(reference * depth)), depth)
     biased = _fit(genotype, columns, np.full(len(columns), round(probability * depth)), depth)
 
-    # These margins ensure the original grid and severity alone would flag the library.
-    assert biased.alpha > 0.05
-    assert biased.statistic > CONTAMINATION_Z_FLOOR**2
+    if genotype == 1:
+        # The heterozygote mean comes from the read model, so the fit can express this bias only as alpha: these
+        # margins ensure that severity alone would flag the library, and the per-genotype reference refuses it.
+        assert biased.alpha > 0.05
+        assert biased.statistic > CONTAMINATION_Z_FLOOR**2
+    else:
+        # A homozygote's constant minor-read fraction is own error at any level since 4.50 (no grid, no 2 % top):
+        # the fit itself reports no foreign reads. Exact zeros by construction (the solver's tie rule returns 0.0).
+        assert biased.alpha == 0.0
+        assert biased.statistic == 0.0
     assert not _decide(clean, biased).flagged.any()

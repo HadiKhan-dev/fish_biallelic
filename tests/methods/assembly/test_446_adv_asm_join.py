@@ -37,6 +37,7 @@ from haplotype_reconstruction.stages.assembly.join_records import JOIN_CODE_ROOT
 from haplotype_reconstruction.store.identity import dependency_closure
 from tests.methods.assembly.test_445_gap_refit_founder_gate import _block_panel, _centred_from_reads
 from tests.methods.assembly.test_446_k3_join import _make_counter, _reference_settle_pure_seq
+from tests.methods.assembly_aj._builders import free_growth_test
 from tests.methods.assembly_aj.test_aj12_aj28_search import make_search
 
 # Continuous tolerance well above float64 ULP/reduction drift (~1e-13) and well below scientific scale (AGENTS.md §2.6).
@@ -224,7 +225,7 @@ def test_p1_01_pure_mosaic_galloping_exact_census_and_tie_symmetry():
 
 @pytest.mark.method_unit("aj12", "aj21")
 def test_p1_02_count_and_seed_caps_withhold_certified(monkeypatch):
-    """ADV_ASM_JOIN #2: birth_cap_reached, improving skipped_settle_cap, and _SEED_STEP_BACKSTOP clear certified."""
+    """ADV_ASM_JOIN #2: birth_cap_reached, improving skipped_settle_cap, and SEED_STEP_BACKSTOP clear certified."""
     def _run_case(mode: str):
         srch = make_search(runner=lambda q, o: [((0, 0), 0.0), ((1, 1), 0.0), ((0, 1), 0.0), ((1, 0), 0.0)])
         srch.sweep_backstop = 50
@@ -246,7 +247,7 @@ def test_p1_02_count_and_seed_caps_withhold_certified(monkeypatch):
                 if pool is not None:
                     s.events.append(dict(stage="count_birth", birth_cap_reached=True))
                 else:
-                    s.events.append(dict(stage="count_birth", trap_indicators=0))
+                    s.events.append(dict(stage="count_birth", traps_confirmed=0))
                 return False
             monkeypatch.setattr(join_search, "count_step", _cs)
         elif mode in ("seed_cap_improving", "seed_cap_flat"):
@@ -254,7 +255,7 @@ def test_p1_02_count_and_seed_caps_withhold_certified(monkeypatch):
             monkeypatch.setattr(
                 join_search,
                 "count_step",
-                lambda s, *_a, **_kw: s.events.append(dict(stage="count_birth", trap_indicators=1)) or False,
+                lambda s, *_a, **_kw: s.events.append(dict(stage="count_birth", traps_confirmed=1)) or False,
             )
             monkeypatch.setattr(
                 join_search,
@@ -268,7 +269,7 @@ def test_p1_02_count_and_seed_caps_withhold_certified(monkeypatch):
             monkeypatch.setattr(
                 join_search,
                 "count_step",
-                lambda s, *_a, **_kw: s.events.append(dict(stage="count_birth", trap_indicators=1)) or False,
+                lambda s, *_a, **_kw: s.events.append(dict(stage="count_birth", traps_confirmed=1)) or False,
             )
             monkeypatch.setattr(join_search, "seed_step", lambda _s: True)
         return srch.run().summary
@@ -621,10 +622,12 @@ def test_p2_10_11_12_13_wide_seed_cap_family_symmetry_and_plateau(monkeypatch):
         fake_refits = [(selected + [(100 + i, 1)], np.array([chain_lls[i], 0.0]), chain_lls[i], []) for i in range(n_seeds)]
         s = SimpleNamespace(
             selected=selected, likelihood=0.0, count_steps=1, count={"seed_refits": 0}, events=[],
+            baseline_scores=np.zeros(2),
             tie_lock=threading.Lock(), seed_families={}, tie_settings=TieSettings(reverse=rev),
             forwards_cache={}, forwards_kept=3,
             counter=SimpleNamespace(
-                settle=lambda p, sc, key=None: (settled_ids.append(int(key.split("seed")[1])) or (list(p), sc.copy(), dict(removed_pure=0, decided=None), True))
+                settle=lambda p, sc, key=None: (settled_ids.append(int(key.split("seed")[1])) or (list(p), sc.copy(), dict(removed_pure=0, decided=None), True)),
+                growth_test=free_growth_test,
             ),
             concurrent=lambda fn, items: [fn(i) for i in items],
             class_winner=lambda _k, cands, *_a, **_kw: cands[0],

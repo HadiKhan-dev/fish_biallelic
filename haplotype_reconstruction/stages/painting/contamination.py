@@ -32,6 +32,7 @@ from ...core.concurrency import threaded_each
 from ...core.errors import InvariantError
 from ...science.painting import contamination as science
 from ...science.painting.parameters import (
+    CONTAMINATION_ABSORBED_ERROR,
     CONTAMINATION_ALPHA_FLOOR,
     CONTAMINATION_CARE_ALPHA,
     CONTAMINATION_DONOR_RESIDUAL,
@@ -640,8 +641,8 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
             n = len(heterozygote)
             if soft_by_sample is None:
                 soft_by_sample = [[] for _ in range(n)]
-            # the zero-alpha reference only where the flag's zero-median fallback can read it
-            support_from = science.support_floor(CONTAMINATION_ALPHA_FLOOR, CONTAMINATION_Z_FLOOR)
+            # the zero-alpha reference only where the flag's zero-spread fallback can read it
+            support_from = CONTAMINATION_ALPHA_FLOOR
 
             def _fit_library(i: int):
                 # Concatenate and release one library at a time so whole-genome soft sites never double up (AUDIT-09a).
@@ -772,9 +773,10 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
                                  alpha_floor=CONTAMINATION_ALPHA_FLOOR, z_floor=CONTAMINATION_Z_FLOOR,
                                  donor_residual=CONTAMINATION_DONOR_RESIDUAL, baseline=baseline)
         correction_alpha = np.where(outcome.donor >= 0, outcome.donor_alpha, outcome.alpha)
-        # with no named donor, an own error at the grid's top means the fit absorbed foreign reads as error: alpha
-        # is then a lower bound (one unsequenced source at 20 % read 0.037) and the library is marked for care
-        at_bound = outcome.flagged & (outcome.donor < 0) & (outcome.error >= science.ERROR_GRID[-1] * (1 - 1e-12))
+        # with no named donor, a large own error means the fit took foreign reads that do not follow the cohort
+        # frequency as error: alpha is then a lower bound (one unsequenced source at 20 % read 0.037 in 4.49) and the
+        # library is marked for care
+        at_bound = outcome.flagged & (outcome.donor < 0) & (outcome.error >= CONTAMINATION_ABSORBED_ERROR)
         return dict(
             schema=SCHEMA, sample_ids=list(sample_ids),
             alpha=outcome.alpha, error=outcome.error, statistic=outcome.statistic, z=outcome.z,

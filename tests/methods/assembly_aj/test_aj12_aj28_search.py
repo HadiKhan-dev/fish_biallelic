@@ -223,10 +223,20 @@ def test_pure_mosaic_indicator_refits_each_founder_seed():
     install_panel(search, FOUNDERS)
     count_step(search, search.panel_forwards(search.selected), pool=[(0, 1)], seeds=True)
     seeds = [event for event in search.events if event.get("stage") == "count_seed"]
-    assert search.count["trap_indicators"] == 1
+    assert search.count["trap_indicators"] == search.count["traps_confirmed"] == 1
     assert search.count["seed_refits"] == 2
     assert [event["seed"] for event in seeds] == [0, 1]
     assert all(event["refit_passes"] >= 1 and event["settled_size"] >= 1 for event in seeds)
+
+
+@pytest.mark.method_unit("aj23")
+def test_a_trap_that_fails_on_its_exact_score_is_reported_and_starts_no_seed_refit(monkeypatch):
+    search = make_search(dosages=((0, 0),) * 4 + ((0, 2),) * 8 + ((2, 2),) * 4)
+    install_panel(search, FOUNDERS)
+    monkeypatch.setattr(search.counter, "_trap_confirmed", lambda *_a: False)
+    count_step(search, search.panel_forwards(search.selected), pool=[(0, 1)], seeds=True)
+    assert search.count["trap_indicators"] == 1 and search.count["traps_confirmed"] == 0
+    assert search.count["seed_refits"] == 0
 
 
 @pytest.mark.method_unit("aj25")

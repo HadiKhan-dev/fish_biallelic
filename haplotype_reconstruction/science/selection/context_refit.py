@@ -221,14 +221,16 @@ def _combine_duplicates(posterior, support, inverse, count):
 
 
 def refit_task_bytes(
-    samples: int, sites: int, blocks: int, founders: int, threads: int = 1, *, cavity_bins: int | None = None
+    samples: int, sites: int, blocks: int, founders: int, threads: int = 1, *,
+    cavity_bins: int | None = None, zero_distances: bool = True,
 ) -> int:
-    """Planned peak additional bytes of one component refit: its sites' GL, cohort-law and mask slices,
-    the (N, B_sub, S, S) emission and cavity arrays, each active thread's reused (B_sub, S, S) forward
-    buffer, the refitted arrays and the site-posterior work (S = founders + 1). Pass ``B_sub`` (e.g.
-    ``task.cavity_bins``) via ``cavity_bins`` or directly as ``blocks``."""
+    """Planned peak additional bytes of one component refit: its sites' GL, cohort-law and mask slices, the
+    emission and cavity arrays as the refit holds them (whole (N, B_sub, S, S) arrays up to the 256 MiB grid
+    budget, sample chunks and the streamed pass beyond it), the kernels' lane buffers, the refitted arrays and the
+    site-posterior work (S = founders + 1); the terms are those of ``cavity_workspace_bytes``. Pass ``B_sub``
+    (e.g. ``task.cavity_bins``) via ``cavity_bins`` or directly as ``blocks``."""
     bins = int(blocks) if cavity_bins is None else int(cavity_bins)
-    return cavity_workspace_bytes(samples, sites, bins, founders, threads)
+    return cavity_workspace_bytes(samples, sites, bins, founders, threads, zero_distances=zero_distances)
 
 
 def refit_component(
@@ -706,13 +708,23 @@ class ContextRefitTask:
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
 
+    def cavity_layout(self) -> tuple[int, bool]:
+        """Cavity bin count and whether a zero-distance edge can use a merged-emission slab."""
+        if self.site_morgans is None or not len(self.starts):
+            intervals = self.intervals_morgans
+            bins = len(self.starts)
+        else:
+            layout = build_cavity_subbins(
+                self.starts, self.stops, self.site_morgans,
+                max_bin_morgans=float(GapRefitParameters().cavity_max_bin_morgans),
+            )
+            bins, intervals = len(layout.starts), layout.intervals_morgans
+        return bins, bool(np.any(float(self.rate) * intervals == 0.0))
+
     @property
     def cavity_bins(self) -> int:
         """Number of cavity HMM bins (sub-bins when ``site_morgans`` is populated, else blocks)."""
-        if self.site_morgans is None or len(self.starts) == 0:
-            return int(len(self.starts))
-        l_cav = float(GapRefitParameters().cavity_max_bin_morgans)
-        return int(len(build_cavity_subbins(self.starts, self.stops, self.site_morgans, max_bin_morgans=l_cav).starts))
+        return self.cavity_layout()[0]
 
 
 def finish_component(task: ContextRefitTask, outputs: RefitOutputs, observed: np.ndarray) -> RefitFinished:

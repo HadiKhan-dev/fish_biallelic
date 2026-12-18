@@ -8,7 +8,7 @@ import pytest
 from haplotype_reconstruction.science.assembly.alleles import cavity, gap_refit
 from haplotype_reconstruction.science.assembly.parameters import GapRefitParameters
 from haplotype_reconstruction.science.shared.parameters import COPYING_RATE
-from haplotype_reconstruction.stages.assembly.storage import temporary_arrays
+from haplotype_reconstruction.store.mapped import scratch_arrays
 from tests.methods.assembly.test_447_asm_core import _make_adv47_refit_data
 
 pytestmark = pytest.mark.method_unit("u10")
@@ -32,7 +32,7 @@ def test_stream_cavity_edges_and_selected_slices(monkeypatch, k, bins, tiny):
     build_params = gap_refit._prepare_hmm_params
     run_span = gap_refit._cavity_span_lanes
     params, spans, released = [], [], []
-    allocate, release = temporary_arrays()
+    allocate, release = scratch_arrays()
 
     def record_build(*args):
         params.append(args[3])

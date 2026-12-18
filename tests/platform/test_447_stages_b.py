@@ -609,7 +609,7 @@ def test_act54_exchange_components_unsorted_and_overlapping_parity(monkeypatch: 
         return [f["reason"] for f in rem]
 
     def _run_case(components, families, commit_set):
-        def fake_ec(num, comp, _panels, _ev, _ctx, _settings, own, _team):
+        def fake_ec(num, comp, _panels, _ev, _ctx, _settings, own, _team, *, scratch=None):
             if num in commit_set:
                 new_f = ReleaseFamily.from_mapping({"start": comp.start, "stop": comp.stop, "reason": f"new-{num}"})
                 return comp, [], (new_f,), {"component": num, "commitments": 1}

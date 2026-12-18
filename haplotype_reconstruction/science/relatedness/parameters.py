@@ -40,12 +40,15 @@ class FamilyParameters:
     max_sweeps: int = field(default=30, metadata={
         "provenance": "Maximum sweeps of each family search (sweeps); bounds search iterations."})
     support_unit_morgans: float = field(default=1.0, metadata={"provenance": (
-        "Length of the support units (Morgans of the configured working map, DESIGN_417 D5): the family sites' axis "
-        "pooled over contigs in configured order is cut into consecutive units of this length, each weighted by its "
-        "Morgans in the member and parent support shares.")})
+        "Nominal length of the support units (Morgans of the configured working map, DESIGN_417 D5). The family "
+        "sites' axis pooled over contigs in configured order holds one unit below this length, else its whole units "
+        "plus one for a remainder of at least support_tail_morgans; it is cut into that many equal-length buckets "
+        "assigned from both ends, and empty buckets are omitted. Each occupied unit is weighted in the member and "
+        "parent support shares by its Morgans between midpoint cuts to the neighbouring occupied units.")})
     support_tail_morgans: float = field(default=0.5, metadata={"provenance": (
-        "Final-piece length (Morgans) below which the last piece of the pooled support axis joins the unit before it "
-        "(DESIGN_417 D5, the pedigree material rule).")})
+        "Remainder (Morgans) of the pooled support axis, after its whole nominal units, from which the unit count is "
+        "one higher; a shorter remainder adds no unit and lengthens every bucket (DESIGN_417 D5, the pedigree "
+        "material rule).")})
     rate_estimate: str = field(default="veto", metadata={"provenance": (
         "[genetic_map] rate_estimate (owner, 14 Nov 2026): with adopt, the estimated genome-wide recombination rate "
         "becomes the working fallback rate (contigs without a map file and stretches beyond a file's knots) when its "
@@ -98,15 +101,14 @@ class FamilyParameters:
         "rl21: at most this many family sites (every s-th in genome order) feed the fit of the samples' ancestry "
         "shares (sites); bounds it at O(N x 4000) per iteration.")})
     source_starts: int = field(default=3, metadata={
-        "provenance": "rl21: seeded starts of the ancestry fit (count); the best log likelihood is kept."})
+        "provenance": "rl21: deterministic spectral starts of the ancestry fit (count); the best log likelihood is "
+                      "kept. No setting seeds them."})
     source_iterations: int = field(default=300, metadata={
         "provenance": "rl21: maximum EM iterations of one start of the ancestry fit (count)."})
     source_tolerance: float = field(default=1e-7, metadata={
         "provenance": "rl21: relative log-likelihood gain below which a start of the ancestry fit stops (ratio)."})
     source_site_iterations: int = field(default=30, metadata={"provenance": (
         "rl21: EM iterations of every family site's source frequencies at the fitted sample shares (count).")})
-    source_chunk: int = field(default=5000, metadata={
-        "provenance": "rl21: family sites per block of the source-frequency pass (sites; memory only)."})
     source_strong_differentiation: float = field(default=0.9, metadata={"provenance": (
         "rl21: source allele-frequency difference (probability) above which a family site counts as strongly "
         "differentiated for the misdeclaration warning. Near-fixed differences are what a cross between two diverged "
@@ -201,11 +203,12 @@ class RateParameters:
     bootstrap_seed: int = field(default=417, metadata={
         "provenance": "Fixed seed of the bootstrap draws (integer); the interval is reproducible."})
     minimum_interval_units: int = field(default=5, metadata={"provenance": (
-        "Minimum equal-material units (1-Morgan units at the estimated rate over included physical spans) for the "
+        "Minimum equal-material units (nominal 1-Morgan units at the estimated rate over included physical spans: "
+        "equal-length buckets of that axis, empty ones omitted, as the support units are built) for the "
         "two-level bootstrap (families, then each drawn family's units), else minimum families for a family bootstrap "
         "(count); a bootstrap over fewer units is degenerate and the estimate falls back. Units replace 4.18.1's "
         "chromosomes (owner, 13 Nov 2026: the amount of material decides, never a count of chromosomes); five units "
-        "are five working Morgans, the pedigree's assessable material.")})
+        "are about five Morgans of material at the estimated rate, the unit length being nominal.")})
     minimum_determined_sites: float = field(default=1000.0, metadata={"provenance": (
         "Minimum meiosis-weighted mean of the families' median determined sites per pair (sites); the depth and design "
         "guard: 1x runs score 2-200, 5x runs 3,000-20,000.")})

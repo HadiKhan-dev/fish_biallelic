@@ -144,8 +144,9 @@ def _score_painting(layout, rows, paths: np.ndarray, penalties: np.ndarray) -> n
             c = state % k
             for s in range(layout.samples):
                 scores[s] += block[s, pair_index(int(rows[a[s], b]), int(rows[c[s], b])), m]
-                if t > 0 and paths[s, t] != paths[s, t - 1]:
-                    scores[s] -= pen[t]
+                if t > 0:
+                    (a0, c0), (a1, c1) = divmod(int(paths[s, t - 1]), k), divmod(int(paths[s, t]), k)
+                    scores[s] -= pen[t] * min((a0 != a1) + (c0 != c1), (a0 != c1) + (c0 != a1))
             t += 1
     return scores
 
@@ -896,7 +897,8 @@ def test_minimum_switches_matches_exact_enumeration_under_nonuniform_penalties()
     # Build (S, 3, 4) emission array
     em = np.concatenate([layout.block(0), layout.block(1)], axis=2)
     all_seq = np.array(list(itertools.product(range(3), repeat=4)))
-    diffs = (all_seq[:, 1:] != all_seq[:, :-1]).astype(np.float64)
+    # Packed codes 0, 1, 2 are {0, 0}, {0, 1}, {1, 1}: their difference is the number of homologues that change.
+    diffs = np.abs(np.diff(all_seq, axis=1)).astype(np.float64)
     pen_cost = diffs @ penalties[1:]
     sw_counts = diffs.sum(axis=1).astype(np.int64)
     scores = em[:, all_seq, np.arange(4)].sum(axis=-1) - pen_cost[None, :]

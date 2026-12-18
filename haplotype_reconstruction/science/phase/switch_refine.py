@@ -3,7 +3,7 @@
 Purely downstream inside family_phase (after both LabelModel solves converge; zero upstream feedback):
   1. Per-contig interior departure calibration (``interior_release_epsilon``): filters painting's already-saved
      reference cells to interior bins at least ``INTERIOR_SWITCH_DISTANCE`` bins from every unordered MAP pair switch
-     edge in either solve, deterministically strided to at most ``CAL_REF_MAX_CELLS`` cells, and solves the 1-D
+     edge in either solve, streams every eligible cell and solves the 1-D
      strictly concave common-rate likelihood at painting's saved allele-misread rate.
   2. Topological bin-level parent-uncertainty propagation (B1, ``contract_bin_b1``): propagates each parent's
      exact homologue label marginals into its linked children in exact O(B * S^2) per sample without
@@ -59,7 +59,6 @@ from .inputs import apply_protected_edges, index_protected, interval_hits_protec
 from .kernels import slot_init
 from .model import pedigree_depths
 from .parameters import (
-    CAL_REF_MAX_CELLS,
     CAL_REF_MIN_CELLS,
     CAL_REF_RATE_FLOOR,
     CAL_REF_RATE_LIMIT,
@@ -506,17 +505,14 @@ def interior_release_epsilon(
     allele_misread: float,
     saved_epsilon: float,
     *,
-    max_cells: int = CAL_REF_MAX_CELLS,
     min_cells: int = CAL_REF_MIN_CELLS,
 ) -> float:
     """Fit 1-D strictly concave common outlier rate on all interior cal_ref cells in place; return min(saved, eps_int).
 
     Falls back cleanly to ``saved_epsilon`` when ``cal_ref`` is absent, ``saved_epsilon`` is already at the floor,
-    or fewer than ``min_cells`` valid interior cells exist. ``max_cells`` is retained for signature compatibility;
-    streaming in place uses zero copy RAM (and ``O(shard_bytes + N)`` when ``cal_ref`` provides ``iter_shards()``)
+    or fewer than ``min_cells`` valid interior cells exist. Streaming in place uses zero copy RAM (and ``O(shard_bytes + N)`` when ``cal_ref`` provides ``iter_shards()``)
     and is strictly invariant under chromosome mirror, sample permutation, and 0/1 allele swap (M-H20 / A37-04).
     """
-    _ = max_cells
     saved = float(saved_epsilon)
     if cal_ref is None or saved <= CAL_REF_RATE_FLOOR or len(obs_bins) == 0 or interior.size == 0:
         return saved

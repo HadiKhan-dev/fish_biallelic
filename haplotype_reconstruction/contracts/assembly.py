@@ -1394,22 +1394,6 @@ class CountDecisionRecord:
 
 
 @dataclass(frozen=True)
-class BestFReplacement:
-    """The count pass returned to a K it had held with a better converged panel."""
-
-    from_fit: str = record_field("state")
-    to_fit: str = record_field("state")
-    gain: float = record_field("state", units="nats")
-    recorded: tuple[Mapping[str, Any], ...] = record_field("state")
-    deletion_vs_best_smaller: dict[str, Any] | None = record_field("state")
-    # Comparison of a previously computed larger fit; also used by deletion-only passes.
-    addition_vs_best_larger: dict[str, Any] | None = record_field("state")
-    own_deletion_test: dict[str, Any] | None = record_field("state")
-    fails_own_deletion_test: bool | None = record_field("state")
-    ambiguous: bool = record_field("call")
-
-
-@dataclass(frozen=True)
 class CountPass:
     """Result of count_pass: the decided panel and the pass's record."""
 
@@ -1422,7 +1406,6 @@ class CountPass:
     final_fit: str = record_field("call")
     weak_junctions: tuple[WeakJunction, ...] = record_field("state")
     ambiguous: bool = record_field("call")
-    best_f_replacement: BestFReplacement | None = record_field("state")
     live_alternatives: tuple = record_field("state", default=())
     unresolved_alternatives: tuple = record_field("state", default=())
     continuation_families: tuple = record_field("state", default=())
@@ -1461,7 +1444,6 @@ class ComponentRefinement:
     fits: tuple[FitSummary, ...] = record_field("state", default=())
     ambiguous: bool = record_field("call", default=False)
     final_fit: str | None = record_field("call", default=None)
-    best_f_replacement: BestFReplacement | None = record_field("state", default=None)
     weak_label_junctions: tuple[WeakJunction, ...] = record_field("state", default=())
     elapsed_seconds: float = record_field("diagnostic", units="seconds", default=0.0)
     tie_events: dict[str, Any] = record_field("state", default_factory=dict)
@@ -1495,7 +1477,6 @@ class LevelSummary:
     mean_sweeps: float = record_field("state")
     max_frontier: int = record_field("state")
     frontier_fallbacks: int = record_field("state")
-    best_f_replacements: int = record_field("state")
     weak_label_junctions: int = record_field("state")
     deletions_without_sequence: int = record_field("state")
     decided_by_sequence_part: int = record_field("state")
@@ -1511,8 +1492,7 @@ class LevelSummary:
             f"{self.nonconverged_fits} at the sweep limit, max sweeps {self.max_sweeps}, "
             f"max window frontier {self.max_frontier} ({self.frontier_fallbacks} frontier-cap "
             f"fallbacks), ambiguous count "
-            f"calls {len(self.ambiguous_count_calls)}, best-F panel replacements "
-            f"{self.best_f_replacements}, weak label junctions {self.weak_label_junctions}, "
+            f"calls {len(self.ambiguous_count_calls)}, weak label junctions {self.weak_label_junctions}, "
             f"deletions without sequence {self.deletions_without_sequence}, decided by the "
             f"sequence part {self.decided_by_sequence_part}, kept founders failing the "
             f"sequence test {hidden if hidden is not None else 'not evaluated'}"
@@ -1524,7 +1504,6 @@ __all__ += [
     "FitSummary",
     "Fit",
     "CountDecisionRecord",
-    "BestFReplacement",
     "CountPass",
     "ComponentRefinement",
     "LevelSummary",

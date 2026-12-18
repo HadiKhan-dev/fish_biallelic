@@ -17,7 +17,6 @@ import numpy as np
 
 from haplotype_reconstruction.contracts.assembly import (
     AssemblyProduct,
-    BestFReplacement,
     CompletionProduct,
     ComponentRefinement,
     CountDecisionRecord,
@@ -821,8 +820,6 @@ def decode_refinement(value: Mapping[str, Any]) -> ComponentRefinement:
     value["decisions"] = tuple(CountDecisionRecord(**item) for item in value["decisions"])
     value["fits"] = tuple(decode_fit_summary(item) for item in value["fits"])
     value["weak_label_junctions"] = tuple(WeakJunction(**item) for item in value["weak_label_junctions"])
-    if value["best_f_replacement"] is not None:
-        value["best_f_replacement"] = BestFReplacement(**value["best_f_replacement"])
     if value.get("window_stop") is not None:
         value["window_stop"] = _decode_window_stop(value["window_stop"])
     return ComponentRefinement(**value)

@@ -957,7 +957,6 @@ def test_adv2_f6_f8_polish_binding_consistency_and_local_scoring_none_guard():
             final_fit="base",
             weak_junctions=(),
             ambiguous=False,
-            best_f_replacement=None,
             live_alternatives=(dict(start=0, stop=B_blk, panels=(P0, P1, P2), reason="test"),),
         )
         with eng_i.component_store(1 << 22, 1 << 22):

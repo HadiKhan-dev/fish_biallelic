@@ -805,7 +805,7 @@ def test_selection_tasks_context_expansion_and_run_refit_wire_h5_subbins():
     assert spec.cavity_bins == 6 * 10  # 6 blocks x 10 sub-bins (4.8 cM / 0.50 cM)
     assert spec.cavity_bins > len(spec.starts)
     assert task_node.resources.working_set_bytes == context_refit.refit_task_bytes(
-        n, len(spec.columns), spec.cavity_bins, len(spec.h), 2
+        n, len(spec.columns), spec.cavity_bins, len(spec.h), 2, zero_distances=False
     )
 
     # Execute _run_refit end-to-end and verify wide-block single-carrier recovery on block 3!

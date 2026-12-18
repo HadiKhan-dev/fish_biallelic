@@ -1632,6 +1632,7 @@ class LedgerWatchdog:
             except OSError:
                 pass
 
+        error = "Memory ledger stalled; the run was stopped. Checkpoints are kept for resume."
         try:
             ledger = self.governor._ledger
             states = {1: "RUNNING", 2: "SUSPENDED", 3: "WAITING", 4: "QUEUED", 5: "RESIDENT"}
@@ -1693,4 +1694,10 @@ class LedgerWatchdog:
                         pass
             if signum == signal.SIGTERM:
                 time.sleep(1.0)
+        try:
+            from .records import record_abrupt_failure
+
+            record_abrupt_failure(error)  # last, so that no publication still in flight restores "running"
+        except Exception as record_error:
+            write_stderr(f"Run record not updated ({type(record_error).__name__}: {record_error})\n")
         os._exit(1)

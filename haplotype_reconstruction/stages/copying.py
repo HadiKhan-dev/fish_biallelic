@@ -1,0 +1,239 @@
+"""Choose the checkpoint records of a run up to a stage (``haplotypes copy``).
+
+Every stored record belongs to one stage of the model graph. A copy up to a stage keeps the records of the chosen
+contigs at or before that stage and, by following the graph's own dependencies, whatever those records were computed
+from. Several products pool every analysed contig (the observation pilot, the painting calibration, the site
+allele-loss, contamination and refit priors, the pedigree), so a copy of one contig also holds the other contigs'
+records that such a product needs. A copy therefore never holds a record without its inputs, and the ordinary resume
+checks continue from it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+
+from ..contracts.contigs import AnalysisContigs
+from ..core.errors import InvariantError
+from ..store.container import RecordInfo
+from .catalog import COPY_STAGES, STAGES
+from .graph import build_graph
+
+__all__ = ["CopyPlan", "record_stage", "kept_nodes", "select", "unfinished", "reused_packages", "divided_packages"]
+
+# The stage that owns each record key, by its longest listed path prefix. Records of initialisation (the run's
+# bindings, simulated truth and reads, input digests) are in every copy. ``_CACHES`` are content-addressed
+# intermediate records that selection's context assemblies and the final assembly share.
+_OWNERS = {
+    "layout": "init",
+    "manifest": "init",
+    "configuration": "init",
+    "simulation": "init",
+    "input": "init",
+    "complete/init": "init",
+    "evidence": "evidence",
+    "observation": "observation",
+    "observation/counts": "observation_counts",
+    "observation/fits": "observation_fits",
+    "relatedness": "relatedness",
+    "discovery": "discovery",
+    "complete/discovery": "discovery",
+    "selection": "selection",
+    "local_selection": "selection",
+    "assembly": "assembly",
+    "painting/calibration": "calibration",
+    "painting": "painting",
+    "identity/painting": "painting",
+    "complete/painting": "painting",
+    "founder_refit/miss_profile": "miss_profile",
+    "painting/contamination_cells": "contamination_cells",
+    "painting/contamination": "contamination",
+    "founder_refit/miss_fit": "miss_fit",
+    "founder_refit/histogram": "refit_histogram",
+    "founder_refit/priors": "refit_priors",
+    "founder_refit": "refit",
+    "identity/founder_refit": "refit",
+    "complete/founder_refit": "refit",
+    "painting/refit_reference": "repaint",
+    "complete/repaint": "repaint",
+    "pedigree": "pedigree",
+    "sites": "sites",
+    "release": "release",
+    "phase": "phase",
+    "identity/phase": "phase",
+    "complete/phase": "phase",
+    "recombination": "recombination",
+    "identity/recombination": "recombination",
+    "configuration/recombination": "recombination",
+    "complete/recombination": "recombination",
+    "outputs/export": "export",
+}
+_CACHES = frozenset({"assembly/joins", "assembly/read_setup", "painting/read_detection"})
+_NAMESPACE = "analysis/"
+_LEVEL = {stage: level for level, (_, stages) in enumerate(COPY_STAGES) for stage in stages}
+# The record whose presence shows a stage finished: (container, key), with {contig} filled in.
+_FINISHED = {
+    "evidence": ("contig", "evidence"),
+    "relatedness": ("run", "relatedness/families"),
+    "discovery": ("contig", "complete/discovery"),
+    "selection": ("contig", "selection/selected/{contig}/l2"),
+    "assembly": ("contig", "assembly/final"),
+    "painting": ("contig", "complete/painting"),
+    "refit": ("contig", "complete/repaint"),
+    "pedigree": ("run", "pedigree"),
+    "phase": ("contig", "complete/phase"),
+    "recombination": ("contig", "complete/recombination"),
+}
+
+
+@dataclass(frozen=True)
+class CopyPlan:
+    """The records to copy from the run container and from each contig's container, in commit order."""
+
+    run: tuple[RecordInfo, ...]
+    contigs: dict[str, tuple[RecordInfo, ...]]
+    stages: frozenset[str]
+
+
+def _logical(key: str) -> tuple[str, str]:
+    """A physical key as (analysis namespace or "", logical key)."""
+    if key.startswith(_NAMESPACE):
+        namespace, _, logical = key.removeprefix(_NAMESPACE).partition("/")
+        return namespace, logical
+    return "", key
+
+
+def _prefixes(key: str) -> Iterable[str]:
+    while key:
+        yield key
+        key = key.rpartition("/")[0]
+
+
+def record_stage(key: str) -> str | None:
+    """The model stage that owns a logical record key; None for a cache shared by selection and assembly."""
+    for prefix in _prefixes(key):
+        if prefix in _CACHES:
+            return None
+        if prefix in _OWNERS:
+            return _OWNERS[prefix]
+    raise InvariantError(f"checkpoint record {key!r} belongs to no known stage; add it to stages.copying")
+
+
+def kept_nodes(
+    through: str, selected: Collection[str], analysis: AnalysisContigs, *, adopt_rate: bool = False
+) -> frozenset[tuple[str, str]]:
+    """The (stage, contig or "run") pairs a copy of ``selected`` contigs up to ``through`` holds."""
+    last = [name for name, _ in COPY_STAGES].index(through)
+    graph = build_graph((*analysis.included, *analysis.excluded), analysis=analysis, adopt_rate=adopt_rate)
+
+    def stage(key):
+        return "selection" if key.stage == "assembly" and key.round else key.stage
+
+    targets = [
+        node.key for node in graph.nodes
+        if _LEVEL[stage(node.key)] <= last and (node.key.scope == "run" or node.key.scope in selected)
+    ]
+    kept = {(stage(key), key.scope) for key in graph.closure(targets)}
+    # Site decisions and releases are output nodes outside the model graph; their inputs precede the phase.
+    kept |= {
+        (name, contig) for name in ("sites", "release") if _LEVEL[name] <= last
+        for contig in analysis.included if contig in selected
+    }
+    return frozenset(kept)
+
+
+def _select(records: Sequence[RecordInfo], contig: str | None, kept: Mapping[str, frozenset[tuple[str, str]]]):
+    """The records of one container that ``kept`` (by analysis namespace) holds, and their stages."""
+    finished = {} if contig is None else {
+        namespace: info.seq for info in records for namespace, key in (_logical(info.key),)
+        if key == f"selection/selected/{contig}/l2"
+    }
+    chosen, stages = [], set()
+    for info in records:
+        namespace, key = _logical(info.key)
+        stage = record_stage(key)
+        # Records outside an analysis namespace are shared by every analysis (evidence, sites, initialisation).
+        pairs = kept[namespace] if namespace else frozenset().union(*kept.values())
+        if stage is None:
+            # Content-addressed: one written before the contig's last selection served selection.
+            if contig is None:
+                hold = any(name == "selection" for name, _ in pairs)
+            else:
+                hold = ("assembly", contig) in pairs or (
+                    ("selection", contig) in pairs and info.seq < finished.get(namespace, info.seq + 1)
+                )
+        elif stage == "init":
+            hold = True
+        elif contig is None:
+            hold = any(name == stage for name, _ in pairs)
+        else:
+            hold = (stage, contig) in pairs or (stage, "run") in pairs
+        if hold:
+            chosen.append(info)
+            stages.add("assembly" if stage is None else stage)
+    return tuple(chosen), stages
+
+
+def select(
+    through: str,
+    selected: Collection[str],
+    analyses: Mapping[str, AnalysisContigs],
+    run: Sequence[RecordInfo],
+    contigs: Mapping[str, Sequence[RecordInfo]],
+    *,
+    adopt_rate: bool = False,
+) -> CopyPlan:
+    """Select the records of a copy; ``analyses`` maps each analysis namespace of the run ("" = all contigs)."""
+    kept = {
+        namespace: kept_nodes(through, selected, analysis, adopt_rate=adopt_rate)
+        for namespace, analysis in analyses.items()
+    }
+    chosen, stages = _select(run, None, kept)
+    by_contig = {}
+    for contig, records in contigs.items():
+        by_contig[contig], found = _select(records, contig, kept)
+        stages |= found
+    return CopyPlan(chosen, by_contig, frozenset(stages))
+
+
+def unfinished(through: str, selected: Iterable[str], plan: CopyPlan) -> dict[str, str]:
+    """Per selected contig (or "run"), the first stage up to ``through`` that the source had not finished."""
+    run = {_logical(info.key)[1] for info in plan.run}
+    held = {contig: {_logical(info.key)[1] for info in plan.contigs.get(contig, ())} for contig in selected}
+    missing: dict[str, str] = {}
+    for name, _ in COPY_STAGES:
+        if name in _FINISHED:
+            container, key = _FINISHED[name]
+            if container == "run" and key not in run:
+                missing.setdefault("run", name)
+            for contig in held if container == "contig" else ():
+                if key.format(contig=contig) not in held[contig]:
+                    missing.setdefault(contig, name)
+        if name == through:
+            break
+    return missing
+
+
+def _packages(stages: Iterable[str]) -> frozenset[str]:
+    """The stage packages (the names ``--reuse-records`` accepts) whose code binds the records of graph stages."""
+    stages = set(stages)
+    if "selection" in stages:
+        stages.add("assembly")  # selection's context assemblies are assembly records
+    return frozenset(STAGES[stage].tasks.split(".")[1] for stage in stages if stage in STAGES)
+
+
+def reused_packages(plan: CopyPlan) -> frozenset[str]:
+    """The stage packages whose records a copy holds."""
+    return _packages(plan.stages)
+
+
+def divided_packages(through: str) -> tuple[str, ...]:
+    """Stage packages with records both up to ``through`` and after it.
+
+    Reusing such a package's copied records under remembered sources also binds its later records to them."""
+    last = [name for name, _ in COPY_STAGES].index(through)
+    before, after = (
+        _packages(stage for _, stages in part for stage in stages)
+        for part in (COPY_STAGES[: last + 1], COPY_STAGES[last + 1 :])
+    )
+    return tuple(sorted(before & after))

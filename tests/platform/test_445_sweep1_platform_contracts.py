@@ -405,7 +405,6 @@ def test_a05_07_contract_ndarrays_frozen_without_mutating_caller_buffers():
         final_fit="k2",
         weak_junctions=(),
         ambiguous=False,
-        best_f_replacement=None,
     )
     assert not cp.rows.flags.writeable
     assert not cp.scores.flags.writeable
@@ -1022,7 +1021,6 @@ def test_a05_11_storage_dtype_compaction_and_runtime_restore():
         final_fit="k2",
         weak_junctions=(),
         ambiguous=False,
-        best_f_replacement=None,
     )
     cpass_pay = contract_payload.to_payload(cpass)
     assert cpass_pay["rows"].dtype == np.int32

@@ -36,7 +36,7 @@ def test_overflow_records_seeded_solve_even_when_verdict_is_ordinary():
 def test_hidden_failures_report_preserves_unevaluated_through_level_payload(failures, count):
     decision = CountDecisionRecord("deletion", "d", 3, False, True, False, hidden_sequence_failures=failures)
     item = SimpleNamespace(
-        fits=(), weak_label_junctions=(), decisions=(decision,), best_f_replacement=None, work_counters={},
+        fits=(), weak_label_junctions=(), decisions=(decision,), work_counters={},
     )
     census = LevelSummary(**to_payload(summarise(1, 1, [item], 0.)))
     assert census.hidden_sequence_failures == count

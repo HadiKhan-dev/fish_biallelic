@@ -635,7 +635,15 @@ def test_costs_scratch_bytes_and_window_store_track_bytes_at_ref_scale():
     fb_pol = costs.fit_bytes(ws_stub, k, False, 100, polish=True)
     # Polish also widens fit_bytes's lookahead/chain transient span from 48 to 64 blocks (2 * 16 boundaries).
     extra_span = 8 * n * (k * (k + 1) // 2) * 2 * (64 - 48)
-    assert fb_pol - fb_no == total_potts + extra_span
+    # A positive context-free repair recovers counted flanks while retaining
+    # the ordinary messages. Its guard checkpoints carried prefixes every 16 blocks.
+    step = checkpoints.CHECKPOINT_BLOCKS
+    checkpoints_per_set = 1 + (b + step - 1) // step
+    guard_boundaries = 4 * checkpoints_per_set + 2 * ((b + 15) // 16) + 2 * checkpoints.CACHE_SEGMENTS * (step + 1)
+    extra_guard = 8 * n * (guard_boundaries * (k * (k + 1) // 2) + 2 * b)
+    assert fb_pol - fb_no == total_potts + extra_span + extra_guard
+    guarded = costs.fit_bytes(ws_stub, k, True, 100, polish=True)
+    assert guarded - costs.fit_bytes(ws_stub, k, True, 100) == total_potts + extra_span
 
     # costs.component_bytes drops the duplicate 37.3 GB beam_table above BEAM_LOGS_CACHE_BYTES.
     panels = [SimpleNamespace(sites=250, rows=k, inference=None, kept=None) for _ in range(b)]

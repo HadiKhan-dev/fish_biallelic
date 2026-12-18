@@ -1,7 +1,7 @@
 """Wave 2E regression tests: orphans, dead kernels, relict fields, and scattered constants cleanup.
 
 Covers:
-- B-269: science/painting/contamination.py CONTAMINATION_GOLDEN_STEPS = 40 distinct from painting/parameters.py GOLDEN_STEPS = 60
+- B-269: painting optimizers use the step counts in the stage parameters
 - B-270: stages/painting/contamination.py exports both corrected_evidence and corrected_evidence_with_rows in __all__
 - B-271: outputs/reports/painting.py reuses contracts/painting.py segment_rows and drops orphaned docstring
 - B-275: science/shared/copying_model.py imports shared kernel constants from science/shared/parameters.py (no upward selection import)
@@ -34,7 +34,7 @@ from haplotype_reconstruction.science.assembly.refinement.work_limit import Wind
 from haplotype_reconstruction.science.assembly.run import Role
 from haplotype_reconstruction.science.discovery.fixed_k import assign as fixed_k_assign
 from haplotype_reconstruction.science.evidence.read_model import calibrate as read_model_calibrate
-from haplotype_reconstruction.science.painting import contamination as painting_contamination
+from haplotype_reconstruction.science.painting import fidelity
 from haplotype_reconstruction.science.painting import parameters as painting_parameters
 from haplotype_reconstruction.science.phase.parameters import PhaseParameters
 from haplotype_reconstruction.science.selection import parameters as selection_parameters
@@ -79,14 +79,13 @@ def test_dead_kernels_removed_from_genealogy_assign_and_calibrate():
 
 
 # ---------------------------------------------------------------------------
-# B-269 & B-270: contamination constants & __all__
+# B-269 & B-270: painting constants & contamination __all__
 # ---------------------------------------------------------------------------
 
 
-def test_b269_contamination_golden_steps_distinct_from_painting_parameters():
-    assert painting_contamination.CONTAMINATION_GOLDEN_STEPS == 40
-    assert not hasattr(painting_contamination, "GOLDEN_STEPS")
-    assert painting_parameters.GOLDEN_STEPS == 60
+def test_b269_painting_optimizers_use_stage_settings():
+    assert fidelity.RESET_RATE_SCAN_POINTS == painting_parameters.RESET_RATE_SCAN_POINTS
+    assert fidelity.MASS_NEWTON_STEPS == painting_parameters.MASS_NEWTON_STEPS
 
 
 def test_b270_stages_painting_contamination_exports_both_correction_helpers():

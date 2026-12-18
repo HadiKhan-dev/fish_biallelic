@@ -290,7 +290,7 @@ Cost and scope: chromosome preparation ([stages/pedigree/prepare.py](../../haplo
 
 <a id="label-posterior"></a>
 
-**Label posterior:** bin-local founder class posterior summaries; see [Material summary](#material-units).
+**Label posterior:** the pedigree reads none. Its inputs are the released classes and the selected markers of the reference decode; see [Material summary](#material-units).
 
 <a id="preparation-markers-and-source-factors"></a>
 

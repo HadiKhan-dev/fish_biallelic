@@ -1,7 +1,7 @@
 """The join's founder-count step: the pipeline's count rule with the novelty condition.
 
 The join objective is :mod:`.objective`'s (per sample, the maximum over sequences of unordered
-panel-path pairs of binned emissions minus per-edge switch penalties per state change). Same-count moves
+panel-path pairs of binned emissions minus the edge's switch penalty per homologue that changes path). Same-count moves
 are judged by it alone. A count move compares a larger panel X+ (K paths) with X- = X+ minus one path
 f (a death of f or a birth of f) and keeps X+ iff the code test of
 :func:`assembly.count_rule.criterion.decide` (C_K: the batch span's founder path code over its prepared
@@ -74,7 +74,14 @@ from ..count_rule.geometry import shadow_choices
 from ..count_rule.parameters import BIRTH_SETS
 from ..count_rule.shadow_family import SHADOW_PRIOR, shadow_family_decision
 from ..parameters import SPARSE_RELATIVE
-from .certify import _BIRTH_CACHE_BYTES, _BIRTH_CHUNK, PanelForwards, forwards_budget_bytes, trim_forwards_cache
+from .certify import (
+    _BIRTH_CACHE_BYTES,
+    _BIRTH_CHUNK,
+    PanelForwards,
+    forwards_budget_bytes,
+    screen_births,
+    trim_forwards_cache,
+)
 from .diagnostics import ordered_refit_events, record_family
 from .emissions import as_penalties
 from .moves import improves as _improves
@@ -102,6 +109,8 @@ _SETTLE_ENDPOINT_CAP = 6
 # O(log K) cap on exact-scored novel birth survivors per birth() call (when none trigger early termination).
 _BIRTH_EXACT_CAP_BASE = 64
 _BIRTH_EXACT_CAP_PER_LOG = 16
+# Pure-mosaic births screened together (_trap_confirmed); fixed, so the work counted does not depend on the threads.
+_TRAP_CHUNK = 64
 # Upper charges (bytes) of the memo's Python objects (CPython 3.14 sizes with margin; the memory probe checks
 # them against deep sizes): an object header (array, bytes, tuple, small record), one dict slot (key and value
 # references, index and growth slack), one sequence item, a float, a count-rule margin test (measured 1.5-1.6 KB),
@@ -271,16 +280,14 @@ class PendingDecision:
 
     def retained_bytes(self) -> int:
         """Upper charge of what this decision keeps: its point tests, and either its recorded decision or the
-        inputs it needs to compute one (scores, shadow, seed panel and shadow family; the smaller panel's scores
+        inputs it needs to compute one (scores, shadow, stream key and shadow family; the smaller panel's scores
         are the memo context's)."""
         charge = _OBJECT_BYTES + 2 * _MARGIN_TEST_BYTES
         if self._resolved is not None:
             return charge + _DECISION_BYTES
-        larger, smaller, shadow, seed_panel, family = self._inputs
+        larger, smaller, shadow, stream, family = self._inputs
         charge += _OBJECT_BYTES + _array_bytes(shadow)
-        # The decision's and the family's seed-panel tuples; their paths are the memo context's panel paths and
-        # the entry's key path, charged there.
-        charge += 2 * (_OBJECT_BYTES + _ITEM_BYTES * len(seed_panel))
+        charge += 2 * (_OBJECT_BYTES + _ITEM_BYTES * len(stream))  # the decision's and the family's stream keys
         if family is not None:
             charge += 2 * _OBJECT_BYTES + _MARGIN_TEST_BYTES
         return charge + _DECISION_BYTES  # room for the decision a later resolve records
@@ -288,7 +295,7 @@ class PendingDecision:
     def resolve(self, config) -> count_criterion.CountDecision:
         if self._resolved is not None:
             return self._resolved
-        larger, smaller, shadow, seed_panel, family = self._inputs
+        larger, smaller, shadow, stream, family = self._inputs
         if family is None:
             decision = count_criterion.decide(
                 larger,
@@ -297,7 +304,7 @@ class PendingDecision:
                 self.cost,
                 kind=self.kind,
                 config=config,
-                seed_key=("join_count", self.kind, sorted(seed_panel)),
+                seed_key=("join_count", self.kind, *stream),
             )
         else:
             decision = family.family().decide(shadow)
@@ -318,16 +325,16 @@ class _ShadowFamily:
 
     __slots__ = ("total", "_arguments", "_family")
 
-    def __init__(self, larger, smaller, cost, kind, config, seed_panel):
+    def __init__(self, larger, smaller, cost, kind, config, stream):
         self.total = margin_test(larger - smaller, cost, True)
-        self._arguments = (larger, smaller, cost, kind, config, seed_panel)
+        self._arguments = (larger, smaller, cost, kind, config, stream)
         self._family = None
 
     def family(self) -> count_criterion.ShadowDecisionFamily:
         if self._family is None:
-            larger, smaller, cost, kind, config, seed_panel = self._arguments
+            larger, smaller, cost, kind, config, stream = self._arguments
             self._family = count_criterion.ShadowDecisionFamily(
-                larger, smaller, cost, kind=kind, config=config, seed_key=("join_count", kind, sorted(seed_panel))
+                larger, smaller, cost, kind=kind, config=config, seed_key=("join_count", kind, *stream)
             )
         return self._family
 
@@ -519,7 +526,7 @@ class CountStep:
             cand = drop[:m]
             cand_set = set(cand)
             cand_scores = None
-            cov_mask = forwards.index[:, cand] >= 0
+            cov_mask = forwards.uses[:, cand]
             ok = not bool(np.any(np.sum(cov_mask, axis=1) > 1))
             owner = np.full(len(base_arr), -1, dtype=np.int64)
             if ok:
@@ -601,6 +608,11 @@ class CountStep:
             self.exact_scores += scores
             self.exact_sample_scores += samples
 
+    def _stream(self, larger_panel) -> tuple[str, int]:
+        """The bootstrap stream of this span's decisions about a panel of this size (one stream per decision, shared
+        by its shadows): the span's content key, never row indices, which follow allele content."""
+        return self.geometry.stream_key(), len(larger_panel)
+
     def _decision(self, larger, smaller, shadow, kind, seed_panel, key=None, family=None):
         """The point part of count_criterion.decide (the family's total test when given); the band waits for
         PendingDecision.resolve."""
@@ -617,7 +629,7 @@ class CountStep:
             total,
             sequence,
             cost,
-            (larger, smaller, shadow, tuple(map(tuple, seed_panel)), family),
+            (larger, smaller, shadow, self._stream(seed_panel), family),
         )
         if key is not None and self.label is not None and ties.census_enabled(sink=self.tie_settings.census):
             # Valley census of the count rule's continuous thresholds (margins at 0, nats).
@@ -661,7 +673,7 @@ class CountStep:
                     cost,
                     kind,
                     self.config,
-                    tuple(map(tuple, larger_panel)),
+                    self._stream(larger_panel),
                 )
                 if multiple
                 else None
@@ -748,7 +760,8 @@ class CountStep:
         )
 
     def _sparse(self, panel, base, bound):
-        """Exact V_s(panel) where the bound exceeds base (elsewhere V_s = base exactly)."""
+        """Exact V_s(panel) where the bound exceeds base by more than the relative tolerance; elsewhere V_s = base
+        within that tolerance."""
         need = np.flatnonzero(bound > base + SPARSE_RELATIVE * (1.0 + np.abs(base)))
         values = base.copy()
         if len(need):
@@ -793,6 +806,14 @@ class CountStep:
             return record, None, None
         return record, rest, smaller
 
+    def growth_test(self, scores, base, size: int, incumbent: int):
+        """The path-code test of a settled panel of ``size`` paths against the incumbent of ``incumbent`` paths: the
+        total gain must pay the code and start terms of every path it adds. The settled panel's own death test
+        compares it only with its cheapest deletion, which is not the incumbent once the refit has moved other paths."""
+        terms = [self.code.at(k) for k in range(incumbent + 1, size + 1)]
+        cost = count_criterion.CountCost(size, sum(t.threshold for t in terms), sum(t.start for t in terms))
+        return margin_test(np.asarray(scores, np.float64) - np.asarray(base, np.float64), cost, True)
+
     def pure_deletion_outcome(self, panel, founder, base, smaller, key=None):
         """Build the deletion outcome for a pre-selected pure-mosaic row ``founder`` without PanelForwards."""
         rest = [path for i, path in enumerate(panel) if i != founder]
@@ -807,9 +828,9 @@ class CountStep:
         k = len(panel)
         if k < 2:
             return None
-        removal = forwards.removal_scores()
-        totals = column_sums(np.ascontiguousarray(removal))
         pure = np.flatnonzero(~count_geometry.novel_paths(panel))
+        removal = forwards.removal_scores(pure if len(pure) else None)
+        totals = column_sums(np.ascontiguousarray(removal))
         founder = self._choose_death(panel, pure if len(pure) else np.arange(k), totals, float(np.sum(base)), key)
         rest = [path for i, path in enumerate(panel) if i != founder]
         # An owned copy: the column becomes the incumbent's scores (and may be held by the birth memo); a view
@@ -909,6 +930,34 @@ class CountStep:
                 return larger.copy(), decision, lost, details
         return larger, decision, lost, details
 
+    def _trap_confirmed(self, panel, outside, trap, totals, forwards, base, cost) -> bool:
+        """Whether any pure-mosaic birth ``outside[i]``, i in ``trap``, passes the total test on its exact gain. The
+        bounds that put it there price a change of both copies once, so a sample that changes both copies raises
+        them without any mosaic gaining; certify.screen_births replaces those samples' bounds by exact scores. Paths
+        are taken in decreasing bound order within the work of the birth cap's full scores; beyond it the rest count
+        as passing (the seeds then run without need, which costs time only)."""
+        base = np.ascontiguousarray(base, dtype=np.float64)
+        cap = _BIRTH_EXACT_CAP_BASE + _BIRTH_EXACT_CAP_PER_LOG * math.ceil(math.log2(max(2, len(panel))))
+        limit = len(base) * cost.start + cost.threshold
+        tolerance = SPARSE_RELATIVE * (1.0 + np.abs(base))
+        order = trap[np.argsort(-totals[trap], kind="stable")]
+        work = 0
+        for start in range(0, len(order), _TRAP_CHUNK):
+            if work >= cap * len(base):
+                return True
+            paths = self.rows([outside[i] for i in order[start : start + _TRAP_CHUNK].tolist()])
+            bounds = np.ascontiguousarray(forwards.birth_values(paths, self.offsets))
+            with bounded_team(len(paths)):
+                passes, scored = screen_births(
+                    *self.layout.arrays(), forwards.rows, forwards.penalty, np.ascontiguousarray(paths), base, bounds,
+                    tolerance, float(limit),
+                )
+            self._counted(samples=int(scored.sum()))
+            work += int(scored.sum())
+            if passes.any():
+                return True
+        return False
+
     def birth(self, panel, pool, forwards, base, key=None, *, max_exact: int | None = None):
         """The pool birth of largest total gain among those the rule accepts.
 
@@ -919,8 +968,8 @@ class CountStep:
         accepted total gain; exact scores are restricted to samples whose bound exceeds V_s(P).
 
         Returns (record, larger panel or None, its per-sample scores or None, trap_count):
-        trap_count counts pure-mosaic pool births that could pass on their total gain.
-        Their presence triggers duplicate seeds from every selected founder.
+        trap_count counts the pure-mosaic pool births whose bound passes on the total gain,
+        or is 0 when none of them passes exactly (_trap_confirmed). Their presence triggers duplicate seeds from every selected founder.
         """
         k = len(panel)
         rows = np.asarray(panel, dtype=np.int64)
@@ -950,6 +999,7 @@ class CountStep:
             exact=0,
             accepted=None,
             trap_indicators=0,
+            traps_confirmed=0,
         )
         if not outside:
             return record, None, None, 0
@@ -969,11 +1019,13 @@ class CountStep:
         slack = SPARSE_RELATIVE * (n_samples + float(np.abs(base).sum()))
         cost = self.code.at(k + 1)
         passing = totals_all - n_samples * cost.start - cost.threshold > -slack
-        # Pure-mosaic pool births that could pass on their total gain: a panel path covers
+        # Pure-mosaic pool births that pass on their total gain: a panel path covers
         # their cells (the chimera-trap indicator); their presence triggers all selected seeds.
         trap = np.flatnonzero(passing & ~is_novel)
-        trap_count = int(len(trap))
-        record["trap_indicators"] = trap_count
+        record["trap_indicators"] = int(len(trap))
+        confirmed = self._trap_confirmed(panel, outside, trap, totals_all, forwards, base, cost)
+        trap_count = int(len(trap)) if confirmed else 0
+        record["traps_confirmed"] = int(confirmed)
         novel_index = np.flatnonzero(is_novel)
         novel = [outside[i] for i in novel_index.tolist()]
         if not novel:
@@ -1118,12 +1170,12 @@ class CountStep:
             wanted = np.zeros(len(panel), dtype=np.bool_)
             wanted[pure] = True
             forwards = _forwards(panel, wanted=wanted)
-            removal = forwards.removal_scores()
+            removal = forwards.removal_scores(pure)
             totals = column_sums(np.ascontiguousarray(removal))
             ordered, tc = self._order_deaths(
                 panel, pure, totals, float(np.sum(scores)), None if key is None else f"{key}/pure{removed}"
             )
-            covered_pure = int(np.count_nonzero(np.any(forwards.index[:, pure] >= 0, axis=0)))
+            covered_pure = int(np.count_nonzero(np.any(forwards.uses[:, pure], axis=0)))
             joint_scores = None
             if covered_pure <= 2:
                 drop = [ordered[0]]
@@ -1468,7 +1520,7 @@ def deaths(search: SearchState, forwards) -> bool:
             elif len(pure) == 1:
                 founder = int(pure[0])
                 if cur_forwards is not None and cur_forwards.wanted[founder]:
-                    smaller = cur_forwards.removal_scores()[:, founder].copy()
+                    smaller = cur_forwards.removal_scores([founder])[:, founder].copy()
                 else:
                     rest = [row for i, row in enumerate(panel) if i != founder]
                     smaller = panel_scores(counter.layout, counter.rows(rest), counter.penalty)
@@ -1481,12 +1533,12 @@ def deaths(search: SearchState, forwards) -> bool:
                 wanted[pure] = True
                 if cur_forwards is None or not np.all(cur_forwards.wanted[pure]):
                     cur_forwards = search.panel_forwards(panel, wanted=wanted)
-                removal = cur_forwards.removal_scores()
+                removal = cur_forwards.removal_scores(pure)
                 totals = column_sums(np.ascontiguousarray(removal))
                 ordered, tc = counter._order_deaths(panel, pure, totals, float(np.sum(search.baseline_scores)), key)
                 uncond = _unconditionally_pure(panel, novel, pure)
                 all_uncond = len(uncond) == len(pure) and len(panel) - len(uncond) >= 1
-                covered_pure = int(np.count_nonzero(np.any(cur_forwards.index[:, pure] >= 0, axis=0)))
+                covered_pure = int(np.count_nonzero(np.any(cur_forwards.uses[:, pure], axis=0)))
                 joint_scores = None
                 if all_uncond:
                     drop = ordered
@@ -1705,7 +1757,7 @@ def _run_seed_births(search: SearchState):
                         max_k = max(len(set(map(tuple, refits[rep_items[gi][0]][0]))) for gi in selected_g)
                         if n_samples > 0 and max_k > 0:
                             full_entry_bytes = (
-                                8 * n_samples * total_bins * (max_k + 1) + n_samples * max_k * (9 + 2 * max_k)
+                                8 * n_samples * total_bins * (max_k + 1) + n_samples * (8 + max_k * (18 + 2 * max_k))
                             )
                             budget = forwards_budget_bytes(search, default_kept=settle_batch)
                             settle_batch = min(settle_batch, max(1, budget // max(1, full_entry_bytes)))
@@ -1780,6 +1832,14 @@ def _run_seed_births(search: SearchState):
             ambiguous=bool(decided.get("ambiguous")) if isinstance(decided, dict) else False,
             settle=settle_record,
         )
+        if survives and len(settled) > len(search.selected) and _improves(settled_ll, search.likelihood):
+            # A seed route that ends with more paths than the incumbent is a birth: it must pay the path code and
+            # start terms of every added path against the incumbent (settle tested it only against its own deletions).
+            against = search.counter.growth_test(
+                settled_scores, search.baseline_scores, len(settled), len(search.selected)
+            )
+            seed_record["incumbent_test"] = _test_record(against)
+            survives = against.passes
         if any(isinstance(entry, Mapping) and entry.get("survivor_cap_reached") for entry in used):
             seed_record["survivor_cap_reached"] = True
         if any(isinstance(entry, Mapping) and entry.get("refit_limit_reached") for entry in used):
@@ -1893,6 +1953,7 @@ def count_decision(search: SearchState, forwards, pool, seeds) -> bool:
         search.selected, pool_paths, forwards, search.baseline_scores, key=f"c{search.count_steps}"
     )
     count["trap_indicators"] = max(count["trap_indicators"], record["trap_indicators"])
+    count["traps_confirmed"] += record["traps_confirmed"]
     best = None if larger_panel is None else (float(values.sum()), larger_panel, values, record, "pool")
     candidates = []
     if seeds and best is None and trap_count:

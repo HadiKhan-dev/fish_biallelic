@@ -27,6 +27,7 @@ from types import SimpleNamespace
 
 import numpy as np
 from numba.typed import List
+from support import rate_reference
 
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.science.evidence.read_sharing import ReadSharing
@@ -550,8 +551,8 @@ def test_speedup_kernels_match_reference_mathematics():
     obs = rng.random((n_s, m_s)) > 0.15
     z = rng.dirichlet([1.0, 1.0, 1.0], n_s)
     start = rng.uniform(0.1, 0.9, (2, m_s))
-    f_got32 = ancestry._site_frequencies(g32, obs, z, start, 10, 0.01, 50)
-    f_got64 = ancestry._site_frequencies(g32.astype(np.float64), obs, z, start, 10, 0.01, 50)
+    f_got32 = ancestry._site_frequencies(g32, obs, z, start, 10, 0.01)
+    f_got64 = ancestry._site_frequencies(g32.astype(np.float64), obs, z, start, 10, 0.01)
     # Independent pure-NumPy reference
     g64 = g32.astype(np.float64)
     w = obs.astype(np.float64)
@@ -602,7 +603,7 @@ def test_speedup_kernels_match_reference_mathematics():
             lo_idx = f_i * (2 * n_f - f_i - 1) // 2
             np.testing.assert_allclose(out_all[lo_idx : lo_idx + len(others)], out_one, rtol=1e-9, atol=1e-10)
 
-    # 3) rate.pair_tables hoisted exp() matches _chain_loglik for xor=False and xor=True
+    # 3) the shipped rate._pair_tables_window (hoisted exp()) matches the plain chain oracle for xor=False and True
     n_p, m_r = 4, 80
     base_r = rng.uniform(-10.0, 0.0, (m_r, 9))
     base_r[:, 4] += 30.0
@@ -617,33 +618,16 @@ def test_speedup_kernels_match_reference_mathematics():
     ells_r = np.array([20e3, 200e3])
     epss_r = np.array([0.0, 0.03])
     for xor_flag in (False, True):
-        ll_got = np.zeros((2, 2, 2, 3, 3))
-        cnt = np.zeros(2)
-        rate.pair_tables(
-            xor_flag,
-            base_r,
-            base_r,
-            c_r,
-            g_r,
-            obs_r,
-            pos_r,
-            unit_r,
-            pairs_r,
-            rates_r,
-            rhos_r,
-            ells_r,
-            epss_r,
-            0.5,
-            0.0,
-            ll_got,
-            cnt,
+        ll_got, cnt = rate_reference.production_tables(
+            xor_flag, base_r, base_r, c_r, g_r, obs_r, pos_r, unit_r, pairs_r, rates_r, rhos_r, ells_r, epss_r,
+            0.5, 0.0, 3,
         )
         ll_ref = np.zeros_like(ll_got)
         for t_i in range(2):
             em_b = np.empty((m_r, 4))
             x_b = np.empty(m_r)
             u_b = np.empty(m_r, dtype=np.int64)
-            n_sel, _ = rate._site_emissions(
+            n_sel, _ = rate_reference.site_emissions(
                 base_r,
                 base_r,
                 c_r[pairs_r[t_i, 0]],
@@ -665,7 +649,7 @@ def test_speedup_kernels_match_reference_mathematics():
             for z_i in range(2):
                 for q_i in range(2):
                     for r_i in range(3):
-                        rate._chain_loglik(
+                        rate_reference.chain_loglik(
                             em_b,
                             x_b,
                             u_b,
@@ -816,6 +800,7 @@ def test_evidence_pass_uses_windowed_loo_and_tasks_declares_working_set(tmp_path
 
     # tasks.py declares calibrated working_set_bytes scaling with sample count and source_populations.
     ctx1 = SimpleNamespace(
+        scratch=None,
         root=tmp_path,
         resolved=SimpleNamespace(
             sample_ids=tuple(f"s{i}" for i in range(100)),
@@ -827,6 +812,7 @@ def test_evidence_pass_uses_windowed_loo_and_tasks_declares_working_set(tmp_path
         cores=8,
     )
     ctx2 = SimpleNamespace(
+        scratch=None,
         root=tmp_path,
         resolved=SimpleNamespace(
             sample_ids=tuple(f"s{i}" for i in range(100)),

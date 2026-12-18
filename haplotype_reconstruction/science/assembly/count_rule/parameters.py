@@ -37,13 +37,10 @@ class CountRuleParameters:
         "families retain the conventional incumbent and are flagged.")})
 
 
-# Report the count-change backstop at base + per-row times the largest input founder count.
-COUNT_BACKSTOP_BASE = 50
-COUNT_BACKSTOP_PER_ROW = 10
 # Diagnostic sample ranks of a count test.
 TOP_SAMPLES = 5
 # AJ23: cost-only number of distinct path-set birth-bound caches.
 BIRTH_SETS = 4
 
 
-__all__ = ["CountRuleParameters", "COUNT_BACKSTOP_BASE", "COUNT_BACKSTOP_PER_ROW", "TOP_SAMPLES", "BIRTH_SETS"]
+__all__ = ["CountRuleParameters", "TOP_SAMPLES", "BIRTH_SETS"]

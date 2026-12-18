@@ -278,7 +278,7 @@ def test_certify_empty_blocks_exact_vs_move_bounds(block_bins, k):
             assert_allclose(sb[:, idx], sp_ref, **FLOAT_TOL)
             assert np.all(sb[:, idx] <= ref + 2.5e-10 * (1.0 + np.abs(ref)))
             if offsets[cut] == 0:
-                assert_allclose(sb[:, idx], pf.forward[:, -1], **FLOAT_TOL)
+                assert_allclose(sb[:, idx], pf.scores, **FLOAT_TOL)
         else:
             assert_allclose(sb[:, idx], ref, **FLOAT_TOL)
     if extra_cols:

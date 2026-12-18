@@ -117,7 +117,7 @@ def test_b014_build_likelihoods_grid_and_tail_equivalence():
     assert isinstance(coded, CodedLikelihoods)
     assert coded.widths[0] == 1 and coded.widths[1] == 1 and coded.widths[2] in (1, 2)
     assert coded.widths[3] == 2 and coded.widths[4] == 0
-    assert stats["nonconstant_fallback"] == []
+    assert stats["index_bytes"] == coded.widths.tolist()
 
     dense = likelihoods.likelihoods_by_sample(counts_ro, error, het, 0.04, 64)
     # Coded lookup table vs dense per-site likelihoods: rtol=1e-9 / atol=1e-10 well above float64 ULP drift.

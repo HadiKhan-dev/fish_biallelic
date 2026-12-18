@@ -16,7 +16,7 @@ Initialize if needed, then run or resume the graph.
 | `--vcf` | 1 | `—` | — | Input VCF/BCF with FORMAT/AD ([input] vcf). |
 | `--output` | 1 | `—` | — | Run directory ([run] output). |
 | `--checkpoints` | 1 | `—` | — | Checkpoint directory ([run] checkpoints). |
-| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores; default: affinity). |
+| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores). Auto respects affinity and Linux CPU quotas. |
 | `--memory-limit` | 1 | `—` | — | Capacity for measured job memory pressure, e.g. 200G (binary units) ([execution] memory_limit; auto = job cgroup capacity). |
 | `--contigs` | + | `—` | — | Contigs in order ([input] contigs); run selects a subset of a configured list, or supplies the initial list when none is configured. |
 | `--stop-after` | 1 | `—` | relatedness, discovery, painting | [run] stop_after. |
@@ -43,7 +43,7 @@ Validate inputs and initialize the run manifest.
 | `--vcf` | 1 | `—` | — | Input VCF/BCF with FORMAT/AD ([input] vcf). |
 | `--output` | 1 | `—` | — | Run directory ([run] output). |
 | `--checkpoints` | 1 | `—` | — | Checkpoint directory ([run] checkpoints). |
-| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores; default: affinity). |
+| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores). Auto respects affinity and Linux CPU quotas. |
 | `--memory-limit` | 1 | `—` | — | Capacity for measured job memory pressure, e.g. 200G (binary units) ([execution] memory_limit; auto = job cgroup capacity). |
 | `--contigs` | + | `—` | — | Contigs in order ([input] contigs); run selects a subset of a configured list, or supplies the initial list when none is configured. |
 | `--stop-after` | 1 | `—` | relatedness, discovery, painting | [run] stop_after. |
@@ -70,7 +70,7 @@ Record one contig's evidence.
 | `--vcf` | 1 | `—` | — | Input VCF/BCF with FORMAT/AD ([input] vcf). |
 | `--output` | 1 | `—` | — | Run directory ([run] output). |
 | `--checkpoints` | 1 | `—` | — | Checkpoint directory ([run] checkpoints). |
-| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores; default: affinity). |
+| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores). Auto respects affinity and Linux CPU quotas. |
 | `--memory-limit` | 1 | `—` | — | Capacity for measured job memory pressure, e.g. 200G (binary units) ([execution] memory_limit; auto = job cgroup capacity). |
 | `--contigs` | + | `—` | — | Contigs in order ([input] contigs); run selects a subset of a configured list, or supplies the initial list when none is configured. |
 | `--stop-after` | 1 | `—` | relatedness, discovery, painting | [run] stop_after. |
@@ -98,7 +98,7 @@ Gather relatedness from every contig's evidence.
 | `--vcf` | 1 | `—` | — | Input VCF/BCF with FORMAT/AD ([input] vcf). |
 | `--output` | 1 | `—` | — | Run directory ([run] output). |
 | `--checkpoints` | 1 | `—` | — | Checkpoint directory ([run] checkpoints). |
-| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores; default: affinity). |
+| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores). Auto respects affinity and Linux CPU quotas. |
 | `--memory-limit` | 1 | `—` | — | Capacity for measured job memory pressure, e.g. 200G (binary units) ([execution] memory_limit; auto = job cgroup capacity). |
 | `--contigs` | + | `—` | — | Contigs in order ([input] contigs); run selects a subset of a configured list, or supplies the initial list when none is configured. |
 | `--stop-after` | 1 | `—` | relatedness, discovery, painting | [run] stop_after. |
@@ -125,7 +125,7 @@ Assemble one contig; also paint it (and record its refit histogram) after run ca
 | `--vcf` | 1 | `—` | — | Input VCF/BCF with FORMAT/AD ([input] vcf). |
 | `--output` | 1 | `—` | — | Run directory ([run] output). |
 | `--checkpoints` | 1 | `—` | — | Checkpoint directory ([run] checkpoints). |
-| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores; default: affinity). |
+| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores). Auto respects affinity and Linux CPU quotas. |
 | `--memory-limit` | 1 | `—` | — | Capacity for measured job memory pressure, e.g. 200G (binary units) ([execution] memory_limit; auto = job cgroup capacity). |
 | `--contigs` | + | `—` | — | Contigs in order ([input] contigs); run selects a subset of a configured list, or supplies the initial list when none is configured. |
 | `--stop-after` | 1 | `—` | relatedness, discovery, painting | [run] stop_after. |
@@ -153,7 +153,7 @@ Calibrate painting across all final assemblies or run one calibration round.
 | `--vcf` | 1 | `—` | — | Input VCF/BCF with FORMAT/AD ([input] vcf). |
 | `--output` | 1 | `—` | — | Run directory ([run] output). |
 | `--checkpoints` | 1 | `—` | — | Checkpoint directory ([run] checkpoints). |
-| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores; default: affinity). |
+| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores). Auto respects affinity and Linux CPU quotas. |
 | `--memory-limit` | 1 | `—` | — | Capacity for measured job memory pressure, e.g. 200G (binary units) ([execution] memory_limit; auto = job cgroup capacity). |
 | `--contigs` | + | `—` | — | Contigs in order ([input] contigs); run selects a subset of a configured list, or supplies the initial list when none is configured. |
 | `--stop-after` | 1 | `—` | relatedness, discovery, painting | [run] stop_after. |
@@ -185,7 +185,7 @@ Run the pedigree or publish a checkpoint step of the scattered workflow.
 | `--vcf` | 1 | `—` | — | Input VCF/BCF with FORMAT/AD ([input] vcf). |
 | `--output` | 1 | `—` | — | Run directory ([run] output). |
 | `--checkpoints` | 1 | `—` | — | Checkpoint directory ([run] checkpoints). |
-| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores; default: affinity). |
+| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores). Auto respects affinity and Linux CPU quotas. |
 | `--memory-limit` | 1 | `—` | — | Capacity for measured job memory pressure, e.g. 200G (binary units) ([execution] memory_limit; auto = job cgroup capacity). |
 | `--contigs` | + | `—` | — | Contigs in order ([input] contigs); run selects a subset of a configured list, or supplies the initial list when none is configured. |
 | `--stop-after` | 1 | `—` | relatedness, discovery, painting | [run] stop_after. |
@@ -214,7 +214,7 @@ Phase, map and export one contig.
 | `--vcf` | 1 | `—` | — | Input VCF/BCF with FORMAT/AD ([input] vcf). |
 | `--output` | 1 | `—` | — | Run directory ([run] output). |
 | `--checkpoints` | 1 | `—` | — | Checkpoint directory ([run] checkpoints). |
-| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores; default: affinity). |
+| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores). Auto respects affinity and Linux CPU quotas. |
 | `--memory-limit` | 1 | `—` | — | Capacity for measured job memory pressure, e.g. 200G (binary units) ([execution] memory_limit; auto = job cgroup capacity). |
 | `--contigs` | + | `—` | — | Contigs in order ([input] contigs); run selects a subset of a configured list, or supplies the initial list when none is configured. |
 | `--stop-after` | 1 | `—` | relatedness, discovery, painting | [run] stop_after. |
@@ -242,7 +242,7 @@ Publish tables from available records.
 | `--vcf` | 1 | `—` | — | Input VCF/BCF with FORMAT/AD ([input] vcf). |
 | `--output` | 1 | `—` | — | Run directory ([run] output). |
 | `--checkpoints` | 1 | `—` | — | Checkpoint directory ([run] checkpoints). |
-| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores; default: affinity). |
+| `--cores` | 1 | `—` | — | CPU ceiling ([execution] cores). Auto respects affinity and Linux CPU quotas. |
 | `--memory-limit` | 1 | `—` | — | Capacity for measured job memory pressure, e.g. 200G (binary units) ([execution] memory_limit; auto = job cgroup capacity). |
 | `--contigs` | + | `—` | — | Contigs in order ([input] contigs); run selects a subset of a configured list, or supplies the initial list when none is configured. |
 | `--stop-after` | 1 | `—` | relatedness, discovery, painting | [run] stop_after. |
@@ -268,6 +268,19 @@ Run records and checkpoint progress (no payload decoding).
 | `--checkpoints` | 1 | `—` | — |  |
 | `--contigs` | + | `—` | — |  |
 | `--json` | 0 | `False` | — | Print the report as JSON. |
+
+## copy
+
+Copy a run up to a chosen stage into a new run folder; the original is only read.
+
+| Argument | Arity | Default | Choices | Help |
+|---|---|---|---|---|
+| `-h, --help` | 0 | `—` | — | show this help message and exit |
+| `RUN_DIRECTORY` | 1 | `—` | — |  |
+| `DESTINATION` | 1 | `—` | — | New or empty run directory. |
+| `--through` | 1 | `'recombination'` | init, evidence, relatedness, discovery, selection, assembly, painting, refit, pedigree, phase, recombination | Last stage to keep (default: every recorded stage). |
+| `--contigs` | + | `—` | — | Keep the results of these contigs only, with the records of other contigs that they were computed from. |
+| `--cores` | 1 | `—` | — |  |
 
 ## recombination
 

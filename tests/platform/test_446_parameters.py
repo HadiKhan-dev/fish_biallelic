@@ -71,7 +71,7 @@ EXPECTED_COUNTS: dict[str, tuple[int, int, int, int, int]] = {
     "science.phase.parameters": (1, 19, 19, 19, 0),
     "science.recombination.parameters": (2, 6, 6, 6, 0),
     "science.refit.parameters": (1, 2, 2, 2, 2),
-    "science.relatedness.parameters": (2, 53, 53, 0, 0),
+    "science.relatedness.parameters": (2, 52, 52, 0, 0),
     "science.selection.parameters": (6, 28, 28, 28, 0),
     "science.shared.parameters": (0, 0, 0, 0, 0),
 }
@@ -253,7 +253,7 @@ def test_all_19_science_parameter_modules_metadata_types_and_roundtrips():
         assert (got_f, got_prov, got_units, got_role) == (want_f, want_prov, want_units, want_role), short_name
         total_fields += got_f
 
-    assert (total_dc, total_fields) == (37, 364)
+    assert (total_dc, total_fields) == (37, 363)
     # Preserve W1-STORE-PED schema bump and exact int type.
     assert budget_parameters.MODEL_SCHEMA_VERSION == 3
     assert type(budget_parameters.MODEL_SCHEMA_VERSION) is int

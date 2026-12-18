@@ -310,7 +310,7 @@ def survivor_laws(survival: float, nmax: int) -> np.ndarray:
 def deep_depth(minor: int, deep_tail: float) -> int:
     """The smallest covering depth N at which, under a 50:50 split, either homologue holding <= minor reads has
     probability below ``deep_tail``: from there on the split class is 'balanced' with certainty to that precision (at
-    1e-12: minor 0, 1, 2 give 42, 47, 52). Fixed, so neither tables nor per-site work grow with sequencing depth."""
+    1e-12: minor 0, 1, 2 give 41, 47, 52). Fixed, so neither tables nor per-site work grow with sequencing depth."""
     if deep_tail <= 0.0:
         raise ValueError(f"deep_tail must be strictly positive, got {deep_tail}")
     n = 1

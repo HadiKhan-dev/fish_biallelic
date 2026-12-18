@@ -131,7 +131,8 @@ How a copy comes to be unexplained is a separate process in each of three forms 
   discovery's contig estimate and refines it per component by MAP-EM ([pr08](painting.md#pr08)), resetting onto
   BACKGROUND with probability w and onto each founder class with (1 - w) / C, and emitting from one site vector, the
   sample mean of the leave-one-out cohort ALT frequency, each BACKGROUND track independently ([pr05](painting.md#pr05));
-  the pedigree's source chains and the family phase read the same label process. In
+  the family phase reads the same label process (the pedigree reads the released classes of its reference decode
+  and prices a change of class with the working map's recombination fraction, not with this process). In
   discovery's fit and the pilot decode a state pays the copy's prior odds against one of the K rows,
   $\log[(1-w)/(Kw)]$, for each unknown copy it holds at the first bin and for each one it adds at a change (a path
   penalty derived from $w$, not the exact per-copy process: [di04](discovery.md#di04));

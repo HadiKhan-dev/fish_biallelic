@@ -73,8 +73,9 @@ from haplotype_reconstruction.science.assembly.refinement.window import (
 )
 from haplotype_reconstruction.science.assembly.refinement.work_limit import WindowWorkLimit
 from haplotype_reconstruction.science.assembly.refinement.workspace import sample_ranges, sample_threads
+from haplotype_reconstruction.store.mapped import scratch_arrays
 
-from .storage import Windows, temporary_arrays
+from .storage import Windows
 
 SCHEMA = 5
 # The reason of an equal-F family of one fixed-K fit (count._terminal_family); such a family describes the panel
@@ -672,6 +673,7 @@ def exchange_component(
     team: Any,
     *,
     max_passes: int | None = None,
+    scratch: str | None = None,
 ) -> tuple[FounderComponent, list[tuple], tuple[ReleaseFamily, ...], dict[str, Any]]:
     """One component's exchange step: (component, exchange rows, the component's release families, report).
 
@@ -720,7 +722,7 @@ def exchange_component(
     try:
         return _run_exchange_component(
             number, component, rows, founders, panels, latent, evidence, kept, offsets, hazards,
-            context, settings, families, retained, build, team, report, floor, max_passes,
+            context, settings, families, retained, build, team, report, floor, max_passes, scratch,
         )
     finally:
         build.close()
@@ -746,6 +748,7 @@ def _run_exchange_component(
     report: dict[str, Any],
     floor: float,
     max_passes: int | None,
+    scratch: str | None,
 ) -> tuple[FounderComponent, list[tuple], tuple[ReleaseFamily, ...], dict[str, Any]]:
     active_families = families
     entries: list[tuple] = []
@@ -764,7 +767,7 @@ def _run_exchange_component(
             entries.extend(added)
             rows, panels, latent, added, site_outcome = site_exchange_pass(
                 rows, panels, latent, evidence, kept, hazards, eligible,
-                build, team, reset_rate=config.reset_rate, scratch=temporary_arrays(),
+                build, team, reset_rate=config.reset_rate, scratch=scratch_arrays(scratch),
             )
             for round_ in site_outcome["rounds"]:
                 for trial in round_["pricing_disagreements"]:
@@ -1099,13 +1102,16 @@ def exchange_components(
     settings: RefinementSettings,
     families: Sequence[ReleaseFamily],
     team: Any,
+    *,
+    scratch: str | None = None,
 ) -> tuple[tuple[FounderComponent, ...], dict[str, Any], tuple[ReleaseFamily, ...]]:
     """The final components after the exchange step, the product's exchange record and its release families.
 
     components: the refined components of the last level; prepared: the completion's prepared panels (never
     changed; the record rebuilds the product's panels from them, apply_exchange); scoring: float32 (S, L, 3) the
     contig's centred scoring view; contexts: each component's L1 context; settings: the level's refinement
-    settings; families: the level's release families; team: the task's thread team.
+    settings; families: the level's release families; team: the task's thread team; scratch: the run's scratch base
+    for oversized arrays (None: the temporary directory).
     """
     if not components:
         return (), empty_exchange(0), tuple(families)
@@ -1143,7 +1149,8 @@ def exchange_components(
             own = [slots[fi][0] for fi in held]
             team.sample_work = int(sum(panel.sites for panel in panels)) * int(component.founders) ** 2
             changed, added, own_after, report = exchange_component(
-                number, component, panels, component_evidence(scoring, panels), contexts[number], settings, own, team
+                number, component, panels, component_evidence(scoring, panels), contexts[number], settings, own, team,
+                scratch=scratch,
             )
             if report["commitments"]:
                 if held:
@@ -1172,7 +1179,8 @@ def exchange_components(
             own = [node.family for node in own_nodes]
             team.sample_work = int(sum(panel.sites for panel in panels)) * int(component.founders) ** 2
             changed, added, own_after, report = exchange_component(
-                number, component, panels, component_evidence(scoring, panels), contexts[number], settings, own, team
+                number, component, panels, component_evidence(scoring, panels), contexts[number], settings, own, team,
+                scratch=scratch,
             )
             if report["commitments"]:
                 index.replace(own_nodes, own_after)

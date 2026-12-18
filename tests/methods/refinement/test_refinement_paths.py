@@ -181,6 +181,36 @@ def test_beam_escape_maps_the_improving_focal_back_to_current_labels_and_checks_
 
 
 @pytest.mark.method_unit("rs16")
+@pytest.mark.parametrize("step", [1, 3])
+@pytest.mark.parametrize("reuse", [False, True])
+def test_context_free_long_repair_guards_only_the_acceptance_pass(monkeypatch, step, reuse):
+    from haplotype_reconstruction.science.assembly.refinement import fit
+
+    fixture = known_paths([[0] * 7, [1, 0, 0, 0, 0, 0, 1]], blocks=7)
+    engine = B.engine(B.workspace(fixture, message_step=step), polish=True)
+    budget = B.team()
+    rows = fixture.component.rows.astype(np.int64)
+    start = engine.per_sample(rows, budget).sum()
+    plain = engine._full_messages(rows, False, budget)
+    passes = []
+    accept = fit.accept_pass
+
+    def observe(orientation, panel, bwd, bcnt, bscale, props, win, guarded, team, **kwargs):
+        passes.append((guarded, bcnt is not None, kwargs["start_fcnt"] is not None))
+        return accept(orientation, panel, bwd, bcnt, bscale, props, win, guarded, team, **kwargs)
+
+    monkeypatch.setattr(fit, "accept_pass", observe)
+    result, _, _, _ = engine.long_repair(
+        rows, start, budget, False, canonical_messages=(lambda: plain) if reuse else None
+    )
+    assert passes == [(True, True, True)]
+    assert_array_equal(result, [[0] * 7, [1] * 7])
+    assert not engine.guarded and plain[0].counts is None and plain[1].counts is None
+    engine.beam_escape(rows, start, budget, False, canonical_messages=lambda: plain)
+    assert passes[1:] == [(False, False, False)]
+
+
+@pytest.mark.method_unit("rs16")
 def test_long_repair_enumerates_private_corrections_and_selects_the_exact_gain_winner():
     # Use a 5-block changed span (> long_correction=4) so symmetric private-correction windows
     # strictly subdivide [c0, c1) without leaking past the changed span boundary.

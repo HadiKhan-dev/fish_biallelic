@@ -36,7 +36,11 @@ def _load_vcf_settings(tmp_path, *, extra: str = ""):
     return load_settings(path)
 
 
-def test_resolve_cores_handles_auto_bounds_and_invalid_values(tmp_path):
+def test_resolve_cores_handles_auto_bounds_and_invalid_values(tmp_path, monkeypatch):
+    from haplotype_reconstruction.engine import runtime
+
+    # With no readable /proc files, auto still uses the real affinity.
+    monkeypatch.setattr(runtime, "Path", lambda path: tmp_path / str(path).lstrip("/"))
     avail = affinity_cpus()
     settings = _load_vcf_settings(tmp_path)
     assert resolve_cores(replace(settings, execution=replace(settings.execution, cores="auto"))) == avail
@@ -49,6 +53,59 @@ def test_resolve_cores_handles_auto_bounds_and_invalid_values(tmp_path):
     for bad in (0, -2, True, False):
         with pytest.raises(SettingsError, match="cores"):
             resolve_cores(replace(settings, execution=replace(settings.execution, cores=bad)))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "membership,mount,files,expected",
+    [
+        # A container can have broad affinity but only a fractional CPU of bandwidth.
+        ("0::/", "0 1 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
+         {"cpu.max": "25000 100000"}, 1),
+        # The quota of an ancestor applies to an unlimited leaf, including subtree mounts.
+        ("0::/outer/job/step", "0 1 0:1 /outer /sys/fs/cgroup rw - cgroup2 cgroup rw",
+         {"job/step/cpu.max": "max 100000", "job/cpu.max": "250000 100000", "cpu.max": "60000 10000"}, 3),
+        # Compare ratios across periods. A smaller numerator need not be the tighter limit.
+        ("0::/job", "0 1 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
+         {"job/cpu.max": "40000 10000", "cpu.max": "200000 100000"}, 2),
+        # Legacy controllers can share a hierarchy. Ignore the memory-only group.
+        ("7:memory:/other\n4:cpu,cpuacct:/job/task",
+         "0 1 0:1 / /sys/fs/cgroup/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct",
+         {"cpu,cpuacct/job/task/cpu.cfs_quota_us": "-1", "cpu,cpuacct/job/task/cpu.cfs_period_us": "100000",
+          "cpu,cpuacct/job/cpu.cfs_quota_us": "400000", "cpu,cpuacct/job/cpu.cfs_period_us": "100000"}, 4),
+        # No mount metadata, but the conventional visible cgroup v2 hierarchy is readable.
+        ("0::/job", None, {"job/cpu.max": "100000 100000"}, 1),
+        # Invalid or absent quotas cannot restrict affinity. Nor can a wider quota enlarge it.
+        ("0::/job", None, {"job/cpu.max": "x", "cpu.max": "1000 0"}, 8),
+        ("0::/job", None, {"job/cpu.max": "1200000 100000"}, 8),
+    ],
+)
+def test_auto_cores_observe_cpu_bandwidth_without_changing_explicit_requests(
+    tmp_path, monkeypatch, membership, mount, files, expected,
+):
+    from haplotype_reconstruction.engine import runtime
+
+    settings = _load_vcf_settings(tmp_path)
+    # Exercise the real file readers against a temporary procfs and controller hierarchy.
+    root = tmp_path / "host"
+    group = root / "proc/self/cgroup"
+    group.parent.mkdir(parents=True)
+    group.write_text(membership)
+    if mount is not None:
+        group.with_name("mountinfo").write_text(mount)
+    for name, contents in files.items():
+        path = root / "sys/fs/cgroup" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents)
+
+    def local(path):
+        return root / str(path).lstrip("/")
+
+    monkeypatch.setattr(runtime, "Path", local)
+    monkeypatch.setattr(runtime, "affinity_cpus", lambda: 8)
+    assert resolve_cores(replace(settings, execution=replace(settings.execution, cores="auto"))) == expected
+    assert resolve_cores(replace(settings, execution=replace(settings.execution, cores=8))) == 8
+    with pytest.raises(ResourceError, match="affinity"):
+        resolve_cores(replace(settings, execution=replace(settings.execution, cores=9)))
 
 
 def test_run_paths_and_memory_limit_do_not_create_directories(tmp_path):

@@ -9,8 +9,8 @@ from its own reads and conditioned on, not scored as thousands of independent si
 Fit, from the genotype likelihoods alone (no sample name, order or label):
 
 1. shares and frequencies: an EM over each sample's genome-wide state shares z and the sites' source frequencies on
-   a subsample of family sites, from seeded starts (best likelihood kept), then every family site's frequencies at
-   the fitted shares;
+   a subsample of family sites, from deterministic spectral starts (best likelihood kept; no setting seeds them),
+   then every family site's frequencies at the fitted shares;
 2. local ancestry: per sample and contig, a three-state chain along the working map (stay with probability
    exp(-rate x Morgans), else redraw from z), emissions the state laws at the site's source frequencies; each
    site's state probabilities are taken from the sample's other sites (leave-site-out).
@@ -797,10 +797,9 @@ def _site_frequencies_kernel(g, observed, z, start, use_dosage_init, iterations,
         out[1, m] = b
 
 
-def _site_frequencies(g, observed, z, start, iterations, clip, chunk=0):
+def _site_frequencies(g, observed, z, start, iterations, clip):
     """float64 [2, M]: EM of every site's source frequencies at fixed sample shares z, from ``start`` [2, M]
     (or each site's own z-weighted expected ALT dosage when ``start`` is None)."""
-    del chunk
     n_sites = g.shape[1]
     out = np.empty((2, n_sites), dtype=np.float64)
     if n_sites == 0:
@@ -1725,9 +1724,7 @@ def fit_sources(terms, parameters: FamilyParameters) -> SourceModel:
     del g, observed
     # Initialize every site from its own z-weighted expected ALT dosage (per-site REF/ALT-swap and mirror invariant).
     frequencies = [
-        _site_frequencies(
-            t.scaled, t.observed, z, None, parameters.source_site_iterations, clip, int(parameters.source_chunk)
-        )
+        _site_frequencies(t.scaled, t.observed, z, None, parameters.source_site_iterations, clip)
         for t in terms
     ]
     return SourceModel(

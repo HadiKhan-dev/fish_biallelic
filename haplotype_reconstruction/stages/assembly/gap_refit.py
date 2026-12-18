@@ -39,9 +39,9 @@ from haplotype_reconstruction.science.assembly.release import COUNT_UNVERIFIED, 
 from haplotype_reconstruction.science.shared.misfit import cohort_law
 from haplotype_reconstruction.science.shared.observation import background_likelihoods, mix_likelihoods
 from haplotype_reconstruction.science.shared.parameters import COPYING_RATE
+from haplotype_reconstruction.store.mapped import scratch_arrays
 
 from .exchange import _append_panel_rows, apply_exchange, empty_exchange, encode_exchange, exchange_rows
-from .storage import temporary_arrays
 
 __all__ = [
     "GapRefitSource",
@@ -645,6 +645,7 @@ def gap_refit_components(
     parameters: GapRefitParameters = GapRefitParameters(),
     reverse: bool = False,
     team: Any = None,
+    scratch: str | None = None,
 ) -> tuple[tuple[FounderComponent, ...], dict[str, Any], tuple[ReleaseFamily, ...]]:
     """Run cavity-zipper gap refit on final assembly components after diplotype/site/tail exchange.
 
@@ -844,7 +845,7 @@ def gap_refit_components(
                 site_morgans=site_morgans,
                 owns_gl=True,
                 owns_cohort=True,
-                scratch=temporary_arrays(),
+                scratch=scratch_arrays(scratch),
             )
         del gl, obs, law
 

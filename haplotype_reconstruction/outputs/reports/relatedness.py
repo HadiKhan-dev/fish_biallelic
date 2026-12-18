@@ -1,7 +1,9 @@
 """OUTPUT/relatedness/: the relatedness stage's families and half-sib links.
 
-families.csv: one row per sample (its family, the share of chromosomes on which that family is its best placement,
-the family's two parent slots: a sequenced sample or empty for a latent slot, with the slot's support).
+families.csv: one row per sample (its family, the Morgan-weighted share of the support units on which that family is
+its best placement, the family's two parent slots: a sequenced sample or empty for a latent slot, with the slot's
+support). A support unit is about one Morgan of the working map of the family sites, pooled over the contigs in
+configured order, so a unit can cross a chromosome boundary and the share is not a count of chromosomes.
 A slot sample's genotypes serve the model as a parent's would; it may be a parent, child (the two directions tie
 for a one-member family), sib or another close relative. Parent calls, direction and their support belong to the
 pedigree stage.
@@ -166,11 +168,17 @@ FAMILY_COLUMNS = (
 
     Sample: sample identifier (text).
     Family: canonical dense family rank, ordered by smallest member (1).
-    FamilySupport: fraction of chromosomes supporting this sample-family assignment (1).
+    FamilySupport: share of the support units on which this family is the sample's best placement, each unit weighted
+        by its working-map length. A unit is about one Morgan of the family sites' working map pooled over the
+        contigs in configured order, so it can cross a chromosome boundary; the share is not a count of chromosomes
+        (1).
     ParentSlot1: first slot sample whose genotypes serve the family model as a parent's would; may be a parent, child, sib or another close relative; empty for a latent slot (text).
-    ParentSlot1Support: fraction of nonempty support units on which the first slot sample beats its latent replacement; parent calls, direction and their support belong to the pedigree stage (1).
+    ParentSlot1Support: share of the support units, weighted by their working-map length, on which the first slot
+        sample beats its latent replacement; parent calls, direction and their support belong to the pedigree stage
+        (1).
     ParentSlot2: second slot sample whose genotypes serve the family model as a parent's would; may be a parent, child, sib or another close relative; empty for a latent slot (text).
-    ParentSlot2Support: fraction of nonempty support units on which the second slot sample beats its latent replacement; the two directions tie for a one-member family (1).
+    ParentSlot2Support: share of the support units, weighted by their working-map length, on which the second slot
+        sample beats its latent replacement; the two directions tie for a one-member family (1).
 """
 
 HALF_SIB_COLUMNS = ("FamilyA", "FamilyB", "Gain")

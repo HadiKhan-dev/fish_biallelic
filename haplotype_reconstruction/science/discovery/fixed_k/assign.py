@@ -238,6 +238,10 @@ def _fill_emissions_sample(
 
 
 _ASSIGN_TILE = 32
+# The tiled pass keeps its per-bin state emissions (bins x states x _ASSIGN_TILE doubles per worker) for the samples
+# that fail the non-switching certificate while they fit this many bytes; larger blocks rebuild them per sample.
+# Execution grain only: both routes give the same emissions up to the order of three additions.
+_ASSIGN_KEEP_BYTES = 4 << 20
 
 _BlockData = namedtuple(
     "_BlockData",
@@ -250,7 +254,7 @@ _BlockData = namedtuple(
 )
 _PanelData = namedtuple("_PanelData", ["row_slots_t", "pair_slots_t", "haplotypes"])
 _UniqueSlots = namedtuple("_UniqueSlots", ["u_offsets", "u_slots", "local_id"])
-_TileScratch = namedtuple("_TileScratch", ["u_buf", "t_f_d1", "t_em_b", "t_const_tot", "t_m_all"])
+_TileScratch = namedtuple("_TileScratch", ["u_buf", "t_f_d1", "t_em_b", "t_const_tot", "t_m_all", "t_em_keep"])
 _SampleScratch = namedtuple(
     "_SampleScratch",
     [
@@ -283,7 +287,7 @@ _OVERLOADS = overload_table(
     ),
     PANEL=_nt(_PanelData, "i32[2]*2, i64[2]"),
     UNIQUE=_nt(_UniqueSlots, "i32[1]*2, i16[2]"),
-    TILE_WS=_nt(_TileScratch, "f64[2]*4, f64[1]"),
+    TILE_WS=_nt(_TileScratch, "f64[2]*4, f64[1], f64[3]"),
     SCRATCH=_nt(_SampleScratch, "f64[1], i64[1], f64[2], f64[1]*3, f64[2]*2, f64[1]*5, i32[1]*2"),
     SEG_TMP=_nt(_SegScratch, "i32[1]*2, i16[1]*2, i8[1], i32[1]"),
     SUMMARY=_nt(_SummaryOut, "i64[2], f64[1], i64[1], f64[1], u8[2]"),
@@ -358,6 +362,10 @@ def _alloc_worker_scratch(n_states, b_alloc, k_alloc, max_u):
         np.empty((n_states, _ASSIGN_TILE), dtype=np.float64),
         np.empty((n_states, _ASSIGN_TILE), dtype=np.float64),
         np.empty(_ASSIGN_TILE, dtype=np.float64),
+        np.empty(
+            (b_alloc if 8 * b_alloc * n_states * _ASSIGN_TILE <= _ASSIGN_KEEP_BYTES else 0, n_states, _ASSIGN_TILE),
+            dtype=np.float64,
+        ),
     )
     scratch = _SampleScratch(
         np.empty(k_alloc, dtype=np.float64),
@@ -404,10 +412,12 @@ def _alloc_rle_out(seg_offsets, cap_segs, cap_ties):
 
 
 @kernel(overloads=_OVERLOADS["_assign_sample_rle"], cache=True, nogil=True)
-def _assign_sample_rle(s, block, panel, scratch, seg_tmp, summary):
-    """Evaluate one sample's switch-aware max-marginal Viterbi and compact RLE segments.
+def _assign_sample_switching(s, block, panel, scratch, seg_tmp, summary):
+    """The switch-aware part of one sample's A step, on the emissions already in ``scratch.em``: max-marginal
+    Viterbi, tie band and compact RLE segments. ``_assign_sample_rle`` reaches it after its own emission fill and
+    failed certificate; the tiled pass of ``_assign_range_core`` reaches it with the emissions it kept.
 
-    Returns ``(n_segs, cert_hit, active_inc, has_multi_seg_ties, thr)``.
+    Returns ``(n_segs, 0, 1, has_multi_seg_ties, thr)``.
     """
     k = block.k
     first = block.first
@@ -415,77 +425,9 @@ def _assign_sample_rle(s, block, panel, scratch, seg_tmp, summary):
     n_bins = block.c0b.shape[1]
     n_pairs = len(first)
     n_states = n_pairs + k + 1
-    st_uu = n_pairs + k
     out_bstart, out_bstop, out_a, out_b, out_cat, out_n_ties = seg_tmp
-
-    if block.uninformative[s] or n_bins == 0:
-        _write_uninformative(s, k, st_uu, summary)
-        if n_bins > 0:
-            out_bstart[0] = 0
-            out_bstop[0] = n_bins
-            out_a[0] = np.int16(k)
-            out_b[0] = np.int16(k)
-            out_cat[0] = np.int8(2)
-            out_n_ties[0] = 1
-            return 1, 0, 0, False, 0.0
-        return 0, 0, 0, False, 0.0
-
     em = scratch.em
-    _fill_emissions_sample(
-        s, block.em_mode, block.log_probs, block.unknown_cost_by_sample,
-        block.c0b, block.kw_cb, block.ww_b, block.d_tab, block.w_tab, block.k_tab,
-        panel.row_slots_t, panel.pair_slots_t,
-        block.bin_starts, block.bin_stops, block.bin_cstart, block.bin_cstop,
-        panel.haplotypes, first, second, k, scratch.f_d1, scratch.h_col, em,
-    )
-
-    # Constant-path scores and per-bin emission maxima in one L1-contiguous (b, st) sweep.
-    const_tot = scratch.const_tot
-    for st in range(n_states):
-        const_tot[st] = 0.0
-    m_all = 0.0
-    for b in range(n_bins):
-        em_b = em[b]
-        mb = em_b[0]
-        const_tot[0] += mb
-        for st in range(1, n_states):
-            v = em_b[st]
-            const_tot[st] += v
-            if v > mb:
-                mb = v
-        m_all += mb
-
-    add_pen = block.unknown_entry if block.unknown_entry >= 0.0 else 0.0
-    drop_pen = -block.unknown_entry if block.unknown_entry < 0.0 else 0.0
-    v_const = -np.inf
-    for st in range(n_states):
-        tot = const_tot[st]
-        if st < n_pairs:
-            tot -= 2.0 * drop_pen
-        elif st < st_uu:
-            tot -= add_pen + drop_pen
-        else:
-            tot -= 2.0 * add_pen
-        const_tot[st] = tot
-        if tot > v_const:
-            v_const = tot
-
     tie = block.tie
-    if _is_const_certified(n_bins, block.min_pen, v_const, m_all, tie):
-        state_cost = scratch.state_cost
-        for st in range(n_states):
-            state_cost[st] = -const_tot[st]
-        thr = -v_const + tie
-        a0, a1, cat, tied, _, _ = _write_certified_summary(
-            s, n_pairs, k, thr, v_const, state_cost, first, second, summary
-        )
-        out_bstart[0] = 0
-        out_bstop[0] = n_bins
-        out_a[0] = np.int16(a0)
-        out_b[0] = np.int16(a1)
-        out_cat[0] = np.int8(cat)
-        out_n_ties[0] = tied
-        return 1, 1, 1, False, thr
 
     alpha = scratch.alpha
     beta = scratch.beta
@@ -631,6 +573,93 @@ def _assign_sample_rle(s, block, panel, scratch, seg_tmp, summary):
     return n_segs, 0, 1, (n_segs > 1) and any_tied, thr
 
 
+@kernel(overloads=_OVERLOADS["_assign_sample_rle"], cache=True, nogil=True)
+def _assign_sample_rle(s, block, panel, scratch, seg_tmp, summary):
+    """Evaluate one sample's switch-aware max-marginal Viterbi and compact RLE segments.
+
+    Returns ``(n_segs, cert_hit, active_inc, has_multi_seg_ties, thr)``.
+    """
+    k = block.k
+    first = block.first
+    second = block.second
+    n_bins = block.c0b.shape[1]
+    n_pairs = len(first)
+    n_states = n_pairs + k + 1
+    st_uu = n_pairs + k
+    out_bstart, out_bstop, out_a, out_b, out_cat, out_n_ties = seg_tmp
+
+    if block.uninformative[s] or n_bins == 0:
+        _write_uninformative(s, k, st_uu, summary)
+        if n_bins > 0:
+            out_bstart[0] = 0
+            out_bstop[0] = n_bins
+            out_a[0] = np.int16(k)
+            out_b[0] = np.int16(k)
+            out_cat[0] = np.int8(2)
+            out_n_ties[0] = 1
+            return 1, 0, 0, False, 0.0
+        return 0, 0, 0, False, 0.0
+
+    em = scratch.em
+    _fill_emissions_sample(
+        s, block.em_mode, block.log_probs, block.unknown_cost_by_sample,
+        block.c0b, block.kw_cb, block.ww_b, block.d_tab, block.w_tab, block.k_tab,
+        panel.row_slots_t, panel.pair_slots_t,
+        block.bin_starts, block.bin_stops, block.bin_cstart, block.bin_cstop,
+        panel.haplotypes, first, second, k, scratch.f_d1, scratch.h_col, em,
+    )
+
+    # Constant-path scores and per-bin emission maxima in one L1-contiguous (b, st) sweep.
+    const_tot = scratch.const_tot
+    for st in range(n_states):
+        const_tot[st] = 0.0
+    m_all = 0.0
+    for b in range(n_bins):
+        em_b = em[b]
+        mb = em_b[0]
+        const_tot[0] += mb
+        for st in range(1, n_states):
+            v = em_b[st]
+            const_tot[st] += v
+            if v > mb:
+                mb = v
+        m_all += mb
+
+    add_pen = block.unknown_entry if block.unknown_entry >= 0.0 else 0.0
+    drop_pen = -block.unknown_entry if block.unknown_entry < 0.0 else 0.0
+    v_const = -np.inf
+    for st in range(n_states):
+        tot = const_tot[st]
+        if st < n_pairs:
+            tot -= 2.0 * drop_pen
+        elif st < st_uu:
+            tot -= add_pen + drop_pen
+        else:
+            tot -= 2.0 * add_pen
+        const_tot[st] = tot
+        if tot > v_const:
+            v_const = tot
+
+    tie = block.tie
+    if _is_const_certified(n_bins, block.min_pen, v_const, m_all, tie):
+        state_cost = scratch.state_cost
+        for st in range(n_states):
+            state_cost[st] = -const_tot[st]
+        thr = -v_const + tie
+        a0, a1, cat, tied, _, _ = _write_certified_summary(
+            s, n_pairs, k, thr, v_const, state_cost, first, second, summary
+        )
+        out_bstart[0] = 0
+        out_bstop[0] = n_bins
+        out_a[0] = np.int16(a0)
+        out_b[0] = np.int16(a1)
+        out_cat[0] = np.int8(cat)
+        out_n_ties[0] = tied
+        return 1, 1, 1, False, thr
+
+    return _assign_sample_switching(s, block, panel, scratch, seg_tmp, summary)
+
+
 @kernel(overloads="i32[2], i32[1], i32[1], i16[2], i32[1], i32[1], i64", cache=True, nogil=True)
 def _fill_chunk_unique_slots(pair_slots_t, u_offsets, u_slots, local_id, slot_to_local, stamp, base_stamp):
     """Compress non-zero pair_slots_t[c, :] per chunk into unique slot list + pair->local map (-1 for sl==0)."""
@@ -679,7 +708,8 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
     uninformative = block.uninformative
     row_slots_t = panel.row_slots_t
     u_offsets, u_slots, local_id = unique
-    u_buf, t_f_d1, t_em_b, t_const_tot, t_m_all = tile_ws
+    u_buf, t_f_d1, t_em_b, t_const_tot, t_m_all, t_em_keep = tile_ws
+    sem = scratch.em
     sstate_cost = scratch.state_cost
     salpha = scratch.alpha
     sbeta = scratch.beta
@@ -697,6 +727,7 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
     add_pen = block.unknown_entry if block.unknown_entry >= 0.0 else 0.0
     drop_pen = -block.unknown_entry if block.unknown_entry < 0.0 else 0.0
     use_tiled = (em_mode >= 2) and (n_bins > 0) and (k > 0)
+    keep_em = use_tiled and t_em_keep.shape[0] >= n_bins
 
     if len(tie_offsets) > 0:
         tie_offsets[0] = 0
@@ -715,13 +746,14 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
             for u in range(s_len):
                 t_m_all[u] = 0.0
             for b in range(n_bins):
+                em_t = t_em_keep[b] if keep_em else t_em_b
                 cs = bin_cstart[b]
                 ce = bin_cstop[b]
                 for row in range(k):
                     st_ku = n_pairs + row
                     for u in range(s_len):
                         t_f_d1[row, u] = 0.0
-                        t_em_b[st_ku, u] = kw_cb[s0 + u, b]
+                        em_t[st_ku, u] = kw_cb[s0 + u, b]
                     for c in range(cs, ce):
                         sl = row_slots_t[c, row]
                         if sl != 0:
@@ -730,12 +762,12 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
                             for u in range(s_len):
                                 s = s0 + u
                                 t_f_d1[row, u] += d_row[s]
-                                t_em_b[st_ku, u] += k_row[s]
+                                em_t[st_ku, u] += k_row[s]
                 for p in range(n_pairs):
                     fi = first[p]
                     fj = second[p]
                     for u in range(s_len):
-                        t_em_b[p, u] = c0b[s0 + u, b] + (t_f_d1[fi, u] + t_f_d1[fj, u])
+                        em_t[p, u] = c0b[s0 + u, b] + (t_f_d1[fi, u] + t_f_d1[fj, u])
                 for c in range(cs, ce):
                     uo0 = u_offsets[c]
                     uo1 = u_offsets[c + 1]
@@ -748,14 +780,14 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
                         li = lid[p]
                         if li >= 0:
                             for u in range(s_len):
-                                t_em_b[p, u] += u_buf[li, u]
+                                em_t[p, u] += u_buf[li, u]
                 for u in range(s_len):
-                    t_em_b[st_uu, u] = ww_b[s0 + u, b]
+                    em_t[st_uu, u] = ww_b[s0 + u, b]
                 for u in range(s_len):
-                    mb = t_em_b[0, u]
+                    mb = em_t[0, u]
                     t_const_tot[0, u] += mb
                     for st in range(1, n_states):
-                        v = t_em_b[st, u]
+                        v = em_t[st, u]
                         t_const_tot[st, u] += v
                         if v > mb:
                             mb = v
@@ -821,9 +853,20 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
                     seg_cnt += 1
                     continue
 
-            n_segs, ch, act, _multi_tied, thr = _assign_sample_rle(
-                np.int64(s), block, panel, scratch, seg_tmp, summary
-            )
+            if keep_em:
+                # Not certified: its emissions are column u of the tile's kept bins; go straight to the switching part.
+                for b in range(n_bins):
+                    em_t = t_em_keep[b]
+                    sem_b = sem[b]
+                    for st in range(n_states):
+                        sem_b[st] = em_t[st, u]
+                n_segs, ch, act, _multi_tied, thr = _assign_sample_switching(
+                    np.int64(s), block, panel, scratch, seg_tmp, summary
+                )
+            else:
+                n_segs, ch, act, _multi_tied, thr = _assign_sample_rle(
+                    np.int64(s), block, panel, scratch, seg_tmp, summary
+                )
             cert_hits += ch
             active_cnt += act
             for idx in range(n_segs):

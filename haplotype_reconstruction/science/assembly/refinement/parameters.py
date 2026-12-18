@@ -139,7 +139,10 @@ class RefinementParameters:
     alternative_branches: complete same-level count continuations, including the
         ordinary path and incoming panels. The shared 16-leaf budget retains a whole
         unresolved class when its full expansion would exceed the budget. Branches
-        reuse labelled fixed-K fits on identical inputs and run sequentially.
+        reuse labelled fixed-K fits on identical inputs. Independent count histories
+        run concurrently when two or more exist, with their results taken in input
+        order; a component whose work account stops under that schedule is run again
+        sequentially (count._concurrently).
     genotype_error: robust emission's uniform-genotype mixture probability (0.01):
         max(log(0.99 P + 0.01/3), -2). Recorded, not varied.
     reset_rate: ancestry-reset opportunities per Morgan per homologue (the run's copying rate, 2.0); an
@@ -172,7 +175,9 @@ class RefinementParameters:
     window_work_coefficient: int = field(default=DEFAULT_WINDOW_WORK_COEFFICIENT, metadata={"provenance": (
         "Dimensionless work coefficient; next power of two above twice the 98-component normalized-charge maximum.")})
     alternative_branches: int = field(default=16, metadata={
-        "provenance": "Count-continuation leaf budget (histories); overflow retains the unresolved class."})
+        "provenance": ("Count-continuation leaf budget (histories); overflow retains the unresolved class. Independent "
+                       "histories run concurrently, results in input order; a stopped work account reruns them in "
+                       "sequence.")})
     genotype_error: float = field(default=DEFAULT_GENOTYPE_ERROR, metadata={"provenance": (
         "Uniform-genotype mixture probability (0.01) in the fixed robust emission; recorded for validation.")})
     reset_rate: float = field(default=DEFAULT_RESET_RATE, metadata={"provenance": (

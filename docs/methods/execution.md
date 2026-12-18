@@ -18,7 +18,14 @@ Cost and scope: O(C) graph nodes per fixed stage set, plus explicit dynamic task
 <a id="eng-02"></a>
 ## eng-02 Fail-fast pre-run checks and run preparation
 
-Resolve cores within process affinity, validate source/sample/contig requirements, resolve parameters and maps, and check checkpoint layout before work. Parentage is assessed only after the paintings are available. Bind one resolved run configuration and realised simulation seed. Invalid user input fails at this boundary with an explicit reason.
+Resolve cores within process affinity. In automatic mode use the tighter of this count and the visible Linux
+cgroup CPU bandwidth limit. Read the quota and period at each visible ancestor of the process (v2 `cpu.max` or
+v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us`). Round a fractional quota up so that a run with 1.5 CPUs can use
+two workers for part of each period. An absent or unlimited quota leaves the affinity count unchanged.
+An explicit core count may exceed the bandwidth quota within the affinity mask, in which case the kernel can
+throttle the run.
+
+Validate source/sample/contig requirements, resolve parameters and maps, and check checkpoint layout before work. Parentage is assessed only after the paintings are available. Bind one resolved run configuration and realised simulation seed. Invalid user input fails at this boundary with an explicit reason.
 
 Implementation: [interface/run.py](../../haplotype_reconstruction/interface/run.py), [stages/graph.py](../../haplotype_reconstruction/stages/graph.py).
 
@@ -186,7 +193,7 @@ Cost and scope: O(bytes). These terms describe the unit’s work/storage dimensi
 <a id="eng-16"></a>
 ## eng-16 Checked array windows (store/slices.py)
 
-Expose checked sample/site windows whose bytes equal the corresponding decoded array slices. Each needed physical chunk is fully decompressed with the ordinary codec reader and cached by decoded byte size; NumPy performs all range slicing. The shared LRU retains at most 1 GiB (one oversized chunk alone), with one transient compressed input on a miss. This avoids relying on Blosc2 partial-range arithmetic. Validate requested axes, range and stride, and define whether a returned view remains valid across the next read. Consumers must copy or finish using leased views before reuse. A window route is accepted only after forced comparison with its resident route.
+Expose checked sample/site windows whose bytes equal the corresponding decoded array slices. Each needed physical chunk is fully decompressed with the ordinary codec reader and cached by decoded byte size; NumPy performs all range slicing. Each reader's shared LRU has a default budget that depends on how many distinct array groups the reader opens. With one group it is 1 GiB. With several it is the sum, over at most eight groups, of each group's largest decoded chunk, each counted at no more than 1 GiB, and never less than 1 GiB: up to 8 GiB for a reader of eight or more groups with large chunks. Under that default a group keeps at most the larger of 1 GiB and its own largest chunk, so one sweeping group cannot take another's share. A caller can set a fixed budget, which replaces the default. One chunk larger than the budget is held alone, and a miss holds one transient compressed input. This avoids relying on Blosc2 partial-range arithmetic. Validate requested axes, range and stride, and define whether a returned view remains valid across the next read. Consumers must copy or finish using leased views before reuse. A window route is accepted only after forced comparison with its resident route.
 
 Implementation: [store/container.py](../../haplotype_reconstruction/store/container.py).
 
@@ -198,6 +205,7 @@ Cost and scope: O(rows × span) copying plus full decoding of physical chunks on
 ## eng-17 Temporary mapped arrays (store/mapped.py)
 
 Provide temporary mapped arrays through an explicit storage capability. Flush dirty data before eviction or publication and distinguish scratch lifetime from immutable product lifetime. Mapping and eviction may change residency but never the values read by science. The runtime/store owns files; scientific code receives array access, not paths.
+Tasks place these arrays on the run's scratch base, which is `[execution] scratch` or a hidden directory beside the checkpoints. Reserve an array's whole size before its first write. When the filesystem cannot hold it, the task fails with the directory and size named, except the relatedness rate tables, which are recomputed in bounded pieces instead.
 
 Implementation: [store/mapped.py](../../haplotype_reconstruction/store/mapped.py).
 
@@ -335,6 +343,7 @@ Cost and scope: Linear in declared/audited signatures and code-closure entries.
 ## eng-30 Run records, run log, stage timers, published-table hook and status
 
 Record invocation/task timing, progress, errors and provenance outside scientific products. Each task log retains seconds at each claimed CPU count (`thread_seconds`), their time-weighted mean (`threads_mean`), and seconds at one CPU (`threads_one_seconds`). These count allocated CPUs, including claims retained by running children; they do not measure busy native threads. Render tables from checked results on each requested report pass and inspect payload-free completion where supported. Published CSV/VCF/JSON files are outputs only and are never read back as inference inputs. Log verbosity and status polling do not alter a derivation.
+When the memory watchdog stops a stalled run, it marks that invocation's record `failed` with the reason. It rewrites the last published record without waiting on any lock. A process killed from outside (for example by the batch system) cannot do this, so its record keeps its last state and update time.
 
 Implementation: [engine/records.py](../../haplotype_reconstruction/engine/records.py), [interface/status.py](../../haplotype_reconstruction/interface/status.py).
 

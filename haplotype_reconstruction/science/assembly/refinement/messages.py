@@ -39,6 +39,7 @@ from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel, ro_view
 
+from ..pairs import transition
 from .objective import (
     backward_sites,
     backward_sites_lex,
@@ -48,7 +49,6 @@ from .objective import (
     pair_dosages,
     pair_founders,
     row_max,
-    transition,
     transition_lex,
     unordered_pairs,
 )

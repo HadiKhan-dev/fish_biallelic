@@ -153,7 +153,6 @@ _SIGNATURES = overload_table(
         "refinement.objective.score_dosages": "i8[2], WIN, i64, i64",
         "refinement.objective.score_switches_direct": "i16[2], WIN, i64, i64",
         "refinement.objective.selected_alleles": "list(i16[2]), i64[1]:ro, i64[2]:ro",
-        "refinement.objective.transition": "f64[1], f64, f64[1]",
         "refinement.objective.unordered_pairs": "i64",
         "refinement.proposals._assemble_one_bin": (
             "f64[1], f64[2], i64[1], i64[1], f64[1], f64[2], f64, f64[2], f64[1]"

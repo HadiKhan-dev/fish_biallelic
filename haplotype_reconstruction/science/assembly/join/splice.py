@@ -29,10 +29,10 @@ from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
 
-from ..pairs import splice_column
+from ..pairs import finish_transition, founder_maxima, splice_column
 from .emissions import as_penalties
 from .kernels import overloads_for
-from .objective import _advance, _gather_states, _start, max_range, pair_lists, widest_block
+from .objective import _advance_copies, _gather_states, _start, max_range, pair_lists, widest_block
 from .pair_segments import interval_values
 
 # Cap on the temporary (chunk, B - 1, K(K - 1)/2) sample buffer in score_splice_totals so
@@ -162,7 +162,7 @@ def _score_splices_sample(
     for state in range(states):
         current[state] = 0.0
     started = False
-    best = 0.0
+    maxima, following = np.empty(founders), np.empty(founders)
     for block in range(n_cuts):
         haps, bins = block_haps[block], block_bins[block]
         if bins > 0:
@@ -171,14 +171,18 @@ def _score_splices_sample(
             t0 = block_offsets[block]
             for marker in range(bins):
                 if started:
-                    best = _advance(current, states, gathered, marker, best - penalties[t0 + marker])
+                    _advance_copies(current, gathered, marker, penalties[t0 + marker], maxima, following)
+                    maxima, following = following, maxima
                 else:
-                    best = _start(current, states, gathered, marker)
+                    _start(current, states, gathered, marker)
+                    founder_maxima(current, maxima)
                     started = True
         for state in range(states):
             prefixes[block, state] = current[state]
-    for state in range(states):
-        suffix[state] = 0.0
+    # suffix: the programme from a bin's emissions to the end, maxima its founder maxima; closed: suffix with the edge
+    # entering its first bin crossed, which the junctions read (0 while no bin has been passed).
+    closed = np.zeros(states)
+    started = False
     for block in range(blocks - 1, 0, -1):
         haps, bins = block_haps[block], block_bins[block]
         if bins > 0:
@@ -186,18 +190,22 @@ def _score_splices_sample(
             _gather_states(flat, base, haps, bins, rows, first, second, block, gathered)
             t0 = block_offsets[block]
             for marker in range(bins - 1, -1, -1):
-                for state in range(states):
-                    suffix[state] += gathered[marker, state]
-                t = t0 + marker
-                if t > 0:
-                    switch = max_range(suffix, 0, states, -np.inf) - penalties[t]
-                    for state in range(states):
-                        suffix[state] = max(suffix[state], switch)
+                if started:
+                    _advance_copies(suffix, gathered, marker, penalties[t0 + marker + 1], maxima, following)
+                    maxima, following = following, maxima
+                else:
+                    _start(suffix, states, gathered, marker)
+                    founder_maxima(suffix, maxima)
+                    started = True
+            for state in range(states):
+                closed[state] = suffix[state]
+            if t0 > 0:
+                finish_transition(closed, penalties[t0], maxima)
         cut = block - 1
         offset_b = block_offsets[block]
         if offset_b == 0:
             # All blocks 0..block-1 have zero bins: swapping on block..B-1 leaves the panel unchanged.
-            fill_val = g_last if use_g_last else max_range(suffix, 0, states, -np.inf)
+            fill_val = g_last if use_g_last else max_range(closed, 0, states, -np.inf)
             for col in range(n_pairs):
                 out[cut, col] = fill_val if (wanted[qa[col]] or wanted[qb[col]]) else -np.inf
         elif offset_b == total_bins:
@@ -206,7 +214,7 @@ def _score_splices_sample(
             for col in range(n_pairs):
                 out[cut, col] = fill_val if (wanted[qa[col]] or wanted[qb[col]]) else -np.inf
         else:
-            _junction_scores(prefixes[cut], suffix, first, second, index, qa, qb, wanted, terms, fixed, out[cut])
+            _junction_scores(prefixes[cut], closed, first, second, index, qa, qb, wanted, terms, fixed, out[cut])
 
 
 @kernel(overloads=overloads_for(__name__, "score_splices"), cache=True, parallel=True, nogil=True)

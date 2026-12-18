@@ -602,8 +602,9 @@ def test_end_to_end_bit_exact_parity_against_v446_baseline(monkeypatch):
         # The mixed long-read model now converts the declared share of context indels (4.48).
         "lr": "61295b15a47536e70674d4177db5e850f77373291c063fc325337ee85f16ad53",
         "lr0": "ac4efc2582fce05dc6580c070adfcc5aff1b1e764fc4bf4bacc114def4dce665",
-        "pe": "467f69f50087cb99e7d361ec9dc557e2686da5c6e8c7a04ca8992769374a8e85",
-        "pe0": "dfedc68eab55561fb531c4635b37b147074a865734f7bc2e64a05ca502b45317",
+        # Paired-end fragment sampling draws base errors independently of injected alleles (4.50, 34-01).
+        "pe": "858239262365e4805215b91c15a2bf01dd8b00a27846b311b9d1c9ba3231d516",
+        "pe0": "38da0364ff4de1d8eb5254b7499dd7e3c8c458a7076aead7661a2f12274eec74",
     }
     monkeypatch.setattr(reads, "READ_BATCH_INCIDENCES", 50)
     monkeypatch.setattr(reads, "READ_BATCH_READS", 25)

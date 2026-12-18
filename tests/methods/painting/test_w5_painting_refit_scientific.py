@@ -150,10 +150,10 @@ def test_b194_population_fit_exact_swap_invariance_with_asymmetric_het():
 
     fit1 = contam.fit_population(a1, r1, h, s1)
     fit2 = contam.fit_population(a2, r2, 1.0 - h, s2)
-    # Golden-section argmax resolves a smooth 1D likelihood peak to ~sqrt(eps) ~ 1e-7; rtol=1e-6, atol=1e-7 sits well
-    # above iterative argmax noise and orders of magnitude below CONTAMINATION_ALPHA_FLOOR (8e-3).
+    # Both parameters are continuous. Compare well above iterative and floating point noise,
+    # orders of magnitude below CONTAMINATION_ALPHA_FLOOR (8e-3).
     assert_allclose(fit2.alpha, fit1.alpha, rtol=1e-6, atol=1e-7)
-    assert fit2.error == fit1.error
+    assert_allclose(fit2.error, fit1.error, rtol=1e-9, atol=1e-10)
     assert_allclose(fit2.log_likelihood, fit1.log_likelihood, rtol=RTOL, atol=ATOL)
     assert_allclose(fit2.log_likelihood_null, fit1.log_likelihood_null, rtol=RTOL, atol=ATOL)
     assert_allclose(fit2.zero_alpha_support, fit1.zero_alpha_support, rtol=RTOL, atol=ATOL)
@@ -196,7 +196,8 @@ def test_b065_population_flags_requires_stat_on_all_paths_and_no_zero_mad_bypass
     assert not f1[-2]
     assert f1[-1]
 
-    # 2. MAD == 0, centre == 0: tiny noise (1e-5) + moderate excess (0.02 < support_floor) must NOT flag!
+    # 2. MAD == 0, centre == 0: the library's own likelihood decides at the alpha floor (4.50): tiny noise (1e-5)
+    # stays unflagged, a moderate excess (0.02) with statistic and support flags, and neither alone is enough.
     zeros = [_make_fit(0.0, stat=0.0) for _ in range(10)]
     tiny = _make_fit(1e-5, stat=50.0, support=50.0)
     moderate = _make_fit(0.02, stat=50.0, support=50.0)
@@ -207,12 +208,12 @@ def test_b065_population_flags_requires_stat_on_all_paths_and_no_zero_mad_bypass
         zeros + [tiny, moderate, large_no_stat, large_no_supp, large_ok], alpha_floor=af, z_floor=zf
     )
     assert_array_equal(z2, np.zeros(15))
-    assert_array_equal(f2, [False] * 14 + [True])
+    assert_array_equal(f2, [False] * 11 + [True, False, False, True])
 
-    # 3. MAD == 0, positive centre (0.02): excess is alpha - centre >= support_floor (~0.04744).
+    # 3. MAD == 0, positive centre (0.02): the excess is alpha - centre, against the alpha floor (0.008).
     tied = [_make_fit(0.02, stat=20.0, support=20.0) for _ in range(8)]
-    small_excess = _make_fit(0.05, stat=50.0, support=50.0)   # alpha >= 0.0474 but alpha - centre = 0.03 < 0.0474
-    big_excess = _make_fit(0.10, stat=50.0, support=50.0)     # alpha - centre = 0.08 >= 0.0474
+    small_excess = _make_fit(0.025, stat=50.0, support=50.0)  # alpha above the floor, alpha - centre = 0.005 below
+    big_excess = _make_fit(0.10, stat=50.0, support=50.0)     # alpha - centre = 0.08
     _, z3, f3 = contam.population_flags(tied + [small_excess, big_excess], alpha_floor=af, z_floor=zf)
     assert_array_equal(z3, np.zeros(10))
     assert_array_equal(f3, [False] * 9 + [True])

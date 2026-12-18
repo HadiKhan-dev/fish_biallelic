@@ -589,22 +589,6 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `continuation_replayed` | `bool` | state | 1 | True | `False` |
 | `schema` | `int` | diagnostic | 1 | True | `3` |
 
-## assembly.BestFReplacement
-
-Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
-
-| Field | Type | Role | Units | Stored | Default/schema |
-|---|---|---|---|---|---|
-| `from_fit` | `str` | state | 1 | True | `required` |
-| `to_fit` | `str` | state | 1 | True | `required` |
-| `gain` | `float` | state | nats | True | `required` |
-| `recorded` | `tuple[Mapping[str, Any], ...]` | state | 1 | True | `required` |
-| `deletion_vs_best_smaller` | `dict[str, Any] &#124; None` | state | 1 | True | `required` |
-| `addition_vs_best_larger` | `dict[str, Any] &#124; None` | state | 1 | True | `required` |
-| `own_deletion_test` | `dict[str, Any] &#124; None` | state | 1 | True | `required` |
-| `fails_own_deletion_test` | `bool &#124; None` | state | 1 | True | `required` |
-| `ambiguous` | `bool` | call | 1 | True | `required` |
-
 ## assembly.CountPass
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
@@ -620,7 +604,6 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `final_fit` | `str` | call | 1 | True | `required` |
 | `weak_junctions` | `tuple[WeakJunction, ...]` | state | 1 | True | `required` |
 | `ambiguous` | `bool` | call | 1 | True | `required` |
-| `best_f_replacement` | `BestFReplacement &#124; None` | state | 1 | True | `required` |
 | `live_alternatives` | `tuple` | state | 1 | True | `()` |
 | `unresolved_alternatives` | `tuple` | state | 1 | True | `()` |
 | `continuation_families` | `tuple` | state | 1 | True | `()` |
@@ -657,7 +640,6 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `fits` | `tuple[FitSummary, ...]` | state | 1 | True | `()` |
 | `ambiguous` | `bool` | call | 1 | True | `False` |
 | `final_fit` | `str &#124; None` | call | 1 | True | `None` |
-| `best_f_replacement` | `BestFReplacement &#124; None` | state | 1 | True | `None` |
 | `weak_label_junctions` | `tuple[WeakJunction, ...]` | state | 1 | True | `()` |
 | `elapsed_seconds` | `float` | diagnostic | seconds | True | `0.0` |
 | `tie_events` | `dict[str, Any]` | state | 1 | True | `dict()` |
@@ -691,7 +673,6 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `mean_sweeps` | `float` | state | 1 | True | `required` |
 | `max_frontier` | `int` | state | 1 | True | `required` |
 | `frontier_fallbacks` | `int` | state | 1 | True | `required` |
-| `best_f_replacements` | `int` | state | 1 | True | `required` |
 | `weak_label_junctions` | `int` | state | 1 | True | `required` |
 | `deletions_without_sequence` | `int` | state | 1 | True | `required` |
 | `decided_by_sequence_part` | `int` | state | 1 | True | `required` |

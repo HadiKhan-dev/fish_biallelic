@@ -108,7 +108,7 @@ def test_j_exact_zero_bin_blocks_and_g_last(block_bins, k):
     pen = emissions.as_penalties(1.5, layout.total_bins)
     pf = certify.PanelForwards(layout, rows, pen, layout.total_bins)
     offs = np.ascontiguousarray(layout.offsets[:-1], dtype=np.int64)
-    g_last = np.ascontiguousarray(pf.forward[:, -1], dtype=np.float64) if layout.total_bins > 0 else None
+    g_last = np.ascontiguousarray(pf.scores, dtype=np.float64) if layout.total_bins > 0 else None
 
     full = splice.splice_scores(layout, rows, pen)
     totals = splice.splice_totals(layout, rows, pen, g_last=g_last)
@@ -314,8 +314,8 @@ def test_j_c_panel_forwards_wanted_mask_and_incremental_upgrade(monkeypatch):
     assert pf_dup.excluded.shape[0] == 0
     assert pf_dup.recomputed_per_sample == 0.0
     dup_rem = pf_dup.removal_scores()
-    assert_allclose(dup_rem[:, 2], pf_dup.forward[:, -1], **FLOAT_TOL)
-    assert_allclose(dup_rem[:, k], pf_dup.forward[:, -1], **FLOAT_TOL)
+    assert_allclose(dup_rem[:, 2], pf_dup.scores, **FLOAT_TOL)
+    assert_allclose(dup_rem[:, k], pf_dup.scores, **FLOAT_TOL)
 
     # PanelSearch.panel_forwards upgrades a partial cache entry when a wider mask is requested.
     stub_search = SimpleNamespace(

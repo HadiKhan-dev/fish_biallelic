@@ -458,3 +458,22 @@ STAGES = {
         steps=("report",),
     ),
 }
+
+# The stages a copy of a run can end at (``haplotypes copy --through``), in workflow order, with the graph stages each
+# one adds. ``selection`` includes the context assemblies of its later rounds, ``assembly`` is the final one.
+COPY_STAGES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("init", ("init",)),
+    ("evidence", ("evidence",)),
+    ("relatedness", ("observation_counts", "observation_fits", "observation", "relatedness")),
+    ("discovery", ("discovery",)),
+    ("selection", ("selection",)),
+    ("assembly", ("assembly",)),
+    ("painting", (
+        "calibration_read_setup", "calibration_reference", "calibration_outlier", "calibration_divisor_fit",
+        "calibration_divisor", "calibration", "painting", "miss_profile", "contamination_cells",
+    )),
+    ("refit", ("contamination", "miss_fit", "refit_histogram", "refit_priors", "refit", "repaint")),
+    ("pedigree", ("pedigree",)),
+    ("phase", ("sites", "release", "phase")),
+    ("recombination", ("recombination",)),
+)

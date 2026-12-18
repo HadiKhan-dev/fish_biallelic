@@ -50,8 +50,11 @@ Decision order, per component with at least three founders:
    with anything) would put no new called allele content into the panel and is never scored.
 6. Score every non-copy candidate on every sample. The whole-cohort gain must exceed the fixed-K acceptance
    quantum q = 2^-9 nats, both with all samples and after removing the most-gaining sample. The trial must also
-   pass both carrier-support comparisons below. Commit the largest passing whole-cohort gain, breaking ties by
-   v, start, stop and w in ascending order. Repaint and derive the candidates again after every commitment.
+   pass both carrier-support comparisons below. Commit the largest passing whole-cohort gain. Gains within the
+   tie quantum are tied, and no row or site index decides a tie: the keys are unchanged when the chromosome is
+   mirrored or REF and ALT are exchanged. In order they are the stretch nearest the middle of the component
+   (counted in kept sites, then in all sites), the shortest stretch, and the smallest content digest of the
+   panel the candidate would produce. Repaint and derive the candidates again after every commitment.
 7. After a pass with commitments the component gets the ordinary fixed-K fit of its level, with the polish when
    the run has one, on the panels that now hold the exchange rows; if the fit changes the panel the pass runs
    again. An equal-F family of the old panel is replaced by the family of that fit.
@@ -133,14 +136,20 @@ the acceptance quantum. Check eligibility before forming the groups. Retained re
 exclude cuts strictly inside their site spans. Their first site and the boundary after their last site remain
 eligible. Equal-F families allow cuts. An interior cut also needs two free prepared-row slots. An ineligible
 objective site splits a passing group. For each eligible run of passing cuts, take the highest-gain coarse cut
-(earliest on ties) and price eligible sites in its run inside its exact adjacent coarse-grid bracket
-`[prev_coarse, next_coarse]` (inclusive, bounded by `[1, M - 1]` at the component ends). Keep the
-highest-gain site passing both comparisons. Offer up to 2K candidates in decreasing priced gain, breaking ties
-by a, b and t.
+and price eligible sites in its run inside its exact adjacent coarse-grid bracket
+`[prev_coarse, next_coarse]` (inclusive, bounded by `[1, M - 1]` at the component ends). When several coarse
+cuts of the run tie at that gain within the tie quantum, the priced interval runs from the lower end of the
+first tied cut's bracket to the upper end of the last one's, so that every tied peak is priced. Keep the
+highest-gain site passing both comparisons. Offer up to 2K candidates in decreasing priced gain. Priced gains
+within the tie quantum are tied; a tie goes to a cut at a block boundary before an interior cut, then to the
+cut nearest the middle of the component, then to the smallest content digest of the exchanged panel. Row
+indices a and b and the site index decide nothing.
 
 Score each offered trial exactly under F on every sample. The cohort gain and the gain after removing the
 strongest sample must both exceed the fixed-K acceptance quantum, 2^-9 nats. Commit the largest passing gain,
-breaking ties by a, b and t, then price again until nothing passes. A commitment from either exchange pass
+then price again until nothing passes. Among gains tied within the tie quantum the commitment goes to a
+candidate that appends no row (a cut at a block boundary) before one that does, then to the smallest content
+digest of the exchanged panel, then to the cut nearest the middle of the component. A commitment from either exchange pass
 triggers the ordinary fixed-K fit. An iteration is published only if its fit converges within the sweep cap,
 completes without stopping at the window work limit and preserves the multiset of whole prepared-row paths
 restricted to each retained family with panels. A published fit regenerates the equal-F family. Both exchange

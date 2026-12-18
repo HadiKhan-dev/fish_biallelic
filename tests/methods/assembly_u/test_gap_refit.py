@@ -21,12 +21,12 @@ from haplotype_reconstruction.science.assembly.alleles.cavity import (
     _emission_grid,
     _emission_grid_with_code2,
     block_recombination_probability,
-    cavity_workspace_bytes,
     endpoint_midpoint_intervals,
 )
 from haplotype_reconstruction.science.assembly.alleles.gap_refit import (
     _allele_class_ids,
     _fill_masked_emissions,
+    cavity_workspace_bytes,
     cavity_zipper_unmask,
     component_multiplicity,
     gap_refit_component,
@@ -421,7 +421,7 @@ def test_k30_synthetic_scaling_and_no_small_k_caps():
     assert res.calls.shape == (30, total_sites)
     assert bool(res.unmasked[29, 1])
     assert not bool(res.unmasked[2, 1])
-    # Memory accounting scales quadratically in K+1 (two 4D grids, never cubic in K).
+    # Memory accounting scales at most quadratically in K+1 (4-D arrays of S x S states, never cubic in K).
     b10 = cavity_workspace_bytes(200, 10000, 100, 10, threads=4)
     b30 = cavity_workspace_bytes(200, 10000, 100, 30, threads=4)
     assert b30 < 10 * b10

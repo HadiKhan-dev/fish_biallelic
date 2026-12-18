@@ -21,7 +21,7 @@ changes at the same number. Binned objectives also price per-edge Morgan interva
 (``science.discovery.blocks.edge_penalties``: ``PATH_DIVISOR`` x c on each adjacent bin-centre gap, 1x for a
 1-homologue switch and 2x for a 2-homologue switch) and the join
 (``science.assembly.join.emissions.base_switch_penalties``: assembly path strength x c on each adjacent
-bin-centre gap, scaled by the continuous Morgan batch-length factor, charged once per unordered-pair change).
+bin-centre gap, scaled by the continuous Morgan batch-length factor, charged once for each homologue that changes).
 The sole remaining production binned kernel using one scalar median-gap penalty per component is the
 refinement proposal surrogate (``ComponentWorkspace.penalty``), which ranks candidate offers only before
 exact site-level acceptance. The methods page (docs/methods/genetic_map.md#cp01) and the parameters module

@@ -34,7 +34,9 @@ The move, on one component after its last refinement fit:
 6. Every non-copy candidate must improve the cohort objective, including after deleting its most-gaining sample.
    Its carrier-backed gain must cover the conditional edit cost and remain positive after deleting the strongest
    carrier (shared_exchange_support). Each comparison uses the same acceptance quantum. Commit the largest passing
-   cohort gain, breaking ties by (v, start, stop, w), then repaint and derive the candidates again.
+   cohort gain, then repaint and derive the candidates again. Gains within the tie quantum are tied and are ordered
+   by mirror- and allele-swap-invariant keys, never by (v, start, stop, w): the stretch nearest the middle (in kept
+   sites, then in sites), the shortest stretch, then the content digest of the resulting panel.
 
 An accepted X becomes one appended prepared row in each block of its run: the source row (the row v's path held)
 on all four published fields outside the run's sites, X inside. Outside the run an uncalled allele of the appended
@@ -74,6 +76,7 @@ from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.core.kernels import kernel
 
+from .pairs import transition
 from .parameters import (
     EXCHANGE_MAX_ANCHORS_PER_RUN as _EXCHANGE_MAX_ANCHORS_PER_RUN,
     EXCHANGE_MAX_ROUNDS_BASE as _EXCHANGE_MAX_ROUNDS_BASE,
@@ -90,7 +93,7 @@ from .parameters import (
 )
 from .refinement.component_workspace import LEAF_ROW_CAPACITY, coded_leaf, frozen
 from .refinement.gains import exchange_pairs, pair_index
-from .refinement.objective import pair_code7, pair_dosages, row_max, transition, unordered_pairs
+from .refinement.objective import pair_code7, pair_dosages, row_max, unordered_pairs
 from .refinement.parameters import ACCEPTANCE_GAIN_FLOOR, DEFAULT_RESET_RATE
 from .refinement.reductions import panel_objective
 from .refinement.window import _LOCAL_PROBE, _hazard_sum_direct, gap_cost, informative_at

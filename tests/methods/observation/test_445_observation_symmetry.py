@@ -14,6 +14,7 @@ import warnings
 
 import numpy as np
 import pytest
+from support import rate_reference
 
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.core.kernels import declarations
@@ -371,7 +372,8 @@ def _forward_only_contig_ll(em, x, c, rho, ell, xor, eps):
 
 
 def test_a37_10_rate_chain_and_pair_tables_mirror_and_sum_preservation():
-    """A37-10: _chain_loglik & pair_tables preserve exact contig sums and are mirror-invariant per unit."""
+    """A37-10: the rate chain (plain oracle; the shipped windowed kernel is held to it in
+    relatedness/test_450_rate_window_oracle.py) preserves contig sums and is mirror-invariant per unit."""
     rng = np.random.default_rng(44510)
     n, n_units = 60, 4
     pos = np.sort(rng.uniform(1e4, 1e8, size=n))
@@ -386,8 +388,8 @@ def test_a37_10_rate_chain_and_pair_tables_mirror_and_sum_preservation():
             for eps in (0.0, 0.02):
                 out_f = np.zeros(n_units, dtype=np.float64)
                 out_r = np.zeros(n_units, dtype=np.float64)
-                ll_f = rel_rate._chain_loglik(em, pos, unit, n, 2.5e-8, rho, ell, xor, eps, out_f)
-                ll_r = rel_rate._chain_loglik(em_rev, pos_rev, unit_rev, n, 2.5e-8, rho, ell, xor, eps, out_r)
+                ll_f = rate_reference.chain_loglik(em, pos, unit, n, 2.5e-8, rho, ell, xor, eps, out_f)
+                ll_r = rate_reference.chain_loglik(em_rev, pos_rev, unit_rev, n, 2.5e-8, rho, ell, xor, eps, out_r)
                 ref_ll = _forward_only_contig_ll(em, pos, 2.5e-8, rho, ell, xor, eps)
                 # Exact contig sum preservation
                 np.testing.assert_allclose(out_f.sum(), ref_ll, rtol=1e-12, atol=1e-12)

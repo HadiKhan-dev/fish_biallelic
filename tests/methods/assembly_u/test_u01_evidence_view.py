@@ -13,7 +13,7 @@ from haplotype_reconstruction.science.assembly.evidence import (
     AssemblyEvidence,
     AssemblyEvidenceSource,
 )
-from haplotype_reconstruction.science.evidence.compact import encode_likelihoods
+from tests.support.likelihoods import coded_likelihoods
 
 pytestmark = pytest.mark.method_unit("u01")
 
@@ -84,11 +84,7 @@ def test_coded_and_dense_inputs_give_the_same_views(rng):
     counts = rng.integers(0, 3, size=(N, 300, 2)).astype(np.int32)
     table = rng.dirichlet([1.0, 1.0, 1.0], size=(3, 3))
     dense = table[counts[..., 0], counts[..., 1]]
-
-    def fill(samples, out, columns):
-        out[...] = dense[samples][:, columns]
-
-    coded = encode_likelihoods(counts, fill)
+    coded = coded_likelihoods(counts, dense)
     assert not isinstance(coded, np.ndarray), "fixture must exercise the coded layout"
     observed = counts.sum(axis=2) > 0
     kept = rng.random(300) < 0.9

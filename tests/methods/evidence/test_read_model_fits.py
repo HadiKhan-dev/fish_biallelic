@@ -5,7 +5,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
-from scipy.stats import betabinom, binom
+from scipy.stats import betabinom, binom, poisson
 
 from haplotype_reconstruction.contracts.evidence import JointFitDetails, PooledFitDetails, SharedFitDetails
 from haplotype_reconstruction.contracts.likelihoods import gather_likelihoods
@@ -87,10 +87,59 @@ def test_joint_read_model_recovers_heterozygote_overdispersion_and_improves_the_
     initial = np.r_[pooled.local().ravel(), np.log(config.initial_heterozygote_concentration)]
     final = np.r_[joint.local().ravel(), joint.log_concentration]
     initial_value, _ = fit.joint_objective(initial, hist, depth, alt, mean, variance)
-    final_value, _ = fit.joint_objective(final, hist, depth, alt, mean, variance)
+    final_value, _ = fit.joint_objective(final, hist, depth, alt, joint.details.hyper_mean, variance)
     assert final_value < initial_value - 0.001
     # Integer histogram rounding and the pooled prior can shift the concentration optimum modestly.
     assert_allclose(np.exp(joint.log_concentration), 16.0, rtol=0, atol=2.0)
+
+
+@pytest.mark.method_unit("ec20")
+def test_joint_read_model_reestimates_shared_error_and_balance_at_low_depth():
+    """At low depth a binomial fit can absorb heterozygote dispersion into homozygote error."""
+    depth = np.repeat(np.arange(1, 11), np.arange(2, 12))
+    alt = np.concatenate([np.arange(d + 1) for d in range(1, 11)])
+    error, mean, kappa = 0.01, 0.47, 30.0
+    kernels = np.stack((
+        binom.pmf(alt, depth, error),
+        betabinom.pmf(alt, depth, mean * kappa, (1 - mean) * kappa),
+        binom.pmf(alt, depth, 1 - error),
+    ))
+    law = (np.array([4, 3, 4]) / 11) @ kernels
+    counts = np.rint(250_000 * poisson.pmf(depth, 2.5) * law)
+    hist = np.asfortranarray(np.tile(counts, (4, 1)))
+    config = ReadModelParameters()
+    pooled = fit.fit_pooled_samples(hist, depth, alt, fit.fit_shared(hist, depth, alt, config))
+    # Identical sample histograms give zero between-sample variance for both effects.
+    assert not np.any(pooled.details.hyper_variance)
+    assert pooled.error_and_heterozygote()[0].min() > error + 0.002
+    joint = fit.fit_joint(hist, depth, alt, pooled, config)
+    fitted_error, fitted_mean = joint.error_and_heterozygote()
+    # Histogram rounding shifts the attainable joint fit by about 0.00006 in error and 0.53 in kappa.
+    assert_allclose(fitted_error, error, rtol=1e-6, atol=0.0002)
+    assert_allclose(fitted_mean, mean, rtol=1e-6, atol=0.0002)
+    assert_allclose(np.exp(joint.log_concentration), kappa, rtol=0.05, atol=1e-6)
+    assert_allclose(joint.details.hyper_mean, joint.local()[0, :2], rtol=1e-8, atol=1e-9)
+
+
+@pytest.mark.method_unit("ec20")
+@pytest.mark.parametrize("variance", [(0.0, 0.0), (0.2, 0.0), (0.0, 0.01), (0.2, 0.01)])
+def test_joint_read_model_gradients_include_shared_levels_and_local_shrinkage(variance):
+    hist, depth, alt = _histogram(concentration=16.0)
+    variance = np.asarray(variance)
+    varying = np.flatnonzero(variance > 0)
+    mean = np.array([-4.3, -0.08])
+    effects = mean[varying, None] + np.linspace(-0.06, 0.08, len(hist))
+    vector = np.r_[mean, np.log(18.0), effects.ravel(), np.linspace(-0.4, 0.4, 2 * len(hist))]
+
+    def objective(x):
+        return fit._joint_objective_sym(x, hist, depth, alt, variance, varying, float(hist.sum()))
+
+    _, gradient = objective(vector)
+    # Centre away from the penalty minimum to exercise the derivative with respect to the mean.
+    steps = 1e-5 * np.eye(len(vector))
+    numerical = np.array([(objective(vector + h)[0] - objective(vector - h)[0]) / 2e-5 for h in steps])
+    # Allow for central-difference cancellation on the scale of the mean log likelihood.
+    assert_allclose(gradient, numerical, rtol=1e-5, atol=1e-8)
 
 
 @pytest.mark.method_unit("ec22")

@@ -851,13 +851,31 @@ def test_secondary_binned_emissions_oversized_tile_and_solve_template_parity(is_
 
 
 # --------------------------------------------------------------------------- Overloads
+_COMPILED_BEFORE: dict[tuple[str, str], frozenset] = {}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _signatures_compiled_before_this_module():
+    """Signatures each declared kernel had compiled before this module's first test ran in this process.
+
+    Other test modules call kernels directly with argument types production never passes (writable arrays in
+    test_446_l_ref_win.py, for one). Those overloads say nothing about the calls made here, and without this
+    snapshot the check below depended on which tests had run earlier in the same process."""
+    _COMPILED_BEFORE.clear()
+    _COMPILED_BEFORE.update(
+        {(d.module, d.function): frozenset(d.dispatcher.signatures) for d in core_kernels.declarations()}
+    )
+    yield
+
+
 def test_zero_undeclared_overloads_refinement_b():
     checked = 0
     for mod in (acceptance, W, proposals, component_workspace):
         for decl in core_kernels.declarations():
             if decl.module != mod.__name__ or not decl.overloads:
                 continue
-            undeclared = set(decl.dispatcher.signatures) - set(decl.overloads)
+            before = _COMPILED_BEFORE.get((decl.module, decl.function), frozenset())
+            undeclared = set(decl.dispatcher.signatures) - set(decl.overloads) - before
             assert not undeclared, f"{decl.module}.{decl.function} compiled undeclared overloads: {undeclared}"
             checked += 1
     assert checked > 0

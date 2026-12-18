@@ -33,6 +33,7 @@ from haplotype_reconstruction.science.assembly.join import moves as join_moves
 from haplotype_reconstruction.science.assembly.join import search as join_search
 from haplotype_reconstruction.science.assembly.parameters import JoinParameters
 from tests.methods.assembly_aj.test_aj01_aj04_join_objective import component
+from tests.methods.assembly_aj._builders import free_growth_test
 from tests.methods.assembly_aj.test_aj12_aj28_search import PATHS, make_search
 
 # Tolerance well above float64 ULP/reassociation drift (~1e-13) and far below scientific scale (AGENTS.md §2.6).
@@ -646,9 +647,10 @@ def test_j_new_1_project_cache_and_settle_cap(monkeypatch):
 
         s = SimpleNamespace(
             selected=selected, likelihood=0.0, count_steps=1, count={"seed_refits": 0}, events=[],
+            baseline_scores=np.zeros(2),
             tie_lock=threading.Lock(), seed_families={}, tie_settings=TieSettings(reverse=reverse),
             forwards_cache={}, forwards_kept=3,
-            counter=SimpleNamespace(settle=fake_settle),
+            counter=SimpleNamespace(settle=fake_settle, growth_test=free_growth_test),
             concurrent=lambda fn, items: [fn(i) for i in items],
             class_winner=lambda _k, cands, *_a, **_kw: cands[0],
             panel_link=lambda _p: 0.0,
@@ -690,11 +692,11 @@ def test_j_new_2_and_12_cumulative_log_k_backstops(monkeypatch):
 
     srch = make_search(runner=runner)
     log_k = math.ceil(math.log2(max(2, max(srch.block_sizes))))
-    assert srch.sweep_backstop == join_search._SWEEP_BACKSTOP_LOG_BASE + join_search._SWEEP_BACKSTOP_LOG_SCALE * log_k
-    assert srch.count_backstop == join_search._COUNT_BACKSTOP_LOG_BASE + join_search._COUNT_BACKSTOP_LOG_SCALE * log_k
+    assert srch.sweep_backstop == join_search.SWEEP_BACKSTOP_LOG_BASE + join_search.SWEEP_BACKSTOP_LOG_SCALE * log_k
+    assert srch.count_backstop == join_search.COUNT_BACKSTOP_LOG_BASE + join_search.COUNT_BACKSTOP_LOG_SCALE * log_k
     # Strictly smaller than legacy O(K) formula at K=30.
-    assert join_search._SWEEP_BACKSTOP_LOG_BASE + join_search._SWEEP_BACKSTOP_LOG_SCALE * 5 < 100 + 20 * 30
-    assert join_search._COUNT_BACKSTOP_LOG_BASE + join_search._COUNT_BACKSTOP_LOG_SCALE * 5 < 50 + 10 * 30
+    assert join_search.SWEEP_BACKSTOP_LOG_BASE + join_search.SWEEP_BACKSTOP_LOG_SCALE * 5 < 100 + 20 * 30
+    assert join_search.COUNT_BACKSTOP_LOG_BASE + join_search.COUNT_BACKSTOP_LOG_SCALE * 5 < 50 + 10 * 30
 
     # Cumulative loop.sweeps halts even when count_step returns True every sweep (resetting phase_sweeps=0).
     srch.sweep_backstop = 3
@@ -704,7 +706,7 @@ def test_j_new_2_and_12_cumulative_log_k_backstops(monkeypatch):
     assert summary.backstop_reached and not summary.certified and summary.sweeps == 3
     assert beam_calls[0] <= 3 * 8
 
-    # _SEED_STEP_BACKSTOP caps repeated failing seed_step calls.
+    # SEED_STEP_BACKSTOP caps repeated failing seed_step calls.
     srch2 = make_search()
     srch2.sweep_backstop = 50
     seed_calls = [0]
@@ -714,7 +716,7 @@ def test_j_new_2_and_12_cumulative_log_k_backstops(monkeypatch):
         return True
 
     def fake_count(s, *_a, **_kw):
-        s.events.append(dict(stage="count_birth", trap_indicators=1))
+        s.events.append(dict(stage="count_birth", traps_confirmed=1))
         return False
 
     monkeypatch.setattr(srch2, "_tier1_sweep", lambda *a, **kw: (None, dict(stage="t1")))
@@ -722,7 +724,7 @@ def test_j_new_2_and_12_cumulative_log_k_backstops(monkeypatch):
     monkeypatch.setattr(srch2, "certify", lambda *a, **kw: (None, dict(stage="t2"), None))
     monkeypatch.setattr(join_search, "seed_step", fake_seed)
     srch2.run()
-    assert seed_calls[0] == join_search._SEED_STEP_BACKSTOP
+    assert seed_calls[0] == join_search.SEED_STEP_BACKSTOP
 
 
 @pytest.mark.method_unit("aj17")

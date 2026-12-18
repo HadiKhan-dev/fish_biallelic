@@ -75,7 +75,8 @@ def test_founder_relabelling_leaves_every_sample_score_unchanged(seed):
 def test_unordered_transition_equals_the_enumerated_per_homologue_switches(founders, cost):
     """U'{a,b} = max(U{a,b}, max(R[a], R[b]) - c, G - 2c) equals the max over all previous unordered states of
     U{x,y} - c x (fewest homologue changes between {x,y} and {a,b}); K = 30 also checks the O(Q + K) form scales."""
-    from haplotype_reconstruction.science.assembly.refinement.objective import transition, unordered_pairs
+    from haplotype_reconstruction.science.assembly.pairs import transition
+    from haplotype_reconstruction.science.assembly.refinement.objective import unordered_pairs
 
     first, second = unordered_pairs(founders)
     initial = np.cos(np.arange(len(first), dtype=np.float64) * 0.7) * 3.0
@@ -93,7 +94,7 @@ def test_unordered_transition_equals_the_enumerated_per_homologue_switches(found
 
 def test_first_informative_site_has_no_transition():
     """c = +inf (no preceding informative site) leaves the state row unchanged (exact by construction)."""
-    from haplotype_reconstruction.science.assembly.refinement.objective import transition
+    from haplotype_reconstruction.science.assembly.pairs import transition
 
     row = np.array([-1.0, 0.0, -3.0])
     before = row.copy()

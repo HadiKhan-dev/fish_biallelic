@@ -33,16 +33,23 @@ genotypes (fit_population). The donor law and the same-homozygote residual read 
 Estimation uses additive sufficient statistics, so pooling contigs is a sum and each likelihood evaluation is O(cells):
 population cells (g, q bin) with q binned at a resolution far below any alpha of interest, plus the soft sites;
 donor cells (g, g_D).
-alpha is profiled on a fixed grid, then refined by golden-section search inside the best grid interval. Flagging
-compares the alpha excess to the cohort's empirical spread. When the cohort spread is degenerate (MAD == 0, zero or
-tied positive median), a large excess can also qualify if the profile fit strongly favours contamination over alpha = 0.
-That reference fits a constant ALT fraction per painted genotype to absorb constant read bias.
+alpha and the own error e are both continuous (4.50): in (u, alpha), u = (1 - alpha) e, every cell's ALT probability is
+affine, so the cells log likelihood is concave on a convex set. The fit uses nested bracketed Newton
+(_solve_cells). The same solve serves the population law, its alpha = 0 reference, the donor ranking and the donor law.
+Up to 4.49 e was profiled on 14 fixed points and alpha absorbed the own error between them and above their top.
+Flagging compares the alpha excess to the cohort's empirical spread. When the cohort spread is degenerate (MAD == 0:
+more than half of the cohort at one value, with the continuous fit usually exactly 0) the spread says nothing about
+the size of a real excess, so the flag reads the library's own likelihood instead: the excess reaches the alpha
+floor and the fit favours contamination over alpha = 0 by the z floor squared, both in the mixture (statistic) and
+against the reference that fits a constant ALT fraction per painted genotype to absorb constant read bias
+(zero_alpha_support).
 
 Method: docs/methods/painting.md#contamination
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from functools import cached_property
 
@@ -57,13 +64,19 @@ from .grouping import integer_groups
 from ..shared.alleles import complement_calls
 from ..shared.observation import mix_likelihoods
 from .parameters import (
-    CONTAMINATION_ALPHA_GRID as ALPHA_GRID,
+    CONTAMINATION_ALPHA_BOUNDS as ALPHA_BOUNDS,
 )
 from .parameters import (
-    CONTAMINATION_ERROR_GRID as ERROR_GRID,
+    CONTAMINATION_EM_STEPS as _EM_STEPS,
 )
 from .parameters import (
-    CONTAMINATION_GOLDEN_STEPS as CONTAMINATION_GOLDEN_STEPS,
+    CONTAMINATION_EM_TOLERANCE as _EM_TOLERANCE,
+)
+from .parameters import (
+    CONTAMINATION_ERROR_BOUNDS as ERROR_BOUNDS,
+)
+from .parameters import (
+    CONTAMINATION_ERROR_SCAN_POINTS as _ERROR_SCAN_POINTS,
 )
 from .parameters import (
     CONTAMINATION_NORMAL_MAD_SCALE as _NORMAL_MAD_SCALE,
@@ -73,6 +86,12 @@ from .parameters import (
 )
 from .parameters import (
     CONTAMINATION_Q_BINS as Q_BINS,
+)
+from .parameters import (
+    CONTAMINATION_SOLVER_RESOLUTION as _SOLVER_RESOLUTION,
+)
+from .parameters import (
+    CONTAMINATION_SOLVER_STEPS as _SOLVER_STEPS,
 )
 
 # Symmetric bin centres b / (Q_BINS - 1) in [0, 1], with 0.5 at exact centre bin 128 under 0/1 REF/ALT swap.
@@ -86,9 +105,9 @@ def q_bin(q) -> np.ndarray:
 
 @dataclass(frozen=True)
 class AlphaFit:
-    """Profile fit of one library under one foreign law: alpha_hat and its own error e_hat, the log likelihood there
-    and the best log likelihood at alpha = 0 over the same error grid. Population fits also record support
-    over a reference with a constant ALT fraction fitted per genotype."""
+    """Fit of one library under one foreign law: alpha_hat and its own error e_hat, the log likelihood there and the
+    best log likelihood at alpha = 0 over the same own-error domain. Population fits also record support over a
+    reference with a constant ALT fraction fitted per genotype."""
 
     alpha: float
     error: float
@@ -290,71 +309,206 @@ def population_cells(alt_i, depth_i, law_i, q) -> tuple[np.ndarray, np.ndarray, 
     return alt_cells, ref_cells, soft
 
 
-def _profile(alt_cells, ref_cells, heterozygote: float, foreign: np.ndarray) -> AlphaFit:
-    """Joint profile over the own error grid and alpha of a cells log likelihood, sum over cells (g, x) of
-    A log p + R log(1 - p) with p = (1 - alpha) theta_e(g) + alpha foreign(x) (foreign: the q-bin centres or the donor's
-    phi). Strictly concave in alpha on [ALPHA_GRID[0], ALPHA_GRID[-1]] for every own error, solved across all errors in
-    lockstep on nonzero cells by safeguarded bracketed Newton."""
-    alt_flat = np.ascontiguousarray(alt_cells, dtype=np.float64).ravel()
-    ref_flat = np.ascontiguousarray(ref_cells, dtype=np.float64).ravel()
-    nz = (alt_flat > 0.0) | (ref_flat > 0.0)
-    alpha_lo = float(ALPHA_GRID[0])
-    alpha_hi = float(ALPHA_GRID[-1])
-    if not np.any(nz):
-        return AlphaFit(alpha=alpha_lo, error=float(ERROR_GRID[0]), log_likelihood=0.0, log_likelihood_null=0.0)
-    a_nz = alt_flat[nz]
-    r_nz = ref_flat[nz]
-    n_errors = len(ERROR_GRID)
-    theta = np.stack((ERROR_GRID, np.full(n_errors, heterozygote), 1.0 - ERROR_GRID), axis=1)  # [E, 3]
-    th_b = np.broadcast_to(theta[:, :, None], (n_errors, 3, len(foreign))).reshape(n_errors, -1)[:, nz]
-    sh_b = (foreign[None, None, :] - theta[:, :, None]).reshape(n_errors, -1)[:, nz]  # [E, M]
+def _concave_maximum(derivatives, lower: np.ndarray, upper: np.ndarray, start: np.ndarray | None, floor: float, *,
+                     geometric: bool = False):
+    """The maximiser on [lower, upper] of a concave function of one variable, for a batch of problems in lockstep, from
+    ``derivatives(x) -> (first, second)`` [B]: the lower bound where the function does not rise there, the upper bound
+    where it still rises there, else the root of the first derivative by Newton steps inside a bracket that every
+    evaluation shrinks. A step that leaves the bracket, or is not at most half the previous one, is replaced by the
+    bracket's midpoint (``geometric``: its geometric mean, for a positive variable spanning orders of magnitude), so
+    the solve ends at any curvature. It stops when a step is below CONTAMINATION_SOLVER_RESOLUTION x max(|x|, floor).
+    ``start``: a first point inside the bracket (None: one Newton step from the lower bound). A problem without
+    information (first derivative zero everywhere) ends at the lower bound: ties go to the smaller value."""
 
-    def eval_ll(alpha_1d: np.ndarray) -> np.ndarray:
-        p = np.clip(th_b + alpha_1d[:, None] * sh_b, _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
-        return np.log(p) @ a_nz + np.log(1.0 - p) @ r_nz
+    def newton_from(x, first, second):  # outside every bracket where the curvature is not negative
+        return x - np.divide(first, second, out=np.full(first.shape, -np.inf), where=second < 0.0)
 
-    def derivs(alpha_1d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        raw = th_b + alpha_1d[:, None] * sh_b
-        p = np.clip(raw, _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
-        unclipped = (raw > _PROBABILITY_FLOOR) & (raw < 1.0 - _PROBABILITY_FLOOR)
-        s = np.where(unclipped, sh_b, 0.0)
-        inv_p = s / p
-        inv_q = s / (1.0 - p)
-        g = inv_p @ a_nz - inv_q @ r_nz
-        h = -(inv_p * inv_p) @ a_nz - (inv_q * inv_q) @ r_nz
-        return g, h
+    def middle(low, high):
+        return np.sqrt(low * high) if geometric else 0.5 * (low + high)
 
-    a0 = np.full(n_errors, alpha_lo)
-    a1 = np.full(n_errors, alpha_hi)
-    ll0 = eval_ll(a0)
-    ll1 = eval_ll(a1)
-    g0, _ = derivs(a0)
-    g1, _ = derivs(a1)
-    lo = a0.copy()
-    hi = a1.copy()
-    alpha = np.where(g0 <= 0.0, alpha_lo, np.where(g1 >= 0.0, alpha_hi, min(alpha_hi, max(alpha_lo, 0.05))))
-    active = (g0 > 0.0) & (g1 < 0.0)
-    for _ in range(24):
-        if not np.any(active):
+    first_low, second_low = derivatives(lower)
+    at_low = ~(first_low > 0.0)
+    at_high = ~at_low & ~(derivatives(upper)[0] < 0.0)
+    active = ~(at_low | at_high)
+    low, high = lower.copy(), upper.copy()
+    if start is None:
+        start = newton_from(lower, first_low, second_low)
+    inside = (start > low) & (start < high)
+    x = np.where(at_low, lower, np.where(at_high, upper, np.where(inside, start, middle(low, high))))
+    previous = high - low
+    for _ in range(_SOLVER_STEPS):
+        if not active.any():
             break
-        g, h = derivs(alpha)
-        lo = np.where(active & (g > 0.0), alpha, lo)
-        hi = np.where(active & (g < 0.0), alpha, hi)
-        step = np.where(active & (h < 0.0), -g / np.minimum(h, -1e-300), 0.0)
-        cand = alpha + step
-        in_bracket = (cand > lo) & (cand < hi)
-        nxt = np.where(in_bracket, cand, 0.5 * (lo + hi))
-        done = (np.abs(nxt - alpha) <= 1e-12) | ((hi - lo) <= 1e-12)
-        alpha = np.where(active, nxt, alpha)
+        first, second = derivatives(x)
+        low = np.where(active & (first > 0.0), x, low)
+        high = np.where(active & (first < 0.0), x, high)
+        newton = newton_from(x, first, second)
+        accepted = (newton > low) & (newton < high) & (np.abs(newton - x) <= 0.5 * previous)
+        proposal = np.where(accepted, newton, middle(low, high))
+        move = np.abs(proposal - x)
+        resolution = _SOLVER_RESOLUTION * np.maximum(np.abs(x), floor)
+        done = (first == 0.0) | (move <= resolution) | (high - low <= resolution)
+        x = np.where(active & (first != 0.0), proposal, x)
+        previous = np.where(active, move, previous)
         active = active & ~done
-    ll_mid = eval_ll(alpha)
-    alphas = np.stack((a0, alpha, a1), axis=1)
-    scores = np.stack((ll0, ll_mid, ll1), axis=1)
-    top = scores.max(axis=1)
-    best_alpha = np.where(scores == top[:, None], alphas, np.inf).min(axis=1)  # ties: the smaller alpha
-    e = int(np.argmax(top))  # ties: the first (smallest) error
-    return AlphaFit(alpha=float(best_alpha[e]), error=float(ERROR_GRID[e]), log_likelihood=float(top[e]),
-                    log_likelihood_null=float(ll0.max()))
+    return x
+
+
+def _solve_cells(alt: np.ndarray, ref: np.ndarray, slope: np.ndarray, base: np.ndarray, foreign: np.ndarray):
+    """The maximum over alpha in ALPHA_BOUNDS and the own error e in ERROR_BOUNDS of the cells log likelihood
+
+        sum over cells c of A_c log p_c + R_c log(1 - p_c),   p_c = (1 - alpha) (slope_c e + base_c) + alpha foreign_c,
+
+    for a batch of B problems in lockstep: alt, ref float64 [B, M]; slope, base [M] (homozygous REF cells (1, 0),
+    heterozygous (0, h), homozygous ALT (-1, 1), so slope_c e + base_c = theta_e(g)); foreign [B, M] or [M]. Returns
+    (alpha, e, log likelihood, e at alpha = 0, log likelihood at alpha = 0), each [B].
+
+    In (u, alpha), u = (1 - alpha) e, every p_c is affine, so the log likelihood is concave on the convex set the
+    bounds cut out. Where the cells identify both parameters the optimum is unique. Use two one-dimensional concave
+    solves (_concave_maximum): inside, e for a fixed alpha (p_c is affine in e); outside, alpha on the profile
+    max over e, which is concave (a partial maximum of a concave function over a convex set) with first derivative the
+    partial derivative in alpha at the inner optimum (envelope) and second derivative the Schur complement where e is
+    inside its bounds. At alpha = 0 the own error is the homozygous cells' minor-read fraction, clipped to the bounds.
+    Ties go to the smallest alpha, then the smallest e. An alpha that does not raise
+    the log likelihood above its alpha = 0 value is reported as 0."""
+    n_problems = alt.shape[0]
+    error_low, error_top = (float(bound) for bound in ERROR_BOUNDS)
+    alpha_low, alpha_top = (float(bound) for bound in ALPHA_BOUNDS)
+    keep = ((alt > 0.0) | (ref > 0.0)).any(axis=0)
+    zeros = np.zeros(n_problems)
+    if not keep.any():
+        floor = np.full(n_problems, error_low)
+        return zeros, floor, zeros.copy(), floor.copy(), zeros.copy()
+    a, r, s, t = alt[:, keep], ref[:, keep], slope[keep], base[keep]
+    f = np.broadcast_to(foreign, alt.shape)[:, keep]
+    homozygous = s != 0.0
+    a_h, r_h, s_h, t_h, f_h = a[:, homozygous], r[:, homozygous], s[homozygous], t[homozygous], f[:, homozygous]
+    low = np.full(n_problems, error_low)
+    top = np.full(n_problems, error_top)
+
+    def log_likelihood(alpha: np.ndarray, error: np.ndarray) -> np.ndarray:
+        p = (1.0 - alpha)[:, None] * (s * error[:, None] + t) + alpha[:, None] * f
+        return (a * np.log(p)).sum(axis=1) + (r * np.log1p(-p)).sum(axis=1)
+
+    def own_error(alpha: np.ndarray, start: np.ndarray) -> np.ndarray:
+        """argmax over e at fixed alpha [B]: only the homozygous cells depend on e (slope +-1)."""
+        own = 1.0 - alpha
+
+        def derivatives(error: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            p = own[:, None] * (s_h * error[:, None] + t_h) + alpha[:, None] * f_h
+            first = a_h / p - r_h / (1.0 - p)
+            second = a_h / (p * p) + r_h / ((1.0 - p) * (1.0 - p))
+            return own * (first @ s_h), -(own * own) * second.sum(axis=1)
+
+        return _concave_maximum(derivatives, low, top, start, error_low, geometric=True)
+
+    # alpha = 0: the own error in closed form (the binomial maximum over the homozygous cells)
+    minor = a_h @ (s_h > 0.0) + r_h @ (s_h < 0.0)
+    reads = a_h.sum(axis=1) + r_h.sum(axis=1)
+    null_error = np.clip(np.divide(minor, reads, out=low.copy(), where=reads > 0.0), error_low, error_top)
+    null = log_likelihood(zeros, null_error)
+    warm = [null_error]
+
+    def profile_derivatives(alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        error = warm[0] = own_error(alpha, warm[0])
+        shift = f - (s * error[:, None] + t)  # dp / d alpha
+        p = f - (1.0 - alpha)[:, None] * shift
+        first = a / p - r / (1.0 - p)
+        second = -(a / (p * p) + r / ((1.0 - p) * (1.0 - p)))
+        own = 1.0 - alpha
+        d_alpha = (first * shift).sum(axis=1)
+        d_alpha_alpha = (second * shift * shift).sum(axis=1)
+        d_error_error = own * own * (second @ (s * s))
+        d_error_alpha = own * ((second * shift) @ s) - first @ s
+        inside = (error > low) & (error < top) & (d_error_error < 0.0)
+        schur = d_error_alpha * d_error_alpha / np.where(inside, d_error_error, -1.0)
+        return d_alpha, np.where(inside, d_alpha_alpha - schur, d_alpha_alpha)
+
+    alpha = _concave_maximum(
+        profile_derivatives, np.full(n_problems, alpha_low), np.full(n_problems, alpha_top), None, 1.0
+    )
+    error = own_error(alpha, warm[0])
+
+    # A genotype with no reads contributes no constraint. If the observed heterozygotes are uninformative
+    # and all observed homozygotes have one common foreign mismatch probability q, the fit identifies
+    # only (1 - alpha) e + alpha q. Choose the smallest alpha attaining its optimum, independent of the
+    # optimizer's path along this flat ridge. Mixing can help only when the observed mismatch fraction
+    # lies outside the error bounds, by starting at the nearer bound and moving towards q.
+    if homozygous.any():
+        occupied = (a_h > 0.0) | (r_h > 0.0)
+        mismatch = (f_h - t_h) * s_h
+        q = np.min(mismatch, axis=1, where=occupied, initial=1.0)
+        q_max = np.max(mismatch, axis=1, where=occupied, initial=0.0)
+        # Allow the rounding of 1 - (1 - donor_error) when the two homozygotes match the donor.
+        rounding = np.finfo(np.float64).eps
+        het_info = ((s == 0.0) & (np.abs(f - t) > rounding) & ((a > 0.0) | (r > 0.0))).any(axis=1)
+        ridge = (reads > 0.0) & ~het_info & (q_max - q <= rounding)
+        if ridge.any():
+            rate = minor[ridge] / reads[ridge]
+            e = null_error[ridge]
+            shift = q[ridge] - e
+            share = np.divide(rate - e, shift, out=np.zeros_like(e), where=shift != 0.0)
+            alpha[ridge] = np.clip(share, alpha_low, alpha_top)
+            error[ridge] = e
+    value = log_likelihood(alpha, error)
+    found = (alpha > _SOLVER_RESOLUTION) & (value > null)
+    return (
+        np.where(found, alpha, 0.0),
+        np.where(found, error, null_error),
+        np.where(found, value, null),
+        null_error,
+        null,
+    )
+
+
+def _genotype_cells(heterozygote: float, width: int) -> tuple[np.ndarray, np.ndarray]:
+    """(slope, base) [3 width] of theta_e(g) = slope e + base over (g, x) cells flattened g-major: (1, 0), (0, h),
+    (-1, 1). h is kept inside the probability floor so that a heterozygous cell's logarithms stay finite."""
+    h = min(max(float(heterozygote), _PROBABILITY_FLOOR), 1.0 - _PROBABILITY_FLOOR)
+    return np.repeat([1.0, 0.0, -1.0], width), np.repeat([0.0, h, 1.0], width)
+
+
+def _profile(alt_cells, ref_cells, heterozygote: float, foreign: np.ndarray) -> AlphaFit:
+    """The joint maximum over alpha and the own error of a cells log likelihood, sum over cells (g, x) of
+    A log p + R log(1 - p) with p = (1 - alpha) theta_e(g) + alpha foreign(x) (foreign: the q-bin centres or the donor's
+    phi), and its maximum at alpha = 0 (_solve_cells)."""
+    foreign = np.asarray(foreign, dtype=np.float64)
+    slope, base = _genotype_cells(heterozygote, len(foreign))
+    alpha, error, value, _, null = _solve_cells(
+        np.ascontiguousarray(alt_cells, dtype=np.float64).reshape(1, -1),
+        np.ascontiguousarray(ref_cells, dtype=np.float64).reshape(1, -1),
+        slope, base, np.tile(foreign, 3),
+    )
+    return AlphaFit(alpha=float(alpha[0]), error=float(error[0]), log_likelihood=float(value[0]),
+                    log_likelihood_null=float(null[0]))
+
+
+def _marginal_null(alt_cells, ref_cells, heterozygote: float, soft: SoftSites) -> tuple[float, float]:
+    """(own error, log likelihood) at the maximum over the own error of the marginal likelihood at alpha = 0, where
+    each genotype's ALT probability is common to every q bin: the cells' binomial terms plus the soft sites' mixture
+    (exact: no latent maximisation). The mixture need not be concave in e, so the maximum is taken by a log-spaced
+    scan of ERROR_BOUNDS followed by bounded Brent refinement between the best point's neighbours (the pattern of
+    fidelity.rate_update); the scanned point is kept when the refinement does not beat it."""
+    from scipy.optimize import minimize_scalar
+
+    cells_alt, cells_ref = alt_cells.sum(axis=1), ref_cells.sum(axis=1)
+
+    def value(log_error: float) -> float:
+        theta = np.clip(own_probabilities(math.exp(log_error), heterozygote), _PROBABILITY_FLOOR,
+                        1.0 - _PROBABILITY_FLOOR)
+        return float((cells_alt * np.log(theta) + cells_ref * np.log1p(-theta)).sum()) + soft.null_log_likelihood(theta)
+
+    grid = np.linspace(math.log(ERROR_BOUNDS[0]), math.log(ERROR_BOUNDS[1]), _ERROR_SCAN_POINTS)
+    values = [value(float(x)) for x in grid]
+    best = int(np.argmax(values))  # ties: the first (smallest) error
+    found, found_value = float(grid[best]), values[best]
+    low, high = float(grid[max(0, best - 1)]), float(grid[min(len(grid) - 1, best + 1)])
+    refined = float(minimize_scalar(lambda x: -value(x), bounds=(low, high), method="bounded",
+                                    options={"xatol": _SOLVER_RESOLUTION}).x)
+    refined_value = value(refined)
+    if refined_value > found_value:
+        found, found_value = refined, refined_value
+    return float(min(ERROR_BOUNDS[1], max(ERROR_BOUNDS[0], math.exp(found)))), found_value
 
 
 def fit_population(alt_cells, ref_cells, heterozygote: float, soft: SoftSites | None = None, *,
@@ -364,25 +518,28 @@ def fit_population(alt_cells, ref_cells, heterozygote: float, soft: SoftSites | 
 
     With soft sites the marginal likelihood (cells plus each soft site's mixture over its painted genotype law) is
     maximised by EM over the soft sites' genotypes: the E-step splits each soft site's reads over g by its posterior
-    responsibility at the current fit (SoftSites.posterior), the M-step is the cells profile on the cells plus those
-    expected reads. It starts from the cells' own fit. EM never lowers the marginal likelihood, so it stops at the first
-    step that does not raise it (len(ALPHA_GRID) steps bound the loop for termination only). The fit then reports the
-    marginal log likelihood and its best value at alpha = 0 over the error grid (exact: no latent maximisation).
+    responsibility at the current fit (SoftSites.posterior), the M-step is the cells fit (_profile: alpha and the own
+    error both continuous) on the cells plus those expected reads. It starts from the cells' own fit. EM never lowers
+    the marginal likelihood; it stops at the first step that gains less than CONTAMINATION_EM_TOLERANCE x (1 + its
+    magnitude), CONTAMINATION_EM_STEPS bounding the loop. The fit then reports the marginal log likelihood and its
+    maximum at alpha = 0 over the same own-error domain (_marginal_null).
 
-    zero_alpha_support is computed for alpha >= support_from and is 0 below: population_flags reads it only for alpha
-    >= support_floor(...), so a caller passing that bound skips the reference where no decision reads it."""
+    zero_alpha_support is computed for alpha >= support_from and is 0 below: population_flags reads it only for an
+    excess of at least its alpha floor, so a caller passing that floor skips the reference where no decision reads
+    it."""
     centres = Q_CENTRES
     soft = SoftSites.empty() if soft is None else soft
+    alt_cells = np.asarray(alt_cells, dtype=np.float64)
+    ref_cells = np.asarray(ref_cells, dtype=np.float64)
 
     def probabilities(alpha: float, error: float) -> np.ndarray:
         theta = own_probabilities(error, heterozygote)[:, None]
         return np.clip((1.0 - alpha) * theta + alpha * centres[None, :], _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
 
-    def profile(cells_alt, cells_ref) -> AlphaFit:
-        return _profile(np.asarray(cells_alt, dtype=np.float64), np.asarray(cells_ref, dtype=np.float64), heterozygote,
-                        centres)
+    def converged(gain: float, value: float) -> bool:
+        return not gain > _EM_TOLERANCE * (1.0 + abs(value))
 
-    fit = profile(alt_cells, ref_cells)
+    fit = _profile(alt_cells, ref_cells, heterozygote, centres)
     expected_alt = expected_ref = np.zeros((3, Q_BINS))
     if len(soft.bins):
 
@@ -392,20 +549,18 @@ def fit_population(alt_cells, ref_cells, heterozygote: float, soft: SoftSites | 
             return float((alt_cells * np.log(p) + ref_cells * np.log1p(-p)).sum()) + value, soft_alt, soft_ref
 
         value, expected_alt, expected_ref = marginal(fit.alpha, fit.error)
-        for _ in range(len(ALPHA_GRID)):
-            step = profile(alt_cells + expected_alt, ref_cells + expected_ref)
+        for _ in range(_EM_STEPS):
+            step = _profile(alt_cells + expected_alt, ref_cells + expected_ref, heterozygote, centres)
             step_value, step_alt, step_ref = marginal(step.alpha, step.error)
-            if not step_value > value:
+            gain = step_value - value
+            if gain > 0.0:
+                fit, value, expected_alt, expected_ref = step, step_value, step_alt, step_ref
+            if converged(gain, value):
                 break
-            fit, value, expected_alt, expected_ref = step, step_value, step_alt, step_ref
-        nulls = []
-        for error in ERROR_GRID:  # alpha = 0: each genotype's ALT probability is common to every q bin
-            theta = np.clip(own_probabilities(float(error), heterozygote), _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
-            cells = float((alt_cells.sum(axis=1) * np.log(theta) + ref_cells.sum(axis=1) * np.log1p(-theta)).sum())
-            nulls.append(cells + soft.null_log_likelihood(theta))
-        best_null = int(np.argmax(nulls))  # ties: the first (smallest) error, as the profile
-        null, null_error = float(nulls[best_null]), float(ERROR_GRID[best_null])
-        if null > value:  # EM stopped below the best alpha = 0 fit, which is then the maximum
+        null_error, null = _marginal_null(alt_cells, ref_cells, heterozygote, soft)
+        if fit.alpha == 0.0 and value > null:  # EM ended at alpha = 0 above the scan's maximum: the same reference
+            null_error, null = fit.error, value
+        if not value > null:  # no alpha > 0 beats the best alpha = 0 fit, which is then the maximum
             return AlphaFit(alpha=0.0, error=null_error, log_likelihood=null, log_likelihood_null=null)
         fit = AlphaFit(alpha=fit.alpha, error=fit.error, log_likelihood=value, log_likelihood_null=null)
     if fit.alpha == 0.0 or fit.alpha < support_from:
@@ -426,19 +581,20 @@ def fit_population(alt_cells, ref_cells, heterozygote: float, soft: SoftSites | 
         return float((cells_alt * np.log(p) + cells_ref * np.log1p(-p)).sum()) + value, next_alt, next_ref
 
     reference, soft_alt, soft_ref = reference_at(expected_alt.sum(axis=1), expected_ref.sum(axis=1))
-    for _ in range(len(ALPHA_GRID) if len(soft.bins) else 0):
+    for _ in range(_EM_STEPS if len(soft.bins) else 0):
         step_value, step_alt, step_ref = reference_at(soft_alt, soft_ref)
-        if not step_value > reference:
+        gain = step_value - reference
+        if gain > 0.0:
+            reference, soft_alt, soft_ref = step_value, step_alt, step_ref
+        if converged(gain, reference):
             break
-        reference, soft_alt, soft_ref = step_value, step_alt, step_ref
     null = max(fit.log_likelihood_null, reference)
     return replace(fit, zero_alpha_support=max(0.0, 2.0 * (fit.log_likelihood - null)))
 
 
 def fit_donor(alt_cells, ref_cells, heterozygote: float, donor_error: float) -> AlphaFit:
     """alpha and the own error under one donor's law from (g, g_D) cells."""
-    return _profile(np.asarray(alt_cells, dtype=np.float64), np.asarray(ref_cells, dtype=np.float64), heterozygote,
-                    donor_probabilities(donor_error))
+    return _profile(alt_cells, ref_cells, heterozygote, donor_probabilities(donor_error))
 
 
 def same_homozygote_fraction(alt_cells, ref_cells) -> float:
@@ -450,25 +606,21 @@ def same_homozygote_fraction(alt_cells, ref_cells) -> float:
 
 
 def donor_statistics(alt_cells, ref_cells, heterozygote: float, donor_errors) -> np.ndarray:
-    """The donor-law likelihood-ratio statistic of every candidate at once (the scan's ranking), on the alpha and own
-    error grids without refinement: alt_cells, ref_cells [J, 3, 3]; donor_errors [J]. The best candidate is then
-    refined by fit_donor. Vectorised over candidates: the scan is O(J) array work, not J Python fits."""
+    """The donor-law likelihood-ratio statistic of every candidate at once (the scan's ranking): alt_cells, ref_cells
+    [J, 3, 3]; donor_errors [J]. Each candidate's statistic is that of its own fit_donor (the same solve, alpha and the
+    own error continuous), all candidates in lockstep: the scan is O(J) array work, not J Python fits."""
     alt_cells = np.asarray(alt_cells, dtype=np.float64)
     ref_cells = np.asarray(ref_cells, dtype=np.float64)
     errors = np.asarray(donor_errors, dtype=np.float64)
-    phi = np.stack((errors, np.full_like(errors, 0.5), 1.0 - errors), axis=1)  # [J, 3]
-    theta = np.stack((ERROR_GRID, np.full_like(ERROR_GRID, heterozygote), 1.0 - ERROR_GRID), axis=1)  # [E, 3]
-    best = np.full(len(errors), -np.inf)
-    null = np.full(len(errors), -np.inf)
-    for a in ALPHA_GRID:
-        p = (1.0 - a) * theta[None, :, :, None] + a * phi[:, None, None, :]  # [J, E, g, gD]
-        p = np.clip(p, _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
-        value = (alt_cells[:, None] * np.log(p) + ref_cells[:, None] * np.log1p(-p)).sum(axis=(2, 3))  # [J, E]
-        top = value.max(axis=1)
-        best = np.maximum(best, top)
-        if a == 0.0:
-            null = top
-    return np.maximum(0.0, 2.0 * (best - null))
+    n_candidates = len(errors)
+    if not n_candidates:
+        return np.zeros(0)
+    phi = np.stack((errors, np.full_like(errors, 0.5), 1.0 - errors), axis=1)  # [J, g_D]
+    slope, base = _genotype_cells(heterozygote, 3)
+    _, _, value, _, null = _solve_cells(
+        alt_cells.reshape(n_candidates, 9), ref_cells.reshape(n_candidates, 9), slope, base, np.tile(phi, (1, 3)),
+    )
+    return np.maximum(0.0, 2.0 * (value - null))
 
 
 def robust_z(statistics: np.ndarray) -> np.ndarray:
@@ -485,12 +637,6 @@ def robust_z(statistics: np.ndarray) -> np.ndarray:
     return (x - centre) / (_NORMAL_MAD_SCALE * mad)
 
 
-def support_floor(alpha_floor: float, z_floor: float) -> float:
-    """The smallest alpha excess whose zero_alpha_support population_flags reads: its zero-MAD fallback requires a
-    large excess, alpha - median >= one minimum meaningful excess (the fallback MAD) times the z floor."""
-    return _NORMAL_MAD_SCALE * alpha_floor * z_floor
-
-
 def population_flags(population, *, alpha_floor: float, z_floor: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the fitted shares, cohort robust z scores and flags used for correction."""
     if not population:
@@ -504,12 +650,11 @@ def population_flags(population, *, alpha_floor: float, z_floor: float) -> tuple
     above_floor = alpha - centre >= alpha_floor
     has_stat = stat >= z_floor**2
     if not mad > 0.0:
-        # Degenerate cohort spread (MAD == 0, e.g. median zero or tied cohort): use one minimum
-        # meaningful excess as the fallback MAD and require support over the zero-alpha reference
-        # with a fitted read fraction per genotype.
-        large_excess = alpha - centre >= support_floor(alpha_floor, z_floor)
+        # Degenerate cohort spread (MAD == 0: more than half of the cohort at one value). No z score exists, so
+        # the library's own likelihood decides: besides the alpha floor and the mixture's statistic, support over
+        # the zero-alpha reference with a fitted read fraction per genotype (a constant read bias does not flag).
         supported = np.array([fit.zero_alpha_support >= z_floor**2 for fit in population], dtype=bool)
-        flagged = above_floor & has_stat & large_excess & supported
+        flagged = above_floor & has_stat & supported
     else:
         flagged = above_floor & has_stat & (z >= z_floor)
     return alpha, z, flagged
@@ -1028,9 +1173,9 @@ def decide(population, donors, *, alpha_floor: float, z_floor: float, donor_resi
     )
 
 __all__ = [
-    "ALPHA_GRID",
+    "ALPHA_BOUNDS",
     "AlphaFit",
-    "ERROR_GRID",
+    "ERROR_BOUNDS",
     "LibraryContamination",
     "PaintedLawIndex",
     "Q_BINS",
@@ -1058,5 +1203,4 @@ __all__ = [
     "q_bin",
     "robust_z",
     "same_homozygote_fraction",
-    "support_floor",
 ]

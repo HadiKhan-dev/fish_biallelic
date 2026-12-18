@@ -193,9 +193,10 @@ little support even when the homozygote holds most of the mass. A cell painted h
 `d` with mass 1 keeps `L1_d / L0_d` exactly. The release level of the painting is not
 read: a pair in the [0.9, 0.99) posterior band (4.75 % wrong on the 4.35 benchmark) does
 not enter as a certain homozygote, and a bin below the evidence release still contributes
-its painted mass. Products without the pair masses read the released labels as a point
-mass with `ε` replaced by `1 − (1 − ε)(1 − u)`, `u` the released pair's recorded label
-error (else 0).
+its painted mass. The family phase requires the pair masses: every painting it reads stores
+them, and it has no reading of the released labels as a point mass. The one product made
+without pair masses is the reference decode, which pedigree preparation reads and the
+family phase does not.
 
 Each alternative changes one homozygote's wrong-read probability from the fitted
 library rate `e` to `e + (1 − 2e)h`. The opposite homozygote and the native
@@ -303,8 +304,9 @@ rates. A transition touching a noncopy bin resets that slot to uniform and its f
 Multiply the child's per-site genotype likelihoods, using the refit alleles, own-term-corrected flip probabilities
 and shared observation likelihood, including allele misreads and the cohort redraw. A site with any uncalled candidate allele contributes neutral evidence to every state.
 Forward and backward messages include both flanks. At the anchors restrict states to the fitted unordered pairs
-and compare path mass for matching versus differing endpoint reversal bits. Add a break at the right anchor if the
-log odds fall below the logit of `set_posterior`. The calculation uses independent site factors conditional on the
+and compare path mass for matching versus differing endpoint reversal bits. If the log odds fall below the logit of
+`set_posterior`, add two breaks, one at the first interior bin after the left anchor and one at the right anchor, so
+that the uncertain interior becomes a phase set of its own and is joined to neither flank. The calculation uses independent site factors conditional on the
 fixed tracks and skeleton. Per child and solve it uses O(B + m) work and O(B) additional storage with the existing
 own-term correction. Independent releases use the stage's thread map.
 

@@ -923,7 +923,7 @@ def test_a21_04_06_08_09_15_18_20_and_a22_b8_b9_unit_fixes():
     alt_c = rng.uniform(0.0, 50.0, size=(3, sci_contam.Q_BINS))
     ref_c = rng.uniform(0.0, 50.0, size=(3, sci_contam.Q_BINS))
     fit_p = sci_contam._profile(alt_c, ref_c, 0.49, sci_contam.Q_CENTRES)
-    assert 0.0 <= fit_p.alpha <= float(sci_contam.ALPHA_GRID[-1])
+    assert 0.0 <= fit_p.alpha <= float(sci_contam.ALPHA_BOUNDS[1])
     assert fit_p.log_likelihood >= fit_p.log_likelihood_null - 1e-10
     soft = sci_contam.SoftSites(
         np.array([2, 10, 25], dtype=np.int64),

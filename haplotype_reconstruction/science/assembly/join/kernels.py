@@ -53,6 +53,7 @@ SIGNATURES = overload_table(
             " i64[1], i64[1], i64[2], i64[1], i64[1], i64, b[1]"
         ),
         "join.certify.single_exclusions": "f64[1], i64[1]*3, i64[2], f64[1], i64, i64[2], i64",
+        "join.certify.screen_births": "f64[1], i64[1]*3, i64[2], f64[1], i64[2], f64[1], f64[2], f64[1], f64",
         "join.certify.structural_bounds": (
             "f64[1], i64[1]*3, i64[2], f64[1], i64, f64[2], i64[2], f64[2], b[3], b[3],"
             " i64[1], b[1], i64[2], i64[3], i64[3], i64"
@@ -62,6 +63,9 @@ SIGNATURES = overload_table(
             "f64[1], i64, f32[3]:ro|f32[3]:A:ro, i64, i8[2]:ro, i32[2], b[1], b[1], i64[1], i64",
         ),
         "join.objective._advance": "f64[1], i64, f64[2], i64, f64",
+        "join.objective._forward_rows": "f64[1], i64[1]*3, i64[2], i64[1]*2, f64[1], i64, f64[2]*3",
+        "join.objective._holder": "f64[1], i64*2, f64, b",
+        "join.objective._trace": "f64[2]*2, i64[1]*2, f64[1], f64, b, i64[1]",
         "join.objective._gather_states": "f64[1], i64*3, i64[2], i64[1], i64[1], i64, f64[2]",
         "join.objective._start": "f64[1], i64, f64[2], i64",
         "join.objective.column_sums": "f64[2]|f64[2]:F",
@@ -76,6 +80,8 @@ SIGNATURES = overload_table(
         "join.objective.paint_both": "f64[1], i64[1]*3, i64[2], f64[1], i64, i64, f64",
         "join.objective.pair_lists": "b[1]",
         "join.objective.record_covers": "f64[1], f64, i64[1], i64[1], b[1], b[2], lit(False)|lit(True)|b",
+        "join.objective.scores_and_uses": "f64[1], i64[1]*3, i64[2], f64[1], i64",
+        "join.objective.score_removals": "f64[1], i64[1]*3, i64[2], f64[1], i64[1]*2",
         "join.objective.score_samples": "f64[1], i64[1]*3, i64[2], f64[1], i64[1]",
         "join.objective.widest_block": "i64[1]",
         "join.pair_segments.best_without": "f64[1], i64[1], i64[1], i64, i64",
@@ -111,6 +117,7 @@ SIGNATURES = overload_table(
         "pairs.emission_pair_index": "i64, i64",
         "pairs.splice_column": "i64*3",
         "pairs.state_pairs": "i64, b[1]|none|omit(None)",
+        "pairs.transition": "f64[1], f64, f64[1]",
     }
 )
 

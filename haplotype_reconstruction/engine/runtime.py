@@ -20,13 +20,14 @@ import traceback
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 from ..core.errors import ResourceError, SettingsError
 
 __all__ = [
     "affinity_cpus",
+    "automatic_cpus",
     "configure_worker",
     "start",
     "start_run",
@@ -90,6 +91,77 @@ def affinity_cpus() -> int:
     except (AttributeError, OSError):
         count = os.cpu_count() or 1
     return max(1, int(count))
+
+
+def _cpu_mounts(legacy: bool) -> Iterator[tuple[PurePosixPath, Path]]:
+    """CPU hierarchy roots and their visible mount points, including subtree mounts."""
+    try:
+        entries = Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines()
+    except OSError:
+        entries = []
+    found = False
+    for entry in entries:
+        before, _, after = entry.partition(" - ")
+        fields, fs = before.split(), after.split()
+        if len(fields) < 5 or len(fs) < 3:
+            continue
+        if legacy:
+            if fs[0] != "cgroup" or "cpu" not in fs[2].split(","):
+                continue
+        elif fs[0] != "cgroup2":
+            continue
+        # The kernel escapes whitespace and backslashes in mountinfo path fields.
+        root, point = (f.replace(r"\040", " ").replace(r"\011", "\t").replace(r"\012", "\n").replace(r"\134", "\\")
+                       for f in fields[3:5])
+        yield PurePosixPath(root), Path(point)
+        found = True
+    if not found:
+        for name in (("cpu", "cpu,cpuacct", "cpuacct,cpu") if legacy else ("",)):
+            yield PurePosixPath("/"), Path("/sys/fs/cgroup") / name
+
+
+def automatic_cpus() -> int:
+    """Size automatic runs to affinity and the tightest visible CPU bandwidth quota.
+
+    A fractional CPU can run concurrently for part of a period, so round up to
+    use that capacity. Explicit requests remain constrained only by affinity.
+    """
+    available = affinity_cpus()
+    try:
+        entries = Path("/proc/self/cgroup").read_text(errors="surrogateescape").splitlines()
+    except OSError:
+        return available
+    for entry in entries:
+        fields = entry.split(":", 2)
+        if len(fields) != 3:
+            continue
+        _, controllers, group = fields
+        legacy = "cpu" in controllers.split(",")
+        if controllers and not legacy:
+            continue
+        path = PurePosixPath(group)
+        if ".." in path.parts:
+            continue
+        for root, point in _cpu_mounts(legacy):
+            if not path.is_relative_to(root):
+                continue
+            directory = point / path.relative_to(root)
+            while True:
+                try:
+                    if legacy:
+                        quota = int((directory / "cpu.cfs_quota_us").read_text())
+                        period = int((directory / "cpu.cfs_period_us").read_text())
+                    else:
+                        quota, period = map(int, (directory / "cpu.max").read_text().split())
+                    if quota > 0 and period > 0:
+                        available = min(available, (quota + period - 1) // period)
+                except (OSError, ValueError):
+                    # An unlimited ("max") or unreadable leaf can still have a bounded parent.
+                    pass
+                if directory == point:
+                    break
+                directory = directory.parent
+    return available
 
 
 def configure_worker(max_threads: int) -> None:

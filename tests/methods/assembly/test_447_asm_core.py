@@ -1348,7 +1348,7 @@ def test_adv47_03_07_refine_site_groups_super_chunk_acc_bound(monkeypatch):
     """Excess accumulators are mapped once, without restarting a sample batch's recurrence."""
     import weakref
 
-    from haplotype_reconstruction.stages.assembly.storage import temporary_arrays
+    from haplotype_reconstruction.store.mapped import scratch_arrays
     rng = np.random.default_rng(470307)
     k, n_sites, n_samples = 4, 24, 5
     haps = rng.integers(0, 2, size=(k, n_sites), dtype=np.int8)
@@ -1396,7 +1396,7 @@ def test_adv47_03_07_refine_site_groups_super_chunk_acc_bound(monkeypatch):
             return super().price_chunk(chunk_idx, cuts, offsets, trials)
 
     monkeypatch.setattr(exchange, "_StreamedPricer", _SpyPricer)
-    mapped, discard = temporary_arrays()
+    mapped, discard = scratch_arrays()
     released = []
     handles = []
 

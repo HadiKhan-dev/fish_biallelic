@@ -799,7 +799,7 @@ def test_incoming_overflow_p_fam_cap_and_release_roundtrip(monkeypatch):
     ref_rec = ComponentRefinement(
         component=0, start=0, stop=2, changed=False, reason="refined", founders_before=3, founders=len(res.rows),
         F0=float(res.F), F=float(res.F), changed_local_rows=0, bin_size=5, coarse_units=None, path_code=1.0,
-        decisions=(), fits=(), ambiguous=False, final_fit=res.final_fit, best_f_replacement=None,
+        decisions=(), fits=(), ambiguous=False, final_fit=res.final_fit,
         weak_label_junctions=(), elapsed_seconds=0.0, tie_events=None,
         release_alternatives=(fam_with_span,),
     )

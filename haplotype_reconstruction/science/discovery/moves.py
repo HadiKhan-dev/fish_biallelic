@@ -30,6 +30,13 @@ within the ``probability`` quantum of 1/2 as exactly 1/2 (population ALT fractio
 need a gain above the ``nll`` quantum. Data births rank samples by tie classes of excess NLL (kind ``sample``;
 an all-unknown sample's excess is exactly its all-unknown path cost above its genotype oracle), then observed sites, then canonical sample order,
 consuming tied samples as whole groups. Replacements follow births in tie-class order.
+
+Alleles and site order here are those of the block's canonical presentation (presentation.py; run.discover_block
+presents every block before its search): allele 0 ("REF", dosage 0, "low") is the cohort-major allele of its site and
+the sites are read in the canonical direction. The low/high dosage families, the population-half families, the
+at-half defaults and every content order (row bytes, lexicographic row order) are therefore the same founders in
+every REF/ALT labelling and direction of the input. ALT fractions are those of the normalised likelihoods
+(residual_births.cell_alt_fraction): the search's likelihoods are outlier-mixed and do not sum to 1.
 """
 
 from __future__ import annotations
@@ -98,6 +105,7 @@ from .parameters import (
 from .residual_births import (
     HALF_BAND,
     alt_fraction_families,
+    cell_alt_fraction,
     exact_density_labels,
     half_band_rows,
     hardening_fallbacks,
@@ -288,7 +296,7 @@ def _soft_cluster_seeds(
             allow_single_cluster=False,
         )
         clusters = [np.flatnonzero(labels == label) for label in np.unique(labels) if label != -1]
-    alt_fraction = 0.5 * likelihoods[:, :, 1] + likelihoods[:, :, 2]
+    alt_fraction = cell_alt_fraction(likelihoods)
     population = sample_sum(alt_fraction) / len(alt_fraction)
     marginals = alt_fraction_families(population, False, reverse=reverse, keep=keep)
     note_band(counter, "discovery.k1.half_band", population, 0.5, HALF_BAND)
@@ -356,7 +364,7 @@ def _dosage_seeds(likelihoods, samples, counter=None, *, reverse: bool, keep: tu
     """Complete dosage and population-half families of each decisive sample, deduplicated."""
     samples = np.asarray(samples, dtype=np.int64)
     dosages = _dosage_families(likelihoods[samples], counter, "discovery.k1.dosage")
-    population_alt = sample_sum(0.5 * likelihoods[..., 1] + likelihoods[..., 2]) / len(likelihoods)
+    population_alt = sample_sum(cell_alt_fraction(likelihoods)) / len(likelihoods)
     population_rows = alt_fraction_families(population_alt, False, reverse=reverse, keep=keep)
     rows = (
         row
@@ -1029,7 +1037,7 @@ def growth_inputs(
         np.where(observed, scalar_log_floored(np.ascontiguousarray(maximum, dtype=np.float64), _TINY), 0.0), axis=1
     )
     decisiveness = np.sum(np.where(observed, maximum, 0.0), axis=1)
-    alt_fraction = 0.5 * likelihoods[..., 1] + likelihoods[..., 2]
+    alt_fraction = cell_alt_fraction(likelihoods)
     observed_count = np.sum(observed, axis=0)
     population_alt = np.divide(
         sample_sum(np.where(observed, alt_fraction, 0.0)),

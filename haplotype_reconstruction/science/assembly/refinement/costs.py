@@ -160,6 +160,21 @@ def component_work(samples: int, sites: int, founders: int) -> int:
     return int(samples) * int(sites) * int(founders) ** 3
 
 
+def _long_guard_bytes(blocks, samples, states, step, checks):
+    """Counted messages for a context-free long repair while the plain set is held.
+
+    Forward and backward scores and switch costs, two normalisers, the carried
+    prefix checkpoints and the backward reader's reconstruction cache. The
+    offer scorer has released its flanks before this pass uses the private window.
+    """
+    from .acceptance import JUNCTION_BATCH
+
+    boundaries = 4 * checks + 2 * ((blocks - 1) // JUNCTION_BATCH + 1)
+    if step > 1:
+        boundaries += 2 * checkpoints.CACHE_SEGMENTS * (min(blocks, step) + 1)
+    return 8 * samples * (boundaries * states + 2 * blocks)
+
+
 def fit_bytes(workspace, founders, guarded, cached_boundaries, polish=False):
     """Memory reservation of one fixed-K search: the message arrays its pass holds
     (stored backward values, + counts and the forward history of the guard), temporary proposal
@@ -198,6 +213,8 @@ def fit_bytes(workspace, founders, guarded, cached_boundaries, polish=False):
         from .beam import potts_message_bytes
 
         potts = potts_message_bytes(workspace.blocks, samples, founders)
+        if not guarded:
+            transients += _long_guard_bytes(workspace.blocks, samples, states, step, ncheck)
     win_bytes = workspace.windows.window_bytes()
     private_win = 0
     if step > 1 and win_bytes > 0:
@@ -218,19 +235,26 @@ def fit_bytes(workspace, founders, guarded, cached_boundaries, polish=False):
     return 8 * boundaries * samples * states + transients + potts + win_bytes + private_win + (32 << 20)
 
 
-def traceback_bytes(samples: int, sites: int, founders: int, threads: int) -> int:
-    """Peak working set of one guard's full-width tracing beyond its message arrays.
+def traceback_bytes(samples: int, sites: int, founders: int, threads: int, *, single_pass=False) -> int:
+    """Estimated working set of full-width tracing beyond the message arrays.
 
-    guard.path_switch_events allocates 2-tier compact event buffers (cap = min(sites, 64) events
-    per sample), so both old/new event tensors, removed events, and shared_savings transition
-    arrays scale with ``cap`` (~MiB) rather than full chromosome ``sites`` (tens of GiB). Each
-    active thread still holds int8[L, Q] traceback routes, int16[L, K] founder-maximum partners,
-    and int64 + float64[L] source/cost vectors, while boundary messages add 64 N Q.
+    The event estimate uses the initial buffer of min(sites, 64) events per
+    sample. Overflow adds storage proportional to the actual event count. Each
+    active thread holds two-bit traceback routes, int16[L, K] founder-maximum partners,
+    and int64 + float64[L] source/cost vectors. The sample-batch limit belongs
+    to one invocation, so never cap a whole component's concurrent searches at it.
+    Boundary messages add 64 N Q.
     """
+    from .guard import _TRACE_SCRATCH_BUDGET_BYTES
+
     states = founders * (founders + 1) // 2
     active = min(samples, max(1, threads))
     cap = min(max(1, sites), 64)
-    return int((373 * samples + 200) * cap + active * sites * (states + 2 * founders + 16) + 64 * samples * states)
+    one = sites * (max(1, (states + 3) // 4) + 2 * founders + 16)
+    scratch = active * one
+    if single_pass:
+        scratch = min(scratch, max(one, _TRACE_SCRATCH_BUDGET_BYTES))
+    return int((373 * samples + 200) * cap + scratch + 64 * samples * states)
 
 
 def component_task_bytes(
@@ -314,8 +338,7 @@ def component_task_bytes(
         seg_sites = max(sum(site_counts[int(a) : int(c)]) for a, c in zip(bounds[:-1], bounds[1:], strict=True))
         seg_width = min(width, max(1, seg_sites))
         private_win = 2 * min(window, samples * seg_width * (WINDOW_SITE_BYTES + PARTIAL_SITE_BYTES))
-    # Guard traceback runs single-owner per active acceptance pass, not `cores` full-chromosome
-    # tracebacks concurrently (A36-08).
+    # Charge the active threads across guarded searches together (A36-08).
     guard = traceback_bytes(samples, sites, maximum_k, cores) if guarded else 0
     n_polish = min(max(1, cores), max(1, int(config.alternative_branches)))
     # Beam long repairs may span up to LONG_WINDOW_MAX blocks; WindowBeam tiles over samples to keep
@@ -394,6 +417,12 @@ def component_task_bytes(
     # polish fits (at most alternative_branches, single direction), and guard traceback sits at
     # component level rather than multiplied by `cores` (A36-08).
     polish_total = n_polish * (polish_stores + potts_bytes + beam_shared_wave)
+    if config.polish and not guarded:
+        # Count fits and the smaller polish wave run in sequence. An active
+        # polish fit can hold both message sets and its own guard traceback.
+        extra = _long_guard_bytes(blocks, samples, q, step, checks)
+        extra += traceback_bytes(samples, sites, maximum_k, cores, single_pass=True)
+        polish_total += max(0, n_polish * (search + extra) - max(1, cores) * search)
     child = search + window + private_win + max(proposal, beam, score) + gains
     # The count driver evaluates shadow families in waves whose TOTAL scratch is
     # bounded by COUNT_FANOUT_BYTES. Charging a full FAMILY_BYTES to every CPU

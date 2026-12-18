@@ -413,8 +413,8 @@ def test_m_b15_allele_evidence_and_transmission_passages_finite_and_fail_closed(
 
 # ------------------------------------------------------------------ M-H20 (A37-04, A28-03): interior_release_epsilon
 def test_m_h20_interior_release_epsilon_mirror_perm_and_zero_q_fallback():
-    """interior_release_epsilon is strictly invariant under chromosome mirror and sample permutation even when
-    max_cells is small, and falls back to saved_epsilon when all cells have q <= 0."""
+    """Interior calibration respects chromosome mirror and sample permutation
+    and returns saved_epsilon when all cells have q <= 0."""
     rng = np.random.default_rng(1001)
     N, L, B = 8, 120, 12
     obs_bins = np.repeat(np.arange(B, dtype=np.int64), L // B)
@@ -450,11 +450,11 @@ def test_m_h20_interior_release_epsilon_mirror_perm_and_zero_q_fallback():
         off_sp[i + 1] = off_sp[i] + len(marker_list[s])
     cal_sp = sr.CalibrationReference(np.vstack(c_sp), off_sp, np.concatenate(m_sp))
 
-    eps_o = sr.interior_release_epsilon(cal_o, 0, obs_bins, interior, 0.01, 0.20, max_cells=120, min_cells=20)
+    eps_o = sr.interior_release_epsilon(cal_o, 0, obs_bins, interior, 0.01, 0.20, min_cells=20)
     eps_r = sr.interior_release_epsilon(
-        cal_r, 0, obs_bins[::-1].copy(), interior[:, ::-1].copy(), 0.01, 0.20, max_cells=120, min_cells=20
+        cal_r, 0, obs_bins[::-1].copy(), interior[:, ::-1].copy(), 0.01, 0.20, min_cells=20
     )
-    eps_sp = sr.interior_release_epsilon(cal_sp, 0, obs_bins, interior[sp], 0.01, 0.20, max_cells=120, min_cells=20)
+    eps_sp = sr.interior_release_epsilon(cal_sp, 0, obs_bins, interior[sp], 0.01, 0.20, min_cells=20)
     # Exact streaming evaluates identical interior cells across mirror and sample permutation (ULP-level only).
     assert_allclose(eps_r, eps_o, rtol=1e-9, atol=1e-10)
     assert_allclose(eps_sp, eps_o, rtol=1e-9, atol=1e-10)

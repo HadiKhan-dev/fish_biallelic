@@ -196,7 +196,7 @@ def test_m_p06_assembly_read_setup_computed_once_and_bit_identical(tmp_path: Pat
 
 def test_a36_14b_depth_batch_rows_sizing_and_bit_identical_views():
     """depth_batch_rows scales with headroom/sites/pilot_width and produces bit-identical AssemblyEvidence."""
-    from haplotype_reconstruction.science.evidence.compact import encode_likelihoods
+    from tests.support.likelihoods import coded_likelihoods
 
     # Sizing checks matching formula max(1, min(32, budget // max(1, 3 * L * pilot_width * 8)))
     assert depth_batch_rows(0, budget_bytes=1024) == DEPTH_ROWS
@@ -218,7 +218,7 @@ def test_a36_14b_depth_batch_rows_sizing_and_bit_identical_views():
     counts = rng.integers(0, 3, size=(n_samples, n_sites, 2), dtype=np.int32)
     table = rng.dirichlet([1.0, 1.0, 1.0], size=(3, 3))
     dense = table[counts[..., 0], counts[..., 1]]
-    coded = encode_likelihoods(counts, lambda rows, out, cols: out.__setitem__(Ellipsis, dense[rows][:, cols]))
+    coded = coded_likelihoods(counts, dense)
     observed = counts.sum(axis=2) > 0
     kept = rng.random(n_sites) < 0.9
     loo = rng.dirichlet([2.0, 2.0, 2.0], size=(n_samples, n_sites))[:, :, [0, 2]].astype(np.float32)

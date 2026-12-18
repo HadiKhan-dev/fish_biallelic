@@ -789,7 +789,7 @@ def test_b246_bare_tuple_annotations_and_fit_summary_work_counters_roundtrip():
         rows=np.zeros((2, 3), dtype=np.int64),
         scores=np.zeros(4, dtype=np.float64),
         F=-5.0, founders_before=2, fits=(summary,), decisions=(decision,),
-        final_fit="k4", weak_junctions=(), ambiguous=False, best_f_replacement=None,
+        final_fit="k4", weak_junctions=(), ambiguous=False,
         live_alternatives=("a",), count_continuations=("c",),
     )
     restored_pass = from_payload(CountPass, to_payload(cpass))

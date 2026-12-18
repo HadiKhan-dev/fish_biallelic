@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping
 from os import PathLike
 from typing import TypeAlias, cast
@@ -108,6 +109,15 @@ def load_genetic_maps(
                         np.asarray(cm, dtype=np.float64),
                         default_rate_cm_per_mb,
                     )
+                    # _read_map already established monotonicity. Equal endpoints
+                    # distinguish a whole flat map from a local zero-rate interval.
+                    if len(cm) >= 2 and cm[0] == cm[-1]:
+                        warnings.warn(
+                            f"All {len(cm)} genetic map positions for {contig!r} in {path} have the same cM. "
+                            "The supplied map gives zero genetic distance between its first and last knots. "
+                            "If these values are placeholders, omit this contig from the map file to use the fallback rate.",
+                            stacklevel=2,
+                        )
             except (OSError, ValueError) as error:
                 raise InputError(f"{path}: {error}") from error
     try:

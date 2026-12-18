@@ -126,13 +126,13 @@ def test_refinement_overloads_pruned_dead_keys_and_collapsed_debit():
 
 
 def test_inline_refinement_and_exchange_kernels_declare_cache_true():
-    from haplotype_reconstruction.science.assembly import exchange
+    from haplotype_reconstruction.science.assembly import exchange, pairs
     from haplotype_reconstruction.science.assembly.refinement import gains, objective
 
     for dispatcher in (
         exchange._site_terms,
         objective.pair_code7,
-        objective.transition,
+        pairs.transition,
         gains.dense_blocks,
         gains.dense_blocks_lex,
         gains.max_close,
@@ -223,14 +223,14 @@ def test_warmup_second_pass_has_zero_missing_and_zero_cache_tar_rewrite(tmp_path
         st3 = snapshot.stat()
 
         # Also verify the newly cache=True inline="always" refinement/exchange kernels write .nbi/.nbc cleanly.
-        from haplotype_reconstruction.science.assembly import exchange
+        from haplotype_reconstruction.science.assembly import exchange, pairs
         from haplotype_reconstruction.science.assembly.refinement import objective
         inline_cache = root / "inline_cache"
         enable_caches(inline_cache)
         for disp in (
             exchange._site_terms,
             objective.pair_code7,
-            objective.transition,
+            pairs.transition,
         ):
             for sig in disp.kernel_declaration.overloads:
                 disp.compile(sig)
@@ -261,7 +261,7 @@ def test_warmup_second_pass_has_zero_missing_and_zero_cache_tar_rewrite(tmp_path
             ),
             "site_terms_cached": (exchange.__name__, "_site_terms") in present_inline,
             "pair_code7_cached": (objective.__name__, "pair_code7") in present_inline,
-            "transition_cached": (objective.__name__, "transition") in present_inline,
+            "transition_cached": (pairs.__name__, "transition") in present_inline,
         }
         print("RESULT " + json.dumps(out))
     """
@@ -459,6 +459,7 @@ def test_catalog_covers_shared_and_evidence_kernels_and_excludes_removed_roots()
 def test_refinement_proposals_and_objective_compile_zero_undeclared_overloads():
     """Exercising proposals (writable & read-only emissions, empty & active work account, stage1/stage2 &
     solve_template & solve_focal) and objective/gains compiles zero undeclared overloads."""
+    from haplotype_reconstruction.science.assembly import pairs
     from haplotype_reconstruction.science.assembly.refinement import objective, proposals
 
     rng = np.random.default_rng(44301)
@@ -494,7 +495,7 @@ def test_refinement_proposals_and_objective_compile_zero_undeclared_overloads():
     assert int(objective.pair_code7(0, 1)) == 1
     row = np.zeros(states, dtype=np.float64)
     scratch = np.empty(founders, dtype=np.float64)
-    objective.transition(row, 1.5, scratch)
+    pairs.transition(row, 1.5, scratch)
 
     # Every compiled overload across proposals and objective must be declared.
     for mod in (proposals, objective):

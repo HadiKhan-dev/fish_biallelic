@@ -525,12 +525,8 @@ def test_interior_release_epsilon_matches_common_epsilon_and_edge_cases():
     assert interior_release_epsilon(cal_ref, 0, obs_bins, np.zeros_like(interior), 0.0, 0.05) == 0.05
     assert interior_release_epsilon(cal_ref, 0, obs_bins, interior, 0.0, 0.05, min_cells=10_000) == 0.05
     assert interior_release_epsilon(cal_ref, 0, obs_bins, interior, 0.0, 0.0) == 0.0
-    # Deterministic striding with tight max_cells cap stays finite and within [floor, saved]
-    eps_strided = interior_release_epsilon(cal_ref, 0, obs_bins, interior, 0.002, 0.05, max_cells=100, min_cells=16)
-    assert 0.0 <= eps_strided <= 0.05
 
-    # Staggered per-sample striding covers every site residue across samples rather than aliasing all samples onto
-    # the same 1/step genomic sites: place shared-site outliers exclusively at site % 5 == 0 across 20 samples.
+    # Shared outliers at every fifth site detect accidental subsampling of the stream.
     n_stag, l_stag = 20, 50
     obs_stag = np.zeros(l_stag, dtype=np.int64)
     inter_stag = np.ones((n_stag, 1), dtype=np.bool_)
@@ -544,12 +540,10 @@ def test_interior_release_epsilon_matches_common_epsilon_and_edge_cases():
             # Sites with s % 5 == 0 are pure outlier (a0=0, bg=1); all other sites are clean (a0=1, bg=0.1).
             coeffs_s[idx] = (0.0, 0.0, 0.0, 1.0) if (s % 5 == 0) else (1.0, 0.0, 0.0, 0.1)
     cal_stag = CalibrationReference(coeffs_s, offs_s, marks_s)
-    eps_full_stag = interior_release_epsilon(cal_stag, 0, obs_stag, inter_stag, 0.0, 0.5, max_cells=10_000, min_cells=16)
-    # With max_cells=200 on 1000 cells, step=5: aligned striding (seen % 5 == 0) would hit 100% outlier sites (eps=0.5),
-    # whereas sample-staggered striding ((seen + n) % 5 == 0) hits the exact 20% outlier fraction -> exact match!
-    eps_stride5 = interior_release_epsilon(cal_stag, 0, obs_stag, inter_stag, 0.0, 0.5, max_cells=200, min_cells=16)
-    # Exact mathematical equality of sampled cell mixture -> tolerance well above float rounding.
-    assert_allclose(eps_stride5, eps_full_stag, rtol=1e-9, atol=1e-10)
+    eps_full = interior_release_epsilon(cal_stag, 0, obs_stag, inter_stag, 0.0, 0.5, min_cells=16)
+    # The log likelihood per cell is 0.2 log(eps) + 0.8 log(1 - 0.9 eps).
+    # Allow for convergence of the one-dimensional solver.
+    assert_allclose(eps_full, 0.2 / 0.9, rtol=1e-9, atol=1e-10)
 
 
 def test_edge_cases_empty_single_bin_unanchored_and_read_setup():

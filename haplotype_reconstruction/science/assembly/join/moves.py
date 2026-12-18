@@ -319,7 +319,7 @@ def structural_move_bounds(
         sp_cuts = position[sp_pos] - 1
         sp_cols = sp_f * (2 * k - sp_f - 1) // 2 + sp_g - sp_f - 1
         g_last = (
-            np.ascontiguousarray(forwards.forward[:, forwards.total_bins - 1], dtype=np.float64)
+            np.ascontiguousarray(forwards.scores, dtype=np.float64)
             if forwards.total_bins > 0
             else None
         )
