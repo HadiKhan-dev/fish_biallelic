@@ -1019,7 +1019,7 @@ class PaintingCohort:
                 if not np.any(found):
                     continue
                 predicted = _leave_one_out_rows(piece.own, piece.sums, samples, index[found])
-                if q0 == 0 and q1 == n_cols and np.all(found):
+                if idx == candidates[-1] and q0 == 0 and q1 == n_cols and np.all(found):
                     if order is None:
                         return np.asarray(predicted, dtype=np.float64)
                     out = np.empty_like(predicted, dtype=np.float64)

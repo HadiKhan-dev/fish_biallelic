@@ -387,6 +387,9 @@ def _site_log_terms(
     )
 
 
+_CAL_EM_BUDGET_BYTES = 32 << 20
+
+
 def _state_emissions_blas(
     logl: NDArray[np.float64],
     cohort_ll: NDArray[np.float64],
@@ -398,7 +401,10 @@ def _state_emissions_blas(
     bin_starts: NDArray[np.int64],
     bin_stops: NDArray[np.int64],
 ) -> NDArray[np.float64]:
-    """BLAS-accelerated per-bin state emission tensor float64[N, n_bins, n_pairs + K + 1]."""
+    """BLAS-accelerated per-bin state emission tensor float64[N, n_bins, n_pairs + K + 1].
+
+    Slices founder rows per bin so pair-dosage temporaries stay O(K^2 * bin_width) instead of O(K^2 * L).
+    """
     n = logl.shape[0]
     k = rows.shape[0]
     n_pairs = len(first_idx)
@@ -406,47 +412,43 @@ def _state_emissions_blas(
     em_all = np.empty((n, n_bins, n_pairs + k + 1), dtype=np.float64)
     has_undet = bool((rows < 0).any()) if k else False
     if k and not has_undet:
-        dosage = rows[first_idx] + rows[second_idx]
         for bi in range(n_bins):
             lo, hi = int(bin_starts[bi]), int(bin_stops[bi])
-            ds = dosage[:, lo:hi]
+            r_sub = rows[:, lo:hi]
+            ds = r_sub[first_idx] + r_sub[second_idx]
             em_all[:, bi, :n_pairs] = (
                 (logl[:, lo:hi, 0] @ (ds == 0).T.astype(np.float64)
                  + logl[:, lo:hi, 2] @ (ds == 2).T.astype(np.float64))
                 + logl[:, lo:hi, 1] @ (ds == 1).T.astype(np.float64)
             )
-            r_sub = rows[:, lo:hi]
             em_all[:, bi, n_pairs : n_pairs + k] = (
                 one_ref[:, lo:hi] @ (r_sub == 0).T.astype(np.float64)
                 + one_alt[:, lo:hi] @ (r_sub == 1).T.astype(np.float64)
             )
             em_all[:, bi, n_pairs + k] = cohort_ll[:, lo:hi].sum(axis=1)
     elif k:
-        ha, hb = rows[first_idx], rows[second_idx]
-        both_known = (ha >= 0) & (hb >= 0)
-        one_known = (ha >= 0) ^ (hb >= 0)
-        both_undet = (ha < 0) & (hb < 0)
         diagonal = np.flatnonzero(first_idx == second_idx)
-        both_undet[diagonal] = False
-        shared = np.logaddexp(logl[..., 0], logl[..., 2]) - math.log(2.0)
-        dosage = np.where(both_known, ha + hb, -1)
-        known_allele = np.where(ha >= 0, ha, hb)
+        ln2 = math.log(2.0)
         for bi in range(n_bins):
             lo, hi = int(bin_starts[bi]), int(bin_stops[bi])
-            ds = dosage[:, lo:hi]
-            ok = one_known[:, lo:hi]
-            ka = known_allele[:, lo:hi]
-            bu = both_undet[:, lo:hi]
+            r_sub = rows[:, lo:hi]
+            ha, hb = r_sub[first_idx], r_sub[second_idx]
+            both_known = (ha >= 0) & (hb >= 0)
+            one_known = (ha >= 0) ^ (hb >= 0)
+            both_undet = (ha < 0) & (hb < 0)
+            both_undet[diagonal] = False
+            ds = np.where(both_known, ha + hb, -1)
+            ka = np.where(ha >= 0, ha, hb)
+            shared_bin = np.logaddexp(logl[:, lo:hi, 0], logl[:, lo:hi, 2]) - ln2
             em_all[:, bi, :n_pairs] = (
                 ((logl[:, lo:hi, 0] @ (ds == 0).T.astype(np.float64)
                   + logl[:, lo:hi, 2] @ (ds == 2).T.astype(np.float64))
                  + logl[:, lo:hi, 1] @ (ds == 1).T.astype(np.float64))
-                + (one_ref[:, lo:hi] @ (ok & (ka == 0)).T.astype(np.float64)
-                   + one_alt[:, lo:hi] @ (ok & (ka == 1)).T.astype(np.float64))
-                + cohort_ll[:, lo:hi] @ bu.T.astype(np.float64)
+                + (one_ref[:, lo:hi] @ (one_known & (ka == 0)).T.astype(np.float64)
+                   + one_alt[:, lo:hi] @ (one_known & (ka == 1)).T.astype(np.float64))
+                + cohort_ll[:, lo:hi] @ both_undet.T.astype(np.float64)
             )
-            r_sub = rows[:, lo:hi]
-            em_all[:, bi, diagonal] += shared[:, lo:hi] @ (r_sub < 0).T.astype(np.float64)
+            em_all[:, bi, diagonal] += shared_bin @ (r_sub < 0).T.astype(np.float64)
             em_all[:, bi, n_pairs : n_pairs + k] = (
                 (one_ref[:, lo:hi] @ (r_sub == 0).T.astype(np.float64)
                  + one_alt[:, lo:hi] @ (r_sub == 1).T.astype(np.float64))
@@ -474,28 +476,74 @@ def _cal_assign_binned_kernel(
     entry,
     sample_tie,
 ):
-    """Per-bin switch-aware assignment wrapper returning (dom_first, dom_second, panel_ll, car_a, car_b)."""
+    """Per-bin switch-aware assignment wrapper returning (dom_first, dom_second, panel_ll, car_a, car_b).
+
+    Chunks samples when the dense emission tensor ``[N, n_bins, n_states]`` would exceed ``_CAL_EM_BUDGET_BYTES``
+    so peak RAM stays O(1) in N while keeping per-sample results bit-identical.
+    """
     logl_ro = _ro_view(logl, np.float64)
     rows_ro = _ro_view(rows, np.int64)
-    em_all = _state_emissions_blas(
-        logl_ro, cohort_ll, one_ref, one_alt, rows_ro, first_idx, second_idx, bin_starts, bin_stops
-    )
-    with bounded_team(max(1, int(logl_ro.shape[0]))):
-        return _cal_assign_binned_core(
-            em_all,
-            logl_ro,
-            cohort_ll,
-            one_ref,
-            one_alt,
-            rows_ro,
-            bin_starts,
-            bin_stops,
-            first_idx,
-            second_idx,
-            penalties,
-            entry,
-            sample_tie,
+    n, length, _ = logl_ro.shape
+    n_bins = len(bin_starts)
+    n_states = len(first_idx) + rows_ro.shape[0] + 1
+    row_bytes = max(1, n_bins * n_states * 8)
+    s_step = max(1, min(n, _CAL_EM_BUDGET_BYTES // row_bytes)) if n > 0 else 1
+    if n == 0 or s_step >= n:
+        em_all = _state_emissions_blas(
+            logl_ro, cohort_ll, one_ref, one_alt, rows_ro, first_idx, second_idx, bin_starts, bin_stops
         )
+        with bounded_team(max(1, int(n))):
+            return _cal_assign_binned_core(
+                em_all,
+                logl_ro,
+                cohort_ll,
+                one_ref,
+                one_alt,
+                rows_ro,
+                bin_starts,
+                bin_stops,
+                first_idx,
+                second_idx,
+                penalties,
+                entry,
+                sample_tie,
+            )
+    dom_first = np.empty(n, dtype=np.int64)
+    dom_second = np.empty(n, dtype=np.int64)
+    panel_ll = np.empty((n, length), dtype=np.float64)
+    car_a = np.empty((n, n_bins), dtype=np.int64)
+    car_b = np.empty((n, n_bins), dtype=np.int64)
+    for s0 in range(0, n, s_step):
+        s1 = min(n, s0 + s_step)
+        logl_s = _ro_view(logl_ro[s0:s1], np.float64)
+        coh_s = np.ascontiguousarray(cohort_ll[s0:s1], dtype=np.float64)
+        ref_s = np.ascontiguousarray(one_ref[s0:s1], dtype=np.float64)
+        alt_s = np.ascontiguousarray(one_alt[s0:s1], dtype=np.float64)
+        em_s = _state_emissions_blas(
+            logl_s, coh_s, ref_s, alt_s, rows_ro, first_idx, second_idx, bin_starts, bin_stops
+        )
+        with bounded_team(max(1, s1 - s0)):
+            df_s, ds_s, pll_s, ca_s, cb_s = _cal_assign_binned_core(
+                em_s,
+                logl_s,
+                coh_s,
+                ref_s,
+                alt_s,
+                rows_ro,
+                bin_starts,
+                bin_stops,
+                first_idx,
+                second_idx,
+                penalties,
+                entry,
+                sample_tie,
+            )
+        dom_first[s0:s1] = df_s
+        dom_second[s0:s1] = ds_s
+        panel_ll[s0:s1] = pll_s
+        car_a[s0:s1] = ca_s
+        car_b[s0:s1] = cb_s
+    return dom_first, dom_second, panel_ll, car_a, car_b
 
 
 @kernel(
@@ -505,7 +553,11 @@ def _cal_assign_binned_kernel(
 def _cal_heldout_binned_kernel(
     logl, observed, one_ref, one_alt, rows, bin_starts, bin_stops, a_bin, b_bin, cell_tie, ev_edges, tm_edges, lanes
 ):
-    """Parallel, exact swap-symmetric held-out carrier histogram from per-bin assignments with O(log E) bin lookup."""
+    """Parallel, exact swap-symmetric held-out carrier histogram from per-bin assignments with O(log E) bin lookup.
+
+    Builds a per-bin CSR index of active ``(founder, carrier_sample, partner_founder)`` memberships outside the site
+    loop in ascending sample order so inner work is O(L * N) instead of O(L * K * N) with bit-identical sums.
+    """
     n = logl.shape[0]
     k = rows.shape[0]
     n_bins = len(bin_starts)
@@ -521,30 +573,71 @@ def _cal_heldout_binned_kernel(
         b_lo = (lane * n_bins) // n_lanes
         b_hi = ((lane + 1) * n_bins) // n_lanes
         ds = np.empty(n, dtype=np.float64)
+        counts = np.empty(k, dtype=np.int64)
+        offsets = np.empty(k + 1, dtype=np.int64)
+        cursor = np.empty(k, dtype=np.int64)
+        active_r = np.empty(k, dtype=np.int64)
+        car_s = np.empty(2 * n, dtype=np.int64)
+        car_p = np.empty(2 * n, dtype=np.int64)
         for bi in range(b_lo, b_hi):
             lo = bin_starts[bi]
             hi = bin_stops[bi]
+            if lo >= hi:
+                continue
+            for r in range(k):
+                counts[r] = 0
+            for s in range(n):
+                aa = a_bin[s, bi]
+                bb = b_bin[s, bi]
+                if 0 <= aa < k and 0 <= bb <= k:
+                    counts[aa] += 1
+                if 0 <= bb < k and 0 <= aa < k and bb != aa:
+                    counts[bb] += 1
+            total = 0
+            n_act = 0
+            for r in range(k):
+                offsets[r] = total
+                cursor[r] = total
+                c = counts[r]
+                if c >= 2:
+                    active_r[n_act] = r
+                    n_act += 1
+                total += c
+            offsets[k] = total
+            if n_act == 0:
+                continue
+            for s in range(n):
+                aa = a_bin[s, bi]
+                bb = b_bin[s, bi]
+                if 0 <= aa < k and 0 <= bb <= k:
+                    pos = cursor[aa]
+                    car_s[pos] = s
+                    car_p[pos] = bb
+                    cursor[aa] = pos + 1
+                if 0 <= bb < k and 0 <= aa < k and bb != aa:
+                    pos = cursor[bb]
+                    car_s[pos] = s
+                    car_p[pos] = aa
+                    cursor[bb] = pos + 1
             for l in range(lo, hi):
-                for r in range(k):
+                for ai in range(n_act):
+                    r = active_r[ai]
+                    start_c = offsets[r]
+                    stop_c = offsets[r + 1]
                     cnt = 0
                     tot_e = 0.0
-                    for s in range(n):
+                    for idx in range(start_c, stop_c):
+                        s = car_s[idx]
                         if not observed[s, l]:
                             continue
-                        aa = a_bin[s, bi]
-                        bb = b_bin[s, bi]
-                        if aa == r and bb == r:
+                        other = car_p[idx]
+                        if other == r:
                             d = logl[s, l, 2] - logl[s, l, 0]
-                        elif aa == r and bb < k:
-                            hb = rows[bb, l]
-                            d = (one_alt[s, l] - one_ref[s, l]) if hb < 0 else (logl[s, l, hb + 1] - logl[s, l, hb])
-                        elif bb == r and aa < k:
-                            ha = rows[aa, l]
-                            d = (one_alt[s, l] - one_ref[s, l]) if ha < 0 else (logl[s, l, ha + 1] - logl[s, l, ha])
-                        elif aa == r and bb == k:
-                            d = one_alt[s, l] - one_ref[s, l]
+                        elif other < k:
+                            ho = rows[other, l]
+                            d = (one_alt[s, l] - one_ref[s, l]) if ho < 0 else (logl[s, l, ho + 1] - logl[s, l, ho])
                         else:
-                            continue
+                            d = one_alt[s, l] - one_ref[s, l]
                         if abs(d) > cell_tie:
                             ds[cnt] = d
                             tot_e += d

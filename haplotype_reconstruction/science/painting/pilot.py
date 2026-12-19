@@ -104,19 +104,21 @@ def _transport(first, second, prior, reset, swap, weights, own, donor, condition
             weights[p] = 0.0
             continue
         inv = 1.0 / new
-        weights[p] = new / total[0]
+        use_inv = math.isfinite(inv)
+        weights[p] = new / total[0] if total[0] > 0.0 else 0.0
         old_foreign, new_foreign = 0.0, 0.0
         for j in range(labels):
             k = 1 + j
             value = same * donor[p, j]
             old_foreign += value
             value += left * rows[x, k] + right * rows[y, k] + redraw * total[k]
-            donor[p, j] = value * inv
+            donor[p, j] = value * inv if use_inv else value / new
             new_foreign += value
         for j in range(classes):
             k = 1 + labels + j
             mirror = 1 + labels + swap[j]
-            own[p, j] = (same * own[p, j] + left * rows[x, k] + right * rows[y, mirror] + redraw * total[k]) * inv
+            own_num = same * own[p, j] + left * rows[x, k] + right * rows[y, mirror] + redraw * total[k]
+            own[p, j] = own_num * inv if use_inv else own_num / new
             if new_foreign > 0.0:
                 conditional[p, j] = (
                     old_foreign * conditional[p, j] + left * rows[x, k + classes]
@@ -243,6 +245,7 @@ def _filter_sample(
                                 prior_for_tot += val
                             if prior_for_tot > 0.0:
                                 inv_tf = 1.0 / prior_for_tot
+                                use_inv_tf = math.isfinite(inv_tf)
                                 for j in range(C):
                                     acc_q = sum_for * run_fv[r_idx_run, j]
                                     for i in range(C):
@@ -250,7 +253,7 @@ def _filter_sample(
                                             a_own[i] * run_fa[r_idx_run, i, j]
                                             + (sum_for * q_own[i]) * run_ff[r_idx_run, i, j]
                                         )
-                                    new_q_own[j] = acc_q * inv_tf
+                                    new_q_own[j] = acc_q * inv_tf if use_inv_tf else acc_q / prior_for_tot
                             else:
                                 last_t = t if t >= 0 else int(stops[b]) - 1
                                 for j in range(C):
@@ -281,11 +284,13 @@ def _filter_sample(
                             tot_f = p01 * sum_own + stay_f
                             if tot_f > 0.0:
                                 inv_tf = 1.0 / tot_f
+                                use_inv_tf = math.isfinite(inv_tf)
                                 for j in range(C):
                                     acc_q = 0.0
                                     for i in range(C):
                                         acc_q += q_own[i] * transition_own[t, s, i, j]
-                                    new_q_own[j] = (p01 * own_tr[j] + stay_f * acc_q) * inv_tf
+                                    num_q = p01 * own_tr[j] + stay_f * acc_q
+                                    new_q_own[j] = num_q * inv_tf if use_inv_tf else num_q / tot_f
                             else:
                                 for j in range(C):
                                     new_q_own[j] = law_own[t, s, j]
@@ -402,12 +407,13 @@ def _filter_sample(
                             het_alt_bar += q_own[c] * pattern[slot, 2 * C + c]
                         ad_bar = 0.0
                         inv_pft = 1.0 / prior_for_tot
+                        use_inv_pft = math.isfinite(inv_pft)
                         # The conditional likelihood is affine in donor ALT. Interpolate nonnegative endpoints.
                         f0 = hom_ref + (1.0 - allele_misread) * het_ref_bar + allele_misread * het_alt_bar + c_bg
                         f1 = hom_alt + allele_misread * het_ref_bar + (1.0 - allele_misread) * het_alt_bar + c_bg
                         for d in range(D):
                             ad = alt[d, t]
-                            ad_bar += (a_for[d] * inv_pft) * ad
+                            ad_bar += (a_for[d] * inv_pft if use_inv_pft else a_for[d] / prior_for_tot) * ad
                             a_for[d] *= (1.0 - ad) * f0 + ad * f1
                         ad_obs_bar = allele_misread + (1.0 - 2.0 * allele_misread) * ad_bar
                         hom_bar = (1.0 - ad_bar) * hom_ref + ad_bar * hom_alt
@@ -421,8 +427,12 @@ def _filter_sample(
                             q_tot += qv
                         if q_tot > 0.0:
                             inv_q = 1.0 / q_tot
-                            for c in range(C):
-                                q_own[c] *= inv_q
+                            if math.isfinite(inv_q):
+                                for c in range(C):
+                                    q_own[c] *= inv_q
+                            else:
+                                for c in range(C):
+                                    q_own[c] /= q_tot
                         else:
                             for c in range(C):
                                 q_own[c] = law_own[t, s, c]
@@ -434,10 +444,16 @@ def _filter_sample(
                     if tot > 0.0:
                         ll_untemp += math.log(tot)
                         inv_t = 1.0 / tot
-                        for c in range(C):
-                            a_own[c] *= inv_t
-                        for d in range(D):
-                            a_for[d] *= inv_t
+                        if math.isfinite(inv_t):
+                            for c in range(C):
+                                a_own[c] *= inv_t
+                            for d in range(D):
+                                a_for[d] *= inv_t
+                        else:
+                            for c in range(C):
+                                a_own[c] /= tot
+                            for d in range(D):
+                                a_for[d] /= tot
                     else:
                         for c in range(C):
                             a_own[c] = p0 * law_own[t, s, c]
@@ -452,11 +468,13 @@ def _filter_sample(
             for p in range(pairs):
                 ordered = first[p] * D + second[p]
                 ll = inv_design[s, b] * (raw[s, ordered, b] + scales[s, p, b])
-                peak = max(peak, ll)
-            for p in range(pairs):
-                ordered = first[p] * D + second[p]
-                ll = inv_design[s, b] * (raw[s, ordered, b] + scales[s, p, b])
-                weights[p] *= math.exp(ll - peak)
+                if math.isfinite(ll) and ll > peak:
+                    peak = ll
+            if math.isfinite(peak):
+                for p in range(pairs):
+                    ordered = first[p] * D + second[p]
+                    ll = inv_design[s, b] * (raw[s, ordered, b] + scales[s, p, b])
+                    weights[p] *= math.exp(ll - peak) if math.isfinite(ll) else 0.0
             _transport(first, second, prior, resets[b], swap, weights, a_owns, a_fors, q_owns, rows, total)
 
 

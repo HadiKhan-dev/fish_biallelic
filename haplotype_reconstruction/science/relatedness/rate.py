@@ -228,30 +228,41 @@ def _site_emissions_window(
         gj0 = np.float64(gj[gs, 0])
         gj1 = np.float64(gj[gs, 1])
         gj2 = np.float64(gj[gs, 2])
-        for s in range(4):
-            e[s] = 0.0
-        for gu in range(3):
-            for gv in range(3):
-                weight = w[3 * gu + gv]
-                if weight < 1e-300:
-                    continue
-                for iu in range(2):
-                    for iv in range(2):
-                        acc = 0.0
-                        for su in range(2):
-                            au_i = 0 if gu == 0 else (1 if gu == 2 else su)
-                            sj = su if iu == 1 else 1 - su
-                            au_j = 0 if gu == 0 else (1 if gu == 2 else sj)
-                            for sv in range(2):
-                                av_i = 0 if gv == 0 else (1 if gv == 2 else sv)
-                                tj = sv if iv == 1 else 1 - sv
-                                av_j = 0 if gv == 0 else (1 if gv == 2 else tj)
-                                di = au_i + av_i
-                                dj = au_j + av_j
-                                vi = gi0 if di == 0 else (gi1 if di == 1 else gi2)
-                                vj = gj0 if dj == 0 else (gj1 if dj == 1 else gj2)
-                                acc += 0.25 * vi * vj
-                        e[2 * iu + iv] += weight * acc
+        # Factored closed form of the 9x2x2x2x2 Mendelian emission sum, preserving the 1e-300 weight cutoff.
+        w0 = w[0] if w[0] >= 1e-300 else 0.0
+        w1 = w[1] if w[1] >= 1e-300 else 0.0
+        w2 = w[2] if w[2] >= 1e-300 else 0.0
+        w3 = w[3] if w[3] >= 1e-300 else 0.0
+        w4 = w[4] if w[4] >= 1e-300 else 0.0
+        w5 = w[5] if w[5] >= 1e-300 else 0.0
+        w6 = w[6] if w[6] >= 1e-300 else 0.0
+        w7 = w[7] if w[7] >= 1e-300 else 0.0
+        w8 = w[8] if w[8] >= 1e-300 else 0.0
+        p00 = gi0 * gj0
+        p01 = gi0 * gj1
+        p02 = gi0 * gj2
+        p10 = gi1 * gj0
+        p11 = gi1 * gj1
+        p12 = gi1 * gj2
+        p20 = gi2 * gj0
+        p21 = gi2 * gj1
+        p22 = gi2 * gj2
+        a0 = 0.5 * (p01 + p10)
+        a1 = 0.5 * (p00 + p11)
+        b0 = 0.5 * (p12 + p21)
+        b1 = 0.5 * (p11 + p22)
+        c0 = w0 * p00 + (w2 + w6) * p11 + w8 * p22
+        u0 = w3 * a0 + w5 * b0
+        u1 = w3 * a1 + w5 * b1
+        v0 = w1 * a0 + w7 * b0
+        v1 = w1 * a1 + w7 * b1
+        h0 = w4 * (0.25 * (p02 + p20) + 0.5 * p11)
+        h1 = w4 * (0.5 * (a0 + b0))
+        h3 = w4 * (0.25 * (p00 + p22) + 0.5 * p11)
+        e[0] = c0 + u0 + v0 + h0
+        e[1] = c0 + u0 + v1 + h1
+        e[2] = c0 + u1 + v0 + h1
+        e[3] = c0 + u1 + v1 + h3
         if xor:
             e0, e1, e2 = e[0], 0.5 * (e[1] + e[2]), e[3]
             m = max(e0, max(e1, e2))
@@ -271,6 +282,363 @@ def _site_emissions_window(
         logm += np.log(m)
         n += 1
     return n, logm
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _hmm_eval_rate(
+    xor, n, span, all_u_zero, u, e_base, bar_arr, dists, pin_arr, p01_arr, p11_arr, epss, rate_val, ll, t, r,
+):
+    """Evaluate one pair's (t) and one rate's (r) chain log-likelihoods across all (eps, artefact) cells.
+
+    Uses registerized state transitions, precomputed per-site transition factors for the rate, underflow-guarded
+    batched ``math.log`` flushes, and exact detailed-balance forward-only scoring when every selected site belongs
+    to a single output unit (``all_u_zero``).
+    """
+    E = epss.shape[0]
+    A = pin_arr.shape[0]
+    mult = -4.0 * rate_val
+    if xor:
+        gg_arr = np.empty(n)
+        ff_arr = np.empty(n)
+        fg_arr = np.empty(n)
+        f_arr = np.empty(0)
+        for s in range(1, n):
+            fv = 0.5 * (1.0 - math.exp(mult * dists[s]))
+            gv = 1.0 - fv
+            gg_arr[s] = gv * gv
+            ff_arr[s] = fv * fv
+            fg_arr[s] = fv * gv
+    else:
+        f_arr = np.empty(n)
+        gg_arr = np.empty(0)
+        ff_arr = np.empty(0)
+        fg_arr = np.empty(0)
+        for s in range(1, n):
+            f_arr[s] = 0.5 * (1.0 - math.exp(mult * dists[s]))
+    fwd_u = np.empty(span)
+    bwd_u = np.empty(span)
+    n_dirs = 1 if all_u_zero else 2
+    for z in range(E):
+        eps = epss[z]
+        one_m_eps = 1.0 - eps
+        for q in range(A):
+            pin = pin_arr[q]
+            zero_rho = pin == 0.0
+            for k_u in range(span):
+                fwd_u[k_u] = 0.0
+                bwd_u[k_u] = 0.0
+            failed = False
+            for direction in range(n_dirs):
+                if failed:
+                    break
+                acc_u = fwd_u if direction == 0 else bwd_u
+                s0 = 0 if direction == 0 else (n - 1)
+                cur_u = -1
+                prod = 1.0
+                if xor:
+                    bar = bar_arr[s0]
+                    e0 = one_m_eps * e_base[s0, 0] + eps * bar
+                    e1 = one_m_eps * e_base[s0, 1] + eps * bar
+                    e2 = one_m_eps * e_base[s0, 2] + eps * bar
+                    if zero_rho:
+                        a0 = 0.25 * e0
+                        a1 = 0.5 * e1
+                        a2 = 0.25 * e2
+                        tot = a0 + a1 + a2
+                        if tot <= 0.0:
+                            failed = True
+                            break
+                        uk = u[s0]
+                        if 0 <= uk < span:
+                            cur_u = uk
+                            prod = tot
+                        inv = 1.0 / tot
+                        a0 *= inv
+                        a1 *= inv
+                        a2 *= inv
+                        for step_idx in range(1, n):
+                            s = step_idx if direction == 0 else (n - 1 - step_idx)
+                            gap = s if direction == 0 else (s + 1)
+                            gg = gg_arr[gap]
+                            ff = ff_arr[gap]
+                            fg = fg_arr[gap]
+                            bar = bar_arr[s]
+                            e0 = one_m_eps * e_base[s, 0] + eps * bar
+                            e1 = one_m_eps * e_base[s, 1] + eps * bar
+                            e2 = one_m_eps * e_base[s, 2] + eps * bar
+                            b0 = gg * a0 + fg * a1 + ff * a2
+                            b1 = 2.0 * fg * (a0 + a2) + (ff + gg) * a1
+                            b2 = ff * a0 + fg * a1 + gg * a2
+                            a0 = b0 * e0
+                            a1 = b1 * e1
+                            a2 = b2 * e2
+                            tot = a0 + a1 + a2
+                            if tot <= 0.0:
+                                failed = True
+                                break
+                            uk = u[s]
+                            if 0 <= uk < span:
+                                if uk != cur_u:
+                                    if cur_u >= 0:
+                                        acc_u[cur_u] += math.log(prod)
+                                    cur_u = uk
+                                    prod = tot
+                                else:
+                                    nxt = prod * tot
+                                    if nxt < 1e-100 or nxt > 1e100:
+                                        acc_u[cur_u] += math.log(prod)
+                                        prod = tot
+                                    else:
+                                        prod = nxt
+                            inv = 1.0 / tot
+                            a0 *= inv
+                            a1 *= inv
+                            a2 *= inv
+                    else:
+                        om_pin = 1.0 - pin
+                        a0 = 0.25 * om_pin * e0
+                        a1 = 0.5 * om_pin * e1
+                        a2 = 0.25 * om_pin * e2
+                        c0 = 0.25 * pin * bar
+                        c1 = 0.5 * pin * bar
+                        c2 = 0.25 * pin * bar
+                        tot = (a0 + a1 + a2) + (c0 + c1 + c2)
+                        if tot <= 0.0:
+                            failed = True
+                            break
+                        uk = u[s0]
+                        if 0 <= uk < span:
+                            cur_u = uk
+                            prod = tot
+                        inv = 1.0 / tot
+                        a0 *= inv
+                        a1 *= inv
+                        a2 *= inv
+                        c0 *= inv
+                        c1 *= inv
+                        c2 *= inv
+                        for step_idx in range(1, n):
+                            s = step_idx if direction == 0 else (n - 1 - step_idx)
+                            gap = s if direction == 0 else (s + 1)
+                            gg = gg_arr[gap]
+                            ff = ff_arr[gap]
+                            fg = fg_arr[gap]
+                            two_fg = 2.0 * fg
+                            ff_gg = ff + gg
+                            b0 = gg * a0 + fg * a1 + ff * a2
+                            b1 = two_fg * (a0 + a2) + ff_gg * a1
+                            b2 = ff * a0 + fg * a1 + gg * a2
+                            d0 = gg * c0 + fg * c1 + ff * c2
+                            d1 = two_fg * (c0 + c2) + ff_gg * c1
+                            d2 = ff * c0 + fg * c1 + gg * c2
+                            p01 = p01_arr[q, gap]
+                            p11 = p11_arr[q, gap]
+                            om_p01 = 1.0 - p01
+                            om_p11 = 1.0 - p11
+                            bar = bar_arr[s]
+                            e0 = one_m_eps * e_base[s, 0] + eps * bar
+                            e1 = one_m_eps * e_base[s, 1] + eps * bar
+                            e2 = one_m_eps * e_base[s, 2] + eps * bar
+                            a0 = (b0 * om_p01 + d0 * om_p11) * e0
+                            c0 = (b0 * p01 + d0 * p11) * bar
+                            a1 = (b1 * om_p01 + d1 * om_p11) * e1
+                            c1 = (b1 * p01 + d1 * p11) * bar
+                            a2 = (b2 * om_p01 + d2 * om_p11) * e2
+                            c2 = (b2 * p01 + d2 * p11) * bar
+                            tot = (a0 + a1 + a2) + (c0 + c1 + c2)
+                            if tot <= 0.0:
+                                failed = True
+                                break
+                            uk = u[s]
+                            if 0 <= uk < span:
+                                if uk != cur_u:
+                                    if cur_u >= 0:
+                                        acc_u[cur_u] += math.log(prod)
+                                    cur_u = uk
+                                    prod = tot
+                                else:
+                                    nxt = prod * tot
+                                    if nxt < 1e-100 or nxt > 1e100:
+                                        acc_u[cur_u] += math.log(prod)
+                                        prod = tot
+                                    else:
+                                        prod = nxt
+                            inv = 1.0 / tot
+                            a0 *= inv
+                            a1 *= inv
+                            a2 *= inv
+                            c0 *= inv
+                            c1 *= inv
+                            c2 *= inv
+                else:
+                    bar = bar_arr[s0]
+                    e0 = one_m_eps * e_base[s0, 0] + eps * bar
+                    e1 = one_m_eps * e_base[s0, 1] + eps * bar
+                    e2 = one_m_eps * e_base[s0, 2] + eps * bar
+                    e3 = one_m_eps * e_base[s0, 3] + eps * bar
+                    if zero_rho:
+                        a0 = 0.25 * e0
+                        a1 = 0.25 * e1
+                        a2 = 0.25 * e2
+                        a3 = 0.25 * e3
+                        tot = a0 + a1 + a2 + a3
+                        if tot <= 0.0:
+                            failed = True
+                            break
+                        uk = u[s0]
+                        if 0 <= uk < span:
+                            cur_u = uk
+                            prod = tot
+                        inv = 1.0 / tot
+                        a0 *= inv
+                        a1 *= inv
+                        a2 *= inv
+                        a3 *= inv
+                        for step_idx in range(1, n):
+                            s = step_idx if direction == 0 else (n - 1 - step_idx)
+                            gap = s if direction == 0 else (s + 1)
+                            fv = f_arr[gap]
+                            gv = 1.0 - fv
+                            t0 = gv * a0 + fv * a2
+                            t1 = gv * a1 + fv * a3
+                            t2 = fv * a0 + gv * a2
+                            t3 = fv * a1 + gv * a3
+                            bar = bar_arr[s]
+                            e0 = one_m_eps * e_base[s, 0] + eps * bar
+                            e1 = one_m_eps * e_base[s, 1] + eps * bar
+                            e2 = one_m_eps * e_base[s, 2] + eps * bar
+                            e3 = one_m_eps * e_base[s, 3] + eps * bar
+                            a0 = (gv * t0 + fv * t1) * e0
+                            a1 = (fv * t0 + gv * t1) * e1
+                            a2 = (gv * t2 + fv * t3) * e2
+                            a3 = (fv * t2 + gv * t3) * e3
+                            tot = a0 + a1 + a2 + a3
+                            if tot <= 0.0:
+                                failed = True
+                                break
+                            uk = u[s]
+                            if 0 <= uk < span:
+                                if uk != cur_u:
+                                    if cur_u >= 0:
+                                        acc_u[cur_u] += math.log(prod)
+                                    cur_u = uk
+                                    prod = tot
+                                else:
+                                    nxt = prod * tot
+                                    if nxt < 1e-100 or nxt > 1e100:
+                                        acc_u[cur_u] += math.log(prod)
+                                        prod = tot
+                                    else:
+                                        prod = nxt
+                            inv = 1.0 / tot
+                            a0 *= inv
+                            a1 *= inv
+                            a2 *= inv
+                            a3 *= inv
+                    else:
+                        om_pin = 1.0 - pin
+                        a0 = 0.25 * om_pin * e0
+                        a1 = 0.25 * om_pin * e1
+                        a2 = 0.25 * om_pin * e2
+                        a3 = 0.25 * om_pin * e3
+                        c0 = 0.25 * pin * bar
+                        c1 = 0.25 * pin * bar
+                        c2 = 0.25 * pin * bar
+                        c3 = 0.25 * pin * bar
+                        tot = (a0 + a1 + a2 + a3) + (c0 + c1 + c2 + c3)
+                        if tot <= 0.0:
+                            failed = True
+                            break
+                        uk = u[s0]
+                        if 0 <= uk < span:
+                            cur_u = uk
+                            prod = tot
+                        inv = 1.0 / tot
+                        a0 *= inv
+                        a1 *= inv
+                        a2 *= inv
+                        a3 *= inv
+                        c0 *= inv
+                        c1 *= inv
+                        c2 *= inv
+                        c3 *= inv
+                        for step_idx in range(1, n):
+                            s = step_idx if direction == 0 else (n - 1 - step_idx)
+                            gap = s if direction == 0 else (s + 1)
+                            fv = f_arr[gap]
+                            gv = 1.0 - fv
+                            t0 = gv * a0 + fv * a2
+                            t1 = gv * a1 + fv * a3
+                            t2 = fv * a0 + gv * a2
+                            t3 = fv * a1 + gv * a3
+                            b0 = gv * t0 + fv * t1
+                            b1 = fv * t0 + gv * t1
+                            b2 = gv * t2 + fv * t3
+                            b3 = fv * t2 + gv * t3
+                            t0 = gv * c0 + fv * c2
+                            t1 = gv * c1 + fv * c3
+                            t2 = fv * c0 + gv * c2
+                            t3 = fv * c1 + gv * c3
+                            d0 = gv * t0 + fv * t1
+                            d1 = fv * t0 + gv * t1
+                            d2 = gv * t2 + fv * t3
+                            d3 = fv * t2 + gv * t3
+                            p01 = p01_arr[q, gap]
+                            p11 = p11_arr[q, gap]
+                            om_p01 = 1.0 - p01
+                            om_p11 = 1.0 - p11
+                            bar = bar_arr[s]
+                            e0 = one_m_eps * e_base[s, 0] + eps * bar
+                            e1 = one_m_eps * e_base[s, 1] + eps * bar
+                            e2 = one_m_eps * e_base[s, 2] + eps * bar
+                            e3 = one_m_eps * e_base[s, 3] + eps * bar
+                            a0 = (b0 * om_p01 + d0 * om_p11) * e0
+                            c0 = (b0 * p01 + d0 * p11) * bar
+                            a1 = (b1 * om_p01 + d1 * om_p11) * e1
+                            c1 = (b1 * p01 + d1 * p11) * bar
+                            a2 = (b2 * om_p01 + d2 * om_p11) * e2
+                            c2 = (b2 * p01 + d2 * p11) * bar
+                            a3 = (b3 * om_p01 + d3 * om_p11) * e3
+                            c3 = (b3 * p01 + d3 * p11) * bar
+                            tot = (a0 + a1 + a2 + a3) + (c0 + c1 + c2 + c3)
+                            if tot <= 0.0:
+                                failed = True
+                                break
+                            uk = u[s]
+                            if 0 <= uk < span:
+                                if uk != cur_u:
+                                    if cur_u >= 0:
+                                        acc_u[cur_u] += math.log(prod)
+                                    cur_u = uk
+                                    prod = tot
+                                else:
+                                    nxt = prod * tot
+                                    if nxt < 1e-100 or nxt > 1e100:
+                                        acc_u[cur_u] += math.log(prod)
+                                        prod = tot
+                                    else:
+                                        prod = nxt
+                            inv = 1.0 / tot
+                            a0 *= inv
+                            a1 *= inv
+                            a2 *= inv
+                            a3 *= inv
+                            c0 *= inv
+                            c1 *= inv
+                            c2 *= inv
+                            c3 *= inv
+                if not failed and cur_u >= 0:
+                    acc_u[cur_u] += math.log(prod)
+            if failed:
+                for idx_all in range(n):
+                    uk = u[idx_all]
+                    if 0 <= uk < span:
+                        ll[t, z, q, r, uk] = -np.inf
+            elif all_u_zero:
+                ll[t, z, q, r, 0] += fwd_u[0]
+            else:
+                for k_u in range(span):
+                    ll[t, z, q, r, k_u] += 0.5 * (fwd_u[k_u] + bwd_u[k_u])
 
 
 @kernel(
@@ -305,190 +673,154 @@ def _pair_tables_window(
     M = pos.shape[0]
     R = rates.shape[0]
     A = rhos.shape[0]
-    E = epss.shape[0]
     K = 3 if xor else 4
-    pi = np.empty(K)
-    if xor:
-        pi[0] = 0.25
-        pi[1] = 0.5
-        pi[2] = 0.25
-    else:
-        for st in range(4):
-            pi[st] = 0.25
     span = ll.shape[4]
-    for t in numba.prange(P):
-        i = pairs[t, 0]
-        j = pairs[t, 1]
-        x = np.empty(M)
-        em = np.empty((M, 4))
-        u = np.empty(M, np.int64)
-        n, _lm = _site_emissions_window(
-            base, base_kids, C[i], C[j], g[i], g[j], obs[i], obs[j], c_off, g_off, o_off,
-            pos, unit, tau, tau_kids, xor, em, x, u,
-        )
-        nsites[t] = n
-        if n == 0:
-            continue
-        dists = np.empty(n)
-        dists[0] = 0.0
-        for s in range(1, n):
-            d = x[s] - x[s - 1]
-            dists[s] = d if d > 0.0 else 0.0
-        pin_arr = np.empty(A)
-        p01_arr = np.empty((A, n))
-        p11_arr = np.empty((A, n))
-        for q in range(A):
-            rho = rhos[q]
-            if rho == 0.0 or ells[q] <= 0.0:
-                pin_arr[q] = 0.0
-            else:
-                k_rate = rho + 1.0 / ells[q]
-                pin = rho / k_rate
-                pin_arr[q] = pin
-                for s in range(1, n):
-                    qv = math.exp(-k_rate * dists[s])
-                    p01_arr[q, s] = pin * (1.0 - qv)
-                    p11_arr[q, s] = pin + (1.0 - pin) * qv
-        e_base = np.empty((n, K))
-        bar_arr = np.empty(n)
-        for s in range(n):
-            if xor:
-                e0 = em[s, 0]
-                e1 = em[s, 1]
-                e2 = em[s, 2]
-                e_base[s, 0] = e0
-                e_base[s, 1] = e1
-                e_base[s, 2] = e2
-                bar_arr[s] = 0.25 * e0 + 0.5 * e1 + 0.25 * e2
-            else:
-                bv = 0.0
-                for st in range(4):
-                    e_base[s, st] = em[s, st]
-                    bv += em[s, st] * 0.25
-                bar_arr[s] = bv
-        f_arr = np.empty(n)
-        a = np.empty((K, 2))
-        b = np.empty((K, 2))
-        e_cur = np.empty(K)
-        fwd_u = np.empty(span)
-        bwd_u = np.empty(span)
-        for r in range(R):
-            mult = -4.0 * rates[r]
+    pin_arr = np.empty(A)
+    k_rate_arr = np.empty(A)
+    for q in range(A):
+        rho = rhos[q]
+        if rho == 0.0 or ells[q] <= 0.0:
+            pin_arr[q] = 0.0
+            k_rate_arr[q] = 0.0
+        else:
+            k_rate = rho + 1.0 / ells[q]
+            pin_arr[q] = rho / k_rate
+            k_rate_arr[q] = k_rate
+    # When a small family has few pairs, fan out over (pair, rate) within a 64 MiB cap to saturate wide nodes
+    # (constant threshold avoids calling numba.get_num_threads() inside a cached kernel, preserving disk caching).
+    per_pair_bytes = M * (48 + (2 * A + K + 2) * 8)
+    wide_rate_parallel = P > 0 and P <= 64 and R > 1 and P * per_pair_bytes <= (64 * 1024 * 1024)
+    if wide_rate_parallel:
+        n_all = np.zeros(P, np.int64)
+        all_zero_all = np.zeros(P, np.bool_)
+        u_all = np.empty((P, M), np.int64)
+        dists_all = np.empty((P, M))
+        e_base_all = np.empty((P, M, K))
+        bar_all = np.empty((P, M))
+        p01_all = np.empty((P, A, M))
+        p11_all = np.empty((P, A, M))
+        for t in numba.prange(P):
+            i = pairs[t, 0]
+            j = pairs[t, 1]
+            x = np.empty(M)
+            em = np.empty((M, 4))
+            n, _lm = _site_emissions_window(
+                base, base_kids, C[i], C[j], g[i], g[j], obs[i], obs[j], c_off, g_off, o_off,
+                pos, unit, tau, tau_kids, xor, em, x, u_all[t],
+            )
+            nsites[t] = n
+            n_all[t] = n
+            if n == 0:
+                continue
+            dists_all[t, 0] = 0.0
             for s in range(1, n):
-                f_arr[s] = 0.5 * (1.0 - math.exp(mult * dists[s]))
-            for z in range(E):
-                eps = epss[z]
-                one_m_eps = 1.0 - eps
-                for q in range(A):
-                    pin = pin_arr[q]
-                    zero_rho = pin == 0.0
-                    out_row = ll[t, z, q, r]
-                    for k_u in range(span):
-                        fwd_u[k_u] = 0.0
-                        bwd_u[k_u] = 0.0
-                    failed = False
-                    for direction in range(2):
-                        if failed:
-                            break
-                        for step_idx in range(n):
-                            s = step_idx if direction == 0 else (n - 1 - step_idx)
-                            bar = bar_arr[s]
-                            if eps > 0.0:
-                                for st in range(K):
-                                    e_cur[st] = one_m_eps * e_base[s, st] + eps * bar
-                            else:
-                                for st in range(K):
-                                    e_cur[st] = e_base[s, st]
-                            if step_idx == 0:
-                                tot = 0.0
-                                if zero_rho:
-                                    for st in range(K):
-                                        a[st, 0] = pi[st] * e_cur[st]
-                                        tot += a[st, 0]
-                                else:
-                                    for st in range(K):
-                                        a[st, 0] = pi[st] * (1.0 - pin) * e_cur[st]
-                                        a[st, 1] = pi[st] * pin * bar
-                                        tot += a[st, 0] + a[st, 1]
-                            else:
-                                gap = s if direction == 0 else (s + 1)
-                                fv = f_arr[gap]
-                                gv = 1.0 - fv
-                                if zero_rho:
-                                    if xor:
-                                        gg = gv * gv
-                                        ff = fv * fv
-                                        fg = fv * gv
-                                        b0 = gg * a[0, 0] + fg * a[1, 0] + ff * a[2, 0]
-                                        b1 = 2.0 * fg * (a[0, 0] + a[2, 0]) + (ff + gg) * a[1, 0]
-                                        b2 = ff * a[0, 0] + fg * a[1, 0] + gg * a[2, 0]
-                                        a[0, 0] = b0 * e_cur[0]
-                                        a[1, 0] = b1 * e_cur[1]
-                                        a[2, 0] = b2 * e_cur[2]
-                                        tot = a[0, 0] + a[1, 0] + a[2, 0]
-                                    else:
-                                        t0 = gv * a[0, 0] + fv * a[2, 0]
-                                        t1 = gv * a[1, 0] + fv * a[3, 0]
-                                        t2 = fv * a[0, 0] + gv * a[2, 0]
-                                        t3 = fv * a[1, 0] + gv * a[3, 0]
-                                        a[0, 0] = (gv * t0 + fv * t1) * e_cur[0]
-                                        a[1, 0] = (fv * t0 + gv * t1) * e_cur[1]
-                                        a[2, 0] = (gv * t2 + fv * t3) * e_cur[2]
-                                        a[3, 0] = (fv * t2 + gv * t3) * e_cur[3]
-                                        tot = a[0, 0] + a[1, 0] + a[2, 0] + a[3, 0]
-                                else:
-                                    if xor:
-                                        gg = gv * gv
-                                        ff = fv * fv
-                                        fg = fv * gv
-                                        for nu in range(2):
-                                            b[0, nu] = gg * a[0, nu] + fg * a[1, nu] + ff * a[2, nu]
-                                            b[1, nu] = 2.0 * fg * (a[0, nu] + a[2, nu]) + (ff + gg) * a[1, nu]
-                                            b[2, nu] = ff * a[0, nu] + fg * a[1, nu] + gg * a[2, nu]
-                                    else:
-                                        for nu in range(2):
-                                            t0 = gv * a[0, nu] + fv * a[2, nu]
-                                            t1 = gv * a[1, nu] + fv * a[3, nu]
-                                            t2 = fv * a[0, nu] + gv * a[2, nu]
-                                            t3 = fv * a[1, nu] + gv * a[3, nu]
-                                            b[0, nu] = gv * t0 + fv * t1
-                                            b[1, nu] = fv * t0 + gv * t1
-                                            b[2, nu] = gv * t2 + fv * t3
-                                            b[3, nu] = fv * t2 + gv * t3
-                                    p01 = p01_arr[q, gap]
-                                    p11 = p11_arr[q, gap]
-                                    tot = 0.0
-                                    for st in range(K):
-                                        n0 = b[st, 0] * (1.0 - p01) + b[st, 1] * (1.0 - p11)
-                                        n1 = b[st, 0] * p01 + b[st, 1] * p11
-                                        a[st, 0] = n0 * e_cur[st]
-                                        a[st, 1] = n1 * bar
-                                        tot += a[st, 0] + a[st, 1]
-                            if tot <= 0.0:
-                                failed = True
-                                break
-                            uk = u[s]
-                            if 0 <= uk < span:
-                                step = math.log(tot)
-                                if direction == 0:
-                                    fwd_u[uk] += step
-                                else:
-                                    bwd_u[uk] += step
-                            if zero_rho:
-                                for st in range(K):
-                                    a[st, 0] /= tot
-                            else:
-                                for st in range(K):
-                                    a[st, 0] /= tot
-                                    a[st, 1] /= tot
-                    if failed:
-                        for idx_all in range(n):
-                            uk = u[idx_all]
-                            if 0 <= uk < span:
-                                out_row[uk] = -np.inf
-                    else:
-                        for k_u in range(span):
-                            out_row[k_u] += 0.5 * (fwd_u[k_u] + bwd_u[k_u])
+                d = x[s] - x[s - 1]
+                dists_all[t, s] = d if d > 0.0 else 0.0
+            all_z = span == 1
+            if all_z:
+                for s in range(n):
+                    if u_all[t, s] != 0:
+                        all_z = False
+                        break
+            all_zero_all[t] = all_z
+            for q in range(A):
+                pin = pin_arr[q]
+                if pin > 0.0:
+                    k_rate = k_rate_arr[q]
+                    for s in range(1, n):
+                        qv = math.exp(-k_rate * dists_all[t, s])
+                        p01_all[t, q, s] = pin * (1.0 - qv)
+                        p11_all[t, q, s] = pin + (1.0 - pin) * qv
+            for s in range(n):
+                if xor:
+                    e0 = em[s, 0]
+                    e1 = em[s, 1]
+                    e2 = em[s, 2]
+                    e_base_all[t, s, 0] = e0
+                    e_base_all[t, s, 1] = e1
+                    e_base_all[t, s, 2] = e2
+                    bar_all[t, s] = 0.25 * e0 + 0.5 * e1 + 0.25 * e2
+                else:
+                    e0 = em[s, 0]
+                    e1 = em[s, 1]
+                    e2 = em[s, 2]
+                    e3 = em[s, 3]
+                    e_base_all[t, s, 0] = e0
+                    e_base_all[t, s, 1] = e1
+                    e_base_all[t, s, 2] = e2
+                    e_base_all[t, s, 3] = e3
+                    bar_all[t, s] = 0.25 * (e0 + e1 + e2 + e3)
+        for task in numba.prange(P * R):
+            t = task // R
+            r = task % R
+            n = n_all[t]
+            if n == 0:
+                continue
+            _hmm_eval_rate(
+                xor, n, span, all_zero_all[t], u_all[t], e_base_all[t], bar_all[t], dists_all[t],
+                pin_arr, p01_all[t], p11_all[t], epss, rates[r], ll, t, r,
+            )
+    else:
+        for t in numba.prange(P):
+            i = pairs[t, 0]
+            j = pairs[t, 1]
+            x = np.empty(M)
+            em = np.empty((M, 4))
+            u = np.empty(M, np.int64)
+            n, _lm = _site_emissions_window(
+                base, base_kids, C[i], C[j], g[i], g[j], obs[i], obs[j], c_off, g_off, o_off,
+                pos, unit, tau, tau_kids, xor, em, x, u,
+            )
+            nsites[t] = n
+            if n == 0:
+                continue
+            dists = np.empty(n)
+            dists[0] = 0.0
+            for s in range(1, n):
+                d = x[s] - x[s - 1]
+                dists[s] = d if d > 0.0 else 0.0
+            all_z = span == 1
+            if all_z:
+                for s in range(n):
+                    if u[s] != 0:
+                        all_z = False
+                        break
+            p01_arr = np.empty((A, n))
+            p11_arr = np.empty((A, n))
+            for q in range(A):
+                pin = pin_arr[q]
+                if pin > 0.0:
+                    k_rate = k_rate_arr[q]
+                    for s in range(1, n):
+                        qv = math.exp(-k_rate * dists[s])
+                        p01_arr[q, s] = pin * (1.0 - qv)
+                        p11_arr[q, s] = pin + (1.0 - pin) * qv
+            e_base = np.empty((n, K))
+            bar_arr = np.empty(n)
+            for s in range(n):
+                if xor:
+                    e0 = em[s, 0]
+                    e1 = em[s, 1]
+                    e2 = em[s, 2]
+                    e_base[s, 0] = e0
+                    e_base[s, 1] = e1
+                    e_base[s, 2] = e2
+                    bar_arr[s] = 0.25 * e0 + 0.5 * e1 + 0.25 * e2
+                else:
+                    e0 = em[s, 0]
+                    e1 = em[s, 1]
+                    e2 = em[s, 2]
+                    e3 = em[s, 3]
+                    e_base[s, 0] = e0
+                    e_base[s, 1] = e1
+                    e_base[s, 2] = e2
+                    e_base[s, 3] = e3
+                    bar_arr[s] = 0.25 * (e0 + e1 + e2 + e3)
+            for r in range(R):
+                _hmm_eval_rate(
+                    xor, n, span, all_z, u, e_base, bar_arr, dists,
+                    pin_arr, p01_arr, p11_arr, epss, rates[r], ll, t, r,
+                )
 
 
 # Pairs per kernel call (execution grain only: bounds the [pairs, E, A, R, units] workspace).
@@ -633,10 +965,11 @@ def _tabulate_plans(
                     chunk = _ro_array(pairs[start : start + pair_chunk], np.int64)
                     ll = np.zeros((len(chunk),) + grid_shape + (cur_span,), dtype=np.float64)
                     counted = np.zeros(len(chunk), dtype=np.float64)
-                    _pair_tables_window(
-                        is_xor, base, kids, C_arg, g_arg, obs_arg, c_off, g_off, o_off, pos, local_unit,
-                        chunk, rates, rhos, ells, epss, tau, tau_kids, ll, counted,
-                    )
+                    with bounded_team(max(1, len(chunk) * len(rates))):
+                        _pair_tables_window(
+                            is_xor, base, kids, C_arg, g_arg, obs_arg, c_off, g_off, o_off, pos, local_unit,
+                            chunk, rates, rhos, ells, epss, tau, tau_kids, ll, counted,
+                        )
                     acc += ll.sum(0)
                     if nsites is not None and s_off == 0:
                         nsites[start : start + len(chunk)] = counted
@@ -943,11 +1276,18 @@ def _mixed_law(weights: np.ndarray, laws_u: np.ndarray, laws_v: np.ndarray) -> n
     return np.log(np.maximum(joint, 1e-300)).reshape(joint.shape[0], 9)
 
 
-def _exclude_inconsistent(families: list[_Family], threshold: float):
+def _exclude_inconsistent(
+    families: list[_Family], threshold: float, error_rates: tuple[float, ...] | None = None,
+):
     """Drop, one at a time, the family whose composite log-likelihood ratio between its own maximum and the
     leave-one-family-out pooled maximiser (shared nuisances) is largest, while it exceeds ``threshold`` nats and at
     least three families are present (leaving at least two). Ties are broken by canonical table order rather than
-    published family ID so exclusions are invariant to input sample order."""
+    published family ID so exclusions are invariant to input sample order.
+
+    When ``error_rates`` is supplied and includes both ``0.0`` and strictly positive error rates, both ``own_max``
+    and the leave-one-family-out maximiser are evaluated on the positive-error subgrid so that a zero-error slice
+    (where a single site error gives ``-inf``) cannot cause clean families to expel a consistent family.
+    """
     keep = {item.family: item for item in families}
     dropped = {}
     if len(keep) < 3:
@@ -958,6 +1298,10 @@ def _exclude_inconsistent(families: list[_Family], threshold: float):
     keys_all = [raw_keys[int(i)] for i in init_order]
     X_full_all = X_full_raw[init_order]
     X_all = X_full_all.sum(axis=1)
+    if error_rates is not None:
+        pos_e = np.flatnonzero(np.asarray(error_rates, dtype=np.float64) > 0.0)
+        if 0 < len(pos_e) < X_all.shape[1]:
+            X_all = X_all[:, pos_e]
     own_max_all = np.asarray([float(X_all[i].max()) for i in range(len(keys_all))], dtype=np.float64)
     fin_abs = np.where(np.isfinite(X_full_all), np.abs(X_full_all), 0.0)
     row_max_abs = fin_abs.max(axis=tuple(range(1, fin_abs.ndim)), initial=0.0)
@@ -1767,7 +2111,7 @@ def estimate_rate(
             if item.table is not None and not (item.sites >= min_family_sites)
         }
     )
-    kept, dropped = _exclude_inconsistent(informative, parameters.inconsistency_nats)
+    kept, dropped = _exclude_inconsistent(informative, parameters.inconsistency_nats, parameters.error_rates)
     status.update({f: "inconsistent" for f in dropped})
     status.update({item.family: "used" for item in kept})
     family_estimate = {item.family: _fit(item.table.sum(0), rates)[0] for item in informative}
@@ -1819,7 +2163,8 @@ def estimate_rate(
             kept_plans = [plan for plan in plans if plan[0] in kept_ids]
             if len(kept_plans) * max(1, boot_n_units) * grid_size * 8 <= unit_budget:
                 _, est_unit_tables, _ = _tabulate_plans(
-                    terms, kept_plans, class_weights, boot_unit_of, boot_n_units, parameters, threads, contig_mask
+                    terms, kept_plans, class_weights, boot_unit_of, boot_n_units, parameters, threads, contig_mask,
+                    unit_window=(0, boot_n_units),
                 )
                 Xu = np.stack([est_unit_tables[item.family] for item in kept])
                 occupied = np.flatnonzero(np.any(Xu != 0, axis=(0, 2, 3, 4)))

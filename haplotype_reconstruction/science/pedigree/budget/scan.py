@@ -827,6 +827,10 @@ def _scan_phase2_row(
         best[c] = min(best[c], bound)
         overlap[c] = 0.0
         mismatch[c] = 0.0
+    elif bound < second[c]:
+        # A dropped boundary tie group had optimistic error bound < second[c]; clamp runner-up
+        # so X_PAIR_GAP = second[c] - best[c] is not overstated.
+        second[c] = bound
     return m_c, scored
 
 
@@ -1161,7 +1165,7 @@ def scan(local, raw, ends, candidate_cap=TRIO_SCAN_CANDIDATE_CAP, search_counts=
     return pair, dyad, best, second, containing, mismatch, overlap, residual, callable_bins
 
 
-@kernel(overloads=OVERLOADS["scan.observed"], cache=True, nogil=True)
+@kernel(overloads=OVERLOADS["scan.observed"], cache=True, nogil=True, parallel=True)
 def observed(pair, d, best, second, containing, err, coverage, b, h, own_coverage=None):
     """Reconstruct only the dense-reference features needed by the fitted law."""
     n = len(pair)
@@ -1172,9 +1176,10 @@ def observed(pair, d, best, second, containing, err, coverage, b, h, own_coverag
     x = np.zeros((n, X_WIDTH))
     x[:, X_SINGLE_DONOR] = -1.0
     # Per-child summary includes evidence from each competing reverse assignment.
-    for c in range(n):
+    for c in prange(n):
         nov[c] = np.max(d[:, c, D_DONOR_CHANGES])
-        p, q = pair[c]
+        p = pair[c, 0]
+        q = pair[c, 1]
         if p < 0:
             continue
         gap = second[c] - best[c]
@@ -1211,9 +1216,18 @@ def observed(pair, d, best, second, containing, err, coverage, b, h, own_coverag
         sums[c, 3] = mass[c] * hetero
         sums[c, 4] = mass[c] * err[c]
     kids = np.zeros(n)
+    for c in range(n):
+        p = pair[c, 0]
+        q = pair[c, 1]
+        if p >= 0 and d[c, p, D_KNOWN]:
+            kids[p] += vote[c]
+        if q >= 0 and q != p and d[c, q, D_KNOWN]:
+            kids[q] += vote[c]
     sg = np.zeros((n, n))
     b_safe = max(1, b)
-    for c in range(n):
+    for c in prange(n):
+        s5 = 0.0
+        s6 = 0.0
         for j in range(n):
             v = d[c, j, D_KNOWN]
             if not v:
@@ -1222,10 +1236,11 @@ def observed(pair, d, best, second, containing, err, coverage, b, h, own_coverag
             left = proposal_weight(pair, mass, c, j)
             right = proposal_weight(pair, mass, j, c)
             share = math.exp(-40 * d[c, j, D_INCOMPATIBLE] / v) * use
-            sums[c, 5] += share
-            sums[c, 6] += share * (1.0 - left) * (1.0 - right)
-            kids[j] += proposal_weight(pair, vote, c, j)
+            s5 += share
+            s6 += share * (1.0 - left) * (1.0 - right)
             sg[c, j] = _oriented_compat(d, c, j, v, b_safe) * (1.0 - proposal_weight(pair, vote, j, c))
+        sums[c, 5] = s5
+        sums[c, 6] = s6
     pair_key = np.empty(n, np.int64)
     pair_idx = np.empty(n, np.int64)
     n_valid_pairs = 0
@@ -1256,28 +1271,35 @@ def observed(pair, d, best, second, containing, err, coverage, b, h, own_coverag
     totals = sums.sum(axis=0)
     nov_mean = np.mean(nov) if n > 0 else 0.0
     denom_n = max(1, n - 1)
-    for c in range(n):
-        p, q = pair[c]
-        t = totals - sums[c]
-        m = t[0] + 1.0e-6
-        x[c, X_PANEL_MASS] = max(0.0, t[0] / denom_n)
-        x[c, X_PANEL_HET] = t[3] / m
-        x[c, X_PANEL_UNEXPLAINED] = t[6] / (t[5] + 1.0)
-        x[c, X_PANEL_ERROR] = t[4] / m
+    for c in prange(n):
+        p = pair[c, 0]
+        q = pair[c, 1]
+        t0 = totals[0] - sums[c, 0]
+        t1 = totals[1] - sums[c, 1]
+        t2 = totals[2] - sums[c, 2]
+        t3 = totals[3] - sums[c, 3]
+        t4 = totals[4] - sums[c, 4]
+        t5 = totals[5] - sums[c, 5]
+        t6 = totals[6] - sums[c, 6]
+        m = t0 + 1.0e-6
+        x[c, X_PANEL_MASS] = max(0.0, t0 / denom_n)
+        x[c, X_PANEL_HET] = t3 / m
+        x[c, X_PANEL_UNEXPLAINED] = t6 / (t5 + 1.0)
+        x[c, X_PANEL_ERROR] = t4 / m
         if p >= 0:
             cov_c = coverage[c]
         elif own_coverage is not None:
             cov_c = own_coverage[c]
         else:
             cov_c = float(np.max(d[c, :, D_KNOWN])) / b_safe
-        x[c, X_OPPORTUNITY] = cov_c * (0.5 * (max(0.0, t[1] / m) + max(0.0, t[2] / m)) + h * math.log(2.0))
+        x[c, X_OPPORTUNITY] = cov_c * (0.5 * (max(0.0, t1 / m) + max(0.0, t2 / m)) + h * math.log(2.0))
         x[c, X_PANEL_MEAN_NOVELTY] = nov_mean
         if p < 0:
             continue
         x[c, X_COPARENT_VOTE] = max(proposal_weight(pair, vote, p, q), proposal_weight(pair, vote, q, p))
         x[c, X_PAIR_FAMILY_VOTES] = min(kids[p], kids[q]) - vote[c]
         x[c, X_PAIR_MIN_NOVELTY] = min(nov[p], nov[q])
-    for c in range(n):
+    for c in prange(n):
         j = -1
         runner = 0.0
         for i in range(n):

@@ -106,7 +106,9 @@ def test_act07_phase12_debit_k3_and_matches_work_shape_terms():
         got = _charge_phase12(n, w, k, r, b)
         terms = proposals._work_shape_terms(n, w, k, r, b, HYBRID_FRONTIER)
         q = k * (k + 1) // 2
-        row = b * k + b * b + 1
+        use_seg = 1 < b <= proposals._SEG_TABLE_MAX_BINS and 6 * b <= q
+        b_quad = b * b if (b <= 1 or use_seg) else b * q
+        row = b * k + b_quad + 1
         expected_term = 4 * q * (b + 1) + (r + 1) * row
         assert terms[6] == expected_term
         expected_debit = 128 * n * w * expected_term + 128 * w * w * (r + 1) * (r + 1)

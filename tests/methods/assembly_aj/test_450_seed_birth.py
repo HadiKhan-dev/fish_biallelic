@@ -55,8 +55,9 @@ def test_a_larger_seed_endpoint_that_does_not_pay_its_code_against_the_incumbent
     assert search.selected == [(0, 0)]
     assert search.count["seed_births"] == 0 and search.count["births"] == 0
     (event,) = [e for e in search.events if e.get("stage") == "count_seed"]
-    # The refit improves the likelihood and its own death test passes; only the test against the incumbent refuses it.
-    assert event["survives"] is True and event["likelihood_change"] > 0.0
+    # The refit improves the likelihood and its own death test passes, but the incumbent growth test refuses it
+    # (BH03-05: seed_record["survives"] reflects the post-incumbent-test verdict, False).
+    assert event["survives"] is False and event["likelihood_change"] > 0.0
     test = event["incumbent_test"]
     assert test["passes"] is False
     # margin = sum of gains - S t_2 - C_2 = -0.05 S; sums of 16 doubles, so far looser than rounding and far tighter

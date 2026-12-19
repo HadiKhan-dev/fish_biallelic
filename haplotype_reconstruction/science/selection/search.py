@@ -25,7 +25,7 @@ import itertools
 import math
 from collections.abc import Iterator
 from dataclasses import replace
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 import numpy as np
 
@@ -44,9 +44,17 @@ from ...core.ties import (
     reverse_conventions,
     tie_classes,
 )
+from ..shared.misfit import row_code
 from .diagnostics import CensusSink
 from .fit import PathFit, _batch_halve_size, canonical, fit_fixed, fit_posteriors, unique_rows
-from .objective import ContextFounders, ContextScreen, coded_regularizer, regularizer, selection_objective
+from .objective import (
+    ContextFounders,
+    ContextScreen,
+    _site_frequency,
+    coded_regularizer,
+    regularizer,
+    selection_objective,
+)
 from .parameters import (
     BANK_FIT_K_EXTRA,
     BANK_FIT_K_FACTOR,
@@ -92,11 +100,97 @@ def winning_members(classes, objectives):
     return members.tolist()
 
 
+class _LazyMerge(NamedTuple):
+    """Deferred merge panel descriptor: avoids O(K^3 L) allocation until shortlisted/exact."""
+
+    k_out: int
+    pos: int  # >=0: insert consensus at pos after deleting (i, j); -1: delete (i, j); -2: delete j; -3: delete i
+
+
+def _merge_k_out(mp: _LazyMerge | np.ndarray) -> int:
+    return mp.k_out if isinstance(mp, _LazyMerge) else len(mp)
+
+
+def _materialize_merge_panel(
+    base_panel: np.ndarray, i: int, j: int, consensus: np.ndarray, mp: _LazyMerge | np.ndarray
+) -> np.ndarray:
+    """Materialize a deferred ``_LazyMerge`` into its canonical ``int64[k_out, L]`` panel."""
+    if not isinstance(mp, _LazyMerge):
+        return mp
+    if mp.pos == -2:
+        return np.delete(base_panel, j, axis=0)
+    if mp.pos == -3:
+        return np.delete(base_panel, i, axis=0)
+    if mp.pos == -1:
+        return np.delete(base_panel, (i, j), axis=0)
+    return np.insert(np.delete(base_panel, (i, j), axis=0), mp.pos, consensus, axis=0)
+
+
+def _regularizer_from_description(k: int, frequencies: np.ndarray, description: float) -> float:
+    """Exact equivalent of ``regularizer(panel, frequencies, description)`` using only ``k`` and ``frequencies``."""
+    return -float(description) - math.log(k) - math.log(k + 1) + float(np.log(k * frequencies).sum() / k)
+
+
 def _panel_packed_key(panel: np.ndarray) -> tuple[str, tuple[int, ...], bytes]:
-    """Compact exact key of a 2-D integer panel (bit-packed when binary 0/1)."""
+    """Compact 20-byte BLAKE2b key of a 2-D integer panel (bit-packed when binary 0/1)."""
     if panel.size == 0 or (int(panel.min()) >= 0 and int(panel.max()) <= 1):
-        return "b", panel.shape, np.packbits(panel.astype(np.uint8, copy=False), axis=1).tobytes()
-    return "r", panel.shape, np.ascontiguousarray(panel).tobytes()
+        packed = np.packbits(panel.astype(np.uint8, copy=False), axis=1)
+        return "b", panel.shape, hashlib.blake2b(memoryview(packed).cast("B"), digest_size=20).digest()
+    arr = np.ascontiguousarray(panel)
+    return "r", panel.shape, hashlib.blake2b(memoryview(arr).cast("B"), digest_size=20).digest()
+
+
+def _merge_packed_key(
+    base_packed: np.ndarray,
+    k: int,
+    length: int,
+    i: int,
+    j: int,
+    c_pack: np.ndarray,
+    pos_code: int,
+    ins: int,
+) -> tuple[str, tuple[int, ...], bytes]:
+    """Compute the exact ``_panel_packed_key`` of a binary merge panel without materialising it."""
+    digest = hashlib.blake2b(digest_size=20)
+    if pos_code == -2:
+        k_out = k - 1
+        if j > 0:
+            digest.update(memoryview(base_packed[:j]).cast("B"))
+        if j + 1 < k:
+            digest.update(memoryview(base_packed[j + 1 :]).cast("B"))
+    elif pos_code == -3:
+        k_out = k - 1
+        if i > 0:
+            digest.update(memoryview(base_packed[:i]).cast("B"))
+        if i + 1 < k:
+            digest.update(memoryview(base_packed[i + 1 :]).cast("B"))
+    elif pos_code == -1:
+        k_out = k - 2
+        if i > 0:
+            digest.update(memoryview(base_packed[:i]).cast("B"))
+        if i + 1 < j:
+            digest.update(memoryview(base_packed[i + 1 : j]).cast("B"))
+        if j + 1 < k:
+            digest.update(memoryview(base_packed[j + 1 :]).cast("B"))
+    else:
+        k_out = k - 1
+        inserted = False
+        for lo, hi in ((0, i), (i + 1, j), (j + 1, k)):
+            if lo >= hi:
+                continue
+            if not inserted and ins <= lo:
+                digest.update(memoryview(c_pack).cast("B"))
+                inserted = True
+            if not inserted and lo < ins < hi:
+                digest.update(memoryview(base_packed[lo:ins]).cast("B"))
+                digest.update(memoryview(c_pack).cast("B"))
+                digest.update(memoryview(base_packed[ins:hi]).cast("B"))
+                inserted = True
+            else:
+                digest.update(memoryview(base_packed[lo:hi]).cast("B"))
+        if not inserted:
+            digest.update(memoryview(c_pack).cast("B"))
+    return "b", (k_out, length), digest.digest()
 
 
 def _sorted_binary_row_keys(panel: np.ndarray) -> tuple[list[bytes], dict[bytes, int]] | None:
@@ -165,24 +259,30 @@ def _merge_panel_ranks(panel: np.ndarray, merges: list) -> list[int]:
     if m_count <= 1:
         return [0] * m_count
     panel = np.asarray(panel)
+    def _fallback_bytes() -> list[bytes]:
+        return [
+            _materialize_merge_panel(panel, int(merges[t][2][0]), int(merges[t][2][1]), merges[t][2][2], merges[t][0]).tobytes()
+            for t in range(m_count)
+        ]
+
     sorted_info = _sorted_binary_row_keys(panel)
     if sorted_info is None:
-        return _dense_ranks([merges[m][0].tobytes() for m in range(m_count)])
+        return _dense_ranks(_fallback_bytes())
     k, length = panel.shape
     s_keys, row_index = sorted_info
     cons_arr = np.asarray([merges[m][2][2] for m in range(m_count)])
     if cons_arr.shape != (m_count, length) or int(cons_arr.min()) < 0 or int(cons_arr.max()) > 1:
-        return _dense_ranks([merges[m][0].tobytes() for m in range(m_count)])
+        return _dense_ranks(_fallback_bytes())
     cons_keys = [row.tobytes() for row in np.packbits(cons_arr.astype(np.uint8, copy=False), axis=1)]
     all_keys = sorted(set(s_keys).union(cons_keys))
     key_rank = {key: r for r, key in enumerate(all_keys)}
     s_rank = [key_rank[key] for key in s_keys]
     runs: list[tuple[tuple[int, int], ...]] = []
     for m in range(m_count):
-        mp = merges[m][0]
+        mp_len = _merge_k_out(merges[m][0])
         i, j = int(merges[m][2][0]), int(merges[m][2][1])
         if not (0 <= i < j < k):
-            return _dense_ranks([merges[t][0].tobytes() for t in range(m_count)])
+            return _dense_ranks(_fallback_bytes())
         ckey = cons_keys[m]
         cr = key_rank[ckey]
         hit = row_index.get(ckey)
@@ -194,12 +294,12 @@ def _merge_panel_ranks(panel: np.ndarray, merges: list) -> list[int]:
         if j + 1 < k:
             base_runs.append((j + 1, k))
         if hit is not None and hit != i and hit != j:
-            if len(mp) != k - 2:
-                return _dense_ranks([merges[t][0].tobytes() for t in range(m_count)])
+            if mp_len != k - 2:
+                return _dense_ranks(_fallback_bytes())
             runs.append(tuple(base_runs))
         else:
-            if len(mp) != k - 1:
-                return _dense_ranks([merges[t][0].tobytes() for t in range(m_count)])
+            if mp_len != k - 1:
+                return _dense_ranks(_fallback_bytes())
             ins = bisect.bisect_left(s_rank, cr)
             out_runs: list[tuple[int, int]] = []
             inserted = False
@@ -325,10 +425,16 @@ class _Starts:
     def add(self, panel, frequencies, pivot: int = -1) -> bool:
         """Record a start; False when an equal one was recorded before. ``pivot`` is an optional
         bumped-coordinate index (or -1) used as a sound O(1) witness before the exact L_inf test."""
+        return self.add_key(_panel_packed_key(panel), frequencies, pivot)
+
+    def add_key(
+        self, panel_key: tuple[str, tuple[int, ...], bytes], frequencies, pivot: int = -1
+    ) -> bool:
+        """Record a start by precomputed ``panel_key`` without requiring a materialized panel."""
         frequencies = np.asarray(frequencies, dtype=np.float64)
         shape = frequencies.shape
         piv = float(frequencies[pivot]) if pivot >= 0 else 0.0
-        buckets = self.by_panel.setdefault(_panel_packed_key(panel), {})
+        buckets = self.by_panel.setdefault(panel_key, {})
         bucket = self._bucket(frequencies)
         if bucket is None:
             # Non-finite fallback: check every bucket for this panel.
@@ -391,7 +497,8 @@ def proposals(
     *,
     reverse: bool,
     census_sink: CensusSink | None = None,
-) -> Iterator[tuple[str, np.ndarray, np.ndarray, int | tuple[int, int, np.ndarray] | None]]:
+    lazy_merges: bool = False,
+) -> Iterator[tuple[str, np.ndarray | _LazyMerge, np.ndarray, int | tuple[int, int, np.ndarray] | None]]:
     """(kind, panel, frequencies, origin) of every drop, merge and add start.
 
     origin: the deleted row j of a drop; (i, j, consensus) of the merge of rows i < j (row j
@@ -399,6 +506,8 @@ def proposals(
     earlier one (same panel, frequencies equal up to rounding) are skipped. ``ties`` counts the
     consensus band decisions (kind "ls.consensus.band": one per merge, inside the tie when some
     site's probability lies within the band); ``census_key`` records the sites near 1/2.
+    When ``lazy_merges=True``, binary sorted merge proposals yield lightweight ``_LazyMerge``
+    descriptors instead of materialising O(K^3 L) merge panels upfront.
     """
     panel = np.ascontiguousarray(fit.panel, dtype=np.int64)
     f = np.asarray(fit.frequencies, dtype=np.float64)
@@ -408,6 +517,12 @@ def proposals(
     if len(panel) > 1:
         assert fit.occupancy is not None and fit.allele_probability is not None
         sorted_info = _sorted_binary_row_keys(panel)
+        base_packed = (
+            np.packbits(panel.astype(np.uint8, copy=False), axis=1)
+            if (lazy_merges and sorted_info is not None)
+            else None
+        )
+        k_panel, length = panel.shape
         for i in range(len(panel)):
             if sorted_info is not None:
                 p, q = np.delete(panel, i, axis=0), np.delete(f, i)
@@ -443,27 +558,41 @@ def proposals(
                 pivot = -1
                 if sorted_info is not None:
                     row_keys, row_index = sorted_info
-                    ckey = np.packbits(consensus.astype(np.uint8, copy=False)).tobytes()
+                    c_pack = np.packbits(consensus.astype(np.uint8, copy=False))
+                    ckey = c_pack.tobytes()
                     hit = row_index.get(ckey)
                     pair_mass = f[i] + f[j]
+                    ins = -1
                     if hit == i:
-                        p, q = np.delete(panel, j, axis=0), np.delete(f, j)
+                        q = np.delete(f, j)
                         q[i] = pair_mass
                         pivot = i
+                        pos_code = -2
+                        k_out = k_panel - 1
                     elif hit == j:
-                        p, q = np.delete(panel, i, axis=0), np.delete(f, i)
+                        q = np.delete(f, i)
                         q[j - 1] = pair_mass
                         pivot = j - 1
+                        pos_code = -3
+                        k_out = k_panel - 1
                     elif hit is not None:
-                        p, q = np.delete(panel, (i, j), axis=0), np.delete(f, (i, j))
+                        q = np.delete(f, (i, j))
                         slot = hit - (1 if hit > i else 0) - (1 if hit > j else 0)
                         q[slot] = pair_mass + q[slot] if i < hit else q[slot] + pair_mass
+                        pos_code = -1
+                        k_out = k_panel - 2
                     else:
                         ins = bisect.bisect_left(row_keys, ckey)
-                        pos = ins - (1 if ins > i else 0) - (1 if ins > j else 0)
-                        p = np.insert(np.delete(panel, (i, j), axis=0), pos, consensus, axis=0)
-                        q = np.insert(np.delete(f, (i, j)), pos, pair_mass)
+                        pos_code = ins - (1 if ins > i else 0) - (1 if ins > j else 0)
+                        q = np.insert(np.delete(f, (i, j)), pos_code, pair_mass)
+                        k_out = k_panel - 1
                     q = q / q.sum()
+                    if base_packed is not None:
+                        pkey = _merge_packed_key(base_packed, k_panel, length, i, j, c_pack, pos_code, ins)
+                        if seen.add_key(pkey, q, pivot):
+                            yield "merge", _LazyMerge(k_out, pos_code), q, (i, j, consensus)
+                        continue
+                    p = _materialize_merge_panel(panel, i, j, consensus, _LazyMerge(k_out, pos_code))
                 else:
                     p, q = np.delete(panel, j, axis=0), np.delete(f, j)
                     p[i] = consensus
@@ -798,9 +927,8 @@ def content_key(*arrays: np.ndarray) -> bytes:
 
 
 def _merge_bounds_key(panel: np.ndarray, frequencies: np.ndarray, merges: list) -> bytes:
-    """Exact memo key for merge bounds: (panel, frequencies) plus the ordered merge origins,
-    consensus rows and canonical merged panels/frequencies so a 1-ULP consensus flip never
-    reuses stale or length-mismatched bounds."""
+    """Exact O(K^2 L) memo key for merge bounds: (panel, frequencies) once plus per-merge
+    (i, j, k_out, merged_frequency, consensus) without hashing redundant O(K^3 L) merged panels."""
     digest = hashlib.blake2b(digest_size=20)
     for array in (panel, frequencies):
         value = np.ascontiguousarray(array)
@@ -808,8 +936,9 @@ def _merge_bounds_key(panel: np.ndarray, frequencies: np.ndarray, merges: list) 
         digest.update(memoryview(value).cast("B"))
     digest.update(f"|merges:{len(merges)}|".encode())
     for merged_panel, merged_frequency, (i, j, consensus) in merges:
-        digest.update(f"|{int(i)},{int(j)}|".encode())
-        for array in (merged_panel, merged_frequency, consensus):
+        k_out = _merge_k_out(merged_panel)
+        digest.update(f"|{int(i)},{int(j)},{int(k_out)}|".encode())
+        for array in (merged_frequency, consensus):
             value = np.ascontiguousarray(array)
             digest.update(str((value.shape, value.dtype.str)).encode())
             digest.update(memoryview(value).cast("B"))
@@ -1053,15 +1182,19 @@ def _merge_screen(
     batch = []
     pair_drops = set()
     for index, (bound, (panel, frequency, origin)) in enumerate(zip(bounds, merges, strict=True)):
+        k_out = _merge_k_out(panel)
         if index in exact:
-            bound = score(panel, frequency)
+            mat_panel = _materialize_merge_panel(fit.panel, origin[0], origin[1], origin[2], panel)
+            bound = score(mat_panel, frequency)
         base.append(bound)
-        if len(panel) == len(fit.panel) - 1:
+        if k_out == len(fit.panel) - 1:
             batch.append(index)
         else:
             # A consensus equal to a third row removes two rows. Its exact code shares the allowance
             # with ordinary merges; until requested it ranks at the sorted-minima optimistic value.
-            values[index] = bound + regularizer(panel, frequency, screen.pair_drop_minima_lower(*origin[:2]))
+            values[index] = bound + _regularizer_from_description(
+                k_out, frequency, screen.pair_drop_minima_lower(*origin[:2])
+            )
             pair_drops.add(index)
     solved = [False] * len(merges)
     position = {}
@@ -1073,23 +1206,27 @@ def _merge_screen(
         _cost, certified, _free, code, lower, solve = screen.merge_batch(rows, first, second)
         position = {n: t for t, n in enumerate(batch)}
         for t, n in enumerate(batch):
-            panel, frequency = merges[n][0], merges[n][1]
+            k_out = _merge_k_out(merges[n][0])
+            frequency = merges[n][1]
             if certified[t]:
-                values[n] = base[n] + regularizer(panel, frequency, float(code[t]))
+                values[n] = base[n] + _regularizer_from_description(k_out, frequency, float(code[t]))
                 solved[n] = True
             else:
-                values[n] = base[n] + regularizer(panel, frequency, float(lower[t]))
+                values[n] = base[n] + _regularizer_from_description(k_out, frequency, float(lower[t]))
 
     def solve_merges(indices):
         kernel_indices = [n for n in indices if n not in pair_drops]
         if kernel_indices:
             _got_free, got_code = solve([position[n] for n in kernel_indices])
             for n, c_value in zip(kernel_indices, got_code, strict=True):
-                values[n] = base[n] + regularizer(merges[n][0], merges[n][1], float(c_value))
+                k_out = _merge_k_out(merges[n][0])
+                values[n] = base[n] + _regularizer_from_description(k_out, merges[n][1], float(c_value))
                 solved[n] = True
         for n in indices:
             if n in pair_drops:
-                values[n] = base[n] + coded_regularizer(merges[n][0], merges[n][1], context)
+                mp, freq, orig = merges[n]
+                mat_panel = _materialize_merge_panel(fit.panel, orig[0], orig[1], orig[2], mp)
+                values[n] = base[n] + coded_regularizer(mat_panel, freq, context)
                 solved[n] = True
         work["lazy_exact_codes"] = work.get("lazy_exact_codes", 0) + len(indices)
 
@@ -1433,6 +1570,9 @@ def search_panel(
             if collect:
                 # A diagnostic key stable across reruns: the start panel and its frequencies to 1e-6.
                 fit_key = f"{census_key}/fit{content_key(start_panel, np.round(start_frequencies, 6)).hex()[:16]}"
+            def _on_trajectory_cap() -> None:
+                work["trajectory_cap_backstop"] = work.get("trajectory_cap_backstop", 0) + 1
+
             result = fit_fixed(
                 panel,
                 frequencies,
@@ -1445,6 +1585,7 @@ def search_panel(
                 reverse=reverse,
                 census_sink=census_sink,
                 with_posteriors=False,
+                on_trajectory_cap=_on_trajectory_cap,
             )
             work["fit_calls"] += 1
             memo.add_fit(memo_key, result)
@@ -1541,6 +1682,7 @@ def search_panel(
             None if not collect else f"{census_key}/r{round_index}",
             reverse=reverse,
             census_sink=census_sink,
+            lazy_merges=True,
         ):
             if kind == "add" and len(fit.panel) >= k_peak_cap:
                 add_capped_round = True
@@ -1617,12 +1759,28 @@ def search_panel(
                     )
                 )
             else:
-                for index, (bound, (panel, frequency, _origin)) in enumerate(zip(bounds, merges, strict=True)):
+                sf_eff = (
+                    context.site_frequency
+                    if context is not None
+                    else _site_frequency(prepared.site_frequency, fit.panel.shape[1])
+                )
+                base_rc = row_code(fit.panel, sf_eff).tolist()
+                k_cur = len(fit.panel)
+                for index, (bound, (panel, frequency, origin)) in enumerate(zip(bounds, merges, strict=True)):
+                    i_m, j_m, cons_m = origin
                     if index in exact:
-                        bound = score(panel, frequency)
-                    ranked["merge"].append(
-                        (bound + coded_regularizer(panel, frequency, context, prepared.site_frequency), panel, frequency)
-                    )
+                        mat_panel = _materialize_merge_panel(fit.panel, i_m, j_m, cons_m, panel)
+                        bound = score(mat_panel, frequency)
+                    if isinstance(panel, _LazyMerge):
+                        k_out = panel.k_out
+                        kept_terms = [base_rc[r] for r in range(k_cur) if r != i_m and r != j_m]
+                        if k_out == k_cur - 1:
+                            kept_terms.append(float(row_code(cons_m[None, :], sf_eff)[0]))
+                        desc = float(math.fsum(kept_terms) - math.lgamma(k_out + 1.0))
+                        reg_val = _regularizer_from_description(k_out, frequency, desc)
+                    else:
+                        reg_val = coded_regularizer(panel, frequency, context, prepared.site_frequency)
+                    ranked["merge"].append((bound + reg_val, panel, frequency))
         trials = []
         seen_starts = {(fit.panel.tobytes(), fit.frequencies.tobytes())}
         winner_reverse = fixed_policy("selection.search.winner", tolerance, reverse=reverse).reverse
@@ -1667,6 +1825,9 @@ def search_panel(
             for rank, n in enumerate(ordered[:take]):
                 idx = int(n)
                 _score, panel, frequency = options[idx]
+                if isinstance(panel, _LazyMerge):
+                    i_m, j_m, cons_m = kind_origins[idx]
+                    panel = _materialize_merge_panel(fit.panel, i_m, j_m, cons_m, panel)
                 pbytes = panel.tobytes()
                 seen_starts.add((pbytes, frequency.tobytes()))
                 trial_fit = fit_panel(panel, frequency)

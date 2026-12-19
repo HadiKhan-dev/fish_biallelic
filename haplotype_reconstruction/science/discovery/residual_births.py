@@ -190,7 +190,10 @@ def cell_alt_fraction(likelihoods: np.ndarray) -> np.ndarray:
 def hardening_fallback(likelihoods: np.ndarray, *, reverse: bool = False, keep: tuple[str, ...] = ()) -> np.ndarray:
     """ALT/REF row hardening uses the population ALT fraction when within HALF_BAND of 1/2; a population fraction
     within HALF_BAND of 1/2 chooses ALT under the >= 1/2 rule."""
-    marginal = sample_sum(cell_alt_fraction(likelihoods)) / len(likelihoods)
+    if len(likelihoods) == 0:
+        marginal = np.full(likelihoods.shape[1], 0.5, dtype=np.float64)
+    else:
+        marginal = sample_sum(cell_alt_fraction(likelihoods)) / len(likelihoods)
     return alt_fraction_rule(marginal, True, reverse=reverse, keep=keep)
 
 
@@ -198,7 +201,10 @@ def hardening_fallbacks(
     likelihoods: np.ndarray, *, reverse: bool = False, keep: tuple[str, ...] = ()
 ) -> tuple[np.ndarray, ...]:
     """Complete population-half fallback family for soft proposal starts."""
-    marginal = sample_sum(cell_alt_fraction(likelihoods)) / len(likelihoods)
+    if len(likelihoods) == 0:
+        marginal = np.full(likelihoods.shape[1], 0.5, dtype=np.float64)
+    else:
+        marginal = sample_sum(cell_alt_fraction(likelihoods)) / len(likelihoods)
     return alt_fraction_families(marginal, True, reverse=reverse, keep=keep)
 
 
@@ -599,6 +605,9 @@ def _diplotype_responsibility_tiled(c0b, d_tab, w_tab, row_slots_t, pair_slots_t
         f_d1 = np.empty((k, tile_size), dtype=np.float64)
         acc_p = np.empty((n_pairs, tile_size), dtype=np.float64)
         base = np.empty(tile_size, dtype=np.float64)
+        row_max = np.empty(tile_size, dtype=np.float64)
+        row_tot = np.empty(tile_size, dtype=np.float64)
+        inv_tot = np.empty(tile_size, dtype=np.float64)
         for u in range(s_len):
             b_acc = 0.0
             s = s0 + u
@@ -630,20 +639,27 @@ def _diplotype_responsibility_tiled(c0b, d_tab, w_tab, row_slots_t, pair_slots_t
                     for u in range(s_len):
                         acc_p[p, u] += w_row[s0 + u]
         for u in range(s_len):
-            s = s0 + u
-            row_max = -np.inf
-            for p in range(n_pairs):
+            row_max[u] = acc_p[0, u]
+            row_tot[u] = 0.0
+        for p in range(1, n_pairs):
+            for u in range(s_len):
                 v = acc_p[p, u]
-                if v > row_max:
-                    row_max = v
-            total = 0.0
-            for p in range(n_pairs):
-                v = math.exp(acc_p[p, u] - row_max)
-                resp[s, p] = v
-                total += v
-            inv_total = 1.0 / total
-            for p in range(n_pairs):
-                resp[s, p] *= inv_total
+                if v > row_max[u]:
+                    row_max[u] = v
+        for p in range(n_pairs):
+            for u in range(s_len):
+                v = math.exp(acc_p[p, u] - row_max[u])
+                acc_p[p, u] = v
+                row_tot[u] += v
+        for u in range(s_len):
+            inv_tot[u] = 1.0 / row_tot[u]
+        for p0 in range(0, n_pairs, tile_size):
+            p1 = p0 + tile_size if p0 + tile_size <= n_pairs else n_pairs
+            for u in range(s_len):
+                s = s0 + u
+                inv_u = inv_tot[u]
+                for p in range(p0, p1):
+                    resp[s, p] = acc_p[p, u] * inv_u
     return resp
 
 
@@ -651,10 +667,10 @@ def _diplotype_responsibility(log_likelihood, haplotypes, pair_i, pair_j, worksp
     """float64[N, pairs] posterior of each sample over the unordered row pairs (uniform prior)."""
     n_samples = workspace.samples if workspace is not None else log_likelihood.shape[0]
     n_pairs = len(pair_i)
+    if n_pairs == 0 or n_samples == 0:
+        return np.empty((n_samples, n_pairs), dtype=np.float64)
     if n_pairs == 1:
         return np.ones((n_samples, 1), dtype=np.float64)
-    if n_samples == 0:
-        return np.empty((0, n_pairs), dtype=np.float64)
     if workspace is not None and not workspace.all_unit and workspace.n_chunks > 0:
         from .fixed_k.assign import chunk_patterns
 
@@ -800,6 +816,7 @@ def _residual_records(
 
 @kernel(
     overloads="f64[2], i64[1], i64[1], i64, f64[3]:ro, b[2]:ro, i64[2]:ro, f64*4",
+    parallel=True,
     cache=True,
     nogil=True,
 )
@@ -824,42 +841,43 @@ def _residual_records_compact(
     subtracted = np.empty(maximum_records, dtype=np.int64)
     partner_membership = np.zeros((maximum_records, n_rows), dtype=np.uint8)
     weights = np.empty(maximum_records, dtype=np.float64)
-    copy_mass = np.zeros(n_rows, dtype=np.float64)
-    partner_mass = np.zeros((n_rows, n_rows), dtype=np.float64)
     count = 0
-    for sample in range(n_samples):
-        copy_mass.fill(0.0)
-        partner_mass.fill(0.0)
-        for state in range(n_states):
-            first = pair_i[state]
-            second = pair_j[state]
-            mass = responsibility[sample, state]
-            if first == second:
-                copy_mass[first] += 2.0 * mass
-                partner_mass[first, first] += 2.0 * mass
-            else:
-                copy_mass[first] += mass
-                copy_mass[second] += mass
-                partner_mass[first, second] += mass
-                partner_mass[second, first] += mass
-        for row in range(n_rows):
-            expected = copy_mass[row]
-            weight = min(1.0, expected)
-            if weight + mass_band < minimum_responsibility:
-                continue
-            best = np.max(partner_mass[row])
-            band = partner_band * max(1.0, best)
-            for other in range(n_rows):
-                if best - partner_mass[row, other] <= band:
-                    partner_membership[count, other] = 1
-            sample_indices[count] = sample
-            subtracted[count] = row
-            weights[count] = weight
-            count += 1
+    if n_samples > 0 and n_rows > 0:
+        copy_mass = np.zeros(n_rows, dtype=np.float64)
+        partner_mass = np.zeros((n_rows, n_rows), dtype=np.float64)
+        for sample in range(n_samples):
+            copy_mass.fill(0.0)
+            partner_mass.fill(0.0)
+            for state in range(n_states):
+                first = pair_i[state]
+                second = pair_j[state]
+                mass = responsibility[sample, state]
+                if first == second:
+                    copy_mass[first] += 2.0 * mass
+                    partner_mass[first, first] += 2.0 * mass
+                else:
+                    copy_mass[first] += mass
+                    copy_mass[second] += mass
+                    partner_mass[first, second] += mass
+                    partner_mass[second, first] += mass
+            for row in range(n_rows):
+                expected = copy_mass[row]
+                weight = min(1.0, expected)
+                if weight + mass_band < minimum_responsibility:
+                    continue
+                best = np.max(partner_mass[row])
+                band = partner_band * max(1.0, best)
+                for other in range(n_rows):
+                    if best - partner_mass[row, other] <= band:
+                        partner_membership[count, other] = 1
+                sample_indices[count] = sample
+                subtracted[count] = row
+                weights[count] = weight
+                count += 1
     hard_calls = np.full((count, n_sites), _UNCALLED, dtype=np.int8)
     compatible = np.zeros((count, n_sites), dtype=np.bool_)
     log_odds = np.zeros((count, n_sites), dtype=np.float64)
-    for record in range(count):
+    for record in prange(count):
         sample = sample_indices[record]
         row = subtracted[record]
         for site in range(n_sites):
@@ -1396,6 +1414,8 @@ def soft_candidates(
     require_int(config.landmark_budget, "landmark_budget", low=1, high=MAX_LANDMARK_BUDGET, error=ValueError)
     rows = np.ascontiguousarray(haplotypes, dtype=np.int64)
     k, n_sites = rows.shape
+    if k == 0 or n_sites == 0 or inputs.likelihood.shape[0] == 0:
+        return np.empty((0, n_sites), dtype=np.float64)
     pair_i, pair_j = np.triu_indices(k)
     pair_i = np.ascontiguousarray(pair_i, dtype=np.int64)
     pair_j = np.ascontiguousarray(pair_j, dtype=np.int64)

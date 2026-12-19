@@ -69,6 +69,8 @@ def tied_within(values: NDArray[np.float64], tie: float = FLIP_TIE, *, reverse: 
     ``reverse`` is accepted explicitly for convention tests. Input is not mutated.
     """
     flat: np.ndarray = np.ravel(values)  # NumPy 2.5 stubs drop the no-argument float64 .max() overload on py3.11
+    if flat.size == 0:
+        return np.empty(0, dtype=np.int64)
     best = float(flat.max())
     return np.flatnonzero(flat >= best - tie * abs(best))
 
@@ -164,6 +166,8 @@ def canonical(
 ) -> tuple[NDArray[np.int64], NDArray[np.float64]]:
     """Distinct rows in lexicographic order with their summed (renormalised) frequencies."""
     panel = np.ascontiguousarray(panel, dtype=np.int64)
+    if len(panel) == 0:
+        return panel.copy(), np.empty(0, dtype=np.float64)
     unique, inverse = unique_rows(panel, return_inverse=True)
     if frequencies is None:
         frequencies = np.full(len(panel), 1.0 / len(panel))
@@ -227,18 +231,19 @@ def refit_frequencies(panel, frequencies, score, value_of, workspace, tolerance,
         second = _frequency_step(panel, first, workspace)
         r, v = first - frequencies, second - 2.0 * first + frequencies
         r_norm, v_norm = float(np.sqrt(r @ r)), float(np.sqrt(v @ v))
-        if v_norm > 0.0 and np.isfinite(v_norm):
+        if v_norm > 0.0 and np.isfinite(v_norm) and np.isfinite(r_norm):
             alpha = min(-r_norm / v_norm, -1.0)
-            while alpha < -1.0 - 1e-3:
-                extrapolate = frequencies - 2.0 * alpha * r + alpha * alpha * v
-                if np.all(extrapolate > 0.0):
-                    stabilised = _frequency_step(panel, extrapolate / extrapolate.sum(), workspace)
-                    stabilised_score = workspace.state(panel, stabilised, COUNTS)["log_likelihood"]
-                    stabilised_value = value_of(stabilised, stabilised_score)
-                    if np.isfinite(stabilised_value) and stabilised_value >= first_value:
-                        best = (stabilised, stabilised_score, stabilised_value)
-                    break
-                alpha = (alpha - 1.0) / 2.0
+            if np.isfinite(alpha):
+                while alpha < -1.0 - 1e-3:
+                    extrapolate = frequencies - 2.0 * alpha * r + alpha * alpha * v
+                    if np.all(extrapolate > 0.0):
+                        stabilised = _frequency_step(panel, extrapolate / extrapolate.sum(), workspace)
+                        stabilised_score = workspace.state(panel, stabilised, COUNTS)["log_likelihood"]
+                        stabilised_value = value_of(stabilised, stabilised_score)
+                        if np.isfinite(stabilised_value) and stabilised_value >= first_value:
+                            best = (stabilised, stabilised_score, stabilised_value)
+                        break
+                    alpha = (alpha - 1.0) / 2.0
         frequencies, score, value = best
         accepted += 1
     return frequencies, score, value, accepted
@@ -254,6 +259,8 @@ def _site_flips(positive: NDArray[np.float64]) -> NDArray[np.bool_] | None:
     (no row-order choice).
     None when no site has an untied positive gain."""
     k, length = positive.shape
+    if k == 0 or length == 0:
+        return None
     if k == 1:
         mask = positive > 0
         return mask if mask.any() else None
@@ -313,7 +320,7 @@ def _batch_escape(panel, frequencies, exact, tolerance, workspace, objective):
     sites (never splitting a tied gain class by ascending genomic index). A batch that would make two rows equal
     is not taken. The escape condition and the fixed points are unchanged; at low depth, where hundreds of
     single-bit escapes each cost a full GEM update, one batch takes their place."""
-    if exact.shape[0] < 1:
+    if exact.shape[0] < 1 or exact.shape[1] < 1:
         return None
     sites = np.arange(exact.shape[1])
     order = np.argsort(-exact, axis=0, kind="stable")
@@ -631,6 +638,7 @@ def fit_fixed(
     census_sink: Callable[[TieCensus], None] | None = None,
     reverse: bool = False,
     with_posteriors: bool = True,
+    on_trajectory_cap: Callable[[], None] | None = None,
 ) -> PathFit:
     """GEM fit from (panel, frequencies) (frequencies None = uniform) at fixed K. ``buffers``: the
     block search's shared trajectory storage (shared.copying_model.WorkspaceBuffers). ``census_key``: when the
@@ -646,6 +654,29 @@ def fit_fixed(
     state is then not a conditional fixed point (converged False; PathFit.selected says which state)."""
     tolerance = search_config.tolerance
     panel, frequencies = canonical(panel, frequencies)
+    if len(panel) == 0 or panel.shape[1] == 0 or prepared.gl.shape[0] == 0:
+        empty_obj = (
+            0.0
+            if len(panel) == 0
+            else float(regularizer(panel, frequencies, site_frequency=prepared.site_frequency))
+        )
+        sel_val = None if (selection is None or len(panel) == 0) else float(selection(panel, frequencies, 0.0))
+        return PathFit(
+            panel=np.ascontiguousarray(panel),
+            frequencies=np.ascontiguousarray(frequencies),
+            allele_probability=np.full(panel.shape, 0.5, dtype=np.float64) if with_posteriors else None,
+            occupancy=np.zeros(panel.shape, dtype=np.float64) if with_posteriors else None,
+            log_likelihood=0.0,
+            objective=empty_obj,
+            converged=True,
+            termination="conditional_fixed_point",
+            selected="endpoint",
+            selected_update=-1,
+            endpoint_selection=sel_val,
+            selected_selection=sel_val,
+            context_snaps=0,
+            snap_ties=0,
+        )
     workspace = PathWorkspace(len(panel), prepared, buffers)
     # Every likelihood evaluation computes, in the same pass, the statistics its next use needs: every joint step's
     # E-step includes the expected flip gains (FLIPS), which decide the next update.
@@ -831,6 +862,8 @@ def fit_fixed(
                 best = (value, panel.copy(), frequencies.copy(), score, update)
     selected, selected_update, endpoint_selection, selected_selection = "endpoint", -1, None, None
     if best is not None:
+        if panel_changes > TRAJECTORY_SELECTION_CAP and on_trajectory_cap is not None:
+            on_trajectory_cap()
         assert selection is not None  # The best record exists only with this objective.
         endpoint_selection = selected_selection = selection(panel, frequencies, score)
         if best[0] > endpoint_selection + search_config.decision_tolerance:

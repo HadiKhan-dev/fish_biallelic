@@ -139,6 +139,7 @@ class _Partition:
         self._slot_logliks: dict[tuple[int, int], tuple[bytes, np.ndarray]] = {}  # (f, version) -> (mask_bytes, out)
         self._member_parent: dict[tuple[int, int], dict[int, float]] = {}  # (f, version)
         self._merge_pairs: dict[tuple[int, int, int, int], np.ndarray] = {}  # (f, version f, g, version g)
+        self._agglom_latent: dict[int, int] = {}  # family -> version proven non-merging in agglomeration
         self._singleton_slot: dict[tuple[int, int], float] = {}  # (member, kept slot sample), for the fit
         self.slots_version = 0
         self._children_version = -1
@@ -695,6 +696,7 @@ class _Partition:
     def singletons(self):
         """new_family([c]) for every sample c in content order (a one-member family's sums are its member's terms,
         and its log-likelihood is the member alone with latent parents, ``solo``)."""
+        self._agglom_latent.clear()
         for c in self.content_order:
             c = int(c)
             f = self.free.pop()

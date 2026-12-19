@@ -23,8 +23,7 @@ from ...contracts.pedigree import PreparedChromosome, PreparedComponent, Referen
 from ...core.errors import InputError
 from ...core.positions import insertion_indices
 from ..painting.parameters import INFORMATIVE_SPREAD
-from ..shared.cohort import gather_laws, painting_cohort
-from ..shared.observation import background_likelihoods, mix_likelihoods
+from ..shared.observation import mix_likelihoods
 from ..shared.recombination import haldane_fraction
 from .parameters import PreparationParameters
 
@@ -113,32 +112,40 @@ def _supported_markers(
     config: PreparationParameters,
     robustness_epsilon: float,
     allele_misread: float,
-    cohort,
-    contig: str,
+    cohort=None,
+    contig: str = "unknown",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Keep the complete selection iff any selected, observed cell has nonuniform evidence.
 
     Read at most one chunk at a time. The cohort redraw adds the same term to each
-    genotype after misread, so its contribution cancels in the mixed GL spread.
+    genotype after misread, so its contribution cancels identically in the mixed GL spread
+    (``(1 - eps) * ptp(K_d L)``), avoiding redundant ``gather_laws`` and ``background_likelihoods``.
     """
+    eps = float(robustness_epsilon)
+    if not 0.0 <= eps < 1.0:
+        raise ValueError(f"an outlier rate is in [0, 1): {robustness_epsilon}")
+    misread = float(allele_misread)
     states = painted.states
     sites = _evidence_sites(evidence.positions, states.positions, contig=contig)
     chosen, sizes = selected_markers(states.positions, painted.bins.edges, config.markers_per_bin)
+    keep = 1.0 - eps
     for lo in range(0, len(chosen), _EVIDENCE_CHECK_CHUNK):
         sub = sites[chosen[lo : lo + _EVIDENCE_CHECK_CHUNK]]
         raw_gl = gather_likelihoods(evidence.likelihoods, sub)
-        gl = mix_likelihoods(
-            raw_gl, background_likelihoods(raw_gl, gather_laws(cohort, sub)), robustness_epsilon, allele_misread,
-        )
+        if misread == 0.0:
+            spread = keep * np.ptp(raw_gl, axis=-1)
+        else:
+            gl = mix_likelihoods(raw_gl, np.zeros(raw_gl.shape[:2], dtype=np.float64), eps, misread)
+            spread = np.ptp(gl, axis=-1)
         seen = gather_observed(evidence.observed, sub)
-        if np.any(seen & (np.ptp(gl, axis=-1) > INFORMATIVE_SPREAD)):
+        if np.any(seen & (spread > INFORMATIVE_SPREAD)):
             return chosen, sizes
     return np.empty(0, dtype=np.int64), np.zeros_like(sizes)
 
 
 def selected_component(
     painted: ComponentPainting, evidence: ReferenceEvidence, config: PreparationParameters,
-    robustness_epsilon: float, allele_misread: float, cohort, contig: str,
+    robustness_epsilon: float, allele_misread: float, cohort=None, contig: str = "unknown",
 ) -> ReferenceComponent:
     """Project once onto the selected markers, preserving reference centers and class order."""
     if len(painted.bins.centers):
@@ -212,7 +219,7 @@ def prepare_chromosome(
         assert evidence is not None
         configured = configured_morgans(chromosome_map, evidence.positions)
         reversed_alleles = evidence.search_alleles_reversed
-        cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
+        cohort = None
     prepared = []
     for painted in painting.components:
         claim_threads()

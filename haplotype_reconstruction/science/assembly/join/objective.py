@@ -374,28 +374,271 @@ def score_removals(flat, block_start, block_haps, block_bins, rows, penalties, s
 @kernel(overloads=overloads_for(__name__, "scores_and_uses"), cache=True, parallel=True, nogil=True)
 def scores_and_uses(flat, block_start, block_haps, block_bins, rows, penalties, samples):
     """(V_s of the panel float64[S], uses bool[S, K]): uses[s, f] is False only when one maximising sequence of sample
-    s never copies row f, so V_s(P minus f) = V_s(P) exactly."""
+    s never copies row f, so V_s(P minus f) = V_s(P) exactly.
+
+    Propagates founder-usage bitmasks forward alongside the exact per-copy Viterbi recursion in O(K^2)
+    memory per thread (zero O(total_bins * K^2) traceback buffer), matching _trace(..., relative=0, reverse=False)."""
     k = rows.shape[0]
     first, second = pair_lists(np.ones(k, np.bool_))
+    n_states = len(first)
     widest = widest_block(block_bins)
     total = 0
     for block in range(len(block_bins)):
         total += block_bins[block]
     result = np.full(samples, -np.inf)
     uses = np.zeros((samples, k), dtype=np.bool_)
-    if total == 0:
+    if total == 0 or k == 0:
         return result, uses
+    if k <= 64:
+        for sample in prange(samples):
+            gathered = np.empty((widest, n_states))
+            scores = np.empty(n_states, np.float64)
+            mask = np.empty(n_states, np.uint64)
+            R = np.empty(k, np.float64)
+            R_mask = np.empty(k, np.uint64)
+            R_idx = np.empty(k, np.int64)
+            Rn = np.empty(k, np.float64)
+            Rn_mask = np.empty(k, np.uint64)
+            Rn_idx = np.empty(k, np.int64)
+            t = 0
+            for block in range(len(block_start)):
+                haps, bins = block_haps[block], block_bins[block]
+                base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
+                _gather_states(flat, base, haps, bins, rows, first, second, block, gathered)
+                for marker in range(bins):
+                    if t == 0:
+                        for x in range(k):
+                            R[x] = -np.inf
+                            R_mask[x] = np.uint64(0)
+                            R_idx[x] = -1
+                        q = 0
+                        for a in range(k):
+                            bit_a = np.uint64(1) << np.uint64(a)
+                            for d in range(k - a):
+                                z = q + d
+                                b = a + d
+                                val = gathered[marker, z]
+                                m = bit_a | (np.uint64(1) << np.uint64(b))
+                                scores[z] = val
+                                mask[z] = m
+                                if R_idx[a] < 0 or val > R[a]:
+                                    R[a] = val
+                                    R_mask[a] = m
+                                    R_idx[a] = z
+                                if d > 0 and (R_idx[b] < 0 or val > R[b]):
+                                    R[b] = val
+                                    R_mask[b] = m
+                                    R_idx[b] = z
+                            q += k - a
+                    else:
+                        G = -np.inf
+                        G_mask = np.uint64(0)
+                        G_idx = n_states
+                        for x in range(k):
+                            rx = R[x]
+                            if rx > G or (rx == G and R_idx[x] < G_idx):
+                                G = rx
+                                G_mask = R_mask[x]
+                                G_idx = R_idx[x]
+                        cost = penalties[t]
+                        both = G - 2.0 * cost
+                        for x in range(k):
+                            Rn[x] = -np.inf
+                            Rn_mask[x] = np.uint64(0)
+                            Rn_idx[x] = -1
+                        q = 0
+                        for a in range(k):
+                            ra = R[a]
+                            rma = R_mask[a]
+                            ria = R_idx[a]
+                            bit_a = np.uint64(1) << np.uint64(a)
+                            for d in range(k - a):
+                                z = q + d
+                                b = a + d
+                                stay = scores[z]
+                                rb = R[b]
+                                held = ra if ra >= rb else rb
+                                one = held - cost
+                                top = stay
+                                if one > top:
+                                    top = one
+                                if both > top:
+                                    top = both
+                                if stay >= top:
+                                    pm = mask[z]
+                                elif one >= top:
+                                    if ra > rb:
+                                        pm = rma
+                                    elif rb > ra:
+                                        pm = R_mask[b]
+                                    else:
+                                        pm = rma if ria <= R_idx[b] else R_mask[b]
+                                else:
+                                    pm = G_mask
+                                val = top + gathered[marker, z]
+                                m = pm | bit_a | (np.uint64(1) << np.uint64(b))
+                                scores[z] = val
+                                mask[z] = m
+                                if Rn_idx[a] < 0 or val > Rn[a]:
+                                    Rn[a] = val
+                                    Rn_mask[a] = m
+                                    Rn_idx[a] = z
+                                if d > 0 and (Rn_idx[b] < 0 or val > Rn[b]):
+                                    Rn[b] = val
+                                    Rn_mask[b] = m
+                                    Rn_idx[b] = z
+                            q += k - a
+                        R, Rn = Rn, R
+                        R_mask, Rn_mask = Rn_mask, R_mask
+                        R_idx, Rn_idx = Rn_idx, R_idx
+                    t += 1
+            best = -np.inf
+            best_mask = np.uint64(0)
+            best_idx = n_states
+            for x in range(k):
+                rx = R[x]
+                if rx > best or (rx == best and R_idx[x] < best_idx):
+                    best = rx
+                    best_mask = R_mask[x]
+                    best_idx = R_idx[x]
+            result[sample] = best
+            for x in range(k):
+                if (best_mask >> np.uint64(x)) & np.uint64(1):
+                    uses[sample, x] = True
+        return result, uses
+
+    n_words = (k + 63) // 64
     for sample in prange(samples):
-        gathered = np.empty((widest, len(first)))
-        kept, maxima, states = np.empty((total, len(first))), np.empty((total, k)), np.empty(total, np.int64)
-        _forward_rows(
-            flat, block_start, block_haps, block_bins, rows, first, second, penalties, np.int64(sample), gathered, kept, maxima
-        )
-        result[sample] = max_range(maxima[total - 1], 0, k, -np.inf)
-        _trace(kept, maxima, first, second, penalties, 0.0, np.bool_(False), states)
-        for t in range(total):
-            uses[sample, first[states[t]]] = True
-            uses[sample, second[states[t]]] = True
+        gathered = np.empty((widest, n_states))
+        scores = np.empty(n_states, np.float64)
+        mask = np.zeros((n_states, n_words), np.uint64)
+        R = np.empty(k, np.float64)
+        R_mask = np.zeros((k, n_words), np.uint64)
+        R_idx = np.empty(k, np.int64)
+        Rn = np.empty(k, np.float64)
+        Rn_mask = np.zeros((k, n_words), np.uint64)
+        Rn_idx = np.empty(k, np.int64)
+        G_mask = np.zeros(n_words, np.uint64)
+        t = 0
+        for block in range(len(block_start)):
+            haps, bins = block_haps[block], block_bins[block]
+            base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
+            _gather_states(flat, base, haps, bins, rows, first, second, block, gathered)
+            for marker in range(bins):
+                if t == 0:
+                    for x in range(k):
+                        R[x] = -np.inf
+                        R_idx[x] = -1
+                        for w in range(n_words):
+                            R_mask[x, w] = np.uint64(0)
+                    q = 0
+                    for a in range(k):
+                        wa = a >> 6
+                        ba = np.uint64(1) << np.uint64(a & 63)
+                        for d in range(k - a):
+                            z = q + d
+                            b = a + d
+                            wb = b >> 6
+                            bb = np.uint64(1) << np.uint64(b & 63)
+                            val = gathered[marker, z]
+                            scores[z] = val
+                            for w in range(n_words):
+                                mask[z, w] = np.uint64(0)
+                            mask[z, wa] |= ba
+                            mask[z, wb] |= bb
+                            if R_idx[a] < 0 or val > R[a]:
+                                R[a] = val
+                                R_idx[a] = z
+                                for w in range(n_words):
+                                    R_mask[a, w] = mask[z, w]
+                            if d > 0 and (R_idx[b] < 0 or val > R[b]):
+                                R[b] = val
+                                R_idx[b] = z
+                                for w in range(n_words):
+                                    R_mask[b, w] = mask[z, w]
+                        q += k - a
+                else:
+                    G = -np.inf
+                    G_idx = n_states
+                    for w in range(n_words):
+                        G_mask[w] = np.uint64(0)
+                    for x in range(k):
+                        rx = R[x]
+                        if rx > G or (rx == G and R_idx[x] < G_idx):
+                            G = rx
+                            G_idx = R_idx[x]
+                            for w in range(n_words):
+                                G_mask[w] = R_mask[x, w]
+                    cost = penalties[t]
+                    both = G - 2.0 * cost
+                    for x in range(k):
+                        Rn[x] = -np.inf
+                        Rn_idx[x] = -1
+                        for w in range(n_words):
+                            Rn_mask[x, w] = np.uint64(0)
+                    q = 0
+                    for a in range(k):
+                        ra = R[a]
+                        ria = R_idx[a]
+                        wa = a >> 6
+                        ba = np.uint64(1) << np.uint64(a & 63)
+                        for d in range(k - a):
+                            z = q + d
+                            b = a + d
+                            wb = b >> 6
+                            bb = np.uint64(1) << np.uint64(b & 63)
+                            stay = scores[z]
+                            rb = R[b]
+                            held = ra if ra >= rb else rb
+                            one = held - cost
+                            top = stay
+                            if one > top:
+                                top = one
+                            if both > top:
+                                top = both
+                            if stay < top:
+                                if one >= top:
+                                    if ra > rb or (ra == rb and ria <= R_idx[b]):
+                                        for w in range(n_words):
+                                            mask[z, w] = R_mask[a, w]
+                                    else:
+                                        for w in range(n_words):
+                                            mask[z, w] = R_mask[b, w]
+                                else:
+                                    for w in range(n_words):
+                                        mask[z, w] = G_mask[w]
+                            mask[z, wa] |= ba
+                            mask[z, wb] |= bb
+                            val = top + gathered[marker, z]
+                            scores[z] = val
+                            if Rn_idx[a] < 0 or val > Rn[a]:
+                                Rn[a] = val
+                                Rn_idx[a] = z
+                                for w in range(n_words):
+                                    Rn_mask[a, w] = mask[z, w]
+                            if d > 0 and (Rn_idx[b] < 0 or val > Rn[b]):
+                                Rn[b] = val
+                                Rn_idx[b] = z
+                                for w in range(n_words):
+                                    Rn_mask[b, w] = mask[z, w]
+                        q += k - a
+                    R, Rn = Rn, R
+                    R_mask, Rn_mask = Rn_mask, R_mask
+                    R_idx, Rn_idx = Rn_idx, R_idx
+                t += 1
+        best = -np.inf
+        best_idx = n_states
+        best_x = 0
+        for x in range(k):
+            rx = R[x]
+            if rx > best or (rx == best and R_idx[x] < best_idx):
+                best = rx
+                best_idx = R_idx[x]
+                best_x = x
+        result[sample] = best
+        for x in range(k):
+            if (R_mask[best_x, x >> 6] >> np.uint64(x & 63)) & np.uint64(1):
+                uses[sample, x] = True
     return result, uses
 
 

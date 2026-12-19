@@ -13,6 +13,7 @@ are read-only until the next sweep, after all readers have finished.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections import OrderedDict
 
@@ -38,12 +39,11 @@ from .window import _ro_win, capacity, cover, stretch, stretch_back
 CHECKPOINT_BLOCKS = 16
 # Two segments accommodate a junction and a proposal's other flank.
 CACHE_SEGMENTS = 2
-# Require both a substantial total footprint and a wide boundary before paying
-# for recomputation. The length allowance keeps long, modest-N searches fast.
+# Fixed byte budget for stored boundary messages (fwd + bwd, plus counts when guarded).
+# Never scales with block count, so long modest-N components smoothly increase checkpoint stride.
 MESSAGE_BYTES = 512 << 20
-MESSAGE_BOUNDARY_BYTES = 1 << 20
 # Per-direction LRU cap for checkpointed proposal flanks (512 MiB across fwd + bwd),
-# avoiding O(B N Q) full-boundary dict materialisation when step == CHECKPOINT_BLOCKS.
+# avoiding O(B N Q) full-boundary dict materialisation when step > 1.
 FLANK_CACHE_BYTES = 256 << 20
 
 
@@ -321,8 +321,21 @@ __all__ = ["boundaries", "update", "read", "BoundaryMessages", "allocate"]
 
 
 def stride(founders, blocks, samples, guarded):
+    blocks = int(blocks)
+    if blocks <= 1:
+        return 1
     arrays = 4 if guarded else 2
-    per_boundary = arrays * 8 * samples * (founders * (founders + 1) // 2)
+    per_boundary = arrays * 8 * int(samples) * (int(founders) * (int(founders) + 1) // 2)
+    if per_boundary <= 0:
+        return 1
     dense_bytes = (blocks + 1) * per_boundary
-    allowance = max(MESSAGE_BYTES, (blocks + 1) * MESSAGE_BOUNDARY_BYTES)
-    return CHECKPOINT_BLOCKS if dense_bytes > allowance else 1
+    if dense_bytes <= MESSAGE_BYTES:
+        return 1
+    max_checks = MESSAGE_BYTES // per_boundary
+    if max_checks >= 2:
+        needed = (blocks + max_checks - 2) // (max_checks - 1)
+    else:
+        needed = blocks
+    # Cap stride at O(sqrt(B)) so stored checkpoints and CACHE_SEGMENTS reconstruction caches stay balanced.
+    cap = max(2, math.isqrt(blocks))
+    return min(blocks, cap, max(2, needed))

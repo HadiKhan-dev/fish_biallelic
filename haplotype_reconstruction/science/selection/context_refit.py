@@ -272,6 +272,22 @@ def refit_component(
     n_samples = int(gl.shape[0])
     n_blk = int(len(starts))
     k_rows = int(len(h))
+    if n_samples == 0 or k_rows == 0 or h.shape[1] == 0 or n_blk == 0:
+        empty_info = np.zeros((INFO_FIELDS, h.shape[1]), np.int64)
+        empty_boundary = np.zeros(h.shape[1], dtype=np.float64)
+        empty_withheld = np.zeros(h.shape[1], np.int64)
+        empty_report: RefitReport = summarize_sites(empty_info, empty_boundary, empty_withheld)
+        empty_report["half_band_sites"] = 0
+        empty_report["support_band_sites"] = 0
+        empty_slots = np.full((n_samples, n_blk), 2 if k_rows == 0 else 0, dtype=np.int8)
+        return (
+            h.copy(),
+            np.full(h.shape, 0.5, dtype=np.float64),
+            np.zeros(h.shape, dtype=np.float64),
+            empty_slots,
+            empty_report,
+            np.zeros(h.shape, dtype=np.bool_),
+        )
     mult = local_row_multiplicity(h, starts, stops)
     if site_morgans is not None:
         subbins_layout = build_cavity_subbins(
@@ -509,6 +525,7 @@ def refit_component(
             on_cavity_chunk=_on_cavity_chunk if want_chunked else None,
             on_cavity_subbin=_on_cavity_subbin if want_chunked else None,
             stream_budget_bytes=budget_bytes,
+            count_band_override=BACKGROUND_COUNT_BAND,
             scratch=scratch,
         )
         unmasked = unmask.unmasked
@@ -817,8 +834,11 @@ def refit_tasks(
     evidence_positions = positions
     refit_config = parameters.context_refit
     redraw_rate = parameters.model.redraw_rate_per_morgan
-    first_positions = np.array([panel.positions[0] for panel in panels])
-    last_positions = np.array([panel.positions[-1] for panel in panels])
+    non_empty_idx = np.asarray([i for i, panel in enumerate(panels) if len(panel.positions) > 0], dtype=np.intp)
+    if len(non_empty_idx) == 0 or len(components) == 0:
+        return (), 0
+    first_positions = np.asarray([panels[int(i)].positions[0] for i in non_empty_idx], dtype=np.int64)
+    last_positions = np.asarray([panels[int(i)].positions[-1] for i in non_empty_idx], dtype=np.int64)
     blocks_sorted = len(first_positions) <= 1 or bool(
         np.all(first_positions[1:] >= first_positions[:-1]) and np.all(last_positions[1:] >= last_positions[:-1])
     )
@@ -826,17 +846,30 @@ def refit_tasks(
     # boundaries once, including any gaps where uninformative blocks were omitted.
     first_columns = insertion_indices(evidence_positions, first_positions)
     if blocks_sorted:
-        left = insertion_indices(first_positions, np.asarray([c.positions[0] for c in components]))
-        right = insertion_indices(last_positions, np.asarray([c.positions[-1] for c in components]), right=True)
+        comp_non_empty = [i for i, c in enumerate(components) if len(c.positions) > 0]
+        left = np.zeros(len(components), dtype=np.intp)
+        right = np.zeros(len(components), dtype=np.intp)
+        if comp_non_empty:
+            left[comp_non_empty] = insertion_indices(
+                first_positions, np.asarray([components[i].positions[0] for i in comp_non_empty], dtype=np.int64)
+            )
+            right[comp_non_empty] = insertion_indices(
+                last_positions,
+                np.asarray([components[i].positions[-1] for i in comp_non_empty], dtype=np.int64),
+                right=True,
+            )
     tasks, skipped = [], 0
     for index, component in enumerate(components):
         positions = np.asarray(component.positions)
-        if blocks_sorted and len(positions) > 0:
-            members = np.arange(left[index], right[index], dtype=np.intp)
-        else:
-            members = np.flatnonzero((first_positions >= positions[0]) & (last_positions <= positions[-1]))
-        if not len(members):
+        if len(positions) == 0:
             continue
+        if blocks_sorted:
+            local_members = np.arange(left[index], right[index], dtype=np.intp)
+        else:
+            local_members = np.flatnonzero((first_positions >= positions[0]) & (last_positions <= positions[-1]))
+        if not len(local_members):
+            continue
+        members = non_empty_idx[local_members]
         if not np.array_equal(np.concatenate([panels[int(b)].positions for b in members]), positions):
             skipped += 1
             continue
@@ -864,7 +897,7 @@ def refit_tasks(
         # Mirror-symmetric Morgan gaps between block endpoint midpoints 0.5 * (M[start] + M[stop - 1]).
         intervals_morgans = endpoint_midpoint_intervals(site_morgans, starts, stops)
         rate = float(redraw_rate)
-        columns = np.repeat(first_columns[members] - starts, lengths) + np.arange(len(positions), dtype=np.int64)
+        columns = np.repeat(first_columns[local_members] - starts, lengths) + np.arange(len(positions), dtype=np.int64)
         if np.any(columns >= len(evidence_positions)) or not np.array_equal(evidence_positions[columns], positions):
             raise ValueError("context block sites are missing from the evidence axis")
         tasks.append(

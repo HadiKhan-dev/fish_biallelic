@@ -192,11 +192,11 @@ def ordered_sum(
         outer = math.prod(values.shape[:norm_axis])
         inner = math.prod(values.shape[norm_axis + 1 :])
         view3 = values.reshape((outer, terms, inner), order="F")
-        out = np.empty((outer, inner), dtype=np.float64)
+        out = np.empty((outer, inner), dtype=np.float64, order="F")
         for k in range(inner):
             slab = view3[:, :, k].T
             out[:, k] = _column_sums_unweighted(slab) if weight_arr is None else _column_sums(slab, weight_arr)
-        # Both retained groups were collapsed in Fortran index order.
+        # Both retained groups were collapsed in Fortran index order (zero-copy reshape).
         return out.reshape(shape, order="F")
     if terms * n_cols <= _AXIS_CHUNK_ELEMS:
         cols_2d = np.ascontiguousarray(columns).reshape(terms, n_cols)

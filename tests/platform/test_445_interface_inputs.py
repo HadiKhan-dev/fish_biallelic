@@ -260,13 +260,15 @@ def test_a06_02_rerun_recombination_under_exclude_contigs_does_not_corrupt_base_
 
     run.rerun_recombination(excl_settings, out)
 
-    # Shared OUTPUT/config.toml MUST remain untouched; per-analysis config.toml gets the breakpoints and preserves cores=4.
+    # Shared OUTPUT/config.toml MUST remain untouched; per-analysis config.toml gets the breakpoints
+    # and strips node-local execution flags (v4.51 P2-02).
     assert (out / "config.toml").read_text() == original_base_toml
     scoped_cfg = excl_dir / "config.toml"
     assert scoped_cfg.is_file()
     loaded_scoped = load_settings(scoped_cfg)
     assert loaded_scoped.recombination.order_breakpoints == bp.resolve()
-    assert loaded_scoped.execution.cores == 4
+    assert loaded_scoped.execution.cores == "auto"
+    assert loaded_scoped.execution.memory_limit == "auto"
 
     # Both the excluded analysis status AND the base analysis status succeed with exit_code == 0!
     report_excl = run_status(out)

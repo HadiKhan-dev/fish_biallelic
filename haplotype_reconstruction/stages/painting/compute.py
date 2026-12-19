@@ -16,6 +16,7 @@ import uuid
 import numpy as np
 
 from ...contracts.genetic_map import ChromosomeGeneticMap
+from ...contracts.likelihoods import LikelihoodView
 from ...contracts.painting import ComponentPainting, LabelContinuity, Painting
 from ...contracts.panels import ComponentPanel, relabel_rows
 from ...contracts.payload import from_payload, to_payload
@@ -660,11 +661,16 @@ def decode_component(
         scalar = raw.raw if hasattr(raw, "path_only") else raw          # the label emissions (read state: the scalar part)
         if projected and (confidence_model is not None or label_scaled):
             # The pilot's incoming histories always use path strength. Only the final divisor changes.
+            # P8-04: reuse the WindowDesign already computed by ProjectedBuilder for this batch.
             reads = read_state.reads
-            design = emissions.window_design(
-                reads.positions[selected], informative, bins.starts, bins.stops, bins.window_index,
-                reads._sample_carry_bp(np.arange(start, stop)),
+            design = read_state.batch_design(
+                start, stop, selected, bins.starts, bins.stops, bins.window_index, informative,
             )
+            if design is None:
+                design = emissions.window_design(
+                    reads.positions[selected], informative, bins.starts, bins.stops, bins.window_index,
+                    reads._sample_carry_bp(np.arange(start, stop)),
+                )
             path_divisor = design.divisor(site_correlation)
         if projected and confidence_model is not None:
             confident = scalar * (path_divisor / design.divisor(release_correlation))[:, None, :]
@@ -799,6 +805,14 @@ def decode_component(
     )
 
 
+def _unwrap_likelihoods(likelihoods: Any) -> Any:
+    """Unwrap nested channel/contamination LikelihoodView wrappers to the underlying coded/window source."""
+    source = coded_source(likelihoods)
+    while isinstance(source, LikelihoodView) and hasattr(source, "source"):
+        source = coded_source(source.source)
+    return source
+
+
 def _component_sources(
     panel: ComponentPanel,
     likelihoods: ArraySource,
@@ -808,7 +822,7 @@ def _component_sources(
     genetic_map: ChromosomeGeneticMap,
     budget: int,
     *,
-    on_resident: Callable[[], None] | None = None,
+    on_resident: Callable[[], int | None] | None = None,
 ) -> tuple[tuple[Any, Any, np.ndarray, np.ndarray | None], int]:
     """((likelihoods, observed, panel-site map, contig columns) to build the component's emissions from, the emission
     budget left).
@@ -833,16 +847,21 @@ def _component_sources(
     if copy_bytes + (packed if packed <= budget else 0) > budget:
         return unchanged
     if on_resident is not None:
-        on_resident()
+        pinned = int(on_resident() or 0)
+        if pinned > 0:
+            budget = max(0, budget - pinned)
+            # Re-measure after pinning so sources whose unpinned resident_bytes included
+            # table_bytes (e.g. _CodedWindow) do not double-charge pinned tables.
+            copy_bytes = likelihoods.resident_bytes(len(sites)) + observed.resident_bytes(len(sites))
     copy = likelihoods.resident_columns(sites)
     resident = (
         copy,
-        # the observation copy borrows the coded copy's codes (under the allele-loss view: its source)
-        observed.resident_columns(sites, coded_source(copy)),
+        # the observation copy borrows the coded copy's codes (under allele-loss/contamination views: its source)
+        observed.resident_columns(sites, _unwrap_likelihoods(copy)),
         np.arange(len(sites), dtype=np.int64),
         np.asarray(sites, dtype=np.int64),
     )
-    return resident, budget - copy_bytes
+    return resident, max(0, budget - copy_bytes)
 
 
 def paint_chromosome(
@@ -907,7 +926,7 @@ def paint_chromosome(
     label_strength = bool(label_errors) and float(LABEL_ERROR_CORRELATION) not in (
         float(site_correlation), release_correlation
     )
-    raw_likelihoods = coded_source(likelihoods)
+    raw_likelihoods = _unwrap_likelihoods(likelihoods)
     can_pin_tables = (
         len(panels) > 1
         and hasattr(raw_likelihoods, "pin_tables")
@@ -922,7 +941,7 @@ def paint_chromosome(
                 if outcome.accepted:
                     panel = relabel_rows(panel, outcome.row_maps)
 
-            def _maybe_pin_tables() -> None:
+            def _maybe_pin_tables() -> int:
                 nonlocal cache_remaining, pinned_tables
                 if (
                     can_pin_tables
@@ -933,6 +952,8 @@ def paint_chromosome(
                     table_stack.enter_context(raw_likelihoods.pin_tables())
                     cache_remaining -= pinned_table_bytes
                     pinned_tables = True
+                    return pinned_table_bytes
+                return 0
 
             (component_likelihoods, component_observed, sites, columns), budget = _component_sources(
                 panel,
@@ -1126,7 +1147,7 @@ def paint_chromosome(
                     copy_mass=copy_mass,
                 )
                 if decoding.packed_emissions is not None:
-                    cache_remaining -= decoding.packed_emissions.nbytes
+                    cache_remaining = max(0, cache_remaining - decoding.packed_emissions.nbytes)
                 components.append(release_component(painted, decoding, config, census_sink=census_sink))
                 continuity.append(outcome)
                 # Release-only paths, masks and posterior gates end here, before the next component, as does its resident

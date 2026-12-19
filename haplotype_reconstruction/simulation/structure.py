@@ -282,7 +282,8 @@ def _check_layout(kinds, starts, ends, targets, contig) -> None:
         if k == DUPLICATION:
             if s < t < e:
                 raise SettingsError(f"{contig}: a duplication's copy cannot lie inside (start, end)")
-            if deletions.overlaps(t, int(t) + 1):
+            anchor = int(e) - 1 if t == e else int(t)
+            if deletions.overlaps(anchor, anchor + 1):
                 raise SettingsError(f"{contig}: a duplication's copy cannot lie inside a deletion")
         if k == MOVED:
             if s <= t <= e:
@@ -549,7 +550,8 @@ def _random_variants(model: StructureModel, rng, first_bp: int, last_bp: int):
     for start, end, target in dup_cands:
         if start < target < end or order_bps.before(end) > start or content.overlaps(start, end):
             continue
-        if deletions.overlaps(target, target + 1):
+        anchor = end - 1 if target == end else target
+        if deletions.overlaps(anchor, anchor + 1):
             continue
         content.add(start, end)
         kinds.append(DUPLICATION)

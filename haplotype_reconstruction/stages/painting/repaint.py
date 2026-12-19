@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
+from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -21,8 +23,8 @@ from ...core.ties import TieSettings
 from ...engine.cpu import thread_team
 from ...science.painting.read_inputs import ReadEmissionBuilder
 from ...science.pedigree.reference import for_pedigree
-from ...store.protocol import bound_payload_identity, mark_complete
-from ..framework import RecordKey, ResourceRequest, Task, claim_and_publish, has_matching_record, record_keys
+from ...store.protocol import bound_payload_identity, claim, mark_complete, publish
+from ..framework import RecordKey, ResourceRequest, Task, has_matching_record, record_keys
 from ..record_support import stamp_scope
 from . import records
 from .compute import paint_chromosome
@@ -32,6 +34,7 @@ from .tasks import build_emission_builder, evidence_cache_working_set_bytes, loa
 
 if TYPE_CHECKING:
     from ...contracts.genetic_map import GeneticMapSet
+    from ...store.namespace import StoreLocation
     from ..configure import ResolvedConfiguration
     from ..context import StageRun
 
@@ -141,28 +144,63 @@ def run(
             return decode(source)
 
     with thread_team(default=team):
-        claim_and_publish(file, REFIT_REFERENCE, identity, lambda: to_payload(build()))
+        with claim(file, REFIT_REFERENCE, identity, blocking=False) as needed:
+            if needed:
+                publish(file, REFIT_REFERENCE, identity, to_payload(build()))
+                progress.remove()
     mark_complete(file, "repaint", {REFIT_REFERENCE: identity})
-    progress.remove()
+    if progress._owned and Path(progress.file.path).exists():
+        progress.remove()
     return {RecordKey(contig, REFIT_REFERENCE): identity}
+
+
+def _probe_repaint_working_set_bytes(
+    root: str | StoreLocation,
+    contig: str,
+    manifest: Mapping[str, Any] | None,
+    fallback_samples: int,
+    read_classes: int,
+) -> int:
+    """Re-estimate fine/reference working-set bytes using picklable primitives once upstream checkpoints exist."""
+    from types import SimpleNamespace
+
+    from ...store.store import CheckpointStore
+    from ..refit.records import FOUNDER_REFIT
+
+    store = CheckpointStore(root)
+    file = store.contig(contig)
+    # A fresh graph binds tasks before these records exist. Match the pedigree
+    # preparation floor of 2 MiB per sample for tracks and per-bin posteriors.
+    if manifest is None:
+        try:
+            manifest = store.manifest("run")
+        except Exception:
+            manifest = None
+    samples = manifest.get("sample_ids", ()) if isinstance(manifest, Mapping) else ()
+    n_samples = len(samples) or int(fallback_samples)
+    keys = ("assembly/completion", "assembly/final", records.PAINTING, FOUNDER_REFIT)
+    sizes = (file.info(key) for key in keys)
+    upstream = sum(int(info.decoded_bytes) for info in sizes if info is not None)
+    probe_ctx = SimpleNamespace(
+        root=root,
+        resolved=SimpleNamespace(parameters=SimpleNamespace(painting=SimpleNamespace(read_classes=read_classes))),
+    )
+    cache = evidence_cache_working_set_bytes(probe_ctx, contig, existing=False)  # type: ignore[arg-type]
+    return max(64 << 20, n_samples * (2 << 20), upstream) + cache
+
+
+def _repaint_probe_args(context: StageRun) -> tuple[int, int]:
+    fallback_samples = len(getattr(context.resolved, "sample_ids", ()))
+    parameters = getattr(getattr(context, "resolved", None), "parameters", None)
+    painting = getattr(parameters, "painting", None)
+    read_classes = int(getattr(painting, "read_classes", 1))
+    return fallback_samples, read_classes
 
 
 def _working_set_bytes(context: StageRun, contig: str) -> int:
     """Reserve the fine/reference inputs and evidence cache before the pilot's dynamic memory lease."""
-    from ...store.store import CheckpointStore
-    from ..refit.records import FOUNDER_REFIT
-
-    file = CheckpointStore(context.root).contig(contig)
-    # A fresh graph binds tasks before these records exist. Match the pedigree
-    # preparation floor of 2 MiB per sample for tracks and per-bin posteriors.
-    manifest = context.manifest
-    samples = manifest.get("sample_ids", ()) if isinstance(manifest, Mapping) else ()
-    n_samples = len(samples) or len(getattr(context.resolved, "sample_ids", ()))
-    keys = ("assembly/completion", "assembly/final", records.PAINTING, FOUNDER_REFIT)
-    sizes = (file.info(key) for key in keys)
-    upstream = sum(int(info.decoded_bytes) for info in sizes if info is not None)
-    cache = evidence_cache_working_set_bytes(context, contig, existing=False)
-    return max(64 << 20, n_samples * (2 << 20), upstream) + cache
+    fallback_samples, read_classes = _repaint_probe_args(context)
+    return _probe_repaint_working_set_bytes(context.root, contig, context.manifest, fallback_samples, read_classes)
 
 
 def task(key: Any, context: StageRun) -> Task:
@@ -172,11 +210,28 @@ def task(key: Any, context: StageRun) -> Task:
         lambda store, manifest: expected(store, manifest, product="refit_reference", contig=key.scope),
     )
     max_cores = 1 if existing else max(1, int(context.cores))
+    fallback_samples, read_classes = _repaint_probe_args(context)
     return Task(
         key, run, (context.root, key.scope, context.resolved, context.maps, context.ties),
         outputs=record_keys(key.scope, _OUTPUTS),
         resources=ResourceRequest(
-            1, max_cores, working_set_bytes=0 if existing else _working_set_bytes(context, key.scope)
+            1,
+            max_cores,
+            working_set_bytes=0
+            if existing
+            else _probe_repaint_working_set_bytes(
+                context.root, key.scope, context.manifest, fallback_samples, read_classes
+            ),
+        ),
+        working_set_probe=None
+        if existing
+        else partial(
+            _probe_repaint_working_set_bytes,
+            context.root,
+            key.scope,
+            context.manifest,
+            fallback_samples,
+            read_classes,
         ),
         thread_argument="team",
     )

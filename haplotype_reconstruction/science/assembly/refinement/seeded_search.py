@@ -34,6 +34,9 @@ from .parameters import (
 
 
 _F64_3_RO = sigs("f64[3]:ro")[0][0]
+# Maximum total_bins (or unit bin count in wishes) that builds O(N B^2) background run tables.
+# Above this threshold (e.g. coarse L2+ windows), exact O(N B Q) linear DP runs with 0 `runs` bytes.
+_RUNS_MAX_BINS = 32
 
 
 def _ro_f64_list(emissions):
@@ -194,6 +197,395 @@ def value(focal_emissions, unit, rows, ctx, penalty):
     for s in range(len(vals)):
         total += vals[s]
     return total
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _samples_value_linear(focal_emissions, background_emissions, unit, rows, begin, stop, start, end, fz, bg, penalty):
+    """Exact linear-in-bins per-sample path values on ``[begin, stop)``. O(N (stop - begin) Q) time, O(Q) scratch."""
+    n = start.shape[0]
+    q = start.shape[1]
+    k = len(fz)
+    nb = len(bg)
+    length = stop - begin
+    out = np.empty(n)
+    fv = np.empty(k)
+    bv = np.empty(nb)
+    for s in range(n):
+        top = -np.inf
+        for z in range(q):
+            v = start[s, z]
+            if v > top:
+                top = v
+        fl = top - penalty
+        for c in range(k):
+            v = start[s, fz[c]]
+            fv[c] = v if v > fl else fl
+        for j in range(nb):
+            v = start[s, bg[j]]
+            bv[j] = v if v > fl else fl
+        if length > 0:
+            row0 = rows[unit[begin]]
+            top = -np.inf
+            for c in range(k):
+                v = fv[c] + focal_emissions[s, begin, row0, c]
+                fv[c] = v
+                if v > top:
+                    top = v
+            for j in range(nb):
+                v = bv[j] + background_emissions[s, begin, j]
+                bv[j] = v
+                if v > top:
+                    top = v
+            for t in range(1, length):
+                bn = begin + t
+                fl = top - penalty
+                row = rows[unit[bn]]
+                top = -np.inf
+                for c in range(k):
+                    v = fv[c]
+                    if fl > v:
+                        v = fl
+                    v += focal_emissions[s, bn, row, c]
+                    fv[c] = v
+                    if v > top:
+                        top = v
+                for j in range(nb):
+                    v = bv[j]
+                    if fl > v:
+                        v = fl
+                    v += background_emissions[s, bn, j]
+                    bv[j] = v
+                    if v > top:
+                        top = v
+        val = -np.inf
+        for c in range(k):
+            v = fv[c] + end[s, fz[c]]
+            if v > val:
+                val = v
+        if length > 0:
+            for j in range(nb):
+                v = bv[j] + end[s, bg[j]]
+                if v > val:
+                    val = v
+        out[s] = val
+    return out
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _value_linear(focal_emissions, background_emissions, unit, rows, start, end, fz, bg, penalty):
+    """Exact linear-in-bins sum of sample path values in sample order. O(N B Q)."""
+    vals = _samples_value_linear(
+        focal_emissions, background_emissions, unit, rows, np.int64(0), np.int64(focal_emissions.shape[1]),
+        start, end, fz, bg, penalty,
+    )
+    total = 0.0
+    for s in range(len(vals)):
+        total += vals[s]
+    return total
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _incumbent_fb_linear(
+    s, focal_emissions, background_emissions, bins, rows, start, end, fz, bg, penalty,
+    width, k, nb, F_f, F_b, F_top, G_f, G_b,
+):
+    """Fill unit-boundary forward states ``(F_f, F_b, F_top)`` and backward values ``(G_f, G_b)`` in O(B Q)."""
+    q = start.shape[1]
+    top = -np.inf
+    for z in range(q):
+        v = start[s, z]
+        if v > top:
+            top = v
+    F_top[0] = top
+    for c in range(k):
+        F_f[0, c] = start[s, fz[c]]
+    for j in range(nb):
+        F_b[0, j] = start[s, bg[j]]
+    cf = np.empty(k)
+    cb = np.empty(nb)
+    for c in range(k):
+        cf[c] = F_f[0, c]
+    for j in range(nb):
+        cb[j] = F_b[0, j]
+    for u in range(width):
+        row = rows[u]
+        for t in range(bins[u], bins[u + 1]):
+            fl = top - penalty
+            new_top = -np.inf
+            for c in range(k):
+                v = cf[c]
+                if fl > v:
+                    v = fl
+                v += focal_emissions[s, t, row, c]
+                cf[c] = v
+                if v > new_top:
+                    new_top = v
+            for j in range(nb):
+                v = cb[j]
+                if fl > v:
+                    v = fl
+                v += background_emissions[s, t, j]
+                cb[j] = v
+                if v > new_top:
+                    new_top = v
+            top = new_top
+        F_top[u + 1] = top
+        for c in range(k):
+            F_f[u + 1, c] = cf[c]
+        for j in range(nb):
+            F_b[u + 1, j] = cb[j]
+    gf = np.empty(k)
+    gb = np.empty(nb)
+    for c in range(k):
+        v = end[s, fz[c]]
+        gf[c] = v
+        G_f[width, c] = v
+    for j in range(nb):
+        v = end[s, bg[j]]
+        gb[j] = v
+        G_b[width, j] = v
+    for u in range(width - 1, 0, -1):
+        row = rows[u]
+        for t in range(bins[u + 1] - 1, bins[u] - 1, -1):
+            m = -np.inf
+            for c in range(k):
+                v = gf[c] + focal_emissions[s, t, row, c]
+                gf[c] = v
+                if v > m:
+                    m = v
+            for j in range(nb):
+                v = gb[j] + background_emissions[s, t, j]
+                gb[j] = v
+                if v > m:
+                    m = v
+            sw = m - penalty
+            for c in range(k):
+                if sw > gf[c]:
+                    gf[c] = sw
+            for j in range(nb):
+                if sw > gb[j]:
+                    gb[j] = sw
+        for c in range(k):
+            G_f[u, c] = gf[c]
+        for j in range(nb):
+            G_b[u, j] = gb[j]
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _interval_scores_linear(
+    focal_emissions, background_emissions, bins, seeds, incumbent, start, end, fz, bg, penalty,
+):
+    """Exact linear-in-bins equivalent of ``interval_scores`` with O(W Q) per-sample scratch (zero ``runs``)."""
+    n = start.shape[0]
+    k = len(fz)
+    nb = len(bg)
+    width = len(incumbent)
+    count = len(seeds)
+    scores = np.zeros((count, width, width + 1))
+    valid = np.zeros((count, width, width + 1), np.bool_)
+    last_diff = np.full(count, -1, np.int64)
+    for i in range(count):
+        ld = -1
+        for u in range(width):
+            if seeds[i, u] != incumbent[u]:
+                ld = u
+        last_diff[i] = ld
+        if ld < 0:
+            continue
+        for a in range(ld + 1):
+            if seeds[i, a] == incumbent[a]:
+                continue
+            for c in range(a + 1, ld + 2):
+                valid[i, a, c] = seeds[i, c - 1] != incumbent[c - 1]
+
+    a_off = np.zeros(width + 1, np.int64)
+    a_seeds = np.empty(count * width, np.int64)
+    a_resume = np.empty(count * width, np.int64)
+    sort_a = np.empty(count, np.int64)
+    sort_b = np.empty(count, np.int64)
+    pos = 0
+    for a in range(width):
+        n_act = 0
+        for i in range(count):
+            if seeds[i, a] != incumbent[a]:
+                sort_a[n_act] = i
+                n_act += 1
+        if n_act > 1:
+            src = _mergesort_row_indices(seeds, sort_a, sort_b, n_act, a, incumbent, np.bool_(False))
+            for m in range(n_act):
+                a_seeds[pos + m] = src[m]
+        elif n_act == 1:
+            a_seeds[pos] = sort_a[0]
+        if n_act > 0:
+            a_resume[pos] = a
+            for m in range(1, n_act):
+                prev_i = a_seeds[pos + m - 1]
+                curr_i = a_seeds[pos + m]
+                lim = last_diff[prev_i] + 1
+                if last_diff[curr_i] + 1 < lim:
+                    lim = last_diff[curr_i] + 1
+                u_res = a
+                while u_res < lim and seeds[prev_i, u_res] == seeds[curr_i, u_res]:
+                    u_res += 1
+                a_resume[pos + m] = u_res
+        pos += n_act
+        a_off[a + 1] = pos
+
+    F_f = np.empty((width + 1, k))
+    F_b = np.empty((width + 1, nb))
+    F_top = np.empty(width + 1)
+    G_f = np.empty((width + 1, k))
+    G_b = np.empty((width + 1, nb))
+    saved_f = np.empty((width + 1, k))
+    saved_b = np.empty((width + 1, nb))
+    saved_top = np.empty(width + 1)
+    saved_score = np.empty(width + 1)
+    cf = np.empty(k)
+    cb = np.empty(nb)
+    for s in range(n):
+        _incumbent_fb_linear(
+            s, focal_emissions, background_emissions, bins, incumbent, start, end, fz, bg, penalty,
+            width, k, nb, F_f, F_b, F_top, G_f, G_b,
+        )
+        for a in range(width):
+            p0 = a_off[a]
+            p1 = a_off[a + 1]
+            if p0 == p1:
+                continue
+            saved_top[a] = F_top[a]
+            for c in range(k):
+                saved_f[a, c] = F_f[a, c]
+            for j in range(nb):
+                saved_b[a, j] = F_b[a, j]
+            for m in range(p0, p1):
+                i = a_seeds[m]
+                u_res = a_resume[m]
+                stop_u = last_diff[i] + 1
+                for c2 in range(a + 1, u_res + 1):
+                    if valid[i, a, c2]:
+                        scores[i, a, c2] += saved_score[c2]
+                if u_res >= stop_u:
+                    continue
+                top = saved_top[u_res]
+                for c in range(k):
+                    cf[c] = saved_f[u_res, c]
+                for j in range(nb):
+                    cb[j] = saved_b[u_res, j]
+                for u in range(u_res, stop_u):
+                    row = seeds[i, u]
+                    for t in range(bins[u], bins[u + 1]):
+                        fl = top - penalty
+                        new_top = -np.inf
+                        for c in range(k):
+                            v = cf[c]
+                            if fl > v:
+                                v = fl
+                            v += focal_emissions[s, t, row, c]
+                            cf[c] = v
+                            if v > new_top:
+                                new_top = v
+                        for j in range(nb):
+                            v = cb[j]
+                            if fl > v:
+                                v = fl
+                            v += background_emissions[s, t, j]
+                            cb[j] = v
+                            if v > new_top:
+                                new_top = v
+                        top = new_top
+                    c2 = u + 1
+                    saved_top[c2] = top
+                    for c in range(k):
+                        saved_f[c2, c] = cf[c]
+                    for j in range(nb):
+                        saved_b[c2, j] = cb[j]
+                    if not valid[i, a, c2]:
+                        continue
+                    val = -np.inf
+                    for c in range(k):
+                        v = cf[c] + G_f[c2, c]
+                        if v > val:
+                            val = v
+                    for j in range(nb):
+                        v = cb[j] + G_b[c2, j]
+                        if v > val:
+                            val = v
+                    saved_score[c2] = val
+                    scores[i, a, c2] += val
+    return scores, valid
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _unit_scores_linear(
+    focal_emissions, background_emissions, bins, rows, cands, offsets, start, end, fz, bg, penalty, current,
+):
+    """Exact linear-in-bins equivalent of ``unit_scores`` in O(N R B Q) time and O(W Q) scratch (zero ``runs``)."""
+    n = start.shape[0]
+    k = len(fz)
+    nb = len(bg)
+    width = len(rows)
+    scores = np.zeros(len(cands))
+    F_f = np.empty((width + 1, k))
+    F_b = np.empty((width + 1, nb))
+    F_top = np.empty(width + 1)
+    G_f = np.empty((width + 1, k))
+    G_b = np.empty((width + 1, nb))
+    cf = np.empty(k)
+    cb = np.empty(nb)
+    for s in range(n):
+        _incumbent_fb_linear(
+            s, focal_emissions, background_emissions, bins, rows, start, end, fz, bg, penalty,
+            width, k, nb, F_f, F_b, F_top, G_f, G_b,
+        )
+        for u in range(width):
+            c2 = u + 1
+            bu0 = bins[u]
+            bu1 = bins[c2]
+            ru_cur = rows[u]
+            for i in range(offsets[u], offsets[u + 1]):
+                row = cands[i]
+                if row == ru_cur:
+                    continue
+                top = F_top[u]
+                for c in range(k):
+                    cf[c] = F_f[u, c]
+                for j in range(nb):
+                    cb[j] = F_b[u, j]
+                for t in range(bu0, bu1):
+                    fl = top - penalty
+                    new_top = -np.inf
+                    for c in range(k):
+                        v = cf[c]
+                        if fl > v:
+                            v = fl
+                        v += focal_emissions[s, t, row, c]
+                        cf[c] = v
+                        if v > new_top:
+                            new_top = v
+                    for j in range(nb):
+                        v = cb[j]
+                        if fl > v:
+                            v = fl
+                        v += background_emissions[s, t, j]
+                        cb[j] = v
+                        if v > new_top:
+                            new_top = v
+                    top = new_top
+                val = -np.inf
+                for c in range(k):
+                    v = cf[c] + G_f[c2, c]
+                    if v > val:
+                        val = v
+                for j in range(nb):
+                    v = cb[j] + G_b[c2, j]
+                    if v > val:
+                        val = v
+                scores[i] += val
+    for u in range(width):
+        for i in range(offsets[u], offsets[u + 1]):
+            if cands[i] == rows[u]:
+                scores[i] = current
+    return scores
 
 
 @kernel(overloads=overloads_for(__name__, "advance"), cache=True, nogil=True)
@@ -374,12 +766,23 @@ def wishes(
     paths = np.empty((n, w), np.int64)
     prefix = start.copy()
     for u in range(w):
-        ctx = context(background_emissions[:, bins[u] : bins[u + 1]], prefix, upper[u + 1], fz, bg, penalty)
+        bu = bins[u + 1] - bins[u]
         scores = np.empty((offsets[u + 1] - offsets[u], n))
         trial = incumbent.copy()
-        for i in range(offsets[u], offsets[u + 1]):
-            trial[u] = cands[i]
-            scores[i - offsets[u]] = samples_value(focal_emissions, unit, trial, bins[u], bins[u + 1], ctx, penalty)
+        if bu > _RUNS_MAX_BINS:
+            for i in range(offsets[u], offsets[u + 1]):
+                trial[u] = cands[i]
+                scores[i - offsets[u]] = _samples_value_linear(
+                    focal_emissions, background_emissions, unit, trial, bins[u], bins[u + 1],
+                    prefix, upper[u + 1], fz, bg, penalty,
+                )
+        else:
+            ctx = context(background_emissions[:, bins[u] : bins[u + 1]], prefix, upper[u + 1], fz, bg, penalty)
+            for i in range(offsets[u], offsets[u + 1]):
+                trial[u] = cands[i]
+                scores[i - offsets[u]] = samples_value(
+                    focal_emissions, unit, trial, bins[u], bins[u + 1], ctx, penalty
+                )
         for s in range(n):
             best = 0
             for i in range(offsets[u], offsets[u + 1]):
@@ -1215,8 +1618,21 @@ def _search_core(
 ):
     """Run wishes, interval restrictions, and bounded ascent on already-filtered relevant samples."""
     width = len(incumbent)
-    ctx = context(background_emissions, start, end, fz, bg, penalty)
-    initial = value(focal_emissions, unit, incumbent, ctx, penalty)
+    total_bins = focal_emissions.shape[1]
+    use_linear = total_bins > _RUNS_MAX_BINS
+    if use_linear:
+        ctx = (
+            np.empty((0, 0, 0)),
+            np.empty((0, 0)),
+            np.empty((0, 0)),
+            np.empty(0),
+            np.empty((0, 0)),
+            np.empty((0, 0)),
+        )
+        initial = _value_linear(focal_emissions, background_emissions, unit, incumbent, start, end, fz, bg, penalty)
+    else:
+        ctx = context(background_emissions, start, end, fz, bg, penalty)
+        initial = value(focal_emissions, unit, incumbent, ctx, penalty)
     stats[0] += 1
     wish, order = wishes(
         focal_emissions, background_emissions, unit, bins, cands, offsets, incumbent, fz, bg, penalty, start, end, upper
@@ -1229,7 +1645,12 @@ def _search_core(
     if len(seeds) > SEEDED_SEARCH_MAX_SEEDS:
         seeds = _cap_seeds(seeds, wish, incumbent, np.int64(SEEDED_SEARCH_MAX_SEEDS))
     stats[2] = len(seeds)
-    scores, valid = interval_scores(focal_emissions, unit, bins, seeds, incumbent, ctx, penalty)
+    if use_linear:
+        scores, valid = _interval_scores_linear(
+            focal_emissions, background_emissions, bins, seeds, incumbent, start, end, fz, bg, penalty
+        )
+    else:
+        scores, valid = interval_scores(focal_emissions, unit, bins, seeds, incumbent, ctx, penalty)
     whole_scores = np.empty(len(seeds))
     for i in range(len(seeds)):
         # A seed equal to the incumbent at its first or last unit is one of its own restrictions; score it there.
@@ -1271,7 +1692,10 @@ def _search_core(
     chosen_step = np.empty(width, np.int64)
     for i in range(len(starts)):
         rows = starts[i].copy()
-        h = value(focal_emissions, unit, rows, ctx, penalty)
+        if use_linear:
+            h = _value_linear(focal_emissions, background_emissions, unit, rows, start, end, fz, bg, penalty)
+        else:
+            h = value(focal_emissions, unit, rows, ctx, penalty)
         evaluations = 1
         steps_used = LOCAL_ITERATIONS
         capped = True
@@ -1300,7 +1724,12 @@ def _search_core(
                 rows[:] = memo_next[hit]
                 h = memo_val[hit]
                 continue
-            sc = unit_scores(focal_emissions, unit, bins, rows, cands, offsets, ctx, penalty, h)
+            if use_linear:
+                sc = _unit_scores_linear(
+                    focal_emissions, background_emissions, bins, rows, cands, offsets, start, end, fz, bg, penalty, h
+                )
+            else:
+                sc = unit_scores(focal_emissions, unit, bins, rows, cands, offsets, ctx, penalty, h)
             evaluations += cand_evals
             best_s = h
             for j in range(len(cands)):
@@ -1322,7 +1751,12 @@ def _search_core(
                             if not selected_step or before(trial, chosen_step, incumbent, np.bool_(reverse)):
                                 chosen_step[:] = trial
                                 selected_step = True
-                hn = value(focal_emissions, unit, chosen_step, ctx, penalty)
+                if use_linear:
+                    hn = _value_linear(
+                        focal_emissions, background_emissions, unit, chosen_step, start, end, fz, bg, penalty
+                    )
+                else:
+                    hn = value(focal_emissions, unit, chosen_step, ctx, penalty)
                 evaluations += 1
                 if hn > h + tol:
                     improved = True
@@ -1475,6 +1909,9 @@ def _search_emissions_chunked(
 
     # Background runs and boundary terms are independent of the candidate row.
     # Keep one compact tuple per chunk when their joint size was reserved.
+    use_linear = total_bins > _RUNS_MAX_BINS
+    if use_linear:
+        keep_context = False
     cached_contexts = []
     # Pass 1: incumbent value and per-sample wishes.
     initial = 0.0
@@ -1516,7 +1953,9 @@ def _search_emissions_chunked(
             upper_c,
             np.bool_(True),
         )
-        if keep_context:
+        if use_linear:
+            initial += _value_linear(fe_c, be_c, unit, incumbent, start_c, end_c, fz, bg, penalty)
+        elif keep_context:
             cached_contexts.append(context(be_c, start_c, end_c, fz, bg, penalty))
             initial += value(fe_c, unit, incumbent, cached_contexts[-1], penalty)
         else:
@@ -1570,8 +2009,11 @@ def _search_emissions_chunked(
             empty_upper,
             np.bool_(not keep_context),
         )
-        ctx = cached_contexts[c0 // cs] if keep_context else context(be_c, start_c, end_c, fz, bg, penalty)
-        sc_c, valid = interval_scores(fe_c, unit, bins, seeds, incumbent, ctx, penalty)
+        if use_linear:
+            sc_c, valid = _interval_scores_linear(fe_c, be_c, bins, seeds, incumbent, start_c, end_c, fz, bg, penalty)
+        else:
+            ctx = cached_contexts[c0 // cs] if keep_context else context(be_c, start_c, end_c, fz, bg, penalty)
+            sc_c, valid = interval_scores(fe_c, unit, bins, seeds, incumbent, ctx, penalty)
         scores += sc_c
 
     whole_scores = np.empty(len(seeds))
@@ -1631,9 +2073,13 @@ def _search_emissions_chunked(
             empty_upper,
             np.bool_(not keep_context),
         )
-        ctx = cached_contexts[c0 // cs] if keep_context else context(be_c, start_c, end_c, fz, bg, penalty)
-        for i in range(n_starts):
-            cur_h[i] += value(fe_c, unit, cur_rows[i], ctx, penalty)
+        if use_linear:
+            for i in range(n_starts):
+                cur_h[i] += _value_linear(fe_c, be_c, unit, cur_rows[i], start_c, end_c, fz, bg, penalty)
+        else:
+            ctx = cached_contexts[c0 // cs] if keep_context else context(be_c, start_c, end_c, fz, bg, penalty)
+            for i in range(n_starts):
+                cur_h[i] += value(fe_c, unit, cur_rows[i], ctx, penalty)
 
     # Lockstep single-unit ascent across active starts, sharing one chunk gather + context per iteration.
     max_memo = n_starts * LOCAL_ITERATIONS + 1
@@ -1740,11 +2186,19 @@ def _search_emissions_chunked(
                     empty_upper,
                     np.bool_(not keep_context),
                 )
-                ctx = cached_contexts[c0 // cs] if keep_context else context(be_c, start_c, end_c, fz, bg, penalty)
-                for ni in range(n_need):
-                    sc_part = unit_scores(fe_c, unit, bins, need_rows[ni], cands, offsets, ctx, penalty, 0.0)
-                    for j in range(len(cands)):
-                        sc_need[ni, j] += sc_part[j]
+                if use_linear:
+                    for ni in range(n_need):
+                        sc_part = _unit_scores_linear(
+                            fe_c, be_c, bins, need_rows[ni], cands, offsets, start_c, end_c, fz, bg, penalty, 0.0
+                        )
+                        for j in range(len(cands)):
+                            sc_need[ni, j] += sc_part[j]
+                else:
+                    ctx = cached_contexts[c0 // cs] if keep_context else context(be_c, start_c, end_c, fz, bg, penalty)
+                    for ni in range(n_need):
+                        sc_part = unit_scores(fe_c, unit, bins, need_rows[ni], cands, offsets, ctx, penalty, 0.0)
+                        for j in range(len(cands)):
+                            sc_need[ni, j] += sc_part[j]
             need_check = np.zeros(n_need, np.bool_)
             need_imp = np.zeros(n_need, np.bool_)
             cand_h = np.zeros(n_need, np.float64)
@@ -1806,10 +2260,17 @@ def _search_emissions_chunked(
                         empty_upper,
                         np.bool_(not keep_context),
                     )
-                    ctx = cached_contexts[c0 // cs] if keep_context else context(be_c, start_c, end_c, fz, bg, penalty)
-                    for ni in range(n_need):
-                        if need_check[ni]:
-                            cand_h[ni] += value(fe_c, unit, cand_step[ni], ctx, penalty)
+                    if use_linear:
+                        for ni in range(n_need):
+                            if need_check[ni]:
+                                cand_h[ni] += _value_linear(
+                                    fe_c, be_c, unit, cand_step[ni], start_c, end_c, fz, bg, penalty
+                                )
+                    else:
+                        ctx = cached_contexts[c0 // cs] if keep_context else context(be_c, start_c, end_c, fz, bg, penalty)
+                        for ni in range(n_need):
+                            if need_check[ni]:
+                                cand_h[ni] += value(fe_c, unit, cand_step[ni], ctx, penalty)
                 for ni in range(n_need):
                     if need_check[ni] and cand_h[ni] > need_h[ni] + tol:
                         need_imp[ni] = True
@@ -1995,11 +2456,11 @@ def _search_emissions_kernel(
                 focal_pair[u, ri, c] = pair_index(row, other)
 
     u_len = upper.shape[0]
-    # A context contains B² runs, two length-B margins, the full-run score
-    # and two length-K boundaries. Reserve one chunk of context scratch even
-    # when caching all m contexts, since wishes constructs unit-local runs.
-    context_bytes = 8 * ((total_bins + 1) ** 2 + 2 * k)
-    per_sample = 8 * (total_bins * (rmax * k + nb) + q * (2 + u_len)) + context_bytes
+    # Small-bin windows cache O(B^2) background run tables; large-bin windows (total_bins > _RUNS_MAX_BINS)
+    # run exact O(N B Q) linear DP with zero O(B^2) context allocation.
+    use_linear = total_bins > _RUNS_MAX_BINS
+    context_bytes = np.int64(0) if use_linear else np.int64(8) * ((total_bins + 1) ** 2 + 2 * k)
+    per_sample = np.int64(8) * (total_bins * (rmax * k + nb) + q * (2 + u_len)) + context_bytes
     if budget_bytes > 0 and per_sample > 0:
         cs = budget_bytes // per_sample
         if cs < 1:
@@ -2008,10 +2469,13 @@ def _search_emissions_kernel(
         cs = np.int64(m)
 
     if cs < m and m > 1:
-        remaining = budget_bytes - m * context_bytes
-        keep_context = remaining >= per_sample
-        if keep_context:
-            cs = remaining // per_sample
+        if use_linear:
+            keep_context = False
+        else:
+            remaining = budget_bytes - m * context_bytes
+            keep_context = remaining >= per_sample
+            if keep_context:
+                cs = remaining // per_sample
         return _search_emissions_chunked(
             emissions,
             index,

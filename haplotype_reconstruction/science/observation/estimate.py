@@ -21,7 +21,7 @@ from dataclasses import dataclass
 import numpy as np
 from numba import prange
 
-from ...core.kernels import kernel
+from ...core.kernels import bounded_team, kernel
 from ..shared.observation import refined_maximum
 
 __all__ = ["OutlierEstimate", "two_level_rate", "rate_grid", "refined_maximum"]
@@ -223,7 +223,8 @@ def two_level_rate(units: np.ndarray, cells: int, grid: np.ndarray, fallback: fl
         frozen.flags.writeable = False
         first.flags.writeable = False
         second.flags.writeable = False
-        _scan_pairs(frozen, first, second, log_likelihood, share)
+        with bounded_team(max(1, len(first))):
+            _scan_pairs(frozen, first, second, log_likelihood, share)
         best = int(np.argmax(log_likelihood))  # pairs ascend in (eps, eps_bad): the first maximum has the smaller rates
         if log_likelihood[best] <= single[j1]:
             rate, bad, pi, gain = float(grid[j1]), float(grid[j1]), 0.0, 0.0

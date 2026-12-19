@@ -1484,12 +1484,12 @@ def _fit_offsets(depth, covering, loss, tables, minimum_offsets, span_tail, *, s
     n_samples, n_sites = depth.shape
     adaptive = minimum_offsets < tables.offsets
     _, n_classes, _, law = _split_tables(tables.nmax, tables.minor)
-    if n_sites == 0:
+    if n_sites == 0 or n_samples == 0:
         width = minimum_offsets if adaptive else tables.offsets
         return (
-            np.empty((0, n_samples, width), dtype=np.float64),
-            np.empty((0, n_samples, n_classes, n_classes), dtype=np.float64),
-            np.empty((n_samples, 0, width), dtype=np.int64),
+            np.empty((n_sites, n_samples, width), dtype=np.float64),
+            np.empty((n_sites, n_samples, n_classes, n_classes), dtype=np.float64),
+            np.empty((n_samples, n_sites, width), dtype=np.int64),
         )
     if tables._stream is not None:
         n_depths, batch_d, build_slice = tables._stream
@@ -1591,7 +1591,7 @@ def _fit_offsets(depth, covering, loss, tables, minimum_offsets, span_tail, *, s
             save_support(support)
     operators = np.empty((n_sites, n_samples, n_classes, n_classes))
     # Depths still use the pilot's table clip. The subsequent kernels need only the retained offsets.
-    width = int(support.max()) if adaptive else tables.offsets
+    width = int(support.max(initial=minimum_offsets)) if adaptive else tables.offsets
     if stream_classes:
         fwd = np.empty((n_samples, n_sites, width))
         bwd = np.empty_like(fwd)
@@ -1674,10 +1674,12 @@ def _class_likelihood_bases(rows, pairs, error, cls, within, deep, base):
         lp0 = -np.inf if e == 0.0 else math.log(e)
         lp1 = -np.inf if e == 1.0 else math.log(1.0 - e)
         # Homozygous configurations depend only on (n, a, e) via Vandermonde: Bin(a; n, p).
+        # Floor finite shallow log-likelihoods well above float64 subnormal underflow (~-708) so tiny error rates
+        # never zero hom00/hom11 or distort own_count_ratios while staying << 1e-10 for e -> 0+ continuity.
         l_hom00 = lg[n] - lg[a] - lg[n - a] + (0.0 if a == 0 else a * lp0) + (0.0 if n == a else (n - a) * lp1)
         l_hom11 = lg[n] - lg[a] - lg[n - a] + (0.0 if a == 0 else a * lp1) + (0.0 if n == a else (n - a) * lp0)
-        hom00 = math.exp(l_hom00) if math.isfinite(l_hom00) else 0.0
-        hom11 = math.exp(l_hom11) if math.isfinite(l_hom11) else 0.0
+        hom00 = math.exp(l_hom00 if l_hom00 >= -600.0 else -600.0) if math.isfinite(l_hom00) else 0.0
+        hom11 = math.exp(l_hom11 if l_hom11 >= -600.0 else -600.0) if math.isfinite(l_hom11) else 0.0
         # Heterozygous (0, 1) mixed table; (1, 0) is its exact mirror mixed01[n - c1].
         mixed01 = np.empty(n + 1, dtype=np.float64)
         for c1 in range(n + 1):

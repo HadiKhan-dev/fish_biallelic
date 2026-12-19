@@ -284,7 +284,7 @@ NAMES += "median_conf median_opposite min_candidate min_other ncomp bins".split(
 assert len(NAMES) == 47
 
 
-@kernel(overloads=OVERLOADS["directional.error_rates"], cache=True, nogil=True)
+@kernel(overloads=OVERLOADS["directional.error_rates"], cache=True, nogil=True, parallel=True)
 def error_rates(r, ends):
     n, b, _ = r.shape
     stats = np.zeros((n, 5))
@@ -313,7 +313,7 @@ def error_rates(r, ends):
                             jj = j - b0
                             count[jj, a] += 1
                             count[jj, c] += 1
-                for i in range(n):
+                for i in prange(n):
                     priv = 0
                     for j in range(b0, b1):
                         a = r[i, j, 0]
@@ -362,35 +362,46 @@ def error_rates(r, ends):
                         stats[first_key & np.int64(0xFFFFFFFF), ER_PRIVATE] += e_idx - s_idx
                     s_idx = e_idx
             lo = hi
-    for i in range(n):
+    for i in prange(n):
         lo = 0
+        cov_i = 0.0
+        chg_i = 0.0
+        vol_i = 0.0
+        aba_i = 0.0
         for hi in ends:
             x = y = v = w = -1
             run = 0
             n_trans = 0
             for j in range(lo, hi):
-                a, c = r[i, j]
-                if min(a, c) < 0:
+                a = r[i, j, 0]
+                c = r[i, j, 1]
+                if a < 0 or c < 0:
                     continue
-                a, c = min(a, c), max(a, c)
-                stats[i, ER_COVERAGE] += 1.0
+                if a > c:
+                    a, c = c, a
+                cov_i += 1.0
                 if x == a and y == c:
                     run += 1
                 else:
                     if x >= 0:
-                        stats[i, ER_CHANGES] += 1.0
+                        chg_i += 1.0
                         wt = 0.5 if n_trans == 0 else 1.0
-                        stats[i, ER_VOLATILITY] += wt * math.exp(-run / VOLATILITY_RUN_SCALE)
+                        vol_i += wt * math.exp(-run / VOLATILITY_RUN_SCALE)
                         n_trans += 1
                         if v == a and w == c:
-                            stats[i, ER_ABA] += 1.0
+                            aba_i += 1.0
                     v, w = x, y
                     x, y = a, c
                     run = 1
             if n_trans > 0:
-                stats[i, ER_VOLATILITY] += 0.5 * math.exp(-run / VOLATILITY_RUN_SCALE)
+                vol_i += 0.5 * math.exp(-run / VOLATILITY_RUN_SCALE)
             lo = hi
-        stats[i, :] /= b
+        stats[i, ER_COVERAGE] = cov_i
+        stats[i, ER_CHANGES] = chg_i
+        stats[i, ER_VOLATILITY] = vol_i
+        stats[i, ER_ABA] = aba_i
+        for col in range(5):
+            stats[i, col] /= b
     return stats
 
 

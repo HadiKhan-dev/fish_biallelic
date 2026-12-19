@@ -71,11 +71,29 @@ class ProjectedBuilder:
         self.used_bytes = 0
         self.amplitude_cache_bytes = 0
         self._cache: dict[tuple, dict[int, _Scores]] = {}
+        self._last_design: tuple[int, int, tuple[str, ...], emissions.WindowDesign] | None = None
 
     def clear(self):
         """Release trial scores before a newly accepted panel is fitted."""
         self._cache.clear()
+        self._last_design = None
         self.used_bytes = 0
+
+    def batch_design(
+        self, start: int, stop: int, contig, bin_starts, bin_stops, window_index, informative
+    ) -> emissions.WindowDesign | None:
+        """Return the WindowDesign just computed for contiguous batch ``[start, stop)`` when axes match (P8-04)."""
+        hit = self._last_design
+        if hit is None or hit[0] != int(start) or hit[1] != int(stop):
+            return None
+        sig = (
+            array_digest(np.asarray(contig, dtype=np.int64)),
+            array_digest(np.asarray(bin_starts, dtype=np.int64)),
+            array_digest(np.asarray(bin_stops, dtype=np.int64)),
+            array_digest(np.asarray(window_index, dtype=np.int64)),
+            array_digest(np.asarray(informative, dtype=np.bool_)),
+        )
+        return hit[3] if hit[2] == sig else None
 
     def sample_bytes(self, sites, n_labels: int, n_bins: int, strengths: int, *, search: bool = True) -> int:
         """Conservative per-sample workspace, including a library scatter and transient ordered-pair expansion."""
@@ -131,7 +149,18 @@ class ProjectedBuilder:
                     rows, contig, gl, seen, alt, robustness_epsilon, bin_starts, bin_stops,
                     miss=miss, homozygote_factor=factor, is_override=override,
                 )
-                centers = np.add.reduceat(positions.astype(np.float64), bin_starts) / (bin_stops - bin_starts)
+                starts_i = np.asarray(bin_starts, dtype=np.int64)
+                stops_i = np.asarray(bin_stops, dtype=np.int64)
+                pos_f = positions.astype(np.float64)
+                csum = np.zeros(len(pos_f) + 1, dtype=np.float64)
+                np.cumsum(pos_f, out=csum[1:])
+                lengths = stops_i - starts_i
+                nonempty = lengths > 0
+                centers = np.empty(len(starts_i), dtype=np.float64)
+                if np.any(nonempty):
+                    centers[nonempty] = (csum[stops_i[nonempty]] - csum[starts_i[nonempty]]) / lengths[nonempty]
+                if not np.all(nonempty):
+                    centers[~nonempty] = pos_f[np.clip(starts_i[~nonempty], 0, len(pos_f) - 1)]
                 resets = reset_probabilities(edge_morgans(centers, self.genetic_map), config.initial_switch_rate)
                 prior = destination_law(len(alt), self.mass)
                 correction = coherent_likelihood(tape, initial, raw, 1.0 / design.divisor(self.path_correlation), prior, resets)
@@ -141,18 +170,43 @@ class ProjectedBuilder:
                 raw += correction[:, index.ravel(), :]
             return _Scores(start, raw, flags, informative, design)
 
+        def _record_design(design_obj: emissions.WindowDesign, info_arr: np.ndarray) -> None:
+            if step == 1 and stop > first:
+                sig = (
+                    array_digest(np.asarray(contig, dtype=np.int64)),
+                    array_digest(np.asarray(bin_starts, dtype=np.int64)),
+                    array_digest(np.asarray(bin_stops, dtype=np.int64)),
+                    array_digest(np.asarray(windows, dtype=np.int64)),
+                    array_digest(np.asarray(info_arr, dtype=np.bool_)),
+                )
+                self._last_design = (first, stop, sig, design_obj)
+
         if not self.cache_bytes or step != 1 or stop <= first:
             fresh = build(first, stop)
+            _record_design(fresh.design, fresh.informative)
             return fresh.raw / fresh.design.divisor(site_correlation)[:, None, :], fresh.flags, fresh.informative
 
         # Histories depend on the complete panel and the original marker axis. They are independent
         # across samples. Strength changes only the final divisor, including on overlapping requests.
         axes = (contig, alt_probability, background_frequency, bin_starts, bin_stops, windows)
-        key = (robustness_epsilon, *(array_digest(np.asarray(v)) for v in axes))
-        cached = self._cache.get(key, {})
+        key = (
+            float(robustness_epsilon) + 0.0,
+            float(config.emission_log_floor) + 0.0,
+            float(config.initial_switch_rate) + 0.0,
+            *(array_digest(np.asarray(v)) for v in axes),
+        )
+        cached = self._cache.get(key)
+        # P8-11: one-shot label-continuity trials (path_only=True) reuse hits for the current panel but never
+        # populate _cache, preventing rejected trials from consuming cache_bytes or lingering in RAM.
+        if path_only and cached is None:
+            fresh = build(first, stop)
+            return fresh.raw / fresh.design.divisor(site_correlation)[:, None, :], fresh.flags, fresh.informative
+        if cached is None:
+            cached = {}
         n_labels = len(alt_probability) + 1
         row_bytes = cache_row_bytes(len(contig), n_labels, len(bin_starts))
         result = None
+        design_size = design_eff = design_wt = None
         start = first
         while start < stop:
             block = cached.get(start)
@@ -163,9 +217,11 @@ class ProjectedBuilder:
                 while end < stop and end not in cached:
                     end += 1
                 block = build(start, end)
-                keep = min(end - start, (self.cache_bytes - self.used_bytes) // row_bytes)
+                keep = 0 if path_only else min(end - start, (self.cache_bytes - self.used_bytes) // row_bytes)
                 if keep > 0:
                     saved = block.prefix(keep)
+                    saved.flags.setflags(write=False)
+                    saved.informative.setflags(write=False)
                     cached.update(dict.fromkeys(range(start, start + keep), saved))
                     self._cache[key] = cached
                     self.used_bytes += keep * row_bytes
@@ -174,18 +230,26 @@ class ProjectedBuilder:
 
             take = slice(start - block.start, end - block.start)
             design = block.design
-            divisor = emissions.WindowDesign(
-                design.size[take], design.effective[take], design.weight[take],
-            ).divisor(site_correlation)[:, None, :]
+            sub_design = emissions.WindowDesign(design.size[take], design.effective[take], design.weight[take])
+            divisor = sub_design.divisor(site_correlation)[:, None, :]
             if start == first and end == stop:
+                _record_design(sub_design, block.informative[take])
                 return block.raw[take] / divisor, block.flags[take], block.informative[take]
             if result is None:
                 result = np.empty((stop - first, n_labels * n_labels, len(bin_starts)), dtype=np.float64)
                 flags = np.empty((stop - first, len(contig)), dtype=np.bool_)
                 informative = np.empty_like(flags)
+                design_size = np.empty((stop - first, len(bin_starts)), dtype=np.float64)
+                design_eff = np.empty((stop - first, len(bin_starts)), dtype=np.float64)
+                design_wt = np.empty(stop - first, dtype=np.float64)
             dest = slice(start - first, end - first)
             np.divide(block.raw[take], divisor, out=result[dest])
             flags[dest] = block.flags[take]
             informative[dest] = block.informative[take]
+            design_size[dest] = sub_design.size
+            design_eff[dest] = sub_design.effective
+            design_wt[dest] = sub_design.weight
             start = end
+        if design_size is not None:
+            _record_design(emissions.WindowDesign(design_size, design_eff, design_wt), informative)
         return result, flags, informative

@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from ....core.kernels import bounded_team
 from .cluster import EDGE_NAMES as EDGE_NAMES  # re-exported for stages.pedigree.model_data
 from .cluster import NAMES as SIB_NAMES  # noqa: F401
 from .cluster import signatures
@@ -71,16 +72,19 @@ def predict(local, raw, sizes, n_contigs, *, curves, model):
     local, raw, sizes = reduced(local, raw, sizes_arr)
     b = local.shape[1]
     ends = np.cumsum(sizes, dtype=np.int64)
-    flat, reuse = occupancy(raw, ends)
+    with bounded_team(max(1, n)):
+        flat, reuse = occupancy(raw, ends)
     counts = np.zeros((n, 3), dtype=np.int64)
     stats = _scan_panel(local, raw, ends, TRIO_SCAN_CANDIDATE_CAP, counts)
-    er = error_rates(raw, ends)
-    x = observed(*stats[:7], b, n_contigs, np.ascontiguousarray(er[:, ER_COVERAGE]))
+    with bounded_team(max(1, n)):
+        er = error_rates(raw, ends)
+        x = observed(*stats[:7], b, n_contigs, np.ascontiguousarray(er[:, ER_COVERAGE]))
     row = np.arange(n)
     donor = x[:, X_SINGLE_DONOR].astype(int)
     co = np.column_stack([a[row, donor] for a in stats[7:]]) / b
     co[donor < 0] = 0.0
-    sig = signatures(raw)
+    with bounded_team(max(1, min(16, max(1, b // 16)))):
+        sig = signatures(raw)
     lp = paths(x, stats[0])
     exp = exposure_from_tables(x, stats[0], stats[1], b, lp, er, sig)
     result = decide(

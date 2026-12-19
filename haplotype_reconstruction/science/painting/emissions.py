@@ -15,7 +15,7 @@ from numba import prange
 from ...contracts.likelihoods import gather_likelihoods, readonly
 from ...contracts.painting import state_alt_probabilities
 from ...core.digest import array_digest
-from ...core.kernels import kernel, overload_table, ro_view
+from ...core.kernels import bounded_team, kernel, overload_table, ro_view
 from ..shared.cohort import gather_laws
 from ..shared.observation import background_likelihoods, mix_likelihoods
 from .parameters import (
@@ -136,7 +136,7 @@ def window_design_effect(bin_counts: np.ndarray, window_index: np.ndarray, corre
     return 1.0 + extra * float(correlation)
 
 
-@kernel(overloads=_OVERLOADS["_window_read_de_symmetric"], cache=True, nogil=True)
+@kernel(overloads=_OVERLOADS["_window_read_de_symmetric"], cache=True, parallel=True, nogil=True)
 def _window_read_de_symmetric(positions, informative, bin_starts, bin_stops, window_index, carry_bp):
     """Exact O(n_w) read-sharing Kish design effect D_read(s, b) per sample and bin, averaged forward + backward
     for exact floating-point contig-reversal symmetry:
@@ -163,7 +163,7 @@ def _window_read_de_symmetric(positions, informative, bin_starts, bin_stops, win
             w_b0[wi] = b
     w_b1[n_wins - 1] = n_bins
 
-    for s in range(n_samples):
+    for s in prange(n_samples):
         cb = carry_bp[s]
         if not (cb > 0.0) or not math.isfinite(cb):
             continue
@@ -223,14 +223,15 @@ def window_read_de_symmetric(
     carry_bp: np.ndarray,
 ) -> np.ndarray:
     """float64[N, B]: exact O(n_w) forward+backward-averaged exponential read-sharing Kish design effect."""
-    return _window_read_de_symmetric(
-        np.require(positions, dtype=np.int64, requirements=("C", "W")),
-        np.require(informative, dtype=np.bool_, requirements=("C", "W")),
-        np.require(bin_starts, dtype=np.int64, requirements=("C", "W")),
-        np.require(bin_stops, dtype=np.int64, requirements=("C", "W")),
-        np.require(window_index, dtype=np.int64, requirements=("C", "W")),
-        np.require(carry_bp, dtype=np.float64, requirements=("C", "W")),
-    )
+    with bounded_team(informative.shape[0]):
+        return _window_read_de_symmetric(
+            np.require(positions, dtype=np.int64, requirements=("C", "W")),
+            np.require(informative, dtype=np.bool_, requirements=("C", "W")),
+            np.require(bin_starts, dtype=np.int64, requirements=("C", "W")),
+            np.require(bin_stops, dtype=np.int64, requirements=("C", "W")),
+            np.require(window_index, dtype=np.int64, requirements=("C", "W")),
+            np.require(carry_bp, dtype=np.float64, requirements=("C", "W")),
+        )
 
 
 def sharing_weight(carry_bp: np.ndarray) -> np.ndarray:
@@ -501,17 +502,35 @@ def gather_sites(
             else observed.gather(samples, sites)
         )
         return values, flags
-    gathered = (likelihoods.dtype == np.float64 and observed.dtype == np.bool_ and likelihoods.flags.c_contiguous
-                and observed.flags.c_contiguous)
-    if len(sites) == 0 or (int(sites[-1]) - int(sites[0]) + 1 == len(sites) and not gathered):
-        window = slice(int(sites[0]), int(sites[-1]) + 1) if len(sites) else slice(0, 0)
+    lik_s = likelihoods[samples]
+    obs_s = observed[samples]
+    gathered = (
+        lik_s.dtype == np.float64
+        and obs_s.dtype == np.bool_
+        and lik_s.flags.c_contiguous
+        and obs_s.flags.c_contiguous
+    )
+    if len(sites) == 0 or not gathered:
+        if len(sites) == 0:
+            window = slice(0, 0)
+            return (
+                np.ascontiguousarray(lik_s[:, window], dtype=np.float64),
+                np.ascontiguousarray(obs_s[:, window], dtype=np.bool_),
+            )
+        if int(sites[-1]) - int(sites[0]) + 1 == len(sites) and (
+            len(sites) == 1 or bool(np.all(sites[1:] > sites[:-1]))
+        ):
+            window = slice(int(sites[0]), int(sites[-1]) + 1)
+            return (
+                np.ascontiguousarray(lik_s[:, window], dtype=np.float64),
+                np.ascontiguousarray(obs_s[:, window], dtype=np.bool_),
+            )
         return (
-            np.ascontiguousarray(likelihoods[samples, window], dtype=np.float64),
-            np.ascontiguousarray(observed[samples, window], dtype=np.bool_),
+            np.ascontiguousarray(lik_s[:, sites], dtype=np.float64),
+            np.ascontiguousarray(obs_s[:, sites], dtype=np.bool_),
         )
     # a consecutive run of a C-contiguous float64 source too: the parallel gather copies it over the samples
-    return _gather_kernel(likelihoods[samples], observed[samples],
-                          np.require(sites, dtype=np.int64, requirements=("C", "W")))
+    return _gather_kernel(lik_s, obs_s, np.require(sites, dtype=np.int64, requirements=("C", "W")))
 
 
 @kernel(overloads=_OVERLOADS["_pair_bin_score"], cache=True, inline="always", nogil=True)

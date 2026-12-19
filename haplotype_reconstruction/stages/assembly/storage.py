@@ -228,7 +228,7 @@ class Windows:
         if self.resident:
             return self._resident(founders, reverse)
         rows, size = s1 - s0, self.sites
-        partials = int(self.partial.sum())
+        partials = self._partial_count
         win = (
             self.evidence,
             self.kept,

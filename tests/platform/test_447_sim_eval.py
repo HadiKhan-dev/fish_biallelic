@@ -598,13 +598,15 @@ def test_end_to_end_bit_exact_parity_against_v446_baseline(monkeypatch):
         "inj_misspecified": "079f7e26873b4d4055dbb41417bd339ce553edb1c0df47282915398812f362e0",
         "inj_stretch": "e9cdf82e93ef4234623b26499fb38e37772680b7669012a710f5bd9f9b17b025",
         "inj_uniform": "cb07f2c5b4f9806b1212b7d277e86aa807fdeee49ecc59b403e8b745397ca73c",
-        "is": "be401703508cfea5a38e1ad8cb1913baed8c6ec98bd66442f48da9d825741e3d",
-        # The mixed long-read model now converts the declared share of context indels (4.48).
-        "lr": "61295b15a47536e70674d4177db5e850f77373291c063fc325337ee85f16ad53",
+        # Sample-keyed read streams widened from 32-bit to 128-bit sample-ID hashes (4.51, P1-16).
+        "is": "0b8fa3755859ba8c0e43631e1d5840822da1ff3145f68b7bf0730b32ced198a8",
+        # The mixed long-read model converts context indels (4.48) and uses 128-bit sample-ID hashes (4.51, P1-16).
+        "lr": "b7e5d171b3ea321336a6f8523b5df01da000c9a82f279b03d22caf6eaba5b8ca",
         "lr0": "ac4efc2582fce05dc6580c070adfcc5aff1b1e764fc4bf4bacc114def4dce665",
-        # Paired-end fragment sampling draws base errors independently of injected alleles (4.50, 34-01).
-        "pe": "858239262365e4805215b91c15a2bf01dd8b00a27846b311b9d1c9ba3231d516",
-        "pe0": "38da0364ff4de1d8eb5254b7499dd7e3c8c458a7076aead7661a2f12274eec74",
+        # Paired-end fragment sampling draws base errors independently of injected alleles (4.50, 34-01)
+        # and uses 128-bit sample-ID hashes for per-sample rates (4.51, P1-16).
+        "pe": "c3852bfc72e3fbc81e770ea8128784c3425f3478da10a9110a03dad1c309a2fa",
+        "pe0": "38b98760140eebfe3e8d5b5540fd4107b0cf5c6529a6e014447a86bb038be3c8",
     }
     monkeypatch.setattr(reads, "READ_BATCH_INCIDENCES", 50)
     monkeypatch.setattr(reads, "READ_BATCH_READS", 25)

@@ -174,7 +174,9 @@ def _potts_bin_messages_impl(haps, logs, flat_logs, col_offsets, offsets, rho, r
                     floor = row_max(row) - bin_cost(rho, s, j, qn)
                     for q in range(qn):
                         row[q] = max(row[q], floor) + logs[s, j, 1 + pair(haps[first[q], j], haps[second[q], j])]
-            row -= row_max(row)
+            top = row_max(row)
+            if math.isfinite(top):
+                row -= top
             f[b + 1, s] = row
         row = np.zeros(qn)
         for b in range(blocks - 1, -1, -1):
@@ -193,7 +195,9 @@ def _potts_bin_messages_impl(haps, logs, flat_logs, col_offsets, offsets, rho, r
                 floor = row_max(row) - bin_cost(rho, s, j, qn)
                 for q in range(qn):
                     row[q] = max(row[q], floor)
-            row -= row_max(row)
+            top = row_max(row)
+            if math.isfinite(top):
+                row -= top
             g[b, s] = row
     return f, g
 
@@ -329,8 +333,9 @@ def _potts_advance_impl(
                         for q in range(qn):
                             row[q] = max(row[q], floor) + eb[s, pair(haps[first[q], j], haps[second[q], j]), t]
                 top = row_max(row)
-                for q in range(qn):
-                    row[q] -= top
+                if math.isfinite(top):
+                    for q in range(qn):
+                        row[q] -= top
                 if ci < m and b + 1 == bounds_out[ci]:
                     for q in range(qn):
                         out_buf[ci, s, q] = row[q]
@@ -367,8 +372,9 @@ def _potts_advance_impl(
                     for q in range(qn):
                         row[q] = max(row[q], floor)
                 top = row_max(row)
-                for q in range(qn):
-                    row[q] -= top
+                if math.isfinite(top):
+                    for q in range(qn):
+                        row[q] -= top
                 if ci >= 0 and b == bounds_out[ci]:
                     for q in range(qn):
                         out_buf[ci, s, q] = row[q]
@@ -588,8 +594,9 @@ def _extend_normalize_acc(src, dst, logs, rho, states, cols, candidate, first, s
                     v = floor
                 dst[s, z] = v + logs[s, j, 1 + pair(ra, rb)]
         top = row_max(dst[s])
-        for z in range(q):
-            dst[s, z] -= top
+        if math.isfinite(top):
+            for z in range(q):
+                dst[s, z] -= top
         total += top
     return total
 
@@ -981,8 +988,9 @@ def normalized(message):
     n, q = out.shape
     for s in range(n):
         top = row_max(out[s])
-        for z in range(q):
-            out[s, z] -= top
+        if math.isfinite(top):
+            for z in range(q):
+                out[s, z] -= top
         total += top
     return out, total
 
@@ -1066,8 +1074,12 @@ def _beam_forward_loop(
     initial = 0.0
     for s in range(n):
         top = row_max(start_msg[s])
-        for z in range(q):
-            messages[0, s, z] = start_msg[s, z] - top
+        if math.isfinite(top):
+            for z in range(q):
+                messages[0, s, z] = start_msg[s, z] - top
+        else:
+            for z in range(q):
+                messages[0, s, z] = start_msg[s, z]
         initial += top
     totals[0] = initial
     distinct[0] = False
@@ -1515,8 +1527,22 @@ def _beam_template_tiled(
             max_b = b_u
         if log_mode != 0 and unit_max_pairs[u] > max_mp:
             max_mp = unit_max_pairs[u]
+    u_stride = np.int64(1)
+    while u_stride * u_stride < w:
+        u_stride += 1
+    n_ckpts = (w + u_stride - 1) // u_stride + 1
+    upper_cache_bytes = np.int64(8) * (n_ckpts + u_stride + 1) * n * q
+    cache_upper = w > 2 and n > 0 and upper_cache_bytes <= sample_budget // 3
+    used_budget = upper_cache_bytes if cache_upper else np.int64(0)
+    fwd_cache_bytes = np.int64(8) * 2 * cap * n * q
+    cache_fwd = n > 0 and fwd_cache_bytes <= (sample_budget - used_budget) // 2
+    if cache_fwd:
+        used_budget += fwd_cache_bytes
+    rem_budget = sample_budget - used_budget
+    if rem_budget < 1:
+        rem_budget = np.int64(1)
     per_sample = np.int64(8) * (
-        q * (3 * cap + w + 7)
+        q * (3 * cap + (0 if cache_fwd else w) + 7)
         + (0 if use_shared else (max_b + 1) * nb)
         + max_b * max_b
         + max_b
@@ -1525,7 +1551,7 @@ def _beam_template_tiled(
     if per_sample < 1:
         per_sample = np.int64(1)
     if n > 0:
-        cs = sample_budget // per_sample
+        cs = rem_budget // per_sample
         if cs < 1:
             cs = np.int64(1)
         elif cs > n:
@@ -1545,6 +1571,8 @@ def _beam_template_tiled(
     rho_raw = np.empty(1 if log_mode == 0 else cs * max_b)
     empty_endseg = np.empty((0, 0))
     active_s = np.zeros(n, np.bool_)
+    upper_ckpts = np.empty((n_ckpts, n, q)) if cache_upper else np.empty((0, 0, 0))
+    upper_seg = np.empty((u_stride + 1, n, q)) if cache_upper else np.empty((0, 0, 0))
 
     # Pass 0: box-skip check and incumbent score in O(cs * Q) RAM without allocating beam buffers.
     incumbent = 0.0
@@ -1607,6 +1635,8 @@ def _beam_template_tiled(
                     base_c[si, z] = 0.0
                     end_c[si, z] = 0.0
                     upper_cur[si, z] = 0.0
+        if cache_upper:
+            upper_ckpts[n_ckpts - 1, s0:s1] = upper_cur
         for u in range(c - 1, a - 1, -1):
             lu, ru, loaded_u = _get_unit_chunk(
                 log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
@@ -1629,6 +1659,10 @@ def _beam_template_tiled(
                     pref_v, seg_v, upper_cur, upper_nxt, empty_endseg,
                 )
             upper_cur, upper_nxt = upper_nxt, upper_cur
+            if cache_upper:
+                rel = u - a
+                if rel % u_stride == 0:
+                    upper_ckpts[rel // u_stride, s0:s1] = upper_cur
         for u in range(a, c):
             lu, ru, loaded_u = _get_unit_chunk(
                 log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
@@ -1649,8 +1683,10 @@ def _beam_template_tiled(
 
     msg_raw = np.empty(cap * cs * q)
     mat_raw = np.empty(max_cohort * cs * q)
-    stack_raw = np.empty(w * cs * q)
+    stack_raw = np.empty(1 if cache_fwd else w * cs * q)
     ext_raw = np.empty(cs * q)
+    fwd_cur = np.empty((cap, n, q)) if cache_fwd else np.empty((0, 0, 0))
+    fwd_nxt = np.empty((cap, n, q)) if cache_fwd else np.empty((0, 0, 0))
     totals = np.empty(cap)
     next_totals = np.empty(cap)
     distinct = np.zeros(cap, np.bool_)
@@ -1670,7 +1706,18 @@ def _beam_template_tiled(
     initial = 0.0
     for s in range(n):
         if active_s[s] and q > 0:
-            initial += row_max(start_in[s])
+            top = row_max(start_in[s])
+            initial += top
+            if cache_fwd:
+                if math.isfinite(top):
+                    for z in range(q):
+                        fwd_cur[0, s, z] = start_in[s, z] - top
+                else:
+                    for z in range(q):
+                        fwd_cur[0, s, z] = start_in[s, z]
+        elif cache_fwd:
+            for z in range(q):
+                fwd_cur[0, s, z] = 0.0
     totals[0] = initial
     distinct[0] = False
     n_parents = np.int64(1)
@@ -1680,6 +1727,8 @@ def _beam_template_tiled(
     tie_cuts = 0
     dominated = 0
     peak = 1
+    seg_lo = np.int64(-1)
+    seg_hi = np.int64(-1)
 
     for u in range(a, c):
         if n_parents == 0:
@@ -1687,60 +1736,115 @@ def _beam_template_tiled(
         step = u - a
         rmax = len(candidates[u])
         bounds = np.zeros((n_parents, rmax))
+        if cache_upper:
+            need_idx = step + 1
+            if seg_lo < 0 or need_idx > seg_hi:
+                seg_lo = ((need_idx - 1) // u_stride) * u_stride
+                seg_hi = seg_lo + u_stride
+                if seg_hi > w:
+                    seg_hi = w
+                ckpt_id = n_ckpts - 1 if seg_hi == w else seg_hi // u_stride
+                upper_seg[seg_hi - seg_lo] = upper_ckpts[ckpt_id]
+                if seg_hi - seg_lo > 1:
+                    for s0 in range(0, n, cs):
+                        s1 = s0 + cs if s0 + cs < n else n
+                        cs_cur = s1 - s0
+                        loaded_u = np.int64(-1)
+                        upper_cur = upper_a_raw[: cs_cur * q].reshape((cs_cur, q))
+                        upper_nxt = upper_b_raw[: cs_cur * q].reshape((cs_cur, q))
+                        upper_cur[:] = upper_ckpts[ckpt_id, s0:s1]
+                        for uu in range(a + seg_hi - 1, a + seg_lo, -1):
+                            lu, ru, loaded_u = _get_unit_chunk(
+                                log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
+                                groups, bin_offsets, unit_max_pairs, uu, s0, s1, log_raw, rho_raw, loaded_u,
+                            )
+                            b_uu = lu.shape[1]
+                            seg_v = seg_raw[: cs_cur * b_uu * b_uu].reshape((cs_cur, b_uu, b_uu))
+                            if use_shared:
+                                u_pref, sb, sbx, sby, smx, smy = shared_tables[uu - a]
+                                _extract_focal_seg(
+                                    sb[s0:s1], sbx[s0:s1], sby[s0:s1], smx[s0:s1], smy[s0:s1], focal, seg_v
+                                )
+                                _box_unit_core(
+                                    lu, ru, states, cols[uu], candidates[uu], focal, active, active_other, bg,
+                                    u_pref[s0:s1], seg_v, upper_cur, upper_nxt, empty_endseg,
+                                )
+                            else:
+                                pref_v = prefix_raw[: cs_cur * (b_uu + 1) * nb].reshape((cs_cur, b_uu + 1, nb))
+                                _fill_unit_prefix_seg(lu, cols[uu], first, second, bg, pref_v, seg_v)
+                                _box_unit_core(
+                                    lu, ru, states, cols[uu], candidates[uu], focal, active, active_other, bg,
+                                    pref_v, seg_v, upper_cur, upper_nxt, empty_endseg,
+                                )
+                            upper_cur, upper_nxt = upper_nxt, upper_cur
+                            upper_seg[uu - a - seg_lo, s0:s1] = upper_cur
         for p in range(n_parents):
             parent_needed[p] = True
         for s0 in range(0, n, cs):
             s1 = s0 + cs if s0 + cs < n else n
             cs_cur = s1 - s0
             loaded_u = np.int64(-1)
-            init_c = base_raw[: cs_cur * q].reshape((cs_cur, q))
-            end_c = end_raw[: cs_cur * q].reshape((cs_cur, q))
-            for si in range(cs_cur):
-                s = s0 + si
-                if active_s[s]:
-                    top = row_max(start_in[s]) if q > 0 else 0.0
-                    for z in range(q):
-                        init_c[si, z] = start_in[s, z] - top
-                        end_c[si, z] = end_in[s, z]
-                else:
-                    for z in range(q):
-                        init_c[si, z] = 0.0
-                        end_c[si, z] = 0.0
             msg_v = msg_raw[: n_parents * cs_cur * q].reshape((n_parents, cs_cur, q))
-            stack_v = stack_raw[: w * cs_cur * q].reshape((w, cs_cur, q))
-            loaded_u = _replay_chunk_messages(
-                step, n_parents, parent_needed, paths, init_c, stack_v, msg_v,
-                a, cs_cur, q, states, focal, first, second, cols, candidates,
-                log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
-                groups, bin_offsets, unit_max_pairs, s0, s1, log_raw, rho_raw, loaded_u,
-            )
-            upper_cur = upper_a_raw[: cs_cur * q].reshape((cs_cur, q))
-            upper_nxt = upper_b_raw[: cs_cur * q].reshape((cs_cur, q))
-            for si in range(cs_cur):
-                for z in range(q):
-                    upper_cur[si, z] = end_c[si, z]
-            for uu in range(c - 1, u, -1):
-                lu, ru, loaded_u = _get_unit_chunk(
+            if cache_fwd:
+                for p in range(n_parents):
+                    msg_v[p] = fwd_cur[p, s0:s1]
+            else:
+                init_c = base_raw[: cs_cur * q].reshape((cs_cur, q))
+                for si in range(cs_cur):
+                    s = s0 + si
+                    if active_s[s]:
+                        top = row_max(start_in[s]) if q > 0 else 0.0
+                        if math.isfinite(top):
+                            for z in range(q):
+                                init_c[si, z] = start_in[s, z] - top
+                        else:
+                            for z in range(q):
+                                init_c[si, z] = start_in[s, z]
+                    else:
+                        for z in range(q):
+                            init_c[si, z] = 0.0
+                stack_v = stack_raw[: w * cs_cur * q].reshape((w, cs_cur, q))
+                loaded_u = _replay_chunk_messages(
+                    step, n_parents, parent_needed, paths, init_c, stack_v, msg_v,
+                    a, cs_cur, q, states, focal, first, second, cols, candidates,
                     log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
-                    groups, bin_offsets, unit_max_pairs, uu, s0, s1, log_raw, rho_raw, loaded_u,
+                    groups, bin_offsets, unit_max_pairs, s0, s1, log_raw, rho_raw, loaded_u,
                 )
-                b_uu = lu.shape[1]
-                seg_v = seg_raw[: cs_cur * b_uu * b_uu].reshape((cs_cur, b_uu, b_uu))
-                if use_shared:
-                    u_pref, sb, sbx, sby, smx, smy = shared_tables[uu - a]
-                    _extract_focal_seg(sb[s0:s1], sbx[s0:s1], sby[s0:s1], smx[s0:s1], smy[s0:s1], focal, seg_v)
-                    _box_unit_core(
-                        lu, ru, states, cols[uu], candidates[uu], focal, active, active_other, bg,
-                        u_pref[s0:s1], seg_v, upper_cur, upper_nxt, empty_endseg,
+            if cache_upper:
+                upper_cur = upper_seg[step + 1 - seg_lo, s0:s1]
+            else:
+                upper_cur = upper_a_raw[: cs_cur * q].reshape((cs_cur, q))
+                upper_nxt = upper_b_raw[: cs_cur * q].reshape((cs_cur, q))
+                for si in range(cs_cur):
+                    s = s0 + si
+                    if active_s[s]:
+                        for z in range(q):
+                            upper_cur[si, z] = end_in[s, z]
+                    else:
+                        for z in range(q):
+                            upper_cur[si, z] = 0.0
+                for uu in range(c - 1, u, -1):
+                    lu, ru, loaded_u = _get_unit_chunk(
+                        log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
+                        groups, bin_offsets, unit_max_pairs, uu, s0, s1, log_raw, rho_raw, loaded_u,
                     )
-                else:
-                    pref_v = prefix_raw[: cs_cur * (b_uu + 1) * nb].reshape((cs_cur, b_uu + 1, nb))
-                    _fill_unit_prefix_seg(lu, cols[uu], first, second, bg, pref_v, seg_v)
-                    _box_unit_core(
-                        lu, ru, states, cols[uu], candidates[uu], focal, active, active_other, bg,
-                        pref_v, seg_v, upper_cur, upper_nxt, empty_endseg,
-                    )
-                upper_cur, upper_nxt = upper_nxt, upper_cur
+                    b_uu = lu.shape[1]
+                    seg_v = seg_raw[: cs_cur * b_uu * b_uu].reshape((cs_cur, b_uu, b_uu))
+                    if use_shared:
+                        u_pref, sb, sbx, sby, smx, smy = shared_tables[uu - a]
+                        _extract_focal_seg(sb[s0:s1], sbx[s0:s1], sby[s0:s1], smx[s0:s1], smy[s0:s1], focal, seg_v)
+                        _box_unit_core(
+                            lu, ru, states, cols[uu], candidates[uu], focal, active, active_other, bg,
+                            u_pref[s0:s1], seg_v, upper_cur, upper_nxt, empty_endseg,
+                        )
+                    else:
+                        pref_v = prefix_raw[: cs_cur * (b_uu + 1) * nb].reshape((cs_cur, b_uu + 1, nb))
+                        _fill_unit_prefix_seg(lu, cols[uu], first, second, bg, pref_v, seg_v)
+                        _box_unit_core(
+                            lu, ru, states, cols[uu], candidates[uu], focal, active, active_other, bg,
+                            pref_v, seg_v, upper_cur, upper_nxt, empty_endseg,
+                        )
+                    upper_cur, upper_nxt = upper_nxt, upper_cur
             lu, ru, loaded_u = _get_unit_chunk(
                 log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
                 groups, bin_offsets, unit_max_pairs, u, s0, s1, log_raw, rho_raw, loaded_u,
@@ -1827,41 +1931,61 @@ def _beam_template_tiled(
 
         # Pass 1: accumulate exact normalised child additions in flat 0..n-1 sample order,
         # then add totals[p] once (matching _beam_forward_loop bit-for-bit before tolerance-0 dominance).
+        single_chunk = cs >= n
         if cohort > 0:
             for s0 in range(0, n, cs):
                 s1 = s0 + cs if s0 + cs < n else n
                 cs_cur = s1 - s0
                 loaded_u = np.int64(-1)
-                init_c = base_raw[: cs_cur * q].reshape((cs_cur, q))
-                for si in range(cs_cur):
-                    s = s0 + si
-                    if active_s[s]:
-                        top = row_max(start_in[s]) if q > 0 else 0.0
-                        for z in range(q):
-                            init_c[si, z] = start_in[s, z] - top
-                    else:
-                        for z in range(q):
-                            init_c[si, z] = 0.0
-                msg_v = msg_raw[: n_parents * cs_cur * q].reshape((n_parents, cs_cur, q))
-                stack_v = stack_raw[: w * cs_cur * q].reshape((w, cs_cur, q))
-                ext_v = ext_raw[: cs_cur * q].reshape((cs_cur, q))
-                loaded_u = _replay_chunk_messages(
-                    step, n_parents, parent_needed, paths, init_c, stack_v, msg_v,
-                    a, cs_cur, q, states, focal, first, second, cols, candidates,
-                    log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
-                    groups, bin_offsets, unit_max_pairs, s0, s1, log_raw, rho_raw, loaded_u,
-                )
+                if not cache_fwd and not single_chunk:
+                    init_c = base_raw[: cs_cur * q].reshape((cs_cur, q))
+                    for si in range(cs_cur):
+                        s = s0 + si
+                        if active_s[s]:
+                            top = row_max(start_in[s]) if q > 0 else 0.0
+                            if math.isfinite(top):
+                                for z in range(q):
+                                    init_c[si, z] = start_in[s, z] - top
+                            else:
+                                for z in range(q):
+                                    init_c[si, z] = start_in[s, z]
+                        else:
+                            for z in range(q):
+                                init_c[si, z] = 0.0
+                    msg_v = msg_raw[: n_parents * cs_cur * q].reshape((n_parents, cs_cur, q))
+                    stack_v = stack_raw[: w * cs_cur * q].reshape((w, cs_cur, q))
+                    loaded_u = _replay_chunk_messages(
+                        step, n_parents, parent_needed, paths, init_c, stack_v, msg_v,
+                        a, cs_cur, q, states, focal, first, second, cols, candidates,
+                        log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
+                        groups, bin_offsets, unit_max_pairs, s0, s1, log_raw, rho_raw, loaded_u,
+                    )
+                else:
+                    msg_v = msg_raw[: n_parents * cs_cur * q].reshape((n_parents, cs_cur, q))
                 lu, ru, loaded_u = _get_unit_chunk(
                     log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
                     groups, bin_offsets, unit_max_pairs, u, s0, s1, log_raw, rho_raw, loaded_u,
                 )
-                for j in range(cohort):
-                    v = order[j]
-                    p = v // rmax
-                    r = v % rmax
-                    mt[j] = _extend_normalize_acc(
-                        msg_v[p], ext_v, lu, ru, states, cols[u], candidates[u][r], first, second, focal, mt[j]
-                    )
+                if single_chunk:
+                    mat_v = mat_raw[: cohort * cs_cur * q].reshape((cohort, cs_cur, q))
+                    for j in range(cohort):
+                        v = order[j]
+                        p = v // rmax
+                        r = v % rmax
+                        src_p = fwd_cur[p, s0:s1] if cache_fwd else msg_v[p]
+                        mt[j] = _extend_normalize_acc(
+                            src_p, mat_v[j], lu, ru, states, cols[u], candidates[u][r], first, second, focal, mt[j]
+                        )
+                else:
+                    ext_v = ext_raw[: cs_cur * q].reshape((cs_cur, q))
+                    for j in range(cohort):
+                        v = order[j]
+                        p = v // rmax
+                        r = v % rmax
+                        src_p = fwd_cur[p, s0:s1] if cache_fwd else msg_v[p]
+                        mt[j] = _extend_normalize_acc(
+                            src_p, ext_v, lu, ru, states, cols[u], candidates[u][r], first, second, focal, mt[j]
+                        )
             for j in range(cohort):
                 mt[j] = totals[order[j] // rmax] + mt[j]
 
@@ -1884,52 +2008,61 @@ def _beam_template_tiled(
             for s0 in range(0, n, cs):
                 if not any_alive:
                     break
-                for j in range(cohort):
-                    child_needed[j] = False
-                for p in range(n_parents):
-                    parent_needed[p] = False
-                for j in range(cohort):
-                    for v in range(cohort):
-                        if dom_alive[j, v]:
-                            child_needed[j] = True
-                            child_needed[v] = True
-                for j in range(cohort):
-                    if child_needed[j]:
-                        parent_needed[order[j] // rmax] = True
                 s1 = s0 + cs if s0 + cs < n else n
                 cs_cur = s1 - s0
-                loaded_u = np.int64(-1)
-                init_c = base_raw[: cs_cur * q].reshape((cs_cur, q))
-                for si in range(cs_cur):
-                    s = s0 + si
-                    if active_s[s]:
-                        top = row_max(start_in[s]) if q > 0 else 0.0
-                        for z in range(q):
-                            init_c[si, z] = start_in[s, z] - top
-                    else:
-                        for z in range(q):
-                            init_c[si, z] = 0.0
-                msg_v = msg_raw[: n_parents * cs_cur * q].reshape((n_parents, cs_cur, q))
-                stack_v = stack_raw[: w * cs_cur * q].reshape((w, cs_cur, q))
                 mat_v = mat_raw[: cohort * cs_cur * q].reshape((cohort, cs_cur, q))
-                loaded_u = _replay_chunk_messages(
-                    step, n_parents, parent_needed, paths, init_c, stack_v, msg_v,
-                    a, cs_cur, q, states, focal, first, second, cols, candidates,
-                    log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
-                    groups, bin_offsets, unit_max_pairs, s0, s1, log_raw, rho_raw, loaded_u,
-                )
-                lu, ru, loaded_u = _get_unit_chunk(
-                    log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
-                    groups, bin_offsets, unit_max_pairs, u, s0, s1, log_raw, rho_raw, loaded_u,
-                )
-                for j in range(cohort):
-                    if child_needed[j]:
-                        v = order[j]
-                        p = v // rmax
-                        r = v % rmax
-                        _extend_normalize_into(
-                            msg_v[p], mat_v[j], lu, ru, states, cols[u], candidates[u][r], first, second, focal
+                if not single_chunk:
+                    for j in range(cohort):
+                        child_needed[j] = False
+                    for p in range(n_parents):
+                        parent_needed[p] = False
+                    for j in range(cohort):
+                        for v in range(cohort):
+                            if dom_alive[j, v]:
+                                child_needed[j] = True
+                                child_needed[v] = True
+                    for j in range(cohort):
+                        if child_needed[j]:
+                            parent_needed[order[j] // rmax] = True
+                    loaded_u = np.int64(-1)
+                    if not cache_fwd:
+                        init_c = base_raw[: cs_cur * q].reshape((cs_cur, q))
+                        for si in range(cs_cur):
+                            s = s0 + si
+                            if active_s[s]:
+                                top = row_max(start_in[s]) if q > 0 else 0.0
+                                if math.isfinite(top):
+                                    for z in range(q):
+                                        init_c[si, z] = start_in[s, z] - top
+                                else:
+                                    for z in range(q):
+                                        init_c[si, z] = start_in[s, z]
+                            else:
+                                for z in range(q):
+                                    init_c[si, z] = 0.0
+                        msg_v = msg_raw[: n_parents * cs_cur * q].reshape((n_parents, cs_cur, q))
+                        stack_v = stack_raw[: w * cs_cur * q].reshape((w, cs_cur, q))
+                        loaded_u = _replay_chunk_messages(
+                            step, n_parents, parent_needed, paths, init_c, stack_v, msg_v,
+                            a, cs_cur, q, states, focal, first, second, cols, candidates,
+                            log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
+                            groups, bin_offsets, unit_max_pairs, s0, s1, log_raw, rho_raw, loaded_u,
                         )
+                    else:
+                        msg_v = msg_raw[: n_parents * cs_cur * q].reshape((n_parents, cs_cur, q))
+                    lu, ru, loaded_u = _get_unit_chunk(
+                        log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
+                        groups, bin_offsets, unit_max_pairs, u, s0, s1, log_raw, rho_raw, loaded_u,
+                    )
+                    for j in range(cohort):
+                        if child_needed[j]:
+                            v = order[j]
+                            p = v // rmax
+                            r = v % rmax
+                            src_p = fwd_cur[p, s0:s1] if cache_fwd else msg_v[p]
+                            _extend_normalize_into(
+                                src_p, mat_v[j], lu, ru, states, cols[u], candidates[u][r], first, second, focal
+                            )
                 any_alive = False
                 for j in range(cohort):
                     for v in range(cohort):
@@ -1979,6 +2112,28 @@ def _beam_template_tiled(
         sel = selected[:used]
         canon = np.argsort(order[sel], kind="mergesort")
         sel = sel[canon]
+        if cache_fwd and used > 0:
+            if single_chunk and cohort > 0:
+                mat_v = mat_raw[: cohort * n * q].reshape((cohort, n, q))
+                for j in range(used):
+                    fwd_nxt[j] = mat_v[sel[j]]
+            else:
+                for s0 in range(0, n, cs):
+                    s1 = s0 + cs if s0 + cs < n else n
+                    loaded_u = np.int64(-1)
+                    lu, ru, loaded_u = _get_unit_chunk(
+                        log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
+                        groups, bin_offsets, unit_max_pairs, u, s0, s1, log_raw, rho_raw, loaded_u,
+                    )
+                    for j in range(used):
+                        v = sel[j]
+                        p = order[v] // rmax
+                        r = order[v] % rmax
+                        _extend_normalize_into(
+                            fwd_cur[p, s0:s1], fwd_nxt[j, s0:s1], lu, ru, states, cols[u], candidates[u][r],
+                            first, second, focal,
+                        )
+            fwd_cur, fwd_nxt = fwd_nxt, fwd_cur
         for j in range(used):
             v = sel[j]
             p = order[v] // rmax
@@ -2000,34 +2155,45 @@ def _beam_template_tiled(
         for p in range(n_parents):
             vals[p] = totals[p]
             parent_needed[p] = True
-        for s0 in range(0, n, cs):
-            s1 = s0 + cs if s0 + cs < n else n
-            cs_cur = s1 - s0
-            loaded_u = np.int64(-1)
-            init_c = base_raw[: cs_cur * q].reshape((cs_cur, q))
-            end_c = end_raw[: cs_cur * q].reshape((cs_cur, q))
-            for si in range(cs_cur):
-                s = s0 + si
-                if active_s[s]:
-                    top = row_max(start_in[s]) if q > 0 else 0.0
-                    for z in range(q):
-                        init_c[si, z] = start_in[s, z] - top
-                        end_c[si, z] = end_in[s, z]
-                else:
-                    for z in range(q):
-                        init_c[si, z] = 0.0
-                        end_c[si, z] = 0.0
-            msg_v = msg_raw[: n_parents * cs_cur * q].reshape((n_parents, cs_cur, q))
-            stack_v = stack_raw[: w * cs_cur * q].reshape((w, cs_cur, q))
-            loaded_u = _replay_chunk_messages(
-                w, n_parents, parent_needed, paths, init_c, stack_v, msg_v,
-                a, cs_cur, q, states, focal, first, second, cols, candidates,
-                log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
-                groups, bin_offsets, unit_max_pairs, s0, s1, log_raw, rho_raw, loaded_u,
-            )
+        if cache_fwd:
             for p in range(n_parents):
+                for s in range(n):
+                    if active_s[s]:
+                        vals[p] += _sum_max_row(fwd_cur[p, s], end_in[s])
+        else:
+            for s0 in range(0, n, cs):
+                s1 = s0 + cs if s0 + cs < n else n
+                cs_cur = s1 - s0
+                loaded_u = np.int64(-1)
+                init_c = base_raw[: cs_cur * q].reshape((cs_cur, q))
+                end_c = end_raw[: cs_cur * q].reshape((cs_cur, q))
                 for si in range(cs_cur):
-                    vals[p] += _sum_max_row(msg_v[p, si], end_c[si])
+                    s = s0 + si
+                    if active_s[s]:
+                        top = row_max(start_in[s]) if q > 0 else 0.0
+                        if math.isfinite(top):
+                            for z in range(q):
+                                init_c[si, z] = start_in[s, z] - top
+                        else:
+                            for z in range(q):
+                                init_c[si, z] = start_in[s, z]
+                        for z in range(q):
+                            end_c[si, z] = end_in[s, z]
+                    else:
+                        for z in range(q):
+                            init_c[si, z] = 0.0
+                            end_c[si, z] = 0.0
+                msg_v = msg_raw[: n_parents * cs_cur * q].reshape((n_parents, cs_cur, q))
+                stack_v = stack_raw[: w * cs_cur * q].reshape((w, cs_cur, q))
+                loaded_u = _replay_chunk_messages(
+                    w, n_parents, parent_needed, paths, init_c, stack_v, msg_v,
+                    a, cs_cur, q, states, focal, first, second, cols, candidates,
+                    log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
+                    groups, bin_offsets, unit_max_pairs, s0, s1, log_raw, rho_raw, loaded_u,
+                )
+                for p in range(n_parents):
+                    for si in range(cs_cur):
+                        vals[p] += _sum_max_row(msg_v[p, si], end_c[si])
 
     best_all = incumbent
     global_best = -np.inf
@@ -2093,33 +2259,65 @@ def _beam_template_impl(
     """Shared direct / hoisted-table ``(founder, window)`` beam solve with exact sample-tiled fallback."""
     n, q = start_in.shape
     w = c - a
-    if log_mode != 0:
-        return _beam_template_tiled(
-            logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho, bin_offsets, unit_max_pairs,
-            log_mode, states, cols, candidates, first, second, focal, groups, start_in, end_in,
-            a, c, width, current, quantum, shared_tables, bool(use_shared), sample_budget,
+    if w == 0:
+        return (
+            np.full(0, -1, np.int64),
+            -np.inf,
+            np.array([1, 0, 0, 0, 0], np.int64),
+            np.array([0.0, -np.inf, 0.0, 0.0, -np.inf]),
         )
     cap = width if width > 1 else 1
     nb_est = q - len(current[0]) if len(current) > 0 else q
     if nb_est < 0:
         nb_est = np.int64(0)
     dense_extra = np.int64(0)
+    win_logs_extra = np.int64(0)
     max_b = np.int64(1)
     for u in range(a, c):
-        b_u = logs[u].shape[1]
+        b_u = logs[u].shape[1] if log_mode == 0 else (bin_offsets[groups[u, 1]] - bin_offsets[groups[u, 0]])
+        if log_mode != 0:
+            win_logs_extra += b_u * (2 + unit_max_pairs[u])
         if not use_shared:
             dense_extra += (b_u + 1) * nb_est + b_u * b_u
         elif b_u > max_b:
             max_b = b_u
     if use_shared:
         dense_extra = max_b * max_b
-    dense_bytes = np.int64(8) * n * (q * (3 * cap + w + 4) + dense_extra)
+    dense_bytes = np.int64(8) * n * (q * (3 * cap + w + 4) + dense_extra + win_logs_extra)
     if dense_bytes > sample_budget:
         return _beam_template_tiled(
             logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho, bin_offsets, unit_max_pairs,
             log_mode, states, cols, candidates, first, second, focal, groups, start_in, end_in,
             a, c, width, current, quantum, shared_tables, bool(use_shared), sample_budget,
         )
+    if log_mode != 0:
+        # Materialise only the w active window units once (already verified <= sample_budget) so
+        # streamed log modes take the exact O(W) dense path instead of sample-tiled replay.
+        win_logs = List.empty_list(_F64_3)
+        win_costs = List.empty_list(_F64_2)
+        win_cols = List.empty_list(_I64_2)
+        win_cands = List.empty_list(_I64_2)
+        for u in range(a, c):
+            b_u = bin_offsets[groups[u, 1]] - bin_offsets[groups[u, 0]]
+            mp_u = unit_max_pairs[u]
+            lr = np.empty(n * b_u * (1 + mp_u))
+            rr = np.empty(n * b_u)
+            lu, ru, _ = _get_unit_chunk(
+                log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
+                groups, bin_offsets, unit_max_pairs, u, np.int64(0), np.int64(n), lr, rr, np.int64(-1),
+            )
+            win_logs.append(lu)
+            win_costs.append(ru)
+            win_cols.append(cols[u])
+            win_cands.append(candidates[u])
+        logs = win_logs
+        costs = win_costs
+        cols = win_cols
+        candidates = win_cands
+        groups = groups[a:c]
+        current = current[a:c]
+        a = np.int64(0)
+        c = np.int64(w)
     active, active_other, bg = _focal_partition(first, second, focal)
     nb = len(bg)
     prefixes = List.empty_list(_F64_3)

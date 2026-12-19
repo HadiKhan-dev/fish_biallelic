@@ -1,5 +1,101 @@
 # Changelog
 
+## 4.51.0 (18 December 2026)
+
+### Science, numerics and scaling
+
+- Fixed per-founder outer-shell guard mass in `_symmetric_ball_marginals`
+  (`11 <= c <= 60` core founders), which previously accumulated the complement
+  `boundary - shell_ball[t]`, and eliminated row-index truncation when more than
+  7 tied core flips compete.
+- Unified FR10 heterozygous Beta-Binomial `h_mix = 4 rx ry / (rx + ry)^2`
+  overdispersion scaling across `science/shared/yield_loss.py`,
+  `science/phase/gauge_fb.py`, and `science/phase/transmission_passages.py`,
+  aligned `ordered_yield_mixed_logs` outlier background `bg` to intact `g_eq`,
+  removed the `inv <= 1e-12` Beta-Binomial cliff and `rx == ry == 0`
+  discontinuity, and unified `O(1)` cancellation-free Stirling rising-product
+  evaluation across `yield_loss`, `read_operator`, `site_error`, `likelihoods`,
+  and `observation`.
+- Prevented `+inf * 0.0 = NaN` overflow on deep biased homozygous sites in
+  `painting/read_operator.py` (`_het_gamma_table`), captured all linear-mode
+  failure returns with exact log-domain fallback in `alleles/cavity.py`
+  (`_cavity_span_lane`), added log-domain underflow fallback in
+  `painting/hmm_core.py`, guarded extreme `emission_log_floor` shifts in
+  `refit/weights.py`, fixed synchronous fixed-point withholding and 3-copy
+  `allele_misread` in `refit/yield_loss.py`, and refit `ChainModel` after
+  relabeling in `painting/calibration.py`.
+- Fixed reversed branch-and-bound pruning and incumbent fallback in
+  `count_rule/shadow_family.py` (`_bnb_shadow_family`), fixed LOO `eps = 0`
+  spurious family expulsion in `relatedness/rate.py`, clamped `second[c]` on
+  dropped boundary tie groups in `pedigree/budget/scan.py`, and fixed unsound
+  `reuse_block` short-circuiting and proposal deduplication in
+  `selection/{rounds,bank,search,fit}.py`.
+- Eliminated `O(B_coarse^2)` coarse L2+ refinement window allocations/scans in
+  `refinement/{proposals,seeded_search,costs}.py` via exact `O(b_u)` linear DP
+  above small bin thresholds, capped `refinement/checkpoints.py:stride()` to
+  fixed `512 MiB` (removing the `20–40 GiB` `stride = 1` RAM cliff), and
+  eliminated the `O(N K L^2)` IBD scan in `refinement/guard.py` via exact
+  active-span interval bounds.
+- Fixed `discovery/moves.py` `data_births` clamping of negative `unknown_entry`,
+  `discovery/presentation.py` mirror tie-breaking on `intervals` and `cohort`,
+  `assembly/evidence.py` subnormal `l1` overflow, `assembly/exchange.py` global
+  REF/ALT `0 <-> 1` swap and founder-permutation invariance, `shared/cohort.py`
+  last-piece-wins overlap semantics, `K = 1` refinement guards, `12-01` 4-array
+  `lex` stride, concurrent 4D cavity grid budgets in `gap_refit.py` (Pass 1,
+  Pass 2, and zipper unmasking), `branch_status` synchronization in
+  `count_pass`/`_polish`, and `17-02` `seed_record["survives"]`.
+
+### Performance (scientifically identical)
+
+- Replaced `O(K^3 L)` merge-proposal materialization and hashing in
+  `selection/search.py` with lazy merges and `O(K^2 L)` keying; checkpointed
+  `_beam_template_tiled` (`O(W sqrt(W))`); parallelized
+  `WindowSolver._solve_stage2`, `founder_gate._prescreen_upper_bound`,
+  `join.proposals.fixed_paint_delta`, `discovery._death_drop_costs_kernel`,
+  `_window_read_de_symmetric`, `contracts/pair_sharing.py`,
+  `pedigree/budget/` kernels, and `publish_observation`; replaced `join/objective`
+  traceback buffers with forward-only `O(K^2)` bitmasks; improved SIMD locality
+  in discovery assignment/responsibility loops, CSR indexing in
+  `shared/calibration.py`, `O(log d)` deep-site leakage in `site_quality.py`,
+  closed-form Mendelian emissions in `relatedness/rate.py`, `_agglom_latent`
+  skip in `relatedness/search.py`, and Pass-1 reuse in `gap_refit.py`.
+
+### Engine, storage, stages and CLI
+
+- Hardened `LedgerWatchdog` abrupt-failure recording, stall timing, and
+  `_Ledger.close()` synchronization; added `/proc/self/mountinfo` +
+  `cgroupns=private` detection to both `automatic_cpus()` and
+  `memory_pressure()` plus `SLURM_MEM_PER_CPU` support; serialized
+  `RefinementTeam` Numba thread pinning and fixed `concurrent()` wake-up order;
+  and fixed hardcoded `"l2"` assembly selection lookup for non-default
+  `context_levels`.
+- Hardened group-commit `.req.tmp` queues (`file_identity`, `flock` liveness,
+  unlink-before-done, NFSv4 `O_RDWR` probe), `/dev/shm` broken-pipe unwind and
+  weakref LIFO teardown, `O(1)`-in-`C` scheduler `_active_pinned` tracking,
+  `store/copying.py`, `stages/discovery` `ClaimedBatch`, identity-scoped
+  `.partial` caches and contig claims for `phase`/`painting`/`repaint`,
+  `stages/export` identity verification and `_REPLACING` sentinels, picklable
+  `working_set_probe` repricing, `CorrectedLikelihoods` indexing/resident
+  forwarding, and `stages/refit/records.py` identity checks.
+- Fixed `haplotypes init` ledger recording, stripped transient execution flags
+  and `stop_after` from persisted `config.toml`, preserved `exclude_contigs` and
+  `checkpoints` in `rerun_recombination` and `analyses/*/config.toml` in
+  `haplotypes copy`, fixed `ParentEligibility` lazy mask and negative indices,
+  `coordinate_order` float32/uint64 handling, `outputs/export/formatting.py`
+  int64 digit overflow, `score_margin.median`, and dense/coded gather rank.
+
+### Simulation and evaluation
+
+- Widened per-sample RNG stream key hashing in `core/random.py` from 32-bit to
+  128-bit (`4` uint32 words) for `exogenous_level`, `contamination_level`,
+  `duplicate_level`, and `library_error`.
+- Guarded `sites == 0` empty contigs across all three read samplers, validated
+  1-sample `contamination_samples`, clamped `gap_probability <= 1.0`, aligned
+  tandem-duplication anchors (`end - 1`) in both `structure.py` and
+  `interface/settings/load.py`, cached stat-keyed `.npz` template hashes,
+  extended sorted-position validation to long reads, and sliced `truth.painting`
+  for strict sample subsets in `_evaluate_projected`.
+
 ## 4.50.0 (18 December 2026)
 
 ### Read evidence and contamination

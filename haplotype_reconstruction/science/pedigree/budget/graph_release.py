@@ -5,7 +5,7 @@ import math
 import numpy as np
 from numba import prange
 
-from ....core.kernels import kernel
+from ....core.kernels import bounded_team, kernel
 from ...shared.parameters import RELEASE_ERROR as RELEASE_ERROR
 from ..kernels.budget import OVERLOADS
 from .cluster import _describe_core, signatures
@@ -907,8 +907,10 @@ def assessment(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared=None):
     """Evaluate and assemble calibrated pedigree assertions (Python wrapper delegating to cached 1-overload kernels)."""
     if shared is None:
         lp = paths(x, p)
-        er = error_rates(raw, ends)
-        sig = signatures(raw)
+        with bounded_team(max(1, len(x))):
+            er = error_rates(raw, ends)
+        with bounded_team(max(1, min(16, max(1, int(b) // 16)))):
+            sig = signatures(raw)
         exp = exposure_from_tables(x, p, d, b, lp, er, sig)
     else:
         lp, er, sig, exp = shared

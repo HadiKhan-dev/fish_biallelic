@@ -623,6 +623,13 @@ class _GraphRun:
             owner = self.owners[key]
             self._owner_pending_count[owner] = self._owner_pending_count.get(owner, 0) + 1
         self._pending_tracked: int = len(self.pending)
+        self._owner_running_count: dict[str | None, int] = {}
+        self._running_tracked: int = 0
+        self._active_pinned: set[str] = set()
+        self._worker_pinned_active: dict[int, set[str]] = {}
+        self._pinned_buckets: set[tuple[Any, ...]] = set()
+        self._pinned_group: Any = None
+        self._affinities_tracked: int = -1
         self._worker_residents: dict[int, set[str]] = {}
         for worker_idx, aff in self.residents:
             self._worker_residents.setdefault(worker_idx, set()).add(aff)
@@ -958,8 +965,11 @@ class _GraphRun:
         if key in self.requests and key not in self.gathers:
             self._pending_waiters.add(key)
         owner = self.owners[key]
-        self._owner_pending_count[owner] = self._owner_pending_count.get(owner, 0) + 1
+        count = self._owner_pending_count.get(owner, 0) + 1
+        self._owner_pending_count[owner] = count
         self._pending_tracked += 1
+        if count == 1:
+            self._activate_pinned(owner)
 
     def _remove_pending(self, key: TaskKey) -> None:
         if key not in self.pending:
@@ -973,6 +983,7 @@ class _GraphRun:
         rem = self._owner_pending_count.get(owner, 0) - 1
         if rem <= 0:
             self._owner_pending_count.pop(owner, None)
+            self._deactivate_pinned_if_idle(owner)
         else:
             self._owner_pending_count[owner] = rem
         self._pending_tracked -= 1
@@ -986,7 +997,106 @@ class _GraphRun:
             counts[owner] = counts.get(owner, 0) + 1
         self._owner_pending_count = counts
         self._pending_tracked = len(self.pending)
+        self._pinned_group = None
         return True
+
+    def _activate_pinned(self, owner: str | None) -> None:
+        if owner is None or self.group is None:
+            return
+        worker = self.group.affinities.get(owner)
+        if worker is None:
+            return
+        self._active_pinned.add(owner)
+        self._worker_pinned_active.setdefault(worker, set()).add(owner)
+
+    def _deactivate_pinned_if_idle(self, owner: str | None) -> None:
+        if owner is None or owner not in self._active_pinned:
+            return
+        if self._owner_pending_count.get(owner, 0) > 0 or self._owner_running_count.get(owner, 0) > 0:
+            return
+        self._active_pinned.discard(owner)
+        if self.group is not None:
+            worker = self.group.affinities.get(owner)
+            if worker is not None:
+                workers_set = self._worker_pinned_active.get(worker)
+                if workers_set is not None:
+                    workers_set.discard(owner)
+                    if not workers_set:
+                        del self._worker_pinned_active[worker]
+
+    def _mark_running(self, key: TaskKey, worker: int) -> None:
+        already = key in self.running
+        self.running[key] = worker
+        if not already:
+            owner = self.owners[key]
+            count = self._owner_running_count.get(owner, 0) + 1
+            self._owner_running_count[owner] = count
+            self._running_tracked += 1
+            if count == 1:
+                self._activate_pinned(owner)
+
+    def _unmark_running(self, key: TaskKey) -> None:
+        if self.running.pop(key, None) is None:
+            return
+        owner = self.owners.get(key)
+        rem = self._owner_running_count.get(owner, 0) - 1
+        if rem <= 0:
+            self._owner_running_count.pop(owner, None)
+            self._deactivate_pinned_if_idle(owner)
+        else:
+            self._owner_running_count[owner] = rem
+        self._running_tracked -= 1
+
+    def _on_pin(self, affinity: str | None, worker: int) -> None:
+        if affinity is None or self.group is None:
+            return
+        self._affinities_tracked = len(self.group.affinities)
+        if self._owner_pending_count.get(affinity, 0) > 0 or self._owner_running_count.get(affinity, 0) > 0:
+            self._activate_pinned(affinity)
+        for bkey in self._owner_buckets.get(affinity, ()):
+            if bkey[1]:
+                self._pinned_buckets.add(bkey)
+
+    def _sync_pinned_state(self) -> None:
+        pending_rebuilt = self._ensure_pending_counts()
+        if self.group is None:
+            return
+        affinities = self.group.affinities
+        if (
+            self.group is self._pinned_group
+            and len(affinities) == self._affinities_tracked
+            and len(self.running) == self._running_tracked
+            and not pending_rebuilt
+        ):
+            return
+        running_counts: dict[str | None, int] = {}
+        for key in self.running:
+            owner = self.owners[key]
+            running_counts[owner] = running_counts.get(owner, 0) + 1
+        self._owner_running_count = running_counts
+        self._running_tracked = len(self.running)
+        active_pinned: set[str] = set()
+        worker_pinned: dict[int, set[str]] = {}
+        pending_counts = self._owner_pending_count
+        for chain, worker in affinities.items():
+            if pending_counts.get(chain, 0) > 0 or running_counts.get(chain, 0) > 0:
+                active_pinned.add(chain)
+                worker_pinned.setdefault(worker, set()).add(chain)
+        self._active_pinned = active_pinned
+        self._worker_pinned_active = worker_pinned
+        pinned_buckets: set[tuple[Any, ...]] = set()
+        if len(active_pinned) <= len(self._ready_buckets):
+            for aff in active_pinned:
+                for bkey in self._owner_buckets.get(aff, ()):
+                    if bkey[1]:
+                        pinned_buckets.add(bkey)
+        else:
+            for bkey in self._ready_buckets:
+                if bkey[1] and bkey[0] in affinities:
+                    pinned_buckets.add(bkey)
+        self._pinned_buckets = pinned_buckets
+        self._pinned_group = self.group
+        self._affinities_tracked = len(affinities)
 
     def _on_ready_sorted_pop(self, key: TaskKey) -> None:
         if self._internal_pop:
@@ -1072,6 +1182,8 @@ class _GraphRun:
                     del self._owner_buckets[bkey[0]]
             if bkey[2]:
                 self._gather_buckets.discard(bkey)
+            if bkey[1]:
+                self._pinned_buckets.discard(bkey)
             return
         top_key = heap[0][-1]
         if self._bucket_top.get(bkey) == top_key:
@@ -1137,6 +1249,8 @@ class _GraphRun:
             self._owner_buckets.setdefault(owner, set()).add(bkey)
             if is_gather:
                 self._gather_buckets.add(bkey)
+            if bkey[1] and self.group is not None and owner in self.group.affinities:
+                self._pinned_buckets.add(bkey)
         heapq.heappush(heap, self._bucket_entry(key, task, cost_kind))
         defer = getattr(self, "_iter_defer_refresh", None)
         if defer is not None:
@@ -1496,7 +1610,7 @@ class _GraphRun:
                 self._ready_compact = False
         token = self._pop_request(reply.key)
         assert token is not None
-        self.running.pop(reply.key, None)
+        self._unmark_running(reply.key)
         self.assigned_lanes.pop(reply.key, None)
         self._prune_residents(worker, reply.resident_affinities)
         if isinstance(reply.value, Deferred):
@@ -1753,6 +1867,7 @@ class _GraphRun:
         )
         if self._session is not None:
             self._session.group = self.group
+        self._sync_pinned_state()
         # The observer keeps accounting maps, not the graph run and its results.
         cores, indexed, running = self.cores, self.indexed, self.running
         self.progress.start(
@@ -2228,7 +2343,11 @@ class _GraphRun:
                 rem_owners = cand_owners - reserved_owners
                 if rem_owners and total_floors < self.cores:
                     busy_pinned = {
-                        aff for aff, w_idx in self.group.affinities.items() if not self.group.handles[w_idx].idle
+                        o
+                        for o in rem_owners
+                        if o is not None
+                        and (w_idx := self.group.affinities.get(o)) is not None
+                        and not self.group.handles[w_idx].idle
                     }
                     f_buckets = []
                     for o in rem_owners:
@@ -2364,14 +2483,9 @@ class _GraphRun:
         if self.group is not None:
             # Workers a chain with tasks still to run or a pending gather will need take other tasks last
             # (free_worker); a chain with nothing left frees its worker like any other.
-            self._ensure_pending_counts()
-            running_owners_init = {self.owners[k] for k in self.running}
+            self._sync_pinned_state()
             reserved = {
-                *(
-                    worker
-                    for chain, worker in self.group.affinities.items()
-                    if self._owner_pending_count.get(chain, 0) > 0 or chain in running_owners_init
-                ),
+                *self._worker_pinned_active,
                 *(worker for _, _, worker in self.expansions.values()),
             }
             if not use_buckets and (self.gathers or self.group.affinities):
@@ -2396,7 +2510,8 @@ class _GraphRun:
         if self._memory_blocked:
             self._ensure_blocked_counts()
         pass_waiters = self._sync_pending_waiters()
-        pinned_affs = set(self.group.affinities) if self.group is not None else set()
+        pinned_buckets = set(self._pinned_buckets) if self.group is not None else set()
+        pinned_affs = {bkey[0] for bkey in pinned_buckets}
 
         def _depth_cutoff(depth: int) -> tuple[int, int] | None:
             best_ws = -1
@@ -2694,7 +2809,7 @@ class _GraphRun:
                     self._ready_compact = False
                 else:
                     self._ready_compact = True
-            self.running[key] = worker
+            self._mark_running(key, worker)
             running_cores += task.resources.min_cores
             if idle is not None:
                 idle -= 1
@@ -2712,7 +2827,10 @@ class _GraphRun:
             if self.group is None:
                 self.completed(worker, perform_task(action, token.held, FixedBudget(self.cores)))
                 return "stop_all"
+            was_pinned = affinity is not None and affinity in self.group.affinities
             self.group.pin(affinity, worker)
+            if affinity is not None and not was_pinned:
+                self._on_pin(affinity, worker)
             self.group.claim(worker, key)
             sends.append((key, worker, action, token.held, self.assigned_lanes[key]))
             if running_cores >= self.cores:
@@ -2721,12 +2839,8 @@ class _GraphRun:
 
         if use_buckets:
             stopped = False
-            if self.group is not None and (self._gather_buckets or pinned_affs):
-                p0_buckets: set[tuple[Any, ...]] = set(self._gather_buckets)
-                for aff in pinned_affs:
-                    for bkey in self._owner_buckets.get(aff, ()):
-                        if bkey[1]:
-                            p0_buckets.add(bkey)
+            if self.group is not None and (self._gather_buckets or pinned_buckets):
+                p0_buckets: set[tuple[Any, ...]] = set(self._gather_buckets) | pinned_buckets
                 if p0_buckets:
                     skip_b0: set[tuple[Any, ...]] = set()
                     skip_o0: set[str | None] = set()

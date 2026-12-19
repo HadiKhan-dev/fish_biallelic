@@ -774,7 +774,7 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
                 q_active and q_diff > 5e-3
             )
             distances.append(dict(first=i, second=j, shared=shared, nuisance=nuisance))
-    # Largest training likelihood, then lexicographically smallest parameter vector.
+    # Largest training likelihood, then swap-invariant symmetric parameter key before deterministic fallback.
     # Start order, duplicates, convention reversal and held-out data have no vote.
     best_index = min(
         range(len(candidates)),
@@ -782,7 +782,9 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
             -candidates[i]["log_likelihood"],
             candidates[i]["vector_sym"][0],
             abs(candidates[i]["vector_sym"][1]),
-            tuple(candidates[i]["vector"]),
+            tuple(candidates[i]["vector_sym"][2::2]),
+            tuple(abs(v) for v in candidates[i]["vector_sym"][3::2]),
+            tuple(candidates[i]["vector_sym"]),
         ),
     )
     best = candidates[best_index]
@@ -1061,8 +1063,11 @@ def _fit_sample(task, depth, alt, shared: ReadModelFit, prior=None):
     )
     # When the shared fit pushes a genotype class deep into the vanishing-gradient tail (p < 1e-3),
     # a sample whose own error rate prefers positive mass in that class can stall on a flat negative-
-    # curvature ridge (failing the saddle check). Escape symmetrically (REF/ALT-swap equivariant) and
-    # keep the interior stationary point only if it strictly lowers the NLL.
+    # curvature ridge (failing the saddle check, which returns [inf, inf]). Checking variances[0]
+    # captures every saddle failure without triggering on inbred/RIL samples (finite variances[0],
+    # inf variances[1] from absent heterozygotes), where nudging p1 > 0 invites spurious het/hom
+    # component collapse. Escape symmetrically (REF/ALT-swap equivariant) and keep the interior
+    # stationary point only if it strictly lowers the NLL.
     if prior is None and not np.isfinite(variances[0]):
         p1 = float(expit(sym[2]))
         p_hom = float(expit(-sym[2]))

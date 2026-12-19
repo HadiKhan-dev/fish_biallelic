@@ -744,6 +744,9 @@ def _agglomerate(part: _Partition):
             _agglomeration_entries(part, low[candidates], high[candidates], gain, screen)
 
     _agglomerate_loop(part, gain, _update_screened)
+    # Every remaining live latent pair was proven non-merging (full <= tol or full <= half) above;
+    # recording each family's post-agglomeration version lets _merge_one skip untouched latent pairs.
+    part._agglom_latent = {int(f): int(part.version[f]) for f in part.live()}
 
 
 def _agglomerate_classes(part: _Partition):
@@ -762,6 +765,7 @@ def _agglomerate_classes(part: _Partition):
         gain.put(low, high, part.class_pair_entries(low, high, merged=f))
 
     _agglomerate_loop(part, gain, _update_classed)
+    part._agglom_latent = {int(f): int(part.version[f]) for f in part.live()}
 
 
 def _ancestor_families(part: _Partition, seeds) -> set[int]:
@@ -1557,13 +1561,19 @@ def _merge_one(part: _Partition) -> int:
         int(f): set().union(*(part.ancestors(p) for p in named_of[int(f)])) if named_of[int(f)] else set()
         for f in live
     }
+    agglom = part._agglom_latent
     row_list: list[tuple[int, int]] = []
     parent_list: list[list[int]] = []
     for a in range(len(live)):
         f = int(live[a])
+        vf = int(part.version[f])
+        f_untouched = agglom.get(f) == vf
         for b in range(a + 1, len(live)):
             g = int(live[b])
             union = named_of[f] | named_of[g]
+            if not union and f_untouched and agglom.get(g) == int(part.version[g]):
+                # Both families are still at their post-agglomeration latent versions, already proven non-merging.
+                continue
             if (
                 len(union) > 2
                 or any(p in member_set[f] or p in member_set[g] for p in union)

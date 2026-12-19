@@ -654,14 +654,14 @@ class PhaseMemo:
         from .parameters import PHASE_RELEASE_BATCH
 
         path = Path(contig.path)
+        self.identity = expected.identity
         self.file = CheckpointFile(
-            path.with_name(path.name + ".phase.partial"),
+            path.with_name(f"{path.name}.phase.{self.identity[:16]}.partial"),
             kind="contig",
             name=contig.name,
             nthreads=contig.nthreads,
             clevel=FAST_CLEVEL,
         )
-        self.identity = expected.identity
         self.batch = PHASE_RELEASE_BATCH
         self.reused = 0
         self._skip_final_component = bool(skip_final_component)
@@ -708,4 +708,9 @@ class PhaseMemo:
         """Called by the stage only after final completion and successful full decoding."""
         from pathlib import Path
 
-        Path(self.file.path).unlink(missing_ok=True)
+        from ...store.container import forget_index
+
+        path = Path(self.file.path)
+        path.unlink(missing_ok=True)
+        path.with_name(path.name + ".lock").unlink(missing_ok=True)
+        forget_index(self.file.path)

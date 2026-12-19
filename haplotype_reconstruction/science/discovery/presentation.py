@@ -146,6 +146,8 @@ def block_presentation(
     *,
     sample_ids: tuple[str, ...] | None = None,
     supplied_exchange: bool = False,
+    intervals: np.ndarray | None = None,
+    cohort: np.ndarray | None = None,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
 ) -> BlockPresentation:
@@ -154,15 +156,20 @@ def block_presentation(
     ``likelihoods`` float64[N, L, 3] genotype likelihoods at face value (unobserved cells exactly 1/3), ``observed``
     bool[N, L]; ``sample_ids``: the samples' names (None: the rows are already in canonical order);
     ``supplied_exchange``: the coding of a site without any allele-specific evidence (the contig's
-    ``search_alleles_reversed``). ``reverse``, ``keep``: the convention reversal (canonical sample order and the
-    ``discovery.direction`` convention). Mutates nothing.
+    ``search_alleles_reversed``); ``intervals``: optional float64[L - 1] Morgans between adjacent sites; ``cohort``:
+    optional float64[N, L, 2] cohort homozygote shares (used to break site-direction ties on palindromic-GL blocks).
+    ``reverse``, ``keep``: the convention reversal (canonical sample order and the ``discovery.direction`` convention).
+    Mutates nothing.
     """
     likelihoods = np.asarray(likelihoods, dtype=np.float64)
     observed = np.asarray(observed, dtype=np.bool_)
+    cohort_arr = None if cohort is None else np.asarray(cohort, dtype=np.float64)
     n_sites = observed.shape[1]
     if sample_ids is not None:
         order = run_sample_order(sample_ids, reverse=reverse)
         likelihoods, observed = likelihoods[order], observed[order]
+        if cohort_arr is not None:
+            cohort_arr = cohort_arr[order]
     # [N, L] in canonical sample order; an unobserved cell leans to neither allele whatever its stored likelihoods.
     lean = np.ascontiguousarray(np.where(observed, allele_lean(likelihoods), 0.0))
     # Exactly rounded column sums: independent of the sample order and exactly negated by an exchange of the site.
@@ -186,7 +193,7 @@ def block_presentation(
     unoriented[balanced] = True
     exchanged[balanced] = bool(supplied_exchange)
     # Site direction: the cohort keys first (integers and exactly rounded sums, the same in every allele coding and
-    # sample order), then the samples' coded evidence in canonical order.
+    # sample order), then the samples' coded evidence in canonical order, then intervals and coded cohort shares.
     forward = list(zip(count.tolist(), np.abs(total).tolist(), strict=True))
     backward = forward[::-1]
     directed = backward != forward
@@ -197,6 +204,18 @@ def block_presentation(
         differing = np.flatnonzero((cells != mirror).ravel())
         directed = bool(len(differing))
         reversed_sites = directed and bool(mirror.ravel()[differing[0]] < cells.ravel()[differing[0]])
+    if not directed and intervals is not None:
+        iv = np.ascontiguousarray(intervals, dtype=np.float64)
+        iv_rev = np.ascontiguousarray(iv[::-1])
+        diff_iv = np.flatnonzero(iv != iv_rev)
+        directed = bool(len(diff_iv))
+        reversed_sites = directed and bool(iv_rev[diff_iv[0]] < iv[diff_iv[0]])
+    if not directed and cohort_arr is not None:
+        coh = _exchange(cohort_arr, exchanged)
+        coh_rev = np.ascontiguousarray(coh[:, ::-1])
+        diff_c = np.flatnonzero((coh != coh_rev).ravel())
+        directed = bool(len(diff_c))
+        reversed_sites = directed and bool(coh_rev.ravel()[diff_c[0]] < coh.ravel()[diff_c[0]])
     if directed and rev("discovery.direction", reverse=reverse, keep=keep):
         reversed_sites = not reversed_sites
     return BlockPresentation(exchanged=exchanged, unoriented=unoriented, reversed_sites=bool(reversed_sites))

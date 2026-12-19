@@ -558,9 +558,67 @@ def _read_emit_fwd(emissions, em_idx, read, read_log, pair_unordered, pair_swap,
             row_sum = 0.0
             for j in range(n_classes):
                 row_sum += dst_row[p, j]
-            if row_sum > 0.0 and lg > top:
+            if row_sum > 0.0 and math.isfinite(lg) and lg > top:
                 top = lg
     scale = _scale_read_rows(dst_row, logs, top, perm, n, n_classes, sym, False, True)
+    # P8-10: log-domain underflow fallback (mirrors _scalar_emit_scale) when product scaling underflows
+    # or approaches subnormal range.
+    if scale < 1e-250:
+        top_log = -np.inf
+        for z1 in range(n):
+            row_base = z1 * n
+            for z2 in range(z1 if sym else 0, n):
+                p = row_base + z2
+                lg = logs[p]
+                if not math.isfinite(lg):
+                    continue
+                u = pair_unordered[p]
+                src = init_row if is_bin0 else pre[p]
+                if sym:
+                    apply_bin_noswap_fwd(read, sample, u, bin_index, src, dst_row[p])
+                else:
+                    apply_bin(read, sample, u, bin_index, pair_swap[p], perm, src, dst_row[p], transfer_work, False)
+                for j in range(n_classes):
+                    v = dst_row[p, j]
+                    if v > 0.0:
+                        lp = math.log(v) + lg
+                        if lp > top_log:
+                            top_log = lp
+        if math.isfinite(top_log):
+            top = top_log
+            scale = 0.0
+            for z1 in range(n):
+                row_base = z1 * n
+                for z2 in range(z1 if sym else 0, n):
+                    p = row_base + z2
+                    lg = logs[p]
+                    if math.isfinite(lg):
+                        p_sum = 0.0
+                        for j in range(n_classes):
+                            v = dst_row[p, j]
+                            if v > 0.0:
+                                val = math.exp(math.log(v) + lg - top)
+                                dst_row[p, j] = val
+                                p_sum += val
+                            else:
+                                dst_row[p, j] = 0.0
+                        scale += (2.0 * p_sum) if (sym and z2 > z1) else p_sum
+                        if sym and z2 > z1:
+                            q = z2 * n + z1
+                            for j in range(n_classes):
+                                dst_row[q, perm[j]] = dst_row[p, j]
+                    else:
+                        for j in range(n_classes):
+                            dst_row[p, j] = 0.0
+                        if sym and z2 > z1:
+                            q = z2 * n + z1
+                            for j in range(n_classes):
+                                dst_row[q, perm[j]] = 0.0
+        else:
+            scale = 0.0
+            for p in range(n * n):
+                for j in range(n_classes):
+                    dst_row[p, j] = 0.0
     if scale > 0.0:
         inv_scale = 1.0 / scale
         if math.isfinite(inv_scale):

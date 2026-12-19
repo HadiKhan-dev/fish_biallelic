@@ -259,14 +259,14 @@ def test_act54_painting_cohort_gather_overlapping_sorted_slice():
         if len(cols) == 0:
             return np.asarray(shared_cohort.gather_laws(evidence, cols, samples), dtype=np.float64)
         res = None
-        for piece in pieces:
+        for i, piece in enumerate(pieces):
             idx = np.searchsorted(piece.sites, cols)
             found = idx < len(piece.sites)
             found[found] = piece.sites[idx[found]] == cols[found]
             if not np.any(found):
                 continue
             pred = shared_cohort._leave_one_out_rows(piece.own, piece.sums, samples, idx[found])
-            if np.all(found):
+            if i == len(pieces) - 1 and np.all(found):
                 return np.asarray(pred, dtype=np.float64)
             if res is None:
                 res = np.array(shared_cohort.gather_laws(evidence, cols, samples), dtype=np.float64, copy=True)
@@ -275,8 +275,8 @@ def test_act54_painting_cohort_gather_overlapping_sorted_slice():
 
     queries = [
         np.array([], dtype=np.int64),
-        np.array([2, 3, 5], dtype=np.int64),  # fully covered by piece 0 (early return before piece 3)
-        np.array([5, 2, 5, 3], dtype=np.int64),  # unsorted + duplicates, fully covered by piece 0
+        np.array([2, 3, 5], dtype=np.int64),  # covered by piece 0 and overridden by piece 3 (last-piece-wins, BH01-01)
+        np.array([5, 2, 5, 3], dtype=np.int64),  # unsorted + duplicates, overridden by piece 3
         np.array([30, 1, 5, 20, 6, 5, 39, 0], dtype=np.int64),  # unsorted + duplicates + uncovered + overlaps
         np.array([0, 5, 6, 7, 8, 12, 20, 25], dtype=np.int64),  # sorted with overlaps
         np.array([-10, -20, -35], dtype=np.int64),  # negative indices

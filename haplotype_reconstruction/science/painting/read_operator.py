@@ -9,6 +9,7 @@ from numba import prange
 
 from ...core.kernels import bounded_team, kernel, ro_view, sigs
 from ..shared.observation import misread_ordered, miss_class_ratios
+from ..shared.yield_loss import _BB_LGAMMA_INV_MIN, betabinom_log_pq
 from .hmm_core import apply_bin as apply_bin
 from .parameters import FOREIGN_BACKGROUND_PRIOR
 from .read_factor import (
@@ -62,10 +63,19 @@ def _beta_binomial_log_prefix(mean, inverse_concentration, maximum_depth):
 
 # Cap the per-thread Beta-Binomial prefix table to match science.shared.yield_loss.betabinom_log_pq (O(1) RAM).
 HET_GAMMA_TABLE_DEPTH = 2048
-_HET_GAMMA_INV_TOL = 1e-12
+# P8-01: keep scaled heterozygous read factors finite and well below float64 overflow in _untempered_ratios / _walk.
+_MAX_GAMMA_KAPPA = 1e290
+_MAX_SITE_FACTOR_HET = 1e190
+_GAMMA_G1_SWITCH = _MAX_SITE_FACTOR_HET / _MAX_GAMMA_KAPPA
 
 
-@kernel(overloads=sigs("f64[3], b[2], f64[1], f64, b[1], b[1], f64[2]"), cache=True, parallel=True, nogil=True)
+@kernel(
+    overloads=sigs(
+        "f64[3], b[2], f64[1], f64, b[1], b[1], f64[2]",
+        "i32[3], b[2], f64[1], f64, b[1], b[1], f64[2]",
+    ),
+    cache=True, parallel=True, nogil=True,
+)
 def _het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override, out):
     """Compute per-(sample, site) heterozygote anchoring factor gamma(s, t) = P_Bin(0.5) / P_BB(het_q[s], het_inv).
 
@@ -120,7 +130,7 @@ def _het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override, out
                         deepest = dp_i
         table_depth = deepest if deepest <= HET_GAMMA_TABLE_DEPTH else np.int64(HET_GAMMA_TABLE_DEPTH)
         pref = _beta_binomial_log_prefix(q, inv_c, table_depth)
-        use_lgamma = deepest > table_depth and inv_c > _HET_GAMMA_INV_TOL
+        use_lgamma = deepest > table_depth and inv_c >= _BB_LGAMMA_INV_MIN
         conc = 0.0
         a = 0.0
         b = 0.0
@@ -157,8 +167,8 @@ def _het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override, out
                     + (math.lgamma(float(ref_i) + b) - lg_b)
                     + (lg_c - math.lgamma(float(dp_i) + conc))
                 )
-            elif inv_c <= _HET_GAMMA_INV_TOL:
-                log_bb = float(alt_i) * log_q + float(ref_i) * log_1mq
+            elif inv_c < _BB_LGAMMA_INV_MIN:
+                log_bb = betabinom_log_pq(alt_i, ref_i, q, 1.0 - q, inv_c, 0.0, 0.0)
             elif ref_i == 0:
                 log_bb = log_q
             elif alt_i == 0:
@@ -180,7 +190,11 @@ def het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override=None,
     apply_arr = np.require(apply_gamma, dtype=np.bool_, requirements=("C", "W"))
     if samples == 0 or sites == 0 or not bool(np.any(apply_arr)):
         return np.ones((samples, sites), dtype=np.float64)
-    counts_arr = np.require(counts, dtype=np.float64, requirements=("C", "W"))
+    counts_arr = (
+        np.require(counts, dtype=np.int32, requirements=("C", "W"))
+        if isinstance(counts, np.ndarray) and counts.dtype == np.int32
+        else np.require(counts, dtype=np.float64, requirements=("C", "W"))
+    )
     q_arr = (
         np.full(samples, 0.5, dtype=np.float64)
         if het_q is None
@@ -237,13 +251,23 @@ def _site_factors(class_lik, law, seen, alt, gl, cohort, epsilon, codes, first, 
                 # A foreign read is unlabelled: its allele follows the cohort frequency (BACKGROUND, the last allele
                 # row), and the ratio is linear in the donor's ALT probability.
                 kappa[config, own] = alt[named, t] * ratio_alt + (1.0 - alt[named, t]) * ratio_ref
+        g0, g1, g2 = gl[s, t]
         if has_gamma:
             g = gamma_site[s, t]
-            if g != 1.0:
+            if g != 1.0 and g1 > 0.0:
+                max_k = 0.0
                 for c in range(width):
-                    kappa[1, c] *= g
-                    kappa[2, c] *= g
-        g0, g1, g2 = gl[s, t]
+                    if kappa[1, c] > max_k:
+                        max_k = kappa[1, c]
+                    if kappa[2, c] > max_k:
+                        max_k = kappa[2, c]
+                cap = (_MAX_SITE_FACTOR_HET / g1) if g1 > _GAMMA_G1_SWITCH else _MAX_GAMMA_KAPPA
+                g_eff = g
+                if max_k > 0.0 and ((max_k > 1.0 and g > cap / max_k) or (max_k <= 1.0 and max_k * g > cap)):
+                    g_eff = cap / max_k
+                for c in range(width):
+                    kappa[1, c] *= g_eff
+                    kappa[2, c] *= g_eff
         miss_class_ratios(kappa, g0, g1, g2, miss[t], homozygote_factor)
         background = cohort[s, t]
         fill = 0.5  # the site's uncalled named fill (code 2): one value per site (_make_tape)
@@ -1140,25 +1164,39 @@ def _build_site_tables_coherent(
             ref_f = counts[s, t, 0]
             alt_f = counts[s, t, 1]
             dp = ref_f + alt_f
-            gamma = gamma_site[s, t] if has_gamma else 1.0
+            g1 = gl[s, t, 1]
             for cfg in range(4):
                 mean = 0.0
                 for c in range(n_own):
                     mean += law_own[t, s, c] * class_lik[s, t, cfg, c]
-                g_mul = gamma if (cfg == 1 or cfg == 2) else 1.0
                 for c in range(n_own):
-                    base_k = class_lik[s, t, cfg, c] / mean if mean > 0.0 else 1.0
-                    kappa_own[s, t, cfg, c] = base_k * g_mul
+                    kappa_own[s, t, cfg, c] = class_lik[s, t, cfg, c] / mean if mean > 0.0 else 1.0
             ls = loss_site[s, t]
             for cfg in range(4):
                 exp_p = e if cfg == 0 else (1.0 - e if cfg == 3 else 0.5)
-                g_mul = gamma if (cfg == 1 or cfg == 2) else 1.0
-                r_ref[s, t, cfg] = (
-                    donor_ratio(np.int64(cfg), np.int64(0), alt_f, dp, e, ls, exp_p, allele_misread) * g_mul
-                )
-                r_alt[s, t, cfg] = (
-                    donor_ratio(np.int64(cfg), np.int64(1), alt_f, dp, e, ls, exp_p, allele_misread) * g_mul
-                )
+                r_ref[s, t, cfg] = donor_ratio(np.int64(cfg), np.int64(0), alt_f, dp, e, ls, exp_p, allele_misread)
+                r_alt[s, t, cfg] = donor_ratio(np.int64(cfg), np.int64(1), alt_f, dp, e, ls, exp_p, allele_misread)
+            if has_gamma:
+                gamma = gamma_site[s, t]
+                if gamma != 1.0 and g1 > 0.0:
+                    max_k = 0.0
+                    for cfg in range(1, 3):
+                        for c in range(n_own):
+                            if kappa_own[s, t, cfg, c] > max_k:
+                                max_k = kappa_own[s, t, cfg, c]
+                        if r_ref[s, t, cfg] > max_k:
+                            max_k = r_ref[s, t, cfg]
+                        if r_alt[s, t, cfg] > max_k:
+                            max_k = r_alt[s, t, cfg]
+                    cap = (_MAX_SITE_FACTOR_HET / g1) if g1 > _GAMMA_G1_SWITCH else _MAX_GAMMA_KAPPA
+                    g_eff = gamma
+                    if max_k > 0.0 and ((max_k > 1.0 and gamma > cap / max_k) or (max_k <= 1.0 and max_k * gamma > cap)):
+                        g_eff = cap / max_k
+                    for cfg in range(1, 3):
+                        for c in range(n_own):
+                            kappa_own[s, t, cfg, c] *= g_eff
+                        r_ref[s, t, cfg] *= g_eff
+                        r_alt[s, t, cfg] *= g_eff
             if miss[t] != 0.0:
                 for cfg in range(4):
                     for c in range(n_own):

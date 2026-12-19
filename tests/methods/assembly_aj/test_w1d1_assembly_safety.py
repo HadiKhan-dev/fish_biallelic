@@ -82,9 +82,11 @@ def test_b149_search_panel_does_not_crash_when_1ulp_posterior_flips_merge_count(
 
     orig_proposals = sel_search.proposals
 
-    def flipped_proposals(fit, b, ties=None, census_key=None, *, reverse, census_sink=None):
+    def flipped_proposals(fit, b, ties=None, census_key=None, *, reverse, census_sink=None, lazy_merges=False):
         emitted_merge = False
-        for item in orig_proposals(fit, b, ties, census_key, reverse=reverse, census_sink=census_sink):
+        for item in orig_proposals(
+            fit, b, ties, census_key, reverse=reverse, census_sink=census_sink, lazy_merges=lazy_merges
+        ):
             if item[0] == "merge":
                 if not emitted_merge:
                     emitted_merge = True

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import re
+import statistics
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
@@ -143,7 +144,7 @@ class _Ambiguity:
                     blocks_with_other_k=len(margins),
                     below_one=sum(1 for m in margins if m < 1.0),
                     minimum=margins[0] if margins else None,
-                    median=margins[len(margins) // 2] if margins else None,
+                    median=float(statistics.median(margins)) if margins else None,
                 ),
             ),
             assembly=dict(

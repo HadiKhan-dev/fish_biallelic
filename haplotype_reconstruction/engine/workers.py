@@ -749,8 +749,13 @@ _OWNER_CHANNEL: Any = None
 
 def _announce_shared(kind: str, names: tuple[str, ...]) -> None:
     """Tell the coordinator that this worker now owns ("shared+") or has released ("shared-") ``names``."""
-    if _OWNER_CHANNEL is not None and names:
-        _OWNER_CHANNEL.send((kind, names))
+    global _OWNER_CHANNEL
+    channel = _OWNER_CHANNEL
+    if channel is not None and names:
+        try:
+            channel.send((kind, names))
+        except (OSError, EOFError):
+            _OWNER_CHANNEL = None
 
 
 def _share_plan(value: Any, name: str, arrays: dict[str, np.ndarray]) -> Any:
@@ -877,7 +882,10 @@ def share_value(value: Any, key: str, *, copy_threads: int = 1) -> SharedValue:
     except BaseException:
         _SHARED_OWNED.pop(identity, None)
         for backing in handles:
-            backing.release()
+            try:
+                backing.release()
+            except Exception:
+                pass
         raise
     return SharedValue(identity[0], identity[1], plan, tuple(references))
 
@@ -897,14 +905,31 @@ def _track_shared_handle(handle: SharedMemory | mmap.mmap, array: np.ndarray) ->
         _SHARED_UNCLOSED[token] = (handle, ref)
 
 
+def _close_or_defer_shared(handle: Any) -> None:
+    """Close a shared-memory attachment, deferring it for retry if an exported buffer view still pins it."""
+    try:
+        handle.close()
+    except BufferError:
+        with _SHARED_CLOSE_LOCK:
+            _SHARED_READY_CLOSE.append(handle)
+
+
 def _drain_shared_closes() -> None:
     """Close every tracked mapping whose attached array has already been finalized."""
-    while True:
+    with _SHARED_CLOSE_LOCK:
+        if not _SHARED_READY_CLOSE:
+            return
+        pending = list(_SHARED_READY_CLOSE)
+        _SHARED_READY_CLOSE.clear()
+    retry = []
+    for handle in pending:
+        try:
+            handle.close()
+        except BufferError:
+            retry.append(handle)
+    if retry:
         with _SHARED_CLOSE_LOCK:
-            if not _SHARED_READY_CLOSE:
-                return
-            handle = _SHARED_READY_CLOSE.popleft()
-        handle.close()
+            _SHARED_READY_CLOSE.extendleft(reversed(retry))
 
 
 def _close_unreferenced(entries: list[tuple[Any, Any]]) -> list[tuple[Any, Any]]:
@@ -919,7 +944,7 @@ def _close_unreferenced(entries: list[tuple[Any, Any]]) -> list[tuple[Any, Any]]
         if alive() is not None:
             kept.append((handle, alive))
         else:
-            handle.close()
+            _close_or_defer_shared(handle)
     return kept
 
 
@@ -952,7 +977,7 @@ def call_shared(reference: SharedValue, function: Any, *args: Any, **kwargs: Any
         for handle, alive in _close_unreferenced(entries):
             arr = alive()
             if arr is None:
-                handle.close()
+                _close_or_defer_shared(handle)
             else:
                 _track_shared_handle(handle, arr)
 
@@ -1035,7 +1060,10 @@ def _release_all_shared() -> None:
     while _SHARED_OWNED:
         _, handles = _SHARED_OWNED.popitem()
         for backing in handles:
-            backing.release()
+            try:
+                backing.release()
+            except Exception:
+                pass
 
 
 atexit.register(_release_all_shared)
@@ -1247,9 +1275,11 @@ def _graph_worker(
                 pass
     finally:
         _LIVE_TRANSPORT_SEGMENTS.clear()
-        _release_all_shared()
         _OWNER_CHANNEL = None
-        connection.close()
+        try:
+            _release_all_shared()
+        finally:
+            connection.close()
 
 
 # Task transport, coordinator to graph worker. A task's large immutable arrays travel through shared memory: each
@@ -1939,9 +1969,11 @@ class _ArrayTransport:
             transposed = not array.flags.c_contiguous
             contiguous = array.T if transposed else array
             if entry is not None:
-                reference = _array_reference(entry[1][1], contiguous)
-                self._source_hold(key, entry[0], array, reference.name)
-                return _pid(reference, transposed)
+                if entry[1][1].name in self.segments:
+                    reference = _array_reference(entry[1][1], contiguous)
+                    self._source_hold(key, entry[0], array, reference.name)
+                    return _pid(reference, transposed)
+                self.sources.pop(key, None)
             source = _mapped_source(array, maps=maps)
             if source is None and not _fixed(array):
                 return None
@@ -1987,8 +2019,10 @@ class _ArrayTransport:
     def _source_hold(self, key: tuple, sources: dict, array: np.ndarray, name: str) -> None:
         if id(array) in sources:
             return
-        sources[id(array)] = weakref.ref(array, functools.partial(self._source_dropped, key, id(array)))
+        # Register the segment holder first so LIFO weakref teardown fires _source_dropped
+        # and clears self.sources[key] before _released unlinks the segment.
         self.hold(name, array)
+        sources[id(array)] = weakref.ref(array, functools.partial(self._source_dropped, key, id(array)))
 
     def _new_segment(self, size: int) -> SharedMemory:
         """A new segment, its name recorded before it exists: whatever interrupts its creation, close() unlinks it."""

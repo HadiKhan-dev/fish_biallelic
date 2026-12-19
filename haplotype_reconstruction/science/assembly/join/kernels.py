@@ -26,10 +26,6 @@ SIGNATURES = overload_table(
         "join.certify._gather_move": "f64[1], i64*5, b, i64[2], i64*3, f64[2]",
         "join.certify._gather_panel_block": "f64[1], i64*4, i64[2], i64, i64[1], i64[1], f64[2], f64[3]",
         "join.certify._meet": "f64[1], f64[1], i64",
-        "join.certify._region_block": (
-            "f64[2], i64, lit(-1), lit(True), f64[1], i64, f64[1], f64, f64[1]",
-            "f64[2], i64, i64, b, f64[1], i64, f64[1], f64, f64[1]",
-        ),
         "join.certify._region_retreat": "f64[2], i64, i64, b, f64[1], i64, f64[1]*3",
         "join.certify._retreat_cov_and_decoupled": (
             "f64[2], f64[3], i64, i64, f64[1], b, i64, f64[1]*3, b, f64[1], f64, i64, i64",
@@ -57,10 +53,6 @@ SIGNATURES = overload_table(
         "join.certify.structural_bounds": (
             "f64[1], i64[1]*3, i64[2], f64[1], i64, f64[2], i64[2], f64[2], b[3], b[3],"
             " i64[1], b[1], i64[2], i64[3], i64[3], i64"
-        ),
-        "join.emissions._binned_log_emissions": (
-            "f64[1], i64, f32[3]:?, i64, i8[2], i32[2], b[1], b[1], i64[1], i64",
-            "f64[1], i64, f32[3]:ro|f32[3]:A:ro, i64, i8[2]:ro, i32[2], b[1], b[1], i64[1], i64",
         ),
         "join.objective._advance": "f64[1], i64, f64[2], i64, f64",
         "join.objective._forward_rows": "f64[1], i64[1]*3, i64[2], i64[1]*2, f64[1], i64, f64[2]*3",
@@ -94,14 +86,10 @@ SIGNATURES = overload_table(
         ),
         "join.proposals.block_restart_scores": "f64[1], i64[1]*4, i64[2], f64[1], i64",
         "join.proposals.conditional_fields": "f64[3], i32[2], i64[1]:A|i64[1], i64, i64",
-        "join.proposals.fixed_paint_delta": "f64[3], i32[2]:A, i64[1]:A, i64[1]:A, i64",
+        "join.proposals.fixed_paint_delta": "f64[3], i32[2]:A|i32[2], i64[1]:A|i64[1], i64[1]:A|i64[1], i64",
         "join.proposals.prefix_scores": "f64[1], i64[1]*4, i64[2], i64[2], i64[1], i64[1], f64[1], i64",
         "join.splice._junction_scores": (
             "f64[1], f64[1], i64[1], i64[1], i64[2], i64[1], i64[1], b[1], f64[1], f64[1], f64[1]"
-        ),
-        "join.splice._score_splices_sample": (
-            "f64[1], i64[1]*4, i64[2], f64[1], i64, i64, i64[1]*2, i64[2], i64[1]*2,"
-            " b[1], f64[2], f64[1]*2, f64[2], f64[1]*2, f64, lit(False)|lit(True)|b, f64[2]"
         ),
         "join.splice.fill_splice_sample": (
             "i64, f64[1], i64[1]*4, i64[2], f64[1], i64, f64, i64[1]*2, i64[2], i64[1]*2,"

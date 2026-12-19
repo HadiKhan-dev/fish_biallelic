@@ -587,12 +587,13 @@ def _ref_random_variants(model: StructureModel, rng, first_bp: int, last_bp: int
             elif kind == DUPLICATION:
                 if start < target < end:
                     return
-                d_idx = bisect_right(del_starts, target) - 1
-                if d_idx >= 0 and target < del_ends[d_idx]:
+                anchor = end - 1 if target == end else target
+                d_idx = bisect_right(del_starts, anchor) - 1
+                if d_idx >= 0 and anchor < del_ends[d_idx]:
                     return
                 content_starts.insert(idx, start)
                 content_ends.insert(idx, end)
-                insort(dup_targets, target)
+                insort(dup_targets, anchor)
         kinds.append(kind)
         starts.append(start)
         ends.append(end)

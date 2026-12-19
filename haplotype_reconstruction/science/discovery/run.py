@@ -247,6 +247,8 @@ def discover_block(
         observed_kept,
         sample_ids=evidence.sample_ids,
         supplied_exchange=evidence.search_alleles_reversed,
+        intervals=intervals,
+        cohort=cohort_kept,
         reverse=reverse,
         keep=keep,
     )

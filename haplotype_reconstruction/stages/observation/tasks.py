@@ -445,7 +445,7 @@ def _pilots(store, manifest):
         return out
 
 
-def publish_observation(root):
+def publish_observation(root, *, team: int = 1):
     """The run's observation product (docs/methods/observation.md, ob01): the one-rate maximum likelihood over every
     known-state cell of the strict fits (the grid maximum refined between its neighbours, ADVICE2 14.1 item 12), at
     least 0.5 / cells (a numerical regulariser); the strict rate when the fits decode no cell. Published with it: the
@@ -476,7 +476,14 @@ def publish_observation(root):
             best = int(np.argmax(total))
             units = np.concatenate([np.asarray(p["units"]).reshape(-1, len(grid)) for p in pilots])
             unit_cells = sum(int(p["unit_cells"]) for p in pilots)
-            two = two_level_rate(units, unit_cells, grid, fallback=float(grid[best]))
+            use_threads = max(1, int(team))
+            if use_threads > 1:
+                from ...engine.cpu import thread_team
+
+                with thread_team(default=use_threads):
+                    two = two_level_rate(units, unit_cells, grid, fallback=float(grid[best]))
+            else:
+                two = two_level_rate(units, unit_cells, grid, fallback=float(grid[best]))
             payload.update(
                 outlier_rate_blocks=max(refined_maximum(grid, total, best), min(0.5 / cells, float(grid[-1]))),
                 estimated=True,
@@ -500,7 +507,7 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
     if product == "counts":
         return publish_counts(root, maps, team=team)
     if product == "observation":
-        return publish_observation(root)
+        return publish_observation(root, team=team)
     reader, store = task_inputs(root)
     manifest = reader.manifest
     with stamp_scope():
@@ -589,6 +596,14 @@ def task(key, context):
     if product == "counts":
         n_contigs = max(1, len(included_contigs(context.manifest))) if context.manifest else 1
         max_cores = min(max(1, int(context.cores)), n_contigs)
+    elif product == "observation":
+        if context.manifest and "parameters" in context.manifest:
+            _, obs_params = records.parameters(context.manifest)
+            grid_points = int(obs_params.grid_points)
+        else:
+            grid_points = 41
+        n_pairs = max(1, grid_points * (grid_points - 1) // 2)
+        max_cores = min(max(1, int(context.cores)), n_pairs)
     else:
         max_cores = 1
     return Task(

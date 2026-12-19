@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from ...science.painting.parameters import PaintingParameters
     from ...science.painting.read_decode import ReadEmissions
     from ...science.painting.read_inputs import ReadEmissionBuilder
+    from ...store.namespace import StoreLocation
     from ..configure import ResolvedConfiguration
 
 import threading
@@ -49,7 +50,7 @@ from ...science.selection.parameters import LANE_WIDTH
 from ...store.container import CheckpointFile
 from ...store.protocol import Derivation
 from ..context import StageRun, default_scratch
-from ..framework import RecordKey, ResourceRequest, Task, TaskKey, read_matching_header
+from ..framework import RecordKey, ResourceRequest, Task, TaskKey, claim_or_load, read_matching_header
 from ..inputs.products import required_product, task_inputs
 from .boundaries import chromosome_prior_counts
 
@@ -917,26 +918,34 @@ def publish_contig(
     # Keep skip_final_component=False for multi-component contigs because PhaseMemo.save drops (0, "component")
     # unconditionally; phase_contig skips only index == len(inputs) - 1 when _skip_last_component is set.
     setattr(memo, "_skip_last_component", True)
-    saved = records.load(file, expected)
-    if saved is not None:
+
+    def _load() -> PhasedSamples:
+        saved = records.load(file, expected)
+        if saved is None:
+            raise InvariantError("completed phase claim has no record")
         mark_complete(file, records.KEY, {records.KEY: expected.identity})
-        memo.remove()
+        if Path(memo.file.path).exists():
+            memo.remove()
         record_diagnostic(f"{evidence.contig}: family phase reused 0 intermediate units; final record resumed")
         return saved
-    product = execute_contig(
-        evidence, painting, refit, edges, genetic_map, parameters, identities, storage=storage, root=root, memo=memo,
-        read_builder=read_builder, corrected_rows=corrected_rows, read_model=read_model,
-        read_carry_bp=read_carry_bp, calibration_reference=calibration_reference, validated=True,
-    )
-    records.write(file, expected, product)
-    # Header + schema readability check without re-decoding full PhasedSamples arrays into RAM (B-225)
-    # before publishing completion.
-    if read_matching_header(file, records.KEY, expected.identity, schemas=records.PhasedSamplesAdapter.schema) is None:
-        raise InvariantError("completed phase record is not readable")
-    mark_complete(file, records.KEY, {records.KEY: expected.identity})
-    memo.remove()
-    record_diagnostic(f"{evidence.contig}: family phase reused {memo.reused} intermediate units")
-    return product
+
+    def _compute() -> PhasedSamples:
+        product = execute_contig(
+            evidence, painting, refit, edges, genetic_map, parameters, identities, storage=storage, root=root, memo=memo,
+            read_builder=read_builder, corrected_rows=corrected_rows, read_model=read_model,
+            read_carry_bp=read_carry_bp, calibration_reference=calibration_reference, validated=True,
+        )
+        records.write(file, expected, product)
+        # Header + schema readability check without re-decoding full PhasedSamples arrays into RAM (B-225)
+        # before publishing completion.
+        if read_matching_header(file, records.KEY, expected.identity, schemas=records.PhasedSamplesAdapter.schema) is None:
+            raise InvariantError("completed phase record is not readable")
+        mark_complete(file, records.KEY, {records.KEY: expected.identity})
+        memo.remove()
+        record_diagnostic(f"{evidence.contig}: family phase reused {memo.reused} intermediate units")
+        return product
+
+    return claim_or_load(file, records.KEY, expected.identity, load=_load, compute=_compute)
 
 
 def _phase_evidence(reader, contig):
@@ -981,7 +990,9 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
             records.bind(file, expected)
         if not file.has("complete/" + records.KEY):
             mark_complete(file, records.KEY, {records.KEY: expected.identity})
-        records.PhaseMemo(file, expected).remove()
+        memo = records.PhaseMemo(file, expected)
+        if Path(memo.file.path).exists():
+            memo.remove()
         record_diagnostic(f"{contig}: family phase reused 0 intermediate units; final record resumed")
         return expected.identity
     # Reuse the already-verified refit request and ParentEdges from expected_with_inputs; decode painting once (R-08).
@@ -1097,6 +1108,26 @@ def phase_working_set_bytes(file: CheckpointFile, context: StageRun) -> int:
     return max(64 << 20, read_batch + n_samples * (256 << 10) + active_threads * per_thread_bytes)
 
 
+def _probe_phase_working_set_bytes(
+    root: str | StoreLocation, contig: str, manifest: Mapping[str, Any] | None, cores: int
+) -> int:
+    """Re-estimate resident working-set bytes once upstream checkpoints are published."""
+    from types import SimpleNamespace
+
+    from ...store.store import CheckpointStore
+
+    store = CheckpointStore(root)
+    if manifest is None:
+        try:
+            manifest = store.manifest("run")
+        except Exception:
+            manifest = None
+    return phase_working_set_bytes(
+        store.contig(contig),
+        SimpleNamespace(manifest=manifest, cores=cores),  # type: ignore[arg-type]
+    )
+
+
 def task(key: TaskKey, context: StageRun) -> Task:
     """Declare the production complete-contig phase publisher."""
     from ...store.store import CheckpointStore
@@ -1112,6 +1143,11 @@ def task(key: TaskKey, context: StageRun) -> Task:
         resources=ResourceRequest(
             1,
             1 if existing else context.cores,
-            working_set_bytes=phase_working_set_bytes(file, context),
+            working_set_bytes=0 if existing else phase_working_set_bytes(file, context),
+        ),
+        working_set_probe=(
+            None
+            if existing
+            else partial(_probe_phase_working_set_bytes, context.root, key.scope, context.manifest, context.cores)
         ),
     )

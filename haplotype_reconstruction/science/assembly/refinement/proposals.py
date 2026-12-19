@@ -22,7 +22,7 @@ from haplotype_reconstruction.core.errors import InputError, InvariantError, Set
 from haplotype_reconstruction.core.kernels import THREAD_WORK_FLOOR, kernel, ro_view
 
 from . import seeded_search
-from .seeded_search import _ro_f64_list
+from .seeded_search import _RUNS_MAX_BINS, _ro_f64_list
 from .component_workspace import check_alphabet_bound
 from .costs import seeded_search_bytes
 from .emissions import pair_index
@@ -59,6 +59,9 @@ from .work_limit import WindowWorkState
 
 # Baseline memory of the child messages a programme stores per unit (scaled with K by _store_limit).
 STORE_BYTES = 128 * 1024**2
+# Maximum per-unit bin count that materialises O(N b^2) background segment tables (when 6 * b <= Q).
+# Coarse L2+ units with larger b use exact O(b Q) linear DP scans with 0 segment-table bytes.
+_SEG_TABLE_MAX_BINS = 16
 
 
 def _store_limit(samples: int, founders: int) -> int:
@@ -171,15 +174,18 @@ def _charge_window(work, phase, emissions, cols, domain):
     for u in range(w):
         b = max(b, emissions[u].shape[2])
         r = max(r, domain[u] if phase == 0 else domain[u + 1] - domain[u])
+    use_seg = 1 < b <= _SEG_TABLE_MAX_BINS and 6 * b <= q
+    b_quad = b * b if (b <= 1 or use_seg) else b * q
     if phase == 0:
-        _debit(work, phase, 128, n, w, q * (b + 1) ** 2 + k + r + 1)
+        st_cost = q * (b + 1) ** 2 if use_seg else q * (b + 1)
+        _debit(work, phase, 128, n, w, st_cost + k + r + 1)
         _debit(work, phase, 128, w * (k + r + 1) + q + 1)
     elif phase == 1:
-        _debit(work, phase, 128, n, w, q * (b + 1) + r * (b * k + b * b + 1) + q + b * b + k + r + 1)
+        _debit(work, phase, 128, n, w, q * (b + 1) + r * (b * k + b_quad + 1) + q + b_quad + k + r + 1)
     elif phase == 12:
         # Post-R-4 _canonical_restricted runs 1 _parent, 1 final _extend, at most 2 mid==lo _extend
         # calls (when max_probes >= 2 probes held first), and at most r + 1 _child calls per unit (ACT-07).
-        _debit(work, phase, 128, n, w, 4 * q * (b + 1) + (r + 1) * (b * k + b * b + 1))
+        _debit(work, phase, 128, n, w, 4 * q * (b + 1) + (r + 1) * (b * k + b_quad + 1))
         _debit(work, phase, 128, w, w, r + 1, r + 1)
     elif phase == 13:
         _debit(work, phase, 128, n, w * (q * (b + 1) + 1) + q + 1)
@@ -350,56 +356,41 @@ def _focal_layout(focal, first, second):
 @kernel(overloads=overloads_for(__name__, "_state_tables"), cache=True, nogil=True)
 def _state_tables_ro(emis, col, first, second):
     """Focal-independent sums of one unit for every state z (rows fixed by col), shared by every focal problem of a
-    window: P[s, z, k] = sum_{m <= k} e_m(z), T[s, z, k] = sum_{m >= k} e_m(z) (T[.., t] = 0) and, per (s, a, c)
-    with a <= c, the largest run sum sum_{m=a}^{c} e_m(z) over all states (best), the founders (bx, by) of the
-    first state attaining it and the largest over the states without founder bx (mx) and without founder by
-    (my).
+    window: P[s, z, k] = sum_{m <= k} e_m(z), T[s, z, k] = sum_{m >= k} e_m(z) (T[.., t] = 0).
 
-    O(N Q b^2) time.
+    When ``1 < bins <= _SEG_TABLE_MAX_BINS`` and ``6 * bins <= states``, also computes per-(s, a, c) segment maxima
+    ``(best, bx, by, mx, my)`` on the fly in O(1) scratch (zero ``runs`` allocation). Otherwise returns 0-sized
+    sentinels so downstream kernels run exact O(bins * Q) linear DP scans in O(N Q bins) total RAM and time.
     """
     samples = emis.shape[0]
     bins = emis.shape[2]
     states = len(first)
     P = np.empty((samples, states, bins))
     T = np.zeros((samples, states, bins + 1))
+    pidx = np.empty(states, np.int64)
+    for z in range(states):
+        pidx[z] = pair_index(col[first[z]], col[second[z]])
+    use_seg = 1 < bins <= _SEG_TABLE_MAX_BINS and 6 * bins <= states
+    if not use_seg:
+        for s in range(samples):
+            for z in range(states):
+                pz = pidx[z]
+                acc = 0.0
+                for k in range(bins):
+                    acc += emis[s, pz, k]
+                    P[s, z, k] = acc
+                acc = 0.0
+                for k in range(bins - 1, -1, -1):
+                    acc += emis[s, pz, k]
+                    T[s, z, k] = acc
+        empty_f = np.empty((0, 0, 0), np.float64)
+        empty_i = np.empty((0, 0, 0), np.int64)
+        return P, T, empty_f, empty_i, empty_i, empty_f, empty_f
     best = np.full((samples, bins, bins), -np.inf)
     bx = np.zeros((samples, bins, bins), np.int64)
     by = np.zeros((samples, bins, bins), np.int64)
     mx = np.full((samples, bins, bins), -np.inf)
     my = np.full((samples, bins, bins), -np.inf)
-    pidx = np.empty(states, np.int64)
-    for z in range(states):
-        pidx[z] = pair_index(col[first[z]], col[second[z]])
-    if bins == 1:
-        for s in range(samples):
-            bval = -np.inf
-            fx = 0
-            fy = 0
-            for z in range(states):
-                v = emis[s, pidx[z], 0]
-                P[s, z, 0] = v
-                T[s, z, 0] = v
-                if v > bval:
-                    bval = v
-                    fx = first[z]
-                    fy = second[z]
-            best[s, 0, 0] = bval
-            bx[s, 0, 0] = fx
-            by[s, 0, 0] = fy
-            mvx = -np.inf
-            mvy = -np.inf
-            for z in range(states):
-                v = P[s, z, 0]
-                fz0 = first[z]
-                fz1 = second[z]
-                if fz0 != fx and fz1 != fx and v > mvx:
-                    mvx = v
-                if fz0 != fy and fz1 != fy and v > mvy:
-                    mvy = v
-            mx[s, 0, 0] = mvx
-            my[s, 0, 0] = mvy
-        return P, T, best, bx, by, mx, my
-    runs = np.empty((states, bins, bins))
     for s in range(samples):
         for z in range(states):
             pz = pidx[z]
@@ -411,25 +402,30 @@ def _state_tables_ro(emis, col, first, second):
             for k in range(bins - 1, -1, -1):
                 acc += emis[s, pz, k]
                 T[s, z, k] = acc
+            fz0 = first[z]
+            fz1 = second[z]
             for a in range(bins):
                 run = 0.0
                 for c in range(a, bins):
                     run += emis[s, pz, c]
-                    runs[z, a, c] = run
                     if run > best[s, a, c]:
                         best[s, a, c] = run
-                        bx[s, a, c] = first[z]
-                        by[s, a, c] = second[z]
+                        bx[s, a, c] = fz0
+                        by[s, a, c] = fz1
         for z in range(states):
+            pz = pidx[z]
+            fz0 = first[z]
+            fz1 = second[z]
             for a in range(bins):
+                run = 0.0
                 for c in range(a, bins):
-                    v = runs[z, a, c]
+                    run += emis[s, pz, c]
                     x = bx[s, a, c]
                     y = by[s, a, c]
-                    if first[z] != x and second[z] != x and v > mx[s, a, c]:
-                        mx[s, a, c] = v
-                    if first[z] != y and second[z] != y and v > my[s, a, c]:
-                        my[s, a, c] = v
+                    if fz0 != x and fz1 != x and run > mx[s, a, c]:
+                        mx[s, a, c] = run
+                    if fz0 != y and fz1 != y and run > my[s, a, c]:
+                        my[s, a, c] = run
     return P, T, best, bx, by, mx, my
 
 
@@ -445,16 +441,15 @@ _state_tables.kernel_declaration = _state_tables_ro.kernel_declaration  # type: 
 def _unit_tables(P, T, best, bx, by, mx, my, focal, bg):
     """Background sums of one unit for focal founder f (from _state_tables): prefix[s, b, k] = sum_{m <= k} e_m,
     suffix[s, b, k] = sum_{m >= k} e_m (suffix[.., t] = 0) of background state bg[b], and seg[s, a, c] = max_b
-    sum_{m=a}^{c} e_m over the background (the states without f).
-
-    O(N Q b^2) time.
+    sum_{m=a}^{c} e_m over the background (empty sentinel when ``best`` is empty for linear-DP units).
     """
     samples = P.shape[0]
     bins = P.shape[2]
     nb = len(bg)
     prefix = np.empty((samples, nb, bins))
     suffix = np.empty((samples, nb, bins + 1))
-    seg = np.full((samples, bins, bins), -np.inf)
+    has_seg = best.shape[0] > 0
+    seg = np.full((samples, bins, bins), -np.inf) if has_seg else np.empty((0, 0, 0), np.float64)
     for s in range(samples):
         for b in range(nb):
             z = bg[b]
@@ -462,14 +457,15 @@ def _unit_tables(P, T, best, bx, by, mx, my, focal, bg):
                 prefix[s, b, k] = P[s, z, k]
             for k in range(bins + 1):
                 suffix[s, b, k] = T[s, z, k]
-        for a in range(bins):
-            for c in range(a, bins):
-                if focal == bx[s, a, c]:
-                    seg[s, a, c] = mx[s, a, c]
-                elif focal == by[s, a, c]:
-                    seg[s, a, c] = my[s, a, c]
-                else:
-                    seg[s, a, c] = best[s, a, c]
+        if has_seg:
+            for a in range(bins):
+                for c in range(a, bins):
+                    if focal == bx[s, a, c]:
+                        seg[s, a, c] = mx[s, a, c]
+                    elif focal == by[s, a, c]:
+                        seg[s, a, c] = my[s, a, c]
+                    else:
+                        seg[s, a, c] = best[s, a, c]
     return prefix, suffix, seg
 
 
@@ -479,11 +475,8 @@ def _window_box_ro(emissions, cols, cands, offsets, focal, first, second, penalt
 
     Each sample may choose f's row of every later unit freely (a relaxation); the backward bin recursion is
     emission-then-switch, matching the forward one. Shared background: per row only the K focal states and t
-    switch maxima m_k are carried; the background states take max over rows of the floors, which commutes with
-    the (monotone) float subtraction of the penalty, so one-bin units equal the all-state reference recursion
-    (tests) bitwise.
-
-    O(N W (Q (b+1)+R (b K+b^2))) time.
+    switch maxima m_k are carried when ``seg`` is populated; when ``seg`` is empty (linear-DP units), the exact
+    background state vector ``yb[nb]`` is stepped directly in O(b Q) time and O(Q) scratch RAM.
     """
     units = len(emissions)
     samples, states = end.shape
@@ -492,11 +485,18 @@ def _window_box_ro(emissions, cols, cands, offsets, focal, first, second, penalt
     upper = np.empty((units + 1, samples, states))
     upper[units] = end
     yf = np.empty(founders)
+    yb = np.empty(nb)
+    bg_pidx = np.empty(nb, np.int64)
     for u in range(units - 1, -1, -1):
         emis = emissions[u]
         bins = emis.shape[2]
         col = cols[u]
         prefix, suffix, seg = prefixes[u], suffixes[u], segs[u]
+        linear_bg = bins > 1 and seg.shape[0] == 0
+        if linear_bg:
+            for b in range(nb):
+                z = bg[b]
+                bg_pidx[b] = pair_index(col[first[z]], col[second[z]])
         best_m = np.empty(bins)
         mrow = np.empty(bins)
         ue = np.empty(bins)
@@ -510,15 +510,16 @@ def _window_box_ro(emissions, cols, cands, offsets, focal, first, second, penalt
         start = np.empty(founders)
         top = np.empty(founders)
         for s in range(samples):
-            # ue[k] = max over background of the no-floor chain U + e_k + ... + e_{t-1}.
-            for k in range(bins):
-                ue[k] = -np.inf
-            for b in range(nb):
-                ub = upper[u + 1, s, bg[b]]
+            if not linear_bg:
+                # ue[k] = max over background of the no-floor chain U + e_k + ... + e_{t-1}.
                 for k in range(bins):
-                    v = ub + suffix[s, b, k]
-                    if v > ue[k]:
-                        ue[k] = v
+                    ue[k] = -np.inf
+                for b in range(nb):
+                    ub = upper[u + 1, s, bg[b]]
+                    for k in range(bins):
+                        v = ub + suffix[s, b, k]
+                        if v > ue[k]:
+                            ue[k] = v
             for c in range(founders):
                 start[c] = upper[u + 1, s, fz[c]]
                 top[c] = -np.inf
@@ -547,21 +548,45 @@ def _window_box_ro(emissions, cols, cands, offsets, focal, first, second, penalt
                     continue
                 for c in range(founders):
                     yf[c] = start[c]
-                for k in range(bins - 1, -1, -1):
-                    m = ue[k]
-                    for l in range(k + 1, bins):
-                        v = mrow[l] - penalty + seg[s, k, l - 1]
-                        if v > m:
-                            m = v
-                    for c in range(founders):
-                        yf[c] += emis[s, gp[c], k]
-                        if yf[c] > m:
-                            m = yf[c]
-                    mrow[k] = m
-                    sw = m - penalty
-                    for c in range(founders):
-                        if sw > yf[c]:
-                            yf[c] = sw
+                if linear_bg:
+                    for b in range(nb):
+                        yb[b] = upper[u + 1, s, bg[b]]
+                    for k in range(bins - 1, -1, -1):
+                        m = -np.inf
+                        for b in range(nb):
+                            v = yb[b] + emis[s, bg_pidx[b], k]
+                            yb[b] = v
+                            if v > m:
+                                m = v
+                        for c in range(founders):
+                            v = yf[c] + emis[s, gp[c], k]
+                            yf[c] = v
+                            if v > m:
+                                m = v
+                        mrow[k] = m
+                        sw = m - penalty
+                        for b in range(nb):
+                            if sw > yb[b]:
+                                yb[b] = sw
+                        for c in range(founders):
+                            if sw > yf[c]:
+                                yf[c] = sw
+                else:
+                    for k in range(bins - 1, -1, -1):
+                        m = ue[k]
+                        for l in range(k + 1, bins):
+                            v = mrow[l] - penalty + seg[s, k, l - 1]
+                            if v > m:
+                                m = v
+                        for c in range(founders):
+                            yf[c] += emis[s, gp[c], k]
+                            if yf[c] > m:
+                                m = yf[c]
+                        mrow[k] = m
+                        sw = m - penalty
+                        for c in range(founders):
+                            if sw > yf[c]:
+                                yf[c] = sw
                 for c in range(founders):
                     if yf[c] > top[c]:
                         top[c] = yf[c]
@@ -798,6 +823,208 @@ def _parent_floor(parent_c, pmax, pb, tp, a0, seg, te, ubmax, ufz, penalty, amax
                 best = w
         fcs[s] = cs
         fsb[s] = cs + best
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _parent_floor_linear(
+    parent_n, parent_c, pmax, pb, tp, a0, bg, bg_pidx, emis, te, ubmax, ufz, penalty,
+    amax, fmb, fs, fm, flo, fd, fcs, fsb,
+):
+    """Exact linear-in-bins equivalent of ``_parent_floor`` using O(N b Q) scan and O(Q) scratch (zero ``seg``)."""
+    samples, founders = a0.shape
+    bins = pb.shape[1]
+    nb = len(bg)
+    bg_v = np.empty(nb)
+    for s in range(samples):
+        a = a0[s, 0]
+        for c in range(1, founders):
+            if a0[s, c] > a:
+                a = a0[s, c]
+        amax[s] = a
+        sw0 = pmax[s] - penalty
+        fs[s, 0] = sw0
+        fmb[s, 0] = pmax[s]
+        if bins == 1:
+            m = pb[s, 0]
+        else:
+            for b in range(nb):
+                v = parent_n[s, bg[b]]
+                if sw0 > v:
+                    v = sw0
+                bg_v[b] = v + emis[s, bg_pidx[b], 0]
+            for k in range(1, bins):
+                m = -np.inf
+                for b in range(nb):
+                    if bg_v[b] > m:
+                        m = bg_v[b]
+                fmb[s, k] = m
+                sw = m - penalty
+                fs[s, k] = sw
+                for b in range(nb):
+                    v = bg_v[b]
+                    if sw > v:
+                        v = sw
+                    bg_v[b] = v + emis[s, bg_pidx[b], k]
+            m = -np.inf
+            for b in range(nb):
+                if bg_v[b] > m:
+                    m = bg_v[b]
+        fm[s] = m
+        lo = m - penalty
+        flo[s] = lo
+        cs = parent_c[s] + m
+        best = tp[s] - m
+        v = lo - m + ubmax[s]
+        if v > best:
+            best = v
+        for l in range(1, bins):
+            v = fs[s, l] - m + te[s, l]
+            if v > best:
+                best = v
+        d = lo - m
+        fd[s] = d
+        for c in range(founders):
+            w = d + ufz[s, c]
+            if w > best:
+                best = w
+        fcs[s] = cs
+        fsb[s] = cs + best
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _child_range_linear(
+    parent_n,
+    parent_c,
+    pmax,
+    pb,
+    tp,
+    a0,
+    bg,
+    bg_pidx,
+    te,
+    ubmax,
+    ufz,
+    emis,
+    ra,
+    rb,
+    penalty,
+    out_m,
+    out_f,
+    out_s,
+    amax,
+    emax,
+    fmb,
+    fs,
+    fm,
+    flo,
+    fd,
+    fcs,
+    fsb,
+    s_lo,
+    s_hi,
+):
+    """Exact linear-in-bins equivalent of ``_child_range`` stepping background states in O(N b Q) (zero ``seg``)."""
+    founders = a0.shape[1]
+    bins = emis.shape[2]
+    nb = len(bg)
+    pidx = np.empty(founders, np.int64)
+    for c in range(founders):
+        pidx[c] = pair_index(ra[c], rb[c])
+    xf = np.empty(founders)
+    bg_v = np.empty(nb)
+    total = 0.0
+    bound = 0.0
+    floor = len(amax) > 0
+    for s in range(s_lo, s_hi):
+        sw0 = pmax[s] - penalty
+        out_s[s, 0] = sw0
+        if floor:
+            x = amax[s] + emax[s, 0]
+            below = True
+            for k in range(1, bins):
+                if x > fmb[s, k]:
+                    below = False
+                    break
+                y = fs[s, k]
+                if x > y:
+                    y = x
+                x = y + emax[s, k]
+            if below and x <= flo[s]:
+                d = fd[s]
+                out_m[s] = fm[s]
+                for k in range(1, bins):
+                    out_s[s, k] = fs[s, k]
+                for c in range(founders):
+                    out_f[s, c] = d
+                total += fcs[s]
+                bound += fsb[s]
+                continue
+        if bins == 1:
+            m = pb[s, 0]
+            for c in range(founders):
+                x = a0[s, c] + emis[s, pidx[c], 0]
+                xf[c] = x
+                if x > m:
+                    m = x
+        else:
+            for b in range(nb):
+                v = parent_n[s, bg[b]]
+                if sw0 > v:
+                    v = sw0
+                bg_v[b] = v + emis[s, bg_pidx[b], 0]
+            for c in range(founders):
+                xf[c] = a0[s, c] + emis[s, pidx[c], 0]
+            for k in range(1, bins):
+                m = -np.inf
+                for b in range(nb):
+                    if bg_v[b] > m:
+                        m = bg_v[b]
+                for c in range(founders):
+                    if xf[c] > m:
+                        m = xf[c]
+                sw = m - penalty
+                out_s[s, k] = sw
+                for b in range(nb):
+                    v = bg_v[b]
+                    if sw > v:
+                        v = sw
+                    bg_v[b] = v + emis[s, bg_pidx[b], k]
+                for c in range(founders):
+                    v = xf[c]
+                    if sw > v:
+                        v = sw
+                    xf[c] = v + emis[s, pidx[c], k]
+            m = -np.inf
+            for b in range(nb):
+                if bg_v[b] > m:
+                    m = bg_v[b]
+            for c in range(founders):
+                if xf[c] > m:
+                    m = xf[c]
+        out_m[s] = m
+        lo = m - penalty
+        cs = parent_c[s] + m
+        total += cs
+        best = tp[s] - m
+        v = lo - m + ubmax[s]
+        if v > best:
+            best = v
+        for l in range(1, bins):
+            v = out_s[s, l] - m + te[s, l]
+            if v > best:
+                best = v
+        for c in range(founders):
+            v = xf[c]
+            if lo > v:
+                v = lo
+            v = v - m
+            out_f[s, c] = v
+            w = v + ufz[s, c]
+            if w > best:
+                best = w
+        term = cs + best
+        bound += term
+    return total, bound
 
 
 @kernel(overloads=(), cache=True, nogil=True)
@@ -1073,7 +1300,9 @@ def _same_parent_bounds(
             lb = -np.inf
             if need_lb:
                 floor0 = pmax[s] - penalty
-                for q in range(bins):
+                q_step = 1 if bins <= _SEG_TABLE_MAX_BINS else (bins + _SEG_TABLE_MAX_BINS - 1) // _SEG_TABLE_MAX_BINS
+                q = 0
+                while q < bins:
                     b = arg[s] if q == 0 else probes[s, q]
                     v0 = parent_n[s, bg[b]]
                     if floor0 > v0:
@@ -1084,6 +1313,10 @@ def _same_parent_bounds(
                     )
                     if v > lb:
                         lb = v
+                    if q_step > 1 and q < bins - 1 and q + q_step >= bins:
+                        q = bins - 1
+                    else:
+                        q += q_step
         upper_sum += max(fd, ub)
         lower_sum += max(0.0, max(fd, lb))
         if lower_sum > stop_above:
@@ -1257,6 +1490,7 @@ def _push_dom_stream(
     prefix,
     suffix,
     seg,
+    bg_pidx,
     te,
     ubmax,
     ufz,
@@ -1291,7 +1525,9 @@ def _push_dom_stream(
     """
     pj = par[kept_i[j]]
     tj = kept_t[j]
-    child_cost = bins * founders + bins * bins + 1
+    linear_bg = bins > 1 and seg.shape[0] == 0
+    child_cost = bins * (founders + nb) + 1 if linear_bg else bins * founders + bins * bins + 1
+    sp_cost = founders + (bins * bins if bins <= _SEG_TABLE_MAX_BINS else bins * _SEG_TABLE_MAX_BINS) + 1
     finite_pen = penalty < np.inf
     nj_arr = kept_n[j]
     single_tile = s_tile >= samples
@@ -1310,17 +1546,24 @@ def _push_dom_stream(
             if ti2 - tj > dom_tol + safety_f:
                 continue
             if is_same:
-                _debit(work, 7, 128, samples, founders + bins * bins + 1)
+                _debit(work, 7, 128, samples, sp_cost)
                 if store:
                     m2, f2, s2 = c_m[i2], c_f[i2], c_s[i2]
                 else:
                     _debit(work, 7, 128, samples, child_cost)
                     g2 = i2 % rows
-                    _child(
-                        front_c[p], p_max[p], p_pb[p], p_tp[p], p_a0[p], seg, te, ubmax, ufz, emis, ra[g2], rb[g2],
-                        penalty, scratch_m, scratch_f, scratch_s, p_amax[p], emax[g2], p_fmb[p], p_fs[p], p_fm[p],
-                        p_flo[p], p_fd[p], p_fcs[p], p_fsb[p],
-                    )
+                    if linear_bg:
+                        _child_range_linear(
+                            front_n[p], front_c[p], p_max[p], p_pb[p], p_tp[p], p_a0[p], bg, bg_pidx, te, ubmax, ufz,
+                            emis, ra[g2], rb[g2], penalty, scratch_m, scratch_f, scratch_s, p_amax[p], emax[g2],
+                            p_fmb[p], p_fs[p], p_fm[p], p_flo[p], p_fd[p], p_fcs[p], p_fsb[p], np.int64(0), np.int64(samples),
+                        )
+                    else:
+                        _child(
+                            front_c[p], p_max[p], p_pb[p], p_tp[p], p_a0[p], seg, te, ubmax, ufz, emis, ra[g2], rb[g2],
+                            penalty, scratch_m, scratch_f, scratch_s, p_amax[p], emax[g2], p_fmb[p], p_fs[p], p_fm[p],
+                            p_flo[p], p_fd[p], p_fcs[p], p_fsb[p],
+                        )
                     m2, f2, s2 = scratch_m, scratch_f, scratch_s
                 safety_s = _safety(ti2, kept_lt[j], 0.0)
                 up, low = _same_parent_bounds(
@@ -1392,11 +1635,18 @@ def _push_dom_stream(
                 else:
                     _debit(work, 7, 128, s_hi - s_lo, child_cost)
                     g2 = i2 % rows
-                    _child_range(
-                        front_c[p], p_max[p], p_pb[p], p_tp[p], p_a0[p], seg, te, ubmax, ufz, emis, ra[g2], rb[g2],
-                        penalty, scratch_m, scratch_f, scratch_s, p_amax[p], emax[g2], p_fmb[p], p_fs[p], p_fm[p],
-                        p_flo[p], p_fd[p], p_fcs[p], p_fsb[p], np.int64(s_lo), np.int64(s_hi),
-                    )
+                    if linear_bg:
+                        _child_range_linear(
+                            front_n[p], front_c[p], p_max[p], p_pb[p], p_tp[p], p_a0[p], bg, bg_pidx, te, ubmax, ufz,
+                            emis, ra[g2], rb[g2], penalty, scratch_m, scratch_f, scratch_s, p_amax[p], emax[g2],
+                            p_fmb[p], p_fs[p], p_fm[p], p_flo[p], p_fd[p], p_fcs[p], p_fsb[p], np.int64(s_lo), np.int64(s_hi),
+                        )
+                    else:
+                        _child_range(
+                            front_c[p], p_max[p], p_pb[p], p_tp[p], p_a0[p], seg, te, ubmax, ufz, emis, ra[g2], rb[g2],
+                            penalty, scratch_m, scratch_f, scratch_s, p_amax[p], emax[g2], p_fmb[p], p_fs[p], p_fm[p],
+                            p_flo[p], p_fd[p], p_fcs[p], p_fsb[p], np.int64(s_lo), np.int64(s_hi),
+                        )
                     m2, f2, s2 = scratch_m, scratch_f, scratch_s
                 safety_f = _safety(totals[i2], tj, 0.0)
                 rejected, d = _dom_scan_slice(
@@ -1620,13 +1870,21 @@ def _window_dp_core_ro(
         begin, stop = offsets[u], offsets[u + 1]
         rows = stop - begin
         # Gate complete child family before allocating or evaluating it.
+        prefix, suffix, seg = prefixes[u], suffixes[u], segs[u]
+        linear_bg = bins > 1 and seg.shape[0] == 0
+        unit_child_cost = bins * (founders + nb) + 1 if linear_bg else bins * founders + bins * bins + 1
+        sp_bound_cost = founders + (bins * bins if bins <= _SEG_TABLE_MAX_BINS else bins * _SEG_TABLE_MAX_BINS) + 1
         _debit(work, 4, 128, samples, states, bins + 1, parents + 1)
-        _debit(work, 4, 128, samples, bins * founders + bins * bins + 1, parents + rows + 1)
-        _debit(work, 4, 128, samples, bins * founders + bins * bins + 1, parents, rows)
+        _debit(work, 4, 128, samples, unit_child_cost, parents + rows + 1)
+        _debit(work, 4, 128, samples, unit_child_cost, parents, rows)
         _debit(work, 4, 128, parents, rows)
         children = parents * rows
         unext = upper[u + 1]
-        prefix, suffix, seg = prefixes[u], suffixes[u], segs[u]
+        bg_pidx = np.empty(nb if linear_bg else 0, np.int64)
+        if linear_bg:
+            for b in range(nb):
+                z = bg[b]
+                bg_pidx[b] = pair_index(col[first[z]], col[second[z]])
         # Unit tables of the bound and of the multi-bin dominance probes.
         te, ubmax, probes = _unit_bounds(unext, bg, suffix, bins, np.bool_(True))
         ufz = _focal_values(unext, fz)
@@ -1674,26 +1932,51 @@ def _window_dp_core_ro(
         p_fcs = np.empty((parents, samples))
         p_fsb = np.empty((parents, samples))
         for p in range(parents):
-            _parent_floor(
-                front_c[p],
-                p_max[p],
-                p_pb[p],
-                p_tp[p],
-                p_a0[p],
-                seg,
-                te,
-                ubmax,
-                ufz,
-                penalty,
-                p_amax[p],
-                p_fmb[p],
-                p_fs[p],
-                p_fm[p],
-                p_flo[p],
-                p_fd[p],
-                p_fcs[p],
-                p_fsb[p],
-            )
+            if linear_bg:
+                _parent_floor_linear(
+                    front_n[p],
+                    front_c[p],
+                    p_max[p],
+                    p_pb[p],
+                    p_tp[p],
+                    p_a0[p],
+                    bg,
+                    bg_pidx,
+                    emis,
+                    te,
+                    ubmax,
+                    ufz,
+                    penalty,
+                    p_amax[p],
+                    p_fmb[p],
+                    p_fs[p],
+                    p_fm[p],
+                    p_flo[p],
+                    p_fd[p],
+                    p_fcs[p],
+                    p_fsb[p],
+                )
+            else:
+                _parent_floor(
+                    front_c[p],
+                    p_max[p],
+                    p_pb[p],
+                    p_tp[p],
+                    p_a0[p],
+                    seg,
+                    te,
+                    ubmax,
+                    ufz,
+                    penalty,
+                    p_amax[p],
+                    p_fmb[p],
+                    p_fs[p],
+                    p_fm[p],
+                    p_flo[p],
+                    p_fd[p],
+                    p_fcs[p],
+                    p_fsb[p],
+                )
         par = np.empty(children, np.int64)
         cho = np.empty(children, np.int64)
         totals = np.empty(children)
@@ -1718,33 +2001,66 @@ def _window_dp_core_ro(
             cho[i] = r
             inc[i] = 1 if r == incumbent[u] else 0
             slot = i if store else 0
-            totals[i], bounds[i] = _child(
-                front_c[p],
-                p_max[p],
-                p_pb[p],
-                p_tp[p],
-                p_a0[p],
-                seg,
-                te,
-                ubmax,
-                ufz,
-                emis,
-                ra[g],
-                rb[g],
-                penalty,
-                c_m[slot],
-                c_f[slot],
-                c_s[slot],
-                p_amax[p],
-                emax[g],
-                p_fmb[p],
-                p_fs[p],
-                p_fm[p],
-                p_flo[p],
-                p_fd[p],
-                p_fcs[p],
-                p_fsb[p],
-            )
+            if linear_bg:
+                totals[i], bounds[i] = _child_range_linear(
+                    front_n[p],
+                    front_c[p],
+                    p_max[p],
+                    p_pb[p],
+                    p_tp[p],
+                    p_a0[p],
+                    bg,
+                    bg_pidx,
+                    te,
+                    ubmax,
+                    ufz,
+                    emis,
+                    ra[g],
+                    rb[g],
+                    penalty,
+                    c_m[slot],
+                    c_f[slot],
+                    c_s[slot],
+                    p_amax[p],
+                    emax[g],
+                    p_fmb[p],
+                    p_fs[p],
+                    p_fm[p],
+                    p_flo[p],
+                    p_fd[p],
+                    p_fcs[p],
+                    p_fsb[p],
+                    np.int64(0),
+                    np.int64(samples),
+                )
+            else:
+                totals[i], bounds[i] = _child(
+                    front_c[p],
+                    p_max[p],
+                    p_pb[p],
+                    p_tp[p],
+                    p_a0[p],
+                    seg,
+                    te,
+                    ubmax,
+                    ufz,
+                    emis,
+                    ra[g],
+                    rb[g],
+                    penalty,
+                    c_m[slot],
+                    c_f[slot],
+                    c_s[slot],
+                    p_amax[p],
+                    emax[g],
+                    p_fmb[p],
+                    p_fs[p],
+                    p_fm[p],
+                    p_flo[p],
+                    p_fd[p],
+                    p_fcs[p],
+                    p_fsb[p],
+                )
         alive = 0
         for i in range(children):
             if bounds[i] >= lower - margin:
@@ -1782,7 +2098,6 @@ def _window_dp_core_ro(
         if len(scratch_s_buf) < need_ss:
             scratch_s_buf = np.empty(need_ss)
         scratch_s = scratch_s_buf[:need_ss].reshape((samples, bins))
-        child_cost = bins * founders + bins * bins + 1
         c_bins = bins - 1 if bins > 1 else 0
         # Always use factored (A, B, C) dominance (cached when within dom_bytes, else streamed),
         # never reverting to O(N Q b) unfactored scans when backstop > HYBRID_FRONTIER (ACT-55).
@@ -1853,7 +2168,7 @@ def _window_dp_core_ro(
                     rem_head[p] += 1
                 if alive_dom[i]:
                     continue
-            _debit(work, 6, 128, samples, child_cost)
+            _debit(work, 6, 128, samples, unit_child_cost)
             if store:
                 cur_m = c_m[i]
                 cur_f = c_f[i]
@@ -1863,33 +2178,66 @@ def _window_dp_core_ro(
                 cur_f = scratch_f
                 cur_s = scratch_s
                 g = i % rows
-                _child(
-                    front_c[p],
-                    p_max[p],
-                    p_pb[p],
-                    p_tp[p],
-                    p_a0[p],
-                    seg,
-                    te,
-                    ubmax,
-                    ufz,
-                    emis,
-                    ra[g],
-                    rb[g],
-                    penalty,
-                    cur_m,
-                    cur_f,
-                    cur_s,
-                    p_amax[p],
-                    emax[g],
-                    p_fmb[p],
-                    p_fs[p],
-                    p_fm[p],
-                    p_flo[p],
-                    p_fd[p],
-                    p_fcs[p],
-                    p_fsb[p],
-                )
+                if linear_bg:
+                    _child_range_linear(
+                        front_n[p],
+                        front_c[p],
+                        p_max[p],
+                        p_pb[p],
+                        p_tp[p],
+                        p_a0[p],
+                        bg,
+                        bg_pidx,
+                        te,
+                        ubmax,
+                        ufz,
+                        emis,
+                        ra[g],
+                        rb[g],
+                        penalty,
+                        cur_m,
+                        cur_f,
+                        cur_s,
+                        p_amax[p],
+                        emax[g],
+                        p_fmb[p],
+                        p_fs[p],
+                        p_fm[p],
+                        p_flo[p],
+                        p_fd[p],
+                        p_fcs[p],
+                        p_fsb[p],
+                        np.int64(0),
+                        np.int64(samples),
+                    )
+                else:
+                    _child(
+                        front_c[p],
+                        p_max[p],
+                        p_pb[p],
+                        p_tp[p],
+                        p_a0[p],
+                        seg,
+                        te,
+                        ubmax,
+                        ufz,
+                        emis,
+                        ra[g],
+                        rb[g],
+                        penalty,
+                        cur_m,
+                        cur_f,
+                        cur_s,
+                        p_amax[p],
+                        emax[g],
+                        p_fmb[p],
+                        p_fs[p],
+                        p_fm[p],
+                        p_flo[p],
+                        p_fd[p],
+                        p_fcs[p],
+                        p_fsb[p],
+                    )
             dominated = False
             dom_j = -1
             dom_d = 0.0
@@ -1930,7 +2278,7 @@ def _window_dp_core_ro(
                     if (par[kept_i[j]] == p) != check_same:
                         continue
                     if check_same:
-                        _debit(work, 7, 128, samples, founders + bins * bins + 1)
+                        _debit(work, 7, 128, samples, sp_bound_cost)
                         safety = _safety(totals[i], kept_lt[j], 0.0)
                         up, low = _same_parent_bounds(
                             cur_m, cur_f, cur_s, totals[i], kept_m[j], kept_f[j], kept_s[j], kept_lt[j],
@@ -2045,7 +2393,7 @@ def _window_dp_core_ro(
                     np.int64(count), np.int64(parents), rows, samples, founders, bins, nb, one_bin, penalty, dom_tol, cache_bg, store,
                     np.int64(s_tile), order, par, totals, kept_i, kept_n, kept_t, kept_lt, kept_m, kept_f, kept_s,
                     front_n, front_c, p_max, p_hi, p_lo, p_arg, p_pb, p_tp, p_a0, p_amax, p_fmb, p_fs, p_fm, p_flo,
-                    p_fd, p_fcs, p_fsb, p_bg, bg, fz, prefix, suffix, seg, te, ubmax, ufz, probes, emis, ra, rb, emax,
+                    p_fd, p_fcs, p_fsb, p_bg, bg, fz, prefix, suffix, seg, bg_pidx, te, ubmax, ufz, probes, emis, ra, rb, emax,
                     c_m, c_f, c_s, scratch_m, scratch_f, scratch_s, rem_head, rem_off, rem_pos, alive_dom, cand_act,
                     cand_d, par_need, st_dom_a, st_dom_b, st_dom_c, work,
                 )
@@ -2058,7 +2406,7 @@ def _window_dp_core_ro(
             for y in range(x + 1, count):
                 verdict = -1
                 if par[kept_i[y]] == px:
-                    _debit(work, 8, 128, samples, founders + bins * bins + 1)
+                    _debit(work, 8, 128, samples, sp_bound_cost)
                     safety = _safety(kept_lt[x], kept_lt[y], 0.0)
                     up, low = _same_parent_bounds(
                         kept_m[x],
@@ -2480,6 +2828,12 @@ def _canonical_restricted_ro(
         bins = emis.shape[2]
         unext = upper[u + 1]
         prefix, suffix, seg = prefixes[u], suffixes[u], segs[u]
+        linear_bg = bins > 1 and seg.shape[0] == 0
+        bg_pidx = np.empty(len(bg) if linear_bg else 0, np.int64)
+        if linear_bg:
+            for bi in range(len(bg)):
+                zb = bg[bi]
+                bg_pidx[bi] = pair_index(cols[u, first[zb]], cols[u, second[zb]])
         lazy_s = np.empty((samples, bins))
         te, ubmax, _ = _unit_bounds(unext, bg, suffix, bins, np.bool_(False))
         pm, pbv, tpv, a0 = (
@@ -2502,33 +2856,66 @@ def _canonical_restricted_ro(
             if r == best[u]:
                 break
             _row_pairs(r, cols[u], focal, first, second, fz, row_a, row_b)
-            _, bound = _child(
-                prefix_c,
-                pm,
-                pbv,
-                tpv,
-                a0,
-                seg,
-                te,
-                ubmax,
-                ufz,
-                emis,
-                row_a,
-                row_b,
-                penalty,
-                lazy_m,
-                lazy_f,
-                lazy_s,
-                no_floor,
-                no_floor2,
-                no_floor2,
-                no_floor2,
-                no_floor,
-                no_floor,
-                no_floor,
-                no_floor,
-                no_floor,
-            )
+            if linear_bg:
+                _, bound = _child_range_linear(
+                    prefix_n,
+                    prefix_c,
+                    pm,
+                    pbv,
+                    tpv,
+                    a0,
+                    bg,
+                    bg_pidx,
+                    te,
+                    ubmax,
+                    ufz,
+                    emis,
+                    row_a,
+                    row_b,
+                    penalty,
+                    lazy_m,
+                    lazy_f,
+                    lazy_s,
+                    no_floor,
+                    no_floor2,
+                    no_floor2,
+                    no_floor2,
+                    no_floor,
+                    no_floor,
+                    no_floor,
+                    no_floor,
+                    no_floor,
+                    np.int64(0),
+                    np.int64(samples),
+                )
+            else:
+                _, bound = _child(
+                    prefix_c,
+                    pm,
+                    pbv,
+                    tpv,
+                    a0,
+                    seg,
+                    te,
+                    ubmax,
+                    ufz,
+                    emis,
+                    row_a,
+                    row_b,
+                    penalty,
+                    lazy_m,
+                    lazy_f,
+                    lazy_s,
+                    no_floor,
+                    no_floor2,
+                    no_floor2,
+                    no_floor2,
+                    no_floor,
+                    no_floor,
+                    no_floor,
+                    no_floor,
+                    no_floor,
+                )
             if bound < skip_below:
                 continue
             tests[n_tests] = r
@@ -2741,12 +3128,15 @@ def _seeded_fallback(
         seed_pow *= 2
     seed_cap = seeds if seeds < SEED_DEBIT_CAP else SEED_DEBIT_CAP
     starts = 1 + SEED_STARTS + INTERVAL_SEED_STARTS
+    linear_ss = total_bins > _RUNS_MAX_BINS
+    bin_term = states if linear_ss else (len(fz) + total_bins + 1)
     _debit(work, 15, 128, samples, total_bins + units + 1, states + max_rows * len(fz) + 1)
-    _debit(work, 15, 128, samples, total_bins, total_bins, states + 1)
-    _debit(work, 15, 128, samples, max_rows, total_bins, len(fz) + total_bins + 1)
+    if not linear_ss:
+        _debit(work, 15, 128, samples, total_bins, total_bins, states + 1)
+    _debit(work, 15, 128, samples, max_rows, total_bins, bin_term)
     _debit(work, 15, 128, seeds, seed_levels + 1, units)
     _debit(work, 15, 128, samples, units, units, total_bins)
-    _debit(work, 15, 128, samples, seed_cap, units, total_bins * (len(fz) + total_bins + 1) + units * len(fz))
+    _debit(work, 15, 128, samples, seed_cap, units, total_bins * bin_term + units * len(fz))
     _debit(work, 15, 128, INTERVAL_SEED_STARTS + SEED_STARTS + 1, seeds, units, units * (units + 1))
     _debit(
         work,
@@ -2755,7 +3145,7 @@ def _seeded_fallback(
         starts,
         LOCAL_ITERATIONS,
         samples,
-        (max_rows + 1) * total_bins * (len(fz) + total_bins + 1) + units * total_bins,
+        (max_rows + 1) * total_bins * bin_term + units * total_bins,
     )
     _debit(work, 15, 128, starts, LOCAL_ITERATIONS, len(cands) + 1, units)
     _debit(work, 15, 128, samples, total_bins, states + 1)
@@ -3424,14 +3814,17 @@ def _work_shape_terms(samples, width, founders, rows, bins, frontier):
     """Python integers for shape expressions formed before compiled factored debits."""
     n, w, k, r, b, p = map(int, (samples, width, founders, rows, bins, frontier))
     q = k * (k + 1) // 2
-    row = b * k + b * b + 1
+    use_seg = 1 < b <= _SEG_TABLE_MAX_BINS and 6 * b <= q
+    b_quad = b * b if (b <= 1 or use_seg) else b * q
+    st_cost = q * (b + 1) ** 2 if use_seg else q * (b + 1)
+    row = b * k + b_quad + 1
     return (
         k * (k + 1),
         r * (r + 1),
         w * r,
-        q * (b + 1) ** 2 + k + r + 1,
+        st_cost + k + r + 1,
         w * (k + r + 1) + q + 1,
-        q * (b + 1) + r * row + q + b * b + k + r + 1,
+        q * (b + 1) + r * row + q + b_quad + k + r + 1,
         4 * q * (b + 1) + (r + 1) * row,
         w * (q * (b + 1) + 1) + q + 1,
         4 * n * q + w + 1,
@@ -3482,7 +3875,8 @@ def _chunk_work_units(account, chunks: int) -> tuple[int, int]:
     full_units = int(base[0])
     quantum = 1 << int(base[20])
     q = founders * (founders + 1) // 2
-    p0_a = 128 * samples * width * (q * (bins + 1) ** 2 + founders + rows + 1)
+    st_cost = q * (bins + 1) ** 2 if (1 < bins <= _SEG_TABLE_MAX_BINS and 6 * bins <= q) else q * (bins + 1)
+    p0_a = 128 * samples * width * (st_cost + founders + rows + 1)
     p0_b = 128 * (width * (founders + rows + 1) + q + 1)
     p13 = 128 * (samples * (width * (q * (bins + 1) + 1) + q + 1))
     shared_units = (
@@ -3594,8 +3988,18 @@ class WindowSolver:
         self.coarse = None
         if context is not None:
             groups, paths = context
+            parsed = [tuple(int(x) for x in group) for group in groups]
+            for idx_g, (g0, g1) in enumerate(parsed):
+                if not (0 <= g0 < g1 <= self.blocks):
+                    raise InvariantError(
+                        f"coarse context group {idx_g} {(g0, g1)} out of bounds for {self.blocks} blocks"
+                    )
+                if idx_g > 0 and parsed[idx_g - 1][1] != g0:
+                    raise InvariantError(
+                        f"coarse context groups must be contiguous: {parsed[idx_g - 1]} followed by {(g0, g1)}"
+                    )
             self.coarse = (
-                [tuple(int(x) for x in group) for group in groups],
+                parsed,
                 [np.ascontiguousarray(path, np.int64) for path in paths],
             )
         self.windows = windows
@@ -3639,6 +4043,7 @@ class WindowSolver:
         stored_children = max(1, min(HYBRID_FRONTIER * rows, (store_limit * states) // max(1, founders + bins + 1)))
         child_store = 8 * samples * (founders + bins + 1) * stored_children
         tables = 8 * samples * states * (4 * total_bins + 2 * len(unit_bins) + 1)
+        seg_tables = 48 * samples * sum(u * u for u in unit_bins if 1 < u <= _SEG_TABLE_MAX_BINS and 6 * u <= states)
         frontier = 20 * samples * (states + founders + bins + 2) * HYBRID_FRONTIER + bg_cache + child_store
         if states > founders:
             frontier += min(DOMINANCE_CACHE_BYTES, 8 * samples * HYBRID_FRONTIER * (HYBRID_FRONTIER + bins))
@@ -3651,7 +4056,7 @@ class WindowSolver:
             )
         )
         search = seeded_search_bytes(samples, len(unit_bins), total_bins, rows, founders)
-        return tables + frontier + coarse + search
+        return tables + seg_tables + frontier + coarse + search
 
     def _prepare_window(self, emissions, cols, sizes, start, end, focals=None):
         """Close the end flank and prepare contiguous arrays, work budget, and account tuple for one window."""
@@ -3748,6 +4153,12 @@ class WindowSolver:
                 store_limit,
                 convention,
                 stage1,
+                team=team,
+                split=split,
+                samples=samples,
+                width=width,
+                bins=bins,
+                founders=founders,
                 fixing_probe_cap=fixing_probe_cap,
             )
             if solution[2][2] == WORK_LIMIT:
@@ -3895,9 +4306,30 @@ class WindowSolver:
         return dict(code=code, value=value, paths=paths, frontier=frontier, work=work, limited=False)
 
     def _solve_stage2(
-        self, emissions, cols, sizes, focals, start, end, store_limit, convention, stage1, *, fixing_probe_cap=0
+        self,
+        emissions,
+        cols,
+        sizes,
+        focals,
+        start,
+        end,
+        store_limit,
+        convention,
+        stage1,
+        *,
+        team=None,
+        split=1,
+        samples=None,
+        width=None,
+        bins=None,
+        founders=None,
+        fixing_probe_cap=0,
     ):
-        """_solve_chunk of every focal from a stage-1 state: the account continues stage 1's (a copy)."""
+        """_solve_chunk of every focal from a stage-1 state: the account continues stage 1's (a copy).
+
+        When ``team`` is provided and multiple focals require stage-2 work (``S1_CANONICAL`` or ``S1_LIMIT``),
+        splits focals across ``team.thread_map`` reusing ``focal_chunks`` and merges delta work onto ``stage1['work']``.
+        """
         work = stage1["work"].copy()
         if stage1["limited"]:
             return {}, 0, work
@@ -3908,12 +4340,105 @@ class WindowSolver:
                 extended[: len(work)] = work
                 work = extended
             work[WINDOW_FIX_CAP] = fix_cap
+        code = stage1["code"]
+        value = stage1["value"]
+        paths = stage1["paths"]
+        frontier1 = stage1["frontier"]
+        active_pos = [i for i in range(len(focals)) if int(code[i]) in (S1_CANONICAL, S1_LIMIT)]
+        chunks = 1
+        if team is not None and len(active_pos) > 1:
+            n_samples = int(start.shape[0]) if samples is None else int(samples)
+            n_width = len(emissions) if width is None else int(width)
+            n_bins = max(int(arr.shape[2]) for arr in emissions) if bins is None else int(bins)
+            n_founders = int(cols.shape[1]) if founders is None else int(founders)
+            chunks = min(
+                len(active_pos),
+                max(int(team.threads()), int(split)),
+                focal_chunks(n_samples, n_width, n_bins, n_founders, len(active_pos)),
+            )
+        if chunks > 1:
+            inactive_pos = [i for i in range(len(focals)) if int(code[i]) not in (S1_CANONICAL, S1_LIMIT)]
+            part_indices: list[list[int]] = [active_pos[c::chunks] for c in range(chunks)]
+            if inactive_pos:
+                part_indices[0] = [*part_indices[0], *inactive_pos]
+            base_rem = int(work[0])
+            base_used = int(work[1])
+            full_units = base_rem + base_used
+            chunk_rem = max(1, min(base_rem, (2 * base_rem + chunks - 1) // chunks)) if base_rem > 0 else 0
+
+            def _make_delta_work(limit_rem: int):
+                w = np.zeros_like(work)
+                w[0] = limit_rem
+                w[20] = work[20]
+                if len(w) > WINDOW_FIX_CAP:
+                    w[WINDOW_FIX_CAP] = work[WINDOW_FIX_CAP]
+                return w
+
+            def _run_stage2_part(idxs: list[int], limit_rem: int):
+                sub_f = np.ascontiguousarray(focals[idxs], np.int64)
+                sub_code = np.ascontiguousarray(code[idxs], np.int64)
+                sub_val = np.ascontiguousarray(value[idxs], np.float64)
+                sub_paths = np.ascontiguousarray(paths[idxs], np.int64)
+                sub_fr = np.ascontiguousarray(frontier1[idxs], np.int64)
+                w = _make_delta_work(limit_rem)
+                return self._run_chunk_call(
+                    sub_f,
+                    w,
+                    lambda: solve_template_stage2(
+                        emissions, cols, sizes, sub_f, self.penalty, start, end, int(store_limit),
+                        bool(convention), w, sub_code, sub_val, sub_paths, sub_fr,
+                    ),
+                )
+
+            def _merge_stage2(items):
+                if any(int(it[2][2]) == WORK_LIMIT for it in items):
+                    return None
+                delta_used = sum(int(it[2][1]) for it in items)
+                total_used = base_used + delta_used
+                if total_used > full_units or total_used < 0:
+                    return None
+                merged_w = work.copy()
+                merged_w[1] = total_used
+                merged_w[0] = full_units - total_used
+                for p in range(16):
+                    merged_w[4 + p] = int(work[4 + p]) + sum(int(it[2][4 + p]) for it in items)
+                tail_len = min(len(work), WINDOW_SHARED + 2) - 21
+                for t in range(tail_len):
+                    merged_w[21 + t] = int(work[21 + t]) + sum(int(it[2][21 + t]) for it in items)
+                solved_all = {}
+                for part_solved, _, _ in items:
+                    solved_all.update(part_solved)
+                return solved_all, 0, merged_w
+
+            raw = team.thread_map(
+                lambda idxs: _run_stage2_part(idxs, chunk_rem),
+                part_indices,
+                label="founder_refinement stage2 focal chunks",
+            )
+            merged = _merge_stage2(raw)
+            if merged is None and chunk_rem < base_rem:
+                ok_items = [item for item in raw if int(item[2][2]) != WORK_LIMIT]
+                bad_idxs = [
+                    i
+                    for idxs, item in zip(part_indices, raw, strict=True)
+                    if int(item[2][2]) == WORK_LIMIT
+                    for i in idxs
+                ]
+                if ok_items and bad_idxs:
+                    ok_delta = sum(int(it[2][1]) for it in ok_items)
+                    spent_delta = sum(int(it[2][1]) for it in raw)
+                    if base_used + spent_delta <= full_units and base_used + ok_delta < full_units:
+                        retry = _run_stage2_part(bad_idxs, full_units - base_used - ok_delta)
+                        merged = _merge_stage2([*ok_items, retry])
+            if merged is not None:
+                return merged
+            # Fall through to deterministic single-call stage2 (or WORK_LIMIT receipt) when chunks exhaust budget.
         return self._run_chunk_call(
             focals,
             work,
             lambda: solve_template_stage2(
                 emissions, cols, sizes, focals, self.penalty, start, end, int(store_limit), bool(convention),
-                work, stage1["code"], stage1["value"], stage1["paths"], stage1["frontier"],
+                work, code, value, paths, frontier1,
             ),
         )
 

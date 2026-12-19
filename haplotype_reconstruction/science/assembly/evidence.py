@@ -106,14 +106,15 @@ def objective_boundaries(probe, samples, sites, first):
 
 
 @kernel(
-    overloads="f64[3]:ro, b[2]:ro, b[1]:ro, f32[3]:ro, f64*2, f32[3]*2, b[2]",
+    overloads="f64[3]:ro, b[2]:ro, b[1]:ro, f32[3]:ro, f64*2, f32[3]*2, b[2], b",
     parallel=True,
     cache=True,
     nogil=True,
 )
-def _fill_views_kernel(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring, seen):
+def _fill_views_kernel(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring, seen, write_neutral):
     """Write the float32 centred views (computed in float64 per the module docstring) and observed & kept in one
-    pass over the cells; cohort float32[N, L, 2] the leave-one-out homozygote frequencies, epsilon the outlier rate."""
+    pass over the cells; cohort float32[N, L, 2] the leave-one-out homozygote frequencies, epsilon the outlier rate.
+    When ``write_neutral`` is False, ``neutral`` aliases ``scoring`` so each cell is written once."""
     samples, sites, _ = likelihoods.shape
     keep = 1.0 - epsilon
     for sample in prange(samples):
@@ -122,8 +123,9 @@ def _fill_views_kernel(likelihoods, observed, kept, cohort, epsilon, allele_misr
             seen[sample, site] = used
             if not used:
                 for genotype in range(3):
-                    neutral[sample, site, genotype] = np.float32(1.0)
                     scoring[sample, site, genotype] = np.float32(1.0)
+                    if write_neutral:
+                        neutral[sample, site, genotype] = np.float32(1.0)
                 continue
             l0 = likelihoods[sample, site, 0]
             l1 = likelihoods[sample, site, 1]
@@ -136,21 +138,24 @@ def _fill_views_kernel(likelihoods, observed, kept, cohort, epsilon, allele_misr
             if not (background > 0.0):
                 seen[sample, site] = False
                 for genotype in range(3):
-                    neutral[sample, site, genotype] = np.float32(1.0)
                     scoring[sample, site, genotype] = np.float32(1.0)
+                    if write_neutral:
+                        neutral[sample, site, genotype] = np.float32(1.0)
                 continue
             retained = misread_unordered(l0, l1, l2, allele_misread)
             for genotype in range(3):
                 value = np.float32(keep * retained[genotype] / background + epsilon)
-                neutral[sample, site, genotype] = value
                 scoring[sample, site, genotype] = value
+                if write_neutral:
+                    neutral[sample, site, genotype] = value
 
 
 def _fill_views(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring, seen):
     """Write float32 centred views and observed & kept via zero-copy read-only views on inputs."""
+    write_neutral = not np.shares_memory(neutral, scoring)
     return _fill_views_kernel(
         ro_view(likelihoods), ro_view(observed), ro_view(kept), ro_view(cohort),
-        epsilon, allele_misread, neutral, scoring, seen,
+        epsilon, allele_misread, neutral, scoring, seen, write_neutral,
     )
 
 
@@ -158,15 +163,15 @@ _bind_wrapper(_fill_views, _fill_views_kernel)
 
 
 @kernel(
-    overloads="f64[3]:ro, b[2]:ro, b[1]:ro, f32[3]:ro, f64*2, f32[3]*2",
+    overloads="f64[3]:ro, b[2]:ro, b[1]:ro, f32[3]:ro, f64*2, f32[3]*2, b",
     parallel=True,
     cache=True,
     nogil=True,
 )
-def _fill_views_borrowed_kernel(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring):
+def _fill_views_borrowed_kernel(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring, write_neutral):
     """Fill float32 neutral and scoring without writing an [N, L] bool mask, returning per-sample counts of
     observed & kept cells falsified by non-positive background so the caller materializes a copy only
-    when needed."""
+    when needed. When ``write_neutral`` is False, ``neutral`` aliases ``scoring`` so each cell is written once."""
     samples, sites, _ = likelihoods.shape
     keep = 1.0 - epsilon
     falsified = np.zeros(samples, dtype=np.int64)
@@ -175,8 +180,9 @@ def _fill_views_borrowed_kernel(likelihoods, observed, kept, cohort, epsilon, al
         for site in range(sites):
             if not (observed[sample, site] and kept[site]):
                 for genotype in range(3):
-                    neutral[sample, site, genotype] = np.float32(1.0)
                     scoring[sample, site, genotype] = np.float32(1.0)
+                    if write_neutral:
+                        neutral[sample, site, genotype] = np.float32(1.0)
                 continue
             l0 = likelihoods[sample, site, 0]
             l1 = likelihoods[sample, site, 1]
@@ -189,23 +195,26 @@ def _fill_views_borrowed_kernel(likelihoods, observed, kept, cohort, epsilon, al
             if not (background > 0.0):
                 dropped += 1
                 for genotype in range(3):
-                    neutral[sample, site, genotype] = np.float32(1.0)
                     scoring[sample, site, genotype] = np.float32(1.0)
+                    if write_neutral:
+                        neutral[sample, site, genotype] = np.float32(1.0)
                 continue
             retained = misread_unordered(l0, l1, l2, allele_misread)
             for genotype in range(3):
                 value = np.float32(keep * retained[genotype] / background + epsilon)
-                neutral[sample, site, genotype] = value
                 scoring[sample, site, genotype] = value
+                if write_neutral:
+                    neutral[sample, site, genotype] = value
         falsified[sample] = dropped
     return falsified
 
 
 def _fill_views_borrowed(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring):
     """Fill float32 views without writing a mask via zero-copy read-only views on inputs."""
+    write_neutral = not np.shares_memory(neutral, scoring)
     return _fill_views_borrowed_kernel(
         ro_view(likelihoods), ro_view(observed), ro_view(kept), ro_view(cohort),
-        epsilon, allele_misread, neutral, scoring,
+        epsilon, allele_misread, neutral, scoring, write_neutral,
     )
 
 
@@ -371,7 +380,7 @@ def _apply_read_memory_kernel(
             phi = 0.5 * (p_l + p_r)
             if phi > 0.0:
                 best = l0 if l0 > l2 else l2
-                l1 = l1 * math.exp(phi * math.log(best / l1))
+                l1 = math.exp((1.0 - phi) * math.log(l1) + phi * math.log(best))
                 q0, q2 = np.float64(cohort[sample, site, 0]), np.float64(cohort[sample, site, 1])
                 q1 = (1.0 - q0) - q2
                 if q1 < 0.0:

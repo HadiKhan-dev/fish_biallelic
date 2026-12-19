@@ -666,6 +666,7 @@ class CountStep:
         smaller_arr = np.asarray(smaller, np.float64)
 
         def evaluate(paths, multiple):
+            path_list = [tuple(path) for path in paths]
             family = (
                 _ShadowFamily(
                     np.asarray(larger, np.float64),
@@ -678,9 +679,19 @@ class CountStep:
                 if multiple
                 else None
             )
+            bounds_by_path: dict[tuple[int, ...], np.ndarray] = {}
+            if forwards is not None:
+                unique_new = list(dict.fromkeys(p for p in path_list if p not in smaller_set))
+                if unique_new:
+                    n_s = max(1, len(smaller_arr))
+                    chunk = max(1, min(_BIRTH_CHUNK, _BIRTH_CACHE_BYTES // (8 * n_s)))
+                    for start in range(0, len(unique_new), chunk):
+                        sub = unique_new[start : start + chunk]
+                        mat = forwards.birth_values(self.rows(sub), self.offsets, cache=False)
+                        for col_i, p_key in enumerate(sub):
+                            bounds_by_path[p_key] = mat[:, col_i]
             decisions = []
-            for path in paths:
-                path_key = tuple(path)
+            for path_key in path_list:
                 if path_key in smaller_set:
                     # Duplicating an existing path in smaller_panel cannot change any pair state:
                     # V_s(smaller_panel + [path]) == V_s(smaller_panel) identically.
@@ -691,8 +702,7 @@ class CountStep:
                     if forwards is None:
                         values = self.score(tie_rules.sort_panel(panel))
                     else:
-                        bound = forwards.birth_values(self.rows([path_key]), self.offsets, cache=False)[:, 0]
-                        values = self._sparse(tie_rules.sort_panel(panel), smaller, bound)
+                        values = self._sparse(tie_rules.sort_panel(panel), smaller, bounds_by_path[path_key])
                     self._counted(scores=1)
                 decisions.append(self._decision(larger, smaller, values, kind, larger_panel, key, family))
             return decisions
@@ -841,8 +851,11 @@ class CountStep:
             lost = 0
             decision = self._decision(base, smaller, base, "deletion", panel, None if key is None else f"{key}/margin")
         else:
+            # Since rest is a subset of panel, rest U {q} <= panel U {q}, so panel's
+            # forwards.birth_values(q) is a sound per-sample upper bound on V_s(rest U {q}).
+            fw = forwards if hasattr(forwards, "birth_values") else None
             decision, lost, shadow_details = self.shadow_decision(
-                panel, rest, founder, base, smaller, "deletion", None if key is None else f"{key}/margin"
+                panel, rest, founder, base, smaller, "deletion", None if key is None else f"{key}/margin", forwards=fw
             )
             self._record_shadow_family(panel, rest, shadow_details, key)
         return self._finalize_deletion(panel, rest, founder, smaller, bool(len(pure)), decision, lost, shadow_details)
@@ -1134,6 +1147,8 @@ class CountStep:
                 panel = unique
                 scores = np.asarray(scores, np.float64).copy()
         gallop_round = 0
+        fail_streak = 0
+        cooldown = 0
         pure_rounds = 0
         max_exact_rounds = _REFIT_SWEEP_BASE + _REFIT_SWEEP_PER_LOG * math.ceil(math.log2(max(2, len(panel))))
         pure_drop_backstop = False
@@ -1181,16 +1196,33 @@ class CountStep:
                 drop = [ordered[0]]
             else:
                 allow_approx = pure_rounds >= max_exact_rounds
-                step = 1 << ((pure_rounds - max_exact_rounds + 1) if allow_approx else gallop_round)
+                if allow_approx:
+                    step = 1 << (pure_rounds - max_exact_rounds + 1)
+                elif cooldown > 0:
+                    step = 1
+                else:
+                    step = 1 << gallop_round
                 drop, joint_scores, used_approx = self._verified_pure_drop(
                     panel, pure, ordered, tc, forwards, scores, removal, totals, step, allow_approx=allow_approx
                 )
                 pure_rounds += 1
                 pure_drop_backstop = pure_drop_backstop or used_approx
-                if len(drop) >= step:
-                    gallop_round += 1
-                else:
-                    gallop_round = max(0, len(drop).bit_length() - 1)
+                if not allow_approx:
+                    if cooldown > 0:
+                        cooldown -= 1
+                        if cooldown == 0:
+                            gallop_round = 1
+                    elif len(drop) >= step:
+                        if step >= 2:
+                            fail_streak = 0
+                        gallop_round += 1
+                    elif len(drop) <= 1 and step >= 2:
+                        fail_streak += 1
+                        cooldown = 1 << (fail_streak - 1)
+                        gallop_round = 0
+                    else:
+                        fail_streak = 0
+                        gallop_round = max(1, len(drop).bit_length() - 1)
             if len(drop) == 1:
                 founder = drop[0]
                 scores = removal[:, founder].copy()  # owned: a settled panel's scores outlive the removal matrix
@@ -1491,6 +1523,8 @@ def deaths(search: SearchState, forwards) -> bool:
     cur_forwards = forwards
     pending_drops: list[tuple[Path, np.ndarray | None]] = []
     gallop_round = 0
+    fail_streak = 0
+    cooldown = 0
     pure_rounds = 0
     max_exact_rounds = _REFIT_SWEEP_BASE + _REFIT_SWEEP_PER_LOG * math.ceil(math.log2(max(2, len(search.selected))))
     pure_drop_backstop = False
@@ -1540,13 +1574,48 @@ def deaths(search: SearchState, forwards) -> bool:
                 all_uncond = len(uncond) == len(pure) and len(panel) - len(uncond) >= 1
                 covered_pure = int(np.count_nonzero(np.any(cur_forwards.uses[:, pure], axis=0)))
                 joint_scores = None
+                exact_disjoint = False
                 if all_uncond:
-                    drop = ordered
-                elif covered_pure <= 2:
+                    cov_mask = cur_forwards.uses[:, ordered]
+                    if not np.any(cov_mask):
+                        # No sample's optimal path uses any pure row: V_s is invariant across every
+                        # subset drop, so ordered is exact and needs 0 panel_scores calls.
+                        base_arr = np.asarray(search.baseline_scores, dtype=np.float64)
+                        pending_drops = [(panel[f], base_arr.copy()) for f in ordered]
+                        continue
+                    if not np.any(np.sum(cov_mask, axis=1) > 1):
+                        base_arr = np.asarray(search.baseline_scores, dtype=np.float64)
+                        tol = SPARSE_RELATIVE * (1.0 + np.abs(base_arr))
+                        drop_set = set(ordered)
+                        core_panel = [row for i, row in enumerate(panel) if i not in drop_set]
+                        core_scores = panel_scores(counter.layout, counter.rows(core_panel), counter.penalty)
+                        expected = base_arr.copy()
+                        for j, f in enumerate(ordered):
+                            s_f = np.flatnonzero(cov_mask[:, j])
+                            if len(s_f):
+                                expected[s_f] = removal[s_f, f]
+                        if not np.any(core_scores < expected - tol):
+                            # Disjoint and additive: removal losses are invariant under every prefix,
+                            # so ordered matches sequential 1-by-1 deletion with 1 panel_scores call total.
+                            cur_sc = base_arr.copy()
+                            pending_drops = []
+                            for j, f in enumerate(ordered[:-1]):
+                                s_f = np.flatnonzero(cov_mask[:, j])
+                                if len(s_f):
+                                    cur_sc[s_f] = removal[s_f, f]
+                                pending_drops.append((panel[f], cur_sc.copy()))
+                            pending_drops.append((panel[ordered[-1]], core_scores))
+                            continue
+                if covered_pure <= 2:
                     drop = [ordered[0]]
                 else:
                     allow_approx = pure_rounds >= max_exact_rounds
-                    step = 1 << ((pure_rounds - max_exact_rounds + 1) if allow_approx else gallop_round)
+                    if allow_approx:
+                        step = 1 << (pure_rounds - max_exact_rounds + 1)
+                    elif cooldown > 0:
+                        step = 1
+                    else:
+                        step = 1 << gallop_round
                     drop, joint_scores, used_approx = counter._verified_pure_drop(
                         panel,
                         pure,
@@ -1561,12 +1630,36 @@ def deaths(search: SearchState, forwards) -> bool:
                     )
                     pure_rounds += 1
                     pure_drop_backstop = pure_drop_backstop or used_approx
-                    if len(drop) >= step:
-                        gallop_round += 1
-                    else:
-                        gallop_round = max(0, len(drop).bit_length() - 1)
+                    exact_disjoint = (not used_approx) and len(drop) > 1
+                    if not allow_approx:
+                        if cooldown > 0:
+                            cooldown -= 1
+                            if cooldown == 0:
+                                gallop_round = 1
+                        elif len(drop) >= step:
+                            if step >= 2:
+                                fail_streak = 0
+                            gallop_round += 1
+                        elif len(drop) <= 1 and step >= 2:
+                            fail_streak += 1
+                            cooldown = 1 << (fail_streak - 1)
+                            gallop_round = 0
+                        else:
+                            fail_streak = 0
+                            gallop_round = max(1, len(drop).bit_length() - 1)
                 if len(drop) == 1:
                     pending_drops = [(panel[drop[0]], removal[:, drop[0]].copy())]
+                elif exact_disjoint:
+                    # _verified_pure_drop proved disjoint single-cover ownership and exact additivity:
+                    # derive every intermediate prefix score vector in O(S) without redundant panel_scores.
+                    cur_sc = np.asarray(search.baseline_scores, dtype=np.float64).copy()
+                    pending_drops = []
+                    for f in drop[:-1]:
+                        s_f = np.flatnonzero(cur_forwards.uses[:, f])
+                        if len(s_f):
+                            cur_sc[s_f] = removal[s_f, f]
+                        pending_drops.append((panel[f], cur_sc.copy()))
+                    pending_drops.append((panel[drop[-1]], joint_scores))
                 else:
                     pending_drops = (
                         [(panel[drop[0]], removal[:, drop[0]].copy())]
@@ -1840,6 +1933,7 @@ def _run_seed_births(search: SearchState):
             )
             seed_record["incumbent_test"] = _test_record(against)
             survives = against.passes
+            seed_record["survives"] = bool(survives)
         if any(isinstance(entry, Mapping) and entry.get("survivor_cap_reached") for entry in used):
             seed_record["survivor_cap_reached"] = True
         if any(isinstance(entry, Mapping) and entry.get("refit_limit_reached") for entry in used):
@@ -1987,6 +2081,7 @@ def final_census(search: SearchState, forwards) -> int:
         return 0
     failing = 0
     removal = forwards.removal_scores()
+    fw = forwards if hasattr(forwards, "birth_values") else None
     for founder in range(k):
         rest = [path for i, path in enumerate(selected) if i != founder]
         cover = count_geometry.covered_rows(np.asarray(rest, dtype=np.int64))
@@ -1994,7 +2089,7 @@ def final_census(search: SearchState, forwards) -> int:
             failing += 1
             continue
         decision, _, _ = search.counter.shadow_decision(
-            selected, rest, founder, search.baseline_scores, removal[:, founder], "deletion", None
+            selected, rest, founder, search.baseline_scores, removal[:, founder], "deletion", None, forwards=fw
         )
         failing += not decision.accept_larger
     return failing

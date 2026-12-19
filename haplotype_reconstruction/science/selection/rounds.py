@@ -615,7 +615,7 @@ def select_block(
     census_active = census_key is not None and census_enabled(sink=census_sink)
     context = None if task.founders is None else ContextFounders(task.founders, site_frequency=prepared.site_frequency)
     tolerance = config.search.decision_tolerance
-    is_context_round = bool(task.proposals) or task.founders is not None
+    is_context_round = bool(_proposal_set_digest(task.proposals)) or task.founders is not None
     block_key = (
         _block_round_input_key(task, prepared, settings, context, incumbent.fit, cohort, reverse)
         if is_context_round and incumbent is not None
@@ -777,7 +777,9 @@ def select_block(
             ):
                 bank_row_set = {row.tobytes() for row in bank}
                 outcome_rows_set = {row.tobytes() for row in outcome.fit.panel}
-                if outcome_rows_set <= bank_row_set:
+                l2_k_ref = max(len(task.latent), len(outcome.fit.panel))
+                l2_bank_cap = max(BANK_MAX_ROWS_FLOOR, BANK_MAX_ROWS_FACTOR * max(1, l2_k_ref))
+                if len(bank) <= l2_bank_cap and outcome_rows_set <= bank_row_set:
                     # candidate_bank(l2) always retains task.latent, starts, and the new incumbent (outcome);
                     # rows from complete_proposals or alternatives not selected by _bank_search are dropped.
                     l2_bank_rows = (

@@ -736,6 +736,7 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
     cert_hits = 0
     active_cnt = 0
     overflowed = False
+    t_mb = np.empty(_ASSIGN_TILE, dtype=np.float64)
 
     for s0 in range(s_lo, s_hi, _ASSIGN_TILE):
         s_len = _ASSIGN_TILE if s0 + _ASSIGN_TILE <= s_hi else s_hi - s0
@@ -786,12 +787,15 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
                 for u in range(s_len):
                     mb = em_t[0, u]
                     t_const_tot[0, u] += mb
-                    for st in range(1, n_states):
+                    t_mb[u] = mb
+                for st in range(1, n_states):
+                    for u in range(s_len):
                         v = em_t[st, u]
                         t_const_tot[st, u] += v
-                        if v > mb:
-                            mb = v
-                    t_m_all[u] += mb
+                        if v > t_mb[u]:
+                            t_mb[u] = v
+                for u in range(s_len):
+                    t_m_all[u] += t_mb[u]
 
         for u in range(s_len):
             s = s0 + u
@@ -992,6 +996,21 @@ def assign_serial(
     )
 
 
+@kernel(overloads="i64*3, i32[3], i32[2], i32[2], i16[3], i64, i64[1]", cache=True, nogil=True)
+def _fill_batch_unique_slots_worker(
+    worker, n_slot_workers, b_count, all_pair_slots, p_u_offsets, p_u_slots, p_local_id, max_sl, p_max_u
+):
+    """Per-worker unique-slot compression across a strided subset of panels."""
+    slot_to_local = np.empty(max_sl + 1, dtype=np.int32)
+    stamp = np.zeros(max_sl + 1, dtype=np.int32)
+    cur_stamp = np.int64(0)
+    for p in range(worker, b_count, n_slot_workers):
+        mu, cur_stamp = _fill_chunk_unique_slots(
+            all_pair_slots[p], p_u_offsets[p], p_u_slots[p], p_local_id[p], slot_to_local, stamp, cur_stamp
+        )
+        p_max_u[p] = mu
+
+
 @kernel(
     overloads=(
         "i64, f64[3]:ro, f64[3]:ro, f64[2]:ro*3, f64[2]*3, i32[3], i32[3],"
@@ -1037,36 +1056,58 @@ def assign_batch_parallel(
         first, second, penalties, min_pen, unknown_entry, k, tie, uninformative, obs_bin_counts,
     )
 
+    w_count = workers if workers > 1 else 1
     use_tiled = (em_mode >= 2) and (n_bins > 0) and (k > 0)
     if use_tiled:
         n_chunks = all_pair_slots.shape[1]
-        max_sl = 0
-        for p in range(b_count):
-            for c in range(n_chunks):
-                for j in range(n_pairs):
-                    sl = all_pair_slots[p, c, j]
-                    if sl > max_sl:
-                        max_sl = sl
-        slot_to_local = np.empty(max_sl + 1, dtype=np.int32)
-        stamp = np.zeros(max_sl + 1, dtype=np.int32)
+        p_max_sl = np.zeros(b_count, dtype=np.int64)
+        if w_count > 1 and b_count > 1:
+            for p in prange(b_count):
+                ms = 0
+                for c in range(n_chunks):
+                    for j in range(n_pairs):
+                        sl = all_pair_slots[p, c, j]
+                        if sl > ms:
+                            ms = sl
+                p_max_sl[p] = ms
+            max_sl = 0
+            for p in range(b_count):
+                if p_max_sl[p] > max_sl:
+                    max_sl = p_max_sl[p]
+        else:
+            max_sl = 0
+            for p in range(b_count):
+                for c in range(n_chunks):
+                    for j in range(n_pairs):
+                        sl = all_pair_slots[p, c, j]
+                        if sl > max_sl:
+                            max_sl = sl
         p_u_offsets = np.zeros((b_count, n_chunks + 1), dtype=np.int32)
         p_u_slots = np.empty((b_count, max(1, n_chunks * n_pairs)), dtype=np.int32)
         p_local_id = np.empty((b_count, n_chunks, n_pairs), dtype=np.int16)
-        max_u = 1
-        cur_stamp = np.int64(0)
-        for p in range(b_count):
-            mu, cur_stamp = _fill_chunk_unique_slots(
-                all_pair_slots[p], p_u_offsets[p], p_u_slots[p], p_local_id[p], slot_to_local, stamp, cur_stamp
+        p_max_u = np.ones(b_count, dtype=np.int64)
+        n_slot_workers = w_count if w_count < b_count else b_count
+        if n_slot_workers > 1:
+            for sw in prange(n_slot_workers):
+                _fill_batch_unique_slots_worker(
+                    np.int64(sw), np.int64(n_slot_workers), np.int64(b_count),
+                    all_pair_slots, p_u_offsets, p_u_slots, p_local_id, np.int64(max_sl), p_max_u,
+                )
+        else:
+            _fill_batch_unique_slots_worker(
+                np.int64(0), np.int64(1), np.int64(b_count),
+                all_pair_slots, p_u_offsets, p_u_slots, p_local_id, np.int64(max_sl), p_max_u,
             )
-            if mu > max_u:
-                max_u = mu
+        max_u = np.int64(1)
+        for p in range(b_count):
+            if p_max_u[p] > max_u:
+                max_u = p_max_u[p]
     else:
         p_u_offsets = np.zeros((b_count, 1), dtype=np.int32)
         p_u_slots = np.zeros((b_count, 1), dtype=np.int32)
         p_local_id = np.zeros((b_count, 1, 1), dtype=np.int16)
         max_u = np.int64(1)
 
-    w_count = workers if workers > 1 else 1
     n_tiles = (n + _ASSIGN_TILE - 1) // _ASSIGN_TILE
     n_slices = 1
     if b_count < w_count and n_tiles > 1:
@@ -1425,28 +1466,23 @@ def assign(
 
 @kernel(
     overloads=(
-        "i64, f64[3]:ro, f64[3]:ro, f64[2]:ro*3, f64[2]*3, i32[2], i32[2],"
-        " i64[1]:ro*4, i64[2], i64[1]:ro, i64[1]:ro, f64*2, i64, f64, b[1]:ro"
+        "i64*3, b, i64, f64[3]:ro, f64[3]:ro, f64[2]:ro*3, f64[2]*3, i32[2]*2, i32[1]*2, i16[2], i64,"
+        " i64[1]:ro*4, i64[2], i64[1]:ro*2, f64*2, i64, f64, b[1]:ro, f64[2]"
     ),
-    cache=True, nogil=True,
+    cache=True,
+    nogil=True,
 )
-def _death_drop_costs_kernel(
+def _death_drop_costs_worker(
+    worker, n_workers, n_tiles, use_tiled,
     em_mode, log_probs, unknown_cost_by_sample, c0b, kw_cb, ww_b,
     d_tab, w_tab, k_tab, row_slots, pair_slots,
+    u_offsets, u_slots, local_id, max_u,
     bin_starts, bin_stops, bin_cstart, bin_cstop, haplotypes, first, second,
-    min_pen, unknown_entry_prev, k, tie, uninformative,
+    min_pen, unknown_entry_prev, k, tie, uninformative, tile_totals,
 ):
-    """O(N B_hmm K^2) simultaneous pre-screen NLLs for all K single-row deletions.
-
-    Exact (K-1)-row constant-path NLL for non-switching certified samples, and the symmetric
-    midpoint of the constant-path and per-bin zero-switch-penalty (K-1)-row bounds for switching
-    samples. Invariant under row permutation, 0/1 swap, and chromosome mirror (up to float rounding).
-    """
-    totals = np.zeros(k, dtype=np.float64)
+    """Per-worker tiled evaluation of single-row deletion pre-screen NLLs across contiguous tiles."""
     n = c0b.shape[0]
     n_bins = c0b.shape[1]
-    if n == 0 or n_bins == 0 or k < 2:
-        return totals
     n_pairs = len(first)
     n_states = n_pairs + k + 1
     st_uu = n_pairs + k
@@ -1455,134 +1491,306 @@ def _death_drop_costs_kernel(
     inv_bins = 1.0 / float(n_bins)
     add_b = add_prev * inv_bins
     drop_b = drop_prev * inv_bins
-    em = np.empty((n_bins, n_states), dtype=np.float64)
+
     const_raw = np.empty(n_states, dtype=np.float64)
     bin_sum = np.empty(k, dtype=np.float64)
     const_best = np.empty(k, dtype=np.float64)
     certified = np.empty(k, dtype=np.bool_)
-    f_d1 = np.empty(k, dtype=np.float64)
-    h_col = np.empty(k, dtype=np.int64)
-    for s in range(n):
-        if uninformative[s]:
-            continue
-        _fill_emissions_sample(
-            s, em_mode, log_probs, unknown_cost_by_sample, c0b, kw_cb, ww_b,
-            d_tab, w_tab, k_tab, row_slots, pair_slots,
-            bin_starts, bin_stops, bin_cstart, bin_cstop, haplotypes, first, second, k, f_d1, h_col, em,
-        )
-        for st in range(n_states):
-            const_raw[st] = 0.0
-        m_all = 0.0
-        for b in range(n_bins):
-            em_b = em[b]
-            mb = em_b[0]
-            const_raw[0] += mb
-            for st in range(1, n_states):
-                v = em_b[st]
-                const_raw[st] += v
-                if v > mb:
-                    mb = v
-            m_all += mb
-        kk1 = -np.inf
-        ka = 0
-        kb = 0
-        for p in range(n_pairs):
-            v = const_raw[p]
-            if v > kk1:
-                kk1 = v
-                ka = int(first[p])
-                kb = int(second[p])
-        kk_no_a = -np.inf
-        kk_no_b = -np.inf
-        for p in range(n_pairs):
-            a = int(first[p])
-            b_idx = int(second[p])
-            v = const_raw[p]
-            if a != ka and b_idx != ka and v > kk_no_a:
-                kk_no_a = v
-            if kb != ka and a != kb and b_idx != kb and v > kk_no_b:
-                kk_no_b = v
-        if kb == ka:
-            kk_no_b = kk_no_a
-        ku1 = -np.inf
-        ku2 = -np.inf
-        ku_idx1 = 0
-        for r in range(k):
-            v = const_raw[n_pairs + r]
-            if v > ku1:
-                ku2 = ku1
-                ku1 = v
-                ku_idx1 = r
-            elif v > ku2:
-                ku2 = v
-        # A deleted row can be the sole reason the parent admits a constant path. The
-        # unrestricted emission maxima remain an upper bound for every subset. Test that
-        # bound against each surviving constant optimum, with the K-1 transition costs.
-        need_bins = False
-        uu_prev = const_raw[st_uu] - 2.0 * add_prev
-        for r in range(k):
-            best = (kk_no_a if r == ka else (kk_no_b if r == kb else kk1)) - 2.0 * drop_prev
-            cand_ku = (ku2 if r == ku_idx1 else ku1) - (add_prev + drop_prev)
-            if cand_ku > best:
-                best = cand_ku
-            if uu_prev > best:
-                best = uu_prev
-            const_best[r] = best
-            certified[r] = _is_const_certified(n_bins, min_pen, best, m_all, tie)
-            if not certified[r]:
-                need_bins = True
-        if need_bins:
-            for r in range(k):
-                bin_sum[r] = 0.0
+
+    if use_tiled:
+        u_buf = np.empty((max_u, _ASSIGN_TILE), dtype=np.float64)
+        t_f_d1 = np.empty((k, _ASSIGN_TILE), dtype=np.float64)
+        t_em_keep = np.empty((n_bins if n_bins > 1 else 1, n_states, _ASSIGN_TILE), dtype=np.float64)
+        t_const_tot = np.empty((n_states, _ASSIGN_TILE), dtype=np.float64)
+        t_m_all = np.empty(_ASSIGN_TILE, dtype=np.float64)
+        t_mb = np.empty(_ASSIGN_TILE, dtype=np.float64)
+        em = np.empty((1, 1), dtype=np.float64)
+        f_d1 = np.empty(1, dtype=np.float64)
+        h_col = np.empty(1, dtype=np.int64)
+    else:
+        u_buf = np.empty((1, 1), dtype=np.float64)
+        t_f_d1 = np.empty((1, 1), dtype=np.float64)
+        t_em_keep = np.empty((1, 1, 1), dtype=np.float64)
+        t_const_tot = np.empty((1, 1), dtype=np.float64)
+        t_m_all = np.empty(1, dtype=np.float64)
+        t_mb = np.empty(1, dtype=np.float64)
+        em = np.empty((n_bins, n_states), dtype=np.float64)
+        f_d1 = np.empty(k, dtype=np.float64)
+        h_col = np.empty(k, dtype=np.int64)
+
+    t_lo = (worker * n_tiles) // n_workers
+    t_hi = ((worker + 1) * n_tiles) // n_workers
+    for tile in range(t_lo, t_hi):
+        s0 = tile * _ASSIGN_TILE
+        s_len = _ASSIGN_TILE if s0 + _ASSIGN_TILE <= n else n - s0
+        if use_tiled:
+            any_inf = False
+            for u in range(s_len):
+                if not uninformative[s0 + u]:
+                    any_inf = True
+                    break
+            if not any_inf:
+                continue
+            for st in range(n_states):
+                for u in range(s_len):
+                    t_const_tot[st, u] = 0.0
+            for u in range(s_len):
+                t_m_all[u] = 0.0
             for b in range(n_bins):
-                em_b = em[b]
-                b_kk1 = -np.inf
-                b_ka = 0
-                b_kb = 0
+                em_t = t_em_keep[b] if n_bins > 1 else t_em_keep[0]
+                cs = bin_cstart[b]
+                ce = bin_cstop[b]
+                for row in range(k):
+                    st_ku = n_pairs + row
+                    for u in range(s_len):
+                        t_f_d1[row, u] = 0.0
+                        em_t[st_ku, u] = kw_cb[s0 + u, b]
+                    for c in range(cs, ce):
+                        sl = row_slots[c, row]
+                        if sl != 0:
+                            d_row = d_tab[sl]
+                            k_row = k_tab[sl]
+                            for u in range(s_len):
+                                s = s0 + u
+                                t_f_d1[row, u] += d_row[s]
+                                em_t[st_ku, u] += k_row[s]
                 for p in range(n_pairs):
-                    v = em_b[p]
-                    if v > b_kk1:
-                        b_kk1 = v
-                        b_ka = int(first[p])
-                        b_kb = int(second[p])
-                b_no_a = -np.inf
-                b_no_b = -np.inf
-                for p in range(n_pairs):
-                    a = int(first[p])
-                    b_idx = int(second[p])
-                    v = em_b[p]
-                    if a != b_ka and b_idx != b_ka and v > b_no_a:
-                        b_no_a = v
-                    if b_kb != b_ka and a != b_kb and b_idx != b_kb and v > b_no_b:
-                        b_no_b = v
-                if b_kb == b_ka:
-                    b_no_b = b_no_a
-                b_ku1 = -np.inf
-                b_ku2 = -np.inf
-                b_ku_i = 0
-                for r in range(k):
-                    v = em_b[n_pairs + r]
-                    if v > b_ku1:
-                        b_ku2 = b_ku1
-                        b_ku1 = v
-                        b_ku_i = r
-                    elif v > b_ku2:
-                        b_ku2 = v
-                b_uu = em_b[st_uu] - 2.0 * add_b
-                for r in range(k):
-                    best = (b_no_a if r == b_ka else (b_no_b if r == b_kb else b_kk1)) - 2.0 * drop_b
-                    cand_ku = (b_ku2 if r == b_ku_i else b_ku1) - (add_b + drop_b)
-                    if cand_ku > best:
-                        best = cand_ku
-                    if b_uu > best:
-                        best = b_uu
-                    bin_sum[r] += best
-        for r in range(k):
-            best = const_best[r]
-            if certified[r]:
-                totals[r] -= best
+                    fi = first[p]
+                    fj = second[p]
+                    for u in range(s_len):
+                        em_t[p, u] = c0b[s0 + u, b] + (t_f_d1[fi, u] + t_f_d1[fj, u])
+                for c in range(cs, ce):
+                    uo0 = u_offsets[c]
+                    uo1 = u_offsets[c + 1]
+                    for idx in range(uo1 - uo0):
+                        w_row = w_tab[u_slots[uo0 + idx]]
+                        for u in range(s_len):
+                            u_buf[idx, u] = w_row[s0 + u]
+                    lid = local_id[c]
+                    for p in range(n_pairs):
+                        li = lid[p]
+                        if li >= 0:
+                            for u in range(s_len):
+                                em_t[p, u] += u_buf[li, u]
+                for u in range(s_len):
+                    em_t[st_uu, u] = ww_b[s0 + u, b]
+                for u in range(s_len):
+                    mb = em_t[0, u]
+                    t_const_tot[0, u] += mb
+                    t_mb[u] = mb
+                for st in range(1, n_states):
+                    for u in range(s_len):
+                        v = em_t[st, u]
+                        t_const_tot[st, u] += v
+                        if v > t_mb[u]:
+                            t_mb[u] = v
+                for u in range(s_len):
+                    t_m_all[u] += t_mb[u]
+        for u in range(s_len):
+            s = s0 + u
+            if uninformative[s]:
+                continue
+            if use_tiled:
+                for st in range(n_states):
+                    const_raw[st] = t_const_tot[st, u]
+                m_all = t_m_all[u]
             else:
-                totals[r] -= 0.5 * (best + bin_sum[r])
+                _fill_emissions_sample(
+                    s, em_mode, log_probs, unknown_cost_by_sample, c0b, kw_cb, ww_b,
+                    d_tab, w_tab, k_tab, row_slots, pair_slots,
+                    bin_starts, bin_stops, bin_cstart, bin_cstop, haplotypes, first, second, k, f_d1, h_col, em,
+                )
+                for st in range(n_states):
+                    const_raw[st] = 0.0
+                m_all = 0.0
+                for b in range(n_bins):
+                    em_b = em[b]
+                    mb = em_b[0]
+                    const_raw[0] += mb
+                    for st in range(1, n_states):
+                        v = em_b[st]
+                        const_raw[st] += v
+                        if v > mb:
+                            mb = v
+                    m_all += mb
+            kk1 = -np.inf
+            ka = 0
+            kb = 0
+            for p in range(n_pairs):
+                v = const_raw[p]
+                if v > kk1:
+                    kk1 = v
+                    ka = int(first[p])
+                    kb = int(second[p])
+            kk_no_a = -np.inf
+            kk_no_b = -np.inf
+            for p in range(n_pairs):
+                a = int(first[p])
+                b_idx = int(second[p])
+                v = const_raw[p]
+                if a != ka and b_idx != ka and v > kk_no_a:
+                    kk_no_a = v
+                if kb != ka and a != kb and b_idx != kb and v > kk_no_b:
+                    kk_no_b = v
+            if kb == ka:
+                kk_no_b = kk_no_a
+            ku1 = -np.inf
+            ku2 = -np.inf
+            ku_idx1 = 0
+            for r in range(k):
+                v = const_raw[n_pairs + r]
+                if v > ku1:
+                    ku2 = ku1
+                    ku1 = v
+                    ku_idx1 = r
+                elif v > ku2:
+                    ku2 = v
+            # A deleted row can be the sole reason the parent admits a constant path. The
+            # unrestricted emission maxima remain an upper bound for every subset. Test that
+            # bound against each surviving constant optimum, with the K-1 transition costs.
+            need_bins = False
+            uu_prev = const_raw[st_uu] - 2.0 * add_prev
+            for r in range(k):
+                best = (kk_no_a if r == ka else (kk_no_b if r == kb else kk1)) - 2.0 * drop_prev
+                cand_ku = (ku2 if r == ku_idx1 else ku1) - (add_prev + drop_prev)
+                if cand_ku > best:
+                    best = cand_ku
+                if uu_prev > best:
+                    best = uu_prev
+                const_best[r] = best
+                certified[r] = _is_const_certified(n_bins, min_pen, best, m_all, tie)
+                if not certified[r]:
+                    need_bins = True
+            if need_bins:
+                for r in range(k):
+                    bin_sum[r] = 0.0
+                for b in range(n_bins):
+                    b_kk1 = -np.inf
+                    b_ka = 0
+                    b_kb = 0
+                    for p in range(n_pairs):
+                        v = t_em_keep[b, p, u] if use_tiled else em[b, p]
+                        if v > b_kk1:
+                            b_kk1 = v
+                            b_ka = int(first[p])
+                            b_kb = int(second[p])
+                    b_no_a = -np.inf
+                    b_no_b = -np.inf
+                    for p in range(n_pairs):
+                        a = int(first[p])
+                        b_idx = int(second[p])
+                        v = t_em_keep[b, p, u] if use_tiled else em[b, p]
+                        if a != b_ka and b_idx != b_ka and v > b_no_a:
+                            b_no_a = v
+                        if b_kb != b_ka and a != b_kb and b_idx != b_kb and v > b_no_b:
+                            b_no_b = v
+                    if b_kb == b_ka:
+                        b_no_b = b_no_a
+                    b_ku1 = -np.inf
+                    b_ku2 = -np.inf
+                    b_ku_i = 0
+                    for r in range(k):
+                        v = t_em_keep[b, n_pairs + r, u] if use_tiled else em[b, n_pairs + r]
+                        if v > b_ku1:
+                            b_ku2 = b_ku1
+                            b_ku1 = v
+                            b_ku_i = r
+                        elif v > b_ku2:
+                            b_ku2 = v
+                    b_uu = (t_em_keep[b, st_uu, u] if use_tiled else em[b, st_uu]) - 2.0 * add_b
+                    for r in range(k):
+                        best = (b_no_a if r == b_ka else (b_no_b if r == b_kb else b_kk1)) - 2.0 * drop_b
+                        cand_ku = (b_ku2 if r == b_ku_i else b_ku1) - (add_b + drop_b)
+                        if cand_ku > best:
+                            best = cand_ku
+                        if b_uu > best:
+                            best = b_uu
+                        bin_sum[r] += best
+            for r in range(k):
+                best = const_best[r]
+                if certified[r]:
+                    tile_totals[tile, r] -= best
+                else:
+                    tile_totals[tile, r] -= 0.5 * (best + bin_sum[r])
+
+
+@kernel(
+    overloads=(
+        "i64, f64[3]:ro, f64[3]:ro, f64[2]:ro*3, f64[2]*3, i32[2], i32[2],"
+        " i64[1]:ro*4, i64[2], i64[1]:ro, i64[1]:ro, f64*2, i64, f64, b[1]:ro, i64"
+    ),
+    parallel=True,
+    cache=True,
+    nogil=True,
+)
+def _death_drop_costs_kernel(
+    em_mode, log_probs, unknown_cost_by_sample, c0b, kw_cb, ww_b,
+    d_tab, w_tab, k_tab, row_slots, pair_slots,
+    bin_starts, bin_stops, bin_cstart, bin_cstop, haplotypes, first, second,
+    min_pen, unknown_entry_prev, k, tie, uninformative, workers,
+):
+    """O(N B_hmm K^2) simultaneous pre-screen NLLs for all K single-row deletions.
+
+    Exact (K-1)-row constant-path NLL for non-switching certified samples, and the symmetric
+    midpoint of the constant-path and per-bin zero-switch-penalty (K-1)-row bounds for switching
+    samples. Parallelized across 32-sample tiles with deterministic tile-order reduction so outputs
+    are invariant to thread count, row permutation, 0/1 swap, and chromosome mirror.
+    """
+    totals = np.zeros(k, dtype=np.float64)
+    n = c0b.shape[0]
+    n_bins = c0b.shape[1]
+    if n == 0 or n_bins == 0 or k < 2:
+        return totals
+    n_pairs = len(first)
+    use_tiled = (em_mode >= 2) and (n_bins > 0) and (k > 0)
+    if use_tiled:
+        n_chunks = pair_slots.shape[0]
+        max_sl = 0
+        for c in range(n_chunks):
+            for p in range(n_pairs):
+                sl = pair_slots[c, p]
+                if sl > max_sl:
+                    max_sl = sl
+        slot_to_local = np.empty(max_sl + 1, dtype=np.int32)
+        stamp = np.zeros(max_sl + 1, dtype=np.int32)
+        u_offsets = np.zeros(n_chunks + 1, dtype=np.int32)
+        u_slots = np.empty(max(1, n_chunks * n_pairs), dtype=np.int32)
+        local_id = np.empty((n_chunks, n_pairs), dtype=np.int16)
+        max_u, _ = _fill_chunk_unique_slots(
+            pair_slots, u_offsets, u_slots, local_id, slot_to_local, stamp, np.int64(0)
+        )
+    else:
+        u_offsets = np.zeros(1, dtype=np.int32)
+        u_slots = np.zeros(1, dtype=np.int32)
+        local_id = np.zeros((1, 1), dtype=np.int16)
+        max_u = np.int64(1)
+
+    n_tiles = (n + _ASSIGN_TILE - 1) // _ASSIGN_TILE
+    w_count = workers if workers > 1 else 1
+    n_workers = w_count if w_count < n_tiles else n_tiles
+    tile_totals = np.zeros((n_tiles, k), dtype=np.float64)
+    if n_workers > 1:
+        for w in prange(n_workers):
+            _death_drop_costs_worker(
+                np.int64(w), np.int64(n_workers), np.int64(n_tiles), np.bool_(use_tiled),
+                em_mode, log_probs, unknown_cost_by_sample, c0b, kw_cb, ww_b,
+                d_tab, w_tab, k_tab, row_slots, pair_slots,
+                u_offsets, u_slots, local_id, np.int64(max_u),
+                bin_starts, bin_stops, bin_cstart, bin_cstop, haplotypes, first, second,
+                min_pen, unknown_entry_prev, k, tie, uninformative, tile_totals,
+            )
+    else:
+        _death_drop_costs_worker(
+            np.int64(0), np.int64(1), np.int64(n_tiles), np.bool_(use_tiled),
+            em_mode, log_probs, unknown_cost_by_sample, c0b, kw_cb, ww_b,
+            d_tab, w_tab, k_tab, row_slots, pair_slots,
+            u_offsets, u_slots, local_id, np.int64(max_u),
+            bin_starts, bin_stops, bin_cstart, bin_cstop, haplotypes, first, second,
+            min_pen, unknown_entry_prev, k, tie, uninformative, tile_totals,
+        )
+    for tile in range(n_tiles):
+        for r in range(k):
+            totals[r] += tile_totals[tile, r]
     return totals
 
 
@@ -1611,6 +1819,7 @@ def death_drop_costs(workspace: FixedKWorkspace, haplotypes: np.ndarray) -> np.n
     k_tab = _EMPTY_TABLE if workspace.all_unit else tables.kw_diff_table
     penalties = workspace.edge_penalties(k - 1)
     min_pen = float(np.min(penalties)) if len(penalties) > 0 else float("inf")
+    workers = max(1, int(workspace.threads))
     return _death_drop_costs_kernel(
         _emission_mode(workspace),
         workspace.log_probs,
@@ -1635,6 +1844,7 @@ def death_drop_costs(workspace: FixedKWorkspace, haplotypes: np.ndarray) -> np.n
         k,
         float(workspace.a_policy.quantum()),
         workspace.uninformative,
+        workers,
     )
 
 

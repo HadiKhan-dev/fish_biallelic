@@ -675,7 +675,7 @@ def test_a35_09_progress_uses_sibling_partial_file_and_cleans_up(tmp_path):
     main_file = CheckpointFile(main_path, kind="contig", name="c1")
     prog = evidence_windows._Progress(main_file, "abc1234567890def_id", tag="painting")
     prog.save("c0/model", {"value": 42})
-    partial_path = tmp_path / "c1.ckpt.painting.partial"
+    partial_path = tmp_path / "c1.ckpt.painting.abc1234567890def.partial"
     assert partial_path.exists()
     assert not main_path.exists()
     assert evidence_windows._Progress(main_file, "abc1234567890def_id", tag="painting").load("c0/model") == {

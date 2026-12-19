@@ -207,10 +207,10 @@ def site_values(ev, kept, partial, s, f, e):
 @kernel(overloads=overloads_for(__name__, "switch_cost"), inline="always", nogil=True)
 def switch_cost(rho, founders):
     """Per changed homologue log(1 - rho (1 - 1/K)) - log(rho / K) >= 0; +inf without a preceding
-    informative site (rho = 0), 0 for an exact uniform reset."""
+    informative site (rho = 0), 0 for an exact uniform reset or a single founder."""
     if rho == 0.0:
         return np.inf
-    if rho == 1.0:
+    if founders <= 1.0 or rho == 1.0:
         return 0.0
     return math.log1p(-rho * (1.0 - 1.0 / founders)) - math.log(rho) + math.log(founders)
 

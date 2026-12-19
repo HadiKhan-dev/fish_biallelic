@@ -308,7 +308,11 @@ def observation_counts(observed: Any, axis: int = 1, *, rows: tuple[int, int] | 
 
 def gather_observed(observed: Any, columns: Any, samples: Any = slice(None)) -> np.ndarray:
     if isinstance(observed, np.ndarray):
-        if isinstance(samples, slice) or isinstance(columns, slice):
+        if (
+            (isinstance(samples, slice) or isinstance(columns, slice))
+            and not (isinstance(samples, (int, np.integer)) or (isinstance(samples, np.ndarray) and samples.ndim == 0))
+            and not (isinstance(columns, (int, np.integer)) or (isinstance(columns, np.ndarray) and columns.ndim == 0))
+        ):
             return np.ascontiguousarray(observed[samples, columns], dtype=np.bool_)
         s_idx = _axis_indices(samples, observed.shape[0], "sample")
         c_idx = _columns(columns, observed.shape[1])

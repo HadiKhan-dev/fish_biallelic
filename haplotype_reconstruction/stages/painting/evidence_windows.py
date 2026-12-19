@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from ...contracts.likelihoods import LikelihoodView
 from ...contracts.observations import gather_observed
 from ...contracts.roles import require_schema
 from ...core.errors import InvariantError
@@ -79,6 +80,14 @@ def read_evidence(file: CheckpointFile, expected: str, *, coordinates: bool = Fa
         )
 
 
+def _unwrap_likelihoods(likelihoods: Any) -> Any:
+    """Unwrap nested channel/contamination LikelihoodView wrappers to the underlying coded or window source."""
+    source = coded_source(likelihoods)
+    while isinstance(source, LikelihoodView) and hasattr(source, "source"):
+        source = coded_source(source.source)
+    return source
+
+
 def windowed_emissions(
     likelihoods: np.ndarray | WindowArray,
     observed: np.ndarray | WindowArray,
@@ -131,7 +140,7 @@ def windowed_emissions(
     w_starts = np.r_[window_bin_starts(win_idx), len(bin_starts)]
     n_wins = len(w_starts) - 1
     part_bins = np.arange(len(bin_starts), dtype=np.int64) if parts is None else np.asarray(parts[2], dtype=np.int64)
-    windowed = isinstance(coded_source(likelihoods), WindowArray)
+    windowed = isinstance(_unwrap_likelihoods(likelihoods), WindowArray)
     if windowed:
         # Flags are already a returned output. Fill them once before GL work so
         # a large mask chunk cannot evict the GL chunk between every site window.
@@ -216,7 +225,7 @@ class _Progress:
         if hasattr(file, "path"):
             path = Path(file.path)
             self.file = CheckpointFile(
-                path.with_name(f"{path.name}.{tag}.partial"),
+                path.with_name(f"{path.name}.{tag}.{identity[:16]}.partial"),
                 kind="contig",
                 name=getattr(file, "name", path.stem),
                 nthreads=getattr(file, "nthreads", 1),
@@ -240,7 +249,12 @@ class _Progress:
     def remove(self) -> None:
         """Delete the ephemeral sibling partial container once the final scientific product is published."""
         if self._owned:
-            Path(self.file.path).unlink(missing_ok=True)
+            from ...store.container import forget_index
+
+            path = Path(self.file.path)
+            path.unlink(missing_ok=True)
+            path.with_name(path.name + ".lock").unlink(missing_ok=True)
+            forget_index(self.file.path)
 
 
 def _at_batch_boundary(builder: Callable[..., Any], batch: int, *args: Any, **kwargs: Any) -> Any:

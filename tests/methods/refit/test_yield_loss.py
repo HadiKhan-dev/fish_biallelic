@@ -209,7 +209,19 @@ def _synthetic_cross(
     )
 
 
-def _py_ordered_yield_gl(ref: int, alt: int, err: float, het: float, inv: float, rx: float, ry: float, m0: float, m2: float):
+def _py_ordered_yield_gl(
+    ref: int,
+    alt: int,
+    err: float,
+    het: float,
+    inv: float,
+    rx: float,
+    ry: float,
+    m0: float,
+    m2: float,
+    *,
+    return_eq: bool = False,
+):
     """Independent pure-Python reference for normalized ordered read-yield GLs (g00, g01, g10, g11)."""
     dp = ref + alt
     if dp <= 0:
@@ -231,14 +243,14 @@ def _py_ordered_yield_gl(ref: int, alt: int, err: float, het: float, inv: float,
     r_sum = rx + ry
     inv_eff = (4.0 * rx * ry / (r_sum * r_sum)) * inv if r_sum > 1e-30 else 0.0
 
-    def _log_pmf(p, q):
+    def _log_pmf(p, q, inv_local=inv_eff):
         if p < 1e-12:
             p, q = 1e-12, 1.0 - 1e-12
         elif q < 1e-12:
             q, p = 1e-12, 1.0 - 1e-12
-        if inv_eff <= 1e-12:
+        if inv_local <= 1e-12:
             return alt * math.log(p) + ref * math.log(q)
-        conc = 1.0 / inv_eff
+        conc = 1.0 / inv_local
         a, b = p * conc, q * conc
         return (
             (math.lgamma(alt + a) - math.lgamma(a))
@@ -254,6 +266,20 @@ def _py_ordered_yield_gl(ref: int, alt: int, err: float, het: float, inv: float,
     w01, v01 = (ry * b_alt / den01, rx * b_ref / den01) if den01 > 1e-30 else (b_alt, b_ref)
     l10 = _log_pmf(w10 * (1.0 - e) + v10 * e, v10 * (1.0 - e) + w10 * e)
     l01 = _log_pmf(w01 * (1.0 - e) + v01 * e, v01 * (1.0 - e) + w01 * e)
+    if return_eq:
+        # P3-02: intact equal-yield heterozygote likelihood for outlier background bg.
+        l_eq = _log_pmf(b_alt * (1.0 - e) + b_ref * e, b_ref * (1.0 - e) + b_alt * e, inv)
+        top = max(l00, l01, l10, l11, l_eq)
+        g00, g01, g10, g11, g_eq = (math.exp(v - top) for v in (l00, l01, l10, l11, l_eq))
+        norm = (g00 + g11) + max(g_eq, 0.5 * (g01 + g10))
+        g00, g01, g10, g11, g_eq = g00 / norm, g01 / norm, g10 / norm, g11 / norm, g_eq / norm
+        if m0 > 0.0 or m2 > 0.0:
+            keep_m = 1.0 - (m0 + m2)
+            loss_term = m0 * g00 + m2 * g11
+            g10 = keep_m * g10 + loss_term
+            g01 = keep_m * g01 + loss_term
+            g_eq = keep_m * g_eq + loss_term
+        return g00, g01, g10, g11, g_eq
     top = max(l00, l01, l10, l11)
     g00, g01, g10, g11 = (math.exp(v - top) for v in (l00, l01, l10, l11))
     norm = (g00 + g11) + 0.5 * (g01 + g10)
@@ -800,10 +826,11 @@ def test_phase_hooks_brute_force_parity_windowed_lazy_and_swap():
             q1 = max(0.0, 1.0 - (q0 + q2))
             rx, ry = float(table.state_rho[l0, idx]), float(table.state_rho[l1, idx])
             if (not corrected[n]) and abs(rx - ry) > YIELD_DIFF_TOLERANCE:
-                g00, g01, g10, g11 = _py_ordered_yield_gl(
-                    int(counts[n, s, 0]), int(counts[n, s, 1]), float(err[n]), float(het[n]), inv, rx, ry, m0s, m2s
+                g00, g01, g10, g11, g_eq = _py_ordered_yield_gl(
+                    int(counts[n, s, 0]), int(counts[n, s, 1]), float(err[n]), float(het[n]), inv, rx, ry, m0s, m2s,
+                    return_eq=True,
                 )
-                bg = (q0 * g00 + q2 * g11) + q1 * 0.5 * (g01 + g10)
+                bg = (q0 * g00 + q2 * g11) + q1 * g_eq
                 c00, c01, c10, c11 = misread_ordered(g00, g01, g10, g11, d_mis)
                 lg = [math.log(max((1.0 - eps) * c + eps * bg, YIELD_LOG_FLOOR)) for c in (c00, c01, c10, c11)]
                 e0_v = (lg[3] - lg[0]) if same else ((lg[3] - lg[1]) if a1 >= 1 else (lg[2] - lg[0]))

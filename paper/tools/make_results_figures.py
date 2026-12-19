@@ -172,12 +172,13 @@ def figure_founder_endpoint(data, out):
     ax = axes[0]
     for i, design in enumerate(DESIGNS):
         group = [r for r in records if r['design'] == design]
-        values = sorted(number(r['one_to_one_errors_per_million']) for r in group)
+        ordered = sorted(group, key=lambda r: number(r['one_to_one_errors_per_million']))
         if i % 2 == 0:
             ax.axhspan(i - .5, i + .5, color='#F3F3F3')
-        for j, (r, value) in enumerate(sorted(zip(group, values), key=lambda x: x[1])):
-            color, marker, size = special({'design': design})
-            offset = (j - (len(values) - 1) / 2) * .065
+        for j, r in enumerate(ordered):
+            value = number(r['one_to_one_errors_per_million'])
+            color, marker, size = special(r)
+            offset = (j - (len(ordered) - 1) / 2) * .065
             ax.scatter(value, i + offset, c=color, marker=marker, s=size, alpha=.8, zorder=3)
     ax.set_yticks(range(len(DESIGNS)), [design_name(d) for d in DESIGNS])
     ax.set_ylim(len(DESIGNS) - .4, -.6)
@@ -454,7 +455,7 @@ def figure_pedigree(data, out):
 
 
 def figure_times(data, out):
-    records = table(data, 'whole_run_times.csv')
+    records = [r for r in table(data, 'whole_run_times.csv') if r['version'] in {'4.1', '4.2'}]
     cases = table(data, 'cases.csv')
     fig, axes = plt.subplots(1, 2, figsize=(7.5, 9.4), sharey=True, layout='constrained')
     high = max(number(r['wall_seconds']) / 60 for r in records)

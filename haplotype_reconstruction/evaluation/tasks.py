@@ -249,6 +249,35 @@ def _validate_projected_axes(truth: ContigTruth, sites: np.ndarray, sample_ids: 
     return np.asarray([by_name[name] for name in names], dtype=np.int64)
 
 
+def _slice_truth_painting(painting, rows: np.ndarray):
+    """Return a TruthPainting holding only the interval slices for sample indices ``rows``."""
+    from ..simulation.truth import TruthPainting
+
+    offsets = [0]
+    starts = []
+    ends = []
+    hap1s = []
+    hap2s = []
+    p_off = painting.offsets
+    for r in rows.tolist():
+        lo, hi = int(p_off[r]), int(p_off[r + 1])
+        offsets.append(offsets[-1] + (hi - lo))
+        if hi > lo:
+            starts.append(painting.start[lo:hi])
+            ends.append(painting.end[lo:hi])
+            hap1s.append(painting.hap1[lo:hi])
+            hap2s.append(painting.hap2[lo:hi])
+    empty_i64 = np.empty(0, dtype=np.int64)
+    empty_i32 = np.empty(0, dtype=np.int32)
+    return TruthPainting(
+        offsets=np.asarray(offsets, dtype=np.int64),
+        start=np.concatenate(starts) if starts else empty_i64,
+        end=np.concatenate(ends) if ends else empty_i64,
+        hap1=np.concatenate(hap1s) if hap1s else empty_i32,
+        hap2=np.concatenate(hap2s) if hap2s else empty_i32,
+    )
+
+
 def _evaluate_projected(task: EvaluationTask, reader: EvaluationReader, truth: ContigTruth) -> ChromosomeEvaluation:
     """Score VCF-route products against a bound truth sidecar without deep-copying full truth arrays."""
     from dataclasses import replace
@@ -257,8 +286,18 @@ def _evaluate_projected(task: EvaluationTask, reader: EvaluationReader, truth: C
     from ..core.errors import InputError
     from .evaluate import _phase_shares, _score_founder_stages, _score_recombination, phase_scores
 
+    founder_truth: Any = truth
+    if task.founder_stages and set(map(str, task.names)) != set(map(str, truth.sample_ids)):
+        founder_rows = _validate_projected_axes(truth, np.empty(0, dtype=np.int64), task.names)
+        founder_truth = SimpleNamespace(
+            positions=truth.positions,
+            founder_haplotypes=truth.founder_haplotypes,
+            founder_mosaics=truth.founder_mosaics,
+            painting=_slice_truth_painting(truth.painting, founder_rows),
+            structure=truth.structure,
+        )
     founders_rows, component_rows, matching_rows = _score_founder_stages(
-        task.contig, truth, task.founder_stages, lambda stage: reader.stage_panels(task.contig, stage)
+        task.contig, founder_truth, task.founder_stages, lambda stage: reader.stage_panels(task.contig, stage)
     )
     row: MetricRow = dict(contig=task.contig, sites=len(truth.positions))
     phase_groups: list[MetricRow] = []

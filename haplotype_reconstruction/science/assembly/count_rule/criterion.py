@@ -252,11 +252,23 @@ def _joint_bootstrap(larger, total, sequence, cost, resamples, level, seed, samp
 
 def _test(differences, cost: CountCost, start: bool) -> MarginTest:
     differences = np.asarray(differences, np.float64)
+    value = margin(differences, cost, start)
+    if differences.size == 0:
+        return MarginTest(
+            sum=0.0,
+            margin=value,
+            loso_margin=value,
+            loso_sample=-1,
+            passes=bool(value > 0.0),
+            positive_samples=0,
+            top_samples=(),
+            top_differences=(),
+            top_shares=(),
+        )
     top = int(np.argmax(differences))
     positive = np.maximum(differences, 0.0)
     positive_total = float(positive.sum())
     order = np.argsort(-differences, kind="stable")[:TOP_SAMPLES]
-    value = margin(differences, cost, start)
     loso = margin(np.delete(differences, top), cost, start)
     return MarginTest(
         sum=float(differences.sum()),

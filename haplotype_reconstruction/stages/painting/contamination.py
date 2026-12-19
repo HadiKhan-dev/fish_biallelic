@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from ...contracts.evidence import ContigEvidence
-from ...contracts.likelihoods import LikelihoodView, _columns, gather_likelihoods
+from ...contracts.likelihoods import LikelihoodView, _axis_indices, _columns, gather_likelihoods
 from ...core.concurrency import threaded_each
 from ...core.errors import InvariantError
 from ...science.painting import contamination as science
@@ -145,7 +145,7 @@ class CorrectedLikelihoods(LikelihoodView):
     def nbytes(self) -> int:
         return int(self.rows.nbytes)
 
-    def gather(self, samples: slice, columns: Any) -> np.ndarray:
+    def gather(self, samples: Any, columns: Any) -> np.ndarray:
         cols = _columns(columns, self.source.shape[1])
         if (
             not isinstance(columns, slice)
@@ -153,8 +153,12 @@ class CorrectedLikelihoods(LikelihoodView):
             and (int(cols.min()) < 0 or int(cols.max()) >= self.source.shape[1])
         ):
             cols = _normalize_int_indices(cols, self.source.shape[1], axis=1)
-        selected = range(*samples.indices(self.source.shape[0]))
-        hits = [(target, self._row_of[sample]) for target, sample in enumerate(selected) if sample in self._row_of]
+        selected = _axis_indices(samples, self.source.shape[0], "sample")
+        hits = [
+            (target, self._row_of[sample])
+            for target, sample in enumerate(selected.tolist())
+            if sample in self._row_of
+        ]
         if not hits:
             return gather_likelihoods(self.source, cols, samples)
         if len(hits) == len(selected):
@@ -166,6 +170,59 @@ class CorrectedLikelihoods(LikelihoodView):
         for target, pos in hits:
             out[target] = self.rows[pos, cols]
         return out
+
+    @property
+    def sample_tiles(self) -> Any:
+        return self.source.sample_tiles  # AttributeError when the source has no sample tiles
+
+    @property
+    def pin_tables(self) -> Any:
+        return self.source.pin_tables  # AttributeError when the source does not pin tables
+
+    @property
+    def table_bytes(self) -> Any:
+        return self.source.table_bytes  # AttributeError when the source has no table size
+
+    @property
+    def resident_bytes(self) -> Any:
+        source_bytes = self.source.resident_bytes  # AttributeError when the source has no resident copies
+
+        def estimate(n_columns: int, samples: Any = slice(None)) -> int:
+            selected = _axis_indices(samples, self.shape[0], "sample")
+            n_flagged = sum(1 for sample in selected.tolist() if sample in self._row_of)
+            return int(source_bytes(n_columns, samples)) + n_flagged * int(n_columns) * 24
+
+        return estimate
+
+    @property
+    def resident_columns(self) -> Any:
+        copy = self.source.resident_columns  # AttributeError when the source has no resident copies
+
+        def resident(columns: Any, samples: Any = slice(None), **kwargs: Any) -> CorrectedLikelihoods:
+            cols = _columns(columns, self.shape[1])
+            if (
+                not isinstance(columns, slice)
+                and cols.size
+                and (int(cols.min()) < 0 or int(cols.max()) >= self.shape[1])
+            ):
+                cols = _normalize_int_indices(cols, self.shape[1], axis=1)
+            selected = _axis_indices(samples, self.shape[0], "sample")
+            remapped_flagged: list[int] = []
+            row_positions: list[int] = []
+            for target, sample in enumerate(selected.tolist()):
+                pos = self._row_of.get(sample)
+                if pos is not None:
+                    remapped_flagged.append(target)
+                    row_positions.append(pos)
+            sub_flagged = np.asarray(remapped_flagged, dtype=np.int64)
+            sub_rows = (
+                np.ascontiguousarray(self.rows[np.asarray(row_positions, dtype=np.int64)][:, cols], dtype=np.float64)
+                if row_positions
+                else np.empty((0, len(cols), 3), dtype=np.float64)
+            )
+            return CorrectedLikelihoods(copy(cols, samples, **kwargs), sub_flagged, sub_rows)
+
+        return resident
 
     def materialise(self, out: np.ndarray | None = None) -> np.ndarray:
         result = self.gather(slice(None), slice(None))
@@ -413,7 +470,7 @@ def cells_run(root: str, contig: str, resolved: ResolvedConfiguration, *, team: 
                 def _read_alt_depth(r0: int, r1: int, c0: int, c1: int) -> tuple[np.ndarray, np.ndarray]:
                     counts_blk = _gather_counts_block(source, r0, r1, c0, c1, n_pos)
                     alt_b = counts_blk[:, :, 1].astype(np.int32)
-                    depth_b = counts_blk[:, :, :2].sum(axis=2, dtype=np.int32)
+                    depth_b = np.add(counts_blk[:, :, 0], counts_blk[:, :, 1], dtype=np.int32)
                     del counts_blk
                     return alt_b, depth_b
 
@@ -726,7 +783,7 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
                                 for pos_f, i_f in enumerate(flag_list[f0:f1]):
                                     row = _gather_counts_block(source, i_f, i_f + 1, c0, c1, n_pos)[0]
                                     flag_alt_ch[pos_f] = row[:, 1]
-                                    flag_depth_ch[pos_f] = row[:, :2].sum(axis=1, dtype=np.int32)
+                                    np.add(row[:, 0], row[:, 1], dtype=np.int32, out=flag_depth_ch[pos_f])
                                 flag_laws_ch = law_index.slice(flagged[f0:f1], c0, c1)
                                 for d0 in range(0, n, d_step):
                                     d1 = min(n, d0 + d_step)
@@ -870,7 +927,7 @@ def corrected_evidence_with_rows(
             i = flagged[pos]
             counts = source[i] if isinstance(source, np.ndarray) else source.gather(slice(i, i + 1), columns)[0]
             alt = counts[:, 1].astype(np.int64)
-            depth = counts.sum(axis=1, dtype=np.int64)
+            depth = np.add(counts[:, 0], counts[:, 1], dtype=np.int64)
             q = science.leave_one_out_frequency(alt, depth, fraction_sum, observed_count)
             if donor[i] >= 0:
                 j = int(donor[i])

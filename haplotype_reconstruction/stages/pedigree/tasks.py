@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from functools import partial
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ...store.namespace import StoreLocation
 
 from ..inputs.protocol import analysis_contigs
 from ...contracts.genetic_map import GeneticMapSet
@@ -91,6 +95,19 @@ def decision_working_set_bytes(
     return base + prepared_bytes + panel_bytes + dyad_bytes + scan_masks
 
 
+def _probe_prepare_working_set_bytes(root: str | StoreLocation, manifest: Mapping[str, Any], contig: str) -> int:
+    return prepare_working_set_bytes(CheckpointStore(root), manifest, contig)
+
+
+def _probe_decision_working_set_bytes(
+    root: str | StoreLocation,
+    manifest: Mapping[str, Any],
+    contigs: tuple[str, ...],
+    maximum_cores: int,
+) -> int:
+    return decision_working_set_bytes(CheckpointStore(root), manifest, contigs, maximum_cores)
+
+
 def pipeline_start(
     root: str,
     maps: GeneticMapSet,
@@ -167,6 +184,7 @@ def pipeline_start(
         ),
         outputs=(RecordKey("run", PRODUCT),),
         thread_argument="threads",
+        working_set_probe=partial(_probe_decision_working_set_bytes, root, manifest, contigs, maximum_cores),
     )
 
 
@@ -188,6 +206,7 @@ def task(key, context: StageRun, *, gather_only=False) -> Task:
     base = (context.root, manifest)
     parameters = run_parameters(manifest)
     policy = NumericalPolicy(**manifest["numerical_policy"])
+    working_set_probe = None
     if key.unit == "prepare":
         action, args, product = _prepare, (*base, context.maps, key.scope, parameters, policy), prepare.KEY
         store = CheckpointStore(context.root)
@@ -195,6 +214,7 @@ def task(key, context: StageRun, *, gather_only=False) -> Task:
             max_cores=context.cores,
             working_set_bytes=prepare_working_set_bytes(store, manifest, key.scope),
         )
+        working_set_probe = partial(_probe_prepare_working_set_bytes, context.root, manifest, key.scope)
     else:
         raise SettingsError(f"unsupported pedigree task {key.unit}")
     return Task(
@@ -204,4 +224,5 @@ def task(key, context: StageRun, *, gather_only=False) -> Task:
         resources=resources,
         thread_argument="threads",
         outputs=(RecordKey(key.scope, product),),
+        working_set_probe=working_set_probe,
     )

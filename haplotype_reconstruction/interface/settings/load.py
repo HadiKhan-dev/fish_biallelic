@@ -205,9 +205,12 @@ def _convert(kind: str, value, where: str, choices: tuple, cwd: Path):
             required = {"kind", "contig", "start", "end"}
             if not isinstance(r, dict) or not required <= set(r) or set(r) - set(VARIANT_KEYS):
                 fail("variant tables with kind, contig, start, end (optional target, carriers)")
+            kind_val = _convert("str", r["kind"], where, VARIANT_KINDS, cwd)
+            if kind_val in ("duplication", "moved") and "target" not in r:
+                fail(f"{kind_val} variant requires target")
             variants.append(
                 (
-                    _convert("str", r["kind"], where, VARIANT_KINDS, cwd),
+                    kind_val,
                     _convert("str", r["contig"], where, (), cwd),
                     _convert("int", r["start"], where, (), cwd),
                     _convert("int", r["end"], where, (), cwd),
@@ -561,8 +564,12 @@ def _validate_structure(structure, contigs: tuple[str, ...]) -> None:
         order_bps = sorted({p for s, e in order for p in (s, e)} | {t for k, _, _, t in items if k == "moved"})
         for k, s, e, t in items:
             if k == "duplication" and deletions:
-                idx = bisect_right(del_starts, t) - 1
-                require(not (idx >= 0 and t < deletions[idx][1]), f"{contig}: a duplication's copy cannot lie inside a deletion")
+                anchor = e - 1 if t == e else t
+                idx = bisect_right(del_starts, anchor) - 1
+                require(
+                    not (idx >= 0 and anchor < deletions[idx][1]),
+                    f"{contig}: a duplication's copy cannot lie inside a deletion",
+                )
             if k == "moved" and order:
                 idx = bisect_left(order_starts, t) - 1
                 require(

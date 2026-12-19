@@ -191,10 +191,10 @@ def path_class_order(
 
     Returns (order int64[n] in decision order, classes int64[n] per element (0 = best), wide classes, boundary gaps)."""
     values = np.asarray(values, dtype=np.float64)
-    paths = np.asarray(paths, dtype=np.int64).reshape(len(values), -1)
     n = len(values)
     if n == 0:
         return np.zeros(0, np.int64), np.zeros(0, np.int64), 0, ()
+    paths = np.asarray(paths, dtype=np.int64).reshape(n, -1)
     if np.isnan(values).any():
         raise ValueError("tie classes of NaN are undefined")
     sign = -1.0 if descending else 1.0

@@ -39,6 +39,7 @@ __all__ = [
     "library_allele_balance",
     "sample_read_scalars",
     "betabinom_log_pq",
+    "ordered_yield_het_logs",
     "ordered_yield_gl_hoisted",
     "ordered_yield_mixed_logs",
     "build_state_yield_table",
@@ -50,6 +51,7 @@ __all__ = [
 _PROB_FLOOR = 1e-12
 _DENOM_FLOOR = 1e-30
 _INV_TOL = 1e-12
+_BB_LGAMMA_INV_MIN = 1e-5
 
 
 def _frozen(array: np.ndarray, dtype) -> np.ndarray:
@@ -82,12 +84,71 @@ def library_allele_balance(error, het):
     return b_alt, b_ref
 
 
+@kernel(overloads="i64, f64", cache=True, inline="always", nogil=True)
+def _stirling_rising_excess(n, z):
+    """Exact O(1) evaluation of ``sum_{j=0}^{n-1} log(1 + j / z)`` for ``z >= 50`` without cancellation.
+
+    Uses the strictly positive ``s = w / (2 + w)`` series for ``w = n / z <= 0.5`` (truncation error < 5e-16)
+    and factored Stirling Bernoulli B2/B4/B6 differences (truncation error <= 1 / (1680 * z^7) < 8e-16 at z >= 50).
+    """
+    if n <= 1:
+        return 0.0
+    fn = float(n)
+    w = fn / z
+    if w <= 0.5:
+        s = w / (2.0 + w)
+        s2 = s * s
+        poly = s2 * (
+            1.0 / 3.0 + s2 * (
+                1.0 / 5.0 + s2 * (
+                    1.0 / 7.0 + s2 * (
+                        1.0 / 9.0 + s2 * (
+                            1.0 / 11.0 + s2 * (
+                                1.0 / 13.0 + s2 * (
+                                    1.0 / 15.0 + s2 * (
+                                        1.0 / 17.0 + s2 * (
+                                            1.0 / 19.0 + s2 / 21.0
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        part_a = (fn - 1.0) * s + (fn + (fn - 1.0) * s) * poly
+    else:
+        part_a = (z + fn - 0.5) * math.log1p(w) - fn
+    u = 1.0 / z
+    v = 1.0 / (z + fn)
+    d = -fn * u * v
+    u2 = u * u
+    v2 = v * v
+    uv = u * v
+    t1 = d / 12.0
+    t3 = -d * (v2 + uv + u2) / 360.0
+    t5 = d * (v2 * v2 + v2 * uv + uv * uv + u2 * uv + u2 * u2) / 1260.0
+    return part_a + t1 + t3 + t5
+
+
+@kernel(overloads="i64, f64, f64", cache=True, inline="always", nogil=True)
+def _rising_log_sum(n, x, inv):
+    """Cancellation-free O(1) evaluation of ``sum_{j=0}^{n-1} log(x + j * inv)`` for ``x > 0, inv > 0``."""
+    if n <= 0:
+        return 0.0
+    z = x / inv
+    if z >= 50.0:
+        return n * math.log(x) + _stirling_rising_excess(n, z)
+    return n * math.log(inv) + (math.lgamma(z + n) - math.lgamma(z))
+
+
 @kernel(overloads="i64, i64, f64*5", cache=True, inline="always", nogil=True)
 def betabinom_log_pq(alt, ref, p, q, inv, conc, bb_depth):
     """Log Beta-Binomial(alt; alt+ref, p*conc, q*conc) or Binomial(alt; alt+ref, p) without log C(dp, alt).
 
     ``conc = 1.0 / inv`` and ``bb_depth = lgamma(conc) - lgamma(alt + ref + conc)`` are hoisted per
-    (sample, site). Strictly symmetric under ``(alt <-> ref, p <-> q)``.
+    (sample, site) for ``inv >= _BB_LGAMMA_INV_MIN``. Strictly symmetric under ``(alt <-> ref, p <-> q)``.
     """
     if p < _PROB_FLOOR:
         p = _PROB_FLOOR
@@ -95,22 +156,88 @@ def betabinom_log_pq(alt, ref, p, q, inv, conc, bb_depth):
     elif q < _PROB_FLOOR:
         q = _PROB_FLOOR
         p = 1.0 - _PROB_FLOOR
-    if inv <= _INV_TOL:
-        return alt * math.log(p) + ref * math.log(q)
     dp = alt + ref
-    # Avoid lgamma(conc) catastrophic cancellation when conc is very large (small inv_eff near hemizygous deletion).
-    if inv < 1e-7 and dp <= 2048:
-        acc = 0.0
-        for j in range(alt):
-            acc += math.log(p + j * inv)
-        for j in range(ref):
-            acc += math.log(q + j * inv)
-        for j in range(dp):
-            acc -= math.log1p(j * inv)
-        return acc
+    if dp <= 0:
+        return 0.0
+    if not (inv > 0.0):
+        return alt * math.log(p) + ref * math.log(q)
+    # Avoid lgamma(conc) catastrophic cancellation when conc is large (small inv_eff near hemizygous deletion),
+    # staying O(1) across arbitrarily deep sites (matches observation.py's 1e-5 switchover) with no discontinuity
+    # at small positive inv (P3-01).
+    if inv < _BB_LGAMMA_INV_MIN:
+        return (_rising_log_sum(alt, p, inv) + _rising_log_sum(ref, q, inv)) - _rising_log_sum(dp, 1.0, inv)
     a = p * conc
     b = q * conc
     return (math.lgamma(alt + a) - math.lgamma(a)) + (math.lgamma(ref + b) - math.lgamma(b)) + bb_depth
+
+
+@kernel(overloads="i64, i64, f64*9", cache=True, inline="always", nogil=True)
+def ordered_yield_het_logs(alt, ref, e_n, one_me, b_alt, b_ref, inv, conc, bb_depth, rx, ry):
+    """Ordered heterozygous log-likelihoods ``(l10, l01)`` for founder yields ``(rx, ry)`` with ``h_mix`` scaling.
+
+    ``l10`` is ``(x=ALT, y=REF)`` and ``l01`` is ``(x=REF, y=ALT)``. Scales Beta-Binomial inverse concentration
+    by ``h_mix = 4 * rx * ry / (rx + ry)^2`` (1 at equal yields ``rx == ry`` including ``rx == ry == 0``; 0 at
+    hemizygous deletion ``rx == 0`` or ``ry == 0`` with unequal yields, so ``l10 == l00`` and ``l01 == l11``
+    exactly at ``rx == 0, ry > 0``). Strictly equivariant under ``(rx <-> ry)`` and ``(alt <-> ref, b_alt <-> b_ref)``.
+    Callers must pass hoisted ``conc = 1.0 / inv`` and ``bb_depth = lgamma(conc) - lgamma(dp + conc)`` whenever
+    ``inv >= _BB_LGAMMA_INV_MIN`` (reused directly when ``rx == ry``; ignored when ``inv < _BB_LGAMMA_INV_MIN``).
+    """
+    dp = alt + ref
+    if dp <= 0:
+        return 0.0, 0.0
+    # (1, 0): x carries ALT (weight rx * b_alt), y carries REF (weight ry * b_ref)
+    ax10 = rx * b_alt
+    ry10 = ry * b_ref
+    den10 = ax10 + ry10
+    if den10 > _DENOM_FLOOR:
+        w10 = ax10 / den10
+        v10 = ry10 / den10
+    else:
+        w10 = b_alt
+        v10 = b_ref
+    p10 = w10 * one_me + v10 * e_n
+    q10 = v10 * one_me + w10 * e_n
+
+    # (0, 1): x carries REF (weight rx * b_ref), y carries ALT (weight ry * b_alt)
+    ay01 = ry * b_alt
+    rx01 = rx * b_ref
+    den01 = ay01 + rx01
+    if den01 > _DENOM_FLOOR:
+        w01 = ay01 / den01
+        v01 = rx01 / den01
+    else:
+        w01 = b_alt
+        v01 = b_ref
+    p01 = w01 * one_me + v01 * e_n
+    q01 = v01 * one_me + w01 * e_n
+
+    r_sum = rx + ry
+    if inv > 0.0:
+        if rx == ry:
+            inv_eff = inv
+            conc_eff = conc
+            bb_eff = bb_depth
+        elif r_sum > _DENOM_FLOOR:
+            h_mix = (4.0 * rx * ry) / (r_sum * r_sum)
+            inv_eff = h_mix * inv
+            if inv_eff >= _BB_LGAMMA_INV_MIN:
+                conc_eff = 1.0 / inv_eff
+                bb_eff = math.lgamma(conc_eff) - math.lgamma(dp + conc_eff)
+            else:
+                conc_eff = 0.0
+                bb_eff = 0.0
+        else:
+            inv_eff = 0.0
+            conc_eff = 0.0
+            bb_eff = 0.0
+    else:
+        inv_eff = 0.0
+        conc_eff = 0.0
+        bb_eff = 0.0
+
+    l10 = betabinom_log_pq(alt, ref, p10, q10, inv_eff, conc_eff, bb_eff)
+    l01 = betabinom_log_pq(alt, ref, p01, q01, inv_eff, conc_eff, bb_eff)
+    return l10, l01
 
 
 @kernel(overloads="i64, i64, f64*12", cache=True, inline="always", nogil=True)
@@ -131,56 +258,8 @@ def ordered_yield_gl_hoisted(ref, alt, e_n, b_alt, b_ref, inv, conc, l00, l11, b
     if dp <= 0:
         return 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0
 
-    # (1, 0): x carries ALT (weight rx * b_alt), y carries REF (weight ry * b_ref)
-    ax10 = rx * b_alt
-    ry10 = ry * b_ref
-    den10 = ax10 + ry10
-    if den10 > _DENOM_FLOOR:
-        w10 = ax10 / den10
-        v10 = ry10 / den10
-    else:
-        w10 = b_alt
-        v10 = b_ref
     one_me = 1.0 - e_n
-    p10 = w10 * one_me + v10 * e_n
-    q10 = v10 * one_me + w10 * e_n
-
-    # (0, 1): x carries REF (weight rx * b_ref), y carries ALT (weight ry * b_alt)
-    ay01 = ry * b_alt
-    rx01 = rx * b_ref
-    den01 = ay01 + rx01
-    if den01 > _DENOM_FLOOR:
-        w01 = ay01 / den01
-        v01 = rx01 / den01
-    else:
-        w01 = b_alt
-        v01 = b_ref
-    p01 = w01 * one_me + v01 * e_n
-    q01 = v01 * one_me + w01 * e_n
-
-    r_sum = rx + ry
-    if inv > _INV_TOL and r_sum > _DENOM_FLOOR:
-        if rx == ry:
-            inv_eff = inv
-            conc_eff = conc
-            bb_eff = bb_depth
-        else:
-            h_mix = (4.0 * rx * ry) / (r_sum * r_sum)
-            inv_eff = h_mix * inv
-            if inv_eff > _INV_TOL:
-                conc_eff = 1.0 / inv_eff
-                bb_eff = (math.lgamma(conc_eff) - math.lgamma(dp + conc_eff)) if (inv_eff >= 1e-7 or dp > 2048) else 0.0
-            else:
-                inv_eff = 0.0
-                conc_eff = 0.0
-                bb_eff = 0.0
-    else:
-        inv_eff = 0.0
-        conc_eff = 0.0
-        bb_eff = 0.0
-
-    l10 = betabinom_log_pq(alt, ref, p10, q10, inv_eff, conc_eff, bb_eff)
-    l01 = betabinom_log_pq(alt, ref, p01, q01, inv_eff, conc_eff, bb_eff)
+    l10, l01 = ordered_yield_het_logs(alt, ref, e_n, one_me, b_alt, b_ref, inv, conc, bb_depth, rx, ry)
 
     top = l00 if l00 >= l11 else l11
     if l10 > top:
@@ -215,16 +294,55 @@ def ordered_yield_mixed_logs(
     """Mixed observation log-likelihoods (lg00, lg01, lg10, lg11) under the ordered read-yield channel.
 
     Applies ordered allele misread ``K_d`` (science.shared.observation.misread_ordered), outlier redraw
-    ``eps`` against the latent cohort law ``(q0, q1, q2)``, and carrier pair mass ``pair_mass``
-    (1.0 in phase allele evidence; held-out pair mass w in founder refit).
+    ``eps`` against the latent cohort law ``(q0, q1, q2)`` using the intact equal-yield heterozygote
+    likelihood ``g_eq`` on the shared log-likelihood scale (P3-02, matching ``transmission_passages`` and
+    ``gauge_fb``), and carrier pair mass ``pair_mass`` (1.0 in phase allele evidence; held-out pair mass w
+    in founder refit).
     """
-    g00, g01, g10, g11 = ordered_yield_gl_hoisted(
-        ref, alt, e_n, b_alt, b_ref, inv, conc, l00, l11, bb_depth, rx, ry, m0, m2
-    )
+    dp = ref + alt
+    if dp <= 0:
+        g00 = g01 = g10 = g11 = g_eq = 1.0 / 3.0
+    else:
+        one_me = 1.0 - e_n
+        l10, l01 = ordered_yield_het_logs(alt, ref, e_n, one_me, b_alt, b_ref, inv, conc, bb_depth, rx, ry)
+        p_eq = b_alt * one_me + b_ref * e_n
+        q_eq = b_ref * one_me + b_alt * e_n
+        l_eq = betabinom_log_pq(alt, ref, p_eq, q_eq, inv, conc, bb_depth)
+        top = l00 if l00 >= l11 else l11
+        if l10 > top:
+            top = l10
+        if l01 > top:
+            top = l01
+        if l_eq > top:
+            top = l_eq
+        g00 = math.exp(l00 - top)
+        g11 = math.exp(l11 - top)
+        g10 = math.exp(l10 - top)
+        g01 = math.exp(l01 - top)
+        g_eq = math.exp(l_eq - top)
+        het_scale = 0.5 * (g01 + g10)
+        if g_eq > het_scale:
+            het_scale = g_eq
+        norm = (g00 + g11) + het_scale
+        if norm <= 0.0:
+            g00 = g01 = g10 = g11 = g_eq = 1.0 / 3.0
+        else:
+            inv_norm = 1.0 / norm
+            g00 *= inv_norm
+            g11 *= inv_norm
+            g10 *= inv_norm
+            g01 *= inv_norm
+            g_eq *= inv_norm
+            if m0 > 0.0 or m2 > 0.0:
+                keep_m = 1.0 - (m0 + m2)
+                loss_term = m0 * g00 + m2 * g11
+                g10 = keep_m * g10 + loss_term
+                g01 = keep_m * g01 + loss_term
+                g_eq = keep_m * g_eq + loss_term
     q1 = 1.0 - (q0 + q2)
     if q1 < 0.0:
         q1 = 0.0
-    bg = (q0 * g00 + q2 * g11) + q1 * 0.5 * (g01 + g10)
+    bg = (q0 * g00 + q2 * g11) + q1 * g_eq
     c00, c01, c10, c11 = misread_ordered(g00, g01, g10, g11, allele_misread)
     keep = 1.0 - eps
     wb = (1.0 - pair_mass) * bg
@@ -421,9 +539,9 @@ def _patch_allele_evidence_yield(
     n_states = alleles.shape[0]
     n_active = active_cols.shape[0]
     keep = 1.0 - eps
-    use_bb = inverse > _INV_TOL
-    conc = 1.0 / inverse if use_bb else 0.0
-    lgamma_conc = math.lgamma(conc) if use_bb else 0.0
+    use_lgamma = inverse >= _BB_LGAMMA_INV_MIN
+    conc = 1.0 / inverse if use_lgamma else 0.0
+    lgamma_conc = math.lgamma(conc) if use_lgamma else 0.0
 
     for idx in prange(n_active):
         s = active_cols[idx]
@@ -456,7 +574,7 @@ def _patch_allele_evidence_yield(
                 dp = ref + alt
                 l00 = alt * log_e[n] + ref * log_1me[n]
                 l11 = ref * log_e[n] + alt * log_1me[n]
-                bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_bb and dp > 0) else 0.0
+                bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_lgamma and dp > 0) else 0.0
                 lg00, lg01, lg10, lg11 = ordered_yield_mixed_logs(
                     ref, alt, err[n], b_alt[n], b_ref[n], inverse, conc, l00, l11, bb_depth,
                     rx, ry, m0s, m2s, q0, q2, eps, allele_misread, 1.0,
@@ -622,9 +740,9 @@ def _sample_yield_carrier_terms(
     n_states = alleles.shape[0]
     width = site_slot.shape[0]
     has_miss = m0_win.shape[0] > 0
-    use_bb = inverse > _INV_TOL
-    conc = 1.0 / inverse if use_bb else 0.0
-    lgamma_conc = math.lgamma(conc) if use_bb else 0.0
+    use_lgamma = inverse >= _BB_LGAMMA_INV_MIN
+    conc = 1.0 / inverse if use_lgamma else 0.0
+    lgamma_conc = math.lgamma(conc) if use_lgamma else 0.0
 
     for i in range(width):
         slot = site_slot[i]
@@ -648,7 +766,7 @@ def _sample_yield_carrier_terms(
         dp = ref + alt
         l00 = alt * log_e_n + ref * log_1me_n
         l11 = ref * log_e_n + alt * log_1me_n
-        bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_bb and dp > 0) else 0.0
+        bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_lgamma and dp > 0) else 0.0
         m0s = m0_win[i] if has_miss else 0.0
         m2s = m2_win[i] if has_miss else 0.0
         lg00, lg01, lg10, lg11 = ordered_yield_mixed_logs(
@@ -800,9 +918,9 @@ def _patch_site_posteriors_yield(
     a_stay = 1.0 - e_hom
     a_stay2 = a_stay * a_stay
     d = allele_misread
-    use_bb = inverse > _INV_TOL
-    conc = 1.0 / inverse if use_bb else 0.0
-    lgamma_conc = math.lgamma(conc) if use_bb else 0.0
+    use_lgamma = inverse >= _BB_LGAMMA_INV_MIN
+    conc = 1.0 / inverse if use_lgamma else 0.0
+    lgamma_conc = math.lgamma(conc) if use_lgamma else 0.0
 
     flip = np.empty(n_states, dtype=np.float64)
     uniq_rho = np.empty(n_states, dtype=np.float64)
@@ -849,7 +967,7 @@ def _patch_site_posteriors_yield(
         dp = ref + alt
         l00 = alt * log_e_n + ref * log_1me_n
         l11 = ref * log_e_n + alt * log_1me_n
-        bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_bb and dp > 0) else 0.0
+        bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_lgamma and dp > 0) else 0.0
         m0s = m0_win[i] if has_miss else 0.0
         m2s = m2_win[i] if has_miss else 0.0
 

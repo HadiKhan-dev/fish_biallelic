@@ -124,6 +124,14 @@ def render() -> str:
     ]
     uses = {
         "SLURM_MEM_PER_NODE": "Optional memory-limit input in MiB, subordinate to validated process limits.",
+        "SLURM_MEM_PER_CPU": (
+            "Optional per-CPU memory-limit input in MiB, multiplied by the Slurm CPU count when "
+            "`SLURM_MEM_PER_NODE` is unset and subordinate to validated process limits."
+        ),
+        "SLURM_CPUS_ON_NODE": "Slurm node CPU count that scales `SLURM_MEM_PER_CPU` when present.",
+        "SLURM_CPUS_PER_TASK": (
+            "Slurm per-task CPU count that scales `SLURM_MEM_PER_CPU` when `SLURM_CPUS_ON_NODE` is unset."
+        ),
         "NUMBA_CACHE_DIR": (
             "Base of the host's shared compilation cache (`<base>/<host>/<code key>`) when `[execution] scratch` is "
             "not set; the runtime passes its chosen cache directory to workers through it."

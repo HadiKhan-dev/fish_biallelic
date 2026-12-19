@@ -997,8 +997,7 @@ def test_t2_13_shares_likelihood_memory_unwraps_missed_likelihoods(monkeypatch: 
     # End-to-end _run_refit check with slice columns and search_alleles_reversed=True does not mutate raw.
     seen_gl = []
     monkeypatch.setattr(sel_tasks, "gather_likelihoods", lambda _src, _cols: raw)
-    monkeypatch.setattr(sel_tasks, "mix_likelihoods", lambda gl, bg, o, m: (seen_gl.append(gl.copy()), gl)[1])
-    monkeypatch.setattr(sel_tasks, "refit_component", lambda *a, **kw: "ok")
+    monkeypatch.setattr(sel_tasks, "refit_component", lambda h, gl, *a, **kw: (seen_gl.append(gl.copy()), "ok")[1])
     monkeypatch.setattr(sel_tasks, "finish_component", lambda t, o, s: o)
     task = ContextRefitTask(
         index=0,

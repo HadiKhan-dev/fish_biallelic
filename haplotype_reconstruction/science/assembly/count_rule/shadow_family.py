@@ -168,22 +168,29 @@ def _bnb_shadow_family(
         # Criterion (a): keep any subtree that could beat or tie best_decision.
         if best_decision is None:
             return False
-        if not best_decision.accept_larger and lo_s > 0.0:
-            return True
-        return best_decision.margin < total_margin - eps and lo_s > best_decision.margin
+        if not best_decision.accept_larger:
+            return lo_s > 0.0 or lo_s > best_decision.margin
+        if best_decision.margin < total_margin - eps:
+            return lo_s > best_decision.margin
+        # When best_decision is clamped at total_margin (> 0), any subtree with lo_s > total_margin
+        # guarantees every leaf accepts with the exact same margin == total_margin (only diagnostic
+        # loso_margin can vary). Prune so clamped accepting families certify instead of exhausting budget.
+        return lo_s > total_margin and lo_s > best_decision.margin
 
     # Seed with conventional incumbent first (guaranteed evaluated on budget exhaustion), then
-    # extremal leaves (min lower bound & max upper bound if sign can vary) for tight instant bounds.
+    # extremal leaves (min lower bound & max upper bound if sign can vary) if not already certified.
     incumbent_idx = tuple(len(choices[slot]) - 1 if reverse else 0 for slot in varying)
     _eval_leaf(incumbent_idx)
-    if len(evaluated_leaves) < budget:
-        min_tup = tuple(ordered[pos][0][2] for pos in range(m))
-        if min_tup not in evaluated_leaves:
-            _eval_leaf(min_tup)
-    if can_accept_globally and can_reject_globally and len(evaluated_leaves) < budget:
-        max_tup = tuple(max_pick_list)
-        if max_tup not in evaluated_leaves:
-            _eval_leaf(max_tup)
+    incumbent_decision = decisions_in_order[0][1]
+    if not _subtree_prunable(global_lo, global_hi):
+        if len(evaluated_leaves) < budget:
+            min_tup = tuple(ordered[pos][0][2] for pos in range(m))
+            if min_tup not in evaluated_leaves:
+                _eval_leaf(min_tup)
+        if can_accept_globally and can_reject_globally and len(evaluated_leaves) < budget:
+            max_tup = tuple(max_pick_list)
+            if max_tup not in evaluated_leaves:
+                _eval_leaf(max_tup)
 
     if m == 0:
         return [res for _, res in decisions_in_order], best_decision, True, has_accept and has_reject
@@ -266,7 +273,10 @@ def _bnb_shadow_family(
     decisions_in_order.sort(key=lambda item: item[0])
     decisions = [res for _, res in decisions_in_order]
     unresolved = has_accept and has_reject
-    return decisions, best_decision, complete, unresolved
+    # On budget exhaustion without proven opposed verdicts, return the conventional incumbent
+    # (matching the non-B&B overflow policy) rather than a traversal-order-dependent partial leaf.
+    selected = best_decision if (complete or unresolved) else incumbent_decision
+    return decisions, selected, complete, unresolved
 
 
 def shadow_family_decision(

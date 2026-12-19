@@ -28,9 +28,45 @@ _R = TypeVar("_R")
 
 SHARE_POLL_SECONDS = 0.2
 
+_NUMBA_LOCK = threading.RLock()
+_FANOUT_DEPTH = 0
+_FANOUT_SAVED = 1
+
 
 def _numba_cap() -> int:
     return max(1, int(cast(Any, numba.config).NUMBA_NUM_THREADS))
+
+
+class _FanoutPin:
+    """Ref-counted process-global Numba=1 pin held across worker fanout until every worker exits."""
+
+    __slots__ = ("_refs", "_closed")
+
+    def __init__(self) -> None:
+        global _FANOUT_DEPTH, _FANOUT_SAVED
+        with _NUMBA_LOCK:
+            self._refs = 1
+            self._closed = False
+            if _FANOUT_DEPTH == 0:
+                _FANOUT_SAVED = int(numba.get_num_threads())
+            _FANOUT_DEPTH += 1
+            numba.set_num_threads(1)
+
+    def acquire(self) -> None:
+        with _NUMBA_LOCK:
+            self._refs += 1
+
+    def release(self) -> None:
+        global _FANOUT_DEPTH
+        with _NUMBA_LOCK:
+            if self._closed:
+                return
+            self._refs -= 1
+            if self._refs == 0:
+                self._closed = True
+                _FANOUT_DEPTH -= 1
+                if _FANOUT_DEPTH == 0:
+                    numba.set_num_threads(max(1, min(_FANOUT_SAVED, _numba_cap())))
 
 
 class RefinementTeam:
@@ -70,69 +106,94 @@ class RefinementTeam:
 
     @contextmanager
     def scope(self, cores: int | None = None) -> Iterator[None]:
-        previous = numba.get_num_threads()
         limit = _numba_cap()
         target = self.cores if cores is None else int(cores)
-        numba.set_num_threads(max(1, min(target, limit)))
+        with _NUMBA_LOCK:
+            if _FANOUT_DEPTH > 0:
+                pinned = True
+                previous = 1
+            else:
+                pinned = False
+                previous = int(numba.get_num_threads())
+                numba.set_num_threads(max(1, min(target, limit)))
         try:
             yield
         finally:
-            restore = min(previous, self.cores) if self.live else previous
-            numba.set_num_threads(max(1, min(restore, limit)))
+            if not pinned:
+                live_cap = self.cores if self.live else previous
+                with _NUMBA_LOCK:
+                    if _FANOUT_DEPTH == 0:
+                        restore = min(previous, live_cap) if self.live else previous
+                        numba.set_num_threads(max(1, min(restore, limit)))
 
     def map(self, function: Callable[[_T], _R], items: list[_T]) -> list[_R]:
         """Run independent templates in supplied order and return results in that order."""
-
-        def run(item: _T) -> _R:
-            previous = numba.get_num_threads()
-            numba.set_num_threads(1)
-            try:
-                return function(item)
-            finally:
-                numba.set_num_threads(previous)
-
+        if not items:
+            return []
         outcomes: list[Any] = [None] * len(items)
         # A window budget stop is an ordinary, recoverable search outcome. Keep
         # its deterministic first-index semantics. Other errors abort this worker.
         failed: dict[int, WindowWorkLimit] = {}
         limit = _numba_cap()
         if len(items) <= 1 or limit <= 1 or self.cores <= 1:
-            for index, item in enumerate(items):
-                try:
-                    outcomes[index] = run(item)
-                except WindowWorkLimit as error:
-                    failed[index] = error
+            pin = _FanoutPin()
+            try:
+                for index, item in enumerate(items):
+                    try:
+                        outcomes[index] = function(item)
+                    except WindowWorkLimit as error:
+                        failed[index] = error
+            finally:
+                pin.release()
         else:
             pending = list(enumerate(items))
             pending.reverse()
             running: dict[Future[Any], int] = {}
+            threads: list[threading.Thread] = []
             fatal: list[BaseException] = []
+            pin = _FanoutPin()
 
             def launch(fut: Future[Any], item: _T) -> None:
                 try:
-                    fut.set_result(run(item))
+                    fut.set_result(function(item))
                 except BaseException as error:
                     if not isinstance(error, WindowWorkLimit):
                         fatal.append(error)
                     fut.set_exception(error)
+                finally:
+                    pin.release()
 
-            with self._holding(lambda: len(running)):
-                while pending or running:
-                    allowed = max(1, min(self.cores, limit))
-                    while pending and len(running) < allowed and not fatal:
-                        index, item = pending.pop()
-                        fut: Future[Any] = Future()
-                        running[fut] = index
-                        threading.Thread(target=launch, args=(fut, item), daemon=True).start()
-                    if fatal:
-                        raise fatal[0]
-                    done, _ = wait(tuple(running), timeout=SHARE_POLL_SECONDS, return_when=FIRST_COMPLETED)
-                    for fut in done:
-                        index = running.pop(fut)
-                        try:
-                            outcomes[index] = fut.result()
-                        except WindowWorkLimit as error:
-                            failed[index] = error
+            try:
+                with self._holding(lambda: len(running)):
+                    while pending or running:
+                        allowed = max(1, min(self.cores, limit))
+                        while pending and len(running) < allowed and not fatal:
+                            index, item = pending.pop()
+                            fut: Future[Any] = Future()
+                            running[fut] = index
+                            pin.acquire()
+                            thread = threading.Thread(target=launch, args=(fut, item), daemon=True)
+                            try:
+                                thread.start()
+                            except BaseException:
+                                pin.release()
+                                running.pop(fut, None)
+                                raise
+                            threads.append(thread)
+                        if fatal:
+                            raise fatal[0]
+                        done, _ = wait(tuple(running), timeout=SHARE_POLL_SECONDS, return_when=FIRST_COMPLETED)
+                        for fut in done:
+                            index = running.pop(fut)
+                            try:
+                                outcomes[index] = fut.result()
+                            except WindowWorkLimit as error:
+                                failed[index] = error
+            finally:
+                if not fatal:
+                    for thread in threads:
+                        thread.join()
+                pin.release()
         if failed:
             raise failed[min(failed)]
         return outcomes
@@ -167,24 +228,36 @@ class RefinementTeam:
 
         shares = _Shares(min(self.cores, limit), caps)
         fatal: list[BaseException] = []
+        threads: list[threading.Thread] = []
+        pin = _FanoutPin()
 
         def run(index: int, function: Callable[[RefinementExecution], _R], fut: Future[Any]) -> None:
-            if not fut.set_running_or_notify_cancel():
-                shares.finish(index)
-                return
-            shares.start(index)
+            finished = False
             try:
-                child = _ChildTeam(shares, index)
-                child.sample_work = self.sample_work
-                with child.scope():
-                    value = function(child)
-                fut.set_result((index, value))
-            except BaseException as error:
-                if not isinstance(error, WindowWorkLimit):
-                    fatal.append(error)
-                fut.set_exception(error)
+                if not fut.set_running_or_notify_cancel():
+                    shares.finish(index)
+                    finished = True
+                    return
+                shares.start(index)
+                try:
+                    child = _ChildTeam(shares, index)
+                    child.sample_work = self.sample_work
+                    with child.scope():
+                        value = function(child)
+                except BaseException as error:
+                    if not isinstance(error, WindowWorkLimit):
+                        fatal.append(error)
+                    shares.finish(index)
+                    finished = True
+                    fut.set_exception(error)
+                else:
+                    shares.finish(index)
+                    finished = True
+                    fut.set_result((index, value))
             finally:
-                shares.finish(index)
+                if not finished:
+                    shares.finish(index)
+                pin.release()
 
         pending = list(enumerate(functions))
         pending.reverse()
@@ -207,9 +280,12 @@ class RefinementTeam:
                 fut: Future[Any] = Future()
                 futures[index] = fut
                 active.add(fut)
+                pin.acquire()
+                thread = threading.Thread(target=run, args=(index, fn, fut), daemon=True)
                 try:
-                    threading.Thread(target=run, args=(index, fn, fut), daemon=True).start()
+                    thread.start()
                 except BaseException as error:
+                    pin.release()
                     fatal.append(error)
                     shares.finish(index)
                     futures.pop(index, None)
@@ -218,6 +294,7 @@ class RefinementTeam:
                         shares.finish(idx_rest)
                     pending.clear()
                     raise
+                threads.append(thread)
 
         with self._holding(shares.held):
             try:
@@ -229,11 +306,11 @@ class RefinementTeam:
                             if done_now:
                                 active.difference_update(done_now)
                         admit()
-                    finished = futures.pop(index)
-                    active.discard(finished)
+                    finished_fut = futures.pop(index)
+                    active.discard(finished_fut)
                     if fatal:
                         raise fatal[0]
-                    yield finished.result()
+                    yield finished_fut.result()
             finally:
                 pending.clear()
                 with shares.lock:
@@ -248,6 +325,10 @@ class RefinementTeam:
                 remaining = {f for f in futures.values() if not f.done()}
                 while remaining and not fatal:
                     _, remaining = wait(remaining, timeout=SHARE_POLL_SECONDS)
+                if not fatal:
+                    for thread in threads:
+                        thread.join()
+                pin.release()
                 if fatal:
                     raise fatal[0]
 
@@ -309,3 +390,10 @@ class _ChildTeam(RefinementTeam):
     @property
     def cores(self) -> int:
         return self._shares.allocation(self._index, self.holding())
+
+    @contextmanager
+    def scope(self, cores: int | None = None) -> Iterator[None]:
+        # Concurrent children run under the parent fanout's Numba pin; never mutate
+        # process-global Numba threads from a worker or re-call self.cores on teardown.
+        del cores
+        yield

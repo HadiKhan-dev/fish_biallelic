@@ -93,8 +93,8 @@ def affinity_cpus() -> int:
     return max(1, int(count))
 
 
-def _cpu_mounts(legacy: bool) -> Iterator[tuple[PurePosixPath, Path]]:
-    """CPU hierarchy roots and their visible mount points, including subtree mounts."""
+def _cgroup_mounts(controller: str, legacy: bool) -> Iterator[tuple[PurePosixPath, Path]]:
+    """Cgroup hierarchy roots and their visible mount points for ``controller``, including subtree mounts."""
     try:
         entries = Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines()
     except OSError:
@@ -106,18 +106,87 @@ def _cpu_mounts(legacy: bool) -> Iterator[tuple[PurePosixPath, Path]]:
         if len(fields) < 5 or len(fs) < 3:
             continue
         if legacy:
-            if fs[0] != "cgroup" or "cpu" not in fs[2].split(","):
+            if fs[0] != "cgroup" or controller not in fs[2].split(","):
                 continue
         elif fs[0] != "cgroup2":
             continue
         # The kernel escapes whitespace and backslashes in mountinfo path fields.
-        root, point = (f.replace(r"\040", " ").replace(r"\011", "\t").replace(r"\012", "\n").replace(r"\134", "\\")
-                       for f in fields[3:5])
+        root, point = (
+            f.replace(r"\040", " ").replace(r"\011", "\t").replace(r"\012", "\n").replace(r"\134", "\\")
+            for f in fields[3:5]
+        )
         yield PurePosixPath(root), Path(point)
         found = True
     if not found:
-        for name in (("cpu", "cpu,cpuacct", "cpuacct,cpu") if legacy else ("",)):
+        if legacy:
+            names = ("cpu", "cpu,cpuacct", "cpuacct,cpu") if controller == "cpu" else (controller,)
+        else:
+            names = ("",)
+        for name in names:
             yield PurePosixPath("/"), Path("/sys/fs/cgroup") / name
+
+
+def _cpu_mounts(legacy: bool) -> Iterator[tuple[PurePosixPath, Path]]:
+    """CPU hierarchy roots and their visible mount points, including subtree mounts."""
+    yield from _cgroup_mounts("cpu", legacy)
+
+
+def _memory_mounts(legacy: bool) -> Iterator[tuple[PurePosixPath, Path]]:
+    """Memory hierarchy roots and their visible mount points, including subtree mounts."""
+    yield from _cgroup_mounts("memory", legacy)
+
+
+def _cgroup_directories(
+    path: PurePosixPath, mounts: list[tuple[PurePosixPath, Path]], pid: str
+) -> Iterator[tuple[Path, Path]]:
+    """Yield ``(leaf_directory, mount_point)`` pairs for ``path``, including private cgroupns fallback."""
+    matched = False
+    for root, point in mounts:
+        if not path.is_relative_to(root):
+            continue
+        matched = True
+        yield point / path.relative_to(root), point
+    if not matched and path.is_absolute():
+        # Inside a private cgroup namespace (CLONE_NEWCGROUP), /proc/self/cgroup is virtualized
+        # relative to the namespace root while mountinfo reports the host subtree as mnt_root.
+        # Probe candidate subtree mounts and confirm our PID sits in cgroup.procs (when readable)
+        # so unrelated visible mounts on a host are not applied.
+        relative = path.relative_to("/")
+        for root, point in mounts:
+            if root == PurePosixPath("/"):
+                continue
+            directory = point / relative
+            if not directory.is_dir():
+                continue
+            try:
+                procs = (directory / "cgroup.procs").read_text().split()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            else:
+                if pid not in procs:
+                    continue
+            yield directory, point
+
+
+def _walk_cpu_quota(directory: Path, point: Path, legacy: bool, available: int) -> int:
+    while True:
+        try:
+            if legacy:
+                quota = int((directory / "cpu.cfs_quota_us").read_text())
+                period = int((directory / "cpu.cfs_period_us").read_text())
+            else:
+                quota, period = map(int, (directory / "cpu.max").read_text().split())
+            if quota > 0 and period > 0:
+                available = min(available, (quota + period - 1) // period)
+        except (OSError, ValueError):
+            # An unlimited ("max") or unreadable leaf can still have a bounded parent.
+            pass
+        if directory == point or directory.parent == directory:
+            break
+        directory = directory.parent
+    return available
 
 
 def automatic_cpus() -> int:
@@ -131,6 +200,7 @@ def automatic_cpus() -> int:
         entries = Path("/proc/self/cgroup").read_text(errors="surrogateescape").splitlines()
     except OSError:
         return available
+    pid = str(os.getpid())
     for entry in entries:
         fields = entry.split(":", 2)
         if len(fields) != 3:
@@ -142,25 +212,9 @@ def automatic_cpus() -> int:
         path = PurePosixPath(group)
         if ".." in path.parts:
             continue
-        for root, point in _cpu_mounts(legacy):
-            if not path.is_relative_to(root):
-                continue
-            directory = point / path.relative_to(root)
-            while True:
-                try:
-                    if legacy:
-                        quota = int((directory / "cpu.cfs_quota_us").read_text())
-                        period = int((directory / "cpu.cfs_period_us").read_text())
-                    else:
-                        quota, period = map(int, (directory / "cpu.max").read_text().split())
-                    if quota > 0 and period > 0:
-                        available = min(available, (quota + period - 1) // period)
-                except (OSError, ValueError):
-                    # An unlimited ("max") or unreadable leaf can still have a bounded parent.
-                    pass
-                if directory == point:
-                    break
-                directory = directory.parent
+        mounts = list(_cpu_mounts(legacy))
+        for directory, point in _cgroup_directories(path, mounts, pid):
+            available = _walk_cpu_quota(directory, point, legacy, available)
     return available
 
 
@@ -266,6 +320,41 @@ def _process_tree_rss_bytes(root: int | None = None) -> int:
     return total
 
 
+def _walk_memory_pressure(
+    directory: Path, point: Path, version1: bool, groups: list[tuple[bool, int, int]]
+) -> None:
+    while True:
+        try:
+            cap = int((directory / ("memory.limit_in_bytes" if version1 else "memory.max")).read_text())
+            used = int((directory / ("memory.usage_in_bytes" if version1 else "memory.current")).read_text())
+            if 0 < cap < 1 << 60:
+                used = max(0, used - _inactive_file_bytes(directory, version1))
+                groups.append((directory.name.startswith("job_"), cap, used))
+        except (OSError, ValueError):
+            pass
+        if directory == point or directory.parent == directory:
+            break
+        directory = directory.parent
+
+
+def _slurm_memory_cap_bytes() -> int | None:
+    """Slurm job memory allocation cap in bytes from SLURM_MEM_PER_NODE or SLURM_MEM_PER_CPU."""
+    slurm_node = os.environ.get("SLURM_MEM_PER_NODE", "")
+    if slurm_node.isdigit() and int(slurm_node) > 0:
+        return int(slurm_node) << 20
+    slurm_cpu = os.environ.get("SLURM_MEM_PER_CPU", "")
+    if slurm_cpu.isdigit() and int(slurm_cpu) > 0:
+        cpus = None
+        for raw in (os.environ.get("SLURM_CPUS_ON_NODE", ""), os.environ.get("SLURM_CPUS_PER_TASK", "")):
+            if raw.isdigit() and int(raw) > 0:
+                cpus = int(raw)
+                break
+        if cpus is None:
+            cpus = affinity_cpus()
+        return (int(slurm_cpu) * cpus) << 20
+    return None
+
+
 def memory_pressure() -> tuple[int, int, int] | None:
     """(working set, capacity, available bytes) for this job, with MemAvailable fallback.
 
@@ -281,30 +370,26 @@ def memory_pressure() -> tuple[int, int, int] | None:
                 info[key] = int(value.split()[0]) * 1024
     except (OSError, ValueError, IndexError):
         pass
-    groups = []
+    groups: list[tuple[bool, int, int]] = []
     try:
-        entries = Path("/proc/self/cgroup").read_text().splitlines()
+        entries = Path("/proc/self/cgroup").read_text(errors="surrogateescape").splitlines()
     except OSError:
         entries = []
+    pid = str(os.getpid())
     for entry in entries:
-        _, controllers, relative = entry.split(":", 2)
+        fields = entry.split(":", 2)
+        if len(fields) != 3:
+            continue
+        _, controllers, relative = fields
         v1 = "memory" in controllers.split(",")
         if not v1 and controllers:
             continue
-        root = Path("/sys/fs/cgroup/memory" if v1 else "/sys/fs/cgroup")
-        directory = root / relative.lstrip("/")
-        while directory == root or root in directory.parents:
-            try:
-                cap = int((directory / ("memory.limit_in_bytes" if v1 else "memory.max")).read_text())
-                used = int((directory / ("memory.usage_in_bytes" if v1 else "memory.current")).read_text())
-                if 0 < cap < 1 << 60:
-                    used = max(0, used - _inactive_file_bytes(directory, v1))
-                    groups.append((directory.name.startswith("job_"), cap, used))
-            except (OSError, ValueError):
-                pass
-            if directory == root:
-                break
-            directory = directory.parent
+        path = PurePosixPath(relative)
+        if ".." in path.parts:
+            continue
+        mounts = list(_memory_mounts(v1))
+        for directory, point in _cgroup_directories(path, mounts, pid):
+            _walk_memory_pressure(directory, point, v1, groups)
     if groups:
         jobs = [g for g in groups if g[0]]
         _, cap, used = min(jobs or groups, key=lambda g: g[1])
@@ -313,9 +398,9 @@ def memory_pressure() -> tuple[int, int, int] | None:
         return (used, cap, max(0, available))
     if "MemTotal" in info and "MemAvailable" in info:
         cap, available = (info["MemTotal"], info["MemAvailable"])
-        slurm = os.environ.get("SLURM_MEM_PER_NODE", "")
-        if slurm.isdigit() and int(slurm) > 0:
-            cap = min(cap, int(slurm) << 20)
+        slurm_cap = _slurm_memory_cap_bytes()
+        if slurm_cap is not None:
+            cap = min(cap, slurm_cap)
         used = _process_tree_rss_bytes()
         available = max(0, min(available, cap - used))
         return (used, cap, available)

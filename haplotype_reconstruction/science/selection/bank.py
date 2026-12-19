@@ -51,6 +51,7 @@ from ..shared.copying import COPYING_RATE
 from ..shared.copying_model import PreparedBlock
 from ..shared.misfit import cohort_law, site_frequency
 from .fit import canonical as canonical_start
+from .fit import canonical_order
 from .fit import unique_rows as unique_integer_rows
 from .parameters import (
     BANK_COMPLETION_ROW_FACTOR,
@@ -205,7 +206,24 @@ def complete_proposals(
     k0, length = original.shape
     alt_cap = BANK_COMPLETION_ROW_FACTOR * max(1, k0)
     bank_cap = max(BANK_MAX_ROWS_FLOOR, BANK_MAX_ROWS_FACTOR * max(1, k0))
-    proposals = [np.asarray(panel) for panel in proposal_panels]
+    raw_proposals = [np.asarray(panel) for panel in proposal_panels]
+    proposals: list[np.ndarray] = []
+    seen_proposals: set[tuple[tuple[int, ...], bytes]] = set()
+    missing = 0
+    for panel in raw_proposals:
+        if panel.ndim != 2 or panel.shape[0] == 0:
+            continue
+        informative = (panel >= 0).any(axis=1)
+        if not np.any(informative):
+            continue
+        norm = np.ascontiguousarray(panel[informative], dtype=np.int8)
+        order = canonical_order(norm)
+        pkey = (norm.shape, np.ascontiguousarray(norm[order], dtype=np.int8).tobytes())
+        if pkey in seen_proposals:
+            continue
+        seen_proposals.add(pkey)
+        missing += int((~informative).sum()) * panel.shape[1]
+        proposals.append(panel[informative])
     # Pack row keys only when every compared matrix is strictly binary 0/1 so identical rows hash identically.
     all_binary = (
         length > 0
@@ -219,7 +237,6 @@ def complete_proposals(
     class_panels: dict[int, set[int]] = {}
     overflowed_size: int | None = None
     panel_overflowed: set[int] = set()
-    missing = 0
     for panel_idx, panel in enumerate(proposals):
         fixed: list[np.ndarray] = []
         options: list[np.ndarray] = []
@@ -1191,13 +1208,18 @@ def _bank_search(
     starts_overflow = False
     rev_conv = reverse_conventions(reverse)
     remaining_src: dict[bytes, int] = {}
+    remaining_sigs: dict[tuple[int, ...], int] = {}
     for panel in sources:
         if len(panel):
             pck = _compact_panel_key(panel_key(panel))
             remaining_src[pck] = remaining_src.get(pck, 0) + 1
+            psig = _panel_sig(panel)
+            remaining_sigs[psig] = remaining_sigs.get(psig, 0) + 1
+    seen_dup_sigs: set[tuple[int, ...]] = set()
+    needed_endpoints: set[bytes] = set()
 
     def _save_trimmed_release(ck: bytes, entry: _ScoredEntry) -> None:
-        if remaining_src.get(ck, 0) > 0:
+        if ck not in trimmed_releases and (remaining_src.get(ck, 0) > 0 or ck in needed_endpoints):
             trimmed_releases[ck] = released(entry)
 
     for index, panel in enumerate(sources):
@@ -1239,6 +1261,19 @@ def _bank_search(
                 remaining_src[pck] = rem
             else:
                 remaining_src.pop(pck, None)
+            psig = _panel_sig(panel)
+            rem_sig = remaining_sigs.get(psig, 0) - 1
+            if rem_sig > 0:
+                remaining_sigs[psig] = rem_sig
+                seen_dup_sigs.add(psig)
+            else:
+                remaining_sigs.pop(psig, None)
+                seen_dup_sigs.discard(psig)
+        needed_endpoints = (
+            {ek for sig in seen_dup_sigs for ek in endpoint_keys.get(sig, ())}
+            if seen_dup_sigs
+            else set()
+        )
         _trim_scored(
             {_compact_panel_key(k_s) for k_s in starts_by_key},
             allow_drop_panel=False,
@@ -1356,7 +1391,11 @@ def candidate_bank(
     and bank rows in the initial round, extra sources in context rounds.
     """
     original_latent = np.asarray(original_latent, dtype=np.int64)
-    proposal_panels = list(proposal_panels)
+    proposal_panels = [
+        arr
+        for panel in proposal_panels
+        if (arr := np.asarray(panel)).ndim == 2 and arr.shape[0] > 0 and bool((arr >= 0).any())
+    ]
     summary = None
     bank_capped = False
     rows_capped_any = False

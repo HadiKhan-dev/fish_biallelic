@@ -103,6 +103,14 @@ def _release(
     ).quantum()
     k = int(haplotypes.shape[0])
     length = int(haplotypes.shape[1])
+    if k == 0 or length == 0 or np.shape(likelihoods)[0] == 0:
+        return (
+            np.full((k, length), 0.5, dtype=np.float64),
+            np.zeros((k, length), dtype=np.int64),
+            np.full((k, length), -1, dtype=np.int8),
+            0,
+            0,
+        )
     lik_ro = _ro_view(likelihoods, np.float64)
     hap_ro = _ro_view(haplotypes, np.int64)
     obs_ro = _ro_view(observed, np.bool_)

@@ -21,6 +21,7 @@ from haplotype_reconstruction.contracts.assembly import ComponentRefinement, Lev
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import CountCall, CountStepDecision, FounderComponent, PreparedPanel
 from haplotype_reconstruction.core import ties
+from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.core.ties import TieCensus
 
 from .. import orders as tie_rules
@@ -30,7 +31,7 @@ from ..count_rule.founder_gate import founder_gate
 from ..count_rule.parameters import CountRuleParameters
 from .capabilities import ComponentWorkspaceView, RefinementExecution, RefinementRecords
 from .costs import component_store_bytes
-from .count import _terminal_family, count_pass
+from .count import _terminal_family, count_pass, resolve_branch_status
 from .fit import SweepEngine
 from .parameters import RefinementParameters
 from .reductions import panel_objective
@@ -169,6 +170,16 @@ def macro_context(component, l1_context):
     groups = sorted(by_span)
     if not groups or all(end - start == 1 for start, end in groups):
         return None
+    valid_groups = [group for group in groups if group[0] < group[1]]
+    if len(valid_groups) >= 2:
+        reach = valid_groups[0][1]
+        for next_group in valid_groups[1:]:
+            if reach < next_group[0]:
+                raise InvariantError(
+                    f"macro_context L1 groups have an interior gap before {next_group} (covered up to {reach})"
+                )
+            if next_group[1] > reach:
+                reach = next_group[1]
     return groups, [np.asarray(list(by_span[group].values()), np.int64) for group in groups]
 
 
@@ -318,16 +329,31 @@ def _polish(engine, result, budget, *, concurrent: bool = True):
                 fits[i] = engine.converge(warm_panels[i], labels[i], budget, polish=True, ordinal=ordinals[i])
             elif rest:
                 engine.speculative = True
-                for pos, fit in budget.concurrent(
-                    [
-                        lambda child, i=i: engine.converge(
-                            warm_panels[i], labels[i], child, polish=True, ordinal=ordinals[i]
+                failures: list[BaseException] = []
+
+                def _run_polish_child(child, idx):
+                    try:
+                        return engine.converge(
+                            warm_panels[idx], labels[idx], child, polish=True, ordinal=ordinals[idx]
                         )
-                        for i in rest
-                    ],
-                    label="founder_refinement polish",
-                ):
-                    fits[rest[pos]] = fit
+                    except BaseException as error:
+                        failures.append(error)
+                        engine.windows.work.abort()
+                        raise
+
+                try:
+                    for pos, fit in budget.concurrent(
+                        [lambda child, idx=i: _run_polish_child(child, idx) for i in rest],
+                        label="founder_refinement polish",
+                    ):
+                        fits[rest[pos]] = fit
+                except WindowWorkLimit:
+                    non_limit = [e for e in failures if not isinstance(e, WindowWorkLimit)]
+                    if non_limit:
+                        raise non_limit[0] from None
+                    if failures:
+                        raise failures[0] from None
+                    raise
     values = [float(fit.summary.F) for fit in fits]
     contents = [tie_rules.panel_key(fit.rows) for fit in fits]
     classes = ties.fixed_policy(
@@ -349,10 +375,22 @@ def _polish(engine, result, budget, *, concurrent: bool = True):
         starts=len(panels),
         count_reevaluated=False,
     )
-    if unchanged:
+    has_status = hasattr(result, "branch_status")
+    branch_status = result.branch_status if has_status else None
+    if has_status:
+        prior_status = result.branch_status
+        unresolved = getattr(result, "unresolved_alternatives", ())
+        branch_status = resolve_branch_status(
+            live_alternatives=live,
+            unresolved_alternatives=unresolved,
+            overflow=(prior_status == "unresolved_budget"),
+            unresolved_continuation=(prior_status == "unresolved_count_continuation"),
+            ambiguous_k=(prior_status == "ambiguous_k"),
+            branched=(prior_status != "none"),
+        )
+    if unchanged and (not has_status or branch_status == result.branch_status):
         return replace(result, fits=recorded), record
-    return replace(
-        result,
+    updates = dict(
         rows=chosen.rows,
         scores=scores,
         F=panel_objective(scores),
@@ -360,7 +398,10 @@ def _polish(engine, result, budget, *, concurrent: bool = True):
         final_fit=chosen.summary.label,
         weak_junctions=chosen.weak_junctions,
         live_alternatives=live,
-    ), record
+    )
+    if has_status:
+        updates["branch_status"] = branch_status
+    return replace(result, **updates), record
 
 
 def _attempt(engine, geometry, start_rows, cost, settings, budget, seed_key, counter, alternative_starts, **options):

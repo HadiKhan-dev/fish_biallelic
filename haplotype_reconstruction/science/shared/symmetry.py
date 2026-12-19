@@ -92,13 +92,12 @@ def split_symmetric_distances(
             half_max,
             np.floor((d_right[right] / span) * n_int + floor_tol).astype(np.int64),
         )
-    if bool(np.all(raw[1:] >= raw[:-1])):
-        cuts = np.flatnonzero(raw[1:] != raw[:-1]) + 1
-        starts = np.concatenate((np.array([0], dtype=np.int64), cuts))
-        stops = np.concatenate((cuts, np.array([len(raw)], dtype=np.int64)))
-        return [(s + a, s + b) for a, b in zip(starts.tolist(), stops.tolist(), strict=True)]
-    _, first_idx, counts = np.unique(raw, return_index=True, return_counts=True)
-    return [(s + int(f), s + int(f + c)) for f, c in zip(first_idx, counts, strict=True)]
+    if not bool(np.all(raw[1:] >= raw[:-1])):
+        raw = np.maximum.accumulate(raw)
+    cuts = np.flatnonzero(raw[1:] != raw[:-1]) + 1
+    starts = np.concatenate((np.array([0], dtype=np.int64), cuts))
+    stops = np.concatenate((cuts, np.array([len(raw)], dtype=np.int64)))
+    return [(s + a, s + b) for a, b in zip(starts.tolist(), stops.tolist(), strict=True)]
 
 
 def symmetric_site_cap_split(s: int, e: int, max_sites: int) -> list[tuple[int, int]]:

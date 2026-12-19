@@ -10,8 +10,10 @@ hoisted items. Arrays decoded here are read-only views; no input buffer is chang
 
 from __future__ import annotations
 
+import builtins
 import functools
 import math
+import sys
 import types
 from collections.abc import Callable, Mapping
 from dataclasses import MISSING, fields, is_dataclass, replace
@@ -104,13 +106,66 @@ def _expected_array_scalar(annotation: Any) -> type[np.generic] | None:
     return None
 
 
+class _MissingTypeStub:
+    """Placeholder for unresolved TYPE_CHECKING symbols that may be subscripted or unioned."""
+
+    def __getitem__(self, _item: Any) -> _MissingTypeStub:
+        return self
+
+    def __getattr__(self, _name: str) -> _MissingTypeStub:
+        return self
+
+    def __or__(self, _other: Any) -> _MissingTypeStub:
+        return self
+
+    def __ror__(self, _other: Any) -> _MissingTypeStub:
+        return self
+
+
+_MISSING_TYPE_STUB = _MissingTypeStub()
+
+
+class _MissingAnyNamespace(dict):
+    """Locals lookup fallback returning a subscript/attribute-safe stub for unresolved TYPE_CHECKING names."""
+
+    def __missing__(self, key: str) -> Any:
+        if key.startswith("__") and key.endswith("__"):
+            raise KeyError(key)
+        return _MISSING_TYPE_STUB
+
+
+def _stored_field_hints(cls: type, stored_names: set[str]) -> dict[str, Any]:
+    """Resolve type hints for stored fields even when unrelated/derived fields use TYPE_CHECKING names."""
+    try:
+        return get_type_hints(cls)
+    except NameError:
+        hints: dict[str, Any] = {}
+        builtin_ns = vars(builtins)
+        for base in reversed(cls.__mro__):
+            raw = base.__dict__.get("__annotations__")
+            if not raw:
+                continue
+            mod = sys.modules.get(base.__module__)
+            mod_ns = dict(vars(mod)) if mod is not None else {}
+            localns = _MissingAnyNamespace({**builtin_ns, **mod_ns})
+            for name, ann in raw.items():
+                if name not in stored_names:
+                    continue
+                if isinstance(ann, str):
+                    try:
+                        val = eval(ann, mod_ns, localns)
+                    except (NameError, TypeError, AttributeError):
+                        val = Any
+                    hints[name] = Any if val is _MISSING_TYPE_STUB else val
+                else:
+                    hints[name] = ann
+        return hints
+
+
 @functools.cache
 def _to_payload_spec(cls: type) -> tuple[tuple[str, np.dtype | None, bool], ...]:
-    try:
-        hints = get_type_hints(cls)
-    except Exception:
-        hints = {}
     items = [item for item in fields(cls) if item.metadata.get("stored", True)]
+    hints = _stored_field_hints(cls, {item.name for item in items})
     schema_item = next((item for item in items if item.name == "schema"), None)
     if schema_item is not None:
         items.remove(schema_item)

@@ -629,8 +629,24 @@ class SweepEngine:
         with lock:
             found = cache.get(key)
         if found is None:
+            meta = np.zeros(window_mod.META, np.int64)
+            meta[window_mod.FOUNDERS] = key
+            meta[window_mod.COST_ORIENT] = -1
+            meta[window_mod.SITES] = ws.evidence.shape[1]
+            light_win = (
+                ws.evidence,
+                ws.kept,
+                np.empty(0, np.bool_),
+                ws.hazards,
+                np.empty((0, 0, 0), np.float64),
+                np.empty((0, 0, 0), np.float64),
+                np.empty(0, np.int64),
+                np.empty((0, 0), np.float32),
+                meta,
+                False,
+            )
             with budget.scope(sample_threads(ws.samples, budget)):
-                found = kernels.boundary_costs(self.forward.window(founders), self.forward.offsets)
+                found = kernels.boundary_costs(light_win, self.forward.offsets)
             with lock:
                 found = cache.setdefault(key, found)
         return found
@@ -743,7 +759,7 @@ class SweepEngine:
         win = self.window(self.forward, len(X), budget)
         with budget.scope(sample_threads(self.workspace.samples, budget)):
             haps = self.forward.haps(X)
-        step = self.workspace.message_step or checkpoints.stride(len(X), self.blocks, samples, self.guarded)
+        step = self.workspace.message_step or checkpoints.stride(len(X), self.blocks, samples, self.guarded or lex)
         arrays = checkpoints.allocate(len(X), self.blocks, samples, lex, haps, self.forward, step)
         fwd, bwd, fcnt, bcnt, fscale, bscale = arrays
         changed = np.ones(self.blocks, np.bool_)
@@ -1511,7 +1527,7 @@ class SweepEngine:
         """Bytes of the selected dense or checkpointed message set, including normalisers."""
         states = founders * (founders + 1) // 2
         samples = self.workspace.samples
-        step = self.workspace.message_step or checkpoints.stride(founders, self.blocks, samples, self.guarded)
+        step = self.workspace.message_step or checkpoints.stride(founders, self.blocks, samples, self.guarded or lex)
         return (
             8
             * samples
@@ -1558,6 +1574,8 @@ class SweepEngine:
         """bridge_search on a panel in canonical founder order."""
         ws = self.workspace
         founders, blocks = X.shape
+        if founders < 2:
+            return None
         X = np.ascontiguousarray(X, np.int64)
         rev = bool(convention)
         fwd, bwd, _, _, _, bscale = self._resolve_messages(X, False, budget, messages)
@@ -1977,20 +1995,22 @@ class SweepEngine:
         fix_cap = max(0, int(fixing_probe_cap))
         start_key = tie_rules.panel_key(start)
         token = (label, start_key, fix_cap) if fix_cap else (label, start_key)
-        self.ledger.requests.append(token)
+        with self.ledger.lock:
+            self.ledger.requests.append(token)
         while True:
-            cached = self.ledger.fits.get(token)
-            if cached is not None:
-                self.reused_fits += 1
-                return self._choose_fit(token, cached)
             with self.ledger.lock:
-                if token in self.ledger.fits:
-                    continue
+                cached = self.ledger.fits.get(token)
+                if cached is not None:
+                    self.reused_fits += 1
+                    break
                 event = self.ledger.inflight.get(token)
                 if event is None:
                     self.ledger.inflight[token] = threading.Event()
+                    cached = None
                     break
             event.wait()
+        if cached is not None:
+            return self._choose_fit(token, cached)
         try:
             return self._converge_token(
                 token, start, label, budget, polish, ordinal, fixing_probe_cap=fixing_probe_cap
@@ -2022,7 +2042,8 @@ class SweepEngine:
                 )
                 for item in payloads
             )
-            self.ledger.fits[token] = variants
+            with self.ledger.lock:
+                self.ledger.fits[token] = variants
             return self._choose_fit(token, variants)
         # The two searches differ in their start direction and in their content-order convention
         # (forward-first: the default order, reverse-first: the reversed one), so the kept fit is the better of
@@ -2196,7 +2217,8 @@ class SweepEngine:
         if fix_cap:
             done_payload["fixing_probe_cap"] = fix_cap
         self._save(f"{label}.done", done_payload)
-        self.ledger.fits[token] = tuple(variants)
+        with self.ledger.lock:
+            self.ledger.fits[token] = tuple(variants)
         return self._choose_fit(token, variants)
 
     def _fresh_searches(self, label):

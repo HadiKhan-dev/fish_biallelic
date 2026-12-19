@@ -254,7 +254,11 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
     read_pack = (read, read_log, pair_unordered, pair_swap, perm, read_init)
     model_pack = (labels, fids, error_of, capable, initial, stays, moves, efids, estat)
     need_backward = need_stats or want_masses or label_masses or emission_masses
-    stride = np.int64(checkpoint_stride) if (need_backward and checkpoint_stride > 1 and n_bins > 2) else np.int64(1)
+    stride = (
+        np.int64(checkpoint_stride)
+        if (need_backward and checkpoint_stride > 1 and checkpoint_stride < n_bins and n_bins > 2)
+        else np.int64(1)
+    )
     use_ckpt = np.bool_(need_backward and stride > 1)
     n_ckpts = np.int64((n_bins + stride - 1) // stride) if use_ckpt else np.int64(0)
     seg_alloc = np.int64(stride + 1 if use_ckpt else n_bins) if need_backward else np.int64(1)

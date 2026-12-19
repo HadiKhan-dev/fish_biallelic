@@ -149,7 +149,9 @@ def _ro_view(array: np.ndarray, dtype) -> np.ndarray:
     return view
 
 
-_TINY = np.finfo(np.float64).tiny
+# Likelihood floor aligned with FixedKWorkspace, discovery/release.py, discovery/shadows.py, and shared/parameters.py
+# so oracle_nll never exceeds FixedKWorkspace's -log(1e-300) floor on zero-likelihood cells.
+_TINY = 1e-300
 # Maximum-cut results memoised per block search (an exact memo of a pure function).
 # Assignment-only replacement screening retains at most this many starts and this estimated
 # worst-case compact-membership payload per batch. These are memory bounds, not search budgets.
@@ -1472,7 +1474,7 @@ def data_births(
     active = np.tile(growth.active, len(parents))
     # A wholly unexplained sample's cost above its genotype oracle: the A step's cost of the all-unknown path, its
     # cells under the cohort law (science.shared.misfit) plus the entry of its two unknown copies.
-    unknown_path = workspace.ww_total_cost + 2.0 * workspace.unknown_entry(parent_k)
+    unknown_path = workspace.ww_total_cost + 2.0 * max(0.0, workspace.unknown_entry(parent_k))
     unknown_excess = np.tile(np.maximum(unknown_path - growth.oracle_nll, 0.0), len(parents))
     excess = np.where(np.abs(excess - unknown_excess) <= quantum, unknown_excess, excess)
     order, groups, classes = data_birth_order(

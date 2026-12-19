@@ -12,7 +12,7 @@ import hashlib
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import Field, dataclass, fields
-from typing import Any, ClassVar
+from typing import Any, ClassVar, overload
 
 import numpy as np
 
@@ -118,32 +118,77 @@ class Pedigree:
 POLICY = "every_sequenced_sample"
 
 
-@dataclass(frozen=True)
+_UNSET: Any = object()
+
+
+class _LazyParents:
+    """Non-data descriptor exposing ``ParentEligibility.parents`` outside ``fields(ParentEligibility)``.
+
+    Generic dataclass walkers (``freeze_record_arrays``, ``asdict``, ``repr``, ``replace``) inspect
+    ``_parents`` instead of ``parents`` and therefore never trigger O(N^2) mask materialisation on
+    unrestricted eligibility, while ``object.__getattribute__(elig, "parents")`` still observes ``None``
+    until explicitly materialised.
+    """
+
+    @overload
+    def __get__(self, obj: None, owner: type) -> _LazyParents: ...
+
+    @overload
+    def __get__(self, obj: ParentEligibility, owner: type) -> np.ndarray: ...
+
+    def __get__(self, obj: ParentEligibility | None, owner: type | None = None) -> Any:
+        if obj is None:
+            return self
+        return obj._materialize_parents()
+
+
+@dataclass(frozen=True, init=False)
 class ParentEligibility:
     """The candidate universe over the ordered sample axis (never parentage truth).
 
     sample_ids: ordered sample IDs, identical to the run's sample axis (N).
     children:   bool [N]; samples whose observed parents are inferred (every sample).
-    parents:    bool [N, N]; [child, parent] admissible M1 edges (every pair of distinct samples).
+    parents:    bool [N, N]; [child, parent] admissible M1 edges (every pair of distinct samples),
+                backed by ``_parents`` so unrestricted eligibility stays O(N) until ``.parents`` is read.
     """
 
     sample_ids: tuple[str, ...] = record_field("obs")
     children: np.ndarray = record_field("state")
-    parents: np.ndarray = record_field("state")
+    _parents: np.ndarray | None = record_field("state", default=None, repr=False)
     _unrestricted: bool = record_field("state", default=False, init=False, repr=False, compare=False, stored=False)
 
-    def __post_init__(self) -> None:
+    parents = _LazyParents()
+
+    def __init__(
+        self,
+        sample_ids: tuple[str, ...],
+        children: np.ndarray,
+        parents: np.ndarray | None = _UNSET,
+        *,
+        _parents: np.ndarray | None = None,
+    ) -> None:
+        raw_parents = _parents if parents is _UNSET else parents
+        object.__setattr__(self, "sample_ids", sample_ids)
+        object.__setattr__(self, "children", children)
+        object.__setattr__(self, "_parents", raw_parents)
+        object.__setattr__(self, "_unrestricted", raw_parents is None)
         freeze_record_arrays(self)
+        object.__setattr__(self, "parents", object.__getattribute__(self, "_parents"))
+
+    def _materialize_parents(self) -> np.ndarray:
+        value = object.__getattribute__(self, "_parents")
+        if value is None and object.__getattribute__(self, "_unrestricted"):
+            n = len(object.__getattribute__(self, "sample_ids"))
+            value = ~np.eye(n, dtype=np.bool_)
+            value.setflags(write=False)
+            object.__setattr__(self, "_parents", value)
+            object.__setattr__(self, "parents", value)
+        assert value is not None
+        return value
 
     def __getattribute__(self, name: str) -> Any:
         if name == "parents":
-            value = object.__getattribute__(self, "parents")
-            if value is None and object.__getattribute__(self, "_unrestricted"):
-                n = len(object.__getattribute__(self, "sample_ids"))
-                value = ~np.eye(n, dtype=np.bool_)
-                value.setflags(write=False)
-                object.__setattr__(self, "parents", value)
-            return value
+            return object.__getattribute__(self, "_materialize_parents")()
         return object.__getattribute__(self, name)
 
     @classmethod
@@ -158,38 +203,39 @@ class ParentEligibility:
         obj = object.__new__(cls)
         object.__setattr__(obj, "sample_ids", samples)
         object.__setattr__(obj, "children", children)
-        object.__setattr__(obj, "parents", None)
+        object.__setattr__(obj, "_parents", None)
         object.__setattr__(obj, "_unrestricted", True)
+        object.__setattr__(obj, "parents", None)
         return obj
 
     # ---------------------------------------------------------------- queries
     def pair_allowed(self, child: int, first: int, second: int) -> bool:
         """Exact M2 membership of one unordered pair."""
+        n = len(self.sample_ids)
+        c = child + n if child < 0 else child
+        f = first + n if first < 0 else first
+        s = second + n if second < 0 else second
+        if not (0 <= c < n and 0 <= f < n and 0 <= s < n):
+            raise IndexError("eligibility index out of bounds")
         if object.__getattribute__(self, "_unrestricted"):
-            n = len(self.sample_ids)
-            c = child + n if child < 0 else child
-            f = first + n if first < 0 else first
-            s = second + n if second < 0 else second
-            if not (0 <= c < n and 0 <= f < n and 0 <= s < n):
-                raise IndexError("eligibility index out of bounds")
-            return bool(first != second and c != f and c != s)
-        return first != second and bool(self.parents[child, first] and self.parents[child, second])
+            return bool(f != s and c != f and c != s)
+        return bool(f != s and self.parents[c, f] and self.parents[c, s])
 
     def pair_mask(self, child: int | np.ndarray, first: np.ndarray, second: np.ndarray) -> np.ndarray:
         """Vectorised ``pair_allowed``."""
+        n = len(self.sample_ids)
+        c_arr = np.asarray(child)
+        f_arr = np.asarray(first)
+        s_arr = np.asarray(second)
+        c_norm = np.where(c_arr < 0, c_arr + n, c_arr)
+        f_norm = np.where(f_arr < 0, f_arr + n, f_arr)
+        s_norm = np.where(s_arr < 0, s_arr + n, s_arr)
+        for arr in (c_norm, f_norm, s_norm):
+            if arr.size and (int(arr.min()) < 0 or int(arr.max()) >= n):
+                raise IndexError("eligibility index out of bounds")
         if object.__getattribute__(self, "_unrestricted"):
-            n = len(self.sample_ids)
-            c_arr = np.asarray(child)
-            f_arr = np.asarray(first)
-            s_arr = np.asarray(second)
-            c_norm = np.where(c_arr < 0, c_arr + n, c_arr)
-            f_norm = np.where(f_arr < 0, f_arr + n, f_arr)
-            s_norm = np.where(s_arr < 0, s_arr + n, s_arr)
-            for arr in (c_norm, f_norm, s_norm):
-                if arr.size and (int(arr.min()) < 0 or int(arr.max()) >= n):
-                    raise IndexError("eligibility index out of bounds")
-            return (f_arr != s_arr) & (c_norm != f_norm) & (c_norm != s_norm)
-        return (first != second) & self.parents[child, first] & self.parents[child, second]
+            return (f_norm != s_norm) & (c_norm != f_norm) & (c_norm != s_norm)
+        return (f_norm != s_norm) & self.parents[c_norm, f_norm] & self.parents[c_norm, s_norm]
 
     def parent_counts(self) -> np.ndarray:
         """int64 [N]: eligible M1 candidates per sample."""
@@ -211,7 +257,7 @@ class ParentEligibility:
         digest.update(np.asarray(self.children.shape, dtype=np.int64).tobytes())
         digest.update(self.children.tobytes())
         digest.update(b"parents")
-        if object.__getattribute__(self, "_unrestricted") and object.__getattribute__(self, "parents") is None:
+        if object.__getattribute__(self, "_unrestricted") and object.__getattribute__(self, "_parents") is None:
             n = len(self.sample_ids)
             digest.update(np.asarray((n, n), dtype=np.int64).tobytes())
             if n:
@@ -231,12 +277,13 @@ class ParentEligibility:
         """Small JSON-safe counts for the product and reports."""
         if object.__getattribute__(self, "_unrestricted"):
             n = len(self.sample_ids)
-            parent_c = max(0, n - 1)
+            eligible = int(np.count_nonzero(self.children))
+            parent_c = max(0, n - 1) if eligible else 0
             pair_c = parent_c * (parent_c - 1) // 2
             return EligibilityRecord(
                 policy=POLICY,
                 sample_count=n,
-                eligible_child_count=n,
+                eligible_child_count=eligible,
                 candidate_parent_sample_count=n if n >= 2 else 0,
                 minimum_parent_candidates_per_target=parent_c,
                 maximum_parent_candidates_per_target=parent_c,

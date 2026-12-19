@@ -281,6 +281,7 @@ def gather_expansion(
     resources: ResourceRequest | None = None,
     outputs: tuple[RecordKey, ...] = (),
     thread_argument: str | None = None,
+    working_set_probe: Callable[[], int] | None = None,
 ) -> Expansion:
     """Wrap ``subtasks`` and a gather ``Task`` whose ``depends_on`` is every subtask's key."""
     tasks = tuple(subtasks)
@@ -294,6 +295,7 @@ def gather_expansion(
         resources=ResourceRequest() if resources is None else resources,
         affinity=affinity,
         thread_argument=thread_argument,
+        working_set_probe=working_set_probe,
     )
     return Expansion(tasks, gather)
 

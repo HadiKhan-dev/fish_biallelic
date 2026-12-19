@@ -42,7 +42,9 @@ def unit_count(total: float, unit: float, tail: float) -> int:
     if whole <= 0:
         return 1
     remainder = total - whole * unit
-    snap = _SNAP_TOLERANCE * max(1.0, abs(total), abs(tail)) if tail > 0.0 else 0.0
+    if tail <= 0.0:
+        return whole + int(remainder > _SNAP_TOLERANCE * max(1.0, abs(total)))
+    snap = _SNAP_TOLERANCE * max(1.0, abs(total), abs(tail))
     return whole + int(remainder + snap >= tail)
 
 

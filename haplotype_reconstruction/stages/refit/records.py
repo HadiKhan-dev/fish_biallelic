@@ -900,6 +900,8 @@ def result_reader(
     if not file.has(_PRODUCT_KEYS[product]):
         return None
     request = expected(store, manifest, product=product, contig=contig)
+    if read_items(file, request.key, request.identity, ("schema",)) is None:
+        return None
     if not panels or product != "refit":
         return request
 
@@ -907,6 +909,8 @@ def result_reader(
 
     painted = painting_records.result_reader(store, manifest, product="painting", contig=contig,
                                              panels=True, emissions=False)
+    if painted is None:
+        raise InvariantError("refit upstream publication is incomplete")
     saved = read_items(file, painted.key, painted.identity, painted.items)
     if saved is None:
         raise InvariantError("refit upstream publication is incomplete")

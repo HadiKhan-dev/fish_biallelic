@@ -857,7 +857,6 @@ def update_founders(
 
     if bin_assignments is not None:
         rle = bin_assignments
-        uninformative = workspace.uninformative
     else:
         if tie_mask is None:
             from .assign import tie_mask as membership
@@ -867,8 +866,7 @@ def update_founders(
         else:
             mask_arg = tie_mask
         rle = whole_block_bin_assignments(k, length, assignments, mask_arg)
-        uninformative = np.zeros(workspace.samples, dtype=np.bool_)
-        uninformative.setflags(write=False)
+    uninformative = workspace.uninformative
 
     has_ties = len(rle.tie_states) > 0
     threads = workspace.threads

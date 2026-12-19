@@ -19,6 +19,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -381,6 +382,7 @@ class _Ledger:
         self.fd = os.open(self.path, flags, 384)
         mark_in_use(self.fd)
         self.thread_lock = threading.Lock()
+        self._close_lock = threading.Lock()
         try:
             if create:
                 os.ftruncate(self.fd, _SIZE)
@@ -404,7 +406,7 @@ class _Ledger:
 
     def close(self) -> None:
         """Drop ndarray views and close mmap mappings and file descriptor (idempotent)."""
-        with self.thread_lock:
+        with self.thread_lock, self._close_lock:
             if self._closed:
                 return
             self._closed = True
@@ -612,6 +614,8 @@ class _Ledger:
     def locked(self):
         """Exclusive access across processes (flock, released by the kernel if a holder dies) and threads."""
         with self.thread_lock:
+            if self._closed:
+                raise RuntimeError("memory ledger is closed")
             if self.pid != os.getpid():
                 old_fd = self.fd
                 self.fd = os.open(self.path, os.O_RDWR)
@@ -628,6 +632,38 @@ class _Ledger:
                 yield self.h
             finally:
                 fcntl.flock(self.fd, fcntl.LOCK_UN)
+
+
+def _read_header(ledger: Any, *indices: int) -> tuple[int, ...] | None:
+    """Read aligned header slots without blocking on flock while synchronising against ``_Ledger.close()``."""
+    lock = getattr(ledger, "_close_lock", None)
+    if lock is None:
+        if getattr(ledger, "_closed", False):
+            return None
+        header = getattr(ledger, "h", None)
+        return None if header is None else tuple(int(header[i]) for i in indices)
+    with lock:
+        if ledger._closed:
+            return None
+        return tuple(int(ledger.h[i]) for i in indices)
+
+
+def _write_header(ledger: Any, index: int, value: int) -> bool:
+    """Write one aligned header slot without blocking on flock while synchronising against ``_Ledger.close()``."""
+    lock = getattr(ledger, "_close_lock", None)
+    if lock is None:
+        if getattr(ledger, "_closed", False):
+            return False
+        header = getattr(ledger, "h", None)
+        if header is None:
+            return False
+        header[index] = value
+        return True
+    with lock:
+        if ledger._closed:
+            return False
+        ledger.h[index] = value
+        return True
 
 
 class AdmissionToken:
@@ -840,12 +876,14 @@ class MemoryGovernor:
     @property
     def limit(self) -> int:
         """Capacity against which measured working-set pressure is compared."""
-        return self._cached_limit if self._ledger._closed else int(self._ledger.h[_LIMIT])
+        values = _read_header(self._ledger, _LIMIT)
+        return self._cached_limit if values is None else values[0]
 
     def describe(self) -> str:
-        if self._ledger._closed:
+        values = _read_header(self._ledger, _LIMIT, _LIVE_BYTES)
+        if values is None:
             return f"memory limit {_gib(self._cached_limit)} (closed)"
-        return f"memory limit {_gib(self.limit)}; measured pressure {_gib(int(self._ledger.h[_LIVE_BYTES]))}"
+        return f"memory limit {_gib(values[0])}; measured pressure {_gib(values[1])}"
 
     def request(
         self,
@@ -918,8 +956,9 @@ class MemoryGovernor:
                 self._set_states(ids, RUNNING)
 
     def _released(self) -> int:
-        """How many releases the ledger has seen (read without the lock: an aligned 8-byte load)."""
-        return int(self._ledger.h[_RELEASED])
+        """How many releases the ledger has seen (read without flock: aligned 8-byte load, close-safe)."""
+        values = _read_header(self._ledger, _RELEASED)
+        return 0 if values is None else values[0]
 
     def _sample_loop(self):
         while not self._sample_stop.wait(MEMORY_SAMPLE_SECONDS):
@@ -928,27 +967,33 @@ class MemoryGovernor:
     def _sample_pressure(self) -> None:
         """One shared working-set sample at most every 0.5 s; observations are not task progress."""
         ledger = self._ledger
-        if ledger._closed:
+        values = _read_header(ledger, _SAMPLE_NS)
+        if values is None:
             return
         now = time.monotonic_ns()
-        if now - int(ledger.h[_SAMPLE_NS]) < _SAMPLE_NS_INTERVAL:
+        if now - values[0] < _SAMPLE_NS_INTERVAL:
             return
-        with ledger.locked() as h:
-            if now - int(h[_SAMPLE_NS]) < _SAMPLE_NS_INTERVAL:
+        try:
+            with ledger.locked() as h:
+                if now - int(h[_SAMPLE_NS]) < _SAMPLE_NS_INTERVAL:
+                    return
+                sample = memory_pressure()
+                if sample is None:
+                    return
+                used, _, available = sample
+                limit = int(h[_LIMIT])
+                used = max(used, limit - available)
+                h[_LIVE_BYTES] = used
+                h[_PEAK_USED] = max(int(h[_PEAK_USED]), used)
+                hi = min(len(ledger.t_id), int(h[_T_HIGH]))
+                if hi > 0:
+                    for label in np.unique(ledger.t_label[:hi][ledger.t_id[:hi] != 0]):
+                        ledger.l["live_peak"][label] = max(int(ledger.l["live_peak"][label]), used)
+                h[_SAMPLE_NS] = time.monotonic_ns()
+        except RuntimeError:
+            if ledger._closed:
                 return
-            sample = memory_pressure()
-            if sample is None:
-                return
-            used, _, available = sample
-            limit = int(h[_LIMIT])
-            used = max(used, limit - available)
-            h[_LIVE_BYTES] = used
-            h[_PEAK_USED] = max(int(h[_PEAK_USED]), used)
-            hi = min(len(ledger.t_id), int(h[_T_HIGH]))
-            if hi > 0:
-                for label in np.unique(ledger.t_label[:hi][ledger.t_id[:hi] != 0]):
-                    ledger.l["live_peak"][label] = max(int(ledger.l["live_peak"][label]), used)
-            h[_SAMPLE_NS] = time.monotonic_ns()
+            raise
 
     def _label_index(self, label: str) -> int:
         index = self._labels.get(label)
@@ -1199,14 +1244,20 @@ class MemoryGovernor:
 
     def recovery_requested(self) -> bool:
         """Consume a watchdog recovery request on the executor's own thread."""
-        requested = int(self._ledger.h[_RECOVERY_REQUEST_NS])
+        values = _read_header(self._ledger, _RECOVERY_REQUEST_NS)
+        if values is None:
+            return False
+        requested = values[0]
         changed = requested > self._recovery_seen
         self._recovery_seen = requested
         return changed
 
     def under_pressure(self) -> bool:
         """Idle caches may be released near the measured limit, never from estimates."""
-        return int(self._ledger.h[_LIVE_BYTES]) > MEMORY_SOFT_FRACTION * self.limit
+        values = _read_header(self._ledger, _LIVE_BYTES, _LIMIT)
+        if values is None:
+            return False
+        return values[0] > MEMORY_SOFT_FRACTION * values[1]
 
     def _first_in_a_while(self, key) -> bool:
         """Whether this process last logged ``key`` more than LOG_SECONDS ago (then it logs it now)."""
@@ -1371,8 +1422,9 @@ class MemoryGovernor:
         )
 
     def pressure_sample(self) -> tuple[int, int]:
-        """Observe live and limit bytes without sampling or acquiring the ledger lock."""
-        return int(self._ledger.h[_LIVE_BYTES]), int(self._ledger.h[_LIMIT])
+        """Observe live and limit bytes without sampling or acquiring flock."""
+        values = _read_header(self._ledger, _LIVE_BYTES, _LIMIT)
+        return (0, self._cached_limit) if values is None else (values[0], values[1])
 
     def summary_lines(self) -> list[str]:
         data = self.statistics()
@@ -1556,11 +1608,11 @@ class LedgerWatchdog:
         baseline = None
         while not self.stop.wait(self.poll_seconds):
             ledger = self.governor._ledger
-            if ledger._closed:
+            snapshot = _read_header(ledger, *progress_indices, _WAITING)
+            if snapshot is None:
                 return
-            h = ledger.h
-            counters = tuple(int(h[i]) for i in progress_indices)
-            waiting = int(h[_WAITING])
+            counters = snapshot[:3]
+            waiting = snapshot[3]
             if waiting <= 0:
                 baseline = None
                 continue
@@ -1572,21 +1624,28 @@ class LedgerWatchdog:
             now = time.monotonic()
             diag_io = self.governor._diagnostic_io_total()
             if not processes or baseline is None or counters != baseline[0]:
-                baseline = (counters, now, processes, False, diag_io)
+                # baseline = (counters, stall_started, sample_at, phase_deadline, processes, recovery_sent, diag_io)
+                baseline = (counters, now, now, now + self.stall_seconds, processes, False, diag_io)
                 continue
-            if processes.keys() != baseline[2].keys():
-                # Keep recovery_sent and its deadline if a replacement worker spawned during recovery
-                # without any task/ledger progress (prevents resetting into a 90-minute stall loop).
-                baseline = (counters, baseline[1] if baseline[3] else now, processes, baseline[3], diag_io)
+            prev_counters, stall_started, sample_at, phase_deadline, prev_processes, recovery_sent, prev_diag_io = (
+                baseline
+            )
+            if processes.keys() != prev_processes.keys():
+                # Keep stall_started, recovery_sent and phase_deadline if a replacement worker spawned during
+                # recovery without any task/ledger progress (prevents resetting into a stall loop), while
+                # advancing sample_at to match the fresh processes snapshot so window_cores is not undercounted.
+                if recovery_sent:
+                    baseline = (counters, stall_started, now, phase_deadline, processes, True, diag_io)
+                else:
+                    baseline = (counters, now, now, now + self.stall_seconds, processes, False, diag_io)
                 continue
-            elapsed = now - baseline[1]
-            threshold = recovery_grace if baseline[3] else self.stall_seconds
-            if elapsed < threshold:
+            if now < phase_deadline:
                 continue
+            sample_elapsed = max(now - sample_at, 1e-9)
             cpu = []
             for key, row in processes.items():
-                seconds = max(0.0, row["cpu_seconds"] - baseline[2][key]["cpu_seconds"])
-                cpu.append(dict(row, window_cpu_seconds=seconds, window_cores=seconds / max(elapsed, 1e-9)))
+                seconds = max(0.0, row["cpu_seconds"] - prev_processes[key]["cpu_seconds"])
+                cpu.append(dict(row, window_cpu_seconds=seconds, window_cores=seconds / sample_elapsed))
             # The owner polls admissions and emits periodic [progress] logs even when no
             # worker can make progress. Its CPU and I/O count only while it is itself
             # executing an in-process task (excluding its own diagnostic log writes).
@@ -1597,26 +1656,31 @@ class LedgerWatchdog:
                 for key, row in zip(processes, cpu, strict=True)
                 if key[0] != self.pid or in_process_active
             )
-            diag_delta = max(0, diag_io - baseline[4])
+            diag_delta = max(0, diag_io - prev_diag_io)
             io_progress = any(
-                (row.get("io_bytes", 0) - baseline[2][key].get("io_bytes", 0)) > (diag_delta if key[0] == self.pid else 0)
+                (row.get("io_bytes", 0) - prev_processes[key].get("io_bytes", 0))
+                > (diag_delta if key[0] == self.pid else 0)
                 for key, row in processes.items()
                 if key[0] != self.pid or in_process_active
             )
             if cores >= MEMORY_STALL_CPU_CORES or io_progress:
-                baseline = (counters, now, processes, False, diag_io)
+                baseline = (counters, now, now, now + self.stall_seconds, processes, False, diag_io)
                 continue
-            if tuple(int(h[i]) for i in progress_indices) != counters or int(h[_WAITING]) <= 0 or self.stop.is_set():
+            recheck = _read_header(ledger, *progress_indices, _WAITING)
+            if recheck is None:
+                return
+            if recheck[:3] != counters or recheck[3] <= 0 or self.stop.is_set():
                 baseline = None
                 continue
-            if not baseline[3]:
+            if not recovery_sent:
                 # Ask the executor to drain idle caches before diagnosing a hang.
-                # This aligned write cannot wait on a possibly stuck ledger lock.
-                h[_RECOVERY_REQUEST_NS] = time.monotonic_ns()
-                baseline = (counters, now, processes, True, diag_io)
+                # This aligned write cannot wait on a possibly stuck ledger flock.
+                if not _write_header(ledger, _RECOVERY_REQUEST_NS, time.monotonic_ns()):
+                    return
+                baseline = (counters, stall_started, now, now + recovery_grace, processes, True, diag_io)
                 continue
             try:
-                self._fail(elapsed, cores, cpu, processes)
+                self._fail(now - stall_started, cores, cpu, processes)
             finally:
                 os._exit(1)
 
@@ -1666,7 +1730,11 @@ class LedgerWatchdog:
                 elapsed_seconds=elapsed,
                 cpu_cores=cores,
                 processes=cpu,
-                header={name: int(ledger.h[i]) for i, name in enumerate(_FIELDS)},
+                header=(
+                    {}
+                    if (hdr := _read_header(ledger, *range(len(_FIELDS)))) is None
+                    else {name: hdr[i] for i, name in enumerate(_FIELDS)}
+                ),
                 tokens=records(_TOKEN, len(ledger.t_id), ledger._layout[3]),
                 waiters=records(_WAITER, len(ledger.w_id), ledger._layout[4]),
             )
@@ -1681,6 +1749,19 @@ class LedgerWatchdog:
             write_stderr(
                 f"Memory ledger stalled; diagnostic dump failed ({type(diag_error).__name__}: {diag_error})\n"
             )
+        record = None
+        try:
+            from .records import _active, record_abrupt_failure
+
+            record = _active()
+            if record is not None:
+                record._abrupt = True
+                record._finished = True
+            # Persist the stall failure before signalling workers so an unwinding coordinator cannot
+            # clear _ACTIVE, overwrite the record in finish(), or exit during the SIGTERM grace period.
+            record_abrupt_failure(error, record=record)
+        except Exception as record_error:
+            write_stderr(f"Run record not updated ({type(record_error).__name__}: {record_error})\n")
         targets = [row for key, row in processes.items() if key[0] != self.pid]
         write_stderr(
             "Memory-stall shutdown of verified run descendants: " + json.dumps([row["pid"] for row in targets]) + "\n"
@@ -1690,14 +1771,8 @@ class LedgerWatchdog:
                 if process_alive(row["pid"], row["started"]):
                     try:
                         os.kill(row["pid"], signum)
-                    except ProcessLookupError:
+                    except OSError:
                         pass
             if signum == signal.SIGTERM:
                 time.sleep(1.0)
-        try:
-            from .records import record_abrupt_failure
-
-            record_abrupt_failure(error)  # last, so that no publication still in flight restores "running"
-        except Exception as record_error:
-            write_stderr(f"Run record not updated ({type(record_error).__name__}: {record_error})\n")
         os._exit(1)

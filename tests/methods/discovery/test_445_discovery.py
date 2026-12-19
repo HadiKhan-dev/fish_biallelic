@@ -629,11 +629,19 @@ def test_mp05_and_a12_11_batched_publishes_and_straggler_widening(tmp_path, monk
     # 1) execute_block must publish via ONE publish_many call, zero standalone publish calls!
     pub_calls = []
     pub_many_calls = []
+    from haplotype_reconstruction.stages import framework as stage_framework
+
     orig_pub = disc_tasks.publish
     orig_pub_many = disc_tasks.publish_many
+    orig_fw_pub_many = stage_framework.publish_many
     monkeypatch.setattr(disc_tasks, "publish", lambda *a, **kw: (pub_calls.append(a), orig_pub(*a, **kw))[1])
     monkeypatch.setattr(
-        disc_tasks, "publish_many", lambda *a, **kw: (pub_many_calls.append(a), orig_pub_many(*a, **kw))[1]
+        disc_tasks, "publish_many", lambda *a, **kw: (pub_many_calls.append((a[0], list(a[1]))), orig_pub_many(*a, **kw))[1]
+    )
+    monkeypatch.setattr(
+        stage_framework,
+        "publish_many",
+        lambda *a, **kw: (pub_many_calls.append((a[0], list(a[1]))), orig_fw_pub_many(*a, **kw))[1],
     )
 
     disc_tasks.execute_block(chk, "id-b0", ev0, cfg, outlier_rate=0.0, bin_reset=B.BIN_RESET)

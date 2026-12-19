@@ -209,47 +209,61 @@ def _search_sorted(arr, length, target):
     return -1
 
 
-@kernel(overloads=OVERLOADS["cluster.signatures"], cache=True, nogil=True)
-def signatures(r):
-    n, b, _ = r.shape
-    moments = np.zeros((n, 18))
-    if b == 0 or n == 0:
-        return moments
-    k = max(1, int(np.max(r)) + 1)
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _signatures_range(r, b_lo, b_hi, k, out):
+    """Accumulate signature moments over bin slice ``[b_lo, b_hi)`` using sparse touched-pair clearing."""
+    n = r.shape[0]
     if k <= _DENSE_SIGNATURE_LIMIT:
         pairs = np.zeros((k, k), np.int32)
         count = np.zeros(k, np.int32)
+        touched_lo = np.empty(n, np.int16)
+        touched_hi = np.empty(n, np.int16)
         # For a simple sibship, apparent donor genotypes may be depleted or
         # over-represented relative to the otherwise common segregating products.
-        for j in range(b):
+        for j in range(b_lo, b_hi):
             count.fill(0)
-            pairs.fill(0)
             m = 0
+            n_tp = 0
             for i in range(n):
-                x, y = r[i, j]
-                if min(x, y) < 0:
+                x = r[i, j, 0]
+                y = r[i, j, 1]
+                if x < 0 or y < 0:
                     continue
+                lo_v = x if x <= y else y
+                hi_v = y if x <= y else x
                 m += 1
-                pairs[min(x, y), max(x, y)] += 1
+                prev = pairs[lo_v, hi_v]
+                if prev == 0:
+                    touched_lo[n_tp] = lo_v
+                    touched_hi[n_tp] = hi_v
+                    n_tp += 1
+                pairs[lo_v, hi_v] = prev + 1
                 count[x] += 1
                 count[y] += 1
-            if m < 3:
-                continue
-            norm = 1.0 / (m - 1.0)
-            diversity = 0.0
-            concentration = 0.0
-            for q in range(k):
-                if count[q] > 0:
-                    diversity -= count[q] / (2 * m) * math.log(count[q] / (2 * m))
-                    concentration += (count[q] / (2 * m)) ** 2
-            for i in range(n):
-                x, y = r[i, j]
-                if min(x, y) < 0:
-                    continue
-                copies = pairs[min(x, y), max(x, y)] - 1
-                _accum_signature_moments(
-                    moments[i], x, y, copies, count[x], count[y], m, norm, diversity, concentration
-                )
+            if m >= 3:
+                norm = 1.0 / (m - 1.0)
+                diversity = 0.0
+                concentration = 0.0
+                inv_2m = 1.0 / (2.0 * m)
+                for q in range(k):
+                    cq = count[q]
+                    if cq > 0:
+                        p = cq * inv_2m
+                        diversity -= p * math.log(p)
+                        concentration += p * p
+                for i in range(n):
+                    x = r[i, j, 0]
+                    y = r[i, j, 1]
+                    if x < 0 or y < 0:
+                        continue
+                    lo_v = x if x <= y else y
+                    hi_v = y if x <= y else x
+                    copies = pairs[lo_v, hi_v] - 1
+                    _accum_signature_moments(
+                        out[i], x, y, copies, count[x], count[y], m, norm, diversity, concentration
+                    )
+            for t in range(n_tp):
+                pairs[touched_lo[t], touched_hi[t]] = 0
     else:
         # Sort-based sparse fallback when raw-label width exceeds _DENSE_SIGNATURE_LIMIT (O(N) RAM, O(B N log N) time).
         alleles = np.empty(2 * n, np.int32)
@@ -258,11 +272,12 @@ def signatures(r):
         pair_keys = np.empty(n, np.int64)
         u_pkey = np.empty(n, np.int64)
         u_pcnt = np.empty(n, np.int32)
-        for j in range(b):
+        for j in range(b_lo, b_hi):
             m = 0
             for i in range(n):
-                x, y = r[i, j]
-                if min(x, y) < 0:
+                x = r[i, j, 0]
+                y = r[i, j, 1]
+                if x < 0 or y < 0:
                     continue
                 lo_lbl = x if x <= y else y
                 hi_lbl = y if x <= y else x
@@ -300,13 +315,15 @@ def signatures(r):
             norm = 1.0 / (m - 1.0)
             diversity = 0.0
             concentration = 0.0
+            inv_2m = 1.0 / (2.0 * m)
             for q in range(na):
-                cq = u_acnt[q]
-                diversity -= cq / (2 * m) * math.log(cq / (2 * m))
-                concentration += (cq / (2 * m)) ** 2
+                p = u_acnt[q] * inv_2m
+                diversity -= p * math.log(p)
+                concentration += p * p
             for i in range(n):
-                x, y = r[i, j]
-                if min(x, y) < 0:
+                x = r[i, j, 0]
+                y = r[i, j, 1]
+                if x < 0 or y < 0:
                     continue
                 lo_lbl = x if x <= y else y
                 hi_lbl = y if x <= y else x
@@ -315,10 +332,35 @@ def signatures(r):
                 cx = u_acnt[_search_sorted(u_allele, na, x)]
                 cy = u_acnt[_search_sorted(u_allele, na, y)]
                 _accum_signature_moments(
-                    moments[i], x, y, copies, cx, cy, m, norm, diversity, concentration
+                    out[i], x, y, copies, cx, cy, m, norm, diversity, concentration
                 )
-    for i in range(n):
-        moments[i, 1:] /= max(1.0, moments[i, 0])
+
+
+@kernel(overloads=OVERLOADS["cluster.signatures"], cache=True, nogil=True, parallel=True)
+def signatures(r):
+    n, b, _ = r.shape
+    moments = np.zeros((n, 18))
+    if b == 0 or n == 0:
+        return moments
+    k = max(1, int(np.max(r)) + 1)
+    max_chunks = max(1, (16 * 1024 * 1024) // max(1, n * 18 * 8))
+    n_chunks = 1 if b < 64 else min(16, min(max_chunks, b // 16))
+    if n_chunks <= 1:
+        _signatures_range(r, 0, b, k, moments)
+    else:
+        part = np.zeros((n_chunks, n, 18), dtype=np.float64)
+        for ch in prange(n_chunks):
+            b_lo = (ch * b) // n_chunks
+            b_hi = ((ch + 1) * b) // n_chunks
+            _signatures_range(r, b_lo, b_hi, k, part[ch])
+        for i in prange(n):
+            for ch in range(n_chunks):
+                for m_col in range(18):
+                    moments[i, m_col] += part[ch, i, m_col]
+    for i in prange(n):
+        denom = moments[i, 0] if moments[i, 0] > 1.0 else 1.0
+        for m_col in range(1, 18):
+            moments[i, m_col] /= denom
         moments[i, 0] /= b
     return moments
 

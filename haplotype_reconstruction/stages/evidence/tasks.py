@@ -24,10 +24,8 @@ from . import records
 __all__ = ["run_contig", "task"]
 
 
-def _search_alleles_reversed(ref: Iterable[str], alt: Iterable[str]) -> bool:
-    """Choose a canonical allele frame that toggles under global REF/ALT exchange and stays invariant under
-    chromosome mirroring (reversing site order). Inspects symmetric outer pairs (i, n - 1 - i) and selects the
-    smaller unordered nucleotide pair key (swap-invariant); balanced opposing pairs skip inward."""
+def _search_alleles_reversed_resolved(ref: Iterable[str], alt: Iterable[str]) -> bool | None:
+    """Return the canonical REF/ALT orientation if resolved by symmetric outer pairs, else None."""
     ref_list = ref if isinstance(ref, Sequence) else list(ref)
     alt_list = alt if isinstance(alt, Sequence) else list(alt)
     if len(ref_list) != len(alt_list):
@@ -52,7 +50,15 @@ def _search_alleles_reversed(ref: Iterable[str], alt: Iterable[str]) -> bool:
         bit1, bit2 = a1 > b1, a2 > b2
         if bit1 == bit2:
             return bit1
-    return False
+    return None
+
+
+def _search_alleles_reversed(ref: Iterable[str], alt: Iterable[str]) -> bool:
+    """Choose a canonical allele frame that toggles under global REF/ALT exchange and stays invariant under
+    chromosome mirroring (reversing site order). Inspects symmetric outer pairs (i, n - 1 - i) and selects the
+    smaller unordered nucleotide pair key (swap-invariant); balanced opposing pairs skip inward."""
+    resolved = _search_alleles_reversed_resolved(ref, alt)
+    return False if resolved is None else resolved
 
 
 def run_contig(
@@ -92,7 +98,12 @@ def run_contig(
         reads = source.reads(contig, team)
         end_pos = reads.positions[[0, -1]] if len(reads.positions) > 1 else reads.positions[:1]
         ref, alt, _ = source.site_alleles(contig, end_pos)
-        reversed_alleles = _search_alleles_reversed(ref, alt)
+        resolved = _search_alleles_reversed_resolved(ref, alt)
+        if resolved is None and len(reads.positions) > 2:
+            full_ref, full_alt, _ = source.site_alleles(contig, reads.positions)
+            reversed_alleles = _search_alleles_reversed(full_ref, full_alt)
+        else:
+            reversed_alleles = False if resolved is None else resolved
     n_samples = reads.n_samples
 
     def cohort_windows(function, windows):

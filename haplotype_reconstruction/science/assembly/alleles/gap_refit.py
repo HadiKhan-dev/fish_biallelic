@@ -49,6 +49,7 @@ Method: docs/methods/assembly.md#gap-refit.
 
 from __future__ import annotations
 
+import inspect
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -338,6 +339,80 @@ def _refit_block_sites(gl, observed, cavity_b, cohort, start, stop, settings):
 def _require_cw(arr: np.ndarray, dtype) -> np.ndarray:
     """Return a C-contiguous, writeable array of ``dtype`` (zero-copy when already C+W)."""
     return np.require(arr, dtype=dtype, requirements=("C", "W"))
+
+
+def _bind_claim(claim_threads: Callable[..., object]) -> Callable[[int | None], object]:
+    """Adapt a 0-arg or work-capped ``claim_threads`` callback so each kernel passes its parallel width."""
+    try:
+        params = list(inspect.signature(claim_threads).parameters.values())
+    except (TypeError, ValueError):
+        return lambda _work=None: claim_threads()
+    accepts_pos = any(
+        p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+        for p in params
+    )
+    if accepts_pos:
+        return lambda work=None: claim_threads(None if work is None else max(1, int(work)))
+    accepts_kw = any(
+        (
+            p.name == "max_threads"
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        or p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in params
+    )
+    if accepts_kw:
+        return lambda work=None: claim_threads(max_threads=None if work is None else max(1, int(work)))
+    return lambda _work=None: claim_threads()
+
+
+def _accumulate_pass1_chunk(
+    cav_c: np.ndarray,
+    s0: int,
+    s1: int,
+    k: int,
+    active_subs_list: list[int],
+    sub_owner: list[int],
+    unm_rows_by_blk: dict[int, np.ndarray],
+    active_cav: np.ndarray | None,
+    tot_m: np.ndarray,
+    w_top: np.ndarray,
+    top_cnt: np.ndarray,
+    top_s: np.ndarray,
+    top_row: np.ndarray,
+) -> None:
+    """Accumulate Pass-1 single-carrier dominance stats (and optional ``active_cav`` slices) from one sample chunk."""
+    for u_idx, sb in enumerate(active_subs_list):
+        cv = cav_c[:, sb]
+        if active_cav is not None:
+            active_cav[s0:s1, u_idx] = cv
+        w_u = cv[:, :k, :].sum(axis=2) + cv[:, :, :k].sum(axis=1) - np.diagonal(cv, axis1=1, axis2=2)[:, :k]
+        for r in unm_rows_by_blk[sub_owner[u_idx]]:
+            r_int = int(r)
+            w_col = w_u[:, r_int]
+            tot_m[u_idx, r_int] += float(w_col.sum())
+            lmax = float(np.max(w_col))
+            prev = float(w_top[u_idx, r_int])
+            if lmax > prev:
+                hits = np.flatnonzero(w_col == lmax)
+                w_top[u_idx, r_int] = lmax
+                top_cnt[u_idx, r_int] = len(hits)
+                if len(hits) == 1:
+                    sl = int(hits[0])
+                    top_s[u_idx, r_int] = s0 + sl
+                    row = cv[sl, r_int, :] + cv[sl, :, r_int]
+                    row[r_int] = cv[sl, r_int, r_int]
+                    top_row[u_idx, r_int] = row
+                else:
+                    top_s[u_idx, r_int] = -1
+            elif lmax == prev:
+                top_cnt[u_idx, r_int] += int(np.count_nonzero(w_col == lmax))
+                top_s[u_idx, r_int] = -1
 
 
 def _cavity_block_stats(
@@ -791,7 +866,7 @@ def _stream_cavity_subbins(
     emit: Callable[[int, np.ndarray], None],
     *,
     budget: int,
-    claim_threads: Callable[[], object],
+    claim_threads: Callable[..., object],
     scratch=None,
 ) -> None:
     """Stream exact ``(N, S, S)`` cavity slices for sorted sub-bins ``sel_arr`` in ascending order using
@@ -805,6 +880,7 @@ def _stream_cavity_subbins(
     n_sub = int(len(sub_starts))
     if m_sel == 0 or n == 0 or n_sub == 0:
         return
+    _claim = _bind_claim(claim_threads)
     s = int(h_masked.shape[0]) + 1
     per_slice_bytes = max(1, 8 * n * s * s)
     empty_f3 = np.empty((0, 0, 0), dtype=np.float64)
@@ -841,9 +917,9 @@ def _stream_cavity_subbins(
         for s0 in range(0, n, c_span):
             s1 = min(n, s0 + c_span)
             log_em_c = np.empty((s1 - s0, span, s, s), dtype=np.float64)
-            claim_threads()
+            _claim(s1 - s0)
             _emission_grid_blocks(h_masked, gl_work[s0:s1], obs_work[s0:s1], law_work[s0:s1], st_s, sp_s, blk_ids, log_em_c)
-            claim_threads()
+            _claim(s1 - s0)
             lanes = min(s1 - s0, max(1, int(get_num_threads())))
             _cavity_span_lanes(
                 log_em_c, sub_intervals, lo, hi, n_sub, float(rate), float(unknown_mass), is_log[s0:s1],
@@ -925,7 +1001,7 @@ def cavity_zipper_unmask(
     parameters: GapRefitParameters = GapRefitParameters(),
     *,
     return_cavity: bool = True,
-    claim_threads: Callable[[], object] = lambda: None,
+    claim_threads: Callable[..., object] = lambda: None,
     site_morgans: np.ndarray | None = None,
     subbins: CavitySubbins | None = None,
     on_cavity_chunk: Callable[[int, int, np.ndarray, np.ndarray], None] | None = None,
@@ -933,6 +1009,7 @@ def cavity_zipper_unmask(
     stream_budget_bytes: int | None = None,
     count_band_override: float | None = None,
     scratch=None,
+    _pass1_cache: dict[str, object] | None = None,
 ) -> UnmaskResult:
     """Run iterative cavity-zipper unmasking on one assembled component.
 
@@ -1042,6 +1119,7 @@ def cavity_zipper_unmask(
     blk_sub_starts_cw = _require_cw(blk_sub_starts, np.int64)
     blk_sub_stops_cw = _require_cw(blk_sub_stops, np.int64)
     sub_intervals_cw = _require_cw(sub_intervals, np.float64)
+    _claim = _bind_claim(claim_threads)
 
     if no_unmask:
         count_band_s = float(parameters.background_count_band if count_band_override is None else count_band_override)
@@ -1059,9 +1137,9 @@ def cavity_zipper_unmask(
         c_s = _cavity_sample_chunk_size(n, n_sub, k + 1, budget_bytes, include_em_full=False)
         for s0 in range(0, n, c_s):
             s1 = min(n, s0 + c_s)
-            claim_threads()
+            _claim(s1 - s0)
             cav_c, _ = _emission_grid(h_inf, gl[s0:s1], observed[s0:s1], law[s0:s1], sub_starts, sub_stops)
-            claim_threads()
+            _claim(s1 - s0)
             sl_c = _carrier_weights(
                 cav_c, sub_intervals_cw, float(rate), float(unknown_mass), count_band_s,
                 is_log_out=is_log_s[s0:s1],
@@ -1144,7 +1222,7 @@ def cavity_zipper_unmask(
     dirty_cache: dict[int, tuple[bytes, np.ndarray]] = {}
 
     if not chunked:
-        claim_threads()
+        _claim(n)
         em_full, em_unc, em_self_c2, em_c2_c2 = _emission_grid_with_code2_pair(h_inf, gl, observed, law, sub_starts, sub_stops)
         cav = np.empty_like(em_full)
         cav_em_sub: np.ndarray | None = None
@@ -1152,7 +1230,7 @@ def cavity_zipper_unmask(
 
         def _eval_stats(unm_sub: np.ndarray, *, partner_mask: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             assert cav is not None
-            claim_threads()
+            _claim(n_sub)
             cm_s, do_s, dm_s = _cavity_block_stats(
                 cav,
                 em_full,
@@ -1167,7 +1245,7 @@ def cavity_zipper_unmask(
         def _fill_cav(unm_sub: np.ndarray, *, cache: bool = False) -> None:
             nonlocal cav_em_sub
             assert cav is not None
-            claim_threads()
+            _claim(n)
             if not h_work_state and np.any(unm_sub):
                 h_work_state.append((h_inf.copy(), np.zeros((k, n_sub), dtype=np.bool_)))
             hw, hwm = h_work_state[0] if h_work_state else (None, None)
@@ -1195,12 +1273,19 @@ def cavity_zipper_unmask(
             assert cav is not None
             if fill:
                 _fill_cav(unm_sub)
-            claim_threads()
+            _claim(n)
             cav_em_sub = None
             return _carrier_weights(cav, sub_intervals_cw, float(rate), float(unknown_mass), count_band)
 
-        def _run_mask_stats(unm_sub: np.ndarray, mask_key: bytes, *, partner_mask: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        def _run_mask_stats(
+            unm_sub: np.ndarray,
+            mask_key: bytes,
+            *,
+            partner_mask: bool,
+            unm_mask: np.ndarray | None = None,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             nonlocal slots_sub, cav_mask_key, stats_partner_masked
+            del unm_mask
             if cav_mask_key != mask_key:
                 slots_sub = _refresh_cavity(unm_sub)
                 cav_mask_key = mask_key
@@ -1226,7 +1311,7 @@ def cavity_zipper_unmask(
                 # Empty trial mask equals unmasked baseline emissions: read em_full directly so cav
                 # and cav_mask_key remain valid and no redundant 4D copy or final rebuild is needed.
                 rescue_log_em = em_full
-            claim_threads()
+            _claim(n)
             return _cavity_block_rescue(
                 rescue_log_em,
                 em_full,
@@ -1253,13 +1338,21 @@ def cavity_zipper_unmask(
                 site_flip_floor=site_flip_floor,
             )
 
-        def _run_relapse_step(unm_sub: np.ndarray, key_v: bytes, act_res: np.ndarray, still_res: np.ndarray):
+        def _run_relapse_step(
+            unm_sub: np.ndarray,
+            key_v: bytes,
+            act_res: np.ndarray,
+            still_res: np.ndarray,
+            *,
+            unm_mask: np.ndarray | None = None,
+        ):
             nonlocal slots_sub, cav_mask_key, stats_partner_masked
+            del unm_mask
             assert cav is not None
             _fill_cav(unm_sub, cache=True)
             # Evaluate exact whole-block cavity relapse stats + site-flip opposition directly on
             # cav's masked log emissions BEFORE _carrier_weights overwrites cav in place (zero 3rd 4D tensor).
-            claim_threads()
+            _claim(n)
             cm_w, do_w, dm_w, pos_flip_v = _whole_block_relapse_eval(
                 cav,
                 em_full,
@@ -1309,7 +1402,11 @@ def cavity_zipper_unmask(
             is_log_out: np.ndarray | None = None,
             on_chunk: Callable[[int, int, np.ndarray, np.ndarray], None] | None = None,
             relapse_spec: tuple[np.ndarray, np.ndarray] | None = None,
+            mask_key: bytes | None = None,
+            unm_mask: np.ndarray | None = None,
         ):
+            if _pass1_cache is not None:
+                _pass1_cache.clear()
             cm_tot = np.zeros((k, n_sub), dtype=np.float64)
             do_tot = np.zeros((k, n_sub), dtype=np.float64)
             dm_tot = np.zeros((k, n_sub), dtype=np.float64)
@@ -1332,18 +1429,61 @@ def cavity_zipper_unmask(
                 )
                 if rel_active > 0 and n_flip > 0:
                     flip_acc = np.zeros(n_flip, dtype=np.float64)
+            # Capture Pass-1 single-carrier stats (and optional budget-fitting active_cav) so chunked
+            # gap_refit_component can reuse the converged cavity sweep instead of recomputing Pass 1.
+            capture_p1 = (
+                _pass1_cache is not None
+                and partner_mask
+                and mask_key is not None
+                and unm_mask is not None
+                and bool(np.any(unm_mask))
+            )
+            p1_active_subs: list[int] = []
+            p1_sub_owner: list[int] = []
+            p1_unm_rows_by_blk: dict[int, np.ndarray] = {}
+            p1_active_cav: np.ndarray | None = None
+            p1_is_log: np.ndarray | None = None
+            p1_tot_m = p1_w_top = p1_top_cnt = p1_top_s = p1_top_row = None
+            eval_chunk = sample_chunk
+            if capture_p1:
+                assert unm_mask is not None
+                p1_unm_blocks = np.flatnonzero(np.any(unm_mask, axis=0))
+                for b_val in p1_unm_blocks:
+                    b_int = int(b_val)
+                    p1_unm_rows_by_blk[b_int] = np.flatnonzero(unm_mask[:, b_int])
+                    for sb in range(int(blk_sub_starts_cw[b_int]), int(blk_sub_stops_cw[b_int])):
+                        p1_active_subs.append(sb)
+                        p1_sub_owner.append(b_int)
+                m_act_p1 = len(p1_active_subs)
+                if m_act_p1 > 0:
+                    s_states = k + 1
+                    per_slice_bytes = max(1, 8 * n * s_states * s_states)
+                    per_sample_with_em = max(1, 8 * n_sub * (2 * s_states * s_states + s_states + 2))
+                    if (m_act_p1 * per_slice_bytes + per_sample_with_em) <= budget_bytes:
+                        p1_active_cav = np.empty((n, m_act_p1, s_states, s_states), dtype=np.float64)
+                        eval_chunk = _cavity_sample_chunk_size(
+                            n, n_sub, s_states, max(1, budget_bytes - int(p1_active_cav.nbytes)), include_em_full=True
+                        )
+                    p1_is_log = np.zeros(n, dtype=np.bool_) if is_log_out is None else is_log_out
+                    p1_tot_m = np.zeros((m_act_p1, k), dtype=np.float64)
+                    p1_w_top = np.full((m_act_p1, k), -np.inf, dtype=np.float64)
+                    p1_top_cnt = np.zeros((m_act_p1, k), dtype=np.int64)
+                    p1_top_s = np.full((m_act_p1, k), -1, dtype=np.int64)
+                    p1_top_row = np.zeros((m_act_p1, k, s_states), dtype=np.float64)
+                else:
+                    capture_p1 = False
             # Pre-sync h_work once across all chunks so each chunk only runs _emission_grid_blocks.
             _sync_h_work(h_inf, unm_sub, sub_starts, sub_stops, h_work_state)
             hw, hwm = h_work_state[0] if h_work_state else (None, None)
-            for s0 in range(0, n, sample_chunk):
-                s1 = min(n, s0 + sample_chunk)
+            for s0 in range(0, n, eval_chunk):
+                s1 = min(n, s0 + eval_chunk)
                 gl_c, obs_c, law_c = gl[s0:s1], observed[s0:s1], law[s0:s1]
-                claim_threads()
+                _claim(s1 - s0)
                 em_full_c, em_unc_c, em_self_c2_c, em_c2_c2_c = _emission_grid_with_code2_pair(
                     h_inf, gl_c, obs_c, law_c, sub_starts, sub_stops
                 )
                 cav_c = np.empty_like(em_full_c) if cav_out is None else cav_out[s0:s1]
-                claim_threads()
+                _claim(s1 - s0)
                 _fill_masked_emissions(
                     h_inf, unm_sub, em_full_c, gl_c, obs_c, law_c, sub_starts, sub_stops, cav_c,
                     h_work=hw, h_work_mask=hwm,
@@ -1351,7 +1491,7 @@ def cavity_zipper_unmask(
                 if rel_active > 0:
                     assert act_res is not None and still_res is not None and dummy_cid is not None
                     assert cm_w is not None and do_w is not None and dm_w is not None
-                    claim_threads()
+                    _claim(s1 - s0)
                     _l, _r, _c, cm_wc, do_wc, dm_wc, _pf = _run_wb_rescue(
                         cav_c, em_full_c, em_unc_c, em_self_c2_c, sub_recomb, sub_intervals_cw,
                         float(rate), float(unknown_mass), blk_sub_starts_cw, blk_sub_stops_cw,
@@ -1363,16 +1503,24 @@ def cavity_zipper_unmask(
                     cm_w += cm_wc
                     do_w += do_wc
                     dm_w += dm_wc
-                claim_threads()
+                _claim(s1 - s0)
+                is_log_target = p1_is_log if capture_p1 else is_log_out
                 sl_c = _carrier_weights(
                     cav_c, sub_intervals_cw, float(rate), float(unknown_mass), count_band,
-                    is_log_out=None if is_log_out is None else is_log_out[s0:s1],
+                    is_log_out=None if is_log_target is None else is_log_target[s0:s1],
                 )
                 if slots_out is not None:
                     slots_out[s0:s1] = sl_c
                 if on_chunk is not None:
                     on_chunk(s0, s1, cav_c, sl_c)
-                claim_threads()
+                if capture_p1:
+                    assert p1_tot_m is not None and p1_w_top is not None
+                    assert p1_top_cnt is not None and p1_top_s is not None and p1_top_row is not None
+                    _accumulate_pass1_chunk(
+                        cav_c, s0, s1, k, p1_active_subs, p1_sub_owner, p1_unm_rows_by_blk,
+                        p1_active_cav, p1_tot_m, p1_w_top, p1_top_cnt, p1_top_s, p1_top_row,
+                    )
+                _claim(n_sub)
                 cm_c, do_c, dm_c = _cavity_block_stats(
                     cav_c, em_full_c, em_unc_c, em_self_c2_c, sub_recomb,
                     em_c2_c2=em_c2_c2_c if partner_mask else None,
@@ -1384,13 +1532,35 @@ def cavity_zipper_unmask(
                 del em_full_c, em_unc_c, em_self_c2_c, em_c2_c2_c, cav_c, sl_c
             if flip_acc is not None and pos_flip_v is not None:
                 _finalize_wb_flip(flip_acc, flip_entries, site_flip_floor, pos_flip_v)
+            if capture_p1 and _pass1_cache is not None:
+                _pass1_cache.update(
+                    {
+                        "mask_key": mask_key,
+                        "active_subs_list": p1_active_subs,
+                        "sub_owner": p1_sub_owner,
+                        "unm_rows_by_blk": p1_unm_rows_by_blk,
+                        "active_cav": p1_active_cav,
+                        "is_log": p1_is_log,
+                        "tot_m": p1_tot_m,
+                        "w_top": p1_w_top,
+                        "top_cnt": p1_top_cnt,
+                        "top_s": p1_top_s,
+                        "top_row": p1_top_row,
+                    }
+                )
             return _finalize_stats(cm_tot, do_tot, dm_tot), (cm_w, do_w, dm_w, pos_flip_v)
 
-        def _run_mask_stats(unm_sub: np.ndarray, mask_key: bytes, *, partner_mask: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        def _run_mask_stats(
+            unm_sub: np.ndarray,
+            mask_key: bytes,
+            *,
+            partner_mask: bool,
+            unm_mask: np.ndarray | None = None,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             nonlocal cav_mask_key, stats_partner_masked
             if cav_mask_key == mask_key and (not partner_mask or stats_partner_masked):
                 return cm_sub, car_mass, delta_own, delta_mix
-            res_s, _ = _chunk_eval(unm_sub, partner_mask=partner_mask)
+            res_s, _ = _chunk_eval(unm_sub, partner_mask=partner_mask, mask_key=mask_key, unm_mask=unm_mask)
             cav_mask_key = mask_key
             stats_partner_masked = partner_mask
             return res_s
@@ -1415,16 +1585,24 @@ def cavity_zipper_unmask(
             if has_trial:
                 _sync_h_work(h_inf, trial_sub, sub_starts, sub_stops, h_work_state)
             hw, hwm = h_work_state[0] if h_work_state else (None, None)
-            for s0 in range(0, n, sample_chunk):
-                s1 = min(n, s0 + sample_chunk)
+            cached_cav = None if _pass1_cache is None else _pass1_cache.get("active_cav")
+            rescue_chunk = (
+                _cavity_sample_chunk_size(
+                    n, n_sub, k + 1, max(1, budget_bytes - int(cached_cav.nbytes)), include_em_full=True
+                )
+                if isinstance(cached_cav, np.ndarray)
+                else sample_chunk
+            )
+            for s0 in range(0, n, rescue_chunk):
+                s1 = min(n, s0 + rescue_chunk)
                 gl_c, obs_c, law_c = gl[s0:s1], observed[s0:s1], law[s0:s1]
-                claim_threads()
+                _claim(s1 - s0)
                 em_full_c, em_unc_c, em_self_c2_c, em_c2_c2_c = _emission_grid_with_code2_pair(
                     h_inf, gl_c, obs_c, law_c, sub_starts, sub_stops
                 )
                 if has_trial:
                     cav_c = np.empty_like(em_full_c)
-                    claim_threads()
+                    _claim(s1 - s0)
                     _fill_masked_emissions(
                         h_inf, trial_sub, em_full_c, gl_c, obs_c, law_c, sub_starts, sub_stops, cav_c,
                         h_work=hw, h_work_mask=hwm,
@@ -1433,7 +1611,7 @@ def cavity_zipper_unmask(
                 else:
                     cav_c = None
                     rescue_log_em_c = em_full_c
-                claim_threads()
+                _claim(s1 - s0)
                 lc, rc, cc, _cmc, doc, dmc, _pf = _run_wb_rescue(
                     rescue_log_em_c, em_full_c, em_unc_c, em_self_c2_c, sub_recomb, sub_intervals_cw,
                     float(rate), float(unknown_mass), blk_sub_starts_cw, blk_sub_stops_cw,
@@ -1452,10 +1630,17 @@ def cavity_zipper_unmask(
                 _finalize_wb_flip(flip_acc, flip_entries, site_flip_floor, pos_flip_excess)
             return l_exc, r_exc, c_exc, do_wb, dm_wb, pos_flip_excess
 
-        def _run_relapse_step(unm_sub: np.ndarray, key_v: bytes, act_res: np.ndarray, still_res: np.ndarray):
+        def _run_relapse_step(
+            unm_sub: np.ndarray,
+            key_v: bytes,
+            act_res: np.ndarray,
+            still_res: np.ndarray,
+            *,
+            unm_mask: np.ndarray | None = None,
+        ):
             nonlocal cav_mask_key, stats_partner_masked
             stats_out, (cm_w, do_w, dm_w, pos_flip_v) = _chunk_eval(
-                unm_sub, partner_mask=True, relapse_spec=(act_res, still_res)
+                unm_sub, partner_mask=True, relapse_spec=(act_res, still_res), mask_key=key_v, unm_mask=unm_mask,
             )
             cav_mask_key = key_v
             stats_partner_masked = True
@@ -1472,15 +1657,16 @@ def cavity_zipper_unmask(
                     (cm_sub, car_mass, delta_own, _delta_mix), _ = _chunk_eval(
                         unm_sub, partner_mask=True, slots_out=slots_sub,
                         is_log_out=is_log, on_chunk=on_cavity_chunk,
+                        mask_key=final_key, unm_mask=final_unmasked,
                     )
                     return
                 h_masked = _sync_h_work(h_inf, unm_sub, sub_starts, sub_stops, h_work_state)
                 c_s = _cavity_sample_chunk_size(n, n_sub, k + 1, budget_bytes, include_em_full=False)
                 for s0 in range(0, n, c_s):
                     s1 = min(n, s0 + c_s)
-                    claim_threads()
+                    _claim(s1 - s0)
                     cav_c, _ = _emission_grid(h_masked, gl[s0:s1], observed[s0:s1], law[s0:s1], sub_starts, sub_stops)
-                    claim_threads()
+                    _claim(s1 - s0)
                     sl_c = _carrier_weights(
                         cav_c, sub_intervals_cw, float(rate), float(unknown_mass), count_band,
                         is_log_out=is_log[s0:s1],
@@ -1492,7 +1678,9 @@ def cavity_zipper_unmask(
                 return
             if not return_cavity:
                 if need_stats:
-                    (cm_sub, car_mass, delta_own, _delta_mix), _ = _chunk_eval(unm_sub, partner_mask=True)
+                    (cm_sub, car_mass, delta_own, _delta_mix), _ = _chunk_eval(
+                        unm_sub, partner_mask=True, mask_key=final_key, unm_mask=final_unmasked,
+                    )
                 return
             # Caller requested return_cavity=True: materialize a single (N, B_sub, S, S) output array (1x instead of
             # 2x em_full + cav) and populate it in bounded sample chunks.
@@ -1500,18 +1688,23 @@ def cavity_zipper_unmask(
             slots_sub = np.empty((n, n_sub), dtype=np.int8)
             if need_stats:
                 (cm_sub, car_mass, delta_own, _delta_mix), _ = _chunk_eval(
-                    unm_sub, partner_mask=True, cav_out=cav, slots_out=slots_sub
+                    unm_sub, partner_mask=True, cav_out=cav, slots_out=slots_sub,
+                    mask_key=final_key, unm_mask=final_unmasked,
                 )
                 return
             h_masked = _sync_h_work(h_inf, unm_sub, sub_starts, sub_stops, h_work_state)
-            c_s = _cavity_sample_chunk_size(n, n_sub, k + 1, budget_bytes, include_em_full=False)
+            rem_budget = max(1, budget_bytes - int(cav.nbytes))
+            c_s = min(
+                _cavity_sample_chunk_size(n, n_sub, k + 1, rem_budget, include_em_full=False),
+                _cavity_sample_chunk_size(n, n_sub, k + 1, budget_bytes, include_em_full=True),
+            )
             for s0 in range(0, n, c_s):
                 s1 = min(n, s0 + c_s)
-                claim_threads()
+                _claim(s1 - s0)
                 em_c, _ = _emission_grid(h_masked, gl[s0:s1], observed[s0:s1], law[s0:s1], sub_starts, sub_stops)
                 np.copyto(cav[s0:s1], em_c)
                 del em_c
-                claim_threads()
+                _claim(s1 - s0)
                 slots_sub[s0:s1] = _carrier_weights(cav[s0:s1], sub_intervals_cw, float(rate), float(unknown_mass), count_band)
 
     for it in range(max_iters):
@@ -1525,7 +1718,7 @@ def cavity_zipper_unmask(
         # A15-03 Pass-0 rule: mask unmasked partners via em_c2_c2 ONLY for it >= 1 (once genuine unmasks
         # remain rather than the Pass-0 simultaneous mask of every duplicate owner).
         use_pm = it >= 1
-        cm_sub, car_mass, delta_own, delta_mix = _run_mask_stats(unm_sub, key, partner_mask=use_pm)
+        cm_sub, car_mass, delta_own, delta_mix = _run_mask_stats(unm_sub, key, partner_mask=use_pm, unm_mask=unmasked)
 
         established = np.any((~unmasked) & (car_mass >= established_floor), axis=1)
         cand = dup | unmasked
@@ -1549,7 +1742,9 @@ def cavity_zipper_unmask(
         base_key = u_base.tobytes()
         u_base_sub = _expand_mask(u_base)
         if cav_mask_key != base_key or not stats_partner_masked:
-            cm_sub, car_mass, delta_own, delta_mix = _run_mask_stats(u_base_sub, base_key, partner_mask=True)
+            cm_sub, car_mass, delta_own, delta_mix = _run_mask_stats(
+                u_base_sub, base_key, partner_mask=True, unm_mask=u_base
+            )
         cm_b = car_mass
         hurt_b = (delta_own < unmask_threshold) & (delta_mix < 0.0)
 
@@ -1598,7 +1793,7 @@ def cavity_zipper_unmask(
                     unm_sub = _expand_mask(u_mask)
                     act_res = np.ascontiguousarray(np.any(still_mask, axis=0), dtype=np.bool_)
                     cm_w, do_w, dm_w, pos_flip_v, (cm_sub, car_mass, delta_own, delta_mix) = _run_relapse_step(
-                        unm_sub, key_v, act_res, still_mask
+                        unm_sub, key_v, act_res, still_mask, unm_mask=u_mask
                     )
                     converged_iters += 1
 
@@ -2102,25 +2297,28 @@ def _refit_unmasked_blocks_chunked(
     unknown_mass: float,
     parameters: GapRefitParameters,
     settings: np.ndarray,
-    claim_threads: Callable[[], object],
+    claim_threads: Callable[..., object],
     calls: np.ndarray,
     posterior_alt: np.ndarray,
     nondrop_passed: np.ndarray,
     nondrop_llrs: np.ndarray,
     called_counts: np.ndarray,
     scratch=None,
+    prefilled_pass1: dict[str, object] | None = None,
 ) -> None:
     """Refit unmasked single-carrier blocks without materializing the full ``(N, B_sub, S, S)`` cavity tensor.
 
     Pass 1 streams sample chunks (``<= _CAVITY_GRID_BUDGET_BYTES``) to compute exact single-carrier dominance
-    (and captures ``active_cav`` in place when all unmasked sub-bins fit within budget). Pass 2 runs only when
-    eligible sub-bins were not captured, using a single chunked pass when they fit or two levels
-    of backward checkpoints with bounded forward replay otherwise.
+    (and captures ``active_cav`` in place when all unmasked sub-bins fit within budget), or reuses the final
+    cavity sweep captured during ``cavity_zipper_unmask`` when ``prefilled_pass1`` matches ``unmask.unmasked``.
+    Pass 2 runs only when eligible sub-bins were not captured, using a single chunked pass when they fit or
+    two levels of backward checkpoints with bounded forward replay otherwise.
     """
     k = int(h_inf_work.shape[0])
     s = k + 1
     n = int(gl_work.shape[0])
     bins = int(len(starts))
+    _claim = _bind_claim(claim_threads)
     sb_layout = unmask.subbins
     if sb_layout is None:
         sub_starts = starts
@@ -2140,64 +2338,69 @@ def _refit_unmasked_blocks_chunked(
 
     unm_blocks = np.flatnonzero(np.any(unmask.unmasked, axis=0))
     h_masked = h_inf_work.copy()
-    active_subs_list: list[int] = []
-    sub_owner: list[int] = []
     for b in unm_blocks:
         b_int = int(b)
         h_masked[unmask.unmasked[:, b_int], int(starts[b_int]) : int(stops[b_int])] = -1
-        for sb in range(int(blk_sub_starts[b_int]), int(blk_sub_stops[b_int])):
-            active_subs_list.append(sb)
-            sub_owner.append(b_int)
-    m_act = len(active_subs_list)
-    if m_act == 0:
-        return
-    sub_to_act = {sb: idx for idx, sb in enumerate(active_subs_list)}
     per_slice_bytes = max(1, 8 * n * s * s)
-    capture_all = (m_act * per_slice_bytes) <= budget
-    active_cav = np.empty((n, m_act, s, s), dtype=np.float64) if capture_all else None
-    is_log = np.zeros(n, dtype=np.bool_)
+    per_sample_bytes = max(1, 8 * n_sub * s * s)
 
-    tot_m = np.zeros((m_act, k), dtype=np.float64)
-    w_top = np.full((m_act, k), -np.inf, dtype=np.float64)
-    top_cnt = np.zeros((m_act, k), dtype=np.int64)
-    top_s = np.full((m_act, k), -1, dtype=np.int64)
-    top_row = np.zeros((m_act, k, s), dtype=np.float64)
-    unm_rows_by_blk = {int(b): np.flatnonzero(unmask.unmasked[:, int(b)]) for b in unm_blocks}
+    use_prefilled = (
+        prefilled_pass1 is not None
+        and prefilled_pass1.get("mask_key") == unmask.unmasked.tobytes()
+    )
+    if use_prefilled:
+        assert prefilled_pass1 is not None
+        active_subs_list = prefilled_pass1["active_subs_list"]  # type: ignore[assignment]
+        sub_owner = prefilled_pass1["sub_owner"]  # type: ignore[assignment]
+        unm_rows_by_blk = prefilled_pass1["unm_rows_by_blk"]  # type: ignore[assignment]
+        active_cav = prefilled_pass1["active_cav"]  # type: ignore[assignment]
+        is_log = prefilled_pass1["is_log"]  # type: ignore[assignment]
+        tot_m = prefilled_pass1["tot_m"]  # type: ignore[assignment]
+        w_top = prefilled_pass1["w_top"]  # type: ignore[assignment]
+        top_cnt = prefilled_pass1["top_cnt"]  # type: ignore[assignment]
+        top_s = prefilled_pass1["top_s"]  # type: ignore[assignment]
+        top_row = prefilled_pass1["top_row"]  # type: ignore[assignment]
+        prefilled_pass1.clear()
+        m_act = len(active_subs_list)
+        if m_act == 0:
+            return
+        sub_to_act = {sb: idx for idx, sb in enumerate(active_subs_list)}
+    else:
+        active_subs_list = []
+        sub_owner = []
+        for b in unm_blocks:
+            b_int = int(b)
+            for sb in range(int(blk_sub_starts[b_int]), int(blk_sub_stops[b_int])):
+                active_subs_list.append(sb)
+                sub_owner.append(b_int)
+        m_act = len(active_subs_list)
+        if m_act == 0:
+            return
+        sub_to_act = {sb: idx for idx, sb in enumerate(active_subs_list)}
+        capture_all = (m_act * per_slice_bytes + per_sample_bytes) <= budget
+        active_cav = np.empty((n, m_act, s, s), dtype=np.float64) if capture_all else None
+        is_log = np.zeros(n, dtype=np.bool_)
 
-    c_s = _cavity_sample_chunk_size(n, n_sub, s, budget, include_em_full=False)
-    for s0 in range(0, n, c_s):
-        s1 = min(n, s0 + c_s)
-        claim_threads()
-        cav_c, _ = _emission_grid(h_masked, gl_work[s0:s1], obs_work[s0:s1], law_work[s0:s1], sub_starts, sub_stops)
-        claim_threads()
-        _carrier_weights(cav_c, sub_intervals, float(rate), float(unknown_mass), count_band, is_log_out=is_log[s0:s1])
-        for u_idx, sb in enumerate(active_subs_list):
-            cv = cav_c[:, sb]
-            if active_cav is not None:
-                active_cav[s0:s1, u_idx] = cv
-            w_u = cv[:, :k, :].sum(axis=2) + cv[:, :, :k].sum(axis=1) - np.diagonal(cv, axis1=1, axis2=2)[:, :k]
-            for r in unm_rows_by_blk[sub_owner[u_idx]]:
-                r_int = int(r)
-                w_col = w_u[:, r_int]
-                tot_m[u_idx, r_int] += float(w_col.sum())
-                lmax = float(np.max(w_col))
-                prev = float(w_top[u_idx, r_int])
-                if lmax > prev:
-                    hits = np.flatnonzero(w_col == lmax)
-                    w_top[u_idx, r_int] = lmax
-                    top_cnt[u_idx, r_int] = len(hits)
-                    if len(hits) == 1:
-                        sl = int(hits[0])
-                        top_s[u_idx, r_int] = s0 + sl
-                        row = cv[sl, r_int, :] + cv[sl, :, r_int]
-                        row[r_int] = cv[sl, r_int, r_int]
-                        top_row[u_idx, r_int] = row
-                    else:
-                        top_s[u_idx, r_int] = -1
-                elif lmax == prev:
-                    top_cnt[u_idx, r_int] += int(np.count_nonzero(w_col == lmax))
-                    top_s[u_idx, r_int] = -1
-        del cv, cav_c  # cv is a view that would otherwise retain the previous sample chunk
+        tot_m = np.zeros((m_act, k), dtype=np.float64)
+        w_top = np.full((m_act, k), -np.inf, dtype=np.float64)
+        top_cnt = np.zeros((m_act, k), dtype=np.int64)
+        top_s = np.full((m_act, k), -1, dtype=np.int64)
+        top_row = np.zeros((m_act, k, s), dtype=np.float64)
+        unm_rows_by_blk = {int(b): np.flatnonzero(unmask.unmasked[:, int(b)]) for b in unm_blocks}
+
+        pass1_budget = max(1, budget - (int(active_cav.nbytes) if active_cav is not None else 0))
+        c_s = _cavity_sample_chunk_size(n, n_sub, s, pass1_budget, include_em_full=False)
+        for s0 in range(0, n, c_s):
+            s1 = min(n, s0 + c_s)
+            _claim(s1 - s0)
+            cav_c, _ = _emission_grid(h_masked, gl_work[s0:s1], obs_work[s0:s1], law_work[s0:s1], sub_starts, sub_stops)
+            _claim(s1 - s0)
+            _carrier_weights(cav_c, sub_intervals, float(rate), float(unknown_mass), count_band, is_log_out=is_log[s0:s1])
+            _accumulate_pass1_chunk(
+                cav_c, s0, s1, k, active_subs_list, sub_owner, unm_rows_by_blk,
+                active_cav, tot_m, w_top, top_cnt, top_s, top_row,
+            )
+            del cav_c
 
     min_m = float(parameters.single_carrier_min_mass)
     max_m = float(parameters.single_carrier_max_mass)
@@ -2273,7 +2476,7 @@ def _refit_unmasked_blocks_chunked(
             multi_blk = np.zeros(blk_len, dtype=np.bool_)
         assert q_blk is not None and shell_blk is not None and multi_blk is not None
         sb_lo, sb_hi = int(sub_starts[sb]), int(sub_stops[sb])
-        claim_threads()
+        _claim(sb_hi - sb_lo)
         q_sb, shell_sb, multi_sb = _refit_block_sites(gl_work, obs_work, cav_sb, law_work, sb_lo, sb_hi, settings)
         q_blk[:, sb_lo - lo : sb_hi - lo] = q_sb
         shell_blk[:, sb_lo - lo : sb_hi - lo] = shell_sb
@@ -2300,13 +2503,15 @@ def _refit_unmasked_blocks_chunked(
             _emit_subbin(sb, np.ascontiguousarray(active_cav[:, sub_to_act[sb]], dtype=np.float64))
         return
 
-    if len(elig_subs_list) * per_slice_bytes <= budget:
+    if len(elig_subs_list) * per_slice_bytes + per_sample_bytes <= budget:
         elig_cav = np.empty((n, len(elig_subs_list), s, s), dtype=np.float64)
-        for s0 in range(0, n, c_s):
-            s1 = min(n, s0 + c_s)
-            claim_threads()
+        pass2_budget = max(1, budget - int(elig_cav.nbytes))
+        c_s2 = _cavity_sample_chunk_size(n, n_sub, s, pass2_budget, include_em_full=False)
+        for s0 in range(0, n, c_s2):
+            s1 = min(n, s0 + c_s2)
+            _claim(s1 - s0)
             cav_c, _ = _emission_grid(h_masked, gl_work[s0:s1], obs_work[s0:s1], law_work[s0:s1], sub_starts, sub_stops)
-            claim_threads()
+            _claim(s1 - s0)
             _carrier_weights(cav_c, sub_intervals, float(rate), float(unknown_mass), count_band)
             for j, sb in enumerate(elig_subs_list):
                 elig_cav[s0:s1, j] = cav_c[:, sb]
@@ -2338,7 +2543,7 @@ def gap_refit_component(
     *,
     reverse: bool = False,
     search_alleles_reversed: bool = False,
-    claim_threads: Callable[[], object] = lambda: None,
+    claim_threads: Callable[..., object] = lambda: None,
     site_morgans: np.ndarray | None = None,
     owns_gl: bool = False,
     owns_cohort: bool = False,
@@ -2415,6 +2620,7 @@ def gap_refit_component(
     n_sub = bins if subbins is None else int(len(subbins.starts))
     n_samples = int(gl_work.shape[0])
     want_chunked = _cavity_sample_chunk_size(n_samples, n_sub, k + 1, _CAVITY_GRID_BUDGET_BYTES, include_em_full=True) < n_samples
+    pass1_cache: dict[str, object] | None = {} if want_chunked else None
 
     unmask = cavity_zipper_unmask(
         h_inf_work,
@@ -2432,6 +2638,7 @@ def gap_refit_component(
         claim_threads=claim_threads,
         site_morgans=site_morgans,
         subbins=subbins,
+        _pass1_cache=pass1_cache,
     )
 
     calls = h_rel_work.copy()
@@ -2461,9 +2668,11 @@ def gap_refit_component(
             nondrop_llrs,
             called_counts,
             scratch=scratch,
+            prefilled_pass1=pass1_cache,
         )
     elif np.any(unmask.unmasked):
         assert unmask.cavity is not None
+        _claim = _bind_claim(claim_threads)
         settings = SitePosteriorParameters().vector(reverse)
         sb_layout = unmask.subbins
         for b in np.flatnonzero(np.any(unmask.unmasked, axis=0)):
@@ -2481,7 +2690,7 @@ def gap_refit_component(
                 continue
             if s1 - s0 == 1:
                 cav_b = np.ascontiguousarray(unmask.cavity[:, s0], dtype=np.float64)
-                claim_threads()
+                _claim(hi - lo)
                 q_blk, shell_blk, multi_blk = _refit_block_sites(
                     gl_work, obs_work, cav_b, law_work, lo, hi, settings
                 )
@@ -2502,7 +2711,7 @@ def gap_refit_component(
                         multi_parts.append(np.zeros(sb_len, dtype=np.bool_))
                         continue
                     cav_sb = np.ascontiguousarray(unmask.cavity[:, sb], dtype=np.float64)
-                    claim_threads()
+                    _claim(sb_hi - sb_lo)
                     q_sb, shell_sb, multi_sb = _refit_block_sites(
                         gl_work, obs_work, cav_sb, law_work, sb_lo, sb_hi, settings
                     )

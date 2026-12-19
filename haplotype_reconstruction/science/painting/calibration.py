@@ -309,6 +309,22 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
         emission_cache_bytes=EMISSION_CACHE_MAX_BYTES,
         emission_builder=shared,
     )
+    # P8-09: match paint_chromosome by refitting the copying model on the relabelled panel when moves are accepted.
+    if continuity.accepted:
+        model = component_model(
+            painted,
+            evidence.likelihoods,
+            masked,
+            sites,
+            reference,
+            genetic_map,
+            robustness_epsilon=epsilon,
+            site_correlation=r,
+            batch_samples=batch_samples,
+            cache_emissions=False,
+            emission_builder=shared,
+            copy_mass=copy_mass,
+        )
     states, bins = decoding_grid(painted, reference, genetic_map)
     capable, _, local_keys, _, selected = decoding_model(states, bins, sites, genetic_map, model)
     if not np.array_equal(selected[hidden_sites], hidden_columns):

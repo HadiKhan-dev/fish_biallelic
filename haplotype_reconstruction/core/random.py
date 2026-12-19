@@ -132,8 +132,9 @@ def stream(name: str, *, seed: int | None = None, key: Any = _UNSET, index: int 
     if name in _SAMPLE_KEYED_SALTS:
         if key is _UNSET:
             raise ValueError(f"{name} requires the sample identifier as key")
-        word = int.from_bytes(hashlib.sha256(str(key).encode()).digest()[:4], "little")
-        return np.random.default_rng(np.random.SeedSequence([int(seed), _SAMPLE_KEYED_SALTS[name], word]))
+        digest = hashlib.sha256(str(key).encode()).digest()
+        words = [int.from_bytes(digest[i : i + 4], "little") for i in range(0, 16, 4)]
+        return np.random.default_rng(np.random.SeedSequence([int(seed), _SAMPLE_KEYED_SALTS[name], *words]))
     if name == "simulation.observation":
         return np.random.default_rng(np.random.SeedSequence([int(seed), 3_000_000]))
     if name == "simulation.founders":

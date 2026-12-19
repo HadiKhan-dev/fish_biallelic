@@ -7,10 +7,12 @@ renumbered from 1. The source is only read, and superseded versions of a record 
 
 from __future__ import annotations
 
-import os
-import zlib
 from collections.abc import Iterable
+from contextlib import ExitStack
+import errno
+import os
 from pathlib import Path
+import zlib
 
 from .container import (
     _RECORD,
@@ -23,6 +25,7 @@ from .container import (
     RecordInfo,
     _file_header,
 )
+from .protocol import _ensure_directory
 
 __all__ = ["verified_records", "copied_bytes", "copy_records"]
 
@@ -50,33 +53,56 @@ def copy_records(source: CheckpointFile, records: Iterable[RecordInfo], path: st
     its own file identity. ``path`` must not exist.
     """
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    buffer = memoryview(bytearray(_CHUNK))
-    with open(source.path, "rb", buffering=0) as reader, open(path, "xb") as writer:
-        writer.write(_file_header(source.kind, source.name, os.urandom(16)))
-        for seq, info in enumerate(records, start=1):
-            key = info.key.encode()
-            header = (
-                _RECORD.pack(
-                    _RECORD_MAGIC, seq, info._written, info.stored_bytes, info.decoded_bytes, info.metadata_offset,
-                    info.n_buffers, bytes.fromhex(info.identity), len(key),
+    _ensure_directory(path.parent)
+    chosen = tuple(records)
+    buffer = memoryview(bytearray(_CHUNK)) if chosen else memoryview(b"")
+    created = False
+    try:
+        with ExitStack() as stack:
+            reader = stack.enter_context(open(source.path, "rb", buffering=0)) if chosen else None
+            writer = stack.enter_context(open(path, "xb"))
+            created = True
+            writer.write(_file_header(source.kind, source.name, os.urandom(16)))
+            for seq, info in enumerate(chosen, start=1):
+                assert reader is not None
+                key = info.key.encode()
+                header = (
+                    _RECORD.pack(
+                        _RECORD_MAGIC, seq, info.written_timestamp, info.stored_bytes, info.decoded_bytes,
+                        info.metadata_offset, info.n_buffers, bytes.fromhex(info.identity), len(key),
+                    )
+                    + key
                 )
-                + key
-            )
-            header_crc = zlib.crc32(header)
-            crc_bytes = _U32.pack(header_crc)
-            writer.write(header + crc_bytes)
-            crc = zlib.crc32(crc_bytes, header_crc)
-            offset, left = info.payload_offset, info.stored_bytes
-            while left:
-                count = os.preadv(reader.fileno(), [buffer[: min(left, _CHUNK)]], offset)
-                if count == 0:
-                    raise ValueError(f"{source.path}: record {info.key!r} ends before its recorded length")
-                crc = zlib.crc32(buffer[:count], crc)
-                writer.write(buffer[:count])
-                offset, left = offset + count, left - count
-            length = len(header) + _U32.size + info.stored_bytes + _TRAILER_SIZE
-            trailer = _TRAILER.pack(_TRAILER_MAGIC, seq, length, header_crc, crc)
-            writer.write(trailer + _U32.pack(zlib.crc32(trailer)))
-        writer.flush()
-        os.fsync(writer.fileno())
+                header_crc = zlib.crc32(header)
+                crc_bytes = _U32.pack(header_crc)
+                writer.write(header + crc_bytes)
+                crc = zlib.crc32(crc_bytes, header_crc)
+                offset, left = info.payload_offset, info.stored_bytes
+                while left:
+                    count = os.preadv(reader.fileno(), [buffer[: min(left, _CHUNK)]], offset)
+                    if count == 0:
+                        raise ValueError(f"{source.path}: record {info.key!r} ends before its recorded length")
+                    crc = zlib.crc32(buffer[:count], crc)
+                    writer.write(buffer[:count])
+                    offset, left = offset + count, left - count
+                length = len(header) + _U32.size + info.stored_bytes + _TRAILER_SIZE
+                trailer = _TRAILER.pack(_TRAILER_MAGIC, seq, length, header_crc, crc)
+                writer.write(trailer + _U32.pack(zlib.crc32(trailer)))
+            writer.flush()
+            os.fsync(writer.fileno())
+    except BaseException:
+        if created:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        try:
+            os.fsync(dir_fd)
+        except OSError as error:
+            if error.errno not in (errno.EINVAL, errno.EROFS):
+                raise
+    finally:
+        os.close(dir_fd)

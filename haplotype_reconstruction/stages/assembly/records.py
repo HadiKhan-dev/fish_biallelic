@@ -8,6 +8,7 @@ Method: docs/methods/assembly.md (derivations and publication records).
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
@@ -137,7 +138,13 @@ class RecordCapability:
         return json_digest(dict(parent=self.identity, record=name))
 
     def scoped(self, sub: str, *, nthreads: int | None = None) -> RecordCapability:
-        return RecordCapability(self.file, self.key(sub), self.derivation(sub))
+        file = self.file
+        if nthreads is not None and hasattr(file, "nthreads"):
+            from ...store import codec
+
+            file = copy.copy(file)
+            file.nthreads = codec.thread_setting(nthreads)
+        return RecordCapability(file, self.key(sub), self.derivation(sub))
 
     def load(self, name: str, *, reader: Any = None) -> dict[str, Any] | None:
         found = resume(self.file, self.key(name), self.derivation(name), reader=reader)
@@ -543,6 +550,19 @@ def _read_prepared(records: RecordCapability) -> tuple[PreparedPanel, ...]:
 _EXPECTED_CACHE: DerivationCache[tuple[str, str, str | None]] = DerivationCache(require_fixed=True, maxsize=2048)
 
 
+def previous_selection_round(context: str | None, context_levels: Sequence[int] | None) -> str:
+    """Return the selection round feeding an assembly role (``context=None`` for final assembly)."""
+    from ...core.errors import InputError
+    from ...science.selection.run import round_names
+
+    rounds = round_names(context_levels)
+    if context is None:
+        return rounds[-1]
+    if context not in rounds[1:]:
+        raise InputError(f"unsupported assembly context round {context!r} for configured rounds {rounds[1:]}")
+    return rounds[rounds.index(context) - 1]
+
+
 def expected(store, manifest, *, contig, round_name=None, upstream=None, levels=None, parameters=None):
     """Bind this role's input construction and complete record namespace once."""
     from ...contracts.payload import from_payload
@@ -560,13 +580,14 @@ def expected(store, manifest, *, contig, round_name=None, upstream=None, levels=
         parameters = from_payload(AssemblyParameters, manifest["parameters"]["assembly"])
     need_read_memory = int(parameters.read_classes) > 1
     configured_levels = manifest.get("parameters", {}).get("local_selection", {}).get("context_levels")
+    rounds = round_names(configured_levels)
     ctx_levels = (
         None
         if round_name is None
         else int(levels)
         if levels is not None
-        else int(configured_levels[int(round_name[1:]) - 1])
-        if isinstance(configured_levels, Sequence) and 0 <= int(round_name[1:]) - 1 < len(configured_levels)
+        else int(configured_levels[rounds.index(round_name) - 1])
+        if isinstance(configured_levels, Sequence) and round_name in rounds[1:]
         else int(round_name[1:])
     )
 
@@ -589,7 +610,7 @@ def expected(store, manifest, *, contig, round_name=None, upstream=None, levels=
                 manifest,
                 product="selected",
                 contig=contig,
-                stage=None if round_name is None else "local_selection_" + ("initial" if round_name == "l1" else "l1"),
+                stage=None if round_name is None else "local_selection_" + previous_selection_round(round_name, configured_levels),
             )
             if evidence is None or selected is None:
                 raise InputError("assembly reader needs published evidence and selected panels")
@@ -627,7 +648,7 @@ def expected(store, manifest, *, contig, round_name=None, upstream=None, levels=
 
         if source_identity_mod._SOURCES_FIXED:
             if upstream is None:
-                sel_round = round_names(configured_levels)[-1] if round_name is None else ("initial" if round_name == "l1" else "l1")
+                sel_round = previous_selection_round(round_name, configured_levels)
                 ev_tok = _record_token_key(file, evidence_records.EVIDENCE)
                 sel_tok = _record_token_key(file, f"selection/selected/{contig}/{sel_round}")
                 if ev_tok is not None and sel_tok is not None:
@@ -685,6 +706,7 @@ def result_reader(
     No expected identity is read from an assembly publication envelope.
     """
     from haplotype_reconstruction.core.errors import InputError
+    from ...science.selection.run import round_names
 
     contig = validated_contig(manifest, contig, "assembly")
     if product not in (
@@ -695,10 +717,14 @@ def result_reader(
         "join_searches",
     ):
         raise InputError(f"unsupported assembly reader product {product!r}")
+    configured_levels = manifest.get("parameters", {}).get("local_selection", {}).get("context_levels")
+    valid_context_rounds = round_names(configured_levels)[1:]
     if round_name is not None and (
-        round_name not in ("l1", "l2") or product not in ("assembly", "join_searches", "tie_sources")
+        round_name not in valid_context_rounds or product not in ("assembly", "join_searches", "tie_sources")
     ):
-        raise InputError("context reader needs assembly, join_searches or tie_sources and round_name l1 or l2")
+        raise InputError(
+            f"context reader needs assembly, join_searches or tie_sources and round_name in {valid_context_rounds}"
+        )
     prefix = FINAL_PREFIX if round_name is None else f"local_selection/{round_name}/assembly"
     file = store.contig(contig)
     requested_key = COMPLETION if product in ("tie_sources", "join_searches") else FINAL
@@ -727,11 +753,10 @@ def result_reader(
         raise InputError("assembly panels need their completed preparation record")
     require_schema(completion, SCHEMA)
     if round_name is not None:
-        configured_levels = manifest.get("parameters", {}).get("local_selection", {}).get("context_levels")
-        idx = int(round_name[1:]) - 1
+        rounds = round_names(configured_levels)
         level_count = (
-            int(configured_levels[idx])
-            if isinstance(configured_levels, Sequence) and 0 <= idx < len(configured_levels)
+            int(configured_levels[rounds.index(round_name) - 1])
+            if isinstance(configured_levels, Sequence) and round_name in rounds[1:]
             else int(round_name[1:])
         )
         for ordinal in range(1, level_count + 1):

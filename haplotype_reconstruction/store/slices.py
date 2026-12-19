@@ -313,7 +313,7 @@ class ArrayReader:
         self.arrays = {}
         for key in keys:
             array = payload[key]
-            if isinstance(array, codec._BufRef):
+            if isinstance(array, codec._PLACEHOLDER_TYPES):
                 is_c = array.order == "C" or array.nbytes == 0 or sum(1 for d in array.shape if d > 1) <= 1
                 if array.dtype.hasobject or array.ndim < 2 or not is_c:
                     raise TypeError(

@@ -13,10 +13,13 @@ realised seed and code closure, never the inference tie convention.
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 import csv
 import hashlib
-from collections.abc import Mapping, Sequence
 from pathlib import Path
+import threading
+import time
 from typing import Any
 
 import numpy as np
@@ -131,6 +134,70 @@ def _read_template(config: SimulationConfig, contig: str) -> FounderTemplate:
     )
 
 
+_CACHE_LIMIT = 512
+_RACY_STAT_NS = 10_000_000  # 10 ms guard against same-tick equal-length edits on coarse filesystems
+_CACHE_LOCK = threading.Lock()
+_FILE_SHA256_CACHE: OrderedDict[tuple[str, int, int, int, int, int], str] = OrderedDict()
+_TEMPLATE_SUMMARY_CACHE: OrderedDict[tuple[Any, ...], tuple[int, tuple[int, ...], tuple[str, ...]]] = OrderedDict()
+
+
+def _stat_key(path: Path) -> tuple[str, int, int, int, int, int] | None:
+    resolved = Path(path).resolve()
+    st = resolved.stat()
+    now_ns = time.time_ns()
+    if st.st_mtime_ns > now_ns or (now_ns - st.st_mtime_ns) < _RACY_STAT_NS:
+        return None
+    return (str(resolved), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _cache_get(cache: OrderedDict, key: Any) -> Any:
+    with _CACHE_LOCK:
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+        return hit
+
+
+def _cache_put(cache: OrderedDict, key: Any, value: Any) -> None:
+    with _CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > _CACHE_LIMIT:
+            cache.popitem(last=False)
+
+
+def _template_summary(config: SimulationConfig, contig: str) -> tuple[int, tuple[int, ...], tuple[str, ...]]:
+    """Validated lightweight metadata ``(n_sites, population_indices, population_names)`` for a file template.
+
+    Cached by ``(npz stat, optional haplotypes.tsv stat, unknown, stock layout)`` so repeated preflight and
+    sizing passes avoid reloading and decompressing every contig's ``.npz`` while never retaining allele arrays.
+    """
+    assert config.source is not None and config.source.file is not None
+    npz_path = config.source.file / f"{contig}.npz"
+    meta_path = config.source.file / "haplotypes.tsv"
+    meta_exists = meta_path.exists()
+    npz_key = _stat_key(npz_path)
+    meta_key = _stat_key(meta_path) if meta_exists else None
+    cacheable = npz_key is not None and (not meta_exists or meta_key is not None)
+    stocks_key = tuple((s.population, s.founders) for s in config.stocks) if not meta_exists else ()
+    cache_key = (npz_key, meta_key, config.source.unknown, stocks_key) if cacheable else None
+    if cache_key is not None:
+        cached = _cache_get(_TEMPLATE_SUMMARY_CACHE, cache_key)
+        if cached is not None:
+            return cached
+    template = _read_template(config, contig)
+    assert template.population is not None
+    summary = (
+        int(len(template.positions)),
+        tuple(int(i) for i in template.population),
+        tuple(template.population_names),
+    )
+    del template
+    if cache_key is not None:
+        _cache_put(_TEMPLATE_SUMMARY_CACHE, cache_key, summary)
+    return summary
+
+
 def _preflight(
     config: SimulationConfig,
 ) -> tuple[tuple[PedigreeRow, ...] | None, tuple[ChromosomeGeneticMap, ...], int, tuple[str, ...]]:
@@ -148,23 +215,21 @@ def _preflight(
         count = None
         populations = None
         for contig in config.contigs:
-            template = _read_template(config, contig)
-            assert template.population is not None
-            if count is not None and count != len(template.population):
+            _n_sites, pop_indices, pop_names = _template_summary(config, contig)
+            if count is not None and count != len(pop_indices):
                 raise InputError("simulation contigs have different founder counts")
-            if populations is not None and populations != template.population_names:
+            if populations is not None and populations != pop_names:
                 raise InputError("file source population names must agree across contigs")
-            count, populations = len(template.population), template.population_names
+            count, populations = len(pop_indices), pop_names
             if config.stocks and count != 2 * sum(s.founders for s in config.stocks):
                 raise InputError("file source rows must match the stock generation-zero founder layout")
             first = 0
             for stock in config.stocks:
                 stop = first + 2 * stock.founders
-                labels = {template.population_names[int(i)] for i in template.population[first:stop]}
+                labels = {pop_names[i] for i in pop_indices[first:stop]}
                 if labels != {stock.population}:
                     raise InputError(f"stock {stock.name}: file source rows disagree with its population")
                 first = stop
-            del template
         assert count is not None and populations is not None
         if not config.stocks and rows is not None and sum(not r.parent1 for r in rows) != count // 2:
             raise InputError("the pedigree founder count differs from the file source")
@@ -183,9 +248,17 @@ def _check_completed_contig(task: tuple[CheckpointStore, str, str]) -> None:
 
 
 def _file_sha256(path: Path) -> str:
-    """Stream a file's SHA-256 hex digest without materialising the whole file in RAM."""
+    """Stream a file's SHA-256 hex digest without materialising the whole file in RAM (stat-cached)."""
+    key = _stat_key(path)
+    if key is not None:
+        cached = _cache_get(_FILE_SHA256_CACHE, key)
+        if cached is not None:
+            return cached
     with Path(path).open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    if key is not None:
+        _cache_put(_FILE_SHA256_CACHE, key, digest)
+    return digest
 
 
 def _generate_contig(
@@ -233,8 +306,7 @@ def _generation_bytes(config: SimulationConfig, contig: str, samples: int, sourc
     assert config.source is not None
     if config.source.kind == "file":
         assert config.source.file is not None
-        with np.load(config.source.file / f"{contig}.npz", allow_pickle=False) as panel:
-            sites = len(panel["positions"])
+        sites = _template_summary(config, contig)[0]
     else:
         assert config.sites is not None
         mode = config.sites.mode(config.contig_length(contig))
@@ -503,7 +575,7 @@ def canonical_simulation_binding(
             if "source_metadata" in frozen_upstream:
                 upstream["source_metadata"] = frozen_upstream["source_metadata"]
         else:
-            digests = {c: _file_sha256(templates / f"{c}.npz") for c in sim.contigs}
+            digests = dict(zip(sim.contigs, threaded_each(_file_sha256, paths), strict=True))
             upstream["templates"] = json_digest(digests)
             metadata = templates / "haplotypes.tsv"
             if metadata.exists():

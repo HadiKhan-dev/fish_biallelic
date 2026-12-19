@@ -80,7 +80,6 @@ from ..framework import (
 from ..inputs.chain import _chain_evidence, _chain_input
 from ..inputs.products import task_inputs
 from .records import (
-    ROUNDS,
     SCHEMA as SELECTION_SCHEMA,
     SelectionRecords,
     encode_outcome,
@@ -511,7 +510,7 @@ def round_expansion(
     observed_rows = evidence.observed.shape[0]
     small_cohort = observed_rows <= LANE_WIDTH
     # Context-reuse rounds are the context rounds after the first (l2 for the default context_levels); chunking only.
-    is_reuse_round = round_name not in ROUNDS[:2]
+    is_reuse_round = round_name not in round_names(settings[0].context_levels)[:2]
     tasks_per_cpu = (
         L2_TASKS_PER_CPU
         if is_reuse_round
@@ -676,6 +675,14 @@ def _mix_refit_gl_in_place(
         raise ValueError(f"an outlier rate is in [0, 1): {outlier_rate}")
     n_samples, n_sites, _ = gl.shape
     if n_samples == 0 or n_sites == 0:
+        return
+    if float(outlier_rate) == 0.0 and float(allele_misread) == 0.0:
+        if reverse_alleles:
+            tmp = np.empty(n_sites, dtype=gl.dtype)
+            for s_idx in range(n_samples):
+                np.copyto(tmp, gl[s_idx, :, 0])
+                gl[s_idx, :, 0] = gl[s_idx, :, 2]
+                gl[s_idx, :, 2] = tmp
         return
     budget = max(32, int(chunk_bytes))
     row_bytes = n_sites * 32  # bg float64 (8 B) + mixed float64[3] (24 B)

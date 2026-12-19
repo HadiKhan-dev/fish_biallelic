@@ -165,12 +165,24 @@ class JoinSummary:
 
     @property
     def ambiguous_count_calls(self) -> int:
-        """Count decisions (deaths and births) of this search whose band contains zero."""
-        return sum(
-            bool(event.get("ambiguous"))
-            for event in self.events
-            if event.get("stage") in ("count_death", "count_birth")
-        )
+        """Decided count changes (accepted deaths, pool births and seed births) whose band contains zero."""
+        if self.count.decisions or self.count.ambiguous or self.count.seed_refits or self.count.seed_swaps:
+            return int(self.count.ambiguous)
+        total = 0
+        for event in self.events:
+            if not bool(event.get("ambiguous")):
+                continue
+            stage = event.get("stage")
+            if stage == "count_death":
+                if bool(event.get("deleted")):
+                    total += 1
+            elif stage == "count_birth":
+                if event.get("accepted") is not None:
+                    total += 1
+            elif stage == "count_seed":
+                if bool(event.get("accepted", event.get("survives", False))):
+                    total += 1
+        return total
 
     def final_record(self) -> dict:
         """The search's closing record (the last row of its reports table entries)."""

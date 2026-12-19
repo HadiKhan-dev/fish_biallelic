@@ -53,29 +53,27 @@ DEPENDENCIES = (
     "openpyxl",
 )
 _ACTIVE = None
-_DIAGNOSTIC_LOCK = threading.RLock()
-_DIAGNOSTIC_CAPTURE: tuple[int, list[str]] | None = None
+_DIAGNOSTIC_LOCAL = threading.local()
 
 
 @contextmanager
 def capture_diagnostics():
-    """Collect a task's small human summaries for its coordinator's run log."""
-    global _DIAGNOSTIC_CAPTURE
-    previous = _DIAGNOSTIC_CAPTURE
+    """Collect a task's small human summaries for its coordinator's run log (thread-local)."""
+    previous = getattr(_DIAGNOSTIC_LOCAL, "capture", None)
     messages: list[str] = []
-    _DIAGNOSTIC_CAPTURE = (os.getpid(), messages)
+    _DIAGNOSTIC_LOCAL.capture = (os.getpid(), messages)
     try:
         yield messages
     finally:
-        _DIAGNOSTIC_CAPTURE = previous
+        _DIAGNOSTIC_LOCAL.capture = previous
 
 
 def record_diagnostic(message: str) -> None:
     """Emit a stage summary here, or return it with a worker's existing reply."""
-    with _DIAGNOSTIC_LOCK:
-        if _DIAGNOSTIC_CAPTURE is not None and _DIAGNOSTIC_CAPTURE[0] == os.getpid():
-            _DIAGNOSTIC_CAPTURE[1].append(message)
-            return
+    capture = getattr(_DIAGNOSTIC_LOCAL, "capture", None)
+    if capture is not None and capture[0] == os.getpid():
+        capture[1].append(message)
+        return
     _LOG.info("%s", message)
 
 
@@ -223,6 +221,10 @@ def task_summaries(data: dict) -> dict[str, dict]:
     return _require_schema(data, "invocation record")["task_summaries"]
 
 
+class _AbruptAbort(Exception):
+    """Internal signal to abort an in-flight atomic_path write when abrupt failure takes over."""
+
+
 class RunRecorder:
     """The run record of one invocation (see the module docstring).
 
@@ -249,6 +251,7 @@ class RunRecorder:
         self._dirty = True
         self._timer: threading.Timer | None = None
         self._finished = False
+        self._abrupt = False
         self.pid, self.start = (os.getpid(), time.monotonic())
         self.lock = threading.RLock()
         self.checkpoints = None if checkpoints is None else str(checkpoints)
@@ -293,6 +296,8 @@ class RunRecorder:
     def publish(self, *, force: bool = False):
         """Rewrite the main record: at once when forced, otherwise at most every PUBLISH_SECONDS."""
         with self.lock:
+            if self._abrupt:
+                return
             if self._finished and not force:
                 return
             if not force and not self._dirty and self._published_at is not None:
@@ -317,14 +322,19 @@ class RunRecorder:
             self.data["wall_seconds"] = now - self.start
             document = dict(self.data, task_log=self.tasks_path.name)
             encoded = json.dumps(document, indent=2) if force else json.dumps(document, separators=(",", ":"))
-            with atomic_path(self.path) as temporary:
-                temporary.write_text(encoded + "\n")
+            try:
+                with atomic_path(self.path) as temporary:
+                    temporary.write_text(encoded + "\n")
+                    if self._abrupt:
+                        raise _AbruptAbort
+            except _AbruptAbort:
+                return
             self._published_at = now
             self._dirty = False
 
     def _publish_due(self, timer: threading.Timer) -> None:
         with self.lock:
-            if self._timer is not timer or self._finished:
+            if self._timer is not timer or self._finished or self._abrupt:
                 return  # cancelled or finished while it waited for the lock
             self._timer = None
             self.publish()
@@ -339,6 +349,11 @@ class RunRecorder:
         with self.lock:
             self._finished = True
             self._cancel_timer()
+            if self._abrupt:
+                if self._tasks_log is not None:
+                    self._tasks_log.close()
+                    self._tasks_log = None
+                return
             if isinstance(error, (KeyboardInterrupt, RunInterrupted)):
                 self.data["state"] = "interrupted"
             elif error is not None:
@@ -487,22 +502,36 @@ def _active():
     return record if record is not None and record.pid == os.getpid() else None
 
 
-def record_abrupt_failure(message: str) -> None:
-    """Mark this process's run record failed just before a hard exit, taking no lock.
+def record_abrupt_failure(message: str, *, record: RunRecorder | None = None) -> None:
+    """Mark this process's run record failed just before a hard exit, with bounded lock wait.
 
-    ``finish`` waits on the record lock and the memory ledger, which a stalled run may never release. This rewrites
-    the last published document instead; ``_finished`` turns away later periodic publications."""
-    record = _active()
+    ``finish`` waits unboundedly on the record lock and the memory ledger, which a stalled run may never release.
+    Setting ``_abrupt`` turns away any in-flight or later publication (including ``finish``); acquiring ``record.lock``
+    with a short timeout lets any non-stuck in-flight publication settle before rewriting the last published document.
+    """
     if record is None:
+        record = _active()
+    if record is None or record.pid != os.getpid():
         return
+    record._abrupt = True
     record._finished = True
-    document = json.loads(record.path.read_text())
-    now = datetime.now(UTC).isoformat()
-    document.update(
-        state="failed", error=message, finished_utc=now, updated_utc=now, wall_seconds=time.monotonic() - record.start
-    )
-    with atomic_path(record.path) as temporary:
-        temporary.write_text(json.dumps(document, indent=2) + "\n")
+    acquired = record.lock.acquire(timeout=0.2)
+    try:
+        timer = record._timer
+        if timer is not None:
+            timer.cancel()
+            if acquired:
+                record._timer = None
+        document = json.loads(record.path.read_text())
+        now = datetime.now(UTC).isoformat()
+        document.update(
+            state="failed", error=message, finished_utc=now, updated_utc=now, wall_seconds=time.monotonic() - record.start
+        )
+        with atomic_path(record.path) as temporary:
+            temporary.write_text(json.dumps(document, indent=2) + "\n")
+    finally:
+        if acquired:
+            record.lock.release()
 
 
 def record_task_failure(key, error: BaseException) -> None:

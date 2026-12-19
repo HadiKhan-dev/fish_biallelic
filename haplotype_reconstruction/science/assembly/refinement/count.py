@@ -112,7 +112,7 @@ from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.core.kernels import kernel, ro_view
 
-from ..pairs import founder_maxima, transition
+from ..pairs import founder_maxima
 from .. import orders as tie_rules
 from ..count_rule import criterion as count_criterion
 from ..count_rule import geometry as count_geometry
@@ -168,6 +168,77 @@ from .workspace import sample_ranges, sample_threads
 
 
 # ------------------------------------------------------------------ optimistic count bound
+def _window_lease(ws, founders: int):
+    """Lease a reusable streaming window for ``founders`` on the calling thread when available."""
+    windows = getattr(ws, "windows", None)
+    lease = getattr(windows, "lease", None)
+    return lease(int(founders)) if callable(lease) else nullcontext()
+
+
+def resolve_branch_status(
+    *,
+    live_alternatives,
+    unresolved_alternatives=(),
+    overflow: bool = False,
+    unresolved_continuation: bool = False,
+    ambiguous_k: bool = False,
+    branched: bool = True,
+) -> str:
+    """Derive ``CountPass.branch_status`` strictly from finalized alternatives and termination state."""
+    if overflow:
+        return "unresolved_budget"
+    if unresolved_continuation or any(family.get("unresolved_search", True) for family in unresolved_alternatives):
+        return "unresolved_count_continuation"
+    if ambiguous_k:
+        return "ambiguous_k"
+    if live_alternatives:
+        return "same_k_tie"
+    return "resolved" if branched else "none"
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _fused_step_flat(row, c, R, Rn, ec, flat_dos, row_off, scanned):
+    """Fused transition + emission + founder-maxima scan reading an unmapped flat block dosage row."""
+    K = len(R)
+    if not scanned:
+        founder_maxima(row, R)
+    G = R[0]
+    for x in range(1, K):
+        G = max(G, R[x])
+    both = G - 2.0 * c
+    for x in range(K):
+        Rn[x] = -np.inf
+    q = 0
+    for a in range(K):
+        ra = R[a]
+        m = Rn[a]
+        for t in range(K - a):
+            v = max(max(row[q + t], max(ra, R[a + t]) - c), both) + ec[flat_dos[row_off + q + t]]
+            row[q + t] = v
+            m = max(m, v)
+            Rn[a + t] = max(Rn[a + t], v)
+        Rn[a] = m
+        q += K - a
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _emit_scan_flat(row, Rn, ec, flat_dos, row_off):
+    """Centred emission + founder-maxima scan reading an unmapped flat block dosage row."""
+    K = len(Rn)
+    for x in range(K):
+        Rn[x] = -np.inf
+    q = 0
+    for a in range(K):
+        m = Rn[a]
+        for t in range(K - a):
+            v = row[q + t] + ec[flat_dos[row_off + q + t]]
+            row[q + t] = v
+            m = max(m, v)
+            Rn[a + t] = max(Rn[a + t], v)
+        Rn[a] = m
+        q += K - a
+
+
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
 def _fused_step_mapped(row, c, R, Rn, ec, flat_dos, row_off, col_map, scanned):
     """Fused transition + emission + founder-maxima scan reading a column-mapped flat block dosage row."""
@@ -471,28 +542,59 @@ def _block_endpoints_task(
     ro = row_off[blk]
     row = np.zeros(q_b, np.float64)
     R = np.empty(r_b, np.float64)
+    Rn = np.empty(r_b, np.float64)
     e = np.empty(7)
     ec = np.empty(7)
     first_j = -1
+    last_j = -1
     seen = False
-    for j in range(lo, hi):
-        fj, kj, rj = locate(win, s, j)
-        if not site_logs(win, s, fj, kj, rj, e):
-            continue
-        if not seen:
-            first_j = j
+    k0, step, r = held(win, s, lo, hi)
+    if step != 0:
+        costs = win[7]
+        kj = k0
+        scanned = False
+        for j in range(lo, hi):
+            if held_site(win, r, kj, ec):
+                cv = costs[r, kj]
+                roff = base_b + (j - lo) * q_b
+                if not seen:
+                    first_j = j
+                    first_cost[blk, si] = cv if cv < np.inf else 0.0
+                    has_inf[blk, si] = True
+                    seen = True
+                    _emit_scan_flat(row, Rn, ec, flat_dos, roff)
+                elif cv < np.inf:
+                    _fused_step_flat(row, cv, R, Rn, ec, flat_dos, roff, scanned)
+                else:
+                    _emit_scan_flat(row, Rn, ec, flat_dos, roff)
+                for x in range(r_b):
+                    R[x] = Rn[x]
+                scanned = True
+                last_j = j
+            kj += step
+    else:
+        scanned = False
+        for j in range(lo, hi):
+            fj, kj, rj = locate(win, s, j)
+            if not site_logs(win, s, fj, kj, rj, e):
+                continue
+            centred(e, ec)
             cv = site_cost(win, s, fj, kj, rj)
-            first_cost[blk, si] = cv if cv < np.inf else 0.0
-            has_inf[blk, si] = True
-            seen = True
-        else:
-            cv = site_cost(win, s, fj, kj, rj)
-            if cv < np.inf:
-                transition(row, cv, R)
-        centred(e, ec)
-        roff = base_b + (j - lo) * q_b
-        for q in range(q_b):
-            row[q] += ec[flat_dos[roff + q]]
+            roff = base_b + (j - lo) * q_b
+            if not seen:
+                first_j = j
+                first_cost[blk, si] = cv if cv < np.inf else 0.0
+                has_inf[blk, si] = True
+                seen = True
+                _emit_scan_flat(row, Rn, ec, flat_dos, roff)
+            elif cv < np.inf:
+                _fused_step_flat(row, cv, R, Rn, ec, flat_dos, roff, scanned)
+            else:
+                _emit_scan_flat(row, Rn, ec, flat_dos, roff)
+            for x in range(r_b):
+                R[x] = Rn[x]
+            scanned = True
+            last_j = j
     m_blk[blk, si] = _row_pair_marginals(row, r_b, f1, f_hom, ro, si)
     # Exact backward pass through block blk with no transition before first_j.
     if first_j >= 0:
@@ -500,22 +602,47 @@ def _block_endpoints_task(
             row[q] = 0.0
         owed = False
         owed_c = 0.0
-        for j in range(hi - 1, first_j - 1, -1):
-            fj, kj, rj = locate(win, s, j)
-            if not site_logs(win, s, fj, kj, rj, e):
-                continue
-            if owed:
-                transition(row, owed_c, R)
-            centred(e, ec)
-            roff = base_b + (j - lo) * q_b
-            for q in range(q_b):
-                row[q] += ec[flat_dos[roff + q]]
-            if j > first_j:
-                cv = site_cost(win, s, fj, kj, rj)
-                owed = cv < np.inf
-                owed_c = cv
-            else:
-                owed = False
+        scanned = False
+        if step != 0:
+            costs = win[7]
+            kj = k0 + (last_j - lo) * step
+            for j in range(last_j, first_j - 1, -1):
+                if held_site(win, r, kj, ec):
+                    roff = base_b + (j - lo) * q_b
+                    if owed:
+                        _fused_step_flat(row, owed_c, R, Rn, ec, flat_dos, roff, scanned)
+                    else:
+                        _emit_scan_flat(row, Rn, ec, flat_dos, roff)
+                    for x in range(r_b):
+                        R[x] = Rn[x]
+                    scanned = True
+                    if j > first_j:
+                        cv = costs[r, kj]
+                        owed = cv < np.inf
+                        owed_c = cv
+                    else:
+                        owed = False
+                kj -= step
+        else:
+            for j in range(last_j, first_j - 1, -1):
+                fj, kj, rj = locate(win, s, j)
+                if not site_logs(win, s, fj, kj, rj, e):
+                    continue
+                centred(e, ec)
+                roff = base_b + (j - lo) * q_b
+                if owed:
+                    _fused_step_flat(row, owed_c, R, Rn, ec, flat_dos, roff, scanned)
+                else:
+                    _emit_scan_flat(row, Rn, ec, flat_dos, roff)
+                for x in range(r_b):
+                    R[x] = Rn[x]
+                scanned = True
+                if j > first_j:
+                    cv = site_cost(win, s, fj, kj, rj)
+                    owed = cv < np.inf
+                    owed_c = cv
+                else:
+                    owed = False
         _row_pair_marginals(row, r_b, b1, b_hom, ro, si)
     else:
         for u in range(r_b):
@@ -966,36 +1093,37 @@ def _coupled_deletion_bound_excludes(
     if idx is not None and len(idx) == ws.samples and np.array_equal(idx, np.arange(ws.samples, dtype=np.int64)):
         idx = None
     sample_ids = np.arange(ws.samples, dtype=np.int64) if idx is None else idx
-    win = ws.windows.view(target)
-    with budget.scope(sample_threads(ws.samples, budget)):
-        row_off, m_blk, f1, fh, b1, bh, c_cross = _block_endpoints_samples(ws.leaves, ws.offsets, win, sample_ids)
-    # Score R_b > target + 1 blocks via exact pigeonhole subset A_b of size target + 1 (preferring X's rows).
-    pigeon_blocks = [b for b in range(blocks) if len(ws.leaves[b]) > target + 1]
-    pigeon_v: dict[int, NDArray[np.float64]] = {}
-    if pigeon_blocks:
-        k_opts = target + 1
-        omit_rows = np.empty((len(pigeon_blocks), k_opts), np.int64)
-        for pi, b in enumerate(pigeon_blocks):
-            r_b = len(ws.leaves[b])
-            seen_r: list[int] = []
-            for v in X[:, b].tolist():
-                iv = int(v)
-                if 0 <= iv < r_b and iv not in seen_r:
-                    seen_r.append(iv)
+    with _window_lease(ws, target):
+        win = ws.windows.view(target)
+        with budget.scope(sample_threads(ws.samples, budget)):
+            row_off, m_blk, f1, fh, b1, bh, c_cross = _block_endpoints_samples(ws.leaves, ws.offsets, win, sample_ids)
+        # Score R_b > target + 1 blocks via exact pigeonhole subset A_b of size target + 1 (preferring X's rows).
+        pigeon_blocks = [b for b in range(blocks) if len(ws.leaves[b]) > target + 1]
+        pigeon_v: dict[int, NDArray[np.float64]] = {}
+        if pigeon_blocks:
+            k_opts = target + 1
+            omit_rows = np.empty((len(pigeon_blocks), k_opts), np.int64)
+            for pi, b in enumerate(pigeon_blocks):
+                r_b = len(ws.leaves[b])
+                seen_r: list[int] = []
+                for v in X[:, b].tolist():
+                    iv = int(v)
+                    if 0 <= iv < r_b and iv not in seen_r:
+                        seen_r.append(iv)
+                        if len(seen_r) == k_opts:
+                            break
+                for iv in range(r_b):
                     if len(seen_r) == k_opts:
                         break
-            for iv in range(r_b):
-                if len(seen_r) == k_opts:
-                    break
-                if iv not in seen_r:
-                    seen_r.append(iv)
-            omit_rows[pi] = seen_r
-        with budget.scope(sample_threads(ws.samples, budget)):
-            p_sigma = _pigeonhole_block_scores_samples(
-                ws.leaves, ws.offsets, win, np.asarray(pigeon_blocks, np.int64), omit_rows, sample_ids
-            )
-        for pi, b in enumerate(pigeon_blocks):
-            pigeon_v[b] = p_sigma[pi * k_opts : (pi + 1) * k_opts]
+                    if iv not in seen_r:
+                        seen_r.append(iv)
+                omit_rows[pi] = seen_r
+            with budget.scope(sample_threads(ws.samples, budget)):
+                p_sigma = _pigeonhole_block_scores_samples(
+                    ws.leaves, ws.offsets, win, np.asarray(pigeon_blocks, np.int64), omit_rows, sample_ids
+                )
+            for pi, b in enumerate(pigeon_blocks):
+                pigeon_v[b] = p_sigma[pi * k_opts : (pi + 1) * k_opts]
 
     with budget.scope(sample_threads(max(1, blocks - 1), budget)):
         savings, best_tau = _dual_boundary_savings(row_off, f1, fh, b1, bh, c_cross, target, 25)
@@ -2494,7 +2622,8 @@ def _tied_resolution(members, pick, outcomes, refits, X, engine, budget):
         )
     if len(distinct) > 1:
         flags["alternatives"] = tuple(distinct)
-        counts = {panel: engine.minimum_switches(np.asarray(panel, np.int64), budget) for panel in distinct}
+        with _window_lease(getattr(engine, "workspace", None), len(distinct[0])):
+            counts = {panel: engine.minimum_switches(np.asarray(panel, np.int64), budget) for panel in distinct}
         minimum = min(counts.values())
         eligible = [p for p in tied if counts[panel_of(p)] == minimum]
         winner = ties.conv_sorted(eligible, key=panel_of, reverse=engine.reverse)[0]
@@ -2776,7 +2905,8 @@ def _terminal_family(engine, candidate_fits, final, scores, budget):
     live = tuple(sorted(possible[int(i)] for i in classes.members(current_class)))
     if len(live) < 2:
         return final, scores, ()
-    switches = {key: engine.minimum_switches(np.asarray(key, np.int64), budget) for key in live}
+    with _window_lease(getattr(engine, "workspace", None), len(live[0])):
+        switches = {key: engine.minimum_switches(np.asarray(key, np.int64), budget) for key in live}
     # converge() already chooses this prior within a two-direction tie, so at
     # least one actual Fit supplies a minimum-count representative and its weak
     # junctions. Do not attach another panel's weak-junction diagnostics.
@@ -3361,52 +3491,53 @@ def _count_pass_point(
                     # proves the sequence test too. The bound is summed over samples at one option per block
                     # (a panel's options are common to its samples); the round is skipped only when the
                     # replicate-wise form also proves the band (the decision's own bootstrap stream).
-                    with budget.scope(sample_threads(ws.samples, budget)):
-                        sigma, option_offsets = option_scores(ws.leaves, ws.offsets, ws.windows.view(K - 1), K - 1)
-                    normalisers = engine.normalisers(K - 1, budget)
-                    starts = option_offsets[:-1]
-                    # Each option's samples are summed before taking the best block total.
-                    optimistic = float(
-                        panel_objective(np.maximum.reduceat(sigma.sum(axis=1), starts))
-                        + panel_objective(normalisers)
-                    )
-                    charge = terms.threshold + len(view(scores)) * terms.start
-                    tolerance = COUNT_BOUND_RELATIVE * max(1.0, abs(F), abs(optimistic), abs(charge))
-                    bound_kwargs: dict[str, Any] = dict(
-                        tolerance=tolerance,
-                        config=rule,
-                        seed_key=[*seed_key, label, "deletion"],
-                        sample_keys=view.sample_keys,
-                    )
-                    if view.rows is not None:
-                        bound_kwargs["sample_indices"] = view.rows
-                    excluded, band_bound = count_criterion.deletion_bound_excludes(
-                        view(scores), sigma, starts, view(normalisers), terms, **bound_kwargs
-                    )
-                    bound_kind = "deletion_summed"
-                    if not excluded and ws.blocks >= 2:
-                        # Coupled 2-block Lagrangian dual + R_b > K pigeonhole bound (A20-03): tightens
-                        # IBD / R_b != K blocks where single-block option_scores suffers boundary slack.
-                        c_excluded, c_band, c_opt = _coupled_deletion_bound_excludes(
-                            ws,
-                            X,
-                            scores,
-                            sigma,
-                            option_offsets,
-                            normalisers,
-                            terms,
-                            rule,
-                            [*seed_key, label, "deletion"],
-                            view,
-                            budget,
-                            shadow_scores=lambda: _unique_death_shadows(engine, geometry, X, budget),
+                    with _window_lease(ws, K - 1):
+                        with budget.scope(sample_threads(ws.samples, budget)):
+                            sigma, option_offsets = option_scores(ws.leaves, ws.offsets, ws.windows.view(K - 1), K - 1)
+                        normalisers = engine.normalisers(K - 1, budget)
+                        starts = option_offsets[:-1]
+                        # Each option's samples are summed before taking the best block total.
+                        optimistic = float(
+                            panel_objective(np.maximum.reduceat(sigma.sum(axis=1), starts))
+                            + panel_objective(normalisers)
                         )
-                        if c_opt is not None and c_opt < optimistic:
-                            optimistic = c_opt
-                        if c_excluded:
-                            excluded = True
-                            band_bound = c_band
-                            bound_kind = "deletion_coupled"
+                        charge = terms.threshold + len(view(scores)) * terms.start
+                        tolerance = COUNT_BOUND_RELATIVE * max(1.0, abs(F), abs(optimistic), abs(charge))
+                        bound_kwargs: dict[str, Any] = dict(
+                            tolerance=tolerance,
+                            config=rule,
+                            seed_key=[*seed_key, label, "deletion"],
+                            sample_keys=view.sample_keys,
+                        )
+                        if view.rows is not None:
+                            bound_kwargs["sample_indices"] = view.rows
+                        excluded, band_bound = count_criterion.deletion_bound_excludes(
+                            view(scores), sigma, starts, view(normalisers), terms, **bound_kwargs
+                        )
+                        bound_kind = "deletion_summed"
+                        if not excluded and ws.blocks >= 2:
+                            # Coupled 2-block Lagrangian dual + R_b > K pigeonhole bound (A20-03): tightens
+                            # IBD / R_b != K blocks where single-block option_scores suffers boundary slack.
+                            c_excluded, c_band, c_opt = _coupled_deletion_bound_excludes(
+                                ws,
+                                X,
+                                scores,
+                                sigma,
+                                option_offsets,
+                                normalisers,
+                                terms,
+                                rule,
+                                [*seed_key, label, "deletion"],
+                                view,
+                                budget,
+                                shadow_scores=lambda: _unique_death_shadows(engine, geometry, X, budget),
+                            )
+                            if c_opt is not None and c_opt < optimistic:
+                                optimistic = c_opt
+                            if c_excluded:
+                                excluded = True
+                                band_bound = c_band
+                                bound_kind = "deletion_coupled"
             if excluded:
                 return (
                     CountDecisionRecord(
@@ -4385,7 +4516,12 @@ def count_pass(
         event_of(family, engine) is not None for family in initial.continuation_families
     ):
         return replace(
-            initial, branch_status=("unresolved_count_continuation" if initial.unresolved_alternatives else "none")
+            initial,
+            branch_status=resolve_branch_status(
+                live_alternatives=initial.live_alternatives,
+                unresolved_alternatives=initial.unresolved_alternatives,
+                branched=False,
+            ),
         )
     pending: list[dict[str, Any]] = [
         dict(
@@ -4510,52 +4646,71 @@ def count_pass(
         ).classes(values, content=keys, descending=True)
         by_count[founders] = [group[int(i)] for i in classes.members(int(classes.classes[classes.winner]))]
     survivors = by_count[counts[0]]
-    if len(survivors) > 1:
-        switches = [engine.minimum_switches(state["result"].rows, budget) for state in survivors]
-        minimum = min(switches)
-        survivors.sort(
-            key=lambda state: ties.conv_key(tie_rules.panel_key(state["result"].rows), reverse=engine.reverse)
-        )
-        chosen = next(state for state in survivors if engine.minimum_switches(state["result"].rows, budget) == minimum)
-    else:
-        chosen = survivors[0]
-    result = chosen["result"]
+    switch_cache: dict[Any, int] = {}
 
-    def terminal_panels_of(state):
-        point = state["result"]
-        returned = tie_rules.panel_key(point.rows)
-        unperformed = {
-            panel
-            for family in point.continuation_families
-            if event_of(family, state["engine"]) is not None and not handled(family, state)
-            for panel in family["panels"]
-        }
-        panels = {returned: point.F}
-        for family in point.live_alternatives:
-            for panel, score in zip(family["panels"], family["scores"], strict=False):
-                # A fresh terminal F score does not evaluate a source panel's
-                # missing count continuation. Another actual terminal leaf can
-                # still establish this panel independently.
-                if panel == returned or panel not in unperformed:
-                    panels[panel] = score
-        return panels
+    def _terminal_switches(panel_key, panel_rows=None) -> int:
+        cached = switch_cache.get(panel_key)
+        if cached is not None:
+            return cached
+        arr = np.asarray(panel_key, np.int64) if panel_rows is None else panel_rows
+        val = int(engine.minimum_switches(arr, budget))
+        switch_cache[panel_key] = val
+        return val
 
-    final_panels = {}
-    for state in by_count[counts[0]]:
-        final_panels.update(terminal_panels_of(state))
-    live = ()
-    if len(final_panels) > 1:
-        keys = tuple(sorted(final_panels))
-        live = (
-            dict(
-                panels=keys,
-                scores=tuple(final_panels[key] for key in keys),
-                minimum_switches=tuple(engine.minimum_switches(np.asarray(key, np.int64), budget) for key in keys),
-                reason="same_k_equal_F",
-                representative_prior="fewest_switches",
-                unresolved_search=False,
-            ),
-        )
+    with _window_lease(getattr(engine, "workspace", None), counts[0]):
+        if len(survivors) > 1:
+            switches = [
+                _terminal_switches(tie_rules.panel_key(state["result"].rows), state["result"].rows)
+                for state in survivors
+            ]
+            minimum = min(switches)
+            survivors.sort(
+                key=lambda state: ties.conv_key(tie_rules.panel_key(state["result"].rows), reverse=engine.reverse)
+            )
+            chosen = next(
+                state
+                for state in survivors
+                if _terminal_switches(tie_rules.panel_key(state["result"].rows), state["result"].rows) == minimum
+            )
+        else:
+            chosen = survivors[0]
+        result = chosen["result"]
+
+        def terminal_panels_of(state):
+            point = state["result"]
+            returned = tie_rules.panel_key(point.rows)
+            unperformed = {
+                panel
+                for family in point.continuation_families
+                if event_of(family, state["engine"]) is not None and not handled(family, state)
+                for panel in family["panels"]
+            }
+            panels = {returned: point.F}
+            for family in point.live_alternatives:
+                for panel, score in zip(family["panels"], family["scores"], strict=False):
+                    # A fresh terminal F score does not evaluate a source panel's
+                    # missing count continuation. Another actual terminal leaf can
+                    # still establish this panel independently.
+                    if panel == returned or panel not in unperformed:
+                        panels[panel] = score
+            return panels
+
+        final_panels = {}
+        for state in by_count[counts[0]]:
+            final_panels.update(terminal_panels_of(state))
+        live = ()
+        if len(final_panels) > 1:
+            keys = tuple(sorted(final_panels))
+            live = (
+                dict(
+                    panels=keys,
+                    scores=tuple(final_panels[key] for key in keys),
+                    minimum_switches=tuple(_terminal_switches(key) for key in keys),
+                    reason="same_k_equal_F",
+                    representative_prior="fewest_switches",
+                    unresolved_search=False,
+                ),
+            )
     uncontinued = [family for state in leaves for family in remaining_families(state)]
     uncontinued.extend(
         dict(family, reason="unresolved_branch_budget", unresolved_search=True) for family in budget_families
@@ -4577,18 +4732,6 @@ def count_pass(
     for family in uncontinued:
         key = (family["reason"], tuple(sorted(family["panels"])))
         unique.setdefault(key, family)
-    unresolved = tuple(unique.values())
-    status = (
-        "unresolved_budget"
-        if overflow
-        else "unresolved_count_continuation"
-        if any(family["unresolved_search"] for family in unresolved)
-        else "ambiguous_k"
-        if len(counts) > 1
-        else "same_k_tie"
-        if live
-        else "resolved"
-    )
     count_unverified = tuple(
         dict(item, branch=state["engine"].branch_key) for state in leaves for item in state["result"].count_unverified
     )
@@ -4710,8 +4853,13 @@ def count_pass(
             )
         )
     unresolved = tuple(unique.values())
-    if status == "resolved" and any(family["unresolved_search"] for family in unresolved):
-        status = "unresolved_count_continuation"
+    status = resolve_branch_status(
+        live_alternatives=live,
+        unresolved_alternatives=unresolved,
+        overflow=overflow,
+        ambiguous_k=(len(counts) > 1),
+        branched=True,
+    )
     return replace(
         result,
         live_alternatives=live,

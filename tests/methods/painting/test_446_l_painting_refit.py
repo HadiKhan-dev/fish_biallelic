@@ -590,15 +590,16 @@ def test_l10_active_miss_vectors_empty_singleton_and_window_local_parity():
 
 
 def _ref_painting_gather(ev, preds, samples, cols):
+    # Last-piece-wins overlap semantics (BH01-01): later covering pieces override earlier ones.
     result = None
-    for piece in preds:
+    for i, piece in enumerate(preds):
         idx = np.searchsorted(piece.sites, cols)
         found = idx < len(piece.sites)
         found[found] = piece.sites[idx[found]] == cols[found]
         if not np.any(found) or len(piece.own) <= 1:
             continue
         pred = (piece.sums[idx[found]] - piece.own[samples][:, idx[found]].astype(np.float64)) / (len(piece.own) - 1)
-        if np.all(found):
+        if i == len(preds) - 1 and np.all(found):
             return pred
         if result is None:
             result = ev[samples][:, cols].astype(np.float64, copy=True)

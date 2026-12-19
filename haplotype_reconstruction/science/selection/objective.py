@@ -644,9 +644,12 @@ def _matching_sensitivities(cost):
             match_f[f] = r
             match_r[r] = f
             v = prev[prev[v]]
+        max_dist = 0.0
         for v in range(n):
-            if dist[v] < np.inf:
-                height[v] += dist[v]
+            if dist[v] < np.inf and dist[v] > max_dist:
+                max_dist = dist[v]
+        for v in range(n):
+            height[v] += dist[v] if dist[v] < np.inf else max_dist
         total = 0.0
         for f in range(f_count):
             if match_f[f] >= 0:
@@ -674,7 +677,10 @@ def _matching_sensitivities(cost):
                 for r in range(k):
                     if match_r[r] < 0:
                         w = 1 + f_count + r
-                        value = key[u] + height[w] - height[u]
+                        reduced = height[w] - height[u]
+                        if reduced < 0.0:
+                            reduced = 0.0
+                        value = key[u] + reduced
                         if not done[w] and value < key[w]:
                             key[w] = value
             elif u > f_count:
@@ -684,24 +690,33 @@ def _matching_sensitivities(cost):
                         if not np.isfinite(cost[f, r]):
                             continue
                         w = 1 + f
-                        value = key[u] + cost[f, r] + height[w] - height[u]
+                        reduced = cost[f, r] + height[w] - height[u]
+                        if reduced < 0.0:
+                            reduced = 0.0
+                        value = key[u] + reduced
                         if not done[w] and value < key[w]:
                             key[w] = value
             elif u >= 1:
                 f = u - 1
                 if match_f[f] >= 0:
                     w = 1 + f_count + match_f[f]
-                    value = key[u] - cost[f, match_f[f]] + height[w] - height[u]
+                    reduced = -cost[f, match_f[f]] + height[w] - height[u]
                 else:
                     w = source
-                    value = key[u] + height[w] - height[u]
+                    reduced = height[w] - height[u]
+                if reduced < 0.0:
+                    reduced = 0.0
+                value = key[u] + reduced
                 if not done[w] and value < key[w]:
                     key[w] = value
             else:
                 for f in range(f_count):
                     if match_f[f] >= 0:
                         w = 1 + f
-                        value = key[u] + height[w] - height[u]
+                        reduced = height[w] - height[u]
+                        if reduced < 0.0:
+                            reduced = 0.0
+                        value = key[u] + reduced
                         if not done[w] and value < key[w]:
                             key[w] = value
         for r in range(k):
@@ -734,7 +749,10 @@ def _matching_sensitivities(cost):
                 for f in range(f_count):
                     if match_f[f] < 0:
                         w = 1 + f
-                        value = key[u] + height[u] - height[w]
+                        reduced = height[u] - height[w]
+                        if reduced < 0.0:
+                            reduced = 0.0
+                        value = key[u] + reduced
                         if not done[w] and value < key[w]:
                             key[w] = value
             elif u <= f_count:
@@ -744,11 +762,17 @@ def _matching_sensitivities(cost):
                         if not np.isfinite(cost[f, r]):
                             continue
                         w = 1 + f_count + r
-                        value = key[u] + cost[f, r] + height[u] - height[w]
+                        reduced = cost[f, r] + height[u] - height[w]
+                        if reduced < 0.0:
+                            reduced = 0.0
+                        value = key[u] + reduced
                         if not done[w] and value < key[w]:
                             key[w] = value
                 if match_f[f] >= 0:
-                    value = key[u] + height[u] - height[source]
+                    reduced = height[u] - height[source]
+                    if reduced < 0.0:
+                        reduced = 0.0
+                    value = key[u] + reduced
                     if not done[source] and value < key[source]:
                         key[source] = value
             else:
@@ -756,56 +780,68 @@ def _matching_sensitivities(cost):
                 if match_r[r] >= 0:
                     g = match_r[r]
                     w = 1 + g
-                    value = key[u] - cost[g, r] + height[u] - height[w]
+                    reduced = -cost[g, r] + height[u] - height[w]
+                    if reduced < 0.0:
+                        reduced = 0.0
+                    value = key[u] + reduced
                     if not done[w] and value < key[w]:
                         key[w] = value
         for f in range(f_count):
             if key[1 + f] < np.inf:
                 add_rho[filled, f] = key[1 + f] + height[1 + f]
-    if filled == steps:
-        # One more augmenting step's distances from the source to every founder (no sink arcs).
-        for v in range(n):
-            key[v] = np.inf
-            done[v] = False
-        key[source] = 0.0
-        while True:
-            u = -1
-            best = np.inf
-            for v in range(n - 1):
-                if not done[v] and key[v] < best:
-                    best = key[v]
-                    u = v
-            if u < 0:
-                break
-            done[u] = True
-            if u == source:
-                for f in range(f_count):
-                    if match_f[f] < 0:
-                        w = 1 + f
-                        value = key[u] + height[u] - height[w]
-                        if not done[w] and value < key[w]:
-                            key[w] = value
-            elif u <= f_count:
-                f = u - 1
-                for r in range(k):
-                    if match_f[f] != r:
-                        if not np.isfinite(cost[f, r]):
-                            continue
-                        w = 1 + f_count + r
-                        value = key[u] + cost[f, r] + height[u] - height[w]
-                        if not done[w] and value < key[w]:
-                            key[w] = value
-            else:
-                r = u - 1 - f_count
-                if match_r[r] >= 0:
-                    g = match_r[r]
-                    w = 1 + g
-                    value = key[u] - cost[g, r] + height[u] - height[w]
+    # One more augmenting step's distances from the source to every founder (no sink arcs);
+    # computed even when sparse (+inf) costs stopped augmentation at filled < min(F, K).
+    for v in range(n):
+        key[v] = np.inf
+        done[v] = False
+    key[source] = 0.0
+    while True:
+        u = -1
+        best = np.inf
+        for v in range(n - 1):
+            if not done[v] and key[v] < best:
+                best = key[v]
+                u = v
+        if u < 0:
+            break
+        done[u] = True
+        if u == source:
+            for f in range(f_count):
+                if match_f[f] < 0:
+                    w = 1 + f
+                    reduced = height[u] - height[w]
+                    if reduced < 0.0:
+                        reduced = 0.0
+                    value = key[u] + reduced
                     if not done[w] and value < key[w]:
                         key[w] = value
-        for f in range(f_count):
-            if key[1 + f] < np.inf:
-                add_sigma[f] = key[1 + f] + height[1 + f] - height[source]
+        elif u <= f_count:
+            f = u - 1
+            for r in range(k):
+                if match_f[f] != r:
+                    if not np.isfinite(cost[f, r]):
+                        continue
+                    w = 1 + f_count + r
+                    reduced = cost[f, r] + height[u] - height[w]
+                    if reduced < 0.0:
+                        reduced = 0.0
+                    value = key[u] + reduced
+                    if not done[w] and value < key[w]:
+                        key[w] = value
+        else:
+            r = u - 1 - f_count
+            if match_r[r] >= 0:
+                g = match_r[r]
+                w = 1 + g
+                reduced = -cost[g, r] + height[u] - height[w]
+                if reduced < 0.0:
+                    reduced = 0.0
+                value = key[u] + reduced
+                if not done[w] and value < key[w]:
+                    key[w] = value
+    for f in range(f_count):
+        if key[1 + f] < np.inf:
+            add_sigma[f] = key[1 + f] + height[1 + f] - height[source]
     return (
         totals[: filled + 1],
         drop_delta[: filled + 1],

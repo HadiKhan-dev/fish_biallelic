@@ -1261,9 +1261,12 @@ def _ascend_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, s
                     i = m - 1 - t if reverse else t
                     for u in range(m):
                         j = m - 1 - u if reverse else u
-                        if j > i and first < 0 and pair[i, j] >= cut:
+                        if j > i and pair[i, j] >= cut:
                             first = i
                             second = j
+                            break
+                    if first >= 0:
+                        break
         if first < 0:
             break
         if steps >= limit:
@@ -2187,19 +2190,19 @@ def _ball_marginals(b, core, flips, sizes, radius, log_likelihood, log_prior):
 
 
 @kernel(overloads="i64[1], i64, i64", cache=True, inline="always", nogil=True)
-def _in_sorted_i64(arr, length, target):
+def _find_sorted_i64(arr, length, target):
     lo = 0
     hi = length - 1
     while lo <= hi:
         mid = (lo + hi) >> 1
         v = arr[mid]
         if v == target:
-            return True
+            return mid
         if v < target:
             lo = mid + 1
         else:
             hi = mid - 1
-    return False
+    return -1
 
 
 @kernel(overloads="i64", cache=True, inline="always", nogil=True)
@@ -2257,17 +2260,20 @@ def _symmetric_ball_marginals(
         if b[ci]:
             base_mask |= np.int64(1) << t
 
-    # Collect up to _MAX_BALL_CENTERS distinct qualifying core masks (highest-scoring first).
+    # Collect up to _MAX_BALL_CENTERS distinct qualifying core masks using whole-class admission
+    # so founder-permutation invariance holds even when tied flips saturate _MAX_BALL_CENTERS.
     center_masks = np.empty(_MAX_BALL_CENTERS, np.int64)
     center_masks[0] = base_mask
     n_centers = np.int64(1)
 
-    # 1. Qualifying local optima recorded in cand_b (ordered by descending score).
-    cand_order = np.argsort(-cand_vals[:n_cands], kind="mergesort")
-    for ord_i in range(n_cands):
-        idx = cand_order[ord_i]
-        if cand_vals[idx] < value - mm_nats:
-            break
+    # 1. Qualifying local optima recorded in cand_b (whole descending score tie classes only).
+    s1_masks = np.empty(max(1, n_cands), np.int64)
+    s1_vals = np.empty(max(1, n_cands), np.float64)
+    n_s1 = np.int64(0)
+    for idx in range(n_cands):
+        val_i = cand_vals[idx]
+        if val_i < value - mm_nats:
+            continue
         diff_mask = np.int64(0)
         outside = False
         d_core = 0
@@ -2280,12 +2286,65 @@ def _symmetric_ball_marginals(
                 diff_mask |= np.int64(1) << t
                 d_core += 1
         if not outside and 1 <= d_core <= radius:
-            n_centers = _append_unique_mask(center_masks, n_centers, base_mask ^ diff_mask)
+            cm = base_mask ^ diff_mask
+            found_idx = -1
+            for k_i in range(n_s1):
+                if s1_masks[k_i] == cm:
+                    found_idx = k_i
+                    break
+            if found_idx >= 0:
+                if val_i > s1_vals[found_idx]:
+                    s1_vals[found_idx] = val_i
+            else:
+                s1_masks[n_s1] = cm
+                s1_vals[n_s1] = val_i
+                n_s1 += 1
+    if n_s1 > 0:
+        s1_order = np.argsort(-s1_vals[:n_s1], kind="mergesort")
+        pos = 0
+        while pos < n_s1:
+            cls_end = pos + 1
+            while cls_end < n_s1 and (s1_vals[s1_order[cls_end - 1]] - s1_vals[s1_order[cls_end]]) <= improvement:
+                cls_end += 1
+            cls_size = cls_end - pos
+            if n_centers + cls_size > _MAX_BALL_CENTERS:
+                break
+            for p_i in range(pos, cls_end):
+                center_masks[n_centers] = s1_masks[s1_order[p_i]]
+                n_centers += 1
+            pos = cls_end
 
-    # 2. Exact single-bit ties (|single[ci]| <= improvement) and barrier-separated exact pair ties in core.
+    # 2a. Exact single-bit ties (|single[ci]| <= improvement): admit whole class or none.
+    s2a_masks = np.empty(max(1, c), np.int64)
+    n_s2a = np.int64(0)
+    omitted_tie_founder = np.zeros(m, np.bool_)
+    any_omitted_tie = False
     for t in range(c):
         if single[core[t]] >= -improvement:
-            n_centers = _append_unique_mask(center_masks, n_centers, base_mask ^ (np.int64(1) << t))
+            cm = base_mask ^ (np.int64(1) << t)
+            seen = False
+            for k_i in range(n_centers):
+                if center_masks[k_i] == cm:
+                    seen = True
+                    break
+            if not seen:
+                s2a_masks[n_s2a] = cm
+                n_s2a += 1
+    if n_s2a > 0:
+        if n_centers + n_s2a <= _MAX_BALL_CENTERS:
+            for k_i in range(n_s2a):
+                center_masks[n_centers] = s2a_masks[k_i]
+                n_centers += 1
+        else:
+            any_omitted_tie = True
+            for t in range(c):
+                if single[core[t]] >= -improvement:
+                    omitted_tie_founder[core[t]] = True
+
+    # 2b. Barrier-separated exact pair ties in core: admit whole class or none (conservatively guard shell if radius < 2).
+    s2b_masks = np.empty(_MAX_BALL_CENTERS, np.int64)
+    n_s2b = np.int64(0)
+    pair_overflow = False
     for t1 in range(c):
         i1 = core[t1]
         if single[i1] >= -improvement:
@@ -2293,37 +2352,81 @@ def _symmetric_ball_marginals(
         for t2 in range(t1 + 1, c):
             i2 = core[t2]
             if single[i2] < -improvement and pair[i1, i2] >= -improvement:
-                n_centers = _append_unique_mask(center_masks, n_centers, base_mask ^ (np.int64(1) << t1) ^ (np.int64(1) << t2))
+                cm = base_mask ^ (np.int64(1) << t1) ^ (np.int64(1) << t2)
+                seen = False
+                for k_i in range(n_centers):
+                    if center_masks[k_i] == cm:
+                        seen = True
+                        break
+                if not seen:
+                    if n_centers + n_s2b < _MAX_BALL_CENTERS:
+                        s2b_masks[n_s2b] = cm
+                    else:
+                        pair_overflow = True
+                    n_s2b += 1
+    if n_s2b > 0 and not pair_overflow:
+        for k_i in range(n_s2b):
+            center_masks[n_centers] = s2b_masks[k_i]
+            n_centers += 1
+    elif pair_overflow and radius < 2:
+        any_omitted_tie = True
+        for t1 in range(c):
+            i1 = core[t1]
+            if single[i1] >= -improvement:
+                continue
+            for t2 in range(t1 + 1, c):
+                i2 = core[t2]
+                if single[i2] < -improvement and pair[i1, i2] >= -improvement:
+                    omitted_tie_founder[i1] = True
+                    omitted_tie_founder[i2] = True
 
-    # 3. Disjoint-XOR closure for independent tied pairs/bits within radius.
+    # 3. Disjoint-XOR closure for independent tied pairs/bits within radius (whole-wave admission).
     n = len(use)
     b_cur = b.copy()
     base_tmp = np.zeros(n)
     field_tmp = np.zeros((n, m))
-    p_idx = 1
-    while p_idx < n_centers and n_centers < _MAX_BALL_CENTERS:
-        dp = center_masks[p_idx] ^ base_mask
-        for q_idx in range(1, p_idx):
-            dq = center_masks[q_idx] ^ base_mask
-            if (dp & dq) != 0:
-                continue
-            d_comb = dp | dq
-            if _popcount_i64(d_comb) > radius:
-                continue
-            cm = base_mask ^ d_comb
-            seen = False
-            for k_i in range(n_centers):
-                if center_masks[k_i] == cm:
-                    seen = True
-                    break
-            if not seen:
-                for t in range(c):
-                    b_cur[core[t]] = (cm >> t) & 1
-                _local_fields_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b_cur, base_tmp, field_tmp, weights, e_norm)
-                if _log_posterior(base_tmp, use, prior, b_cur) >= value - mm_nats and n_centers < _MAX_BALL_CENTERS:
-                    center_masks[n_centers] = cm
-                    n_centers += 1
-        p_idx += 1
+    wave_masks = np.empty(_MAX_BALL_CENTERS, np.int64)
+    while n_centers < _MAX_BALL_CENTERS:
+        n_wave = np.int64(0)
+        wave_overflow = False
+        for p_idx in range(1, n_centers):
+            dp = center_masks[p_idx] ^ base_mask
+            for q_idx in range(1, p_idx):
+                dq = center_masks[q_idx] ^ base_mask
+                if (dp & dq) != 0:
+                    continue
+                d_comb = dp | dq
+                if _popcount_i64(d_comb) > radius:
+                    continue
+                cm = base_mask ^ d_comb
+                seen = False
+                for k_i in range(n_centers):
+                    if center_masks[k_i] == cm:
+                        seen = True
+                        break
+                if not seen:
+                    for k_i in range(n_wave):
+                        if wave_masks[k_i] == cm:
+                            seen = True
+                            break
+                if not seen:
+                    for t in range(c):
+                        b_cur[core[t]] = (cm >> t) & 1
+                    _local_fields_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b_cur, base_tmp, field_tmp, weights, e_norm)
+                    if _log_posterior(base_tmp, use, prior, b_cur) >= value - mm_nats:
+                        if n_centers + n_wave < _MAX_BALL_CENTERS:
+                            wave_masks[n_wave] = cm
+                            n_wave += 1
+                        else:
+                            wave_overflow = True
+                            break
+            if wave_overflow:
+                break
+        if wave_overflow or n_wave == 0:
+            break
+        for k_i in range(n_wave):
+            center_masks[n_centers] = wave_masks[k_i]
+            n_centers += 1
 
     # A cap on the original centres must never truncate a complementary pair.
     # Pair after selection, even for a lone centre or a distant complement.
@@ -2423,22 +2526,36 @@ def _symmetric_ball_marginals(
         q[core[t]] = 0.0
     shell = np.zeros(m, np.float64)
     boundary = 0.0
+    nb_idx = np.empty(c, np.int64)
     for u in range(u_cnt):
         p_u = probs[u] * inv_z
         mk = u_masks[u]
-        is_r = u_dist[u] == radius
+        is_r = radius > 0 and u_dist[u] == radius
         on_bnd = False
         for t in range(c):
             bit = np.int64(1) << t
             if (mk & bit) != 0:
                 q[core[t]] += p_u
-            if is_r and not _in_sorted_i64(u_masks, u_cnt, mk ^ bit):
-                shell[core[t]] += p_u
-                on_bnd = True
+            if is_r:
+                nb = _find_sorted_i64(u_masks, u_cnt, mk ^ bit)
+                nb_idx[t] = nb
+                if nb < 0:
+                    on_bnd = True
         if on_bnd:
             boundary += p_u
+            for t in range(c):
+                nb = nb_idx[t]
+                if nb >= 0 and u_dist[nb] < radius:
+                    shell[core[t]] += p_u
     for t in range(c):
         q[core[t]] = min(1.0, max(0.0, q[core[t]]))
+    if any_omitted_tie:
+        for i in range(m):
+            if omitted_tie_founder[i]:
+                if shell[i] < 0.5:
+                    shell[i] = 0.5
+                if boundary < 0.5:
+                    boundary = 0.5
     return q, shell, boundary
 
 

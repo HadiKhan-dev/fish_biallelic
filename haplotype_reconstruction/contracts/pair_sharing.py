@@ -12,12 +12,15 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import ClassVar
+import math
+from typing import Any, ClassVar
 
+from numba import prange
 import numpy as np
 from numpy.typing import NDArray
 
 from ..core.errors import InvariantError
+from ..core.kernels import bounded_team, kernel, ro_view
 from .genetic_map import ChromosomeGeneticMap
 from .painting import ComponentPainting, Painting, TrackStatus
 from .roles import freeze_record_arrays, record_field
@@ -69,7 +72,74 @@ def bin_morgans(edges: NDArray[np.int64], genetic_map: ChromosomeGeneticMap) -> 
     return np.diff(np.asarray(genetic_map.cumulative_morgans(np.asarray(edges, dtype=np.float64)), dtype=np.float64))
 
 
-_PAIR_WORKSPACE_BYTES = 64 << 20  # per-stage cap (<= ~128 MiB combined for bin tile + pair-code scratch)
+_PAIR_WORKSPACE_BYTES = 64 << 20  # bin-tile cap for (cat, low, high) per sample-bin
+
+
+@kernel(overloads="u8[2]:ro, i32[2]:ro, i32[2]:ro, f64[1]:ro, f64[2]", cache=True, parallel=True, nogil=True)
+def _component_pair_lengths_kernel(cat: Any, low: Any, high: Any, weights: Any, out: Any) -> None:
+    """Accumulate per-pair sharing lengths directly into 6 float64 accumulators per pair without pair-bin scratch."""
+    n_samples = cat.shape[0]
+    n_bins = cat.shape[1]
+    n_pairs = (n_samples * (n_samples - 1)) // 2
+    b_lin = 2 * n_samples - 1
+    for p in prange(n_pairs):
+        # Exact inverse of row_start(i) = i * (2*n_samples - 1 - i) // 2.
+        disc = float(b_lin) * float(b_lin) - 8.0 * float(p)
+        if disc < 0.0:
+            disc = 0.0
+        i = int(0.5 * (float(b_lin) - math.sqrt(disc)))
+        if i < 0:
+            i = 0
+        elif i >= n_samples - 1:
+            i = n_samples - 2
+        while i > 0 and (i * (b_lin - i)) // 2 > p:
+            i -= 1
+        while i + 1 < n_samples - 1 and ((i + 1) * (b_lin - (i + 1))) // 2 <= p:
+            i += 1
+        j = i + 1 + (p - (i * (b_lin - i)) // 2)
+        cat_i = cat[i]
+        low_i = low[i]
+        high_i = high[i]
+        cat_j = cat[j]
+        low_j = low[j]
+        high_j = high[j]
+        a0 = 0.0
+        a1 = 0.0
+        a2 = 0.0
+        a3 = 0.0
+        a4 = 0.0
+        a5 = 0.0
+        for b in range(n_bins):
+            ci = cat_i[b]
+            cj = cat_j[b]
+            pc = ci if ci >= cj else cj
+            w = weights[b]
+            if pc == 0:
+                li = low_i[b]
+                hi = high_i[b]
+                lj = low_j[b]
+                hj = high_j[b]
+                straight = (li == lj) + (hi == hj)
+                crossed = (hi == lj) + (li == hj)
+                idx = straight if straight >= crossed else crossed
+                if idx == 0:
+                    a0 += w
+                elif idx == 1:
+                    a1 += w
+                else:
+                    a2 += w
+            elif pc == 1:
+                a3 += w
+            elif pc == 2:
+                a4 += w
+            else:
+                a5 += w
+        out[p, 0] += a0
+        out[p, 1] += a1
+        out[p, 2] += a2
+        out[p, 3] += a3
+        out[p, 4] += a4
+        out[p, 5] += a5
 
 
 def component_pair_lengths(
@@ -77,59 +147,38 @@ def component_pair_lengths(
 ) -> None:
     """Add one component's per-pair lengths (``weights`` float64[B] per bin) to ``out`` float64[P, 6].
 
-    Row-and-bin tiled passes over the pairs (i, j > i): O(N^2 B) time, bounded <= ~128 MiB workspace
-    (chunking both the bin tile and the inner partner rows so ``tiled`` and ``code`` never scale as
-    O(N B)). The pair-bin code is the shared-row count (0, 1, 2) when all four tracks are named, else
-    2 + the pair's category, and ``np.bincount`` sums the weights per pair and code.
+    Bin-tiled single-pass parallel kernel over all pairs (i, j > i): O(N^2 B) work with zero pair-bin scratch
+    and bounded bin-tile workspace (<= ``_PAIR_WORKSPACE_BYTES``). Each pair accumulates directly into 6 float64
+    scalar registers (shared 0/1/2 when all four tracks are named, else the pair's worst non-named category).
     """
     n_samples, _, n_bins = component.labels.shape
     if n_bins == 0 or n_samples < 2:
         return
-    if weights.shape != (n_bins,) or out.shape != (n_samples * (n_samples - 1) // 2, len(LENGTHS)):
+    n_pairs = n_samples * (n_samples - 1) // 2
+    if weights.shape != (n_bins,) or out.shape != (n_pairs, len(LENGTHS)):
         raise InvariantError("pair-sharing weights or output do not match the component")
     w_arr = np.asarray(weights, dtype=np.float64)
-    columns = len(LENGTHS)
     budget = max(1, int(_PAIR_WORKSPACE_BYTES))
-    # Bin tile holds category (1 B) + low/high (2 * label itemsize) per sample-bin.
-    tile_cell_bytes = 1 + 2 * int(component.labels.dtype.itemsize)
+    # Bin tile holds category (uint8, 1 B) + low/high (int32, 8 B) per sample-bin.
+    tile_cell_bytes = 9
     bin_chunk = max(1, min(n_bins, budget // max(1, n_samples * tile_cell_bytes)))
-    # Inner scratch holds tiled (8 B) + code (intp, 8 B) + pair_category/straight/crossed (~3 B) ≈ 20 B/cell.
-    scratch_cell_bytes = 8 + np.dtype(np.intp).itemsize + 4
+    direct_out = out.dtype == np.float64 and out.flags.c_contiguous and out.flags.writeable
+    target = out if direct_out else np.zeros(out.shape, dtype=np.float64)
     for b0 in range(0, n_bins, bin_chunk):
         b1 = min(n_bins, b0 + bin_chunk)
         bw = b1 - b0
         status_b0 = component.status[:, 0, b0:b1]
         status_b1 = component.status[:, 1, b0:b1]
-        cat_b = np.maximum(TRACK_CATEGORY[status_b0], TRACK_CATEGORY[status_b1])
+        cat_b = np.ascontiguousarray(np.maximum(TRACK_CATEGORY[status_b0], TRACK_CATEGORY[status_b1]), dtype=np.uint8)
         lbl_b0 = component.labels[:, 0, b0:b1]
         lbl_b1 = component.labels[:, 1, b0:b1]
-        low_b = np.minimum(lbl_b0, lbl_b1)
-        high_b = np.maximum(lbl_b0, lbl_b1)
-        row_chunk = max(1, min(n_samples - 1, budget // max(1, bw * scratch_cell_bytes)))
-        tiled = np.tile(np.ascontiguousarray(w_arr[b0:b1], dtype=np.float64), row_chunk)
-        row_offsets = (columns * np.arange(row_chunk, dtype=np.intp))[:, None]
-        start = 0
-        for i in range(n_samples - 1):
-            n = n_samples - 1 - i
-            cat_i = cat_b[i]
-            low_i = low_b[i]
-            high_i = high_b[i]
-            for r0 in range(0, n, row_chunk):
-                r1 = min(n, r0 + row_chunk)
-                rn = r1 - r0
-                j0 = i + 1 + r0
-                j1 = i + 1 + r1
-                pair_category = np.maximum(cat_b[j0:j1], cat_i)
-                # Multiset intersection of {low, high} pairs: the larger of the straight and crossed matches.
-                straight = (low_b[j0:j1] == low_i).view(np.uint8) + (high_b[j0:j1] == high_i).view(np.uint8)
-                crossed = (high_b[j0:j1] == low_i).view(np.uint8) + (low_b[j0:j1] == high_i).view(np.uint8)
-                np.maximum(straight, crossed, out=straight)
-                code = np.where(pair_category == NAMED, straight, pair_category + np.uint8(2)).astype(np.intp)
-                code += row_offsets[:rn]
-                out[start + r0 : start + r1] += np.bincount(
-                    code.ravel(), weights=tiled[: rn * bw], minlength=columns * rn
-                ).reshape(rn, columns)
-            start += n
+        low_b = np.ascontiguousarray(np.minimum(lbl_b0, lbl_b1), dtype=np.int32)
+        high_b = np.ascontiguousarray(np.maximum(lbl_b0, lbl_b1), dtype=np.int32)
+        w_b = np.ascontiguousarray(w_arr[b0:b1], dtype=np.float64)
+        with bounded_team(max(1, min(n_pairs, (n_pairs * bw) // 4096))):
+            _component_pair_lengths_kernel(ro_view(cat_b), ro_view(low_b), ro_view(high_b), ro_view(w_b), target)
+    if not direct_out:
+        out += target
 
 
 def contig_pair_lengths(painting: Painting, genetic_map: ChromosomeGeneticMap) -> NDArray[np.float64]:

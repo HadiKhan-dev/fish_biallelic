@@ -94,6 +94,8 @@ def _site_log_factor(mixed, sample, site, first_q, second_q, shared, floor_proba
     probability = mixed[sample, site, 0] * p0 + mixed[sample, site, 1] * p1 + mixed[sample, site, 2] * p2
     if probability < floor_probability:
         probability = floor_probability
+    if probability <= 0.0:
+        return -744.4400719213812 / divisor  # log(5e-324): finite fallback when floor_probability underflows to 0.0
     return math.log(probability) / divisor
 
 
@@ -109,8 +111,11 @@ def _held_out_kernel(mixed, observed, alt, background, site_bin, divisor, pair_s
     top = pair_masses.shape[2]
     out = np.ones((n_samples, n_sites, 3))
     for sample in prange(n_samples):
+        log_w = np.empty(top, dtype=np.float64)
         for site in range(n_sites):
             b = site_bin[site]
+            if b < 0:
+                continue
             a0 = released[sample, b, 0]
             a1 = released[sample, b, 1]
             if a0 < 0 or a1 < 0:
@@ -124,26 +129,66 @@ def _held_out_kernel(mixed, observed, alt, background, site_bin, divisor, pair_s
             # Without the focal site's factor each stored pair keeps its mass (an unobserved site: the full-data
             # masses, as at the sites the painting does not read); with it, its mass over its own factor.
             held = observed[sample, site]
-            own = 0.0
+            if not held:
+                pair = 0.0
+                row0 = 0.0
+                row1 = 0.0
+                for slot in range(top):
+                    mass = np.float64(pair_masses[sample, b, slot])
+                    if mass <= 0.0:
+                        continue
+                    s0 = np.int64(pair_states[sample, b, slot, 0])
+                    s1 = np.int64(pair_states[sample, b, slot, 1])
+                    if s0 == first and s1 == second:
+                        pair += mass
+                    if s0 == a0 or s1 == a0:
+                        row0 += mass
+                    if s0 == a1 or s1 == a1:
+                        row1 += mass
+                out[sample, site, 0] = min(1.0, pair)
+                out[sample, site, 1] = min(1.0, row0)
+                out[sample, site, 2] = min(1.0, row1)
+                continue
+            # P8-08: accumulate held-out weights in log space shifted by per-site peak so extreme
+            # emission_log_floor (< -709) never overflows exp(own - factor) to inf / NaN.
             d = divisor[sample, b]
-            if held:
-                own = _site_log_factor(mixed, sample, site, alt[first, site], alt[second, site],
-                                       first == second and first < n_classes, floor_probability, d)
+            peak = -np.inf
+            for slot in range(top):
+                mass = np.float64(pair_masses[sample, b, slot])
+                if mass <= 0.0:
+                    log_w[slot] = -np.inf
+                    continue
+                s0 = np.int64(pair_states[sample, b, slot, 0])
+                s1 = np.int64(pair_states[sample, b, slot, 1])
+                factor = _site_log_factor(mixed, sample, site, alt[s0, site], alt[s1, site],
+                                          s0 == s1 and s0 < n_classes, floor_probability, d)
+                lw = math.log(mass) - factor
+                log_w[slot] = lw
+                if lw > peak:
+                    peak = lw
+            lw_rem = -np.inf
+            if remainder > 0.0:
+                factor_bg = _site_log_factor(mixed, sample, site, background[site], background[site], False,
+                                             floor_probability, d)
+                lw_rem = math.log(remainder) - factor_bg
+                if lw_rem > peak:
+                    peak = lw_rem
+            if not math.isfinite(peak):
+                out[sample, site, 0] = 0.0
+                out[sample, site, 1] = 0.0
+                out[sample, site, 2] = 0.0
+                continue
             total = 0.0
             pair = 0.0
             row0 = 0.0
             row1 = 0.0
             for slot in range(top):
-                mass = np.float64(pair_masses[sample, b, slot])
-                if mass <= 0.0:
+                lw = log_w[slot]
+                if not math.isfinite(lw):
                     continue
                 s0 = np.int64(pair_states[sample, b, slot, 0])
                 s1 = np.int64(pair_states[sample, b, slot, 1])
-                term = mass
-                if held:
-                    factor = _site_log_factor(mixed, sample, site, alt[s0, site], alt[s1, site],
-                                              s0 == s1 and s0 < n_classes, floor_probability, d)
-                    term = mass * math.exp(own - factor)
+                term = math.exp(lw - peak)
                 total += term
                 if s0 == first and s1 == second:
                     pair += term
@@ -151,15 +196,8 @@ def _held_out_kernel(mixed, observed, alt, background, site_bin, divisor, pair_s
                     row0 += term
                 if s0 == a1 or s1 == a1:
                     row1 += term
-            if not held:
-                out[sample, site, 0] = min(1.0, pair)
-                out[sample, site, 1] = min(1.0, row0)
-                out[sample, site, 2] = min(1.0, row1)
-                continue
-            if remainder > 0.0:
-                factor = _site_log_factor(mixed, sample, site, background[site], background[site], False,
-                                          floor_probability, d)
-                total += remainder * math.exp(own - factor)
+            if math.isfinite(lw_rem):
+                total += math.exp(lw_rem - peak)
             if total <= 0.0:
                 out[sample, site, 0] = 0.0
                 out[sample, site, 1] = 0.0
@@ -234,7 +272,29 @@ def _divisors(counts, correlation, window_index):
     return 1.0 + np.maximum(window[:, local_w] - 1, 0) * float(correlation)
 
 
-def design_effects(mixed, observed, bin_starts, correlation, window_index):
+def _bin_informative_counts(
+    informative: np.ndarray,
+    bin_starts: np.ndarray,
+    bin_stops: np.ndarray | None = None,
+) -> np.ndarray:
+    """int64[N, B]: exact informative-site counts per bin via prefix sums (handles empty bins and gaps)."""
+    starts = np.asarray(bin_starts, dtype=np.int64)
+    n_samples, n_sites = informative.shape
+    if len(starts) == 0:
+        return np.zeros((n_samples, 0), dtype=np.int64)
+    if bin_stops is None:
+        stops = np.empty_like(starts)
+        if len(starts) > 1:
+            stops[:-1] = starts[1:]
+        stops[-1] = n_sites
+    else:
+        stops = np.maximum(np.asarray(bin_stops, dtype=np.int64), starts)
+    csum = np.zeros((n_samples, n_sites + 1), dtype=np.int64)
+    np.cumsum(informative, axis=1, dtype=np.int64, out=csum[:, 1:])
+    return csum[:, stops] - csum[:, starts]
+
+
+def design_effects(mixed, observed, bin_starts, correlation, window_index, *, bin_stops=None):
     """float64[N, B]: 1 + (n - 1) r per sample and bin, n the informative selected sites (observed, mixed-likelihood
     spread above INFORMATIVE_SPREAD) of the bin's reference window (``window_index`` int64[B];
     painting.emissions.design_effect)."""
@@ -243,7 +303,7 @@ def design_effects(mixed, observed, bin_starts, correlation, window_index):
         return np.ones((mixed.shape[0], 0), dtype=np.float64)
     spread = mixed.max(axis=2) - mixed.min(axis=2)
     informative = np.asarray(observed, dtype=bool) & (spread > INFORMATIVE_SPREAD)
-    counts = np.add.reduceat(informative.astype(np.int64), starts, axis=1)
+    counts = _bin_informative_counts(informative, starts, bin_stops)
     return _divisors(counts, correlation, window_index)
 
 
@@ -264,11 +324,28 @@ def held_out_masses(component, pair_states, pair_masses, mixed, observed, releas
     observation flags ``observed`` bool [n, L_s] at the selected sites (module docstring); ``divisor`` float64
     [n, B]: the design effects when the caller has them (design_effects)."""
     states, bins = component.states, component.bins
-    site_bin = np.repeat(np.arange(bins.n_bins, dtype=np.int64), np.asarray(bins.stops) - np.asarray(bins.starts))
+    starts = np.asarray(bins.starts, dtype=np.int64)
+    stops = np.asarray(bins.stops, dtype=np.int64)
     mixed = np.ascontiguousarray(mixed, dtype=np.float64)
+    n_sel = int(mixed.shape[1])
+    if (
+        bins.n_bins > 0
+        and int(starts[0]) == 0
+        and int(stops[-1]) == n_sel
+        and bool(np.all(stops >= starts))
+        and (bins.n_bins == 1 or bool(np.array_equal(starts[1:], stops[:-1])))
+    ):
+        site_bin = np.repeat(np.arange(bins.n_bins, dtype=np.int64), stops - starts)
+    else:
+        site_bin = np.full(n_sel, -1, dtype=np.int64)
+        for b in range(bins.n_bins):
+            lo = max(0, int(starts[b]))
+            hi = min(n_sel, int(stops[b]))
+            if hi > lo:
+                site_bin[lo:hi] = b
     if divisor is None:
-        divisor = design_effects(mixed, observed, bins.starts, component.transitions.site_correlation,
-                                 bins.window_index)
+        divisor = design_effects(mixed, observed, starts, component.transitions.site_correlation,
+                                 bins.window_index, bin_stops=stops)
     alt = np.vstack((state_alt_probabilities(states.named_alleles), np.asarray(states.background_frequency)[None, :]))
     return _held_out_kernel(
         _frozen(mixed, np.float64),
@@ -356,6 +433,13 @@ def carrier_masses(painting, component, panel, gl, observed, sites, emission_coh
     per_sample = 24 * (bins.n_bins + len(sites)) + (65 * len(selected) if gl_route else 0)
     block = max(1, int(WEIGHT_BLOCK_BYTES // max(1, per_sample)))
     starts = np.asarray(bins.starts, dtype=np.int64)
+    stops = np.asarray(bins.stops, dtype=np.int64)
+    contiguous_bins = (
+        int(starts[0]) == 0
+        and int(stops[-1]) == len(selected)
+        and bool(np.all(stops >= starts))
+        and (bins.n_bins == 1 or bool(np.array_equal(starts[1:], stops[:-1])))
+    )
     for start in range(0, n_samples, block):
         stop = min(n_samples, start + block)
         # Panel sites the painting never reads keep the full-data masses of their bin's carrier pair (stored float32
@@ -372,13 +456,20 @@ def carrier_masses(painting, component, panel, gl, observed, sites, emission_coh
         mixed, counts = painting_mixed(gl[start:stop], selected, laws, observed[start:stop],
                                        painting.robustness_epsilon, painting.allele_misread, starts)
         del laws
+        obs_sel = np.asarray(observed[start:stop])[:, selected]
+        div = (
+            _divisors(counts, component.transitions.site_correlation, bins.window_index)
+            if contiguous_bins
+            else design_effects(mixed, obs_sel, starts, component.transitions.site_correlation,
+                                bins.window_index, bin_stops=stops)
+        )
         masses[start:stop, selected, :] = held_out_masses(
             component, component.pair_states[start:stop], component.pair_masses[start:stop], mixed,
-            np.asarray(observed[start:stop])[:, selected], carriers[start:stop],
+            obs_sel, carriers[start:stop],
             emission_log_floor=painting.parameters.emission_log_floor,
-            divisor=_divisors(counts, component.transitions.site_correlation, bins.window_index),
+            divisor=div,
         )
-        del mixed, counts
+        del mixed, counts, div
     return masses
 
 

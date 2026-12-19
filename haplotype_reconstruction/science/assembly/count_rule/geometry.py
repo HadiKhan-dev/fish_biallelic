@@ -39,9 +39,26 @@ _MAX_DISTANCE_CELLS = 16 << 20
 
 
 def _hamming_distances(target: np.ndarray, candidates: np.ndarray, no_overlap: int) -> np.ndarray:
-    both = (target >= 0)[None, :] & (candidates >= 0)
-    distance = ((candidates != target[None, :]) & both).sum(axis=1, dtype=np.int64)
-    distance[both.sum(axis=1, dtype=np.int64) == 0] = no_overlap
+    n_rows, n_sites = candidates.shape
+    if n_rows == 0:
+        return np.empty(0, dtype=np.int64)
+    if candidates.size <= _MAX_DISTANCE_CELLS:
+        both = (target >= 0)[None, :] & (candidates >= 0)
+        distance = ((candidates != target[None, :]) & both).sum(axis=1, dtype=np.int64)
+        distance[both.sum(axis=1, dtype=np.int64) == 0] = no_overlap
+        return distance
+    # Stream across sites in bounded chunks so large L3/L4 blocks never allocate O(K * L) bool buffers.
+    chunk = max(1, _MAX_DISTANCE_CELLS // max(1, n_rows))
+    distance = np.zeros(n_rows, dtype=np.int64)
+    overlap = np.zeros(n_rows, dtype=np.int64)
+    for start in range(0, n_sites, chunk):
+        stop = min(n_sites, start + chunk)
+        t_seg = target[start:stop]
+        c_seg = candidates[:, start:stop]
+        both = (t_seg >= 0)[None, :] & (c_seg >= 0)
+        distance += ((c_seg != t_seg[None, :]) & both).sum(axis=1, dtype=np.int64)
+        overlap += both.sum(axis=1, dtype=np.int64)
+    distance[overlap == 0] = no_overlap
     return distance
 
 
@@ -109,7 +126,8 @@ class RowGeometry:
         block_calls = self.calls[block_i]
         n_rows, n_sites = block_calls.shape
         no_overlap = n_sites + 1
-        if dist_row is None and n_rows <= _MAX_DISTANCE_ROWS and block_calls.size <= _MAX_DISTANCE_CELLS:
+        # Cached entry stores only an O(n_rows) tuple of ints; chunked _hamming_distances bounds transient RAM.
+        if dist_row is None and n_rows <= _MAX_DISTANCE_ROWS:
             computed = tuple(_hamming_distances(block_calls[row_i], block_calls, no_overlap).tolist())
             with self._lock:
                 existing = self._row_distances.get(rkey)

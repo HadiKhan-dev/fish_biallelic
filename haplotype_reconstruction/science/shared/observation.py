@@ -181,17 +181,37 @@ def _column_indices(columns, length: int) -> np.ndarray:
 
 
 def _take_override_gl(override_gl: np.ndarray, samples, sel: np.ndarray) -> np.ndarray:
-    """Gather ``override_gl[samples][:, sel]`` without materializing all override columns or rows."""
+    """Gather ``override_gl[samples][:, sel]`` as 3-D ``[n, k, 3]`` without materializing all columns or rows."""
     if isinstance(samples, slice):
         return override_gl[samples, sel]
     rows = np.asarray(samples)
     if rows.dtype == np.bool_:
         rows = np.flatnonzero(rows)
     elif rows.ndim == 0:
-        return override_gl[int(rows), sel]
+        rows = np.asarray([int(rows)], dtype=np.int64)
     else:
         rows = np.asarray(rows, dtype=np.int64)
     return override_gl[rows[:, None], sel[None, :]]
+
+
+def _apply_override_patch(out: np.ndarray, hits: np.ndarray, patch: np.ndarray, has_nan: bool | None) -> np.ndarray:
+    if out.ndim == 2:
+        if patch.ndim == 3 and patch.shape[0] == 1:
+            patch = patch[0]
+        use_mask = bool(np.isnan(patch).any()) if has_nan is None else has_nan
+        if use_mask:
+            out[hits] = np.where(np.isfinite(patch).all(axis=-1, keepdims=True), patch, out[hits])
+        else:
+            out[hits] = patch
+        return out
+    if patch.ndim == 2:
+        patch = patch[None, :, :]
+    use_mask = bool(np.isnan(patch).any()) if has_nan is None else has_nan
+    if use_mask:
+        out[:, hits] = np.where(np.isfinite(patch).all(axis=-1, keepdims=True), patch, out[:, hits])
+    else:
+        out[:, hits] = patch
+    return out
 
 
 def apply_site_overrides(
@@ -204,10 +224,10 @@ def apply_site_overrides(
     samples=slice(None),
     has_nan: bool | None = None,
 ) -> np.ndarray:
-    """Replace gathered likelihoods ``values`` [n, m, 3] at any column present in ascending ``override_sites``
-    int64[M] from ``override_gl`` float64[N, M, 3] (cells whose override is NaN keep ``values``). Returns ``values``
-    itself when no column matches."""
-    if override_sites is None or override_gl is None or not len(override_sites) or not values.shape[1]:
+    """Replace gathered likelihoods ``values`` [n, m, 3] (or single-sample [m, 3]) at any column present in
+    ascending ``override_sites`` int64[M] from ``override_gl`` float64[N, M, 3] (cells whose override is NaN keep
+    ``values``). Returns ``values`` itself when no column matches."""
+    if override_sites is None or override_gl is None or not len(override_sites) or values.ndim < 2 or not values.shape[-2]:
         return values
     if isinstance(columns, slice):
         start, stop, step = columns.indices(length)
@@ -221,12 +241,7 @@ def apply_site_overrides(
             out = np.array(values, dtype=np.float64, copy=True)
             hits = override_sites[lo:hi] - start
             patch = override_gl[samples, lo:hi]
-            use_mask = bool(np.isnan(patch).any()) if has_nan is None else has_nan
-            if use_mask:
-                out[:, hits] = np.where(np.isfinite(patch).all(axis=-1, keepdims=True), patch, out[:, hits])
-            else:
-                out[:, hits] = patch
-            return out
+            return _apply_override_patch(out, hits, patch, has_nan)
     cols = _column_indices(columns, length)
     if not len(cols):
         return values
@@ -238,12 +253,7 @@ def apply_site_overrides(
     out = np.array(values, dtype=np.float64, copy=True)
     hits = np.flatnonzero(matched)
     patch = _take_override_gl(override_gl, samples, pos[hits])
-    use_mask = bool(np.isnan(patch).any()) if has_nan is None else has_nan
-    if use_mask:
-        out[:, hits] = np.where(np.isfinite(patch).all(axis=-1, keepdims=True), patch, out[:, hits])
-    else:
-        out[:, hits] = patch
-    return out
+    return _apply_override_patch(out, hits, patch, has_nan)
 
 
 class MissedLikelihoods(LikelihoodView):
@@ -330,8 +340,7 @@ class MissedLikelihoods(LikelihoodView):
         copy = self.source.resident_columns  # AttributeError when the source has no resident copies
 
         def resident(columns, samples=slice(None)):
-            columns = np.asarray(columns, dtype=np.int64)
-            columns = np.where(columns < 0, columns + self.shape[1], columns)
+            columns = _column_indices(columns, self.shape[1])
             sub_sites = None
             sub_gl = None
             if self.override_sites is not None and len(columns):
@@ -393,7 +402,9 @@ def miss_rates(likelihoods, columns) -> tuple[np.ndarray, float]:
 
 def coded_source(likelihoods):
     """The coded source under a channel view (an observation copy borrows its codes, never the view)."""
-    return likelihoods.source if isinstance(likelihoods, MissedLikelihoods) else likelihoods
+    while isinstance(likelihoods, LikelihoodView) and hasattr(likelihoods, "source"):
+        likelihoods = likelihoods.source
+    return likelihoods
 
 
 @kernel(overloads="f64*5", cache=True, inline="always", nogil=True)
@@ -493,7 +504,8 @@ def mix_likelihoods(
     if not 0.0 <= float(epsilon) < 1.0:
         raise ValueError(f"an outlier rate is in [0, 1): {epsilon}")
     out = np.empty(likelihoods.shape, dtype=np.float64)
-    _mix_into(likelihoods, background, float(epsilon), float(allele_misread), out)
+    with bounded_team(max(1, int(likelihoods.shape[0]))):
+        _mix_into(likelihoods, background, float(epsilon), float(allele_misread), out)
     return out
 
 
@@ -528,53 +540,95 @@ def hom_log_likelihood(minor, major, error):
     return minor_term + major_term
 
 
+def _rising_log_sum_vec(n: np.ndarray, x: np.ndarray | float, inv: float) -> np.ndarray:
+    """Vectorized cancellation-free O(1) evaluation of ``sum_{j=0}^{n-1} log(x + j * inv)`` for ``x > 0, inv > 0``.
+
+    Matches ``science.shared.yield_loss._rising_log_sum`` (Stirling Bernoulli B2/B4/B6 + positive ``s = w / (2 + w)``
+    series for ``z = x / inv >= 50``, ``gammaln`` difference for ``z < 50``) without importing ``yield_loss``
+    (which imports ``observation`` at module load).
+    """
+    fn = np.asarray(n, dtype=np.float64)
+    x_arr = np.broadcast_to(np.asarray(x, dtype=np.float64), fn.shape)
+    out = np.zeros(fn.shape, dtype=np.float64)
+    pos = fn > 0.0
+    if not np.any(pos):
+        return out
+    fn_p = fn[pos]
+    x_p = x_arr[pos]
+    z = x_p / inv
+    large = z >= 50.0
+    res = np.empty_like(fn_p)
+    if np.any(large):
+        fn_l = fn_p[large]
+        x_l = x_p[large]
+        z_l = z[large]
+        excess = np.zeros_like(fn_l)
+        gt1 = fn_l > 1.0
+        if np.any(gt1):
+            fg = fn_l[gt1]
+            zg = z_l[gt1]
+            w = fg / zg
+            small_w = w <= 0.5
+            part_a = np.empty_like(fg)
+            if np.any(small_w):
+                fsw = fg[small_w]
+                s = w[small_w] / (2.0 + w[small_w])
+                s2 = s * s
+                poly = s2 * (
+                    1.0 / 3.0 + s2 * (
+                        1.0 / 5.0 + s2 * (
+                            1.0 / 7.0 + s2 * (
+                                1.0 / 9.0 + s2 * (
+                                    1.0 / 11.0 + s2 * (
+                                        1.0 / 13.0 + s2 * (
+                                            1.0 / 15.0 + s2 * (
+                                                1.0 / 17.0 + s2 * (
+                                                    1.0 / 19.0 + s2 / 21.0
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+                part_a[small_w] = (fsw - 1.0) * s + (fsw + (fsw - 1.0) * s) * poly
+            if not np.all(small_w):
+                flw = fg[~small_w]
+                zlw = zg[~small_w]
+                part_a[~small_w] = (zlw + flw - 0.5) * np.log1p(w[~small_w]) - flw
+            u = 1.0 / zg
+            v = 1.0 / (zg + fg)
+            d = -fg * u * v
+            u2 = u * u
+            v2 = v * v
+            uv = u * v
+            t1 = d / 12.0
+            t3 = -d * (v2 + uv + u2) / 360.0
+            t5 = d * (v2 * v2 + v2 * uv + uv * uv + u2 * uv + u2 * u2) / 1260.0
+            excess[gt1] = part_a + t1 + t3 + t5
+        res[large] = fn_l * np.log(x_l) + excess
+    if not np.all(large):
+        fn_s = fn_p[~large]
+        z_s = z[~large]
+        res[~large] = fn_s * math.log(inv) + (gammaln(z_s + fn_s) - gammaln(z_s))
+    out[pos] = res
+    return out
+
+
 def _betabinom_rising_log_likelihoods(ref: np.ndarray, alt: np.ndarray, balance_c: np.ndarray, inv: float) -> np.ndarray:
-    """Cancellation-free rising-product beta-binomial log likelihood for 0 < inv < 1e-5."""
-    n_samples = ref.shape[0]
+    """Cancellation-free O(1) rising-product beta-binomial log likelihood for 0 < inv < 1e-5."""
     depth = ref + alt
-    max_d = int(depth.max()) if depth.size else 0
-    cap = min(max_d, 4096)
-    out = np.empty(ref.shape, dtype=np.float64)
-    k_vec = np.arange(cap, dtype=np.float64)
-    pref_d = np.empty(cap + 1, dtype=np.float64)
-    pref_d[0] = 0.0
-    if cap > 0:
-        np.cumsum(np.log1p(k_vec * inv), out=pref_d[1:])
-    for s in range(n_samples):
-        bal = float(balance_c[s, 0])
-        if bal <= 0.0 or bal >= 1.0:
-            out[s] = hom_log_likelihood(alt[s], ref[s], bal)
-            continue
-        one_minus = 1.0 - bal
-        pref_a = np.empty(cap + 1, dtype=np.float64)
-        pref_r = np.empty(cap + 1, dtype=np.float64)
-        pref_a[0] = 0.0
-        pref_r[0] = 0.0
-        if cap > 0:
-            np.cumsum(np.log(bal + k_vec * inv), out=pref_a[1:])
-            np.cumsum(np.log(one_minus + k_vec * inv), out=pref_r[1:])
-        a_s = alt[s]
-        r_s = ref[s]
-        d_s = depth[s]
-        if max_d <= cap:
-            out[s] = pref_a[a_s] + pref_r[r_s] - pref_d[d_s]
-        else:
-            deep = d_s > cap
-            in_cap = ~deep
-            if in_cap.any():
-                out[s, in_cap] = pref_a[a_s[in_cap]] + pref_r[r_s[in_cap]] - pref_d[d_s[in_cap]]
-            for idx in np.flatnonzero(deep):
-                ai = int(a_s[idx])
-                ri = int(r_s[idx])
-                di = int(d_s[idx])
-                val = pref_a[min(ai, cap)] + pref_r[min(ri, cap)] - pref_d[cap]
-                if ai > cap:
-                    val += float(np.log(bal + np.arange(cap, ai, dtype=np.float64) * inv).sum())
-                if ri > cap:
-                    val += float(np.log(one_minus + np.arange(cap, ri, dtype=np.float64) * inv).sum())
-                if di > cap:
-                    val -= float(np.log1p(np.arange(cap, di, dtype=np.float64) * inv).sum())
-                out[s, idx] = val
+    degenerate = (balance_c <= 0.0) | (balance_c >= 1.0)
+    safe_bal = np.where(degenerate, 0.5, balance_c)
+    out = (
+        _rising_log_sum_vec(alt, safe_bal, inv)
+        + _rising_log_sum_vec(ref, 1.0 - safe_bal, inv)
+        - _rising_log_sum_vec(depth, 1.0, inv)
+    )
+    if np.any(degenerate):
+        out = np.where(degenerate, hom_log_likelihood(alt, ref, balance_c), out)
     return out
 
 

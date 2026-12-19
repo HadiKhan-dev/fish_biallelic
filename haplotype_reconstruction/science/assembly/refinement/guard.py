@@ -30,6 +30,8 @@ panel the path was traced on (with or without the move).
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from numba import prange
 
@@ -273,8 +275,9 @@ def _trace_one_sample(
                     d = pair_code7(haps[x, j], haps[y, j])
                 row[q] += e[d] - CENTER
         m = row_max(row)
-        for q in range(states):
-            row[q] -= m
+        if math.isfinite(m):
+            for q in range(states):
+                row[q] -= m
     best_value = -np.inf
     best_cnt = 0.0
     end = 0
@@ -1405,79 +1408,132 @@ def _shared_savings_impl(
                 ent_partner[m] = partner
                 ent_site[m] = rem_events[e, 0]
                 m += 1
+    # Filter to ordered (u, v) transitions present in >= 2 distinct samples (a single-sample
+    # transition can never overlap another sample) and restrict interval scanning to
+    # [min(ent_site), max(ent_site) + 1). Since every entry satisfies lo_e < site_e <= hi_e and
+    # site_a <= site_b implies lo_a < site_a <= site_b <= hi_b, restricting the distinguishing-site
+    # search to [lo_bound, hi_bound) produces the exact same overlap predicate (lo_b < hi_a) on
+    # every pair of entries while keeping cost O(hi_bound - lo_bound) = O(1) in L across IBD runs.
+    uv_sample = np.full(founders_n * founders_n, -1, np.int64)
+    uv_multi = np.zeros(founders_n * founders_n, np.bool_)
+    for e in range(n_entries):
+        key_uv = ent_u[e] * founders_n + ent_v[e]
+        s_e = ent_sample[e]
+        prev_s = uv_sample[key_uv]
+        if prev_s < 0:
+            uv_sample[key_uv] = s_e
+        elif prev_s != s_e:
+            uv_multi[key_uv] = True
+    n_act = 0
+    for e in range(n_entries):
+        if uv_multi[ent_u[e] * founders_n + ent_v[e]]:
+            n_act += 1
+    if n_act == 0:
+        return 0.0, total_sites, np.int64(0)
+    act_idx = np.empty(n_act, np.int64)
+    act_sample = np.empty(n_act, np.int64)
+    act_event = np.empty(n_act, np.int64)
+    act_u = np.empty(n_act, np.int64)
+    act_v = np.empty(n_act, np.int64)
+    act_partner = np.empty(n_act, np.int64)
+    act_site = np.empty(n_act, np.int64)
+    lo_bound = total_sites
+    hi_bound = np.int64(0)
+    a_pos = 0
+    for e in range(n_entries):
+        if uv_multi[ent_u[e] * founders_n + ent_v[e]]:
+            act_idx[a_pos] = e
+            act_sample[a_pos] = ent_sample[e]
+            act_event[a_pos] = ent_event[e]
+            act_u[a_pos] = ent_u[e]
+            act_v[a_pos] = ent_v[e]
+            act_partner[a_pos] = ent_partner[e]
+            s_e = ent_site[e]
+            act_site[a_pos] = s_e
+            if s_e < lo_bound:
+                lo_bound = s_e
+            if s_e + 1 > hi_bound:
+                hi_bound = s_e + 1
+            a_pos += 1
+    if lo_bound < 0:
+        lo_bound = np.int64(0)
+    if hi_bound > total_sites:
+        hi_bound = total_sites
+    if lo_bound > hi_bound:
+        lo_bound = hi_bound
     intervals = _compute_shared_intervals(
-        np.int64(n_entries),
-        ent_sample,
-        ent_u,
-        ent_v,
-        ent_partner,
-        ent_site,
+        np.int64(n_act),
+        act_sample,
+        act_u,
+        act_v,
+        act_partner,
+        act_site,
         haps,
         win,
-        np.int64(0),
-        total_sites,
+        lo_bound,
+        hi_bound,
         mat_site,
         suf_perm,
         np.bool_(False),
     )
     span_lo = total_sites
     span_hi = np.int64(0)
-    for e in range(n_entries):
+    for e in range(n_act):
         lv = intervals[e, 0]
         hv = intervals[e, 1]
         if lv < span_lo:
             span_lo = lv
         if hv + 1 > span_hi:
             span_hi = hv + 1
-    if span_lo < 0:
-        span_lo = np.int64(0)
-    if span_hi > total_sites:
-        span_hi = total_sites
+    if span_lo < lo_bound:
+        span_lo = lo_bound
+    if span_hi > hi_bound:
+        span_hi = hi_bound
     # group by (u, v), sort by (lo, hi, sample, event), mark overlapping pairs of samples
     # Stable O(n log n) multi-key radix mergesort preserving exact lexicographic tie order.
-    order = np.argsort(ent_event, kind="mergesort")
-    order2 = np.empty(n_entries, np.int64)
-    tmp = np.empty(n_entries, np.int64)
-    for i in range(n_entries):
-        tmp[i] = ent_sample[order[i]]
+    order = np.argsort(act_event, kind="mergesort")
+    order2 = np.empty(n_act, np.int64)
+    tmp = np.empty(n_act, np.int64)
+    for i in range(n_act):
+        tmp[i] = act_sample[order[i]]
     p = np.argsort(tmp, kind="mergesort")
-    for i in range(n_entries):
+    for i in range(n_act):
         order2[i] = order[p[i]]
     order, order2 = order2, order
-    for i in range(n_entries):
+    for i in range(n_act):
         tmp[i] = intervals[order[i], 1]
     p = np.argsort(tmp, kind="mergesort")
-    for i in range(n_entries):
+    for i in range(n_act):
         order2[i] = order[p[i]]
     order, order2 = order2, order
-    for i in range(n_entries):
+    for i in range(n_act):
         tmp[i] = intervals[order[i], 0]
     p = np.argsort(tmp, kind="mergesort")
-    for i in range(n_entries):
+    for i in range(n_act):
         order2[i] = order[p[i]]
     order, order2 = order2, order
-    for i in range(n_entries):
-        tmp[i] = ent_v[order[i]]
+    for i in range(n_act):
+        tmp[i] = act_v[order[i]]
     p = np.argsort(tmp, kind="mergesort")
-    for i in range(n_entries):
+    for i in range(n_act):
         order2[i] = order[p[i]]
     order, order2 = order2, order
-    for i in range(n_entries):
-        tmp[i] = ent_u[order[i]]
+    for i in range(n_act):
+        tmp[i] = act_u[order[i]]
     p = np.argsort(tmp, kind="mergesort")
-    for i in range(n_entries):
+    for i in range(n_act):
         order2[i] = order[p[i]]
     order = order2
     # Exact 2-pass linear sweep-line per (u, v) group (order is non-decreasing in lo):
     # forward pass tracks top-2 distinct-sample hi; backward pass tracks bottom-2 distinct-sample lo.
     shared = np.zeros(n_entries, np.bool_)
     g0 = 0
-    while g0 < n_entries:
+    while g0 < n_act:
         a0 = order[g0]
-        gu = ent_u[a0]
-        gv = ent_v[a0]
+        gu = act_u[a0]
+        gv = act_v[a0]
         g1 = g0 + 1
-        while g1 < n_entries and ent_u[order[g1]] == gu and ent_v[order[g1]] == gv:
+        while g1 < n_act and act_u[order[g1]] == gu and act_v[order[g1]] == gv:
             g1 += 1
         best_hi1 = np.int64(0)
         best_s1 = np.int64(-1)
@@ -1489,12 +1545,12 @@ def _shared_savings_impl(
             ha = intervals[a, 1]
             if la >= ha:
                 continue
-            sa = ent_sample[a]
+            sa = act_sample[a]
             if best_s1 >= 0 and best_s1 != sa:
                 if la < best_hi1:
-                    shared[a] = True
+                    shared[act_idx[a]] = True
             elif best_s2 >= 0 and la < best_hi2:
-                shared[a] = True
+                shared[act_idx[a]] = True
             if best_s1 == sa:
                 if ha > best_hi1:
                     best_hi1 = ha
@@ -1516,12 +1572,12 @@ def _shared_savings_impl(
             ha = intervals[a, 1]
             if la >= ha:
                 continue
-            sa = ent_sample[a]
+            sa = act_sample[a]
             if min_s1 >= 0 and min_s1 != sa:
                 if min_lo1 < ha:
-                    shared[a] = True
+                    shared[act_idx[a]] = True
             elif min_s2 >= 0 and min_lo2 < ha:
-                shared[a] = True
+                shared[act_idx[a]] = True
             if min_s1 == sa:
                 if la < min_lo1:
                     min_lo1 = la

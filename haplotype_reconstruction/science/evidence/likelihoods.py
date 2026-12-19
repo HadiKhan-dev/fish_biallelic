@@ -7,6 +7,7 @@ from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
 
+from ..shared.yield_loss import _BB_LGAMMA_INV_MIN, _rising_log_sum
 from .parameters import ROW_SUM_TOLERANCE as _ROW_SUM_TOLERANCE
 
 COMPACT_GRID_MAX = 64
@@ -38,24 +39,18 @@ def _cell_probs_fast(
         l1 = (0.0 if alt == 0 else alt * lh) + (0.0 if ref == 0 else ref * l1h)
     elif depth <= pref_limit:
         l1 = het_pref[0, alt] + het_pref[1, ref] - het_pref[2, depth]
-    elif het_inv >= 1e-5:
+    elif het_inv >= _BB_LGAMMA_INV_MIN:
         l1 = (
             (math.lgamma(het_s * kappa + alt) - lg_a)
             + (math.lgamma((1.0 - het_s) * kappa + ref) - lg_b)
             - (math.lgamma(kappa + depth) - lg_k)
         )
     else:
-        one_minus = 1.0 - het_s
-        a_hi = alt if alt < pref_limit else pref_limit
-        r_hi = ref if ref < pref_limit else pref_limit
-        acc = het_pref[0, a_hi] + het_pref[1, r_hi] - het_pref[2, pref_limit]
-        for k in range(pref_limit, alt):
-            acc += math.log(het_s + k * het_inv)
-        for k in range(pref_limit, ref):
-            acc += math.log(one_minus + k * het_inv)
-        for k in range(pref_limit, depth):
-            acc -= math.log(1.0 + k * het_inv)
-        l1 = acc
+        l1 = (
+            _rising_log_sum(alt, het_s, het_inv)
+            + _rising_log_sum(ref, 1.0 - het_s, het_inv)
+            - _rising_log_sum(depth, 1.0, het_inv)
+        )
     high = max(l0, l1, l2)
     p0 = math.exp(l0 - high)
     p1 = math.exp(l1 - high)
@@ -86,9 +81,9 @@ def likelihoods_into(counts, error, heterozygote, het_inverse, lookup_depth, out
         pref_limit = min(deepest, max(cap, _HET_PREFIX_CAP)) if use_bb else 0
         het_pref = _het_prefix_3(h_s, het_inverse if use_bb else 0.0, pref_limit)
         kappa = (1.0 / het_inverse) if use_bb else 0.0
-        lg_a = math.lgamma(h_s * kappa) if (use_bb and het_inverse >= 1e-5) else 0.0
-        lg_b = math.lgamma((1.0 - h_s) * kappa) if (use_bb and het_inverse >= 1e-5) else 0.0
-        lg_k = math.lgamma(kappa) if (use_bb and het_inverse >= 1e-5) else 0.0
+        lg_a = math.lgamma(h_s * kappa) if (use_bb and het_inverse >= _BB_LGAMMA_INV_MIN) else 0.0
+        lg_b = math.lgamma((1.0 - h_s) * kappa) if (use_bb and het_inverse >= _BB_LGAMMA_INV_MIN) else 0.0
+        lg_k = math.lgamma(kappa) if (use_bb and het_inverse >= _BB_LGAMMA_INV_MIN) else 0.0
         if cap > 0 and length >= ((cap + 1) * (cap + 2)) // 2:
             table = np.empty((cap + 1, cap + 1, 3), np.float64)
             table[0, 0, :] = third
@@ -269,9 +264,9 @@ def _sample_pair_likelihoods_checked(pairs, error_s, het_s, het_inverse, deepest
     pref_limit = min(deepest, _HET_PREFIX_CAP) if use_bb else 0
     het_pref = _het_prefix_3(het_s, het_inverse if use_bb else 0.0, pref_limit)
     kappa = (1.0 / het_inverse) if use_bb else 0.0
-    lg_a = math.lgamma(het_s * kappa) if (use_bb and het_inverse >= 1e-5) else 0.0
-    lg_b = math.lgamma((1.0 - het_s) * kappa) if (use_bb and het_inverse >= 1e-5) else 0.0
-    lg_k = math.lgamma(kappa) if (use_bb and het_inverse >= 1e-5) else 0.0
+    lg_a = math.lgamma(het_s * kappa) if (use_bb and het_inverse >= _BB_LGAMMA_INV_MIN) else 0.0
+    lg_b = math.lgamma((1.0 - het_s) * kappa) if (use_bb and het_inverse >= _BB_LGAMMA_INV_MIN) else 0.0
+    lg_k = math.lgamma(kappa) if (use_bb and het_inverse >= _BB_LGAMMA_INV_MIN) else 0.0
     third = 1.0 / 3.0
     bad = np.int64(0)
     for i in range(n_pairs):
@@ -320,9 +315,9 @@ def _sample_dense_likelihoods_checked(row_counts, error_s, het_s, het_inverse, l
     pref_limit = min(deepest, max(cap, _HET_PREFIX_CAP)) if use_bb else 0
     het_pref = _het_prefix_3(het_s, het_inverse if use_bb else 0.0, pref_limit)
     kappa = (1.0 / het_inverse) if use_bb else 0.0
-    lg_a = math.lgamma(het_s * kappa) if (use_bb and het_inverse >= 1e-5) else 0.0
-    lg_b = math.lgamma((1.0 - het_s) * kappa) if (use_bb and het_inverse >= 1e-5) else 0.0
-    lg_k = math.lgamma(kappa) if (use_bb and het_inverse >= 1e-5) else 0.0
+    lg_a = math.lgamma(het_s * kappa) if (use_bb and het_inverse >= _BB_LGAMMA_INV_MIN) else 0.0
+    lg_b = math.lgamma((1.0 - het_s) * kappa) if (use_bb and het_inverse >= _BB_LGAMMA_INV_MIN) else 0.0
+    lg_k = math.lgamma(kappa) if (use_bb and het_inverse >= _BB_LGAMMA_INV_MIN) else 0.0
     third = 1.0 / 3.0
     bad = np.int64(0)
     if cap > 0 and length >= ((cap + 1) * (cap + 2)) // 2:

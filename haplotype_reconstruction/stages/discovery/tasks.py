@@ -34,8 +34,8 @@ from ...store.container import CheckpointFile
 from ...store.protocol import mark_complete, publish, publish_many, resume
 from ..context import StageRun
 from ..framework import (
-    ALL_CORES, Expansion, RecordKey, ResourceRequest, Task, TaskKey,
-    claim_with_progress, close_progress, discovery_block_bytes, record_keys, require_record, unit_progress,
+    ALL_CORES, ClaimedBatch, Expansion, RecordKey, ResourceRequest, Task, TaskKey,
+    claim_with_progress, discovery_block_bytes, record_keys, require_record, unit_progress,
 )
 from ..inputs.products import required_product, task_inputs
 from .records import PLAN, BlockAdapter, PlanAdapter, block_key, diagnostic_key
@@ -224,31 +224,29 @@ def execute_block_batch(
     """Resume or compute a chunk of blocks and publish all new diagnostic + block records in one atomic batch."""
     adapter = BlockAdapter()
     results: list[DiscoveredBlock | None] = []
-    pending_records: list[tuple[str, str, object]] = []
-    pending_progress = []
     team = _block_team(threads)
-    for identity, evidence, br, iv in zip(identities, evidences, bin_resets, intervals, strict=True):
-        key = block_key(evidence.block)
-        existing = resume(file, key, identity)
-        if existing is not None:
-            if return_results:
-                results.append(adapter.decode(existing.payload).result)
-            continue
-        progress = unit_progress(file, key, identity)
-        result, entries = _discover_block_entries(
-            evidence, key, identity, parameters, adapter,
-            outlier_rate=outlier_rate, bin_reset=float(br), intervals=iv,
-            allele_misread=allele_misread, ties=ties, diagnostics=diagnostics,
-            team=team, progress=progress,
-        )
-        pending_records.extend(entries)
-        pending_progress.append(progress)
-        if return_results:
-            results.append(result)
-    if pending_records:
-        publish_many(file, pending_records)
-        for progress in pending_progress:
-            close_progress(progress)
+    with ClaimedBatch(file) as batch:
+        for identity, evidence, br, iv in zip(identities, evidences, bin_resets, intervals, strict=True):
+            key = block_key(evidence.block)
+            with batch.acquire(key, identity) as needed:
+                if needed is None:
+                    continue
+                if not needed:
+                    if return_results:
+                        payload = require_record(file, key, identity, error="completed discovery claim has no record")
+                        results.append(adapter.decode(payload).result)
+                    continue
+                progress = unit_progress(file, key, identity)
+                result, entries = _discover_block_entries(
+                    evidence, key, identity, parameters, adapter,
+                    outlier_rate=outlier_rate, bin_reset=float(br), intervals=iv,
+                    allele_misread=allele_misread, ties=ties, diagnostics=diagnostics,
+                    team=team, progress=progress,
+                )
+                batch.stage(entries, progress=progress)
+                if return_results:
+                    results.append(result)
+    batch.raise_if_busy()
     return tuple(results) if return_results else ()
 
 

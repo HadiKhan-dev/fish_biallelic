@@ -361,6 +361,16 @@ class ComponentPainting:
         if self.published_member_ids is None:
             raise InvariantError("published painting view requires published_member_ids when published_status is set")
         status = np.asarray(self.published_status)
+        member_ids = np.asarray(self.published_member_ids)
+        expected_shape = np.asarray(self.classes).shape
+        if status.shape != expected_shape:
+            raise InvariantError(
+                f"published_status shape {status.shape} does not match painting shape {expected_shape}"
+            )
+        if member_ids.shape != expected_shape:
+            raise InvariantError(
+                f"published_member_ids shape {member_ids.shape} does not match painting shape {expected_shape}"
+            )
         local = status == int(TrackStatus.LOCAL_ALLELE_EQUIVALENCE)
         stage_one = np.isin(status, _STAGE_ONE_STATUSES)
         classes = np.where(stage_one, self.classes, -1).astype(np.int32)
@@ -369,13 +379,25 @@ class ComponentPainting:
                 raise InvariantError(
                     "published painting view requires decoded paths for LOCAL_ALLELE_EQUIVALENCE tracks"
                 )
+            paths = np.asarray(self.paths)
+            if paths.shape != expected_shape:
+                raise InvariantError(
+                    f"decoded paths shape {paths.shape} does not match painting shape {expected_shape}"
+                )
+            local_keys = np.asarray(self.local_keys)
+            if local_keys.ndim != 2 or local_keys.shape[0] != expected_shape[2]:
+                raise InvariantError(
+                    f"local_keys shape {local_keys.shape} does not match painting bin count {expected_shape[2]}"
+                )
             sample, track, bin_index = np.nonzero(local)
-            states = np.asarray(self.paths)[sample, track, bin_index].astype(np.int64, copy=False)
-            classes[sample, track, bin_index] = np.asarray(self.local_keys)[bin_index, states]
+            states = paths[sample, track, bin_index].astype(np.int64, copy=False)
+            if np.any((states < 0) | (states >= local_keys.shape[1])):
+                raise InvariantError("published painting view found out-of-range decoded state index")
+            classes[sample, track, bin_index] = local_keys[bin_index, states]
         labels = np.where(status == int(TrackStatus.SINGLETON_NAMED), self.labels, -1).astype(np.int32)
         return replace(
             self, labels=labels, classes=classes, status=status, direct=np.asarray(self.direct) & (classes >= 0),
-            member_ids=np.asarray(self.published_member_ids), published_status=None, published_member_ids=None,
+            member_ids=member_ids, published_status=None, published_member_ids=None,
         )
 
     def held_out_labels(self, *, copy: bool = True) -> np.ndarray:
@@ -468,16 +490,17 @@ class ComponentPainting:
         bins = np.searchsorted(self.bins.edges, positions, side="right") - 1
         inside = (bins >= 0) & (bins < self.bins.n_bins)
         all_inside = bool(np.all(inside))
-        if (
-            not copy
-            and all_inside
+        is_identity_map = (
+            all_inside
             and n_sites == self.bins.n_bins
-            and self.labels.dtype == np.int16
             and (n_sites == 0 or (bins[0] == 0 and bool(np.all(bins[1:] == bins[:-1] + 1))))
-        ):
-            view = self.labels.view()
-            view.flags.writeable = False
-            return view
+        )
+        if is_identity_map:
+            if not copy and self.labels.dtype == np.int16:
+                view = self.labels.view()
+                view.flags.writeable = False
+                return view
+            return np.array(self.labels, dtype=np.int16, copy=True)
         result = np.full((n_samples, 2, n_sites), -1, dtype=np.int16)
         if n_samples == 0 or n_sites == 0 or not bool(np.any(inside)):
             return result

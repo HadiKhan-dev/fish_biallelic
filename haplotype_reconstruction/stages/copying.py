@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from ..contracts.contigs import AnalysisContigs
 from ..core.errors import InvariantError
 from ..store.container import RecordInfo
+from .analysis.records import DEFINITION as _ANALYSIS_DEFINITION
 from .catalog import COPY_STAGES, STAGES
 from .graph import build_graph
 
@@ -152,6 +153,12 @@ def _select(records: Sequence[RecordInfo], contig: str | None, kept: Mapping[str
     for info in records:
         namespace, key = _logical(info.key)
         stage = record_stage(key)
+        # Drop records and declarations of excluded-contig analyses filtered out of ``kept``.
+        if namespace and namespace not in kept:
+            continue
+        if not namespace and key.startswith(_ANALYSIS_DEFINITION):
+            if key.removeprefix(_ANALYSIS_DEFINITION) not in kept:
+                continue
         # Records outside an analysis namespace are shared by every analysis (evidence, sites, initialisation).
         pairs = kept[namespace] if namespace else frozenset().union(*kept.values())
         if stage is None:
@@ -196,18 +203,34 @@ def select(
     return CopyPlan(chosen, by_contig, frozenset(stages))
 
 
-def unfinished(through: str, selected: Iterable[str], plan: CopyPlan) -> dict[str, str]:
-    """Per selected contig (or "run"), the first stage up to ``through`` that the source had not finished."""
-    run = {_logical(info.key)[1] for info in plan.run}
-    held = {contig: {_logical(info.key)[1] for info in plan.contigs.get(contig, ())} for contig in selected}
+def unfinished(
+    through: str,
+    selected: Iterable[str],
+    plan: CopyPlan,
+    *,
+    analysis: AnalysisContigs | None = None,
+) -> dict[str, str]:
+    """Per selected contig (or "run"), the first stage up to ``through`` that the source had not finished.
+
+    Checks each stage in its own analysis namespace (``""`` for shared ``evidence`` and base analyses,
+    ``analysis.namespace`` for an excluded-contig analysis) so records from another analysis namespace
+    never mask an unfinished stage.
+    """
+    target_ns = "" if analysis is None or not analysis.excluded else analysis.namespace
+    scoped_contigs = None if analysis is None or not analysis.excluded else frozenset(analysis.included)
+    run = {_logical(info.key) for info in plan.run}
+    held = {contig: {_logical(info.key) for info in plan.contigs.get(contig, ())} for contig in selected}
     missing: dict[str, str] = {}
     for name, _ in COPY_STAGES:
         if name in _FINISHED:
             container, key = _FINISHED[name]
-            if container == "run" and key not in run:
+            ns = "" if name == "evidence" else target_ns
+            if container == "run" and (ns, key) not in run:
                 missing.setdefault("run", name)
             for contig in held if container == "contig" else ():
-                if key.format(contig=contig) not in held[contig]:
+                if name != "evidence" and scoped_contigs is not None and contig not in scoped_contigs:
+                    continue
+                if (ns, key.format(contig=contig)) not in held[contig]:
                     missing.setdefault(contig, name)
         if name == through:
             break

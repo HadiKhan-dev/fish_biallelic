@@ -40,18 +40,27 @@ def radix_order(keys: np.ndarray) -> np.ndarray:
 
 
 def coordinate_order(values: np.ndarray) -> np.ndarray:
-    """Stable permutation for finite float64 or int64 coordinates, including negative map origins."""
+    """Stable permutation for finite floating-point or integer coordinates, including negative map origins."""
+    values = np.asarray(values)
     if len(values) < 1024:
         return np.argsort(values, kind="stable")
+    kind = values.dtype.kind
     sign = np.uint64(1 << 63)
-    if values.dtype == np.float64:
-        # IEEE 754 magnitude order reverses on the negative side. Compare both zeros equally.
-        keys = values.view(np.uint64).copy()
-        keys[values == 0] = 0
-        keys ^= np.where(values < 0, np.uint64(2**64 - 1), sign)
-    else:
-        keys = values.astype(np.int64, copy=False).view(np.uint64) ^ sign
-    return radix_order(keys)
+    if kind == "f" and values.dtype.itemsize <= 8:
+        # Widen float16/float32 losslessly to float64; IEEE 754 magnitude order reverses on the negative side.
+        # Compare -0.0 and +0.0 equally.
+        f64 = np.ascontiguousarray(values, dtype=np.float64)
+        keys = f64.view(np.uint64).copy()
+        keys[f64 == 0] = 0
+        keys ^= np.where(f64 < 0, np.uint64(2**64 - 1), sign)
+        return radix_order(keys)
+    if kind == "u" and values.dtype.itemsize <= 8:
+        # Unsigned integers are already monotonically ordered as uint64 (no sign-bit flip).
+        return radix_order(np.ascontiguousarray(values, dtype=np.uint64))
+    if kind == "i" and values.dtype.itemsize <= 8:
+        keys = np.ascontiguousarray(values, dtype=np.int64).view(np.uint64) ^ sign
+        return radix_order(keys)
+    return np.argsort(values, kind="stable")
 
 
 @kernel(overloads=("i64[1]:ro, i64[1]:ro, b", "f64[1]:ro, f64[1]:ro, b"), cache=True, nogil=True)

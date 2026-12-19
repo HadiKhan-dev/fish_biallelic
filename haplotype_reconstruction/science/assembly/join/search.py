@@ -1321,7 +1321,6 @@ class PanelSearch:
                         for rows_v, cols_v, vals_v in saved_parts:
                             pool_view[rows_v, cols_v] = vals_v
         combined = self.candidates if not pool_offset else self.candidates + list(pool)
-        cache = {}
         sparse = dict(scores=0, samples=0)
 
         scored_changes = []
@@ -1417,7 +1416,7 @@ class PanelSearch:
             -2.0 * panel_ll,
             signature=lambda trial: tuple(sorted(trial)),
             admissible=checker.check,
-            reach=2.0 * ties.WIDE_CLASS_QUANTA * q_ll,
+            reach=2.0 * (ties.WIDE_CLASS_QUANTA + 1.0) * q_ll,
             choose=choose,
             observe=observe if slots is None else None,
             max_scores=max_scores,
@@ -1525,6 +1524,8 @@ class PanelSearch:
         local_screened = len(proposals["local"])
         preference = np.zeros((k, k))
         pair_gain = np.zeros((k, k))
+        block_delta_cache: dict[tuple[int, tuple[int, ...]], float] = {}
+        ident = np.arange(k)
         for boundary in range(blocks - 1, 0, -1):
             preference += fields[boundary][:, local[:, boundary]]
             pair_gain += corrections[boundary]
@@ -1536,15 +1537,36 @@ class PanelSearch:
                 boundary_proposals(delta, boundary, None, "splice", reverse=self.tie_settings.reverse)
             )
             for permutation in cycle_permutations(preference):
-                if np.any(permutation != np.arange(k)):
-                    new = local.copy()
-                    new[:, boundary:] = local[permutation, boundary:]
+                moved = np.flatnonzero(permutation != ident)
+                if len(moved) == 0:
+                    continue
+                perm_tuple = tuple(map(int, permutation))
+                if len(moved) == 2:
+                    # Pure 2-cycle swap (i <-> j): exact algebraic identity with splice delta[i, j].
+                    gain = float(delta[int(moved[0]), int(moved[1])])
+                else:
                     gain = 0.0
                     for b in range(boundary, blocks):
-                        gain += fixed_paint_delta(
-                            self.layout.block(b), painted[:, offsets[b] : offsets[b + 1]], local[:, b], new[:, b], k
-                        )
-                    proposals["cycle"].append((float(gain), ("cycle", boundary, tuple(map(int, permutation)))))
+                        ckey = (b, perm_tuple)
+                        b_gain = block_delta_cache.get(ckey)
+                        if b_gain is None:
+                            old_b = local[:, b]
+                            new_b = old_b[permutation]
+                            if np.array_equal(old_b, new_b):
+                                b_gain = 0.0
+                            else:
+                                b_gain = float(
+                                    fixed_paint_delta(
+                                        self.layout.block(b),
+                                        painted[:, offsets[b] : offsets[b + 1]],
+                                        old_b,
+                                        new_b,
+                                        k,
+                                    )
+                                )
+                            block_delta_cache[ckey] = b_gain
+                        gain += b_gain
+                proposals["cycle"].append((float(gain), ("cycle", boundary, perm_tuple)))
         return proposals, local_screened
 
     def _exploratory_proposals(self, panel, exploratory):

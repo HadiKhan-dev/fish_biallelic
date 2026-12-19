@@ -19,7 +19,6 @@ from ...core.kernels import kernel
 _DOT, _ZERO, _ONE, _TAB, _NEWLINE, _COLON, _SLASH, _BAR = 46, 48, 49, 9, 10, 58, 47, 124
 _INT32_MAX = 2147483647  # largest FORMAT integer htslib keeps (BCF_MAX_BT_INT32)
 _BCF_INT32_MISSING = -2147483648  # htslib bcf_int32_missing (INT32_MIN)
-_MAX_DEC_SCALE = 1000000000000000000  # 10^18: safe upper bound before int64 overflow
 
 
 @kernel(overloads="u8[1]:ro, i64[1], b[1], i64[2], i64[2], u8[1], i64[1]", cache=True, nogil=True)
@@ -73,10 +72,10 @@ def sample_lines(prefix, prefix_ends, kept, codes, phase_sets, out, line_ends):
                     position += 1
                     continue
                 digits = 1
-                scale = 10
-                while phase_set >= scale and scale <= _MAX_DEC_SCALE:
+                v = phase_set
+                while v >= 10:
+                    v //= 10
                     digits += 1
-                    scale *= 10
                 value = phase_set
                 for d in range(digits - 1, -1, -1):
                     out[position + d] = _ZERO + value % 10
@@ -138,10 +137,10 @@ def sample_vcf_chunk(
         pos += 1
         p = pos_arr[row]
         digits = 1
-        scale = 10
-        while p >= scale and scale <= _MAX_DEC_SCALE:
+        v = p
+        while v >= 10:
+            v //= 10
             digits += 1
-            scale *= 10
         v = p
         for d in range(digits - 1, -1, -1):
             out[pos + d] = _ZERO + (v % 10)
@@ -219,10 +218,10 @@ def sample_vcf_chunk(
                             ps_len[n] = 1
                         else:
                             digits = 1
-                            scale = 10
-                            while ps_val >= scale and scale <= _MAX_DEC_SCALE:
+                            v = ps_val
+                            while v >= 10:
+                                v //= 10
                                 digits += 1
-                                scale *= 10
                             v = ps_val
                             for d in range(digits - 1, -1, -1):
                                 ps_buf[n, d] = _ZERO + (v % 10)

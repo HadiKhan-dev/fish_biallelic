@@ -2437,17 +2437,37 @@ def _z_pure_pass_1d(coded, r, alternative, exclude, kept_idx, seq_step_c, revers
     return has_tie
 
 
-@kernel(overloads="f32[3]:ro, i64[1], b[1], i32[1], i16[2], i64, i16[2], u8[1], f64", cache=True, nogil=True)
+@kernel(
+    overloads="f32[3]:ro, i64[1], b[1], i32[1], i16[2], i64, i16[2], u8[1], f64",
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
 def _prescreen_upper_bound(evidence, columns, partial, kept_idx, coded, r, alternative, z_buf, limit):
-    """Exact non-Group-A upper bound ``U_seq(z_buf)`` over mismatch sites ``D`` with early exit above ``limit``."""
+    """Exact non-Group-A upper bound ``U_seq(z_buf)`` over mismatch sites ``D`` with early exit above ``limit``.
+
+    Collects active mismatch sites in L1-resident chunks (ramping 64 -> 256 -> 1024 -> 2048 for fast early exit
+    on strong founders) and scans ``evidence[s, column, :]`` sequentially per sample across ``prange(samples)``
+    with deterministic canonical reduction over samples.
+    """
     samples = evidence.shape[0]
     rows = coded.shape[0]
     n_seq = kept_idx.shape[0]
+    if samples == 0 or n_seq == 0:
+        return 0.0
     total_u = 0.0
-    em = np.empty(7, np.float64)
+    max_chunk = 2048
+    chunk_target = 64
+    m_col = np.empty(max_chunk, np.int64)
+    m_need_part = np.empty(max_chunk, np.bool_)
+    m_ncls = np.empty(max_chunk, np.int8)
+    m_cr = np.empty((max_chunk, 6), np.int8)
+    m_cx = np.empty((max_chunk, 6), np.int8)
+    per_sample = np.empty(samples, np.float64)
     c_r = np.empty(6, np.int64)
     c_x = np.empty(6, np.int64)
 
+    m_cnt = 0
     for idx in range(n_seq):
         f = int(kept_idx[idx])
         ra = coded[r, f]
@@ -2529,32 +2549,78 @@ def _prescreen_upper_bound(evidence, columns, partial, kept_idx, coded, r, alter
         if n_cls == 0:
             continue
 
-        need_part = partial[f] or (ra < 0) or (xa < 0) or has_p_eq_ra or has_p_eq_xa or has_p_other_neg
-        column = columns[f]
-        site_u = 0.0
+        m_col[m_cnt] = columns[f]
+        m_need_part[m_cnt] = partial[f] or (ra < 0) or (xa < 0) or has_p_eq_ra or has_p_eq_xa or has_p_other_neg
+        m_ncls[m_cnt] = np.int8(n_cls)
+        for j in range(n_cls):
+            m_cr[m_cnt, j] = np.int8(c_r[j])
+            m_cx[m_cnt, j] = np.int8(c_x[j])
+        m_cnt += 1
+
+        if m_cnt == chunk_target:
+            for s in numba.prange(samples):
+                em = np.empty(7, np.float64)
+                acc = 0.0
+                for k in range(m_cnt):
+                    column = m_col[k]
+                    raw0 = evidence[s, column, 0]
+                    raw1 = evidence[s, column, 1]
+                    raw2 = evidence[s, column, 2]
+                    p0 = np.float64(raw0)
+                    p1 = np.float64(raw1)
+                    p2 = np.float64(raw2)
+                    if not (p0 + p1 + p2 > 0.0) or (raw0 == raw1 and raw1 == raw2):
+                        continue
+                    _site_emissions(p0, p1, p2, m_need_part[k], em)
+                    best_d = 0.0
+                    nc = int(m_ncls[k])
+                    for j in range(nc):
+                        d = em[int(m_cr[k, j])] - em[int(m_cx[k, j])]
+                        if d > best_d:
+                            best_d = d
+                    acc += best_d
+                per_sample[s] = acc
+            for s in range(samples):
+                total_u += per_sample[s]
+            m_cnt = 0
+            if total_u > limit:
+                return total_u
+            if chunk_target < max_chunk:
+                chunk_target = min(max_chunk, chunk_target * 4)
+
+    if m_cnt > 0:
+        for s in numba.prange(samples):
+            em = np.empty(7, np.float64)
+            acc = 0.0
+            for k in range(m_cnt):
+                column = m_col[k]
+                raw0 = evidence[s, column, 0]
+                raw1 = evidence[s, column, 1]
+                raw2 = evidence[s, column, 2]
+                p0 = np.float64(raw0)
+                p1 = np.float64(raw1)
+                p2 = np.float64(raw2)
+                if not (p0 + p1 + p2 > 0.0) or (raw0 == raw1 and raw1 == raw2):
+                    continue
+                _site_emissions(p0, p1, p2, m_need_part[k], em)
+                best_d = 0.0
+                nc = int(m_ncls[k])
+                for j in range(nc):
+                    d = em[int(m_cr[k, j])] - em[int(m_cx[k, j])]
+                    if d > best_d:
+                        best_d = d
+                acc += best_d
+            per_sample[s] = acc
         for s in range(samples):
-            raw0 = evidence[s, column, 0]
-            raw1 = evidence[s, column, 1]
-            raw2 = evidence[s, column, 2]
-            p0 = np.float64(raw0)
-            p1 = np.float64(raw1)
-            p2 = np.float64(raw2)
-            if not (p0 + p1 + p2 > 0.0) or (raw0 == raw1 and raw1 == raw2):
-                continue
-            _site_emissions(p0, p1, p2, need_part, em)
-            best_d = 0.0
-            for j in range(n_cls):
-                d = em[c_r[j]] - em[c_x[j]]
-                if d > best_d:
-                    best_d = d
-            site_u += best_d
-        total_u += site_u
-        if total_u > limit:
-            return total_u
+            total_u += per_sample[s]
     return total_u
 
 
-@kernel(overloads="f32[3]:ro, i64[1], b[1], i32[1], f64[1], i16[2], i64, i16[2], b, f64", cache=True, nogil=True)
+@kernel(
+    overloads="f32[3]:ro, i64[1], b[1], i32[1], f64[1], i16[2], i64, i16[2], b, f64",
+    cache=True,
+    nogil=True,
+)
 def _z_seq_prescreen_impl(
     evidence, columns, partial, kept_idx, seq_step_c, coded, r, alternative, exclude, margin_thr
 ):
@@ -2893,19 +2959,19 @@ def _mosaic_in_order(
     if rows > 1:
         inv_coded = np.empty(rows, dtype=np.int64)
         inv_coded[coded_order] = np.arange(rows, dtype=np.int64)
-        coded_canon = np.ascontiguousarray(coded_arr[coded_order], dtype=np.int16).copy()
+        coded_canon = _writable_contiguous(coded_arr[coded_order], np.int16)
         tested_canon = np.ascontiguousarray(inv_coded[tested_arr], dtype=np.int64)
         if excl:
             alt_canon = coded_canon
         else:
-            alt_canon = np.ascontiguousarray(alt_arr[alt_order], dtype=np.int16).copy()
+            alt_canon = _writable_contiguous(alt_arr[alt_order], np.int16)
     else:
         coded_canon = coded_arr.copy()
         tested_canon = tested_arr
         if excl:
             alt_canon = coded_canon
         else:
-            alt_canon = np.ascontiguousarray(alt_arr[alt_order], dtype=np.int16).copy()
+            alt_canon = _writable_contiguous(alt_arr[alt_order], np.int16)
 
     site_lat_start, site_lat_count, total_lat_slots, has_alt_unk = _canonicalize_latents_kernel(
         coded_canon, alt_canon, kept_arr, excl
@@ -3239,6 +3305,14 @@ class FounderGate:
         self.genetic_map = genetic_map
         self.evidence = np.ascontiguousarray(evidence, dtype=np.float32)
         self.columns = None if columns is None else np.ascontiguousarray(columns, dtype=np.int64).copy()
+        if self.columns is not None:
+            if self.columns.ndim != 1:
+                raise ValueError(f"columns must be 1-D; got shape {self.columns.shape}")
+            total_sites = sum(int(p.sites) for p in self.panels)
+            if len(self.columns) < total_sites:
+                raise ValueError(
+                    f"columns length ({len(self.columns)}) must be at least span sites ({total_sites})"
+                )
         self.reset_rate = float(reset_rate)
         self.map_probability_floor = float(map_probability_floor)
         self.leaves = None if leaves is None else tuple(np.ascontiguousarray(leaf, dtype=np.int16) for leaf in leaves)
@@ -3697,7 +3771,7 @@ class FounderGate:
                             ]
                         )
                     else:
-                        columns = self.columns[: sum(int(p.sites) for p in panels)].copy()
+                        columns = self.columns[: sum(int(p.sites) for p in panels)]
                     kept = np.concatenate(
                         [np.asarray(p.kept, np.bool_) & np.any(np.asarray(p.inference) >= 0, axis=0) for p in panels]
                     )

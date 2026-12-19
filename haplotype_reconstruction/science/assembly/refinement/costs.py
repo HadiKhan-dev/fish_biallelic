@@ -76,14 +76,18 @@ def seeded_search_bytes(samples, units, bins, rows, founders):
 
     Two gathered emission sets and contexts coexist while relevant samples are
     selected. Restriction scores, validity/taken masks, wishes, forward states
-    and suffix covectors remain dimension-derived. O(N (B R K+B Q+B^2)+N W^2
-    +W(B+K)) bytes; no live-memory or scientific decision enters this estimate.
+    and suffix covectors remain dimension-derived. Small-bin windows retain
+    O(N B^2) background run tables; large-bin windows (``bins > _RUNS_MAX_BINS``)
+    run exact O(N B Q) linear DP with zero ``O(N B^2)`` run storage.
     """
+    from .seeded_search import _RUNS_MAX_BINS
+
     states = founders * (founders + 1) // 2
-    emissions = 16 * samples * (bins * rows * founders + bins * states + bins**2)
+    runs_term = bins**2 if bins <= _RUNS_MAX_BINS else 0
+    emissions = 16 * samples * (bins * rows * founders + bins * states + runs_term)
     flanks = 16 * samples * states * (units + 3)
     restrictions = 64 * (samples + 1) * units * (units + 1)
-    covectors = 32 * (units + 1) * (bins + founders)
+    covectors = 32 * (units + 1) * (bins + (states if bins > _RUNS_MAX_BINS else founders))
     endpoints = 24 * (1 + SEED_STARTS + INTERVAL_SEED_STARTS) * units
     return emissions + flanks + restrictions + covectors + endpoints
 
@@ -214,7 +218,9 @@ def fit_bytes(workspace, founders, guarded, cached_boundaries, polish=False):
 
         potts = potts_message_bytes(workspace.blocks, samples, founders)
         if not guarded:
-            transients += _long_guard_bytes(workspace.blocks, samples, states, step, ncheck)
+            lex_step = workspace.message_step or checkpoints.stride(founders, workspace.blocks, samples, True)
+            lex_checks = len(checkpoints.boundaries(workspace.blocks, lex_step))
+            transients += _long_guard_bytes(workspace.blocks, samples, states, lex_step, lex_checks)
     win_bytes = workspace.windows.window_bytes()
     private_win = 0
     if step > 1 and win_bytes > 0:
@@ -324,8 +330,15 @@ def component_task_bytes(
                 ),
             )
         )
+    from .proposals import _SEG_TABLE_MAX_BINS
+
+    seg_bins = [u for u in bins if 1 < u <= _SEG_TABLE_MAX_BINS and 6 * u <= q]
+    if context is not None:
+        seg_bins.extend(u for u in coarse_bins if 1 < u <= _SEG_TABLE_MAX_BINS and 6 * u <= q)
+    seg_tables = 48 * samples * sum(heapq.nlargest(maximum_units, (u * u for u in seg_bins))) if seg_bins else 0
     proposal = (
         8 * samples * q * (4 * maximum_total_bins + 2 * maximum_units + 1)
+        + seg_tables
         + 20 * samples * (q + maximum_k + maximum_bin + 2) * HYBRID_FRONTIER
         + seeded_search_bytes(samples, maximum_units, maximum_total_bins, maximum_rows, maximum_k)
         + coarse
@@ -420,7 +433,9 @@ def component_task_bytes(
     if config.polish and not guarded:
         # Count fits and the smaller polish wave run in sequence. An active
         # polish fit can hold both message sets and its own guard traceback.
-        extra = _long_guard_bytes(blocks, samples, q, step, checks)
+        lex_step = checkpoints.stride(maximum_k, blocks, samples, True)
+        lex_checks = len(checkpoints.boundaries(blocks, lex_step))
+        extra = _long_guard_bytes(blocks, samples, q, lex_step, lex_checks)
         extra += traceback_bytes(samples, sites, maximum_k, cores, single_pass=True)
         polish_total += max(0, n_polish * (search + extra) - max(1, cores) * search)
     child = search + window + private_win + max(proposal, beam, score) + gains

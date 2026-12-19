@@ -16,7 +16,7 @@ import numpy as np
 from ...core.kernels import kernel, overload_table
 from ..shared.observation import misread_ordered, misread_unordered
 from ..shared.parameters import YIELD_DIFF_TOLERANCE
-from ..shared.yield_loss import _DENOM_FLOOR, _INV_TOL, betabinom_log_pq
+from ..shared.yield_loss import _BB_LGAMMA_INV_MIN, betabinom_log_pq, ordered_yield_het_logs
 from .parameters import IMPOSSIBLE_LOG_WEIGHT
 from .transitions import (
     failure_edge_params,
@@ -132,7 +132,6 @@ _OVERLOADS = overload_table(
     {
         "_is_flat_gl": "f64*3",
         "_site_pair_ratio": "i8, i8, f64*14",
-        "_yield_het_log": "f64*6, i64*2, f64*3",
         "_alloc_em_scratch": "i64",
         "_alloc_gauge_workspace": "i64*3",
         "_site_em_ratios": "EM_SCR, i64, EV, f64*3, YLD",
@@ -233,21 +232,6 @@ def _site_pair_ratio(
     return val / bg_s if val > 0.0 else 0.0
 
 
-@kernel(overloads=_OVERLOADS["_yield_het_log"], cache=True, inline="always", nogil=True)
-def _yield_het_log(r_alt, r_ref, y_b_alt, y_b_ref, y_err, one_me, alt, ref, y_inv, conc, bb_depth):
-    """Ordered heterozygous beta-binomial log-likelihood for relative ALT/REF yields ``(r_alt, r_ref)``."""
-    num_a = r_alt * y_b_alt
-    num_r = r_ref * y_b_ref
-    den = num_a + num_r
-    if den > _DENOM_FLOOR:
-        w = num_a / den
-        v = num_r / den
-    else:
-        w = y_b_alt
-        v = y_b_ref
-    return betabinom_log_pq(alt, ref, w * one_me + v * y_err, v * one_me + w * y_err, y_inv, conc, bb_depth)
-
-
 @kernel(overloads=_OVERLOADS["_site_em_ratios"], cache=True, nogil=True)
 def _site_em_ratios(em_scr, i, ev, a_keep, e_dep, allele_misread, yld):
     """Fill ``em_scr.rat[S, S]`` with centred linear site likelihood ratios and return ``(flat, use_yield, r00, r01, r11)``."""
@@ -279,8 +263,18 @@ def _site_em_ratios(em_scr, i, ev, a_keep, e_dep, allele_misread, yld):
     if use_yield:
         uniq_rho = np.empty(S, dtype=np.float64)
         rho_id = np.empty(S, dtype=np.int32)
+        rho_min = 0.0
+        rho_max = 0.0
         for x in range(S):
             rx = y_rho[x, slot]
+            if x == 0:
+                rho_min = rx
+                rho_max = rx
+            else:
+                if rx < rho_min:
+                    rho_min = rx
+                if rx > rho_max:
+                    rho_max = rx
             found = -1
             for u in range(n_uniq):
                 if uniq_rho[u] == rx:
@@ -291,7 +285,7 @@ def _site_em_ratios(em_scr, i, ev, a_keep, e_dep, allele_misread, yld):
                 uniq_rho[n_uniq] = rx
                 n_uniq += 1
             rho_id[x] = found
-        if n_uniq <= 1:
+        if n_uniq <= 1 or (rho_max - rho_min) <= YIELD_DIFF_TOLERANCE:
             use_yield = False
             if _is_flat_gl(g0, g1, g2):
                 return True, False, 1.0, 1.0, 1.0
@@ -358,11 +352,11 @@ def _site_em_ratios(em_scr, i, ev, a_keep, e_dep, allele_misread, yld):
                 rat_scratch[y, x] = r_xy
     else:
         y_err, y_b_alt, y_b_ref, y_inv = yld.err, yld.b_alt, yld.b_ref, yld.inv
-        use_bb = y_inv > _INV_TOL
-        conc = 1.0 / y_inv if use_bb else 0.0
+        use_lgamma = y_inv >= _BB_LGAMMA_INV_MIN
+        conc = 1.0 / y_inv if use_lgamma else 0.0
         l00 = alt * yld.log_e + ref * yld.log_1me
         l11 = ref * yld.log_e + alt * yld.log_1me
-        bb_depth = (math.lgamma(conc) - math.lgamma(dp + conc)) if use_bb else 0.0
+        bb_depth = (math.lgamma(conc) - math.lgamma(dp + conc)) if use_lgamma else 0.0
         one_me = 1.0 - y_err
         l_eq = betabinom_log_pq(
             alt, ref, y_b_alt * one_me + y_b_ref * y_err, y_b_ref * one_me + y_b_alt * y_err, y_inv, conc, bb_depth
@@ -379,8 +373,9 @@ def _site_em_ratios(em_scr, i, ev, a_keep, e_dep, allele_misread, yld):
             for uy in range(ux + 1, n_uniq):
                 ry = uniq_rho[uy]
                 if abs(rx - ry) > YIELD_DIFF_TOLERANCE:
-                    l10_v = _yield_het_log(rx, ry, y_b_alt, y_b_ref, y_err, one_me, alt, ref, y_inv, conc, bb_depth)
-                    l01_v = _yield_het_log(ry, rx, y_b_alt, y_b_ref, y_err, one_me, alt, ref, y_inv, conc, bb_depth)
+                    l10_v, l01_v = ordered_yield_het_logs(
+                        alt, ref, y_err, one_me, y_b_alt, y_b_ref, y_inv, conc, bb_depth, rx, ry
+                    )
                 else:
                     l01_v = l_eq
                     l10_v = l_eq

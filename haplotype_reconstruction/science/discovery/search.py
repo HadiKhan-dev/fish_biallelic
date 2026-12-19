@@ -476,6 +476,7 @@ class _Archive:
                 prev_raw = by_science.get((False, solution.key))
                 if prev_raw is not None and prev_raw.key == solution.key:
                     del by_science[(False, solution.key)]
+                touched[solution.k] = None
             # Panels that differ only at alleles no assigned carrier observes are the same science: one archive
             # entry, the lower NLL beyond the quantum, else the canonical (smaller) key -- a label.
             heavy = self._is_heavily_tied(solution)
@@ -1036,6 +1037,23 @@ class SearchState:
         self.expansions += len(parents)
 
     # ---------------------------------------------------------------------------------- progress
+    @staticmethod
+    def _clone_state_value(value: Any) -> Any:
+        """Clone mutable containers in ``SearchState``/``_Archive`` without duplicating immutable solutions."""
+        if isinstance(value, _BoundedLRUCache):
+            return value.copy()
+        if isinstance(value, TieCounter):
+            from copy import deepcopy
+
+            return deepcopy(value)
+        if isinstance(value, set):
+            return set(value)
+        if isinstance(value, list):
+            return [SearchState._clone_state_value(item) for item in value]
+        if isinstance(value, dict):
+            return {k: SearchState._clone_state_value(v) for k, v in value.items()}
+        return value
+
     def snapshot(self) -> dict:
         """The search's state at an expansion boundary, for a progress snapshot (store.progress).
 
@@ -1049,11 +1067,15 @@ class SearchState:
         tie decisions; only the diagnostic fit-schedule counts then count the refits too)."""
         return dict(
             state={
-                name: (value.copy() if (isinstance(value, _BoundedLRUCache) or name == "seen_scored_keys") else value)
+                name: self._clone_state_value(value)
                 for name, value in vars(self).items()
                 if name not in _UNSAVED
             },
-            archive={name: value for name, value in vars(self.archive).items() if name not in _ARCHIVE_UNSAVED},
+            archive={
+                name: self._clone_state_value(value)
+                for name, value in vars(self.archive).items()
+                if name not in _ARCHIVE_UNSAVED
+            },
             fit_counts=(dict(self.workspace.fit_schedule_counts), dict(self.workspace.endpoint_family_counts)),
             cliques=None if self.diagnostics is None else list(self.diagnostics.clique_statistics),
         )
@@ -1070,15 +1092,17 @@ class SearchState:
                 continue
             if name in cache_specs:
                 max_entries, max_bytes, sizer = cache_specs[name]
-                value = _BoundedLRUCache(max_entries, max_bytes, sizer, value)
+                value = _BoundedLRUCache(max_entries, max_bytes, sizer, dict(value))
             elif name == "seen_scored_keys":
                 value = set(value)
+            else:
+                value = self._clone_state_value(value)
             setattr(self, name, value)
         if "seen_scored_keys" not in saved["state"]:
             self.seen_scored_keys = {_score_key_digest(key) for key in self.score_cache}
         for name, value in saved["archive"].items():
             if name not in _ARCHIVE_UNSAVED:
-                setattr(self.archive, name, value)
+                setattr(self.archive, name, self._clone_state_value(value))
         self.archive.counter = self.counter
         schedule, families = saved["fit_counts"]
         self.workspace.fit_schedule_counts.clear()

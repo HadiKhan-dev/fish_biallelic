@@ -44,7 +44,7 @@ from haplotype_reconstruction.contracts.evidence import (
 )
 from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.core.concurrency import ThreadSource, thread_count
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import bounded_team, kernel
 
 from ..read_sharing import ReadSharing, read_sharing
 from ..read_sharing_tail import apply_tail
@@ -292,6 +292,124 @@ def _build_ll_tables(eps, h, cap):
             ll1[r, a] = math.exp(v1 - m)
             ll2[r, a] = math.exp(v2 - m)
     return (ll0, ll1, ll2, mx)
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _leak_w(a, d, lf0, lf1, lf2, le, l1e, lh, l1h):
+    """Exact single-point expected misclassified-read weight w(a) at depth d."""
+    r = d - a
+    l0 = lf0 + (0.0 if a == 0 else a * le) + (0.0 if r == 0 else r * l1e)
+    l1 = lf1 + (0.0 if a == 0 else a * lh) + (0.0 if r == 0 else r * l1h)
+    l2 = lf2 + (0.0 if a == 0 else a * l1e) + (0.0 if r == 0 else r * le)
+    m = max(l0, l1, l2)
+    e0 = math.exp(l0 - m)
+    e1 = math.exp(l1 - m)
+    e2 = math.exp(l2 - m)
+    return (e0 * a + e2 * r) / (e0 + e1 + e2)
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _log_leak_t0(a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h):
+    """Log of the strictly concave hom-REF leakage summand Bin(a; d, h) * a * P(g=0|a,d) on a in [1, d]."""
+    r = d - a
+    l0 = lf0 + (0.0 if a == 0 else a * le) + (0.0 if r == 0 else r * l1e)
+    l1 = lf1 + (0.0 if a == 0 else a * lh) + (0.0 if r == 0 else r * l1h)
+    l2 = lf2 + (0.0 if a == 0 else a * l1e) + (0.0 if r == 0 else r * le)
+    m = max(l0, l1, l2)
+    log_den = m + math.log(math.exp(l0 - m) + math.exp(l1 - m) + math.exp(l2 - m))
+    log_bin = (
+        lgd - math.lgamma(a + 1.0) - math.lgamma(r + 1.0)
+        + (0.0 if a == 0 else a * lh) + (0.0 if r == 0 else r * l1h)
+    )
+    return log_bin + math.log(float(a)) + (l0 - log_den)
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _log_leak_t2(a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h):
+    """Log of the strictly concave hom-ALT leakage summand Bin(a; d, h) * (d-a) * P(g=2|a,d) on a in [0, d-1]."""
+    r = d - a
+    l0 = lf0 + (0.0 if a == 0 else a * le) + (0.0 if r == 0 else r * l1e)
+    l1 = lf1 + (0.0 if a == 0 else a * lh) + (0.0 if r == 0 else r * l1h)
+    l2 = lf2 + (0.0 if a == 0 else a * l1e) + (0.0 if r == 0 else r * le)
+    m = max(l0, l1, l2)
+    log_den = m + math.log(math.exp(l0 - m) + math.exp(l1 - m) + math.exp(l2 - m))
+    log_bin = (
+        lgd - math.lgamma(a + 1.0) - math.lgamma(r + 1.0)
+        + (0.0 if a == 0 else a * lh) + (0.0 if r == 0 else r * l1h)
+    )
+    return log_bin + math.log(float(r)) + (l2 - log_den)
+
+
+@kernel(overloads="i64, f64*7", cache=True, nogil=True, inline="always")
+def _deep_het_leakage(d, lf0, lf1, lf2, le, l1e, lh, l1h):
+    """O(log d) exact deep-site (d > 256) heterozygote leakage expectation via log-concave unimodal peak search."""
+    w0 = _leak_w(0, d, lf0, lf1, lf2, le, l1e, lh, l1h)
+    w1 = _leak_w(1, d, lf0, lf1, lf2, le, l1e, lh, l1h)
+    wd1 = _leak_w(d - 1, d, lf0, lf1, lf2, le, l1e, lh, l1h)
+    wd = _leak_w(d, d, lf0, lf1, lf2, le, l1e, lh, l1h)
+    het = 0.0
+    lgd = math.lgamma(d + 1.0)
+    # Term 0 on [1, d] (strictly concave in a).
+    lo = np.int64(1)
+    hi = d
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if _log_leak_t0(mid, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h) < _log_leak_t0(
+            mid + 1, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h
+        ):
+            lo = mid + 1
+        else:
+            hi = mid
+    peak = _log_leak_t0(lo, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h)
+    if peak > -700.0:
+        acc = math.exp(peak)
+        cutoff = peak - 45.0
+        a = lo - 1
+        while a >= 1:
+            v = _log_leak_t0(a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h)
+            if v < cutoff:
+                break
+            acc += math.exp(v)
+            a -= 1
+        a = lo + 1
+        while a <= d:
+            v = _log_leak_t0(a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h)
+            if v < cutoff:
+                break
+            acc += math.exp(v)
+            a += 1
+        het += acc
+    # Term 2 on [0, d - 1] (strictly concave in a).
+    lo = np.int64(0)
+    hi = d - 1
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if _log_leak_t2(mid, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h) < _log_leak_t2(
+            mid + 1, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h
+        ):
+            lo = mid + 1
+        else:
+            hi = mid
+    peak = _log_leak_t2(lo, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h)
+    if peak > -700.0:
+        acc = math.exp(peak)
+        cutoff = peak - 45.0
+        a = lo - 1
+        while a >= 0:
+            v = _log_leak_t2(a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h)
+            if v < cutoff:
+                break
+            acc += math.exp(v)
+            a -= 1
+        a = lo + 1
+        while a < d:
+            v = _log_leak_t2(a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h)
+            if v < cutoff:
+                break
+            acc += math.exp(v)
+            a += 1
+        het += acc
+    return het, w0, w1, wd1, wd
 
 
 @kernel(
@@ -566,34 +684,7 @@ def _genotype_counts_into(
                 for o in range(n_over):
                     d = over_d[o]
                     dc = float(over_cnt[o])
-                    het = 0.0
-                    w0 = w1 = wd1 = wd = 0.0
-                    lgd = math.lgamma(d + 1.0)
-                    for a_idx in range(d + 1):
-                        l0 = lf0 + a_idx * le + (d - a_idx) * l1e
-                        l1 = lf1 + a_idx * lh + (d - a_idx) * l1h
-                        l2 = lf2 + a_idx * l1e + (d - a_idx) * le
-                        m = max(l0, l1, l2)
-                        e0 = math.exp(l0 - m)
-                        e1 = math.exp(l1 - m)
-                        e2 = math.exp(l2 - m)
-                        w = (e0 * a_idx + e2 * (d - a_idx)) / (e0 + e1 + e2)
-                        prob = math.exp(
-                            lgd
-                            - math.lgamma(a_idx + 1.0)
-                            - math.lgamma(d - a_idx + 1.0)
-                            + a_idx * lh
-                            + (d - a_idx) * l1h
-                        )
-                        het += prob * w
-                        if a_idx == 0:
-                            w0 = w
-                        if a_idx == 1:
-                            w1 = w
-                        if a_idx == d - 1:
-                            wd1 = w
-                        if a_idx == d:
-                            wd = w
+                    het, w0, w1, wd1, wd = _deep_het_leakage(d, lf0, lf1, lf2, le, l1e, lh, l1h)
                     lam += dc * (f1 * het + f0 * w0 + f2 * wd)
                     kap += dc * d * (f0 * (w1 - w0) + f2 * (wd1 - wd))
                 leak[i] = lam
@@ -1238,7 +1329,9 @@ def _chunk_totals(rows):
 
 def _negative_binomial_objective(q, W, lam, kap, w):
     """Weighted artefact log likelihood of r3 at q = (log eps1, log k), its gradient and Hessian."""
-    total = _chunk_totals(_negative_binomial_terms(W, lam, kap, w, math.exp(q[0]), math.exp(q[1])))
+    with bounded_team(_M_STEP_CHUNKS):
+        terms = _negative_binomial_terms(W, lam, kap, w, math.exp(q[0]), math.exp(q[1]))
+    total = _chunk_totals(terms)
     return (total[0], total[1:3], np.array([[total[3], total[5]], [total[5], total[4]]]))
 
 
@@ -1353,7 +1446,8 @@ def _error_mixture(W, lam, kap):
     m_steps = {}
 
     def artefact(rate, shape):
-        return _negative_binomial_values(W, lam, kap, lw, rate, shape, special.gammaln(shape))
+        with bounded_team(max(1, len(W))):
+            return _negative_binomial_values(W, lam, kap, lw, rate, shape, special.gammaln(shape))
 
     def posterior():
         return _posterior_clean(np.log(pi) + _log_poisson_pmf(W, lam + kap * e0, lw), np.log1p(-pi) + artefact(e1, k))
@@ -1512,7 +1606,8 @@ def _balance_decode(p):
 
 def _balance_objective(p, a, h):
     """Minus the mean per-site mixture log likelihood at coordinates p, and its gradient."""
-    totals = _balance_mixture_terms(a, h, *_balance_decode(p)).sum(axis=0) / len(a)
+    with bounded_team(max(1, len(a))):
+        totals = _balance_mixture_terms(a, h, *_balance_decode(p)).sum(axis=0) / len(a)
     return (-totals[0], -totals[1:])
 
 
@@ -1667,7 +1762,9 @@ def _balance_fit(A, H):
         certified or results,
         key=lambda result: (result["objective"], tuple(result["parameters"]), tuple(result["start"])),
     )
-    return (best, results, bool(certified), _balance_posterior(a, h, *best["parameters"]))
+    with bounded_team(max(1, len(a))):
+        posterior = _balance_posterior(a, h, *best["parameters"])
+    return (best, results, bool(certified), posterior)
 
 
 def _balance_mixture(A, H, separation):
@@ -1749,13 +1846,15 @@ def _quality_flags(
     parameters["depth"] = dict(_core_record(core), low=lo, high=hi, poisson_sd=float(np.sqrt(core["mode"])))
     reference = np.require(~r1, dtype=np.bool_, requirements=("C", "W"))
     ref_count = int(reference.sum())
-    depth_sum = _reference_depth_sum(counts_c, reference)
+    with bounded_team(max(1, S)):
+        depth_sum = _reference_depth_sum(counts_c, reference)
     mean_depth = np.require(depth_sum / ref_count if ref_count > 0 else np.full(S, np.nan), dtype=np.float64, requirements=("C", "W"))
     mean_sum = float(mean_depth.sum())
     if S <= 1 or not (mean_sum > 0.0 and np.isfinite(mean_sum)):
         X = np.full(L, np.nan, dtype=np.float64)
     else:
-        X = _site_dispersion_index(counts_c, D, mean_depth, mean_sum, float(DEPTH_MEAN_FLOOR))
+        with bounded_team(max(1, (L + 1023) // 1024)):
+            X = _site_dispersion_index(counts_c, D, mean_depth, mean_sum, float(DEPTH_MEAN_FLOOR))
     dispersed = reference & (X > 0)
     if dispersed.any():
         core = _peak_core(np.log(X[dispersed]), config.histogram_smoothing_bins, reverse=reverse)
@@ -1857,12 +1956,14 @@ def _sharing(counts, positions, passing, contig) -> ReadSharing:
     positions = np.asarray(positions, dtype=np.int64)
     if passing is not None and not passing.all():
         keep_indices = np.require(np.flatnonzero(passing), dtype=np.int64, requirements=("C", "W"))
-        depth, overflow = _passing_depths(counts_c, keep_indices)
+        with bounded_team(max(1, counts_c.shape[0])):
+            depth, overflow = _passing_depths(counts_c, keep_indices)
         if overflow.any():
             depth = np.ascontiguousarray(counts_c[:, keep_indices, :].sum(axis=2, dtype=np.int64))
         positions = positions[keep_indices]
     else:
-        depth, overflow = _all_depths(counts_c)
+        with bounded_team(max(1, counts_c.shape[0])):
+            depth, overflow = _all_depths(counts_c)
         if overflow.any():
             depth = np.ascontiguousarray(counts_c.sum(axis=2, dtype=np.int64))
     return apply_tail(read_sharing(depth, positions, contig), depth, positions)

@@ -588,10 +588,14 @@ def gather_coded(source: Any, samples: Any, columns: Any, *, out: np.ndarray | N
     return result
 
 
-def gather_likelihoods(source: Any, columns: Any, samples: slice = slice(None)) -> np.ndarray:
+def gather_likelihoods(source: Any, columns: Any, samples: Any = slice(None)) -> np.ndarray:
     """The same ordered float64 projection for dense, coded and window sources."""
     if isinstance(source, np.ndarray):
-        if isinstance(samples, slice) or isinstance(columns, slice):
+        if (
+            (isinstance(samples, slice) or isinstance(columns, slice))
+            and not (isinstance(samples, (int, np.integer)) or (isinstance(samples, np.ndarray) and samples.ndim == 0))
+            and not (isinstance(columns, (int, np.integer)) or (isinstance(columns, np.ndarray) and columns.ndim == 0))
+        ):
             return np.ascontiguousarray(source[samples, columns], dtype=np.float64)
         s_idx = _axis_indices(samples, source.shape[0], "sample")
         c_idx = _columns(columns, source.shape[1])

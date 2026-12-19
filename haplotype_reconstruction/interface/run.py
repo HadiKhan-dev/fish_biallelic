@@ -371,6 +371,20 @@ def _analysis_selection(prepared: PreparedRun, selection: AnalysisContigs) -> No
             )
 
 
+def _strip_transient_execution(execution: Any) -> Any:
+    """Clear node-local / per-invocation execution flags before writing a portable config.toml."""
+    return replace(
+        execution,
+        cores="auto",
+        scratch=None,
+        memory_limit="auto",
+        max_contigs=0,
+        serial=False,
+        contig_lanes="auto",
+        reuse_records=(),
+    )
+
+
 def _initialise(prepared: PreparedRun, *, tie_reverse: bool, tie_keep: tuple[str, ...]) -> ResolvedConfiguration:
     """Serialize init, materialise a simulation once and bind its resolved configuration."""
     import fcntl
@@ -422,12 +436,24 @@ def _initialise(prepared: PreparedRun, *, tie_reverse: bool, tie_keep: tuple[str
             bind_resolved(store.run, resolved)
             _analysis_selection(prepared, resolved.analysis)
             _output_selection(prepared.paths.output, prepared.settings)
-            write_settings(prepared.settings, prepared.paths.output / "config.toml")
+            recorded_settings = replace(
+                prepared.settings,
+                run=replace(prepared.settings.run, stop_after=""),
+                execution=_strip_transient_execution(prepared.settings.execution),
+            )
+            write_settings(recorded_settings, prepared.paths.output / "config.toml")
             mark_complete(
                 store.run,
                 "init",
                 {"configuration/resolved": resolved.identity},
                 marker_path=prepared.paths.checkpoints / "markers/init.done",
+            )
+            from . import reuse
+
+            reuse.record(
+                prepared.paths.checkpoints,
+                ("init",),
+                _REUSED.get(str(prepared.paths.checkpoints), ()),
             )
             return resolved
         finally:
@@ -1487,17 +1513,20 @@ def _load_recorded_settings(
 
     directory = Path(directory).expanduser().resolve()
     requested: dict[str, dict[str, Any]] = {
+        "run": {"stop_after": ""},
         "execution": {
             "cores": "auto",
             "scratch": "",
             "memory_limit": "auto",
             "max_contigs": 0,
             "serial": False,
-        }
+            "contig_lanes": "auto",
+            "reuse_records": [],
+        },
     }
     active = active_exclusions(directory)
     if active is not None:
-        requested["run"] = {"exclude_contigs": list(active)}
+        requested["run"]["exclude_contigs"] = list(active)
     for name, values in (options or {}).items():
         requested.setdefault(name, {}).update(values)
     if cores is not None:
@@ -1867,13 +1896,14 @@ def rerun_recombination(settings: Settings, run_directory: str | Path) -> RunRes
         from .settings.load import load_settings
 
         saved = load_settings(prepared.paths.output / "config.toml", check_files=False)
-        # Preserve saved execution limits (never save invocation --cores or reset fields).
-        # Under an active exclusion, write a per-analysis config snapshot so the shared
-        # OUTPUT/config.toml remains valid for the base analysis.
+        # Preserve saved run paths (output, checkpoints) and execution limits (never pin resolved absolute
+        # checkpoints or save invocation --cores / transient flags). Under an active exclusion, write a
+        # per-analysis config snapshot with that analysis's exclude_contigs so both OUTPUT/config.toml
+        # and OUTPUT/analyses/<digest>/config.toml stay valid and portable.
         recorded = replace(
             prepared.settings,
-            run=replace(prepared.settings.run, exclude_contigs=saved.run.exclude_contigs),
-            execution=saved.execution,
+            run=replace(saved.run, exclude_contigs=resolved.analysis.excluded, stop_after=""),
+            execution=_strip_transient_execution(saved.execution),
         )
         target_config = (
             output_directory(prepared.paths.output, resolved.analysis) / "config.toml"

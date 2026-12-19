@@ -39,7 +39,7 @@ from ...core.kernels import bounded_team, kernel
 from ..shared.cohort import gather_laws
 from ..shared.parameters import RELEASE_LOG_ODDS
 from ..shared.observation import misread_unordered
-from ..shared.yield_loss import betabinom_log_pq, ordered_yield_mixed_logs, sample_read_scalars
+from ..shared.yield_loss import _BB_LGAMMA_INV_MIN, betabinom_log_pq, ordered_yield_mixed_logs, sample_read_scalars
 from .parameters import (
     ARTEFACT_CARRIER_LLR,
     ARTEFACT_SITE_TILE,
@@ -1272,17 +1272,29 @@ def estimate_component_yields(
                     _frozen(cols, np.int64), K, int(em_iters), float(prior_alpha),
                 )
             # Window-level relative cohort depth: mean site depth over the closed physical window / contig median.
-            lo_w = np.searchsorted(pos_a, pos_a[c0 + cols] - int(half_bp), side="left")
-            hi_w = np.searchsorted(pos_a, pos_a[c0 + cols] + int(half_bp), side="right")
-            n_win = np.maximum(1, hi_w - lo_w).astype(np.float64)
+            if int(half_bp) <= 0:
+                n_win = np.ones(len(cols), dtype=np.float64)
+            else:
+                lo_w = np.searchsorted(pos_a, pos_a[c0 + cols] - int(half_bp), side="left")
+                hi_w = np.searchsorted(pos_a, pos_a[c0 + cols] + int(half_bp), side="right")
+                n_win = np.maximum(1, hi_w - lo_w).astype(np.float64)
             win_rel_dp = (W_C_chunk[cols] * float(denom)) / np.maximum(n_win * med_site_dp, 1e-9)
             ref_scale = np.ones(len(cols), dtype=np.float64)
-            for j in range(len(cols)):
-                ok = (h_act[:, j] > float(min_exposure)) & (~bip_act[:, j])
-                vals = r_act[ok, j] if np.any(ok) else r_act[:, j]
-                if len(vals) > 0:
-                    upper = max(1e-6, float(np.quantile(vals, float(ref_quantile))))
-                    ref_scale[j] = min(upper, 1.0 / max(float(win_rel_dp[j]), 1e-6))
+            # P8-11: vectorize ref_scale quantile over columns where all K founders pass exposure/bipartite mask.
+            ok_mat = (h_act > float(min_exposure)) & (~bip_act)
+            all_ok = ok_mat.all(axis=0)
+            q_ref = float(ref_quantile)
+            inv_win_cap = 1.0 / np.maximum(win_rel_dp, 1e-6)
+            if np.any(all_ok):
+                upper_all = np.maximum(1e-6, np.quantile(r_act[:, all_ok], q_ref, axis=0))
+                ref_scale[all_ok] = np.minimum(upper_all, inv_win_cap[all_ok])
+            if not np.all(all_ok):
+                for j in np.flatnonzero(~all_ok):
+                    ok = ok_mat[:, j]
+                    vals = r_act[ok, j] if np.any(ok) else r_act[:, j]
+                    if len(vals) > 0:
+                        upper = max(1e-6, float(np.quantile(vals, q_ref)))
+                        ref_scale[j] = min(upper, float(inv_win_cap[j]))
             r_norm = np.clip(r_act / ref_scale[None, :], float(rho_floor), float(rho_ceiling))
             r_norm[h_act <= float(min_exposure)] = 1.0
             r_norm[bip_act] = 1.0
@@ -1678,25 +1690,42 @@ def _refit_yield_loss_site(
             else:
                 cur[r] = want[r]
 
+    # P8-05: synchronous monotone fixed-point release withholding so a founder withheld to -1 can never
+    # support, release, or flip a co-carried depressed partner; synchronous updates preserve founder-row
+    # permutation invariance and 0/1 REF/ALT swap equivariance in <= n_act rounds (O(K^3) worst case).
+    next_col = np.empty(K, dtype=np.int8)
+    for _ in range(n_act + 1):
+        changed = False
+        for r in range(K):
+            next_col[r] = cur[r]
+        for r in range(K):
+            if not active[r] or frozen[r]:
+                continue
+            if cur[r] < 0:
+                next_col[r] = -1
+                continue
+            e1, s0m, s1m, n_sc = _yield_row_evidence_stats(
+                r, hom_e, hom_s0, hom_s1, hom_n, pair_e, pair_s0, pair_s1, pair_n, cur, K,
+            )
+            if n_sc == 0:
+                next_col[r] = -1
+                changed = True
+                continue
+            sup1 = np.int64(math.floor(s1m + 0.5))
+            sup0 = np.int64(math.floor(s0m + 0.5))
+            keep_call = (
+                (cur[r] == 1 and e1 >= release_log_odds and e1 > REFIT_TIE_QUANTUM and sup1 >= min_supporters)
+                or (cur[r] == 0 and -e1 >= release_log_odds and -e1 > REFIT_TIE_QUANTUM and sup0 >= min_supporters)
+            )
+            if not keep_call:
+                next_col[r] = -1
+                changed = True
+        for r in range(K):
+            cur[r] = next_col[r]
+        if not changed:
+            break
     for r in range(K):
         out[r, j] = cur[r]
-    for r in range(K):
-        if not active[r] or frozen[r]:
-            continue
-        e1, s0m, s1m, n_sc = _yield_row_evidence_stats(
-            r, hom_e, hom_s0, hom_s1, hom_n, pair_e, pair_s0, pair_s1, pair_n, cur, K,
-        )
-        if n_sc == 0:
-            out[r, j] = -1
-            continue
-        sup1 = np.int64(math.floor(s1m + 0.5))
-        sup0 = np.int64(math.floor(s0m + 0.5))
-        if e1 >= release_log_odds and e1 > REFIT_TIE_QUANTUM and sup1 >= min_supporters:
-            out[r, j] = 1
-        elif -e1 >= release_log_odds and -e1 > REFIT_TIE_QUANTUM and sup0 >= min_supporters:
-            out[r, j] = 0
-        else:
-            out[r, j] = -1
 
 @kernel(
     overloads="i64, f64[1]*3, i64[1], f64[3]*3, i64[2], i8[1], i64",
@@ -1768,7 +1797,7 @@ def _refit_yield_loss_kernel(
     """
     K, M = refit_base.shape
     out = np.empty((K, M), dtype=np.int8)
-    use_bb = inverse > _INV_TOL
+    use_bb = inverse >= _BB_LGAMMA_INV_MIN
     conc = 1.0 / inverse if use_bb else 0.0
     lgamma_conc = math.lgamma(conc) if use_bb else 0.0
 
@@ -1936,18 +1965,38 @@ def _artefact_genotype_logs(ref, alt, p_het, q_het, log_e, log_1me, inverse, con
     )
 
 
-@kernel(overloads="i64, i64, f64*11", cache=True, inline="always", nogil=True)
-def _paralog_log(ref, alt, p_a, q_a, inverse, conc, bb_depth, q0, q2, eps, l0, l1, l2):
-    """Robust mixed log-likelihood of the cell at expected ALT read fraction ``p_a`` (a paralogous dosage)."""
-    lp = betabinom_log_pq(alt, ref, p_a, q_a, inverse, conc, bb_depth)
-    top = max(lp, max(l0, max(l1, l2)))
-    gp = math.exp(lp - top)
+@kernel(overloads="i64, i64, f64*14", cache=True, inline="always", nogil=True)
+def _paralog_logs(ref, alt, p_13, q_13, p_23, q_23, inverse, conc, bb_depth, q0, q2, eps, misread, l0, l1, l2):
+    """Robust mixed log-likelihoods ``(lg_13, lg_23)`` for 3-copy paralogous dosages (0+1+0 and 0+1+1) with
+    independent per-copy ``allele_misread`` (P8-07; exact 0/1-swap equivariant and matches ``_artefact_genotype_logs``)."""
+    lp13 = betabinom_log_pq(alt, ref, p_13, q_13, inverse, conc, bb_depth)
+    lp23 = betabinom_log_pq(alt, ref, p_23, q_23, inverse, conc, bb_depth)
+    top = max(max(lp13, lp23), max(l0, max(l1, l2)))
+    g13 = math.exp(lp13 - top)
+    g23 = math.exp(lp23 - top)
     g0 = math.exp(l0 - top)
     g1 = math.exp(l1 - top)
     g2 = math.exp(l2 - top)
     q1 = max(0.0, 1.0 - q0 - q2)
     bg = q0 * g0 + q1 * g1 + q2 * g2
-    return top + math.log(max((1.0 - eps) * gp + eps * bg, 1e-300))
+    if misread == 0.0:
+        t13 = g13
+        t23 = g23
+    else:
+        om = 1.0 - misread
+        om2 = om * om
+        d2 = misread * misread
+        w_stay = om2 * om + 2.0 * d2 * om
+        w_swap = 2.0 * misread * om2 + d2 * misread
+        w_near = misread * om2
+        w_far = om * d2
+        t13 = w_near * g0 + w_stay * g13 + w_swap * g23 + w_far * g2
+        t23 = w_far * g0 + w_swap * g13 + w_stay * g23 + w_near * g2
+    om_e = 1.0 - eps
+    return (
+        top + math.log(max(om_e * t13 + eps * bg, 1e-300)),
+        top + math.log(max(om_e * t23 + eps * bg, 1e-300)),
+    )
 
 
 @kernel(overloads="f64, f64", inline="always", cache=True, nogil=True)
@@ -2040,8 +2089,10 @@ def _artefact_withhold_site(
                 par_sh[a] += pm
                 par_sa[a] += pm
             continue
-        lg_13 = _paralog_log(ref, alt, scalars[n, 4], scalars[n, 5], inverse, conc, bb_d, q0, q2, eps, l0, l1, l2)
-        lg_23 = _paralog_log(ref, alt, scalars[n, 6], scalars[n, 7], inverse, conc, bb_d, q0, q2, eps, l0, l1, l2)
+        lg_13, lg_23 = _paralog_logs(
+            ref, alt, scalars[n, 4], scalars[n, 5], scalars[n, 6], scalars[n, 7],
+            inverse, conc, bb_d, q0, q2, eps, allele_misread, l0, l1, l2,
+        )
         for side in range(2):
             r = a if side == 0 else c
             xr = xa if side == 0 else xc
@@ -2163,7 +2214,7 @@ def _artefact_withhold_kernel(
     COPY_GAIN_RHO_MIN, PARALOG_HOM_LLR, PARALOG_GAIN_LLR, PARALOG_GAIN_MIN_SUPPORTERS, unused.
     """
     K, T = released.shape
-    use_bb = inverse > _INV_TOL
+    use_bb = inverse >= _BB_LGAMMA_INV_MIN
     conc = 1.0 / inverse if use_bb else 0.0
     lgamma_conc = math.lgamma(conc) if use_bb else 0.0
 

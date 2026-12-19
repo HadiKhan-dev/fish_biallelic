@@ -170,7 +170,8 @@ def run_contig(
     def _finish() -> None:
         mark_complete(file, "painting", complete)
         # A35-09: remove the ephemeral sibling .partial progress container once final publication succeeds.
-        progress.remove()
+        if progress._owned and os.path.exists(progress.file.path):
+            progress.remove()
 
     def _load() -> Painting:
         result = records.load(file, expected, assembly=assembly)

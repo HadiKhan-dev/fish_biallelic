@@ -510,34 +510,50 @@ def _single_direction_beam(
         beam_paths, beam_scores = paths[kept], scores[kept]
 
     scaffold_paths = beam_paths
-    scaffold_steps = _step_scores_many(beam_paths, lookup, gap_limit, weights=weights)
-    scaffold_totals = scaffold_steps.sum(axis=1)
+    scaffold_totals = _step_scores_many(beam_paths, lookup, gap_limit, weights=weights).sum(axis=1)
     archive: dict[tuple[int, ...], float] = {}
     for path, total in zip(map(tuple, scaffold_paths.tolist()), scaffold_totals.tolist(), strict=False):
         archive.setdefault(path, float(total))
     for refine_block in range(num_blocks - 1, -1, -1):
         choices = int(transitions.founders[refine_block])
         n_scaffolds = len(scaffold_paths)
-        first = max(1, refine_block)
-        last = min(refine_block + gap_limit, num_blocks - 1)
-        old_sub = scaffold_steps[:, first : last + 1].sum(axis=1)
-        new_sub = np.zeros((n_scaffolds, choices), dtype=np.float64)
-        for cur in range(first, last + 1):
-            earliest = max(0, cur - gap_limit)
-            step_total = np.zeros((n_scaffolds, choices), dtype=np.float64)
-            for past in range(earliest, cur):
-                matrix = lookup[past][cur]
-                if matrix is not None:
-                    w = weights[past][cur]
-                    if cur == refine_block:
-                        step_total += w * matrix[scaffold_paths[:, past], :]
-                    elif past == refine_block:
-                        step_total += w * matrix[:, scaffold_paths[:, cur]].T
-                    else:
-                        step_total += w * matrix[scaffold_paths[:, past], scaffold_paths[:, cur]][:, None]
-            new_sub += step_total
-        totals_2d = (scaffold_totals - old_sub)[:, None] + new_sub
         original = scaffold_paths[:, refine_block]
+        # Only edges incident to refine_block (at most 2 * gap_limit edges) change when refine_block changes.
+        old_inc = np.zeros(n_scaffolds, dtype=np.float64)
+        new_inc = np.zeros((n_scaffolds, choices), dtype=np.float64)
+        for past in range(max(0, refine_block - gap_limit), refine_block):
+            matrix = lookup[past][refine_block]
+            if matrix is not None:
+                w = weights[past][refine_block]
+                rows_p = scaffold_paths[:, past]
+                old_inc += w * matrix[rows_p, original]
+                new_inc += w * matrix[rows_p, :]
+        for nxt in range(refine_block + 1, min(num_blocks, refine_block + gap_limit + 1)):
+            matrix = lookup[refine_block][nxt]
+            if matrix is not None:
+                w = weights[refine_block][nxt]
+                cols_n = scaffold_paths[:, nxt]
+                old_inc += w * matrix[original, cols_n]
+                new_inc += w * matrix[:, cols_n].T
+        with np.errstate(invalid="ignore"):
+            base_without = scaffold_totals - old_inc
+        # Guard (-inf) - (-inf) -> NaN by recomputing non-incident edge sums directly on affected scaffolds.
+        bad = ~np.isfinite(old_inc) | ~np.isfinite(base_without)
+        if np.any(bad):
+            bad_idx = np.flatnonzero(bad)
+            sub_paths = scaffold_paths[bad_idx]
+            rebuilt = np.zeros(len(bad_idx), dtype=np.float64)
+            for cur in range(1, num_blocks):
+                if cur == refine_block:
+                    continue
+                for past in range(max(0, cur - gap_limit), cur):
+                    if past == refine_block:
+                        continue
+                    matrix = lookup[past][cur]
+                    if matrix is not None:
+                        rebuilt += weights[past][cur] * matrix[sub_paths[:, past], sub_paths[:, cur]]
+            base_without[bad_idx] = rebuilt
+        totals_2d = base_without[:, None] + new_inc
         totals_2d[np.arange(n_scaffolds), original] = scaffold_totals
         paths = np.repeat(scaffold_paths, choices, axis=0)
         paths[:, refine_block] = np.tile(np.arange(choices, dtype=np.int64), n_scaffolds)
@@ -554,8 +570,7 @@ def _single_direction_beam(
             tie_settings=tie_settings,
         )
         scaffold_paths = paths[kept]
-        scaffold_steps = _step_scores_many(scaffold_paths, lookup, gap_limit, weights=weights)
-        scaffold_totals = scaffold_steps.sum(axis=1)
+        scaffold_totals = totals[kept]
         for path, total in zip(map(tuple, scaffold_paths.tolist()), scaffold_totals.tolist(), strict=False):
             archive[path] = float(total)
     return archive

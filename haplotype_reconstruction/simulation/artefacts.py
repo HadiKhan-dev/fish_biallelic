@@ -186,7 +186,7 @@ def draw_stretches(sites: int, model: ArtefactModel, rng: np.random.Generator) -
     covered = np.zeros(sites, dtype=bool)
     if not model.stretch_cover or not sites:
         return covered
-    gap_probability = model.stretch_cover / model.stretch_sites / (1 - model.stretch_cover)
+    gap_probability = min(1.0, model.stretch_cover / (model.stretch_sites * (1.0 - model.stretch_cover)))
     if gap_probability == 0:
         # A probability below the floating-point range cannot open a stretch
         # within the finite, representable site axis.

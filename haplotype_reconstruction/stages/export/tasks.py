@@ -105,8 +105,9 @@ def _publish_contig(reader, file, destination, contig, config, identity):
     previous = _previous(file)
     if complete(previous, identity, destination):
         return identity
-    if previous is not None and previous.identity != identity:
-        # Withhold the old receipt during replacement while keeping its list for stale-file retirement.
+    if previous is not None:
+        # Withhold the old receipt during replacement (including missing-file re-renders) while
+        # keeping its list for stale-file retirement.
         replacing = f"{_REPLACING}{identity}"
         publish_output(
             file, records.KEY, replacing,
@@ -159,6 +160,7 @@ def manifest_part(
     reader: Results | None = None,
     store: CheckpointStore | None = None,
     checked: Mapping[str, Any] | None = None,
+    include_identity: bool = False,
 ):
     """Check one published export and collect just its released identity flags."""
     from ...contracts.assembly import FounderIdentityFlag
@@ -184,6 +186,8 @@ def manifest_part(
         raise SettingsError(f"{contig}: released founder identity flags are missing")
     require_schema(release.payload, 1)
     flags = tuple(from_payload(FounderIdentityFlag, flag) for flag in release.payload.get("identity_flags", ()))
+    if include_identity:
+        return dict(record.entry), (contig, "founder_refit", flags), identity
     return dict(record.entry), (contig, "founder_refit", flags)
 
 
@@ -203,20 +207,42 @@ def write_manifest(root: str, output: str, contigs: tuple[str, ...], full_length
         if contigs and "samples" in config.products:
             shared_checked = {"contamination": reader.product_identity("contamination")}
         parts = tuple(
-            manifest_part(root, output, contig, full_length, reader=reader, store=store, checked=shared_checked)
+            manifest_part(
+                root, output, contig, full_length, reader=reader, store=store, checked=shared_checked,
+                include_identity=True,
+            )
             for contig in contigs
         )
-    # An empty analysed-contig selection publishes an empty manifest (zip(*()) cannot unpack two sequences).
-    entries, flags = zip(*parts, strict=True) if parts else ((), ())
+    # An empty analysed-contig selection publishes an empty manifest. Accept both 3-tuple parts carrying
+    # expected receipt identity and legacy 2-tuple (entry, flags) parts from direct callers.
+    entries_list: list[Any] = []
+    flags_list: list[Any] = []
+    identities_list: list[str | None] = []
+    for part in parts:
+        if len(part) == 3:
+            entry, flag, expected_identity = part
+        else:
+            entry, flag = part
+            expected_identity = None
+        entries_list.append(entry)
+        flags_list.append(flag)
+        identities_list.append(expected_identity)
+    entries = tuple(entries_list)
+    flags = tuple(flags_list)
     destination = Path(output) / "export"
     destination.mkdir(parents=True, exist_ok=True)
     manifest_path = destination / MANIFEST_FILE
     with placement_lock(manifest_path):
-        for contig, entry in zip(contigs, entries, strict=True):
+        for contig, entry, expected_identity in zip(contigs, entries, identities_list, strict=True):
             file = store.contig(contig)
             file._refresh_reads()
             current = _previous(file)
-            if current is None or current.identity.startswith(_REPLACING) or dict(current.entry) != dict(entry):
+            if (
+                current is None
+                or current.identity.startswith(_REPLACING)
+                or dict(current.entry) != dict(entry)
+                or (expected_identity is not None and current.identity != expected_identity)
+            ):
                 raise SettingsError(f"{contig}: export changed while its manifest was being written; run again")
         flags_path = write_founder_identity(destination, reader, contigs, config.products, collected=flags)
         publish_manifest(
@@ -264,6 +290,7 @@ def manifest_tasks(context: StageRun, *, full_length=False, contigs=None):
     parts = tuple(Task(TaskKey("report", "contig", c, "export_manifest"), manifest_part,
                        (context.root, context.output, c, full_length, ResultRef(TaskKey("export", "contig", c)),
                         ResultRef(TaskKey("release", "contig", c))),
+                       kwargs={"include_identity": True},
                        depends_on=(TaskKey("export", "contig", c), TaskKey("release", "contig", c)))
                   for c in contigs)
     gather = Task(TaskKey("report", "run", "run", "export_manifest"), write_manifest,

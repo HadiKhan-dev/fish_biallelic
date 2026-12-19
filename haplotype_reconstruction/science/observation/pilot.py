@@ -28,7 +28,7 @@ import math
 import numpy as np
 from numba import prange
 
-from ...core.kernels import kernel
+from ...core.kernels import bounded_team, kernel
 from ..discovery.api import edge_penalties, hmm_bin_layout
 from ..shared.emissions import pair_code, predictive_likelihood
 from ..shared.observation import misread_unordered
@@ -426,16 +426,18 @@ def decode_units(
 
     def frozen(array, dtype):
         out = np.ascontiguousarray(array, dtype=dtype)
-        out = out.copy() if out.flags.writeable else out
-        out.flags.writeable = False
+        if out.flags.writeable:
+            out = out.view()
+            out.flags.writeable = False
         return out
 
-    _decode(
-        frozen(likelihoods, np.float64), frozen(background, np.float64), frozen(observed, np.bool_),
-        frozen(rows, np.int8), frozen(edges, np.int64), int(latent.shape[0]),
-        float(decode_rate), frozen(cohort, np.float64), float(unknown_entry),
-        frozen(penalties, np.float64),
-        float(allele_misread),
-        frozen(grid, np.float64), unit_ll, unit_cells,
-    )
+    with bounded_team(max(1, int(likelihoods.shape[0]))):
+        _decode(
+            frozen(likelihoods, np.float64), frozen(background, np.float64), frozen(observed, np.bool_),
+            frozen(rows, np.int8), frozen(edges, np.int64), int(latent.shape[0]),
+            float(decode_rate), frozen(cohort, np.float64), float(unknown_entry),
+            frozen(penalties, np.float64),
+            float(allele_misread),
+            frozen(grid, np.float64), unit_ll, unit_cells,
+        )
     return unit_ll, unit_cells

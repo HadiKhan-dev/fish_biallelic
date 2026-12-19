@@ -1356,6 +1356,7 @@ def _cavity_span_lane(
     e_all = np.empty((keep_span, keep_s, keep_s), dtype=np.float64)
     x = np.empty((s, s), dtype=np.float64)
     x_next = np.empty((s, s), dtype=np.float64)
+    x_end = np.empty((s, s), dtype=np.float64)
     beta = np.empty((s, s), dtype=np.float64)
     beta_next = np.empty((s, s), dtype=np.float64)
     e_b = np.empty((s, s), dtype=np.float64)
@@ -1366,7 +1367,8 @@ def _cavity_span_lane(
     log_post = np.empty((s, s), dtype=np.float64)
     for sample in range(lane, n, active):
         use_log = bool(is_log[sample]) or has_tiny_edge
-        if not use_log:
+        ok = not use_log
+        if ok:
             sym = _is_sample_sym(log_em, sample)
             if sym and (mode == 0 or mode == 2) and lo > 0:
                 for i in range(s):
@@ -1396,14 +1398,22 @@ def _cavity_span_lane(
                         x, x_next = x_next, x
                     if mode == 2:
                         _copy_2d(x, predicted[off])
-                        _extract_linear_e(log_em, sample, off, pi, sym, all_pos_pi, e_all[off])
-                        _lin_fwd_update(x, e_all[off], sym)
+                        if (
+                            not _extract_linear_e(log_em, sample, off, pi, sym, all_pos_pi, e_all[off])
+                            or not _lin_fwd_update(x, e_all[off], sym)
+                        ):
+                            ok = False
+                            break
                     else:
-                        _extract_linear_e(log_em, sample, off, pi, sym, all_pos_pi, e_b)
-                        _lin_fwd_update(x, e_b, sym)
-                if mode == 0 or len(out_state):
-                    _copy_2d(x, out_state[sample])
-            if mode == 1 or mode == 2:
+                        if (
+                            not _extract_linear_e(log_em, sample, off, pi, sym, all_pos_pi, e_b)
+                            or not _lin_fwd_update(x, e_b, sym)
+                        ):
+                            ok = False
+                            break
+                if ok and (mode == 0 or len(out_state)):
+                    _copy_2d(x, x_end)
+            if ok and (mode == 1 or mode == 2):
                 if hi == n_sub:
                     beta[:, :] = 1.0
                 else:
@@ -1416,24 +1426,40 @@ def _cavity_span_lane(
                             for j in range(s):
                                 out_cav[sample, sel_ptr, i, j] = predicted[off, i, j] * beta[i, j]
                         if not _normalize_inplace(out_cav[sample, sel_ptr]):
-                            _copy_2d(pi_outer, out_cav[sample, sel_ptr])
+                            ok = False
+                            break
                         sel_ptr -= 1
                         if sel_ptr < 0:
                             break
                     if (mode == 1 and b > 0) or (mode == 2 and off > 0):
                         if mode == 2:
-                            _lin_bwd_step(beta, e_all[off], pi, r_arr[b], row, col, sym, x, beta_next)
+                            if not _lin_bwd_step(beta, e_all[off], pi, r_arr[b], row, col, sym, x, beta_next):
+                                ok = False
+                                break
                         else:
-                            _extract_linear_e(log_em, sample, off, pi, sym, all_pos_pi, e_b)
-                            _lin_bwd_step(beta, e_b, pi, r_arr[b], row, col, sym, x, beta_next)
-                if mode == 1:
+                            if (
+                                not _extract_linear_e(log_em, sample, off, pi, sym, all_pos_pi, e_b)
+                                or not _lin_bwd_step(beta, e_b, pi, r_arr[b], row, col, sym, x, beta_next)
+                            ):
+                                ok = False
+                                break
+            if ok:
+                if mode == 0 or (mode == 2 and len(out_state)):
+                    _copy_2d(x_end, out_state[sample])
+                elif mode == 1:
                     _copy_2d(beta, out_state[sample])
-        else:
+        if not ok:
+            from_linear = not use_log
             if mode == 0 or mode == 2:
                 if lo == 0:
                     for i in range(s):
                         for j in range(s):
                             x[i, j] = log_pi[i] + log_pi[j]
+                elif from_linear:
+                    for i in range(s):
+                        for j in range(s):
+                            v_in = fwd_in[sample, i, j]
+                            x[i, j] = math.log(v_in) if v_in > 0.0 else -np.inf
                 else:
                     _copy_2d(fwd_in[sample], x)
                 for off in range(span):
@@ -1445,10 +1471,15 @@ def _cavity_span_lane(
                     _extract_log_e(log_em, sample, off, pi, log_e)
                     _log_fwd_update(x, log_e, log_pi)
                 if mode == 0 or len(out_state):
-                    _copy_2d(x, out_state[sample])
+                    _copy_2d(x, x_end)
             if mode == 1 or mode == 2:
                 if hi == n_sub:
                     beta[:, :] = 0.0
+                elif from_linear:
+                    for i in range(s):
+                        for j in range(s):
+                            v_in = bwd_in[sample, i, j]
+                            beta[i, j] = math.log(v_in) if v_in > 0.0 else -np.inf
                 else:
                     _copy_2d(bwd_in[sample], beta)
                 sel_ptr = m_sel - 1
@@ -1469,7 +1500,27 @@ def _cavity_span_lane(
                     if (mode == 1 and b > 0) or (mode == 2 and off > 0):
                         _extract_log_e(log_em, sample, off, pi, log_e)
                         _log_bwd_step(beta, log_e, log_pi, rate * intervals_morgans[b - 1], log_post)
-                if mode == 1:
+            if mode == 0 or (mode == 2 and len(out_state)):
+                if from_linear:
+                    lse_x = _lse_2d(x_end)
+                    x_fin = math.isfinite(lse_x)
+                    for i in range(s):
+                        for j in range(s):
+                            out_state[sample, i, j] = math.exp(x_end[i, j] - lse_x) if x_fin else pi_outer[i, j]
+                else:
+                    _copy_2d(x_end, out_state[sample])
+            elif mode == 1:
+                if from_linear:
+                    max_b = -np.inf
+                    for i in range(s):
+                        for j in range(s):
+                            if beta[i, j] > max_b:
+                                max_b = beta[i, j]
+                    b_fin = math.isfinite(max_b)
+                    for i in range(s):
+                        for j in range(s):
+                            out_state[sample, i, j] = math.exp(beta[i, j] - max_b) if b_fin else 1.0
+                else:
                     _copy_2d(beta, out_state[sample])
 
 

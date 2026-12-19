@@ -444,4 +444,22 @@ class GapRefitParameters:
         "provenance": "Relative posterior band 2^-15 for conservative MAP background-copy counts."})
 
     def __post_init__(self) -> None:
+        require_nonneg(self.unmask_log_odds, "unmask_log_odds")
+        require_nonneg(self.established_carriers, "established_carriers")
+        require_nonneg(self.zero_carrier_mass, "zero_carrier_mass")
         require_positive(self.rescue_flank_excess, "rescue_flank_excess")
+        require_nonneg(self.rescue_site_flip_floor, "rescue_site_flip_floor")
+        require_nonneg(self.rescue_hurt_mass_ratio, "rescue_hurt_mass_ratio")
+        require_nonneg(self.cavity_max_bin_morgans, "cavity_max_bin_morgans")
+        require_nonneg(self.zipper_reach_morgans, "zipper_reach_morgans")
+        require_int(self.zipper_min_iterations, "zipper_min_iterations", low=0)
+        require_int(self.zipper_max_iterations, "zipper_max_iterations", low=int(self.zipper_min_iterations))
+        if self.max_iterations is not None:
+            require_int(self.max_iterations, "max_iterations", low=0)
+        require_nonneg(self.single_carrier_min_mass, "single_carrier_min_mass")
+        require_bounds(self.single_carrier_max_mass, "single_carrier_max_mass", low=float(self.single_carrier_min_mass))
+        require_bounds(self.single_carrier_top_weight, "single_carrier_top_weight", low=0.0, high=1.0)
+        require_bounds(self.nondrop_posterior, "nondrop_posterior", low=0.5, high=1.0)
+        require_bounds(self.nondrop_min_llr, "nondrop_min_llr")
+        require_bounds(self.posterior_threshold, "posterior_threshold", low=0.5, high=1.0)
+        require_bounds(self.background_count_band, "background_count_band", low=0.0, high=1.0)

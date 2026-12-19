@@ -141,12 +141,10 @@ class ReadEmissions:
             _copy_into(target, source)
         bypass = _copy_optional_slice(self.bypass, batch.bypass, rows, dtype=np.bool_, default=False)
         conf_ratio = _copy_optional_slice(
-            self.confidence_ratio if batch.confidence_ratio is not None else None,
-            batch.confidence_ratio, rows, dtype=np.float64,
+            self.confidence_ratio, batch.confidence_ratio, rows, dtype=np.float64, default=1.0,
         )
         label_ratio = _copy_optional_slice(
-            self.label_ratio if batch.label_ratio is not None else None,
-            batch.label_ratio, rows, dtype=np.float64,
+            self.label_ratio, batch.label_ratio, rows, dtype=np.float64, default=1.0,
         )
         return ReadEmissions(
             raw, read, log, initial, self.minor, bypass=bypass,

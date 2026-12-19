@@ -413,6 +413,16 @@ class RecordInfo:
         return written if isinstance(written, str) else _utc(written)
 
     @property
+    def written_timestamp(self) -> float:
+        written = self._written
+        if isinstance(written, (int, float)):
+            return float(written)
+        parsed = datetime.fromisoformat(written)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp()
+
+    @property
     def payload_end(self) -> int:
         return self.payload_offset + self.stored_bytes
 
@@ -1618,8 +1628,12 @@ class CheckpointFile:
 
     @staticmethod
     def _write_gc_request(
-        stage_path: str, req_path: str, entries: tuple[tuple[str, str, str | None, Encoded], ...], check_derivations: bool
-    ) -> None:
+        stage_path: str,
+        req_path: str,
+        entries: tuple[tuple[str, str, str | None, Encoded], ...],
+        check_derivations: bool,
+        file_identity: str,
+    ) -> int:
         meta_items = []
         payload_chunks: list[bytes] = []
         for logical_key, phys_key, identity, encoded in entries:
@@ -1629,24 +1643,32 @@ class CheckpointFile:
             meta_items.append(
                 [logical_key, phys_key, identity, encoded.metadata_offset, encoded.n_buffers, encoded.decoded, len(raw)]
             )
-        meta_bytes = json.dumps({"pub": check_derivations, "items": meta_items}, separators=(",", ":")).encode()
+        meta_bytes = json.dumps(
+            {"pub": check_derivations, "fid": file_identity, "items": meta_items}, separators=(",", ":")
+        ).encode()
         body = _GC_REQ_MAGIC + _U32.pack(len(meta_bytes)) + meta_bytes + b"".join(payload_chunks)
         packet = body + _U32.pack(zlib.crc32(body))
+        # Acquire LOCK_SH on the staged inode BEFORE exposing it at req_path so a sweeping
+        # leader probing LOCK_EX|LOCK_NB can never mistake a newly staged live request for dead.
+        fd = os.open(stage_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o666)
         try:
-            with open(stage_path, "wb") as handle:
-                handle.write(packet)
+            view = memoryview(packet)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            fcntl.flock(fd, fcntl.LOCK_SH)
             os.replace(stage_path, req_path)
         except BaseException:
+            os.close(fd)
             try:
                 os.unlink(stage_path)
             except OSError:
                 pass
             raise
+        return fd
 
     @staticmethod
-    def _read_gc_request(req_path: str):
-        with open(req_path, "rb") as handle:
-            data = handle.read()
+    def _parse_gc_request(data: bytes):
         if len(data) < len(_GC_REQ_MAGIC) + 2 * _U32.size or data[: len(_GC_REQ_MAGIC)] != _GC_REQ_MAGIC:
             raise ValueError("corrupt group-commit request header")
         expected_crc = _U32.unpack(data[-_U32.size :])[0]
@@ -1659,6 +1681,7 @@ class CheckpointFile:
             raise ValueError("truncated group-commit request metadata")
         meta = json.loads(data[meta_start:meta_end].decode())
         check_derivations = bool(meta["pub"])
+        file_identity = meta.get("fid")
         pos = meta_end
         entries = []
         total_payload = 0
@@ -1677,7 +1700,21 @@ class CheckpointFile:
                     Encoded(io.BytesIO(raw_slice), meta_off, n_buffers, decoded, raw_len, zlib.crc32(raw_slice)),
                 )
             )
-        return check_derivations, tuple(entries), total_payload
+        return check_derivations, file_identity, tuple(entries), total_payload
+
+    @classmethod
+    def _read_gc_request(cls, req_path: str):
+        with open(req_path, "rb") as handle:
+            data = handle.read()
+        return cls._parse_gc_request(data)
+
+    @classmethod
+    def _read_gc_request_fd(cls, fd: int):
+        chunks = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+        data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        return cls._parse_gc_request(data)
 
     @staticmethod
     def _write_gc_done(reply_path: str, done_path: str, status: str, payload: Any) -> None:
@@ -1802,17 +1839,47 @@ class CheckpointFile:
                     )
             except OSError:
                 peer_names = []
+            with index.lock:
+                current_file_id = index.header["identity"]
             for name in peer_names:
                 req_path = os.path.join(directory, name)
                 stem = name[: -len(".req.tmp")]
                 reply_path = os.path.join(directory, stem + ".reply.tmp")
                 done_path = os.path.join(directory, stem + ".done.tmp")
                 try:
-                    peer_pub, peer_entries, peer_bytes = self._read_gc_request(req_path)
+                    try:
+                        probe_fd = os.open(req_path, os.O_RDWR)
+                    except PermissionError:
+                        probe_fd = os.open(req_path, os.O_RDONLY)
                 except FileNotFoundError:
                     continue
-                except Exception as error:
-                    corrupt_peers.append((req_path, reply_path, done_path, str(error)))
+                try:
+                    # Live requesters hold LOCK_SH on req_path while waiting. Acquiring
+                    # LOCK_EX|LOCK_NB proves the requester is dead/gone, so discard without committing.
+                    try:
+                        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        try:
+                            os.unlink(req_path)
+                        except FileNotFoundError:
+                            pass
+                        finally:
+                            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                        continue
+                    try:
+                        peer_pub, peer_file_id, peer_entries, peer_bytes = self._read_gc_request_fd(probe_fd)
+                    except Exception as error:
+                        corrupt_peers.append((req_path, reply_path, done_path, str(error)))
+                        continue
+                finally:
+                    os.close(probe_fd)
+                if peer_file_id != current_file_id:
+                    try:
+                        os.unlink(req_path)
+                    except FileNotFoundError:
+                        pass
                     continue
                 if batch_bytes + peer_bytes > _GC_MAX_BATCH_BYTES and requests:
                     remaining_peers = True
@@ -1863,7 +1930,8 @@ class CheckpointFile:
                 try:
                     for logical_key, phys_key, expected_id, enc in req_entries:
                         assert expected_id is not None
-                        existing = index.records.get(phys_key)
+                        with index.lock:
+                            existing = index.records.get(phys_key)
                         if existing is not None:
                             if read_handle is None:
                                 read_handle = open(self.path, "rb")
@@ -1914,15 +1982,19 @@ class CheckpointFile:
         elif any(status == "ok" for _, status, _ in plans):
             # A writer can die between the trailer and fdatasync. A complete duplicate
             # must be durable before notifying any peer, even without a new append.
-            self._sync(fd, index, index.end)
+            with index.lock:
+                sync_end = index.end
+            self._sync(fd, index, sync_end)
 
         # Deliver results to peers only AFTER _append_records (and its durable _sync) has succeeded.
+        # Unlink req_path BEFORE publishing done_path so a leader crash between them cannot leave
+        # an already-answered request behind to be swept and replayed by a later writer.
         for req_path, reply_path, done_path, err_msg in corrupt_peers:
-            self._write_gc_done(reply_path, done_path, "error", err_msg)
             try:
                 os.unlink(req_path)
             except FileNotFoundError:
                 pass
+            self._write_gc_done(reply_path, done_path, "error", err_msg)
 
         leader_result: tuple[RecordInfo, ...] = ()
         leader_mismatch: str | None = None
@@ -1932,27 +2004,29 @@ class CheckpointFile:
                     leader_mismatch = payload
                 else:
                     req_path, reply_path, done_path = peer_paths
-                    self._write_gc_done(reply_path, done_path, "mismatch", payload)
                     try:
                         os.unlink(req_path)
                     except FileNotFoundError:
                         pass
+                    self._write_gc_done(reply_path, done_path, "mismatch", payload)
                 continue
             infos = tuple(info if kind == "existing" else appended[info] for kind, info in payload)
             if peer_paths is None:
                 leader_result = infos
             else:
                 req_path, reply_path, done_path = peer_paths
-                self._write_gc_done(
-                    reply_path,
-                    done_path,
-                    "ok",
-                    {"end": int(index.end), "infos": [info._to_row() for info in infos]},
-                )
                 try:
                     os.unlink(req_path)
                 except FileNotFoundError:
                     pass
+                with index.lock:
+                    done_end = int(index.end)
+                self._write_gc_done(
+                    reply_path,
+                    done_path,
+                    "ok",
+                    {"end": done_end, "infos": [info._to_row() for info in infos]},
+                )
 
         if leader_mismatch is not None:
             raise CheckpointMismatch(leader_mismatch)
@@ -2012,18 +2086,30 @@ class CheckpointFile:
                 index.append_lock.release()
 
         # Contended path: stage our pre-encoded request so the next leader sweeps all queued peers into one
-        # atomic _BATCH_MAGIC append. Waiters poll .done.tmp (1 us, zero flock needed once served) and try
-        # LOCK_EX | LOCK_NB every ~1 ms so exactly one waiter becomes leader the instant the active lock clears.
+        # atomic _BATCH_MAGIC append. Waiters hold LOCK_SH on req_path so a leader can discard dead requests
+        # via LOCK_EX|LOCK_NB, poll .done.tmp (1 us, zero flock needed once served), and try LOCK_EX|LOCK_NB
+        # on the container every ~1 ms so one waiter becomes leader the instant the active lock clears.
+        with index.lock:
+            file_identity = index.header["identity"] if index.header is not None else None
+        if file_identity is None:
+            with self._append_lock() as (blk_fd, blk_index):
+                phys_index = getattr(blk_index, "physical", blk_index)
+                return self._execute_group_locked(blk_fd, phys_index, entries, check_derivations, sweep_peers=False)
+
         directory, prefix = self._gc_prefix()
         token = f"{time.monotonic_ns():020x}.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}"
         stage_path = os.path.join(directory, f"{prefix}{token}.stage.tmp")
         req_path = os.path.join(directory, f"{prefix}{token}.req.tmp")
         done_path = os.path.join(directory, f"{prefix}{token}.done.tmp")
+        req_fd: int | None = None
         try:
             os.makedirs(directory, exist_ok=True)
-            self._write_gc_request(stage_path, req_path, entries, check_derivations)
+            req_fd = self._write_gc_request(stage_path, req_path, entries, check_derivations, file_identity)
             self._touch_gc_pending()
         except OSError:
+            if req_fd is not None:
+                os.close(req_fd)
+                req_fd = None
             try:
                 os.unlink(req_path)
             except OSError:
@@ -2032,6 +2118,15 @@ class CheckpointFile:
             with self._append_lock() as (blk_fd, blk_index):
                 phys_index = getattr(blk_index, "physical", blk_index)
                 return self._execute_group_locked(blk_fd, phys_index, entries, check_derivations, sweep_peers=False)
+        except BaseException:
+            if req_fd is not None:
+                os.close(req_fd)
+                req_fd = None
+            try:
+                os.unlink(req_path)
+            except OSError:
+                pass
+            raise
 
         wait_start = time.perf_counter()
         delay = 0.0005
@@ -2070,6 +2165,9 @@ class CheckpointFile:
                                     os.unlink(req_path)
                                 except FileNotFoundError:
                                     pass
+                                if req_fd is not None:
+                                    os.close(req_fd)
+                                    req_fd = None
                                 served = True
                                 return self._execute_group_locked(
                                     fd, index, entries, check_derivations, sweep_peers=True
@@ -2087,6 +2185,8 @@ class CheckpointFile:
         finally:
             if fd is not None:
                 os.close(fd)
+            if req_fd is not None:
+                os.close(req_fd)
             if not served:
                 for path in (req_path, done_path):
                     try:
@@ -2102,7 +2202,9 @@ class CheckpointFile:
         """
         expected = canonical_json(payload)
         with self.encode(payload, nthreads=nthreads) as encoded, self._append_lock() as (fd, index):
-            existing = index.records.get(key)
+            phys_index = getattr(index, "physical", index)
+            with phys_index.lock:
+                existing = index.records.get(key)
             if existing is None:
                 self._append(fd, index, key, encoded, None, None)
                 return payload
@@ -2262,7 +2364,8 @@ class CheckpointFile:
             ]
             # Fixed before anything is written: once the frame reaches the file, a reader thread of this
             # process may index complete records and advance the index.
-            offset, seq = index.end, index.next_seq
+            with index.lock:
+                offset, seq = index.end, index.next_seq
             written = time.time()
             toc_bytes = b""
             if count == 1:

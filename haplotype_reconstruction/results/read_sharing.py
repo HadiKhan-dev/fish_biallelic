@@ -42,8 +42,10 @@ def project(sharing, parameters):
     jackknife = sharing.jackknife
     if jackknife is None:
         return None
-    grid, weights = read_library_records.template_weights(parameters, sharing.edges, sharing.pairs, jackknife.bins)
     n = int(jackknife.active.sum())
+    if n == 0:
+        return None
+    grid, weights = read_library_records.template_weights(parameters, sharing.edges, sharing.pairs, jackknife.bins)
     contributions = -math.sqrt((n - 1) / n) * (jackknife.centered @ weights)
     return SharingProjection(grid, sharing.excess[jackknife.bins] @ weights, contributions, jackknife.active)
 

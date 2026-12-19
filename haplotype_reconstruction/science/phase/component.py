@@ -229,7 +229,9 @@ def component_bin_design_effect(
                 gl, gather_laws(inputs.observations.loo_frequencies, selected[left:right], slice(n, n + 1))
             )
             gl = mix_window(gl, redraw, painted.robustness_epsilon, painted.allele_misread)
-            out[n : n + 1, first:last] = design_effect(gl, observed, starts[first:last] - left, corr, local_win)
+            out[n : n + 1, first:last] = design_effect(
+                gl, observed, starts[first:last] - left, corr, local_win, bin_stops=stops[first:last] - left
+            )
 
     for _ in (map_work or map)(fill, range(samples)):
         pass
@@ -338,7 +340,8 @@ class _LazySampleDesignEffect:
                     )
                     gl = mix_window(gl, redraw, painted.robustness_epsilon, painted.allele_misread)
                     self._values[first:last] = design_effect(
-                        gl, observed, self._starts[first:last] - left, self._corr, local_win
+                        gl, observed, self._starts[first:last] - left, self._corr, local_win,
+                        bin_stops=self._stops[first:last] - left,
                     )[0]
                     self._done[w0:w1] = True
             return self._values

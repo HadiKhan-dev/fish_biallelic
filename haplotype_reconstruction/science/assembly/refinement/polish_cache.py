@@ -9,6 +9,7 @@ docs/methods/founder_refinement.md#polish (RS15–RS16, RC22).
 from __future__ import annotations
 
 import hashlib
+import math
 import threading
 from collections import OrderedDict
 
@@ -45,6 +46,15 @@ def _snap_flank(arr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(arr + 0.0, np.float64)
 
 
+def _shift_rows(arr: np.ndarray) -> np.ndarray:
+    """Row-wise max-0 normalization safe against all-``-inf`` rows (no ``-inf - (-inf)`` NaNs)."""
+    if arr.shape[1] == 0:
+        return np.ascontiguousarray(arr + 0.0, np.float64)
+    m = np.max(arr, axis=1, keepdims=True)
+    m = np.where(np.isfinite(m), m, 0.0)
+    return (arr - m) + 0.0
+
+
 @kernel(overloads="f64[2], f64[1]", cache=True, parallel=False, nogil=True)
 def clamp_entering(msg, costs):
     """Apply exact idempotent per-homologue transition T_c to msg[s] for each sample s
@@ -52,6 +62,8 @@ def clamp_entering(msg, costs):
     samples, states = msg.shape
     K = pair_founders(states)
     out = np.empty((samples, states), np.float64)
+    if states == 0:
+        return out
     R = np.empty(K, np.float64)
     for s in range(samples):
         row = out[s]
@@ -60,8 +72,12 @@ def clamp_entering(msg, costs):
             v = msg[s, q]
             if v > top:
                 top = v
-        for q in range(states):
-            row[q] = (msg[s, q] - top) + 0.0
+        if math.isfinite(top):
+            for q in range(states):
+                row[q] = (msg[s, q] - top) + 0.0
+        else:
+            for q in range(states):
+                row[q] = msg[s, q] + 0.0
         c = costs[s]
         if c < np.inf:
             transition(row, c, R)
@@ -302,15 +318,15 @@ class PolishStores:
             l_sub = left[active]
             r_sub = right[active]
             if len(active):
-                l_eff = np.maximum(l_sub - np.max(l_sub, axis=1, keepdims=True), -c_first[:, None]) + 0.0
-                r_eff = (r_sub - np.max(r_sub, axis=1, keepdims=True)) + 0.0
+                l_eff = np.maximum(_shift_rows(l_sub), -c_first[:, None]) + 0.0
+                r_eff = _shift_rows(r_sub)
             else:
                 l_eff = np.empty((0, left.shape[1]), np.float64)
                 r_eff = np.empty((0, right.shape[1]), np.float64)
         else:
             if left.shape[0]:
-                l_eff = (left - np.max(left, axis=1, keepdims=True)) + 0.0
-                r_eff = (right - np.max(right, axis=1, keepdims=True)) + 0.0
+                l_eff = _shift_rows(left)
+                r_eff = _shift_rows(right)
             else:
                 l_eff = np.empty((0, left.shape[1]), np.float64)
                 r_eff = np.empty((0, right.shape[1]), np.float64)
@@ -588,12 +604,8 @@ class GainBook:
                 r_sub = right
                 costs = None if self.entering is None else self.entering[a]
             if len(l_sub):
-                l_eff = (
-                    _clamp_entering(l_sub, costs)
-                    if costs is not None
-                    else (l_sub - np.max(l_sub, axis=1, keepdims=True)) + 0.0
-                )
-                r_eff = (r_sub - np.max(r_sub, axis=1, keepdims=True)) + 0.0
+                l_eff = _clamp_entering(l_sub, costs) if costs is not None else _shift_rows(l_sub)
+                r_eff = _shift_rows(r_sub)
             else:
                 l_eff = np.empty((0, left.shape[1]), np.float64)
                 r_eff = np.empty((0, right.shape[1]), np.float64)
@@ -636,12 +648,8 @@ class GainBook:
         left = self.fwd[a]
         right = self.bwd[c]
         if left.shape[0]:
-            l_eff = (
-                _clamp_entering(left, self.entering[a])
-                if self.entering is not None
-                else (left - np.max(left, axis=1, keepdims=True)) + 0.0
-            )
-            r_eff = (right - np.max(right, axis=1, keepdims=True)) + 0.0
+            l_eff = _clamp_entering(left, self.entering[a]) if self.entering is not None else _shift_rows(left)
+            r_eff = _shift_rows(right)
         else:
             l_eff = np.empty((0, left.shape[1]), np.float64)
             r_eff = np.empty((0, right.shape[1]), np.float64)

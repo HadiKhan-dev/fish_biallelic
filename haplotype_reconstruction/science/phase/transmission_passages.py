@@ -8,7 +8,13 @@ from ...core.kernels import kernel
 from ..shared.cohort import dosage_window
 from ..shared.observation import misread_ordered, misread_unordered
 from ..shared.parameters import YIELD_DIFF_TOLERANCE, YIELD_LOG_FLOOR
-from ..shared.yield_loss import _DENOM_FLOOR, _INV_TOL, _PROB_FLOOR, betabinom_log_pq, library_allele_balance
+from ..shared.yield_loss import (
+    _BB_LGAMMA_INV_MIN,
+    _PROB_FLOOR,
+    betabinom_log_pq,
+    library_allele_balance,
+    ordered_yield_het_logs,
+)
 from .parameters import RELEASE_WINDOW
 from .window import site_windows
 
@@ -118,9 +124,9 @@ def _bin_evidence_yield(
     """Sum own-site log likelihoods for the four source pairs, applying FR10 ordered yield on active sites."""
     em = np.zeros((len(labels), 4), np.float64)
     p = np.empty((2, 2))
-    use_bb = inverse > _INV_TOL
-    conc = 1.0 / inverse if use_bb else 0.0
-    lgamma_conc = math.lgamma(conc) if use_bb else 0.0
+    use_lgamma = inverse >= _BB_LGAMMA_INV_MIN
+    conc = 1.0 / inverse if use_lgamma else 0.0
+    lgamma_conc = math.lgamma(conc) if use_lgamma else 0.0
     for i, b in enumerate(bins):
         if labels[b, 0, 0] == labels[b, 0, 1] and labels[b, 1, 0] == labels[b, 1, 1]:
             continue
@@ -158,7 +164,7 @@ def _bin_evidence_yield(
         if use_y:
             l00 = alt * log_e_n + ref * log_1me_n
             l11 = ref * log_e_n + alt * log_1me_n
-            bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if use_bb else 0.0
+            bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if use_lgamma else 0.0
             one_me = 1.0 - err_n
             p_eq = b_alt_n * one_me + b_ref_n * err_n
             q_eq = b_ref_n * one_me + b_alt_n * err_n
@@ -172,29 +178,8 @@ def _bin_evidence_yield(
                 rx = state_rho[labels[b, 0, h // 2], slot]
                 ry = state_rho[labels[b, 1, h % 2], slot]
                 if abs(rx - ry) > YIELD_DIFF_TOLERANCE:
-                    ax10 = rx * b_alt_n
-                    ry10 = ry * b_ref_n
-                    den10 = ax10 + ry10
-                    if den10 > _DENOM_FLOOR:
-                        w10 = ax10 / den10
-                        v10 = ry10 / den10
-                    else:
-                        w10 = b_alt_n
-                        v10 = b_ref_n
-                    l10_v = betabinom_log_pq(
-                        alt, ref, w10 * one_me + v10 * err_n, v10 * one_me + w10 * err_n, inverse, conc, bb_depth
-                    )
-                    ay01 = ry * b_alt_n
-                    rx01 = rx * b_ref_n
-                    den01 = ay01 + rx01
-                    if den01 > _DENOM_FLOOR:
-                        w01 = ay01 / den01
-                        v01 = rx01 / den01
-                    else:
-                        w01 = b_alt_n
-                        v01 = b_ref_n
-                    l01_v = betabinom_log_pq(
-                        alt, ref, w01 * one_me + v01 * err_n, v01 * one_me + w01 * err_n, inverse, conc, bb_depth
+                    l10_v, l01_v = ordered_yield_het_logs(
+                        alt, ref, err_n, one_me, b_alt_n, b_ref_n, inverse, conc, bb_depth, rx, ry
                     )
                 else:
                     l01_v = l_eq

@@ -22,9 +22,11 @@ Every reduction is strictly symmetric under 0/1 (REF/ALT) allele exchange and in
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import math
+import threading
 from typing import Any
 
 import numpy as np
@@ -1682,6 +1684,8 @@ def build_zone_orient_cache(
     q_need = np.zeros((len(all_bins_w), u_off), dtype=np.bool_)
     posts_ro = _readonly_contiguous(posts, np.float64)
     any_found = False
+    tri_u: np.ndarray | None = None
+    tri_v: np.ndarray | None = None
     for s_lo, s_hi, z_gp in zones:
         if s_hi <= s_lo:
             continue
@@ -1695,18 +1699,26 @@ def build_zone_orient_cache(
             ):
                 any_found = True
         else:
-            w_z = s_hi - s_lo
-            step = max(1, int(z_gp.chunk_size))
-            for off in range(0, w_z, step):
-                off_hi = min(w_z, off + step)
-                if _mark_zone_unresolved(
-                    _readonly_contiguous(z_gp[off:off_hi], np.float64),
-                    _readonly_contiguous(site_bin[s_lo + off : s_lo + off_hi], np.int64),
-                    posts_ro,
-                    all_bins_w,
-                    q_need,
-                ):
-                    any_found = True
+            # Lazy _ChunkedZonePosterior: avoid running a redundant full site-zone FB pass just to discover
+            # which pairs are absent from posts[b]. Marking every pair absent from posts[b] for bins covered by
+            # this zone yields exact identical q_dist entries for every active pair in orient_zone_slice_from_posts.
+            if tri_u is None:
+                tri_u, tri_v = np.triu_indices(S, k=1)
+            assert tri_v is not None
+            sb_z = site_bin[s_lo:s_hi]
+            u_bins = (
+                np.asarray(sb_z[np.r_[True, sb_z[1:] != sb_z[:-1]]], dtype=np.int64)
+                if len(sb_z) > 1 and not np.any(sb_z[1:] < sb_z[:-1])
+                else np.unique(sb_z).astype(np.int64, copy=False)
+            )
+            q_idx = np.searchsorted(all_bins_w, u_bins)
+            for bi_val, qi_val in zip(u_bins.tolist(), q_idx.tolist(), strict=True):
+                mat = posts_ro[bi_val]
+                if float(mat.sum()) > 0.0:
+                    absent = (mat[tri_u, tri_v] + mat[tri_v, tri_u]) <= 1e-12
+                    if bool(absent.any()):
+                        q_need[qi_val] |= absent
+                        any_found = True
     if not any_found:
         return _ZoneOrientCache(breaks, np.empty(0, dtype=np.int64), np.empty((0, u_off), dtype=np.int32))
     row_has = q_need.any(axis=1)
@@ -2010,6 +2022,27 @@ class _ChunkedZoneRunner:
             chk_beta_opt[c - 1] = site_zone_fb_bwd_chunk(*self._bundle(i0, i1, i0 - 1, i1 - 1, init_g_w, cur_b))
         self.chk_alpha = chk_alpha
         self.chk_beta = [b for b in chk_beta_opt if b is not None]
+        self._cache_lock = threading.Lock()
+        self._chunk_cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._cache_bytes = 0
+        self._cache_budget = max(0, int(_ZONE_CHUNK_BYTES))
+
+    def collapse(self) -> None:
+        """Switch to gauge-collapsed evaluation (out_g = 1), collapsing any cached chunks in place."""
+        with self._cache_lock:
+            self.collapse_gauge = True
+            self.out_g = 1
+            if self._chunk_cache:
+                total = 0
+                for c, arr in list(self._chunk_cache.items()):
+                    if arr.shape[3] != 1:
+                        arr = np.ascontiguousarray(arr.sum(axis=3, keepdims=True), dtype=np.float64)
+                        self._chunk_cache[c] = arr
+                    total += int(arr.nbytes)
+                self._cache_bytes = total
+                while self._chunk_cache and self._cache_bytes > self._cache_budget:
+                    _, evicted = self._chunk_cache.popitem(last=False)
+                    self._cache_bytes -= int(evicted.nbytes)
 
     def _bundle(
         self, i0: int, i1: int, edge_lo: int, edge_hi: int, init_g_c: np.ndarray, end_g_c: np.ndarray
@@ -2059,11 +2092,36 @@ class _ChunkedZoneRunner:
         )
 
     def eval_chunk(self, c: int) -> np.ndarray:
+        c = int(c)
+        with self._cache_lock:
+            cached = self._chunk_cache.get(c)
+            if cached is not None:
+                if self.collapse_gauge and cached.shape[3] != 1:
+                    self._cache_bytes -= int(cached.nbytes)
+                    cached = np.ascontiguousarray(cached.sum(axis=3, keepdims=True), dtype=np.float64)
+                    self._chunk_cache[c] = cached
+                    self._cache_bytes += int(cached.nbytes)
+                self._chunk_cache.move_to_end(c)
+                return cached
+            collapse = self.collapse_gauge
         i0 = c * self.chunk_w
         i1 = min(self.W, i0 + self.chunk_w)
         post_g, _ = site_zone_fb_gauge(
-            *self._bundle(i0, i1, i0, i1 - 1, self.chk_alpha[c], self.chk_beta[c]), self.collapse_gauge
+            *self._bundle(i0, i1, i0, i1 - 1, self.chk_alpha[c], self.chk_beta[c]), collapse
         )
+        with self._cache_lock:
+            if self.collapse_gauge and post_g.shape[3] != 1:
+                post_g = np.ascontiguousarray(post_g.sum(axis=3, keepdims=True), dtype=np.float64)
+            nbytes = int(post_g.nbytes)
+            if nbytes <= self._cache_budget:
+                prev = self._chunk_cache.pop(c, None)
+                if prev is not None:
+                    self._cache_bytes -= int(prev.nbytes)
+                while self._chunk_cache and self._cache_bytes + nbytes > self._cache_budget:
+                    _, evicted = self._chunk_cache.popitem(last=False)
+                    self._cache_bytes -= int(evicted.nbytes)
+                self._chunk_cache[c] = post_g
+                self._cache_bytes += nbytes
         return post_g
 
     def eval_slice(self, a: int, b: int) -> np.ndarray:
@@ -2394,8 +2452,7 @@ def refine_sample_posteriors(
                         zones.append((s_lo, s_hi, z_full))
                     else:
                         if need_gauge_cf:
-                            runner.collapse_gauge = True
-                            runner.out_g = 1
+                            runner.collapse()
                         zones.append((
                             s_lo, s_hi,
                             _ChunkedZonePosterior(
@@ -2681,8 +2738,7 @@ def refine_sample_posteriors(
     if need_gauge_cf and return_zones and lazy_zones:
         # All my_site_hom entries are populated above; release joint_g_bin and evaluate lazy zones collapsed (out_g=1).
         for _, _, runner in own_runners:
-            runner.collapse_gauge = True
-            runner.out_g = 1
+            runner.collapse()
         if own_post_g_by_bin:
             for b_k, pg_k in own_post_g_by_bin.items():
                 own_post_by_bin[b_k] = np.ascontiguousarray(pg_k.sum(axis=3), dtype=np.float64)

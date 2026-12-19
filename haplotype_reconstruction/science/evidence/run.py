@@ -13,6 +13,7 @@ from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.contracts.source import ContigReads
 from haplotype_reconstruction.core.concurrency import ThreadSource
 from haplotype_reconstruction.core.errors import InputError
+from haplotype_reconstruction.core.kernels import bounded_team
 
 from ..shared.cohort import leave_one_out_frequencies
 from ..shared.information import site_information
@@ -91,7 +92,9 @@ def prepare_contig(
     if isinstance(likelihoods, CodedLikelihoods):
         evidence_counts, observed = pair_views(likelihoods, counts)
     else:
-        evidence_counts, observed = counts, _observation_mask(counts)
+        with bounded_team(max(1, kept.n_samples)):
+            observed = _observation_mask(counts)
+        evidence_counts = counts
     # the cohort of the founder view: QC-flagged libraries do not shape the outlier law
     cohort, loo = leave_one_out_frequencies(
         likelihoods, observed, kept.n_sites, excluded=founder_excluded,

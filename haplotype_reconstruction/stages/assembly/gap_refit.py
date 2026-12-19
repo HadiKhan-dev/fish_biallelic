@@ -808,12 +808,14 @@ def gap_refit_components(
         if number == last_work_idx:
             gap_ev = None
             ev_pos = None
-        scope = nullcontext() if team is None else team.scope(max(1, min(int(team.cores), int(gl.shape[0]))))
+        scope = nullcontext() if team is None else team.scope()
 
-        def _claim(n: int = int(gl.shape[0])) -> int:
+        def _claim(max_threads: int | None = None) -> int:
             if team is None:
                 return int(numba.get_num_threads())
-            target = max(1, min(int(team.cores), n, int(numba.config.NUMBA_NUM_THREADS)))
+            cores = int(team.cores)
+            cap = cores if max_threads is None else min(cores, max(1, int(max_threads)))
+            target = max(1, min(cap, int(numba.config.NUMBA_NUM_THREADS)))
             numba.set_num_threads(target)
             return target
 

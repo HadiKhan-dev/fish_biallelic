@@ -52,6 +52,8 @@ def _write_settings(
     ``contigs`` the copied ones. The selection the original last ran (run.exclude_contigs) stays the copy's when it
     includes a copied contig; otherwise the copy analyses every contig. The folders of the original's other
     selections are kept on the same condition."""
+    from ..contracts.contigs import AnalysisContigs
+    from ..stages.analysis import output_directory
     from .settings.load import load_settings, write_settings
 
     settings = load_settings(source / "config.toml", check_files=False)
@@ -61,14 +63,25 @@ def _write_settings(
     chosen = set(contigs)
     if not chosen - set(excluded):
         excluded, selection = (), None
-    scratch = settings.execution.scratch
-    if scratch is not None and (Path(scratch) == source or source in Path(scratch).parents):
-        scratch = None  # scratch inside the original run stays the original's
+
+    def _strip_transient_execution(execution):
+        return replace(
+            execution,
+            cores="auto",
+            scratch=None,
+            memory_limit="auto",
+            max_contigs=0,
+            serial=False,
+            contig_lanes="auto",
+            reuse_records=(),
+        )
+
     settings = replace(
         settings,
-        # A copy exists to be continued: where the original was told to stop is not one of its settings.
+        # A copy exists to be continued: where the original was told to stop and its node-local execution
+        # flags are not settings of the copied run.
         run=replace(settings.run, output=destination, checkpoints=None, stop_after="", exclude_contigs=excluded),
-        execution=replace(settings.execution, scratch=scratch, reuse_records=()),
+        execution=_strip_transient_execution(settings.execution),
     )
     write_settings(settings, target / "config.toml")
     if (source / "output_selection.json").is_file():
@@ -78,9 +91,23 @@ def _write_settings(
             relative = path.relative_to(source)
             (target / relative).parent.mkdir(parents=True)  # a selection's folder holds its outputs, which stay behind
             shutil.copyfile(path, target / relative)
+            analysis_config = path.parent / "config.toml"
+            if analysis_config.is_file():
+                analysis_settings = load_settings(analysis_config, check_files=False)
+                analysis_settings = replace(
+                    analysis_settings,
+                    run=replace(analysis_settings.run, output=destination, checkpoints=None, stop_after=""),
+                    execution=_strip_transient_execution(analysis_settings.execution),
+                )
+                write_settings(analysis_settings, target / analysis_config.relative_to(source))
     if selection is not None:
-        inside = os.path.relpath(selection["output_directory"], source)
-        selection["output_directory"] = str(destination if inside == "." else destination / inside)
+        recorded_out = Path(selection["output_directory"])
+        if recorded_out == source:
+            selection["output_directory"] = str(destination)
+        elif recorded_out.is_relative_to(source):
+            selection["output_directory"] = str(destination / recorded_out.relative_to(source))
+        else:
+            selection["output_directory"] = str(output_directory(destination, AnalysisContigs(tuple(known), excluded)))
         (target / active.name).write_text(json.dumps(selection, indent=2) + "\n")
     return [name for name in known if name not in excluded] if excluded else None
 
@@ -134,10 +161,13 @@ def copy_run(
     with ThreadPoolExecutor(max_workers=workers) as pool:
         run_records = verified_records(store.run)
         records = dict(zip(files, pool.map(verified_records, files.values()), strict=True))
+        chosen = set(selected)
         analyses = {"": AnalysisContigs(known)}
         for key in store.run.keys(DEFINITION):
             document = store.control(key)
-            analyses[key.removeprefix(DEFINITION)] = AnalysisContigs(known, tuple(document["excluded_contigs"]))
+            analysis = AnalysisContigs(known, tuple(document["excluded_contigs"]))
+            if chosen & set(analysis.included):
+                analyses[key.removeprefix(DEFINITION)] = analysis
         plan = copying.select(
             through, selected, analyses, run_records, records,
             adopt_rate=recorded.genetic_map.rate_estimate == "adopt",
@@ -160,12 +190,18 @@ def copy_run(
             ]
             for job in jobs:
                 job.result()
-            remembered = reuse.copy_state(checkpoints, new.root, copying.reused_packages(plan))
+            packages = copying.reused_packages(plan)
+            remembered = reuse.copy_state(checkpoints, new.root, packages)
             marker = checkpoints / "markers/init.done"
             if marker.is_file():
                 (target / "checkpoints/markers").mkdir()
                 shutil.copyfile(marker, target / "checkpoints/markers/init.done")
             analysed = _write_settings(source, destination, target, known, selected)
+            active_analysis = (
+                None
+                if analysed is None
+                else AnalysisContigs(known, tuple(c for c in known if c not in analysed))
+            )
             document = dict(
                 schema=1,
                 source=str(source),
@@ -173,10 +209,13 @@ def copy_run(
                 contigs=list(selected),
                 all_contigs=set(selected) == set(known),
                 analysed=analysed,
-                unfinished=copying.unfinished(through, selected, plan),
+                unfinished=copying.unfinished(through, selected, plan, analysis=active_analysis),
                 records=len(plan.run) + sum(map(len, plan.contigs.values())),
                 stored_bytes=size,
-                same_code=all(digest == source_digest() for digest in remembered.values()),
+                same_code=(
+                    set(remembered) >= set(packages)
+                    and all(digest == source_digest() for digest in remembered.values())
+                ),
                 copied_utc=datetime.now(UTC).isoformat(timespec="seconds"),
             )
             with atomic_path(target / RECEIPT) as temporary:

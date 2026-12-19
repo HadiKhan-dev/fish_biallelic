@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from numpy.typing import NDArray
 
+from haplotype_reconstruction.core.parameters import require_bounds, require_int, require_nonneg
 from haplotype_reconstruction.core.ties import fixed_policy
 
 from ...shared.parameters import RELEASE_LOG_ODDS
@@ -77,6 +78,21 @@ class SitePosteriorParameters:
         "provenance": "Require log-posterior gain above 2^-10; the same band groups nearly equal ascent moves."})
     half_band: float = field(default=SITE_HALF_BAND, metadata={"units": "absolute probability",
         "provenance": "Exclude carrier probabilities within 2^-20 of one half from the confident carrier count."})
+
+    def __post_init__(self) -> None:
+        require_int(self.max_exact_bits, "max_exact_bits", low=0)
+        require_nonneg(self.certain_nats, "certain_nats")
+        require_nonneg(self.multimodal_nats, "multimodal_nats")
+        require_int(self.ball_configurations, "ball_configurations", low=1)
+        require_int(self.ball_minimum_radius, "ball_minimum_radius", low=0)
+        require_nonneg(self.shell_guard, "shell_guard")
+        require_bounds(self.bp_damping, "bp_damping", low=0.0, high=1.0, high_inclusive=False)
+        require_nonneg(self.bp_tolerance, "bp_tolerance")
+        require_int(self.bp_iterations, "bp_iterations", low=0)
+        require_int(self.ascent_backstop, "ascent_backstop", low=0)
+        require_int(self.recentre_backstop, "recentre_backstop", low=0)
+        require_nonneg(self.improvement, "improvement")
+        require_bounds(self.half_band, "half_band", low=0.0, high=0.5)
 
     def vector(self, reverse: bool) -> NDArray[np.float64]:
         """Return a fresh kernel vector; inputs are unchanged and no state is read."""

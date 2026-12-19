@@ -14,6 +14,7 @@ from ...core.kernels import kernel, overload_table
 from ...core.numerics import log_add
 from ..shared.cohort import dosage_frequencies, gather_laws
 from ..shared.observation import count_log_likelihoods, hom_log_likelihood
+from ..shared.yield_loss import _BB_LGAMMA_INV_MIN, _rising_log_sum
 from .inputs import _state_alleles
 from .parameters import SITE_ERROR_BATCH, SITE_ERROR_BISECTIONS, SITE_ERROR_PREVALENCE_BOUNDARY
 
@@ -178,17 +179,18 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
     clean[1, 0], clean[1, 1], clean[1, 2] = m_one, m_same + m_both, m_one
     clean[2, 0], clean[2, 1], clean[2, 2] = m_both, 2.0 * m_one, m_same
 
-    use_bb = inverse != 0.0
-    conc = 1.0 / inverse if use_bb else 0.0
-    lg_c = math.lgamma(conc) if use_bb else 0.0
+    use_bb = inverse > 0.0
+    use_lgamma = inverse >= _BB_LGAMMA_INV_MIN
+    conc = 1.0 / inverse if use_lgamma else 0.0
+    lg_c = math.lgamma(conc) if use_lgamma else 0.0
     log_err = np.empty(N, dtype=np.float64)
     log_1merr = np.empty(N, dtype=np.float64)
     log_bal = np.empty(N, dtype=np.float64)
     log_1mbal = np.empty(N, dtype=np.float64)
-    p_b = np.empty(N, dtype=np.float64)
-    q_b = np.empty(N, dtype=np.float64)
-    lg_pb = np.empty(N, dtype=np.float64)
-    lg_qb = np.empty(N, dtype=np.float64)
+    p_b = np.zeros(N, dtype=np.float64)
+    q_b = np.zeros(N, dtype=np.float64)
+    lg_pb = np.zeros(N, dtype=np.float64)
+    lg_qb = np.zeros(N, dtype=np.float64)
     log_ex = np.empty((N, R), dtype=np.float64)
     log_1mex = np.empty((N, R), dtype=np.float64)
     for n in range(N):
@@ -198,7 +200,7 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
         log_1merr[n] = math.log1p(-en) if en < 1.0 else -np.inf
         log_bal[n] = math.log(bn) if bn > 0.0 else -np.inf
         log_1mbal[n] = math.log1p(-bn) if bn < 1.0 else -np.inf
-        if use_bb:
+        if use_lgamma and 0.0 < bn < 1.0:
             pb = bn * conc
             qb = (1.0 - bn) * conc
             p_b[n] = pb
@@ -220,6 +222,8 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
         l1e_n = log_1merr[n]
         lb_n = log_bal[n]
         l1b_n = log_1mbal[n]
+        bn_n = balance[n]
+        use_bb_n = use_bb and 0.0 < bn_n < 1.0
         pb_n = p_b[n]
         qb_n = q_b[n]
         lgp_n = lg_pb[n]
@@ -237,12 +241,19 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
 
             r0 = (a_cnt * le_n if a_cnt > 0 else 0.0) + (r_cnt * l1e_n if r_cnt > 0 else 0.0)
             r2 = (r_cnt * le_n if r_cnt > 0 else 0.0) + (a_cnt * l1e_n if a_cnt > 0 else 0.0)
-            if use_bb:
-                r1 = (
-                    (math.lgamma(a_cnt + pb_n) - lgp_n)
-                    + (math.lgamma(r_cnt + qb_n) - lgq_n)
-                    - (math.lgamma(a_cnt + r_cnt + conc) - lg_c)
-                )
+            if use_bb_n:
+                if use_lgamma:
+                    r1 = (
+                        (math.lgamma(a_cnt + pb_n) - lgp_n)
+                        + (math.lgamma(r_cnt + qb_n) - lgq_n)
+                        - (math.lgamma(a_cnt + r_cnt + conc) - lg_c)
+                    )
+                else:
+                    r1 = (
+                        _rising_log_sum(a_cnt, bn_n, inverse)
+                        + _rising_log_sum(r_cnt, 1.0 - bn_n, inverse)
+                        - _rising_log_sum(a_cnt + r_cnt, 1.0, inverse)
+                    )
             else:
                 r1 = (a_cnt * lb_n if a_cnt > 0 else 0.0) + (r_cnt * l1b_n if r_cnt > 0 else 0.0)
 
@@ -266,6 +277,8 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
                     j1 = r1 + lp1
                     j2 = r2 + lp2
                     base = _lse3(j0, j1, j2)
+                    if not math.isfinite(base):
+                        continue
                     oth0 = log_add(j1, j2)
                     oth1 = log_add(j1, j0)
                     for step in range(R):
@@ -330,6 +343,8 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
                         oth0_2 = log_add(j1, j2)
                         oth1_2 = log_add(j1, j0)
                     null_v = _lse3(lw0 + n0 if w0 > 0.0 else -np.inf, lw2 + n2 if w2 > 0.0 else -np.inf, rest)
+                    if not math.isfinite(null_v):
+                        continue
                     for step in range(R):
                         le = log_ex[n, step]
                         l1e = log_1mex[n, step]
@@ -352,6 +367,8 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
                     lp1 = math.log(p1) if p1 > 0.0 else -np.inf
                     lp2 = math.log(p2) if p2 > 0.0 else -np.inf
                     base = _lse3(cr0 + lp0, cr1 + lp1, cr2 + lp2)
+                    if not math.isfinite(base):
+                        continue
                     for step in range(R):
                         le = log_ex[n, step]
                         l1e = log_1mex[n, step]
@@ -406,6 +423,8 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
                         lp2_2 = math.log(p2) if p2 > 0.0 else -np.inf
                         n2 = _lse3(cr0 + lp0_2, cr1 + lp1_2, cr2 + lp2_2)
                     null_v = _lse3(lw0 + n0 if w0 > 0.0 else -np.inf, lw2 + n2 if w2 > 0.0 else -np.inf, rest)
+                    if not math.isfinite(null_v):
+                        continue
                     for step in range(R):
                         le = log_ex[n, step]
                         l1e = log_1mex[n, step]
@@ -1046,7 +1065,9 @@ def fit_site_error(painting, positions, counts, cohort, eligible, read_model, pa
             )
         norm = logsumexp(scores, axis=(1, 2))
         log_bayes[block] = norm - np.log(2 * len(rates))
-        conditional = np.exp(scores - norm[:, None, None])
+        finite_norm = np.isfinite(norm)
+        safe_norm = np.where(finite_norm, norm, 0.0)
+        conditional = np.where(finite_norm[:, None, None], np.exp(scores - safe_norm[:, None, None]), 0.0)
         mass = conditional.sum(axis=2)
         probability[block] = mass
         mean_rate[block] = np.divide(
@@ -1055,7 +1076,9 @@ def fit_site_error(painting, positions, counts, cohort, eligible, read_model, pa
 
     list(map_work(score, blocks))
     prevalence, gain = _prevalence_and_lbf(log_bayes)
-    if n_sites == 0 or gain <= 0.0:
+    if not math.isfinite(gain):
+        gain = 0.0
+    if n_sites == 0 or not (gain > 0.0) or not math.isfinite(prevalence):
         prevalence = 0.0
     direction = np.full(n_sites, -1, dtype=np.int8)
     rate = np.zeros(n_sites)

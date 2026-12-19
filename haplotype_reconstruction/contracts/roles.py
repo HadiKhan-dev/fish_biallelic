@@ -165,13 +165,23 @@ def freeze_value(value: Any, *, seen: dict[int, tuple[Any, Any]] | None = None) 
             cached = memo.get(key)
             if cached is not None and cached[0] is node:
                 return cached[1]
-            items = {k: freeze(item) for k, item in node.items()}
-            if all(items[k] is node[k] for k in node):
-                out = node
+            mapped: dict[Any, Any] = {k: freeze(item) for k, item in node.items()}
+            frozen_map: Any
+            if all(mapped[k] is node[k] for k in node):
+                frozen_map = node
+            elif isinstance(node, MappingProxyType):
+                frozen_map = MappingProxyType(mapped)
+            elif type(node) is dict:
+                frozen_map = mapped
+            elif isinstance(node, dict):
+                try:
+                    frozen_map = type(node)(mapped)
+                except TypeError:
+                    frozen_map = mapped
             else:
-                out = MappingProxyType(items) if isinstance(node, MappingProxyType) else items
-            memo[key] = (node, out)
-            return out
+                frozen_map = mapped
+            memo[key] = (node, frozen_map)
+            return frozen_map
         return node
 
     return freeze(value)

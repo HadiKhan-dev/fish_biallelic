@@ -34,7 +34,15 @@ from ...core.kernels import bounded_team, kernel
 from ..shared import reads
 from ..shared.cohort import gather_laws
 from ..shared.observation import MissedLikelihoods, background_likelihoods, miss_rates
-from .emissions import contig_columns, gather_sites, read_design_effect, sharing_weight, window_design_effect
+from .emissions import (
+    _bin_informative_counts,
+    contig_columns,
+    gather_sites,
+    read_design_effect,
+    sharing_weight,
+    window_design,
+    window_design_effect,
+)
 from .parameters import (
     FOREIGN_BACKGROUND_PRIOR,
     READ_STATE_BATCH_BYTES,
@@ -110,13 +118,13 @@ def split_minor(read_classes: int) -> int:
     return (int(read_classes) - 3) // 2
 
 
-def design_weights(informative, bin_starts, correlation, window_index):
+def design_weights(informative, bin_starts, correlation, window_index, *, bin_stops=None):
     """float64[n, B]: 1 / (1 + (n_w - 1) r) per sample and bin, n_w the informative sites of the bin's reference window
     (grouped by ``window_index`` int64[B]; emissions.SharedEmissions)."""
     starts = np.asarray(bin_starts, dtype=np.int64)
     if len(starts) == 0:
         return np.ones((informative.shape[0], 0), dtype=np.float64)
-    counts = np.add.reduceat(informative.astype(np.int64), starts, axis=1)
+    counts = _bin_informative_counts(informative, starts, bin_stops)
     return 1.0 / window_design_effect(counts, window_index, correlation)
 
 
@@ -466,33 +474,55 @@ class ReadEmissionBuilder:
         )
         sites = np.asarray(sites, dtype=np.int64)
         contig = contig_columns(sites, columns)
-        start, stop, _ = samples.indices(self.counts.shape[0])
-        rows = np.arange(start, stop)
+        start, stop, step = samples.indices(self.counts.shape[0])
+        rows = np.arange(start, stop, step, dtype=np.int64)
         carry_bp = self._sample_carry_bp(rows)
         pos = self.positions[contig]
-        de_cur = read_design_effect(pos, informative, bin_starts, bin_stops, w_idx, site_correlation, carry_bp)
+        n_rows = len(rows)
+        n_bins = len(bin_starts)
+        # P8-04: compute WindowDesign (including _window_read_de_symmetric) once per batch across all strengths.
+        need_conf = (
+            not path_only
+            and self.confidence_correlation is not None
+            and float(self.confidence_correlation) != float(site_correlation)
+        )
+        need_label = (
+            not path_only
+            and self.label_correlation is not None
+            and float(self.label_correlation) != float(site_correlation)
+            and (self.confidence_correlation is None or float(self.label_correlation) != float(self.confidence_correlation))
+        )
+        need_design = n_rows > 0 and n_bins > 0 and (
+            float(site_correlation) != 0.0
+            or (need_conf and float(self.confidence_correlation) != 0.0)
+            or (need_label and float(self.label_correlation) != 0.0)
+        )
+        design = window_design(pos, informative, bin_starts, bin_stops, w_idx, carry_bp) if need_design else None
+        de_cur = (
+            np.ones((n_rows, n_bins), dtype=np.float64)
+            if (design is None or float(site_correlation) == 0.0)
+            else design.divisor(float(site_correlation))
+        )
         raw_arr = np.asarray(raw_untemp)
         raw = raw_arr / de_cur[:, None, :] if raw_arr.size else raw_untemp
 
         # Label-continuity decisions only decode the path strength. Avoid the additional
         # matrix sweep for a confidence or label-error posterior that will never be read.
         conf_weight = conf_ratio = None
-        if not path_only and self.confidence_correlation is not None and (
-            float(self.confidence_correlation) != float(site_correlation)
-        ):
-            de_conf = read_design_effect(
-                pos, informative, bin_starts, bin_stops, w_idx, self.confidence_correlation, carry_bp,
+        if need_conf:
+            de_conf = (
+                np.ones((n_rows, n_bins), dtype=np.float64)
+                if (design is None or float(self.confidence_correlation) == 0.0)
+                else design.divisor(float(self.confidence_correlation))
             )
             conf_weight = np.ascontiguousarray(1.0 / de_conf, dtype=np.float64)
             conf_ratio = np.ascontiguousarray(de_cur / de_conf, dtype=np.float64)
         label_weight = label_ratio = None
-        if not path_only and self.label_correlation is not None and (
-            float(self.label_correlation) != float(site_correlation)
-        ) and (
-            self.confidence_correlation is None or float(self.label_correlation) != float(self.confidence_correlation)
-        ):
-            de_label = read_design_effect(
-                pos, informative, bin_starts, bin_stops, w_idx, self.label_correlation, carry_bp,
+        if need_label:
+            de_label = (
+                np.ones((n_rows, n_bins), dtype=np.float64)
+                if (design is None or float(self.label_correlation) == 0.0)
+                else design.divisor(float(self.label_correlation))
             )
             label_weight = np.ascontiguousarray(1.0 / de_label, dtype=np.float64)
             label_ratio = np.ascontiguousarray(de_cur / de_label, dtype=np.float64)
@@ -630,8 +660,8 @@ class ReadEmissionBuilder:
         )
         sites = np.asarray(sites, dtype=np.int64)
         contig = contig_columns(sites, columns)
-        start, stop, _ = samples.indices(self.counts.shape[0])
-        rows = np.arange(start, stop, dtype=np.int64)
+        start, stop, step = samples.indices(self.counts.shape[0])
+        rows = np.arange(start, stop, step, dtype=np.int64)
         if len(sites) == 0 or n_bins == 0:
             raw_untemp, flags, informative = self.base(
                 likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts, bin_stops,
@@ -648,6 +678,7 @@ class ReadEmissionBuilder:
         meta_key = (
             start,
             stop,
+            step,
             float(robustness_epsilon) + 0.0,
             float(site_correlation) + 0.0,
             float(config.emission_log_floor) + 0.0,
@@ -883,8 +914,8 @@ class ReadEmissionBuilder:
         Nothing is cached: the values are the ones site_parts returns."""
         sites = np.asarray(sites, dtype=np.int64)
         contig = contig_columns(sites, columns)
-        start, stop, _ = samples.indices(self.counts.shape[0])
-        rows = np.arange(start, stop)
+        start, stop, step = samples.indices(self.counts.shape[0])
+        rows = np.arange(start, stop, step, dtype=np.int64)
         n_classes = 2 * self.minor + 3
         deep = np.zeros(len(rows), dtype=bool)
 
@@ -917,9 +948,8 @@ class ReadEmissionBuilder:
     def without_sharing(self, samples) -> np.ndarray:
         """bool[n]: the samples of the batch ``samples`` whose library has no read sharing (survival zero at every
         gap, ReadSurvival.carry_bp None): their chain is memoryless, each operator row the next site's class law."""
-        start, stop, _ = samples.indices(self.counts.shape[0])
         memoryless = np.array([law.carry_bp is None for law in self.survivals], dtype=bool)
-        return memoryless[np.asarray(self.library[start:stop], dtype=np.int64)]
+        return memoryless[np.asarray(self.library[samples], dtype=np.int64)]
 
     def foreign_depth(self, rows) -> np.ndarray:
         """float64[n]: the Poisson mean foreign depth m = 2 share covering of the samples ``rows`` (an index array or a
@@ -984,8 +1014,11 @@ class ReadEmissionBuilder:
         if not self.foreign_read_share or composed.shape[2] == 1 or not len(composed):
             return deep, composed, laws
         contig = contig_columns(np.asarray(sites, dtype=np.int64), columns)
-        start, stop, _ = samples.indices(self.counts.shape[0])
-        rows = np.arange(start, stop)
+        if isinstance(samples, slice):
+            start, stop, step = samples.indices(self.counts.shape[0])
+            rows = np.arange(start, stop, step, dtype=np.int64)
+        else:
+            rows = np.asarray(samples, dtype=np.int64)
         depth = self.foreign_depth(rows)
         depth[deep] = 0.0
         survival, _ = self._foreign_survival(rows, contig)

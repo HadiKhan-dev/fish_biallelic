@@ -56,6 +56,9 @@ def prefix_scores(
     starts = np.zeros(blocks + 1, np.bool_)
     for b in range(blocks):
         starts[b + 1] = starts[b] or block_bins[b] > 0
+    if not starts[blocks]:
+        result[:, :] = -np.inf
+        return result
     largest = 0
     for block in range(blocks):
         largest = max(largest, block_haps[block])
@@ -445,16 +448,27 @@ def conditional_fields(emission, painted, local_paths, panel_size, local_k):
     return unary, pair + pair.T
 
 
-@kernel(overloads=overloads_for(__name__, "fixed_paint_delta"), cache=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "fixed_paint_delta"), cache=True, parallel=True, nogil=True)
 def fixed_paint_delta(emission, painted, old_local, new_local, panel_size):
     """Change of the painted emissions when the panel's local rows change old -> new."""
-    result = 0.0
-    for sample in range(len(painted)):
-        for site in range(painted.shape[1]):
+    n_samples = len(painted)
+    n_sites = painted.shape[1]
+    if n_samples == 0 or n_sites == 0:
+        return 0.0
+    per_sample = np.empty(n_samples, np.float64)
+    for sample in prange(n_samples):
+        acc = 0.0
+        for site in range(n_sites):
             state = painted[sample, site]
             a, b = state // panel_size, state % panel_size
-            result += np.float64(emission[sample, pair_index(new_local[a], new_local[b]), site])
-            result -= np.float64(emission[sample, pair_index(old_local[a], old_local[b]), site])
+            p_old = pair_index(old_local[a], old_local[b])
+            p_new = pair_index(new_local[a], new_local[b])
+            if p_new != p_old:
+                acc += np.float64(emission[sample, p_new, site]) - np.float64(emission[sample, p_old, site])
+        per_sample[sample] = acc
+    result = 0.0
+    for sample in range(n_samples):
+        result += per_sample[sample]
     return result
 
 

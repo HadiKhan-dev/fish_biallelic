@@ -364,7 +364,9 @@ def read_inputs(
     hap1 = np.ascontiguousarray(hap1, dtype=np.int8)
     positions = np.ascontiguousarray(positions, dtype=np.int64)
     samples, sites = hap0.shape
-    if model.read_length_bp and (positions.shape != (sites,) or np.any(np.diff(positions) < 0)):
+    if (model.read_length_bp or model.long_read_mean_bp) and (
+        positions.shape != (sites,) or np.any(np.diff(positions) < 0)
+    ):
         raise SettingsError("fragment sampling needs sorted positions aligned with the haplotypes")
     factor = np.ascontiguousarray(_sample_factors(samples, model, rng), dtype=np.float64)
     site_factor = (
@@ -429,6 +431,10 @@ def contamination_levels(sample_ids, model, seed, extra_donors=()) -> tuple[NDAr
         unknown += [d for d in model.contamination_donors if d not in donor_row]
         if unknown:
             raise SettingsError(f"contamination names samples that are not sequenced: {', '.join(unknown[:5])}")
+        if not model.contamination_donors and n_others < 1:
+            raise SettingsError(
+                "contamination_samples without contamination_donors requires at least two sequenced samples"
+            )
         for k, sample in enumerate(model.contamination_samples):
             shares[row[sample]] = model.contamination_shares[k]
             if model.contamination_donors:
@@ -937,6 +943,8 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
         out = np.zeros((stop - first, sites, 2), dtype=np.int64)
     elif out.shape != (stop - first, sites, 2):
         raise ValueError("read counts destination has the wrong shape")
+    if sites == 0:
+        return out
     n_sequenced = len(inputs.hap0)
     grid = inputs.window_grid if inputs.window_grid is not None else _read_grid(inputs.positions, model)
     # Hoist position-only window decompositions and bias bounds once across all samples in this block.
@@ -1639,6 +1647,8 @@ def _site_sample(hap0, hap1, positions, depth, model, factor, site_factor, rng, 
     contaminated library's own reads are split from its donor reads before the structure, and the donor reads are
     added after it: _split_site_contamination)."""
     sites = len(hap0)
+    if sites == 0:
+        return np.zeros((0, 2), dtype=np.int64)
     width = int(sites * model.dropout_fraction)
     lam = np.full(sites, depth * factor / (1 - width / sites))
     if site_factor is not None:
@@ -2142,6 +2152,8 @@ def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, r
     when given, the sample's own hits at a homologue's absent cells (a carried deletion) are removed here; donor hits
     are likewise filtered against cohort_present / lib_present when given."""
     sites = len(hap0)
+    if sites == 0:
+        return np.zeros((0, 2), dtype=np.int64)
     r = int(model.read_length_bp)
     mean, sd = float(model.fragment_mean_bp), float(model.fragment_sd_bp)
     f_min, f_max, covered_per_fragment = _paired_covered_bases(r, mean, sd)
@@ -2612,6 +2624,8 @@ def _long_read_sample(hap0, hap1, positions, depth, model, factor, site_factor, 
     present: bool [2, L] (structure) or None; a homologue's hits at its absent cells are removed. cohort: (hap0 [N, L],
     hap1 [N, L], this sample's row) for foreign reads. batch_key: (seed, sample index) of the batch streams."""
     sites = len(hap0)
+    if sites == 0:
+        return np.zeros((0, 2), dtype=np.int64)
     mu, sigma, f_min, f_max, covered_per_read = _long_read_lengths(model)
     mean_err = _mean_error(model) if model.reference_pull else 0.0
     width = int(sites * model.dropout_fraction)

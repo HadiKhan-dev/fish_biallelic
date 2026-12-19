@@ -118,7 +118,8 @@ def run(
     if receipt is not None:
         return receipt
     capability = assembly_records.expected(store, reader.manifest, contig=contig, round_name=context)
-    previous = "l2" if context is None else "initial" if context == "l1" else "l1"
+    ctx_levels = getattr(resolved.parameters.local_selection, "context_levels", None)
+    previous = assembly_records.previous_selection_round(context, ctx_levels)
     request = selection_records.result_reader(
         store, reader.manifest, product="selected", contig=contig, stage="local_selection_" + previous
     )
@@ -241,12 +242,14 @@ def run(
                 redraw_rate=float(resolved.parameters.local_selection.model.redraw_rate_per_morgan),
                 search_alleles_reversed=evidence.search_alleles_reversed,
             )
-        ctx_levels = getattr(resolved.parameters.local_selection, "context_levels", (1, 2))
+        from ...science.selection.run import round_names
+
+        rounds = round_names(ctx_levels)
         context_level_count = (
             None
             if context is None
-            else int(ctx_levels[int(context[1:]) - 1])
-            if 0 <= int(context[1:]) - 1 < len(ctx_levels)
+            else int(ctx_levels[rounds.index(context) - 1])
+            if ctx_levels is not None and context in rounds[1:]
             else int(context[1:])
         )
         session = AssemblySession(

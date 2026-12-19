@@ -221,8 +221,16 @@ def iter_posterior_carriers(
     from ...contracts.likelihoods import gather_likelihoods
     from ...contracts.observations import gather_observed
     from ...contracts.painting import state_alt_probabilities
+    from ..painting.parameters import INFORMATIVE_SPREAD
     from . import weights as _weights
-    from .weights import _carrier_bin_masses, _divisors, _frozen, _held_out_kernel, painting_mixed
+    from .weights import (
+        _bin_informative_counts,
+        _carrier_bin_masses,
+        _divisors,
+        _frozen,
+        _held_out_kernel,
+        painting_mixed,
+    )
 
     budget = max(1, int(_MISS_CARRIER_CHUNK_BYTES if chunk_bytes is None else chunk_bytes))
     founder = evidence.founder_view()
@@ -366,13 +374,21 @@ def iter_posterior_carriers(
             raise ValueError(f"window_index must have shape ({n_bins},); got {w_idx.shape}")
         if n_bins > 1 and bool(np.any(w_idx[1:] < w_idx[:-1])):
             raise ValueError("window_index must be non-decreasing")
-        sel_bin = np.repeat(np.arange(n_bins, dtype=np.int64), stops - starts)
         contiguous_bins = (
             int(starts[0]) == 0
             and int(stops[-1]) == n_sel
             and bool(np.all(stops >= starts))
             and (n_bins == 1 or bool(np.array_equal(starts[1:], stops[:-1])))
         )
+        if contiguous_bins:
+            sel_bin = np.repeat(np.arange(n_bins, dtype=np.int64), stops - starts)
+        else:
+            sel_bin = np.full(n_sel, -1, dtype=np.int64)
+            for b in range(n_bins):
+                lo = max(0, int(starts[b]))
+                hi = min(n_sel, int(stops[b]))
+                if hi > lo:
+                    sel_bin[lo:hi] = b
         named_alleles = np.asarray(states.named_alleles)
         bg_freq = np.asarray(states.background_frequency, dtype=np.float64)
         corr = float(component.transitions.site_correlation)
@@ -412,14 +428,19 @@ def iter_posterior_carriers(
                 bg_sub = _frozen(bg_freq[s0:s1], np.float64)
                 loc_sb_f = _frozen(loc_sb, np.int64)
                 pos_bin = np.searchsorted(edges, positions[s0:s1], side="right") - 1
-                same_bins = bool(np.array_equal(pos_bin, sel_used[loc_sb]))
+                valid_loc = loc_sb >= 0
+                if len(sel_used) == 0 or not bool(np.any(valid_loc)):
+                    return f_ch, s_ch, w_ch
+                mapped_sb = np.where(valid_loc, sel_used[np.maximum(loc_sb, 0)], -1)
+                same_bins = bool(np.all(valid_loc)) and bool(np.array_equal(pos_bin, mapped_sb))
                 inside = np.empty(0, dtype=np.int64)
                 pos_used = inside
                 pos_loc = inside
                 if not same_bins:
-                    inside = np.flatnonzero((pos_bin >= 0) & (pos_bin < n_bins))
-                    if len(inside):
-                        pos_used, pos_loc = _compact_sorted_bins(pos_bin[inside])
+                    inside = np.flatnonzero(valid_loc & (pos_bin >= 0) & (pos_bin < n_bins))
+                    if not len(inside):
+                        return f_ch, s_ch, w_ch
+                    pos_used, pos_loc = _compact_sorted_bins(pos_bin[inside])
                 for r0 in range(0, n_samples, sample_block):
                     r1 = min(n_samples, r0 + sample_block)
                     r_slice = slice(r0, r1)
@@ -479,21 +500,38 @@ def iter_posterior_carriers(
                     s1 = min(n_sel, s0 + chunk_sites)
                     cols_sub = columns[s0:s1]
                     local_sel = np.arange(s1 - s0, dtype=np.int64)
-                    local_starts = np.clip(starts - s0, 0, s1 - s0)
+                    lo_b = np.clip(starts, s0, s1) - s0
+                    hi_b = np.maximum(np.clip(stops, s0, s1) - s0, lo_b)
                     for r0 in range(0, n_samples, sample_block):
                         r1 = min(n_samples, r0 + sample_block)
                         r_slice = slice(r0, r1)
                         raw_sel = gather_likelihoods(founder.likelihoods, cols_sub, r_slice)
                         obs_sel = gather_observed(evidence.observed, cols_sub, r_slice)
                         laws = gather_laws(emission_cohort, cols_sub, r_slice)
-                        _, counts = painting_mixed(raw_sel, local_sel, laws, obs_sel, eps, mis, local_starts)
-                        counts_all[r0:r1] += counts
-                        del raw_sel, obs_sel, laws, counts
+                        mixed, _ = painting_mixed(raw_sel, local_sel, laws, obs_sel, eps, mis, one_bin)
+                        spread = mixed.max(axis=2) - mixed.min(axis=2)
+                        inf_sub = np.asarray(obs_sel, dtype=bool) & (spread > INFORMATIVE_SPREAD)
+                        counts_all[r0:r1] += _bin_informative_counts(inf_sub, lo_b, hi_b)
+                        del raw_sel, obs_sel, laws, mixed, spread, inf_sub
                 div_all = _divisors(counts_all, corr, w_idx)
                 del counts_all
                 for s0 in range(0, n_sel, chunk_sites):
                     s1 = min(n_sel, s0 + chunk_sites)
-                    sel_used, loc_sb = _compact_sorted_bins(sel_bin[s0:s1])
+                    sb_sub = sel_bin[s0:s1]
+                    valid_sb = sb_sub >= 0
+                    if not bool(np.any(valid_sb)):
+                        width = s1 - s0
+                        yield (
+                            s0,
+                            s1,
+                            np.full((n_samples, width), -1, dtype=np.int64),
+                            np.full((n_samples, width), -1, dtype=np.int64),
+                            np.zeros((n_samples, width), dtype=np.float64),
+                        )
+                        continue
+                    sel_used, valid_loc = _compact_sorted_bins(sb_sub[valid_sb])
+                    loc_sb = np.full(s1 - s0, -1, dtype=np.int64)
+                    loc_sb[valid_sb] = valid_loc
                     f_ch, s_ch, w_ch = _emit_slice(s0, s1, sel_used, loc_sb, one_bin, None, div_all)
                     yield s0, s1, f_ch, s_ch, w_ch
                 return

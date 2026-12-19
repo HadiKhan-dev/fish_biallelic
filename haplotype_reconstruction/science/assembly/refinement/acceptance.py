@@ -3180,7 +3180,7 @@ def _pass_chunk_run_kernel(
             local[p // JUNCTION_BATCH] = f
             local_cnt[p // JUNCTION_BATCH] = fcnt
         accepted_here = False
-        if p >= 1:
+        if p >= 1 and len(pa) > 0:
             first_look = True
             n_exchanged = 0
             while True:

@@ -1672,7 +1672,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 |---|---|---|---|---|---|
 | `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
 | `children` | `np.ndarray` | state | 1 | True | `required` |
-| `parents` | `np.ndarray` | state | 1 | True | `required` |
+| `_parents` | `np.ndarray &#124; None` | state | 1 | True | `None` |
 | `_unrestricted` | `bool` | state | 1 | False | `False` |
 
 ## pedigree.EligibilityRecord

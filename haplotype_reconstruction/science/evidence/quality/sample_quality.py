@@ -288,6 +288,27 @@ def _sum_blocks(sample, threads):
             np.ascontiguousarray(first[owner], dtype=np.int64), np.ascontiguousarray(end[owner], dtype=np.int64))
 
 
+_HIST_KEY_DTYPE = np.dtype(
+    [("sample", np.int64), ("region", np.int64), ("orientation", np.int64), ("d", np.int64), ("k", np.int64)]
+)
+_BIN_KEY_DTYPE = np.dtype([("o", np.int64), ("d", np.int64), ("k", np.int64)])
+_MAX_SAMPLE_REGION = (np.iinfo(np.int64).max // (2 * _CODE * _CODE))
+
+
+def _decode_packed_hist(code: np.ndarray, regions: int) -> np.ndarray:
+    """Decode packed int64 histogram codes into structured keys without loss."""
+    out = np.empty(len(code), dtype=_HIST_KEY_DTYPE)
+    out["k"] = code % _CODE
+    rest = code // _CODE
+    out["d"] = rest % _CODE
+    rest //= _CODE
+    out["orientation"] = rest % 2
+    rest //= 2
+    out["sample"] = rest // regions
+    out["region"] = rest % regions
+    return out
+
+
 class _Collector:
     """One pass over position-ordered tiles: per-library weighted histograms of eligible cells (sample, region,
     orientation, depth, minor reads) and the near-private carrier cells of the segment report. Eligible cells within
@@ -328,6 +349,7 @@ class _Collector:
         self.eligible = np.zeros(n_samples, np.int64)
         self.minor_cells = np.zeros(n_samples, np.int64)
         self.codes, self.weights, self.entries, self.pending_entries = [], [], 0, 0
+        self._structured = int(n_samples) * int(self.regions) > _MAX_SAMPLE_REGION
         self.open = []  # position-ordered chunks of (sample, position, orientation, depth, k) not yet weighed
         self.open_cells = 0
         self._ready_chunk = self._ready_pos = self._ready_cells = 0
@@ -373,7 +395,22 @@ class _Collector:
                 weight = 1.0 / (1.0 + shared[len(neighbours[0]):])
         else:
             weight = np.ones(len(sample))
-        code = (((sample * self.regions + region) * 2 + orientation) * _CODE + d) * _CODE + k
+        if int(d.min()) < 0 or int(k.min()) < 0:
+            raise ValueError("eligible cell depths and minor counts must be non-negative")
+        exceeds = self._structured or int(d.max()) >= _CODE or int(k.max()) >= _CODE
+        if exceeds:
+            if not self._structured:
+                self._structured = True
+                if self.codes:
+                    self.codes = [_decode_packed_hist(c, self.regions) for c in self.codes]
+            code = np.empty(len(sample), dtype=_HIST_KEY_DTYPE)
+            code["sample"] = sample
+            code["region"] = region
+            code["orientation"] = orientation
+            code["d"] = d
+            code["k"] = k
+        else:
+            code = (((sample * self.regions + region) * 2 + orientation) * _CODE + d) * _CODE + k
         unique, where = np.unique(code, return_inverse=True)
         self.codes.append(unique)
         self.weights.append(np.bincount(where, weights=weight))
@@ -541,16 +578,31 @@ class _Collector:
         if self.open:
             self._weigh(*(np.concatenate(columns) for columns in zip(*self.open, strict=True)), self.context)
         self._reduce()
-        code = self.codes[0] if self.codes else np.zeros(0, np.int64)
         weight = self.weights[0] if self.weights else np.zeros(0)
-        k = code % _CODE
-        rest = code // _CODE
-        d = rest % _CODE
-        rest //= _CODE
-        orientation = rest % 2
-        rest //= 2
-        # sorted by (sample, region, orientation, depth, minor reads)
-        histogram = (rest // self.regions, rest % self.regions, orientation, d, k, weight)
+        if self._structured:
+            if self.codes:
+                code = self.codes[0]
+                histogram = (
+                    code["sample"].copy(),
+                    code["region"].copy(),
+                    code["orientation"].copy(),
+                    code["d"].copy(),
+                    code["k"].copy(),
+                    weight,
+                )
+            else:
+                empty = np.zeros(0, np.int64)
+                histogram = (empty, empty, empty, empty, empty, weight)
+        else:
+            code = self.codes[0] if self.codes else np.zeros(0, np.int64)
+            k = code % _CODE
+            rest = code // _CODE
+            d = rest % _CODE
+            rest //= _CODE
+            orientation = rest % 2
+            rest //= 2
+            # sorted by (sample, region, orientation, depth, minor reads)
+            histogram = (rest // self.regions, rest % self.regions, orientation, d, k, weight)
         dtypes = (float, float, float, np.int64, np.int64, np.int64, np.int64, np.int64)
         cells = tuple(
             np.concatenate(column) if column else np.empty(0, dtype)
@@ -1306,10 +1358,20 @@ def _fit(groups, regions, errors, balances, fractions, config, minimum, ceiling,
     bins, labels, counts, offsets, pair_offsets, pbs, pws = [], [], [], [0], [0], [], []
     region_start = np.zeros((n_lib, regions + 1), np.int64)
     for lib, (region, o, d, k, w) in enumerate(groups):
-        code = (o * _CODE + d) * _CODE + k
-        unique, inverse = np.unique(code, return_inverse=True)
+        if len(d) and (int(np.min(d)) < 0 or int(np.min(k)) < 0):
+            raise ValueError("histogram depths and minor counts must be non-negative")
+        if len(d) and (int(np.max(d)) >= _CODE or int(np.max(k)) >= _CODE):
+            keys = np.empty(len(d), dtype=_BIN_KEY_DTYPE)
+            keys["o"] = o
+            keys["d"] = d
+            keys["k"] = k
+            unique, inverse = np.unique(keys, return_inverse=True)
+            bo, bd, bk = unique["o"].copy(), unique["d"].copy(), unique["k"].copy()
+        else:
+            code = (o * _CODE + d) * _CODE + k
+            unique, inverse = np.unique(code, return_inverse=True)
+            bo, bd, bk = unique // _CODE // _CODE, unique // _CODE % _CODE, unique % _CODE
         merged = np.bincount(inverse, weights=w, minlength=len(unique)) if len(w) else np.zeros(0)
-        bo, bd, bk = unique // _CODE // _CODE, unique // _CODE % _CODE, unique % _CODE
         cls, count = _classes(bd, _depth_cuts(bd, merged, config.heterozygote_depth_classes))
         bins.append((bo, bd, bk, merged))
         labels.append(cls)
@@ -1334,28 +1396,29 @@ def _fit(groups, regions, errors, balances, fractions, config, minimum, ceiling,
     pair_bin = np.concatenate(pbs) if pbs else np.zeros(0, np.int64)
     pair_weight = np.concatenate(pws) if pws else np.zeros(0)
     region_shares = np.empty((n_lib, regions))
-    _profiles(
-        offsets,
-        orientation,
-        depth,
-        minor,
-        cls,
-        classes,
-        region_start,
-        pair_offsets,
-        pair_bin,
-        pair_weight,
-        errors,
-        balances,
-        fractions,
-        null,
-        alternative,
-        share,
-        mix,
-        artefact,
-        peak,
-        region_shares,
-    )
+    with bounded_team(max(1, n_lib)):
+        _profiles(
+            offsets,
+            orientation,
+            depth,
+            minor,
+            cls,
+            classes,
+            region_start,
+            pair_offsets,
+            pair_bin,
+            pair_weight,
+            errors,
+            balances,
+            fractions,
+            null,
+            alternative,
+            share,
+            mix,
+            artefact,
+            peak,
+            region_shares,
+        )
     with bounded_team(n_lib):
         limits, capped = _detection_limits(
             offsets, orientation, depth, cls, region_start, pair_offsets, pair_bin, pair_weight,

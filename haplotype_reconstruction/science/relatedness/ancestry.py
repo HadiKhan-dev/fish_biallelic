@@ -119,7 +119,12 @@ def read_depth(terms) -> float:
     """The cohort's estimated reads per family site and sample: the median over samples of -ln(1 - observed
     share of family sites) (a Poisson depth from the share of sites with at least one read; capped where every
     site is observed)."""
-    observed = np.zeros(terms[0].observed.shape[0])
+    if not terms:
+        return float("nan")
+    n_samples = terms[0].observed.shape[0]
+    if n_samples == 0:
+        return float("nan")
+    observed = np.zeros(n_samples)
     sites = 0
     for t in terms:
         observed += np.asarray(t.observed, dtype=np.float64).sum(axis=1)

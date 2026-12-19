@@ -1135,8 +1135,9 @@ def test_b225_publish_contig_does_not_redecode_after_write(tmp_path, monkeypatch
         cfile, ev_coded, painting, refit, edges, gmap, params, identities, expected,
         storage="resident", root=tmp_path / "scratch",
     )
-    # Called only once for initial resume probe (returning None); NOT called after records.write().
-    assert load_calls == 1
+    # With claim_or_load (BH08-02), fresh write checks header directly (0 records.load() calls)
+    # and never re-decodes after records.write().
+    assert load_calls == 0
     assert cfile.has(phase_records.KEY)
     assert cfile.has("complete/" + phase_records.KEY)
 
@@ -1145,7 +1146,7 @@ def test_b225_publish_contig_does_not_redecode_after_write(tmp_path, monkeypatch
         cfile, ev_coded, painting, refit, edges, gmap, params, identities, expected,
         storage="resident", root=tmp_path / "scratch",
     )
-    assert load_calls == 2
+    assert load_calls == 1
     assert_array_equal(resumed.calls, product.calls)
 
     # Post-write ("schema",) check validates PhasedSamplesAdapter.schema via require_schema.

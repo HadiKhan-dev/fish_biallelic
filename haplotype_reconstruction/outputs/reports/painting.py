@@ -393,8 +393,8 @@ def founder_support_tables(painting, sites, observed, searches, *, window_sites=
 
         starts = np.arange(0, n_sites, window_sites)
         stops = np.minimum(n_sites, starts + window_sites)
-        first_pos = int(positions[0])
-        last_pos = int(positions[-1])
+        first_pos = int(positions[0]) if len(positions) else None
+        last_pos = int(positions[-1]) if len(positions) else None
         w_first = positions[starts].tolist() if len(starts) else []
         w_last = positions[stops - 1].tolist() if len(starts) else []
         w_len = (stops - starts).tolist() if len(starts) else []
@@ -479,10 +479,15 @@ def founder_count_table(painting, searches, feedback) -> list[dict]:
     rows = []
     for component_index, component in enumerate(painting.components):
         panel = component.panel
-        first, last = int(panel.positions[0]), int(panel.positions[-1])
+        positions = panel.positions
+        if len(positions):
+            first, last = int(positions[0]), int(positions[-1])
+            join = join_index.query(first, last)
+            fed = fed_index.query(first, last)
+        else:
+            first = last = None
+            join = fed = (None, None, None)
         call = panel.count_call
-        join = join_index.query(first, last)
-        fed = fed_index.query(first, last)
         decisions = None if call is None else call.decisions
         undecided = [join[1], fed[1]]
         rows.append(
@@ -739,7 +744,7 @@ def painting_model_rows(painting) -> list[tuple]:
     rows = []
     continuity = getattr(painting, "label_continuity", ())
     for index, component in enumerate(painting.components):
-        if component.bins.n_bins == 0:
+        if component.bins.n_bins == 0 or len(component.states.positions) == 0:
             continue
         transitions = component.transitions
         capable = int(sum(1 for value in component.states.anchored if value))

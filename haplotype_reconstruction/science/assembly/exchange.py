@@ -107,18 +107,156 @@ from .site_viterbi import (
 
 
 def _mirror_row_order(haps: np.ndarray) -> np.ndarray:
-    """int64[K] permutation ordering founder rows by mirror-invariant ``(min(fwd, rev), max(fwd, rev))`` bytes.
+    """int64[K] permutation ordering founder rows canonically under mirror reversal, global 0/1 allele swap,
+    founder permutation, and negative-code relabeling.
 
-    Exact mirror-image pairs (``h1 == h0[::-1]``) intentionally share the same key because reversing the chromosome
-    is indistinguishable from swapping the two rows.
+    Forms each row's Klein 4-group orbit under ``0 <-> 1`` complementation (collapsing negatives to ``-1`` paired
+    with per-site negative-class multiplicities and 1-WL shared-negative partner profiles when coded negatives
+    ``< -1`` are present) and chromosome reversal. Equal-orbit row ties are broken by the lexicographically
+    smallest global orientation (including shared-negative co-membership adjacency across placed rows).
     """
-    arr = np.asarray(haps, dtype="<i2")
-    keys = []
-    for k in range(arr.shape[0]):
-        fwd = arr[k].tobytes()
-        rev = arr[k, ::-1].tobytes()
-        keys.append((fwd, rev) if fwd <= rev else (rev, fwd))
-    return np.asarray(sorted(range(arr.shape[0]), key=keys.__getitem__), dtype=np.int64)
+    arr = np.asarray(haps, dtype=np.int16)
+    n_rows = arr.shape[0]
+    if n_rows <= 1:
+        return np.arange(n_rows, dtype=np.int64)
+    n_sites = arr.shape[1]
+    has_coded_neg = bool(np.any(arr < -1))
+    norm = np.where(arr < 0, -1, arr).astype(np.int8)
+    flipped = np.where(norm >= 0, np.int8(1) - norm, np.int8(-1)).astype(np.int8)
+    shared_sites: list[int] = []
+    site_classes: list[dict[int, list[int]]] = []
+    if has_coded_neg:
+        cls_size = np.zeros(arr.shape, dtype=np.int16)
+        for r in range(n_rows):
+            neg = arr[r] < 0
+            if np.any(neg):
+                cls_size[r, neg] = np.count_nonzero(arr[:, neg] == arr[r : r + 1, neg], axis=0).astype(np.int16)
+        shared_cols = np.flatnonzero(np.any(cls_size > 1, axis=0))
+        for j_raw in shared_cols:
+            j = int(j_raw)
+            groups: dict[int, list[int]] = {}
+            for r in range(n_rows):
+                v = int(arr[r, j])
+                if v < 0 and int(cls_size[r, j]) > 1:
+                    groups.setdefault(v, []).append(r)
+            if groups:
+                shared_sites.append(j)
+                site_classes.append(groups)
+        base_frames = []
+        for r in range(n_rows):
+            nf = norm[r].tobytes()
+            nr = norm[r, ::-1].tobytes()
+            ff = flipped[r].tobytes()
+            fr = flipped[r, ::-1].tobytes()
+            sf = cls_size[r].astype("<i2", copy=False).tobytes()
+            sr = cls_size[r, ::-1].astype("<i2", copy=False).tobytes()
+            base_frames.append(((nf, sf), (nr, sr), (ff, sf), (fr, sr)))
+        if shared_sites:
+            # 1-WL color refinement per Klein orientation distinguishes non-isomorphic rows with equal (norm, cls_size)
+            # that share coded negatives with differently typed partner rows, independent of raw negative codes.
+            frames_by_ori: list[list[object]] = [[] for _ in range(4)]
+            for ori in range(4):
+                is_rev = ori in (1, 3)
+                base_ori = [base_frames[r][ori] for r in range(n_rows)]
+                uniq = sorted(set(base_ori))
+                rank_map = {k: i for i, k in enumerate(uniq)}
+                colors = [rank_map[v] for v in base_ori]
+                ordered_site_idx = (
+                    list(range(len(shared_sites) - 1, -1, -1)) if is_rev else list(range(len(shared_sites)))
+                )
+                profiles: list[tuple[tuple[int, tuple[int, ...]], ...]] = [() for _ in range(n_rows)]
+                for _ in range(n_rows):
+                    next_profiles: list[tuple[tuple[int, tuple[int, ...]], ...]] = []
+                    for r in range(n_rows):
+                        row_prof: list[tuple[int, tuple[int, ...]]] = []
+                        for s_idx in ordered_site_idx:
+                            j = shared_sites[s_idx]
+                            v = int(arr[r, j])
+                            if v < 0 and v in site_classes[s_idx]:
+                                pos_j = (n_sites - 1 - j) if is_rev else j
+                                members = site_classes[s_idx][v]
+                                row_prof.append((pos_j, tuple(sorted(colors[p] for p in members))))
+                        next_profiles.append(tuple(row_prof))
+                    combined = [(colors[r], next_profiles[r]) for r in range(n_rows)]
+                    c_uniq = sorted(set(combined))
+                    c_map = {k: i for i, k in enumerate(c_uniq)}
+                    next_colors = [c_map[v] for v in combined]
+                    profiles = next_profiles
+                    if len(c_uniq) == len(uniq):
+                        break
+                    uniq = c_uniq
+                    colors = next_colors
+                frames_by_ori[ori] = [(base_ori[r], profiles[r]) for r in range(n_rows)]
+            frames = [tuple(frames_by_ori[ori][r] for ori in range(4)) for r in range(n_rows)]
+        else:
+            frames = base_frames
+    else:
+        frames = []
+        for r in range(n_rows):
+            nf = norm[r].tobytes()
+            nr = norm[r, ::-1].tobytes()
+            ff = flipped[r].tobytes()
+            fr = flipped[r, ::-1].tobytes()
+            frames.append((nf, nr, ff, fr))
+    keys = [tuple(sorted(variants)) for variants in frames]
+    ranked = sorted(range(n_rows), key=keys.__getitem__)
+    if not any(keys[i] == keys[j] for i, j in zip(ranked, ranked[1:], strict=False)):
+        return np.asarray(ranked, dtype=np.int64)
+    best = None
+    best_order = ranked
+    for orientation in range(4):
+        content = [row[orientation] for row in frames]
+        if shared_sites:
+            is_rev = orientation in (1, 3)
+            ordered_site_idx = (
+                list(range(len(shared_sites) - 1, -1, -1)) if is_rev else list(range(len(shared_sites)))
+            )
+            remaining = list(ranked)
+            order: list[int] = []
+            while remaining:
+                def _pick_key(i: int):
+                    co = []
+                    for p_slot, p_row in enumerate(order):
+                        hits = []
+                        for s_idx in ordered_site_idx:
+                            j = shared_sites[s_idx]
+                            vi = int(arr[i, j])
+                            if vi < 0 and vi == int(arr[p_row, j]):
+                                hits.append((n_sites - 1 - j) if is_rev else j)
+                        if hits:
+                            co.append((p_slot, tuple(hits)))
+                    return (keys[i], content[i], tuple(co))
+
+                chosen = min(remaining, key=_pick_key)
+                order.append(chosen)
+                remaining.remove(chosen)
+            adj = []
+            for u in range(n_rows):
+                ru = order[u]
+                for v in range(u + 1, n_rows):
+                    rv = order[v]
+                    hits = []
+                    for s_idx in ordered_site_idx:
+                        j = shared_sites[s_idx]
+                        vu = int(arr[ru, j])
+                        if vu < 0 and vu == int(arr[rv, j]):
+                            hits.append((n_sites - 1 - j) if is_rev else j)
+                    if hits:
+                        adj.append((u, v, tuple(hits)))
+            panel = (tuple(content[i] for i in order), tuple(adj))
+        else:
+            order = sorted(ranked, key=lambda i: (keys[i], content[i]))
+            panel = tuple(content[i] for i in order)
+        if best is None or panel < best:
+            best = panel
+            best_order = order
+    return np.asarray(best_order, dtype=np.int64)
+
+
+def _flip_row(row: np.ndarray) -> np.ndarray:
+    """Complement called 0/1 alleles in a 1-D int8 allele row while leaving negative uncalled entries unchanged."""
+    arr = np.ascontiguousarray(row, dtype=np.int8)
+    return np.where(arr >= 0, np.int8(1) - arr, arr).astype(np.int8)
 
 
 def _row_mirror_digest(row: np.ndarray) -> bytes:
@@ -134,11 +272,21 @@ def _panel_mirror_digest(row_digests: Sequence[bytes]) -> bytes:
     return hashlib.sha256(b"".join(sorted(row_digests))).digest()
 
 
+def _panel_swap_mirror_digest(row_digests_0: Sequence[bytes], row_digests_1: Sequence[bytes]) -> bytes:
+    """Row-order-, mirror-, and global 0/1-swap-invariant SHA-256 digest of a panel/pair."""
+    d0 = _panel_mirror_digest(row_digests_0)
+    d1 = _panel_mirror_digest(row_digests_1)
+    return d0 if d0 <= d1 else d1
+
+
 def _pair_swap_mirror_digest(haps_kept: np.ndarray, a: int, b: int, obj_cut: int) -> bytes:
-    """Mirror- and row-order-invariant digest of the two founder rows produced by swapping (a, b) at ``obj_cut``."""
+    """Mirror-, row-order-, and global 0/1-swap-invariant digest of the two founder rows produced by swapping
+    (a, b) at ``obj_cut``."""
     ra = np.concatenate((haps_kept[a, :obj_cut], haps_kept[b, obj_cut:]))
     rb = np.concatenate((haps_kept[b, :obj_cut], haps_kept[a, obj_cut:]))
-    return _panel_mirror_digest((_row_mirror_digest(ra), _row_mirror_digest(rb)))
+    d0 = (_row_mirror_digest(ra), _row_mirror_digest(rb))
+    d1 = (_row_mirror_digest(_flip_row(ra)), _row_mirror_digest(_flip_row(rb)))
+    return _panel_swap_mirror_digest(d0, d1)
 
 
 @kernel(overloads="f32[1]:ro, f64[1]", cache=True, inline="always")
@@ -2716,17 +2864,21 @@ def exchange_pass(
             if digest_ctx is None:
                 kept_arr = np.asarray(kept, dtype=np.bool_)
                 haps_kept = np.ascontiguousarray(haps_called[:, kept_arr])
-                base_digests = [_row_mirror_digest(haps_kept[k]) for k in range(founders)]
-                digest_ctx = (kept_arr, base_digests)
-            kept_arr, base_digests = digest_ctx
+                base_d0 = [_row_mirror_digest(haps_kept[k]) for k in range(founders)]
+                base_d1 = [_row_mirror_digest(_flip_row(haps_kept[k])) for k in range(founders)]
+                digest_ctx = (kept_arr, base_d0, base_d1)
+            kept_arr, base_d0, base_d1 = digest_ctx
             _, cand, ent, _ = passing_trials[idx]
             v_idx = int(cand["v"])
             row_v = haps_called[v_idx].copy()
             left, right = int(cand["start"]), int(cand["stop"])
             row_v[left:right] = np.concatenate([np.asarray(e[4], dtype=np.int8) for e in ent])
-            digests = list(base_digests)
-            digests[v_idx] = _row_mirror_digest(row_v[kept_arr])
-            hit = _panel_mirror_digest(digests)
+            row_kept = row_v[kept_arr]
+            d0 = list(base_d0)
+            d1 = list(base_d1)
+            d0[v_idx] = _row_mirror_digest(row_kept)
+            d1[v_idx] = _row_mirror_digest(_flip_row(row_kept))
+            hit = _panel_swap_mirror_digest(d0, d1)
             digest_cache[idx] = hit
             return hit
 
@@ -3417,17 +3569,21 @@ def site_exchange_pass(
             objective = np.flatnonzero(kept)
             m_sites = len(objective)
             haps_kept = np.ascontiguousarray(np.where(haps[:, objective] >= 0, haps[:, objective], -1), dtype=np.int8)
-            base_digests = [_row_mirror_digest(haps_kept[k]) for k in range(founders)]
+            base_d0 = [_row_mirror_digest(haps_kept[k]) for k in range(founders)]
+            base_d1 = [_row_mirror_digest(_flip_row(haps_kept[k])) for k in range(founders)]
 
             def _site_tie_key(item):
                 _, has_entries, a_i, b_i, site_i, _, _ = item
                 obj_cut = int(np.searchsorted(objective, site_i))
                 ra = np.concatenate((haps_kept[a_i, :obj_cut], haps_kept[b_i, obj_cut:]))
                 rb = np.concatenate((haps_kept[b_i, :obj_cut], haps_kept[a_i, obj_cut:]))
-                digests = list(base_digests)
-                digests[a_i] = _row_mirror_digest(ra)
-                digests[b_i] = _row_mirror_digest(rb)
-                return (1 if has_entries else 0, _panel_mirror_digest(digests), abs(2 * obj_cut - m_sites))
+                d0 = list(base_d0)
+                d1 = list(base_d1)
+                d0[a_i] = _row_mirror_digest(ra)
+                d0[b_i] = _row_mirror_digest(rb)
+                d1[a_i] = _row_mirror_digest(_flip_row(ra))
+                d1[b_i] = _row_mirror_digest(_flip_row(rb))
+                return (1 if has_entries else 0, _panel_swap_mirror_digest(d0, d1), abs(2 * obj_cut - m_sites))
 
             _, _, _, _, _, (rows, panels, latent, entries), accepted = min(top_class, key=_site_tie_key)
         if entries and commit is not None:

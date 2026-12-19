@@ -10,6 +10,7 @@ import numpy as np
 
 from ...contracts.likelihoods import CodedLikelihoods
 from ...core.immutable import declare_immutable
+from ...core.kernels import bounded_team
 from ...core.positions import radix_order
 from .likelihoods import (
     _ROW_SUM_TOLERANCE,
@@ -130,8 +131,10 @@ def build_likelihoods(counts, error, heterozygote, het_inverse, lookup_depth, *,
     if not widths.any():
         plans.clear()
         # Reuse the dense Numba output allocation at high depth; this path creates no second GL array.
-        out = likelihoods_by_sample(counts, error_arr, het_arr, het_inv, cap_depth)
-        if _invalid_likelihood_cells(out, counts, _ROW_SUM_TOLERANCE):
+        with bounded_team(max(1, n)):
+            out = likelihoods_by_sample(counts, error_arr, het_arr, het_inv, cap_depth)
+            invalid = _invalid_likelihood_cells(out, counts, _ROW_SUM_TOLERANCE)
+        if invalid:
             raise ValueError("invalid genotype likelihoods")
         out.flags.writeable = False
         return out

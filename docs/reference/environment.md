@@ -30,7 +30,10 @@ Science reads no environment variables. The application establishes the numerica
 | `NUMBA_CACHE_DIR` | Base of the host's shared compilation cache (`<base>/<host>/<code key>`) when `[execution] scratch` is not set; the runtime passes its chosen cache directory to workers through it. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py), [runtime.py](../../haplotype_reconstruction/engine/runtime.py) |
 | `NUMBA_NUM_THREADS` | Inherited runtime team capacity. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py), [runtime.py](../../haplotype_reconstruction/engine/runtime.py) |
 | `NUMBA_THREADING_LAYER` | Optional external execution-scope identifier for private cache naming; no scientific effect. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py) |
+| `SLURM_CPUS_ON_NODE` | Slurm node CPU count that scales `SLURM_MEM_PER_CPU` when present. | [runtime.py](../../haplotype_reconstruction/engine/runtime.py) |
+| `SLURM_CPUS_PER_TASK` | Slurm per-task CPU count that scales `SLURM_MEM_PER_CPU` when `SLURM_CPUS_ON_NODE` is unset. | [runtime.py](../../haplotype_reconstruction/engine/runtime.py) |
 | `SLURM_JOB_ID` | Present inside a Slurm job: the compilation cache may use the job's SLURM_TMPDIR. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py) |
+| `SLURM_MEM_PER_CPU` | Optional per-CPU memory-limit input in MiB, multiplied by the Slurm CPU count when `SLURM_MEM_PER_NODE` is unset and subordinate to validated process limits. | [runtime.py](../../haplotype_reconstruction/engine/runtime.py) |
 | `SLURM_MEM_PER_NODE` | Optional memory-limit input in MiB, subordinate to validated process limits. | [runtime.py](../../haplotype_reconstruction/engine/runtime.py) |
 | `SLURM_TMPDIR` | Job-local storage for the host's shared compilation cache inside a Slurm job. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py) |
 | `XDG_CACHE_HOME` | Persistent user cache base when supplied. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py) |
