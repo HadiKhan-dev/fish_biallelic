@@ -99,6 +99,7 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
     ``|wanted| <= 2`` entries), and ``_run_seed_births`` batches ``selected_g`` into chunks of
     ``<= saved_forwards`` fitting ``certify.forwards_budget_bytes`` (calling ``_trim_before_settle`` per
     batch) so live concurrent full-K ``PanelForwards`` during ``settle()`` stay within the same budget.
+    The batch's nearest-row log for probability replays is bounded and counted (``geometry.nearest_log_bytes``).
     The linker's concurrent steps reserve nothing beyond this estimate. With equal-Morgan bins (no 2,000-bin coarsening cap), ``m_b`` scales linearly with each
     component's genetic span (and collapses to 1 bin on 0 cM coldspots), keeping the memory governor
     accurate up to K = 30 on chromosome-scale batches (Wave 0B H8: 2.64 GB measured peak HWM at
@@ -111,6 +112,7 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
             for branch in task.branches
         )
     from ..count_rule.founder_gate import working_bytes as founder_gate_bytes
+    from ..count_rule.geometry import nearest_log_bytes
     from ..count_rule.parameters import BIRTH_SETS
     from ..join import certify as join_certify
     from ..join import moves as join_moves
@@ -232,5 +234,7 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
         # The count rule's founder gate: one max-path traceback over the span per batch thread for a panel of up to
         # K + 1 rows, bounded to the batch's sample count so tiny spans omit the flat 256 MiB RLE floor.
         + founder_gate_bytes(span, rows + 1, threads, samples=samples)
+        # The nearest-row questions the batch records for a probability replay (one budget over its searches).
+        + nearest_log_bytes(rows)
     )
     return int(total)

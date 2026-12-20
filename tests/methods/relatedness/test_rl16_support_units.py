@@ -1,11 +1,9 @@
 """rl16: support units on the working map. The family sites of every contig are pooled into one axis in configured
 contig order (each contig's first site at the running offset, no gap between contigs), partitioned mirror-symmetrically
-into ``unit_count`` equal-coordinate buckets (``split_symmetric_distances``; a final piece shorter than
-``support_tail_morgans`` joins the unit before it; empty buckets omitted; units may straddle contigs); each occupied
-unit's weight is bounded by exact telescoping midpoint cuts between adjacent occupied units so weights sum to the axis
-length and reverse identically under axis reversal; an axis of no length is one unit of weight 1."""
-
-import math
+onto a center-anchored fixed-width ``unit`` grid (``split_center_anchored``, D03-38; empty buckets omitted; units may
+straddle contigs); each occupied unit's weight is bounded by exact telescoping midpoint cuts between adjacent occupied
+units so weights sum to the axis length and reverse identically under axis reversal; an axis of no length is one unit
+of weight 1."""
 
 import numpy as np
 import pytest
@@ -13,7 +11,7 @@ import pytest
 from haplotype_reconstruction.science.relatedness.parameters import FamilyParameters
 from haplotype_reconstruction.science.relatedness.run import ContigTerms, concatenate_terms, support_axis
 from haplotype_reconstruction.science.shared.material import partition_coordinates
-from haplotype_reconstruction.science.shared.symmetry import split_symmetric_distances
+from haplotype_reconstruction.science.shared.symmetry import split_center_anchored
 
 pytestmark = pytest.mark.method_unit("rl16")
 
@@ -24,7 +22,7 @@ def _contig(coordinates):
 
 
 def _reference(contigs, unit, tail):
-    """Symmetric midpoint-cut support units from the documented rule."""
+    """Center-anchored fixed-width midpoint-cut support units (v4.53.0 D03-38)."""
     axis, offset = [], 0.0
     for c in contigs:
         c = np.asarray(c, float)
@@ -36,10 +34,8 @@ def _reference(contigs, unit, tail):
     axis = np.asarray(axis, dtype=np.float64)
     c0, c1 = float(axis[0]), float(axis[-1])
     span = c1 - c0
-    whole = math.floor(span / unit)
-    count = 1 if whole == 0 else whole + (span - whole * unit >= tail)
     scale = max(1.0, span, abs(c0), abs(c1))
-    buckets = split_symmetric_distances(0, len(axis), axis - c0, c1 - axis, span, count, scale)
+    buckets = split_center_anchored(0, len(axis), axis - c0, c1 - axis, span, float(unit), scale)
     ranges, weights = [], []
     for first, stop in buckets:
         left_edge = c0 if first == 0 else 0.5 * (float(axis[first - 1]) + float(axis[first]))
@@ -48,12 +44,23 @@ def _reference(contigs, unit, tail):
         weights.append(right_edge - left_edge)
     if sum(weights) <= 0:
         return ((0, len(axis)),), (1.0,)
+    for i in (0, -1):
+        if len(weights) > 1 and weights[i] < tail - 1e-10:
+            j = 0 if i == 0 else len(weights) - 2
+            ranges[j:j + 2] = [(ranges[j][0], ranges[j + 1][1])]
+            weights[j:j + 2] = [sum(weights[j:j + 2])]
+    if len(ranges) == 1 and span >= unit + tail and not np.any(np.isclose(axis, span / 2, rtol=1e-9, atol=1e-10)):
+        split = sum(axis < span / 2)
+        edge = (axis[split - 1] + axis[split]) / 2
+        if min(edge, span - edge) >= tail:
+            return ((0, split), (split, len(axis))), (edge, span - edge)
     return tuple(ranges), tuple(weights)
 
 
 @pytest.mark.parametrize(
     "length,expected_ranges",
-    [(1.4, [(0, 3)]), (1.5, [(0, 1), (1, 2), (2, 3)]), (1.6, [(0, 2), (2, 3)])],
+    # v4.53.0 D03-38: center-anchored fixed-width 1.0 M grid stays continuous across 1.5 M (no 1 -> 3 -> 2 cliff).
+    [(1.4, [(0, 3)]), (1.5, [(0, 3)]), (1.6, [(0, 3)]), (1.75, [(0, 2), (2, 3)])],
 )
 def test_tail_rule_is_inclusive_at_half_a_unit(length, expected_ranges):
     ranges, weights = support_axis((_contig([0.0, 0.75, length]),), 1.0, 0.5)
@@ -79,9 +86,12 @@ def test_contigs_are_pooled_without_gaps_and_units_straddle_them():
     a = _contig([10.0, 10.4, 10.8])  # first site at the running offset 0
     b = _contig([3.0, 3.5, 4.1])  # starts at 0.8 on the pooled axis
     ranges, weights = support_axis((a, b), 1.0, 0.5)
-    # Pooled axis 0, 0.4, 0.8, 0.8, 1.3, 1.9: midpoint cut between 0.8 and 1.3 sits at 1.05.
-    assert ranges == ((0, 4), (4, 6))
-    np.testing.assert_allclose(weights, (1.05, 0.85), rtol=1e-9, atol=1e-10)
+    # v4.53.0 D03-38: pooled axis 0, 0.4, 0.8, 0.8, 1.3, 1.9 (mid=0.95 -> center [0.45, 1.45]):
+    # left tail [0, 0.4] -> (0, 2), center [0.8, 0.8, 1.3] -> (2, 5), right tail [1.9] -> (5, 6);
+    # midpoint cuts at 0.6 and 1.6 give weights (0.6, 1.0, 0.3) telescoping to 1.9.
+    # Merge the 0.3 M right tail.
+    assert ranges == ((0, 2), (2, 6))
+    np.testing.assert_allclose(weights, (0.6, 1.3), rtol=1e-9, atol=1e-10)
     swapped, _ = support_axis((b, a), 1.0, 0.5)
     assert swapped != ranges  # unit composition follows the configured order
 
@@ -126,7 +136,11 @@ def test_concatenated_terms_carry_the_pooled_units():
     coords = np.array([0.0, 0.6, 1.2, 1.2, 2.1])
     dense, parts = partition_coordinates(coords, 1.0, 0.5)
     assert tuple((first, stop) for first, stop, _, _ in parts) == terms.ranges
-    assert dense.tolist() == [0, 0, 1, 1, 1]  # symmetric cut at 1.05 places (0.0, 0.6) left and (1.2, 1.2, 2.1) right
+    # v4.53.0 D03-38: center-anchored 1.0 M grid on [0, 2.1] (mid=1.05 -> center [0.55, 1.55]):
+    # 0.0 -> unit 0; (0.6, 1.2, 1.2) -> unit 1; 2.1 -> unit 2.
+    # The midpoint masses of the two tails are 0.3 and 0.45 M, so both join the middle.
+    # The two-unit fallback can split at the midpoint gap without dividing the plateau.
+    assert dense.tolist() == [0, 0, 1, 1, 1]
     # Exact reversal symmetry on partition_coordinates:
     rev_dense, rev_parts = partition_coordinates(coords[-1] - coords[::-1], 1.0, 0.5)
     n_units = len(parts)

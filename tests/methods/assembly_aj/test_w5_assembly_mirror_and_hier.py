@@ -1,7 +1,7 @@
 """Wave 5 assembly symmetry, hierarchy partition, FounderGate leaves, and dedup tests.
 
 Covers:
-- B-038: Break-free segment batch-size shrinking + irreducible L == 3 >= 2-of-3 fallback + level.py guard/clamp.
+- B-038: Partial component coverage, mirror symmetry and minimum overlap (D05-09).
 - B-042: Bidirectional chromosome-mirror-symmetric read-sharing memory with Bayes-reversed stay probabilities.
 - B-043: Canonical mirror-invariant row order & symmetric tie-breaking in paint, exchange_pass, and site_exchange_pass.
 - B-054: FounderGate / founder_gate optional pre-computed ``leaves`` reuse.
@@ -77,12 +77,12 @@ def _reverse_hazards(hazards: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# B-038: Break-free segment batch-size shrinking, L == 3 fallback, level guard
+# B-038: Break-free partial cohorts, mirror symmetry, level guard
 # ---------------------------------------------------------------------------
 
 
-def test_b038_partition_shrinks_batch_size_and_preserves_mirror_symmetry():
-    """A break-free 4-component segment whose 4-way intersection < min_informative shrinks bs to 2 symmetrically."""
+def test_b038_partition_keeps_partial_cohort_and_preserves_mirror_symmetry():
+    """D05-09 keeps samples covering at least two components within a supported batch."""
     # 8 samples: adjacent pairs share 4 samples (>= min_informative=4), 4-way intersection has only 1 sample.
     masks = np.array(
         [
@@ -96,8 +96,14 @@ def test_b038_partition_shrinks_batch_size_and_preserves_mirror_symmetry():
     comps = tuple(FounderComponent(i, i + 1, np.zeros((2, 1), np.int32)) for i in range(4))
     split = partition(comps, (), None, batch_size=4, min_informative=4, max_sites=100, masks=masks)
     assert all(c.break_after is None for c in split.components[:-1])
-    assert split.ranges == ((0, 2), (2, 4))
-    assert all(len(s) >= 4 for s in split.batch_samples)
+    assert split.ranges == ((0, 4),)
+    assert split.batch_samples[0].tolist() == [0, 1, 2, 3, 5, 6, 7]
+    # A multi-component cohort never waives the boundary minimum.
+    masks_gap = masks.copy()
+    masks_gap[0, 3] = False
+    gap = partition(comps, (), None, batch_size=4, min_informative=4, max_sites=100, masks=masks_gap)
+    assert gap.ranges == ((0, 1), (1, 4))
+    assert gap.components[0].break_after == gap.components[1].break_before is not None
 
     # Mirror symmetry: reversing component order mirrors ranges and batch sample cohorts identically.
     split_rev = partition(comps, (), None, batch_size=4, min_informative=4, max_sites=100, masks=masks[::-1])
@@ -106,8 +112,8 @@ def test_b038_partition_shrinks_batch_size_and_preserves_mirror_symmetry():
         assert_array_equal(fwd_s, rev_s)
 
 
-def test_b038_irreducible_length_3_uses_two_of_three_and_level_guards_and_clamps():
-    """Sole irreducible odd L == 3 segment uses >= 2 of 3 components; level.py enforces min_informative and clamps lost."""
+def test_b038_partial_cohort_three_components_and_empty_level_guard():
+    """Three-component batches use the same two-component support rule as longer ones."""
     # 6 samples: (0,1) share {0,1,2}, (1,2) share {3,4,5}, 3-way intersection is empty (< min_informative=3).
     masks = np.array(
         [
@@ -125,13 +131,13 @@ def test_b038_irreducible_length_3_uses_two_of_three_and_level_guards_and_clamps
     assert split.ranges == ((0, 3),)
     assert split.batch_samples[0].tolist() == [0, 1, 2, 3, 4, 5]
 
-    # Exact mirror symmetry for the L == 3 fallback.
+    # Exact mirror symmetry for a three-component batch.
     split_rev = partition(comps, prepared, None, batch_size=3, min_informative=3, max_sites=100, masks=masks[::-1])
     assert split_rev.ranges == ((0, 3),)
     assert_array_equal(split_rev.batch_samples[0], split.batch_samples[0])
 
     # Build neutral evidence realising the exact same informative masks, plus an incoming ReleaseFamily so
-    # level.py computes common_mask_lost = max(0, nominal_mask.sum() - len(samples)).
+    # the planner checks the common domain.
     neutral = np.ones((6, 12, 3), dtype=np.float32)
     for b in range(3):
         for s in np.flatnonzero(masks[b]):
@@ -156,7 +162,7 @@ def test_b038_irreducible_length_3_uses_two_of_three_and_level_guards_and_clamps
     )
     assert len(plan.tasks) == 1
     assert plan.tasks[0].samples.tolist() == [0, 1, 2, 3, 4, 5]
-    # nominal_mask is the 3-way intersection (0) while len(samples) is 6 -> clamped to 0 (never negative).
+    # All six samples meet the two-component rule.
     assert plan.tasks[0].common_mask_lost == 0
 
     # When min_informative=0 and a batch has 0 samples, level.py still refuses to emit an empty-sample task.
@@ -907,9 +913,8 @@ def test_5r4_mf2_paint_double_switch_mirror_tie_selects_optimal_palindrome():
     assert_array_equal(st_odd_rev[:, ::-1], st_odd_fwd)
 
 
-def test_5r4_sf1_partition_min_informative_zero_shrinks_and_restricts_l3_fallback():
-    """SHOULD-FIX #1 (B-038): min_informative == 0 shrinks bs = 4 -> 2 when 4-way intersection is empty while
-    adjacent pairs overlap, and never applies the >= 2-of-3 fallback to seg_len != 3."""
+def test_5r4_sf1_partial_cohort_preserves_bridges_at_min_informative_zero():
+    """D05-09 keeps a bridge observed in two components, even without a four-way intersection."""
     # 4 components: (0,1) share sample 0, (1,2) share sample 1, (2,3) share sample 2; 4-way intersection is empty.
     masks = np.array(
         [
@@ -925,23 +930,23 @@ def test_5r4_sf1_partition_min_informative_zero_shrinks_and_restricts_l3_fallbac
     comps = identity_components(prepared)
 
     split = partition(comps, prepared, None, batch_size=4, min_informative=0, max_sites=100, masks=masks)
-    assert split.ranges == ((0, 2), (2, 4))
-    assert [s.tolist() for s in split.batch_samples] == [[0], [2]]
+    assert split.ranges == ((0, 4),)
+    assert [s.tolist() for s in split.batch_samples] == [[0, 1, 2]]
 
     split_rev = partition(comps, prepared, None, batch_size=4, min_informative=0, max_sites=100, masks=masks[::-1])
-    assert split_rev.ranges == ((0, 2), (2, 4))
-    assert [s.tolist() for s in split_rev.batch_samples] == [[2], [0]]
+    assert split_rev.ranges == split.ranges
+    assert_array_equal(split_rev.batch_samples[0], split.batch_samples[0])
 
-    # plan_level with min_informative == 0 emits both tasks (not dropped).
+    # Check the real evidence path retains the middle bridge as well.
     neutral = np.ones((3, 16, 3), dtype=np.float32)
     for b in range(4):
         for s in np.flatnonzero(masks[b]):
             neutral[s, 4 * b] = [0.2, 1.0, 1.8]
     plan = plan_level(comps, prepared, SimpleNamespace(neutral=neutral), join_settings(), batch_size=4, min_informative=0)
-    assert len(plan.tasks) == 2
+    assert len(plan.tasks) == 1
+    assert plan.tasks[0].samples.tolist() == [0, 1, 2]
 
-    # seg_len == 4 (!= 3) with zero adjacent-pair overlap (sample 0 appears in non-adjacent components 0 and 2):
-    # must NOT apply the L == 3 >= 2-of-3 fallback; batch sample intersection remains empty.
+    # With the adjacent boundary minimum disabled, a non-adjacent bridge is eligible as well.
     non_adj = np.array(
         [
             [1, 0],
@@ -953,7 +958,28 @@ def test_5r4_sf1_partition_min_informative_zero_shrinks_and_restricts_l3_fallbac
     )
     split_empty = partition(comps, prepared, None, batch_size=4, min_informative=0, max_sites=100, masks=non_adj)
     assert split_empty.ranges == ((0, 4),)
-    assert split_empty.batch_samples[0].tolist() == []
+    assert split_empty.batch_samples[0].tolist() == [0]
+
+
+def test_partial_cohort_loss_counts_samples_removed_by_the_common_domain():
+    # Sample 0 covers components 0 and 1 only. The alternative hides its sole site in component 0.
+    # Sample 1 covers components 1 and 2 under either alternative.
+    calls = [np.array([[0, 1], [-1, 0], [-1, 1]], dtype=np.int8)] * 3
+    prepared = prepared_chain(calls)
+    comps = identity_components(prepared)
+    family = ReleaseFamily.from_mapping(dict(
+        start=0, stop=1, panels=(comps[0].rows, np.array([[1], [2]], np.int32)),
+        reason="test", status="equal_F",
+    ))
+    neutral = np.ones((2, 6, 3), dtype=np.float32)
+    neutral[0, [0, 2]] = [0.2, 1.0, 1.8]
+    neutral[1, [2, 4]] = [0.2, 1.0, 1.8]
+    args = comps, prepared, SimpleNamespace(neutral=neutral), join_settings()
+    nominal = plan_level(*args, batch_size=3, min_informative=0)
+    shared = plan_level(*args, batch_size=3, min_informative=0, release_alternatives=(family,))
+    assert nominal.tasks[0].samples.tolist() == [0, 1]
+    assert shared.tasks[0].samples.tolist() == [1]
+    assert shared.tasks[0].common_mask_lost == 1
 
 
 def test_5r4_sf2_site_exchange_leading_non_kept_site_block_boundary_is_mirror_symmetric():

@@ -387,7 +387,8 @@ def scores_and_uses(flat, block_start, block_haps, block_bins, rows, penalties, 
     k = rows.shape[0]
     first, second = pair_lists(np.ones(k, np.bool_))
     n_states = len(first)
-    widest = widest_block(block_bins)
+    # An offset per state indexes the existing bin vector. Copying a whole block here
+    # would allocate widest_block * states doubles on every worker.
     total = 0
     for block in range(len(block_bins)):
         total += block_bins[block]
@@ -397,7 +398,7 @@ def scores_and_uses(flat, block_start, block_haps, block_bins, rows, penalties, 
         return result, uses
     if k <= 64:
         for sample in prange(samples):
-            gathered = np.empty((widest, n_states))
+            offsets = np.empty(n_states, np.int64)
             scores = np.empty(n_states, np.float64)
             mask = np.empty(n_states, np.uint64)
             R = np.empty(k, np.float64)
@@ -410,7 +411,8 @@ def scores_and_uses(flat, block_start, block_haps, block_bins, rows, penalties, 
             for block in range(len(block_start)):
                 haps, bins = block_haps[block], block_bins[block]
                 base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
-                _gather_states(flat, base, haps, bins, rows, first, second, block, gathered)
+                for z in range(n_states):
+                    offsets[z] = base + pair_index(rows[first[z], block], rows[second[z], block]) * bins
                 for marker in range(bins):
                     if t == 0:
                         for x in range(k):
@@ -423,7 +425,7 @@ def scores_and_uses(flat, block_start, block_haps, block_bins, rows, penalties, 
                             for d in range(k - a):
                                 z = q + d
                                 b = a + d
-                                val = gathered[marker, z]
+                                val = flat[offsets[z] + marker]
                                 m = bit_a | (np.uint64(1) << np.uint64(b))
                                 scores[z] = val
                                 mask[z] = m
@@ -481,7 +483,7 @@ def scores_and_uses(flat, block_start, block_haps, block_bins, rows, penalties, 
                                         pm = rma if ria <= R_idx[b] else R_mask[b]
                                 else:
                                     pm = G_mask
-                                val = top + gathered[marker, z]
+                                val = top + flat[offsets[z] + marker]
                                 m = pm | bit_a | (np.uint64(1) << np.uint64(b))
                                 scores[z] = val
                                 mask[z] = m
@@ -515,7 +517,7 @@ def scores_and_uses(flat, block_start, block_haps, block_bins, rows, penalties, 
 
     n_words = (k + 63) // 64
     for sample in prange(samples):
-        gathered = np.empty((widest, n_states))
+        offsets = np.empty(n_states, np.int64)
         scores = np.empty(n_states, np.float64)
         mask = np.zeros((n_states, n_words), np.uint64)
         R = np.empty(k, np.float64)
@@ -529,7 +531,8 @@ def scores_and_uses(flat, block_start, block_haps, block_bins, rows, penalties, 
         for block in range(len(block_start)):
             haps, bins = block_haps[block], block_bins[block]
             base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
-            _gather_states(flat, base, haps, bins, rows, first, second, block, gathered)
+            for z in range(n_states):
+                offsets[z] = base + pair_index(rows[first[z], block], rows[second[z], block]) * bins
             for marker in range(bins):
                 if t == 0:
                     for x in range(k):
@@ -546,7 +549,7 @@ def scores_and_uses(flat, block_start, block_haps, block_bins, rows, penalties, 
                             b = a + d
                             wb = b >> 6
                             bb = np.uint64(1) << np.uint64(b & 63)
-                            val = gathered[marker, z]
+                            val = flat[offsets[z] + marker]
                             scores[z] = val
                             for w in range(n_words):
                                 mask[z, w] = np.uint64(0)
@@ -615,7 +618,7 @@ def scores_and_uses(flat, block_start, block_haps, block_bins, rows, penalties, 
                                         mask[z, w] = G_mask[w]
                             mask[z, wa] |= ba
                             mask[z, wb] |= bb
-                            val = top + gathered[marker, z]
+                            val = top + flat[offsets[z] + marker]
                             scores[z] = val
                             if Rn_idx[a] < 0 or val > Rn[a]:
                                 Rn[a] = val

@@ -7,7 +7,7 @@ Must not: fit or score panels, read storage, the environment (the clique statist
 BlockDiagnostics option) or a clock, or log.
 Method: docs/methods/discovery.md, units di11 and di17-di19.
 Identity: global groups first, then the sorted partner routes, merged in source order; emission order as below;
-``max_cluster_hamming`` bounds group diameter before lifting. Alternative-group and size-class budgets bound admission.
+``max_cluster_hamming`` bounds group diameter after lifting. Alternative-group and size-class budgets bound admission.
 
 For a fitted complete panel, each sample's diplotype posterior over unordered row pairs (a softmax of summed
 log genotype likelihoods, uniform pair prior) gives each row an expected copy count. Every row with at least
@@ -298,15 +298,25 @@ def _prim_mst(distance, core):
 
 
 def exact_density_labels(
-    distance: np.ndarray, min_cluster_size: int, min_samples: int, allow_single_cluster: bool
+    distance: np.ndarray,
+    min_cluster_size: int,
+    min_samples: int,
+    allow_single_cluster: bool,
+    *,
+    weights: np.ndarray | None = None,
 ) -> np.ndarray:
     """int64 density-cluster labels (-1 = noise) of a precomputed float64 distance matrix that depend neither on
     the order of the records nor on the order of equal-weight links: :func:`level_density_cluster`."""
-    return level_density_cluster(distance, min_cluster_size, min_samples, allow_single_cluster)[0]
+    return level_density_cluster(distance, min_cluster_size, min_samples, allow_single_cluster, weights=weights)[0]
 
 
 def level_density_cluster(
-    distance: np.ndarray, min_cluster_size: int, min_samples: int, allow_single_cluster: bool
+    distance: np.ndarray,
+    min_cluster_size: int,
+    min_samples: int,
+    allow_single_cluster: bool,
+    *,
+    weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[int, ...]]]:
     """(labels int64[n], stragglers bool[n], tree_groups) of level-wise HDBSCAN* on a precomputed float64 distance matrix.
 
@@ -315,25 +325,52 @@ def level_density_cluster(
     merges all links of one weight simultaneously, as in HDBSCAN* (Campello, Moulavi and Sander 2013; Campello
     et al. 2015). Thus each level is the connected components of links up to that weight, independent of binary
     merge order (:func:`level_density_labels`). Stragglers are points whose grouping a binary merge order would
-    decide; :func:`_cluster` offers them as alternative groups.
+    decide; :func:`_cluster` offers them as alternative groups. Optional ``weights`` (positive float64[n] sample
+    multiplicities per anchor) make landmark-weighted HDBSCAN* exact for duplicates and smooth across the
+    landmark budget (D04-02, D04-03).
     """
     mcs = int(min_cluster_size)
     if mcs < 2:
         raise ValueError(f"min_cluster_size must be at least 2; got {min_cluster_size}")
     distance = np.ascontiguousarray(distance, dtype=np.float64)
     n = distance.shape[0]
-    if n < 2:
-        return np.full(n, -1, dtype=np.int64), np.zeros(n, dtype=np.bool_), []
-    neighbours = max(1, min(n - 1, int(min_samples)))
-    if neighbours == 1:
-        # Symmetric nonnegative distances, zero diagonal: each endpoint's nearest other distance is <= their
-        # mutual distance, so mutual reachability leaves every off-diagonal entry unchanged.
-        core = np.full(n, -np.inf, dtype=np.float64)
+    w_arr = None if weights is None else np.ascontiguousarray(weights, dtype=np.float64)
+    if n == 0:
+        return np.empty(0, dtype=np.int64), np.zeros(0, dtype=np.bool_), []
+    if n == 1:
+        if w_arr is not None and float(w_arr[0]) >= mcs - 1e-12:
+            if allow_single_cluster:
+                return np.array([0], dtype=np.int64), np.zeros(1, dtype=np.bool_), [(0,)]
+            return np.array([-1], dtype=np.int64), np.zeros(1, dtype=np.bool_), [(0,)]
+        return np.full(1, -1, dtype=np.int64), np.zeros(1, dtype=np.bool_), []
+    if w_arr is None:
+        neighbours = max(1, min(n - 1, int(min_samples)))
+        if neighbours == 1:
+            # Symmetric nonnegative distances, zero diagonal: each endpoint's nearest other distance is <= their
+            # mutual distance, so mutual reachability leaves every off-diagonal entry unchanged.
+            core = np.full(n, -np.inf, dtype=np.float64)
+        else:
+            # Copy just the core vector so the partition's dense backing array dies before Prim's MST.
+            core = np.ascontiguousarray(np.partition(distance, neighbours, axis=0)[neighbours], dtype=np.float64)
     else:
-        # Copy just the core vector so the partition's dense backing array dies before Prim's MST.
-        core = np.ascontiguousarray(np.partition(distance, neighbours, axis=0)[neighbours], dtype=np.float64)
+        if int(min_samples) <= 1:
+            core = np.full(n, -np.inf, dtype=np.float64)
+        else:
+            total_w = float(np.sum(w_arr))
+            target_w = min(total_w, float(int(min_samples) + 1)) - 1e-12
+            core = np.empty(n, dtype=np.float64)
+            for col in range(n):
+                d_col = distance[:, col]
+                order = np.argsort(d_col, kind="stable")
+                cum = np.cumsum(w_arr[order])
+                hit = int(np.searchsorted(cum, target_w, side="left"))
+                if hit >= n:
+                    hit = n - 1
+                core[col] = float(d_col[order[hit]])
     first, second, weight = _prim_mst(distance, core)
-    return level_density_labels(n, first, second, weight, mcs, bool(allow_single_cluster))
+    return level_density_labels(
+        n, first, second, weight, mcs, bool(allow_single_cluster), weights=w_arr, core=core
+    )
 
 
 def level_hierarchy(
@@ -399,6 +436,9 @@ def level_density_labels(
     weight: np.ndarray,
     min_cluster_size: int,
     allow_single_cluster: bool,
+    *,
+    weights: np.ndarray | None = None,
+    core: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[int, ...]]]:
     """HDBSCAN* labels on the non-binary hierarchy of a spanning tree (:func:`level_hierarchy`).
 
@@ -412,23 +452,33 @@ def level_density_labels(
     allow_single_cluster, and then labels only its points that fall out at its largest lambda. A point takes the
     selected cluster nearest above where it falls out (-1 if none). Clusters are numbered by their smallest member.
     Returns (labels int64[n], stragglers bool[n], tree_groups): tree_groups are the member sets (sorted tuples, at
-    least two points) of every cluster of the condensed tree, selected or not; stragglers are the points of the small
-    components of a node where at least three components merge at one weight, at least one of them big and at least
-    two small, i.e. the points whose grouping a binary merge order would decide (pair-ups of tied small components).
+    least two points or weighted mass >= 2) of every cluster of the condensed tree, selected or not; stragglers are
+    the points of the small components of a node where at least three components merge at one weight, at least one of
+    them big and at least two small, i.e. the points whose grouping a binary merge order would decide (pair-ups of
+    tied small components).
     """
     mcs = int(min_cluster_size)
     if mcs < 2:
         raise ValueError(f"min_cluster_size must be at least 2; got {min_cluster_size}")
+    w_arr = None if weights is None else np.ascontiguousarray(weights, dtype=np.float64)
     children, level, members = level_hierarchy(n, first, second, weight)
     stragglers = np.zeros(n, dtype=np.bool_)
     if not children:
         return np.full(n, -1, dtype=np.int64), stragglers, []
 
     def size(component):
-        return 1 if component < n else len(members[component - n])
+        if w_arr is None:
+            return 1.0 if component < n else float(len(members[component - n]))
+        return float(w_arr[component]) if component < n else math.fsum(float(w_arr[p]) for p in members[component - n])
 
     def points(component):
         return (component,) if component < n else members[component - n]
+
+    def _safe_fsum(values: list[float]) -> float:
+        for val in values:
+            if math.isinf(val):
+                return math.inf
+        return math.fsum(values)
 
     terms: list[list[float]]
     child_clusters: list[list[int]]
@@ -439,11 +489,28 @@ def level_density_labels(
     stack = [(n + len(children) - 1, 0)]
     while stack:
         node, cluster = stack.pop()
+        if node < n:
+            assert w_arr is not None
+            c_val = 0.0 if core is None else float(core[node])
+            lam_leaf = math.inf if c_val <= 0.0 else 1.0 / c_val
+            if lam_leaf < birth[cluster]:
+                lam_leaf = birth[cluster]
+            fall[node] = (cluster, lam_leaf)
+            terms[cluster].append(
+                0.0 if lam_leaf == birth[cluster] else (lam_leaf - birth[cluster]) * float(w_arr[node])
+            )
+            if cluster == 0:
+                root_lambdas.append(lam_leaf)
+            continue
         value = level[node - n]
         lam = math.inf if value <= 0.0 else 1.0 / value
         components = children[node - n]
-        big = [c for c in components if c >= n and size(c) >= mcs]
-        small = [c for c in components if c < n or size(c) < mcs]
+        if w_arr is None:
+            big = [c for c in components if c >= n and size(c) >= mcs]
+            small = [c for c in components if c < n or size(c) < mcs]
+        else:
+            big = [c for c in components if size(c) >= mcs - 1e-12]
+            small = [c for c in components if size(c) < mcs - 1e-12]
         if len(big) >= 2:
             for component in big:
                 child = len(birth)
@@ -471,11 +538,12 @@ def level_density_labels(
         for component in small:
             for point in points(component):
                 fall[point] = (cluster, lam)
-                terms[cluster].append(0.0 if lam == birth[cluster] else lam - birth[cluster])
+                pw = 1.0 if w_arr is None else float(w_arr[point])
+                terms[cluster].append(0.0 if lam == birth[cluster] else (lam - birth[cluster]) * pw)
                 if cluster == 0:
                     root_lambdas.append(lam)
     n_clusters = len(birth)
-    stability = [math.fsum(values) for values in terms]
+    stability = [_safe_fsum(values) for values in terms]
     candidates = list(range(n_clusters - 1, -1 if allow_single_cluster else 0, -1))
     selected = [False] * n_clusters
     for cluster in candidates:
@@ -483,7 +551,7 @@ def level_density_labels(
     # ``subtree`` holds a stability sum here and cluster-member lists below.
     subtree: Any
     for cluster in candidates:
-        subtree = math.fsum(stability[child] for child in child_clusters[cluster])
+        subtree = _safe_fsum([stability[child] for child in child_clusters[cluster]])
         if subtree > stability[cluster]:
             selected[cluster] = False
             stability[cluster] = subtree
@@ -513,7 +581,14 @@ def level_density_labels(
         while cluster != -1:
             subtree[cluster].append(point)
             cluster = cluster_parent[cluster]
-    tree_groups = sorted(tuple(members) for members in subtree if len(members) >= 2)
+    if w_arr is None:
+        tree_groups = sorted(tuple(members) for members in subtree if len(members) >= 2)
+    else:
+        tree_groups = sorted(
+            tuple(members)
+            for members in subtree
+            if len(members) >= 2 or (len(members) == 1 and float(w_arr[members[0]]) >= 2.0 - 1e-12)
+        )
     return np.array([rank[c] if c != -1 else -1 for c in assigned], dtype=np.int64), stragglers, tree_groups
 
 
@@ -955,8 +1030,8 @@ def _popcount(value):
 
 @kernel(overloads="i8[2], i64", cache=True, nogil=True)
 def _hamming_distances(hard_calls, minimum_joint):
-    """Missing-aware Hamming distance of every record pair: mismatches over jointly called
-    sites, 1 when fewer than ``minimum_joint`` sites are called in both (bit-packed)."""
+    """Compute pairwise mismatch fractions on joint calls using bit-packed records.
+    Below ``minimum_joint``, cubic weighting shifts each off-diagonal distance toward 1 at zero overlap."""
     n_records, n_sites = hard_calls.shape
     n_words = (n_sites + 63) // 64
     known_bits = np.zeros((n_records, n_words), dtype=np.uint64)
@@ -1012,6 +1087,8 @@ def _cluster(
     omissions=None,
     lifted=None,
     *,
+    weights: np.ndarray | None = None,
+    compat: np.ndarray | None = None,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
     diagnostics: BlockDiagnostics | None = None,
@@ -1023,19 +1100,35 @@ def _cluster(
     Density groups are lifted with their sample weights. The size-class rule
     applies separately to each alternative graph component.
     With lifted=(membership_bits, record_count), sizes/identities use original
-    records. Content keys are the hard-call descriptors on the distance axis.
+    records (and optional ``compat`` enforces the diameter bound on lifted non-anchors, D04-03).
+    Content keys are the hard-call descriptors on the distance axis.
     """
     n = distance.shape[0]
-    if n < 2:
-        return (), False
+    w_arr = None if weights is None else np.ascontiguousarray(weights, dtype=np.float64)
     bound = maximum_hamming + RESIDUAL_GEOMETRY_SLACK
     groups: list[tuple[int, ...]] | tuple[tuple[int, ...], ...]
+    if n == 0:
+        return (), False
+    if n == 1:
+        if w_arr is not None and float(w_arr[0]) >= 2.0 - 1e-12:
+            groups = ((0,),)
+            if lifted is not None:
+                groups = tuple(lift_groups(groups, lifted[0], compat=compat))
+            return groups, False
+        return (), False
     if n == 2:
-        groups = ((0, 1),) if float(distance[0, 1]) <= bound else ()
+        cand_groups: list[tuple[int, ...]] = []
+        if float(distance[0, 1]) <= bound:
+            cand_groups.append((0, 1))
+        if w_arr is not None:
+            for a in (0, 1):
+                if float(w_arr[a]) >= 2.0 - 1e-12:
+                    cand_groups.append((a,))
+        groups = tuple(sorted(set(cand_groups)))
         if lifted is not None:
-            groups = tuple(lift_groups(groups, lifted[0]))
+            groups = tuple(lift_groups(groups, lifted[0], compat=compat))
         return groups, False
-    labels, stragglers, tree_groups = level_density_cluster(distance, 2, 1, True)
+    labels, stragglers, tree_groups = level_density_cluster(distance, 2, 1, True, weights=w_arr)
     # Every cluster of the condensed tree (all density levels, selected or not) within the bound is a group: the
     # excess of mass picks one level per branch, a binary merge order can shift that pick, and the block score can
     # decide instead.
@@ -1045,18 +1138,24 @@ def _cluster(
     pool = set(np.flatnonzero(labels == -1).tolist())
     for label in sorted(set(labels.tolist()) - {-1}):
         members = tuple(np.flatnonzero(labels == label).tolist())
-        if len(members) < 2:
+        multi_ok = len(members) >= 2 or (w_arr is not None and len(members) == 1 and float(w_arr[members[0]]) >= 2.0 - 1e-12)
+        if not multi_ok:
             pool.update(members)
         elif _diameter_within(distance, np.asarray(members, dtype=np.int64), bound):
             groups.append(members)
         else:
             pool.update(members)
+    if w_arr is not None:
+        # Propose a singleton anchor with at least two records. Check diameter after lifting.
+        for a in range(n):
+            if float(w_arr[a]) >= 2.0 - 1e-12:
+                groups.append((a,))
     groups = sorted(set(groups))
     pool.update(np.flatnonzero(stragglers).tolist())
     if lifted is not None:
         # Core groups do not consume the alternative budget, even when a clique
         # later lifts to one of these same groups.
-        groups = lift_groups(groups, lifted[0])
+        groups = lift_groups(groups, lifted[0], compat=compat)
     overflow = False
     if len(pool) >= 2:
         vertices = sorted(pool)
@@ -1091,6 +1190,7 @@ def _cluster(
             memberships=None if lifted is None else lifted[0],
             records=None if lifted is None else lifted[1],
             omissions=omissions,
+            compat=compat,
             reverse=reverse,
             keep=keep,
         )
@@ -1360,47 +1460,30 @@ def _residual_pool_groups(
     keep: tuple[str, ...] = (),
     diagnostics: BlockDiagnostics | None = None,
 ):
-    """Evaluate one pool using caches shared in source order.
+    """Evaluate one pool using the unified diameter-respecting landmark route (D04-03).
 
-    Entries computed for earlier pools are available to later pools. Scheduling
-    independent blocks belongs to the stage.
+    Removes the N = landmark_budget (256 -> 257) regime switch: pools of every size flow through
+    ``landmarks.residual_groups`` with weighted density clustering and diameter-bounded lifting.
+    When unique records <= landmark_budget every unique record is an anchor, preserving exact
+    pairwise geometry; above the budget extra records attach smoothly only when within
+    ``max_cluster_hamming`` of every anchor in the clique.
     """
-    size = len(hard_calls) if pool is None else len(pool)
-    details: list[dict] = []
-    if size > config.landmark_budget:
-        from .landmarks import residual_groups
+    from .landmarks import residual_groups
 
-        local_calls = hard_calls if pool is None else np.ascontiguousarray(hard_calls[list(pool)])
-        groups, overflow, _ = residual_groups(
-            local_calls,
-            config.landmark_budget,
-            minimum_joint,
-            config,
-            details,
-            "global residuals" if pool is None else "partner residual route",
-            landmark_cache,
-            reverse=reverse,
-            keep=keep,
-            diagnostics=diagnostics,
-        )
-    else:
-        local_distance = (distance if pool is None else distance[np.ix_(pool, pool)]) if distance is not None else None
-        if local_distance is None:
-            local_calls = hard_calls if pool is None else np.ascontiguousarray(hard_calls[list(pool)])
-            local_distance = _hamming_distances(np.ascontiguousarray(local_calls), minimum_joint)
-        local_calls = hard_calls if pool is None else hard_calls[list(pool)]
-        content_keys = tuple(np.ascontiguousarray(row, dtype=np.int8).tobytes() for row in local_calls)
-        groups, overflow = _cluster_cached(
-            local_distance,
-            config.max_cluster_hamming,
-            cluster_cache,
-            content_keys,
-            config.max_alternative_groups,
-            details,
-            reverse=reverse,
-            keep=keep,
-            diagnostics=diagnostics,
-        )
+    details: list[dict] = []
+    local_calls = hard_calls if pool is None else np.ascontiguousarray(hard_calls[list(pool)])
+    groups, overflow, _ = residual_groups(
+        local_calls,
+        config.landmark_budget,
+        minimum_joint,
+        config,
+        details,
+        "global residuals" if pool is None else "partner residual route",
+        landmark_cache,
+        reverse=reverse,
+        keep=keep,
+        diagnostics=diagnostics,
+    )
     return groups, overflow, details
 
 
@@ -1410,29 +1493,25 @@ def _residual_pool_results(hard_calls, routes, minimum_joint, config, inputs, om
     tasks.extend((route, routes[route]) for route in sorted(routes) if len(routes[route]) >= 2)
     if not tasks:
         return {}
-    distance = None
-    if records >= 2 and records <= config.landmark_budget:
-        distance = _hamming_distances(np.ascontiguousarray(hard_calls), minimum_joint)
-    # Pure source-order pool evaluation. The stage schedules independent blocks.
-    if tasks:
-        results = {}
-        for route, pool in tasks:
-            groups, overflow, details = _residual_pool_groups(
-                pool,
-                hard_calls,
-                distance,
-                minimum_joint,
-                config,
-                inputs.cluster_cache,
-                inputs.landmark_cache,
-                reverse=inputs.reverse,
-                keep=inputs.keep,
-                diagnostics=inputs.diagnostics,
-            )
-            if omissions is not None:
-                omissions.extend(details)
-            results[route] = groups, overflow
-        return results
+    # Pure source-order pool evaluation through the unified residual_groups route (D04-03).
+    results = {}
+    for route, pool in tasks:
+        groups, overflow, details = _residual_pool_groups(
+            pool,
+            hard_calls,
+            None,
+            minimum_joint,
+            config,
+            inputs.cluster_cache,
+            inputs.landmark_cache,
+            reverse=inputs.reverse,
+            keep=inputs.keep,
+            diagnostics=inputs.diagnostics,
+        )
+        if omissions is not None:
+            omissions.extend(details)
+        results[route] = groups, overflow
+    return results
 
 
 def soft_candidates(

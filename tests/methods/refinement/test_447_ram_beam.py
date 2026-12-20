@@ -1187,11 +1187,11 @@ def test_adv47_01_11_12_and_cross_shard_2_ledger_and_held_inflight():
     fl.start_count_pass()
     assert isinstance(fl.chosen_count_panels, ledger._PanelDict) and len(fl.chosen_count_panels) == 0
 
-    # Cross-shard note #2: _SteppedReplay._hold keeps worker.ledger.inflight as _FitTokenDict.
+    # Cross-shard note #2: _RootStart._hold keeps worker.ledger.inflight as _FitTokenDict.
     worker = SimpleNamespace(
         records=None, counter=None, census=None, _work_counters={}, _profile_lock=threading.Lock(), ledger=fl
     )
-    sr = count._SteppedReplay.__new__(count._SteppedReplay)
+    sr = count._RootStart.__new__(count._RootStart)
     sr.worker = worker
     sr._held = None
     sr._hold()

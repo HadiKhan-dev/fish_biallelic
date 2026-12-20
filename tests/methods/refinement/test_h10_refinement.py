@@ -171,22 +171,23 @@ def test_wide_sparse_block_splits_symmetrically_and_coldspot_stays_one_bin():
     assert (DEFAULT_SURROGATE_ONE_BIN_MORGANS, DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK) == (0.0025, 4)
     gm = ChromosomeGeneticMap("sparse", default_rate_cm_per_mb=5.0)
 
-    # 1.0 cM block (200 kb at 5 cM/Mb) with 100 sites -> m_b = 4 symmetric sub-bins.
+    # v4.53.0 D07-07: center-anchored fixed-width Morgan grid (odd_cap=3 for max_bins=4) yields
+    # 3 symmetric sub-bins without ceil_snap / even-midpoint jumps while keeping n_bins <= max_bins.
     pos_1cm = np.round(np.linspace(1000, 201_000, 100)).astype(np.int64)
     sb, m_b, centers = surrogate_block_bins(pos_1cm, gm)
-    assert m_b == 4
-    assert len(centers) == 4
+    assert m_b == 3
+    assert len(centers) == 3
     # Exact mirror symmetry of sub-bin assignments and Morgan centres.
     chrom_len = 300_000
     pos_rev = chrom_len - pos_1cm[::-1]
     sb_rev, m_b_rev, centers_rev = surrogate_block_bins(pos_rev, gm)
-    assert m_b_rev == m_b == 4
+    assert m_b_rev == m_b == 3
     assert_array_equal(sb_rev, (m_b - 1) - sb[::-1])
     # 1e-9 relative / 1e-10 absolute: linear map reflection agreement well above float64 rounding.
     assert_allclose(np.diff(centers_rev), np.diff(centers)[::-1], rtol=1e-9, atol=1e-10)
 
-    # Intermediate spans and upper clamp: 0.50 cM -> 2, 0.75 cM -> 3, 2.0 cM -> capped at 4.
-    for span_bp, expected_m in ((100_000, 2), (150_000, 3), (400_000, 4)):
+    # Intermediate spans and upper clamp: center-anchored grid stays 3 symmetric bins across 0.50-2.0 cM (no jump).
+    for span_bp, expected_m in ((100_000, 3), (150_000, 3), (400_000, 3)):
         pos = np.round(np.linspace(0, span_bp, 40)).astype(np.int64)
         _, got_m, _ = surrogate_block_bins(pos, gm)
         assert got_m == expected_m
@@ -245,11 +246,12 @@ def test_window_beam_hazards_match_variable_surrogate_bin_centers():
         return Windows(ev, kept, partial, hazards, resident=True, capacity=48)
 
     ws = ComponentWorkspace(panels, evidence, genetic_map=gm, windows_factory=factory)
-    assert_array_equal(ws.bin_counts, [1, 1, 3, 4])
+    # v4.53.0 D07-07: center-anchored odd_cap=3 keeps both 0.75 cM and 1.0 cM blocks at 3 symmetric bins (8 total).
+    assert_array_equal(ws.bin_counts, [1, 1, 3, 3])
     beam = WindowBeam(ws, None, gm, DEFAULT_RESET_RATE, MAP_PROBABILITY_FLOOR)
-    assert_array_equal(beam.bin_counts, [1, 1, 3, 4])
-    assert beam.logs.shape[1] == len(ws.bin_centers_morgans) == 9
-    expected_hazards = np.zeros(9, dtype=np.float64)
+    assert_array_equal(beam.bin_counts, [1, 1, 3, 3])
+    assert beam.logs.shape[1] == len(ws.bin_centers_morgans) == 8
+    expected_hazards = np.zeros(8, dtype=np.float64)
     floor_h = -math.log1p(-MAP_PROBABILITY_FLOOR)
     expected_hazards[1:] = np.maximum(DEFAULT_RESET_RATE * np.diff(ws.bin_centers_morgans), floor_h)
     expected_rho = compose_bin_resets(np.ascontiguousarray(beam.logs[:, :, 0] != 0.0), expected_hazards)

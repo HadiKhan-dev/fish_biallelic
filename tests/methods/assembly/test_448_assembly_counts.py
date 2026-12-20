@@ -63,7 +63,7 @@ def test_coupled_deletion_needs_sequence_certificate():
     assert list(count._death_class(engine, rows, team)) == [2]
     scores = engine.per_sample(rows, team)
     shadows = count._unique_death_shadows(engine, geometry, rows, team)
-    view = count._CountSamples(ws.count_samples, ws.evidence)
+    view = count._CountSamples(ws.count_samples)
     options, starts = count.option_scores(ws.leaves, ws.offsets, ws.windows.view(2), 2)
     rule, seed = CountRuleParameters(), ["ibd", "deletion"]
     args = (
@@ -74,7 +74,7 @@ def test_coupled_deletion_needs_sequence_certificate():
     assert count._coupled_deletion_bound_excludes(*args)[0]
     direct = criterion.decide(
         view(scores), view(engine.per_sample(rows[:2].copy(), team)), view(shadows[0]), cost,
-        kind="deletion", config=rule, seed_key=seed, sample_keys=view.sample_keys,
+        kind="deletion", config=rule, seed_key=seed,
     )
     assert direct.total.passes and not direct.sequence.passes
     assert not count._coupled_deletion_bound_excludes(*args, shadow_scores=lambda: shadows)[0]
@@ -134,10 +134,10 @@ def test_report_overflowing_nonrepresentative_death_reference():
     geometry = RowGeometry([leaves, leaves])
     rows = np.array([[0, 0], [1, 1], [2, 2]])
     engine = _StubEngine(lambda p: np.full(6, 0. if len(p) == 2 else (8. if 0 not in p else 6.)), samples=6)
-    view = count._CountSamples(None, None)
+    view = count._CountSamples(None)
     decision, _, _, detail = count._symmetric_decision(
         engine, geometry, rows, np.full(6, 10.), np.zeros(6), B.team(),
-        criterion.founder_code([3, 3]), CountRuleParameters(bootstrap_resamples=32, shadow_combinations=1),
+        criterion.founder_code([3, 3]), CountRuleParameters(shadow_combinations=1),
         ["tie"], "deletion", view,
     )
     assert decision.accept_larger and detail["sequence_founder"] == 0
@@ -213,7 +213,7 @@ def test_tied_batch_guard_compares_each_target_before_continuation(monkeypatch):
     for start in (rows, rows[::-1].copy()):
         engine = _StubEngine(score, samples=n, blocks=2, rows_per_block=8, gallop_start=2)
         result = count.count_pass(
-            engine, geom, start, code, CountRuleParameters(bootstrap_resamples=32, shadow_combinations=8),
+            engine, geom, start, code, CountRuleParameters(shadow_combinations=8),
             B.team(), ["veto"], gate=Gate(), record_hidden_failures=False,
         )
         step = next(d for d in result.decisions if d.founders == 6 and d.shadow_alternatives)

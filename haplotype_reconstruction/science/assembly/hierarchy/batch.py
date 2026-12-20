@@ -37,6 +37,7 @@ from ..alternatives import (
 )
 from ..count_rule import criterion as count_criterion
 from ..count_rule.founder_gate import founder_gate
+from ..count_rule.geometry import NEAREST_LOG_ENTRIES, NearestLog, RowGeometry, nearest_log_agrees
 from ..parameters import MAX_BRANCHES
 
 
@@ -156,7 +157,7 @@ def join_inputs(
 
 def _run_single(
     task: JoinTask, scoring: np.ndarray, budget, *, report_switches=False, max_branches=MAX_BRANCHES, progress=None,
-    cohort=None, plain=None,
+    cohort=None, plain=None, nearest_log=None,
 ) -> JoinRecord:
     """Join one batch (see the module docstring); results never depend on the budget.
 
@@ -166,7 +167,7 @@ def _run_single(
         task,
         _search(
             task, scoring, budget, report_switches=report_switches, max_branches=max_branches, progress=progress,
-            cohort=cohort, plain=plain,
+            cohort=cohort, plain=plain, nearest_log=nearest_log,
         ),
     )
 
@@ -211,11 +212,12 @@ def _founder_gate_evidence(
 
 def _search(
     task: JoinTask, scoring: np.ndarray, budget, *, report_switches, max_branches, progress=None, cohort=None,
-    plain=None,
+    plain=None, nearest_log=None,
 ) -> _LocalJoin:
     """The join search of one batch in local row terms; its outcome reads only the batch's join view (and, with a
     census attached, the census label). ``progress`` (core.progress) reaches the panel search; a resumed search
-    fits the linker and runs the beam again (deterministic functions of the inputs) before continuing."""
+    fits the linker and runs the beam again (deterministic functions of the inputs) before continuing.
+    ``nearest_log``: receives the search's nearest-row questions and answers (probability_replay_agrees)."""
     from ..join import beam as join_beam
     from ..join import search as join_search
     from ..linker import em as linker_em
@@ -300,6 +302,7 @@ def _search(
         progress=progress,
         genetic_map=settings.genetic_map,
         corrected=settings.corrected,
+        nearest_log=nearest_log,
     )
     return _LocalJoin(
         outcome=outcome,
@@ -362,9 +365,80 @@ def _record(task: JoinTask, searched: _LocalJoin) -> JoinRecord:
     )
 
 
+def branch_views(task: JoinTask) -> tuple[list[int], list[int]]:
+    """(the search each branch of ``task`` maps, the first branch of each search): the partition of the batch's
+    joint input family into equal join views, numbered by first occurrence exactly as run_batch runs them. A batch
+    without branches is one search of the task itself (([0], [0]))."""
+    if not task.branches:
+        return [0], [0]
+    search_of_view: dict[str, int] = {}
+    branch_search: list[int] = []
+    first: list[int] = []
+    for index in range(len(task.branches)):
+        view = join_view(replace(task, components=task.branches[index], branches=(), branch_sources=()))
+        if view not in search_of_view:
+            search_of_view[view] = len(first)
+            first.append(index)
+        branch_search.append(search_of_view[view])
+    return branch_search, first
+
+
+class ProbabilityReplay:
+    """One batch's side of a probability replay: whether it repeats, search for search, a recorded batch that
+    differed from it only in the stored ALT probabilities of its prepared panels.
+
+    The caller establishes that every other input the batch reads is equal (stages.assembly.join_records:
+    positions, kept and inference calls, graded calls, components, branches and their sources, masks, samples,
+    scores, settings and code) and that no tie census is attached. The probabilities then reach the batch through
+    two readers only. The join views (which branches share a search) must give the recorded partition
+    ``branch_search``. Each search reads them through RowGeometry.nearest_options alone, so it repeats the recorded
+    search when every recorded question gets its recorded answer from the new probabilities (count_rule.geometry.
+    NearestLog). The recorded JoinRecord is then the record a full run of the batch publishes, in every field the
+    search determines: its rows, likelihood, summary, families and decisions. Its ``seconds`` and the summary's
+    schedule-dependent work counters are those of the recorded run, as they are for any cached join.
+
+    The batch's partition and the count geometry of a search are built once and serve every recorded probe asked
+    of them. One geometry is held at a time, so the peak is one materialised branch: what the full join holds.
+    """
+
+    def __init__(self, task: JoinTask) -> None:
+        self.task = task
+        self._views: tuple[list[int], list[int]] | None = None
+        self._geometry: tuple[int, RowGeometry] | None = None
+
+    def _search_geometry(self, index: int) -> RowGeometry:
+        if self._geometry is None or self._geometry[0] != index:
+            task = self.task
+            branch = task if not task.branches else replace(
+                task, components=task.branches[index], branches=(), branch_sources=()
+            )
+            self._geometry = None  # release the previous search's geometry before building the next
+            self._geometry = (index, RowGeometry.from_panels(_input_blocks(branch), reverse=task.settings.reverse))
+        return self._geometry[1]
+
+    def agrees(self, branch_search, nearest_logs) -> bool:
+        """``nearest_logs``: one encoded NearestLog per recorded search, in search order."""
+        if self.task.settings.census is not None:
+            return False
+        if self._views is None:
+            self._views = branch_views(self.task)
+        partition, first = self._views
+        if partition != [int(search) for search in branch_search] or len(first) != len(nearest_logs):
+            return False
+        return all(
+            nearest_log_agrees(self._search_geometry(index), encoded)
+            for index, encoded in zip(first, nearest_logs, strict=True)
+        )
+
+
+def probability_replay_agrees(task: JoinTask, branch_search, nearest_logs) -> bool:
+    """Whether ``task`` repeats the batch recorded as (``branch_search``, ``nearest_logs``): ProbabilityReplay."""
+    return ProbabilityReplay(task).agrees(branch_search, nearest_logs)
+
+
 def run_batch(
     task: JoinTask, scoring: np.ndarray, budget, *, progress: Progress | None = None, cohort: np.ndarray | None = None,
-    plain: np.ndarray | None = None,
+    plain: np.ndarray | None = None, nearest_logs: list[NearestLog] | None = None,
 ) -> JoinRecord:
     """Compare a complete bounded Cartesian input family on one common cohort.
 
@@ -375,9 +449,22 @@ def run_batch(
     ``progress``: the batch's partial-progress capability (core.progress); its "batch" frame holds the completed
     branch searches, and the search in progress adds its own frames (search_panel, PanelSearch). A resumed batch
     publishes the record the uninterrupted batch would have published.
+    ``nearest_logs``: an empty list that receives one NearestLog per search run here, in search order (None: not
+    recorded). The searches share one budget of NEAREST_LOG_ENTRIES questions, so the batch's logs are bounded
+    whatever its branch count (costs.batch_memory_bytes counts them). A resumed batch's list is incomplete: the
+    caller discards it.
     """
+
+    def search_log() -> NearestLog | None:
+        if nearest_logs is None:
+            return None
+        nearest_logs.append(NearestLog(NEAREST_LOG_ENTRIES - sum(len(log.entries) for log in nearest_logs)))
+        return nearest_logs[-1]
+
     if not task.branches:
-        return _run_single(task, scoring, budget, progress=progress, cohort=cohort, plain=plain)
+        return _run_single(
+            task, scoring, budget, progress=progress, cohort=cohort, plain=plain, nearest_log=search_log()
+        )
     from ..alternatives import terminal_winners
     from ..orders import panel_key
 
@@ -412,7 +499,7 @@ def run_batch(
                 # Unperformed inner histories remain explicit source uncertainty.
                 searched = _search(
                     branch, scoring, budget, report_switches=True, max_branches=1, progress=progress, cohort=cohort,
-                    plain=plain,
+                    plain=plain, nearest_log=search_log(),
                 )
                 search_of_view[view] = len(searches)
                 searches.append(searched)

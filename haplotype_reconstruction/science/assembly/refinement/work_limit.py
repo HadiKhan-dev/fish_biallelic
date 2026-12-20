@@ -308,7 +308,10 @@ class WindowWorkState:
         return WindowWorkCounters(
             window_work_limits=sum(bool(v.get("work_limit", False)) for v in accounts),
             window_work_calls=len(accounts),
-            window_work_units=sum(int(v["work_used"]) for v in accounts),
+            window_work_units=sum(
+                int(v["work_used"]) + int(v.get("work_abandoned_budget", 0)) + int(v.get("work_reserve_used", 0))
+                for v in accounts
+            ),
             window_work_retries=sum(int(v.get("work_retries", 0)) for v in accounts),
             window_work_discarded_focals=sum(int(v.get("work_discarded", 0)) for v in accounts),
         )

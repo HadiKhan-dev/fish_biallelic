@@ -7,10 +7,12 @@ after completion). Science decides every move; nothing here estimates an allele.
 Method: docs/methods/founder_refinement.md#diplotype-exchange.
 
 A component runs a diplotype pass and then a site pass, each committing one move per round until none passes.
-After either pass commits, the component gets the ordinary fixed-K fit of its level (SweepEngine.converge, with
-the polish when the run's refinement has one). Publication requires convergence within the sweep cap,
-completion within the window work limit, and preservation of the prepared paths of retained release
-families. Both passes run again after publication.
+Every accepted move is validated against retained release families (falling back to the longest retained-safe
+prefix when a multi-move pass touches a retained span). After either pass commits, the component gets the
+ordinary fixed-K fit of its level (SweepEngine.converge, with the polish when the run's refinement has one)
+before publication. A failed polish restores the snapshot, including all equally scoring families.
+Retry a geometrically shorter prefix when there is more than one commitment. A prefix can
+publish only after the same convergence, graded-score and release-family checks (D05-04).
 
 Components are worked one after the other inside one task: every final assembly seen so far has exactly one
 component per contig (119 of 119 contigs of the 4.21 development roots), and each component's kernels use the
@@ -682,9 +684,8 @@ def exchange_component(
     view (component_evidence); context, settings: those of its level's refinement; families: the release families
     lying in the component; team: the task's thread team. Exchange rows: [(component-local block, source row,
     start, stop, donor, alleles, released)] in commitment order (alleles = the row's reading, released = its
-    released calls; both None for a splice row). A fit that fails to converge within the sweep cap,
-    stops at the window work limit, or changes retained family paths restores the iteration's snapshot
-    and ends the step.
+    released calls; both None for a splice row). Publish only converged, retained-safe fits, trying
+    shorter prefixes when a pass with several commitments cannot be polished.
     """
     rows = np.ascontiguousarray(component.rows, np.int64)
     founders, blocks = rows.shape
@@ -729,6 +730,66 @@ def exchange_component(
         build.close()
 
 
+def _retained_safe_prefix(
+    pass_fn,
+    pass_args: tuple,
+    pass_kwargs: dict[str, Any],
+    start_rows: np.ndarray,
+    ref_rows: np.ndarray,
+    start_panels: list[PreparedPanel],
+    start_latent: list[np.ndarray | None],
+    retained: tuple[ReleaseFamily, ...],
+    component: FounderComponent,
+    build: _ExchangeBuilder,
+    initial_outcome: dict[str, Any],
+) -> tuple[np.ndarray, list[PreparedPanel], list[np.ndarray | None], list[tuple], dict[str, Any]]:
+    """Replay a multi-move exchange pass 1 round at a time to retain the longest retained-safe prefix (D05-04)."""
+    cur_rows = start_rows.copy()
+    cur_panels = list(start_panels)
+    cur_latent = list(start_latent)
+    build.commit(cur_panels, cur_latent)
+    accepted_count = len(initial_outcome.get("accepted", ()))
+    safe_added: list[tuple] = []
+    safe_rounds: list[dict[str, Any]] = []
+    safe_accepted: list[dict[str, Any]] = []
+    safe_f: float | None = None
+    if accepted_count > 1:
+        for _ in range(accepted_count):
+            next_rows, next_panels, next_latent, step_added, step_out = pass_fn(
+                cur_rows, cur_panels, cur_latent, *pass_args, max_rounds=1, **pass_kwargs
+            )
+            if not step_out.get("accepted"):
+                break
+            if _family_rows_changed(retained, component, ref_rows, next_rows):
+                build.commit(cur_panels, cur_latent)
+                break
+            cur_rows, cur_panels, cur_latent = next_rows, next_panels, next_latent
+            safe_added.extend(step_added)
+            safe_rounds.extend(step_out.get("rounds", ()))
+            safe_accepted.extend(step_out.get("accepted", ()))
+            safe_f = step_out.get("F_committed")
+    clipped = dict(initial_outcome)
+    clipped["rounds"] = safe_rounds
+    clipped["accepted"] = safe_accepted
+    clipped["F_committed"] = safe_f
+    clipped["retained_prefix_clipped"] = True
+    return cur_rows, cur_panels, cur_latent, safe_added, clipped
+
+
+def _format_exchange_moves(outcome: Mapping[str, Any], site_outcome: Mapping[str, Any]) -> str:
+    """Format accepted diplotype and site exchange moves for diagnostic logging."""
+    described = [
+        (f"diplotype row {move['v']} via {move['w']} on [{move['start']}, {move['stop']})", move)
+        for move in outcome["accepted"]
+    ] + [
+        (f"site rows {move['rows']} at {move['site']}", move) for move in site_outcome["accepted"]
+    ]
+    return ", ".join(
+        f"{description} {move['gain']:.6g} nats ({move['gain_without_top']:.6g} without strongest)"
+        for description, move in described
+    )
+
+
 def _run_exchange_component(
     number: int,
     component: FounderComponent,
@@ -758,18 +819,56 @@ def _run_exchange_component(
     base_eligible = _site_eligible(retained, component, offsets)
     eligible = base_eligible
     pass_cap = int(EXCHANGE_COMPONENT_MAX_PASSES) if max_passes is None else max(0, int(max_passes))
+    accepted_passes = 0
+    retry_limit: int | None = None
     with team.scope():
-        for _ in range(pass_cap):
+        while accepted_passes < pass_cap:
             start = rows.copy()
-            snapshot = (panels, latent, len(entries), active_families, report["commitments"])
-            rows, panels, latent, added, outcome = exchange_pass(
-                rows, panels, latent, evidence, kept, hazards, build, team
+            panels_start = list(panels)
+            latent_start = list(latent)
+            snapshot = (panels_start, latent_start, len(entries), active_families, report["commitments"])
+            rows, panels, latent, added_dip, outcome = exchange_pass(
+                rows, panels, latent, evidence, kept, hazards, build, team,
+                max_rounds=retry_limit,
             )
-            entries.extend(added)
-            rows, panels, latent, added, site_outcome = site_exchange_pass(
+            if retained and outcome["accepted"] and _family_rows_changed(retained, component, start, rows):
+                rows, panels, latent, added_dip, outcome = _retained_safe_prefix(
+                    exchange_pass,
+                    (evidence, kept, hazards, build, team),
+                    {},
+                    start,
+                    start,
+                    panels_start,
+                    latent_start,
+                    retained,
+                    component,
+                    build,
+                    outcome,
+                )
+            entries.extend(added_dip)
+            rows_pre_site = rows.copy()
+            panels_pre_site = list(panels)
+            latent_pre_site = list(latent)
+            site_kwargs = dict(reset_rate=config.reset_rate, scratch=scratch_arrays(scratch))
+            rows, panels, latent, added_site, site_outcome = site_exchange_pass(
                 rows, panels, latent, evidence, kept, hazards, eligible,
-                build, team, reset_rate=config.reset_rate, scratch=scratch_arrays(scratch),
+                build, team, **site_kwargs,
+                max_rounds=None if retry_limit is None else max(0, retry_limit - len(outcome["accepted"])),
             )
+            if retained and site_outcome["accepted"] and _family_rows_changed(retained, component, start, rows):
+                rows, panels, latent, added_site, site_outcome = _retained_safe_prefix(
+                    site_exchange_pass,
+                    (evidence, kept, hazards, eligible, build, team),
+                    site_kwargs,
+                    rows_pre_site,
+                    start,
+                    panels_pre_site,
+                    latent_pre_site,
+                    retained,
+                    component,
+                    build,
+                    site_outcome,
+                )
             for round_ in site_outcome["rounds"]:
                 for trial in round_["pricing_disagreements"]:
                     record_diagnostic(
@@ -778,11 +877,13 @@ def _run_exchange_component(
                         f"({trial['priced_gain_without_top']:.6g} without strongest), "
                         f"exact gain {trial['gain']:.6g} nats ({trial['gain_without_top']:.6g} without strongest)"
                     )
-            entries.extend(added)
+            entries.extend(added_site)
             passed = dict(
                 outcome, site_exchange=site_outcome, rows_start=start.tolist(), rows_committed=rows.tolist(),
                 polish=None,
             )
+            if retry_limit is not None:
+                passed["retry_max_moves"] = retry_limit
             report["passes"].append(passed)
             commitments = len(outcome["accepted"]) + len(site_outcome["accepted"])
             if not commitments:
@@ -834,7 +935,10 @@ def _run_exchange_component(
                 raise InvariantError("an exchange commitment lowered the exact objective")
             original = float(panel_objective(np.asarray(engine.per_sample(start, team), np.float64))) if graded else None
             label = f"exchange.polish{len(report['passes'])}"
-            reverted = None
+            polish_issue: str | None = None
+            polished: np.ndarray | None = None
+            after = before
+            live: Sequence[Any] = ()
             try:
                 with engine.component_store(*component_store_bytes(len(engine.windows.templates), founders)):
                     fit = engine.converge(rows, label, team, polish=bool(getattr(settings.config, "polish", False)))
@@ -846,7 +950,7 @@ def _run_exchange_component(
                     label=label, F_before=before, F_after=before, changed=False, converged=False,
                     window_work_limit=True,
                 )
-                reverted = "window work limit"
+                polish_issue = "window work limit"
             else:
                 polished = np.ascontiguousarray(chosen.rows, np.int64)
                 after = float(panel_objective(np.asarray(scores, np.float64)))
@@ -858,28 +962,29 @@ def _run_exchange_component(
                     converged=bool(fit.summary.converged),
                 )
                 if not fit.summary.converged:
-                    reverted = "fit did not converge"
+                    polish_issue = "fit did not converge"
                 elif original is not None and after < original - floor:
-                    reverted = "lower graded assembly score"
+                    polish_issue = "lower graded assembly score"
                 elif _family_rows_changed(retained, component, start, polished):
-                    reverted = "release family rows changed"
-            if reverted is not None:
+                    polish_issue = "release family rows changed"
+            if polish_issue is not None:
+                moves = _format_exchange_moves(outcome, site_outcome)
+                # A structural improvement alone cannot replace a verified fit.
+                # Restore all panel, release and builder state before trying a
+                # shorter prefix. Each retry at most halves the number of moves.
                 rows = start
                 panels, latent, entry_count, active_families, report["commitments"] = snapshot
+                build.commit(panels, latent)
                 del entries[entry_count:]
-                passed["reverted"] = reverted
-                discarded = [
-                    (f"diplotype row {move['v']} via {move['w']} on [{move['start']}, {move['stop']})", move)
-                    for move in outcome["accepted"]
-                ] + [
-                    (f"site rows {move['rows']} at {move['site']}", move) for move in site_outcome["accepted"]
-                ]
-                moves = ", ".join(
-                    f"{description} {move['gain']:.6g} nats ({move['gain_without_top']:.6g} without strongest)"
-                    for description, move in discarded
-                )
-                record_diagnostic(f"[exchange component {number}] reverted ({reverted}): {moves}")
-                break
+                passed["reverted"] = polish_issue
+                record_diagnostic(f"[exchange component {number}] reverted ({polish_issue}): {moves}")
+                if commitments <= 1:
+                    break
+                retry_limit = commitments // 2
+                continue
+            accepted_passes += 1
+            retry_limit = None
+            assert polished is not None
             rows = polished
             fresh = tuple(
                 ReleaseFamily.from_mapping(

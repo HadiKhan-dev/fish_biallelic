@@ -14,14 +14,14 @@ changes; this module adds:
   with the two bins that share the edge (a change inside either bin is placed at that edge). Calls, counts and
   the map are unchanged.
 * A truth-free junction detector, reported as a table; it never masks. Calls are grouped into loci by
-  overlapping reported intervals. For each meiosis decidable across a locus, y = parity of its calls there.
+  persistent peaks of the summed triangular call densities. For each meiosis decidable across a locus, y = parity of its calls there.
   y = s XOR f: s ~ Bernoulli(q) is a real change of transmitted homologue across the locus, f (prior 1/2, one per
   parent) a frame flip of the parent shared by all its children. Ordinary recombination, hotspots included,
   bounds q by a ceiling h (a point hotspot plus the background map rate across the locus); a junction does not.
   Mixing statistic: log sup_q L(q) - log sup_{q<=h} L(q) (all-or-none patterns are explained by f). The two
   ends of a displaced or inverted segment switch in the same meioses: the pairing statistic compares y at a
   second locus predicted from the first (up to a discordance probability e) with independent switching there,
-  takes the smaller of the two directions and subtracts log(number of possible locus pairs on the chromosome).
+  takes the smaller of the two directions and subtracts the log of the larger of the number of possible locus pairs and the genetic-span reference.
   Likelihood ratios are conditional on the calls, not calibrated posterior odds. Under the explicit convention
   reversal (the ``reverse`` argument; core.ties) the report's exact ties (best paired locus, profile
   maximum on the switch grid, nearest supplied breakpoint) go to the last candidate instead of the first; the
@@ -77,9 +77,9 @@ _LOG2 = math.log(2.0)
 _INV_PHI = 0.5 * (math.sqrt(5.0) - 1.0)
 _GOLDEN_ITERS = 32
 _PAIR_CACHE_MAX_BITS = 11  # <= 2048 direct-mapped (n, m) rows (~8.6 MiB cap independent of d_max).
-# Adversarial worst-case guard: when more than _MAX_PAIRING_LOCI mixed loci produce more than
-# _MAX_PAIRING_LOCI * (_MAX_PAIRING_LOCI - 1) // 2 candidate pairs, keep the top loci by mixing_log_lr
-# (zero effect whenever mixed loci <= 512 or candidate pairs are within budget).
+# Fixed genetic grid spacing (Morgans, 0.5 cM) for chromosome-wide pairing multiplicity correction (D10-33).
+_BONFERRONI_GRID_MORGANS = 0.005
+# Legacy optional cap retained for explicit callers; default pairing is exact deduplicated branch-and-bound (D10-34).
 _MAX_PAIRING_LOCI = 512
 
 _SWITCH_LOG_P_1D = np.ascontiguousarray(np.log(SWITCH_GRID), dtype=np.float64)
@@ -95,17 +95,19 @@ _DISC_SUBSET_OF_SWITCH = bool(
     and SWITCH_GRID.size > 0
     and np.all(np.isin(DISCORDANCE_GRID, SWITCH_GRID))
     and float(SWITCH_GRID.min()) > 0.0
-    and float(SWITCH_GRID.max()) <= 0.5
+    and float(SWITCH_GRID.max()) == 0.5
 )
 
 
 _OVERLOADS = overload_table(
     {
         "_build_pairing_index": "u64[2]*2, i64[1]*2",
+        "_canonicalize_and_bounds": "u64[2]*2, i64[1], f64",
         "_decidable_matrix": "f64[1]:ro*2, f64[2]:ro, i64[1]:ro",
         "_pack_parent_bits": "b[2], u8[2], i64[1]*3",
-        "_pairing_best_sparse": "u64[2]*2, i64[1]*15, f64[1]*4, i64*3, b",
+        "_pairing_best_sparse": "u64[2]*2, i64[1]*16, f64[1]*6, i64*3, b",
         "_pairing_scores_dense": "u64[2]*2, i64[1], f64[1]*4, i64*3, b*2",
+        "_pairing_self_scores": "u64[2]*2, i64[1]*2, f64[1]*4, i64*3",
     }
 )
 
@@ -901,18 +903,122 @@ def _pairing_scores_dense(
     return scores
 
 
+@kernel(overloads=_OVERLOADS["_canonicalize_and_bounds"], cache=True, nogil=True)
+def _canonicalize_and_bounds(dec_bits, odd_bits, pw_off, log_odds_e_min):
+    """Canonicalize per-parent odd bitstrings under 0/1 parity flips and compute exact algebraic
+    upper bounds on ``pairing_log_lr(u, v)`` (D10-34).
+
+    Proof: for any ``e in [e_min, 0.5]`` and ``0 <= m <= n - m``,
+    ``L_mix(0, n; e) - L_mix(m, n; e) <= m * log((1 - e_min) / e_min)`` and
+    ``L_mix(0, n; e) - L_mix(m, n; 0.5) <= (n - 1) * log(2)``. Dropping edges can only decrease
+    both ``m`` and ``n - 1``, so ``pairing_log_lr(u, v) <= min(ub[u], ub[v])`` holds for all pairs.
+    """
+    m = dec_bits.shape[0]
+    n_words = dec_bits.shape[1]
+    n_parents = len(pw_off) - 1
+    canon_odd = np.zeros((m, n_words), np.uint64)
+    ub = np.zeros(m, np.float64)
+    all1 = np.uint64(0xFFFFFFFFFFFFFFFF)
+    for u in range(m):
+        m_tot = np.int64(0)
+        n_m1_tot = np.int64(0)
+        for p in range(n_parents):
+            w0 = pw_off[p]
+            w1 = pw_off[p + 1]
+            n_p = np.int64(0)
+            k_p = np.int64(0)
+            flip = False
+            found_first = False
+            for w in range(w0, w1):
+                dw = dec_bits[u, w]
+                if dw:
+                    ow = odd_bits[u, w] & dw
+                    if not found_first:
+                        lsb = dw & ((dw ^ all1) + np.uint64(1))
+                        flip = (ow & lsb) != np.uint64(0)
+                        found_first = True
+                    n_p += _pop64(dw)
+                    k_p += _pop64(ow)
+            if n_p >= 2:
+                m_p = k_p if k_p <= n_p - k_p else n_p - k_p
+                m_tot += m_p
+                # One switch rate is fitted across parents. Even concordant parents
+                # contribute to the comparison against a common rate of one half.
+                n_m1_tot += n_p - 1
+            for w in range(w0, w1):
+                dw = dec_bits[u, w]
+                if dw:
+                    ow = odd_bits[u, w] & dw
+                    canon_odd[u, w] = (ow ^ dw) if flip else ow
+        ub_m = float(m_tot) * log_odds_e_min
+        ub_n = float(n_m1_tot) * _LOG2
+        ub[u] = ub_m if ub_m <= ub_n else ub_n
+    return canon_odd, ub
+
+
+@kernel(overloads=_OVERLOADS["_pairing_self_scores"], cache=True, nogil=True)
+def _pairing_self_scores(dec_bits, odd_bits, pw_off, group_sizes, sw_lp, sw_l1mp, dc_lp, dc_l1mp, cap, mask, shift):
+    """Exact self-pairing score of every duplicate canonical pattern (group_sizes[u] >= 2)."""
+    m = dec_bits.shape[0]
+    n_parents = len(pw_off) - 1
+    out = np.zeros(m, np.float64)
+    c_n = np.empty(n_parents, np.int64)
+    c_h = np.empty(n_parents, np.int64)
+    c_t = np.empty(n_parents, np.int64)
+    c_d = np.empty(n_parents, np.int64)
+    disc_sums = np.empty(dc_lp.shape[0], np.float64)
+    sw_sums = np.empty(sw_lp.shape[0], np.float64)
+    sw_keys = np.full(cap, -1, np.int64)
+    sw_tbl = np.empty((cap, sw_lp.shape[0]), np.float64)
+    dc_keys = np.full(cap, -1, np.int64)
+    dc_tbl = np.empty((cap, dc_lp.shape[0]), np.float64)
+    for u in range(m):
+        if group_sizes[u] < 2:
+            continue
+        sc = _score_pair_bits(
+            dec_bits,
+            odd_bits,
+            pw_off,
+            u,
+            u,
+            c_n,
+            c_h,
+            c_t,
+            c_d,
+            disc_sums,
+            sw_sums,
+            sw_keys,
+            sw_tbl,
+            dc_keys,
+            dc_tbl,
+            mask,
+            shift,
+            sw_lp,
+            sw_l1mp,
+            dc_lp,
+            dc_l1mp,
+            True,
+            True,
+        )
+        if sc > 0.0:
+            out[u] = sc
+    return out
+
+
 @kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _update_best(best_u, best_sc, u, v, sc, rev):
+def _update_best(best_u, best_sc, rep_idx, u, v, sc, rev):
     if sc <= 0.0:
         return
     bsu = best_sc[u]
     bu = best_u[u]
-    if sc > bsu or (sc == bsu and ((rev and v > bu) or (not rev and v < bu))):
+    rv = rep_idx[v]
+    if sc > bsu or (sc == bsu and (bu < 0 or ((rev and rv > rep_idx[bu]) or (not rev and rv < rep_idx[bu])))):
         best_sc[u] = sc
         best_u[u] = v
     bsv = best_sc[v]
     bv = best_u[v]
-    if sc > bsv or (sc == bsv and ((rev and u > bv) or (not rev and u < bv))):
+    ru = rep_idx[u]
+    if sc > bsv or (sc == bsv and (bv < 0 or ((rev and ru > rep_idx[bv]) or (not rev and ru < rep_idx[bv])))):
         best_sc[v] = sc
         best_u[v] = u
 
@@ -936,6 +1042,9 @@ def _pairing_best_sparse(
     by_r_val,
     by_t_loci,
     by_t_val,
+    rep_idx,
+    ub,
+    floor_sc,
     sw_lp,
     sw_l1mp,
     dc_lp,
@@ -945,7 +1054,7 @@ def _pairing_best_sparse(
     shift,
     rev,
 ):
-    """Exact online best positive pairing partner per active locus in O(M) RAM."""
+    """Exact branch-and-bound online best positive pairing partner per unique pattern in O(U) RAM (D10-34)."""
     m = dec_bits.shape[0]
     n_parents = len(pw_off) - 1
     best_u = np.full(m, -1, np.int64)
@@ -998,8 +1107,14 @@ def _pairing_best_sparse(
                     seen[v] = stamp
                     cands[n_cand] = v
                     n_cand += 1
+        cur_u = best_sc[u] if best_sc[u] >= floor_sc[u] else floor_sc[u]
+        ub_u = ub[u]
         for ci in range(n_cand):
             v = cands[ci]
+            ub_pair = ub[v] if ub[v] <= ub_u else ub_u
+            cur_v = best_sc[v] if best_sc[v] >= floor_sc[v] else floor_sc[v]
+            if cur_u > ub_pair + 1e-12 and cur_v > ub_pair + 1e-12:
+                continue
             sc = _score_pair_bits(
                 dec_bits,
                 odd_bits,
@@ -1025,7 +1140,9 @@ def _pairing_best_sparse(
                 True,
                 True,
             )
-            _update_best(best_u, best_sc, u, v, sc, rev)
+            _update_best(best_u, best_sc, rep_idx, u, v, sc, rev)
+            if best_sc[u] > cur_u:
+                cur_u = best_sc[u]
     return best_u, best_sc
 
 
@@ -1185,15 +1302,14 @@ def _best_pairing_scores(
     *,
     reverse: bool = False,
     mixing_scores: Sequence[float] | NDArray[np.float64] | None = None,
-    max_pairing_loci: int | None = _MAX_PAIRING_LOCI,
+    max_pairing_loci: int | None = None,
     search_status: np.ndarray | None = None,
 ) -> tuple[NDArray[np.int64], NDArray[np.float64]]:
-    """Best positive-score pairing partner and score per locus in O(J) pairing RAM.
+    """Best positive-score pairing partner and score per locus in O(J) pairing RAM (D10-34).
 
-    Exact whenever active mixed loci <= ``max_pairing_loci`` (default 512) or the sparse candidate-pair
-    upper bound is at most ``max_pairing_loci * (max_pairing_loci - 1) // 2`` (and whenever
-    ``max_pairing_loci is None``). On dense adversarial chromosomes exceeding both, restricts pairing
-    to the top ``max_pairing_loci`` active loci by ``mixing_log_lr`` (mirror- and 0/1-flip-invariant).
+    Deduplicates canonical 0/1-flip-invariant parity patterns and applies exact algebraic branch-and-bound
+    pruning over the sparse minority/threshold inverted index with no hard 512-locus truncation cliff.
+    Explicit integer ``max_pairing_loci`` remains honored when supplied by callers.
     """
     n_loci = len(loci)
     best_j = np.full(n_loci, -1, dtype=np.int64)
@@ -1246,19 +1362,19 @@ def _best_pairing_scores(
     dec_act = np.ascontiguousarray(decidable_all[active], dtype=np.bool_)
     odd_act = np.ascontiguousarray([loci[int(i)]["odd"] for i in active], dtype=np.uint8)
     dec_bits, odd_bits = _pack_parent_bits(dec_act, odd_act, p_off, p_edges, pw_off)
-    idx_data = _build_pairing_index(dec_bits, odd_bits, pw_off, p_sizes)
     if cap_loci is not None and len(active) > cap_loci:
+        idx_raw = _build_pairing_index(dec_bits, odd_bits, pw_off, p_sizes)
         budget = cap_loci * (cap_loci - 1) // 2
         if _estimate_candidate_pairs(
-            idx_data[2],
-            idx_data[5],
-            idx_data[6],
-            idx_data[7],
-            idx_data[8],
-            idx_data[9],
-            idx_data[10],
-            idx_data[11],
-            idx_data[12],
+            idx_raw[2],
+            idx_raw[5],
+            idx_raw[6],
+            idx_raw[7],
+            idx_raw[8],
+            idx_raw[9],
+            idx_raw[10],
+            idx_raw[11],
+            idx_raw[12],
             p_sizes,
             len(active),
             budget,
@@ -1281,14 +1397,42 @@ def _best_pairing_scores(
             active = active[keep_u]
             dec_bits = np.ascontiguousarray(dec_bits[keep_u], dtype=np.uint64)
             odd_bits = np.ascontiguousarray(odd_bits[keep_u], dtype=np.uint64)
-            idx_data = _build_pairing_index(dec_bits, odd_bits, pw_off, p_sizes)
-    cap, mask, shift = _cache_shape(int(p_sizes.max()), len(p_sizes), len(active))
-    best_u, best_sc = _pairing_best_sparse(
-        dec_bits,
-        odd_bits,
+    e_min = float(DISCORDANCE_GRID[0])
+    log_odds_e_min = math.log((1.0 - e_min) / e_min)
+    canon_odd, ub_all = _canonicalize_and_bounds(dec_bits, odd_bits, pw_off, log_odds_e_min)
+    # Deduplicate identical canonical (dec_bits, canon_odd) patterns so duplicate clusters resolve in O(1).
+    groups_map: dict[bytes, int] = {}
+    group_members: list[list[int]] = []
+    group_first_idx: list[int] = []
+    for loc_u in range(len(active)):
+        sig = dec_bits[loc_u].tobytes() + canon_odd[loc_u].tobytes()
+        gid = groups_map.get(sig)
+        if gid is None:
+            gid = len(group_members)
+            groups_map[sig] = gid
+            group_members.append([loc_u])
+            group_first_idx.append(loc_u)
+        else:
+            group_members[gid].append(loc_u)
+    n_uniq = len(group_members)
+    first_arr = np.asarray(group_first_idx, dtype=np.int64)
+    ub_uniq = ub_all[first_arr]
+    # Order unique patterns descending by exact upper bound for maximal branch-and-bound pruning.
+    order_u = np.argsort(-ub_uniq, kind="stable")
+    u_src = first_arr[order_u]
+    u_dec = np.ascontiguousarray(dec_bits[u_src], dtype=np.uint64)
+    u_odd = np.ascontiguousarray(canon_odd[u_src], dtype=np.uint64)
+    u_ub = np.ascontiguousarray(ub_uniq[order_u], dtype=np.float64)
+    u_members = [group_members[int(g)] for g in order_u]
+    u_sizes = np.asarray([len(m_list) for m_list in u_members], dtype=np.int64)
+    # Canonical active-locus representative for external ties: last locus under rev else first locus.
+    rep_idx = np.asarray([m_list[-1] if rev else m_list[0] for m_list in u_members], dtype=np.int64)
+    cap, mask, shift = _cache_shape(int(p_sizes.max()), len(p_sizes), max(2, n_uniq))
+    self_sc = _pairing_self_scores(
+        u_dec,
+        u_odd,
         pw_off,
-        p_sizes,
-        *idx_data,
+        u_sizes,
         _SWITCH_LOG_P_1D,
         _SWITCH_LOG_1MP_1D,
         _DISCORDANCE_LOG_P_1D,
@@ -1296,12 +1440,57 @@ def _best_pairing_scores(
         cap,
         mask,
         shift,
-        rev,
     )
-    hit = best_u >= 0
-    if np.any(hit):
-        best_j[active[hit]] = active[best_u[hit]]
-        best_score[active[hit]] = best_sc[hit]
+    if n_uniq >= 2:
+        idx_u = _build_pairing_index(u_dec, u_odd, pw_off, p_sizes)
+        ext_u, ext_sc = _pairing_best_sparse(
+            u_dec,
+            u_odd,
+            pw_off,
+            p_sizes,
+            *idx_u,
+            rep_idx,
+            u_ub,
+            self_sc,
+            _SWITCH_LOG_P_1D,
+            _SWITCH_LOG_1MP_1D,
+            _DISCORDANCE_LOG_P_1D,
+            _DISCORDANCE_LOG_1MP_1D,
+            cap,
+            mask,
+            shift,
+            rev,
+        )
+    else:
+        ext_u = np.full(n_uniq, -1, dtype=np.int64)
+        ext_sc = np.zeros(n_uniq, dtype=np.float64)
+    # Expand unique-pattern winners back to individual active loci with exact rev tie-breaking.
+    for u in range(n_uniq):
+        m_list = u_members[u]
+        s_sc = float(self_sc[u])
+        e_u = int(ext_u[u])
+        e_sc = float(ext_sc[u]) if e_u >= 0 else 0.0
+        e_partner = int(rep_idx[e_u]) if e_u >= 0 else -1
+        has_self = len(m_list) >= 2 and s_sc > 0.0
+        if not has_self and e_sc <= 0.0:
+            continue
+        for loc_u in m_list:
+            win_p = e_partner if e_sc > 0.0 else -1
+            win_sc = e_sc if e_sc > 0.0 else 0.0
+            if has_self:
+                if rev:
+                    s_partner = m_list[-2] if loc_u == m_list[-1] else m_list[-1]
+                else:
+                    s_partner = m_list[1] if loc_u == m_list[0] else m_list[0]
+                if s_sc > win_sc or (
+                    s_sc == win_sc
+                    and (win_p < 0 or (s_partner > win_p if rev else s_partner < win_p))
+                ):
+                    win_p = s_partner
+                    win_sc = s_sc
+            if win_p >= 0 and win_sc > 0.0:
+                best_j[active[loc_u]] = active[win_p]
+                best_score[active[loc_u]] = win_sc
     return best_j, best_score
 
 
@@ -1483,6 +1672,216 @@ def _continuous_mixture_max(
     return best_p, best_val
 
 
+def _cluster_reported_intervals(
+    reported: NDArray[np.int64],
+    edge_of: NDArray[np.int64],
+    *,
+    reverse: bool = False,
+) -> list[tuple[int, int, list[tuple[int, int]]]]:
+    """Mirror-symmetric triangular-kernel mode clustering of reported crossover intervals (D10-33).
+
+    Evaluates the continuous overlap kernel ``K(x) = sum_i max(0, 1 - |x - c_i| / h_i)`` over the
+    sorted event coordinates ``{a_i, c_i, b_i}`` (symmetrized left+right for exact mirror invariance),
+    floods saddles from highest to lowest, merging neighbouring components
+    only where the intervening valley reaches half the lower component peak.
+    A call follows the basin of its centre to the corresponding mode.
+    """
+    n_calls = len(reported)
+    if n_calls == 0:
+        return []
+    lo_arr = np.asarray(reported[:, 0], dtype=np.int64)
+    hi_arr = np.asarray(reported[:, 1], dtype=np.int64)
+    c_arr = 0.5 * (lo_arr.astype(np.float64) + hi_arr.astype(np.float64))
+    h_arr = np.maximum(0.5, 0.5 * (hi_arr - lo_arr).astype(np.float64))
+    a_arr = c_arr - h_arr
+    b_arr = c_arr + h_arr
+    s_arr = 1.0 / h_arr
+
+    ev_x = np.concatenate((a_arr, c_arr, b_arr))
+    ev_ds = np.concatenate((s_arr, -2.0 * s_arr, s_arr))
+    xs, inv = np.unique(ev_x, return_inverse=True)
+    m = len(xs)
+    ds = np.zeros(m, dtype=np.float64)
+    np.add.at(ds, inv, ev_ds)
+
+    # A zero-coverage gap has exactly zero slope and density. Reset the
+    # integration there so a 1e-16 residual cannot grow over megabases
+    # and alter a remote saddle tie. Use compensated sums within islands.
+    delta = np.zeros(m, dtype=np.int64)
+    np.add.at(delta, inv[:n_calls], 1)
+    np.add.at(delta, inv[2 * n_calls:], -1)
+    opened = np.cumsum(delta)
+    k_vals = np.zeros(m, dtype=np.float64)
+    for direction in (1, -1):
+        slope = height = err = 0.0
+        for i in (range(m - 1) if direction > 0 else range(m - 1, 0, -1)):
+            j = i + direction
+            if opened[min(i, j)] == 0:
+                slope = height = err = 0.0
+                continue
+            change = ds[i] - err
+            updated = slope + change
+            err = (updated - slope) - change
+            slope = updated
+            height += slope * abs(xs[j] - xs[i])
+            k_vals[j] += 0.5 * height
+    np.maximum(k_vals, 0.0, out=k_vals)
+
+    k_scale = max(1.0, float(k_vals.max())) if m else 1.0
+    tol = 1e-11 * k_scale
+
+    # Extract maximal local-maximum plateaus of K(x).
+    peaks: list[tuple[int, int, float, float]] = []
+    idx = 0
+    while idx < m:
+        v = float(k_vals[idx])
+        if v <= tol:
+            idx += 1
+            continue
+        end = idx
+        while end + 1 < m and abs(float(k_vals[end + 1]) - v) <= tol:
+            end += 1
+        left_ok = idx == 0 or float(k_vals[idx - 1]) < v - tol
+        right_ok = end == m - 1 or float(k_vals[end + 1]) < v - tol
+        if left_ok and right_ok:
+            x_pk = 0.5 * (float(xs[idx]) + float(xs[end]))
+            h_pk = 0.5 * (float(k_vals[idx]) + float(k_vals[end]))
+            peaks.append((idx, end, x_pk, h_pk))
+        idx = end + 1
+
+    if not peaks:
+        peaks.append((0, m - 1, float(0.5 * (xs[0] + xs[-1])), 1.0))
+    # The minimum between successive peaks is a watershed. A centre
+    # on a slope belongs to its uphill mode, even if the nearest mode
+    # in bp is across a gap. Split a flat minimum at its midpoint.
+    saddles = []
+    cuts = []
+    for i in range(1, len(peaks)):
+        start, stop = peaks[i - 1][1], peaks[i][0] + 1
+        heights = k_vals[start:stop]
+        valley = float(heights.min())
+        low = np.flatnonzero(heights <= valley + tol) + start
+        cuts.append(0.5 * (float(xs[low[0]]) + float(xs[low[-1]])))
+        saddles.append(valley)
+
+    # Highest saddle first. A low bridge may join a tall neighbour but
+    # cannot then stand in for the taller peak at the next saddle.
+    parent = list(range(len(peaks)))
+    height = [peak[3] for peak in peaks]
+
+    def root(index):
+        while index != parent[index]:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    priority = sorted(range(len(saddles)), key=lambda i: -saddles[i])
+    first = 0
+    while first < len(priority):
+        stop = first + 1
+        while stop < len(priority) and saddles[priority[first]] - saddles[priority[stop]] <= tol:
+            stop += 1
+        for i in sorted(priority[first:stop], reverse=reverse):
+            left, right = root(i), root(i + 1)
+            valley = saddles[i]
+            if valley > tol and valley >= 0.5 * min(height[left], height[right]) - tol:
+                if height[right] > height[left]:
+                    left, right = right, left
+                parent[right] = left
+        first = stop
+
+    buckets: list[list[tuple[int, int]]] = [[] for _ in peaks]
+    order = coordinate_order(reported[:, 1])
+    order = order[coordinate_order(reported[order, 0])]
+    for raw in order:
+        i = int(raw)
+        centre = float(c_arr[i])
+        best = bisect_left(cuts, centre)
+        if best < len(cuts) and cuts[best] == centre:
+            delta = peaks[best + 1][3] - peaks[best][3]
+            best += int(reverse if abs(delta) <= tol else delta > 0.0)
+        buckets[root(best)].append((int(edge_of[i]), i))
+
+    # When a wide supporting interval belongs to a different peak, a bucket
+    # may have a gap even though the full density did not. Never XOR calls
+    # across such a gap. Members are already in increasing start order.
+    groups: list[tuple[int, int, list[tuple[int, int]]]] = []
+    for bucket in buckets:
+        members: list[tuple[int, int]] = []
+        left_bp = right_bp = 0
+        for edge, i in bucket:
+            lo, hi = int(lo_arr[i]), int(hi_arr[i])
+            if members and lo > right_bp:
+                groups.append((left_bp, right_bp, members))
+                members = []
+            if not members:
+                left_bp, right_bp = lo, hi
+            right_bp = max(right_bp, hi)
+            members.append((edge, i))
+        if members:
+            groups.append((left_bp, right_bp, members))
+    groups.sort(key=lambda group: (group[0], group[1]))
+    return groups
+
+
+def _bonferroni_effective_pairs(
+    callable_spans: NDArray[np.float64],
+    reported: NDArray[np.int64],
+    chromosome_map: ChromosomeGeneticMap,
+) -> float:
+    """Fixed chromosome-extent pairing multiplicity decoupled from locus count J (D10-33).
+
+    Computes the continuous pair count ``0.5 * m_eff * (m_eff - 1)`` from the chromosome's callable
+    genetic span at fixed grid resolution ``_BONFERRONI_GRID_MORGANS`` (floored at ``m_eff >= 2.0``),
+    as a lower limit on the multiplicity penalty. The caller also covers every actual
+    locus pair, including on short chromosomes and maps with plateaus.
+    """
+    span_lo = math.inf
+    span_hi = -math.inf
+    if len(callable_spans):
+        s_arr = np.asarray(callable_spans, dtype=np.float64).reshape(-1, 3)
+        valid = np.isfinite(s_arr[:, 0]) & np.isfinite(s_arr[:, 1]) & (s_arr[:, 1] >= s_arr[:, 0])
+        if np.any(valid):
+            span_lo = float(s_arr[valid, 0].min())
+            span_hi = float(s_arr[valid, 1].max())
+    if not (math.isfinite(span_lo) and math.isfinite(span_hi)) and len(reported):
+        span_lo = float(reported[:, 0].min())
+        span_hi = float(reported[:, 1].max())
+    if not (math.isfinite(span_lo) and math.isfinite(span_hi)) or span_hi <= span_lo:
+        return 1.0
+    if chromosome_map.has_map:
+        m_ends = np.asarray(chromosome_map.cumulative_morgans(np.asarray([span_lo, span_hi], dtype=float)), dtype=float)
+        span_morgans = max(0.0, float(m_ends[1] - m_ends[0]))
+    else:
+        span_morgans = max(0.0, float(chromosome_map.fallback_rate_per_bp) * (span_hi - span_lo))
+    m_eff = max(2.0, span_morgans / _BONFERRONI_GRID_MORGANS)
+    return 0.5 * m_eff * (m_eff - 1.0)
+
+
+def _exclude_uncertain_overlaps(decidable, admitted, reported, offsets, firsts, lasts):
+    """Parity across the decoded span needs every possible switch on an edge.
+
+    A call placed at another peak (including a rejected peak) may lie in this
+    span. It is not evidence for absence of a switch. Count all such intervals
+    by endpoint ranks, subtracting calls already included in each parity.
+    Per-edge scratch is O(loci + calls on that edge).
+    """
+    memberships = [[] for _ in range(decidable.shape[1])]
+    for j, item in enumerate(admitted):
+        for edge, index in item[4]:
+            memberships[edge].append((j, index))
+    for edge, own in enumerate(memberships):
+        calls = reported[offsets[edge]:offsets[edge + 1]]
+        if not len(calls):
+            continue
+        overlaps = np.searchsorted(np.sort(calls[:, 0]), lasts, side="right")
+        overlaps -= np.searchsorted(np.sort(calls[:, 1]), firsts, side="left")
+        for j, index in own:
+            if reported[index, 0] <= lasts[j] and reported[index, 1] >= firsts[j]:
+                overlaps[j] -= 1
+        decidable[:, edge] &= overlaps == 0
+
+
 def detect_junctions(
     contig: str,
     names: Sequence[str],
@@ -1503,22 +1902,8 @@ def detect_junctions(
     the report go to the last candidate under the convention reversal (module docstring)."""
     rev = bool(reverse)
     edges = len(parents)
-    # Stable fixed-width integer radix passes keep the original edge/index order within ties.
     edge_of = np.repeat(np.arange(edges), np.diff(crossover_offsets))
-    order = coordinate_order(reported[:, 1])
-    order = order[coordinate_order(reported[order, 0])]
-    members_of = (
-        (int(reported[index, 0]), int(reported[index, 1]), int(edge_of[index]), int(index)) for index in order
-    )
-    groups: list[list[Any]] = []
-    index: int | np.integer
-    for lo, hi, edge, index in members_of:
-        overlaps = bool(groups and lo <= groups[-1][1])
-        if overlaps:
-            groups[-1][1] = max(groups[-1][1], hi)
-            groups[-1][2].append((edge, index))
-        else:
-            groups.append([lo, hi, [(edge, index)]])
+    groups = _cluster_reported_intervals(reported, edge_of, reverse=rev)
     admitted: list[tuple[int, int, float, float, list[tuple[int, int]], int, NDArray[np.uint8]]] = []
     for left, right, members in groups:
         parent_count = len({int(parents[edge]) for edge, _ in members})
@@ -1544,6 +1929,10 @@ def detect_junctions(
             _ro(spans_arr, np.float64),
             _ro(callable_offsets, np.int64),
         )
+        if len(groups) > 1:
+            _exclude_uncertain_overlaps(
+                decidable_all, admitted, reported, crossover_offsets, firsts_arr, lasts_arr
+            )
     else:
         decidable_all = np.zeros((0, edges), dtype=np.bool_)
     loci: list[_Locus] = [
@@ -1644,7 +2033,13 @@ def detect_junctions(
                 breakpoint_distance_bp=float(distance),
             )
         )
+    eff_pairs = (
+        _bonferroni_effective_pairs(callable_spans, reported, chromosome_map) if len(loci) > 1 else 0.0
+    )
+    # Report the size of the tested family. A fixed spatial reference can
+    # stabilize the penalty but cannot justify discounting actual comparisons.
     tests = len(loci) * (len(loci) - 1) // 2
+    bonferroni_penalty = math.log(max(eff_pairs, tests)) if tests else 0.0
     search_status = np.full(len(loci), "inactive", dtype="U8")
     best_j, best_score = (
         _best_pairing_scores(
@@ -1678,7 +2073,7 @@ def detect_junctions(
     result = []
     min_switch = float(SWITCH_GRID[0])
     for row in rows:
-        adjusted = row["pairing_log_lr"] - (math.log(row["pairing_tests"]) if row["pairing_tests"] else 0.0)
+        adjusted = row["pairing_log_lr"] - bonferroni_penalty
         row["junction_log_lr"] = max(row["mixing_log_lr"], adjusted, 0.0)
         row["flagged"] = bool(row["junction_log_lr"] >= config.flag_log_likelihood_ratio)
         if row["flagged"]:

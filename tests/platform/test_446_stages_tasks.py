@@ -311,4 +311,5 @@ def test_catalog_covers_wave1_wave2_kernels_and_closures_stay_isolated():
     assert sorted(m for m in join_cl if ".stages." in m) == [
         "haplotype_reconstruction.stages.assembly",
         "haplotype_reconstruction.stages.assembly.join_records",
+        "haplotype_reconstruction.stages.assembly.join_replay",
     ]

@@ -9,7 +9,7 @@ Covers:
 - B-025: Wide-class anchored quantum banding in data_birth_order and canonical leading-class
   admission in collect_birth_starts / data_births.
 - B-144: K-scaled SearchParameters.replacement_children_limit, resolution-64 gcd-normalized
-  _assignment_graph_binned (W <= 64 * N), and usage-bucketed replacements.
+  _assignment_graph_binned (W <= sites * N), and usage-bucketed replacements.
 - B-026: Three-tier 0/1-swap-equivariant Hamming landmark fallback in landmarks.py.
 - B-147: Shadow-free archived panel competition in merge_dropout_shadows and clean k_log_scores
   / score_margin updates in search.py.
@@ -413,7 +413,7 @@ def test_b144_replacement_limit_binned_graph_normalization_and_usage_buckets():
     assert sp.replacement_children_limit(15) == 64
     assert sp.replacement_children_limit(30) == 64
 
-    # _assignment_graph_binned: bounded W <= 64 * N, gcd-normalized, mirror & sample-order invariant.
+    # _assignment_graph_binned: bounded W <= sites * N, gcd-normalized, mirror & sample-order invariant.
     k, n, length = 4, 10, 800
     bin_starts = np.array([0, 397], dtype=np.int64)
     bin_stops = np.array([397, 800], dtype=np.int64)
@@ -428,7 +428,7 @@ def test_b144_replacement_limit_binned_graph_normalization_and_usage_buckets():
     w = moves._assignment_graph_binned(k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b)
     np.testing.assert_array_equal(w, w.T)
     upper_w = int(np.triu(w, 1).sum())
-    assert 0 < upper_w <= 64 * n
+    assert upper_w == length and w[0, 2] == 397 and w[1, 3] == 403
     nz = w[np.triu_indices(k, 1)]
     nz = nz[nz > 0]
     assert math.gcd(*nz.tolist()) == 1

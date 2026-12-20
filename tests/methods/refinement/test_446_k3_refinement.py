@@ -7,7 +7,7 @@ Covers:
   row) with zero extra Viterbi or prescreen calls.
 - R-3b: refitted galloping and binary search on K (30 -> 15 in <= 9 rounds incl. direct 15 -> 14 check,
   re-linking redundant rows, single-step unimodal overshoot guard, fast-path equivalence for
-  K_drop in {0, 1}, 3-way symmetry, _SteppedReplay batch-drop tuples, and CountDecisionRecord
+  K_drop in {0, 1}, 3-way symmetry, _RootStart batch-drop tuples, and CountDecisionRecord
   encode/decode compatibility).
 - R-4: exact factored dominance precomputation (A_{p,j}, B_j, C_{j,l}) parity vs fallback
   _check_kept_dominance, binary-search _canonical_restricted parity with bounded fixing count,
@@ -500,7 +500,7 @@ def test_r3b_gallop_and_binary_search_30_to_15_and_serialization(monkeypatch):
 
     eng = _StubEngine(score_fn, samples=samples, blocks=2, rows_per_block=15, screen_cap=4, gallop_start=2)
     cost = founder_code([15, 15])
-    rule = CountRuleParameters(bootstrap_resamples=32, shadow_combinations=8)
+    rule = CountRuleParameters(shadow_combinations=8)
     res = count.count_pass(eng, geom, X, cost, rule, B.team(1), ("r3b-30-15", 1), record_hidden_failures=False)
 
     assert len(res.rows) == 15
@@ -575,7 +575,7 @@ def test_r3b_twin_proof_25_to_15(monkeypatch):
 
     eng = _StubEngine(score_fn, samples=samples, blocks=2, rows_per_block=15, screen_cap=6, gallop_start=2)
     cost = founder_code([15, 15])
-    rule = CountRuleParameters(bootstrap_resamples=32, shadow_combinations=8)
+    rule = CountRuleParameters(shadow_combinations=8)
     res = count.count_pass(eng, geom, X, cost, rule, B.team(1), ("r3b-25-15", 2), record_hidden_failures=False)
     assert len(res.rows) == 15
     assert {tie_rules.path_key(r) for r in res.rows} == all_true
@@ -587,7 +587,7 @@ def test_r3b_relinking_and_overshoot_guard(monkeypatch):
     panels = _make_panels(blocks=2, rows_per_block=12, sites=6, seed=44612)
     geom = RowGeometry.from_panels(panels)
     cost = founder_code([12, 12])
-    rule = CountRuleParameters(bootstrap_resamples=32, shadow_combinations=8)
+    rule = CountRuleParameters(shadow_combinations=8)
     samples = 20
     team = B.team(1)
 
@@ -674,7 +674,7 @@ def test_r3b_symmetry_fast_path_and_stepped_replay():
         fx = count_fixture(redundant=redundant, copies=6)
         geom = RowGeometry.from_panels(fx.panels)
         rows = np.ascontiguousarray(fx.component.rows, np.int64)
-        rule = CountRuleParameters(bootstrap_resamples=32)
+        rule = CountRuleParameters()
         outs = []
         for gs in (2, 100):
             eng = SweepEngine(B.workspace(fx), None, RefinementParameters(polish=False, deletion_gallop_start=gs), None)
@@ -682,7 +682,7 @@ def test_r3b_symmetry_fast_path_and_stepped_replay():
         assert_array_equal(outs[0].rows, outs[1].rows)
         assert outs[0].decisions == outs[1].decisions
 
-    # (c) _SteppedReplay with batch-drop tuple step: unambiguous correspondence vs ambiguous tie.
+    # (c) _RootStart with batch-drop tuple step: unambiguous correspondence vs ambiguous tie.
     ref0 = np.array(
         [[0, 0, 0], [1, 1, 1], [2, 2, 2], [3, 3, 3], [4, 4, 4]], dtype=np.int64
     )
@@ -692,28 +692,15 @@ def test_r3b_symmetry_fast_path_and_stepped_replay():
     alt_ok[0, 0] = 9
     eng = _StubEngine(lambda p: np.full(4, float(len(p))), samples=4, blocks=3)
     path = count._DeletionPath(start=ref0, steps=[("r2", (1, 3), ref_after)])
-    dummy_point = count.CountPass(
-        rows=ref_after,
-        scores=np.full(4, 3.0),
-        F=12.0,
-        founders_before=5,
-        fits=(),
-        decisions=(),
-        final_fit="r2.del1_3",
-        weak_junctions=(),
-        ambiguous=False,
-    )
-    replayed = count._SteppedReplay(eng, alt_ok, path).finish(dummy_point, team)
-    assert replayed is not None and replayed is not count._MERGED
-    assert_array_equal(replayed.rows, _canonical_rows(np.delete(alt_ok, (1, 3), axis=0)))
-    # Canonical sorting places [9, 0, 0] last (index 4), so reference rows (1, 3) map to (0, 2).
-    assert any(lbl == "r2.del0_2" for lbl, _ in eng.converge_calls)
-
-    # Ambiguous root (duplicate rows 1 and 3) yields None.
+    # Even unique correspondences cannot prove a count decision on another panel.
+    assert not count._RootStart(eng, alt_ok, path).merges(team)
+    assert [lbl for lbl, _ in eng.converge_calls] == ["start"]
+    assert count._RootStart(eng, ref0, path).merges(team)
+    # Ambiguous root (duplicate rows 1 and 3) cannot merge.
     alt_amb = ref0.copy()
     alt_amb[3] = alt_amb[1]
     eng_amb = _StubEngine(lambda p: np.full(4, float(len(p))), samples=4, blocks=3)
-    assert count._SteppedReplay(eng_amb, alt_amb, path).finish(dummy_point, team) is None
+    assert not count._RootStart(eng_amb, alt_amb, path).merges(team)
 
     # (d) Real SweepEngine K = 6 -> 3 with 0/1 swap, row-perm, and mirror invariance.
     sites = 6
@@ -747,7 +734,7 @@ def test_r3b_symmetry_fast_path_and_stepped_replay():
             RowGeometry.from_panels(s.panels),
             np.ascontiguousarray(s.component.rows, np.int64),
             founder_code([3, 3]),
-            CountRuleParameters(bootstrap_resamples=32),
+            CountRuleParameters(),
             team,
             ("real-6-3", 1),
             record_hidden_failures=False,

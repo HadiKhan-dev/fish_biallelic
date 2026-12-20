@@ -292,22 +292,20 @@ def test_sl03_gamete_and_stock_gamete_large_bp():
     m = stock_gamete(parent, Extent(float(base), float(base + 40)), cmap, np.random.default_rng(10))
     assert len(m.starts) >= 1
 
-    # Exact parity + terminal overshoot RNG state preservation on normal coordinates.
+    # v4.53.0 D02-18: continuous homogeneous Poisson crossovers match constant-rate linear ChromosomeGeneticMap.
     locs_norm = np.arange(1, 5_001, dtype=np.int64)
     p_norm = [founder_mosaic(1.0, 0, 0), founder_mosaic(1.0, 1, 1)]
     r1 = np.random.default_rng(42)
     _, _, ev1 = gamete(p_norm, p_norm, locs_norm, recombination_rate=2e-3, mutation_rate=0.0, rng=r1)
     r2 = np.random.default_rng(42)
-    r2.choice([0, 1])
-    cur = 1
-    ev2 = []
-    while cur <= 5_000:
-        nxt = cur + np.ceil(r2.exponential(500.0))
-        if nxt <= 5_000:
-            ev2.append(float(nxt))
-        cur = nxt
-    # Integer-valued bp coordinates are exact in float64 below 2**53.
-    np.testing.assert_array_equal(ev1, np.asarray(ev2, dtype=np.float64))
+    lin_map = ChromosomeGeneticMap(
+        "c1",
+        positions_bp=np.array([1.0, 5_000.0]),
+        map_cm=np.array([0.0, (5_000.0 - 1.0) * 2e-3 * 100.0]),
+    )
+    _, _, ev2 = gamete(p_norm, p_norm, locs_norm, recombination_rate=2e-3, mutation_rate=0.0, rng=r2, chromosome_map=lin_map)
+    # Same continuous Poisson arrivals mapped linearly. rtol=1e-9/atol=1e-8 well above float64 rounding.
+    np.testing.assert_allclose(ev1, ev2, rtol=1e-9, atol=1e-8)
     assert r1.bit_generator.state == r2.bit_generator.state
 
 
@@ -428,7 +426,8 @@ def _dense_identity_reference(panels, prepared, flags=None):
             continue
         part = np.partition(mm, 1, axis=1)
         best, second = part[:, 0, :], part[:, 1, :]
-        base_ok = (n_counts >= LABEL_MIN_CALLS) & (best <= np.maximum(LABEL_MIN_ERRORS, np.floor(LABEL_ERROR_FRACTION * n_counts)))
+        # v4.53.0 D02-06: linear mismatch tolerance without floor staircase.
+        base_ok = (n_counts >= LABEL_MIN_CALLS) & (best <= np.maximum(float(LABEL_MIN_ERRORS), LABEL_ERROR_FRACTION * n_counts + 1e-12))
         labels = np.full((len(calls), windows), -1, dtype=np.int32)
         labels[:, occ_w] = np.where(base_ok & ((second - best) >= LABEL_MARGIN), np.argmin(mm, axis=1), -1)
         single["labelled_cells"] += int(np.count_nonzero(labels >= 0))

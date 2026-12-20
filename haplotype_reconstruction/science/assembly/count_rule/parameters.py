@@ -19,8 +19,8 @@ class CountRuleParameters:
     """Settings of the path-code count rule, shared by the join and founder refinement (the rule itself has no
     declared constant: criterion.FounderCode).
 
-    bootstrap_resamples, bootstrap_level: the sample bootstrap behind the ambiguity band of a
-        count decision (percentile interval of min(m_d, m_q)); a call is ambiguous when the band
+    bootstrap_level: the analytic Bayesian bootstrap behind the ambiguity band of a
+        count decision (joint quantiles with an omission guard on the lower endpoint). A call is ambiguous when the band
         contains zero in its interior. The point decision stands either way.
     shadow_combinations: evaluate a complete nearest-row sequence-shadow family up to this
         many configurations when the total test passes. Larger families with a passing
@@ -28,10 +28,8 @@ class CountRuleParameters:
         from the shared sixteen-leaf higher-level continuation allowance.
     """
 
-    bootstrap_resamples: int = field(default=2000, metadata={**_SI, "units": "replicates",
-        "provenance": "Use 2000 sample bootstrap replicates for count-decision ambiguity intervals."})
     bootstrap_level: float = field(default=0.95, metadata={**_SF, "units": "probability",
-        "provenance": "Central bootstrap interval probability 0.95 for the count margin."})
+        "provenance": "Central probability of the joint count-margin interval before the carrier-omission guard."})
     shadow_combinations: int = field(default=2048, metadata={**_SI, "units": "configurations", "provenance": (
         "For a passing total test, evaluate complete nearest-row shadow families through 2048 configurations; larger "
         "families retain the conventional incumbent and are flagged.")})

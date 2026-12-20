@@ -1275,7 +1275,7 @@ def _fg_collect_active_rho(evidence, s, columns, kept, hazards, floor, active, s
 
 
 @kernel(
-    overloads="f32[3]:ro, i64[1], b[1]*2, f64[1], i16[2], i64[1], i64*2, i64[1], i32[1], b, f64, i64, f64[2]*2, f64[3], f64[2]",
+    overloads="f32[3]:ro, i64[1], b[1]*2, f64[1], i16[2], i64[1], i64*2, i64[1], i32[1], b, f64, i64, f64[2]*2, f64[3], f64[2], i64",
     cache=True,
     parallel=True,
     nogil=True,
@@ -1299,12 +1299,20 @@ def _fb_diploid_accum_impl(
     E_r,
     E_slot,
     E_lat,
+    step,
 ):
     """Exact checkpointed diploid Li-Stephens forward-backward posterior accumulation for strip ``t0..t0+ts-1`` (D06-02).
 
     Replaces hard MAP diploid Viterbi ``pi+_s`` + ``had_tie`` with exact posterior diplotype responsibilities
     ``gamma_s(q, f)``: O(S L K^2) time, O(bs * sqrt(L) * K^2) transient memory, strictly ascending-sample
     reduction (thread-count invariant) and automatically 4-way symmetric.
+
+    ``step``: sites per checkpoint segment (<= 0: max(CHECKPOINT_STEP, isqrt(L)); _fb_checkpoint_step widens it
+    while the wider segment fits the memory the gate already accounts for). The first sweep keeps the forward
+    state at each segment start and stops at the start of the last segment, whose forward states only the
+    backward sweep reads (it rebuilds every segment from its checkpoint). Each rebuilt state repeats the first
+    sweep's arithmetic operation for operation, and the reduction over samples is per site, so the statistics do
+    not depend on ``step``, bit for bit; one segment over the whole span needs no first forward sweep at all.
     """
     samples = evidence.shape[0]
     rows, length = coded.shape
@@ -1323,6 +1331,8 @@ def _fb_diploid_accum_impl(
     root = int(math.sqrt(float(length)))
     if root > chk_step:
         chk_step = root
+    if step > 0:
+        chk_step = step
     n_segs = (length + chk_step - 1) // chk_step
     bs_max = batch_cap if batch_cap < samples else samples
     if bs_max < 1:
@@ -1373,6 +1383,10 @@ def _fb_diploid_accum_impl(
                     else:
                         for z in range(pairs):
                             ckpt[bi, seg, z] = 0.0
+                    if seg == n_segs - 1:
+                        # Nothing reads the forward state past the last checkpoint: the backward sweep rebuilds
+                        # the last segment from it, like every other segment.
+                        break
                     for p_idx in range(lo, hi):
                         f = np.int64(active[p_idx])
                         col = columns[f]
@@ -1632,12 +1646,13 @@ def _fb_diploid_accum_impl(
 
 def _fb_diploid_accum_kernel(
     evidence, columns, kept, partial, hazards, coded, tested, t0, ts,
-    site_lat_start, site_lat_count, has_alt_unk, floor, batch_cap, N_f, E_r, E_slot, E_lat,
+    site_lat_start, site_lat_count, has_alt_unk, floor, batch_cap, N_f, E_r, E_slot, E_lat, step=0,
 ):
-    """Run ``_fb_diploid_accum_impl`` with a zero-copy read-only view on ``evidence``."""
+    """Run ``_fb_diploid_accum_impl`` with a zero-copy read-only view on ``evidence`` (``step``: sites per
+    checkpoint segment; 0: max(CHECKPOINT_STEP, isqrt(L)))."""
     _fb_diploid_accum_impl(
         ro_view(evidence), columns, kept, partial, hazards, coded, tested, t0, ts,
-        site_lat_start, site_lat_count, has_alt_unk, floor, batch_cap, N_f, E_r, E_slot, E_lat,
+        site_lat_start, site_lat_count, has_alt_unk, floor, batch_cap, N_f, E_r, E_slot, E_lat, int(step),
     )
 
 
@@ -2539,6 +2554,60 @@ def _fb_sample_bytes(states: int, segments: int, step: int, tests: int, channels
     return 8 * (segments * (states + 2) + states + tests * (step * (channels + 2) + latent) + 2)
 
 
+def _densest_latent(site_lat_start, total_lat_slots, step: int) -> int:
+    """Most shared latent IDs in one checkpoint segment of ``step`` sites. Offsets for each segment plus the
+    terminal offset also cover a short last segment. Latent IDs may concentrate entirely in one segment."""
+    return int(np.diff(site_lat_start[::step], append=total_lat_slots).max()) if total_lat_slots else 0
+
+
+def _fb_checkpoint_step(
+    length: int, rows: int, samples: int, tests: int, channels: int, workers: int, site_lat_start, total_lat_slots,
+) -> tuple[int, int]:
+    """(sites per checkpoint segment, sample batch) of one diploid forward-backward strip.
+
+    The reference segment is max(CHECKPOINT_STEP, isqrt(L)) sites: the forward recursion then runs twice, once to
+    lay checkpoints and once per segment to rebuild its states for the backward sweep. A wider segment skips the
+    first run over its share of the span (_fb_diploid_accum_impl), and one segment over the whole span skips it
+    altogether, at the price of holding a longer run of forward states per worker and longer accumulation strips
+    per sample. The segment is therefore widened only while those arrays fit in what ``working_bytes`` already
+    reserves for this very call (its per-worker sweep scratch and its sample-batch buffers at the reference
+    segment, which is sized for every row tested and one latent ID per row and site), and only if the sample
+    batch, hence the grouping of the reduction over samples, stays the reference one. The statistics are then
+    equal bit for bit and the peak stays inside the published bound.
+    """
+    states = rows * (rows + 1) // 2
+    base = max(CHECKPOINT_STEP, math.isqrt(length))
+    segments = max(1, (length + base - 1) // base)
+    limit = max(1, min(samples, max(workers, SAMPLE_BATCH)))
+    base_sample = _fb_sample_bytes(
+        states, segments, base, tests, channels, _densest_latent(site_lat_start, total_lat_slots, base)
+    )
+    batch = max(1, min(limit, _BATCH_BUF_BUDGET // base_sample))
+    if length <= base:
+        return base, batch
+    team = max(1, min(workers, batch))
+    # working_bytes' terms for this span, panel, team and cohort (it is called with bounds of all four).
+    reserved_sample = _fb_sample_bytes(states, segments, base, rows, 3, rows * min(base, length))
+    reserved = team * max(12 * length, (8 * states + 12) * base) + min(
+        limit * reserved_sample, max(_BATCH_BUF_BUDGET, reserved_sample)
+    )
+    # Bytes that do not grow with the segment (at most the reference count of checkpoints, every latent slot of
+    # the span in one segment), then bytes per site of segment: a worker's forward states, active sites and
+    # transition probabilities, and each batch sample's accumulation strips.
+    fixed = batch * 8 * (segments * (states + 2) + states + tests * int(total_lat_slots) + 2)
+    per_site = team * (8 * states + 12) + batch * tests * 8 * (channels + 2)
+    step = min(length, (reserved - fixed) // per_site) if reserved > fixed else 0
+    if step <= base:
+        return base, batch
+    wide_sample = _fb_sample_bytes(
+        states, max(1, (length + step - 1) // step), step, tests, channels,
+        _densest_latent(site_lat_start, total_lat_slots, step),
+    )
+    if max(1, min(limit, _BATCH_BUF_BUDGET // wide_sample)) != batch:
+        return base, batch
+    return int(step), batch
+
+
 def _carrier_strips(
     evidence, cols_arr, kept_arr, partial_arr, haz_arr, coded_canon, tested_canon,
     site_lat_start, site_lat_count, total_lat_slots, has_alt_unk, flr, w_req,
@@ -2546,19 +2615,10 @@ def _carrier_strips(
     """Common posterior carrier statistics for the gate and its lower bound."""
     rows, length = coded_canon.shape
     samples, tests = len(evidence), len(tested_canon)
-    states = rows * (rows + 1) // 2
     n_channels = 3 if has_alt_unk else 2
     row_bytes = _accumulation_row_bytes(length, n_channels, int(total_lat_slots))
     strip_size = max(1, min(tests, _ACCUM_BUDGET_BYTES // row_bytes))
-
-    chk_step = max(CHECKPOINT_STEP, math.isqrt(length))
-    n_segs = max(1, (length + chk_step - 1) // chk_step)
     lat_alloc = max(1, int(total_lat_slots))
-    # Offsets for each segment plus the terminal offset also cover a short
-    # last segment. Latent IDs may concentrate entirely in one segment.
-    max_latent = (
-        int(np.diff(site_lat_start[::chk_step], append=total_lat_slots).max()) if total_lat_slots else 0
-    )
 
     for t0 in range(0, tests, strip_size):
         t1 = min(tests, t0 + strip_size)
@@ -2568,8 +2628,9 @@ def _carrier_strips(
         E_lat = np.zeros((ts, lat_alloc), np.float64)
         N_f = np.zeros((ts, length), np.float64)
 
-        per_sample_bytes = _fb_sample_bytes(states, n_segs, chk_step, ts, n_channels, max_latent)
-        batch_cap = max(1, min(samples, max(w_req, SAMPLE_BATCH), _BATCH_BUF_BUDGET // per_sample_bytes))
+        chk_step, batch_cap = _fb_checkpoint_step(
+            length, rows, samples, ts, n_channels, w_req, site_lat_start, total_lat_slots
+        )
 
         _fb_diploid_accum_kernel(
             evidence,
@@ -2590,6 +2651,7 @@ def _carrier_strips(
             E_r,
             E_slot,
             E_lat,
+            int(chk_step),
         )
         _fb_finalize_site_max_kernel(coded_canon, tested_canon, int(t0), N_f, E_r, E_slot)
         yield t0, t1, N_f, E_r, E_slot, E_lat

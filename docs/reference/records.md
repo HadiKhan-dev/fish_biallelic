@@ -111,6 +111,10 @@ Extends `RefinementCounterAccess`.
 | `phase_work_units` | `tuple[int, ...]` | state | 1 | True | `required` |
 | `work_coefficient` | `int` | state | 1 | True | `required` |
 | `work_shape` | `WindowWorkShape` | state | 1 | True | `required` |
+| `work_abandoned_budget` | `int` | state | 1 | True | `0` |
+| `work_reserve_budget` | `int` | state | 1 | True | `0` |
+| `work_reserve_used` | `int` | state | 1 | True | `0` |
+| `work_reserve_focals` | `int` | state | 1 | True | `0` |
 
 ## assembly.WindowRangeAlphabet
 
@@ -1018,7 +1022,7 @@ Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconst
 | `blocks` | `int` | report | 1 | True | `required` |
 | `z` | `float` | report | 1 | True | `required` |
 | `accepted` | `bool` | call | 1 | True | `required` |
-| `exposure` | `int` | report | count | True | `required` |
+| `exposure` | `float` | report | count | True | `required` |
 | `largest_block_share` | `float` | report | share | True | `required` |
 | `exposure_centred_error` | `float` | report | nats | True | `required` |
 | `leave_one_out_flips` | `int` | report | count | True | `required` |
@@ -1042,7 +1046,7 @@ Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconst
 | `shared_fit_diagnostics` | `SharedFitDiagnostics &#124; None` | state | 1 | True | `None` |
 | `comparisons` | `tuple[ReadModelComparison, ...]` | report | 1 | True | `()` |
 | `tie_events` | `TieCounts` | diagnostic | 1 | True | `lambda: TieCounts(())()` |
-| `model` | `str` | report | 1 | True | `'heldout-read-model-v7'` |
+| `model` | `str` | report | 1 | True | `'heldout-read-model-v8'` |
 
 ## evidence.InheritedSegment
 

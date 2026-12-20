@@ -5,14 +5,15 @@ paths. Overflow selects heuristic seeded search with shared max-plus messages;
 the ordinary recurrence rescores its offer without an optimality certificate.
 Seeded search does not count as a beam truncation. Exact site-level F and the
 acceptance guards decide which proposals enter the panel. Canonical ties prefer
-the incumbent, then content order. One template account covers all focal work;
-exhaustion discards the whole template, independently of its thread-map width.
+the incumbent, then content order. A complete joint solve stands. On exhaustion
+after setup, each founder retries with its share of the budget and can use a
+separate seeded reserve. Exhausting setup or the reserve stops the template.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from math import floor, isfinite, isqrt
+from dataclasses import dataclass, field
+from math import ceil, exp, floor, fsum, isfinite, isqrt, log
 
 import numpy as np
 from numba import prange
@@ -36,6 +37,7 @@ from .parameters import (
     COARSE_WINDOW_MAX,
     COARSE_WINDOW_MIN,
     COARSE_WINDOW_MORGANS,
+    DEFAULT_WINDOW_WORK_COEFFICIENT,
     DOMINANCE_ABSOLUTE_MARGIN,
     DOMINANCE_CACHE_BYTES,
     DOMINANCE_RELATIVE_MARGIN,
@@ -90,15 +92,42 @@ WINDOW_SHARED = 22
 # Optional work[WINDOW_FIX_CAP] (present when len(work) > WINDOW_FIX_CAP): per-unit probe cap in
 # _canonical_restricted (0 = exact unbounded; >0 used only on intermediate R-3b step >= 2 probes).
 WINDOW_FIX_CAP = WINDOW_SHARED + 2
+# Exact sub-quantum remainder tracking slots for shift > 0 (eliminates 2**shift ceiling inflation; D07-01).
+# work[WINDOW_REM] holds remaining sub-quantum budget in [0, 2**shift);
+# work[WINDOW_USED_REM] holds accumulated sub-quantum debits in [0, 2**shift).
+# Keep sub-quantum work by phase as well as by template. In particular,
+# repeated setup is charged once, even when both chunks end mid-quantum.
+WINDOW_PHASE_REM = WINDOW_FIX_CAP + 1
+WINDOW_REM = WINDOW_PHASE_REM + 16
+WINDOW_USED_REM = WINDOW_REM + 1
+
+
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _work_exhausted(work):
+    return len(work) > 2 and work[2] == WORK_LIMIT
+
+
+def _check_work(work):
+    """Propagate a numerical stop only after the compiled frame released its arrays.
+
+    Raising inside Numba strands live frontier and message buffers. Native
+    calls return immediately on a stopped account. No partial score escapes
+    the Python wrapper to a caller expecting a complete answer.
+    """
+    if len(work) > 2 and work[2] == WORK_LIMIT:
+        raise RuntimeError("window work limit")
 
 
 @kernel(overloads=overloads_for(__name__, "_debit_core"), cache=True, nogil=True)
 def _debit_core(work, phase, a, b, c, d, e, f):
-    """Charge ceil(product / 2**shift), once, for positive loop-domain factors.
+    """Charge exact work units (or exact remainder-tracked scaled units when ``shift > 0``; D07-01).
 
-    O(1) time and storage.
+    O(1) time and storage. When ``len(work) > WINDOW_USED_REM`` (all ``_new_work`` accounts),
+    ``shift > 0`` accumulates exact sub-quantum remainders in ``work[WINDOW_REM]`` /
+    ``work[WINDOW_USED_REM]`` so there is zero ``2**shift`` ceiling quantization cliff across
+    ``budget = 2**61``. Legacy 24-slot arrays retain the ceiling fallback.
     """
-    if len(work) == 0:
+    if len(work) == 0 or _work_exhausted(work):
         return
     shift = work[20]
     if shift == 0:
@@ -109,39 +138,60 @@ def _debit_core(work, phase, a, b, c, d, e, f):
                 return
             if amount > work[0] // factor:
                 work[2], work[3] = WORK_LIMIT, phase
-                raise RuntimeError("window work limit")
-            amount *= factor
-    else:
-        # Exact partial product = quotient * quantum + remainder. Shape checks
-        # bound individual factors; shift<=31 bounds the remainder product.
-        mask = (1 << shift) - 1
-        quotient, remainder = 0, 1
-        for factor in (a, b, c, d, e, f):
-            if factor == 0:
                 return
-            if quotient > work[0] // factor:
+            amount *= factor
+        work[0] -= amount
+        work[1] += amount
+        work[4 + phase] += amount
+        return
+    # Exact partial product = quotient * quantum + remainder. Shape checks
+    # bound individual factors; shift<=31 bounds the remainder product.
+    exact_rem = len(work) > WINDOW_USED_REM
+    mask = (1 << shift) - 1
+    quotient, remainder = 0, 1
+    for factor in (a, b, c, d, e, f):
+        if factor == 0:
+            return
+        if quotient > work[0] // factor:
+            work[2], work[3] = WORK_LIMIT, phase
+            return
+        quotient *= factor
+        high = factor >> shift
+        if high and remainder > (work[0] - quotient) // high:
+            work[2], work[3] = WORK_LIMIT, phase
+            return
+        quotient += remainder * high
+        product = remainder * (factor & mask)
+        carry = product >> shift
+        if carry > work[0] - quotient:
+            work[2], work[3] = WORK_LIMIT, phase
+            return
+        quotient += carry
+        remainder = product & mask
+        if quotient == work[0]:
+            rem_avail = work[WINDOW_REM] if exact_rem else 0
+            if remainder > rem_avail:
                 work[2], work[3] = WORK_LIMIT, phase
-                raise RuntimeError("window work limit")
-            quotient *= factor
-            high = factor >> shift
-            if high and remainder > (work[0] - quotient) // high:
-                work[2], work[3] = WORK_LIMIT, phase
-                raise RuntimeError("window work limit")
-            quotient += remainder * high
-            product = remainder * (factor & mask)
-            carry = product >> shift
-            if carry > work[0] - quotient:
-                work[2], work[3] = WORK_LIMIT, phase
-                raise RuntimeError("window work limit")
-            quotient += carry
-            remainder = product & mask
-            if quotient == work[0] and remainder:
-                work[2], work[3] = WORK_LIMIT, phase
-                raise RuntimeError("window work limit")
+                return
+    if exact_rem:
+        borrow = 1 if remainder > work[WINDOW_REM] else 0
+        if quotient > work[0] - borrow:
+            work[2], work[3] = WORK_LIMIT, phase
+            return
+        work[0] -= quotient + borrow
+        work[WINDOW_REM] = (work[WINDOW_REM] + (borrow << shift)) - remainder
+        used_rem = work[WINDOW_USED_REM] + remainder
+        used_carry = used_rem >> shift
+        work[WINDOW_USED_REM] = used_rem & mask
+        amount = quotient + used_carry
+        phase_rem = work[WINDOW_PHASE_REM + phase] + remainder
+        work[WINDOW_PHASE_REM + phase] = phase_rem & mask
+        work[4 + phase] += quotient + (phase_rem >> shift)
+    else:
         amount = quotient + int(remainder != 0)
-    work[0] -= amount
+        work[0] -= amount
+        work[4 + phase] += amount
     work[1] += amount
-    work[4 + phase] += amount
 
 
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
@@ -1547,10 +1597,14 @@ def _push_dom_stream(
                 continue
             if is_same:
                 _debit(work, 7, 128, samples, sp_cost)
+                if _work_exhausted(work):
+                    return
                 if store:
                     m2, f2, s2 = c_m[i2], c_f[i2], c_s[i2]
                 else:
                     _debit(work, 7, 128, samples, child_cost)
+                    if _work_exhausted(work):
+                        return
                     g2 = i2 % rows
                     if linear_bg:
                         _child_range_linear(
@@ -1579,10 +1633,14 @@ def _push_dom_stream(
                     # Single-tile same-parent pair: finish factored dominance while scratch still holds i2.
                     if not bc_done:
                         _debit(work, 7, 128, samples, nb * bins + 1)
+                        if _work_exhausted(work):
+                            return
                         _fill_dom_bc_slice(nj_arr, bg, suffix, bins, np.int64(0), samples, st_dom_b, st_dom_c)
                         bc_done = True
                     if not pj_a_done:
                         _debit(work, 7, 128, samples, nb + 1)
+                        if _work_exhausted(work):
+                            return
                         _fill_dom_a_slice(
                             pj, cache_bg, p_bg, front_n, p_max, prefix, bg, bins, penalty, nj_arr, np.int64(0), samples, st_dom_a
                         )
@@ -1602,9 +1660,13 @@ def _push_dom_stream(
         return
     if not bc_done:
         _debit(work, 7, 128, samples, nb * bins + 1)
+        if _work_exhausted(work):
+            return
     for p in range(parents):
         if par_need[p]:
             _debit(work, 7, 128, samples, nb + 1)
+            if _work_exhausted(work):
+                return
     s_lo = 0
     while s_lo < samples:
         s_hi = s_lo + s_tile if s_lo + s_tile < samples else samples
@@ -1630,10 +1692,14 @@ def _push_dom_stream(
                     continue
                 if s_lo == 0 and not is_same:
                     _debit(work, 7, 128, samples, founders + bins + 1)
+                    if _work_exhausted(work):
+                        return
                 if store:
                     m2, f2, s2 = c_m[i2], c_f[i2], c_s[i2]
                 else:
                     _debit(work, 7, 128, s_hi - s_lo, child_cost)
+                    if _work_exhausted(work):
+                        return
                     g2 = i2 % rows
                     if linear_bg:
                         _child_range_linear(
@@ -1832,6 +1898,8 @@ def _window_dp_core_ro(
     samples, states = start_n.shape
     width = units - unit0
     _debit(work, 3, 128, samples, states + width + 1)
+    if _work_exhausted(work):
+        return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
     path = np.empty(width, np.int64)
     if width == 0:
         value = _join(start_n, start_c, end)
@@ -1878,6 +1946,8 @@ def _window_dp_core_ro(
         _debit(work, 4, 128, samples, unit_child_cost, parents + rows + 1)
         _debit(work, 4, 128, samples, unit_child_cost, parents, rows)
         _debit(work, 4, 128, parents, rows)
+        if _work_exhausted(work):
+            return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
         children = parents * rows
         unext = upper[u + 1]
         bg_pidx = np.empty(nb if linear_bg else 0, np.int64)
@@ -2073,6 +2143,8 @@ def _window_dp_core_ro(
             levels += 1
             power *= 2
         _debit(work, 5, 128, 4, children, levels + 1)
+        if _work_exhausted(work):
+            return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
         order = _stable_order(totals, inc, par, cho)
         cap = min(alive, min(64, max(1, backstop)))
         if kept_n.shape[0] < cap:
@@ -2169,6 +2241,8 @@ def _window_dp_core_ro(
                 if alive_dom[i]:
                     continue
             _debit(work, 6, 128, samples, unit_child_cost)
+            if _work_exhausted(work):
+                return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
             if store:
                 cur_m = c_m[i]
                 cur_f = c_f[i]
@@ -2279,6 +2353,8 @@ def _window_dp_core_ro(
                         continue
                     if check_same:
                         _debit(work, 7, 128, samples, sp_bound_cost)
+                        if _work_exhausted(work):
+                            return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
                         safety = _safety(totals[i], kept_lt[j], 0.0)
                         up, low = _same_parent_bounds(
                             cur_m, cur_f, cur_s, totals[i], kept_m[j], kept_f[j], kept_s[j], kept_lt[j],
@@ -2292,16 +2368,22 @@ def _window_dp_core_ro(
                             break
                     if not check_same:
                         _debit(work, 7, 128, samples, founders + bins + 1)
+                        if _work_exhausted(work):
+                            return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
                     safety_f = _safety(totals[i], kept_t[j], 0.0)
                     if totals[i] - kept_t[j] > dom_tol + safety_f:
                         continue
                     if nb > 0:
                         if not dom_bc_ready[j]:
                             _debit(work, 7, 128, samples, nb * bins + 1)
+                            if _work_exhausted(work):
+                                return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
                             _fill_dom_bc(kept_n[j], bg, suffix, bins, dom_b[j], dom_c[j])
                             dom_bc_ready[j] = True
                         if not dom_a_ready[j, p]:
                             _debit(work, 7, 128, samples, nb + 1)
+                            if _work_exhausted(work):
+                                return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
                             _fill_dom_a(
                                 p, cache_bg, p_bg, front_n, p_max, prefix, bg, bins, penalty, kept_n[j], dom_a[j, p]
                             )
@@ -2397,9 +2479,13 @@ def _window_dp_core_ro(
                     c_m, c_f, c_s, scratch_m, scratch_f, scratch_s, rem_head, rem_off, rem_pos, alive_dom, cand_act,
                     cand_d, par_need, st_dom_a, st_dom_b, st_dom_c, work,
                 )
+                if _work_exhausted(work):
+                    return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
             count += 1
         # A kept child may be dominated by one kept after it (later in the order).
         _debit(work, 9, 128, count + 1, samples * (states + founders + bins + 1) + width + 1)
+        if _work_exhausted(work):
+            return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
         remove = np.zeros(count, np.bool_)
         for x in range(count):
             px = par[kept_i[x]]
@@ -2407,6 +2493,8 @@ def _window_dp_core_ro(
                 verdict = -1
                 if par[kept_i[y]] == px:
                     _debit(work, 8, 128, samples, sp_bound_cost)
+                    if _work_exhausted(work):
+                        return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
                     safety = _safety(kept_lt[x], kept_lt[y], 0.0)
                     up, low = _same_parent_bounds(
                         kept_m[x],
@@ -2438,6 +2526,8 @@ def _window_dp_core_ro(
                     remove[x] = True
                     break
                 _debit(work, 8, 128, samples, states + 1)
+                if _work_exhausted(work):
+                    return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
                 if _dominance(kept_n[x], kept_t[x], kept_n[y], kept_t[y], dom_tol):
                     remove[x] = True
                     break
@@ -2475,6 +2565,8 @@ def _window_dp_core_ro(
             max_frontier = survivors
     _debit(work, 9, 128, samples, states, parents)
     _debit(work, 9, 128, width + 1)
+    if _work_exhausted(work):
+        return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0, 0
     best = -1
     best_value = -np.inf
     for x in range(parents):
@@ -2520,11 +2612,13 @@ def _window_dp_core(
     dom_bytes,
 ):
     """Python entry normalizing ``emissions`` to read-only views for ``_window_dp_core_ro``."""
-    return _window_dp_core_ro(
+    result = _window_dp_core_ro(
         _ro_f64_list(emissions), cols, cands, offsets, focal, incumbent, first, second, penalty, start_n, start_c,
         np.int64(unit0), end, upper, lower, margin, dom_tol, np.int64(backstop), store_limit, fz, bg,
         prefixes, suffixes, segs, work, np.int64(dom_bytes),
     )
+    _check_work(work)
+    return result
 
 
 @kernel(overloads=overloads_for(__name__, "window_dp"), cache=True, nogil=True)
@@ -2593,11 +2687,13 @@ def window_dp(
     work,
 ):
     """Exact maximum of H over f's rows on units unit0.. from one partial path (normalises ``emissions`` to ``:ro``)."""
-    return _window_dp_ro(
+    result = _window_dp_ro(
         _ro_f64_list(emissions), cols, cands, offsets, focal, incumbent, first, second, penalty, start_n, start_c,
         np.int64(unit0), end, upper, lower, margin, dom_tol, np.int64(backstop), store_limit, fz, bg,
         prefixes, suffixes, segs, work,
     )
+    _check_work(work)
+    return result
 
 
 window_dp.kernel_declaration = _window_dp_ro.kernel_declaration  # type: ignore[attr-defined]
@@ -2698,6 +2794,8 @@ def _restricted_programme_ro(
 ):
     """Canonical reachability under box bounds. One window_dp, O(W N (F^2 R (Q (b+1)+b K+b^2)+F Q b^2))."""
     _charge_window(work, np.int64(14), emissions, cols, alphabet_offsets)
+    if _work_exhausted(work):
+        return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0
     status, found, tail, reached, _ = _window_dp_ro(
         emissions,
         cols,
@@ -2725,6 +2823,8 @@ def _restricted_programme_ro(
         segs,
         work,
     )
+    if _work_exhausted(work):
+        return WORK_LIMIT, -np.inf, np.empty(0, np.int64), 0
     return status, found, tail, reached
 
 
@@ -2754,11 +2854,13 @@ def _restricted_programme(
     work,
 ):
     """Python entry normalizing ``emissions`` to read-only views for ``_restricted_programme_ro``."""
-    return _restricted_programme_ro(
+    result = _restricted_programme_ro(
         _ro_f64_list(emissions), cols, focal, incumbent, first, second, penalty, end, alphabet, alphabet_offsets,
         prefix_n, prefix_c, np.int64(unit0), upper, target, np.int64(backstop), store_limit, fz, bg,
         prefixes, suffixes, segs, work,
     )
+    _check_work(work)
+    return result
 
 
 _restricted_programme.kernel_declaration = _restricted_programme_ro.kernel_declaration  # type: ignore[attr-defined]
@@ -2797,6 +2899,8 @@ def _canonical_restricted_ro(
     bounded frontier. The row advance costs O(N b Q), and bound tests O(N R (b K+b^2)) per unit.
     """
     _charge_window(work, np.int64(12), emissions, cols, offsets)
+    if _work_exhausted(work):
+        return WORK_LIMIT, path.copy(), 0, 0
     units = len(emissions)
     samples, states = start_n.shape
     founders = len(fz)
@@ -2962,6 +3066,8 @@ def _canonical_restricted_ro(
                     segs,
                     work,
                 )
+                if _work_exhausted(work):
+                    return WORK_LIMIT, path.copy(), 0, 0
                 if status == BACKSTOP:
                     return BACKSTOP, best, fixing, reached
                 if reached > frontier:
@@ -3000,6 +3106,8 @@ def _canonical_restricted_ro(
                     segs,
                     work,
                 )
+                if _work_exhausted(work):
+                    return WORK_LIMIT, path.copy(), 0, 0
                 if status == BACKSTOP:
                     return BACKSTOP, best, fixing, reached
                 if reached > frontier:
@@ -3047,10 +3155,12 @@ def _canonical_restricted(
     work,
 ):
     """Python entry normalizing ``emissions`` to read-only views for ``_canonical_restricted_ro``."""
-    return _canonical_restricted_ro(
+    result = _canonical_restricted_ro(
         _ro_f64_list(emissions), cols, cands, offsets, focal, incumbent, first, second, penalty, start_n, start_c,
         end, upper, path, target, np.int64(backstop), store_limit, fz, bg, prefixes, suffixes, segs, work,
     )
+    _check_work(work)
+    return result
 
 
 _canonical_restricted.kernel_declaration = _canonical_restricted_ro.kernel_declaration  # type: ignore[attr-defined]
@@ -3149,6 +3259,8 @@ def _seeded_fallback(
     )
     _debit(work, 15, 128, starts, LOCAL_ITERATIONS, len(cands) + 1, units)
     _debit(work, 15, 128, samples, total_bins, states + 1)
+    if _work_exhausted(work):
+        return WORK_LIMIT, incumbent.copy(), 0
     whole = start_n + start_c.reshape((len(start_c), 1))
     best, _, stats = seeded_search._search_emissions_kernel(
         emissions,
@@ -3221,19 +3333,17 @@ def _empty_template_results(n, units):
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
 def _charge_shared_init(work, emissions, cols, sizes):
     shared = len(work) > WINDOW_SHARED + 1
-    used = work[1] if shared else 0
     _charge_window(work, np.int64(0), emissions, cols, sizes)
     if shared:
-        work[WINDOW_SHARED] += work[1] - used
+        work[WINDOW_SHARED] = work[4]
 
 
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
 def _charge_shared_incumbent(work, emissions, cols, offsets):
     shared = len(work) > WINDOW_SHARED + 1
-    used = work[1] if shared else 0
     _charge_window(work, np.int64(13), emissions, cols, offsets)
     if shared:
-        work[WINDOW_SHARED + 1] += work[1] - used
+        work[WINDOW_SHARED + 1] = work[17]
 
 
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
@@ -3273,12 +3383,16 @@ def _focal_stage1_eval(
         return S1_CERTIFIED, 0.0, np.empty(0, np.int64), 0
     # Keep the exact second work-account debit that solve_focal_reference charged on entry.
     _charge_window(work, np.int64(1), emissions, cols, offsets)
+    if _work_exhausted(work):
+        return S1_LOST, 0.0, np.empty(0, np.int64), 0
     margin = tol + (len(emissions) + 1) * DOMINANCE_TOLERANCE + PROGRAMME_RELATIVE_MARGIN * scale_mag
     status, found, path, reached, _ = _window_dp_ro(
         emissions, cols, cands, offsets, focal, incumbent, first, second, penalty, start_n, start_c, np.int64(0), end,
         upper, incumbent_value, margin, DOMINANCE_TOLERANCE, np.int64(HYBRID_FRONTIER), store_limit, fz, bg,
         prefixes, suffixes, segs, work,
     )
+    if _work_exhausted(work):
+        return S1_LOST, 0.0, np.empty(0, np.int64), 0
     if status == BACKSTOP:
         return S1_LIMIT, found, path, reached
     if status != OK:
@@ -3302,6 +3416,8 @@ def _focal_stage2_eval(
             emissions, cols, cands, offsets, focal, incumbent, first, second, penalty, start_n, start_c, end,
             upper, path, found - tol, np.int64(HYBRID_FRONTIER), store_limit, fz, bg, prefixes, suffixes, segs, work,
         )
+        if _work_exhausted(work):
+            return WORK_LIMIT, incumbent.copy(), reached_most, fixed, 0
         if reached > reached_most:
             reached_most = reached
         if st != BACKSTOP:
@@ -3318,6 +3434,8 @@ def _focal_stage2_eval(
         emissions, cols, cands, offsets, focal, incumbent, first, second, fz, bg, penalty,
         start_n, start_c, end, upper, incumbent_value, tol, work,
     )
+    if _work_exhausted(work):
+        return WORK_LIMIT, incumbent.copy(), reached_most, fixed, 0
     if have_dp_opt:
         val_dp = _path_value_ro(emissions, cols, focal, dp_best, first, second, penalty, start_n, start_c, end)
         val_path = _path_value_ro(emissions, cols, focal, path, first, second, penalty, start_n, start_c, end)
@@ -3368,6 +3486,8 @@ def _solve_focal_with_scales(
     work,
 ):
     _charge_window(work, np.int64(1), emissions, cols, offsets)
+    if _work_exhausted(work):
+        return WORK_LIMIT, incumbent.copy(), False, False, 0, 0, 0
     fz, bg, prefixes, suffixes, segs, upper = _focal_setup(
         emissions, cols, cands, offsets, focal, first, second, penalty, end, tables
     )
@@ -3375,6 +3495,8 @@ def _solve_focal_with_scales(
         emissions, cols, cands, offsets, focal, incumbent, first, second, penalty, start_n, start_c, end, upper,
         incumbent_value, scale_mag, tol, certificate, store_limit, fz, bg, prefixes, suffixes, segs, work,
     )
+    if _work_exhausted(work):
+        return WORK_LIMIT, incumbent.copy(), False, False, 0, 0, 0
     if s1_code == S1_CERTIFIED:
         return UNCHANGED, incumbent.copy(), True, False, 0, 0, 0
     if s1_code == S1_LOST:
@@ -3385,6 +3507,8 @@ def _solve_focal_with_scales(
         emissions, cols, cands, offsets, focal, incumbent, first, second, penalty, start_n, start_c, end, upper,
         incumbent_value, tol, store_limit, fz, bg, prefixes, suffixes, segs, work, s1_code, found, path, reached,
     )
+    if _work_exhausted(work):
+        return WORK_LIMIT, incumbent.copy(), False, False, 0, 0, 0
     return st, chosen, False, True, frontier, fixing, tied
 
 
@@ -3439,17 +3563,22 @@ def solve_focal(
     O(N B (Q+R K)); seeded search is polynomial in its declared domains (seeded_search.search); ordinary H
     rescoring is O(N B Q). Returns ``(status, rows, box, dp, frontier, fixing, seeded_order)``.
     """
-    return _solve_focal_ro(
+    result = _solve_focal_ro(
         _ro_f64_list(emissions), cols, cands, offsets, focal, incumbent, first, second, penalty,
         start_n, start_c, end, incumbent_value, tables, store_limit, work,
     )
+    _check_work(work)
+    return result
 
 
 solve_focal.kernel_declaration = _solve_focal_ro.kernel_declaration  # type: ignore[attr-defined]
 
 
 @kernel(overloads=overloads_for(__name__, "solve_template"), cache=True, nogil=True)
-def _solve_template_ro(emissions, cols, sizes, focals, penalty, start, end, store_limit, reverse, work):
+def _solve_template_ro(
+    emissions, cols, sizes, focals, penalty, start, end, store_limit, reverse, work,
+    seeded_only,
+):
     """Every listed focal founder's problem of one window (shared read-only emissions and flanks)."""
     end = _closed_end(end, penalty)
     _charge_shared_init(work, emissions, cols, sizes)
@@ -3457,11 +3586,13 @@ def _solve_template_ro(emissions, cols, sizes, focals, penalty, start, end, stor
     offsets, cands, first, second = _template_axes(sizes, cols.shape[1], reverse)
     n = len(focals)
     status, rows, box, dp, frontier, fixing, tied = _empty_template_results(n, units)
-    if n == 0:
+    if n == 0 or _work_exhausted(work):
         return status, rows, box, dp, frontier, fixing, tied
     start_n, start_c = _closed_start(start, penalty)
     k0 = focals[0]
     _charge_shared_incumbent(work, emissions, cols, offsets)
+    if _work_exhausted(work):
+        return status, rows, box, dp, frontier, fixing, tied
     incumbent_value = _path_value_ro(
         emissions, cols, k0, np.ascontiguousarray(cols[:, k0]), first, second, penalty, start_n, start_c, end
     )
@@ -3471,24 +3602,48 @@ def _solve_template_ro(emissions, cols, sizes, focals, penalty, start, end, stor
         tables.append(_state_tables_ro(emissions[u], cols[u], first, second))
     for i in range(n):
         k = focals[i]
-        st, r, bx, used, fr, fx, tie = _solve_focal_with_scales(
-            emissions, cols, cands, offsets, k, np.ascontiguousarray(cols[:, k]), first, second, penalty,
-            start_n, start_c, end, incumbent_value, scale_mag, tol, certificate, tables, store_limit, work,
-        )
+        incumbent = np.ascontiguousarray(cols[:, k])
+        if seeded_only:
+            # Same pair-state order, closed flanks, tolerances, score and
+            # work charges as ordinary frontier overflow.
+            _charge_window(work, np.int64(1), emissions, cols, offsets)
+            if _work_exhausted(work):
+                return status, rows, box, dp, frontier, fixing, tied
+            fz, bg, _, _, _, upper = _focal_setup(
+                emissions, cols, cands, offsets, k, first, second, penalty, end, tables
+            )
+            st, r, tie = _seeded_fallback(
+                emissions, cols, cands, offsets, k, incumbent, first, second, fz, bg, penalty,
+                start_n, start_c, end, upper, incumbent_value, tol, work,
+            )
+            if _work_exhausted(work):
+                return status, rows, box, dp, frontier, fixing, tied
+            bx, used, fr, fx = False, False, 0, 0
+        else:
+            st, r, bx, used, fr, fx, tie = _solve_focal_with_scales(
+                emissions, cols, cands, offsets, k, incumbent, first, second, penalty,
+                start_n, start_c, end, incumbent_value, scale_mag, tol, certificate, tables, store_limit, work,
+            )
+            if _work_exhausted(work):
+                return status, rows, box, dp, frontier, fixing, tied
         status[i], rows[i], box[i], dp[i], frontier[i], fixing[i], tied[i] = st, r, bx, used, fr, fx, tie
     return status, rows, box, dp, frontier, fixing, tied
 
 
-def solve_template(emissions, cols, sizes, focals, penalty, start, end, store_limit, reverse, work):
+def solve_template(
+    emissions, cols, sizes, focals, penalty, start, end, store_limit, reverse, work, *, seeded_only=False,
+):
     """Every listed focal founder's problem of one window (shared emissions and flanks).
 
     Returns per focal ``(status, rows, box_certified, dp, frontier, fixing_dps, seeded_order)`` as arrays.
     Both flanks are closed under the Potts switch penalty (_closed_start / _closed_end; proposals only).
     O(K) focal calls sharing O(N W Q b^2) tables; the template account bounds admitted work.
     """
-    return _solve_template_ro(
-        _ro_f64_list(emissions), cols, sizes, focals, penalty, start, end, store_limit, reverse, work
+    result = _solve_template_ro(
+        _ro_f64_list(emissions), cols, sizes, focals, penalty, start, end, store_limit, reverse, work, seeded_only,
     )
+    _check_work(work)
+    return result
 
 
 solve_template.kernel_declaration = _solve_template_ro.kernel_declaration  # type: ignore[attr-defined]
@@ -3506,11 +3661,13 @@ def _solve_template_stage1_ro(emissions, cols, sizes, focals, penalty, start, en
     value = np.zeros(n)
     paths = np.zeros((n, units), np.int64)
     frontier = np.zeros(n, np.int64)
-    if n == 0:
+    if n == 0 or _work_exhausted(work):
         return code, value, paths, frontier
     start_n, start_c = _closed_start(start, penalty)
     k0 = focals[0]
     _charge_shared_incumbent(work, emissions, cols, offsets)
+    if _work_exhausted(work):
+        return code, value, paths, frontier
     incumbent_value = _path_value_ro(
         emissions, cols, k0, np.ascontiguousarray(cols[:, k0]), first, second, penalty, start_n, start_c, end
     )
@@ -3522,6 +3679,8 @@ def _solve_template_stage1_ro(emissions, cols, sizes, focals, penalty, start, en
         k = focals[i]
         incumbent = np.ascontiguousarray(cols[:, k])
         _charge_window(work, np.int64(1), emissions, cols, offsets)
+        if _work_exhausted(work):
+            return code, value, paths, frontier
         fz, bg, prefixes, suffixes, segs, upper = _focal_setup(
             emissions, cols, cands, offsets, k, first, second, penalty, end, tables
         )
@@ -3529,6 +3688,8 @@ def _solve_template_stage1_ro(emissions, cols, sizes, focals, penalty, start, en
             emissions, cols, cands, offsets, k, incumbent, first, second, penalty, start_n, start_c, end, upper,
             incumbent_value, scale_mag, tol, certificate, store_limit, fz, bg, prefixes, suffixes, segs, work,
         )
+        if _work_exhausted(work):
+            return code, value, paths, frontier
         code[i] = s1_code
         frontier[i] = reached
         if s1_code == S1_CANONICAL:
@@ -3539,9 +3700,11 @@ def _solve_template_stage1_ro(emissions, cols, sizes, focals, penalty, start, en
 
 def solve_template_stage1(emissions, cols, sizes, focals, penalty, start, end, store_limit, work):
     """Per focal: (code S1_*, programme value, programme path, frontier) of the convention-free stage."""
-    return _solve_template_stage1_ro(
+    result = _solve_template_stage1_ro(
         _ro_f64_list(emissions), cols, sizes, focals, penalty, start, end, store_limit, work
     )
+    _check_work(work)
+    return result
 
 
 solve_template_stage1.kernel_declaration = _solve_template_stage1_ro.kernel_declaration  # type: ignore[attr-defined]
@@ -3558,7 +3721,7 @@ def _solve_template_stage2_ro(
     offsets, cands, first, second = _template_axes(sizes, cols.shape[1], reverse)
     n = len(focals)
     status, rows, box, dp, frontier, fixing, tied = _empty_template_results(n, units)
-    if n == 0:
+    if n == 0 or _work_exhausted(work):
         return status, rows, box, dp, frontier, fixing, tied
     start_n, start_c = _closed_start(start, penalty)
     needed = False
@@ -3600,6 +3763,8 @@ def _solve_template_stage2_ro(
             incumbent_value, tol, store_limit, fz, bg, prefixes, suffixes, segs, work,
             c, value[i], np.ascontiguousarray(paths[i]), frontier1[i],
         )
+        if _work_exhausted(work):
+            return status, rows, box, dp, frontier, fixing, tied
         status[i], rows[i], frontier[i], fixing[i], tied[i] = st, chosen, reached_most, fixed, tie
     return status, rows, box, dp, frontier, fixing, tied
 
@@ -3609,10 +3774,12 @@ def solve_template_stage2(
 ):
     """solve_template's results from stage 1's: per focal (status, rows, box_certified, dp, frontier, fixing_dps,
     seeded_tie), equal to solve_template's for the same convention."""
-    return _solve_template_stage2_ro(
+    result = _solve_template_stage2_ro(
         _ro_f64_list(emissions), cols, sizes, focals, penalty, start, end, store_limit, reverse, work,
         code, value, paths, frontier1,
     )
+    _check_work(work)
+    return result
 
 
 solve_template_stage2.kernel_declaration = _solve_template_stage2_ro.kernel_declaration  # type: ignore[attr-defined]
@@ -3696,11 +3863,30 @@ gather_macro.kernel_declaration = _gather_macro_ro.kernel_declaration  # type: i
 
 # ------------------------------------------------------------------ Python level
 _WINDOW_SNAP_REL = 1e-11
+# Smooth span log-shift (Morgans) and half-integer dual-scale overlap band (D07-05).
+_SPAN_LOG_EPS = 1e-6
+_DUAL_SCALE_BAND = 0.15
+
+
+def _smooth_span_scale(spans: list[float]) -> float:
+    """Smooth, outlier-resistant, bit-exact chromosome-mirror-invariant typical Morgan span (D07-05).
+
+    Uses a shifted geometric mean ``exp(mean(log(s + eps))) - eps`` accumulated with sorted ``fsum``:
+    ``C^infinity`` in every block/L1 span, exact on uniform spans, resistant to isolated desert spans,
+    and bit-identical under chromosome reversal.
+    """
+    if not spans:
+        return 0.0
+    vals = [max(0.0, float(s)) for s in spans]
+    if max(vals) <= 0.0:
+        return 0.0
+    mean_log = fsum(sorted(log(s + _SPAN_LOG_EPS) for s in vals)) / float(len(vals))
+    return max(0.0, exp(mean_log) - _SPAN_LOG_EPS)
 
 
 @dataclass(frozen=True)
 class RefinementWindows:
-    """Morgan-clamped refinement window widths, strides and long-repair correction (H10)."""
+    """Morgan-clamped refinement window widths, strides and long-repair correction (H10, D07-05)."""
 
     fine_window: int
     fine_stride: int
@@ -3709,6 +3895,8 @@ class RefinementWindows:
     long_window: int
     long_stride: int
     long_correction: int
+    fine_ratio: float | None = field(default=None, compare=False, repr=False)
+    coarse_ratio: float | None = field(default=None, compare=False, repr=False)
 
 
 def _morgan_window_width(median_morgans: float, target_morgans: float, low: int, high: int) -> int:
@@ -3724,14 +3912,27 @@ def _morgan_window_width(median_morgans: float, target_morgans: float, low: int,
     return max(int(low), min(int(high), width))
 
 
+def _morgan_window_ratio(span_morgans: float, target_morgans: float, low: int, high: int) -> float | None:
+    """Continuous clamped ``target_morgans / span_morgans`` ratio when strictly inside ``(low, high)``."""
+    m = float(span_morgans)
+    if not isfinite(m) or m <= 0.0:
+        return None
+    ratio = float(target_morgans) / m
+    if ratio <= float(low) or ratio >= float(high):
+        return None
+    return ratio
+
+
 def refinement_windows(panels, groups, genetic_map) -> RefinementWindows:
-    """Derive Morgan-clamped fine, coarse and long-repair windows from median block / L1-span Morgan widths.
+    """Derive Morgan-clamped fine, coarse and long-repair windows from smooth typical block / L1-span Morgan widths.
 
     - Fine window: target 1.5 cM (0.015 M), clamped [4, 12] prepared blocks, stride max(1, w // 2).
     - Coarse window (L2+ L1 spans): target 8.0 cM (0.08 M), clamped [2, 6] L1 spans, stride max(1, w // 2).
     - Long polish window: target 12.0 cM (0.12 M), clamped [16, 64] prepared blocks, stride max(1, w // 4),
       correction max(4, min(16, fine_window)).
-    Handles 0 cM coldspots and missing maps cleanly by falling back to the upper clamps without dividing by zero.
+    Uses smooth shifted-geometric typical span scales and records continuous ``fine_ratio`` / ``coarse_ratio``
+    for half-integer dual-scale overlap in ``window_templates`` (D07-05). Handles 0 cM coldspots and missing
+    maps cleanly by falling back to the upper clamps without dividing by zero.
     """
     m_block = 0.0
     if panels and genetic_map is not None:
@@ -3742,9 +3943,10 @@ def refinement_windows(panels, groups, genetic_map) -> RefinementWindows:
             for panel in panels
         ]
         if block_spans:
-            m_block = float(np.median(block_spans))
+            m_block = _smooth_span_scale(block_spans)
     fine_window = _morgan_window_width(m_block, FINE_WINDOW_MORGANS, FINE_WINDOW_MIN, FINE_WINDOW_MAX)
     fine_stride = max(1, fine_window // 2)
+    fine_ratio = _morgan_window_ratio(m_block, FINE_WINDOW_MORGANS, FINE_WINDOW_MIN, FINE_WINDOW_MAX)
     long_window = _morgan_window_width(m_block, LONG_WINDOW_MORGANS, LONG_WINDOW_MIN, LONG_WINDOW_MAX)
     long_stride = max(1, long_window // 4)
     long_correction = max(LONG_CORRECTION_MIN, min(LONG_CORRECTION_MAX, fine_window))
@@ -3760,9 +3962,10 @@ def refinement_windows(panels, groups, genetic_map) -> RefinementWindows:
             for a, b in groups
         ]
         if l1_spans:
-            m_l1 = float(np.median(l1_spans))
+            m_l1 = _smooth_span_scale(l1_spans)
     coarse_window = _morgan_window_width(m_l1, COARSE_WINDOW_MORGANS, COARSE_WINDOW_MIN, COARSE_WINDOW_MAX)
     coarse_stride = max(1, coarse_window // 2)
+    coarse_ratio = _morgan_window_ratio(m_l1, COARSE_WINDOW_MORGANS, COARSE_WINDOW_MIN, COARSE_WINDOW_MAX)
     return RefinementWindows(
         fine_window=fine_window,
         fine_stride=fine_stride,
@@ -3771,6 +3974,8 @@ def refinement_windows(panels, groups, genetic_map) -> RefinementWindows:
         long_window=long_window,
         long_stride=long_stride,
         long_correction=long_correction,
+        fine_ratio=fine_ratio,
+        coarse_ratio=coarse_ratio,
     )
 
 
@@ -3820,6 +4025,26 @@ def _resolve_window_span(windows, default_w, attr_w, attr_s, ov_w, ov_s):
     return w, s
 
 
+def _template_spans(total: int, width: int, stride: int, ratio: float | None, low: int, high: int) -> list[tuple[int, int]]:
+    """Mirror-palindromic window spans, blending adjacent widths across half-integer ratio transitions (D07-05)."""
+    spans = [(a, min(total, a + width)) for a in symmetric_window_starts(total, width, stride)]
+    if ratio is not None and float(low) < ratio < float(high):
+        w_lo = max(int(low), int(floor(ratio)))
+        w_hi = min(int(high), int(ceil(ratio)))
+        if w_lo < w_hi and abs(ratio - (float(w_lo) + 0.5)) <= _DUAL_SCALE_BAND:
+            alt_w = w_hi if width == w_lo else w_lo
+            alt_s = max(1, alt_w // 2)
+            seen = set(spans)
+            for a in symmetric_window_starts(total, alt_w, alt_s):
+                sp = (a, min(total, a + alt_w))
+                if sp not in seen:
+                    seen.add(sp)
+                    spans.append(sp)
+            # Canonical sorted order preserves exact mirror symmetry: (a, c) in S <=> (total - c, total - a) in S.
+            spans.sort()
+    return spans
+
+
 def window_templates(
     blocks,
     groups,
@@ -3833,10 +4058,12 @@ def window_templates(
     """Fine windows over blocks and coarse windows over L1 spans: [(kind, first unit, end unit)]."""
     fw, fs = _resolve_window_span(windows, FINE_WINDOW_MAX, "fine_window", "fine_stride", fine_window, fine_stride)
     cw, cs = _resolve_window_span(windows, COARSE_WINDOW_MAX, "coarse_window", "coarse_stride", coarse_window, coarse_stride)
-    tasks = [("fine", a, min(blocks, a + fw)) for a in symmetric_window_starts(blocks, fw, fs)]
+    f_ratio = None if (windows is None or fine_window is not None or fine_stride is not None) else windows.fine_ratio
+    c_ratio = None if (windows is None or coarse_window is not None or coarse_stride is not None) else windows.coarse_ratio
+    tasks = [("fine", a, c) for a, c in _template_spans(blocks, fw, fs, f_ratio, FINE_WINDOW_MIN, FINE_WINDOW_MAX)]
     if groups:
         units = len(groups)
-        tasks.extend(("coarse", i, min(units, i + cw)) for i in symmetric_window_starts(units, cw, cs))
+        tasks.extend(("coarse", a, c) for a, c in _template_spans(units, cw, cs, c_ratio, COARSE_WINDOW_MIN, COARSE_WINDOW_MAX))
     return tasks
 
 
@@ -3887,12 +4114,15 @@ def _new_work(work_budget, samples, width, founders, rows, bins, frontier, *, li
     if max(_work_shape_terms(samples, width, founders, rows, bins, frontier)) >= 2**63:
         raise SettingsError("window work shape exceeds supported int64 accounting")
     # work[21]: reserved zero for existing beam-truncation receipt readers; work[22:24]: shared debits;
-    # optional work[WINDOW_FIX_CAP]: per-unit canonical-fixing probe cap (>0 only on intermediate R-3b probes).
+    # work[WINDOW_FIX_CAP]: per-unit canonical-fixing probe cap (>0 only on intermediate R-3b probes);
+    # work[WINDOW_REM], work[WINDOW_USED_REM]: exact sub-quantum budget & debit remainders for shift > 0 (D07-01).
     fix_cap = max(0, int(fixing_probe_cap))
-    work = np.zeros(WINDOW_FIX_CAP + 1 if fix_cap > 0 else WINDOW_SHARED + 2, np.int64)
+    work = np.zeros(WINDOW_USED_REM + 1, np.int64)
     full_units = budget >> shift
     units = full_units if limit_units is None else max(1, min(full_units, int(limit_units)))
     work[0], work[20] = units, shift
+    if shift > 0 and limit_units is None:
+        work[WINDOW_REM] = budget & ((1 << shift) - 1)
     if fix_cap > 0:
         work[WINDOW_FIX_CAP] = fix_cap
     return work
@@ -3922,11 +4152,15 @@ def _work_receipt(work, budget):
     """One final cumulative receipt per template; raw units use Python integers."""
     shift = int(work[20])
     phases = tuple(map(int, work[4:20]))
+    used_rem = int(work[WINDOW_USED_REM]) if (shift > 0 and len(work) > WINDOW_USED_REM) else 0
     return dict(
         account_scope="template",
         work_budget=int(budget),
-        work_used=int(work[1]) << shift,
-        phase_work=tuple(p << shift for p in phases),
+        work_used=(int(work[1]) << shift) + used_rem,
+        phase_work=tuple(
+            (units << shift) + (int(work[WINDOW_PHASE_REM + i]) if shift and len(work) > WINDOW_USED_REM else 0)
+            for i, units in enumerate(phases)
+        ),
         work_quantum=1 << shift,
         work_used_units=int(work[1]),
         phase_work_units=phases,
@@ -3955,24 +4189,52 @@ def _merge_work_chunks(works, *, total_budget=None):
     if any(int(w[2]) == WORK_LIMIT for w in works):
         return None
     base = works[0]
-    budget = int(base[0]) + int(base[1]) if total_budget is None else int(total_budget)
-    total_used = sum(int(w[1]) for w in works)
+    shift = int(base[20])
+    has_rem = shift > 0 and len(base) > WINDOW_USED_REM
     phases = [sum(int(w[4 + p]) for w in works) for p in range(16)]
     tail_len = min(len(base), WINDOW_SHARED + 2) - 21
     tail = [sum(int(w[21 + t]) for w in works) for t in range(tail_len)]
+    repeated_units = 0
     for phase, slot in ((0, WINDOW_SHARED), (13, WINDOW_SHARED + 1)):
         t_idx = slot - 21
         repeated = tail[t_idx] - int(base[slot])
         phases[phase] -= repeated
         tail[t_idx] -= repeated
-        total_used -= repeated
-    if total_used > budget or total_used < 0:
-        return None
-    work = base.copy()
-    work[1] = total_used
-    work[0] = budget - total_used
+        repeated_units += repeated
+    if has_rem:
+        mask = (1 << shift) - 1
+        budget_raw = (
+            ((int(base[0]) + int(base[1])) << shift) + int(base[WINDOW_REM]) + int(base[WINDOW_USED_REM])
+            if total_budget is None
+            else (int(total_budget) << shift)
+        )
+        used_raw = (
+            sum((int(w[1]) << shift) + (int(w[WINDOW_USED_REM]) if len(w) > WINDOW_USED_REM else 0) for w in works)
+            - (repeated_units << shift)
+            - sum(int(w[WINDOW_PHASE_REM + p]) for w in works[1:] for p in (0, 13))
+        )
+        if used_raw < 0 or used_raw > budget_raw:
+            return None
+        rem_raw = budget_raw - used_raw
+        work = base.copy()
+        work[0] = rem_raw >> shift
+        work[WINDOW_REM] = rem_raw & mask
+        work[1] = used_raw >> shift
+        work[WINDOW_USED_REM] = used_raw & mask
+    else:
+        budget = int(base[0]) + int(base[1]) if total_budget is None else int(total_budget)
+        total_used = sum(int(w[1]) for w in works) - repeated_units
+        if total_used > budget or total_used < 0:
+            return None
+        work = base.copy()
+        work[1] = total_used
+        work[0] = budget - total_used
     for p in range(16):
         work[4 + p] = phases[p]
+        if has_rem and p not in (0, 13):
+            carry, rest = divmod(sum(int(w[WINDOW_PHASE_REM + p]) for w in works), 1 << shift)
+            work[4 + p] += carry
+            work[WINDOW_PHASE_REM + p] = rest
     for t in range(len(tail)):
         work[21 + t] = tail[t]
     return work
@@ -4237,8 +4499,91 @@ class WindowSolver:
                             retry = solve_chunk(rem_focals, limit_units=full_units - ok_non)
                             solution = merge_focal_chunks([*ok_items, retry], total_budget=full_units)
             solved, step, work = solve_chunk(focals) if solution is None else solution
-        if work[2] == WORK_LIMIT:
-            # Discard every focal result of the template.
+        extra = {}
+        seeded = set()
+        # A completed whole template always retains its exact answers.
+        # A cache completion can safely stand alone below one focal share:
+        # even if the whole template overflows, the requested focals fit
+        # their individual allowances. Otherwise check the whole problem.
+        allowance = max(1, work_budget // founders)
+        primary = _work_receipt(work, work_budget)
+        stopped = work[2] == WORK_LIMIT
+        phase = int(work[3])
+        if len(focals) < founders and (stopped or primary["work_used"] > allowance):
+            full = self._template(
+                emissions, bins, cols, sizes, start, end, convention=convention,
+                team=team, split=split, fixing_probe_cap=fixing_probe_cap,
+            )
+            return [full[int(k)] for k in focals]
+        if stopped and phase != 0:
+            # The stopping point of a failed sweep depends on focal order.
+            # Charge its full budget once and publish the order-independent
+            # phases of the individual retries instead. Each pays for its
+            # own setup. Only a focal exhausting its share needs the reserve.
+            reserve = min(1 << 91, DEFAULT_WINDOW_WORK_COEFFICIENT * (work_budget // self.work_coefficient))
+            reserve_share = max(1, reserve // founders)
+
+            def retry_focal(focal):
+                one = np.array([focal], dtype=np.int64)
+                exact, _, charge = self._solve_chunk(
+                    emissions, cols, sizes, one, start, end, store_limit, convention, (allowance, *account[1:]),
+                    fixing_probe_cap=fixing_probe_cap,
+                )
+                receipt = _work_receipt(charge, allowance)
+                if charge[2] != WORK_LIMIT:
+                    return exact, receipt, None
+                account2 = _new_work(reserve_share, *account[1:])
+                fallback, _, _ = self._run_chunk_call(
+                    one, account2,
+                    lambda: solve_template(
+                        emissions, cols, sizes, one, self.penalty, start, end, int(store_limit), bool(convention),
+                        account2, seeded_only=True,
+                    ),
+                )
+                return fallback, receipt, account2
+
+            # Respect the ordinary template's concurrency and memory plan.
+            lanes = min(
+                len(focals), max(int(team.threads()), int(split)) if team is not None else 1,
+                focal_chunks(samples, width, bins, founders, len(focals)),
+            )
+            if lanes > 1 and team is not None:
+                def retry_part(part):
+                    return [(k, retry_focal(k)) for k in part]
+                retries = team.thread_map(
+                    retry_part, [focals[c::lanes] for c in range(lanes)],
+                    label="founder_refinement focal retries",
+                )
+                results = [entry for part in retries for entry in part]
+            else:
+                results = [(k, retry_focal(k)) for k in focals]
+
+            solved = {}
+            reserve_used = 0
+            stopped = False
+            phases = [0] * 16
+            for focal, (answer, receipt, reserved) in results:
+                solved.update(answer)
+                for i, amount in enumerate(receipt["phase_work"]):
+                    phases[i] += amount
+                if reserved is not None:
+                    seeded.add(int(focal))
+                    reserve_used += _work_receipt(reserved, reserve_share)["work_used"]
+                    if reserved[2] == WORK_LIMIT:
+                        phase = min(phase, int(reserved[3])) if stopped else int(reserved[3])
+                        stopped = True
+            quantum = primary["work_quantum"]
+            primary.update(
+                work_used=sum(phases), work_used_units=sum(phases) // quantum,
+                phase_work=tuple(phases), phase_work_units=tuple(x // quantum for x in phases),
+            )
+            extra = dict(
+                work_abandoned_budget=work_budget, work_reserve_budget=reserve,
+                work_reserve_used=reserve_used, work_reserve_focals=len(seeded),
+            )
+            step += 1
+        if stopped:
+            # Shared setup or the bounded reserve itself ran out of work.
             out = [
                 (
                     int(k),
@@ -4251,7 +4596,7 @@ class WindowSolver:
                         fallback=False,
                         status=WORK_LIMIT,
                         work_limit=True,
-                        work_phase=int(work[3]),
+                        work_phase=phase,
                         work_retries=step,
                         work_discarded=len(solved),
                     ),
@@ -4260,7 +4605,7 @@ class WindowSolver:
             ]
             if out:
                 out[0][2].update(
-                    _work_receipt(work, work_budget), work_coefficient=self.work_coefficient, work_shape=work_shape
+                    primary, work_coefficient=self.work_coefficient, work_shape=work_shape, **extra
                 )
             return out
         out = []
@@ -4280,7 +4625,8 @@ class WindowSolver:
                         # Either the original or a restricted programme can
                         # hit frontier+1. Seeded search returns an ordinary
                         # CHANGED/UNCHANGED verdict in both cases.
-                        fallback=bool(frontier > HYBRID_FRONTIER),
+                        fallback=bool(int(k) in seeded or frontier > HYBRID_FRONTIER),
+                        seeded_reserve=int(k) in seeded,
                         beam_fallback=False,
                         status=int(status),
                         work_limit=False,
@@ -4292,7 +4638,7 @@ class WindowSolver:
             )
         if out:
             out[0][2].update(
-                _work_receipt(work, work_budget), work_coefficient=self.work_coefficient, work_shape=work_shape
+                primary, work_coefficient=self.work_coefficient, work_shape=work_shape, **extra
             )
         return out
 
@@ -4423,15 +4769,43 @@ class WindowSolver:
             def _merge_stage2(items):
                 if any(int(it[2][2]) == WORK_LIMIT for it in items):
                     return None
-                delta_used = sum(int(it[2][1]) for it in items)
-                total_used = base_used + delta_used
-                if total_used > full_units or total_used < 0:
-                    return None
+                shift = int(work[20])
+                has_rem = shift > 0 and len(work) > WINDOW_USED_REM
                 merged_w = work.copy()
-                merged_w[1] = total_used
-                merged_w[0] = full_units - total_used
+                if has_rem:
+                    mask = (1 << shift) - 1
+                    budget_raw = (
+                        ((int(work[0]) + int(work[1])) << shift) + int(work[WINDOW_REM]) + int(work[WINDOW_USED_REM])
+                    )
+                    used_raw = (
+                        (int(work[1]) << shift)
+                        + int(work[WINDOW_USED_REM])
+                        + sum(
+                            (int(it[2][1]) << shift)
+                            + (int(it[2][WINDOW_USED_REM]) if len(it[2]) > WINDOW_USED_REM else 0)
+                            for it in items
+                        )
+                    )
+                    if used_raw < 0 or used_raw > budget_raw:
+                        return None
+                    rem_raw = budget_raw - used_raw
+                    merged_w[0] = rem_raw >> shift
+                    merged_w[WINDOW_REM] = rem_raw & mask
+                    merged_w[1] = used_raw >> shift
+                    merged_w[WINDOW_USED_REM] = used_raw & mask
+                else:
+                    delta_used = sum(int(it[2][1]) for it in items)
+                    total_used = base_used + delta_used
+                    if total_used > full_units or total_used < 0:
+                        return None
+                    merged_w[1] = total_used
+                    merged_w[0] = full_units - total_used
                 for p in range(16):
                     merged_w[4 + p] = int(work[4 + p]) + sum(int(it[2][4 + p]) for it in items)
+                    if has_rem:
+                        rem = int(work[WINDOW_PHASE_REM + p]) + sum(int(it[2][WINDOW_PHASE_REM + p]) for it in items)
+                        merged_w[4 + p] += rem >> shift
+                        merged_w[WINDOW_PHASE_REM + p] = rem & mask
                 tail_len = min(len(work), WINDOW_SHARED + 2) - 21
                 for t in range(tail_len):
                     merged_w[21 + t] = int(work[21 + t]) + sum(int(it[2][21 + t]) for it in items)

@@ -10,10 +10,10 @@ Random streams are keyed so that a configuration and seed give the same data at 
   child, drawn before any scheduling; each gamete of that child on that contig then draws from
   ``default_rng(child seed)``: which parental homologue starts, the crossovers, the mutations.
 
-Crossovers: without a generating map (or on a contig the map lacks), gaps between crossovers are
-exponential with the per-bp rate, rounded up to whole bp; with a map, a Poisson number of
-crossovers uniform in genetic distance. Ancestry segments (start, end, founder haplotype) follow
-every crossover; mutations flip marker alleles independently at the per-site probability per
+In genetic distance, successive crossovers have independent exponential
+gaps of mean one Morgan, including on constant-rate contigs. Ancestry
+segments (start, end, founder haplotype) follow every crossover.
+Mutations flip marker alleles independently at the per-site probability per
 meiosis (Binomial count, uniform distinct site subset).
 """
 
@@ -30,7 +30,7 @@ from numpy.typing import NDArray
 from ..contracts.genetic_map import ChromosomeGeneticMap
 from ..contracts.roles import record_field
 from ..core.errors import InputError
-from ..core.positions import coordinate_order, radix_order
+from ..core.positions import radix_order
 from ..core.random import child_seeds, stream, structure_stream
 from .design import PedigreeRow, SimulationDesign
 from .haplotypes import Mosaic, transmit
@@ -76,69 +76,58 @@ def pair_founders(haplotypes) -> list[list[np.ndarray]]:
 # ---------------------------------------------------------------------------------------------
 
 
+def _crossover_offsets(distance: float, rng: np.random.Generator) -> np.ndarray:
+    """Unit-rate Poisson arrivals along the span in Morgans, in increasing order.
+
+    Extend the right endpoint with the same seed and every earlier arrival
+    stays in place. Accumulate offsets from zero so even a large absolute
+    physical coordinate cannot cause a stalled addition.
+    """
+    if not math.isfinite(distance):
+        raise InputError("crossover distance must be finite")
+    offsets: list[float] = []
+    if distance > 0.0:
+        current = 0.0
+        while True:
+            nxt = current + float(rng.exponential())
+            if nxt > distance:
+                break
+            if nxt <= current:
+                nxt = math.nextafter(current, math.inf)
+                if nxt > distance:
+                    break
+            offsets.append(nxt)
+            current = nxt
+    return np.asarray(offsets, dtype=np.float64)
+
+
 def _map_crossovers(site_locs, chromosome_map, rng):
-    """A Poisson process uniform in integrated genetic coordinates over the contig's sites."""
+    """Project the same genetic arrival process through a monotone map."""
     start, end = float(site_locs[0]), float(site_locs[-1])
-    distance = float(chromosome_map.interval_morgans(start, end))
-    if distance == 0:
-        return np.empty(0, dtype=np.float64)
-    count = int(rng.poisson(distance))
-    genetic_start = float(chromosome_map.cumulative_morgans(start))
-    coordinates = genetic_start + rng.uniform(0.0, distance, size=count)
-    # Monotonicity lets one inverse-map pass serve all crossover draws, including plateaus.
-    return np.asarray(chromosome_map.inverse_morgans(coordinates[coordinate_order(coordinates)]))
-
-
-def _is_exact_int(value: Any) -> bool:
-    if isinstance(value, (int, np.integer)):
-        return True
-    return isinstance(value, (float, np.floating)) and math.isfinite(value) and float(value).is_integer()
+    offsets = _crossover_offsets(float(chromosome_map.interval_morgans(start, end)), rng)
+    if not len(offsets):
+        return offsets
+    coordinates = float(chromosome_map.cumulative_morgans(start)) + offsets
+    return np.clip(chromosome_map.inverse_morgans(coordinates), start, end)
 
 
 def _homogeneous_crossovers(start_phys: Any, end_phys: Any, rate: float, rng: np.random.Generator) -> list[float]:
-    """Exponential whole-bp crossover gaps in [start_phys, end_phys], matching the terminal overshoot draw."""
-    crossovers: list[float] = []
-    if rate <= 0:
-        return crossovers
-    with np.errstate(divide="ignore", over="ignore"):
-        scale = 1.0 / float(rate)
-    if not math.isfinite(scale) or scale <= 0.0:
-        return crossovers
-    if _is_exact_int(start_phys) and _is_exact_int(end_phys):
-        # Track integer coordinates exactly so bp >= 2**53 cannot stall on float64 rounding (bp + 1 == bp).
-        cur_int = int(start_phys)
-        end_int = int(end_phys)
-        while cur_int <= end_int:
-            draw = rng.exponential(scale)
-            if not math.isfinite(draw):
-                break
-            step = math.ceil(draw)
-            cur_int += step if step > 0 else 1
-            if cur_int > end_int:
-                break
-            crossovers.append(float(cur_int))
-        return crossovers
-    cur_loc = float(start_phys)
-    end_loc = float(end_phys)
-    if not math.isfinite(cur_loc) or not math.isfinite(end_loc):
+    """Project the genetic arrival process linearly at ``rate`` Morgans per bp."""
+    start, end = float(start_phys), float(end_phys)
+    if not math.isfinite(start) or not math.isfinite(end):
         raise InputError("crossover bounds must be finite")
-    while cur_loc <= end_loc:
-        new_loc = cur_loc + float(np.ceil(rng.exponential(scale)))
-        if new_loc <= cur_loc:
-            new_loc = math.nextafter(cur_loc, math.inf)
-        if new_loc > end_loc:
-            break
-        crossovers.append(new_loc)
-        cur_loc = new_loc
-    return crossovers
+    if rate <= 0.0 or end <= start:
+        return []
+    offsets = _crossover_offsets((end - start) * float(rate), rng)
+    return np.minimum(start + offsets / rate, end).tolist()
 
 
 def gamete(hap_pair, ancestry_pair, site_locs, *, recombination_rate, mutation_rate, rng, chromosome_map=None,
            structure: ContigStructure | None = None, coins=()):
     """One label-level gamete, its ancestry alias and unchanged float crossovers.
 
-    The crossover random draws and stopping conditions are those of the released array
-    meiosis (including the no-map terminal overshoot), and marker mutations are drawn
+    Both mapped and constant-rate meioses draw the same Poisson process
+    in genetic distance. Marker mutations are drawn
     directly per site as ``Binomial(len(site_locs), mutation_rate)`` distinct indices.
     ``ancestry_pair`` is retained as a task-interface alias of the parental mosaics.
     With ``structure`` (simulation/structure.py) the same draws are filtered and ordered by the parent's chromosome
@@ -149,11 +138,13 @@ def gamete(hap_pair, ancestry_pair, site_locs, *, recombination_rate, mutation_r
     start_phys = site_locs[0]
     end_phys = site_locs[-1]
     using_hap = rng.choice([0, 1])
-    if not using_map and recombination_rate > 0:
+    if using_map:
+        events = _map_crossovers(site_locs, chromosome_map, rng)
+        crossovers = [float(event) for event in events]
+    elif recombination_rate > 0:
         crossovers = _homogeneous_crossovers(start_phys, end_phys, recombination_rate, rng)
     else:
-        events = _map_crossovers(site_locs, chromosome_map, rng) if using_map else np.empty(0, dtype=np.float64)
-        crossovers = [float(event) for event in events]
+        crossovers = []
     mutated = np.empty(0, dtype=np.int64)
     if mutation_rate > 0.0 and len(site_locs) > 0:
         n_mut = int(rng.binomial(len(site_locs), min(1.0, float(mutation_rate))))

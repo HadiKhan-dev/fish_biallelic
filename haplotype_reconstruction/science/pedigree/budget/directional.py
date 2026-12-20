@@ -20,7 +20,7 @@ from .parameters import (
     H_SCALE,
     VOLATILITY_RUN_SCALE,
 )
-from .preprocessing import _DENSE_WIDTH_LIMIT, _gbdt_eval
+from .preprocessing import _DENSE_WIDTH_LIMIT, _gbdt_eval, _gbdt_inv_scales, _tree_prediction
 
 # Block width for dense K <= _DENSE_WIDTH_LIMIT per-bin allele counting (<= 256 KiB scratch).
 _COUNT_BLOCK_BINS = 256
@@ -700,7 +700,7 @@ def _absence_median_row(i, n, b, d, med, best, second):
 @kernel(
     overloads=(
         "i64*5, f64*2, i64, f64*2, i64[1], f64[1], i32[3], i32[2], f64[2], i64[1], i32[1]*2, i16[1]*2,"
-        " u64[2]*2, f64[2], f64[1]*4, i32[2]*3, f64[2], f64[1]*2"
+        " u64[2]*2, f64[2], f64[1]*4, f64[3], f64[2], f64[1]*2"
     ),
     cache=True,
     nogil=True,
@@ -733,10 +733,8 @@ def _absence_target_row(
     med,
     best,
     second,
-    t_feat,
-    t_left,
-    t_right,
-    t_val,
+    trees,
+    t_inv_tau,
     suffix_max,
     scores,
 ):
@@ -764,7 +762,9 @@ def _absence_target_row(
         nc += 1
     order = _radix_argsort_f64(cand_key[:nc])
     worst = -100.0
-    feat32 = np.empty(47, np.float32)
+    feat64 = np.empty(47, np.float64)
+    stack = np.empty(trees.shape[1], np.int32)
+    mass = np.empty(trees.shape[1], np.float64)
     c_lo = run_off[ci]
     c_hi = run_off[ci + 1]
     r1_c = rare1[ci]
@@ -910,58 +910,49 @@ def _absence_target_row(
         w = max(1, obs)
         rate_cj = (d[ci, j, D_INCOMPATIBLE] / b + 1.0 / b) / (d[ci, j, D_KNOWN] / b + 1.0 / b)
         rate_jc = (d[j, ci, D_INCOMPATIBLE] / b + 1.0 / b) / (d[j, ci, D_KNOWN] / b + 1.0 / b)
-        feat32[0] = np.float32(obs / b_safe)
-        feat32[1] = np.float32(local_inc / b_safe)
-        feat32[2] = np.float32(raw_cnt / b_safe)
-        feat32[3] = np.float32((raw_cnt - worst_c) / b_safe)
-        feat32[4] = np.float32(components / n_comp_safe)
-        feat32[5] = np.float32(longest / b_safe)
-        feat32[6] = np.float32(het / w)
-        feat32[7] = np.float32(hetero / w)
-        feat32[8] = np.float32(sym / w)
-        feat32[9] = np.float32(exposure / w)
-        feat32[10] = np.float32(reverse / w)
-        feat32[11] = np.float32(donor / w)
-        feat32[12] = np.float32(child / w)
-        feat32[13] = np.float32(inherit / w)
-        feat32[14] = np.float32(loss / w)
-        feat32[15] = np.float32(donated / w)
-        feat32[16] = np.float32(other / w)
-        feat32[17] = np.float32(hand / w)
-        feat32[18] = np.float32(outside / b_safe)
-        feat32[19] = np.float32(rare / b_safe)
-        feat32[20] = np.float32((raw_cnt - rare_excess) / b_safe)
-        feat32[21] = np.float32(donor / n_comp_safe)
-        feat32[22] = np.float32(inherit / (1.0 + donor))
-        feat32[23] = np.float32((donor + 1.0) / (child + 1.0))
-        feat32[24] = np.float32((raw_cnt - longest) / b_safe)
-        feat32[25] = np.float32(homo / b_safe)
+        feat64[0] = obs / b_safe
+        feat64[1] = local_inc / b_safe
+        feat64[2] = raw_cnt / b_safe
+        feat64[3] = (raw_cnt - worst_c) / b_safe
+        feat64[4] = components / n_comp_safe
+        feat64[5] = longest / b_safe
+        feat64[6] = het / w
+        feat64[7] = hetero / w
+        feat64[8] = sym / w
+        feat64[9] = exposure / w
+        feat64[10] = reverse / w
+        feat64[11] = donor / w
+        feat64[12] = child / w
+        feat64[13] = inherit / w
+        feat64[14] = loss / w
+        feat64[15] = donated / w
+        feat64[16] = other / w
+        feat64[17] = hand / w
+        feat64[18] = outside / b_safe
+        feat64[19] = rare / b_safe
+        feat64[20] = (raw_cnt - rare_excess) / b_safe
+        feat64[21] = donor / n_comp_safe
+        feat64[22] = inherit / (1.0 + donor)
+        feat64[23] = (donor + 1.0) / (child + 1.0)
+        feat64[24] = (raw_cnt - longest) / b_safe
+        feat64[25] = homo / b_safe
         for l in range(5):
-            feat32[26 + l] = np.float32(s[ci, l])
-            feat32[31 + l] = np.float32(stats[l])
-            feat32[36 + l] = np.float32(s[j, l])
-        feat32[41] = np.float32(med[ci])
-        feat32[42] = np.float32(med[j])
-        feat32[43] = np.float32(second[ci] if best[ci] == rate_cj else best[ci])
-        feat32[44] = np.float32(second[j] if best[j] == rate_jc else best[j])
-        feat32[45] = np.float32(f45)
-        feat32[46] = np.float32(f46)
+            feat64[26 + l] = s[ci, l]
+            feat64[31 + l] = stats[l]
+            feat64[36 + l] = s[j, l]
+        feat64[41] = med[ci]
+        feat64[42] = med[j]
+        feat64[43] = second[ci] if best[ci] == rate_cj else best[ci]
+        feat64[44] = second[j] if best[j] == rate_jc else best[j]
+        feat64[45] = f45
+        feat64[46] = f46
         val_p = base + log_w_j
         pruned = False
         for ti in range(n_trees):
             if val_p + suffix_max[ti] + 1.0e-12 <= worst:
                 pruned = True
                 break
-            ni = 0
-            while True:
-                f_id = t_feat[ti, ni]
-                if f_id < 0:
-                    val_p += t_val[ti, ni]
-                    break
-                if feat32[f_id] <= t_val[ti, ni]:
-                    ni = t_left[ti, ni]
-                else:
-                    ni = t_right[ti, ni]
+            val_p += _tree_prediction(feat64, trees, t_inv_tau, ti, stack, mass)
         if not pruned and val_p > worst:
             worst = val_p
     scores[ci] = max(-100.0, -worst - uncertainty + math.log(credibility))
@@ -1097,30 +1088,14 @@ def _absence_core(d, r, ends, edges, base, trees, s, p_edge=None):
             lo = hi
     n_trees = trees.shape[0]
     n_nodes = trees.shape[1]
-    t_feat = np.empty((n_trees, n_nodes), np.int32)
-    t_left = np.empty((n_trees, n_nodes), np.int32)
-    t_right = np.empty((n_trees, n_nodes), np.int32)
-    t_val = np.empty((n_trees, n_nodes), np.float64)
     suffix_max = np.zeros(n_trees + 1, np.float64)
     for ti in range(n_trees - 1, -1, -1):
         tmax = -1.0e300
         for ni in range(n_nodes):
-            f_val = trees[ti, ni, 0]
-            v_val = trees[ti, ni, 1]
-            t_val[ti, ni] = v_val
-            if f_val < 0.0:
-                t_feat[ti, ni] = -1
-                t_left[ti, ni] = -1
-                t_right[ti, ni] = -1
-                if v_val > tmax:
-                    tmax = v_val
-            else:
-                t_feat[ti, ni] = np.int32(f_val)
-                t_left[ti, ni] = np.int32(trees[ti, ni, 2])
-                t_right[ti, ni] = np.int32(trees[ti, ni, 3])
-        if tmax == -1.0e300:
-            tmax = 0.0
+            if trees[ti, ni, 0] < 0.0:
+                tmax = max(tmax, trees[ti, ni, 1])
         suffix_max[ti] = suffix_max[ti + 1] + tmax
+    t_inv_tau = _gbdt_inv_scales(trees)
     n_comp = len(ends)
     n_comp_safe = max(1, n_comp)
     b_safe = max(1, b)
@@ -1155,10 +1130,8 @@ def _absence_core(d, r, ends, edges, base, trees, s, p_edge=None):
             med,
             best,
             second,
-            t_feat,
-            t_left,
-            t_right,
-            t_val,
+            trees,
+            t_inv_tau,
             suffix_max,
             scores,
         )

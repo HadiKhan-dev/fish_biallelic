@@ -101,7 +101,13 @@ from . import emissions as evidence_windows
 from . import fidelity, hmm
 from .parameters import PaintingParameters
 from .states import build_bins, build_states
-from .transitions import copying_transitions, edge_morgans
+from .transitions import (
+    copying_transitions,
+    destination_law,
+    edge_morgans,
+    reset_probabilities,
+    track_transition,
+)
 from ..shared.observation import coded_source
 
 _TRIAL_MAPS_BUDGET_BYTES = 256 << 20
@@ -654,6 +660,75 @@ def _outcome(
     )
 
 
+def refit_blend_weight(outcome: LabelContinuity, minimum_gain: float) -> float:
+    """Blend one smooth contribution per verified move, bounded between zero and one.
+
+    An additional move exactly at the acceptance threshold adds zero weight
+    even when other repairs have already been accepted. A move with twice
+    the required gain suffices for a full refit.
+    """
+    if not outcome.accepted or not outcome.moves or minimum_gain <= 0.0:
+        return 0.0
+    remaining = 1.0
+    for move in outcome.moves:
+        t = min(1.0, max(0.0, float(move.score_gain_switches) / minimum_gain - 1.0))
+        remaining *= 1.0 - t * t * (3.0 - 2.0 * t)
+    return 1.0 - remaining
+
+
+def blend_chain_model(
+    pre: fidelity.ChainModel | None,
+    post: fidelity.ChainModel | None,
+    outcome: LabelContinuity,
+    panel: ComponentPanel,
+    config: PaintingParameters,
+    genetic_map,
+    *,
+    reference_only: bool | None = None,
+) -> fidelity.ChainModel | None:
+    """Smoothly blend pre- and post-relabelling copying models across the ``outcome.accepted`` seam (D08-04)."""
+    if pre is None or post is None:
+        return post if outcome.accepted else pre
+    weight = refit_blend_weight(outcome, float(config.label_continuity_minimum_switch_gain))
+    if weight <= 0.0:
+        return pre
+    if weight >= 1.0:
+        return post
+    omw = 1.0 - weight
+    rate = (
+        math.exp(omw * math.log(pre.rate) + weight * math.log(post.rate))
+        if pre.rate > 0.0 and post.rate > 0.0
+        else omw * pre.rate + weight * post.rate
+    )
+    share = (
+        math.exp(omw * math.log(pre.share) + weight * math.log(post.share))
+        if pre.share > 0.0 and post.share > 0.0
+        else omw * pre.share + weight * post.share
+    )
+    error_rate = (
+        math.exp(omw * math.log(pre.error_rate) + weight * math.log(post.error_rate))
+        if pre.error_rate > 0.0 and post.error_rate > 0.0
+        else omw * pre.error_rate + weight * post.error_rate
+    )
+    n_labels = len(post.destination)
+    mass = omw * float(pre.destination[-1]) + weight * float(post.destination[-1])
+    destination = destination_law(n_labels, mass)
+    states = build_states(panel.positions, panel.inference, panel.kept, panel.cohort_alt)
+    bins = build_bins(states.positions, genetic_map, config, reference_only=reference_only)
+    morgans = edge_morgans(bins.centers, genetic_map)
+    edge_bp = np.diff(bins.centers)
+    return fidelity.ChainModel(
+        rate=float(rate),
+        share=float(share),
+        error_rate=float(error_rate),
+        site_correlation=float(post.site_correlation),
+        transition=track_transition(reset_probabilities(morgans, rate), destination),
+        fidelity=fidelity.fidelity_table(edge_bp, share, error_rate),
+        destination=destination,
+        trajectory=post.trajectory,
+    )
+
+
 def direction_flank_bins(
     link_bin: int,
     bin_morgans: np.ndarray,
@@ -932,6 +1007,11 @@ def _relabel_linked(
     site_indices = states.site_indices
     n_bins = bins.n_bins
     n_samples = likelihoods.shape[0]
+    expected_edges = max(n_bins - 1, 0)
+    if len(model.transition) != expected_edges or len(model.fidelity) != expected_edges:
+        raise ValueError(
+            f"ChainModel edge count ({len(model.transition)}, {len(model.fidelity)}) != expected ({expected_edges})"
+        )
 
     # Split painting bins at link points with a single two-pointer scan; part emissions use the painting's own kernel.
     link_list = [int(first) for first, _ in links]
@@ -1091,9 +1171,45 @@ def _relabel_linked(
         out[~eligible] = 0
         return out
 
+    def read_log_likelihoods(alt):
+        from . import read_decode
+
+        out = np.zeros(n_samples, dtype=np.float64)
+        for start, stop in read_spans():
+            batch, _, _ = emission_builder(
+                *samples.source(start, stop), slice(start, stop), alt, states.background_frequency,
+                bins.starts, bins.stops, config, window_index=bins.window_index,
+                path_only=True, **samples.columns(start, stop),
+            )
+            if hasattr(batch, "path_only"):
+                out[start:stop] = read_decode.chain_statistics(
+                    batch.path_only(), tracks, capable, model.transition, model.fidelity, model.share,
+                    eligible[start:stop], model.destination, need_stats=False,
+                )[9]
+            else:
+                out[start:stop] = fidelity.chain_statistics(
+                    batch, tracks, capable, model.transition, model.fidelity, model.share,
+                    eligible[start:stop], model.destination, need_stats=False,
+                )[9]
+        out[~eligible] = 0.0
+        return out
+
     def permuted_alt(trial):
         site_segment = np.repeat(part_segment, np.asarray(part_stops) - part_start)
         return np.ascontiguousarray(samples.alt_probability[trial[site_segment, :-1].T, np.arange(len(site_segment))])
+
+    tracks = fidelity.track_states(capable)
+    safe_unit = max(float(unit), 1.0e-12)
+
+    def sample_log_likelihoods(start, stop, rows, maps, parts=None):
+        """Per-sample full-HMM marginal log-likelihoods under ``maps`` (continuous in GLs; D08-04)."""
+        emissions = _relabelled_emissions(
+            samples.part_emissions(start, stop) if parts is None else parts, rows, part_bin, part_segment, maps, n_bins
+        )
+        return fidelity.chain_statistics(
+            emissions, tracks, capable, model.transition, model.fidelity, model.share,
+            eligible[start + rows], model.destination, need_stats=False,
+        )[9]
 
     def switches(start, stop, rows, maps, parts=None):
         """Painted switches of the batch's samples ``rows`` (batch positions) under ``maps`` (``parts``: the batch's
@@ -1212,12 +1328,7 @@ def _relabel_linked(
     # without copying perms. Initially perms[g, label] == label.
     cur_called = np.ascontiguousarray(called_in.T)
     called_prefix = np.cumsum(cur_called, axis=0, dtype=np.int64)
-    cap_reject_sentinel = (
-        False,
-        np.zeros(0, dtype=np.int64),
-        np.zeros(0, dtype=np.int64),
-        np.zeros(0, dtype=np.int64),
-    )
+    cap_reject_sentinel = (False, 0.0, np.zeros(0, dtype=np.float64))
 
     def capability_unchanged(pair: int, link: int) -> bool:
         first, second = int(pairs[pair, 0]), int(pairs[pair, 1])
@@ -1234,17 +1345,16 @@ def _relabel_linked(
         trial[link + 1 :, [first, second]] = trial[link + 1 :, [second, first]]
         return trial
 
-    def decoded_changes(trials, current):
-        """Painted-switch changes of every trial labelling against ``current``; each batch's part emissions are
-        obtained once for all of them."""
-        nonlocal switches_before
+    def decoded_ll_changes(trials, current_ll):
+        """Per-sample full-HMM marginal log-likelihood changes of every trial labelling against ``current_ll``."""
+        nonlocal ll_before
         if not trials:
             return []
         if use_reads:
-            if switches_before is None:
-                current[:] = read_switches(samples.alt_probability)
-                switches_before = int(np.sum(current))
-            return [read_switches(permuted_alt(trial)) - current for trial in trials]
+            if ll_before is None:
+                current_ll[:] = read_log_likelihoods(samples.alt_probability)
+                ll_before = float(np.sum(current_ll))
+            return [read_log_likelihoods(permuted_alt(trial)) - current_ll for trial in trials]
         map_bytes = (len(links) + 1) * (n_states * n_states) * np.dtype(np.int64).itemsize
         map_cap = max(1, _TRIAL_MAPS_BUDGET_BYTES // max(1, map_bytes)) if map_bytes else len(trials)
         trial_maps = [_state_maps(trial, n_states) for trial in trials] if len(trials) <= map_cap else None
@@ -1263,10 +1373,7 @@ def _relabel_linked(
                 trial_cache.popitem(last=False)
             return built
 
-        changes = [np.zeros_like(current) for _ in trials]
-        # Several candidates of a batch are decoded in one call (their relabelled emissions stacked along the sample
-        # axis), as many as the budget the kept emissions leave can hold beyond the one-candidate working set
-        # (relabelled and expanded emissions per stacked sample): more samples per parallel call, the same values.
+        changes = [np.zeros_like(current_ll) for _ in trials]
         stacked_bytes = 8 * n_bins * (n_states**2 + (2 * n_states - 1) ** 2 + 2)
         for start, stop, parts in samples.units(decode_width):
             rows = np.arange(stop - start, dtype=np.int64)
@@ -1276,34 +1383,57 @@ def _relabel_linked(
                 chunk = [_get_trial_map(idx) for idx in range(first, min(len(trials), first + group))]
                 n_chunk = len(chunk)
                 if n_chunk == 1:
-                    changes[first][start:stop] = switches(start, stop, rows, chunk[0], parts) - current[start:stop]
+                    changes[first][start:stop] = (
+                        sample_log_likelihoods(start, stop, rows, chunk[0], parts) - current_ll[start:stop]
+                    )
                     del chunk
                     continue
                 emissions = _stacked_relabelled_emissions(
                     parts, rows, part_bin, part_segment, np.ascontiguousarray(np.stack(chunk)), n_bins
                 )
                 del chunk
-                stacked = fidelity.painted_switches(
-                    emissions, model, capable, np.tile(eligible[start:stop], n_chunk),
-                    tie=config.viterbi_tie,
-                )
+                stacked = fidelity.chain_statistics(
+                    emissions, tracks, capable, model.transition, model.fidelity, model.share,
+                    np.tile(eligible[start:stop], n_chunk), model.destination, need_stats=False,
+                )[9]
                 del emissions
                 for offset, change in enumerate(changes[first : first + n_chunk]):
-                    change[start:stop] = stacked[offset * count : (offset + 1) * count] - current[start:stop]
+                    change[start:stop] = stacked[offset * count : (offset + 1) * count] - current_ll[start:stop]
             del parts
         trial_cache.clear()
         return changes
 
+    def painted_switch_change_one(trial):
+        """Exact per-sample painted-switch change for a single accepted move (diagnostics)."""
+        nonlocal switches_before
+        if use_reads:
+            if switches_before is None:
+                current[:] = read_switches(samples.alt_probability)
+                switches_before = int(np.sum(current))
+            return read_switches(permuted_alt(trial)) - current
+        trial_map = _state_maps(trial, n_states)
+        out = np.zeros_like(current)
+        for start, stop, parts in samples.units(decode_width):
+            rows = np.arange(stop - start, dtype=np.int64)
+            out[start:stop] = switches(start, stop, rows, trial_map, parts) - current[start:stop]
+        return out
+
     perms = np.tile(np.arange(n_states, dtype=np.int64), (len(links) + 1, 1))
     maps = _state_maps(perms, n_states)
-    current = np.empty(n_samples, dtype=np.int64)
+    current = np.zeros(n_samples, dtype=np.int64)
+    current_ll = np.zeros(n_samples, dtype=np.float64)
     switches_before = None
+    ll_before = None
     if not use_reads:
         for start, stop, parts in samples.units(decode_width):
-            current[start:stop] = switches(start, stop, np.arange(stop - start, dtype=np.int64), maps, parts)
+            rows = np.arange(stop - start, dtype=np.int64)
+            current_ll[start:stop] = sample_log_likelihoods(start, stop, rows, maps, parts)
+            current[start:stop] = switches(start, stop, rows, maps, parts)
+        ll_before = float(np.sum(current_ll))
         switches_before = int(np.sum(current))
-    minimum_gain = config.label_continuity_minimum_switch_gain
-    maximum_loser_ratio = config.label_continuity_maximum_loser_ratio
+    minimum_gain = float(config.label_continuity_minimum_switch_gain)
+    maximum_loser_ratio = float(config.label_continuity_maximum_loser_ratio)
+    screen_floor = 0.5 * minimum_gain * unit
     checked = 0
     budget = int(config.label_continuity_check_budget)
     max_moves = int(config.label_continuity_max_moves)
@@ -1315,11 +1445,11 @@ def _relabel_linked(
         total = np.zeros((len(links), len(pairs)))
         for start, stop, parts in samples.units(decode_width):
             accumulate_link_gains(total, start, stop, maps, parts)
-        # Rank score gains in tie classes, keeping the leftmost equivalent link and then pair order within a
-        # class; rounding does not decide equivalent placements. Accept on exact per-sample painted switches.
-        flats = np.flatnonzero(total.ravel() >= minimum_gain * unit)
+        # Screen candidates generously above 0.5 * minimum_gain * unit; exact acceptance is decided by
+        # continuous full-HMM marginal log-likelihood gain and continuous loss-to-gain mass ratio (D08-04).
+        flats = np.flatnonzero(total.ravel() >= screen_floor)
         if len(moves) >= max_moves:
-            if len(flats):
+            if len(np.flatnonzero(total.ravel() >= minimum_gain * unit)):
                 counter.note("painting.relabel_move_budget", inside_tie=False)
             break
         values = total.ravel()[flats]
@@ -1349,7 +1479,7 @@ def _relabel_linked(
             class_members.setdefault(class_id, []).append(index)
         leftmost: dict[tuple[int, int], int] = {}
         ahead_leftmost: dict[tuple[int, int], int] = {}
-        results: dict[tuple[int, int], tuple[bool, np.ndarray, np.ndarray, np.ndarray]] = {}
+        results: dict[tuple[int, int], tuple[bool, float, np.ndarray]] = {}
         # Track capability-rejected canonical keys in a compact 1-bit-per-(link, pair) mask (no zeros(N) per reject).
         rejected_cap = np.zeros((len(links), len(pairs)), dtype=np.bool_)
         # Changes decoded ahead of their check (batches rebuilt per use only), next look-ahead width and scan cursor.
@@ -1417,16 +1547,13 @@ def _relabel_linked(
             results=results,
             rejected_cap=rejected_cap,
             perms=perms,
-            current=current,
+            current_ll=current_ll,
             ahead=ahead,
             width=width,
             ahead_cursor=ahead_cursor,
             candidates=candidates,
         ):
-            """(acceptable, change, winners, losers) of ``key`` = (pair, link), computed once per iteration by
-            re-decoding every eligible sample. For uncached batches, a miss also decodes following ranked
-            candidates (1, then 2, 4, ... subject to the remaining allowance) from the same rebuilt
-            emissions. Their changes wait in ``ahead`` and count as checks when evaluated."""
+            """(acceptable, net_gain, delta_ll) of ``key`` = (pair, link) via full-HMM marginal log-likelihood."""
             nonlocal checked
             pair, link = key
             if rejected_cap[link, pair]:
@@ -1437,14 +1564,11 @@ def _relabel_linked(
                     counter.note("painting.relabel_capability_change", inside_tie=False)
                     return cap_reject_sentinel
                 if key in ahead:
-                    change = ahead.pop(key)
+                    delta_ll = ahead.pop(key)
                 else:
                     keys, keys_set, trials = [key], {key}, [make_trial(perms, key)]
                     if not samples.all_kept and not use_reads:
-                        # Waiting results reserve look-ahead allowance. An iteration has at most b charged checks
-                        # and b - 1 waiting trial decodes: at most 2b - 1 physical trial decodes for b >= 1,
-                        # none for b = 0. Look-ahead changes when trials run, not which checks decide a repair.
-                        more = min(width[0], budget - (checked - checked_before) - len(ahead)) - 1
+                        more = min(width[0], max(0, budget - (checked - checked_before)) - len(ahead)) - 1
                         position = max(index + 1, ahead_cursor[0])
                         while more > 0 and position < len(candidates):
                             other = ahead_key(position, candidates)
@@ -1459,102 +1583,97 @@ def _relabel_linked(
                         if position > ahead_cursor[0]:
                             ahead_cursor[0] = position
                         width[0] *= 2
-                    changes = decoded_changes(trials, current)
-                    change = changes[0]
+                    changes = decoded_ll_changes(trials, current_ll)
+                    delta_ll = changes[0]
                     ahead.update(zip(keys[1:], changes[1:], strict=True))
                 checked += 1
-                winners, losers = np.flatnonzero(change < 0), np.flatnonzero(change > 0)
-                acceptable = -int(np.sum(change)) >= minimum_gain and len(losers) <= maximum_loser_ratio * len(winners)
-                results[key] = (acceptable, change, winners, losers)
+                gains = delta_ll / safe_unit
+                pos_gain = float(np.sum(gains[gains > 0.0]))
+                neg_loss = float(np.sum(-gains[gains < 0.0]))
+                net_gain = pos_gain - neg_loss
+                acceptable = (
+                    math.isfinite(net_gain)
+                    and net_gain >= minimum_gain
+                    and neg_loss <= maximum_loser_ratio * pos_gain
+                )
+                results[key] = (acceptable, net_gain, delta_ll)
             return results[key]
 
-        # The first acceptable candidate in ranked order is applied, unless another acceptable candidate of its tie
-        # class would relabel differently: competing repairs that this policy does not order leave the
-        # assembled labels in place, and the search goes on with the next class. Equivalent placements of one
-        # transposition (canonical) are evaluated once.
+        # The first acceptable candidate in ranked order is applied; when multiple distinct canonical candidates
+        # share a screen tie class, resolve them by their exact full-HMM marginal log-likelihood gain (skipping as
+        # ambiguous only when distinct acceptable candidates tie on full-HMM log-likelihood as well; D08-04).
         accepted = None
         index = 0
         checked_before = checked
         while index < len(candidates):
             key = canonical(index)
             if key not in results and not rejected_cap[key[1], key[0]] and checked - checked_before >= budget:
-                # Ranked checks and tied-peer checks share the per-iteration budget.
                 budget_reached = True
                 break
             if not evaluate(key)[0]:
                 index += 1
                 continue
-            members = [other for other in class_members[candidate_class[index]] if other != index]
-            # A repair needs a decided tie class. Stop without this repair if a peer would require a charged
-            # check beyond the budget; cached verdicts and capability rejections can still decide the class.
-            undecided = [False]
-
-            def exhausted(
-                other,
-                undecided=undecided,
-                checked_before=checked_before,
-                candidates=candidates,
-                leftmost=leftmost,
-                results=results,
-                rejected_cap=rejected_cap,
-            ):
-                """Whether a peer needs a charged check beyond the budget.
-
-                The preceding canonical(other) call fills leftmost for this candidate. Read that memo without
-                another canonical call so decision observers see the same sequence. Capability changes reject
-                without decoding or a charge and must reach evaluate even when the budget is spent.
-                """
-                if checked - checked_before < budget:
-                    return False
-                link, pair = candidates[other]
-                peer = (pair, leftmost[(pair, link)])
-                undecided[0] = (
-                    peer not in results
-                    and not rejected_cap[peer[1], peer[0]]
-                    and capability_unchanged(peer[0], peer[1])
-                )
-                return undecided[0]
-
-            if any(canonical(other) != key and (exhausted(other) or evaluate(canonical(other))[0])
-                   for other in members):
-                if undecided[0]:
-                    budget_reached = True
-                    counter.note("painting.relabel_class_budget", inside_tie=True)
-                    break
-                counter.note("painting.relabel_ambiguous", inside_tie=True)
-                index = max(members) + 1
-                continue
-            accepted = key
-            break
+            members = class_members[candidate_class[index]]
+            distinct_peers: list[tuple[int, int]] = [key]
+            seen_peers = {key}
+            for other in members:
+                if other == index:
+                    continue
+                peer = canonical(other)
+                if peer not in seen_peers:
+                    seen_peers.add(peer)
+                    distinct_peers.append(peer)
+            acceptable_peers: list[tuple[tuple[int, int], float]] = [(key, results[key][1])]
+            for peer in distinct_peers[1:]:
+                ok_p, gain_p, _ = evaluate(peer)
+                if ok_p:
+                    acceptable_peers.append((peer, gain_p))
+            if len(acceptable_peers) == 1:
+                accepted = acceptable_peers[0][0]
+                break
+            peer_gains = np.asarray([g for _, g in acceptable_peers], dtype=np.float64)
+            peer_policy = ties.policy("painting.relabel_rank", kind="nll", reverse=convention_reverse)
+            peer_ranked = peer_policy.classes(
+                peer_gains * safe_unit,
+                scale=float(np.max(np.abs(peer_gains * safe_unit))),
+                content=[p[1] * len(pairs) + p[0] for p, _ in acceptable_peers],
+                descending=True,
+            )
+            top_class = int(peer_ranked.classes[peer_ranked.order[0]])
+            top_count = sum(1 for c in peer_ranked.classes if int(c) == top_class)
+            if top_count == 1:
+                accepted = acceptable_peers[int(peer_ranked.order[0])][0]
+                break
+            counter.note("painting.relabel_ambiguous", inside_tie=True)
+            index = max(members) + 1
         if accepted is None:
             break
         pair, link = accepted
-        acceptable, change, winners, losers = results[accepted]
+        _, net_gain, delta_ll = results[accepted]
         first, second = (int(value) for value in pairs[pair])
-        # Tied suffix transpositions: where the two rows carry identical founder-axis data over the
-        # stretch between two consecutive link points, transposing at either point gives the same per-site panel
-        # data, painting and switches; the move is placed at the leftmost such point, a stated rule that the
-        # convention reversal does not change.
-        gain = float(total[link, pair] / unit)
+        trial_perms = make_trial(perms, accepted)
+        change = painted_switch_change_one(trial_perms)
+        winners, losers = np.flatnonzero(change < 0), np.flatnonzero(change > 0)
         # Identity evidence: a label exchange of two founders' rows makes the carriers of either founder
         # switch at the link (both directions); one shared recombinant lineage switches one way only.
+        dir_samples = winners if len(winners) else np.flatnonzero(delta_ll > 0.0)
         forward, reverse = winner_directions(
-            winners, maps, first, second, int(link_bin[link])
+            dir_samples, maps, first, second, int(link_bin[link])
         )
-        perms = perms.copy()
-        perms[link + 1 :, [first, second]] = perms[link + 1 :, [second, first]]
+        perms = trial_perms
         cur_called[link + 1 :, [first, second]] = cur_called[link + 1 :, [second, first]]
         called_prefix[:, first] = np.cumsum(cur_called[:, first], dtype=np.int64)
         called_prefix[:, second] = np.cumsum(cur_called[:, second], dtype=np.int64)
         maps = _state_maps(perms, n_states)
         current = current + change
+        current_ll = current_ll + delta_ll
         span = links[link][1]
         moves.append(
             RelabelMove(
                 atomic_span=int(span),
                 position=int(panel.positions[offsets[span]]),
                 rows=(int(classes[first][0]), int(classes[second][0])),
-                score_gain_switches=gain,
+                score_gain_switches=float(net_gain),
                 painted_switch_change=int(np.sum(change)),
                 winners=tuple(int(value) for value in winners),
                 losers=tuple(int(value) for value in losers),
@@ -1587,22 +1706,22 @@ def _relabel_linked(
     row_maps = np.ascontiguousarray(np.asarray(segment_maps, dtype=np.int64)[span_segment])
     relabelled = relabel_rows(panel, row_maps)
 
-    # Verify with the painting functions on the relabelled panel itself.
+    # Verify with the painting functions on the relabelled panel itself (continuous log-likelihood gain; D08-04).
     new_states = build_states(relabelled.positions, relabelled.inference, relabelled.kept, relabelled.cohort_alt)
     if new_states.classes != classes or not np.array_equal(new_states.site_indices, site_indices):
         return panel, _outcome("trajectory_classes_changed", after=switches_before, **counts)
     if not np.array_equal(new_states.anchored, states.anchored):
         return panel, _outcome("error_capabilities_changed", after=switches_before, **counts)
     switches_after = 0
+    ll_after = 0.0
     new_alt = new_states.alt_probability()
     if use_reads:
-        # Every accepted change came from a complete read-state decode. The model,
-        # observation grid and background here are fixed. Reuse its counts only when
-        # the materialised panel supplies exactly the same named-class probabilities.
-        verified = current if np.array_equal(new_alt, permuted_alt(perms)) else read_switches(new_alt)
-        if not np.array_equal(verified, current) or int(verified.sum()) >= switches_before:
-            return panel, _outcome("painted_switches_not_lowered", after=switches_before, **counts)
-        return relabelled, _outcome("relabelled", after=int(verified.sum()), row_maps=row_maps, accepted=True, **counts)
+        same_alt = np.array_equal(new_alt, permuted_alt(perms))
+        verified_ll = current_ll if same_alt else read_log_likelihoods(new_alt)
+        verified_sw = current if same_alt else read_switches(new_alt)
+        if ll_before is None or float(np.sum(verified_ll)) <= ll_before:
+            return panel, _outcome("likelihood_not_improved", after=switches_before, **counts)
+        return relabelled, _outcome("relabelled", after=int(verified_sw.sum()), row_maps=row_maps, accepted=True, **counts)
     for start, stop in spans:
         new_emissions, _, _ = emission_builder(
             *samples.source(start, stop),
@@ -1615,6 +1734,14 @@ def _relabel_linked(
             window_index=bins.window_index,
             **samples.columns(start, stop),
         )
+        ll_after += float(
+            np.sum(
+                fidelity.chain_statistics(
+                    new_emissions, tracks, capable, model.transition, model.fidelity, model.share,
+                    eligible[start:stop], model.destination, need_stats=False,
+                )[9]
+            )
+        )
         switches_after += int(
             np.sum(
                 fidelity.painted_switches(new_emissions, model, capable, eligible[start:stop],
@@ -1622,6 +1749,6 @@ def _relabel_linked(
             )
         )
         del new_emissions
-    if switches_after >= switches_before:
-        return panel, _outcome("painted_switches_not_lowered", after=switches_before, **counts)
+    if ll_before is None or ll_after <= ll_before:
+        return panel, _outcome("likelihood_not_improved", after=switches_before, **counts)
     return relabelled, _outcome("relabelled", after=switches_after, row_maps=row_maps, accepted=True, **counts)

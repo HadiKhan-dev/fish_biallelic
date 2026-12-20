@@ -17,7 +17,7 @@ def test_equal_support_roots_with_a_redundant_founder_return_the_same_two_founde
     # The three-founder start recombines the two true founder rows without adding data support.
     # Its count comparison must reach the supported two-founder result.
     result = count_pass(
-        engine, geometry, nominal, code(fixture), CountRuleParameters(bootstrap_resamples=40), team,
+        engine, geometry, nominal, code(fixture), CountRuleParameters(), team,
         ("incoming-counts", 71), alternative_starts=(larger,),
     )
     assert_array_equal(result.rows, [[0, 0], [1, 1]])

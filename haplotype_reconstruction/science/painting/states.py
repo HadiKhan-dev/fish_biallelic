@@ -37,7 +37,7 @@ from ...core.kernels import kernel, overload_table
 from ..shared.symmetry import (
     _CEIL_SNAP_TOLERANCE,
     _COORD_ULP_SCALE,
-    ceil_snap as _ceil_snap,
+    split_center_anchored as _split_center_anchored,
     split_symmetric_distances as _split_symmetric_distances,
     symmetric_site_cap_split as _symmetric_site_cap_split,
 )
@@ -134,7 +134,7 @@ def _symmetric_morgan_split(
     fallback_rate: float,
     coord_scale: float | None = None,
 ) -> list[tuple[int, int]]:
-    """Split ``[s, e)`` symmetrically into equal-Morgan intervals of width <= ``max_morgans``, omitting empties."""
+    """Split ``[s, e)`` onto a center-anchored fixed-width Morgan grid of spacing ``max_morgans`` (D08-15)."""
     if e <= s:
         return []
     if e - s <= 1 or max_morgans <= 0.0:
@@ -144,25 +144,18 @@ def _symmetric_morgan_split(
         span = dx_span * fallback_rate
         if span <= 0.0:
             return [(s, e)]
-        n_int = max(1, _ceil_snap(span / max_morgans))
-        if n_int <= 1:
-            return [(s, e)]
         d_left = (positions[s:e] - positions[s]).astype(np.float64) * fallback_rate
         d_right = (positions[e - 1] - positions[s:e]).astype(np.float64) * fallback_rate
-        return _split_symmetric_distances(s, e, d_left, d_right, span, n_int, span)
+        return _split_center_anchored(s, e, d_left, d_right, span, float(max_morgans), span)
     m_lo = float(morgans[s])
     m_hi = float(morgans[e - 1])
     span = max(0.0, m_hi - m_lo)
     if span <= 0.0:
         return [(s, e)]
     scale = max(span, float(morgans[-1] - morgans[0])) if coord_scale is None else max(span, float(coord_scale))
-    ratio_tol = _COORD_ULP_SCALE * (scale / max_morgans)
-    n_int = max(1, _ceil_snap(span / max_morgans, abs_tol=ratio_tol))
-    if n_int <= 1:
-        return [(s, e)]
     d_left = morgans[s:e] - m_lo
     d_right = m_hi - morgans[s:e]
-    return _split_symmetric_distances(s, e, d_left, d_right, span, n_int, scale)
+    return _split_center_anchored(s, e, d_left, d_right, span, float(max_morgans), scale)
 
 
 def _symmetric_bp_split(
@@ -173,7 +166,7 @@ def _symmetric_bp_split(
     *,
     n_parts: int | None = None,
 ) -> list[tuple[int, int]]:
-    """Split ``[s, e)`` symmetrically into equal-bp intervals using exact integer distances, omitting empties."""
+    """Split ``[s, e)`` onto a center-anchored fixed-width bp grid of spacing ``max_bp`` (D08-15)."""
     if e <= s:
         return []
     if e - s <= 1:
@@ -181,16 +174,15 @@ def _symmetric_bp_split(
     dx_span = int(positions[e - 1] - positions[s])
     if dx_span <= 0:
         return [(s, e)]
+    d_left = (positions[s:e] - positions[s]).astype(np.float64)
+    d_right = (positions[e - 1] - positions[s:e]).astype(np.float64)
     if n_parts is None:
         if max_bp <= 0 or dx_span <= max_bp:
             return [(s, e)]
-        n_int = max(1, _ceil_snap(dx_span / float(max_bp)))
-    else:
-        n_int = int(n_parts)
+        return _split_center_anchored(s, e, d_left, d_right, float(dx_span), float(max_bp), float(dx_span))
+    n_int = int(n_parts)
     if n_int <= 1:
         return [(s, e)]
-    d_left = (positions[s:e] - positions[s]).astype(np.float64)
-    d_right = (positions[e - 1] - positions[s:e]).astype(np.float64)
     return _split_symmetric_distances(s, e, d_left, d_right, float(dx_span), n_int, float(dx_span))
 
 
@@ -228,6 +220,7 @@ def _symmetric_coalesce_spans(
     min_bp: int,
     max_bp: int,
     max_merge_morgans: float,
+    base_morgans: float = 0.0,
     coord_scale: float | None = None,
 ) -> list[tuple[int, int]]:
     """Mirror-symmetric round-based coalescing of undersized windows.
@@ -260,8 +253,11 @@ def _symmetric_coalesce_spans(
         if dm > max_merge_morgans + dm_tol:
             return False, math.inf, 0, 0
         bp = int(positions[e_hi - 1] - positions[s_lo])
-        if (not needs_sites) and needs_bp and max_bp > 0 and bp > max_bp:
-            return False, math.inf, 0, 0
+        if (not needs_sites) and needs_bp:
+            if max_bp > 0 and bp > max_bp:
+                return False, math.inf, 0, 0
+            if min_bp > 0 and base_morgans > 0.0 and bp > 2 * min_bp and dm > base_morgans + dm_tol:
+                return False, math.inf, 0, 0
         return True, dm, cnt, bp
 
     n_init = len(spans)
@@ -534,20 +530,19 @@ def _build_reference_windows_from_morgans(
         coord_scale=coord_scale,
     )
 
-    # Step 2: Physical upper cap (dense windows only) and site cap.
+    # Step 2: Fixed-width physical cap (dense windows; Step 3 coalesces sparse tails) and site cap (D08-15).
     w_bp = int(cfg.reference_window_max_bp)
     w_sites_max = int(cfg.reference_window_max_sites)
     w_sites_min = int(cfg.reference_window_min_sites)
     split_w: list[tuple[int, int]] = []
     for s, e in windows:
-        cnt = e - s
         bp_span = int(positions[e - 1] - positions[s])
         pieces = [(s, e)]
-        if w_bp > 0 and bp_span > w_bp and (cnt >= max(2, 2 * w_sites_min) or cnt > w_sites_max):
+        if w_bp > 0 and bp_span > w_bp:
             pieces = _symmetric_bp_split(positions, s, e, w_bp)
         for ps, pe in pieces:
             if w_sites_max > 0 and (pe - ps) > w_sites_max:
-                split_w.extend(_symmetric_site_cap_split(ps, pe, w_sites_max))
+                split_w.extend(_symmetric_site_cap_split(ps, pe, w_sites_max, min_sites=w_sites_min))
             else:
                 split_w.append((ps, pe))
 
@@ -564,6 +559,7 @@ def _build_reference_windows_from_morgans(
         min_bp=int(cfg.reference_window_min_bp),
         max_bp=w_bp,
         max_merge_morgans=float(cfg.reference_window_merge_max_morgans),
+        base_morgans=float(cfg.reference_window_morgans),
         coord_scale=coord_scale,
     )
 
@@ -671,7 +667,7 @@ def build_bins(
             )
             win_fine: list[tuple[int, int]] = []
             for fs, fe in fine_m:
-                win_fine.extend(_symmetric_site_cap_split(fs, fe, max_sites))
+                win_fine.extend(_symmetric_site_cap_split(fs, fe, max_sites, min_sites=fine_min_sites))
             if len(win_fine) > 1 and fine_min_sites > 1 and fine_merge_max_m > 0.0:
                 win_fine = _symmetric_coalesce_spans(
                     win_fine,
@@ -721,8 +717,8 @@ def build_calibration_fold_blocks(
     Target physical width is ``min(max_bp, max(min_bp, 2 * read_sharing_reach_bp))`` (10 kb–100 kb),
     clamped to ``[>= min_sites, <= max_morgans]`` with ``<= max_morgans`` (1.0 cM) strictly taking
     precedence over ``>= min_sites`` (15 sites). When a tiny component collapses to one block while
-    carrying at least two sites, splits it symmetrically into ``min(folds, n_sites)`` parts so no
-    fold masks the entire component.
+    carrying at least two sites, allocate at least one part per available fold. Add a
+    central part when parity requires it for a mirror-symmetric partition.
     """
     cfg = PaintingParameters() if parameters is None else parameters
     positions = np.asarray(positions, dtype=np.int64)
@@ -761,18 +757,14 @@ def build_calibration_fold_blocks(
         coord_scale=coord_scale,
     )
 
-    # Step 2: Subdivide each <= max_morgans span symmetrically toward target_bp while keeping >= min_sites.
+    # Step 2: Subdivide each <= max_morgans span on a fixed-width target_bp grid (Step 3 coalesces sparse tails) (D08-15).
     blocks: list[tuple[int, int]] = []
     for s, e in genetic_spans:
-        cnt = e - s
         bp_span = int(positions[e - 1] - positions[s])
-        if bp_span > target_bp and cnt >= max(2, 2 * min_sites):
-            k_bp = max(1, int(math.floor(bp_span / float(target_bp) + 0.5)))
-            k_target = min(k_bp, cnt // min_sites)
-            if k_target > 1:
-                blocks.extend(_symmetric_bp_split(positions, s, e, target_bp, n_parts=k_target))
-                continue
-        blocks.append((s, e))
+        if bp_span > target_bp and (e - s) >= 2:
+            blocks.extend(_symmetric_bp_split(positions, s, e, target_bp))
+        else:
+            blocks.append((s, e))
 
     # Step 3: Mirror-symmetric coalescing of blocks below min_sites, strictly guarded by <= max_morgans.
     blocks = _symmetric_coalesce_spans(
@@ -792,28 +784,17 @@ def build_calibration_fold_blocks(
     # Guard tiny components (< target_bp and < max_morgans) so a single fold never hides 100% of the component.
     if len(blocks) == 1 and n_folds >= 2 and n_sites >= 2:
         k = min(n_folds, n_sites)
-        base, extra = divmod(n_sites, k)
-        if (n_sites % 2 == 1) and (k % 2 == 0) and k < n_sites:
+        if n_sites % 2 and k % 2 == 0:
             k += 1
-            base, extra = divmod(n_sites, k)
+        base, extra = divmod(n_sites, k)
+        # Distribute extras in mirrored pairs. An odd leftover belongs at the centre.
         sizes = [base] * k
-        if extra > 0:
-            if (k - extra) % 2 == 0:
-                start = (k - extra) // 2
-                for idx in range(start, start + extra):
-                    sizes[idx] += 1
-            else:
-                center = k // 2
-                half = extra // 2
-                for idx in range(center - half, center):
-                    sizes[idx] += 1
-                for idx in range(center + 1, center + 1 + half):
-                    sizes[idx] += 1
-        blocks = []
-        cur = 0
-        for sz in sizes:
-            blocks.append((cur, cur + sz))
-            cur += sz
+        for index in range(extra // 2):
+            sizes[index] += 1
+            sizes[-index - 1] += 1
+        sizes[k // 2] += extra % 2
+        stops = np.cumsum(sizes).tolist()
+        blocks = list(zip([0, *stops[:-1]], stops, strict=True))
     return blocks
 
 # Supported layouts for typed stage routes.

@@ -9,16 +9,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import cast
-
-import numpy as np
 
 from haplotype_reconstruction.contracts.assembly import JoinRecord, JoinSettings, JoinTask, ReleaseFamily
 from haplotype_reconstruction.contracts.panels import FounderComponent
 
 from ..alternatives import common_masks, common_site_masks, component_choices, joint_choices
 from ..release import UNRESOLVED_JOINT_BUDGET
-from .batches import LevelPartition, informative_masks, partition
+from .batches import LevelPartition, batch_cohort, informative_masks, partition
 
 
 @dataclass(frozen=True)
@@ -163,8 +160,8 @@ def plan_level(
                         tuple(FounderComponent(c.start - origin, c.stop - origin, c.rows) for c in branch)
                         for branch in branches
                     )
-                    # NumPy 2.5's reduce stubs omit the plain allocating overload (np.ufunc: same object, generic type).
-                    nominal_mask = cast(np.ufunc, np.logical_and).reduce(
+                    # Compare like cohorts. The nominal panel can also have partially observed samples.
+                    nominal_mask = batch_cohort(
                         informative_masks(
                             components[first:end],
                             prepared,
@@ -173,11 +170,12 @@ def plan_level(
                             **proxy_kwargs,
                         )
                     )
+                    nominal_mask[samples] = False
                     task = replace(
                         task,
                         branches=relative,
                         branch_sources=tuple(source),
-                        common_mask_lost=max(0, int(nominal_mask.sum()) - len(samples)),
+                        common_mask_lost=int(nominal_mask.sum()),
                     )
                 else:
                     task = replace(task, overflow=True)

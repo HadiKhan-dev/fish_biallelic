@@ -389,51 +389,17 @@ def complete_proposals(
     return tuple(sources), bank_panel, missing, overflow
 
 
-def _race(
-    workspace,
+def _race_keep_indices(
     starts,
-    selection_score,
-    ensure_scored=None,
+    scores: list[float],
+    keep: int,
+    quantum: float,
     *,
-    keep: int = RACE_KEEP,
-    quantum: float | None = None,
-    reverse: bool = False,
-    cap: int | None = None,
+    reverse: bool,
+    cap: int | None,
     on_cap=None,
-    omissions: list[dict] | None = None,
-):
-    """The ``keep`` starts whose short fits (RACE_PROBE_ITERATIONS fixed-K iterations) reach the best
-    selection score (the panel's marginal likelihood), in start order; ties at the cut are kept whole
-    via single-linkage ``tie_classes`` (with the wide-class anchored-band guard).
-
-    A neighbour round of the bank search can propose thousands of panels at low depth (drops, adds and every
-    single-row replacement by a bank row) and fits each to convergence, while only the best-scored endpoints are
-    admitted. The short fits share the workspace's cached transitions with the full fits that follow, so the
-    probe's work is not repeated. A start whose short fit ranks low is not fitted further: a stated approximation
-    that bounds the bank's work per round instead of growing it with the bank."""
-    if keep <= 0:
-        return []
-    if len(starts) <= keep:
-        return starts
-
-    class _Entry:
-        __slots__ = ("solution",)
-
-        def __init__(self, solution):
-            self.solution = solution
-
-    synchronized, refitted, families = fit_panels(
-        workspace, starts, RACE_PROBE_ITERATIONS, with_families=True, omissions=omissions
-    )
-    by_key = {solution.key: solution for solution in (*synchronized, *refitted)}
-    if ensure_scored is not None:
-        ensure_scored(by_key[key] for family in families for key in family if key in by_key)
-    scores = []
-    for family in families:
-        values = [selection_score(_Entry(by_key[key])) for key in family if key in by_key]
-        scores.append(max(values) if values else -np.inf)
-    if quantum is None:
-        quantum = float(workspace.quanta.nll)
+) -> list[int]:
+    """Select the winning ``keep`` start indices with whole tie-class retention and wide-class guard."""
     classes = tie_classes(
         [-float(score) for score in scores],
         quantum,
@@ -455,7 +421,85 @@ def _race(
         kept = set(ordered_kept[:max_keep])
         if on_cap is not None:
             on_cap()
-    return [start for index, start in enumerate(starts) if index in kept]
+    return [index for index in range(len(starts)) if index in kept]
+
+
+def _race_target(k: int, count: int) -> int:
+    """Contract the full-fit allowance by one per extra start down to the scalable floor."""
+    limit = race_min_starts(k)
+    return min(count, max(race_keep(k), limit - max(0, count - limit - 1)))
+
+
+def _race(
+    workspace,
+    starts,
+    selection_score,
+    ensure_scored=None,
+    *,
+    keep: int = RACE_KEEP,
+    quantum: float | None = None,
+    reverse: bool = False,
+    cap: int | None = None,
+    on_cap=None,
+    omissions: list[dict] | None = None,
+):
+    """Progressive two-stage halving race returning the ``keep`` starts with best marginal score (D04-22).
+
+    When ``len(starts) > 2 * keep``, Stage 1 probes all starts for ``RACE_PROBE_ITERATIONS`` (3) iterations
+    and halves to ``max(2 * keep, ceil(len(starts) / 2))`` (keeping whole tie classes), then Stage 2 refines
+    those survivors for ``3 * RACE_PROBE_ITERATIONS`` (9) iterations before selecting ``keep``.
+    Smaller fields use the same final depth, omitting only the elimination stage.
+    Because the workspace caches fixed-K transitions, earlier probe iterations are reused by later stages
+    and by the full fits that follow. Ties at every cut are kept whole via ``tie_classes`` with the
+    wide-class anchored-band guard.
+    """
+    if keep <= 0:
+        return []
+    if len(starts) <= keep:
+        return starts
+    if quantum is None:
+        quantum = float(workspace.quanta.nll)
+
+    class _Entry:
+        __slots__ = ("solution",)
+
+        def __init__(self, solution):
+            self.solution = solution
+
+    def _probe_scores(cur_starts, n_iters: int) -> list[float]:
+        synchronized, refitted, families = fit_panels(
+            workspace, cur_starts, n_iters, with_families=True, omissions=omissions
+        )
+        by_key = {solution.key: solution for solution in (*synchronized, *refitted)}
+        if ensure_scored is not None:
+            ensure_scored(by_key[key] for family in families for key in family if key in by_key)
+        out: list[float] = []
+        for family in families:
+            values = [selection_score(_Entry(by_key[key])) for key in family if key in by_key]
+            out.append(max(values) if values else -np.inf)
+        return out
+
+    current = list(starts)
+    if len(current) > 2 * keep:
+        mid_keep = max(2 * keep, (len(current) + 1) // 2)
+        stage1_scores = _probe_scores(current, RACE_PROBE_ITERATIONS)
+        stage1_idx = _race_keep_indices(
+            current,
+            stage1_scores,
+            mid_keep,
+            quantum,
+            reverse=reverse,
+            cap=max(2 * mid_keep, len(current)),
+            on_cap=None,
+        )
+        current = [current[i] for i in stage1_idx]
+        if len(current) <= keep:
+            return current
+    final_scores = _probe_scores(current, 3 * RACE_PROBE_ITERATIONS)
+    final_idx = _race_keep_indices(
+        current, final_scores, keep, quantum, reverse=reverse, cap=cap, on_cap=on_cap
+    )
+    return [current[i] for i in final_idx]
 
 
 def _neighbour_descriptors_binary(
@@ -1010,37 +1054,71 @@ def _bank_search(
             novel.append(panel)
         if not require_score and len(novel) > race_min_starts(k):
             probe_budget = max(0, int(bank_config.score_backstop(k)))
+            target = _race_target(k, len(novel))
+            preliminary = len(novel) > 2 * target
+            proxy_offset: dict[int, float] = {}
 
             def _ensure_scored_raced(solutions):
+                nonlocal preliminary
+                sol_list = list(solutions)
                 unscored = []
                 seen_keys: set[bytes] = set()
-                for solution in solutions:
+                for solution in sol_list:
                     ck = _compact_panel_key(solution.key)
                     if ck not in marginal and ck not in seen_keys:
                         seen_keys.add(ck)
                         unscored.append(solution)
-                if not unscored:
-                    return
                 room_probe = max(0, probe_budget - len(marginal))
-                if len(unscored) > room_probe:
-                    state["budget_bound"] = True
-                    if ties is not None:
-                        ties.note("ls.bank.race_score.overflow", inside_tie=True)
-                    if room_probe == 0:
-                        return
-                    classes = tie_classes(
-                        [sol.nll for sol in unscored],
-                        quanta.nll,
-                        content=[sol.key for sol in unscored],
-                        reverse=fixed_policy("selection.bank.race", quanta.nll, reverse=reverse).reverse,
-                    )
-                    unscored = [unscored[int(idx)] for idx in classes.order[:room_probe]]
-                for solution, value in zip(unscored, score_solutions(scorer, unscored, active), strict=True):
-                    marginal[_compact_panel_key(solution.key)] = float(value.log_score)
+                if preliminary:
+                    # Reserve half of the remaining exact marginal scores for the
+                    # decisive round. No second score budget is introduced.
+                    room_probe //= 2
+                    preliminary = False
+                if unscored:
+                    if len(unscored) > room_probe:
+                        state["budget_bound"] = True
+                        if ties is not None:
+                            ties.note("ls.bank.race_score.overflow", inside_tie=True)
+                        if room_probe > 0:
+                            classes = tie_classes(
+                                [sol.nll for sol in unscored],
+                                quanta.nll,
+                                content=[sol.key for sol in unscored],
+                                reverse=fixed_policy("selection.bank.race", quanta.nll, reverse=reverse).reverse,
+                            )
+                            unscored = [unscored[int(idx)] for idx in classes.order[:room_probe]]
+                        else:
+                            unscored = []
+                    if unscored:
+                        for solution, value in zip(unscored, score_solutions(scorer, unscored, active), strict=True):
+                            marginal[_compact_panel_key(solution.key)] = float(value.log_score)
+                # Estimate the NLL-to-marginal correction separately within
+                # each founder count. A common offset would discard the K prior
+                # and the K dependence of the panel code on unscored starts.
+                offsets: dict[int, list[float]] = {}
+                for sol in sol_list:
+                    value = marginal.get(_compact_panel_key(sol.key))
+                    if value is not None:
+                        offsets.setdefault(sol.k, []).append(value + float(sol.nll))
+                missing = {sol.k for sol in sol_list}.difference(offsets)
+                if missing:
+                    for entry in scored.values():
+                        if isinstance(entry, _ScoredEntry) and entry.solution.k in missing:
+                            offsets.setdefault(entry.solution.k, []).append(entry.log_score + float(entry.solution.nll))
+                for count, values in offsets.items():
+                    proxy_offset[count] = float(np.median(np.asarray(values, dtype=np.float64)))
 
             def _raced_selection_score(entry) -> float:
-                cached = marginal.get(_compact_panel_key(entry.solution.key))
-                return -np.inf if cached is None else cached
+                sol = entry.solution
+                cached = marginal.get(_compact_panel_key(sol.key))
+                if cached is not None:
+                    return cached
+                # In an unseen count class preserve the known K prior. Every
+                # published endpoint still receives its full marginal score.
+                offset = proxy_offset.get(sol.k)
+                if offset is None:
+                    offset = -math.log(sol.k) - math.log(sol.k + 1)
+                return -float(sol.nll) + offset
 
             def _on_race_cap() -> None:
                 state["budget_bound"] = True
@@ -1052,7 +1130,7 @@ def _bank_search(
                 novel,
                 _raced_selection_score,
                 ensure_scored=_ensure_scored_raced,
-                keep=race_keep(k),
+                keep=target,
                 quantum=quanta.nll,
                 reverse=reverse,
                 on_cap=_on_race_cap,

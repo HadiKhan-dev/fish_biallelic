@@ -1,6 +1,6 @@
 """OU26: meiosis (docs/methods/simulation.md#ou26).
 
-The crossover law on both branches (exponential gaps without a map, Poisson uniform in genetic distance with one),
+The crossover law on both branches (continuous exponential gaps in genetic distance),
 the transmission convention at a crossover exactly on a marker and at the terminal marker, mutation flips, and the
 draw order (starting homologue, crossovers, mutations; zero distance draws no crossover).
 """
@@ -81,9 +81,8 @@ def test_zero_distance_consumes_no_crossover_draws():
     assert rng.bit_generator.state["state"] != states[0]
 
 
-def test_no_map_crossovers_are_a_poisson_process_in_whole_bp():
-    # Gaps are exponential at the per-bp rate, rounded up: crossovers form (approximately, to 1 bp) a Poisson process
-    # of intensity rate on (first marker, last marker], recorded only inside it, in whole bp.
+def test_no_map_crossovers_are_a_continuous_poisson_process():
+    # Both routes now share the continuous Poisson law, including within-base positions.
     rate, n = 1e-7, 4000
     positions = 1 + 10_000 * np.arange(1001, dtype=np.int64)  # 10 Mb: 1 Morgan expected
     events = [g[2] for g in _gametes(positions, n, 5, recombination_rate=rate, mutation_rate=1e-15)]
@@ -94,7 +93,7 @@ def test_no_map_crossovers_are_a_poisson_process_in_whole_bp():
     assert counts.mean() == pytest.approx(rate * span, abs=0.07)
     assert counts.var() == pytest.approx(rate * span, abs=0.15)
     assert np.all((every > positions[0]) & (every <= positions[-1]))
-    assert np.all(every == np.round(every))
+    assert np.mean(np.abs(every - np.round(every))) == pytest.approx(0.25, abs=0.02)
     # Positions uniform over the span (~4000 points: KS p-value far above 1e-4 unless the law is wrong).
     assert stats.kstest((every - positions[0]) / span, "uniform").pvalue > 1e-4
 

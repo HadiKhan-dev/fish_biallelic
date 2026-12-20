@@ -622,9 +622,10 @@ def test_calibration_hmm_bins_match_blocks_at_1000cm_and_catalog_registration():
     c_s, c_e = cal_mod._cal_hmm_bins(morgans, 0.00025)
     np.testing.assert_array_equal(b_s, c_s)
     np.testing.assert_array_equal(b_e, c_e)
-    # Symmetric Morgan binning (B-135/B-143): 39*0.00005 = 0.00195 M -> ceil(0.00195/0.00025) = 8 equal
-    # symmetric bins of 5 sites each; and an exact 0.00025 M span (6 sites) stays in a single bin!
-    np.testing.assert_array_equal(b_e - b_s, np.full(8, 5, dtype=np.int64))
+    # Fixed-pitch grid with local end balancing. Exact boundary ties
+    # belong to the more central bin, including the six-site centre.
+    np.testing.assert_array_equal(b_e - b_s, [3, 4, 5, 5, 6, 5, 5, 4, 3])
+    assert np.all(morgans[b_e - 1] - morgans[b_s] <= 0.00025 + 1e-10)
     s6, e6 = hmm_bin_layout(morgans[:6], 0.00025)
     assert len(s6) == 1 and int(e6[0] - s6[0]) == 6
 

@@ -25,19 +25,11 @@ class BlockPartitionParameters:
 
     target_morgans: target genetic span L_target = 0.0025 M (0.25 cM = 10 * l_max), giving diploid
         within-block switching p_2 = 1 - exp(-2 * COPYING_RATE * L_target) = 1.00%.
-    min_information_nats: minimum cumulative per-active-sample empirical genotype mutual information
-        sum_j I_j (nats) needed to distinguish up to K = 30 founders across depths.
-    min_sites: hard structural lower bound on discovery sites per block.
-    max_sites: hard execution upper bound on discovery sites per block (splits 0 cM/Mb coldspots
-        and inversions cleanly with zero statistical penalty).
-    hard_desert_morgans: pre-split any single inter-marker genetic gap wider than this (5.0 cM),
-        absorbing < min_sites orphans into whichever adjacent segment has the narrower gap.
-    soft_desert_morgans: break before a single inter-marker gap wider than this (2.0 cM) once the
-        accumulated block holds at least soft_desert_info_fraction * min_information_nats.
-    soft_desert_info_fraction: minimum fraction of min_information_nats required before a soft
-        desert break triggers (prevents tiny fragments on sparse Poisson maps).
-    tail_merge_span_factor: merge an under-powered final block into its predecessor when combined
-        count <= max_sites and span <= factor * target_morgans (or info <= factor * min_information_nats).
+    min_information_nats: cumulative information target in nats per active sample.
+    min_sites: lower-size target, given priority when compatible with the caps and symmetry.
+    max_sites: hard execution upper bound on discovery sites per block.
+    hard_desert_morgans: reference scale for the stronger long-gap cost.
+    soft_desert_morgans: reference scale for the earlier long-gap cost.
     max_total_site_factor: maximum index difference between a block's outermost discovery sites
         in units of max_sites. Midpoint padding and terminal flanks can extend beyond it.
     """
@@ -46,25 +38,15 @@ class BlockPartitionParameters:
         "Target genetic span per discovery block (0.25 cM = 10 * l_max; Morgans); keeps diploid within-block switching "
         "<= 1% under COPYING_RATE = 2.0/M.")})
     min_information_nats: float = field(default=25.0, metadata={"units": "nats per active sample", "provenance": (
-        "Minimum cumulative per-active-sample empirical genotype mutual information (nats); calibrated for zero "
-        "unrelated collision up to K = 30 across depths.")})
+        "Target genotype mutual information per active sample. An information deficit increases the block cost.")})
     min_sites: int = field(default=4, metadata={"units": "discovery sites", "provenance": (
-        "Hard structural lower bound on discovery sites per block (sites); prevents degenerate tiny blocks.")})
+        "Prioritise blocks with at least this many sites, subject to span caps and chromosome symmetry.")})
     max_sites: int = field(default=800, metadata={"units": "discovery sites", "provenance": (
-        "Hard execution upper cap on discovery sites per block (sites); bounds per-block memory and splits 0 cM/Mb "
-        "coldspots with zero statistical penalty.")})
+        "Maximum discovery sites per block. Bounds both the predecessor search and per-block memory.")})
     hard_desert_morgans: float = field(default=0.05, metadata={"units": "Morgans", "provenance": (
-        "Hard inter-marker genetic desert pre-split threshold (5.0 cM; Morgans); prevents short orphan runs from "
-        "pulling multi-cM deserts inside a block.")})
+        "Reference gap for the stronger quadratic cost. It grows from zero above half this span.")})
     soft_desert_morgans: float = field(default=0.02, metadata={"units": "Morgans", "provenance": (
-        "Soft inter-marker genetic desert break threshold (2.0 cM; Morgans); active once the current block reaches "
-        "soft_desert_info_fraction * min_information_nats.")})
-    soft_desert_info_fraction: float = field(default=0.5, metadata={"units": "fraction", "provenance": (
-        "Fraction of min_information_nats required before breaking at a soft desert (dimensionless); avoids tiny "
-        "crumbs on sparse Poisson marker spacing.")})
-    tail_merge_span_factor: float = field(default=1.5, metadata={"units": "multiplier", "provenance": (
-        "Tail-balancing merge span/information multiplier (dimensionless); merges a small final block into its "
-        "predecessor when within this multiple of target/floor.")})
+        "Reference gap for the first quadratic cost. It grows from zero above half this span.")})
     max_total_site_factor: int = field(default=4, metadata={"units": "multiplier", "provenance": (
         "Cap the index difference between outermost discovery sites to this multiple of max_sites. Midpoint "
         "padding and terminal flanks can extend the output beyond this limit.")})
@@ -138,7 +120,7 @@ class ResidualBirthParameters:
     max_cluster_hamming: float = field(default=0.10, metadata={"units": "fraction of jointly called sites",
         "provenance": (
             "Maximum pairwise residual disagreement (fraction of jointly called sites) before lifting. For a pool "
-            "above landmark_budget this bounds the anchor diameter. Lifted records can be farther apart.")})
+            "above landmark_budget, verify every lifted pair as well.")})
     candidate_call_probability: float = field(default=0.90, metadata={"units": "probability", "provenance": (
         "Minimum consensus allele probability counted as known (probability); defines consensus call coverage.")})
     min_candidate_known_fraction: float = field(default=0.80, metadata={"units": "fraction of block sites",
@@ -366,14 +348,13 @@ SET_COUNT_ROUNDING_FLOOR = -1e-12  # Allowed roundoff below zero description len
 
 # Extra gauge-cut starts from a finite rank-factorised max-cut SDP solve.
 GAUGE_CUT_GW_PLANES = 16  # Hyperplanes (starts); improves cut coverage while bounding proposal work.
-GAUGE_CUT_GW_SEED = 4134  # Dimensionless RNG seed combined with CRC-32 of content-ordered int64 weights.
+GAUGE_CUT_GW_SEED = 4134  # Fixed seed, independent of graph weights.
 GAUGE_CUT_SDP_SWEEPS = 2000  # Maximum mixing sweeps; bounds work even on slowly converging symmetric graphs.
 GAUGE_CUT_SDP_TOLERANCE = 1e-20  # Summed squared unit-vector movement per sweep; each vector moves < 1e-10.
 # The tolerance is a step-size stopping rule, not an SDP objective-error bound; only valid cuts enter scoring.
-GAUGE_CUT_SDP_MAX_RANK = 8  # Rank ceiling for Burer-Monteiro SDP (unchanged for K <= 24; keeps O(K^3) total).
+GAUGE_CUT_SDP_MAX_RANK = 8  # Rank ceiling for Burer-Monteiro SDP (bounded rank across all K).
 GAUGE_CUT_SDP_LARGE_K_THRESHOLD = 16  # Founder count above which GAUGE_CUT_SDP_LARGE_K_SWEEPS applies.
 GAUGE_CUT_SDP_LARGE_K_SWEEPS = 256  # Mixing-sweep ceiling above GAUGE_CUT_SDP_LARGE_K_THRESHOLD.
-GAUGE_CUT_SINGLETON_STARTS = 16  # Highest-degree singleton starts per cut search (unchanged for K <= 17).
 GAUGE_CUT_LOCAL_SWEEPS = 64  # Sweep cap per _local_search_cut start (keeps O(K^3) independent of edge weight W).
 
 # Bounded-K complexity ceilings (keep discovery <= O(K^3 log K) time and RAM; preserve small-K behaviour).
@@ -404,7 +385,7 @@ __all__ = [
     "RESIDUAL_GEOMETRY_SLACK", "LOG_ODDS_MAX", "LOG_ODDS_MIN", "PROBABILITY_BAND", "H_SUM_ERROR_FACTOR",
     "H_SUM_ERROR_CUTOFF", "SET_COUNT_ROUNDING_FLOOR", "GAUGE_CUT_GW_PLANES", "GAUGE_CUT_GW_SEED",
     "GAUGE_CUT_SDP_SWEEPS", "GAUGE_CUT_SDP_TOLERANCE", "GAUGE_CUT_SDP_MAX_RANK",
-    "GAUGE_CUT_SDP_LARGE_K_THRESHOLD", "GAUGE_CUT_SDP_LARGE_K_SWEEPS", "GAUGE_CUT_SINGLETON_STARTS",
+    "GAUGE_CUT_SDP_LARGE_K_THRESHOLD", "GAUGE_CUT_SDP_LARGE_K_SWEEPS",
     "GAUGE_CUT_LOCAL_SWEEPS", "DATA_BIRTH_ATTEMPTS_LOG_SCALE", "DATA_BIRTH_CHILDREN_LOG_SCALE",
     "REPLACEMENT_CHILDREN_CAP", "DEATH_PRESCREEN_WIDTH", "SHADOW_BEAM_WIDTH", "MAX_SHADOW_BEAM_WIDTH",
     "SHADOW_DROP_PRESCREEN_WIDTH", "MAX_SHADOW_SCREEN_WIDTH",

@@ -11,7 +11,7 @@ import numpy as np
 
 from ...core.kernels import kernel
 from .pair_index import pair_indices
-from .parameters import LOG_ZERO, SCALE_EXPONENT, SCREEN_FLOOR, SCREEN_SITE_TILE
+from .parameters import LOG_ZERO, SCALE_EXPONENT, SCREEN_FLOOR, SCREEN_SITE_TILE, SPACING_ANCHOR_INTERVAL
 
 _SCREEN_FLOOR = SCREEN_FLOOR
 _SCALE_UP = 2.0**SCALE_EXPONENT
@@ -564,17 +564,60 @@ def join_screen(S_f, Au, Av, h, H, base, C, n, G, nsum, out):
         out[c] = base + nsum[c] + np.log(P) + E * _LOG_SCALE + X
 
 
-@kernel(overloads="i64[1]:ro, i64[1]:ro, i64", cache=True, nogil=True)
-def spaced_sites_kernel(sites, pos, reach_bp):
-    """Bit-exact Numba two-sided inward peeling over >= reach_bp-separated clusters."""
+@kernel(overloads="i64[1]:ro, i64[1]:ro, i64, i64, i64", cache=True, nogil=True)
+def spaced_sites_kernel(sites, pos, reach_bp, axis_start, axis_end):
+    """Space family sites by two-sided peeling between fixed physical anchors (D03-28).
+
+    Anchors use the whole marker axis, independent of quality exclusions.
+    Reversing the axis reverses selection. Exact tied short clusters can
+    still use the flanking geometry to resolve their orientation.
+    """
     n = len(sites)
     out = np.empty(n, dtype=np.int64)
     right_buf = np.empty(n, dtype=np.int64)
+    # Fixed points separate the greedy intervals. Choose the first marker
+    # within one range inward of each grid line. The central clearance keeps
+    # the two grids independent. A cluster crossing a line must have a
+    # marker in its window. Skip empty windows by scanning sites, not bp.
+    anchor = np.zeros(n, dtype=np.bool_)
+    width = SPACING_ANCHOR_INTERVAL * reach_bp
+    span = axis_end - axis_start
+    for i in range(n):
+        left = pos[i] - axis_start
+        right = axis_end - pos[i]
+        d = min(left, right)
+        boundary = (d // width) * width
+        if boundary == 0 or 2 * boundary + 4 * reach_bp > span or d - boundary >= reach_bp:
+            continue
+        if left < right:
+            anchor[i] = i == 0 or pos[i - 1] - axis_start < boundary
+        else:
+            anchor[i] = i == n - 1 or axis_end - pos[i + 1] < boundary
+    # Mask neighbours in two linear sweeps. Never peel through an anchor.
+    skip = np.zeros(n, dtype=np.bool_)
+    last = -1
+    for i in range(n):
+        if anchor[i]:
+            last = i
+        elif last >= 0 and pos[i] - pos[last] < reach_bp:
+            skip[i] = True
+    last = -1
+    for i in range(n - 1, -1, -1):
+        if anchor[i]:
+            last = i
+        elif last >= 0 and pos[last] - pos[i] < reach_bp:
+            skip[i] = True
     out_n = 0
     c_s = 0
     while c_s < n:
+        if skip[c_s] or anchor[c_s]:
+            if anchor[c_s]:
+                out[out_n] = sites[c_s]
+                out_n += 1
+            c_s += 1
+            continue
         c_e = c_s + 1
-        while c_e < n and pos[c_e] - pos[c_e - 1] < reach_bp:
+        while c_e < n and not skip[c_e] and not anchor[c_e] and pos[c_e] - pos[c_e - 1] < reach_bp:
             c_e += 1
         if c_e - c_s == 1:
             out[out_n] = sites[c_s]

@@ -43,6 +43,103 @@ _LAPLACE_ALPHA = 0.5
 # Tie tolerance on continuous Laplace distances in nearest_options (well above ULP drift,
 # far below any 1-site or allele-probability difference).
 _DISTANCE_TIE_REL = 1e-12
+# Distinct nearest-row questions one batch may record for a probability replay, over all of its searches
+# (NearestLog; hierarchy.batch.run_batch shares the budget). Saved level-one and level-two batches ask 51 to 94.
+# A batch past the cap records nothing reusable and is recomputed in full on its next visit.
+NEAREST_LOG_ENTRIES = 4_096
+# Upper bytes of one recorded question held by a NearestLog: its dict slot, key and three tuples (400), and one
+# pointer per covered and per answered row (16 a row).
+_NEAREST_LOG_ENTRY_BYTES = 400
+_NEAREST_LOG_ROW_BYTES = 16
+
+
+def nearest_log_bytes(rows: int) -> int:
+    """Upper bytes of a batch's nearest-row logs at ``rows`` founders a block (hierarchy.costs.batch_memory_bytes)."""
+    return NEAREST_LOG_ENTRIES * (_NEAREST_LOG_ENTRY_BYTES + _NEAREST_LOG_ROW_BYTES * max(1, int(rows)))
+
+
+class NearestLog:
+    """Every distinct ``nearest_options(block, row, covered)`` question a search asked, with its full tied answer.
+
+    The stored ALT probabilities of a batch enter its join through two readers only: the graded calls
+    (prepared.scoring_alleles, discrete) and these answers. A search is a deterministic function of its other inputs
+    and of the answers it receives, so a batch whose other inputs and grades are unchanged repeats the recorded
+    search exactly when its new probabilities give every recorded question the recorded answer (``agrees``): by
+    induction over the questions in the order one thread asks them, the first question is the same, its answer is
+    the same, hence so is everything computed up to the next question. The distances themselves are read nowhere
+    else. Thread-safe; bounded by ``limit`` distinct questions (``overflow`` then withdraws the log).
+    """
+
+    __slots__ = ("limit", "entries", "overflow", "_lock")
+
+    def __init__(self, limit: int = NEAREST_LOG_ENTRIES) -> None:
+        self.limit = max(0, int(limit))
+        self.entries: dict[tuple[int, int, tuple[int, ...]], tuple[int, ...]] = {}
+        self.overflow = False
+        self._lock = threading.Lock()
+
+    def record(self, key: tuple[int, int, tuple[int, ...]], found: tuple[int, ...]) -> None:
+        with self._lock:
+            if key in self.entries:
+                return
+            if len(self.entries) >= self.limit:
+                self.overflow = True
+                return
+            self.entries[key] = found
+
+    def encode(self) -> dict[str, np.ndarray]:
+        """The log as flat integer arrays in sorted question order (a record payload)."""
+        with self._lock:
+            items = sorted(self.entries.items())
+        covered_sizes = np.fromiter((len(key[2]) for key, _ in items), dtype=np.int64, count=len(items))
+        found_sizes = np.fromiter((len(found) for _, found in items), dtype=np.int64, count=len(items))
+        return dict(
+            questions=len(items),
+            block=np.fromiter((key[0] for key, _ in items), dtype=np.int32, count=len(items)),
+            row=np.fromiter((key[1] for key, _ in items), dtype=np.int32, count=len(items)),
+            covered_stop=np.cumsum(covered_sizes),
+            covered=np.fromiter(
+                (r for key, _ in items for r in key[2]), dtype=np.int32, count=int(covered_sizes.sum())
+            ),
+            found_stop=np.cumsum(found_sizes),
+            found=np.fromiter((r for _, found in items for r in found), dtype=np.int32, count=int(found_sizes.sum())),
+        )
+
+
+def nearest_log_agrees(geometry: RowGeometry, encoded) -> bool:
+    """Whether ``geometry`` gives every question of an encoded NearestLog its recorded answer (all tied rows).
+
+    A question outside the geometry (another block count or row count) disagrees, and so does a log that is not
+    whole: its stated question count, its per-question arrays and the ends of its row lists must all correspond.
+    A log of no questions agrees with every geometry (its search read no probability beyond the grades). Cost: one
+    distance row per distinct (block, row), O(rows x sites) each, plus the covered rows of every question.
+    """
+    blocks = np.asarray(encoded["block"]).tolist()
+    rows = np.asarray(encoded["row"]).tolist()
+    covered_stop = np.asarray(encoded["covered_stop"]).tolist()
+    found_stop = np.asarray(encoded["found_stop"]).tolist()
+    covered = np.asarray(encoded["covered"]).tolist()
+    found = np.asarray(encoded["found"]).tolist()
+    questions = encoded.get("questions")
+    if questions is None or not int(questions) == len(blocks) == len(rows) == len(covered_stop) == len(found_stop):
+        return False
+    if (covered_stop[-1] if covered_stop else 0) != len(covered):
+        return False
+    if (found_stop[-1] if found_stop else 0) != len(found):
+        return False
+    sizes = [calls.shape[0] for calls in geometry.calls]
+    c0 = f0 = 0
+    for block, row, c1, f1 in zip(blocks, rows, covered_stop, found_stop, strict=True):
+        question = tuple(covered[c0:c1])
+        answer = tuple(found[f0:f1])
+        c0, f0 = c1, f1
+        if not 0 <= block < len(sizes) or not 0 <= row < sizes[block] or not question or not answer:
+            return False
+        if min(question) < 0 or max(question) >= sizes[block]:
+            return False
+        if geometry.nearest_options(block, row, question) != answer:
+            return False
+    return True
 
 
 def _laplace_distances(
@@ -126,8 +223,11 @@ class RowGeometry:
         *,
         alt_probabilities: Sequence[np.ndarray | None] | None = None,
         reverse: bool = False,
+        log: NearestLog | None = None,
     ):
         self.reverse = reverse
+        # The join's record of the questions this geometry answers (None: nothing is recorded).
+        self.log = log
         self.calls = [np.asarray(value, dtype=np.int8) for value in calls]
         if alt_probabilities is None:
             self.alt_probabilities: list[np.ndarray | None] = [None] * len(self.calls)
@@ -143,9 +243,9 @@ class RowGeometry:
         self._stream_key: str | None = None
 
     def stream_key(self) -> str:
-        """Content key of this span for the count bootstrap: a digest of its layout (per site: the block's rows and
-        sites, and how many rows call it). Reading the chromosome from its other end, shifting its coordinates or
-        exchanging REF and ALT at any site leaves it unchanged, so none of them changes a decision's draws."""
+        """Content key of this span (diagnostic metadata; no longer seeds count-rule intervals; D06-41): a digest of
+        its layout (per site: the block's rows and sites, and how many rows call it). Reading the chromosome from its
+        other end, shifting its coordinates or exchanging REF and ALT at any site leaves it unchanged."""
         if self._stream_key is None:
             layout = np.vstack([np.empty((0, 3), np.int64), *(
                 np.column_stack((
@@ -161,13 +261,14 @@ class RowGeometry:
         return self._stream_key
 
     @classmethod
-    def from_panels(cls, panels, *, reverse: bool = False) -> RowGeometry:
+    def from_panels(cls, panels, *, reverse: bool = False, log: NearestLog | None = None) -> RowGeometry:
         """Geometry over scoring eligibility and stored ``alt_probability`` posteriors
         (prepared panels for founder refinement, a batch's materialised components for the join)."""
         return cls(
             [scoring_alleles(panel) for panel in panels],
             alt_probabilities=[getattr(panel, "alt_probability", None) for panel in panels],
             reverse=reverse,
+            log=log,
         )
 
     def nearest(self, block: int, row: int, covered: tuple[int, ...]) -> int:
@@ -232,6 +333,10 @@ class RowGeometry:
                     self._nearest_options[key] = found
                     if len(self._nearest_options) > _NEAREST_CACHE_ENTRIES:
                         self._nearest_options.popitem(last=False)
+        if self.log is not None:
+            # Every answer leaves through this line or the cache above, and a cached answer was recorded when it
+            # was computed (the log keeps it after the LRU evicts it).
+            self.log.record((block_i, row_i, tuple(int(candidate) for candidate in covered)), found)
         return found
 
 
@@ -293,4 +398,16 @@ def shadow_choices(path, smaller_cover, geometry: RowGeometry):
     return tuple(choices), lost
 
 
-__all__ = ["RowGeometry", "covered_rows", "private_mask", "shadow_path", "novel_paths", "has_novelty", "shadow_choices"]
+__all__ = [
+    "NEAREST_LOG_ENTRIES",
+    "NearestLog",
+    "nearest_log_agrees",
+    "nearest_log_bytes",
+    "RowGeometry",
+    "covered_rows",
+    "private_mask",
+    "shadow_path",
+    "novel_paths",
+    "has_novelty",
+    "shadow_choices",
+]

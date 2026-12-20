@@ -46,7 +46,7 @@ O(D k |pool|) bounds plus exact scores restricted to the samples a bound cannot 
 Owns: count candidates, shadow decisions and search-side count drivers.
 Must not: read files, environment, live memory or clocks, or emit logs/warnings.
 Method: docs/methods/assembly.md#aj21.
-Invariant: Death precedes birth; bootstrap keys are shared, revisits freeze births, and born tags follow changed paths.
+Invariant: Death precedes birth; diagnostic keys are shared, revisits freeze births, and born tags follow changed paths.
 """
 
 from __future__ import annotations
@@ -86,8 +86,8 @@ from .certify import (
 from .diagnostics import ordered_refit_events, record_family
 from .emissions import as_penalties
 from .moves import improves as _improves
-from .objective import column_sums, panel_scores, score_samples
-from .state import DEFAULT_TIE_SETTINGS, Panel, PanelKey, Path, SearchState, choose_tie_order
+from .objective import column_sums, panel_scores, score_removals, score_samples, scores_and_uses
+from .state import DEFAULT_TIE_SETTINGS, Panel, PanelKey, Path, SearchState, choose_tie_order, search_tie_policy
 
 if TYPE_CHECKING:
     from ..count_rule.geometry import RowGeometry
@@ -95,7 +95,7 @@ if TYPE_CHECKING:
     from .emissions import EmissionLayout
 
 # Bytes of persistent storage the birth memo of one panel may hold, as charged (context, scored births and
-# novelty flags; beyond it: recompute). Transient work (bootstrap draws while a decision resolves, copies returned
+# novelty flags; beyond it: recompute). Transient work (quadrature while a decision resolves, copies returned
 # to the caller) and the search's own arrays are outside it.
 BIRTH_MEMO_BYTES = 256 << 20
 # Entry and byte caps on the shared refit_scores pure cache during duplicate-seed refits (beyond cap: recompute).
@@ -241,17 +241,124 @@ def _safe_pure_drop_batch(
     return _safe_pure_drop_plan(panel, ordered, step, class_of)[0]
 
 
-class PendingDecision:
-    """A count decision whose bootstrap band is computed only when a caller records it.
+class _PureRemovalView:
+    """Lightweight exact removal-score view for pure-mosaic cleanup (D06-32).
 
-    The point part (both code tests, the verdict and min(m_d, m_q)) equals
-    count_criterion.decide's: the same differences, code terms and test. The band of min(m_d, m_q)
-    (count_criterion.decide or the shadow family's shared draws) depends only on the decision's own
-    scores, cost, configuration and seed key, and only the decision a record reports reads it:
-    the shadow and birth choices compare verdicts, margins and gains. :meth:`resolve` returns the
-    CountDecision count_criterion.decide would have returned (with accept_larger False where the
-    shadow family's opposed verdicts withheld the larger panel), so every recorded field is
-    unchanged; the other candidates' bands are never drawn (computed only for the winner).
+    Provides ``scores``, ``uses``, ``removal_scores(founders)``, and ``_removal_columns(ask)`` via
+    :func:`scores_and_uses` and sparse :func:`score_removals`, skipping :class:`PanelForwards`'s
+    exclusion forwards and ``(S, K, K)`` pair-cover tensors. Reuses ``(scores, uses)`` with zero
+    Viterbi work whenever a drop removes only paths unused by every sample's optimal Viterbi path.
+    """
+
+    __slots__ = (
+        "layout",
+        "rows",
+        "penalty",
+        "scores",
+        "uses",
+        "wanted",
+        "_paths",
+        "_path_index",
+        "_all_distinct",
+        "_removal",
+        "_removal_known",
+    )
+
+    def __init__(
+        self,
+        layout: EmissionLayout,
+        rows: np.ndarray,
+        penalty: np.ndarray,
+        scores: np.ndarray,
+        uses: np.ndarray,
+        paths: tuple[Path, ...],
+        all_distinct: bool,
+    ) -> None:
+        self.layout = layout
+        self.rows = rows
+        self.penalty = penalty
+        self.scores = scores
+        self.uses = uses
+        self.wanted = np.ones(rows.shape[0], dtype=np.bool_)
+        self._paths = paths
+        self._path_index = {p: i for i, p in enumerate(paths)} if all_distinct else {}
+        self._all_distinct = all_distinct
+        self._removal: np.ndarray | None = None
+        self._removal_known = np.zeros(rows.shape[0], dtype=np.bool_)
+
+    @classmethod
+    def build(
+        cls,
+        layout: EmissionLayout,
+        panel,
+        rows: np.ndarray,
+        penalty: np.ndarray,
+        prev_view: _PureRemovalView | None = None,
+    ) -> _PureRemovalView:
+        rows_c = np.ascontiguousarray(rows, dtype=np.int64)
+        cur_paths = tuple(map(tuple, panel))
+        counts = Counter(cur_paths)
+        all_distinct = len(counts) == len(cur_paths)
+        if prev_view is not None and prev_view._all_distinct and all_distinct:
+            cur_set = set(cur_paths)
+            if cur_set.issubset(prev_view._path_index):
+                dropped_idx = [i for i, p in enumerate(prev_view._paths) if p not in cur_set]
+                if not dropped_idx or not bool(np.any(prev_view.uses[:, dropped_idx])):
+                    perm = np.asarray([prev_view._path_index[p] for p in cur_paths], dtype=np.int64)
+                    return cls(
+                        layout,
+                        rows_c,
+                        penalty,
+                        prev_view.scores,
+                        prev_view.uses[:, perm].copy(),
+                        cur_paths,
+                        True,
+                    )
+        scores, raw_uses = scores_and_uses(*layout.arrays(), rows_c, penalty, layout.samples)
+        if all_distinct:
+            uses = raw_uses
+        else:
+            uses = raw_uses.copy()
+            for idx, path in enumerate(cur_paths):
+                if counts[path] >= 2:
+                    uses[:, idx] = False
+        return cls(layout, rows_c, penalty, scores, uses, cur_paths, all_distinct)
+
+    def _removal_columns(self, ask: np.ndarray) -> np.ndarray:
+        samples, k = self.uses.shape
+        if self._removal is None:
+            self._removal = np.full((samples, k), np.nan, dtype=np.float64)
+            self._removal_known = np.zeros(k, dtype=np.bool_)
+        at = np.flatnonzero(ask & ~self._removal_known)
+        if len(at):
+            values = np.repeat(self.scores[:, None], len(at), axis=1)
+            sample, column = np.nonzero(self.uses[:, at])
+            if len(sample):
+                with bounded_team(len(sample)):
+                    values[sample, column] = score_removals(
+                        *self.layout.arrays(),
+                        self.rows,
+                        self.penalty,
+                        sample.astype(np.int64),
+                        at[column].astype(np.int64),
+                    )
+            self._removal[:, at] = values
+            self._removal_known[at] = True
+        return self._removal
+
+    def removal_scores(self, founders=None) -> np.ndarray:
+        ask = np.zeros(self.uses.shape[1], dtype=np.bool_)
+        ask[slice(None) if founders is None else np.asarray(founders, dtype=np.int64)] = True
+        return self._removal_columns(ask)
+
+
+class PendingDecision:
+    """A count decision whose joint interval is evaluated only when recorded.
+
+    Search compares the point verdict, margins and gains. Resolution uses the
+    same score differences as count_criterion.decide with the shared Dirichlet
+    weights and carrier-omission guard. A shadow family with opposed verdicts
+    withholds the larger panel. The seed identifies the decision for reporting.
     """
 
     __slots__ = (
@@ -367,16 +474,14 @@ class PendingDecision:
                 elif force_amb:
                     decision = replace(decision, ambiguous=True)
         self._resolved = decision
-        # The recorded decision is all a later caller reads: release the scores, the shadow and a shadow
-        # family's bootstrap draws (2,000 x S indices) that only this computation needed.
+        # Release the scores and shadow family once the decision is available.
         self._inputs = None
         self._gate_check = None
         return decision
 
 
 class _ShadowFamily:
-    """One shadow family's shared total test, and its count_criterion.ShadowDecisionFamily (bootstrap draws)
-    built when the first of its decisions is resolved."""
+    """Share the total test and build the interval cache at the first resolved shadow."""
 
     __slots__ = ("total", "_arguments", "_family")
 
@@ -591,19 +696,105 @@ class CountStep:
         """Select the founder index to delete from ``pool`` using join_ll_wide tie classes."""
         return self._order_deaths(panel, pool, totals, scale, key)[0][0]
 
+    def _pure_removal_totals(
+        self,
+        fw,
+        panel,
+        pure: np.ndarray,
+        scores,
+        prev_rem: dict[Path, np.ndarray] | None,
+        *,
+        need_all: bool,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute exact pure-mosaic removal scores and totals, using monotonic upper-bound pruning on single-drop steps.
+
+        On ``step >= 2`` galloping rounds (``need_all=True``) or the initial round, computes all ``pure`` columns.
+        On ``step == 1`` rounds (``need_all=False``) when prior superset removal vectors ``prev_rem`` exist for
+        every pure path, monotonicity ``V_s(P \\ {f}) <= min(V_s(P), V_s(P_prev \\ {f}))`` provides exact sample-order
+        upper bounds: we score candidates best-upper-bound-first and stop once the top tie class and exact runner-up
+        are mathematically sealed (D06-32), preserving exact 1-by-1 deletion outcomes without an approximate switch.
+        """
+        k = len(panel)
+        pure_list = [int(f) for f in pure.tolist()]
+        if (
+            need_all
+            or prev_rem is None
+            or len(pure_list) <= 2
+            or not all(tuple(panel[f]) in prev_rem for f in pure_list)
+        ):
+            if hasattr(fw, "_removal_columns"):
+                pure_mask = np.zeros(k, dtype=np.bool_)
+                pure_mask[pure] = True
+                removal = fw._removal_columns(pure_mask)
+            else:
+                removal = fw.removal_scores(pure)
+            totals = column_sums(np.ascontiguousarray(removal))
+            if prev_rem is not None:
+                for f in pure_list:
+                    prev_rem[tuple(panel[f])] = removal[:, f].copy()
+            return removal, totals
+
+        base_arr = np.asarray(scores, dtype=np.float64)
+        n_pure = len(pure_list)
+        ub_mat = np.empty((len(base_arr), n_pure), dtype=np.float64)
+        for j, f in enumerate(pure_list):
+            prev_vec = prev_rem[tuple(panel[f])]
+            ub_mat[:, j] = np.where(fw.uses[:, f], np.minimum(base_arr, prev_vec), base_arr)
+        u_vals = column_sums(np.ascontiguousarray(ub_mat))
+        scale = float(np.sum(base_arr))
+        q_wide = float(search_tie_policy("assembly.join_death", "join_ll_wide", self.tie_settings).quantum(scale))
+        q_guard = q_wide + 1e-9 * max(1.0, abs(scale))
+        cand_order = sorted(
+            range(n_pure),
+            key=lambda j: (-float(u_vals[j]), tie_rules.path_key(panel[pure_list[j]])),
+        )
+        totals = np.full(k, np.nan, dtype=np.float64)
+        exact_vals: list[float] = []
+        scored_j: set[int] = set()
+        removal = None
+        for j in cand_order:
+            uj = float(u_vals[j])
+            if exact_vals and math.isfinite(uj):
+                sv = sorted(exact_vals, reverse=True)
+                c0_end = 0
+                while c0_end + 1 < len(sv) and sv[c0_end] - sv[c0_end + 1] <= q_guard:
+                    c0_end += 1
+                c0_floor = sv[c0_end]
+                best_below = sv[c0_end + 1] if c0_end + 1 < len(sv) else None
+                if uj < c0_floor - q_guard and best_below is not None and uj <= best_below:
+                    break
+            f = pure_list[j]
+            if hasattr(fw, "_removal_columns"):
+                ask = np.zeros(k, dtype=np.bool_)
+                ask[f] = True
+                removal = fw._removal_columns(ask)
+            else:
+                removal = fw.removal_scores([f])
+            val_f = float(column_sums(np.ascontiguousarray(removal[:, f : f + 1]))[0])
+            totals[f] = val_f
+            exact_vals.append(val_f)
+            scored_j.add(j)
+            prev_rem[tuple(panel[f])] = removal[:, f].copy()
+        for j in range(n_pure):
+            if j not in scored_j:
+                f = pure_list[j]
+                totals[f] = float(u_vals[j])
+                prev_rem[tuple(panel[f])] = ub_mat[:, j].copy()
+        assert removal is not None
+        return removal, totals
+
     def _verified_pure_drop(
         self, panel, pure, ordered, tc, forwards, base, removal, totals, step: int, *, allow_approx: bool = False
     ) -> tuple[list[int], np.ndarray | None, bool]:
-        """Select a pure-mosaic batch proven identical in outcome to sequential 1-by-1 deletion.
+        """Select a pure-mosaic batch proven identical in outcome to sequential 1-by-1 deletion (D06-32).
 
         Verifies disjoint single-cover ownership, exact joint additivity (and no subset cover on
         uniquely owned samples), and that no remaining pure row can leapfrog a dropped row while still
-        pure, binary-halving along whole tie-class boundaries on any interaction. Beyond ``O(log K)``
-        rounds (``allow_approx=True``), commits a cell-cover-safe batch and flags ``used_approx=True``."""
-        if allow_approx:
-            drop, _ = _safe_pure_drop_plan(panel, ordered, step, None)
-            chosen = drop or [ordered[0]]
-            return chosen, None, len(chosen) > 1
+        pure, binary-halving along whole tie-class boundaries on any interaction. Always verifies exact
+        1-by-1 equivalence (never switches to unverified approximate batch deletion; ``allow_approx`` is
+        retained only for call-signature compatibility).
+        """
+        _ = allow_approx
         pure_list = [int(f) for f in pure.tolist()]
         class_of = {f: int(tc.classes[i]) for i, f in enumerate(pure_list)}
         drop, boundaries = _safe_pure_drop_plan(panel, ordered, step, class_of)
@@ -704,8 +895,7 @@ class CountStep:
             self.exact_sample_scores += samples
 
     def _stream(self, larger_panel) -> tuple[str, int]:
-        """The bootstrap stream of this span's decisions about a panel of this size (one stream per decision, shared
-        by its shadows): the span's content key, never row indices, which follow allele content."""
+        """Diagnostic key shared by this span's decisions of a given size and their shadows."""
         return self.geometry.stream_key(), len(larger_panel)
 
     def _decision(self, larger, smaller, shadow, kind, seed_panel, key=None, family=None):
@@ -894,7 +1084,7 @@ class CountStep:
     def _finalize_deletion(self, panel, rest, founder, smaller, is_pure, decision, lost, shadow_details):
         if is_pure and decision.cost.threshold > 0.0:
             # Pure mosaics have q_s == 0 identically, so every replicate has min(m_d, m_q) <= -C_K < 0
-            # and ambiguous is always False; skip the 2,000-draw bootstrap.
+            # and ambiguous is always False. Skip the joint interval calculation.
             band = None  # The sign is known, but the joint margin can vary between draws.
             ambiguous = False
         else:
@@ -1336,9 +1526,8 @@ class CountStep:
         gallop_round = 0
         fail_streak = 0
         cooldown = 0
-        pure_rounds = 0
-        max_exact_rounds = _REFIT_SWEEP_BASE + _REFIT_SWEEP_PER_LOG * math.ceil(math.log2(max(2, len(panel))))
-        pure_drop_backstop = False
+        pure_view: _PureRemovalView | None = None
+        prev_rem: dict[Path, np.ndarray] = {}
         while len(panel) > 1:
             novel = count_geometry.novel_paths(panel)
             pure = np.flatnonzero(~novel)
@@ -1358,6 +1547,7 @@ class CountStep:
                 scores = smaller
                 panel = rest
                 removed += 1
+                pure_view = None
                 continue
             uncond = _unconditionally_pure(panel, novel, pure)
             all_uncond = len(uncond) == len(pure) and len(panel) - len(uncond) >= 1
@@ -1369,50 +1559,37 @@ class CountStep:
                 scores = panel_scores(self.layout, self.rows(panel), self.penalty)
                 removed += len(uncond)
                 break
-            forwards = _forwards(panel, wanted=np.zeros(len(panel), dtype=np.bool_))
-            if hasattr(forwards, "_removal_columns"):
-                pure_mask = np.zeros(len(panel), dtype=np.bool_)
-                pure_mask[pure] = True
-                removal = forwards._removal_columns(pure_mask)
-            else:
-                removal = forwards.removal_scores(pure)
-            totals = column_sums(np.ascontiguousarray(removal))
+            pure_view = _PureRemovalView.build(self.layout, panel, self.rows(panel), self.penalty, prev_view=pure_view)
+            covered_pure = int(np.count_nonzero(np.any(pure_view.uses[:, pure], axis=0)))
+            step = 1 if (covered_pure <= 2 or cooldown > 0) else (1 << gallop_round)
+            removal, totals = self._pure_removal_totals(
+                pure_view, panel, pure, scores, prev_rem, need_all=(step >= 2)
+            )
             ordered, tc = self._order_deaths(
                 panel, pure, totals, float(np.sum(scores)), None if key is None else f"{key}/pure{removed}"
             )
-            covered_pure = int(np.count_nonzero(np.any(forwards.uses[:, pure], axis=0)))
             joint_scores = None
             if covered_pure <= 2:
                 drop = [ordered[0]]
             else:
-                allow_approx = pure_rounds >= max_exact_rounds
-                if allow_approx:
-                    step = 1 << (pure_rounds - max_exact_rounds + 1)
-                elif cooldown > 0:
-                    step = 1
-                else:
-                    step = 1 << gallop_round
-                drop, joint_scores, used_approx = self._verified_pure_drop(
-                    panel, pure, ordered, tc, forwards, scores, removal, totals, step, allow_approx=allow_approx
+                drop, joint_scores, _ = self._verified_pure_drop(
+                    panel, pure, ordered, tc, pure_view, scores, removal, totals, step, allow_approx=False
                 )
-                pure_rounds += 1
-                pure_drop_backstop = pure_drop_backstop or used_approx
-                if not allow_approx:
-                    if cooldown > 0:
-                        cooldown -= 1
-                        if cooldown == 0:
-                            gallop_round = 1
-                    elif len(drop) >= step:
-                        if step >= 2:
-                            fail_streak = 0
-                        gallop_round += 1
-                    elif len(drop) <= 1 and step >= 2:
-                        fail_streak += 1
-                        cooldown = 1 << (fail_streak - 1)
-                        gallop_round = 0
-                    else:
+                if cooldown > 0:
+                    cooldown -= 1
+                    if cooldown == 0:
+                        gallop_round = 1
+                elif len(drop) >= step:
+                    if step >= 2:
                         fail_streak = 0
-                        gallop_round = max(1, len(drop).bit_length() - 1)
+                    gallop_round += 1
+                elif len(drop) <= 1 and step >= 2:
+                    fail_streak += 1
+                    cooldown = 1 << (fail_streak - 1)
+                    gallop_round = 0
+                else:
+                    fail_streak = 0
+                    gallop_round = max(1, len(drop).bit_length() - 1)
             if len(drop) == 1:
                 founder = drop[0]
                 scores = removal[:, founder].copy()  # owned: a settled panel's scores outlive the removal matrix
@@ -1427,14 +1604,10 @@ class CountStep:
                 removed += len(drop)
         if len(panel) < 2:
             record = dict(removed_pure=removed, decided=None)
-            if pure_drop_backstop:
-                record["pure_drop_backstop"] = True
             return panel, scores, record, True
         forwards = _forwards(panel, wanted=np.zeros(len(panel), dtype=np.bool_))
         outcome = self.deletion(panel, forwards, scores, None if key is None else f"{key}/death")
         record = dict(removed_pure=removed, decided=None if outcome is None else outcome[0])
-        if pure_drop_backstop:
-            record["pure_drop_backstop"] = True
         survives = outcome is None or outcome[1] is None
         return panel, scores, record, survives
 
@@ -1711,13 +1884,12 @@ def deaths(search: SearchState, forwards) -> bool:
     changed = False
     deaths = 0
     cur_forwards = forwards
+    pure_view: _PureRemovalView | None = None
+    prev_rem: dict[Path, np.ndarray] = {}
     pending_drops: list[tuple[Path, np.ndarray | None]] = []
     gallop_round = 0
     fail_streak = 0
     cooldown = 0
-    pure_rounds = 0
-    max_exact_rounds = _REFIT_SWEEP_BASE + _REFIT_SWEEP_PER_LOG * math.ceil(math.log2(max(2, len(search.selected))))
-    pure_drop_backstop = False
     while True:
         panel = search.selected
         if len(panel) < 2:
@@ -1753,20 +1925,30 @@ def deaths(search: SearchState, forwards) -> bool:
                 )
                 outcome = counter.pure_deletion_outcome(panel, founder, search.baseline_scores, smaller, key=key)
             else:
-                wanted = np.zeros(len(panel), dtype=np.bool_)
-                wanted[pure] = True
-                if cur_forwards is None or not np.all(cur_forwards.wanted[pure]):
-                    cur_forwards = search.panel_forwards(panel, wanted=wanted)
-                removal = cur_forwards.removal_scores(pure)
-                totals = column_sums(np.ascontiguousarray(removal))
-                ordered, tc = counter._order_deaths(panel, pure, totals, float(np.sum(search.baseline_scores)), key)
+                if cur_forwards is not None and np.all(cur_forwards.wanted[pure]):
+                    active_fw = cur_forwards
+                else:
+                    pure_view = _PureRemovalView.build(
+                        counter.layout, panel, counter.rows(panel), counter.penalty, prev_view=pure_view
+                    )
+                    active_fw = pure_view
                 uncond = _unconditionally_pure(panel, novel, pure)
                 all_uncond = len(uncond) == len(pure) and len(panel) - len(uncond) >= 1
-                covered_pure = int(np.count_nonzero(np.any(cur_forwards.uses[:, pure], axis=0)))
+                covered_pure = int(np.count_nonzero(np.any(active_fw.uses[:, pure], axis=0)))
+                step = 1 if (covered_pure <= 2 or cooldown > 0) else (1 << gallop_round)
+                removal, totals = counter._pure_removal_totals(
+                    active_fw,
+                    panel,
+                    pure,
+                    search.baseline_scores,
+                    prev_rem,
+                    need_all=(all_uncond or step >= 2),
+                )
+                ordered, tc = counter._order_deaths(panel, pure, totals, float(np.sum(search.baseline_scores)), key)
                 joint_scores = None
                 exact_disjoint = False
                 if all_uncond:
-                    cov_mask = cur_forwards.uses[:, ordered]
+                    cov_mask = active_fw.uses[:, ordered]
                     if not np.any(cov_mask):
                         # No sample's optimal path uses any pure row: V_s is invariant across every
                         # subset drop, so ordered is exact and needs 0 panel_scores calls.
@@ -1799,44 +1981,34 @@ def deaths(search: SearchState, forwards) -> bool:
                 if covered_pure <= 2:
                     drop = [ordered[0]]
                 else:
-                    allow_approx = pure_rounds >= max_exact_rounds
-                    if allow_approx:
-                        step = 1 << (pure_rounds - max_exact_rounds + 1)
-                    elif cooldown > 0:
-                        step = 1
-                    else:
-                        step = 1 << gallop_round
-                    drop, joint_scores, used_approx = counter._verified_pure_drop(
+                    drop, joint_scores, _ = counter._verified_pure_drop(
                         panel,
                         pure,
                         ordered,
                         tc,
-                        cur_forwards,
+                        active_fw,
                         search.baseline_scores,
                         removal,
                         totals,
                         step,
-                        allow_approx=allow_approx,
+                        allow_approx=False,
                     )
-                    pure_rounds += 1
-                    pure_drop_backstop = pure_drop_backstop or used_approx
-                    exact_disjoint = (not used_approx) and len(drop) > 1
-                    if not allow_approx:
-                        if cooldown > 0:
-                            cooldown -= 1
-                            if cooldown == 0:
-                                gallop_round = 1
-                        elif len(drop) >= step:
-                            if step >= 2:
-                                fail_streak = 0
-                            gallop_round += 1
-                        elif len(drop) <= 1 and step >= 2:
-                            fail_streak += 1
-                            cooldown = 1 << (fail_streak - 1)
-                            gallop_round = 0
-                        else:
+                    exact_disjoint = len(drop) > 1
+                    if cooldown > 0:
+                        cooldown -= 1
+                        if cooldown == 0:
+                            gallop_round = 1
+                    elif len(drop) >= step:
+                        if step >= 2:
                             fail_streak = 0
-                            gallop_round = max(1, len(drop).bit_length() - 1)
+                        gallop_round += 1
+                    elif len(drop) <= 1 and step >= 2:
+                        fail_streak += 1
+                        cooldown = 1 << (fail_streak - 1)
+                        gallop_round = 0
+                    else:
+                        fail_streak = 0
+                        gallop_round = max(1, len(drop).bit_length() - 1)
                 if len(drop) == 1:
                     pending_drops = [(panel[drop[0]], removal[:, drop[0]].copy())]
                 elif exact_disjoint:
@@ -1845,7 +2017,7 @@ def deaths(search: SearchState, forwards) -> bool:
                     cur_sc = np.asarray(search.baseline_scores, dtype=np.float64).copy()
                     pending_drops = []
                     for f in drop[:-1]:
-                        s_f = np.flatnonzero(cur_forwards.uses[:, f])
+                        s_f = np.flatnonzero(active_fw.uses[:, f])
                         if len(s_f):
                             cur_sc[s_f] = removal[s_f, f]
                         pending_drops.append((panel[f], cur_sc.copy()))
@@ -1871,8 +2043,6 @@ def deaths(search: SearchState, forwards) -> bool:
                 if origin >= len(panel) and record["ambiguous"]:
                     record["cycle_undecided"] = True
                     count["cycles_undecided"] += 1
-        if pure_drop_backstop and record["pure_mosaic"]:
-            record["pure_drop_backstop"] = True
         search.events.append(dict(stage="count_death", **record))
         if rest is None:
             break

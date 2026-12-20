@@ -910,9 +910,96 @@ def _sync_h_work(
     return hw
 
 
+# For the first cleanup round, spare tails more than five cM from the
+# relapsing cells only if they have one unit of slack on the normalized
+# relapse score and no upward drift beyond 1e-6. Recheck every survivor
+# against the final mask, independent of this rollback heuristic (D05-12).
+_RELAPSE_DECOUPLE_MORGANS = 0.05
+_RELAPSE_STABLE_MARGIN = -1.0
+_RELAPSE_DRIFT_TOL = 1e-6
+
+
 def _relapse_round_budget(founders: int) -> int:
-    """Cap monotone relapse verification at O(log K) rounds (fails closed row-wise to ``u_base`` if still relapsing)."""
+    """Cap monotone relapse verification at O(log K) rounds (cell/run-scoped rollback to ``u_base`` if exhausted; D05-12)."""
     return max(_MAX_RELAPSE_ROUNDS_FLOOR, 2 * math.ceil(math.log2(max(2, int(founders)))))
+
+
+def _active_relapse_zone(
+    rescued: np.ndarray,
+    still_res: np.ndarray,
+    active_cells: np.ndarray,
+    block_intervals: np.ndarray,
+    rel_ev: np.ndarray | None = None,
+    prev_rel_ev: np.ndarray | None = None,
+    *,
+    full_run: bool = False,
+) -> np.ndarray:
+    """bool[K, B]: cells in ``still_res`` coupled to ``active_cells`` within contiguous rescued runs (D05-12).
+
+    Restricts rollback strictly to maximal contiguous runs of ``rescued[r]`` containing at least one cell in
+    ``active_cells[r]`` (preserving unrelated rescued islands on the same founder row and on other rows).
+    When ``full_run`` is False and ``rel_ev``/``prev_rel_ev`` are provided, also preserves genetically decoupled
+    stable tails inside a long contiguous rescued run (symmetric shortest Morgan distance > ``_RELAPSE_DECOUPLE_MORGANS``
+    from every active cell in the run, ``rel_ev <= _RELAPSE_STABLE_MARGIN``, and
+    ``rel_ev - prev_rel_ev <= _RELAPSE_DRIFT_TOL``). Strictly chromosome-mirror, REF/ALT, and row-permutation
+    symmetric in O(K * B) time.
+    """
+    k, n_blk = rescued.shape
+    zone = np.zeros((k, n_blk), dtype=np.bool_)
+    if k == 0 or n_blk == 0 or not np.any(still_res) or not np.any(active_cells):
+        return zone
+    check_decouple = (not full_run) and (rel_ev is not None) and (prev_rel_ev is not None)
+    iv = np.asarray(block_intervals, dtype=np.float64)
+    for r in range(k):
+        if not np.any(active_cells[r]) or not np.any(still_res[r]):
+            continue
+        res_r = rescued[r]
+        act_r = active_cells[r]
+        st_r = still_res[r]
+        b = 0
+        while b < n_blk:
+            if not res_r[b]:
+                b += 1
+                continue
+            lo = b
+            while b < n_blk and res_r[b]:
+                b += 1
+            hi = b
+            if not np.any(act_r[lo:hi]) or not np.any(st_r[lo:hi]):
+                continue
+            if not check_decouple:
+                zone[r, lo:hi] = st_r[lo:hi]
+                continue
+            assert rel_ev is not None and prev_rel_ev is not None
+            run_len = hi - lo
+            d_l = np.full(run_len, math.inf, dtype=np.float64)
+            cur = math.inf
+            for off in range(run_len):
+                idx = lo + off
+                if act_r[idx]:
+                    cur = 0.0
+                elif off > 0 and math.isfinite(cur):
+                    step = float(iv[idx - 1]) if (idx - 1) < len(iv) else 0.0
+                    cur += step if step > 0.0 else 0.0
+                d_l[off] = cur
+            d_r = np.full(run_len, math.inf, dtype=np.float64)
+            cur = math.inf
+            for off in range(run_len - 1, -1, -1):
+                idx = lo + off
+                if act_r[idx]:
+                    cur = 0.0
+                elif off + 1 < run_len and math.isfinite(cur):
+                    step = float(iv[idx]) if idx < len(iv) else 0.0
+                    cur += step if step > 0.0 else 0.0
+                d_r[off] = cur
+            dist = np.minimum(d_l, d_r)
+            decoupled_stable = (
+                (dist > _RELAPSE_DECOUPLE_MORGANS)
+                & (rel_ev[r, lo:hi] <= _RELAPSE_STABLE_MARGIN)
+                & ((rel_ev[r, lo:hi] - prev_rel_ev[r, lo:hi]) <= _RELAPSE_DRIFT_TOL)
+            )
+            zone[r, lo:hi] = st_r[lo:hi] & (~decoupled_stable)
+    return zone
 
 
 def _fill_masked_emissions(
@@ -1954,7 +2041,7 @@ def cavity_zipper_unmask(
                 u_cur = u_base & (~rescued)
                 relapse = np.zeros_like(u_cur)
 
-                def _eval_relapse(u_mask: np.ndarray, still_mask: np.ndarray) -> np.ndarray:
+                def _eval_relapse(u_mask: np.ndarray, still_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
                     nonlocal cm_sub, car_mass, delta_own, delta_mix, converged_iters
                     key_v = u_mask.tobytes()
                     unm_sub = _expand_mask(u_mask)
@@ -1979,36 +2066,61 @@ def cavity_zipper_unmask(
                     zero_s_v = (zero_mass_cap - cm_chk) / max(0.25 * zero_mass_cap, 0.05)
                     flip_s_v = (pos_flip_v - flip_threshold) / max(0.25 * flip_threshold, 0.5)
                     rel_ev = est_w_v[:, None] * np.maximum(np.maximum(hurt_s_v, zero_s_v), flip_s_v) - (1.0 - est_w_v[:, None]) * 2.0
-                    return still_mask & (rel_ev > 0.0)
+                    return still_mask & (rel_ev > 0.0), rel_ev
 
+                last_rel_ev: np.ndarray | None = None
                 for _relapse_round in range(_relapse_round_budget(k)):
                     still_res = rescued & (~u_cur)
                     if not np.any(still_res):
                         break
-                    relapse = _eval_relapse(u_cur, still_res)
+                    relapse, cur_rel_ev = _eval_relapse(u_cur, still_res)
+                    last_rel_ev = cur_rel_ev
                     if not np.any(relapse):
                         break
                     u_cur = u_cur | relapse
                 else:
-                    # Budget exhausted while rescued cells remain unverified after relapsing: fail closed row-wise
-                    # on the actively relapsing row(s), then re-verify surviving rescued rows (<= K cleanup passes,
-                    # O(N B_sub K^3)) so every kept rescued cell is relapse-free against the exact final mask u_cur.
+                    # Budget exhausted while rescued cells remain unverified after relapsing (D05-12):
+                    # roll back only the actively relapsing contiguous run / coupled zone (preserving unrelated
+                    # stable rescued islands and decoupled tails on the same founder row), then re-verify
+                    # surviving rescued cells in <= K + 2 O(K) passes (O(N B_sub K^3)) so every kept rescued
+                    # cell is relapse-free against the exact final mask u_cur.
                     still_res = rescued & (~u_cur)
                     if np.any(still_res):
                         relapse_budget_exhausted = True
-                        dirty_rows = np.any(relapse, axis=1)
-                        if not np.any(dirty_rows):
-                            dirty_rows = np.any(still_res, axis=1)
-                        u_cur = u_cur.copy()
-                        u_cur[dirty_rows] = u_base[dirty_rows]
-                        for _cleanup in range(k):
+                        # The last update may already have made every surviving
+                        # rescue stable. Verify first, then roll back only around
+                        # cells that still relapse with the current mask.
+                        prev_clean_ev = last_rel_ev
+                        for cleanup_idx in range(k + 2):
                             still_res = rescued & (~u_cur)
                             if not np.any(still_res):
                                 break
-                            extra_rel = _eval_relapse(u_cur, still_res)
+                            extra_rel, cur_clean_ev = _eval_relapse(u_cur, still_res)
                             if not np.any(extra_rel):
                                 break
-                            u_cur[np.any(extra_rel, axis=1)] = u_base[np.any(extra_rel, axis=1)]
+                            u_cur = u_cur | extra_rel
+                            still_after = rescued & (~u_cur)
+                            if cleanup_idx == 0:
+                                zone_c = _active_relapse_zone(
+                                    rescued,
+                                    still_after,
+                                    extra_rel,
+                                    block_intervals,
+                                    cur_clean_ev,
+                                    prev_clean_ev,
+                                    full_run=False,
+                                )
+                                if np.any(zone_c):
+                                    u_cur[zone_c] = u_base[zone_c]
+                            elif cleanup_idx == 1:
+                                run_c = _active_relapse_zone(
+                                    rescued, still_after, extra_rel, block_intervals, full_run=True
+                                )
+                                if np.any(run_c):
+                                    u_cur[run_c] = u_base[run_c]
+                            else:
+                                u_cur[np.any(extra_rel, axis=1)] = u_base[np.any(extra_rel, axis=1)]
+                            prev_clean_ev = cur_clean_ev
                 unmasked = u_cur
 
     # Recompute final cavity stats whenever the loop exited before evaluating the returned mask

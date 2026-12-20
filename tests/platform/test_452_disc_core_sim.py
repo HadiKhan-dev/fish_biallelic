@@ -264,8 +264,8 @@ def test_d02_13_normal_data_agreement_scale_invariance_and_single_sample_guard()
     c0 = np.zeros((6, 3), dtype=np.float64)
     p_zero_pos = {"c1": results_read_sharing.SharingProjection(grid, np.array([1.0, 0.5, 0.2]), c0, active)}
     p_all_zero = {"c1": results_read_sharing.SharingProjection(grid, np.zeros(3), c0, active)}
-    r_zero_pos = results_read_sharing.pooled_sharing_scan(p_zero_pos, tuple(f"s{i}" for i in range(6)), 421, all_samples=True)
-    r_all_zero = results_read_sharing.pooled_sharing_scan(p_all_zero, tuple(f"s{i}" for i in range(6)), 421, all_samples=True)
+    r_zero_pos = results_read_sharing.pooled_sharing_scan(p_zero_pos, tuple(f"s{i}" for i in range(6)), 421)
+    r_all_zero = results_read_sharing.pooled_sharing_scan(p_all_zero, tuple(f"s{i}" for i in range(6)), 421)
     for r_none in (r_zero_pos, r_all_zero):
         assert r_none["T"] is None
         assert r_none["approximate_conditional_p"] is None
@@ -276,7 +276,7 @@ def test_d02_13_normal_data_agreement_scale_invariance_and_single_sample_guard()
         c_eps[0, 0] = eps
         c_eps[1, 0] = -eps
         p_eps = {"c1": results_read_sharing.SharingProjection(grid, np.array([1.0, 0.5, 0.2]), c_eps, active)}
-        r_eps = results_read_sharing.pooled_sharing_scan(p_eps, tuple(f"s{i}" for i in range(6)), 421, all_samples=True)
+        r_eps = results_read_sharing.pooled_sharing_scan(p_eps, tuple(f"s{i}" for i in range(6)), 421)
         assert r_eps["T"] is not None and math.isfinite(r_eps["T"])
         ts_eps.append(float(r_eps["T"]))
     assert 0.0 < ts_eps[0] < 1e-2
@@ -491,3 +491,20 @@ def test_d02_21_zero_dropout_is_bit_identical_and_width_0_to_1_preserves_downstr
     # Subsequent draws on rng_a and rng_b remain synchronized (exact before dropped site, identical on masked draws).
     assert_array_equal(rng_a.binomial(c_a[~dropped], 0.5), rng_b.binomial(c_b[~dropped], 0.5))
     assert cut_idx >= 0 and c_b[cut_idx] == 0
+
+
+def test_sharing_signs_survive_inactive_members_and_reordering():
+    from haplotype_reconstruction.results import read_sharing as rs
+
+    def scan(names, values):
+        return rs._finalize_sharing_scan(
+            names, 421, used_contigs=["c"], grid=np.array([10.]),
+            score=np.array([1.25]), contributions=np.asarray(values, float)[:, None],
+            active=np.asarray(values) != 0, leave_one_out={},
+        )
+
+    a = scan(("alpha", "beta", "gamma"), [1, 2, -1])
+    b = scan(("gamma", "delta", "beta", "alpha"), [-1, 0, 2, 1])
+    assert a["approximate_conditional_p"] is not None
+    # Same number of discrete null exceedances.
+    np.testing.assert_allclose(a["approximate_conditional_p"], b["approximate_conditional_p"], atol=1e-10, rtol=1e-9)

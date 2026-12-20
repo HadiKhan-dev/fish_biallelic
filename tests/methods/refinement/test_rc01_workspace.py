@@ -113,7 +113,10 @@ def test_surrogate_penalty_is_the_path_strength_of_the_view_times_the_copying_co
     # Each block spans 7 * 20 kb * 1 cM/Mb = 0.0014 M: 0.0025 M keeps m_b = 1; 0.0005 M splits into m_b = 3.
     for threshold in (0.0025, 0.0005):
         ws = B.workspace(syn, surrogate_one_bin_morgans=threshold)
-        morgans = float(np.median(np.diff(ws.bin_centers_morgans)))
+        # Smooth reference pitch over the 23 inter-site gaps. Each block
+        # supplies 1..3 effective bins even as its occupied count changes.
+        effective = 3 * min(3., math.sqrt(1. + (0.0014 / threshold)**2))
+        morgans = 23 * 0.0002 / (effective - 1.0)
         rho = -math.expm1(-COPYING_RATE * morgans)
         rows = max(panel.rows for panel in syn.panels)
         cost = math.log1p(-rho * (1.0 - 1.0 / rows)) - math.log(rho / rows)

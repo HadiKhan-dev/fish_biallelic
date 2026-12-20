@@ -33,7 +33,6 @@ from haplotype_reconstruction.science.discovery.parameters import (
     ARCHIVE_TIED_SCIENCE_PER_FOUNDER,
     FIT_PANELS_COLLAPSE_BASE,
     GAUGE_CUT_SDP_MAX_RANK,
-    GAUGE_CUT_SINGLETON_STARTS,
     MAX_TIED_PARTNER_ROUTES,
     DiscoveryParameters,
     FixedKModelParameters,
@@ -722,7 +721,7 @@ def test_u_dis_6_maximum_cuts_caps_starts_and_sdp_rank_at_k30(monkeypatch):
     cuts = moves.MaximumCuts(4)
     res = cuts.partitions(w)
     assert res
-    assert local_calls <= GAUGE_CUT_SINGLETON_STARTS + 1 + disc_params.GAUGE_CUT_GW_PLANES
+    assert k <= local_calls <= k + disc_params.GAUGE_CUT_GW_PLANES
     assert seen_ranks == [GAUGE_CUT_SDP_MAX_RANK]
     assert seen_sweeps == [disc_params.GAUGE_CUT_SDP_LARGE_K_SWEEPS]
 
@@ -737,7 +736,7 @@ def test_discovery_parameters_metadata_counts_and_ast_catalog():
         if isinstance(v, type) and dataclasses.is_dataclass(v) and v.__module__ == disc_params.__name__
     ]
     assert len(dcs) == 6
-    assert sum(len(dataclasses.fields(c)) for c in dcs) == 51
+    assert sum(len(dataclasses.fields(c)) for c in dcs) == 49
     for name in disc_params.__all__:
         val = getattr(disc_params, name)
         assert not isinstance(val, MappingProxyType)
@@ -753,7 +752,7 @@ def test_discovery_parameters_metadata_counts_and_ast_catalog():
     import generate_references as gen_ref
 
     rows = [r for r in gen_ref.parameter_catalog() if "discovery" in str(r)]
-    assert len(rows) >= 51
+    assert len(rows) >= 49
 
 
 def test_discovery_k30_smoke_ordinary_moves_with_death_prescreen():
@@ -775,4 +774,5 @@ def test_discovery_k30_smoke_ordinary_moves_with_death_prescreen():
     growth = moves.growth_inputs(gl, obs)
     cuts = moves.MaximumCuts(cfg.search.max_cut_ties)
     out = moves.ordinary_moves(ws, sol, gl, growth, ceiling=k, cuts=cuts, config=cfg)
-    assert any("death_prescreen" in o["cause"] for o in out.omissions)
+    # v4.53.0 D04-15: exact switching-Viterbi death screening runs uniformly across all K (no K=24->25 prescreen cliff).
+    assert any("death_screen" in o["cause"] for o in out.omissions)

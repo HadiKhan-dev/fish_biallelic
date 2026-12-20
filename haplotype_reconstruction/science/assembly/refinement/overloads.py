@@ -209,7 +209,9 @@ _SIGNATURES = overload_table(
         "refinement.proposals.solve_focal": (
             "list(f64[3]:ro), i64[2], i64[1], i64[1], i64, i64[1]*3, f64, f64[2], f64[1], f64[2], f64, list(TUP2), i64, i64[1]"
         ),
-        "refinement.proposals.solve_template": "list(f64[3]:ro), i64[2], i64[1], i64[1], f64, f64[2], f64[2], i64, b, i64[1]",
+        "refinement.proposals.solve_template": (
+            "list(f64[3]:ro), i64[2], i64[1]*2, f64, f64[2]*2, i64, b, i64[1], b"
+        ),
         "refinement.proposals.solve_template_stage1": "list(f64[3]:ro), i64[2], i64[1], i64[1], f64, f64[2], f64[2], i64, i64[1]",
         "refinement.proposals.solve_template_stage2": (
             "list(f64[3]:ro), i64[2], i64[1], i64[1], f64, f64[2], f64[2], i64, b, i64[1], i64[1], f64[1], i64[2], i64[1]"

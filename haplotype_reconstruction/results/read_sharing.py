@@ -118,7 +118,6 @@ def _finalize_sharing_scan(
     names: tuple[str, ...],
     seed: int,
     *,
-    all_samples: bool,
     used_contigs: list[str],
     grid: np.ndarray | None,
     score: np.ndarray | None,
@@ -128,8 +127,9 @@ def _finalize_sharing_scan(
 ) -> dict[str, Any]:
     from ..core.random import bootstrap_seed
 
-    # The all-sample stream at seed 421 reproduces the reference replay. Split streams name the fixed membership.
-    draw_seed = int(seed) if all_samples else bootstrap_seed(("read sharing", int(seed), sorted(names)))
+    # Each person's signs are shared across the pooled and split scans.
+    # Membership, row order and the CPU budget do not index their draws.
+    draw_seed = int(seed)
     row: dict[str, Any] = dict(
         samples=len(names),
         active_samples=0,
@@ -150,12 +150,16 @@ def _finalize_sharing_scan(
     raw_scale = np.sqrt(np.einsum("ij,ij->j", contributions, contributions))
     shrink = raw_scale[usable] / (scale[usable] * scale[usable])
     standardized = contributions[:, usable] * shrink
-    rng = np.random.default_rng(draw_seed)
+    streams = [np.random.default_rng(bootstrap_seed(("read sharing", draw_seed, name))) for name in names]
     exceedances = 0
     # Batching bounds the number of live sign vectors. The draw order is independent of the CPU budget.
     for start in range(0, MULTIPLIER_DRAWS, 256):
         size = min(256, MULTIPLIER_DRAWS - start)
-        signs = rng.integers(0, 2, size=(size, len(names))) * 2 - 1
+        signs = np.empty((size, len(names)), dtype=np.float64, order="F")
+        for i, stream in enumerate(streams):
+            signs[:, i] = stream.integers(0, 2, size=size)
+        signs *= 2
+        signs -= 1
         maxima = (signs @ standardized).max(axis=1)
         exceedances += int(np.count_nonzero(maxima >= statistic))
     row.update(
@@ -166,7 +170,7 @@ def _finalize_sharing_scan(
     return row
 
 
-def pooled_sharing_scan(projections, sample_ids, seed, *, all_samples=False):
+def pooled_sharing_scan(projections, sample_ids, seed):
     """Pool a fixed membership, then studentise. Each sign belongs to one sample across every contig and length."""
     names = tuple(sample_ids)
     used = [(c, p) for c, p in projections.items() if p is not None]
@@ -176,7 +180,6 @@ def pooled_sharing_scan(projections, sample_ids, seed, *, all_samples=False):
         return _finalize_sharing_scan(
             names,
             seed,
-            all_samples=all_samples,
             used_contigs=used_contigs,
             grid=None,
             score=None,
@@ -200,7 +203,6 @@ def pooled_sharing_scan(projections, sample_ids, seed, *, all_samples=False):
     return _finalize_sharing_scan(
         names,
         seed,
-        all_samples=all_samples,
         used_contigs=used_contigs,
         grid=grid,
         score=score,
@@ -460,7 +462,6 @@ def scan_libraries(
         row = _finalize_sharing_scan(
             ids,
             seed,
-            all_samples=index == 0,
             used_contigs=used_contigs,
             grid=acc.grid,
             score=acc.score,

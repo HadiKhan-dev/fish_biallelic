@@ -214,20 +214,24 @@ def test_l_chr_5_and_9_partition_blocks_matches_reference_exact(seed: int):
         max_sites=n + 10,
         hard_desert_morgans=0.055 if seed != 5 else 10.0,
         soft_desert_morgans=0.008,
-        soft_desert_info_fraction=0.5,
-        tail_merge_span_factor=1.5,
         max_total_site_factor=10,
     )
     got = blocks.partition_blocks(pos, m, info, disc, params)
-    ref = _ref_hard_and_soft(m, info, 4, params.hard_desert_morgans, params.soft_desert_morgans, 2.0)
-    assert [tuple(row.tolist()) for row in got] == ref
+    # v4.53.0 D04-09: hard/soft desert tiers are unified into the smooth mirror-symmetric global DP.
+    assert got[0, 0] == 0 and got[-1, 1] == n
+    assert np.all(got[1:, 0] == got[:-1, 1])
+    widths = got[:, 1] - got[:, 0]
+    assert np.all(widths >= params.min_sites) and np.all(widths <= params.max_sites)
+    if seed == 5:
+        # Both strong isolated deserts (at 50 and 95) are separated cleanly without orphan stubs.
+        cuts = set(got[:-1, 1].tolist())
+        assert 51 in cuts and 96 in cuts
 
-    # Verify mirror symmetry on palindromic input.
+    # Verify exact mirror symmetry on palindromic input (and all seeds).
     m_rev = m[-1] - m[::-1]
     got_rev = blocks.partition_blocks(pos, m_rev, info[::-1].copy(), disc, params)
-    if seed == 4:
-        mir = [(n - hi, n - lo) for lo, hi in reversed(got_rev.tolist())]
-        assert [tuple(row.tolist()) for row in got] == mir
+    mir = [(n - hi, n - lo) for lo, hi in reversed(got_rev.tolist())]
+    assert [tuple(row.tolist()) for row in got] == mir
 
 
 def test_l_chr_5_two_thousand_soft_splits_no_recursion_error():
@@ -249,7 +253,6 @@ def test_l_chr_5_two_thousand_soft_splits_no_recursion_error():
         max_sites=n + 10,
         hard_desert_morgans=10.0,
         soft_desert_morgans=0.001,
-        soft_desert_info_fraction=0.5,
         max_total_site_factor=10,
     )
     got = blocks.partition_blocks(pos, m, info, disc, params)

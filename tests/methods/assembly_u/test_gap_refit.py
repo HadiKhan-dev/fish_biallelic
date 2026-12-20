@@ -1858,13 +1858,22 @@ def test_ibd_rescue_zero_false_credit_hom_twin_and_full_credit_diploid_rt_het():
     # 3. End-to-end diploid (3, 5) IBD het positive control on a genuine long-IBD trap:
     #    founder 5 is carried ONLY inside diploid (3, 5) IBD heterozygotes (0 standalone r5 carriers!),
     #    u_base genuinely traps founder 5 without rescue, and _cavity_block_rescue rescues every trapped block.
-    fx_rt = _build_realistic_ibd_trap_fixture(seed=2730, ibd_cm=24.0, ratio=(12, 0), diploid_rt_het=14)
+    # With centre-anchored windows the 24 cM case is already correct before
+    # rescue. Keep that negative control, and exercise genuinely trapped cases
+    # at both shorter and longer IBD lengths with the same seed and carriers.
+    for length in (18.0, 24.0, 30.0):
+        _check_diploid_rescue(length)
+
+
+def _check_diploid_rescue(length):
+    fx_rt = _build_realistic_ibd_trap_fixture(seed=2730, ibd_cm=length, ratio=(12, 0), diploid_rt_het=14)
     no_rescue_rt = cavity_zipper_unmask(
         fx_rt["h_inf"], fx_rt["mult"], fx_rt["gl"], fx_rt["obs"], fx_rt["cohort"],
         fx_rt["starts"], fx_rt["stops"], fx_rt["intervals"], COPYING_RATE, 0.01,
         GapRefitParameters(rescue_flank_excess=1e9), site_morgans=fx_rt["site_morgans"],
     )
-    assert int(np.count_nonzero(no_rescue_rt.unmasked)) > 0
+    trapped = bool(np.any(no_rescue_rt.unmasked[5]))
+    assert trapped == (length != 24.0)
 
     rescue_calls = 0
     orig_rescue = gap_refit_mod._cavity_block_rescue
@@ -1883,7 +1892,8 @@ def test_ibd_rescue_zero_false_credit_hom_twin_and_full_credit_diploid_rt_het():
         )
     finally:
         gap_refit_mod._cavity_block_rescue = orig_rescue
-    assert rescue_calls == 1
+    if trapped:
+        assert rescue_calls == 1
     assert res_rt.iterations >= 3
     assert int(np.count_nonzero(res_rt.unmasked)) == 0
 

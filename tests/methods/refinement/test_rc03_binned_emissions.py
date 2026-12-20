@@ -40,10 +40,10 @@ def reference_binned(panels, evidence, site_bins, bin_counts):
         # Each block has 10 sites spaced 20 kb at 1 cM/Mb -> span = 9 * 0.0002 = 0.0018 M (0.18 cM).
         (0.0025, 4, 1),
         (0.0018, 4, 1),  # exact threshold boundary snaps to m_b = 1
-        (0.0010, 4, 2),
+        (0.0010, 4, 3),
         (0.0006, 4, 3),
-        (0.0002, 4, 4),  # clamped at max_bins_per_block = 4
-        (0.0002, 2, 2),  # respects custom max_bins_per_block
+        (0.0002, 4, 3),  # largest odd centred grid within the cap
+        (0.0002, 2, 1),  # a pair of outer bins needs room for a central bin
     ],
 )
 def test_surrogate_bin_counts_follow_morgan_span_and_cap(threshold, max_bins, expected_m):

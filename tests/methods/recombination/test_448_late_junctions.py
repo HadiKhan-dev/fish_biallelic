@@ -14,10 +14,21 @@ def test_equal_mixing_dense_limit_is_visible(size, reverse):
     decidable = np.ones((size, 8), bool)
     odd = np.tile(np.array([1] * 4 + [0] * 4, np.uint8), (size, 1))
     loci = [dict(decidable=seen, odd=row) for seen, row in zip(decidable, odd, strict=True)]
+    # v4.53.0 D10-34: default pairing uses exact deduplicated branch-and-bound with no 512-locus cliff;
+    # all 513 loci receive full exact pairing.
+    status_full = np.full(size, "inactive", dtype="U8")
+    best_full, score_full = _best_pairing_scores(
+        decidable, loci, np.array([0, 8]), np.arange(8), np.ones(size, int),
+        reverse=reverse, mixing_scores=np.ones(size), search_status=status_full,
+    )
+    assert (best_full >= 0).sum() == size
+    assert (score_full > 0).sum() == size
+    assert np.all(status_full == "full")
+    # Explicit max_pairing_loci=512 still honors caller cap and marks omitted rows visibly.
     status = np.full(size, "inactive", dtype="U8")
     best, score = _best_pairing_scores(
         decidable, loci, np.array([0, 8]), np.arange(8), np.ones(size, int),
-        reverse=reverse, mixing_scores=np.ones(size), search_status=status,
+        reverse=reverse, mixing_scores=np.ones(size), max_pairing_loci=512, search_status=status,
     )
     assert (best >= 0).sum() == 512
     assert (score > 0).sum() == 512

@@ -95,7 +95,7 @@ def stock_record(name, specification, taken: int, first_source: int, seed: int) 
 
 
 def stock_gamete(parent, extent, chromosome_map, rng, structure: ContigStructure | None = None, coins=()) -> Mosaic:
-    """Released crossover draws, without mutation draws, on labels (filtered and ordered by ``structure``, if any)."""
+    """Continuous Poisson crossover draws, without mutation draws, unified across mapped/unmapped paths (D02-18)."""
     first = int(rng.choice([0, 1]))
     if chromosome_map.has_map:
         sites = np.array([extent.start_bp, extent.end_bp], np.float64)

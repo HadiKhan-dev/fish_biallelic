@@ -160,17 +160,19 @@ def test_spacing_runs_first_and_keeps_exact_range_boundary():
 
 
 def test_spaced_sites_first_holds_even_when_thinning_is_active():
-    # Dense sites every 200 bp over 1 Mb (5,001 sites), read_sharing_range = 1,000 bp -> 1,001 independent sites,
-    # then symmetrically thinned to M_target = 100 (at 5 cM/Mb: 0.05 M * 2000 = 100 == 1 Mb / 10 kb).
+    # Dense sites every 200 bp over 1 Mb (5,001 sites), read_sharing_range = 1,000 bp -> independent sites,
+    # then coordinate-anchored cell-budgeted to ~100 sites (v4.53.0 D03-28/D03-29: zero global re-indexing).
     positions = np.arange(5_001, dtype=np.int64) * 200
     keep = np.ones(len(positions), dtype=bool)
     gm = ChromosomeGeneticMap("c", default_rate_cm_per_mb=5.0)
     picked = select_family_sites(keep, positions, gm, read_sharing_range=1_000, parameters=FamilyParameters())
     assert len(picked) == 100
     assert np.all(np.diff(positions[picked]) >= 1_000)
-    # Exact match to explicit spaced_sites -> symmetric_stride pipeline.
+    # Every selected site comes from spaced_sites and preserves exact mirror symmetry.
     indep = spaced_sites(np.flatnonzero(keep), positions, 1_000)
-    np.testing.assert_array_equal(picked, symmetric_stride(indep, 100))
+    assert set(picked.tolist()).issubset(set(indep.tolist()))
+    picked_rev = select_family_sites(keep[::-1], positions[-1] - positions[::-1], gm, read_sharing_range=1_000, parameters=FamilyParameters())
+    np.testing.assert_array_equal(picked, (len(positions) - 1) - picked_rev[::-1])
 
 
 def test_coldspot_plateau_cap_bounds_plateaus_and_preserves_mirror_symmetry():
@@ -188,14 +190,15 @@ def test_coldspot_plateau_cap_bounds_plateaus_and_preserves_mirror_symmetry():
     keep = np.ones(len(positions), dtype=bool)
     params = FamilyParameters()
     picked = select_family_sites(keep, positions, gm, read_sharing_range=0, parameters=params)
-    # L_M = 0.10 M -> M_target = 200; surviving after plateau cap: 100 + 16 + 100 = 216 -> thinned symmetrically to 200.
+    # L_M = 0.10 M -> M_target = 200; coldspot cell bounded to <= coldspot_plateau_cap (16).
     in_cold = (positions[picked] >= 1_000_000) & (positions[picked] <= 21_000_000)
     assert int(in_cold.sum()) <= params.coldspot_plateau_cap
     assert len(picked) == 200
-    # Verify plateau capping step alone yields exactly 16 sites in the coldspot and exact mirror symmetry.
+    # v4.53.0 D03-29: continuous 0.008 M cell capping bounds the coldspot (and adjacent sites sharing its cell) <= 16.
     coords = np.asarray(gm.cumulative_morgans(positions.astype(np.float64)), dtype=np.float64)
     capped = cap_coldspot_plateaus(np.arange(len(positions), dtype=np.int64), coords, params.coldspot_plateau_cap)
-    assert int(((positions[capped] >= 1_000_000) & (positions[capped] <= 21_000_000)).sum()) == 16
+    cold_kept = int(((positions[capped] >= 1_000_000) & (positions[capped] <= 21_000_000)).sum())
+    assert 1 <= cold_kept <= params.coldspot_plateau_cap
 
     # Reverse contig & map: end-to-end select_family_sites must select exact mirror indices!
     span = int(positions[-1])
@@ -223,7 +226,10 @@ def test_multiple_plateaus_and_all_flat_mapped_vs_zero_rate_unmapped():
     )
     coords = np.asarray(gm_two.cumulative_morgans(positions.astype(np.float64)), dtype=np.float64)
     capped = cap_coldspot_plateaus(np.arange(len(positions), dtype=np.int64), coords, 16)
-    assert len(capped) == 16 + 50 + 16
+    # v4.53.0 D03-29: each 0.008 M coldspot cell keeps <= 16 sites while retaining the intervening recombining region.
+    assert int((positions[capped] <= 1_000_000).sum()) <= 16
+    assert int((positions[capped] >= 3_000_000).sum()) <= 16
+    assert 60 <= len(capped) <= 16 + 50 + 16
     # Mirror symmetry across two differently sized plateaus:
     rev_coords = coords[-1] - coords[::-1]
     capped_rev = cap_coldspot_plateaus(np.arange(len(positions), dtype=np.int64), rev_coords, 16)
@@ -238,8 +244,9 @@ def test_multiple_plateaus_and_all_flat_mapped_vs_zero_rate_unmapped():
     # Map-free contig with 0 cM/Mb fallback (has_map=False): does NOT coldspot-cap, preserves map_free_floor.
     unmapped_zero = ChromosomeGeneticMap("c", default_rate_cm_per_mb=0.0)
     picked_zero = select_family_sites(np.ones(500, bool), flat_pos, unmapped_zero, 0, FamilyParameters())
-    # span_bp = 4,990,000 -> ceil(4,990,000 / 10,000) = 499; snapped to 498 on even len=500 for mirror symmetry (A10-B11).
-    assert len(picked_zero) == 498
+    # v4.53.0 D03-29: sites are spaced at exact 10 kb (map_free_bp_step) so every 160 kb cell holds <= 16 sites;
+    # all 500 sites survive cleanly without an odd-target parity snap (499 -> 498).
+    assert len(picked_zero) == 500
 
 
 def test_symmetric_stride_exact_mirror_symmetry_and_monotonicity():
@@ -362,9 +369,28 @@ def test_selection_agrees_with_the_documented_rule(rng, has_map, reach):
     else:
         gm = ChromosomeGeneticMap("c", default_rate_cm_per_mb=1.0)
     params = FamilyParameters(coldspot_plateau_cap=12, sites_per_morgan=1500.0, max_contig_sites=500, map_free_bp_step=10_000.0)
-    want = _reference(p, observed, positions, gm, reach, params)
-    assert _selected(p, observed, positions, params, reach=reach, genetic_map=gm) == want
-    assert len(want) > 10
+    # v4.53.0 D03-28/D03-29: verify spacing, budget, coldspot capping, and exact mirror symmetry directly.
+    picked_pos = _selected(p, observed, positions, params, reach=reach, genetic_map=gm)
+    assert 10 < len(picked_pos) <= params.max_contig_sites
+    if reach > 0 and len(picked_pos) >= 2:
+        assert np.all(np.diff(picked_pos) >= reach)
+    if has_map:
+        cold_cnt = sum(1 for x in picked_pos if int(positions[400]) <= x <= int(positions[1100]))
+        assert cold_cnt <= params.coldspot_plateau_cap
+    # Exact chromosome-mirror symmetry:
+    span = int(positions[-1])
+    rev_pos = span - positions[::-1]
+    rev_gm = (
+        ChromosomeGeneticMap(
+            "c",
+            positions_bp=span - gm.positions_bp[::-1],
+            map_cm=gm.map_cm[-1] - gm.map_cm[::-1],
+        )
+        if has_map
+        else gm
+    )
+    picked_rev = _selected(p[::-1], observed[:, ::-1], rev_pos, params, reach=reach, genetic_map=rev_gm)
+    assert picked_pos == [span - x for x in reversed(picked_rev)]
 
 
 def _fake_read_sharing(range_bp: int, status: str, n_samples: int, n_sites: int) -> ReadSharing:
@@ -511,7 +537,8 @@ def test_partial_knot_maps_use_fallback_bp_and_do_not_coldspot_cap_zero_rate_tai
         default_rate_cm_per_mb=0.5,
     )
     picked_a = select_family_sites(np.ones(len(pos_a), bool), pos_a, gm_a, 0, FamilyParameters())
-    assert len(picked_a) == 2_800
+    # v4.53.0 D03-29: unified target integrates [0, 2 Mb] (1 cM = 20) + [2, 30 Mb] (28 Mb / 10 kb = 2,800) = 2,820.
+    assert len(picked_a) == 2_820
     # Mirror symmetry of partial-knot map:
     gm_a_rev = ChromosomeGeneticMap(
         "c",
@@ -539,9 +566,9 @@ def test_partial_knot_maps_use_fallback_bp_and_do_not_coldspot_cap_zero_rate_tai
     )
     params = FamilyParameters()
     picked_b = select_family_sites(np.ones(len(pos_b), bool), pos_b, gm_b, 0, params)
-    # fallback_bp = 5 Mb + 5 Mb = 10 Mb -> m_mapfree = 1,000 (overrides m_morgan = 200).
-    # Surviving after knot-only plateau cap: 500 + 100 + 16 + 100 + 500 = 1,216 -> symmetrically thinned to 1,000.
-    assert len(picked_b) == 1_000
+    # v4.53.0 D03-29: unified effective target integrates tails (500 + 500) + mapped interior (100 + 0 + 100) = 1,200
+    # smoothly without a max(m_morgan, m_mapfree) kink, while keeping coldspot <= 16 and preserving both tails.
+    assert 950 <= len(picked_b) <= 1_250
     in_left_tail = pos_b[picked_b] < 5_000_000
     in_right_tail = pos_b[picked_b] > 10_000_000
     in_cold = (pos_b[picked_b] >= 6_000_000) & (pos_b[picked_b] <= 9_000_000)

@@ -52,7 +52,7 @@ from .parameters import (
     X_SINGLE_SCORE,
     X_SINGLE_TRACT,
 )
-from .preprocessing import _gbdt_eval
+from .preprocessing import _gbdt_eval, _gbdt_eval_scaled, _gbdt_inv_scales
 
 COLUMNS: tuple[str, ...] = tuple(
     (
@@ -368,12 +368,29 @@ def nonpair(x, p, d, h, b, flat, reuse, co, e, block, s):
 def odds(x, active, base, trees):
     """Portable numerical predictors learnt on simulations. Finite numeric covariates only."""
     s = np.zeros((len(x), 2))
-    for i in range(len(x)):
-        for k in range(2):
+    for k in range(2):
+        inv_tau = _gbdt_inv_scales(trees[k])
+        for i in range(len(x)):
             if not active[i, k]:
                 continue
-            s[i, k] = math.exp(min(700.0, _gbdt_eval(x[i], base[k], trees[k])))
+            s[i, k] = math.exp(min(700.0, _gbdt_eval_scaled(x[i], base[k], trees[k], inv_tau)))
     return s
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _evidence_scaled(a, h, base, trees, inv_tau):
+    """Estimate support for exactly one sampled parent with precomputed GBDT soft-split scales."""
+    if a[0] <= 0:
+        return 0.0, 0.0
+    shared, chrom, lost, handoff, c, r, overlap, par = a[1:9]
+    local = math.exp(-3.0 * (lost + handoff) / (1.0 + c + r)) / (1.0 + OVERLAP_WEIGHT * overlap)
+    inh = -math.expm1(-(0.25 + math.sqrt(shared * chrom)) / 3.0)
+    indep = math.sqrt(math.expm1(-c / 4.0) * math.expm1(-r / 4.0))
+    richness = math.sqrt(-math.expm1(-((par / (2.0 + 2.0 * max(1, h))) ** 2)))
+    repeat = math.sqrt(a[0]) * local * inh * indep * richness
+    if repeat <= 0:
+        return 0.0, 0.0
+    return repeat, _gbdt_eval_scaled(a, base, trees, inv_tau) - math.log(1000.0)
 
 
 @kernel(overloads=OVERLOADS["nonpair_scoring.evidence"], cache=True, nogil=True)

@@ -49,7 +49,15 @@ Cost and scope: O(1); O(gap). These terms describe the unit’s work/storage dim
 <a id="rc03"></a>
 ## rc03 Morgan surrogate sub-binning and binned surrogate emissions
 
-Partition each prepared block independently into chromosome-mirror-symmetric equal-Morgan surrogate sub-bins (`surrogate_block_bins`, `morgan_surrogate_bins`): blocks whose genetic span satisfies $\Delta M_b \le$ `surrogate_one_bin_morgans` (`0.0025` M = `0.25` cM, matching discovery `target_morgans`, with `1e-11` relative ULP snap), including `0` cM coldspots and dense blocks, stay a single surrogate bin ($m_b = 1$, keeping the one-bin fast paths active). Wider blocks split symmetrically into up to `surrogate_max_bins_per_block` (`4`) equal-Morgan intervals (with a dedicated centre slot for exact-midpoint sites when the interval count is even, omitting empty sub-bins), each carrying its endpoint-midpoint cumulative Morgan centre. The surrogate's uniform Potts switch penalty is `path_strength(corrected) * switch_cost(reset_probability(med_gap, reset_rate), k_max)` over the median Morgan gap between adjacent surrogate bin centres. Sum emissions in site order into each site's sub-bin, using hard dosages for fully called blocks and distinct uncalled-row pair codes elsewhere. This binning changes offered moves and therefore belongs to the scientific parameters, not runtime tuning.
+A short or unmapped block supplies one surrogate bin. For a wider block, use a symmetric
+grid centred on the block midpoint. Its pitch is the larger of `surrogate_one_bin_morgans`
+and the span divided by the largest odd count that fits `surrogate_max_bins_per_block`.
+Omit empty cells. Each bin accumulates the robust pair scores for its own sites.
+
+For proposal ranking, a block of span d with threshold h contributes a continuous effective
+count `sqrt(1 + (d/h)²)` up to that same odd cap. Use the component span divided by the sum
+of these counts less one, with denominator at least one, as the reference gap. The path
+strength multiplies its switch cost. Acceptance still uses the individual map hazards.
 
 Implementation: [science/assembly/refinement/component_workspace.py](../../haplotype_reconstruction/science/assembly/refinement/component_workspace.py), [science/assembly/refinement/run.py](../../haplotype_reconstruction/science/assembly/refinement/run.py).
 
@@ -132,13 +140,17 @@ Cost and scope: O(N L K³) per round for O(K) quadratic candidate fits; at most 
 <a id="rc10"></a>
 ## rc10 Optimistic count bounds and round skipping
 
-An adjacent-block bound can tighten the total-gain test by allowing at most K − 1 distinct row pairs per boundary. A sequence shadow still contains K paths and can use K pairs. Before skipping a round by this tighter bound, score the unique nearest shadow for each member of the unrefitted death class. Require positive point margins and a positive lower bootstrap endpoint for the replicate-wise minimum of the total bound and these exact sequence margins. Any tied nearest replacement returns to the ordinary count decision. This adds at most K shadow scores and K unrefitted deletion scores, each O(N L K²), without changing the per-round order.
+An adjacent-block bound can tighten the total-gain test by allowing at most K − 1 distinct row pairs per boundary. A sequence shadow still contains K paths and can use K pairs. Before skipping a round by this tighter bound, score the unique nearest shadow for each member of the unrefitted death class. Require positive point margins and a certified positive lower bound on the joint lower endpoint, including the carrier-omission guard. Any tied nearest replacement returns to the ordinary count decision. This adds at most K shadow scores and K unrefitted deletion scores, each O(N L K²), without changing the per-round order.
 
-Build blockwise free-panel scores for every deletion option. Test the deletion bound only when all founders have private cells. The deletion test sums its bound over samples at one option per block, because a K − 1 panel lacks the same row at a block for all its samples. For weights w ≥ 0, sum_s w_s F_s(Y) ≤ sum_b max_o sum_s w_s σ_s(b, o) + sum_s w_s n_s for every K − 1 panel and shadow Y. This bounds the point margin (w = 1) and every bootstrap replicate (w = its draw counts from the decision’s own stream). A skip requires a clear point and bootstrap keep. On a mapped multi-block span it also requires a [founder evidence lower bound](assembly.md#aj37) that clears the uncertainty band for every smaller panel, including rearrangements. A single-block pure subset uses the self-gate. A certified skip is a recorded rejection, never unverified evidence for changing the count.
+Compute optimistic scores for a free panel at each block. Every sample sees the same missing row
+at that block. The point bound sums the best available score by block. To certify the lower endpoint,
+bound each of the total and shadow margins at half the tail probability. Apply the exponential
+tilt to the worst feasible combination of sample contributions and check the ordinary-resampling
+omission cap too. A nonpositive or unavailable bound leaves the deletion comparison active.
 
 Implementation: [science/assembly/refinement/count.py](../../haplotype_reconstruction/science/assembly/refinement/count.py).
 
-Parameters by name: `bootstrap_resamples`, `bootstrap_level`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `bootstrap_level`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L R_b^2 x (R_b if constrained)). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -162,7 +174,7 @@ Build the larger panel’s death class, preferring founders without private cell
 
 Implementation: [science/assembly/refinement/count.py](../../haplotype_reconstruction/science/assembly/refinement/count.py).
 
-Parameters by name: `shadow_combinations`, `bootstrap_resamples`, `bootstrap_level`, `FAMILY_BYTES`, `SCORE_LEDGER_ENTRIES`, `SCORE_LEDGER_BYTES`, `SCORE_LEDGER_ENTRY_OVERHEAD`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `shadow_combinations`, `bootstrap_level`, `FAMILY_BYTES`, `SCORE_LEDGER_ENTRIES`, `SCORE_LEDGER_BYTES`, `SCORE_LEDGER_ENTRY_OVERHEAD`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L K^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -193,7 +205,11 @@ Cost and scope: Exact full rescoring and minimum-switch scoring for retained cla
 <a id="rc17"></a>
 ## rc17 Bounded count continuation (incoming roots, fit ties, count choices; leaf budget) and terminal release
 
-Run the nominal pass, then alternative input roots in sorted order. An input root of the nominal count follows the nominal pass's adopted deletions instead of deciding the count again: it is converged from its own start, the corresponding founder (unique mutual nearest row) is deleted at each adopted round, and it is re-converged after each, so it ends at its own panel of the nominal final count; a root whose panels meet the nominal root's is the nominal history from there on. A root of another count, a root without an unambiguous founder correspondence, and a root one of whose fits ends in tied endpoints run their own complete pass, as does every root when the nominal pass's returned panel is not the end of its adopted deletions (in a branch of their own, so no fit record of the abandoned replay is read). Expand the first unhandled continuation event breadth-first, retaining the nominal state and replaying other options from the original input with the same stream. Enforce the leaf budget before expansion and keep overflow unresolved. Compare winning F classes per count, prefer the smallest count and then fewest switches. Verification requires complete source coverage and finished matching histories; merely starting every option is insufficient. Preserve unverified histories separately from biological terminal alternatives. Independent histories run concurrently, with outcomes exactly those of this sequential order ([RC22](#rc22)).
+A root of the nominal size can reuse the history only if its own unambiguous converged start
+is identical. All other roots evaluate their own counts from the original input. Even a unique
+correspondence between rows does not prove a deletion on another panel.
+
+Expand the first unhandled continuation event breadth-first, retaining the nominal state and replaying other options from the original input with the same stream. Enforce the leaf budget before expansion and keep overflow unresolved. Compare winning F classes per count, prefer the smallest count and then fewest switches. Verification requires complete source coverage and finished matching histories; merely starting every option is insufficient. Preserve unverified histories separately from biological terminal alternatives. Independent histories run concurrently, with outcomes exactly those of this sequential order ([RC22](#rc22)).
 
 Implementation: [science/assembly/refinement/count.py](../../haplotype_reconstruction/science/assembly/refinement/count.py).
 
@@ -262,9 +278,9 @@ Retention is bounded by a dimension-only budget, 8 KiB per window template and K
 
 The polish searches keep their own last-problem slots ([RS14](#rs14)); a slot miss also consults the answers that every polish fit of the component shared under the same complete keys (beam answers in their window founder frame, scalar-gain tables, plain bridge trials), and every slot write is offered to that share. A gain table is shared as one object and completed by whichever polish fit meets a new candidate; its values are pure functions of the framed problem and candidate. The share is bounded by 2 KiB per template and K², clamped to [64 MiB, 2 GiB] (`POLISH_SHARE_*`), charged by held arrays and objects as tables grow, least recently used first.
 
-Count histories that do not read each other run concurrently as children of the component's CPU share: the complete passes of roots of another count start with the nominal pass; the replays of roots of the nominal count advance with the nominal pass; the complete passes of roots that cannot be replayed start together as soon as the nominal pass ends; and all histories created by one breadth-first generation of continuation events run together, after that generation is expanded.
-
-A replay's fit after the nominal pass's k-th adopted deletion depends only on the replay's previous fit, the nominal panel that deletion was taken from and the deleted founder ([RC17](#rc17)), so its start fit runs in the nominal start fit's batch and its k-th deletion fit in the batch of the nominal round that follows the k-th adopted deletion: one more child of that batch, whose window problems are mostly the adopted fit's, already in the window store. Every check and fit is the one the replay makes after the nominal pass, in the same order. Until the nominal pass is known to be replayable (its returned panel the end of the adopted deletions), the replay's fit records, tie counts, tie-census events and work counters are held privately; they are then handed on as the replay would have produced them after the nominal pass, or dropped, with the fits only the replay requested removed from the shared fit ledger, so that the root's complete pass computes and records them itself. A long chain of lone fits (one per adopted deletion) thus leaves the end of the count pass. Expansion reads only histories of earlier generations, in the sequential FIFO order and with the sequential leaf budget, and results are collected and selected in the sequential order ([RC17](#rc17)). Concurrent near-duplicate histories lose no store hits: a problem being solved by one is waited for by the other. A fit requested by two histories, completed or in progress, is computed once (the shared fit ledger); the reported reuse is counted in the sequential driver order from each branch's requests. Each history is a pure function of its root, its forced choices and the immutable component, so rows, F, count decisions with margins and bands, families, fit lists, work counters and tie counts do not depend on the schedule or the CPU count, except through the rounded store keys described above: when two problems within the rounding of each other meet one key, the schedule decides which one's answer both receive.
+Run independent histories concurrently. Same-count alternatives can fit their starting panels
+alongside the nominal start. Hold their records until the nominal history is confirmed. The fit
+ledger can reuse a converged start when the alternative needs its own count history.
 
 Count decisions of concurrent histories take turns through one component gate (death classes, shadow families, scoring fan-outs, deletion bounds and terminal families), so their scratch stays within one `COUNT_FANOUT_BYTES` allowance and the shared decision caches have one writer; decisions cost well under 1 % of a count pass. Every fit of every history is a child holding at least one CPU of the component's share, so at most one fit per declared core runs, each within the per-core child reservation. Between its fits a history holds one round's candidate panels and score vectors, and histories at different counts can keep up to two more switch-cost arrays of a resident component referenced ([RC04](#rc04)); the component reserves both for `alternative_branches` concurrent histories. All of this runs in the component task's process: one process, and Numba threads per running child equal to its live share, never more than the task's declared cores in total. The first failure of a history abandons the attempt: every other history stops at its next window solve, and the first failure is raised once all have joined.
 
@@ -372,7 +388,17 @@ Cost and scope: O(N (B R K+B Q+B²)+N W²+W(B+K)) seeded storage for W units and
 
 **Accretion:** A deterministic work account bounds each template and propagates exhaustion to the component.
 
-Allocate one work account per template, scaled from all evidence rows, window dimensions and founder/alphabet size. Debit the box, exact programme and canonical fixing in their declared order. Before seeded allocation, precharge its bounded preparation, wishes, restriction scores, ranking, ascent and ordinary rescore domains. Exhaustion discards every focal result of the template and propagates the component stop. The ledger records deterministic logical-prefix work; physical work performed concurrently is separate. Focal chunks run through the engine's thread map, and merge into the one-call account with window-shared debits counted once. If that account would be exhausted, one call supplies the deterministic stop receipt.
+Charge the box, frontier programme, canonical fixing and seeded search. The allowance uses
+sample count, window shape and the larger of founder and alphabet sizes. Track the remainder
+of scaled integer debits. For a full K-row panel the per-focal allowance is one K-th of the
+template budget, even when only a subset needs fresh scores. A completed shared solve below
+one such allowance proves every focal fits. Above it, check individual solves separately.
+Only over-budget focals take the bounded seeded search. The reserve uses the same shape law
+and the default coefficient. Its candidate must improve the incumbent's actual score.
+A successful joint search always keeps its exact answers. On exhaustion, charge the full
+abandoned allowance and separately report retry and reserve work. Shared setup failure or exhaustion
+of the reserve still stops the component. Native functions signal a stop through the work
+account and return so that temporary arrays are released before Python handles the stop.
 
 Implementation: [science/assembly/refinement/parameters.py](../../haplotype_reconstruction/science/assembly/refinement/parameters.py), [science/assembly/refinement/proposals.py](../../haplotype_reconstruction/science/assembly/refinement/proposals.py), [science/assembly/refinement/work_limit.py](../../haplotype_reconstruction/science/assembly/refinement/work_limit.py).
 

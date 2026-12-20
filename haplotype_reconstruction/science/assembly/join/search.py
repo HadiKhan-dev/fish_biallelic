@@ -602,6 +602,7 @@ class PanelSearch:
         progress: Progress | None = None,
         genetic_map: Any,
         corrected: bool = False,
+        nearest_log: count_geometry.NearestLog | None = None,
     ) -> None:
         self.tie_settings = tie_settings
         self.choice_plan = choice_plan
@@ -664,7 +665,11 @@ class PanelSearch:
         self.total_bins = self.layout.total_bins
         self.block_offsets = np.ascontiguousarray(self.layout.offsets[:-1], dtype=np.int64)
         self.block_sizes = [int(k) for k in self.layout.founders]
-        self.geometry = count_geometry.RowGeometry.from_panels(inputs.blocks, reverse=self.tie_settings.reverse)
+        # ``nearest_log``: the batch's record of every nearest-row answer (shared by the bounded replays, which
+        # read the same blocks); the stored probabilities reach the search through those answers and the grades.
+        self.geometry = count_geometry.RowGeometry.from_panels(
+            inputs.blocks, reverse=self.tie_settings.reverse, log=nearest_log
+        )
         self.release_families: list[dict[str, Any]] = []
         # Observed flat neighbours of the current panel: canonical panel -> (log likelihood, certify key).
         self._plateau_candidates: dict[PanelKey, tuple[float, str | None]] = {}
@@ -2199,6 +2204,7 @@ def search_panel(
     progress: Progress | None = None,
     genetic_map: Any,
     corrected: bool = False,
+    nearest_log: count_geometry.NearestLog | None = None,
 ) -> JoinOutcome:
     """The certified panel of one joined batch.
 
@@ -2228,6 +2234,8 @@ def search_panel(
         (alternatives.ReplayLoop: completed executions, the prefixes still to run, the execution in progress) and
         the merge index; PanelSearch adds its sweep-boundary state ("search"). A resumed join runs the execution in
         progress again from its inputs and continues it from the saved sweep boundary.
+    nearest_log: receives every nearest-row question of every execution with its answer (count_rule.geometry.
+        NearestLog; None: not recorded). A resumed join's log misses the questions asked before its snapshot.
     """
     from .alternatives import ReplayLoop, ReplayMerge, resolve_replays, run_bounded_replays
 
@@ -2264,6 +2272,7 @@ def search_panel(
             progress=progress,
             genetic_map=genetic_map,
             corrected=corrected,
+            nearest_log=nearest_log,
         )
         shared_layout = last_search.layout
         try:

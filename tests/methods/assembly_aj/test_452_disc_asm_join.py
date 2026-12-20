@@ -449,7 +449,7 @@ def test_d06_30_and_d06_01_shadow_decision_coherent_ambiguity_and_gate_band():
     code = criterion.FounderCode(5.0 + math.log(3.0 * 2.0 / 4.0))
     cost = code.at(3)
     assert_allclose(cost.threshold, 5.0, **FLOAT_TOL)
-    cfg = CountRuleParameters(bootstrap_resamples=200)
+    cfg = CountRuleParameters()
     geom = geometry.RowGeometry([np.eye(3, dtype=np.int8)])
     # Construct sample score differences with high variance so bootstrap band straddles 0 on both sides of margin=0.
     # Remember: total margin = sum(d) - S*start - threshold, sequence margin = sum(d) - threshold;

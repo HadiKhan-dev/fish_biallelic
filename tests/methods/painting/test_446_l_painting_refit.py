@@ -216,8 +216,9 @@ def _planted_panel(cuts: tuple[int, ...], n_sites: int = 80, *, n_samples: int =
         reference_window_min_sites=1,
         reference_window_merge_max_morgans=2.0,
     )
-    n_bins = (n_sites + 4) // 5
-    model = pb.chain_model(np.full(n_bins - 1, 0.08), 0.001, 0.5, alleles.shape[0] + 1, rate=4.0)
+    # v4.53.0 D08-15: size model edges to center-anchored build_bins output.
+    n_bins = states.build_bins(panel.positions, pb.genetic_map(), params).n_bins
+    model = pb.chain_model(np.full(max(0, n_bins - 1), 0.08), 0.001, 0.5, alleles.shape[0] + 1, rate=4.0)
     return panel, pb.evidence(gl, seen, ev_cohort), alleles, params, model
 
 
@@ -394,7 +395,8 @@ def test_l3_ahead_leftmost_memo_capability_guard_census_and_max_moves(monkeypatc
     np.put_along_axis(gl, dos[..., None], 0.999, axis=2)
     seen = np.ones_like(dos, dtype=bool)
     pan = pb.make_panel(scr, positions=100_000 * np.arange(1, n_sites + 1, dtype=np.int64), offsets=(0, *cuts))
-    mod = pb.chain_model(np.full(11, 0.08), 0.001, 0.5, 3, rate=4.0)
+    mod_edges = max(0, states.build_bins(pan.positions, pb.genetic_map(), pr1).n_bins - 1)
+    mod = pb.chain_model(np.full(mod_edges, 0.08), 0.001, 0.5, 3, rate=4.0)
     look_calls: list[tuple[int, int, int]] = []
     orig_look = label_continuity._lookahead_equivalent_link
 
@@ -423,7 +425,8 @@ def test_l3_ahead_leftmost_memo_capability_guard_census_and_max_moves(monkeypatc
     cap_dos = np.tile(cap_al[2] * 2, (4, 1))
     cap_gl = np.full((*cap_dos.shape, 3), 0.0005)
     np.put_along_axis(cap_gl, cap_dos[..., None], 0.999, axis=2)
-    cap_mod = pb.chain_model(np.full(7, 0.08), 0.001, 0.5, 4, rate=4.0)
+    cap_mod_edges = max(0, states.build_bins(cap_panel.positions, pb.genetic_map(), pr1).n_bins - 1)
+    cap_mod = pb.chain_model(np.full(cap_mod_edges, 0.08), 0.001, 0.5, 4, rate=4.0)
     cap_out_panel, cap_out = label_continuity.relabel_component(
         cap_panel, cap_gl, np.ones_like(cap_dos, dtype=bool), np.arange(40),
         replace(pr1, label_continuity_minimum_switch_gain=1e-6), pb.genetic_map(),
@@ -435,7 +438,7 @@ def test_l3_ahead_leftmost_memo_capability_guard_census_and_max_moves(monkeypatc
 
 
 def test_l4_two_pointer_bin_link_split_exact():
-    # Bins [0,5), [5,10), [10,15), [15,20); links at 2, 4 (multi inside bin 0), 5 (boundary), 13 (inside bin 2).
+    # Links at 2, 4, 5, 13 across center-anchored bins (v4.53.0 D08-15); verify exact two-pointer split.
     panel, source, _, params, model = _planted_panel((2, 4, 5, 13), n_sites=20)
     seen_parts = []
     base = pb.builder(source.loo_frequencies)
@@ -452,9 +455,18 @@ def test_l4_two_pointer_bin_link_split_exact():
     )
     assert len(seen_parts) == 1
     p_start, p_stop, p_bin = seen_parts[0]
-    assert_array_equal(p_start, [0, 2, 4, 5, 10, 13, 15])
-    assert_array_equal(p_stop, [2, 4, 5, 10, 13, 15, 20])
-    assert_array_equal(p_bin, [0, 0, 0, 1, 2, 2, 3])
+    exp_bins = states.build_bins(panel.positions, pb.genetic_map(), params)
+    exp_s, exp_e, exp_b = [], [], []
+    cuts = (2, 4, 5, 13)
+    for bi, (bs, be) in enumerate(zip(exp_bins.starts.tolist(), exp_bins.stops.tolist(), strict=True)):
+        pts = [bs, *(c for c in cuts if bs < c < be), be]
+        for a, b in zip(pts[:-1], pts[1:], strict=True):
+            exp_s.append(a)
+            exp_e.append(b)
+            exp_b.append(bi)
+    assert_array_equal(p_start, exp_s)
+    assert_array_equal(p_stop, exp_e)
+    assert_array_equal(p_bin, exp_b)
 
 
 # --------------------------------------------------------------------------- L8

@@ -334,7 +334,7 @@ class ReadModelComparison:
     z: float = record_field("report")
     accepted: bool = record_field("call")
 
-    exposure: int = record_field("report", units="count")
+    exposure: float = record_field("report", units="count")  # depth-weighted held-out cells
     largest_block_share: float = record_field("report", units="share")
     exposure_centred_error: float = record_field("report", units="nats")
     leave_one_out_flips: int = record_field("report", units="count")
@@ -357,7 +357,7 @@ class ReadModelDecision:
     shared_fit_diagnostics: SharedFitDiagnostics | None = record_field("state", default=None)
     comparisons: tuple[ReadModelComparison, ...] = record_field("report", default=())
     tie_events: TieCounts = record_field("diagnostic", default_factory=lambda: TieCounts(()))
-    model: str = record_field("report", default="heldout-read-model-v7")
+    model: str = record_field("report", default="heldout-read-model-v8")
 
 
 @dataclass(frozen=True)

@@ -27,7 +27,7 @@ from ...engine.memory import MEMORY_SOFT_FRACTION, current_governor, process_ali
 from ...engine.runtime import affinity_cpus, current_settings, memory_pressure
 from ...science.painting import emissions, fidelity
 from ...science.painting.emissions import ArraySource, EmissionBuilder
-from ...science.painting.label_continuity import relabel_component
+from ...science.painting.label_continuity import blend_chain_model, relabel_component
 from ...science.painting.parameters import (
     AMPLITUDE_CACHE_BYTES, EMISSION_CACHE_MAX_BYTES, LABEL_ERROR_CORRELATION, NOMINAL_WINDOW_SITES,
     PAIR_MASS_TOP, PILOT_CACHE_BYTES,
@@ -1090,7 +1090,17 @@ def paint_chromosome(
                     if saved is not None:
                         model = None if saved["model"] is None else from_payload(fidelity.ChainModel, saved["model"])
                     else:
-                        model = fit(painted, site_correlation)
+                        pre_model = model
+                        post_model = fit(painted, site_correlation)
+                        model = blend_chain_model(
+                            pre_model,
+                            post_model,
+                            outcome,
+                            painted,
+                            config,
+                            genetic_map,
+                            reference_only=reference_only,
+                        )
                         if progress is not None:
                             progress.save(
                                 f"c{component_index}/relabelled_model",

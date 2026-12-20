@@ -40,10 +40,16 @@ entire eligible axis is reflection symmetric, omit both. Either singleton would 
 
 For family sites, apply the inclusive minor-frequency gate (`minor_allele_frequency`, on `min(p, 1 - p)`) and compare the floating mean of the Boolean observation mask with the inclusive observed-share threshold (`minimum_observed`). Then apply the four-step physical-independence and map budget on each contig:
 
-1. **Read-sharing spacing first:** enforce the contig's resolved read-sharing range across all gate-passing sites so no two kept sites lie closer than the range (an unresolved range arrives as 0 and leaves all gate-passing sites intact).
-2. **Zero-Morgan plateau cap:** on a contig with a supplied genetic map (`has_map`), cap every contiguous zero-Morgan plateau (`ΔM = 0`) within the map's knot span to at most `coldspot_plateau_cap` symmetrically, uniformly spaced sites.
-3. **Per-contig target budget:** set the target count `M_target = min(max_contig_sites, max(coldspot_plateau_cap, ceil(sites_per_morgan * L_M), map_free_floor))`, where `L_M` is the surviving genetic span in Morgans and `map_free_floor = ceil(fallback_bp / map_free_bp_step)` over the physical span measured by the fallback rate (all of a map-free contig, any tail outside a partial map's knots, and 0 inside a map's knots), protecting genome-wide rate estimation against a mis-scaled fallback map.
-4. **Symmetric thinning:** if surviving sites `E <= M_target`, retain all `E` sites; otherwise select `M_target` sites by uniform chromosome-mirror-symmetric spacing.
+1. Space the eligible sites at least one resolved sharing range apart. Anchor the first eligible
+   site inside each grid line at sixteen-range intervals from both ends. Reserve its exclusion
+   interval, then peel each remaining cluster from both ends. With an unresolved range, skip this step.
+2. Use target sites per Morgan inside map knots and the larger of the fallback density and the
+   physical spacing floor outside. Centre fixed-pitch cells on the full marker axis, including sites
+   excluded from the fit. Thin within each cell by symmetric stride. An endpoint quality change
+   leaves the budget grid fixed. A change in the input axis itself can move it.
+3. The coldspot cap is also the ordinary full-cell quota. Partial end cells have proportional quotas.
+   A nonpositive plateau cap excludes coincident mapped sites only, up to coordinate precision.
+   Sparse cells leave unused quota unassigned. The contig cap remains an upper bound.
 
 Selection depends only on `min(p, 1 - p)`, the observation mask, physical positions, the read-sharing range and the genetic map, preserving REF/ALT swap invariance and sample-order invariance without reading sample metadata.
 
@@ -193,23 +199,14 @@ Cost and scope: O(N M) screen workspace and O(N²) proposal-cache storage; exact
 <a id="rl16"></a>
 ## rl16 Support units on the working map
 
-Pool the family sites of every contig into one axis in configured contig order: each contig's sites at their
-working-map coordinates (the configured map, or its rate where it applies), its first family site at the running
-offset, with no gap between contigs. The unit length is nominal. The number of units is one for an axis shorter than
-one `support_unit_morgans`; otherwise it is the number of whole units in the axis, plus one when the remaining piece
-is at least `support_tail_morgans`. The axis is cut into that many buckets of equal length, the axis length divided
-by the count: an axis of 2.4 Morgans is cut into two buckets of 1.2 Morgans, not into pieces of 1.0 and 1.4. Buckets
-are assigned from both ends towards the middle, so the mirrored axis gives the mirrored partition, and a site exactly
-at a cut belongs to the bucket nearer the middle. When the count is even and a site sits at the midpoint of the axis,
-the count is raised by one so that a middle bucket holds it. Buckets without a family site are omitted; the occupied
-ones are the support units. A unit may straddle contigs. Each unit is weighted by its working Morgans between two
-cuts, each halfway between the unit's outer site and the nearest site of the neighbouring occupied unit; the two ends
-of the axis close the first and the last unit. The weights sum to the axis length, and a gap without family sites is
-shared equally by the two units beside it. For sites at 0, 0.2, 0.95, 1.3, 1.8 and 2.0 Morgans the count is 2, the
-units hold the first three and the last three sites, the cut is at (0.95 + 1.3) / 2 = 1.125 Morgans, and the weights
-are 1.125 and 0.875 Morgans. An axis of no length is one unit of weight 1. Unit composition
-depends on the configured contig order, a deterministic convention; shifting the grid by half a unit moves
-individual supports but no measured guard decision.
+Pool contigs in configured order with no gap between their family-site spans. Centre a grid of
+pitch `support_unit_morgans` on that axis and omit empty cells. Midpoints between occupied cells
+define their working lengths. Merge each outer cell shorter than `support_tail_morgans` with its
+neighbour. If this would collapse two nominal units, use a central gap when both resulting sides
+can reach the minimum and the cut does not divide a plateau. Relative to the midpoint, interior
+cuts keep their spacing when a new outer cell appears. Unit counts and the final boundary
+assignments are still discrete. The separate nominal count in the pedigree summary uses total
+length only. A zero-length support axis has one unit of weight one.
 
 Implementation: [science/relatedness/run.py](../../haplotype_reconstruction/science/relatedness/run.py),
 [science/shared/material.py](../../haplotype_reconstruction/science/shared/material.py).

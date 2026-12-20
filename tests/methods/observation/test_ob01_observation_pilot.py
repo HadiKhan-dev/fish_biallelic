@@ -22,7 +22,8 @@ import pytest
 
 from haplotype_reconstruction.contracts.evidence import ContigEvidence
 from haplotype_reconstruction.core.errors import SettingsError
-from haplotype_reconstruction.science.discovery.api import bin_layout, edge_penalties, hmm_bin_layout
+from haplotype_reconstruction.science.discovery.api import edge_penalties, hmm_bin_layout
+from haplotype_reconstruction.science.shared.symmetry import symmetric_site_cap_split
 from haplotype_reconstruction.science.discovery.parameters import DiscoveryParameters
 from haplotype_reconstruction.science.discovery.run import block_evidence
 from haplotype_reconstruction.science.observation.estimate import rate_grid, two_level_rate
@@ -223,8 +224,9 @@ def _reference_decode_units(
         penalties = np.asarray(edge_penalties(morgans, bin_starts, bin_stops, k_founders) / PATH_DIVISOR, dtype=np.float64)
     else:
         assert snps_per_bin is not None and switch_penalty is not None
-        width, n_bins = bin_layout(n_sites, snps_per_bin)
-        edges = np.minimum(np.arange(n_bins + 1, dtype=np.int64) * width, n_sites)
+        bins = symmetric_site_cap_split(0, n_sites, snps_per_bin)
+        n_bins = len(bins)
+        edges = np.array([0] + [e for _, e in bins], dtype=np.int64)
         penalties = np.full(max(0, n_bins - 1), float(switch_penalty), dtype=np.float64)
     # Contiguous H4 state layout matching discovery/fixed_k/assign.py and observation/pilot.py:
     # u = 0 known pairs (i, j), u = 1 (r, U), u = 2 (U, U).

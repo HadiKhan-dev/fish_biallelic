@@ -183,11 +183,16 @@ def test_a25_04_junctions_keeps_uncalled_founders_distinct_and_handles_empty_bin
     )
     p_keys = local_allele_keys(na, bins)[:, :3]
 
-    # Exact equivalence-partition match with painting.states.local_allele_keys.
+    # Bin 0: all called & distinct; Bin 1: all-uncalled classes stay distinct (A25-04);
+    # Bin 2: uncalled -1 acts as wildcard when sharing called alleles with zero opposing calls (D09-20).
     assert_array_equal(j_map[0], [0, 1, 2])
     assert_array_equal(j_map[1], [0, 1, 2])
     assert_array_equal(p_keys[1], [0, 1, 2])
-    assert j_map[2, 0] == j_map[2, 1] and j_map[2, 2] != j_map[2, 0]
+    assert j_map[2, 0] == j_map[2, 1] and j_map[2, 2] == j_map[2, 0]
+    # An opposing called allele (0 vs 1) still splits classes even with uncalled -1 wildcards.
+    na_opp = np.array([[-1, 0, 1], [-1, 0, 1], [1, 1, 1]], dtype=np.int8)
+    j_opp = junctions.local_classes(na_opp, np.array([0], dtype=np.int64), np.array([3], dtype=np.int64))
+    assert j_opp[0, 0] == j_opp[0, 1] and j_opp[0, 2] != j_opp[0, 0]
 
     # Empty bin must keep all classes distinct rather than collapsing to [0, 0, 0].
     j_empty = junctions.local_classes(na, np.array([0, 3, 3], dtype=np.int64), np.array([3, 3, 6], dtype=np.int64))
@@ -1171,4 +1176,15 @@ def test_a26_13_packaged_gbdt_zero_unused_features_and_v445_bit_identity():
             else _eval(x, float(base.item()), trees)
         )
         assert hashlib.sha256(np.ascontiguousarray(y, dtype="<f8").tobytes()).hexdigest() == exp_sha
-
+        # The digest pins the trained artifact. Check the live continuous
+        # evaluator separately, including missing features and discrete atoms.
+        from haplotype_reconstruction.science.pedigree.budget import preprocessing as prep
+        for table, intercept in zip(trees.reshape(-1, *trees.shape[-3:]), base.reshape(-1), strict=True):
+            table = np.ascontiguousarray(table)
+            scales = prep._gbdt_inv_scales(table)
+            used = table[:, :, 0] >= 0
+            assert np.all(scales[used] > 0)
+            for row in x[::8]:
+                score = prep._gbdt_eval_scaled(row, float(intercept), table, scales)
+                assert np.isfinite(score)
+                np.testing.assert_allclose(score, prep._gbdt_eval(row, float(intercept), table), atol=1e-10, rtol=1e-9)

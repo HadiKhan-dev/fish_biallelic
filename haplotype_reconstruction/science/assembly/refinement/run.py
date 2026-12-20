@@ -581,8 +581,7 @@ def refine_component(
         map_probability_floor=settings.config.map_probability_floor,
         leaves=view.gate_leaves,
     )
-    # Deterministic bootstrap streams per component and decision: the span's content key and sizes, never its
-    # coordinates, so a chromosome read from its other end draws the same resamples.
+    # The diagnostic key follows the component content under chromosome reversal.
     seed_key = [geometry.stream_key(), int(blocks), int(founders)]
     alternative_starts, retained = _refinement_inputs(component, incoming)
     window_bytes, polish_bytes = component_store_bytes(

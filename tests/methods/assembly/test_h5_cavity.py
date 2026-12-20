@@ -192,11 +192,11 @@ def test_dense_wgs_blocks_are_exact_one_subbin_per_block_noop():
 
 
 def test_wide_sparse_blocks_subbin_splitting_and_endpoint_midpoints():
-    """Wide sparse blocks (4-10 cM) split symmetrically into <= ceil_snap(span/l_cav) non-empty sub-bins,
+    """Wide sparse blocks (4-10 cM) split symmetrically on a centre-anchored grid of non-empty sub-bins,
     omit empty deserts, and keep endpoint-midpoint intervals invariant to skewed interior SNP density."""
-    # Block 0: 4.0 cM (8 equal sub-bins, 40 sites);
+    # Block 0: 4.0 cM (9 centred sub-bins, 40 sites);
     # Block 1: 10.0 cM with a 6.0 cM empty desert in the middle (empty sub-intervals omitted);
-    # Block 2: 6.0 cM (12 equal sub-bins, 60 sites).
+    # Block 2: 6.0 cM (13 centred sub-bins, 60 sites).
     m0 = np.linspace(0.0, 0.04, 40)
     m1 = np.concatenate([np.linspace(0.05, 0.07, 10), np.linspace(0.13, 0.15, 10)])
     m2 = np.linspace(0.16, 0.22, 60)
@@ -210,10 +210,10 @@ def test_wide_sparse_blocks_subbin_splitting_and_endpoint_midpoints():
     assert_array_equal(sub.starts[1:], sub.stops[:-1])
     assert np.all(sub.stops > sub.starts)
     assert np.all(sub.spans_morgans <= 0.005 + 1e-12)
-    # Block 0 -> 8 sub-bins; Block 1 -> empty 6 cM desert omitted (< 20 sub-bins); Block 2 -> 12 sub-bins.
-    assert int(sub.block_sub_stops[0] - sub.block_sub_starts[0]) == 8
+    # Block 0 -> 9 sub-bins; Block 1 -> empty 6 cM desert omitted (< 20 sub-bins); Block 2 -> 13 sub-bins.
+    assert int(sub.block_sub_stops[0] - sub.block_sub_starts[0]) == 9
     assert 4 <= int(sub.block_sub_stops[1] - sub.block_sub_starts[1]) <= 10
-    assert int(sub.block_sub_stops[2] - sub.block_sub_starts[2]) == 12
+    assert int(sub.block_sub_stops[2] - sub.block_sub_starts[2]) == 13
     assert sub.sub_to_block.shape == sub.starts.shape
     for b in range(3):
         s0, s1 = int(sub.block_sub_starts[b]), int(sub.block_sub_stops[b])
@@ -273,7 +273,7 @@ def test_exact_own_span_rho_immune_to_flanking_5cm_gap():
 
 
 def test_whole_block_unmasking_prevents_duplicate_self_leakage_on_wide_blocks():
-    """On wide sparse blocks (5 cM -> 10 sub-bins/block), cavity_zipper_unmask keeps masking at
+    """On wide sparse blocks (5 cM -> 11 sub-bins/block), cavity_zipper_unmask keeps masking at
     whole-block granularity so duplicated alleles never self-leak across sub-bins, and recovers
     the single-carrier founder cleanly in both gap_refit and context_refit."""
     fx = _build_sparse_wide_component(seed=44021, block_span_morgans=0.05, duplicate_block=4)
@@ -291,9 +291,9 @@ def test_whole_block_unmasking_prevents_duplicate_self_leakage_on_wide_blocks():
         site_morgans=fx["site_morgans"],
     )
     assert unmask.subbins is not None
-    assert len(unmask.subbins.starts) == 8 * 10  # 5 cM / 0.50 cM = 10 sub-bins per block
+    assert len(unmask.subbins.starts) == 8 * 11  # Centre plus five occupied cells on each side.
     assert unmask.unmasked.shape == (4, 8)
-    assert unmask.cavity is not None and unmask.cavity.shape[1] == 80
+    assert unmask.cavity is not None and unmask.cavity.shape[1] == 88
     assert unmask.slots is not None and unmask.slots.shape == (fx["gl"].shape[0], 8)
     expected_unm = np.zeros((4, 8), dtype=np.bool_)
     expected_unm[3, 4] = True
@@ -650,7 +650,7 @@ def test_exact_chromosome_mirror_symmetry_and_ref_alt_swap_invariance():
 def test_odd_length_uniform_grid_exact_mirror_symmetry_and_empty_block_guards():
     """MAJOR-1 & MINOR-2 regression: odd-L uniform grids with even s_b (exact midpoint site at u=0.5)
     and large-offset (>= 500 cM) maps are strictly chromosome-mirror symmetric, and empty bounds raise ValueError."""
-    # Exact odd-L uniform grid: 41 sites over 0.04 M (4 cM) -> s_b = 8 (even), site 20 sits at exact u = 0.5.
+    # Exact odd-L uniform grid: 41 sites over 0.04 M (4 cM) with the middle marker at the centre of the grid.
     for offset in (0.0, 5.0):
         m = offset + np.linspace(0.0, 0.04, 41, dtype=np.float64)
         starts = np.array([0], dtype=np.int64)
@@ -663,8 +663,8 @@ def test_odd_length_uniform_grid_exact_mirror_symmetry_and_empty_block_guards():
         assert_allclose(sub_r.spans_morgans, sub_f.spans_morgans[::-1], rtol=1e-9, atol=1e-10)
         assert_allclose(sub_r.intervals_morgans, sub_f.intervals_morgans[::-1], rtol=1e-9, atol=1e-10)
         assert np.all(sub_f.spans_morgans <= 0.005 + 1e-11)
-        # Center site 20 lands in its own palindromic midpoint slot -> 9 symmetric sub-bins (5,5,5,5,1,5,5,5,5).
-        assert_array_equal(sub_f.stops - sub_f.starts, [5, 5, 5, 5, 1, 5, 5, 5, 5])
+        # The centre stays full and the two outer cells share the remainder.
+        assert_array_equal(sub_f.stops - sub_f.starts, [3, 5, 5, 5, 5, 5, 5, 5, 3])
 
     # Sweep 40 random odd/even uniform and non-uniform grids at >= 500 cM coordinate offsets.
     rng = np.random.default_rng(44051)
@@ -805,7 +805,7 @@ def test_selection_tasks_context_expansion_and_run_refit_wire_h5_subbins():
     spec = task_node.args[0]
     assert spec.site_morgans is not None
     assert not spec.h.flags.writeable
-    assert spec.cavity_bins == 6 * 10  # 6 blocks x 10 sub-bins (4.8 cM / 0.50 cM)
+    assert spec.cavity_bins == 6 * 11  # 6 blocks with five occupied cells either side of the centre.
     assert spec.cavity_bins > len(spec.starts)
     assert task_node.resources.working_set_bytes == context_refit.refit_task_bytes(
         n, len(spec.columns), spec.cavity_bins, len(spec.h), 2, zero_distances=False
@@ -832,10 +832,10 @@ def test_selection_tasks_context_expansion_and_run_refit_wire_h5_subbins():
 
 
 def test_wide_block_subbinned_whole_block_rescue_zero_self_leakage():
-    """On a wide sub-binned block (4.0 cM -> 8 sub-bins/block), _cavity_block_rescue evaluates
+    """On a wide sub-binned block (4.0 cM -> 9 sub-bins/block), _cavity_block_rescue evaluates
     strictly-outside L, R, and C with zero sub-bin self-leakage: samples carrying duplicate partner
     r1 inside wide block 3 leak huge positive delta_own onto absent r5 under a per-sub-bin cavity,
-    whereas whole-block rescue excludes all 8 sub-bins of block 3, gives zero excess on those
+    whereas whole-block rescue excludes all 9 sub-bins of block 3, gives zero excess on those
     samples and negative whole-block delta_own on absent r5, keeping (5, 3) unmasked while keeping
     real owner (1, 3) and genuine IBD wide block (2, 5)/(4, 5) intact."""
     rng = np.random.default_rng(44421)
@@ -843,7 +843,7 @@ def test_wide_block_subbinned_whole_block_rescue_zero_self_leakage():
     total = blocks * spb
     starts = np.arange(0, total, spb, dtype=np.int64)
     stops = starts + spb
-    # 4.0 cM per block -> 8 sub-bins per block at cavity_max_bin_morgans=0.005!
+    # 4.0 cM per block -> 9 sub-bins per block at cavity_max_bin_morgans=0.005!
     m = np.empty(total, dtype=np.float64)
     cur = 0.0
     for b in range(blocks):
@@ -854,7 +854,7 @@ def test_wide_block_subbinned_whole_block_rescue_zero_self_leakage():
         cur = float(m[hi - 1])
     intervals = endpoint_midpoint_intervals(m, starts, stops)
     sub = build_cavity_subbins(starts, stops, m, max_bin_morgans=0.005)
-    assert int(sub.block_sub_stops[3] - sub.block_sub_starts[3]) == 8
+    assert int(sub.block_sub_stops[3] - sub.block_sub_starts[3]) == 9
 
     # Distinct founder haplotypes across every sub-bin of every block.
     h_true = rng.integers(0, 2, size=(k, total), dtype=np.int8)
@@ -863,8 +863,8 @@ def test_wide_block_subbinned_whole_block_rescue_zero_self_leakage():
         for f in range(k):
             h_true[f, lo_tag:hi_tag] = (f >> np.arange(hi_tag - lo_tag)) & 1
 
-    # Block 3: absent duplicate (row 5 duplicates row 1 across all 8 sub-bins of block 3).
-    # Block 5: genuine multi-carrier IBD (row 4 matches row 2 across all 8 sub-bins, both carried steadily).
+    # Block 3: absent duplicate (row 5 duplicates row 1 across all 9 sub-bins of block 3).
+    # Block 5: genuine multi-carrier IBD (row 4 matches row 2 across all 9 sub-bins, both carried steadily).
     lo3, hi3 = int(starts[3]), int(stops[3])
     lo5, hi5 = int(starts[5]), int(stops[5])
     h_true[4, lo5:hi5] = h_true[2, lo5:hi5]
@@ -922,8 +922,8 @@ def test_wide_block_subbinned_whole_block_rescue_zero_self_leakage():
 
     # 1. Direct sub-bin self-leakage probe: 8 samples carrying (2, 3) outside wide block 3 and switching
     #    into (0, 1) inside wide block 3. Naive per-subbin cavity self-leaks massive positive carrier mass
-    #    and delta_own onto absent r5 across the 8 sub-bins, whereas whole-block _cavity_block_rescue
-    #    excludes all 8 sub-bins of block 3 and yields exact ~0.0 excess (zero self-leakage!).
+    #    and delta_own onto absent r5 across the sub-bins, whereas whole-block _cavity_block_rescue
+    #    excludes all 9 sub-bins of block 3 and is invariant to the entire held-out likelihood table.
     n_leak = 8
     dos_leak = np.zeros((n_leak, total), dtype=np.int64)
     for b in range(blocks):
@@ -936,13 +936,24 @@ def test_wide_block_subbinned_whole_block_rescue_zero_self_leakage():
         ef_l.copy(), ef_l, eu_l, es_l, sub_recomb, sub.intervals_morgans,
         COPYING_RATE, 0.01, sub.block_sub_starts, sub.block_sub_stops, active, cid,
     )
-    assert float(l_leak[5, 3]) < 1e-6 and float(r_leak[5, 3]) < 1e-6 and float(c_leak[5, 3]) < 1e-6
+    # Uncertain flanks can put real mass on a noncarrier. Directly test
+    # leakage by blanking every emission in the held block. Its left, right
+    # and joint cavity masses must not depend on any of those values.
+    altered = ef_l.copy()
+    altered[:, sub.block_sub_starts[3]:sub.block_sub_stops[3]] = 0.
+    left, right, joint, _, _ = _cavity_block_rescue(
+        altered, ef_l, eu_l, es_l, sub_recomb, sub.intervals_morgans,
+        COPYING_RATE, 0.01, sub.block_sub_starts, sub.block_sub_stops, active, cid,
+    )
+    for before, after in ((l_leak, left), (r_leak, right), (c_leak, joint)):
+        assert_allclose(before[:, 3], after[:, 3], rtol=1e-9, atol=1e-10)
     assert abs(float(do_leak[5, 3])) < 1.0
     cav_subbin = ef_l.copy()
     _carrier_weights(cav_subbin, sub.intervals_morgans, COPYING_RATE, 0.01, GapRefitParameters().background_count_band)
     cm_sb, do_sb, _ = _cavity_block_stats(cav_subbin, ef_l, eu_l, es_l, sub_recomb)
     s0_3, s1_3 = int(sub.block_sub_starts[3]), int(sub.block_sub_stops[3])
-    assert float(cm_sb[5, s0_3:s1_3].mean()) > 3.0 and float(do_sb[5, s0_3:s1_3].sum()) > 30.0
+    assert float(cm_sb[5, s0_3:s1_3].mean()) > 2.0 + float(c_leak[5, 3])
+    assert float(do_sb[5, s0_3:s1_3].sum()) > 30.0
 
     # 2. Full-cohort whole-block rescue: absent r5 has strongly negative whole-block delta_own and delta_mix
     #    (blocking false rescue), while real owner r1 (block 3) and genuine IBD twins r2, r4 (block 5) pass cleanly!

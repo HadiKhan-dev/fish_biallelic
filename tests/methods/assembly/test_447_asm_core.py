@@ -477,8 +477,9 @@ def test_f1_gap_refit_relapse_exhaustion_preserves_stable_rows_and_reverifies(mo
         float(COPYING_RATE), 0.01, GapRefitParameters(max_iterations=1), return_cavity=False,
     )
     assert res_a.relapse_budget_exhausted is True
-    assert len(seen_calls) == 3  # 2 budget rounds + 1 cleanup re-verification of row 2
-    assert not np.any(seen_calls[2][3]) and np.all(seen_calls[2][2, 1:7])
+    assert len(seen_calls) == 4  # Two rounds, boundary verification, then recheck surviving row 2.
+    assert_array_equal(np.flatnonzero(seen_calls[2][3]), [3, 4])
+    assert not np.any(seen_calls[3][3]) and np.all(seen_calls[3][2, 1:7])
     assert_array_equal(np.flatnonzero(res_a.unmasked[2]), [])
     assert_array_equal(np.flatnonzero(res_a.unmasked[3]), np.arange(1, 7))
 
@@ -491,6 +492,19 @@ def test_f1_gap_refit_relapse_exhaustion_preserves_stable_rows_and_reverifies(mo
     )
     assert res_rev.relapse_budget_exhausted is True
     assert_array_equal(res_rev.unmasked[:, ::-1], res_a.unmasked)
+
+    # A clean final update needs no rollback of the stable centre.
+    def settled_after_two(*args, **kwargs):
+        if np.count_nonzero(args[20][3]) <= 2:
+            return (np.zeros((k, blocks)),) * 4
+        return _relapse_row3_only(*args, **kwargs)
+
+    monkeypatch.setattr(gap_refit, "_whole_block_relapse_eval", settled_after_two)
+    settled = gap_refit.cavity_zipper_unmask(
+        h_inf, mult, gl, obs, coh, starts, stops, iv, float(COPYING_RATE), 0.01,
+        GapRefitParameters(max_iterations=1), return_cavity=False,
+    )
+    assert_array_equal(np.flatnonzero(settled.unmasked[3]), [1, 2, 5, 6])
 
     # Case B: if reverting row 3 causes row 2 to newly relapse during cleanup, row 2 also reverts to u_base.
     def _relapse_cascade_to_row2(*args, **kwargs):

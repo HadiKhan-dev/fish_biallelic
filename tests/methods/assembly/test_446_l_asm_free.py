@@ -466,12 +466,12 @@ def test_l01_relapse_round_budget_and_cap_sync(monkeypatch):
         GapRefitParameters(max_iterations=1), return_cavity=True,
     )
     assert bad_copies == []
-    # Frontier pass-0 + u_base sync: cache disabled; relapse rounds 0..2: cache enabled; final sync: read-only hit.
-    assert fill_cache_flags == [(False, False), (False, False), (True, True), (True, True), (True, True), (True, False)]
-    # Frontier + u_base rebuild 1..12 (no cache); relapse rounds rebuild [1,12], [2,11]; budget exhaustion
-    # fails closed to u_base (1..12) so final sync reuses cached [1,2,11,12] and rebuilds [3..10] (T2-26 / F-1).
-    assert rebuilt_sets[2:] == [[1, 12], [2, 11], list(range(3, 11))]
-    assert relapse_calls == 3
+    # Verify the last update before retiring the remaining coupled run.
+    # Frontier and base sync have no cache. Three rounds plus the boundary
+    # check use the cache, then the final sync only reads from it.
+    assert fill_cache_flags == [(False, False)] * 2 + [(True, True)] * 4 + [(True, False)]
+    assert rebuilt_sets[2:] == [[1, 12], [2, 11], [3, 10], list(range(4, 10))]
+    assert relapse_calls == 4
     assert res.relapse_budget_exhausted is True
     assert_array_equal(np.flatnonzero(res.unmasked[3]), np.arange(1, 13))
     assert res.cavity is not None and res.slots is not None
@@ -491,7 +491,7 @@ def test_l01_relapse_round_budget_and_cap_sync(monkeypatch):
         np.ascontiguousarray(coh[:, ::-1]), starts, stops, np.ascontiguousarray(iv[::-1]),
         float(COPYING_RATE), 0.01, GapRefitParameters(max_iterations=1), return_cavity=False,
     )
-    assert relapse_calls == 3
+    assert relapse_calls == 4
     assert res_rev.relapse_budget_exhausted is True
     assert_array_equal(res_rev.unmasked[:, ::-1], res.unmasked)
 

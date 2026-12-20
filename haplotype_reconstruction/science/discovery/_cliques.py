@@ -183,6 +183,33 @@ def _lift_cover(groups, memberships):
     return output
 
 
+@kernel(overloads="u64[2]*3", cache=True, nogil=True)
+def _lift_cover_compat(groups, memberships, compat):
+    """Diameter-respecting lift: (OR_{v in G} memberships[v]) & (AND_{v in G} compat[v]) (D04-03)."""
+    n_groups = len(groups)
+    n_words = memberships.shape[1]
+    output = np.zeros((n_groups, n_words), dtype=np.uint64)
+    all_ones = ~np.uint64(0)
+    inter = np.empty(n_words, dtype=np.uint64)
+    for group in range(n_groups):
+        for target in range(n_words):
+            inter[target] = all_ones
+        has_member = False
+        for word in range(groups.shape[1]):
+            remaining = groups[group, word]
+            while remaining:
+                vertex = word * 64 + _low_index(remaining)
+                remaining &= remaining - np.uint64(1)
+                has_member = True
+                for target in range(n_words):
+                    output[group, target] |= memberships[vertex, target]
+                    inter[target] &= compat[vertex, target]
+        if has_member:
+            for target in range(n_words):
+                output[group, target] &= inter[target]
+    return output
+
+
 def _packed_graph(vertices, adjacent):
     slots = {vertex: index for index, vertex in enumerate(vertices)}
     n = len(vertices)
@@ -310,9 +337,24 @@ def _decode_members(row):
     return tuple(members)
 
 
-def lift_groups(groups: Iterable[Sequence[int]], memberships: np.ndarray) -> list[tuple[int, ...]]:
+def lift_groups(
+    groups: Iterable[Sequence[int]],
+    memberships: np.ndarray,
+    compat: np.ndarray | None = None,
+) -> list[tuple[int, ...]]:
     """Small hierarchy/core families, outside the alternative-group budget."""
-    return sorted({_decode_members(np.bitwise_or.reduce(memberships[list(group)], axis=0)) for group in groups})
+    lifted = set()
+    for group in groups:
+        idx = list(group)
+        if not idx:
+            continue
+        bits = np.bitwise_or.reduce(memberships[idx], axis=0)
+        if compat is not None:
+            bits = bits & np.bitwise_and.reduce(compat[idx], axis=0)
+        decoded = _decode_members(bits)
+        if len(decoded) >= 2:
+            lifted.add(decoded)
+    return sorted(lifted)
 
 
 def screened_components(
@@ -324,6 +366,7 @@ def screened_components(
     records: int | None = None,
     omissions: list[dict] | None = None,
     *,
+    compat: np.ndarray | None = None,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
 ) -> tuple[list[tuple[int, ...]], bool, int, int]:
@@ -359,7 +402,11 @@ def screened_components(
         else:
             member_bits = np.ascontiguousarray(memberships[list(vertices)])
         component_rows = rows[start : start + len(local)]
-        component_rows[:] = _lift_cover(local, member_bits)
+        if compat is not None and memberships is not None:
+            compat_bits = np.ascontiguousarray(compat[list(vertices)])
+            component_rows[:] = _lift_cover_compat(local, member_bits, compat_bits)
+        else:
+            component_rows[:] = _lift_cover(local, member_bits)
         comp_table_size = 1 << (2 * len(local) - 1).bit_length()
         unique, sizes, histogram = _unique_lifted(component_rows, records, comp_table_size)
         counts = {size: int(count) for size, count in enumerate(histogram) if size >= 2 and count}

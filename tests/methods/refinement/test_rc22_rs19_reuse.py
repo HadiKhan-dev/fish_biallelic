@@ -174,7 +174,7 @@ def test_count_pass_concurrent_matches_sequential_with_component_store():
     engine_seq, geometry, larger, team = count_inputs(fixture)
     engine_conc, _, _, _ = count_inputs(fixture)
     nominal = larger[:2].copy()
-    rule = CountRuleParameters(bootstrap_resamples=40)
+    rule = CountRuleParameters()
     founder_cost = code(fixture)
     window_bytes, polish_bytes = component_store_bytes(len(engine_seq.windows.templates), len(larger))
 

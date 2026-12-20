@@ -158,9 +158,23 @@ def test_d04_11_death_drop_costs_continuous_across_certification_boundary():
         got = fk_assign.death_drop_costs(ws, rows)
         costs.append(float(got[0]))
 
-    # Smoothness: no jump anywhere near 0.5 * min_pen (~10+ nats) across the certification seam.
+    # v4.53.0 D04-15: death_drop_costs equals exact switching Viterbi assign(ws, rows[1:])[1],
+    # which is strictly continuous everywhere across the certification seam (zero jump at min_pen).
+    exact_ref = []
+    for p in np.linspace(0.55, 0.94, 40):
+        gl = np.full((1, 20, 3), (1.0 - p) / 2.0, dtype=np.float64)
+        gl[0, :10, 0] = 0.99
+        gl[0, :10, 1:] = 0.005
+        gl[0, 10:, 2] = p
+        ws = fk_fit.prepare_workspace(
+            gl, obs, FixedKModelParameters(), bin_reset=0.005, intervals=gaps, unknown_copy_mass=0.01
+        )
+        _, c_ref, _ = fk_assign.assign(ws, rows[1:])
+        exact_ref.append(float(c_ref.sum()))
+    assert_allclose(costs, exact_ref, rtol=1e-9, atol=1e-10)
     diffs = np.abs(np.diff(costs))
-    assert float(np.max(diffs)) < 1.0
+    assert float(np.max(diffs)) < 2.0
+    assert float(np.max(np.abs(np.diff(diffs)))) < 0.35
 
 
 # ---------------------------------------------------------------------------

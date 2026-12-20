@@ -268,7 +268,10 @@ def test_junctions_mixing_frame_flips_pairing_and_reverse_ties():
     assert loc_b.flagged and loc_b.interpretation == "junction"
     assert loc_a.paired_locus == loc_b.locus and loc_b.paired_locus == loc_a.locus
     assert loc_a.paired_odd_meioses == 8
+    # Three possible pairs even on a flat map with a single spatial reference pair.
     assert loc_a.pairing_tests == 3
+    assert_allclose(loc_a.junction_log_lr, max(loc_a.mixing_log_lr, loc_a.pairing_log_lr - np.log(3)),
+                    rtol=1e-9, atol=1e-10)
     assert loc_a.pairing_log_lr > 5.0
     # Locus C is all-or-none in both parents -> explained by parent frame flips, NOT flagged as junction!
     assert not loc_c.flagged

@@ -116,7 +116,7 @@ def test_t2_49_pure_drop_plan_defers_multi_member_tie_classes_and_fixes_11_path(
         code=criterion.founder_code(haps),
         samples=7,
         geometry=geom,
-        config=CountRuleParameters(bootstrap_resamples=10),
+        config=CountRuleParameters(),
         score=lambda rows: objective.panel_scores(lay, np.asarray(rows, dtype=np.int64), pen),
         linkage=lambda path: link_map.get(tuple(path), 0.0),
     )
@@ -132,7 +132,7 @@ def test_t2_49_pure_drop_plan_defers_multi_member_tie_classes_and_fixes_11_path(
             code=criterion.founder_code(haps),
             samples=7,
             geometry=geom,
-            config=CountRuleParameters(bootstrap_resamples=10),
+            config=CountRuleParameters(),
             score=lambda rows: objective.panel_scores(lay, np.asarray(rows, dtype=np.int64), pen),
             tie_settings=TieSettings(reverse=rev),
             linkage=lambda path: link_map.get(tuple(path), 0.0),
@@ -160,7 +160,7 @@ def test_t2_49_pure_drop_plan_defers_multi_member_tie_classes_and_fixes_11_path(
             code=criterion.founder_code(haps),
             samples=7,
             geometry=geom,
-            config=CountRuleParameters(bootstrap_resamples=10),
+            config=CountRuleParameters(),
             score=lambda rows: objective.panel_scores(lay, np.asarray(rows, dtype=np.int64), pen),
             tie_settings=TieSettings(reverse=rev),
             choose_panel=_prefer_keep_d1,
@@ -844,9 +844,11 @@ def test_t2_53_54_55_slots_validation_cap_family_and_replay_loop_doc():
 
 @pytest.mark.method_unit("aj01", "aj02")
 def test_447_join_code_roots_overloads_and_hygiene():
-    """JOIN_CODE_ROOTS covers 87 modules with no forbidden imports/tokens or undeclared join overloads."""
+    """JOIN_CODE_ROOTS covers 89 modules with no forbidden imports/tokens or undeclared join overloads."""
     closure = dependency_closure(JOIN_CODE_ROOTS)
-    assert len(closure) == 87
+    assert len(closure) == 89
+    assert "haplotype_reconstruction.stages.assembly.join_replay" in closure
+    assert "haplotype_reconstruction.science.assembly.count_rule.interval" in closure
     assert "haplotype_reconstruction.science.assembly.prepared" in closure  # shared site informativity
     assert "haplotype_reconstruction.core.positions" in closure  # ChromosomeGeneticMap.inverse_morgans
     for py_file in sorted(JOIN_DIR.glob("*.py")):

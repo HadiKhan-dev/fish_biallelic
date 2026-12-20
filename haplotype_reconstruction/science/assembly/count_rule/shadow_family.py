@@ -1,6 +1,6 @@
 """Nearest-shadow family policy shared by join and refinement.
 
-Callers supply their exact scorer and bootstrap stream. The total test is a
+Callers supply their exact scorer and decision key. The total test is a
 necessary acceptance condition, so a rejected total needs only its conventional
 shadow. Computational overflow never supplies biological count evidence.
 Method: docs/methods/assembly.md#aj33.

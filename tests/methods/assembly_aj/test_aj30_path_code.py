@@ -24,7 +24,7 @@ pytestmark = pytest.mark.method_unit("aj30")
 # Continuous margins are sums of a few dozen doubles and logs: 1e-9 relative is far above last-bit drift and far below
 # any margin a decision depends on (decision fixtures below sit at least 0.25 nats away from zero).
 RTOL = 1e-9
-CONFIG = CountRuleParameters(bootstrap_resamples=200)
+CONFIG = CountRuleParameters()
 
 
 def reference_score(per_sample, founders, path_code):

@@ -24,7 +24,8 @@ from ...shared.copying_model import (
     redraw_coefficients as _redraw_coeffs,
     redraw_forward_2d_inplace as _redraw_forward_inplace,
 )
-from ...shared.symmetry import ceil_snap as _ceil_snap
+from ...shared.symmetry import ceil_snap as _ceil_snap  # noqa: F401
+from ...shared.symmetry import split_center_anchored
 from ..parameters import GAP_REFIT_CAVITY_MAX_BIN_MORGANS
 from .parameters import TINY_LIKELIHOOD
 
@@ -88,7 +89,7 @@ def endpoint_midpoint_intervals(site_morgans: np.ndarray, starts: np.ndarray, st
 
 @dataclass(frozen=True)
 class CavitySubbins:
-    """Symmetric equal-Morgan cavity sub-bin layout for a component's prepared or local blocks."""
+    """Symmetric centre-anchored cavity sub-bin layout for a component's prepared or local blocks."""
 
     starts: np.ndarray
     stops: np.ndarray
@@ -107,7 +108,13 @@ def build_cavity_subbins(
     *,
     max_bin_morgans: float = GAP_REFIT_CAVITY_MAX_BIN_MORGANS,
 ) -> CavitySubbins:
-    """Build mirror-symmetric equal-Morgan cavity sub-bins capped at ``max_bin_morgans`` (default 0.005 M)."""
+    """Build mirror-symmetric center-anchored cavity sub-bins capped at ``max_bin_morgans`` (default 0.005 M; D05-21).
+
+    Blocks with ``span_b <= max_bin_morgans`` remain a single sub-bin (exact 1-bin no-op on dense WGS).
+    Wider blocks use :func:`split_center_anchored` with the central sub-bin spanning half the target
+    width on each side of the midpoint. Only occupied cells are retained. A site crossing a grid
+    boundary changes bins and both end cells can appear at the same time.
+    """
     starts_a = np.ascontiguousarray(starts, dtype=np.int64)
     stops_a = np.ascontiguousarray(stops, dtype=np.int64)
     if len(starts_a) != len(stops_a):
@@ -127,6 +134,7 @@ def build_cavity_subbins(
     sub_to_block_list: list[int] = []
     blk_sub_starts = np.empty(n_blk, dtype=np.int64)
     blk_sub_stops = np.empty(n_blk, dtype=np.int64)
+    m_scale = max(1.0, float(m[-1] - m[0]), abs(float(m[0])), abs(float(m[-1]))) if len(m) else 1.0
 
     for b in range(n_blk):
         lo, hi = int(starts_a[b]), int(stops_a[b])
@@ -134,36 +142,18 @@ def build_cavity_subbins(
         m_b = m[lo:hi]
         m0, m1 = float(m_b[0]), float(m_b[-1])
         span_b = max(0.0, m1 - m0)
-        s_b = 1 if (hi - lo == 1 or l_cav <= 0.0 or span_b <= 0.0) else max(1, _ceil_snap(span_b / l_cav))
-        if s_b == 1:
+        if hi - lo == 1 or l_cav <= 0.0 or span_b <= 0.0:
             sub_starts_list.append(lo)
             sub_stops_list.append(hi)
             sub_to_block_list.append(b)
         else:
             d_left = m_b - m0
             d_right = m1 - m_b
-            eps = _SNAP_TOL * span_b
-            half = s_b // 2
-            is_even = (s_b % 2) == 0
-            span_hi = s_b if is_even else (s_b - 1)
-            x_left = (s_b * d_left) / span_b
-            x_right = (s_b * d_right) / span_b
-            n_left, n_right = np.rint(x_left), np.rint(x_right)
-            fl_left = np.where(np.abs(x_left - n_left) <= _SNAP_TOL * np.maximum(1.0, np.abs(x_left)), n_left, np.floor(x_left)).astype(np.int64)
-            fl_right = np.where(np.abs(x_right - n_right) <= _SNAP_TOL * np.maximum(1.0, np.abs(x_right)), n_right, np.floor(x_right)).astype(np.int64)
-            idx_left = np.clip(fl_left, 0, (half - 1) if is_even else half)
-            idx_right = np.clip(span_hi - fl_right, (half + 1) if is_even else half, span_hi)
-            bin_id = np.where(d_left < d_right - eps, idx_left, np.where(d_right < d_left - eps, idx_right, half))
-            prev = 0
-            for cut in np.flatnonzero(bin_id[1:] != bin_id[:-1]) + 1:
-                c = int(cut)
-                sub_starts_list.append(lo + prev)
-                sub_stops_list.append(lo + c)
+            coord_scale = max(m_scale, span_b)
+            for sb_lo, sb_hi in split_center_anchored(lo, hi, d_left, d_right, span_b, l_cav, coord_scale):
+                sub_starts_list.append(sb_lo)
+                sub_stops_list.append(sb_hi)
                 sub_to_block_list.append(b)
-                prev = c
-            sub_starts_list.append(lo + prev)
-            sub_stops_list.append(hi)
-            sub_to_block_list.append(b)
         blk_sub_stops[b] = len(sub_starts_list)
 
     sub_starts = np.asarray(sub_starts_list, dtype=np.int64)

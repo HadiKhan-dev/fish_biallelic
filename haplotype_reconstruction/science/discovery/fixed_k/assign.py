@@ -40,6 +40,8 @@ from ...shared.viterbi12 import (
     encode_state,
     meet_pairs,
     viterbi_12_fb_inplace as _viterbi_12_fb_inplace,
+    viterbi_12_fwd_excluding as _viterbi_12_fwd_excluding,
+    viterbi_12_witness,
 )
 from ..panel import BinAssignments
 
@@ -1628,7 +1630,7 @@ def assign(
 @kernel(
     overloads=(
         "i64*3, b, i64, f64[3]:ro, f64[3]:ro, f64[2]:ro*3, f64[2]*3, i32[2]*2, i32[1]*2, i16[2], i64,"
-        " i64[1]:ro*4, i64[2], i64[1]:ro*2, f64*2, i64, f64, b[1]:ro, f64[2]"
+        " i64[1]:ro*4, i64[2], i64[1]:ro*2, f64[1]:ro, f64*2, i64, f64, b[1]:ro, f64[2]"
     ),
     cache=True,
     nogil=True,
@@ -1639,9 +1641,9 @@ def _death_drop_costs_worker(
     d_tab, w_tab, k_tab, row_slots, pair_slots,
     u_offsets, u_slots, local_id, max_u,
     bin_starts, bin_stops, bin_cstart, bin_cstop, haplotypes, first, second,
-    min_pen, unknown_entry_prev, k, tie, uninformative, tile_totals,
+    penalties, min_pen, unknown_entry_prev, k, tie, uninformative, tile_totals,
 ):
-    """Per-worker tiled evaluation of single-row deletion pre-screen NLLs across contiguous tiles."""
+    """Per-worker tiled evaluation of exact single-row deletion switching-Viterbi NLLs (D04-15)."""
     n = c0b.shape[0]
     n_bins = c0b.shape[1]
     n_pairs = len(first)
@@ -1649,14 +1651,21 @@ def _death_drop_costs_worker(
     st_uu = n_pairs + k
     add_prev = unknown_entry_prev if unknown_entry_prev >= 0.0 else 0.0
     drop_prev = -unknown_entry_prev if unknown_entry_prev < 0.0 else 0.0
-    inv_bins = 1.0 / float(n_bins)
-    add_b = add_prev * inv_bins
-    drop_b = drop_prev * inv_bins
 
     const_raw = np.empty(n_states, dtype=np.float64)
-    bin_sum = np.empty(k, dtype=np.float64)
     const_best = np.empty(k, dtype=np.float64)
     certified = np.empty(k, dtype=np.bool_)
+    used = np.empty(k, dtype=np.bool_)
+
+    b_sw = n_bins if n_bins > 1 else 1
+    s_sw = n_states if n_bins > 1 else 1
+    k_sw = k if n_bins > 1 else 1
+    em_s = np.empty((b_sw if use_tiled else 1, s_sw if use_tiled else 1), dtype=np.float64)
+    alpha = np.empty((b_sw, s_sw), dtype=np.float64)
+    best_wk = np.empty(k_sw, dtype=np.float64)
+    best_ku = np.empty(k_sw, dtype=np.float64)
+    cur_v = np.empty(s_sw, dtype=np.float64)
+    nxt_v = np.empty(s_sw, dtype=np.float64)
 
     if use_tiled:
         u_buf = np.empty((max_u, _ASSIGN_TILE), dtype=np.float64)
@@ -1823,68 +1832,37 @@ def _death_drop_costs_worker(
                 if not certified[r]:
                     need_bins = True
             if need_bins:
-                for r in range(k):
-                    bin_sum[r] = 0.0
-                for b in range(n_bins):
-                    b_kk1 = -np.inf
-                    b_ka = 0
-                    b_kb = 0
-                    for p in range(n_pairs):
-                        v = t_em_keep[b, p, u] if use_tiled else em[b, p]
-                        if v > b_kk1:
-                            b_kk1 = v
-                            b_ka = int(first[p])
-                            b_kb = int(second[p])
-                    b_no_a = -np.inf
-                    b_no_b = -np.inf
-                    for p in range(n_pairs):
-                        a = int(first[p])
-                        b_idx = int(second[p])
-                        v = t_em_keep[b, p, u] if use_tiled else em[b, p]
-                        if a != b_ka and b_idx != b_ka and v > b_no_a:
-                            b_no_a = v
-                        if b_kb != b_ka and a != b_kb and b_idx != b_kb and v > b_no_b:
-                            b_no_b = v
-                    if b_kb == b_ka:
-                        b_no_b = b_no_a
-                    b_ku1 = -np.inf
-                    b_ku2 = -np.inf
-                    b_ku_i = 0
-                    for r in range(k):
-                        v = t_em_keep[b, n_pairs + r, u] if use_tiled else em[b, n_pairs + r]
-                        if v > b_ku1:
-                            b_ku2 = b_ku1
-                            b_ku1 = v
-                            b_ku_i = r
-                        elif v > b_ku2:
-                            b_ku2 = v
-                    b_uu = (t_em_keep[b, st_uu, u] if use_tiled else em[b, st_uu]) - 2.0 * add_b
-                    for r in range(k):
-                        best = (b_no_a if r == b_ka else (b_no_b if r == b_kb else b_kk1)) - 2.0 * drop_b
-                        cand_ku = (b_ku2 if r == b_ku_i else b_ku1) - (add_b + drop_b)
-                        if cand_ku > best:
-                            best = cand_ku
-                        if b_uu > best:
-                            best = b_uu
-                        bin_sum[r] += best
-            for r in range(k):
-                best = const_best[r]
-                if certified[r]:
-                    tile_totals[tile, r] -= best
+                if use_tiled:
+                    for b in range(n_bins):
+                        for st in range(n_states):
+                            em_s[b, st] = t_em_keep[b, st, u]
+                    em_cur = em_s
                 else:
-                    # Continuous across the certification boundary (D04-11): whenever certified[r] holds,
-                    # bin_sum[r] <= m_all < best + min_pen - tie so (bin_sum[r] - min_pen) - best < 0.
-                    excess = (bin_sum[r] - min_pen) - best
-                    if excess > 0.0 and math.isfinite(best) and math.isfinite(min_pen):
-                        tile_totals[tile, r] -= best + 0.5 * excess
+                    em_cur = em
+                v_all = viterbi_12_witness(
+                    em_cur, first, second, penalties, unknown_entry_prev, k,
+                    alpha, best_wk, best_ku, used,
+                )
+                for r in range(k):
+                    if certified[r]:
+                        tile_totals[tile, r] -= const_best[r]
+                    elif not used[r]:
+                        tile_totals[tile, r] -= v_all
                     else:
-                        tile_totals[tile, r] -= best
+                        v_r = _viterbi_12_fwd_excluding(
+                            em_cur, first, second, penalties, unknown_entry_prev, k, r,
+                            cur_v, nxt_v, best_wk, best_ku,
+                        )
+                        tile_totals[tile, r] -= v_r
+            else:
+                for r in range(k):
+                    tile_totals[tile, r] -= const_best[r]
 
 
 @kernel(
     overloads=(
         "i64, f64[3]:ro, f64[3]:ro, f64[2]:ro*3, f64[2]*3, i32[2], i32[2],"
-        " i64[1]:ro*4, i64[2], i64[1]:ro, i64[1]:ro, f64*2, i64, f64, b[1]:ro, i64"
+        " i64[1]:ro*4, i64[2], i64[1]:ro, i64[1]:ro, f64[1]:ro, f64*2, i64, f64, b[1]:ro, i64"
     ),
     parallel=True,
     cache=True,
@@ -1894,14 +1872,15 @@ def _death_drop_costs_kernel(
     em_mode, log_probs, unknown_cost_by_sample, c0b, kw_cb, ww_b,
     d_tab, w_tab, k_tab, row_slots, pair_slots,
     bin_starts, bin_stops, bin_cstart, bin_cstop, haplotypes, first, second,
-    min_pen, unknown_entry_prev, k, tie, uninformative, workers,
+    penalties, min_pen, unknown_entry_prev, k, tie, uninformative, workers,
 ):
-    """O(N B_hmm K^2) simultaneous pre-screen NLLs for all K single-row deletions.
+    """All single-row deletions, with exact switching and the K-1 charges.
 
-    Exact (K-1)-row constant-path NLL for non-switching certified samples, and the symmetric
-    midpoint of the constant-path and per-bin zero-switch-penalty (K-1)-row bounds for switching
-    samples. Parallelized across 32-sample tiles with deterministic tile-order reduction so outputs
-    are invariant to thread count, row permutation, 0/1 swap, and chromosome mirror.
+    A constant-path certificate or the surviving unrestricted path proves
+    most costs without another search. Only distinct rows used by a single
+    maximizing path can require another forward pass, at most min(K,2B)
+    per sample for B bins. Worst-case time O(N B K² (1 + min(K,2B)))
+    after emission construction. Scratch O(B K²) per fixed-width tile.
     """
     totals = np.zeros(k, dtype=np.float64)
     n = c0b.shape[0]
@@ -1944,7 +1923,7 @@ def _death_drop_costs_kernel(
                 d_tab, w_tab, k_tab, row_slots, pair_slots,
                 u_offsets, u_slots, local_id, np.int64(max_u),
                 bin_starts, bin_stops, bin_cstart, bin_cstop, haplotypes, first, second,
-                min_pen, unknown_entry_prev, k, tie, uninformative, tile_totals,
+                penalties, min_pen, unknown_entry_prev, k, tie, uninformative, tile_totals,
             )
     else:
         _death_drop_costs_worker(
@@ -1953,7 +1932,7 @@ def _death_drop_costs_kernel(
             d_tab, w_tab, k_tab, row_slots, pair_slots,
             u_offsets, u_slots, local_id, np.int64(max_u),
             bin_starts, bin_stops, bin_cstart, bin_cstop, haplotypes, first, second,
-            min_pen, unknown_entry_prev, k, tie, uninformative, tile_totals,
+            penalties, min_pen, unknown_entry_prev, k, tie, uninformative, tile_totals,
         )
     for tile in range(n_tiles):
         for r in range(k):
@@ -1962,7 +1941,7 @@ def _death_drop_costs_kernel(
 
 
 def death_drop_costs(workspace: FixedKWorkspace, haplotypes: np.ndarray) -> np.ndarray:
-    """Simultaneous O(N B_hmm K^2) pre-screen NLLs for deleting each row ``r in 0..K-1``."""
+    """Switching costs on informative samples for all single-founder deletions (D04-15)."""
     h = np.ascontiguousarray(haplotypes, dtype=np.int64)
     if not h.flags.writeable:
         h = h.copy()
@@ -1985,6 +1964,9 @@ def death_drop_costs(workspace: FixedKWorkspace, haplotypes: np.ndarray) -> np.n
     w_tab = _EMPTY_TABLE if workspace.all_unit else tables.w_table
     k_tab = _EMPTY_TABLE if workspace.all_unit else tables.kw_diff_table
     penalties = workspace.edge_penalties(k - 1)
+    if penalties.flags.writeable:
+        penalties = np.ascontiguousarray(penalties, dtype=np.float64)
+        penalties.setflags(write=False)
     min_pen = float(np.min(penalties)) if len(penalties) > 0 else float("inf")
     workers = max(1, int(workspace.threads))
     return _death_drop_costs_kernel(
@@ -2006,6 +1988,7 @@ def death_drop_costs(workspace: FixedKWorkspace, haplotypes: np.ndarray) -> np.n
         h,
         first,
         second,
+        penalties,
         min_pen,
         float(workspace.unknown_entry(k - 1)),
         k,

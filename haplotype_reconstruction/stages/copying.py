@@ -69,7 +69,7 @@ _OWNERS = {
     "complete/recombination": "recombination",
     "outputs/export": "export",
 }
-_CACHES = frozenset({"assembly/joins", "assembly/read_setup", "painting/read_detection"})
+_CACHES = frozenset({"assembly/joins", "assembly/join_probes", "assembly/read_setup", "painting/read_detection"})
 _NAMESPACE = "analysis/"
 _LEVEL = {stage: level for level, (_, stages) in enumerate(COPY_STAGES) for stage in stages}
 # The record whose presence shows a stage finished: (container, key), with {contig} filled in.

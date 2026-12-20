@@ -31,7 +31,7 @@ from haplotype_reconstruction.science.assembly.hierarchy.costs import (
 )
 from haplotype_reconstruction.science.assembly.hierarchy.level import LevelOutput, LevelPlan, compose_level, plan_level
 from haplotype_reconstruction.stages.framework import (
-    Expansion, ResourceRequest, ResultRef, Task, TaskKey, claim_with_progress, gather_expansion,
+    Expansion, ResourceRequest, ResultRef, Task, TaskKey, claim_with_progress, gather_expansion, unit_progress,
 )
 
 from .completion import attached_scoring
@@ -39,12 +39,13 @@ from .join_records import (
     JOINS,
     identity_value,
     join_code,
-    join_derivation,
+    join_identities,
     load_join,
     objective_sites_mask,
     prepared_field_digests,
     save_join,
 )
+from .join_replay import find_replay, probe_payload, publish_probe
 from .join_team import JoinTeam
 from .records import RecordCapability
 
@@ -67,24 +68,72 @@ def execute_join(
     cores: int = 1,
     cohort: np.ndarray | None = None,
     plain: np.ndarray | SharedArrayRef | None = None,
+    graded_identity: str | None = None,
 ) -> JoinRecord:
     """Execute one whole batch and atomically publish it before returning. ``plain``: the contig's uncorrected
     centred view for the linker when ``scoring`` carries the read-sharing correction (AssemblyEvidence.neutral).
 
     A recorded batch snapshots its search (store.progress) at its sweep boundaries, so that a stopped run resumes
-    inside it; the snapshot is removed once the join is published."""
+    inside it; the snapshot is removed once the join is published. ``graded_identity``: the batch's
+    probability-free identity (join_records.join_identities). Under the join's claim the batch first looks for a
+    recorded join it repeats exactly (join_replay.find_replay: every input but the stored ALT probabilities is
+    equal and every nearest-row answer is unchanged) and publishes that record under its own identity. Otherwise
+    it runs the join, recording its nearest-row answers, and once its record is published adds its probe, from
+    which a later batch that differs only in those probabilities is replayed. A join resumed from a snapshot
+    publishes no probe: its record of the answers before the snapshot is gone. The probe is a cache beside a
+    record that is already durable, so a failure to publish it is noted and never fails the join."""
     if records is not None:
         def _load() -> JoinRecord:
             stored = load_join(records.file, identity, index=task.index)
             assert stored is not None
             return stored
 
-        return claim_with_progress(
-            records.file, JOINS + identity, identity,
-            load=_load,
-            compute=lambda progress: _execute(task, scoring, cores, progress, cohort, plain),
-            save=lambda result: save_join(records.file, identity, result),
+        logs: list | None = [] if graded_identity is not None and task.settings.census is None else None
+        probed = [False]
+        replayed = [False]
+
+        def _compute(progress) -> JoinRecord:
+            began = perf_counter()
+            stored = find_replay(records.file, task, graded_identity)
+            if stored is not None:
+                replayed[0] = True
+                return replace(stored, seconds=perf_counter() - began)
+            result = _execute(task, scoring, cores, progress, cohort, plain, logs)
+            probed[0] = not progress.restored
+            return result
+
+        def _save(result: JoinRecord) -> None:
+            save_join(records.file, identity, result)
+            if replayed[0]:
+                # The replay read none of the unit's saved progress, which the claim's own handle therefore leaves
+                # in place: remove what an interrupted earlier attempt of this join saved, now that it is published.
+                stale = unit_progress(records.file, JOINS + identity, identity)
+                stale.resuming()
+                stale.clear()
+
+        result = claim_with_progress(
+            records.file, JOINS + identity, identity, load=_load, compute=_compute, save=_save,
         )
+        if replayed[0]:
+            from haplotype_reconstruction.engine.records import record_diagnostic
+
+            record_diagnostic(
+                f"[replay] {JOINS}{identity}: batch {task.index} repeats a recorded join (unchanged grades and "
+                "nearest-row answers)"
+            )
+        elif probed[0] and logs is not None and graded_identity is not None:
+            try:
+                probe = probe_payload(task, result, identity, logs)
+                if probe is not None:
+                    publish_probe(records.file, graded_identity, probe)
+            except Exception as error:  # noqa: BLE001 - the join is published; its probe is only a cache
+                from haplotype_reconstruction.engine.records import record_diagnostic
+
+                record_diagnostic(
+                    f"[replay] {JOINS}{identity}: no probe published for batch {task.index} "
+                    f"({type(error).__name__}: {error})"
+                )
+        return result
     return _execute(task, scoring, cores, None, cohort, plain)
 
 
@@ -95,13 +144,15 @@ def _execute(
     progress,
     cohort: np.ndarray | None = None,
     plain: np.ndarray | SharedArrayRef | None = None,
+    nearest_logs: list | None = None,
 ) -> JoinRecord:
     began = perf_counter()
     with attached_scoring(scoring) as data, _attached_view(plain) as plain_data, thread_team(default=cores):
         # The task's live allowance: the join search re-reads it at its boundaries, so a long batch grows into CPUs
         # its finished peers left (a fixed budget kept a tail batch on the cores it started with).
         result = run_batch(
-            task, data, JoinTeam(batch_threads(task)), progress=progress, cohort=cohort, plain=plain_data
+            task, data, JoinTeam(batch_threads(task)), progress=progress, cohort=cohort, plain=plain_data,
+            nearest_logs=nearest_logs,
         )
     return replace(result, seconds=perf_counter() - began)
 
@@ -177,8 +228,8 @@ def expand_level(
         if len(by_block) == len(prepared):
             prepared_digests = by_block
     with thread_team(default=cores):
-        identities = {
-            t.index: join_derivation(
+        derived = {
+            t.index: join_identities(
                 t,
                 evidence.scoring,
                 evidence_identity=evidence.identity,
@@ -188,9 +239,13 @@ def expand_level(
                 settings_identity=settings_id if t.settings is settings else None,
                 objective_digest=objective_digest,
                 prepared_digests=prepared_digests,
-            ).identity
+            )
             for t in planned.tasks
         }
+    identities = {index: derivation.identity for index, (derivation, _) in derived.items()}
+    # Each batch's probability-free identity: the key of its probes (join_replay). A missing batch looks for its
+    # replay in its own task (execute_join), under the join's claim and memory request.
+    graded = {index: graded_identity for index, (_, graded_identity) in derived.items()}
     plan = [(a, b, identities.get(index)) for index, (a, b) in enumerate(planned.partition.ranges)]
     if records is not None and not records.has("plan"):
         records.save("plan", dict(schema=1, batches=plan))
@@ -215,7 +270,7 @@ def expand_level(
     if evidence.corrected and evidence.neutral is not None:
         plain_arg = owned_shared_ref(evidence.neutral) or evidence.neutral
     # Join search, linker EM and count rule never read cohort; omit it from batch IPC.
-    batch_kwargs = dict(plain=plain_arg) if plain_arg is not None else {}
+    batch_kwargs: dict = dict(plain=plain_arg) if plain_arg is not None else {}
     pending = []
     for item, work, team in zip(missing, works, teams, strict=True):
         key = replace(parent, unit=f"{parent.unit}.batch{item.index}")
@@ -228,7 +283,7 @@ def expand_level(
                 key,
                 execute_join,
                 args=(item.stripped_for_transport(), scoring_arg, records, identities[item.index]),
-                kwargs=batch_kwargs,
+                kwargs=dict(batch_kwargs, graded_identity=graded[item.index]) if records is not None else batch_kwargs,
                 resources=ResourceRequest(
                     team,
                     max(team, max_cores),

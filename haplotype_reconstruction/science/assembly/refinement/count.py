@@ -55,7 +55,7 @@ zero-gain cleanup before the ordinary count decision.
 Ties (fits are in canonical founder order, so founder indices are content ranks): the refit
 is the content-smallest member (deleted founder's path, or sorted tuple of deleted paths for
 batch probes) of the best tie class of endpoint F, using tie_rules.quantum("refine_F", F).
-Evaluate the other members with the same symmetric null and bootstrap stream, retaining their
+Evaluate the other members with the same symmetric null and shared weights, retaining their
 endpoint and shadow families. The best-F keep compares F with max(TOL, quantum); nothing is restored from it.
 Refinement never increases K: fixed-K fits preserve K and count rounds only delete rows.
 Each count round scores O(K) unrefitted deletions and fits O(1) screened candidates
@@ -67,7 +67,7 @@ capping per-unit canonical fixing probes to O(1), giving an O(N L K^3 log K) who
 additional factors). See docs/developer/costs.md for observed round counts.
 An optimistic block-option bound (option_scores) may skip a round
 only when it proves the decision and its non-ambiguity for every candidate (a deletion round's
-bootstrap band through count_criterion.deletion_bound_excludes' replicate-wise bound). The count rule
+bootstrap band through count_criterion.deletion_bound_excludes' joint lower-tail bound). The count rule
 reads the informative samples only (workspace.count_samples, the count tests' S): every
 other sample's F_s is exactly 0 for every panel. The decisions choose K; the panel kept at that
 K is the end of the adopted deletions. The best-F converged fit computed at K during the pass is
@@ -77,15 +77,10 @@ panel is restored.
 The chosen K is the working set of the next join; deletion stops at K = 2.
 
 Incoming roots (count_pass): a whole-span family of the join gives alternative starting panels of equal join
-likelihood. The nominal root runs the complete pass. A root of the nominal count is not asked the count
-questions again: it is converged from its own start and then follows the deletions the nominal pass
-adopted (the corresponding founder at each round, _corresponding_founder), re-converging after each, so it
-ends at its own panel of the nominal pass's final count (_replayed_root). Its terminal enters the
-ordinary terminal comparison, so a tie between roots that survives the pass is still released as a
-family. A root whose panels meet the nominal root's is the nominal history from there on. A root of
-another count, a root without an unambiguous founder correspondence, and a root one of whose fits ends in
-tied endpoints (those are alternatives only a complete pass continues) run their own complete pass, as
-does every root when the nominal pass's returned panel is not the end of its adopted deletions.
+likelihood. Each distinct converged start runs its own complete count history. The only
+merge is at an identical, unambiguous converged start. Matching rows between different panels
+does not establish that a deletion remains supported (D07-18). Fit-ledger reuse applies to
+identical requests across histories, including the already computed start fit.
 """
 
 from __future__ import annotations
@@ -101,7 +96,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial, wraps
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import numpy as np
 from numba import prange
@@ -111,6 +106,11 @@ from haplotype_reconstruction.contracts.assembly import CountDecisionRecord, Cou
 from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.core.kernels import kernel, ro_view
+from ..count_rule.interval import (
+    analytic_dirichlet_quantile,
+    omission_ceiling,
+    chernoff_polytope_lower_bound,
+)
 
 from ..prepared import ASSEMBLY_CODES
 from ..pairs import founder_maxima
@@ -894,170 +894,6 @@ def _dual_boundary_savings(row_off, f1, f_hom, b1, b_hom, c_cross, target, n_ite
     return savings, best_tau
 
 
-@kernel(overloads=(), cache=True, parallel=True, nogil=True)
-def _pair_replicates_upper_reference(weights, m_a, m_b, f1_a, fh_a, b1_b, bh_b, cs, tau, target):
-    """_pair_replicates_upper() with one scalar sum per (replicate, edge) over the samples, read from a
-    sample-major excess table with a stride of one table row per term: the reference of the chunked kernel."""
-    replicates, samples = weights.shape
-    ra = f1_a.shape[0]
-    rb = b1_b.shape[0]
-    n_edges = ra * rb
-    k_top = target if target < n_edges else n_edges
-    base_s = np.empty(samples, np.float64)
-    excess = np.empty((samples, n_edges), np.float64)
-    for s in range(samples):
-        c_val = cs[s]
-        c2 = 2.0 * c_val
-        t_s = tau[s]
-        t2 = 2.0 * t_s
-        base_s[s] = m_a[s] + m_b[s] - c2 + t2
-        e_idx = 0
-        for u in range(ra):
-            do = f1_a[u, s]
-            dho = fh_a[u, s]
-            for v in range(rb):
-                wv = 0.5 * (do + b1_b[v, s]) + c_val
-                if wv < 0.0:
-                    wv = 0.0
-                hv = dho + bh_b[v, s] + c2
-                if hv < 0.0:
-                    hv = 0.0
-                ex1 = wv - t_s
-                ex2 = hv - t2
-                ex = ex1 if ex1 > ex2 else ex2
-                excess[s, e_idx] = ex if ex > 0.0 else 0.0
-                e_idx += 1
-    out = np.empty(replicates, np.float64)
-    for r in prange(replicates):
-        b_tot = 0.0
-        for s in range(samples):
-            w_rs = weights[r, s]
-            if w_rs != 0.0:
-                b_tot += w_rs * base_s[s]
-        top_val = np.empty(k_top, np.float64)
-        for k_i in range(k_top):
-            top_val[k_i] = -1.0
-        for e_idx in range(n_edges):
-            ev = 0.0
-            for s in range(samples):
-                w_rs = weights[r, s]
-                if w_rs != 0.0:
-                    ev += w_rs * excess[s, e_idx]
-            if k_top > 0 and ev > top_val[k_top - 1]:
-                pos = k_top - 1
-                while pos > 0 and ev > top_val[pos - 1]:
-                    top_val[pos] = top_val[pos - 1]
-                    pos -= 1
-                top_val[pos] = ev
-        for k_i in range(k_top):
-            if top_val[k_i] > 0.0:
-                b_tot += top_val[k_i]
-        out[r] = b_tot
-    return out
-
-
-# The replicate sums of one adjacent block pair read an excess table of S x E doubles (E = R_b R_{b+1} edges: 900 at
-# 30 rows a block, 3,600 at 60) once per bootstrap replicate. The table is laid out in chunks of whole edges of
-# PAIR_EDGE_BYTES each (S x chunk doubles, a block that stays in a core's second-level cache), and a thread takes
-# PAIR_REPLICATE_GROUP replicates through one chunk before the next, so a chunk is brought in once per group, not
-# once per replicate. Both set time only: every edge's sum adds the same products in the same sample order
-# whatever the chunking. The padding of the last chunk adds less than PAIR_EDGE_BYTES to the table.
-PAIR_EDGE_BYTES = 256 << 10
-PAIR_REPLICATE_GROUP = 32
-
-
-@kernel(overloads=(), cache=True, parallel=True, nogil=True)
-def _pair_replicates_upper(weights, m_a, m_b, f1_a, fh_a, b1_b, bh_b, cs, tau, target):
-    """Exact replicate-wise upper bound on [b, b+2) for all bootstrap weight rows `weights[r, s] >= 0`.
-
-    excess[chunk, s, i] holds edge chunk * width + i of sample s. For one replicate and one chunk the samples are
-    the outer loop (zero weights skipped) and the chunk's edges the inner one, each edge with its own accumulator:
-    both arrays are read with unit stride and the inner loop is a vector update. An edge's sum is still
-    w[r, s] * excess[s, e] added in sample order, the value of _pair_replicates_upper_reference(), and edges enter
-    the top-`target` list in edge order as there."""
-    replicates, samples = weights.shape
-    ra = f1_a.shape[0]
-    rb = b1_b.shape[0]
-    n_edges = ra * rb
-    k_top = target if target < n_edges else n_edges
-    chunk = PAIR_EDGE_BYTES // (8 * max(1, samples))
-    if chunk > n_edges:
-        chunk = n_edges
-    if chunk < 1:
-        chunk = 1
-    n_chunks = (n_edges + chunk - 1) // chunk
-    base_s = np.empty(samples, np.float64)
-    excess = np.empty((max(1, n_chunks), samples, chunk), np.float64)
-    for s in range(samples):
-        c_val = cs[s]
-        c2 = 2.0 * c_val
-        t_s = tau[s]
-        t2 = 2.0 * t_s
-        base_s[s] = m_a[s] + m_b[s] - c2 + t2
-        c_i = 0
-        off = 0
-        for u in range(ra):
-            do = f1_a[u, s]
-            dho = fh_a[u, s]
-            for v in range(rb):
-                wv = 0.5 * (do + b1_b[v, s]) + c_val
-                if wv < 0.0:
-                    wv = 0.0
-                hv = dho + bh_b[v, s] + c2
-                if hv < 0.0:
-                    hv = 0.0
-                ex1 = wv - t_s
-                ex2 = hv - t2
-                ex = ex1 if ex1 > ex2 else ex2
-                excess[c_i, s, off] = ex if ex > 0.0 else 0.0
-                off += 1
-                if off == chunk:
-                    off = 0
-                    c_i += 1
-    out = np.empty(replicates, np.float64)
-    groups = (replicates + PAIR_REPLICATE_GROUP - 1) // PAIR_REPLICATE_GROUP
-    for g in prange(groups):
-        r0 = g * PAIR_REPLICATE_GROUP
-        r1 = min(replicates, r0 + PAIR_REPLICATE_GROUP)
-        acc = np.empty(chunk, np.float64)
-        top = np.empty((r1 - r0, max(1, k_top)), np.float64)
-        for ri in range(r1 - r0):
-            for k_i in range(k_top):
-                top[ri, k_i] = -1.0
-        for ch in range(n_chunks):
-            width = min(chunk, n_edges - ch * chunk)
-            block = excess[ch]
-            for r in range(r0, r1):
-                for i in range(width):
-                    acc[i] = 0.0
-                for s in range(samples):
-                    w_rs = weights[r, s]
-                    if w_rs != 0.0:
-                        for i in range(width):
-                            acc[i] += w_rs * block[s, i]
-                if k_top > 0:
-                    top_val = top[r - r0]
-                    for i in range(width):
-                        ev = acc[i]
-                        if ev > top_val[k_top - 1]:
-                            pos = k_top - 1
-                            while pos > 0 and ev > top_val[pos - 1]:
-                                top_val[pos] = top_val[pos - 1]
-                                pos -= 1
-                            top_val[pos] = ev
-        for r in range(r0, r1):
-            b_tot = 0.0
-            for s in range(samples):
-                w_rs = weights[r, s]
-                if w_rs != 0.0:
-                    b_tot += w_rs * base_s[s]
-            for k_i in range(k_top):
-                if top[r - r0, k_i] > 0.0:
-                    b_tot += top[r - r0, k_i]
-            out[r] = b_tot
-    return out
-
-
 def _coupled_deletion_bound_excludes(
     ws,
     X,
@@ -1077,7 +913,7 @@ def _coupled_deletion_bound_excludes(
 
     Unlike a single-block omission, the K-1 edge bound does not apply to a K-path shadow.
     Without shadow_scores the result describes only the K-1 panel (the dual in isolation).
-    With it, take the minimum with each shadow's exact sequence margin on the same draws.
+    With it, take the minimum with each shadow's exact sequence margin on the same weights.
     """
     blocks = ws.blocks
     target = len(X) - 1
@@ -1176,102 +1012,47 @@ def _coupled_deletion_bound_excludes(
             chosen_singles.append(cur - 1)
             cur -= 1
 
-    # Match count_criterion.deletion_bound_excludes' canonical sample ordering and unresolved-tie guard.
-    if not np.all(np.isfinite(score_v)):
+    # Analytic Dirichlet Bayesian bootstrap + Chernoff polytope bound over the chosen disjoint
+    # singleton/pair decomposition (zero RNG, zero lexsort, zero sample_keys or seed_key ties; D06-25, D06-41).
+    del seed_key
+    if not (np.all(np.isfinite(score_v)) and np.all(np.isfinite(norm_v)) and math.isfinite(optimistic)):
         return False, None, optimistic
-    if not count_criterion._has_ties(score_v):
-        order = np.argsort(score_v, kind="stable")
-    else:
-        keys = count_criterion._resolve_sample_keys(view.sample_keys, samples)
-        if keys is None:
-            return False, None, optimistic
-        order = np.lexsort((keys, score_v))
-        score_ord = score_v[order]
-        keys_ord = keys[order]
-        for idx_s in range(samples - 1):
-            if score_ord[idx_s] == score_ord[idx_s + 1] and keys_ord[idx_s] == keys_ord[idx_s + 1]:
-                return False, None, optimistic
-
-    score_o = np.ascontiguousarray(score_v[order])
-    norm_o = np.ascontiguousarray(norm_v[order])
-    index = count_criterion._resampled_individuals(
-        count_criterion.bootstrap_seed(seed_key), int(rule.bootstrap_resamples), samples
+    u_max = np.zeros(samples, np.float64)
+    u_min = np.zeros(samples, np.float64)
+    for b in chosen_singles:
+        if b in pigeon_v:
+            arr_b = pigeon_v[b]
+        else:
+            o0_b, o1_b = int(option_offsets[b]), int(option_offsets[b + 1])
+            arr_b = sigma_old[o0_b:o1_b] if idx is None else sigma_old[o0_b:o1_b][:, idx]
+        u_max += np.max(arr_b, axis=0)
+        u_min += np.min(arr_b, axis=0)
+    for b in chosen_pairs:
+        # For every Y in P_{target} and every sample s, score_s(Y; [b, b+2)) <= U''_s(Y) where
+        # U''_s(Y) = min(m_b[s] + m_{b+1}[s], base_s[s] + sum_{e in E_b(Y)} excess[s, e]), with
+        # sum_s U''_s(Y) <= pair_pt[b] and min(m_b+m_{b+1}, base_s) <= U''_s(Y) <= m_b + m_{b+1}.
+        unconstrained = m_blk[b] + m_blk[b + 1]
+        base_pair = unconstrained - 2.0 * c_cross[b] + 2.0 * best_tau[b]
+        u_max += unconstrained
+        u_min += np.minimum(unconstrained, base_pair)
+    low = score_v - norm_v - u_max
+    high = score_v - norm_v - u_min
+    offset = samples * terms.start + terms.threshold
+    # The winning K-1 fit and its sequence shadow can be supported by different
+    # samples. Allocate half the lower-tail probability to each whenever both are required.
+    level = float(rule.bootstrap_level)
+    if shadow_scores is not None:
+        level = 0.5 * (1.0 + level)
+    band_bound = chernoff_polytope_lower_bound(
+        low,
+        high,
+        whole,
+        offset=offset,
+        level=level,
+        tolerance=float(tolerance),
     )
-    replicates = len(index)
-    rep_off = np.repeat(np.arange(replicates) * samples, index.shape[1])
-    weights = np.bincount(rep_off + index.ravel(), minlength=replicates * samples).reshape(replicates, samples)
-    weights = np.ascontiguousarray(weights, np.float64)
-
-    order_is_ident = bool(np.array_equal(order, np.arange(samples, dtype=np.int64)))
-    u_rep = np.zeros(replicates, np.float64)
-    if chosen_singles:
-        # Gather chosen singleton blocks in bounded chunks (~_CHUNK_ENTRIES floats) instead of copying all of sing_sig.
-        eff_sigma = None if (idx is None and order_is_ident) else (order if idx is None else idx[order])
-        eff_pigeon = None if order_is_ident else order
-        chunk_width = max(1, samples, replicates)
-        max_opts = max(1, count_criterion._CHUNK_ENTRIES // chunk_width)
-        ci0 = 0
-        n_sing = len(chosen_singles)
-        while ci0 < n_sing:
-            parts: list[NDArray[np.float64]] = []
-            starts_list: list[int] = []
-            pos = 0
-            ci1 = ci0
-            while ci1 < n_sing:
-                b = chosen_singles[ci1]
-                if b in pigeon_v:
-                    n_rows_b = len(pigeon_v[b])
-                    if ci1 > ci0 and pos + n_rows_b > max_opts:
-                        break
-                    arr_b = pigeon_v[b]
-                    parts.append(arr_b if eff_pigeon is None else arr_b[:, eff_pigeon])
-                else:
-                    o0_b, o1_b = int(option_offsets[b]), int(option_offsets[b + 1])
-                    n_rows_b = o1_b - o0_b
-                    if ci1 > ci0 and pos + n_rows_b > max_opts:
-                        break
-                    arr_b = sigma_old[o0_b:o1_b]
-                    parts.append(arr_b if eff_sigma is None else arr_b[:, eff_sigma])
-                starts_list.append(pos)
-                pos += n_rows_b
-                ci1 += 1
-            sing_chunk = parts[0] if len(parts) == 1 else np.vstack(parts)
-            u_rep += count_criterion._summed_optimum(sing_chunk, np.asarray(starts_list, np.int64), weights)
-            ci0 = ci1
-    if chosen_pairs:
-        with budget.scope(sample_threads(replicates, budget)):
-            for b in chosen_pairs:
-                ra0, ra1 = int(row_off[b]), int(row_off[b + 1])
-                rb0, rb1 = ra1, int(row_off[b + 2])
-                if order_is_ident:
-                    u_rep += _pair_replicates_upper(
-                        weights,
-                        m_blk[b],
-                        m_blk[b + 1],
-                        f1[ra0:ra1],
-                        fh[ra0:ra1],
-                        b1[rb0:rb1],
-                        bh[rb0:rb1],
-                        c_cross[b],
-                        best_tau[b],
-                        target,
-                    )
-                else:
-                    u_rep += _pair_replicates_upper(
-                        weights,
-                        np.ascontiguousarray(m_blk[b, order]),
-                        np.ascontiguousarray(m_blk[b + 1, order]),
-                        np.ascontiguousarray(f1[ra0:ra1, order]),
-                        np.ascontiguousarray(fh[ra0:ra1, order]),
-                        np.ascontiguousarray(b1[rb0:rb1, order]),
-                        np.ascontiguousarray(bh[rb0:rb1, order]),
-                        np.ascontiguousarray(c_cross[b, order]),
-                        np.ascontiguousarray(best_tau[b, order]),
-                        target,
-                    )
-    replicate_bounds = weights @ score_o - u_rep - weights @ norm_o - samples * terms.start - terms.threshold
-    tail = (1.0 - float(rule.bootstrap_level)) / 2.0
-    band_bound = float(np.quantile(replicate_bounds, tail))
+    if band_bound is None:
+        return False, None, optimistic
     if band_bound > tolerance and shadow_scores is not None:
         # Release edge scratch before scoring the death class. Lacking a unique sequence
         # reference, leave the entire family (including budget reporting) to the count round.
@@ -1279,12 +1060,16 @@ def _coupled_deletion_bound_excludes(
         shadows = shadow_scores()
         if not shadows:
             return False, None, optimistic
+        tail = 0.5 * (1.0 - level)
         for shadow in shadows:
-            q = score_o - view(shadow)[order]
-            if not q.sum() - terms.threshold > tolerance:
+            q = score_v - np.asarray(view(shadow), np.float64)
+            if not (np.all(np.isfinite(q)) and float(q.sum()) - terms.threshold > tolerance):
                 return False, None, optimistic
-            np.minimum(replicate_bounds, weights @ q - terms.threshold, out=replicate_bounds)
-        band_bound = float(np.quantile(replicate_bounds, tail))
+            lo_q = min(analytic_dirichlet_quantile(q, tail, offset=terms.threshold),
+                       omission_ceiling(q, terms.threshold, rule.bootstrap_level))
+            band_bound = min(band_bound, float(lo_q))
+            if not band_bound > tolerance:
+                return False, band_bound, optimistic
     return bool(band_bound > tolerance), band_bound, optimistic
 
 
@@ -1593,25 +1378,8 @@ class _CountSamples:
     before every count-rule call (vectors pass through unchanged when every sample is informative),
     and the rule's sample indices are mapped back to evidence rows for the records."""
 
-    def __init__(self, rows, evidence=None):
+    def __init__(self, rows):
         self.rows = rows
-        self._evidence = evidence
-        self._sample_keys = None
-
-    def sample_keys(self):
-        """Lazy per-sample evidence digests (S32) used only to break exact ties in larger score."""
-        if self._evidence is None:
-            return None
-        if self._sample_keys is None:
-            indices = range(self._evidence.shape[0]) if self.rows is None else self.rows
-            digests = []
-            for idx in indices:
-                row = self._evidence[int(idx)]
-                if not row.flags.c_contiguous:
-                    row = np.ascontiguousarray(row)
-                digests.append(hashlib.sha256(memoryview(row)).digest())
-            self._sample_keys = np.asarray(digests, dtype="S32")
-        return self._sample_keys
 
     def __call__(self, values):
         values = np.asarray(values, np.float64)
@@ -1635,7 +1403,7 @@ def _point_margins(larger, smaller, cost):
     """The sequence part's point margins of larger - smaller (nats, no start terms; ``cost``: the decision's
     count_criterion.CountCost): m and the leave-one-sample-out m' (diagnostic)."""
     differences = np.asarray(larger, np.float64) - np.asarray(smaller, np.float64)
-    rest = np.delete(differences, int(np.argmax(differences)))
+    rest = np.delete(differences, int(np.argmax(differences))) if differences.size else differences
     return (count_criterion.margin(differences, cost, False), count_criterion.margin(rest, cost, False))
 
 
@@ -1760,6 +1528,19 @@ class _CumulativeCode:
         )
 
 
+class _SequenceRank(NamedTuple):
+    margin: float
+    loso_margin: float
+
+
+class _ShadowPoint(NamedTuple):
+    """The only fields used for ranking and reporting the entire shadow family."""
+
+    accept_larger: bool
+    margin: float
+    sequence: _SequenceRank
+
+
 def _shadow_decision(
     engine,
     geometry,
@@ -1783,7 +1564,7 @@ def _shadow_decision(
     ``code``: the component's founder path code (count_criterion.FounderCode); the decision reads its terms at
     K = the larger panel's size. The separate computational budget never supplies count evidence: overflow
     evaluates no other shadow and leaves the evaluated decision unchanged. Only
-    actual opposed verdicts invoke smaller K. All scores use one mask/seed stream;
+    actual opposed verdicts invoke smaller K. All scores use one informative mask;
     existing no-private-cell q=0 and optimistic round bounds remain exact shortcuts.
     """
     cost = code.at(len(larger), include_start=False)
@@ -1803,27 +1584,23 @@ def _shadow_decision(
             kind=kind,
             config=rule,
             seed_key=seed_key,
-            sample_keys=view.sample_keys,
         )
         det = dict(combinations=1, evaluated=0, complete=True, unresolved=False)
         if without:
             det["no_private_sequence"] = True
         return decision, without, 0, det
 
+    # Ranking uses only point margins. The endpoint audit and overshoot
+    # guard can read the first minimizer for each verdict, and the reverse
+    # convention can separately choose the last minimizer. Retain only
+    # those score vectors, including on bounded-subset overflow.
+    family = count_criterion.ShadowDecisionFamily(
+        view(larger_scores), view(smaller_scores), cost, kind=kind, config=rule, seed_key=seed_key,
+    )
+    first_best = {}
+    last_best = {}
+
     def evaluate(paths, multiple):
-        family = (
-            count_criterion.ShadowDecisionFamily(
-                view(larger_scores),
-                view(smaller_scores),
-                cost,
-                kind=kind,
-                config=rule,
-                seed_key=seed_key,
-                sample_keys=view.sample_keys,
-            )
-            if multiple
-            else None
-        )
         cache_kw = {} if score_cache is None else {"score_cache": score_cache}
         member_scores = (
             _family_scores(engine, choices, larger.shape, budget, **cache_kw) if multiple else None
@@ -1841,23 +1618,20 @@ def _shadow_decision(
                     score_cache.put(skey, scores, scores.nbytes + 128)
             else:
                 scores = engine.per_sample(rows, budget)
-            decisions.append(
-                count_criterion.decide(
-                    view(larger_scores),
-                    view(smaller_scores),
-                    view(scores),
-                    cost,
-                    kind=kind,
-                    config=rule,
-                    seed_key=seed_key,
-                    sample_keys=view.sample_keys,
-                )
-                if family is None
-                else family.decide(view(scores))
-            )
+            shadow = view(scores)
+            sequence = _SequenceRank(*_point_margins(family.larger, shadow, cost))
+            verdict = family.total.passes and sequence.margin > 0.0
+            point = _ShadowPoint(verdict, min(family.total.margin, sequence.margin), sequence)
+            decisions.append(point)
+            rank = (point.margin, sequence.loso_margin)
+            if verdict not in first_best or rank < first_best[verdict][0]:
+                first_best[verdict] = (rank, shadow.copy())
+                last_best[verdict] = first_best[verdict]
+            elif geometry.reverse and rank == first_best[verdict][0]:
+                last_best[verdict] = (rank, shadow.copy())
         return decisions
 
-    decision, details = shadow_family_decision(
+    winner, details = shadow_family_decision(
         choices,
         view(larger_scores),
         view(smaller_scores),
@@ -1865,8 +1639,11 @@ def _shadow_decision(
         rule,
         evaluate,
         reverse=geometry.reverse,
-        decision_options=decision_options,
     )
+    chosen = last_best if geometry.reverse else first_best
+    decision = family.decide(chosen[winner.accept_larger][1])
+    if decision_options is not None:
+        decision_options.extend(family.decide(scores) for _, scores in first_best.values())
     details.pop("incumbent_shadow")  # join-only path diagnostic; preserve refinement record shape
     for key in ("verdicts", "sequence_margins", "sequence_loso_margins"):
         details[key] = tuple(details[key])
@@ -2609,7 +2386,7 @@ def _fit_many(engine, starts, labels, budget, companions=(), *, fixing_probe_cap
     ones' cores; a fit splits its share between its two searches. Its two searches reserve their
     message arrays (engine.converge: fit_bytes each, base's two per fit), so a fit reserves nothing more.
     companions: further independent work of other count histories (functions of a child team returning nothing:
-    _SteppedReplay.next_work) run as more children of the same batch; their results are not returned."""
+    _RootStart.converge) run as more children of the same batch; their results are not returned."""
     results = [None] * len(starts)
     ordinals = engine.bind_fits(
         len(starts), [(label, start, "fit") for label, start in zip(labels, starts, strict=False)]
@@ -3101,161 +2878,39 @@ class _DeletionPath:
 
     start: NDArray[np.int64] | None = None
     steps: list[tuple[str, int | tuple[int, ...], NDArray[np.int64]]] = field(default_factory=list)
-    # Replays of tied roots that advance while this pass runs (_SteppedReplay): each fit batch of the pass also runs
-    # their next fits, whose inputs the steps adopted so far determine.
+    # Alternative start fits scheduled alongside the nominal start only.
     companions: list[Any] = field(default_factory=list)
 
     @property
     def end(self) -> NDArray[np.int64] | None:
         return self.steps[-1][2] if self.steps else self.start
 
-    def companion_work(self) -> list[Any]:
-        """The next fit of every companion replay whose inputs are known now (functions of a child team)."""
-        return [work for work in (replay.next_work() for replay in self.companions) if work is not None]
 
+class _RootStart:
+    """Test whether another incoming panel has the same unambiguous starting fit.
 
-# A root whose panels met the nominal root's: its history is the nominal history from there on.
-_MERGED = object()
-
-
-def _corresponding_founder(reference, panel, founder):
-    """The row of ``panel`` that is founder ``founder`` of ``reference``, or None.
-
-    reference, panel: int64 K x B panels of one count that differ in the few cells two tied roots differ
-    in. Founders correspond when, for every founder, each panel's row is the other's unique nearest row
-    (fewest differing cells). Any ambiguity returns None: the caller then gives the root its own pass."""
-    if reference.shape != panel.shape:
-        return None
-    differing = np.count_nonzero(reference[:, None, :] != panel[None, :, :], axis=2)
-    nearest, back = differing.argmin(axis=1), differing.argmin(axis=0)
-    if not np.array_equal(back[nearest], np.arange(len(reference))):
-        return None
-    if len(reference) > 1:
-        by_row, by_column = np.sort(differing, axis=1), np.sort(differing, axis=0)
-        if np.any(by_row[:, 0] == by_row[:, 1]) or np.any(by_column[0] == by_column[1]):
-            return None
-    return int(nearest[founder])
-
-
-def _replayed_root(worker, start, point, path, budget, stepped=None):
-    """A tied incoming root taken through the nominal pass's adopted deletions (module docstring).
-
-    worker: the root's branch engine; start: its int64 K x B panel; point, path: the nominal root's
-    CountPass and _DeletionPath; stepped: the root's replay as advanced during the nominal pass (_SteppedReplay,
-    confirmed), or None. Returns the root's terminal as a CountPass carrying the nominal decisions
-    and the root's own fits, final panel, scores and F; _MERGED when its panels meet the nominal root's;
-    None without an unambiguous founder correspondence or when one of its fits ends in tied endpoints."""
-    return (_SteppedReplay(worker, start, path) if stepped is None else stepped).finish(point, budget)
-
-
-class _SteppedReplay:
-    """_replayed_root one fit at a time, so that a replay can advance while the nominal pass runs (count_pass).
-
-    The replay's fit after the nominal pass's k-th adopted deletion depends only on the replay's previous fit, the
-    nominal panel that deletion was taken from and the deleted founder (_corresponding_founder), so each of its fits
-    can run as a companion of the nominal pass's next fit batch (_DeletionPath.companions): its start fit with the
-    nominal start fit, its k-th deletion fit with the nominal round after the k-th adopted deletion. Every fit is a
-    pure function of its start panel and the immutable component, and every check and fit is the one _replayed_root
-    makes, in the same order, so finish() returns what _replayed_root returns.
-
-    hold=True (a replay advanced during the nominal pass, before it is known whether the nominal pass is replayable):
-    the replay's fit records, tie counts, tie-census events and work counters are kept privately until confirm(),
-    which hands them on as the replay would have produced them after the nominal pass; discard() drops them and
-    removes the fits only this replay computed from the shared fit ledger, so that a complete pass of the root (the
-    sequential driver's course when the nominal pass is not replayable) computes and records them itself."""
+    Run just this fit alongside the nominal start. When the nominal path
+    cannot be used, discard the speculative records without publishing them.
+    Different starts must evaluate their own deletions from the original K.
+    """
 
     def __init__(self, worker, start, path, hold=False):
         self.worker = worker
         self.start = np.asarray(start, np.int64)
         self.path = path
-        self.fits = []
-        self.begun = False
-        self.ended = None  # None while running; "none" (no replay) or _MERGED once a check ends the replay
-        self._last_capped = False
+        self.fit = None
         self._held = None
         if hold:
             self._hold()
 
-    def next_work(self):
-        """The replay's next fit as a function of a child team (it appends the Fit), or None when the replay has
-        ended or waits for the nominal pass's next adopted deletion. Called between the nominal pass's fit batches,
-        when the replay's previous fit has joined."""
-        if self.ended is not None:
-            return None
-        if not self.begun:
-            self.begun = True
-            self.worker.ledger.start_count_pass()
-            return partial(self._converge, self.start, "start")
-        step = len(self.fits) - 1
-        if step >= len(self.path.steps):
-            return None
-        label, founder, _ = self.path.steps[step]
-        fit = self.fits[-1]
-        reference = self.path.start if step == 0 else self.path.steps[step - 1][2]
-        if len(fit.summary.tied_panels) > 1:
-            self.ended = "none"
-            return None
-        if np.array_equal(fit.rows, reference):
-            self.ended = _MERGED
-            return None
-        if isinstance(founder, tuple):
-            if not founder:
-                return partial(self._converge, fit.rows, label, fix_cap=0)
-            matches = [_corresponding_founder(reference, fit.rows, int(f)) for f in founder]
-            if any(m is None for m in matches) or len(set(matches)) != len(matches):
-                self.ended = "none"
-                return None
-            matched = tuple(sorted(int(m) for m in matches if m is not None))
-            tag = "_".join(str(m) for m in matched)
-            # D07-02: keep multi-drop replay steps aligned on exact fixing_probe_cap=0.
-            return partial(self._converge, np.delete(fit.rows, matched, axis=0), f"{label}.del{tag}", fix_cap=0)
-        match = _corresponding_founder(reference, fit.rows, founder)
-        if match is None:
-            self.ended = "none"
-            return None
-        return partial(self._converge, np.delete(fit.rows, match, axis=0), f"{label}.del{match}")
+    def converge(self, team):
+        self.worker.ledger.start_count_pass()
+        self.fit = self.worker.converge(self.start, "start", team)
 
-    def _converge(self, start, label, team, *, fix_cap: int = 0):
-        fix_kw = (
-            {"fixing_probe_cap": int(fix_cap)}
-            if (fix_cap > 0 and getattr(self.worker, "_supports_fixing_probe_cap", False))
-            else {}
-        )
-        self._last_capped = bool(fix_kw)
-        self.fits.append(self.worker.converge(start, label, team, **fix_kw))
-
-    def finish(self, point, budget):
-        """The replay's outcome once the nominal pass (point, the complete path) has ended: its remaining fits run
-        now, then the terminal checks of _replayed_root."""
-        while True:
-            work = self.next_work()
-            if work is None:
-                break
-            work(budget)
-        if self.ended is not None:
-            return None if self.ended == "none" else _MERGED
-        fit = self.fits[-1]
-        if self._last_capped and len(fit.summary.tied_panels) <= 1 and not np.array_equal(fit.rows, self.path.end):
-            self._converge(fit.rows, f"exact.k{len(fit.rows)}", budget, fix_cap=0)
-            fit = self.fits[-1]
-        if len(fit.summary.tied_panels) > 1:
-            return None
-        if np.array_equal(fit.rows, self.path.end):
-            return _MERGED
-        scores = self.worker.fit_scores(fit.summary.label, fit.rows, budget)
-        return replace(
-            point,
-            rows=fit.rows,
-            scores=scores,
-            F=panel_objective(scores),
-            fits=tuple(item.summary for item in self.fits),
-            final_fit=fit.summary.label,
-            weak_junctions=fit.weak_junctions,
-            live_alternatives=(),
-            unresolved_alternatives=(),
-            continuation_families=(),
-            count_unverified=(),
-        )
+    def merges(self, budget):
+        if self.fit is None:
+            self.converge(budget)
+        return len(self.fit.summary.tied_panels) <= 1 and np.array_equal(self.fit.rows, self.path.start)
 
     def _hold(self):
         worker = self.worker
@@ -3333,11 +2988,10 @@ class _SteppedReplay:
         if held["profile_lock"] is not None:
             worker._work_counters, worker._profile_lock = held["work_counters"], held["profile_lock"]
         worker.ledger.fits, worker.ledger.inflight = held["fits"], held["inflight"]
-        self.ended = "none"
 
 
 class _HeldFits:
-    """Private fit-ledger overlay for a held ``_SteppedReplay``: reads consult local writes then the shared ledger,
+    """Private fit-ledger overlay for a held ``_RootStart``: reads consult local writes then the shared ledger,
     while writes stay local until ``confirm()`` so ``discard()`` never touches shared entries of concurrent roots."""
 
     def __init__(self, shared):
@@ -3365,7 +3019,7 @@ class _HeldFits:
 
 
 class _HeldRecords:
-    """A branch's fit records kept in memory until flushed (_SteppedReplay): loads see the held saves first.
+    """A branch's fit records kept in memory until flushed (_RootStart): loads see the held saves first.
 
     Thread-safe for concurrent ``fwd``/``rev`` saves. Once a ``<stem>.done`` record is saved, superseded
     intermediate ``<stem>.sweep<n>`` (and fit-level ``<stem>.{fwd,rev}.{done,sweep<n>}``) payloads are dropped
@@ -3464,7 +3118,7 @@ def _count_pass_point(
     ws = engine.workspace
     # Per-sample vectors enter the count rule restricted to the informative samples (its S);
     # totals F stay sums over every evidence row (the other rows add exact zeros).
-    view = _CountSamples(ws.count_samples, ws.evidence)
+    view = _CountSamples(ws.count_samples)
     incoming = len(start)
     fits, decisions, panels = [], [], []
     candidate_fits, ancestry = [], []
@@ -3508,9 +3162,9 @@ def _count_pass_point(
                     )
                 )
 
-    companions = [] if path is None else path.companion_work()
+    companions = [] if path is None else [root.converge for root in path.companions]
     if companions:
-        # Replays of tied roots start with the nominal start fit (_SteppedReplay): a batch of one fit.
+        # Replays of tied roots start with the nominal start fit (_RootStart): a batch of one fit.
         fit = _fit_many(engine, [start], ["start"], budget, companions)[0]
     else:
         fit = engine.converge(start, "start", budget)
@@ -3558,18 +3212,9 @@ def _count_pass_point(
         pass_gate_bounds[g_key] = (gate_open, ev_payload)
         return gate_open, ev_payload
 
-    def _run_probe_fits(p_key, cand_keys, origins, starts, labels, companions=(), *, fix_cap: int = 0):
-        """Fit only starts absent from ``probe_cache[p_key]`` (unless ``companions`` require a batch) and expand."""
+    def _run_probe_fits(p_key, cand_keys, origins, starts, labels, *, fix_cap: int = 0):
+        """Fit only starts absent from ``probe_cache[p_key]`` and expand."""
         bucket = probe_cache.setdefault(p_key, {})
-        if companions:
-            raw_refits = _fit_many(engine, starts, labels, budget, companions, fixing_probe_cap=fix_cap)
-            for ck, rf in zip(cand_keys, raw_refits, strict=True):
-                bucket[ck] = rf
-            # Keep one work summary per actual convergence; the endpoint table expands evidence already computed.
-            fits.extend(rf.summary for rf in raw_refits)
-            out_origins, out_refits, endpoint_family = _count_refit_endpoints(engine, origins, raw_refits)
-            candidate_fits.extend(out_refits)
-            return out_origins, out_refits, endpoint_family
         missing = [i for i, ck in enumerate(cand_keys) if ck not in bucket]
         if missing:
             m_starts = [starts[i] for i in missing]
@@ -3682,7 +3327,6 @@ def _count_pass_point(
                             tolerance=tolerance,
                             config=rule,
                             seed_key=[*seed_key, label, "deletion"],
-                            sample_keys=view.sample_keys,
                         )
                         if view.rows is not None:
                             bound_kwargs["sample_indices"] = view.rows
@@ -3759,10 +3403,9 @@ def _count_pass_point(
             extra_candidates=low_distinct,
         )
         starts, labels = [np.delete(X, d, axis=0) for d in chosen], [f"{label}.del{d}" for d in chosen]
-        companions = [] if path is None else path.companion_work()
         p_key = (panel_digest(X), K - 1, 0)
         chosen, refits, endpoint_family = _run_probe_fits(
-            p_key, chosen, chosen, starts, labels, companions, fix_cap=0
+            p_key, chosen, chosen, starts, labels, fix_cap=0
         )
         pick, members = _refit_choice(
             [refit.summary.F for refit in refits],
@@ -3979,13 +3622,12 @@ def _count_pass_point(
         batch_starts = _batch_deletion_starts(X, step, screen_cap, f0_totals, F, None, reverse=engine.reverse)
         starts = [np.delete(X, dropped, axis=0) for dropped in batch_starts]
         labels = [f"{label}.del{'_'.join(str(d) for d in dropped)}" for dropped in batch_starts]
-        companions = [] if path is None else path.companion_work()
         # D07-02: align canonical fixing precision with step=1 (fixing_probe_cap=0) so step>=2
         # never degrades fit quality or bypasses exact stage-2 WindowStore sharing.
         fix_cap = 0
         p_key = (panel_digest(X), K - step, fix_cap)
         chosen, refits, endpoint_family = _run_probe_fits(
-            p_key, batch_starts, list(range(len(batch_starts))), starts, labels, companions, fix_cap=fix_cap
+            p_key, batch_starts, list(range(len(batch_starts))), starts, labels, fix_cap=fix_cap
         )
         pick, members = _refit_choice(
             [refit.summary.F for refit in refits],
@@ -4315,11 +3957,7 @@ def _count_pass_point(
             if final_capped:
                 # Refit once with exact fixing_probe_cap=0 when the returned panel came from a capped step >= 2 fit.
                 exact_label = f"exact.k{len(X)}"
-                exact_companions = [] if path is None else path.companion_work()
-                if exact_companions:
-                    exact_fit = _fit_many(engine, [X], [exact_label], budget, exact_companions)[0]
-                else:
-                    exact_fit = engine.converge(X, exact_label, budget)
+                exact_fit = engine.converge(X, exact_label, budget)
                 capture(exact_fit)
                 adopt(exact_fit)
                 exact_scores = engine.fit_scores(exact_fit.summary.label, exact_fit.rows, budget)
@@ -4482,11 +4120,8 @@ def count_pass(
     its evaluated alternative. No intermediate panel is a fresh count-pass root.
 
     Independent histories run concurrently (concurrent=True): the complete passes of incoming roots of
-    another count start with the nominal pass (they do not read it); the replays of roots of the nominal
-    count advance with the nominal pass, each of their fits in the nominal fit batch that follows the adopted
-    deletion it needs (_SteppedReplay; what they produce is held until the nominal pass is known to be
-    replayable, and discarded otherwise); the complete passes of roots that cannot be replayed start together as
-    soon as the nominal pass ends; and every history one breadth-first generation of continuation events starts
+    another count start with the nominal pass. Same-count starts converge alongside the nominal start.
+    Distinct histories then run together, and every history one breadth-first generation of continuation events starts
     runs together (the expansion reads only histories of earlier generations, so its order and leaf budget are the
     sequential driver's). Each history is a pure function of its root, forced choices and the immutable
     component; results are collected and selected in the sequential driver order, a fit requested by two
@@ -4580,43 +4215,31 @@ def count_pass(
         input_keys = tuple(sorted(input_set))
         roots = [panel for panel in input_keys if panel != nominal_input]
 
-    def root_history(panel, initial, replayable, team):
-        """One incoming root in the sequential driver's way: the replay of a root of the nominal count when
-        the nominal pass is replayable (merged, or standing, or refused), else (or when refused) its own
-        complete pass. Returns its record; branches lists the branch engines it used, in driver order."""
+    def root_history(panel, replayable, team):
+        """Reuse a matching start only. Distinct panels run from their own incoming rows."""
         incoming = np.asarray(panel, np.int64)
         record = dict(panel=panel, branches=[], replayed=False, evaluated=False, merged=False, result=None)
         if replayable and len(panel) == len(nominal_input):
-            # A replay has its own branch identity, hence its own fit records: its fit labels name the
-            # nominal pass's deletions, which a later complete pass of the same root may not repeat.
-            # A replay advanced during the nominal pass (confirmed in nominal_history) runs its remaining fits now.
-            stepped = advanced.get(panel)
-            branch = branch_worker({}, {}, ("replay", panel)) if stepped is None else stepped.worker
-            record["branches"].append(branch)
-            result = _replayed_root(branch, incoming, initial, nominal_path, team, stepped)
-            if result is not None:
-                record["replayed"] = True
-            if result is _MERGED:
-                record["merged"] = True
-                return record
-            if result is not None:
-                record.update(result=result, engine=branch)
+            probe = advanced.get(panel)
+            if probe is None:
+                probe = _RootStart(branch_worker({}, {}, ("replay", panel)), incoming, nominal_path)
+            record["branches"].append(probe.worker)
+            if probe.merges(team):
+                record.update(merged=True, replayed=True)
                 return record
         branch = branch_worker({}, {}, panel)
         record["branches"].append(branch)
-        # Same bootstrap stream; each root retains its ordinary 2 * incoming K bound.
+        # Each root retains its diagnostic key and ordinary 2 * incoming K bound.
         record.update(result=run(branch, incoming, seed_key, team=team), engine=branch, evaluated=True)
         return record
 
-    # Replays of roots of the nominal count advance with the nominal pass (concurrent histories): each of their fits
-    # runs in the nominal fit batch after the adopted deletion it follows (_SteppedReplay). What they produce is held
-    # until the nominal pass is known to be replayable; otherwise it is discarded and the roots run their own complete
-    # passes, as in the sequential driver.
+    # Only the fixed-K start is shared speculatively. Its ledger entry
+    # is available to the history when the nominal path is confirmed.
     advanced = {}
     if concurrent:
         for panel in roots:
             if len(panel) == len(nominal_input):
-                advanced[panel] = _SteppedReplay(
+                advanced[panel] = _RootStart(
                     branch_worker({}, {}, ("replay", panel)), np.asarray(panel, np.int64), nominal_path, hold=True
                 )
         nominal_path.companions = [advanced[panel] for panel in roots if panel in advanced]
@@ -4634,7 +4257,7 @@ def count_pass(
         same = [panel for panel in roots if len(panel) == len(nominal_input)]
         records = _concurrently(
             team,
-            [partial(root_history, panel, initial, replayable) for panel in same],
+            [partial(root_history, panel, replayable) for panel in same],
             concurrent,
             engine,
         )
@@ -4644,7 +4267,7 @@ def count_pass(
     others = [panel for panel in roots if len(panel) != len(nominal_input)]
     started = _concurrently(
         budget,
-        [nominal_history, *(partial(root_history, panel, None, False) for panel in others)],
+        [nominal_history, *(partial(root_history, panel, False) for panel in others)],
         concurrent,
         engine,
     )

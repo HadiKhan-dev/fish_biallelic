@@ -11,6 +11,7 @@ from haplotype_reconstruction.contracts.painting import TrackStatus
 from haplotype_reconstruction.contracts.pair_sharing import PairSharing, contig_pair_lengths
 from haplotype_reconstruction.outputs.reports.pair_sharing import pair_frame
 from haplotype_reconstruction.science.painting.label_continuity import _add_link_transposition_gains, relabel_component
+from haplotype_reconstruction.science.painting.states import build_bins
 from haplotype_reconstruction.stages.painting.compute import paint_chromosome
 from haplotype_reconstruction.stages.painting.tasks import _Progress
 from haplotype_reconstruction.store.container import CheckpointFile
@@ -35,8 +36,9 @@ def _exchange(cut=30, *, fixed_homologue=False):
         max_bin_morgans=1.0, max_bin_sites=5, reference_window_morgans=1.0, reference_window_max_bp=10_000_000,
         reference_window_max_sites=10, reference_window_min_sites=1, reference_window_merge_max_morgans=2.0,
     )
-    # 11 bin edges at change probability 0.08 (uniform destination law), panel-error entry 0.001 and exit 0.5
-    model = pb.chain_model(np.full(11, 0.08), 0.001, 0.5, alleles.shape[0] + 1, rate=4.0)
+    # Bin edges sized to build_bins(panel.positions, ...) (v4.53.0 D08-15: center-anchored bins -> 17 bins / 16 edges).
+    n_edges = max(0, build_bins(panel.positions, pb.genetic_map(), parameters).n_bins - 1)
+    model = pb.chain_model(np.full(n_edges, 0.08), 0.001, 0.5, alleles.shape[0] + 1, rate=4.0)
     return panel, pb.evidence(gl, seen, cohort), alleles, parameters, model
 
 
@@ -87,16 +89,21 @@ def test_atomic_link_inside_a_bin_splits_parts_without_changing_tempered_evidenc
     builder = pb.builder(source.loo_frequencies)
     batches = []
 
+    expected_bins = build_bins(panel.positions, pb.genetic_map(), parameters)
+    cut_bin = int(np.flatnonzero((expected_bins.starts < 27) & (27 < expected_bins.stops))[0])
+    cut_start = int(expected_bins.starts[cut_bin])
+    cut_stop = int(expected_bins.stops[cut_bin])
+
     def inspect(*args, parts=None, **kwargs):
         result = builder(*args, parts=parts, **kwargs)
         if parts is not None:
             starts, stops, bins = parts
-            split = bins == 5
-            assert_array_equal(starts[split], [25, 27])
-            assert_array_equal(stops[split], [27, 30])
+            split = bins == cut_bin
+            assert_array_equal(starts[split], [cut_start, 27])
+            assert_array_equal(stops[split], [27, cut_stop])
             whole = builder(*args, **kwargs)[0]
             # Split-bin and whole-bin kernels sum the same log factors in different orders.
-            assert_allclose(result[0][..., split].sum(axis=-1), whole[..., 5], atol=1e-10, rtol=0)
+            assert_allclose(result[0][..., split].sum(axis=-1), whole[..., cut_bin], atol=1e-10, rtol=0)
             batches.append((args[3].start, args[3].stop))
         return result
 
@@ -152,7 +159,9 @@ def test_screened_repair_waits_for_a_charged_check_and_stops_after_verified_gain
     assert outcome.candidate_checks == 1
     assert not outcome.check_budget_reached
     assert len(outcome.moves) == 1
-    assert outcome.switches_before == 16 and outcome.switches_after == 0
+    # v4.53.0 D08-15: center-anchored bins place cut=30 inside bin [28, 32), so each homozygous sample makes
+    # 0 -> BG -> 1 (2 switches/homologue = 32 before repair) and drops cleanly to 0 after repair.
+    assert outcome.switches_before == 32 and outcome.switches_after == 0
 
 
 @pytest.mark.method_unit("pr18")
@@ -169,7 +178,8 @@ def test_verified_relabelling_repairs_a_two_direction_founder_exchange():
     assert move.atomic_span == 1 and move.rows == (0, 1)
     assert move.winners == tuple(range(8)) and not move.losers
     assert (move.winners_forward, move.winners_reverse) == (4, 4)
-    assert move.identified and move.painted_switch_change == -8
+    # v4.53.0 D08-15: cut=30 splits center-anchored bin [28, 32) (2 switches per swapped homologue = -16 change).
+    assert move.identified and move.painted_switch_change == -16
 
 
 @pytest.mark.method_unit("pr19")
@@ -186,11 +196,12 @@ def test_reference_painting_uses_fine_row_maps_and_its_own_binning_model():
     assert reference.label_continuity[0] is fine.label_continuity[0]
     assert fine.robustness_epsilon == reference.robustness_epsilon == 0.001  # stored input
     assert fine.sample_ids == reference.sample_ids == source.sample_ids
-    for painting, bins in [(fine, 12), (reference, 6)]:
+    # v4.53.0 D08-15: center-anchored windows/bins produce 7 reference windows (6 edges) and 17 fine bins (16 edges).
+    for painting, bins in [(fine, 17), (reference, 7)]:
         component, = painting.components
         assert component.bins.n_bins == bins
         assert_array_equal(component.panel.inference, alleles)
-    assert (len(fine_models[0].transition), len(reference_models[0].transition)) == (11, 5)
+    assert (len(fine_models[0].transition), len(reference_models[0].transition)) == (16, 6)
 
 
 @pytest.mark.method_unit("pr20")

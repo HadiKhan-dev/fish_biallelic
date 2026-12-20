@@ -1,20 +1,22 @@
 """Break-aware batch partition of one hierarchy level.
 
 At every level the current components are cut into batches of at most ``batch_size`` adjacent components,
-orientation-symmetrically (:func:`symmetric_ranges`: mirroring the chromosome mirrors the partition).
-A batch never crosses a phase break: a boundary between two adjacent components where fewer than
-``min_boundary_informative_samples`` samples are informative on both sides (a sample is informative
-for a component when its evidence is non-uniform at one of the component's informative linking-proxy
-sites), or a boundary that an earlier level already marked. The samples informative in every
-component of a batch (the intersection) are the batch's samples: inference spans the whole batch,
-so a sample uninformative somewhere would have an arbitrary state there.
+orientation-symmetrically (:func:`symmetric_ranges`: mirroring the chromosome mirrors the partition via
+center-anchored palindromic sizing without even/odd parity jumps; D05-09). A batch never crosses a phase
+break: a boundary between two adjacent components where fewer than ``min_boundary_informative_samples``
+samples are informative on both sides (a sample is informative for a component when its evidence is
+non-uniform at one of the component's informative linking-proxy sites), or a boundary that an earlier
+level already marked. A multi-component batch's samples are all samples informative in at least two
+components of the batch (identical to pairwise intersection for size-2 batches; downstream linker and join
+emissions naturally marginalize uniform ``[1, 1, 1]`` likelihoods on unobserved components), eliminating
+hard full-batch intersection drop-offs and ``seg_len == 3`` special-case cliffs (D05-09).
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import numba
 import numpy as np
@@ -25,6 +27,7 @@ from haplotype_reconstruction.contracts.panels import FounderComponent
 from haplotype_reconstruction.core.kernels import kernel
 
 from ...shared.parameters import FOUNDER_CALL_PROBABILITY
+from ...shared.symmetry import symmetric_site_cap_split
 from ..prepared import scoring_alleles, site_informativity
 from ..linker.proxies import DEFAULT_COLDSPOT_CAP, DEFAULT_ENDPOINT_ANCHORS, proxy_from_usable
 
@@ -277,7 +280,8 @@ class LevelPartition:
     """components: the level's input components with every phase break marked (break reasons on
     both sides of a break boundary); ranges: batches as [first, end) component indices; masks:
     bool[n, N] informative samples per component; joint: int64[n - 1] samples informative on both
-    sides of each boundary; batch_samples: per batch, its informative samples (the intersection);
+    sides of each boundary; batch_samples: per batch, samples informative in at least 2 components
+    of the batch (or in the single component for size-1 pass-throughs; D05-09);
     effective_joint: float64[n - 1] continuous effective joint information per boundary (D05-02);
     boundary_confidence: float64[n - 1] graded linkage confidence in [0, 1] per boundary (D05-02)."""
 
@@ -291,42 +295,38 @@ class LevelPartition:
 
 
 def symmetric_ranges(breaks, batch_size: int) -> list:
-    """Orientation-symmetric batches: the components between phase breaks (breaks[i]: a break after component i)
-    form segments; a segment
-    of L components is cut into m = ceil(L / batch_size) consecutive batches, one more when L is odd and m even (an
-    even number of batches has an even total when sizes mirror), with sizes as equal as possible and the larger ones
-    placed in mirrored pairs from both ends (one in the middle when the remainder is odd). An odd unbroken segment of
-    length 3 with ``batch_size == 2`` has no reducing palindrome of sizes <= 2 (``[1, 1, 1]`` would deadlock the
-    hierarchy) and collapses into one symmetric batch ``[3]``. The size sequence is a
-    palindrome, so the partition of the mirrored chromosome is the mirror of this one. Returns [(start, stop)]."""
+    """Orientation-symmetric center-anchored palindromic batches (D05-09).
+
+    Components between phase breaks (``breaks[i]``: a break after component ``i``) form unbroken
+    segments. Each segment of length ``L`` is partitioned via :func:`symmetric_site_cap_split`
+    into a center-anchored palindrome of batch sizes in ``[1, batch_size]`` whose batch count is
+    monotonically non-decreasing in ``L`` (eliminating the ``L=10 [10] -> L=11 [4,3,4] -> L=12 [6,6]``
+    parity jump). An odd unbroken segment of length 3 with ``batch_size == 2`` has no reducing
+    palindrome of sizes <= 2 (``[1, 1, 1]`` would deadlock the hierarchy) and collapses into one
+    symmetric batch ``[3]``. Mirroring the chromosome produces the exact mirror partition.
+    Returns ``[(start, stop)]``."""
     batch_size = int(batch_size)
     if batch_size < 2:
         raise ValueError("batch_size must be >= 2")
     n = len(breaks)
-    ranges = []
+    ranges: list[tuple[int, int]] = []
     start = 0
     while start < n:
         end = start + 1
         while end < n and not breaks[end - 1]:
             end += 1
         length = end - start
-        count = -(-length // batch_size)
-        if length % 2 == 1 and count % 2 == 0:
-            count += 1
-        if length > 1 and count >= length:
-            count = 1
-        base, extra = divmod(length, count)
-        sizes = [base] * count
-        if extra % 2 == 1:
-            sizes[count // 2] += 1
-            extra -= 1
-        for position in range(extra // 2):
-            sizes[position] += 1
-            sizes[count - 1 - position] += 1
-        for size in sizes:
-            ranges.append((start, start + size))
-            start += size
+        if length == 3 and batch_size == 2:
+            ranges.append((start, end))
+        else:
+            ranges.extend(symmetric_site_cap_split(start, end, batch_size))
+        start = end
     return ranges
+
+
+def batch_cohort(masks: np.ndarray) -> np.ndarray:
+    """Samples able to bridge two components, or informative on a single pass-through component."""
+    return masks[0].copy() if len(masks) == 1 else np.count_nonzero(masks, axis=0) >= 2
 
 
 def partition(
@@ -398,59 +398,12 @@ def partition(
     if batch_size < 2:
         raise ValueError("batch_size must be >= 2")
     breaks = [component.break_after is not None for component in components]
-    n = len(components)
-    ranges: list[tuple[int, int]] = []
-    batch_samples_list: list[np.ndarray] = []
-    # NumPy 2.5's reduce stubs omit the plain allocating overload (np.ufunc: same object, generic type).
-    and_reduce = cast(np.ufunc, np.logical_and).reduce
-    seg_start = 0
-    while seg_start < n:
-        seg_end = seg_start + 1
-        while seg_end < n and not breaks[seg_end - 1]:
-            seg_end += 1
-        seg_len = seg_end - seg_start
-        if seg_len == 1:
-            ranges.append((seg_start, seg_end))
-            batch_samples_list.append(np.flatnonzero(masks[seg_start]).astype(np.int64))
-        else:
-            seg_breaks = [False] * seg_len
-            min_batch = max(1, int(min_informative))
-            chosen_ranges: list[tuple[int, int]] | None = None
-            chosen_samples: list[np.ndarray] | None = None
-            nominal_ranges: list[tuple[int, int]] | None = None
-            nominal_samples: list[np.ndarray] | None = None
-            for bs in range(min(batch_size, seg_len), 1, -1):
-                cand_ranges = [(seg_start + a, seg_start + b) for a, b in symmetric_ranges(seg_breaks, bs)]
-                cand_samples = [
-                    np.flatnonzero(and_reduce(masks[first:end])).astype(np.int64)
-                    for first, end in cand_ranges
-                ]
-                if nominal_ranges is None:
-                    nominal_ranges = cand_ranges
-                    nominal_samples = cand_samples
-                if all(
-                    len(samples) >= min_batch
-                    for (first, end), samples in zip(cand_ranges, cand_samples, strict=True)
-                    if end - first >= 2
-                ):
-                    chosen_ranges = cand_ranges
-                    chosen_samples = cand_samples
-                    break
-            if chosen_ranges is None or chosen_samples is None:
-                if seg_len == 3:
-                    # Sole irreducible odd L == 3 case whose 3-way intersection < min_batch:
-                    # use samples informative in >= 2 of the 3 components (mirror-symmetric and >= min_informative).
-                    chosen_ranges = [(seg_start, seg_end)]
-                    chosen_samples = [np.flatnonzero(np.sum(masks[seg_start:seg_end], axis=0) >= 2).astype(np.int64)]
-                else:
-                    # Reachable only when min_informative == 0 and adjacent pairs have zero overlap:
-                    # fall back to the segment's nominal symmetric partition and full-batch intersection.
-                    assert nominal_ranges is not None and nominal_samples is not None
-                    chosen_ranges = nominal_ranges
-                    chosen_samples = nominal_samples
-            ranges.extend(chosen_ranges)
-            batch_samples_list.extend(chosen_samples)
-        seg_start = seg_end
+    # Center-anchored palindromic batches with unified >=2-component sample coverage (D05-09):
+    # every break-free adjacent pair already shares >= min_informative samples, so every multi-component
+    # batch is guaranteed >= min_informative >=2-component samples without collapsing bs -> bs - 1 or
+    # special-casing seg_len == 3.
+    ranges = symmetric_ranges(breaks, batch_size)
+    batch_samples_list = [np.flatnonzero(batch_cohort(masks[first:end])).astype(np.int64) for first, end in ranges]
     return LevelPartition(
         tuple(components),
         tuple(ranges),

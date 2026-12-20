@@ -66,20 +66,170 @@ def _radix_sort_u32_inplace(keys, scratch, counts, n):
             keys[i] = src[i]
 
 
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _gbdt_eval(v, base, trees):
-    """Evaluate a 3D decision-tree ensemble on a 1D feature vector with float32 split thresholds."""
-    value = base
-    for j in range(len(trees)):
-        nodes = trees[j]
-        t = 0
-        while nodes[t, 0] >= 0.0:
-            if np.float32(v[int(nodes[t, 0])]) <= nodes[t, 1]:
-                t = int(nodes[t, 2])
+# Compact cubic transitions span half the nearest distinct split gap.
+# Include the zero and unit reference points to protect features with mass there.
+_GBDT_SOFT_SCALE_FRACTION = 0.25
+_GBDT_SOFT_SINGLE_FRACTION = 1.0e-3
+# Zero and one are also discrete event indicators. Limit their one-sided
+# transition to one unit of the training input precision at unit scale.
+_GBDT_ATOM_WIDTH = float(np.finfo(np.float32).eps)
+
+
+@kernel(overloads="f64[3]", cache=True, nogil=True)
+def _gbdt_inv_scales(trees):
+    """Derive per-node soft-split inverse scales (1 / tau) from the tree ensemble."""
+    n_trees = trees.shape[0]
+    n_nodes = trees.shape[1]
+    inv_tau = np.zeros((n_trees, n_nodes), np.float64)
+    max_f = np.int64(-1)
+    n_int = np.int64(0)
+    for ti in range(n_trees):
+        for ni in range(n_nodes):
+            f = np.int64(trees[ti, ni, 0])
+            if f >= 0:
+                if f > max_f:
+                    max_f = f
+                n_int += 1
+    if max_f < 0 or n_int == 0:
+        return inv_tau
+    n_feat = max_f + 1
+    counts = np.zeros(n_feat, np.int64)
+    for ti in range(n_trees):
+        for ni in range(n_nodes):
+            f = np.int64(trees[ti, ni, 0])
+            if f >= 0:
+                counts[f] += 1
+    offsets = np.zeros(n_feat + 1, np.int64)
+    for f in range(n_feat):
+        offsets[f + 1] = offsets[f] + counts[f]
+    vals = np.empty(n_int, np.float64)
+    pos = offsets[:-1].copy()
+    for ti in range(n_trees):
+        for ni in range(n_nodes):
+            f = np.int64(trees[ti, ni, 0])
+            if f >= 0:
+                p = pos[f]
+                vals[p] = trees[ti, ni, 1]
+                pos[f] = p + 1
+    uniq = np.empty(n_int, np.float64)
+    u_off = np.zeros(n_feat + 1, np.int64)
+    u_pos = np.int64(0)
+    for f in range(n_feat):
+        lo = offsets[f]
+        hi = offsets[f + 1]
+        u_off[f] = u_pos
+        if hi <= lo:
+            continue
+        seg = vals[lo:hi]
+        seg.sort(kind="mergesort")
+        prev = seg[0]
+        uniq[u_pos] = prev
+        u_pos += 1
+        for k in range(1, hi - lo):
+            cur = seg[k]
+            if cur > prev:
+                uniq[u_pos] = cur
+                u_pos += 1
+                prev = cur
+    u_off[n_feat] = u_pos
+    for ti in range(n_trees):
+        for ni in range(n_nodes):
+            f = np.int64(trees[ti, ni, 0])
+            if f < 0:
+                continue
+            t = trees[ti, ni, 1]
+            ulo = u_off[f]
+            uhi = u_off[f + 1]
+            m = uhi - ulo
+            if m <= 1:
+                base_s = abs(t)
+                if base_s == 0.0:
+                    base_s = 1.0
+                tau = _GBDT_SOFT_SINGLE_FRACTION * base_s
             else:
-                t = int(nodes[t, 3])
-        value += nodes[t, 1]
+                lo_i = np.int64(0)
+                hi_i = m - 1
+                while lo_i < hi_i:
+                    mid = (lo_i + hi_i) // 2
+                    if uniq[ulo + mid] < t:
+                        lo_i = mid + 1
+                    else:
+                        hi_i = mid
+                k = lo_i
+                if k == 0:
+                    gap = uniq[ulo + 1] - uniq[ulo]
+                elif k >= m - 1:
+                    gap = uniq[uhi - 1] - uniq[uhi - 2]
+                else:
+                    gap = min(uniq[ulo + k + 1] - t, t - uniq[ulo + k - 1])
+                tau = _GBDT_SOFT_SCALE_FRACTION * gap
+            if t != 0.0:
+                tau = min(tau, _GBDT_SOFT_SCALE_FRACTION * abs(t))
+            if t != 1.0:
+                tau = min(tau, _GBDT_SOFT_SCALE_FRACTION * abs(t - 1.0))
+            if t == 0.0 or t == 1.0:
+                tau = min(tau, _GBDT_ATOM_WIDTH)
+            if tau < 1.0e-300:
+                tau = 1.0e-300
+            inv_tau[ti, ni] = 1.0 / tau
+    return inv_tau
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _tree_prediction(v, trees, inv_tau, ti, stack, mass):
+    """Propagate mass down one tree. Only a split inside its transition
+    visits both children. The stack fits even an unbalanced binary tree.
+
+    At zero and one, exact equality often represents a discrete event,
+    e.g. no discordances. Start the smooth transition there, retaining the
+    trained <= branch at equality. All other splits centre on the cut.
+    """
+    stack[0] = 0
+    mass[0] = 1.0
+    top = 1
+    result = 0.0
+    while top:
+        top -= 1
+        ni = stack[top]
+        weight = mass[top]
+        f = int(trees[ti, ni, 0])
+        threshold = trees[ti, ni, 1]
+        if f < 0:
+            result += weight * threshold
+            continue
+        z = (v[f] - threshold) * inv_tau[ti, ni]
+        x = z if threshold == 0.0 or threshold == 1.0 else 0.5 * (z + 1.0)
+        if x <= 0.0:
+            stack[top] = int(trees[ti, ni, 2])
+        elif x >= 1.0 or math.isnan(x):  # Trained <= test routes missing values right.
+            stack[top] = int(trees[ti, ni, 3])
+        else:
+            right = x * x * (3.0 - 2.0 * x)
+            stack[top] = int(trees[ti, ni, 3])
+            mass[top] = weight * right
+            top += 1
+            stack[top] = int(trees[ti, ni, 2])
+            mass[top] = weight * (1.0 - right)
+        top += 1
+    return result
+
+
+@kernel(overloads="f64[1], f64, f64[3], f64[2]", cache=True, nogil=True)
+def _gbdt_eval_scaled(v, base, trees, inv_tau):
+    """Evaluate the ensemble in tree order with one shared traversal stack."""
+    stack = np.empty(trees.shape[1], np.int32)
+    mass = np.empty(trees.shape[1], np.float64)
+    value = base
+    for ti in range(trees.shape[0]):
+        value += _tree_prediction(v, trees, inv_tau, ti, stack, mass)
     return value
+
+
+@kernel(overloads="f64[1], f64, f64[3]", cache=True, nogil=True)
+def _gbdt_eval(v, base, trees):
+    """Evaluate a 3D decision-tree ensemble on a 1D feature vector with float64 soft splits."""
+    inv_tau = _gbdt_inv_scales(trees)
+    return _gbdt_eval_scaled(v, base, trees, inv_tau)
 
 
 @kernel(overloads=OVERLOADS["preprocessing.boundaries"], cache=True, nogil=True)

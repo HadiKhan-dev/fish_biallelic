@@ -121,7 +121,7 @@ def test_t2_57_shared_gate_history_purity_and_no_cached_sniffing(monkeypatch):
     panels = _make_panels(blocks=2, rows_per_block=8, sites=5, seed=44701)
     geom = RowGeometry.from_panels(panels)
     cost = founder_code([8, 8])
-    rule = CountRuleParameters(bootstrap_resamples=32, shadow_combinations=8)
+    rule = CountRuleParameters(shadow_combinations=8)
     _disable_option_bounds(monkeypatch, 10)
 
     def make_gate():
@@ -215,7 +215,7 @@ def test_t2_58_overshoot_guard_resets_flags_clears_unverified_and_keeps_scales_s
     panels = _make_panels(blocks=2, rows_per_block=k0, sites=6, seed=44702)
     geom = RowGeometry.from_panels(panels)
     cost = founder_code([k0, k0])
-    rule = CountRuleParameters(bootstrap_resamples=32, shadow_combinations=8)
+    rule = CountRuleParameters(shadow_combinations=8)
     c5 = float(cost.at(5, include_start=False).threshold)
     true4 = {(i, i) for i in range(4)}
     weak = (4, 4)
@@ -434,7 +434,7 @@ def test_act_05_step2_guard_fix_cap_symmetry_and_post_gallop_reentry_bound(monke
     panels = _make_panels(blocks=2, rows_per_block=k0, sites=6, seed=44704)
     geom = RowGeometry.from_panels(panels)
     cost = founder_code([k0, k0])
-    rule = CountRuleParameters(bootstrap_resamples=32, shadow_combinations=8)
+    rule = CountRuleParameters(shadow_combinations=8)
     c5 = float(cost.at(5, include_start=False).threshold)
 
     # (a) step==2 guard passes INTERMEDIATE_FIXING_PROBE_CAP symmetrically when _supports_fixing_probe_cap=True,
@@ -813,7 +813,7 @@ def test_t2_66_digest_dict_eq_fromkeys_and_probe_cache_partial_reuse(monkeypatch
     panels = _make_panels(blocks=2, rows_per_block=8, sites=6, seed=44708)
     geom = RowGeometry.from_panels(panels)
     cost = founder_code([8, 8])
-    rule = CountRuleParameters(bootstrap_resamples=32, shadow_combinations=8)
+    rule = CountRuleParameters(shadow_combinations=8)
     c5 = float(cost.at(5, include_start=False).threshold)
     true4 = {(i, i) for i in range(4)}
     weak = (4, 4)

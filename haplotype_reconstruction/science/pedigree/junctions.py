@@ -20,32 +20,70 @@ __all__ = ["local_classes", "_local_classes", "_pooled_labels"]
 
 @kernel(overloads=OVERLOADS["junctions._local_classes"], cache=True, parallel=True, nogil=True)
 def _local_classes(named_alleles, bin_start, bin_stop):
-    """int16 [B, C]: first-occurrence local IBS class of each trajectory class in each bin."""
+    """int16 [B, C]: permutation- and REF/ALT-symmetric wildcard-compatible local IBS classes.
+
+    Equal nonempty observations always pool. For different called masks, demand
+    a common call even after any one overlapping marker is removed, and no
+    opposing jointly observed alleles. Pool only equal compatibility rows so
+    that ambiguous bridges cannot merge mutually conflicting trajectories.
+    All-uncalled and disjoint observations remain distinct.
+    """
     n_classes = named_alleles.shape[0]
     n_bins = len(bin_start)
     mapping = np.empty((n_bins, n_classes), dtype=np.int16)
     for block in prange(n_bins):
-        n_local = 0
         start = bin_start[block]
         stop = bin_stop[block]
+        if start >= stop:
+            for state in range(n_classes):
+                mapping[block, state] = state
+            continue
         called = np.zeros(n_classes, dtype=np.bool_)
         for state in range(n_classes):
             for site in range(start, stop):
                 if named_alleles[state, site] >= 0:
                     called[state] = True
                     break
+        # An isolated matching marker is too little to bridge differing missingness patterns.
+        compat = np.zeros((n_classes, n_classes), dtype=np.bool_)
+        for u in range(n_classes):
+            if not called[u]:
+                continue
+            compat[u, u] = True
+            for v in range(u + 1, n_classes):
+                if not called[v]:
+                    continue
+                ok = True
+                shared = 0
+                same_mask = True
+                for site in range(start, stop):
+                    au = named_alleles[u, site]
+                    av = named_alleles[v, site]
+                    if au >= 0 and av >= 0:
+                        if au != av:
+                            ok = False
+                            break
+                        shared += 1
+                    elif au != av:
+                        same_mask = False
+                if not same_mask and shared < 2:
+                    ok = False
+                compat[u, v] = ok
+                compat[v, u] = ok
+        n_local = 0
         for state in range(n_classes):
             local = -1
             if called[state]:
                 for previous in range(state):
-                    if not called[previous]:
+                    if not compat[state, previous]:
                         continue
-                    equivalent = True
-                    for site in range(start, stop):
-                        if named_alleles[state, site] != named_alleles[previous, site]:
-                            equivalent = False
+                    # Exact conflict-set equivalence: identical compatibility row over all called states.
+                    same_conflicts = True
+                    for other in range(n_classes):
+                        if called[other] and compat[state, other] != compat[previous, other]:
+                            same_conflicts = False
                             break
-                    if equivalent:
+                    if same_conflicts:
                         local = int(mapping[block, previous])
                         break
             if local < 0:

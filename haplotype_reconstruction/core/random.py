@@ -1,6 +1,6 @@
 """Name random streams with explicit seeds, generators and draw order.
 
-Count bootstrap keys use default JSON spacing and SHA-256 first eight bytes,
+Diagnostic count keys use default JSON spacing and SHA-256 first eight bytes,
 not the canonical digest encoding. Refinement's key is
 [span, B, incoming_K, label, kind]; joins use ('join_count', kind, span, K), where
 span is the content key of the decision's blocks (RowGeometry.stream_key: no coordinate,
@@ -40,7 +40,6 @@ __all__ = [
     "structure_stream",
     "child_seeds",
     "read_seeds",
-    "resampled_individuals",
 ]
 
 _UNSET = object()
@@ -48,7 +47,6 @@ _UNSET = object()
 # Supported stream names; deterministic content-hash folds do not use a stream.
 # There are no RandomState or explicitly constructed PCG64 streams.
 STREAMS = (
-    "assembly.count.bootstrap",  # count_rule/criterion.py: JSON decision key
     "simulation.structure",  # Python MT via structure_stream(master), not stream()
     "simulation.master",  # pedigree.py: cohort/depth then contig then child
     "simulation.child",  # pedigree.py: mother's gamete then father's
@@ -96,29 +94,19 @@ def bootstrap_seed(seed_key: Any) -> int:
     """Return the unsigned little-endian 64-bit seed of a JSON decision key.
 
     Refinement passes [span, B, incoming_K, label, kind]; joins pass
-    ('join_count', kind, span, K) through the same stream (span: RowGeometry.stream_key).
-    The same key must be reused by every member/refit/shadow of a count decision.
+    ('join_count', kind, span, K) as a diagnostic label (span: RowGeometry.stream_key).
+    The seed labels the family for diagnostics. It does not set the uncertainty band.
     """
     text = json.dumps(seed_key, sort_keys=True, default=_seed_json_default)
     return int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "little")
 
 
 def stream(name: str, *, seed: int | None = None, key: Any = _UNSET, index: int = 0) -> np.random.Generator:
-    """Construct a named PCG64 stream, without consuming any of its draws.
-
-    ``seed`` is the original integer seed. Count bootstrap accepts its JSON ``key``
-    or an already derived ``seed``. Founders take the zero-based contig ``index`` in
-    the bound contig order. Missing seeds and unknown names raise ValueError. No
-    global state is mutated.
-    """
+    """Construct an explicitly seeded simulation stream, without consuming any of its draws."""
     if name == "simulation.structure":
         raise ValueError("simulation.structure uses structure_stream(master), advancing the original master once")
     if name not in STREAMS:
         raise ValueError(f"unknown random stream {name!r}")
-    if name == "assembly.count.bootstrap" and key is not _UNSET:
-        if seed is not None:
-            raise ValueError("count bootstrap requires either key or seed, not both")
-        seed = bootstrap_seed(key)
     if seed is None:
         raise ValueError(f"{name}: a realised seed is required")
     if name == "simulation.reads":
@@ -161,11 +149,6 @@ def read_seeds(seed: int, contigs: int) -> tuple[int, ...]:
     """Draw one simulation read seed per contig, including already completed contigs."""
     rng = stream("simulation.reads", seed=seed)
     return tuple(int(rng.integers(0, 2**63)) for _ in range(contigs))
-
-
-def resampled_individuals(seed: int, resamples: int, samples: int) -> np.ndarray:
-    """Return int64[R, N] count-bootstrap sample indices in the original draw order."""
-    return stream("assembly.count.bootstrap", seed=seed).integers(0, samples, size=(resamples, samples))
 
 
 def realise_seed(seed: int | None) -> int:

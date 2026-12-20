@@ -255,35 +255,57 @@ def carrier_thresholds(max_depth: int, error_rate: float, level: float) -> np.nd
     return low
 
 
-def _region_bounds(passing_positions, regions):
-    """Positions cutting the passing sites into a palindromic balanced run of about ``regions`` regions; a cell's
-    region is the number of cuts at or below its position. Cuts that coincide, or fall at the first passing site,
-    are dropped. Palindromic region sizes preserve exact chromosome-mirror invariance."""
-    n = len(passing_positions)
-    if n <= 1 or regions <= 1:
-        return np.zeros(0, np.int64)
-    k = min(int(regions), n)
-    if (n % 2 == 1) and (k % 2 == 0):
-        k = k + 1 if k < n else k - 1
-    if k <= 1:
-        return np.zeros(0, np.int64)
-    base, extra = divmod(n, k)
-    sizes = [base] * k
-    if extra > 0:
-        if (k - extra) % 2 == 0:
-            start = (k - extra) // 2
-            for idx in range(start, start + extra):
-                sizes[idx] += 1
-        else:
-            center = k // 2
-            half = extra // 2
-            for idx in range(center - half, center):
-                sizes[idx] += 1
-            for idx in range(center + 1, center + 1 + half):
-                sizes[idx] += 1
-    indices = np.cumsum(sizes[:-1], dtype=np.int64)
-    cuts = passing_positions[indices]
-    return np.unique(cuts[cuts > passing_positions[0]]).astype(np.int64)
+def _region_anchors(passing_positions, regions) -> np.ndarray:
+    """Symmetric fixed-count quantile anchor positions float64[R] for linear-hat spatial profiles (D03-41).
+
+    Uses ``R = min(int(regions), n)`` without any odd-site parity bump (eliminating the 16 <-> 17 region
+    count jump on ``±1`` passing site) while preserving exact chromosome-mirror symmetry for every ``(n, R)``
+    pair via linear interpolation between adjacent anchors.
+    """
+    pos = np.asarray(passing_positions, dtype=np.float64)
+    n = len(pos)
+    if n <= 1 or int(regions) <= 1 or float(pos[-1] - pos[0]) <= 0.0:
+        return np.array([float(pos[0])], dtype=np.float64) if n >= 1 else np.zeros(0, dtype=np.float64)
+    r = min(int(regions), n)
+    p_lo = float(pos[0])
+    p_hi = float(pos[-1])
+    span = p_hi - p_lo
+    d_left = pos - p_lo
+    d_right = p_hi - pos
+    grid = np.arange(n, dtype=np.float64)
+    idx = ((np.arange(r, dtype=np.float64) + 0.5) / float(r)) * float(n - 1)
+    a_left = np.interp(idx, grid, d_left)
+    a_right = np.interp(idx, grid, d_right[::-1])[::-1]
+    anchors = p_lo + 0.5 * (a_left + (span - a_right))
+    anchors = np.unique(np.maximum.accumulate(anchors))
+    return np.ascontiguousarray(anchors, dtype=np.float64)
+
+
+def _region_weights(anchors: np.ndarray, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(r0, w0, r1, w1)`` linear-hat region membership weights for ``positions`` on ``anchors`` (D03-41).
+
+    Every position receives weights ``w0 + w1 == 1.0`` across adjacent anchor regions ``(r0, r1)``, continuous
+    in position and exact under chromosome mirroring for both even and odd region counts.
+    """
+    n = len(positions)
+    r = len(anchors)
+    if r <= 1 or n == 0:
+        zeros = np.zeros(n, dtype=np.int64)
+        return zeros, np.ones(n, dtype=np.float64), zeros, np.zeros(n, dtype=np.float64)
+    x = np.asarray(positions, dtype=np.float64)
+    below = x <= anchors[0]
+    above = x >= anchors[-1]
+    idx = np.searchsorted(anchors, x, side="right") - 1
+    r0 = np.where(below, 0, np.where(above, r - 2, np.clip(idx, 0, r - 2))).astype(np.int64)
+    r1 = r0 + 1
+    a0 = anchors[r0]
+    a1 = anchors[r1]
+    denom = a1 - a0
+    alpha = np.where(denom > 0.0, np.clip((x - a0) / np.where(denom > 0.0, denom, 1.0), 0.0, 1.0), 0.0)
+    alpha = np.where(below, 0.0, np.where(above, 1.0, alpha))
+    w0 = 1.0 - alpha
+    w1 = alpha
+    return r0, w0, r1, w1
 
 
 @kernel(overloads="i64[1]:ro, i64[1]*6, f64[1], f64[1]", cache=True, parallel=True, nogil=True)
@@ -419,7 +441,16 @@ class _Collector:
     it is weighted; complete cells are weighted once they outnumber the cells they are weighted against."""
 
     def __init__(
-        self, n_samples, error_rate, level, heterozygote_balance, read_sharing, region_bounds, *, reverse=False
+        self,
+        n_samples,
+        error_rate,
+        level,
+        heterozygote_balance,
+        read_sharing,
+        region_bounds,
+        *,
+        reverse=False,
+        region_anchors=None,
     ):
         self.reverse = ties.reverse_conventions(reverse)
         self.n = n_samples
@@ -444,8 +475,16 @@ class _Collector:
         # Bound the buffering/sorting lag window to the actual nonzero phi_bins span: no bin reads
         # neighbours at distance >= max(bin_upper), and empty nonzero bins always yield weight 1.
         self.reach = int(self.bin_upper.max()) if len(self.bin_upper) else 0
-        self.bounds = region_bounds
-        self.regions = len(region_bounds) + 1
+        if region_anchors is not None:
+            self.anchors = np.asarray(region_anchors, dtype=np.float64)
+            self.bounds = self.anchors
+            self.regions = max(1, len(self.anchors))
+            self._use_anchors = True
+        else:
+            self.anchors = None
+            self.bounds = region_bounds
+            self.regions = len(region_bounds) + 1
+            self._use_anchors = False
         self.context = (
             np.zeros(0, np.int64),
             np.zeros(0, np.int64),
@@ -569,7 +608,13 @@ class _Collector:
             return
         cw = np.ones(len(sample), dtype=np.float64) if cell_weight is None else np.asarray(cell_weight, dtype=np.float64)
         se = cw if self_excl is None else np.asarray(self_excl, dtype=np.float64)
-        region = np.searchsorted(self.bounds, position, side="right").astype(np.int64)
+        if self._use_anchors:
+            assert self.anchors is not None
+            r0, rw0, r1, rw1 = _region_weights(self.anchors, position)
+            region_pairs = ((r0, rw0), (r1, rw1))
+        else:
+            reg_hard = np.searchsorted(self.bounds, position, side="right").astype(np.int64)
+            region_pairs = ((reg_hard, np.ones(len(sample), dtype=np.float64)),)
         if self.reach > 0:
             if presorted and not len(neighbours[0]):
                 sums = np.zeros(len(sample), dtype=np.float64)
@@ -616,24 +661,39 @@ class _Collector:
         if int(d.min()) < 0 or int(k.min()) < 0:
             raise ValueError("eligible cell depths and minor counts must be non-negative")
         exceeds = self._structured or int(d.max()) >= _CODE or int(k.max()) >= _CODE
-        if exceeds:
-            if not self._structured:
-                self._structured = True
-                if self.codes:
-                    self.codes = [_decode_packed_hist(c, self.regions) for c in self.codes]
-            code = np.empty(len(sample), dtype=_HIST_KEY_DTYPE)
-            code["sample"] = sample
-            code["region"] = region
-            code["orientation"] = orientation
-            code["d"] = d
-            code["k"] = k
-        else:
-            code = (((sample * self.regions + region) * 2 + orientation) * _CODE + d) * _CODE + k
-        unique, where = np.unique(code, return_inverse=True)
-        self.codes.append(unique)
-        self.weights.append(np.bincount(where, weights=weight))
-        self.entries += len(unique)
-        self.pending_entries += len(unique)
+        if exceeds and not self._structured:
+            self._structured = True
+            if self.codes:
+                self.codes = [_decode_packed_hist(c, self.regions) for c in self.codes]
+        # D03-41: distribute each cell's weight linearly across adjacent anchor regions (or hard cut in legacy test mode).
+        for reg_arr, frac_arr in region_pairs:
+            pos_mask = frac_arr > 0.0
+            if not np.any(pos_mask):
+                continue
+            if bool(np.all(pos_mask)):
+                s_p, reg_p, o_p, d_p, k_p = sample, reg_arr, orientation, d, k
+                w_p = weight * frac_arr
+            else:
+                s_p = sample[pos_mask]
+                reg_p = reg_arr[pos_mask]
+                o_p = orientation[pos_mask]
+                d_p = d[pos_mask]
+                k_p = k[pos_mask]
+                w_p = weight[pos_mask] * frac_arr[pos_mask]
+            if self._structured:
+                code = np.empty(len(s_p), dtype=_HIST_KEY_DTYPE)
+                code["sample"] = s_p
+                code["region"] = reg_p
+                code["orientation"] = o_p
+                code["d"] = d_p
+                code["k"] = k_p
+            else:
+                code = (((s_p * self.regions + reg_p) * 2 + o_p) * _CODE + d_p) * _CODE + k_p
+            unique, where = np.unique(code, return_inverse=True)
+            self.codes.append(unique)
+            self.weights.append(np.bincount(where, weights=w_p))
+            self.entries += len(unique)
+            self.pending_entries += len(unique)
         base = len(self.codes[0]) if len(self.codes) > 1 else 0
         if self.pending_entries > max(_REDUCE_ENTRIES, base):
             self._reduce()
@@ -1849,9 +1909,16 @@ def assess_counts(
     n_samples = int(counts.shape[0])
     n_sel = len(selected)
     level = config.carrier_tail_level / max(n_samples - 1, 1)
-    bounds = _region_bounds(passing_positions, config.artefact_regions)
+    anchors = _region_anchors(passing_positions, config.artefact_regions)
     collector = _Collector(
-        n_samples, error_rate, level, heterozygote_balance, read_sharing, bounds, reverse=reverse
+        n_samples,
+        error_rate,
+        level,
+        heterozygote_balance,
+        read_sharing,
+        np.zeros(0, np.int64),
+        reverse=reverse,
+        region_anchors=anchors,
     )
     is_sorted = n_sel <= 1 or bool(np.all(passing_positions[1:] >= passing_positions[:-1]))
     use_strips = False
@@ -2063,9 +2130,16 @@ def _assess(
     )
     level = config.carrier_tail_level / max(n_samples - 1, 1)
     if collector is None:
-        bounds = _region_bounds(passing_positions, config.artefact_regions)
+        anchors = _region_anchors(passing_positions, config.artefact_regions)
         collector = _Collector(
-            n_samples, error_rate, level, heterozygote_balance, read_sharing, bounds, reverse=reverse
+            n_samples,
+            error_rate,
+            level,
+            heterozygote_balance,
+            read_sharing,
+            np.zeros(0, np.int64),
+            reverse=reverse,
+            region_anchors=anchors,
         )
         for alt, dep, positions in tiles:
             collector.add(alt, dep, positions)

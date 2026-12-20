@@ -70,7 +70,7 @@ def test_gamma_poisson_zero_probability_and_marginal_moments():
 
 def test_shared_site_factor_law_windows_and_order():
     # B = exp(Z - s^2/2), Z ~ N(0, s^2), s^2 = log(1 + cv^2): mean one, CV = cv; one draw per occupied window
-    # floor(position / width) in ascending window order, shared by every sample.
+    # keyed by floor(position / width), shared by every sample.
     cv, width = 0.5, 1000
     positions = np.sort(np.random.default_rng(3).choice(200_000_000, size=200_000, replace=False)).astype(np.int64)
     model = ReadModel(site_depth_cv=cv, site_depth_window_bp=width)
@@ -78,10 +78,12 @@ def test_shared_site_factor_law_windows_and_order():
     inputs = read_inputs(h, h, positions, 1.0, model, np.random.default_rng(17))
     windows, inverse = np.unique(positions // width, return_inverse=True)
     reference_rng = np.random.default_rng(17)
-    sigma = np.sqrt(np.log1p(cv**2))
-    reference = reference_rng.lognormal(-sigma**2 / 2, sigma, size=len(windows))
-    # Same documented draws in the same order: equal to the last bits (tolerance only for an equivalent formula).
-    np.testing.assert_allclose(inputs.site_factor, reference[inverse], rtol=1e-9)
+    # Exactly one parent-stream draw. Repeating on one site per physical
+    # window must give the same factors, regardless of window occupancy.
+    reference_rng.integers(0, 2**63)
+    sparse = np.zeros((1, len(windows)), np.int8)
+    reference = read_inputs(sparse, sparse, windows * width, 1.0, model, np.random.default_rng(17))
+    np.testing.assert_allclose(inputs.site_factor, reference.site_factor[inverse], rtol=1e-9, atol=1e-10)
     # The seed of the per-sample streams is the next draw of the contig stream.
     assert inputs.seed == int(reference_rng.integers(0, 2**63))
     per_window = inputs.site_factor[np.r_[True, np.diff(inverse) != 0]]

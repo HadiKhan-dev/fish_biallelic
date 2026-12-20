@@ -91,7 +91,7 @@ LONG_CORRECTION_MAX = 16
 # Surrogate block sub-binning defaults (H10): blocks spanning at most 0.25 cM
 # (matching discovery H2 L_target) stay a single surrogate bin (preserving the
 # one-bin fast path on dense WGS and coldspots);
-# wider blocks split symmetrically into up to 4 equal-Morgan sub-bins.
+# wider blocks use a centred grid with up to three occupied cells at the default cap.
 DEFAULT_SURROGATE_ONE_BIN_MORGANS = 0.0025
 DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK = 4
 
@@ -121,9 +121,8 @@ class RefinementParameters:
     surrogate_one_bin_morgans: maximum prepared-block genetic span (Morgans) kept
         as one surrogate bin (0.25 cM, matching discovery H2 L_target). Blocks
         within this threshold stay m_b = 1 so the one-bin fast paths remain active
-        on dense WGS and coldspots; wider blocks split symmetrically into equal
-        Morgan sub-bins up to surrogate_max_bins_per_block. The surrogate proposes
-        moves; acceptance scores every site exactly.
+        for short blocks and coldspots. Wider blocks use a grid centred on the genetic
+        midpoint. The surrogate proposes moves. Acceptance scores every site exactly.
     surrogate_max_bins_per_block: upper bound on surrogate sub-bins per prepared
         block (bins).
     sweep_limit: sweeps per fixed-K search; reaching it records nonconvergence.
@@ -167,9 +166,9 @@ class RefinementParameters:
 
     surrogate_one_bin_morgans: float = field(default=DEFAULT_SURROGATE_ONE_BIN_MORGANS, metadata={"provenance": (
         "Maximum prepared-block genetic span (Morgans) kept as a single surrogate bin (0.25 cM, matching discovery H2 "
-        "L_target); wider blocks split symmetrically into equal-Morgan sub-bins.")})
+        "L_target). Wider blocks use a grid centred on the genetic midpoint.")})
     surrogate_max_bins_per_block: int = field(default=DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK, metadata={
-        "provenance": "Maximum surrogate sub-bins per prepared block (bins); bounds per-block surrogate work."})
+        "provenance": "Upper bound on surrogate bins per block. The centred grid uses the largest odd cap within this limit."})
     sweep_limit: int = field(default=100, metadata={
         "provenance": "Maximum sweeps per fixed-K search (sweeps); reaching it records nonconvergence."})
     window_work_coefficient: int = field(default=DEFAULT_WINDOW_WORK_COEFFICIENT, metadata={"provenance": (

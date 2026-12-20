@@ -71,7 +71,8 @@ def reference(gl, observed, weights, cohort, half_band=2.0 ** -20):
             carried = w[i].sum() + w[:, i].sum() - w[i, i]
             mass[i] += carried
             if carried > 0.5 + half_band:
-                count[i] += 1
+                u = min(1.0, (carried - 0.5 - half_band) / 0.05)
+                count[i] += u**2 * (3 - 2 * u)
             elif carried >= 0.5 - half_band:
                 inside += 1
     return q, count, mass, inside
@@ -91,7 +92,8 @@ def test_exact_route_matches_direct_enumeration(rng, founders):
     # 1e-10: products of n sample likelihoods normalised once; far below any release threshold
     np.testing.assert_allclose(q, ref_q, rtol=0, atol=1e-10)
     np.testing.assert_allclose(mass, ref_mass, rtol=1e-9, atol=0)
-    assert count.tolist() == ref_count.tolist() and inside == ref_inside
+    np.testing.assert_allclose(count, ref_count, rtol=1e-9, atol=1e-10)
+    assert inside == ref_inside
     assert info[sp.INFO_METHOD] == sp.METHOD_CUBE and info[sp.INFO_CORE] == -1
     assert np.all(shell == 0.0) and boundary == 0.0
 

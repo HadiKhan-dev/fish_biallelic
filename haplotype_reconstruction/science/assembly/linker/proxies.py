@@ -3,12 +3,12 @@
 When a component has at most ``max_sites`` sites (or at most ``max_sites`` usable sites), all sites
 (respectively all usable sites) are kept unchanged so sparse and level-1 blocks lose no information.
 For larger components (higher assembly levels or dense sequencing), the selector locks the first and
-last ``endpoint_anchors`` usable sites so component boundaries stay densely anchored, caps contiguous
-interior zero-Morgan coldspot plateaus (``ΔM = 0``) within the genetic map's knot span ``[knots[0],
-knots[-1]]`` to at most ``coldspot_cap`` sites, and allocates the remaining interior budget across an
-odd number of equal-Morgan strata with exact chromosome-mirror symmetry. When no genetic map is
-supplied (or a map-free contig has zero fallback rate), the interior budget is filled by mirror-safe
-symmetric uniform stride without coldspot capping.
+last ``endpoint_anchors`` usable sites so component boundaries stay densely anchored, and allocates the
+remaining interior budget by continuous ``O(L)`` Morgan-density water-filling (smoothly weighting
+interior zero-Morgan coldspot plateaus within the genetic map's knot span ``[knots[0], knots[-1]]``
+according to ``coldspot_cap`` without hard stratum-count jumps) with exact chromosome-mirror symmetry.
+When no genetic map is supplied (or a map-free contig has zero fallback rate), the interior budget is
+filled by mirror-safe symmetric uniform stride.
 
 Owns the linker proxies boundary (AJ05). Must not read files, clocks or
 environment, allocate execution resources or publish diagnostics.
@@ -35,7 +35,6 @@ _DEFAULT_LINKER = LinkerParameters()
 DEFAULT_ENDPOINT_ANCHORS = _DEFAULT_LINKER.endpoint_anchors
 DEFAULT_COLDSPOT_CAP = _DEFAULT_LINKER.coldspot_cap
 DEFAULT_TARGET_SPACING_MORGANS = LINKER_TARGET_SPACING_MORGANS
-_SNAP_TOL = 1e-11
 
 
 def _symmetric_target(n: int, target: int, *, allow_zero: bool) -> int:
@@ -74,150 +73,6 @@ def symmetric_stride(indices: np.ndarray, target: int, *, right_bias: bool = Fal
     if right_bias:
         return _shared_symmetric_stride(indices[::-1], target)[::-1]
     return _shared_symmetric_stride(indices, target)
-
-
-@kernel(overloads="f64[1], i64, f64, f64", cache=True, nogil=True)
-def _cap_plateaus_kernel(coords, cap, c_first, c_last):
-    """Streaming plateau cap over ascending ``coords``: returns ``(capped, local_indices)``.
-
-    When no contiguous ``ΔM == 0`` run exceeds ``cap``, returns ``(False, empty)`` with zero allocations.
-    ``c_first`` and ``c_last`` are the full interior's Morgan endpoints so odd-``cap`` tie breaking mirrors
-    symmetrically even when ``coords`` is a partial-knot sub-slice.
-    """
-    n = len(coords)
-    if n < 2 or (cap > 0 and n <= cap):
-        return False, np.empty(0, dtype=np.int64)
-    span_m = c_last - c_first
-    any_oversized = False
-    total_out = 0
-    s = 0
-    while s < n:
-        c = coords[s]
-        e = s + 1
-        while e < n and coords[e] == c:
-            e += 1
-        run_len = e - s
-        if run_len >= 2 and run_len > cap:
-            any_oversized = True
-            t = cap
-            if t > 0 and t % 2 == 1 and run_len % 2 == 0:
-                if span_m > 0.0:
-                    is_mid = abs((c - c_first) - (c_last - coords[e - 1])) <= _SNAP_TOL * span_m
-                else:
-                    is_mid = s == (n - e)
-                if is_mid:
-                    t -= 1
-            total_out += t
-        else:
-            total_out += run_len
-        s = e
-    if not any_oversized:
-        return False, np.empty(0, dtype=np.int64)
-
-    out = np.empty(total_out, dtype=np.int64)
-    pos = 0
-    s = 0
-    while s < n:
-        c = coords[s]
-        e = s + 1
-        while e < n and coords[e] == c:
-            e += 1
-        run_len = e - s
-        if run_len >= 2 and run_len > cap:
-            t = cap
-            rb = False
-            if span_m > 0.0:
-                d_l = c - c_first
-                d_r = c_last - coords[e - 1]
-                is_mid = abs(d_l - d_r) <= _SNAP_TOL * span_m
-                rb = d_l > d_r
-            else:
-                is_mid = s == (n - e)
-                rb = s > (n - e)
-            if is_mid and t > 0 and t % 2 == 1 and run_len % 2 == 0:
-                t -= 1
-            if t > 0:
-                if t == 1:
-                    out[pos] = s + (run_len // 2 if rb else (run_len - 1) // 2)
-                else:
-                    half = t // 2
-                    denom = t - 1
-                    span = run_len - 1
-                    for k in range(half):
-                        idx = (k * span + denom // 2) // denom
-                        out[pos + k] = s + idx
-                        out[pos + t - 1 - k] = s + span - idx
-                    if t % 2 == 1:
-                        out[pos + half] = s + (run_len // 2 if rb else (run_len - 1) // 2)
-                pos += t
-        else:
-            for j in range(s, e):
-                out[pos] = j
-                pos += 1
-        s = e
-    return True, out
-
-
-@kernel(overloads="f64[1], f64, i64", cache=True, nogil=True)
-def _group_morgan_strata(m_int, span, g_count):
-    """Single-pass mirror-symmetric Morgan-stratum grouping into ``(uniq, first_idx, counts)`` (O(G) memory).
-
-    Snaps ``(d / span) * g_count`` within ``1e-11 * max(1, val)`` of an integer boundary so 1-ULP
-    ``cumulative_morgans`` drift under chromosome mirroring or coordinate translation never shifts a stratum.
-    """
-    n = len(m_int)
-    m0 = m_int[0]
-    m1 = m_int[n - 1]
-    mid_stratum = g_count // 2
-    g_float = float(g_count)
-    tol = _SNAP_TOL
-    uniq = np.empty(g_count, dtype=np.int64)
-    first_idx = np.empty(g_count, dtype=np.int64)
-    counts = np.empty(g_count, dtype=np.int64)
-    n_occ = 0
-    prev = -1
-    for i in range(n):
-        d_left = m_int[i] - m0
-        d_right = m1 - m_int[i]
-        if abs(d_left - d_right) <= tol * span:
-            g = mid_stratum
-        elif d_left < d_right:
-            val = (d_left / span) * g_float
-            nearest = math.floor(val + 0.5)
-            scale = val if val > 1.0 else 1.0
-            if abs(val - nearest) <= tol * scale:
-                g = int(nearest)
-            else:
-                g = int(math.floor(val))
-            if g >= g_count:
-                g = g_count - 1
-            elif g < 0:
-                g = 0
-        else:
-            val = (d_right / span) * g_float
-            nearest = math.floor(val + 0.5)
-            scale = val if val > 1.0 else 1.0
-            if abs(val - nearest) <= tol * scale:
-                g = int(nearest)
-            else:
-                g = int(math.floor(val))
-            if g >= g_count:
-                g = g_count - 1
-            elif g < 0:
-                g = 0
-            g = (g_count - 1) - g
-        if g < prev:
-            g = prev
-        if g != prev:
-            if n_occ > 0:
-                counts[n_occ - 1] = i - first_idx[n_occ - 1]
-            uniq[n_occ] = g
-            first_idx[n_occ] = i
-            n_occ += 1
-            prev = g
-    if n_occ > 0:
-        counts[n_occ - 1] = n - first_idx[n_occ - 1]
-    return uniq[:n_occ], first_idx[:n_occ], counts[:n_occ]
 
 
 @kernel(overloads="f64[1], i64, i64, i64, i64, f64", cache=True, nogil=True)
@@ -417,13 +272,13 @@ def proxy_from_usable(
 
     1. Lock the first ``e`` and last ``e`` usable sites, ``e = min(endpoint_anchors, max_sites // 2)``.
     2. When ``genetic_map`` and ``positions`` are supplied:
-       - On a supplied map (``genetic_map.has_map``), cap contiguous interior ``ΔM == 0`` plateaus strictly
-         within ``[knots[0], knots[-1]]`` to at most ``coldspot_cap`` sites (unmapped fallback tails are not
-         coldspot-capped), then allocate the remaining interior budget across an odd number ``G`` of
-         equal-Morgan strata by water-filling with exact chromosome-mirror symmetry.
-       - On a map-free contig, use relative coordinates ``(pos - pos[0]) * fallback_rate_per_bp`` when
-         ``fallback_rate_per_bp > 0`` (eliminating origin-cancellation drift), or fall back directly to
-         mirror-safe ``symmetric_stride`` when ``fallback_rate_per_bp == 0``.
+       - On a supplied map (``genetic_map.has_map``), allocate the remaining interior budget by continuous
+         ``O(L)`` Morgan-density water-filling (weighting interior coldspot sites strictly within
+         ``[knots[0], knots[-1]]`` smoothly via ``coldspot_cap`` while keeping unmapped fallback tails at
+         arm weight) with exact chromosome-mirror symmetry and zero stratum-count parity cliffs.
+       - On a map-free contig, use relative interval increments ``diff(pos_int) * fallback_rate_per_bp``
+         when ``fallback_rate_per_bp > 0`` (eliminating origin-cancellation drift), or fall back directly
+         to mirror-safe ``symmetric_stride`` when ``fallback_rate_per_bp == 0``.
     3. When ``genetic_map`` or ``positions`` is ``None``, fill the interior budget via mirror-safe
        ``symmetric_stride``. Never returns an empty array when ``max_sites >= 1`` and usable sites exist.
     """

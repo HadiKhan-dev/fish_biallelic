@@ -403,19 +403,6 @@ def test_h7_proxy_200k_sites_compiled_kernels_and_bounds():
     declared = set(linker_proxies._smooth_proxy_select_kernel.kernel_declaration.overloads)
     assert compiled == declared, f"_smooth_proxy_select_kernel compiled {compiled} != declared {declared}"
 
-    # Legacy helper kernels remain callable with declared overloads.
-    m_cold = np.ascontiguousarray(gm_cold.cumulative_morgans(positions[200 : length - 200]), dtype=np.float64)
-    capped, keep_local = linker_proxies._cap_plateaus_kernel(m_cold, 64, float(m_cold[0]), float(m_cold[-1]))
-    assert capped
-    assert len(keep_local) == (length - 400) - 100_001 + 64
-    m_after = np.ascontiguousarray(m_cold[keep_local], dtype=np.float64)
-    uniq, first_idx, counts = linker_proxies._group_morgan_strata(m_after, float(m_after[-1] - m_after[0]), 201)
-    assert len(uniq) <= 201
-    assert int(counts.sum()) == len(m_after)
-    assert np.all(np.diff(first_idx) > 0)
-    for fn in (linker_proxies._cap_plateaus_kernel, linker_proxies._group_morgan_strata):
-        assert set(fn.signatures) == set(fn.kernel_declaration.overloads)
-
 
 @pytest.mark.method_unit("aj07")
 def test_h7_fit_transitions_end_to_end_swap_invariance():
@@ -678,8 +665,7 @@ def test_h7_proxy_partial_knots_zero_rate_nonempty_and_flat_parity():
 def test_h7_kernel_inventory_registers_linker_proxies():
     """linker.proxies is registered in science.assembly.kernel_inventory.MODULES with declared overloads."""
     assert linker_proxies in kernel_inventory.MODULES
-    assert len(linker_proxies._cap_plateaus_kernel.kernel_declaration.overloads) == 1
-    assert len(linker_proxies._group_morgan_strata.kernel_declaration.overloads) == 1
+    assert len(linker_proxies._smooth_proxy_select_kernel.kernel_declaration.overloads) == 1
 
 
 @pytest.mark.method_unit("aj06")

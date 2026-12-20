@@ -364,7 +364,8 @@ def test_reference_window_guards_high_low_fallback_and_sparse_maps():
     assert len(w_ultra_std) == 3  # 9 kb = 0.045 cM <= 0.20 cM -> exact site-cap split ceil(3000 / 1024) = 3
     w_ultra_high = build_reference_windows(pos_ultra, gmap_high, params)
     assert np.all(np.array([e - s for s, e in w_ultra_high]) <= params.reference_window_max_sites)
-    assert len(w_ultra_high) == 4  # 9 kb = 0.225 cM splits to 2 x 1500, each site-capped to 2 x 750
+    # Center-anchored Morgan grid (D08-15) keeps 3 balanced windows <= 1024 sites rather than jumping 3 -> 4 at 0.20 cM.
+    assert len(w_ultra_high) == 3
 
     # 4. merge_max_morgans = 2.0 cM overrides W_bp_min = 25 kb on extreme hotspot (250 cM/Mb: 25 kb = 6.25 cM).
     pos_hot = np.arange(1, 501, dtype=np.int64) * 500  # 250 kb = 62.5 cM

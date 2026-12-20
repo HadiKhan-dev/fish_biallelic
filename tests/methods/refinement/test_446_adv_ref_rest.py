@@ -176,7 +176,7 @@ def test_p1_2_and_p1_3_overshoot_guard_dilution_reuse_unmixed_record_and_flags(m
     panels = _make_panels(blocks=2, rows_per_block=k0, sites=6, seed=446102)
     geom = RowGeometry.from_panels(panels)
     cost = founder_code([k0, k0])
-    rule = CountRuleParameters(bootstrap_resamples=32, shadow_combinations=8)
+    rule = CountRuleParameters(shadow_combinations=8)
     c5 = float(cost.at(5, include_start=False).threshold)
     # Construct switch-cost dilution: F(6) - F(4) < 0 < C_5 (so the old F(6) - F(4) + norm_adj > C_5 gate
     # skipped the guard!), yet F(5) - F(4) = 1.6 * C_5 > C_5, so founder #4 MUST survive!
@@ -280,7 +280,7 @@ def test_p1_4_r3b_exit_refits_capped_final_and_probes_direct_step1(monkeypatch):
     panels = _make_panels(blocks=2, rows_per_block=k0, sites=6, seed=446104)
     geom = RowGeometry.from_panels(panels)
     cost = founder_code([k0, k0])
-    rule = CountRuleParameters(bootstrap_resamples=32, shadow_combinations=8)
+    rule = CountRuleParameters(shadow_combinations=8)
     team = B.team(1)
 
     # (a) Last accepted drop is step >= 2 (8 -> 4 via gallop): exact.k4 must run with fixing_probe_cap=0,
@@ -308,7 +308,7 @@ def test_p1_4_r3b_exit_refits_capped_final_and_probes_direct_step1(monkeypatch):
     # capped fit is produced and no trailing exact.k4 cleanup refit is needed.
     assert calls_a and all(cap == 0 for _, _, cap in calls_a)
 
-    # Also verify _SteppedReplay runs multi-drop replay steps with exact fixing_probe_cap=0.
+    # Also verify _RootStart checks the start at full precision before any multi-drop decisions.
     eng_rep = _StubEngine(score_a, samples=samples, blocks=2, rows_per_block=k0)
     eng_rep._supports_fixing_probe_cap = True
     rep_calls: list[tuple[str, int]] = []
@@ -324,14 +324,8 @@ def test_p1_4_r3b_exit_refits_capped_final_and_probes_direct_step1(monkeypatch):
     alt0[0, 0] = 9
     ref4 = np.delete(ref0, (4, 5), axis=0)
     path = count._DeletionPath(start=ref0, steps=[("r2", (4, 5), ref4)])
-    dummy = count.CountPass(
-        rows=ref4, scores=np.zeros(samples), F=0.0, founders_before=6, fits=(), decisions=(),
-        final_fit="r2.del4_5", weak_junctions=(), ambiguous=False,
-    )
-    replayed = count._SteppedReplay(eng_rep, alt0, path).finish(dummy, team)
-    assert replayed is not None and replayed is not count._MERGED
-    assert ("r2.del3_4", 0) in rep_calls
-    assert all(cap == 0 for _, cap in rep_calls)
+    assert not count._RootStart(eng_rep, alt0, path).merges(team)
+    assert rep_calls == [("start", 0)]  # No untested multi-drop replay.
 
     # (b) lo=6 set by rejecting multi-step 8 -> 6 (because batch refit from K=8 is trapped in a suboptimal panel
     #     that drops a true founder), then 8 -> 7 succeeds, and direct 7 -> 6 MUST be probed and succeed!
@@ -793,6 +787,6 @@ def test_p2_16_17_and_combinations_capped(monkeypatch):
     inf = np.array([[0, 0, 0, 1, 1, 1], [1, 1, 0, 0, 1, 0], [0, 1, 1, 0, 0, 1], [1, 0, 1, 1, 0, 0]], np.int8)
     count.count_pass(
         eng, RowGeometry([inf, inf]), X, founder_code([4, 4]),
-        CountRuleParameters(bootstrap_resamples=32), B.team(1), ("pop-fit-scores", 1), record_hidden_failures=False,
+        CountRuleParameters(), B.team(1), ("pop-fit-scores", 1), record_hidden_failures=False,
     )
     assert not eng.ledger.fit_scores

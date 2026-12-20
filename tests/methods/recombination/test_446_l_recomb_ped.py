@@ -295,9 +295,9 @@ def test_l5_pairing_exact_parity_and_invariances():
 
 def test_l5_pairing_linear_ram_at_j2000():
     """L5 _best_pairing_scores allocates O(J) pairing RAM (far below 8 * J^2 = 32 MiB at J=2,000)."""
-    # Warm up compiled kernels before tracing allocations.
+    # Warm up compiled kernels (including >=2 distinct patterns for _pairing_best_sparse) before tracing allocations.
     w_dec = np.ones((2, 8), bool)
-    w_odd = np.array([[1, 1, 1, 1, 0, 0, 0, 0], [1, 1, 1, 1, 0, 0, 0, 0]], np.int64)
+    w_odd = np.array([[1, 1, 1, 1, 0, 0, 0, 0], [1, 1, 0, 0, 1, 1, 0, 0]], np.int64)
     w_loci = [dict(decidable=w_dec[i], odd=w_odd[i]) for i in range(2)]
     junctions._best_pairing_scores(w_dec, w_loci, np.array([0, 8], np.int64), np.arange(8, dtype=np.int64), [1, 1])
 
@@ -316,9 +316,14 @@ def test_l5_pairing_linear_ram_at_j2000():
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     assert bj.shape == (j_n,) and bs.shape == (j_n,)
-    assert int(np.count_nonzero(bj >= 0)) == junctions._MAX_PAIRING_LOCI
+    # v4.53.0 D10-34: default exact deduplicated branch-and-bound pairs all 2,000 loci in O(J) RAM.
+    assert int(np.count_nonzero(bj >= 0)) == j_n
     # Old float64[2000, 2000] was 32 MiB; O(J) pairing + cache uses < 12 MiB.
     assert peak < 12 * 1024 * 1024, f"peak RAM {peak / (1024 * 1024):.2f} MiB exceeds 12 MiB"
+    bj_cap, _ = junctions._best_pairing_scores(
+        dec, loci, po, pe, np.full(j_n, 2, np.int64), mixing_scores=mix, max_pairing_loci=junctions._MAX_PAIRING_LOCI
+    )
+    assert int(np.count_nonzero(bj_cap >= 0)) == junctions._MAX_PAIRING_LOCI
 
     # Sparse J=2,000 within candidate budget stays 100% exact (no cap) and uses O(J * E) RAM (<< 32 MiB).
     e_sp = 400

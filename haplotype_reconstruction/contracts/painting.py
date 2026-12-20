@@ -576,7 +576,7 @@ class LabelContinuity:
 
     accepted: the painted panel is the relabelled one.
     reason: 'relabelled', 'no_link_or_movable_row', 'no_evidence', 'no_move',
-        'trajectory_classes_changed' or 'painted_switches_not_lowered'.
+        'trajectory_classes_changed' or 'likelihood_not_improved'.
     link_points: atomic-span boundaries inside the selected sites;
     movable_rows: singleton anchored classes (only these exchange labels);
     switch_unit_nats: median cost of one track change over the bin edges;

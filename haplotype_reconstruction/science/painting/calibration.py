@@ -18,7 +18,7 @@ from ..shared.observation import _column_indices, background_likelihoods, misrea
 from . import emissions, fidelity
 from .genotype_laws import dosage_laws, unnormalized_dosage_laws
 from .parameters import EMISSION_CACHE_MAX_BYTES, NOMINAL_WINDOW_SITES
-from .label_continuity import relabel_component
+from .label_continuity import blend_chain_model, relabel_component
 from .run import component_model, decoding_grid, decoding_model, _raw_batches
 from .states import build_calibration_fold_blocks, with_cohort
 
@@ -311,9 +311,10 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
         emission_cache_bytes=EMISSION_CACHE_MAX_BYTES,
         emission_builder=shared,
     )
-    # P8-09: match paint_chromosome by refitting the copying model on the relabelled panel when moves are accepted.
+    # P8-09 / D08-04: refit copying model on accepted relabelling with smooth C1 blend across the acceptance seam.
     if continuity.accepted:
-        model = component_model(
+        pre_model = model
+        post_model = component_model(
             painted,
             evidence.likelihoods,
             masked,
@@ -327,6 +328,7 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
             emission_builder=shared,
             copy_mass=copy_mass,
         )
+        model = blend_chain_model(pre_model, post_model, continuity, painted, reference, genetic_map)
     states, bins = decoding_grid(painted, reference, genetic_map)
     capable, _, local_keys, _, selected = decoding_model(states, bins, sites, genetic_map, model)
     if not np.array_equal(selected[hidden_sites], hidden_columns):

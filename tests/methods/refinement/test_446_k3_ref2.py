@@ -361,9 +361,9 @@ def test_r_new_1_intermediate_fixing_probe_cap_and_store_isolation(monkeypatch):
     )
 
     w_exact = proposals._new_work(10**12, samples, units, k, r, 1, HYBRID_FRONTIER)
-    assert len(w_exact) == proposals.WINDOW_SHARED + 2
+    assert len(w_exact) == proposals.WINDOW_USED_REM + 1 and w_exact[proposals.WINDOW_FIX_CAP] == 0
     w_cap = proposals._new_work(10**12, samples, units, k, r, 1, HYBRID_FRONTIER, fixing_probe_cap=1)
-    assert len(w_cap) == proposals.WINDOW_FIX_CAP + 1 and int(w_cap[proposals.WINDOW_FIX_CAP]) == 1
+    assert len(w_cap) == proposals.WINDOW_USED_REM + 1 and int(w_cap[proposals.WINDOW_FIX_CAP]) == 1
 
     st_c, rows_c, _, _, _, fx_c, _ = proposals.solve_template(
         em, cols, sizes, np.array([0], dtype=np.int64), 0.0, start, end, 64, False, w_cap
@@ -427,7 +427,7 @@ def test_r_new_1_intermediate_fixing_probe_cap_and_store_isolation(monkeypatch):
     inf = np.tile(np.arange(K0)[:, None] % 2, (1, 6)).astype(np.int8)
     geom = RowGeometry([inf, inf])
     count.count_pass(
-        stub, geom, X12, founder_code([K0, K0]), CountRuleParameters(bootstrap_resamples=32),
+        stub, geom, X12, founder_code([K0, K0]), CountRuleParameters(),
         team, ("fix-cap-check", 1), record_hidden_failures=False,
     )
     step1_or_start = [
@@ -677,7 +677,7 @@ def test_r_new_2_tie_outcomes_dedup_round_cache_and_pair_dosages(monkeypatch):
     inf = np.array([[0, 0, 0, 1, 1, 1], [1, 1, 0, 0, 1, 0], [0, 1, 1, 0, 0, 1], [1, 0, 1, 1, 0, 0]], np.int8)
     res = count.count_pass(
         eng, RowGeometry([inf, inf]), X, founder_code([4, 4]),
-        CountRuleParameters(bootstrap_resamples=32), B.team(1), ("dedup", 1),
+        CountRuleParameters(), B.team(1), ("dedup", 1),
         record_hidden_failures=False,
     )
     assert res.decisions
@@ -783,7 +783,7 @@ def test_incoming_overflow_p_fam_cap_and_release_roundtrip(monkeypatch):
     inf[:3] = np.array([[0, 0, 1, 1, 0], [1, 1, 0, 0, 1], [0, 1, 0, 1, 1]], np.int8)
     res = count.count_pass(
         eng, RowGeometry([inf, inf]), np.asarray(rows, np.int64), founder_code([3, 3]),
-        CountRuleParameters(bootstrap_resamples=16), B.team(1), ("pfam-cap", 1),
+        CountRuleParameters(), B.team(1), ("pfam-cap", 1),
         alternative_starts=alts, record_hidden_failures=False,
     )
     assert res.branch_status == "unresolved_budget"

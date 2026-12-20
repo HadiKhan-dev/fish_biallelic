@@ -1,5 +1,51 @@
 # Changelog
 
+## 4.53.0 (20 December 2026)
+
+### Inference
+
+- Partition discovery markers by a symmetric dynamic program, use weighted landmark
+  groups at every cohort size and check the diameter of lifted groups. Score single-row
+  deletions with switching at all supported founder counts. Compare selection starts
+  with a common final probe depth.
+- Centre genetic and physical grids on the data span. Space family markers locally and
+  allow partially informative samples to link adjacent components. Short edge bins,
+  material units, labels and release decisions can still change discretely.
+- Evaluate the joint founder-count interval with shared Dirichlet weights. Protect the
+  lower endpoint against omitting a small set of carriers. This changes ambiguity flags.
+  Tied incoming panels now evaluate their own deletions unless their starting fits agree.
+- On a window work limit, use a separately charged seeded search for affected founders.
+  Retain only converged, safe exchange prefixes. Recheck gap repairs after a final rollback.
+- Reuse a join across changes to ALT probabilities only when all inputs relevant to its
+  decisions and its nearest-row answers agree. Reduce join scratch and change checkpoint
+  spacing in the founder gate.
+- Use smooth pedigree tree splits, require shared allele evidence when pooling incomplete
+  trajectories and revise crossover peak grouping and pairing. The pedigree models retain
+  their existing calibration.
+
+### Simulation and reporting
+
+- Simulate continuous crossovers under both mapped and constant rates. Key depth,
+  context and exogenous draws by physical location. Fixed seeds can produce different
+  simulated data. Use sample-specific signs in the pooled read-sharing diagnostic.
+- Taper high-depth evidence near the fitting limit. Report raw fold counts and use
+  weighted exposure in predictive comparisons.
+
+### Validation and known limitations
+
+- The unified suite passed all 7,583 tests with 22 warnings. The release
+  benchmark is partial. Only `flagged` and `h_sparse_lowdepth` finished.
+  Together they recovered 230 of 240 true pedigree edges with no extra edges.
+  The exact founder count matched on 8 of 12 chromosomes, compared with 9 of
+  12 in 4.52. All 12 chromosomes had the same positions and read counts
+  in both versions. The recorded crossover truth differed on all 12.
+- The `tc3` run stopped during c6 assembly. A bounded founder-count comparison
+  can spend hours rescoring closely related panels. Five arms were not run.
+  Full eight-arm validation is planned for 4.54.
+- The site-quality filter can fail on some bimodal depth distributions.
+  Pedigree support for a single parent can become stale after a partial
+  child assignment is withdrawn. Both issues are addressed in the 4.54 work.
+
 ## 4.52.0 (20 December 2026)
 
 ### Inference

@@ -83,7 +83,7 @@ def test_common_block_options_bound_every_deletion_and_certify_the_skip():
     assert round_.refitted
     # The path-only decision is still certified without any refits.
     bare = count.count_pass(
-        engine, geometry, rows, code(fixture), CountRuleParameters(bootstrap_resamples=200),
+        engine, geometry, rows, code(fixture), CountRuleParameters(),
         budget, ("subset-proof", 1), gate=None,
     )
     deletion = next(d for d in bare.decisions if d.kind == "deletion")
@@ -99,7 +99,7 @@ def test_symmetric_null_scores_the_complete_nearest_family_when_the_total_clears
     smaller = engine.per_sample(rows[:2], budget)
     assert larger.sum() - smaller.sum() > 20
     view = count._CountSamples(engine.workspace.count_samples)
-    rule = CountRuleParameters(bootstrap_resamples=40, shadow_combinations=64)
+    rule = CountRuleParameters(shadow_combinations=64)
     decision, without, cells, details = count._symmetric_decision(
         engine, geometry, rows, larger, smaller, budget, code(fixture), rule, ["symmetric", 7], "deletion", view
     )

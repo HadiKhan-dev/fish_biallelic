@@ -574,22 +574,23 @@ def test_reads_exogenous_windows_avoids_np_unique_and_matches_reference(monkeypa
     ri = reads.read_inputs(h0, h1, positions, 5.0, model, np.random.default_rng(505))
     assert unique_calls == 0
 
-    # Independent reference using np.unique directly on the same RNG state.
+    # v4.53.0 D02-19: exogenous windows are keyed by physical window index (SplitMix64) avoiding np.unique.
     g = np.random.default_rng(505)
     _ = int(g.integers(0, 2**63))
+    exo_seed = int(g.integers(0, 2**63))
     wins, inv = real_unique(positions // model.exogenous_window_bp, return_inverse=True)
-    conserved = g.random(len(wins)) < model.exogenous_window_fraction
-    base = (g.random(len(positions)) < model.exogenous_alt_probability).astype(np.int8)
+    conserved = reads._window_uniform(exo_seed, 11, wins) < model.exogenous_window_fraction
+    base = (reads._window_uniform(exo_seed, 12, positions) < model.exogenous_alt_probability).astype(np.int8)
     expected = np.where(conserved[inv], base, -1).astype(np.int8)
     assert_array_equal(ri.exogenous_allele, expected)
 
 
 # ---------------------------------------------------------------------------
-# End-to-end bit-exact simulated output parity against pre-4.47 baseline
+# Fixed simulation stream records, including physical keys for 4.53
 # ---------------------------------------------------------------------------
 
 
-def test_end_to_end_bit_exact_parity_against_v446_baseline(monkeypatch):
+def test_simulator_streams_on_fixed_inputs(monkeypatch):
     expected = {
         "coal": "b75f618074eb3d397a0d86e45764da23509d8f4db34a55024ceb06e1aaee1a9f",
         "coal_end": "d5a33747ea2d6a5f099e871aa0a53eb0e73a5d636a0f10d5fc60f1a591fb2029",
@@ -598,15 +599,15 @@ def test_end_to_end_bit_exact_parity_against_v446_baseline(monkeypatch):
         "inj_misspecified": "079f7e26873b4d4055dbb41417bd339ce553edb1c0df47282915398812f362e0",
         "inj_stretch": "e9cdf82e93ef4234623b26499fb38e37772680b7669012a710f5bd9f9b17b025",
         "inj_uniform": "cb07f2c5b4f9806b1212b7d277e86aa807fdeee49ecc59b403e8b745397ca73c",
-        # Sample-keyed read streams widened from 32-bit to 128-bit sample-ID hashes (4.51, P1-16).
-        "is": "0b8fa3755859ba8c0e43631e1d5840822da1ff3145f68b7bf0730b32ced198a8",
-        # The mixed long-read model converts context indels (4.48) and uses 128-bit sample-ID hashes (4.51, P1-16).
-        "lr": "b7e5d171b3ea321336a6f8523b5df01da000c9a82f279b03d22caf6eaba5b8ca",
+        # Sample-keyed read streams widened to 128-bit hashes (4.51, P1-16) and physical-window-keyed
+        # site/region/exogenous factors via SplitMix64 (4.53, D02-19).
+        "is": "2628c360e98ae2f033aa78bf4966d7de0ee7f0fa81ffdfaeda4820d6b3f1c0fe",
+        # Mixed long-read model with physical-window-keyed factors (4.53, D02-19).
+        "lr": "33c4e8182b4063c0449d28cbde02332c4c79ae9682602dcbd58040c30e44cc94",
         "lr0": "ac4efc2582fce05dc6580c070adfcc5aff1b1e764fc4bf4bacc114def4dce665",
-        # Paired-end fragment sampling draws base errors independently of injected alleles (4.50, 34-01)
-        # and uses 128-bit sample-ID hashes for per-sample rates (4.51, P1-16).
-        "pe": "c3852bfc72e3fbc81e770ea8128784c3425f3478da10a9110a03dad1c309a2fa",
-        "pe0": "38b98760140eebfe3e8d5b5540fd4107b0cf5c6529a6e014447a86bb038be3c8",
+        # Paired-end fragment sampling with physical-window-keyed factors & per-window exogenous RNG (4.53, D02-19).
+        "pe": "2efd164fc29acd002bbc3463a8ae8e78b37bebb35e30be7f09c40e2829afaf59",
+        "pe0": "aaa4b8bdafd383c50e1b960f3baa4862b56bcde342be3bc201b6d2a58532d95a",
     }
     monkeypatch.setattr(reads, "READ_BATCH_INCIDENCES", 50)
     monkeypatch.setattr(reads, "READ_BATCH_READS", 25)

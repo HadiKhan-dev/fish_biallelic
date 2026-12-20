@@ -30,12 +30,11 @@ def test_deleting_a_perfect_mosaic_requires_its_own_certificate(k):
     min_pen = ws.edge_penalties(k - 1)[0]
     switch = no_switch + 2 * min_pen
     unknown = -200 * np.log(0.25 * 0.99 + 0.75 * 0.005) + 2 * ws.unknown_entry(k - 1)
-    # Assignment can switch to the other homozygote, whereas the best constant pair uses two unknowns.
-    # Continuous screen midpoint across the certification boundary (D04-11): 0.5 * (no_switch + min_pen + unknown).
-    expected_screen = 0.5 * (no_switch + min_pen + unknown)
+    # v4.53.0 D04-15: death_drop_costs computes exact switching-Viterbi NLL for all K single-row deletions,
+    # matching assign(ws, rows[1:])[1] exactly without the approximate midpoint surrogate.
     np.testing.assert_allclose(assign(ws, rows[1:])[1], switch, rtol=1e-9, atol=1e-10)
-    assert switch < expected_screen < unknown
-    np.testing.assert_allclose(got[0], expected_screen, rtol=1e-9, atol=1e-10)
+    assert switch < unknown
+    np.testing.assert_allclose(got[0], switch, rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(got[1:], no_switch, rtol=1e-9, atol=1e-10)
 
 
@@ -73,7 +72,12 @@ def test_lifted_diameter_is_a_bound_on_anchors_only():
     cfg = ResidualBirthParameters()
     groups, overflow, stats = residual_groups(calls, cfg.landmark_budget, 20, cfg)
     assert stats["anchors"] == 2 and overflow
-    assert set(groups[0]) == set(range(258))
+    # v4.53.0 D04-03: diameter-respecting lifting keeps calls[2..257] (distance 0.15 > 0.10 from anchor 1)
+    # out of the {0, 1} clique while emitting the tight anchor-0 core group {0, 2..257} (distance 0.05 <= 0.10).
+    group_sets = [set(g) for g in groups]
+    assert {0, 1} in group_sets
+    assert ({0} | set(range(2, 258))) in group_sets
+    assert set(range(258)) not in group_sets
     assert np.count_nonzero(calls[0] != calls[1]) == 20
     assert np.count_nonzero(calls[1] != calls[2]) == 30
 

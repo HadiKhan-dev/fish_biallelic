@@ -760,7 +760,7 @@ def test_act48_scan_libraries_streaming_modes_and_chunked_loo() -> None:
     # Reference via pooled_sharing_scan directly.
     memberships = [tuple(range(6)), (0, 1, 2), (3, 4, 5), (0, 1), (2, 3, 4, 5)]
     ref_all = results_read_sharing.pooled_sharing_scan(
-        {c: results_read_sharing.project(sharings[c], params) for c in contigs}, sample_ids, 421, all_samples=True
+        {c: results_read_sharing.project(sharings[c], params) for c in contigs}, sample_ids, 421
     )
     split_projs: dict[tuple[int, ...], dict[str, Any]] = {m: {} for m in memberships[1:]}
     for c in contigs:

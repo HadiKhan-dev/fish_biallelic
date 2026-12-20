@@ -831,7 +831,7 @@ def test_b185_b285_family_forward_switches_direct_and_unlocked_hidden_failures(m
     monkeypatch.setattr(team, "concurrent", spy_concurrent)
     monkeypatch.setattr(c_eng, "per_sample", spy_ps)
     res = count.count_pass(
-        c_eng, geom, larger, code(c_fix), CountRuleParameters(bootstrap_resamples=30), team, ("b185-lock", 1)
+        c_eng, geom, larger, code(c_fix), CountRuleParameters(), team, ("b185-lock", 1)
     )
     assert tracking_lock.entries > 0, "Expected count_pass to enter the wrapped decision_lock"
     assert tracking_lock.depth == 0, f"decision_lock leaked depth={tracking_lock.depth}"

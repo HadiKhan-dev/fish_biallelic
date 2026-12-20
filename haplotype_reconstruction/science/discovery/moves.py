@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import heapq
 import math
-import zlib
 from bisect import bisect_left
 from collections import Counter, OrderedDict
 from collections.abc import Sequence
@@ -81,12 +80,10 @@ from .panel import (
     lexicographic_row_order,
     panel_key,
     sort_solutions,
-    symmetric_class_cut,
     whole_class_cut,
 )
 from .parameters import COUNT_CHUNK as _COUNT_CHUNK
 from .parameters import (
-    DEATH_PRESCREEN_WIDTH,
     DEFAULT_LANDMARK_BUDGET,
     GAUGE_CUT_GW_PLANES,
     GAUGE_CUT_GW_SEED,
@@ -96,7 +93,6 @@ from .parameters import (
     GAUGE_CUT_SDP_MAX_RANK,
     GAUGE_CUT_SDP_SWEEPS,
     GAUGE_CUT_SDP_TOLERANCE,
-    GAUGE_CUT_SINGLETON_STARTS,
     MAX_CUT_CACHE_ENTRIES,
     MAX_LANDMARK_BUDGET,
     DiscoveryParameters,
@@ -106,7 +102,6 @@ from .residual_births import (
     HALF_BAND,
     alt_fraction_families,
     cell_alt_fraction,
-    exact_density_labels,
     half_band_rows,
     hardening_fallbacks,
     note_band,
@@ -282,22 +277,10 @@ def _soft_cluster_seeds(
     if likelihoods.shape[0] < int(min_cluster_size):
         return []
     likelihoods = np.ascontiguousarray(likelihoods, dtype=np.float64)
-    if len(likelihoods) > landmark_budget:
-        from .landmarks import seed_groups
+    # Unified weighted landmark clustering across all N (eliminates N = 256 -> 257 regime switch, D04-02).
+    from .landmarks import seed_groups
 
-        clusters, _stats = seed_groups(likelihoods, landmark_budget, int(min_cluster_size), omissions)
-    else:
-        similarity = expected_agreement(likelihoods)
-        distance = similarity.max() - similarity
-        del similarity  # No longer needed; do not retain an extra N-by-N array through clustering.
-        np.fill_diagonal(distance, 0.0)
-        labels = exact_density_labels(
-            distance,
-            min_cluster_size=int(min_cluster_size),
-            min_samples=int(min_cluster_size),
-            allow_single_cluster=False,
-        )
-        clusters = [np.flatnonzero(labels == label) for label in np.unique(labels) if label != -1]
+    clusters, _stats = seed_groups(likelihoods, landmark_budget, int(min_cluster_size), omissions)
     alt_fraction = cell_alt_fraction(likelihoods)
     population = sample_sum(alt_fraction) / len(alt_fraction)
     marginals = alt_fraction_families(population, False, reverse=reverse, keep=keep)
@@ -490,8 +473,8 @@ def assignment_graph(assignments, k):
 
 @kernel(overloads="i64, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro", cache=True, nogil=True)
 def _assignment_graph_binned(k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b):
-    """Symmetric site-weighted co-assignment counts across RLE segments, normalized to fixed
-    resolution 64 per sample and divided by gcd (bounded total weight W <= 64 * N)."""
+    """Symmetric site-weighted co-assignment counts across RLE segments, divided only by their gcd.
+    Total weight is at most N times the number of sites in this block."""
     raw = np.zeros((k, k), dtype=np.int64)
     n = len(seg_offsets) - 1
     if n <= 0 or len(bin_stops) == 0:
@@ -507,48 +490,9 @@ def _assignment_graph_binned(k, bin_starts, bin_stops, seg_offsets, seg_bstart, 
                 w_sites = int(bin_stops[seg_bstop[seg] - 1]) - int(bin_starts[seg_bstart[seg]])
                 raw[a, b] += w_sites
                 raw[b, a] += w_sites
-    weights = np.zeros((k, k), dtype=np.int64)
-    raw_sum = 0
-    scaled_sum = 0
-    for i in range(k - 1):
-        for j in range(i + 1, k):
-            v = raw[i, j]
-            if v > 0:
-                raw_sum += v
-                sv = (v * 64) // total_sites
-                weights[i, j] = sv
-                weights[j, i] = sv
-                scaled_sum += sv
-    if raw_sum == 0:
-        return weights
-    if scaled_sum == 0:
-        cap = 64 * n
-        if raw_sum <= cap:
-            for i in range(k - 1):
-                for j in range(i + 1, k):
-                    v = raw[i, j]
-                    weights[i, j] = v
-                    weights[j, i] = v
-        else:
-            max_v = 0
-            any_nz = False
-            for i in range(k - 1):
-                for j in range(i + 1, k):
-                    v = raw[i, j]
-                    if v > max_v:
-                        max_v = v
-                    if v > 0:
-                        sv = (v * cap) // raw_sum
-                        weights[i, j] = sv
-                        weights[j, i] = sv
-                        if sv > 0:
-                            any_nz = True
-            if not any_nz and max_v > 0:
-                for i in range(k - 1):
-                    for j in range(i + 1, k):
-                        if raw[i, j] == max_v:
-                            weights[i, j] = 1
-                            weights[j, i] = 1
+    # Local search is bounded by sweeps, independently of total weight.
+    # Keep the exact integer site counts up to their common factor.
+    weights = raw
     g = 0
     for i in range(k - 1):
         for j in range(i + 1, k):
@@ -667,14 +611,13 @@ def _mixing_sweeps(weights, vectors, sweeps, tolerance):
 def _gauge_cut_starts(weights, planes=None, labels=None):
     """Goemans-Williamson starts for the single-vertex cut search.
 
-    The max-cut SDP is solved in rank ceil(sqrt(2K)) + 1 by the mixing method (Burer-Monteiro) from a random start;
+    The max-cut SDP is solved in rank min(K, GAUGE_CUT_SDP_MAX_RANK) by the mixing method (Burer-Monteiro) from a random start;
     each of ``planes`` random hyperplanes g gives the cut sign(<v_i, g>) >= 0, complemented so that vertex 0 stays on
     side False (the searches' pinned vertex). Returns the distinct non-empty cuts in hyperplane order.
 
     Canonical order: with ``labels`` (one content row per vertex, the founder haplotypes) the SDP, its random start
     and the hyperplanes are computed on the weights in founder-content order (rows sorted by their bytes, equal rows
-    by input index) and mapped back, and the generator is seeded with (GAUGE_CUT_GW_SEED, CRC-32 of those reordered
-    int64 weights). The weights count samples per row pair, so they do not depend on the sample order; the starts,
+    by input index) and mapped back, with one fixed GAUGE_CUT_GW_SEED independent of edge weights. The weights count samples per row pair, so they do not depend on the sample order; the starts,
     as bipartitions of founders, are then identical under any permutation of distinct founder rows. Without labels
     the input order is used (the production caller passes the canonical, content-sorted panel, so both agree).
 
@@ -698,13 +641,20 @@ def _gauge_cut_starts(weights, planes=None, labels=None):
         keys = [np.ascontiguousarray(row).tobytes() for row in labels]
         permutation = np.asarray(sorted(range(k), key=lambda index: (keys[index], index)), dtype=np.int64)
     canonical = np.ascontiguousarray(matrix[np.ix_(permutation, permutation)])
-    rng = np.random.default_rng([GAUGE_CUT_GW_SEED, zlib.crc32(canonical.tobytes())])
-    rank = min(int(math.ceil(math.sqrt(2 * k))) + 1, int(GAUGE_CUT_SDP_MAX_RANK))
-    sweeps = (
-        int(GAUGE_CUT_SDP_SWEEPS)
-        if k <= int(GAUGE_CUT_SDP_LARGE_K_THRESHOLD)
-        else int(GAUGE_CUT_SDP_LARGE_K_SWEEPS)
-    )
+    # Fixed-seed deterministic RNG (no data-hashed CRC-32 avalanche on ±1 weight edits, D04-16).
+    rng = np.random.default_rng(int(GAUGE_CUT_GW_SEED))
+    rank = min(k, int(GAUGE_CUT_SDP_MAX_RANK))
+    # Smooth C^1 transition of mixing sweeps centered on GAUGE_CUT_SDP_LARGE_K_THRESHOLD (no 8x cliff at K=16->17).
+    k_lo = max(2, int(GAUGE_CUT_SDP_LARGE_K_THRESHOLD) - 8)
+    k_hi = int(GAUGE_CUT_SDP_LARGE_K_THRESHOLD) + 8
+    if k <= k_lo:
+        sweeps = int(GAUGE_CUT_SDP_SWEEPS)
+    elif k >= k_hi:
+        sweeps = int(GAUGE_CUT_SDP_LARGE_K_SWEEPS)
+    else:
+        u_s = float(k - k_lo) / float(k_hi - k_lo)
+        blend = u_s * u_s * (3.0 - 2.0 * u_s)
+        sweeps = int(round((1.0 - blend) * float(GAUGE_CUT_SDP_SWEEPS) + blend * float(GAUGE_CUT_SDP_LARGE_K_SWEEPS)))
     vectors = rng.standard_normal((k, rank))
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
     _mixing_sweeps(canonical.astype(np.float64), vectors, sweeps, float(GAUGE_CUT_SDP_TOLERANCE))
@@ -772,10 +722,9 @@ class MaximumCuts:
             dtype=np.int64,
         )
         local_sweeps = int(GAUGE_CUT_LOCAL_SWEEPS)
-        singleton_cap = int(GAUGE_CUT_SINGLETON_STARTS)
-        singleton_indices = range(1, k) if k - 1 <= singleton_cap else order[:singleton_cap].tolist()
+        # One O(K²) local search per unpinned vertex is O(K³) in total.
         candidates = []
-        for index in singleton_indices:
+        for index in range(1, k):
             side = np.zeros(k, dtype=bool)
             side[index] = True
             candidates.append(_local_search_cut(matrix, side, order, local_sweeps))
@@ -2025,37 +1974,68 @@ def ordinary_moves(
     buckets: dict[int, list[np.ndarray]] = {-1: [], 0: []}
     limits: list[str] = []
     omissions: list[dict] = []
-    prescreened_deaths = 0
+    death_screened = False
+    death_total = 0
     if solution.k > 1:
-        pre_width = max(int(DEATH_PRESCREEN_WIDTH), int(search.death_screen_width))
-        if solution.k > 2 * pre_width:
-            drop_costs = death_drop_costs(workspace, solution.haplotypes)
-            cls_res = tie_classes(
-                drop_costs.tolist(),
-                fixed_policy("discovery.start_screen", workspace.quanta.nll, reverse=workspace.reverse).quantum(),
-                content=[np.ascontiguousarray(solution.haplotypes[i], dtype=np.int8).tobytes() for i in range(solution.k)],
-                reverse=workspace.reverse,
-            )
-            ordered_idx = [int(i) for i in cls_res.order]
-            ranked_cls = [int(cls_res.classes[i]) for i in ordered_idx]
-            kept_idx, _ = symmetric_class_cut(
-                ordered_idx,
-                ranked_cls,
-                pre_width,
-                lambda i: np.delete(solution.haplotypes, i, axis=0),
-                omissions,
-                cause="death_prescreen",
-                scope=f"K={solution.k - 1} death 1-row-drop pre-screen",
-                reverse=workspace.reverse,
-            )
-            prescreened_deaths = solution.k - len(kept_idx)
-            buckets[-1].extend(
-                np.ascontiguousarray(np.delete(solution.haplotypes, i, axis=0)) for i in kept_idx
-            )
+        # Unified exact switching-Viterbi 1-row-drop screening across all K >= 2 (no K=24->25 regime cliff, D04-15).
+        raw_deaths = [
+            (r, _canonical_rows(np.ascontiguousarray(np.delete(solution.haplotypes, r, axis=0))))
+            for r in range(solution.k)
+        ]
+        by_dkey: dict[tuple[tuple[int, ...], bytes], tuple[int, np.ndarray]] = {}
+        for r, start in raw_deaths:
+            by_dkey.setdefault((start.shape, start.tobytes()), (r, start))
+        d_order_keys = sorted(by_dkey, reverse=rev("d9p", reverse=workspace.reverse, keep=cuts.keep))
+        ordered_deaths = [by_dkey[key] for key in d_order_keys]
+        death_total = len(ordered_deaths)
+        if death_total <= search.death_screen_width:
+            buckets[-1].extend(start for _, start in ordered_deaths)
+            death_screened = True
         else:
-            buckets[-1].extend(death_starts(solution))
+            drop_costs = death_drop_costs(workspace, solution.haplotypes)
+            d_starts = [start for _, start in ordered_deaths]
+            d_costs = [float(drop_costs[r]) for r, _ in ordered_deaths]
+            classes = tie_classes(
+                d_costs,
+                fixed_policy("discovery.start_screen", workspace.quanta.nll, reverse=workspace.reverse).quantum(),
+                content=[np.ascontiguousarray(start, dtype=np.int8).tobytes() for start in d_starts],
+                reverse=workspace.reverse,
+            )
+            ordered_idx = [int(index) for index in classes.order]
+            ranked_cls = [int(classes.classes[index]) for index in ordered_idx]
+            kept_idx, cut = whole_class_cut(ordered_idx, ranked_cls, search.death_screen_width)
+            leading = ranked_cls.count(ranked_cls[0])
+            k_del = solution.k - 1
+            if cut and len(kept_idx) < leading:
+                _note_omission(
+                    omissions,
+                    "death_screen_tie_class_at_budget",
+                    leading - len(kept_idx),
+                    f"K={k_del} death fixed-row NLL screen",
+                    kind="tie_class_at_budget",
+                )
+                if death_total > leading:
+                    _note_omission(
+                        omissions,
+                        "death_screen_ranked_truncation",
+                        death_total - leading,
+                        f"K={k_del} death fixed-row NLL screen",
+                        kind="ranked_truncation",
+                    )
+            elif len(kept_idx) < death_total:
+                _note_omission(
+                    omissions,
+                    "death_screen_ranked_truncation",
+                    death_total - len(kept_idx),
+                    f"K={k_del} death fixed-row NLL screen",
+                    kind="ranked_truncation",
+                )
+            kept_set = set(kept_idx)
+            buckets[-1].extend(start for idx, start in enumerate(d_starts) if idx in kept_set)
+            death_screened = True
         rle = solution.bin_assignments
-        if rle is not None and len(rle.seg_a) > rle.n_samples:
+        # Always use the site-weighted RLE assignment graph when bin_assignments exist (no switching toggle, D04-16).
+        if rle is not None:
             weights = _assignment_graph_binned(
                 solution.k,
                 rle.bin_starts,
@@ -2072,21 +2052,19 @@ def ordinary_moves(
         cap = 4 * search.max_cut_ties
         partitions = gauge_cut_family(cuts, weights, solution.haplotypes, 2 * cap, omissions)
         buckets[0].extend(gauge_starts(solution, likelihoods, partitions, workspace.quanta.nll))
-    unique = {}
-    for offset, starts in buckets.items():
-        by_key: dict[tuple[tuple[int, ...], bytes], np.ndarray] = {}
-        for start in starts:
-            value = _canonical_rows(start)
-            by_key.setdefault((value.shape, value.tobytes()), value)
-        unique[offset] = [
-            by_key[key] for key in sorted(by_key, reverse=rev("d9p", reverse=workspace.reverse, keep=cuts.keep))
-        ]
-    total = prescreened_deaths + sum(len(starts) for starts in unique.values())
-    for offset, phase, width in (
-        (-1, "death", search.death_screen_width),
-        (0, "gauge", search.gauge_screen_width),
-    ):
-        unique[offset] = _screen_starts(workspace, unique[offset], width, phase, omissions)
+    unique: dict[int, list[np.ndarray]] = {}
+    unique[-1] = list(buckets[-1])
+    by_gkey: dict[tuple[tuple[int, ...], bytes], np.ndarray] = {}
+    for start in buckets[0]:
+        value = _canonical_rows(start)
+        by_gkey.setdefault((value.shape, value.tobytes()), value)
+    unique[0] = [
+        by_gkey[key] for key in sorted(by_gkey, reverse=rev("d9p", reverse=workspace.reverse, keep=cuts.keep))
+    ]
+    total = (death_total if death_screened else len(unique[-1])) + len(unique[0])
+    if not death_screened:
+        unique[-1] = _screen_starts(workspace, unique[-1], search.death_screen_width, "death", omissions)
+    unique[0] = _screen_starts(workspace, unique[0], search.gauge_screen_width, "gauge", omissions)
     ordered = [start for offset in (-1, 0) for start in unique[offset]]
     classes = [offset for offset in (-1, 0) for start in unique[offset]]
     retained, _ = whole_class_cut(

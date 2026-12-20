@@ -119,7 +119,7 @@ def test_a18_01_founder_gate_monotonicity_on_opposed_shadows(monkeypatch):
     smaller = larger[:-1].copy()
     larger_scores = eng.per_sample(larger, budget)
     smaller_scores = eng.per_sample(smaller, budget)
-    view = count._CountSamples(ws.count_samples, ws.evidence)
+    view = count._CountSamples(ws.count_samples)
     rule = CountRuleParameters()
     cost = count_criterion.founder_code([p.rows for p in ws.panels]).at(len(larger), include_start=False)
 
@@ -691,7 +691,7 @@ def test_a20_03_coupled_deletion_bound_validity_and_ibd_skip():
     scores_k = eng.per_sample(true_rows, budget)
     norm_km1 = eng.normalisers(K - 1, budget)
     rule = CountRuleParameters()
-    view = count._CountSamples(ws.count_samples, ws.evidence)
+    view = count._CountSamples(ws.count_samples)
     terms = count_criterion.founder_code([p.rows for p in ws.panels]).at(K, include_start=False)
 
     # 1. Verify old single-block option_scores CANNOT skip (all blocks have R_b == target == 3 -> 1 option each).
@@ -707,7 +707,6 @@ def test_a20_03_coupled_deletion_bound_validity_and_ibd_skip():
         tolerance=0.0,
         config=rule,
         seed_key=["ibd_test", "deletion"],
-        sample_keys=view.sample_keys,
     )
     assert not old_excl, "Single-block option_scores should fail to skip on 100%-IBD R_b=K-1 component"
 

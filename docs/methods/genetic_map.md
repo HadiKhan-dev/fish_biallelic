@@ -53,7 +53,7 @@ Every stage that prices a change reads this model.
     motivation for `PATH_DIVISOR` (4, the value the painting's path strength uses) is that summed per-site evidence
     overstates what a stretch of sites says about a path because reads span sites.
   - *The join* ([aj01](assembly.md#aj01), [aj02](assembly.md#aj02)) partitions each input component symmetrically into
-    equal-Morgan bins ($\Delta M \le 0.05$ cM, with mirror-symmetric coalescing of sparse bins holding fewer than
+    centre-anchored Morgan bins ($\Delta M \le 0.05$ cM, with mirror-symmetric coalescing of sparse bins holding fewer than
     `min_bin_sites` sites up to `bin_merge_max_morgans`) and prices each adjacent edge $(t - 1) \to t$ by its
     endpoint-midpoint Morgan gap: assembly's path strength (`ASSEMBLY_PATH_DIVISOR` = 1 where assembly's scoring view
     carries the [read-sharing correction](assembly.md#read-sharing), `PATH_DIVISOR` where it does not) times

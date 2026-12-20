@@ -7,6 +7,7 @@ The site axis and every reduction follow the supplied contig order.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -20,8 +21,7 @@ from ...core.concurrency import ThreadSource
 from ...core.errors import InputError
 from ..shared.material import partition_coordinates
 from ..shared.observation import background_likelihoods, mix_likelihoods
-from ..shared.symmetry import ceil_snap as _ceil_snap
-from ..shared.symmetry import symmetric_stride
+from ..shared.symmetry import split_center_anchored, symmetric_stride
 from . import parameters as _rel_params
 from .ancestry import (
     CONFIGURATIONS,
@@ -150,7 +150,7 @@ class FamilyTerms:
 
 def spaced_sites(sites: np.ndarray, positions: np.ndarray, reach_bp: int) -> np.ndarray:
     """``sites`` (ascending indices) thinned to pairwise distance >= ``reach_bp`` by chromosome-mirror-symmetric
-    two-sided inward peeling inside each ``>= reach_bp``-separated cluster."""
+    two-sided inward peeling between sparse physical anchors and independent gaps."""
     n = len(sites)
     if reach_bp <= 0 or n < 2:
         return sites
@@ -162,37 +162,113 @@ def spaced_sites(sites: np.ndarray, positions: np.ndarray, reach_bp: int) -> np.
     if pos_ro.flags.writeable:
         pos_ro = pos_ro.view()
         pos_ro.setflags(write=False)
-    return spaced_sites_kernel(sites_ro, pos_ro, int(reach_bp))
+    return spaced_sites_kernel(sites_ro, pos_ro, int(reach_bp), int(positions[0]), int(positions[-1]))
 
 
-def cap_coldspot_plateaus(sites: np.ndarray, coordinates: np.ndarray, cap: int) -> np.ndarray:
-    """Cap every contiguous zero-Morgan plateau (``ΔM == 0``, length >= 2) in ``coordinates`` to at most ``cap`` sites symmetrically."""
+def _thin_cell_mirror(chunk: np.ndarray, quota: int, side: int) -> np.ndarray:
+    """Thin one coordinate cell to ``quota`` sites with exact chromosome-mirror symmetry (D03-29).
+
+    ``side < 0`` uses left-biased ``symmetric_stride``; ``side > 0`` uses the exact right-biased mirror;
+    ``side == 0`` snaps an odd proper quota >= 3 on an even-length center cell to even so mirroring is exact.
+    """
+    n = len(chunk)
+    if quota <= 0:
+        return chunk[:0]
+    if n <= quota:
+        return chunk
+    if side > 0:
+        return symmetric_stride(chunk[::-1], quota)[::-1]
+    if side == 0 and n % 2 == 0 and quota % 2 == 1 and quota >= 2:
+        quota -= 1
+    return symmetric_stride(chunk, quota)
+
+
+def cap_coldspot_plateaus(
+    sites: np.ndarray,
+    coordinates: np.ndarray,
+    cap: int,
+    *,
+    bin_morgans: float | None = None,
+) -> np.ndarray:
+    """Cap over-dense genetic-map cells of width ``bin_morgans`` to at most ``cap`` sites symmetrically (D03-29).
+
+    Replaces the exact ``ΔM == 0`` plateau cliff with center-anchored fixed-width Morgan cells of width
+    ``bin_morgans`` (default ``max(1, cap) / sites_per_morgan`` = 0.008 M): zero-Morgan and near-zero-Morgan
+    coldspots (``ΔM = 0`` vs ``ΔM = 1e-16``) are capped identically without a discontinuous jump at ``ΔM == 0``.
+    When ``cap <= 0``, excludes only runs of coincident genetic positions, up to coordinate roundoff.
+    """
     n = len(sites)
     if n < 2 or (cap > 0 and n <= cap):
         return sites
-    diffs = np.diff(coordinates)
-    if np.all(diffs > 0.0):
-        return sites
-    breaks = np.flatnonzero(diffs > 0.0) + 1
-    starts = np.concatenate(([0], breaks))
-    stops = np.concatenate((breaks, [n]))
-    lengths = stops - starts
-    oversized = np.flatnonzero((lengths >= 2) & (lengths > cap))
-    if len(oversized) == 0:
-        return sites
+    coords = np.asarray(coordinates, dtype=np.float64)
+    c0, c1 = float(coords[0]), float(coords[-1])
+    span = c1 - c0
+    if cap <= 0:
+        flat = np.diff(coords) <= 1e-13 * max(1.0, abs(c0), abs(c1), span)
+        return sites[~(np.r_[False, flat] | np.r_[flat, False])]
+    width = (
+        float(bin_morgans)
+        if bin_morgans is not None
+        else max(1e-9, float(max(1, int(cap))) / float(_DEFAULT_FAMILY.sites_per_morgan))
+    )
+    if span <= 0.0:
+        return _thin_cell_mirror(sites, int(cap), 0)
+    scale = max(1.0, span, abs(c0), abs(c1))
+    d_left = coords - c0
+    d_right = c1 - coords
+    buckets = split_center_anchored(0, n, d_left, d_right, span, width, scale)
     chunks: list[np.ndarray] = []
-    cursor = 0
-    for idx in oversized.tolist():
-        s = int(starts[idx])
-        e = int(stops[idx])
-        if s > cursor:
-            chunks.append(sites[cursor:s])
-        if cap > 0:
-            chunks.append(symmetric_stride(sites[s:e], cap))
-        cursor = e
-    if cursor < n:
-        chunks.append(sites[cursor:n])
+    mid_tol = max(1e-11 * span, 1e-13 * scale)
+    for s, e in buckets:
+        length = e - s
+        if length <= cap:
+            chunks.append(sites[s:e])
+            continue
+        cell_mid_diff = 0.5 * (float(d_left[s] + d_left[e - 1]) - float(d_right[s] + d_right[e - 1]))
+        side = -1 if cell_mid_diff < -mid_tol else (1 if cell_mid_diff > mid_tol else 0)
+        chunks.append(_thin_cell_mirror(sites[s:e], int(cap), side))
     return np.concatenate(chunks) if chunks else sites[:0]
+
+
+def _effective_target_coordinates(
+    positions: np.ndarray,
+    genetic_map: ChromosomeGeneticMap,
+    parameters: FamilyParameters,
+) -> np.ndarray:
+    """Continuous nondecreasing effective target-site coordinates ``u(pos)`` (in target-site units, D03-29).
+
+    Inside map knots (when ``genetic_map.has_map``): ``du = sites_per_morgan * dM``.
+    Outside map knots (or on map-free contigs): ``du = max(sites_per_morgan * fallback_rate, 1 / map_free_bp_step) * d_bp``.
+    Unifies genetic-map density, coldspot capping, and the map-free physical floor without any regime cliff
+    and preserves exact chromosome-mirror symmetry.
+    """
+    pos = np.asarray(positions, dtype=np.float64)
+    n = len(pos)
+    if n <= 1:
+        return np.zeros(n, dtype=np.float64)
+    spm = max(0.0, float(parameters.sites_per_morgan))
+    fb_rate = max(0.0, float(genetic_map.fallback_rate_per_bp))
+    bp_step = float(parameters.map_free_bp_step)
+    fb_density = max(spm * fb_rate, (1.0 / bp_step) if bp_step > 0.0 else 0.0)
+    if not genetic_map.has_map:
+        return (pos - pos[0]) * fb_density
+    knots = np.asarray(genetic_map.positions_bp, dtype=np.float64)
+    k0, k1 = float(knots[0]), float(knots[-1])
+    cum_m = np.asarray(genetic_map.cumulative_morgans(pos), dtype=np.float64).reshape(-1)
+    # Build exact cumulative increments so mapped interior and unmapped tails combine symmetrically.
+    m_k0 = float(genetic_map.cumulative_morgans(k0))
+    m_k1 = float(genetic_map.cumulative_morgans(k1))
+    u = np.empty(n, dtype=np.float64)
+    left = pos < k0
+    right = pos > k1
+    mid = ~(left | right)
+    if np.any(left):
+        u[left] = (pos[left] - k0) * fb_density
+    if np.any(mid):
+        u[mid] = (cum_m[mid] - m_k0) * spm
+    if np.any(right):
+        u[right] = (m_k1 - m_k0) * spm + (pos[right] - k1) * fb_density
+    return u - u[0]
 
 
 def select_family_sites(
@@ -202,19 +278,18 @@ def select_family_sites(
     read_sharing_range: int,
     parameters: FamilyParameters = _DEFAULT_FAMILY,
 ) -> np.ndarray:
-    """Select independent, map-budgeted family sites on one contig (rl03, B3).
+    """Select independent, coordinate-anchored family sites on one contig (rl03, B3, D03-28, D03-29).
 
-    1. Physical independence first: enforce ``read_sharing_range`` across all gate-passing sites.
-    2. Contiguous ``ΔM = 0`` plateau cap: on a contig with a supplied genetic map (``genetic_map.has_map``), cap
-       every contiguous zero-Morgan plateau within the map's knot span ``[knots[0], knots[-1]]`` to at most
-       ``coldspot_plateau_cap`` symmetrically spaced sites (unmapped zero-rate fallback tails are not map-file
-       coldspots).
-    3. Target budget: ``M_target = min(max_contig_sites, max(coldspot_plateau_cap, ceil(sites_per_morgan * L_M),
-       map_free_floor))``, where ``L_M = genetic_map.interval_morgans(p_first, p_last)`` and ``map_free_floor =
-       ceil(fallback_bp / map_free_bp_step)`` over the physical span measured by the fallback rate (all of a map-free
-       contig, any tail outside a partial map's knots, and 0 inside a map's knots), snapping sub-``1e-12`` floating
-       overshoot before ``ceil`` for exact chromosome-mirror symmetry.
-    4. Symmetric thinning: keep all surviving sites when ``E <= M_target``, else thin via ``symmetric_stride``.
+    1. Physical independence first: enforce ``read_sharing_range`` via symmetric thinning between
+       fixed physical anchors (``spaced_sites``).
+    2. Unified coordinate-anchored budgeting: map surviving sites onto the continuous effective target axis
+       ``u(pos)`` (``sites_per_morgan * M`` inside map knots; ``max(sites_per_morgan * fallback_rate,
+       1 / map_free_bp_step) * bp`` on unmapped contigs/tails), partition ``u`` onto a center-anchored
+       fixed-width grid of cell width ``W_u = eff_cap * scale`` (default ``16`` target sites = ``0.008 M``
+       mapped or ``160 kb`` map-free), and cap each cell locally to its quota (``eff_cap`` for full interior
+       cells, proportional ``outer_cap`` for outer partial cells). Eliminates the exact ``ΔM == 0`` coldspot
+       cliff. On a fixed contig axis an eligibility change affects only local budgets.
+       Sparse cells leave their unused quota unassigned. Changing the axis itself moves the grid.
     """
     candidates = np.flatnonzero(keep)
     if len(candidates) == 0:
@@ -222,43 +297,66 @@ def select_family_sites(
     indep = spaced_sites(candidates, positions, int(read_sharing_range))
     if len(indep) == 0:
         return indep
+    max_sites = int(parameters.max_contig_sites)
+    if max_sites <= 0:
+        return indep[:0]
     cap = int(parameters.coldspot_plateau_cap)
-    if genetic_map.has_map and len(indep) >= 2 and (cap <= 0 or len(indep) > cap):
-        pos_indep = np.asarray(positions[indep], dtype=np.float64)
+    if len(indep) == 1:
+        return indep
+    pos_indep = np.asarray(positions[indep], dtype=np.float64)
+    if cap <= 0 and genetic_map.has_map:
         knots = genetic_map.positions_bp
         lo = int(np.searchsorted(pos_indep, knots[0], side="left"))
         hi = int(np.searchsorted(pos_indep, knots[-1], side="right"))
-        if hi - lo >= 2 and (cap <= 0 or (hi - lo) > cap):
+        if hi - lo >= 2:
             mid_coords = np.asarray(genetic_map.cumulative_morgans(pos_indep[lo:hi]), dtype=np.float64).reshape(-1)
-            capped_mid = cap_coldspot_plateaus(indep[lo:hi], mid_coords, cap)
+            capped_mid = cap_coldspot_plateaus(indep[lo:hi], mid_coords, 0)
             if len(capped_mid) != hi - lo:
-                if lo == 0 and hi == len(indep):
-                    indep = capped_mid
-                else:
-                    indep = np.concatenate((indep[:lo], capped_mid, indep[hi:]))
-        if len(indep) == 0:
-            return indep
-    if len(indep) >= 2:
-        first_bp = float(positions[indep[0]])
-        last_bp = float(positions[indep[-1]])
-        span_morgans = float(genetic_map.interval_morgans(first_bp, last_bp))
-        fallback_bp = float(genetic_map.fallback_bp(first_bp, last_bp))
+                indep = np.concatenate((indep[:lo], capped_mid, indep[hi:]))
+                if len(indep) <= 1:
+                    return indep
+                pos_indep = np.asarray(positions[indep], dtype=np.float64)
+    # The data axis includes filtered sites. Losing an endpoint to a
+    # quality gate must not move every budget cell along the chromosome.
+    axis = _effective_target_coordinates(np.r_[positions[0], pos_indep, positions[-1]], genetic_map, parameters)
+    u = axis[1:-1]
+    u_tot = float(axis[-1])
+    eff_cap = max(1, min(cap if cap > 0 else 16, max_sites))
+    if max_sites == 1:
+        return symmetric_stride(indep, 1)
+    if u_tot <= 0.0:
+        target = min(max_sites, eff_cap)
+        return _thin_cell_mirror(indep, target, 0)
+    # Smooth scale factor >= 1.0 so total retained count never exceeds max_contig_sites.
+    scale_u = 1.0
+    if u_tot + 2.0 > float(max_sites):
+        scale_u = (u_tot + 2.0) / float(max_sites)
+    cell_width = float(eff_cap) * scale_u
+    coord_scale = max(1.0, u_tot)
+    d_left = u
+    d_right = u_tot - u
+    buckets = split_center_anchored(0, len(indep), d_left, d_right, u_tot, cell_width, coord_scale)
+    # Compute symmetric outer partial-cell quota when span exceeds one central cell.
+    n_half_cells = max(0, int(math.floor(0.5 * u_tot / cell_width + 0.5 - 1e-11)))
+    if n_half_cells >= 1:
+        w_outer = max(0.0, 0.5 * u_tot - (float(n_half_cells) - 0.5) * cell_width)
+        outer_cap = max(1, min(eff_cap, int(math.floor(float(eff_cap) * (w_outer / cell_width) + 0.5))))
     else:
-        span_morgans = 0.0
-        fallback_bp = 0.0
-    m_morgan = _ceil_snap(float(parameters.sites_per_morgan) * span_morgans) if span_morgans > 0.0 else 0
-    m_mapfree = (
-        _ceil_snap(fallback_bp / float(parameters.map_free_bp_step))
-        if (fallback_bp > 0.0 and parameters.map_free_bp_step > 0.0)
-        else 0
-    )
-    target = min(int(parameters.max_contig_sites), max(cap, m_morgan, m_mapfree))
-    if len(indep) <= target:
-        return indep
-    # Snap odd proper target on even-length indep to even so symmetric_stride is exact under mirroring (A10-B11).
-    if len(indep) % 2 == 0 and target % 2 == 1 and target >= 2:
-        target -= 1
-    return symmetric_stride(indep, target)
+        outer_cap = eff_cap
+    mid_tol = max(1e-11 * u_tot, 1e-13 * coord_scale)
+    # Identify cell grid indices so outermost partial cells use outer_cap and interior cells use eff_cap.
+    chunks: list[np.ndarray] = []
+    for s, e in buckets:
+        cell_mid_diff = 0.5 * (float(d_left[s] + d_left[e - 1]) - float(d_right[s] + d_right[e - 1]))
+        side = -1 if cell_mid_diff < -mid_tol else (1 if cell_mid_diff > mid_tol else 0)
+        dist_mid = 0.5 * abs(cell_mid_diff)
+        cell_mag = int(math.floor(dist_mid / cell_width + 0.5 - 1e-11)) if n_half_cells >= 1 else 0
+        quota = outer_cap if (n_half_cells >= 1 and cell_mag >= n_half_cells) else eff_cap
+        chunks.append(_thin_cell_mirror(indep[s:e], quota, side))
+    selected = np.concatenate(chunks) if chunks else indep[:0]
+    if len(selected) > max_sites:
+        selected = _thin_cell_mirror(selected, max_sites, 0)
+    return selected
 
 
 def contig_terms(
@@ -320,9 +418,8 @@ def support_axis(
     terms: tuple[ContigTerms, ...], unit_morgans: float, tail_morgans: float
 ) -> tuple[tuple[tuple[int, int], ...], tuple[float, ...]]:
     """Support units of the pooled family-site axis (DESIGN_417 D5, RELCAL 1.1): each contig's first family site at
-    the running offset (no gap between contigs, configured order), partitioned symmetrically across ``unit_count``
-    equal-length buckets via ``partition_coordinates`` (``split_symmetric_distances``; a final piece shorter than
-    ``tail_morgans`` joins the one before it); empty buckets omitted. Returns each unit's site range on the
+    the running offset (no gap between contigs, configured order), partitioned by ``partition_coordinates``
+    onto a centred grid. Each end shorter than ``tail_morgans`` joins the adjacent unit. Empty cells are omitted. Returns each unit's site range on the
     concatenated axis and its telescoping midpoint-cut working Morgans (bounded by midpoints between adjacent
     occupied units and the axis endpoints); a degenerate axis of 0 Morgans is one unit of weight 1."""
     parts, offset = [], 0.0

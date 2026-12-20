@@ -350,6 +350,11 @@ def _identity_batches(panels, columns, prepared):
             yield component, first, calls_arr[first:first + rows], index, window
 
 
+def _mismatch_allowance(called):
+    """Linear error budget. Actual mismatch counts and labels are discrete."""
+    return np.maximum(float(LABEL_MIN_ERRORS), LABEL_ERROR_FRACTION * called)
+
+
 def evaluate_identity_stage(
     panels, prepared: IdentityTruth, flags=None, *, include_single: bool = True, include_set: bool = True, columns=None
 ) -> tuple[dict, dict]:
@@ -409,7 +414,7 @@ def evaluate_identity_stage(
         else:
             best = mm[:, 0, :]
             second = None
-        max_err = np.maximum(LABEL_MIN_ERRORS, np.floor(LABEL_ERROR_FRACTION * n_counts))
+        max_err = _mismatch_allowance(n_counts)
         base_ok = (n_counts >= LABEL_MIN_CALLS) & (best <= max_err)
 
         if (

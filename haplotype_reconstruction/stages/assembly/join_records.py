@@ -30,11 +30,13 @@ from haplotype_reconstruction.store.protocol import Derivation, NumericalPolicy,
 
 JOINS = "assembly/joins/"
 SCHEMA = 1
-
+# join_replay decides which recorded join a probability-only revisit publishes under its own identity, so it is
+# bound with the modules that compute a join.
 JOIN_CODE_ROOTS = (
     "haplotype_reconstruction.science.assembly.evidence",
     "haplotype_reconstruction.science.assembly.hierarchy.batch",
     "haplotype_reconstruction.stages.assembly.join_records",
+    "haplotype_reconstruction.stages.assembly.join_replay",
 )
 
 
@@ -88,19 +90,28 @@ def normalise_join_task(task: JoinTask) -> tuple[JoinTask, int, int]:
     return local, first, stop
 
 
+# The entry of a panel's field digests that holds its graded calls (prepared.scoring_alleles): what the join's
+# likelihoods read of the stored ALT probabilities. It replaces ``alt_probability`` in the probability-free
+# identity (join_identities) and never enters the join identity itself.
+GRADES = "grades"
+
+
+def _panel_field_digests(p: PreparedPanel) -> dict[str, dict[str, str]]:
+    return dict(
+        positions={"array": array_digest(p.positions)},
+        kept={"array": array_digest(p.kept)},
+        released={"array": array_digest(p.released)},
+        inference={"array": array_digest(p.inference)},
+        alt_probability={"array": array_digest(p.alt_probability)},
+        reading_level={"scalar": json_digest(p.reading_level)},
+        **{GRADES: {"array": array_digest(scoring_alleles(p))}},
+    )
+
+
 def prepared_field_digests(prepared: Sequence[PreparedPanel]) -> dict[int, dict[str, dict[str, str]]]:
-    """Hash each prepared panel's five join-bound arrays and their reading level once, keyed by ``panel.block``, for reuse across levels."""
-    return {
-        int(p.block): dict(
-            positions={"array": array_digest(p.positions)},
-            kept={"array": array_digest(p.kept)},
-            released={"array": array_digest(p.released)},
-            inference={"array": array_digest(p.inference)},
-            alt_probability={"array": array_digest(p.alt_probability)},
-            reading_level={"scalar": json_digest(p.reading_level)},
-        )
-        for p in prepared
-    }
+    """Hash each prepared panel's five join-bound arrays, their reading level and their graded calls once, keyed by
+    ``panel.block``, for reuse across levels."""
+    return {int(p.block): _panel_field_digests(p) for p in prepared}
 
 
 def _prepared_join_identity(
@@ -108,26 +119,22 @@ def _prepared_join_identity(
     *,
     source_blocks: Sequence[int] | None = None,
     field_digests: Mapping[int, Mapping[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
-    """Hash the prepared-panel fields bound by join derivations (excluding unused support)."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Hash the prepared-panel fields bound by join derivations (excluding unused support): (the join identity's
+    entries, the probability-free entries with the graded calls in place of the stored ALT probabilities)."""
     if field_digests is not None and source_blocks is not None:
-        return [
-            dict(block=int(p.block), site_start=int(p.site_start), **field_digests[int(src_block)])
-            for p, src_block in zip(prepared, source_blocks, strict=True)
-        ]
-    return [
-        dict(
-            block=int(p.block),
-            site_start=int(p.site_start),
-            positions={"array": array_digest(p.positions)},
-            kept={"array": array_digest(p.kept)},
-            released={"array": array_digest(p.released)},
-            inference={"array": array_digest(p.inference)},
-            alt_probability={"array": array_digest(p.alt_probability)},
-            reading_level={"scalar": json_digest(p.reading_level)},
-        )
-        for p in prepared
-    ]
+        digests = [dict(field_digests[int(src_block)]) for src_block in source_blocks]
+    else:
+        digests = [_panel_field_digests(p) for p in prepared]
+    full, graded = [], []
+    for p, entry in zip(prepared, digests, strict=True):
+        if GRADES not in entry:
+            # A caller's digests from before the graded calls were hashed with them.
+            entry = dict(entry, **{GRADES: {"array": array_digest(scoring_alleles(p))}})
+        axes = dict(block=int(p.block), site_start=int(p.site_start))
+        full.append(dict(axes, **{name: value for name, value in entry.items() if name != GRADES}))
+        graded.append(dict(axes, **{name: value for name, value in entry.items() if name != "alt_probability"}))
+    return full, graded
 
 
 def _scoring_slice_digest(scoring: np.ndarray, samples: np.ndarray, first: int, stop: int) -> str:
@@ -216,17 +223,56 @@ def join_derivation(
     Uncorrected arrays need only upstream identity and sample/site ranges.
     For weighted read sharing, also bind the actual batch scores.
     """
+    return join_identities(
+        task,
+        scoring,
+        evidence_identity=evidence_identity,
+        scoring_identity=scoring_identity,
+        objective=objective,
+        numerical_policy=numerical_policy,
+        code=code,
+        settings_identity=settings_identity,
+        objective_digest=objective_digest,
+        prepared_digests=prepared_digests,
+    )[0]
+
+
+def join_identities(
+    task: JoinTask,
+    scoring: np.ndarray | None = None,
+    *,
+    evidence_identity: str,
+    scoring_identity: str | None = None,
+    objective: np.ndarray | None = None,
+    numerical_policy: NumericalPolicy | None = None,
+    code: CodeIdentity | None = None,
+    settings_identity: Mapping[str, Any] | None = None,
+    objective_digest: str | None = None,
+    prepared_digests: Mapping[int, Mapping[str, Any]] | None = None,
+) -> tuple[Derivation, str | None]:
+    """(the join derivation, the batch's probability-free identity or None), from one pass over the batch (the
+    scored slice is hashed once).
+
+    The probability-free identity binds everything the join derivation binds except the stored ALT probabilities
+    of the prepared panels, in whose place it binds their graded calls (prepared.scoring_alleles). Two batches
+    with equal probability-free identities differ at most in those probabilities at fixed grades: the only other
+    thing a join reads of them is its nearest-row answers (join_replay, hierarchy.batch.probability_replay_agrees).
+    The graded calls are hashed per prepared panel at its own reading level, while a materialised component is
+    graded at its first panel's level (contracts.panels), so a batch whose panels do not share one reading level
+    has no probability-free identity (None) and is never replayed.
+    """
     local, first, stop = normalise_join_task(task)
     settings = identity_value(local.settings) if settings_identity is None else dict(settings_identity)
     if local.settings.level_one:
         settings["recombination_tolerance"] = None
+    prepared_full, prepared_graded = _prepared_join_identity(
+        local.prepared,
+        source_blocks=[int(p.block) for p in task.prepared] if prepared_digests is not None else None,
+        field_digests=prepared_digests,
+    )
     parameters: dict[str, Any] = dict(
         settings=settings,
-        prepared=_prepared_join_identity(
-            local.prepared,
-            source_blocks=[int(p.block) for p in task.prepared] if prepared_digests is not None else None,
-            field_digests=prepared_digests,
-        ),
+        prepared=prepared_full,
         components=identity_value(local.components),
         branches=identity_value(local.branches),
         branch_sources=identity_value(local.branch_sources),
@@ -257,14 +303,22 @@ def join_derivation(
             raise ValueError("join_derivation requires either scoring or scoring_identity")
         parameters["samples"] = identity_value(local.samples)
         upstream = dict(evidence=evidence_identity, scoring=_scoring_slice_digest(scoring, task.samples, first, stop))
-    return Derivation(
-        code_dependency_identity(JOIN_CODE_ROOTS) if code is None else code,
-        parameters,
-        numerical_policy or NumericalPolicy.current(),
+    code_identity = code_dependency_identity(JOIN_CODE_ROOTS) if code is None else code
+    policy = numerical_policy or NumericalPolicy.current()
+    derivation = Derivation(
+        code_identity, parameters, policy, dict(upstream), tie_reverse=local.settings.reverse, schema=SCHEMA
+    )
+    if len({None if p.reading_level is None else float(p.reading_level) for p in task.prepared}) != 1:
+        return derivation, None
+    graded = Derivation(
+        code_identity,
+        dict(parameters, prepared=prepared_graded, probability_free=True),
+        policy,
         dict(upstream),
         tie_reverse=local.settings.reverse,
         schema=SCHEMA,
     )
+    return derivation, graded.identity
 
 
 def encode_join(record: JoinRecord) -> dict:
@@ -302,6 +356,7 @@ __all__ = [
     "identity_value",
     "join_code",
     "join_derivation",
+    "join_identities",
     "load_join",
     "local_scoring_identity",
     "normalise_join_task",

@@ -665,7 +665,7 @@ def test_b115b_identity_fast_path_matches_reference_exact():
             )
             ordered = np.sort(mismatches, axis=0)
             close = ordered[0] <= np.maximum(
-                eval_identity.LABEL_MIN_ERRORS, np.floor(eval_identity.LABEL_ERROR_FRACTION * n)
+                float(eval_identity.LABEL_MIN_ERRORS), eval_identity.LABEL_ERROR_FRACTION * n + 1e-12
             )
             if len(haps) > 1:
                 close &= ordered[1] - ordered[0] >= eval_identity.LABEL_MARGIN
@@ -684,7 +684,7 @@ def test_b115b_identity_fast_path_matches_reference_exact():
         )
         best = mismatches.min(axis=0)
         labelled = (n >= eval_identity.LABEL_MIN_CALLS) & (
-            best <= np.maximum(eval_identity.LABEL_MIN_ERRORS, np.floor(eval_identity.LABEL_ERROR_FRACTION * n))
+            best <= np.maximum(float(eval_identity.LABEL_MIN_ERRORS), eval_identity.LABEL_ERROR_FRACTION * n + 1e-12)
         )
         return (mismatches - best < eval_identity.LABEL_MARGIN) & labelled
 
@@ -694,7 +694,7 @@ def test_b115b_identity_fast_path_matches_reference_exact():
         ref_lbl = _ref_window_labels(calls, idx, marker_w[idx], haplotypes, W)
         occ_w, n_c, mm = eval_identity._component_window_mismatches(calls, idx, marker_w[idx], prepared)
         part = np.partition(mm, 1, axis=1)
-        max_err = np.maximum(eval_identity.LABEL_MIN_ERRORS, np.floor(eval_identity.LABEL_ERROR_FRACTION * n_c))
+        max_err = np.maximum(float(eval_identity.LABEL_MIN_ERRORS), eval_identity.LABEL_ERROR_FRACTION * n_c + 1e-12)
         ok = (n_c >= eval_identity.LABEL_MIN_CALLS) & (part[:, 0, :] <= max_err) & (part[:, 1, :] - part[:, 0, :] >= eval_identity.LABEL_MARGIN)
         got = np.full((len(calls), W), -1, dtype=np.int32)
         got[:, occ_w] = np.where(ok, np.argmin(mm, axis=1), -1)

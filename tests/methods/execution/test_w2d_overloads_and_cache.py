@@ -108,12 +108,16 @@ def test_refinement_overloads_pruned_dead_keys_and_collapsed_debit():
     proposals._debit(ws, 7, 128, 17)
     assert ws[0] == 97 and ws[1] == 3 and ws[4 + 7] == 3
 
-    # Overflow sets WORK_LIMIT + phase and raises RuntimeError.
+    # Native overflow records the stop so Numba can free its buffers before Python raises.
     w_small = np.zeros(24, dtype=np.int64)
     w_small[0] = 100
-    with pytest.raises(RuntimeError, match="window work limit"):
-        proposals._debit(w_small, 9, 128, 10)
+    proposals._debit(w_small, 9, 128, 10)
     assert w_small[2] == proposals.WORK_LIMIT and w_small[3] == 9
+    assert w_small[0] == 100 and w_small[1] == 0
+    proposals._debit(w_small, 1, 1)
+    assert w_small[0] == 100 and w_small[3] == 9
+    with pytest.raises(RuntimeError, match="window work limit"):
+        proposals._check_work(w_small)
 
     # Direct call exercises _debit_core's cached dispatcher (not only inlined via _debit) and confirms zero undeclared overloads.
     proposals._debit_core(w0, 4, 1, 1, 1, 1, 1, 1)

@@ -764,3 +764,25 @@ def test_refinement_prices_are_independent_of_request_chunks(monkeypatch):
     assert_array_equal([item[:3] for item in actual], [item[:3] for item in expected])
     # Both schedules add samples in the same order, with tolerance for rounding far below the decision.
     assert_allclose([item[3:] for item in actual], [item[3:] for item in expected], rtol=1e-9, atol=1e-10)
+
+
+def test_polish_limit_retries_a_shorter_converged_prefix(monkeypatch):
+    simulated = _component(93, 147)
+    converge = stage.SweepEngine.converge
+    attempts = []
+
+    def limited(self, rows, *args, **kwargs):
+        attempts.append(rows.copy())
+        if len(attempts) == 1:
+            raise WindowWorkLimit("injected for the initial multi-move fit")
+        return converge(self, rows, *args, **kwargs)
+
+    monkeypatch.setattr(stage.SweepEngine, "converge", limited)
+    component, record, families, report = _exchange(simulated)
+    first, retry = report["passes"][:2]
+    assert len(first["site_exchange"]["accepted"]) == 2
+    assert first["reverted"] == "window work limit"
+    assert retry["retry_max_moves"] == 1 and retry["polish"]["converged"]
+    assert len(retry["site_exchange"]["accepted"]) == 1
+    assert report["commitments"] == 2
+    assert_array_equal(_called(component, apply_exchange(simulated.panels, record)), simulated.founders_true)

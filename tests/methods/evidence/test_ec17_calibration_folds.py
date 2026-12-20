@@ -39,7 +39,7 @@ def _reference(counts, positions, config):
             table[0 if training[site] else 1, s, depth[s, site], alt[s, site]] += 1
     seen = table.sum(axis=(0, 1)) > 0
     d, a = np.nonzero(seen)
-    return table[0][:, d, a], table[1][:, d, a], d, a, int(admitted.sum()), int((depth > config.maximum_fit_depth).sum())
+    return table[0][:, d, a], table[1][:, d, a], d, a, tuple(map(int, table.sum(axis=(1, 2, 3)))), int((depth > config.maximum_fit_depth).sum())
 
 
 @pytest.mark.parametrize("window", [10_000, 37_000])
@@ -66,7 +66,7 @@ def test_folds_are_physical_and_complete_cells_are_conserved(rng):
     positions = np.arange(1, 8001, 10, dtype=np.int64)  # 800 sites over eight windows
     counts = np.ascontiguousarray(rng.integers(0, 6, size=(3, len(positions), 2)), dtype=np.int32)
     train, held, _, _, used, _ = histograms(counts, positions, config)
-    assert train.sum() + held.sum() == used
+    assert (train.sum(), held.sum()) == used
     shifted = positions.copy()
     shifted[5] += 3  # stays in the outer held quarter (A09-09 palindromic folds)
     assert_array_equal(histograms(counts, shifted, config)[0], train)

@@ -665,7 +665,7 @@ def test_withheld_clear_ambiguous_matches_refinement():
     larger = np.array([100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     smaller = np.zeros_like(larger)
     shadow = np.zeros_like(larger)
-    cfg = CountRuleParameters(bootstrap_resamples=200)
+    cfg = CountRuleParameters()
     base = count_criterion.decide(larger, smaller, shadow, cost, kind="addition", config=cfg, seed_key="amb")
     assert base.accept_larger and base.ambiguous
     pending = PendingDecision("addition", True, base.margin, base.total, base.sequence, cost, (larger, smaller, shadow, ((0,),), None))

@@ -86,17 +86,30 @@ def _popcount(x):
     return n
 
 
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _joint_distance(known, alt, i, target_known, target_alt, j, minimum_joint):
+    """Hamming distance with cubic shrinkage toward one on sparse overlap."""
+    joint_count, mismatch = 0, 0
+    for w in range(known.shape[1]):
+        joint = known[i, w] & target_known[j, w]
+        joint_count += _popcount(joint)
+        mismatch += _popcount((alt[i, w] ^ target_alt[j, w]) & joint)
+    if joint_count == 0:
+        return 1.0
+    distance = float(mismatch) / float(joint_count)
+    if joint_count < minimum_joint:
+        u = float(joint_count) / float(minimum_joint)
+        blend = u * u * (3.0 - 2.0 * u)
+        distance = (1.0 - blend) + blend * distance
+    return distance
+
+
 @kernel(overloads="u64[2]*4, i64", cache=True, nogil=True)
 def _hamming_to(known, alt, target_known, target_alt, minimum_joint):
     out = np.empty((len(known), len(target_known)), dtype=np.float64)
     for i in range(len(known)):
         for j in range(len(target_known)):
-            joint_count, mismatch_count = 0, 0
-            for w in range(known.shape[1]):
-                joint = known[i, w] & target_known[j, w]
-                joint_count += _popcount(joint)
-                mismatch_count += _popcount((alt[i, w] ^ target_alt[j, w]) & joint)
-            out[i, j] = 1.0 if joint_count < minimum_joint else mismatch_count / joint_count
+            out[i, j] = _joint_distance(known, alt, i, target_known, target_alt, j, minimum_joint)
     return out
 
 
@@ -154,8 +167,23 @@ class LandmarkSet:
         included = self.nearest[:, np.asarray(group, dtype=np.int64)].any(axis=1)
         return tuple(np.flatnonzero(included[self.inverse]).tolist())
 
-    def packed_membership(self):
-        return _pack_memberships(self.nearest, self.inverse)
+    def packed_membership(self, max_distance: float | None = None):
+        mask = self.nearest if max_distance is None else (self.nearest & (self.distances <= float(max_distance)))
+        return _pack_memberships(np.ascontiguousarray(mask, dtype=np.bool_), self.inverse)
+
+    def packed_compatible(self, max_distance: float):
+        return _pack_memberships(np.ascontiguousarray(self.distances <= float(max_distance), dtype=np.bool_), self.inverse)
+
+    def anchor_weights(self, max_distance: float | None = None) -> np.ndarray:
+        """Total original-record multiplicity absorbed per anchor (ties split equally across tied nearest anchors)."""
+        n_anchors = len(self.anchors)
+        if n_anchors == 0:
+            return np.empty(0, dtype=np.float64)
+        u_counts = np.bincount(self.inverse, minlength=len(self.rows)).astype(np.float64)
+        mask = self.nearest if max_distance is None else (self.nearest & (self.distances <= float(max_distance)))
+        n_ties = mask.sum(axis=1)
+        share = np.divide(u_counts, n_ties, out=np.zeros_like(u_counts), where=n_ties > 0)
+        return np.ascontiguousarray((mask.astype(np.float64) * share[:, None]).sum(axis=0), dtype=np.float64)
 
     @property
     def matrix(self):
@@ -175,7 +203,7 @@ def select(
 
     ``rows``: the records, one per row (float64[R, L, 3] genotype likelihoods for ``kind="agreement"``, int8[R, L]
     hard calls for ``kind="hamming"``); ``budget``: at most this many anchors A, taken by whole distance classes;
-    ``minimum_joint``: a Hamming pair called at fewer common sites has distance 1. Appends whole-class omissions to
+    Below ``minimum_joint``, cubic weighting shifts Hamming distance toward 1 at zero overlap. Appends omissions to
     ``omissions`` (labelled ``scope``); mutates nothing else. Returns the LandmarkSet (anchors, nearest-anchor
     memberships, distances and diagnostic stats).
     """
@@ -183,57 +211,16 @@ def select(
 
 
 _CENTRALITY_TILE_ROWS = 256
-_CENTRALITY_EXACT_CELLS = 1 << 20
-_CENTRALITY_SKETCH_HALF_RANK = 16
-_CENTRALITY_SKETCH_SEED = 0xD15C0_2026
-
-
-def _orthonormal_basis_eigh(y: np.ndarray) -> np.ndarray | None:
-    """Return an orthonormal column basis of ``y`` via its small ``r x r`` Gram matrix."""
-    if y.shape[1] == 0:
-        return None
-    evals, evecs = np.linalg.eigh(y.T @ y)
-    top = float(evals[-1]) if len(evals) else 0.0
-    if not np.isfinite(top) or top <= 0.0:
-        return None
-    keep = evals > (1e-12 * top)
-    if not np.any(keep):
-        return None
-    return y @ (evecs[:, keep] / np.sqrt(evals[keep])[None, :])
-
-
-def _second_moment_centrality_sketch(
-    x_all: np.ndarray, weights: np.ndarray, cand: np.ndarray, inv_l2: float, half_rank: int
-) -> np.ndarray:
-    """O(U * L) deterministic row-perm-, 0/1-swap-, and mirror-invariant subspace sketch of c2.
-
-    Uses ``half_rank`` Rademacher probe columns paired with their chromosome-mirror reversals
-    (``P = [V, R V]``, total rank ``<= 2 * half_rank``), runs one Gram step ``Y = X^T W X P``,
-    orthonormalises ``Y`` jointly via its ``2r x 2r`` Gram matrix, and evaluates
-    ``x_u^T Q (Q^T X^T W X Q) Q^T x_u / L^2``. Under mirror reversal ``X -> X R``, ``Y -> R Y P_swap``
-    (column-pair swap), so ``Q Q^T -> R Q Q^T R`` and the projected quadratic form is invariant;
-    under 0/1 swap ``X -> -X``, ``Y`` is unchanged and ``X Q`` negates, leaving it invariant.
-    """
-    n_sites = x_all.shape[1]
-    rng = np.random.default_rng(_CENTRALITY_SKETCH_SEED)
-    raw = np.where(rng.integers(0, 2, size=(n_sites, half_rank), dtype=np.int8) == 0, -1.0, 1.0)
-    probes = np.concatenate((raw, raw[::-1]), axis=1)
-    y = x_all.T @ ((x_all @ probes) * weights[:, None])
-    q = _orthonormal_basis_eigh(y)
-    if q is None:
-        return np.zeros(len(cand), dtype=np.float64)
-    s_all = x_all @ q
-    g_q = (s_all.T * weights[None, :]) @ s_all
-    s_cand = s_all[cand]
-    return np.einsum("ij,ij->i", s_cand @ g_q, s_cand) * inv_l2
+_CENTRALITY_GRAM_MAX_SITES = 2048
 
 
 def _second_moment_centrality_signed(x_all: np.ndarray, counts: np.ndarray, cand: np.ndarray) -> np.ndarray:
-    """0/1-swap and chromosome-mirror invariant second-moment centrality via BLAS:
+    """0/1-swap and chromosome-mirror invariant exact second-moment centrality via tiled BLAS (D04-12):
     ``c2[u] = (1 / R) * sum_r (<x_u, x_r> / L)^2``, where 0/1 swap negates ``x``.
 
-    Exact when ``U * L <= _CENTRALITY_EXACT_CELLS`` or ``min(U, L) <= 2 * _CENTRALITY_SKETCH_HALF_RANK``;
-    above that threshold, uses :func:`_second_moment_centrality_sketch` in ``O(U * L)`` time.
+    Computes the exact formula for all matrix sizes (eliminating the 1 << 20 random-sketch switch):
+    uses tiled ``L x L`` Gram accumulation when ``L <= min(U, _CENTRALITY_GRAM_MAX_SITES)``, and
+    doubly tiled candidate-vs-all dot products otherwise, keeping live tile RAM bounded in O(1).
     """
     n_rows, n_sites = x_all.shape
     total_records = int(counts.sum())
@@ -242,10 +229,8 @@ def _second_moment_centrality_signed(x_all: np.ndarray, counts: np.ndarray, cand
         return np.zeros(n_cand, dtype=np.float64)
     weights = counts.astype(np.float64) / float(total_records)
     inv_l2 = 1.0 / float(n_sites * n_sites)
-    if n_rows * n_sites > _CENTRALITY_EXACT_CELLS and min(n_rows, n_sites) > 2 * _CENTRALITY_SKETCH_HALF_RANK:
-        return _second_moment_centrality_sketch(x_all, weights, cand, inv_l2, _CENTRALITY_SKETCH_HALF_RANK)
     out = np.empty(n_cand, dtype=np.float64)
-    if n_sites <= n_rows:
+    if n_sites <= n_rows and n_sites <= _CENTRALITY_GRAM_MAX_SITES:
         gram = np.zeros((n_sites, n_sites), dtype=np.float64)
         for start in range(0, n_rows, _CENTRALITY_TILE_ROWS):
             stop = start + _CENTRALITY_TILE_ROWS
@@ -255,10 +240,14 @@ def _second_moment_centrality_signed(x_all: np.ndarray, counts: np.ndarray, cand
             xc = x_all[cand[start : start + _CENTRALITY_TILE_ROWS]]
             out[start : start + len(xc)] = np.einsum("ij,ij->i", xc @ gram, xc) * inv_l2
         return out
-    for start in range(0, n_cand, _CENTRALITY_TILE_ROWS):
-        xc = x_all[cand[start : start + _CENTRALITY_TILE_ROWS]]
-        dots = xc @ x_all.T
-        out[start : start + len(xc)] = ((dots * dots) @ weights) * inv_l2
+    for c_start in range(0, n_cand, _CENTRALITY_TILE_ROWS):
+        xc = x_all[cand[c_start : c_start + _CENTRALITY_TILE_ROWS]]
+        acc = np.zeros(len(xc), dtype=np.float64)
+        for r_start in range(0, n_rows, _CENTRALITY_TILE_ROWS):
+            r_stop = r_start + _CENTRALITY_TILE_ROWS
+            dots = xc @ x_all[r_start:r_stop].T
+            acc += (dots * dots) @ weights[r_start:r_stop]
+        out[c_start : c_start + len(xc)] = acc * inv_l2
     return out
 
 
@@ -506,23 +495,63 @@ def _select(rows, budget, *, kind, minimum_joint=1, omissions=None, scope="globa
 def seed_groups(
     likelihoods: np.ndarray, budget: int, min_cluster_size: int, omissions: list[dict] | None = None
 ) -> tuple[list[np.ndarray], dict[str, Any]]:
-    """K = 1 sample clusters on at most ``budget`` agreement landmarks.
+    """K = 1 sample clusters on at most ``budget`` weighted agreement landmarks (D04-02).
 
-    ``likelihoods``: float64[N, L, 3]. Level-wise single-linkage density clustering on the landmark agreement
-    distances, each cluster lifted back to every sample whose nearest anchor it holds; returns (int64 sample-index
-    arrays in sorted group order, the landmark diagnostic stats). No clusters when fewer than ``min_cluster_size``
-    anchors exist. Appends landmark omissions to ``omissions``; mutates nothing else.
+    ``likelihoods``: float64[N, L, 3]. Weighted level-wise single-linkage density clustering on the landmark
+    agreement distances (preserving exact duplicate multiplicities and smooth anchor absorption across the
+    landmark budget), each cluster lifted back to every sample whose nearest anchor it holds; returns (int64
+    sample-index arrays in sorted group order, the landmark diagnostic stats). Appends landmark omissions to
+    ``omissions``; mutates nothing else.
     """
     from .residual_births import exact_density_labels
 
-    chosen = select(likelihoods, budget, kind="agreement", omissions=omissions, scope="K1 samples")
-    if len(chosen.anchors) < min_cluster_size:
+    # Uniform observations carry no genotype information. Multiplicity alone
+    # cannot make them a density peak, even if many samples lack this block.
+    use = np.flatnonzero(np.any(np.ptp(likelihoods, axis=2) > 0.0, axis=1))
+    chosen = select(likelihoods[use], budget, kind="agreement", omissions=omissions, scope="K1 samples")
+    if len(likelihoods) < min_cluster_size or len(chosen.anchors) < 2:
         return [], chosen.stats
+    weights = chosen.anchor_weights()
     labels = exact_density_labels(
-        chosen.matrix, min_cluster_size=min_cluster_size, min_samples=min_cluster_size, allow_single_cluster=False
+        chosen.matrix,
+        min_cluster_size=min_cluster_size,
+        min_samples=min_cluster_size,
+        allow_single_cluster=False,
+        weights=weights,
     )
     groups = {chosen.lift(np.flatnonzero(labels == label)) for label in np.unique(labels) if label != -1}
-    return [np.asarray(g, dtype=np.int64) for g in sorted(groups) if g], chosen.stats
+    return [use[np.asarray(g, dtype=np.int64)] for g in sorted(groups) if len(g) >= min_cluster_size], chosen.stats
+
+
+@kernel(overloads="u64[2]*2, i64[1]*2, i64, f64", cache=True, nogil=True)
+def _compatible_members(known, alt, members, multiplicity, minimum_joint, bound):
+    """Peel the most conflicting descriptors until the group meets the diameter bound.
+
+    Degree counts incompatible records, including duplicates. Remove a complete
+    tied class together so input order and allele coding cannot resolve a tie.
+    Recheck each pair at most once, on removal, to use linear scratch.
+    """
+    valid = np.ones(len(members), dtype=np.bool_)
+    degree = np.zeros(len(members), dtype=np.int64)
+    for i in range(len(members)):
+        for j in range(i):
+            if _joint_distance(known, alt, members[i], known, alt, members[j], minimum_joint) > bound:
+                degree[i] += multiplicity[j]
+                degree[j] += multiplicity[i]
+    while len(members):
+        worst = degree.max()
+        if worst == 0:
+            break
+        removed = np.flatnonzero(degree == worst)
+        for i in removed:
+            valid[i] = False
+            degree[i] = 0
+        for i in removed:
+            for j in range(len(members)):
+                if valid[j] and degree[j] > 0:
+                    if _joint_distance(known, alt, members[i], known, alt, members[j], minimum_joint) > bound:
+                        degree[j] -= multiplicity[i]
+    return valid
 
 
 def residual_groups(
@@ -538,11 +567,12 @@ def residual_groups(
     keep: tuple[str, ...] = (),
     diagnostics: BlockDiagnostics | None = None,
 ) -> tuple[tuple[tuple[int, ...], ...], bool, dict[str, Any]]:
-    """Residual record groups on at most ``budget`` Hamming landmarks.
+    """Residual record groups on at most ``budget`` weighted Hamming landmarks with diameter-bounded lifting (D04-03).
 
-    ``hard_calls``: int8[R, L] called residual strands. Density groups plus the content-ordered edge-clique cover of
-    the landmark graph (``config.max_cluster_hamming``, ``config.max_alternative_groups``), lifted to original
-    records. Returns (groups of record indices, whether a size class or landmark class was omitted, diagnostic stats).
+    ``hard_calls``: int8[R, L] called residual strands. Weighted density groups plus the content-ordered edge-clique
+    cover of the landmark graph (``config.max_cluster_hamming``, ``config.max_alternative_groups``), lifted back to
+    original records whose distance to every anchor in the group stays within ``max_cluster_hamming``. Returns
+    (groups of record indices, whether a size class or landmark class was omitted, diagnostic stats).
     ``cache`` (optional, one search's recomputation-only memo) is read and extended in source order: an entry above
     its byte bound is not stored, and an entry that would cross the bound clears it first. Omissions are appended to
     ``omissions``; ``diagnostics`` records clique statistics. Mutates nothing else.
@@ -569,10 +599,17 @@ def residual_groups(
             omissions.extend(details)
         return groups, overflow, dict(stats, cache_hit=True)
     details = []
-    chosen = select(hard_calls, budget, kind="hamming", minimum_joint=minimum_joint, omissions=details, scope=scope)
+    bound = float(config.max_cluster_hamming) + RESIDUAL_GEOMETRY_SLACK
+    # Identical records share a zero diagonal in the anchor matrix. Exclude
+    # those with too little overlap to pass even against an identical copy.
+    called = np.count_nonzero(value >= 0, axis=1)
+    fraction = np.minimum(1.0, called / max(1, minimum_joint))
+    use = np.flatnonzero((called > 0) & (1.0 - fraction**2 * (3.0 - 2.0 * fraction) <= bound))
+    selected = value if len(use) == len(value) else value[use]
+    chosen = select(selected, budget, kind="hamming", minimum_joint=minimum_joint, omissions=details, scope=scope)
     matrix = chosen.matrix
     pairs = len(matrix) * (len(matrix) - 1)
-    edges = int(np.count_nonzero(matrix <= config.max_cluster_hamming + RESIDUAL_GEOMETRY_SLACK)) - len(matrix)
+    edges = int(np.count_nonzero(matrix <= bound)) - len(matrix)
     chosen.stats.update(anchor_edges=edges // 2, anchor_edge_density=edges / pairs if pairs else 0.0)
     lifted, overflow = _cluster(
         matrix,
@@ -580,11 +617,33 @@ def residual_groups(
         config.max_alternative_groups,
         tuple(np.ascontiguousarray(row, dtype=np.int8).tobytes() for row in chosen.rows[chosen.anchors]),
         details,
-        lifted=(chosen.packed_membership(), len(hard_calls)),
+        lifted=(chosen.packed_membership(max_distance=bound), len(selected)),
+        weights=chosen.anchor_weights(max_distance=bound),
+        compat=chosen.packed_compatible(bound),
         reverse=reverse,
         keep=keep,
         diagnostics=diagnostics,
     )
+    if lifted and len(chosen.rows) > len(chosen.anchors):
+        # Missing-aware distance has no triangle inequality. Two valid
+        # attachments to one anchor need not be compatible with each other.
+        known, alt = _pack(chosen.rows)
+        checked = set()
+        excluded = 0
+        for group in lifted:
+            ids = np.asarray(group, dtype=np.int64)
+            descriptors, inverse, counts = np.unique(chosen.inverse[ids], return_inverse=True, return_counts=True)
+            valid = _compatible_members(known, alt, descriptors, counts, minimum_joint, bound)
+            kept = ids[valid[inverse]]
+            excluded += len(ids) - len(kept)
+            if len(kept) >= 2:
+                checked.add(tuple(kept.tolist()))
+        chosen.stats["diameter_excluded_memberships"] = excluded
+        chosen.stats["diameter_groups_lost"] = len(lifted) - len(checked)
+        lifted = tuple(sorted(checked))
+    if len(use) != len(value):
+        lifted = tuple(tuple(int(use[i]) for i in group) for group in lifted)
+        chosen.stats["insufficient_overlap"] = len(value) - len(use)
     result = lifted, bool(overflow or chosen.stats["omitted_class"]), chosen.stats
     if omissions is not None:
         omissions.extend(details)

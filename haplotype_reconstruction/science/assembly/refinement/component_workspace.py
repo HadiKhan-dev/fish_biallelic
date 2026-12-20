@@ -37,6 +37,7 @@ from haplotype_reconstruction.science.shared.emissions import (
 
 from ..prepared import ASSEMBLY_CODES, assembly_likelihood, scoring_alleles
 from ...shared.copying import reset_probability, switch_cost
+from ...shared.symmetry import split_center_anchored
 from ..parameters import path_strength
 from .capabilities import EvidenceWindows
 from .objective import pair_code7
@@ -72,14 +73,9 @@ def surrogate_block_bins(
 
     Returns (site_bins int64[L], bin_count, bin_centers_morgans float64[bin_count]).
 
-    Blocks with ``genetic_map is None``, ``L <= 1``, or map span ``ΔM_b <= one_bin_morgans``
-    (with ``_SURROGATE_SNAP_REL = 1e-11`` relative ULP snap for exact chromosome-mirror symmetry),
-    including 0 cM coldspots and dense WGS blocks, stay ``m_b = 1`` so the one-bin fast paths
-    stay active. Wider blocks split symmetrically into
-    ``min(max_bins_per_block, max(1, ceil_snap(ΔM_b / one_bin_morgans)))`` equal-Morgan intervals
-    using a dedicated midpoint slot for even ``m_b`` (matching ``join/emissions.py`` so odd-L blocks
-    with a site at the exact genetic midpoint remain 100% mirror-symmetric, up to ``m_b + 1`` bins
-    when occupied), with empty sub-bins omitted.
+    Short and unmapped blocks use one bin. Wider blocks use a grid centred on the genetic midpoint.
+    Its pitch is at least ``one_bin_morgans`` and at least the span divided by the largest odd
+    count allowed by ``max_bins_per_block``. Empty cells are omitted.
     """
     pos = np.asarray(positions, dtype=np.int64).reshape(-1)
     length = len(pos)
@@ -97,45 +93,21 @@ def surrogate_block_bins(
     span = float(genetic_map.interval_morgans(int(pos[0]), int(pos[-1])))
     if span <= 0.0 or span <= threshold * (1.0 + _SURROGATE_SNAP_REL) or max_bins == 1:
         return np.zeros(length, dtype=np.int64), 1, np.array([0.5 * (float(m[0]) + float(m[-1]))], dtype=np.float64)
-    ratio = span / threshold
-    snapped = ratio - _SURROGATE_SNAP_REL * max(1.0, ratio)
-    m_b = min(max_bins, max(1, int(math.ceil(snapped))))
-    if m_b <= 1:
-        return np.zeros(length, dtype=np.int64), 1, np.array([0.5 * (float(m[0]) + float(m[-1]))], dtype=np.float64)
+    # D07-07: Center-anchored fixed-width Morgan grid (split_center_anchored) eliminates the
+    # ceil_snap(span / threshold) global re-bucketing cliff and the even-m_b midpoint-slot jump,
+    # while keeping n_bins <= max_bins and preserving
+    # chromosome-mirror symmetry.
+    odd_cap = max_bins if (max_bins % 2 == 1) else max(1, max_bins - 1)
+    eff_step = max(threshold, span / float(odd_cap))
     d_left = np.maximum(0.0, np.asarray(genetic_map.interval_morgans(int(pos[0]), pos), dtype=np.float64))
     d_right = np.maximum(0.0, np.asarray(genetic_map.interval_morgans(pos, int(pos[-1])), dtype=np.float64))
-    diff = d_left - d_right
-    mid_eps = _SURROGATE_SNAP_REL * span
-    left = diff < -mid_eps
-    right = diff > mid_eps
-    mid = ~(left | right)
-    raw = np.empty(length, dtype=np.int64)
-    even = (m_b % 2) == 0
-    half_max = (m_b // 2 - 1) if even else (m_b // 2)
-    right_top = m_b if even else (m_b - 1)
-    if np.any(left):
-        raw[left] = np.minimum(
-            half_max,
-            np.floor((d_left[left] / span) * m_b + _SURROGATE_SNAP_REL).astype(np.int64),
-        )
-    if np.any(mid):
-        raw[mid] = m_b // 2
-    if np.any(right):
-        raw[right] = right_top - np.minimum(
-            half_max,
-            np.floor((d_right[right] / span) * m_b + _SURROGATE_SNAP_REL).astype(np.int64),
-        )
-    # raw is non-decreasing across sorted block positions (length >= 2).
-    breaks = np.flatnonzero(raw[1:] != raw[:-1]) + 1
-    n_bins = int(len(breaks)) + 1
-    first_idx = np.empty(n_bins, dtype=np.int64)
-    first_idx[0] = 0
-    first_idx[1:] = breaks
-    last_idx = np.empty(n_bins, dtype=np.int64)
-    last_idx[:-1] = breaks - 1
-    last_idx[-1] = length - 1
-    comp = np.repeat(np.arange(n_bins, dtype=np.int64), last_idx - first_idx + 1)
-    centers = 0.5 * (m[first_idx] + m[last_idx])
+    spans = split_center_anchored(0, length, d_left, d_right, span, eff_step, span)
+    n_bins = len(spans)
+    comp = np.empty(length, dtype=np.int64)
+    centers = np.empty(n_bins, dtype=np.float64)
+    for b_idx, (s_i, e_i) in enumerate(spans):
+        comp[s_i:e_i] = b_idx
+        centers[b_idx] = 0.5 * (float(m[s_i]) + float(m[e_i - 1]))
     return np.ascontiguousarray(comp, dtype=np.int64), n_bins, np.ascontiguousarray(centers, dtype=np.float64)
 
 
@@ -618,17 +590,38 @@ class ComponentWorkspace:
         self.emissions = self._binned_emissions()
         positions = np.concatenate([np.asarray(panel.positions, np.int64) for panel in self.panels])
         self.hazards = frozen(map_hazards(positions, genetic_map, reset_rate, map_probability_floor), np.float64)
-        # The binned surrogate's uniform cost of a diplotype state change: the copying process's cost of a change
-        # across this component's typical Morgan gap between adjacent surrogate bins, at assembly's path strength
-        # (parameters.path_strength: the cost alone where ``evidence`` carries the read-sharing correction,
-        # ``corrected``, else the shared path divisor; docs/methods/genetic_map.md#cp01).
+        # The binned surrogate's uniform cost of a diplotype state change: anchored directly to a smooth
+        # continuous map reference scale (decoupled from quantized surrogate bin counts/centres; D07-07)
+        # at assembly's path strength (parameters.path_strength; docs/methods/genetic_map.md#cp01).
         # It ranks offers only; acceptance uses the per-homologue costs of the map hazards.
-        if len(self.bin_centers_morgans) >= 2:
-            med_gap = float(np.median(np.maximum(0.0, np.diff(self.bin_centers_morgans))))
-        elif len(self.panels) > 0 and len(self.panels[0].positions) > 0 and len(self.panels[-1].positions) > 0:
-            med_gap = float(
+        if (
+            genetic_map is not None
+            and len(self.panels) > 0
+            and len(self.panels[0].positions) > 0
+            and len(self.panels[-1].positions) > 0
+        ):
+            total_span = float(
                 genetic_map.interval_morgans(int(self.panels[0].positions[0]), int(self.panels[-1].positions[-1]))
             )
+            one_bin = float(surrogate_one_bin_morgans)
+            odd_cap = max(
+                1,
+                int(surrogate_max_bins_per_block)
+                if (int(surrogate_max_bins_per_block) % 2 == 1)
+                else int(surrogate_max_bins_per_block) - 1,
+            )
+            max_b = float(odd_cap)
+            block_eff = []
+            for panel in self.panels:
+                sp = (
+                    float(genetic_map.interval_morgans(int(panel.positions[0]), int(panel.positions[-1])))
+                    if len(panel.positions) >= 2
+                    else 0.0
+                )
+                block_eff.append(min(max_b, math.hypot(1.0, sp / one_bin)))
+            # Sorted math.fsum guarantees bit-identical mirror symmetry under chromosome reversal.
+            eff_bins = math.fsum(sorted(block_eff))
+            med_gap = total_span / max(1.0, eff_bins - 1.0) if (len(self.panels) >= 2 or eff_bins > 1.5) else total_span
         else:
             med_gap = 0.0
         k_max = max(int(panel.rows) for panel in self.panels)

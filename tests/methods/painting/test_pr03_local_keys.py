@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from haplotype_reconstruction.contracts.painting import PaintingBins
 from haplotype_reconstruction.science.painting.states import (
     build_bins,
     build_states,
@@ -83,7 +84,14 @@ def test_local_equality_is_per_bin():
         ],
         dtype=np.int8,
     )
-    bins = _site_bins(np.arange(6, dtype=np.int64) + 1, 3, 3)
+    # v4.53.0 D08-15: construct explicit [0, 3), [3, 6) bins directly (decoupled from center-anchored build_bins).
+    bins = PaintingBins(
+        starts=np.array([0, 3], dtype=np.int64),
+        stops=np.array([3, 6], dtype=np.int64),
+        centers=np.array([2.0, 5.0], dtype=np.float64),
+        edges=np.array([1, 4, 7], dtype=np.int64),
+        window_index=np.zeros(2, dtype=np.int64),
+    )
     keys = local_allele_keys(named, bins)
     np.testing.assert_array_equal(keys[0], [0, 0, 2, 4, 4])
     np.testing.assert_array_equal(keys[1], [0, 1, 1, 4, 4])
@@ -96,7 +104,14 @@ def test_uncalled_vectors_are_not_pooled():
     # Two anchored classes both uncalled throughout bin 1 have equal (-1) vectors there but no local evidence:
     # each keeps its own key.
     named = np.array([[0, 1, -1, -1], [1, 1, -1, -1], [0, 0, 1, 1]], dtype=np.int8)
-    bins = _site_bins(np.arange(4, dtype=np.int64) + 1, 2, 2)
+    # v4.53.0 D08-15: explicit [0, 2), [2, 4) bins directly test per-bin uncalled-key handling.
+    bins = PaintingBins(
+        starts=np.array([0, 2], dtype=np.int64),
+        stops=np.array([2, 4], dtype=np.int64),
+        centers=np.array([1.5, 3.5], dtype=np.float64),
+        edges=np.array([1, 3, 5], dtype=np.int64),
+        window_index=np.zeros(2, dtype=np.int64),
+    )
     keys = local_allele_keys(named, bins)
     np.testing.assert_array_equal(keys[1], [0, 1, 2, 3])
 

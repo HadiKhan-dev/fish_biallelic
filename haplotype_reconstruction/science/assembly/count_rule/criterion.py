@@ -44,9 +44,10 @@ kept when their evidence pays its code: in a cross, a founder segment transmitte
 sample-count requirement is imposed. The leave-one-sample-out margins (the sample of largest difference removed, with
 its start term) are reported as diagnostics.
 
-Ambiguity: individuals are resampled with replacement (a deterministic stream derived from ``seed_key``) and
-min(m_d, m_q) is recomputed; a call whose percentile interval contains zero in its interior is ambiguous (a decision
-that rests on one or two samples is). The point decision stands.
+Ambiguity: assign each informative sample a weight from S times a shared Dirichlet(1,...,1)
+vector. Use the central interval of min(m_d, m_q) with a lower endpoint that also protects
+against missing all carriers under ordinary resampling. A band spanning zero flags ambiguity.
+The same weights apply to both margins. This does not override the point decision.
 
 Count cycles (:func:`pre_cycle_count`): when a search deletes a row that one of its own additions created, the
 deletion stands (births then stop). A cycle whose closing deletion is ambiguous and that began with a decided
@@ -59,8 +60,7 @@ proven statement, not a default.
 Owns: the founder code, the count tests, bootstrap bands, cycle origin and safe count bounds.
 Must not: read files, environment, live memory or clocks, or emit logs/warnings.
 Method: docs/methods/assembly.md#aj30.
-Invariant: bootstrap draws index samples in canonical ``(larger, total, sequence)`` order (sample-order invariant);
-one keyed PCG64 draw matrix is shared within a decision.
+Invariant: score pairs are exchangeable. The diagnostic key never affects uncertainty.
 """
 
 from __future__ import annotations
@@ -71,8 +71,9 @@ from dataclasses import asdict, dataclass
 import numpy as np
 
 from haplotype_reconstruction.contracts.roles import record_field
-from haplotype_reconstruction.core.random import bootstrap_seed, resampled_individuals
+from haplotype_reconstruction.core.random import bootstrap_seed
 
+from .interval import chernoff_polytope_lower_bound, count_band
 from .parameters import TOP_SAMPLES, CountRuleParameters
 
 CRITERION = "path_code+sequence"
@@ -145,9 +146,9 @@ class CountDecision:
     accept_larger: keep the larger panel (deletion rejected / addition accepted); this is the point decision
         (both tests pass).
     margin: min(m_d, m_q) in nats (> 0 favours the larger panel).
-    band: bootstrap percentile interval of that margin; ambiguous: band[0] < 0 < band[1].
+    band: joint uncertainty interval of that margin; ambiguous: band[0] < 0 < band[1].
     total, sequence: the tests on d and on q.
-    samples, cost, seed: S, the decision's code terms and the bootstrap seed.
+    samples, cost, seed: S, the decision's code terms and the diagnostic seed.
     """
 
     kind: str = record_field("state", axes=(), units="1", dtype="str")
@@ -192,64 +193,6 @@ def passes(differences, cost: CountCost, start: bool) -> bool:
     return margin(differences, cost, start) > 0.0
 
 
-_resampled_individuals = resampled_individuals
-
-
-def _replicate_margins(differences, index, cost: CountCost, start: bool):
-    """m of every bootstrap replicate (rows of ``index``: S resampled individuals each)."""
-    draws = differences[index]
-    charge = cost.start * index.shape[1] if start else 0.0
-    return draws.sum(axis=1) - charge - cost.threshold
-
-
-def _has_ties(values: np.ndarray) -> bool:
-    """True when ``values`` contains any non-finite entry or duplicate value."""
-    if len(values) <= 1:
-        return False
-    ordered = np.sort(values)
-    return bool(not np.all(np.isfinite(ordered)) or np.any(ordered[1:] == ordered[:-1]))
-
-
-def _resolve_sample_keys(sample_keys, length: int):
-    """Evaluate an optional lazy/array per-sample canonical tie-breaker of length ``length``."""
-    if sample_keys is None:
-        return None
-    keys = sample_keys() if callable(sample_keys) else sample_keys
-    if keys is None:
-        return None
-    arr = np.asarray(keys)
-    if len(arr) != length:
-        raise ValueError(f"sample_keys length {len(arr)} does not match sample count {length}")
-    return arr
-
-
-def _joint_bootstrap(larger, total, sequence, cost, resamples, level, seed, sample_keys=None):
-    """Percentile interval of min(m_total, m_sequence) over the same resampled individuals.
-
-    Samples are canonically sorted by ``(larger, [sample_keys,] total, sequence)`` before draw
-    indexing so the band and ``CountDecision.ambiguous`` are strictly sample-order invariant while
-    keeping exact replicate-wise coupling with :func:`deletion_bound_excludes`. ``sample_keys``
-    (optional array or lazy zero-arg callable) is only evaluated when ``larger`` has ties."""
-    larger = np.asarray(larger, np.float64)
-    total = np.asarray(total, np.float64)
-    sequence = np.asarray(sequence, np.float64)
-    keys = _resolve_sample_keys(sample_keys, len(larger)) if _has_ties(larger) else None
-    if keys is None:
-        order = np.lexsort((sequence, total, larger))
-    else:
-        order = np.lexsort((sequence, total, keys, larger))
-    total_sorted = total[order]
-    sequence_sorted = sequence[order]
-    index = _resampled_individuals(seed, resamples, len(total_sorted))
-    values = np.minimum(
-        _replicate_margins(total_sorted, index, cost, True),
-        _replicate_margins(sequence_sorted, index, cost, False),
-    )
-    tail = (1.0 - level) / 2.0
-    low, high = np.quantile(values, [tail, 1.0 - tail])
-    return float(low), float(high)
-
-
 def _test(differences, cost: CountCost, start: bool) -> MarginTest:
     differences = np.asarray(differences, np.float64)
     value = margin(differences, cost, start)
@@ -292,7 +235,6 @@ def decide(
     kind: str,
     config: CountRuleParameters,
     seed_key,
-    sample_keys=None,
 ) -> CountDecision:
     """The pipeline's count decision: the code test on the total gain (with the start terms) AND on its
     sequence part.
@@ -310,15 +252,8 @@ def decide(
     total = _test(larger - smaller, cost, True)
     sequence = _test(larger - shadow, cost, False)
     seed = bootstrap_seed(seed_key)
-    band = _joint_bootstrap(
-        larger,
-        larger - smaller,
-        larger - shadow,
-        cost,
-        int(config.bootstrap_resamples),
-        float(config.bootstrap_level),
-        seed,
-        sample_keys=sample_keys,
+    band = count_band(
+        larger - smaller, larger - shadow, start=cost.start, threshold=cost.threshold, level=config.bootstrap_level
     )
     return CountDecision(
         kind=kind,
@@ -335,13 +270,13 @@ def decide(
 
 
 class ShadowDecisionFamily:
-    """Reuse one count comparison's total test and bootstrap draws across shadows.
+    """Reuse one count comparison's total test across shadows.
 
     Construct only for a multi-shadow family sharing larger/smaller scores, cost,
     kind, configuration and seed. The caller still scores every represented shadow
     before calling ``decide``. Identical float64 score vectors reuse the immutable
     CountDecision; no approximation, alternative pruning or cross-family cache is
-    involved. Drop this object after the family so its draw matrix and small score
+    involved. Drop this object after the family so its cached score
     keys are released. ``decide`` above remains the ordinary/reference path.
     """
 
@@ -354,7 +289,6 @@ class ShadowDecisionFamily:
         kind: str,
         config: CountRuleParameters,
         seed_key,
-        sample_keys=None,
     ):
         self.larger = np.asarray(per_sample_larger, np.float64)
         self._total_diff = self.larger - np.asarray(per_sample_smaller, np.float64)
@@ -364,13 +298,6 @@ class ShadowDecisionFamily:
         self.seed = bootstrap_seed(seed_key)
         self.level = float(config.bootstrap_level)
         self.total = _test(self._total_diff, cost, True)
-        self.index = _resampled_individuals(self.seed, int(config.bootstrap_resamples), self.samples)
-        self._sample_keys = _resolve_sample_keys(sample_keys, self.samples) if _has_ties(self.larger) else None
-        if self._sample_keys is None:
-            order_t = np.lexsort((self._total_diff, self.larger))
-        else:
-            order_t = np.lexsort((self._total_diff, self._sample_keys, self.larger))
-        self.total_replicates = _replicate_margins(self._total_diff[order_t], self.index, cost, True)
         self._decisions: dict[bytes, CountDecision] = {}
 
     def decide(self, per_sample_shadow) -> CountDecision:
@@ -381,16 +308,9 @@ class ShadowDecisionFamily:
             return found
         differences = self.larger - shadow
         sequence = _test(differences, self.cost, False)
-        if self._sample_keys is None:
-            order = np.lexsort((differences, self._total_diff, self.larger))
-        else:
-            order = np.lexsort((differences, self._total_diff, self._sample_keys, self.larger))
-        values = np.minimum(
-            self.total_replicates, _replicate_margins(differences[order], self.index, self.cost, False)
+        band = count_band(
+            self._total_diff, differences, start=self.cost.start, threshold=self.cost.threshold, level=self.level
         )
-        tail = (1.0 - self.level) / 2.0
-        low, high = np.quantile(values, [tail, 1.0 - tail])
-        band = float(low), float(high)
         decision = CountDecision(
             kind=self.kind,
             accept_larger=bool(self.total.passes and sequence.passes),
@@ -452,30 +372,9 @@ def _block_chunks(option_starts, options, width):
 _CHUNK_ENTRIES = 1 << 21
 
 
-def _summed_optimum(option_scores, option_starts, weights, cols=None):
-    """U(w) - sum_s w_s n_s for every row w of ``weights``: sum over blocks of the best option's weighted total.
-
-    When ``cols`` is provided, column reordering/subsetting is gathered per block chunk so neither the gathered
-    slice nor ``weighted`` exceeds ~``_CHUNK_ENTRIES`` floats (avoiding a full ``sigma[:, cols]`` copy).
-    """
-    total = np.zeros(len(weights))
-    if cols is None:
-        for b0, b1, o0, o1 in _block_chunks(option_starts, len(option_scores), len(weights)):
-            weighted = option_scores[o0:o1] @ weights.T
-            total += np.maximum.reduceat(weighted, option_starts[b0:b1] - o0, axis=0).sum(axis=0)
-        return total
-    cols_arr = np.asarray(cols, np.int64)
-    width = max(len(weights), len(cols_arr))
-    for b0, b1, o0, o1 in _block_chunks(option_starts, len(option_scores), width):
-        slab = option_scores[o0:o1][:, cols_arr]
-        weighted = slab @ weights.T
-        total += np.maximum.reduceat(weighted, option_starts[b0:b1] - o0, axis=0).sum(axis=0)
-    return total
-
-
 def deletion_bound_excludes(
     per_sample_score, option_scores, option_starts, normalisers, cost: CountCost,
-    *, tolerance, config: CountRuleParameters, seed_key, sample_keys=None, sample_indices=None
+    *, tolerance, config: CountRuleParameters, seed_key, sample_indices=None
 ):
     """Whether optimistic K-1 scores prove that every deletion keeps the larger panel and that the
     call is not ambiguous. Returns (excluded, band_bound).
@@ -503,74 +402,60 @@ def deletion_bound_excludes(
     A founder without a private cell has q = 0 = F_s(X_K) - F_s(X_K), and
     X_K is then itself in P_{K-1}, so the margins cannot pass and no round is skipped.
 
-    Band. Replicate r of the decision's bootstrap (``seed_key``: the key :func:`decide` would use,
-    so the same individuals) draws sample s w_rs times (sum_s w_rs = S). For d and for q alike its
-    margin is >= sum_s w_rs F_s(X_K) - U(w_r) - S t - C = B_r. So min(m_d, m_q) >= B_r replicate by replicate,
-    and the band's lower percentile is at least the same percentile of B (order statistics and their interpolation
-    are monotone). band_bound is that percentile. The round is skipped only when it also exceeds the tolerance,
-    so band[0] > 0: the call is proven not ambiguous for every candidate. Otherwise the round runs.
-
-    ``per_sample_score`` holds F_s(X_K) (length S); ``tolerance`` (nats) covers the rounding of
-    the computed scores; ``config`` gives the bootstrap's resamples and level. band_bound is None
-    when the point bounds fail. The weighted totals are taken block chunk by block chunk, keeping
-    memory near _CHUNK_ENTRIES floats for any K, sample count or block count.
+    For any deletion and its shadow, the two optimistic vectors may represent different options.
+    Bound each lower tail at half the target tail mass. A union bound then establishes a lower
+    bound on the quantile of their minimum for arbitrary dependence. The optimistic vectors
+    share the same coordinate bounds and whole-sample constraint. Keep option scratch bounded
+    by reducing consecutive blocks together.
     """
+    del seed_key
     score = np.asarray(per_sample_score, np.float64)
     sigma = np.asarray(option_scores, np.float64)
     starts = np.asarray(option_starts, np.int64)
     norm = np.asarray(normalisers, np.float64)
     samples = len(score)
+    if samples == 0:
+        return False, None
+    if not (np.all(np.isfinite(score)) and np.all(np.isfinite(norm))):
+        return False, None
     base_cols = None if sample_indices is None else np.asarray(sample_indices, np.int64)
     if base_cols is not None and len(base_cols) == sigma.shape[1] and np.array_equal(base_cols, np.arange(sigma.shape[1], dtype=np.int64)):
         base_cols = None
-    ones = np.ones((1, samples))
-    whole = float(score.sum()) - float(_summed_optimum(sigma, starts, ones, cols=base_cols)[0] + norm.sum())
-    if not whole - samples * cost.start - cost.threshold > tolerance:
+    # Accumulate point upper bound U(1) - sum(norm) and per-sample surrogate envelope [min_o, max_o]
+    # in bounded _CHUNK_ENTRIES block chunks (O(1) peak scratch, zero RNG/lexsort/sample-key ties; D06-25).
+    sum_opt = 0.0
+    sum_max = np.zeros(samples, np.float64)
+    sum_min = np.zeros(samples, np.float64)
+    width = max(1, samples)
+    for b0, b1, o0, o1 in _block_chunks(starts, len(sigma), width):
+        slab = sigma[o0:o1] if base_cols is None else sigma[o0:o1][:, base_cols]
+        rel = starts[b0:b1] - o0
+        row_sums = slab.sum(axis=1)
+        sum_opt += float(np.maximum.reduceat(row_sums, rel).sum())
+        sum_max += np.maximum.reduceat(slab, rel, axis=0).sum(axis=0)
+        sum_min += np.minimum.reduceat(slab, rel, axis=0).sum(axis=0)
+    if not (math.isfinite(sum_opt) and np.all(np.isfinite(sum_max)) and np.all(np.isfinite(sum_min))):
         return False, None
-    # Match _joint_bootstrap's canonical sample order (primary key = larger score, optional
-    # candidate-independent sample_keys tie-breaker): when (score[, sample_keys]) resolves every
-    # distinct sample, the ordering matches _joint_bootstrap for every candidate, preserving
-    # replicate-wise coupling and sample-order invariance. On unresolved score ties (or non-finite
-    # scores), secondary tie-breakers depend on the candidate, so decline to skip and let the exact
-    # criterion run.
-    if not np.all(np.isfinite(score)):
+    whole = float(score.sum()) - (sum_opt + float(norm.sum()))
+    offset = samples * cost.start + cost.threshold
+    if not whole - offset > tolerance:
         return False, None
-    if not _has_ties(score):
-        order = np.argsort(score, kind="stable")
-        score = score[order]
-        norm = norm[order]
-    else:
-        keys = _resolve_sample_keys(sample_keys, samples)
-        if keys is None:
-            return False, None
-        order = np.lexsort((keys, score))
-        score = score[order]
-        keys_ord = keys[order]
-        norm = norm[order]
-        for idx in range(samples - 1):
-            if score[idx] == score[idx + 1] and keys_ord[idx] == keys_ord[idx + 1]:
-                c0 = int(order[idx]) if base_cols is None else int(base_cols[order[idx]])
-                c1 = int(order[idx + 1]) if base_cols is None else int(base_cols[order[idx + 1]])
-                if norm[idx] != norm[idx + 1] or not np.array_equal(sigma[:, c0], sigma[:, c1]):
-                    return False, None
-    if np.array_equal(order, np.arange(samples, dtype=np.int64)):
-        eff_cols = base_cols
-    else:
-        eff_cols = order if base_cols is None else base_cols[order]
-    index = _resampled_individuals(bootstrap_seed(seed_key), int(config.bootstrap_resamples), samples)
-    replicates = len(index)
-    offsets = np.repeat(np.arange(replicates) * samples, index.shape[1])
-    weights = np.bincount(offsets + index.ravel(), minlength=replicates * samples).reshape(replicates, samples)
-    weights = weights.astype(np.float64)
-    replicate_bounds = (
-        weights @ score
-        - _summed_optimum(sigma, starts, weights, cols=eff_cols)
-        - weights @ norm
-        - samples * cost.start
-        - cost.threshold
+    # For every Y in P_{K-1}, d_s(Y) >= u_s(Y) := score_s - norm_s - sum_b sigma_s(b, o_b(Y)),
+    # with u(Y) in P = {low <= u <= high, sum u >= whole}. Because the exact Dirichlet quantile is
+    # monotone in each coordinate, one envelope and the larger offset suffice for both tails.
+    low = score - norm - sum_max
+    high = score - norm - sum_min
+    band_bound = chernoff_polytope_lower_bound(
+        low,
+        high,
+        whole,
+        offset=offset,
+        level=0.5 * (1.0 + float(config.bootstrap_level)),
+        tolerance=float(tolerance),
     )
-    band_bound = float(np.quantile(replicate_bounds, (1.0 - float(config.bootstrap_level)) / 2.0))
-    return bool(band_bound > tolerance), band_bound
+    if band_bound is None:
+        return False, None
+    return bool(band_bound > tolerance), float(band_bound)
 
 
 __all__ = [

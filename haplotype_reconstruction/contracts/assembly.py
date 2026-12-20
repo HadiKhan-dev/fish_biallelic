@@ -137,8 +137,9 @@ class WindowWorkShape:
 class WindowAccount(RefinementCounterAccess):
     """One terminal cumulative account, shared across all focals and retries.
 
-    Expanded work equals raw units times work_quantum. Phase arrays retain all
-    sixteen native debit phases. No physical scheduling order enters an account.
+    The completed charge includes any sub-quantum remainder. Phase arrays
+    track the sixteen debit phases. Add the discarded primary budget
+    and seeded reserve for total work. Focal allowances use the full panel K.
     """
 
     status: int = record_field("state")
@@ -155,6 +156,10 @@ class WindowAccount(RefinementCounterAccess):
     phase_work_units: tuple[int, ...] = record_field("state")
     work_coefficient: int = record_field("state")
     work_shape: WindowWorkShape = record_field("state")
+    work_abandoned_budget: int = record_field("state", default=0)
+    work_reserve_budget: int = record_field("state", default=0)
+    work_reserve_used: int = record_field("state", default=0)
+    work_reserve_focals: int = record_field("state", default=0)
 
 
 @dataclass(frozen=True)

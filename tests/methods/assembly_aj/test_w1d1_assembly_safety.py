@@ -358,7 +358,7 @@ def test_b171_cavity_workspace_bytes_includes_cohort_law_and_b_sub():
 
 
 # ---------------------------------------------------------------------------
-# B-158: criterion._joint_bootstrap canonical lexsort sample-order invariance
+# B-158: analytic joint interval sample-order invariance
 # ---------------------------------------------------------------------------
 
 
@@ -374,7 +374,7 @@ def test_b158_count_decision_and_shadow_family_are_sample_order_invariant():
     smaller = larger - total_d
     shadow = larger - seq_q
     cost = criterion.CountCost(3, 1.0, 0.02)
-    cfg = CountRuleParameters(bootstrap_resamples=300, bootstrap_level=0.9)
+    cfg = CountRuleParameters(bootstrap_level=0.9)
     key = ("b158", "perm-test")
 
     base = criterion.decide(larger, smaller, shadow, cost, kind="deletion", config=cfg, seed_key=key)
@@ -411,7 +411,7 @@ def test_b158_deletion_bound_excludes_coupling_permutation_invariance_and_larger
     )
     score = best_per_block.sum(axis=0) + norm + 5.0 * rng.uniform(0.5, 1.5, size=s)
     cost = criterion.CountCost(3, 1.0, 0.1)
-    cfg = CountRuleParameters(bootstrap_resamples=300, bootstrap_level=0.9)
+    cfg = CountRuleParameters(bootstrap_level=0.9)
     key = ["b158", "bound-coupling"]
 
     excluded, bound = criterion.deletion_bound_excludes(
@@ -435,18 +435,15 @@ def test_b158_deletion_bound_excludes_coupling_permutation_invariance_and_larger
     assert dec.accept_larger and not dec.ambiguous
     assert dec.band[0] >= bound - 1e-9
 
-    # Exact tie in primary key `larger` (`score`): deletion_bound_excludes without sample_keys declines (False, None),
-    # while distinct candidate-independent sample_keys restores exact coupling and permutation invariance!
+    # v4.53.0 D06-25: exact analytic Dirichlet + Chernoff polytope bound has zero sample-ordering
+    # dependence, so exact ties in `score` remain strictly permutation-invariant and sound even
+    # without `sample_keys` or with colliding `sample_keys`.
     tied_score = score.copy()
     tied_score[1] = tied_score[0]
-    assert criterion.deletion_bound_excludes(
+    ex_t, bd_t = criterion.deletion_bound_excludes(
         tied_score, sigma, starts, norm, cost, tolerance=1e-9, config=cfg, seed_key=key
-    ) == (False, None)
-    sample_keys = np.array([f"sample-{i:03d}".encode() for i in range(s)], dtype="S16")
-    ex_k, bd_k = criterion.deletion_bound_excludes(
-        tied_score, sigma, starts, norm, cost, tolerance=1e-9, config=cfg, seed_key=key, sample_keys=sample_keys
     )
-    assert ex_k and bd_k is not None and bd_k > 0.0
+    assert ex_t and bd_t is not None and bd_t > 0.0
     perm_k = rng.permutation(s)
     ex_kp, bd_kp = criterion.deletion_bound_excludes(
         tied_score[perm_k],
@@ -457,21 +454,14 @@ def test_b158_deletion_bound_excludes_coupling_permutation_invariance_and_larger
         tolerance=1e-9,
         config=cfg,
         seed_key=key,
-        sample_keys=sample_keys[perm_k],
     )
-    assert ex_kp == ex_k
-    assert_allclose(bd_kp, bd_k, rtol=1e-9, atol=1e-10)
+    assert ex_kp == ex_t
+    assert_allclose(bd_kp, bd_t, rtol=1e-9, atol=1e-10)
     dec_k = criterion.decide(
-        tied_score, cand0, cand1, cost, kind="deletion", config=cfg, seed_key=key, sample_keys=sample_keys
+        tied_score, cand0, cand1, cost, kind="deletion", config=cfg, seed_key=key
     )
-    assert dec_k.accept_larger and not dec_k.ambiguous and dec_k.band[0] >= bd_k - 1e-9
-    # Colliding sample_keys on non-identical tied samples must still safely decline
-    bad_keys = sample_keys.copy()
-    bad_keys[1] = bad_keys[0]
-    assert criterion.deletion_bound_excludes(
-        tied_score, sigma, starts, norm, cost, tolerance=1e-9, config=cfg, seed_key=key, sample_keys=bad_keys
-    ) == (False, None)
-    # Non-finite score must also decline safely
+    assert dec_k.accept_larger and not dec_k.ambiguous and dec_k.band[0] >= bd_t - 1e-9
+    # Non-finite score must still decline safely
     nan_score = score.copy()
     nan_score[0] = np.nan
     assert criterion.deletion_bound_excludes(
@@ -939,7 +929,7 @@ def test_b057_polish_share_no_split_brain_no_orphan_no_double_charge_and_budget_
 
 
 # ---------------------------------------------------------------------------
-# B-179: _SteppedReplay.discard safety
+# B-179: _RootStart.discard safety
 # ---------------------------------------------------------------------------
 
 
@@ -951,17 +941,17 @@ def test_b179_stepped_replay_discard_never_evicts_concurrent_different_k_root_to
     engine, _geometry, rows, budget = tcr.count_inputs(fixture)
 
     # Simulate a concurrent different-K root (e.g., K=2 root) that computed & published its own token
-    # into the shared engine.ledger.fits while a held _SteppedReplay is active.
+    # into the shared engine.ledger.fits while a held _RootStart is active.
     other_root = engine.branch({}, input_key=("other_k", 2))
     other_panel = rows[:2].copy()
     other_fit = other_root.converge(other_panel, "r0.del0", budget)
     other_token = ("r0.del0", tie_rules.panel_key(other_panel))
     assert other_token in engine.ledger.fits
 
-    # Create a held _SteppedReplay for a same-K alternative root.
+    # Create a held _RootStart for a same-K alternative root.
     replay_worker = engine.branch({}, input_key=("replay", "alt"))
     path = ref_count._DeletionPath()
-    replay = ref_count._SteppedReplay(replay_worker, rows, path, hold=True)
+    replay = ref_count._RootStart(replay_worker, rows, path, hold=True)
 
     # 1. Held replay hits other_token from shared ledger (records it in replay_worker.ledger.requests)
     hit = replay_worker.converge(other_panel, "r0.del0", budget)
@@ -984,7 +974,7 @@ def test_b179_stepped_replay_discard_never_evicts_concurrent_different_k_root_to
 
     # 4. Also verify confirm() flushes held replay fits cleanly into shared engine.ledger.fits!
     replay_worker2 = engine.branch({}, input_key=("replay", "alt2"))
-    replay2 = ref_count._SteppedReplay(replay_worker2, rows, path, hold=True)
+    replay2 = ref_count._RootStart(replay_worker2, rows, path, hold=True)
     _ = replay_worker2.converge(replay_only_panel, "start", budget)
     assert replay_only_token not in engine.ledger.fits
     replay2.confirm()

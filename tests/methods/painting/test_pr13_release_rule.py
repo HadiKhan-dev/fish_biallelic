@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from haplotype_reconstruction.contracts.painting import TrackStatus as T
+from haplotype_reconstruction.contracts.painting import PaintingBins, TrackStatus as T
 from haplotype_reconstruction.science.painting import hmm
 from haplotype_reconstruction.science.painting.release import release_tracks, track_members
 from haplotype_reconstruction.science.painting.run import release_component
@@ -28,8 +28,14 @@ def _states():
     inference[4, 10:] = inference[0, 10:]
     states = build_states(np.arange(20) + 1, inference, np.ones(20, dtype=bool))
     assert states.classes == ((0,), (1, 2), (3,), (4,))
-    bins = build_bins(states.positions, B.genetic_map(),
-                      B.config(max_bin_sites=10, reference_window_max_sites=20, reference_window_min_sites=1))
+    # v4.53.0 D08-15: explicit two-bin fixture [0, 10), [10, 20) decoupled from center-anchored build_bins.
+    bins = PaintingBins(
+        starts=np.array([0, 10], dtype=np.int64),
+        stops=np.array([10, 20], dtype=np.int64),
+        centers=np.array([5.5, 15.5], dtype=np.float64),
+        edges=np.array([1, 11, 21], dtype=np.int64),
+        window_index=np.zeros(2, dtype=np.int64),
+    )
     keys = local_allele_keys(states.named_alleles, bins)
     assert keys[1, 3] == 0 and keys[0, 3] == 3
     return states, keys

@@ -496,19 +496,25 @@ def test_a09_03_a09_04_a39_07_site_quality_peak_core_guards():
 
 
 def test_a37_09_a09_06_sample_quality_mirror_bounds_and_tie_invariant():
-    """_region_bounds must be palindromic under chromosome mirror (fixing n=103, R=10 LRT flip);
-    ev.qc.minor_allele must satisfy inside_tie <= decisions."""
+    """_region_anchors / _region_weights must be exact under chromosome mirror without 16 <-> 17 parity jumps
+    (v4.53.0 D03-41); ev.qc.minor_allele must satisfy inside_tie <= decisions."""
     for n, r in ((103, 10), (104, 10), (101, 9), (1000, 16), (17, 4)):
         pos = np.arange(n, dtype=np.int64) * 500 + 100
         span = int(pos[0] + pos[-1]) + 777
         pos_mir = np.ascontiguousarray(span - pos[::-1], dtype=np.int64)
-        cuts_fwd = sqc._region_bounds(pos, r)
-        cuts_mir = sqc._region_bounds(pos_mir, r)
-        reg_fwd = np.searchsorted(cuts_fwd, pos, side="right")
-        reg_mir = np.searchsorted(cuts_mir, pos_mir, side="right")
-        k = len(cuts_fwd) + 1
-        assert len(cuts_mir) == len(cuts_fwd)
-        assert_array_equal(reg_mir, (k - 1) - reg_fwd[::-1])
+        anc_fwd = sqc._region_anchors(pos, r)
+        anc_mir = sqc._region_anchors(pos_mir, r)
+        assert len(anc_fwd) == len(anc_mir) == min(r, n)
+        r0f, w0f, r1f, w1f = sqc._region_weights(anc_fwd, pos)
+        r0m, w0m, r1m, w1m = sqc._region_weights(anc_mir, pos_mir)
+        k = len(anc_fwd)
+        mat_f = np.zeros((n, k), dtype=np.float64)
+        mat_f[np.arange(n), r0f] += w0f
+        mat_f[np.arange(n), r1f] += w1f
+        mat_m = np.zeros((n, k), dtype=np.float64)
+        mat_m[np.arange(n), r0m] += w0m
+        mat_m[np.arange(n), r1m] += w1m
+        assert_allclose(mat_m, mat_f[::-1, ::-1], rtol=1e-9, atol=1e-10)
 
     # End-to-end mirror invariance of sample_quality.assess_counts on n=103, R=10.
     rng = np.random.default_rng(44509)

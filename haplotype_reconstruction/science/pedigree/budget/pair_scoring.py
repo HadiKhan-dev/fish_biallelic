@@ -47,7 +47,7 @@ from .parameters import (
     X_SINGLE_SCORE,
     X_SINGLE_TRACT,
 )
-from .preprocessing import _gbdt_eval
+from .preprocessing import _gbdt_eval_scaled, _gbdt_inv_scales
 
 NAMES: tuple[str, ...] = (
     "opportunity",
@@ -351,11 +351,12 @@ def pair_evidence(x, p, d, h, b, f, r, base, trees):
     proposal = ranks(a)
     v = _pairview_from_components(x, p, d, h, b, f, a)
     out = np.zeros((len(p), 5))
+    inv_tau = _gbdt_inv_scales(trees)
     for i in range(len(p)):
         if p[i, 0] < 0:
             continue
         out[i, 0] = proposal[i]
-        out[i, 1] = math.exp(min(700.0, _gbdt_eval(v[i], base, trees)))
+        out[i, 1] = math.exp(min(700.0, _gbdt_eval_scaled(v[i], base, trees, inv_tau)))
         out[i, 2] = v[i, 14]
         out[i, 3] = v[i, 15]
         out[i, 4] = a[i, 12]

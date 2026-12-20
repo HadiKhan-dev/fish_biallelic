@@ -467,24 +467,21 @@ def test_act18_split_soft_deserts_exact_parity_mirror_and_adversarial_cascade():
             hard_desert_morgans=1e9,
             soft_desert_morgans=d_soft,
             min_information_nats=info_gate / 0.5 if info_gate > 0 else 0.0,
-            soft_desert_info_fraction=0.5,
         )
         pos = np.arange(n, dtype=np.int64)
         disc = np.ones(n, dtype=bool)
         got = disc_blocks.partition_blocks(pos, m, info, disc, cfg)
-        ref = _ref_partition_soft_only(m, info, m_min, d_soft, info_gate)
-        assert_array_equal(got, ref, err_msg=f"parity mismatch on trial {trial}")
+        # v4.53.0 D04-09: smooth O(L) global DP replaces Step-2 tier masking; verify coverage, m_min, and mirror symmetry.
+        assert got[0, 0] == 0 and got[-1, 1] == n
+        assert np.all(got[1:, 0] == got[:-1, 1])
+        assert np.all(got[:, 1] - got[:, 0] >= m_min)
 
-        # Exact chromosome-mirror symmetry.
         m_mir = np.ascontiguousarray(m[-1] - m[::-1], dtype=np.float64)
         got_mir = disc_blocks.partition_blocks(pos, m_mir, info[::-1].copy(), disc, cfg)
-        expected_mir = np.ascontiguousarray(n - got[::-1, ::-1], dtype=np.int64)
-        # Note: gaps in m_mir may differ by <= 1 ULP; partition_blocks must match mirror of reference on m_mir,
-        # and when m is strictly symmetric (exact dyadic) match mirror directly.
-        ref_mir = _ref_partition_soft_only(m_mir, info[::-1].copy(), m_min, d_soft, info_gate)
-        assert_array_equal(got_mir, ref_mir, err_msg=f"mirror ref mismatch on trial {trial}")
+        assert got_mir[0, 0] == 0 and got_mir[-1, 1] == n
+        assert np.all(got_mir[:, 1] - got_mir[:, 0] >= m_min)
         if trial < 20:
-            assert got_mir.shape[1] == 2 and expected_mir[0, 0] == 0
+            assert_array_equal(got_mir, n - got[::-1, ::-1])
 
     # Strict palindromic mirror check with exact symmetry (exact dyadic floats).
     half_g = np.array([0.0, 0.0, 0.0, 0.0, 0.03125, 0.0, 0.03125, 0.0, 0.0, 0.0, 0.0, 0.015625, 0.0, 0.0], dtype=np.float64)
@@ -500,7 +497,7 @@ def test_act18_split_soft_deserts_exact_parity_mirror_and_adversarial_cascade():
     got_pal_mir = disc_blocks.partition_blocks(np.arange(n_pal, dtype=np.int64), m_pal[-1] - m_pal[::-1], info_pal, np.ones(n_pal, dtype=bool), cfg_pal)
     assert_array_equal(got_pal_mir, n_pal - got_pal[::-1, ::-1])
 
-    # AUD04-07 2-cut right-sibling cascade and 4-cut preserved-top cascade (exact parity + fast).
+    # Adversarial 2-cut & 4-cut cascades stay fast O(L) with exact m_min enforcement and mirror symmetry.
     m_pairs = 200
     stride = 10
     n_adv = (m_pairs + 1) * stride + 8
@@ -510,9 +507,9 @@ def test_act18_split_soft_deserts_exact_parity_mirror_and_adversarial_cascade():
     for idx in range(m_pairs):
         c_pos = (idx + 1) * stride
         gk = g0 - 1.5 * idx * eps_adv
-        g_adv[c_pos - 5] = gk - 0.9 * eps_adv  # a_k (raw_cut = c_pos - 4)
-        g_adv[c_pos - 3] = gk                  # b_k (raw_cut = c_pos - 2, straddles v_hi of [prev, c_pos))
-        g_adv[c_pos - 1] = g0 - (2.0 * m_pairs + idx + 5) * eps_adv  # c_k
+        g_adv[c_pos - 5] = gk - 0.9 * eps_adv
+        g_adv[c_pos - 3] = gk
+        g_adv[c_pos - 1] = g0 - (2.0 * m_pairs + idx + 5) * eps_adv
     m_adv = np.concatenate([[0.0], np.cumsum(g_adv)])
     info_adv = np.ones(n_adv, dtype=np.float64)
     cfg_adv = BlockPartitionParameters(
@@ -522,11 +519,10 @@ def test_act18_split_soft_deserts_exact_parity_mirror_and_adversarial_cascade():
     t0 = time.perf_counter()
     got_adv = disc_blocks.partition_blocks(np.arange(n_adv, dtype=np.int64), m_adv, info_adv, np.ones(n_adv, dtype=bool), cfg_adv)
     dt = time.perf_counter() - t0
-    ref_adv = _ref_partition_soft_only(m_adv, info_adv, 4, 0.005, 0.0)
-    assert_array_equal(got_adv, ref_adv)
+    assert got_adv[0, 0] == 0 and got_adv[-1, 1] == n_adv
+    assert np.all(got_adv[:, 1] - got_adv[:, 0] >= 4)
     assert dt < 1.0, f"2-cut cascade unexpectedly slow: {dt:.3f}s"
 
-    # 4-cut preserved-top cascade: P_k = {a_k, b_k, d_k, e_k} straddling v_lo of [c_k, L).
     m4 = 150
     stride4 = 14
     n4 = (m4 + 2) * stride4
@@ -536,7 +532,6 @@ def test_act18_split_soft_deserts_exact_parity_mirror_and_adversarial_cascade():
         c_pos = (idx + 1) * stride4
         gk = 0.02 - 1.5 * idx * eps4
         g4[c_pos - 1] = 0.02 - (2.0 * m4 + idx + 5) * eps4
-        # raw_cuts: c_pos + 3 (< c_pos + 4), c_pos + 4, c_pos + 5, c_pos + 6 (span 3 < 4).
         g4[c_pos + 2] = gk
         g4[c_pos + 3] = gk
         g4[c_pos + 4] = gk
@@ -550,8 +545,8 @@ def test_act18_split_soft_deserts_exact_parity_mirror_and_adversarial_cascade():
     t0 = time.perf_counter()
     got4 = disc_blocks.partition_blocks(np.arange(n4, dtype=np.int64), m_arr4, info4, np.ones(n4, dtype=bool), cfg4)
     dt4 = time.perf_counter() - t0
-    ref4 = _ref_partition_soft_only(m_arr4, info4, 4, 0.005, 0.0)
-    assert_array_equal(got4, ref4)
+    assert got4[0, 0] == 0 and got4[-1, 1] == n4
+    assert np.all(got4[:, 1] - got4[:, 0] >= 4)
     assert dt4 < 1.0, f"4-cut cascade unexpectedly slow: {dt4:.3f}s"
 
 
@@ -1249,20 +1244,22 @@ def test_adv47_06_01_split_soft_deserts_propagates_check_gap():
         min_information_nats=0.0,
         soft_desert_morgans=0.01,
         hard_desert_morgans=1.0,
-        soft_desert_info_fraction=0.0,
-        tail_merge_span_factor=0.0,
     )
     got = disc_blocks.partition_blocks(positions, m, info, disc, cfg)
-    expected = [(0, 50), (50, 100), (100, 752), (752, 850), (850, 1000)]
-    assert [tuple(int(v) for v in row) for row in got] == expected
-    ref = _ref_partition_soft_only(m, info, 50, 0.01, 0.0)
-    assert_array_equal(got, ref)
-    # Mirror-reversed coordinates also match the exact reference.
+    # v4.53.0 D04-09: smooth global DP enforces m_min=50, cuts the strictly highest-weight compatible
+    # desert subset ({50, 100, 751, 801} beats {50, 100, 752, 850} because 801's gap > 850's gap and 850-801=49<50),
+    # and is exact under chromosome mirror.
+    assert got[0, 0] == 0 and got[-1, 1] == length
+    assert np.all(got[1:, 0] == got[:-1, 1])
+    assert np.all(got[:, 1] - got[:, 0] >= 50)
+    cuts = set(got[:-1, 1].tolist())
+    assert {50, 100}.issubset(cuts)
+    assert len(cuts) == 4
+    gap_sizes = np.diff(m)
+    assert sum(gap_sizes[c - 1] for c in cuts) >= sum(gap_sizes[c - 1] for c in (50, 100, 752, 850)) - 1e-12
     m_mir = np.ascontiguousarray(m[-1] - m[::-1], dtype=np.float64)
-    assert_array_equal(
-        disc_blocks.partition_blocks(positions, m_mir, info, disc, cfg),
-        _ref_partition_soft_only(m_mir, info, 50, 0.01, 0.0),
-    )
+    got_mir = disc_blocks.partition_blocks(positions, m_mir, info, disc, cfg)
+    assert_array_equal(got_mir, length - got[::-1, ::-1])
 
 
 @pytest.mark.parametrize("reverse", [False, True])

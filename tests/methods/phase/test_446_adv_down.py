@@ -492,7 +492,7 @@ def _planted_two_exchange(cuts: tuple[int, ...], n_sites: int = 80, n_samples: i
         reference_window_min_sites=1,
         reference_window_merge_max_morgans=2.0,
     )
-    n_bins = (n_sites + 4) // 5
+    n_bins = label_continuity.build_bins(100_000 * np.arange(1, n_sites + 1), pb.genetic_map(), params).n_bins
     model = pb.chain_model(np.full(n_bins - 1, 0.08), 0.001, 0.5, 3, rate=4.0)
     return panel, pb.evidence(gl, obs, pb.flat_cohort(*dosage.shape)), params, model
 

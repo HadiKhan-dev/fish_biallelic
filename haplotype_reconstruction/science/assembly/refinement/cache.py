@@ -474,6 +474,7 @@ _FOCAL_DIAGNOSTICS = frozenset(
         "work_retries",
         "work_phase",
         "work_discarded",
+        "seeded_reserve",
         "seeded_tie",
         "seeded_tie_any",
     )

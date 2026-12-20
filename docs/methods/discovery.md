@@ -12,13 +12,19 @@ Each block is searched and released on its canonical presentation ([di01](#di01)
 <a id="di01"></a>
 ## di01 Block inputs and preparation (genetic-map block partition, informative test, neutral missing cells, canonical sample order, active samples, K ceiling)
 
-Partition each contig's kept sites dynamically on the working genetic map (or the configured genetic map in the observation pilot) into complete non-overlapping `[start, stop)` discovery-block spans covering `[0, L)` from `(positions, genetic_map, site_information, discovery_sites)` using a chromosome-mirror-symmetric two-ended local peeler (`partition_blocks`):
+A dynamic program partitions the discovery sites along the working map. The observation pilot uses
+the configured map. A gap too wide to respect the total-site cap separates independent runs.
+Within a run a boundary lies halfway between neighbouring markers. The span cost of a block
+of width u times the target is `1 + 4u²/(1+u)`. The minimum cost per Morgan of this term is at u = 1.
+A deficit d below the information target I adds `d (1 + d/I)` for positive I. Interior gaps pay
+quadratic penalties above half each desert scale. Small balance terms discourage extreme marker
+counts. The minimum-site penalty dominates these costs when a partition satisfying it is feasible.
 
-0. **Non-discovery desert pre-split:** pre-split between consecutive discovery sites when the index difference between adjacent discovery sites exceeds `max_total_site_factor * max_sites` (`4 * 800`). The bound applies before padding. Midpoint projection and terminal flanks can extend a published block arbitrarily far beyond its discovery sites.
-1. **Hard-desert pre-split and symmetric orphan absorption:** pre-split at any single inter-marker genetic gap wider than `hard_desert_morgans` (`0.05` M = `5.0` cM), then symmetrically absorb any run shorter than `min_sites` (`4`) into whichever adjacent segment has the narrower bounding gap (with symmetric tie handling).
-2. **Descending-gap symmetric soft-desert split:** inside each hard-desert-free segment, recursively split at the widest interior genetic gap exceeding `soft_desert_morgans` (`0.02` M = `2.0` cM) when both resulting sides satisfy `min_sites` and cumulative information at least `soft_desert_info_fraction * min_information_nats` (`0.5 * 25.0` nats per active sample), splitting tied widest gaps symmetrically.
-3. **Symmetric two-ended local peeling and balanced core splitting:** precompute mirror-dual prefix arrays (`m`, `pref_info`, `idx_fwd` and exact mirrors) so every span and information query is O(1) and bit-symmetric under chromosome reversal. Inside each desert-free segment, peel one block simultaneously from each end in O(log max_sites) via bounded binary search respecting `min_sites` (`4`), `min_information_nats` (`25.0` nats per active sample), `target_morgans` (`0.0025` M = `0.25` cM), `max_sites` (`800`), and `max_total_span = max_total_site_factor * max_sites` without coupling coldspot and hotspot ends. Pure coldspot / below-`min_information_nats` cores split symmetrically into balanced cap-respecting blocks; overlapping or under-powered meeting cores either merge symmetrically under `tail_merge_span_factor` (`1.5`), bisect symmetrically, or trisect symmetrically to eliminate crumb cores while strictly enforcing `max_sites` and `max_total_span`.
-4. **O(B log N) symmetric midpoint projection:** map discovery-site boundaries back to `[0, L)` via binary search, assigning intervening non-discovery sites to the nearer block by genetic midpoint (falling back to exact integer physical midpoint on flat 0-cM intervals, with symmetric midpoint tie handling).
+For each end, try admissible starts in the preceding `max_sites` markers and retain the least
+cumulative cost. Recover the path in the canonical orientation. An exactly symmetric input
+requires a symmetric output, even when an asymmetric partition could meet a size target better.
+Project the resulting cuts to the full axis so every kept marker belongs to a block. Membership
+and block counts remain discrete, including at exact reflection ties.
 
 Restrict each block to its informative evidence, neutralise unobserved cells, and use the canonical sample axis. Determine active samples and the founder-count ceiling before proposing panels. Blocks without informative evidence produce no inferred panel; sample labels supply no biological information.
 
@@ -32,9 +38,12 @@ The presentation is taken from the likelihoods at face value and applied before 
 
 Implementation: [science/discovery/blocks.py](../../haplotype_reconstruction/science/discovery/blocks.py), [science/discovery/__init__.py](../../haplotype_reconstruction/science/discovery/__init__.py), [stages/discovery/tasks.py](../../haplotype_reconstruction/stages/discovery/tasks.py), [science/discovery/run.py](../../haplotype_reconstruction/science/discovery/run.py), [science/discovery/presentation.py](../../haplotype_reconstruction/science/discovery/presentation.py), [science/discovery/search.py](../../haplotype_reconstruction/science/discovery/search.py).
 
-Parameters by name: `target_morgans`, `min_information_nats`, `min_sites`, `max_sites`, `hard_desert_morgans`, `soft_desert_morgans`, `soft_desert_info_fraction`, `tail_merge_span_factor`, `max_total_site_factor`, `blocks`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `target_morgans`, `min_information_nats`, `min_sites`, `max_sites`, `hard_desert_morgans`, `soft_desert_morgans`, `max_total_site_factor`, `blocks`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-The evidence preparation costs O(N L). Peeling costs O(B log max_sites) for B blocks. Hard and soft desert operations have additional heap and segment-tree costs in the number of gaps. Admission estimates include full-span arrays of earlier blocks awaiting batch publication. The sample-oriented cost tables are retained for frontier and fractional sweeps. The equivalent site-oriented tables are allocated only if a site-parallel singleton sweep uses them; a one-thread block avoids an additional 40 N L bytes. This changes storage lifetime only, preserving every float64 cost and reduction.
+Evidence preparation costs O(N L). With M = `max_sites` the partition uses O(L M)
+time and O(L) space. This is linear in contig length for fixed M.
+
+Admission estimates include full-span arrays of earlier blocks awaiting batch publication. The sample-oriented cost tables are retained for frontier and fractional sweeps. The equivalent site-oriented tables are allocated only if a site-parallel singleton sweep uses them; a one-thread block avoids an additional 40 N L bytes. This changes storage lifetime only, preserving every float64 cost and reduction.
 
 <a id="di02"></a>
 ## di02 Block tie quanta and class/budget primitives (BlockQuanta, tie_classes, whole_class_cut, improves)
@@ -160,7 +169,14 @@ Cost and scope: O(n^2). These terms describe the unit’s work/storage dimension
 <a id="di12"></a>
 ## di12 Bounded landmark geometry (bounded landmarks)
 
-Select landmark classes under the declared whole-class limit, build bounded proposal geometry, and lift the resulting groups. Omitted landmark classes are recorded; other starts remain available. Fitting, scoring and release still use all observations. The bounded geometry can miss a proposal that dense geometry would find.
+Use one weighted landmark construction for every sample count. A flat likelihood contributes
+no seed. Centrality uses exact tiled second moments. Duplicate descriptors carry their record
+multiplicities. Exclude residual descriptors whose observed overlap could not meet the Hamming
+limit even against an identical copy. After lifting, a record can still conflict with another
+record assigned to the same anchor. Remove the entire class of highest conflict degree together
+and recompute degrees until every pair meets the limit. Degree counts records, including
+duplicates. This conservative procedure need not recover the largest clique. A group of D distinct
+descriptors of width W needs O(D² ceil(W/64)) word operations and linear additional scratch.
 
 Implementation: [science/discovery/landmarks.py](../../haplotype_reconstruction/science/discovery/landmarks.py).
 
@@ -182,7 +198,13 @@ Cost and scope: O(N_a^2 L). These terms describe the unit’s work/storage dimen
 <a id="di14"></a>
 ## di14 Death moves
 
-Consider deleting each founder row. Above twice the larger of `DEATH_PRESCREEN_WIDTH` and `death_screen_width`, first screen the deletions together. For each sample and deletion, compare the best surviving constant path with the full-panel emission upper bound less the smallest switch penalty at K−1. When no switch can enter the tie band, use that constant cost. Otherwise use its midpoint with the best zero-switch-penalty cost across bins. The constant and binwise terms use K−1 entry costs. A shadow-merge screen uses the same rule. Rank the surviving fixed-row assignment-only NLLs within K and admit the leading whole classes under `death_screen_width`, extending a straddling class through twice that width. Refit admitted starts with both usage schedules. Return admitted starts in their original order before the death/gauge family budget. This predictive screen defines the searched neighbourhood; it is not a bound on a converged endpoint.
+Compare single-row deletions at the K−1 transition costs, including switches and unknown copies.
+A constant-path certificate resolves easy cases. Otherwise a forward pass and one traceback
+supply an optimal path. Deleting a row outside that path preserves the optimum, even if other
+paths tie. For each remaining deletion, rerun the forward recursion excluding that row. At most
+min(K, 2B) distinct founders occur on a path through B bins. For N informative samples, the
+pass costs O(N B K² (1 + min(K, 2B))) after emission construction, and uses O(B K²) workspace per
+fixed-width tile. Uninformative samples make no contribution to deletion ranking.
 
 Implementation: [science/discovery/moves.py](../../haplotype_reconstruction/science/discovery/moves.py).
 

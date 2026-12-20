@@ -29,6 +29,7 @@ __all__ = [
     "encode_state",
     "meet_pairs",
     "viterbi_12_fb_inplace",
+    "viterbi_12_fwd_excluding",
 ]
 
 
@@ -197,6 +198,71 @@ def _viterbi_12_step(src, first, second, c1, add_pen, drop_pen, k, best_wk, best
     dst[st_uu] = em[st_uu] + m if add_em else m
 
 
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _forward_table(emissions, first, second, penalties, add_pen, drop_pen, k, alpha, best_wk, best_ku):
+    """Unrestricted optimal prefix scores for each state and bin."""
+    n_bins, n_states = emissions.shape
+    n_pairs = len(first)
+
+    em0 = emissions[0]
+    a0 = alpha[0]
+    for p in range(n_pairs):
+        a0[p] = em0[p] - 2.0 * drop_pen
+    for r in range(k):
+        a0[n_pairs + r] = em0[n_pairs + r] - add_pen - drop_pen
+    a0[n_pairs + k] = em0[n_pairs + k] - 2.0 * add_pen
+
+    for b in range(1, n_bins):
+        _viterbi_12_step(
+            alpha[b - 1], first, second, penalties[b - 1], add_pen, drop_pen, k,
+            best_wk, best_ku, alpha[b], True, emissions[b],
+        )
+
+
+@kernel(overloads="f64[2], i64[1]:ro*2, f64[1]:ro, f64, i64, f64[2], f64[1]*2, b[1]", cache=True, nogil=True)
+def viterbi_12_witness(emissions, first, second, penalties, entry, k, alpha, best_wk, best_ku, used):
+    """Return the optimum and mark known copies on one maximizing path.
+
+    Deleting any unmarked founder cannot improve the unrestricted optimum
+    and the witness remains available. Other tied paths do not matter.
+    Trace one predecessor from each prefix table, with the same transition
+    costs as _viterbi_12_step. No backward table or tie enumeration.
+    """
+    add_pen = max(0.0, entry)
+    drop_pen = max(0.0, -entry)
+    _forward_table(emissions, first, second, penalties, add_pen, drop_pen, k, alpha, best_wk, best_ku)
+    n_pairs = len(first)
+    last = emissions.shape[0] - 1
+    state = np.argmax(alpha[last])
+    optimum = alpha[last, state]
+    used[:] = False
+    for b in range(last, -1, -1):
+        x, y = decode_state(state, first, second, n_pairs, k)
+        if x < k:
+            used[x] = True
+        if y < k:
+            used[y] = True
+        if b == 0:
+            break
+        previous = alpha[b - 1]
+        best = previous[state]
+        c = penalties[b - 1]
+        unknown = int(x == k) + int(y == k)
+        for p in range(len(previous)):
+            # The unchanged state has no penalty. Every other state
+            # costs at least one switch, with possible entry/exit costs.
+            if previous[p] - c <= best:
+                continue
+            u, v = decode_state(p, first, second, n_pairs, k)
+            switches = 1 if u == x or u == y or v == x or v == y else 2
+            change = unknown - int(u == k) - int(v == k)
+            penalty = switches * c + (change * add_pen if change > 0 else -change * drop_pen)
+            score = previous[p] - penalty
+            if score > best:
+                state, best = p, score
+    return optimum
+
+
 @kernel(
     overloads=(
         "f64[2], i64[1], i64[1], f64[1]:?, f64, i64, f64[2], f64[2], f64[1]*5",
@@ -214,23 +280,9 @@ def viterbi_12_fb_inplace(
     path score ``v_star = max_st alpha[n_bins - 1, st]``.
     """
     n_bins, n_states = emissions.shape
-    n_pairs = len(first)
-    add_pen = entry if entry >= 0.0 else 0.0
-    drop_pen = -entry if entry < 0.0 else 0.0
-
-    em0 = emissions[0]
-    a0 = alpha[0]
-    for p in range(n_pairs):
-        a0[p] = em0[p] - 2.0 * drop_pen
-    for r in range(k):
-        a0[n_pairs + r] = em0[n_pairs + r] - add_pen - drop_pen
-    a0[n_pairs + k] = em0[n_pairs + k] - 2.0 * add_pen
-
-    for b in range(1, n_bins):
-        _viterbi_12_step(
-            alpha[b - 1], first, second, penalties[b - 1], add_pen, drop_pen, k,
-            best_wk, best_ku, alpha[b], True, emissions[b],
-        )
+    add_pen = max(0.0, entry)
+    drop_pen = max(0.0, -entry)
+    _forward_table(emissions, first, second, penalties, add_pen, drop_pen, k, alpha, best_wk, best_ku)
 
     v_star = -np.inf
     last = n_bins - 1
@@ -251,4 +303,55 @@ def viterbi_12_fb_inplace(
             g_wk, g_ku, beta[b], False, g,
         )
 
+    return v_star
+
+
+@kernel(
+    overloads=(
+        "f64[2], i64[1], i64[1], f64[1]:?, f64, i64, i64, f64[1]*4",
+        "f64[2], i64[1]:ro, i64[1]:ro, f64[1]:?, f64, i64, i64, f64[1]*4",
+    ),
+    cache=True,
+    nogil=True,
+)
+def viterbi_12_fwd_excluding(emissions, first, second, penalties, entry, k, drop_r, cur, nxt, best_wk, best_ku):
+    """Exact O(B * K^2) forward switching-Viterbi score with founder ``drop_r`` forbidden (D04-15).
+
+    Mathematically identical to running full switching Viterbi on the ``(K - 1)``-row panel
+    obtained by deleting row ``drop_r``, reusing the already-computed ``K``-row emission table.
+    """
+    n_bins, n_states = emissions.shape
+    n_pairs = len(first)
+    add_pen = entry if entry >= 0.0 else 0.0
+    drop_pen = -entry if entry < 0.0 else 0.0
+
+    em0 = emissions[0]
+    for p in range(n_pairs):
+        if first[p] == drop_r or second[p] == drop_r:
+            cur[p] = -np.inf
+        else:
+            cur[p] = em0[p] - 2.0 * drop_pen
+    for r in range(k):
+        if r == drop_r:
+            cur[n_pairs + r] = -np.inf
+        else:
+            cur[n_pairs + r] = em0[n_pairs + r] - add_pen - drop_pen
+    cur[n_pairs + k] = em0[n_pairs + k] - 2.0 * add_pen
+
+    for b in range(1, n_bins):
+        _viterbi_12_step(
+            cur, first, second, penalties[b - 1], add_pen, drop_pen, k,
+            best_wk, best_ku, nxt, True, emissions[b],
+        )
+        for p in range(n_pairs):
+            if first[p] == drop_r or second[p] == drop_r:
+                nxt[p] = -np.inf
+        nxt[n_pairs + drop_r] = -np.inf
+        for st in range(n_states):
+            cur[st] = nxt[st]
+
+    v_star = -np.inf
+    for st in range(n_states):
+        if cur[st] > v_star:
+            v_star = cur[st]
     return v_star

@@ -4,7 +4,7 @@ Spec (docs/methods/assembly.md#u11 and the batches module): a sample is informat
 evidence is non-uniform at one of the component's usable linking-proxy sites; existing break reasons are kept and
 a boundary with fewer than min_informative jointly informative samples becomes a break; both sides of a break carry
 the reason; each unbroken span is cut into orientation-symmetric batches of at most batch_size components (a
-palindrome of sizes); a batch's cohort is the intersection of its components' informative samples.
+palindrome of sizes); a batch uses samples informative on two or more components, or one for a singleton.
 """
 
 import math
@@ -53,12 +53,13 @@ def test_symmetric_ranges_properties(batch_size, seed):
     for start, stop in segments(breaks):
         sizes = [end - first for first, end in ranges if start <= first and end <= stop]
         length = stop - start
-        count = math.ceil(length / batch_size)
-        count += 1 if length % 2 == 1 and count % 2 == 0 else 0
-        if length > 1 and count >= length:
-            count = 1
-        assert len(sizes) == count and sum(sizes) == length
-        assert sizes == sizes[::-1] and max(sizes) - min(sizes) <= 1
+        if length <= batch_size or (length == 3 and batch_size == 2):
+            assert sizes == [length]
+        else:
+            centre = batch_size - (batch_size - length) % 2
+            assert len(sizes) == 1 + 2 * math.ceil((length - centre) / (2 * batch_size))
+            assert max(sizes) >= 2  # each level reduces the unbroken run
+        assert sizes == sizes[::-1] and sum(sizes) == length
     # the mirrored chromosome's partition is the mirror of this one
     mirrored_breaks = [breaks[n - 2 - j] for j in range(n - 1)] + [False]
     mirrored = symmetric_ranges(mirrored_breaks, batch_size)
@@ -67,7 +68,7 @@ def test_symmetric_ranges_properties(batch_size, seed):
 
 @pytest.mark.parametrize(
     "length, batch_size, sizes",
-    [(5, 2, [2, 1, 2]), (6, 4, [3, 3]), (7, 4, [2, 3, 2]), (4, 4, [4]), (9, 2, [2, 2, 1, 2, 2]), (1, 3, [1])],
+    [(5, 2, [2, 1, 2]), (6, 4, [2, 2, 2]), (7, 4, [2, 3, 2]), (4, 4, [4]), (9, 2, [2, 2, 1, 2, 2]), (1, 3, [1])],
 )
 def test_symmetric_ranges_hand_cases(length, batch_size, sizes):
     ranges = symmetric_ranges([False] * length, batch_size)

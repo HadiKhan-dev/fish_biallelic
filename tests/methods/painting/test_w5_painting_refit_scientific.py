@@ -740,6 +740,7 @@ def test_b074_bipartite_component_excluded_from_ref_scale():
 
 def test_b271_painting_states_uses_shared_symmetry_helpers():
     """B-271: science.painting.states imports shared symmetry helpers without duplicating definitions."""
-    assert states._ceil_snap is symmetry.ceil_snap
+    # v4.53.0 D08-15: painting.states uses center-anchored grid split instead of _ceil_snap.
+    assert states._split_center_anchored is symmetry.split_center_anchored
     assert states._split_symmetric_distances is symmetry.split_symmetric_distances
     assert states._symmetric_site_cap_split is symmetry.symmetric_site_cap_split

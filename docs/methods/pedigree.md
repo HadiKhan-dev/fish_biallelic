@@ -15,6 +15,11 @@ The sections below identify semantic units, not separately configurable pipeline
 <a id="material-units"></a>
 ## Material summary
 
+Bin-local alleles determine which trajectories can share a label. Require the same compatibility
+neighbourhood for all members of a class. Different observation masks need at least two agreeing
+overlapping markers and no conflicting calls. Identical nonempty masks with identical alleles
+still pool. Fully unobserved trajectories remain distinct.
+
 The reference-window painting on refitted founders supplies the ordered components. The stage records
 the working map length U over their informative spans. A selector switch probability theta contributes
 `-0.5 * log(1 - 2 * min(theta, 0.499999))` Morgans per boundary. Gaps between components contribute zero.
@@ -84,6 +89,19 @@ Cost and scope: O(B) over the prepared layouts.
 
 <a id="pd18"></a>
 ## pd18 State and exact-configuration release
+
+The six packaged tree models retain their trained features, thresholds, leaf values and calibration
+tables. Scores use a continuous extension. Each split passes mass down its two branches with a
+cubic smoothstep. Its normal half-width is one quarter of the nearest distinct threshold gap for
+that feature, limited by distance to zero and one. An isolated split uses a relative scale of 0.001.
+At exactly zero or one, keep the trained left branch at equality and finish the transition within
+one unit of float32 precision at one. This preserves discrete indicators while leaving the score
+continuous. Missing values take the trained right branch. Evaluate only branches with nonzero
+weight. The tree score is a weighted sum of leaves, bounded by the largest leaf.
+
+Smoothing can change candidate order and release support. The packaged calibration reflects its
+training distribution. Simulated edge or configuration counts alone cannot validate very small
+reported risks, and the model supplies no ground truth about a real cross.
 
 Each sample can receive one statement. An exact pair names both observed parents. A singleton names one and
 asserts the other is absent. A zero asserts that neither parent is present. A partial names a parent but

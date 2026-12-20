@@ -275,7 +275,7 @@ def test_count_subset_endpoints_and_held_records_pruning():
     scores_boosted[sub] += 500.0
     sigma, opt_off = count.option_scores(ws.leaves, ws.offsets, win, 2)
     norms = eng.normalisers(2, budget)
-    rule = CountRuleParameters(bootstrap_resamples=64)
+    rule = CountRuleParameters()
     terms = criterion.CountCost(1, 0.0, 1.0)
     view_sub = count._CountSamples(sub)
     ref_ex, ref_bd, ref_opt = count._coupled_deletion_bound_excludes(
@@ -504,7 +504,7 @@ def test_criterion_deletion_bound_identity_chunked_and_sample_indices(monkeypatc
     score_sub = np.linspace(50.0, 60.0, n_sub)  # strictly sorted -> identity order
     norm_sub = rng.normal(scale=0.1, size=n_sub)
     cost = criterion.CountCost(1, 0.0, 5.0)
-    cfg = CountRuleParameters(bootstrap_resamples=64)
+    cfg = CountRuleParameters()
 
     ref_ex, ref_bd = criterion.deletion_bound_excludes(
         score_sub, sigma_full[:, sub].copy(), starts, norm_sub, cost, tolerance=1e-9, config=cfg, seed_key="k9"
@@ -540,7 +540,7 @@ def test_criterion_deletion_bound_identity_chunked_and_sample_indices(monkeypatc
     big_score = np.linspace(1000.0, 500.0, big_n)  # descending -> reversed order
     big_norm = np.zeros(big_n, dtype=np.float64)
     monkeypatch.setattr(criterion, "_CHUNK_ENTRIES", 1 << 16)  # 512 KiB chunks
-    cfg_small = CountRuleParameters(bootstrap_resamples=16)
+    cfg_small = CountRuleParameters()
     tracemalloc.start()
     try:
         criterion.deletion_bound_excludes(

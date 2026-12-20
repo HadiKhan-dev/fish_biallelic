@@ -191,30 +191,61 @@ def block_presentation(
     unoriented = np.zeros(n_sites, dtype=np.bool_)
     unoriented[balanced] = True
     exchanged[balanced] = bool(supplied_exchange)
-    # Site direction: the cohort keys first (integers and exactly rounded sums, the same in every allele coding and
-    # sample order), then the samples' coded evidence in canonical order, then intervals and coded cohort shares.
-    forward = list(zip(count.tolist(), np.abs(total).tolist(), strict=True))
-    backward = forward[::-1]
-    directed = backward != forward
-    reversed_sites = directed and backward < forward
-    if not directed:
+    # Site direction: symmetric outside-in pair comparisons with GL-noise / coordinate tolerance bands so
+    # 1-ULP rounding noise never flips ``reversed_sites``, while exact mirror symmetry holds by construction
+    # (|a - b| == |b - a| bit-exact in IEEE-754) (D04-10).
+    abs_total = np.abs(total)
+    half_sites = n_sites // 2
+    directed = False
+    reversed_sites = False
+    for j in range(half_sites):
+        k = n_sites - 1 - j
+        cj = int(count[j])
+        ck = int(count[k])
+        if cj != ck:
+            directed = True
+            reversed_sites = ck < cj
+            break
+        aj = float(abs_total[j])
+        ak = float(abs_total[k])
+        tol_j = HALF_BAND * max(1, cj)
+        if abs(aj - ak) > tol_j:
+            directed = True
+            reversed_sites = ak < aj
+            break
+    if not directed and half_sites > 0:
         cells = np.concatenate((observed[:, :, None].astype(np.float64), _exchange(likelihoods, exchanged)), axis=2)
-        mirror = np.ascontiguousarray(cells[:, ::-1])
-        differing = np.flatnonzero((cells != mirror).ravel())
-        directed = bool(len(differing))
-        reversed_sites = directed and bool(mirror.ravel()[differing[0]] < cells.ravel()[differing[0]])
+        left_c = cells[:, :half_sites, :]
+        right_c = cells[:, n_sites - 1 : n_sites - 1 - half_sites : -1, :]
+        diff_mask = np.empty(left_c.shape, dtype=np.bool_)
+        diff_mask[:, :, 0] = left_c[:, :, 0] != right_c[:, :, 0]
+        diff_mask[:, :, 1:] = np.abs(left_c[:, :, 1:] - right_c[:, :, 1:]) > HALF_BAND
+        differing = np.flatnonzero(diff_mask.ravel())
+        if len(differing):
+            idx0 = int(differing[0])
+            directed = True
+            reversed_sites = bool(right_c.ravel()[idx0] < left_c.ravel()[idx0])
     if not directed and intervals is not None:
         iv = np.ascontiguousarray(intervals, dtype=np.float64)
-        iv_rev = np.ascontiguousarray(iv[::-1])
-        diff_iv = np.flatnonzero(iv != iv_rev)
-        directed = bool(len(diff_iv))
-        reversed_sites = directed and bool(iv_rev[diff_iv[0]] < iv[diff_iv[0]])
-    if not directed and cohort_arr is not None:
+        half_iv = len(iv) // 2
+        if half_iv > 0:
+            iv_tol = 1e-11 * max(1.0, 0.5 * (float(np.sum(iv)) + float(np.sum(iv[::-1]))))
+            left_iv = iv[:half_iv]
+            right_iv = iv[len(iv) - 1 : len(iv) - 1 - half_iv : -1]
+            diff_iv = np.flatnonzero(np.abs(left_iv - right_iv) > iv_tol)
+            if len(diff_iv):
+                idx0 = int(diff_iv[0])
+                directed = True
+                reversed_sites = bool(right_iv[idx0] < left_iv[idx0])
+    if not directed and cohort_arr is not None and half_sites > 0:
         coh = _exchange(cohort_arr, exchanged)
-        coh_rev = np.ascontiguousarray(coh[:, ::-1])
-        diff_c = np.flatnonzero((coh != coh_rev).ravel())
-        directed = bool(len(diff_c))
-        reversed_sites = directed and bool(coh_rev.ravel()[diff_c[0]] < coh.ravel()[diff_c[0]])
+        left_h = coh[:, :half_sites, :]
+        right_h = coh[:, n_sites - 1 : n_sites - 1 - half_sites : -1, :]
+        diff_c = np.flatnonzero((np.abs(left_h - right_h) > HALF_BAND).ravel())
+        if len(diff_c):
+            idx0 = int(diff_c[0])
+            directed = True
+            reversed_sites = bool(right_h.ravel()[idx0] < left_h.ravel()[idx0])
     if directed and rev("discovery.direction", reverse=reverse, keep=keep):
         reversed_sites = not reversed_sites
     return BlockPresentation(exchanged=exchanged, unoriented=unoriented, reversed_sites=bool(reversed_sites))

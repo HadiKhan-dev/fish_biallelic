@@ -103,7 +103,7 @@ def test_452_w2b_exchange_winner_leader_anchored_parity():
 
 # ---------------------------------------------------------------------------- D07-02: step=1 vs step>=2 alignment
 def test_452_d07_02_step1_and_step2_fixing_precision_aligned(monkeypatch):
-    """Gallop (step>=2), overshoot guard, and _SteppedReplay all use exact fixing_probe_cap=0."""
+    """Gallop (step>=2), overshoot guard, and _RootStart all use exact fixing_probe_cap=0."""
     _disable_option_bounds(monkeypatch, 16)
     k0, samples = 10, 16
     inf = np.zeros((k0, 6), np.int8)
@@ -111,7 +111,7 @@ def test_452_d07_02_step1_and_step2_fixing_precision_aligned(monkeypatch):
         inf[i] = [(i >> b) & 1 for b in range(6)]
     geom = RowGeometry([inf, inf])
     cost = founder_code([k0, k0])
-    rule = CountRuleParameters(bootstrap_resamples=16)
+    rule = CountRuleParameters()
     true4 = {(i, i) for i in range(4)}
     X10 = np.array([(i, i) for i in range(k0)], dtype=np.int64)
 
@@ -154,7 +154,7 @@ def test_452_d07_03_incoming_overflow_prioritizes_budget_instead_of_zero(monkeyp
         geom,
         np.asarray(rows, np.int64),
         founder_code([24, 24]),
-        CountRuleParameters(bootstrap_resamples=16),
+        CountRuleParameters(),
         B.team(1),
         ("d07-03", 1),
         alternative_starts=alts,
@@ -462,7 +462,7 @@ def test_452_d07_17_gallop_reentry_finishes_via_final_binary_search(monkeypatch)
         inf[i] = [(i >> b) & 1 for b in range(6)]
     geom = RowGeometry([inf, inf])
     cost = founder_code([k0, k0])
-    rule = CountRuleParameters(bootstrap_resamples=16)
+    rule = CountRuleParameters()
     X24 = np.array([(i, i) for i in range(k0)], dtype=np.int64)
     keep2 = {(0, 0), (1, 1)}
 

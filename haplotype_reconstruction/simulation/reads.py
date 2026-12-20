@@ -143,7 +143,7 @@ from functools import lru_cache
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.special import ndtri
+from scipy.special import ndtri, pdtr, pdtrc, pdtrik
 
 from ..core.errors import SettingsError
 from ..core.kernels import kernel, ro_view
@@ -220,6 +220,62 @@ def _sorted_window_inverse(positions: np.ndarray, window_bp: int) -> tuple[int, 
         return int(inverse[-1]) + 1, inverse
     windows, inverse = np.unique(bins, return_inverse=True)
     return len(windows), inverse
+
+
+def _sorted_window_ids(positions: np.ndarray, window_bp: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return (unique_window_ids int64[W], inverse int64[L]) for ``positions // window_bp`` in O(L) (D02-19)."""
+    bins = np.asarray(positions, dtype=np.int64) // int(window_bp)
+    if len(bins) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    if len(bins) == 1 or bool(np.all(bins[1:] >= bins[:-1])):
+        changes = np.empty(len(bins), dtype=np.bool_)
+        changes[0] = False
+        if len(bins) > 1:
+            np.not_equal(bins[1:], bins[:-1], out=changes[1:])
+        inverse = np.cumsum(changes, dtype=np.int64)
+        first = np.empty(len(bins), dtype=np.bool_)
+        first[0] = True
+        if len(bins) > 1:
+            first[1:] = changes[1:]
+        return np.ascontiguousarray(bins[first], dtype=np.int64), inverse
+    windows, inverse = np.unique(bins, return_inverse=True)
+    return np.ascontiguousarray(windows, dtype=np.int64), np.ascontiguousarray(inverse, dtype=np.int64)
+
+
+_SM64_GAMMA = np.uint64(0x9E3779B97F4A7C15)
+_SM64_M1 = np.uint64(0xBF58476D1CE4E5B9)
+_SM64_M2 = np.uint64(0x94D049BB133111EB)
+_SM64_TAG_MUL = np.uint64(0xD6E8FEB86659FD93)
+_INV_2_53 = 1.0 / float(1 << 53)
+
+
+def _splitmix64_vec(base_seed: int, tag: int, keys: np.ndarray) -> np.ndarray:
+    """Vectorized SplitMix64 counter PRF mapping ``(base_seed, tag, key) -> uint64`` independently per key (D02-19)."""
+    with np.errstate(over="ignore"):
+        z = (
+            np.uint64(int(base_seed) & 0xFFFFFFFFFFFFFFFF)
+            + np.uint64(int(tag) & 0xFFFFFFFFFFFFFFFF) * _SM64_TAG_MUL
+            + (np.asarray(keys, dtype=np.int64).view(np.uint64) + np.uint64(1)) * _SM64_GAMMA
+        )
+        z = (z ^ (z >> np.uint64(30))) * _SM64_M1
+        z = (z ^ (z >> np.uint64(27))) * _SM64_M2
+        return z ^ (z >> np.uint64(31))
+
+
+def _window_uniform(base_seed: int, tag: int, keys: np.ndarray) -> np.ndarray:
+    """Independent per-window Uniform(0, 1) draws keyed strictly by physical window index (D02-19)."""
+    u53 = (_splitmix64_vec(base_seed, tag, keys) >> np.uint64(11)).astype(np.float64)
+    # The midpoint at the top of a 53-bit grid can round to exactly
+    # one, outside the finite range of inverse distribution functions.
+    return np.minimum((u53 + 0.5) * _INV_2_53, np.nextafter(1.0, 0.0))
+
+
+def _window_lognormal(base_seed: int, tag_a: int, tag_b: int, mu: float, sigma: float, keys: np.ndarray) -> np.ndarray:
+    """Independent per-window Lognormal(mu, sigma) draws via Box-Muller keyed by physical window index (D02-19)."""
+    u1 = _window_uniform(base_seed, tag_a, keys)
+    u2 = _window_uniform(base_seed, tag_b, keys)
+    z = np.sqrt(-2.0 * np.log(u1)) * np.cos((2.0 * math.pi) * u2)
+    return np.exp(mu + sigma * z)
 
 
 @dataclass(frozen=True)
@@ -380,16 +436,19 @@ def read_inputs(
     context = strength = None
     if model.long_read_mean_bp:
         # Drawn after every released draw of this stream, so the other samplers are unchanged.
-        at = rng.random(sites) < model.context_sites
-        allele = rng.integers(0, 2, size=sites)
+        context_seed = int(rng.integers(0, 2**63))
+        at = _window_uniform(context_seed, 8, positions) < model.context_sites
+        allele = _window_uniform(context_seed, 9, positions) < 0.5
         context = np.where(at, allele, -1).astype(np.int8)
-        strength = rng.exponential(1.0, size=sites)
+        strength = -np.log(_window_uniform(context_seed, 10, positions))
     exogenous = None
     if model.exogenous_read_share:
         # Drawn after every other draw of this stream, so a configuration without exogenous reads is unchanged.
-        n_windows, inverse = _sorted_window_inverse(positions, model.exogenous_window_bp)
-        conserved = rng.random(n_windows) < model.exogenous_window_fraction
-        base = (rng.random(sites) < model.exogenous_alt_probability).astype(np.int8)
+        # D02-19: key conserved-window draws by physical window index so adding/emptying one window never shifts others.
+        exo_seed = int(rng.integers(0, 2**63))
+        win_ids, inverse = _sorted_window_ids(positions, model.exogenous_window_bp)
+        conserved = _window_uniform(exo_seed, 11, win_ids) < model.exogenous_window_fraction
+        base = (_window_uniform(exo_seed, 12, positions) < model.exogenous_alt_probability).astype(np.int8)
         exogenous = np.ascontiguousarray(np.where(conserved[inverse], base, -1).astype(np.int8))
     return ReadInputs(
         hap0, hap1, positions, factor, site_factor, float(depth), model, seed, context, strength,
@@ -983,7 +1042,7 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
     grid = inputs.window_grid if inputs.window_grid is not None else _read_grid(inputs.positions, model)
     # Hoist position-only window decompositions and bias bounds once across all samples in this block.
     region_windows = (
-        _sorted_window_inverse(inputs.positions, inputs.model.region_depth_window_bp)
+        _sorted_window_ids(inputs.positions, inputs.model.region_depth_window_bp)
         if inputs.model.region_depth_cv
         else None
     )
@@ -1268,6 +1327,44 @@ _COLLAPSED_MAX_INCIDENCES = 1 << 20
 DONOR_ALT_CACHE_BYTES = 256 << 20
 
 
+def _poisson_quantiles(rate, uniforms):
+    """One Poisson rate, many independent uniforms. Bound the lookup
+    table and invert the same CDF directly for large means or rare tails.
+    """
+    if rate == 0.0:
+        return np.zeros_like(uniforms, dtype=np.int64)
+    stop = min(4096, int(rate + 10.0 * math.sqrt(rate) + 16.0))
+    table = pdtr(np.arange(stop), rate)
+    counts = np.searchsorted(table, uniforms)
+    # At the extreme high tail a CDF can round to one for many
+    # successive counts. Invert the survival function there instead.
+    tail = (counts == stop) | (uniforms > 1.0 - 1e-10)
+    if tail.any():
+        u = uniforms[tail]
+        estimate = pdtrik(u, rate)
+        k = np.ceil(np.where(np.isfinite(estimate), estimate, rate)).astype(np.int64)
+        k = np.maximum(0, k)
+        # Certify the quantile as the first integer reaching the target.
+        # Bracket any misses directly, including underflow in the inverse.
+        def reaches(x, q):
+            safe = np.maximum(x, 0)
+            return (x >= 0) & np.where(q > 0.5, pdtrc(safe, rate) <= 1.0 - q, pdtr(safe, rate) >= q)
+
+        missing = ~reaches(k, u) | reaches(k - 1, u)
+        if missing.any():
+            q = u[missing]
+            lo = np.full(len(q), -1, dtype=np.int64)
+            hi = np.full(len(q), int(rate + 16 * math.sqrt(rate) + 64), dtype=np.int64)
+            while np.any(hi - lo > 1):
+                middle = lo + (hi - lo) // 2
+                up = reaches(middle, q)
+                lo = np.where(up, lo, middle)
+                hi = np.where(up, middle, hi)
+            k[missing] = hi
+        counts[tail] = k
+    return counts
+
+
 def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0, *, precomputed_windows=None, grid=None):
     """REF/ALT counts int64[L, 2] of one sample's exogenous reads (module docstring), from its own stream. duplicate:
     the library's PCR duplicate rate; each exogenous read then has Poisson(d / (1 - d)) duplicates (paired-end)."""
@@ -1288,8 +1385,9 @@ def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0
     # (independent of SNP spacing; includes expected site-loss retention so realised share matches ``share``).
     retention = (1.0 - model.site_loss_fraction / 2.0) * (1.0 - model.site_loss_fine_fraction / 2.0)
     exo_depth = depth * retention * share / (1.0 - share) / float(model.exogenous_window_fraction)
+    exo_seed = int(rng.integers(0, 2**63))
     if not model.read_length_bp and not model.long_read_mean_bp:
-        n = rng.poisson(exo_depth, size=sites) * inside
+        n = _poisson_quantiles(exo_depth, _window_uniform(exo_seed, 18, positions)) * inside
         out[:, 1] = np.where(allele == 1, n, 0)
         out[:, 0] = n - out[:, 1]
         return out
@@ -1298,76 +1396,49 @@ def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0
     else:
         r, mean, sd = int(model.read_length_bp), float(model.fragment_mean_bp), float(model.fragment_sd_bp)
         _, f_max, covered = _paired_covered_bases(r, mean, sd)
-    # Starts are uniform over [window start - f_max, window end), so every position of a window has the same expected
-    # depth (n covered / (width + f_max) per window, as in the samplers); a read keeps only its part inside the window.
-    n = int(rng.poisson(exo_depth * len(windows) * (width + f_max) / covered))
-    if n == 0:
-        return out
-    win_lo = windows * width
-    win_n_sites = np.maximum(
-        insertion_indices(positions, win_lo + width) - insertion_indices(positions, win_lo), 0
-    ).astype(np.float64)
-    total_win_sites = float(win_n_sites.sum())
-    if total_win_sites == 0.0:
-        return out
-    # Bound read arrays by min(READ_BATCH_READS, _COLLAPSED_MAX_READS) and span expansions by
-    # min(READ_BATCH_INCIDENCES, _COLLAPSED_MAX_INCIDENCES) (AUDIT-11:161, matching _collapsed_counts).
-    # Because no RNG draws happen inside the span loop, every run with n <= batch_reads (including
-    # incidence-sub-batched spans and multi-batch runs at READ_BATCH_READS <= _COLLAPSED_MAX_READS)
-    # executes the exact pre-4.47 RNG sequence.
-    batch_reads = max(1, min(int(READ_BATCH_READS), _COLLAPSED_MAX_READS))
-    max_inc = max(1, min(int(READ_BATCH_INCIDENCES), _COLLAPSED_MAX_INCIDENCES))
-    depth_counts = np.zeros(sites, dtype=np.int64)
-    dup_lam = duplicate / (1.0 - duplicate) if duplicate else 0.0
+    # Poisson splitting gives independent window counts. Index the
+    # geometry by (physical window, within-window read number), so
+    # adding a window or changing a batch size cannot redraw its peers.
+    rate = exo_depth * (width + f_max) / covered
+    counts = _poisson_quantiles(rate, _window_uniform(exo_seed, 19, windows))
+    offsets = np.empty(len(windows) + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(counts, out=offsets[1:])
+    bases = _splitmix64_vec(exo_seed, 20, windows)
+    batch = max(1, min(int(READ_BATCH_READS), _COLLAPSED_MAX_READS))
+    changes = np.zeros(sites + 1, dtype=np.int64)
     if grid is None:
         grid = _read_grid(positions, model)
-    for start_idx in range(0, n, batch_reads):
-        m = min(batch_reads, n - start_idx)
-        lo = windows[rng.integers(0, len(windows), size=m)] * width
-        start = lo - f_max + rng.integers(0, width + f_max, size=m)
-        hi = lo + width
+    for first in range(0, int(offsets[-1]), batch):
+        stop = min(first + batch, int(offsets[-1]))
+        lo = int(np.searchsorted(offsets, first, side="right")) - 1
+        hi = int(np.searchsorted(offsets, stop, side="left"))
+        sizes = np.diff(np.clip(offsets[lo:hi + 1], first, stop))
+        idx = np.repeat(np.arange(lo, hi), sizes)
+        keys = bases[idx] + (np.arange(first, stop) - offsets[idx]).astype(np.uint64)
+        left = windows[idx] * width
+        right = left + width
+        start = left - f_max + (_window_uniform(exo_seed, 21, keys) * (width + f_max)).astype(np.int64)
+        z = ndtri(_window_uniform(exo_seed, 22, keys))
         if model.long_read_mean_bp:
-            length = np.clip(np.rint(np.exp(rng.normal(mu, sigma, size=m))), f_min, f_max).astype(np.int64)
+            length = np.clip(np.rint(np.exp(mu + sigma * z)), f_min, f_max).astype(np.int64)
             ends = [(start, start + length)]
         else:
-            length = np.clip(np.rint(rng.normal(mean, sd, size=m)), MINIMUM_FRAGMENT_BP, f_max).astype(np.int64)
+            length = np.clip(np.rint(mean + sd * z), MINIMUM_FRAGMENT_BP, f_max).astype(np.int64)
             first_end = start + np.minimum(length, r)
             ends = [(start, first_end), (np.maximum(start + length - r, first_end), start + length)]
-        spans = [(np.clip(a, lo, hi), np.clip(b, lo, hi)) for a, b in ends]
-        copies = rng.poisson(dup_lam, size=m) if dup_lam else None
-        for a, b in spans:
-            first, stop = _read_columns(positions, a, grid), _read_columns(positions, b, grid)
-            keep_idx = np.flatnonzero(stop > first)
-            if not len(keep_idx):
-                continue
-            f_k = first[keep_idx]
-            sz = stop[keep_idx] - f_k
-            if int(sz.sum()) <= max_inc:
-                hits, src = _expand_intervals(f_k, sz)
-                if copies is not None:
-                    _accumulate_counts(depth_counts, hits, 1 + copies[keep_idx[src]])
-                else:
-                    _accumulate_counts(depth_counts, hits)
-                continue
-            cs = np.cumsum(sz, dtype=np.int64)
-            j_lo = 0
-            n_k = len(keep_idx)
-            while j_lo < n_k:
-                sz_lo = int(sz[j_lo])
-                if sz_lo > max_inc:
-                    a_one = int(f_k[j_lo])
-                    w_one = int(1 + copies[int(keep_idx[j_lo])]) if copies is not None else 1
-                    depth_counts[a_one : a_one + sz_lo] += w_one
-                    j_lo += 1
-                else:
-                    base = int(cs[j_lo - 1]) if j_lo > 0 else 0
-                    j_hi = max(j_lo + 1, int(np.searchsorted(cs, base + max_inc, side="right")))
-                    hits, src = _expand_intervals(f_k[j_lo:j_hi], sz[j_lo:j_hi])
-                    if copies is not None:
-                        _accumulate_counts(depth_counts, hits, 1 + copies[keep_idx[j_lo:j_hi][src]])
-                    else:
-                        _accumulate_counts(depth_counts, hits)
-                    j_lo = j_hi
+        weight = 1
+        if duplicate:
+            weight = 1 + _poisson_quantiles(duplicate / (1.0 - duplicate), _window_uniform(exo_seed, 23, keys))
+        # Every hit contributes the same copy count across its interval.
+        # Endpoint differences replace a possibly huge read × marker list.
+        for a, b in ends:
+            lower = _read_columns(positions, np.clip(a, left, right), grid)
+            upper = _read_columns(positions, np.clip(b, left, right), grid)
+            np.add.at(changes, lower, weight)
+            np.subtract.at(changes, upper, weight)
+    depth_counts = np.cumsum(changes[:-1])
+    depth_counts[~inside] = 0
     out[:, 1] = np.where(allele == 1, depth_counts, 0)
     out[:, 0] = depth_counts - out[:, 1]
     return out
@@ -1612,29 +1683,31 @@ def _site_factors(positions, model, rng):
 
     Population mean is (1 - coarse_fraction / 2) * (1 - fine_fraction / 2).
 
-    Physical windows are anchored at bp zero; only occupied windows consume draws.
-    Window zero uses independent sites. Spatial sharing is separate from fragment sharing.
+    Physical windows are anchored at bp zero; each window's draws are keyed strictly by its physical window
+    index ``pos // window_bp`` (or site position when ``site_depth_window_bp == 0``) so adding, removing, or
+    shifting one site across a window boundary never alters draws in any other window (D02-19).
     """
     sites = len(positions)
     if not model.site_depth_cv and not model.site_loss_fraction and not model.site_loss_fine_fraction:
         return np.ones(sites)
+    base_seed = int(rng.integers(0, 2**63))
     if model.site_depth_window_bp:
-        size, inverse = _sorted_window_inverse(positions, model.site_depth_window_bp)
+        win_ids, inverse = _sorted_window_ids(positions, model.site_depth_window_bp)
     else:
-        inverse, size = None, sites
-    factor = np.ones(size)
+        win_ids, inverse = np.asarray(positions, dtype=np.int64), None
+    factor = np.ones(len(win_ids), dtype=np.float64)
     if model.site_depth_cv:
-        sigma = np.sqrt(np.log1p(model.site_depth_cv**2))
-        factor = rng.lognormal(-sigma * sigma / 2, sigma, size=size)
+        sigma = math.sqrt(math.log1p(model.site_depth_cv**2))
+        factor = _window_lognormal(base_seed, 1, 2, -sigma * sigma / 2.0, sigma, win_ids)
     if model.site_loss_fraction:
-        impaired = rng.random(size) < model.site_loss_fraction
-        retained = 1 - rng.random(size)
+        impaired = _window_uniform(base_seed, 3, win_ids) < model.site_loss_fraction
+        retained = 1.0 - _window_uniform(base_seed, 4, win_ids)
         factor *= np.where(impaired, retained, 1.0)
     factor = factor if inverse is None else factor[inverse]
     if model.site_loss_fine_fraction:
-        n_fine, fine_inverse = _sorted_window_inverse(positions, model.site_loss_fine_window_bp)
-        impaired = rng.random(n_fine) < model.site_loss_fine_fraction
-        retained = 1 - rng.random(n_fine)
+        fine_ids, fine_inverse = _sorted_window_ids(positions, model.site_loss_fine_window_bp)
+        impaired = _window_uniform(base_seed, 5, fine_ids) < model.site_loss_fine_fraction
+        retained = 1.0 - _window_uniform(base_seed, 6, fine_ids)
         factor *= np.where(impaired, retained, 1.0)[fine_inverse]
     return factor
 
@@ -1642,16 +1715,21 @@ def _site_factors(positions, model, rng):
 def _region_factors(positions, model, rng, *, precomputed=None):
     """Independent mean-one sample-window lognormal factors; zero CV consumes no draw.
 
-    Windows share the site-factor origin at bp zero. Only occupied windows are
-    drawn. No finite-contig or finite-sample normalisation changes the law.
+    Windows share the site-factor origin at bp zero and each window's lognormal draw is keyed strictly by its
+    physical window index ``pos // region_depth_window_bp`` so creating or emptying one window never shifts
+    factors in any other window on the contig (D02-19).
     """
     if not model.region_depth_cv:
         return np.ones(len(positions))
-    n_windows, inverse = (
-        _sorted_window_inverse(positions, model.region_depth_window_bp) if precomputed is None else precomputed
-    )
-    sigma = np.sqrt(np.log1p(model.region_depth_cv**2))
-    return rng.lognormal(-sigma * sigma / 2, sigma, size=n_windows)[inverse]
+    base_seed = int(rng.integers(0, 2**63))
+    if precomputed is None:
+        win_ids, inverse = _sorted_window_ids(positions, model.region_depth_window_bp)
+    elif isinstance(precomputed[0], np.ndarray):
+        win_ids, inverse = precomputed
+    else:
+        win_ids, inverse = _sorted_window_ids(positions, model.region_depth_window_bp)
+    sigma = math.sqrt(math.log1p(model.region_depth_cv**2))
+    return _window_lognormal(base_seed, 7, 8, -sigma * sigma / 2.0, sigma, win_ids)[inverse]
 
 
 def _fragment_envelopes(positions, target, lo, span, f_max, *, return_bounds: bool = False, grid=None):

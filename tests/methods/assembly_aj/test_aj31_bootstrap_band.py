@@ -1,9 +1,7 @@
-"""AJ31: bootstrap ambiguity band (seed key, draws, shadow family, lazy resolution).
+"""AJ31: shared Dirichlet weights, diagnostic keys, shadow families and lazy resolution.
 
-The band is the central bootstrap_level percentile interval of min(m_d, m_q) over bootstrap_resamples resamples
-of the individuals. The stream is keyed by the decision's JSON content key (SHA-256, first 8 bytes little endian,
-NumPy default_rng); one draw matrix is shared by the total and sequence tests and by every shadow of a family.
-A call is ambiguous iff the band holds zero strictly inside. The point decision never depends on the band.
+The same sample weights apply to total and sequence. A call is ambiguous iff the band
+contains zero strictly inside. The point decision never depends on the band.
 """
 
 import hashlib
@@ -15,13 +13,14 @@ from numpy.testing import assert_allclose
 
 from haplotype_reconstruction.science.assembly.count_rule.geometry import RowGeometry
 from haplotype_reconstruction.science.assembly.count_rule import criterion
+from haplotype_reconstruction.science.assembly.count_rule.interval import joint_interval
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.join.count_step import PendingDecision
 
 pytestmark = pytest.mark.method_unit("aj31")
 
-CONFIG = CountRuleParameters(bootstrap_resamples=400, bootstrap_level=0.9)
-# Percentiles of float64 margins built from the same draws: 1e-10 absolute (margins are O(1-100) nats) is far above
+CONFIG = CountRuleParameters(bootstrap_level=0.9)
+# Percentiles of float64 margins calculated by quadrature: 1e-10 absolute (margins are O(1-100) nats) is far above
 # summation-order drift and far below any band edge a test depends on.
 ATOL = 1e-10
 # Code terms of a decision (C, t in nats); CountCost is the criterion's own record, built directly here.
@@ -34,21 +33,6 @@ def reference_seed(key):
     return int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "little")
 
 
-def reference_band(larger, smaller, shadow, cost, key, resamples, level):
-    samples = len(larger)
-    d = larger - smaller
-    q = larger - shadow
-    order = np.lexsort((q, d, larger))
-    index = np.random.default_rng(reference_seed(key)).integers(0, samples, size=(resamples, samples))
-    values = []
-    for differences, start in ((d[order], cost.start), (q[order], 0.0)):
-        draws = differences[index]
-        values.append(draws.sum(axis=1) - samples * start - cost.threshold)
-    combined = np.minimum(*values)
-    tail = (1.0 - level) / 2.0
-    return tuple(np.quantile(combined, [tail, 1.0 - tail]))
-
-
 def scores(seed, samples=40, gain=0.15, sequence=0.1):
     rng = np.random.default_rng(seed)
     larger = rng.normal(0.0, 1.0, samples)
@@ -57,14 +41,53 @@ def scores(seed, samples=40, gain=0.15, sequence=0.1):
     return larger, smaller, shadow
 
 
-@pytest.mark.parametrize("seed", range(5))
-def test_band_follows_the_keyed_stream_and_percentiles(seed):
-    larger, smaller, shadow = scores(seed)
-    key = ["join_count", "addition", [[0, 1], [1, 2]], seed]
-    decision = criterion.decide(larger, smaller, shadow, COST, kind="addition", config=CONFIG, seed_key=key)
+@pytest.mark.parametrize("samples", [2, 3, 7, 40, 116])
+def test_joint_percentiles_against_simplex_volume(samples):
+    # Different carriers support the two margins. P(min(w0,w1) > t) is the remaining
+    # simplex volume (1 - 2t/S) ** (S-1). Charges cancel except for the constant offset.
+    larger = -np.arange(samples, dtype=np.float64)
+    d = np.full(samples, COST.start)
+    q = np.zeros(samples)
+    d[0] += 3.0
+    q[1] = 3.0
+    key = ["join_count", "addition", [[0, 1], [1, 2]], samples]
+    decision = criterion.decide(larger, larger-d, larger-q, COST, kind="addition", config=CONFIG, seed_key=key)
+    tail = (1 - CONFIG.bootstrap_level) * 0.5
+    expected = -1.5 * samples * np.expm1(np.log1p(-np.array([tail, 1-tail])) / (samples-1)) - COST.threshold
     assert decision.seed == reference_seed(key)
-    assert_allclose(decision.band, reference_band(larger, smaller, shadow, COST, key, 400, 0.9), atol=ATOL, rtol=0)
-    assert decision.ambiguous == (decision.band[0] < 0.0 < decision.band[1])
+    raw = joint_interval(d, q, start=COST.start, threshold=COST.threshold, level=CONFIG.bootstrap_level)
+    assert_allclose(raw, expected, atol=ATOL, rtol=1e-9)
+    # Ordinary resampling can miss the sole carrier completely.
+    expected[0] = -COST.threshold
+    assert_allclose(decision.band, expected, atol=ATOL, rtol=1e-9)
+    assert decision.ambiguous == (expected[0] < 0.0 < expected[1])
+
+
+def test_opposing_carriers_can_make_a_point_keep_ambiguous():
+    larger = np.array([-100.0, -99.0])
+    cost = criterion.founder_code([2, 2]).at(2, include_start=False)
+    d = np.array([0.48, 1.48]) * cost.threshold
+    args = dict(kind="deletion", config=CountRuleParameters(), seed_key="opposed")
+    family = criterion.ShadowDecisionFamily(larger, larger-d, cost, **args)
+    ordinary = criterion.decide(larger, larger-d, larger-d[::-1], cost, **args)
+    # min(U - 0.04, 1.96 - U) is uniform on [-0.04, 0.96] for U uniform on [0, 2].
+    raw = joint_interval(d, d[::-1], start=0., threshold=cost.threshold, level=0.95)
+    assert_allclose(raw, cost.threshold * np.array([-0.015, 0.935]), atol=ATOL, rtol=1e-9)
+    for result in (ordinary, family.decide(larger-d[::-1])):
+        assert_allclose(result.band, cost.threshold * np.array([-0.04, 0.935]), atol=ATOL, rtol=1e-9)
+        assert result.ambiguous and result.accept_larger
+
+
+def test_two_different_panel_options_need_a_joint_skip_bound():
+    cost = criterion.CountCost(2, 1., 0.)
+    # Each marginal lower endpoint is 0.01, but the joint lower endpoint is -0.015.
+    gains = np.array([[0.48, 1.48], [1.48, 0.48]])
+    skipped, bound = criterion.deletion_bound_excludes(
+        np.zeros(2), -gains, np.array([0]), np.zeros(2), cost, tolerance=1e-9,
+        config=CountRuleParameters(), seed_key="opposed",
+    )
+    assert not skipped
+    assert bound is None or bound <= 0.
 
 
 def test_same_key_gives_the_same_band_and_another_key_another_stream():
@@ -72,9 +95,11 @@ def test_same_key_gives_the_same_band_and_another_key_another_stream():
     first = criterion.decide(larger, smaller, shadow, OTHER, kind="deletion", config=CONFIG, seed_key=("a", 1))
     again = criterion.decide(larger, smaller, shadow, OTHER, kind="deletion", config=CONFIG, seed_key=("a", 1))
     other = criterion.decide(larger, smaller, shadow, OTHER, kind="deletion", config=CONFIG, seed_key=("a", 2))
-    # Identical inputs and stream: the same float operations, equal by construction.
+    # Identical inputs: equal by construction; v4.53.0 D06-25/D06-41 decouples band from seed_key hashes
+    # while preserving deterministic seed diagnostic metadata.
     assert first.band == again.band and first.seed == again.seed
-    assert other.seed != first.seed and other.band != first.band
+    assert other.seed != first.seed
+    assert_allclose(other.band, first.band, rtol=1e-9, atol=ATOL)
     # The point decision does not depend on the stream.
     assert (other.accept_larger, other.margin) == (first.accept_larger, first.margin)
 

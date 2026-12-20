@@ -53,7 +53,16 @@ Cost and scope: One task set per ancestry depth, with generated haplotypes retai
 <a id="ou26"></a>
 ## ou26 Meiosis: gametes, crossovers, mutations, ancestry segments
 
-Draw the starting homologue, then crossover events by the selected map/no-map branch, then mutations. Zero genetic distance or zero fallback rate consumes no crossover draws. Include the final marker with the declared terminal boundary, and assign a marker exactly on a crossover to the new homologue. Simulate maternal then paternal gametes from one child stream. Duplicate mutation indices flip once. Ancestry intervals and fractional map events retain their distinct coordinate forms.
+Draw a starting homologue, then generate a unit-rate Poisson process in genetic distance.
+Starting at the left endpoint, accumulate independent exponential gaps with mean one Morgan
+until the next arrival exceeds the span. Thus the number of crossovers has mean equal to
+the span in Morgans, and their conditional locations are ordered uniform draws.
+Extending the right endpoint while keeping the same genetic map, left endpoint and initial
+random state leaves all previous crossover positions in place within this meiosis.
+
+With knots, project the sorted offsets through the inverse map. A flat interval supplies no
+crossovers. Without knots, divide each offset by the constant rate in Morgans per base.
+Keep continuous positions in both cases. Draw mutations after the crossover process stops.
 
 Implementation: [simulation/pedigree.py](../../haplotype_reconstruction/simulation/pedigree.py).
 
@@ -72,8 +81,7 @@ Let d be configured depth, A_s the existing sample lognormal factor (normalised 
 B_i the shared site factor, and G_si an independent cell factor. When enabled,
 B_i = exp(Z_i - sigma²/2), Z_i ~ Normal(0, sigma²), sigma² = log(1 + site_depth_cv²),
 so E[B_i] = 1 and CV(B_i) = site_depth_cv. With positive site_depth_window_bp,
-one B is drawn per occupied fixed physical window floor(position_bp / window_bp), in ascending
-window order; otherwise one per site. The population mean is one; no finite-site renormalisation is
+one B is keyed by the physical index floor(position_bp / window_bp), otherwise by site position. The population mean is one; no finite-site renormalisation is
 applied. Fixed windows supply interpretable local correlation without sequence GC/mappability
 covariates or an unsupported smooth covariance law. Hard edges and a common surface across libraries
 are approximations; library-specific GC responses are not simulated.
@@ -96,6 +104,13 @@ to drop each covered base independently. Draw binomial losses for each REF and A
 stream, after any structural corrections. A rate of zero consumes no draws. At probability p the expected called
 depth is (1 − p) times expected covering depth, with the same allele probabilities conditional on a call. Sample
 blocks give the same counts at any worker count.
+
+Region factors and conserved exogenous windows use physical window indices. Long-read context
+and exogenous alleles use physical positions. For exogenous fragments draw independent Poisson
+counts per conserved window, then index starts, lengths and duplicate counts by window and
+within-window read number. Count the covered sites with endpoint differences and a prefix sum.
+An extra occupied window therefore leaves these draws in other windows unchanged. This property
+does not extend to all draws of the endogenous fragment sampler.
 
 Implementation: [simulation/reads.py](../../haplotype_reconstruction/simulation/reads.py).
 

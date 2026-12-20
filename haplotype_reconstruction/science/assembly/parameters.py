@@ -102,9 +102,9 @@ class JoinParameters:
         pool-saturation ladder doubles it up to quota 256, and up to 1024 once a move was
         accepted at the 256 rung.
     full_scores_per_kind: exact scores per proposal kind per tier-1 sweep.
-    max_bin_morgans: maximum genetic width (Morgans) of each equal-Morgan emission bin inside an
+    max_bin_morgans: genetic grid spacing (Morgans) before sparse merging within an
         input component (empty bins omitted; 0 cM components collapse to 1 bin).
-    min_bin_sites: minimum sites per equal-Morgan join bin when coalescing sparse bins symmetrically
+    min_bin_sites: target minimum sites per join bin when coalescing sparse bins symmetrically
         within an input component (no-op on dense WGS where bins already hold >= min_bin_sites).
     bin_merge_max_morgans: genetic-span guard (Morgans) when coalescing sparse join bins within an
         input component (0.50 cM).
@@ -122,13 +122,10 @@ class JoinParameters:
     full_scores_per_kind: int = field(default=16, metadata={**_SI, "units": "proposals/kind/sweep",
         "provenance": "Exactly score the top 16 proposals per kind in a tier-one sweep."})
     max_bin_morgans: float = field(default=0.0005, metadata={**_SF, "units": "Morgans/bin", "provenance": (
-        "Target at most 0.05 cM (0.0005 M) per equal-Morgan emission bin inside each input component, omitting empty "
-        "bins and dropping the legacy 2000-bin coarsening cap (Wave 0B H8: 100.00% identical to 0.025 cM across all 16 "
-        "simulated contig-levels while 2-3x faster and 2.58 GB peak HWM at K = 30, S = 200, 1.5 M).")})
+        "The 0.05 cM (0.0005 M) grid is centred on the input component. Omit empty bins before sparse merging.")})
     min_bin_sites: int = field(default=5, metadata={**_SI, "units": "sites/bin", "provenance": (
-        "Minimum sites per equal-Morgan join bin when coalescing sparse bins symmetrically within an input component "
-        "(guarded by bin_merge_max_morgans); prevents 1-SNP bin explosion on sparse 10-12 sites/cM arrays while "
-        "remaining an exact no-op on dense WGS.")})
+        "Target minimum sites per join bin. Merge short bins symmetrically within a component subject to "
+        "bin_merge_max_morgans. Short end bins can occur even in dense data.")})
     bin_merge_max_morgans: float = field(default=0.005, metadata={**_SF, "units": "Morgans", "provenance": (
         "Genetic-span ceiling 0.50 cM (0.005 M) guarding mirror-symmetric coalescing of sparse join bins with fewer "
         "than min_bin_sites sites within an input component.")})

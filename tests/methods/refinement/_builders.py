@@ -327,7 +327,7 @@ def settings(synthetic, *, polish=False, reverse=False, level=3, sweep_limit=100
     return RefinementSettings(
         config,
         1,
-        CountRuleParameters(bootstrap_resamples=200),
+        CountRuleParameters(),
         level,
         synthetic.genetic_map,
         reverse,

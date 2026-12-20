@@ -110,7 +110,7 @@ def test_held_out_stretch_scores_follow_physical_folds():
     training, stretch = _fold_assignment(positions, config)
     observed = counts.sum(axis=2)
     admitted = (observed > 0) & (observed <= 10)
-    assert used == int(admitted.sum()) and high == 1
+    assert sum(used) == int(admitted.sum()) and high == 1
     assert train.sum() == admitted[:, training].sum() and held.sum() == admitted[:, ~training].sum()
     model = fixed_model(0.02, 2)
     scores, exposure = block_scores(counts, positions, config, depth, alt, [model])
@@ -118,4 +118,4 @@ def test_held_out_stretch_scores_follow_physical_folds():
     expected_exposure = [int(admitted[:, (~training) & (stretch == s)].sum()) for s in stretches]
     assert scores.shape == (len(stretches), 1)
     assert list(exposure) == expected_exposure
-    assert used == 18
+    assert sum(used) == 18

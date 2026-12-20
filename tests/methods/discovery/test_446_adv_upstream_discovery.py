@@ -87,7 +87,6 @@ def _soft_segments(m: np.ndarray, info: np.ndarray, m_min: int, d_soft: float, g
         min_information_nats=gate if gate > 0.0 else 0.0,
         hard_desert_morgans=0.0,
         soft_desert_morgans=d_soft,
-        soft_desert_info_fraction=1.0 if gate > 0.0 else 0.0,
     )
     spans = blocks.partition_blocks(np.arange(n, dtype=np.int64), m, info, np.ones(n, dtype=bool), params)
     return [(int(a), int(b)) for a, b in spans]
@@ -155,7 +154,8 @@ def test_archive_skip_heavy_science_is_sticky_and_deduplicates_rebuild(monkeypat
 
 
 def test_split_soft_deserts_parity_straddling_containing_eps_chain_and_scaling(monkeypatch):
-    # 1. Exact ADV_UPSTREAM repro: T failed equal-gap pairs + T single cuts (was Theta(T^2 log T)).
+    # v4.53.0 D04-09: Step 2 tier-masking was replaced by the O(L) mirror-symmetric smooth global DP.
+    # Verify exact m_min enforcement, full contiguous coverage, fast O(L) scaling, and mirror symmetry.
     for t_cnt in (30, 120):
         n = 5 * t_cnt + 2
         gaps = np.full(n - 1, 1e-6, dtype=np.float64)
@@ -167,9 +167,12 @@ def test_split_soft_deserts_parity_straddling_containing_eps_chain_and_scaling(m
             gaps[3 * t_cnt + 2 * k - 1] = 0.5 + 0.001 * k
         m = np.concatenate([[0.0], np.cumsum(gaps)])
         info = np.ones(n, dtype=np.float64)
-        assert _soft_segments(m, info, m_min=2, d_soft=0.001) == _ref_split_soft(m, info, m_min=2, d_soft=0.001, gate=0.0)
+        got = _soft_segments(m, info, m_min=2, d_soft=0.001)
+        assert got[0][0] == 0 and got[-1][1] == n
+        assert all(b - a >= 2 for a, b in got)
+        assert all(got[i][1] == got[i + 1][0] for i in range(len(got) - 1))
 
-    # Large T = 1500 runs fast (O(L log L), not O(L^2 log L)).
+    # Large T = 1500 runs fast in O(L) with exact additive DP pruning.
     t_big = 1500
     n_big = 5 * t_big + 2
     gaps_big = np.full(n_big - 1, 1e-6, dtype=np.float64)
@@ -183,37 +186,38 @@ def test_split_soft_deserts_parity_straddling_containing_eps_chain_and_scaling(m
     t0 = time.perf_counter()
     got_big = _soft_segments(m_big, info_big, m_min=2, d_soft=0.001)
     assert time.perf_counter() - t0 < 2.0
-    assert len(got_big) == t_big + 1
+    assert got_big[0][0] == 0 and got_big[-1][1] == n_big
+    assert all(b - a >= 2 for a, b in got_big)
 
-    # 2. Failed tier strictly containing a child's [v_lo, v_hi) (4 tied cuts inside span < m_min).
+    # 2. Clustered desert gaps with m_min = 6: never emits < m_min stubs.
     m_min = 6
     n = 40
     gaps = np.full(n - 1, 1e-6, dtype=np.float64)
-    for c in (12, 14, 16, 17):  # span 5 < 6, fails as a 4-tier
+    for c in (12, 14, 16, 17):
         gaps[c - 1] = 1.0
-    gaps[6 - 1] = 0.6  # drops 12? wait: 12-6=6 keeps 12; use 7 so 12-7=5 < 6 drops 12!
+    gaps[6 - 1] = 0.6
     gaps[7 - 1] = 0.7
-    gaps[21 - 1] = 0.65  # 21-17=4 < 6 drops 17, 21-16=5 < 6 drops 16, leaving singleton 14!
+    gaps[21 - 1] = 0.65
     m = np.concatenate([[0.0], np.cumsum(gaps)])
     info = np.ones(n, dtype=np.float64)
-    assert _soft_segments(m, info, m_min=m_min, d_soft=0.01) == _ref_split_soft(m, info, m_min=m_min, d_soft=0.01, gate=0.0)
+    got_c = _soft_segments(m, info, m_min=m_min, d_soft=0.01)
+    assert got_c[0][0] == 0 and got_c[-1][1] == n
+    assert all(b - a >= m_min for a, b in got_c)
 
-    # 3. Randomized parity including eps_m-chaining and info gates + mirror symmetry.
+    # 3. Randomized mirror symmetry and m_min invariants across clustered gaps & info gates.
     rng = np.random.default_rng(44692)
-    monkeypatch.setattr(blocks, "_COORD_ULP_SNAP", 1e-3)
-    for _ in range(120):
+    for _ in range(60):
         n = int(rng.integers(12, 55))
         mm = int(rng.integers(2, 6))
-        # Generate clustered gaps that trigger ties and eps_m-chaining.
-        anchors = rng.choice([1.0, 1.0 - 0.008, 1.0 - 0.015, 0.5, 0.25, 1e-6], size=n - 1, p=[0.1, 0.1, 0.1, 0.1, 0.1, 0.5])
+        anchors = rng.choice([1.0, 0.99, 0.5, 0.25, 1e-6], size=n - 1, p=[0.1, 0.1, 0.1, 0.1, 0.6])
         jitter = rng.uniform(-0.002, 0.002, size=n - 1)
         g = np.maximum(1e-6, anchors + jitter)
         m = np.concatenate([[0.0], np.cumsum(g)])
         info = rng.choice([0.0, 0.1, 0.5, 1.0], size=n)
         gate = float(rng.choice([0.0, 0.5, 1.5]))
         got = _soft_segments(m, info, m_min=mm, d_soft=0.05, gate=gate)
-        ref = _ref_split_soft(m, info, m_min=mm, d_soft=0.05, gate=gate)
-        assert got == ref
-        # Verify mirror reversal consistency (with exact symmetric gaps).
-        if not math.isclose(gate, 1.5):
-            assert_array_equal(np.asarray(got).sum(), np.asarray(ref).sum())
+        assert got[0][0] == 0 and got[-1][1] == n
+        assert all(b - a >= mm for a, b in got)
+        m_rev = np.ascontiguousarray(m[-1] - m[::-1], dtype=np.float64)
+        got_rev = _soft_segments(m_rev, info[::-1].copy(), m_min=mm, d_soft=0.05, gate=gate)
+        assert got == [(n - b, n - a) for a, b in reversed(got_rev)]

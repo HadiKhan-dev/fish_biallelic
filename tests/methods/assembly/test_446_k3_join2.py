@@ -51,7 +51,7 @@ def _make_counter(layout, penalty, block_haps, *, reverse: bool = False, census=
         code=criterion.founder_code(block_haps),
         samples=layout.samples,
         geometry=geom,
-        config=CountRuleParameters(bootstrap_resamples=100),
+        config=CountRuleParameters(),
         score=lambda p: objective.panel_scores(layout, np.asarray(p, dtype=np.int64), penalty),
         tie_settings=TieSettings(reverse=reverse, census=census),
         label=label,
@@ -926,7 +926,7 @@ def test_invariance_swap_mirror_and_pair_segment_dp_test_only():
     paths3 = [(a, b, c) for a in (0, 1) for b in (0, 1) for c in (0, 1)]
     beam3 = [(p, 0.0) for p in paths3]
     cfg = JoinParameters(paths_per_endpoint=2, full_scores_per_kind=4)
-    cr = CountRuleParameters(bootstrap_resamples=100)
+    cr = CountRuleParameters()
     code = criterion.founder_code([2, 2, 2])
     gmap = ChromosomeGeneticMap("chr1")
 

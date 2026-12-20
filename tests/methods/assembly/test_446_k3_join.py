@@ -67,7 +67,7 @@ def _make_counter(layout, penalty, block_haps, *, reverse: bool = False, census=
         code=criterion.founder_code(block_haps),
         samples=layout.samples,
         geometry=geom,
-        config=CountRuleParameters(bootstrap_resamples=200),
+        config=CountRuleParameters(),
         score=lambda p: objective.panel_scores(layout, np.asarray(p, dtype=np.int64), penalty),
         tie_settings=TieSettings(reverse=reverse, census=census),
         label=label,

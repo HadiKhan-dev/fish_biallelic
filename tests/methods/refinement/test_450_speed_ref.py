@@ -1,9 +1,8 @@
-"""Release 4.50 speed items X3-01 and 13-03: each changed kernel against the reference kept beside it.
+"""Release 4.50 speed item X3-01: each changed kernel against the reference kept beside it.
 
 - X3-01: window.held / window.held_site against the per-site accessors (locate, site_logs, site_cost), and the
   site recursions of objective and count on held stretches against their ``*_reference`` kernels, in both
   orientations, on resident and streaming windows, with partial sites, at K = 3, 5 and 30.
-- 13-03: count._pair_replicates_upper (edge-chunked table) against count._pair_replicates_upper_reference.
 
 The gains kernels of X3-01 (_dense_blocks_focal, _dense_blocks_lex_focal) are compared with a direct reference on
 resident and streaming windows by test_w3d1_refinement_perf.test_b055_*.
@@ -239,39 +238,3 @@ def test_mapped_block_recursion_equals_its_reference(reverse):
                     )
                     _close(got, ref)
                     _close(got, plain)
-
-
-# ------------------------------------------------------------------ 13-03
-
-
-@pytest.mark.parametrize(
-    "samples, ra, rb, target, replicates",
-    [
-        (7, 3, 4, 2, 5),  # one chunk, one group
-        (11, 2, 3, 9, 33),  # target above the edge count; a second group of one replicate
-        (320, 30, 31, 29, 70),  # K = 30: 930 edges in ten chunks, three replicate groups
-        (40000, 2, 2, 3, 3),  # chunks of one edge
-        (5, 1, 1, 0, 4),  # no edge kept
-    ],
-)
-def test_pair_replicates_upper_equals_its_reference(samples, ra, rb, target, replicates):
-    rng = np.random.default_rng(450500 + samples + ra)
-    weights = rng.multinomial(samples, np.full(samples, 1.0 / samples), size=replicates).astype(np.float64)
-    assert (weights == 0.0).any()
-    m_a, m_b = rng.normal(size=samples), rng.normal(size=samples)
-    f1_a, fh_a = -np.abs(rng.normal(size=(ra, samples))), -np.abs(rng.normal(size=(ra, samples))) * 2.0
-    b1_b, bh_b = -np.abs(rng.normal(size=(rb, samples))), -np.abs(rng.normal(size=(rb, samples))) * 2.0
-    cs = np.abs(rng.normal(size=samples)) * 1.5
-    tau = np.abs(rng.normal(size=samples)) * 0.2
-    args = (weights, m_a, m_b, f1_a, fh_a, b1_b, bh_b, cs, tau, target)
-    got = count._pair_replicates_upper(*args)
-    ref = count._pair_replicates_upper_reference(*args)
-    assert got.shape == ref.shape == (replicates,)
-    _close(got, ref)
-    # An independent NumPy evaluation of the bound (another summation order: tolerance only).
-    wv = np.maximum(0.5 * (f1_a[:, None, :] + b1_b[None, :, :]) + cs, 0.0) - tau
-    hv = np.maximum(fh_a[:, None, :] + bh_b[None, :, :] + 2.0 * cs, 0.0) - 2.0 * tau
-    excess = np.maximum(np.maximum(wv, hv), 0.0).reshape(ra * rb, samples)
-    edge = np.sort(weights @ excess.T, axis=1)[:, ::-1][:, : min(target, ra * rb)]
-    plain = weights @ (m_a + m_b - 2.0 * cs + 2.0 * tau) + np.where(edge > 0.0, edge, 0.0).sum(axis=1)
-    assert_allclose(got, plain, rtol=1e-9, atol=1e-9 * samples)

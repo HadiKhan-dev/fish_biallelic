@@ -1,7 +1,7 @@
-"""Binned emissions of one joined batch, equal-Morgan binning, and per-edge switch penalties.
+"""Binned emissions of one joined batch, centre-anchored Morgan binning, and per-edge switch penalties.
 
 The join scores a panel per sample by a Viterbi programme over unordered pairs of panel paths
-(:mod:`.objective`) on *binned* emissions: each input component j is split into equal-Morgan
+(:mod:`.objective`) on *binned* emissions: each input component j is split into centre-anchored Morgan
 bins of genetic width at most ``max_bin_morgans`` (empty bins omitted; sparse bins with fewer
 than ``min_bin_sites`` sites coalesced mirror-symmetrically up to ``bin_merge_max_morgans``;
 zero-span coldspots collapse to one bin), and the emission of the founder pair (a, c) (local rows of block j) at
@@ -26,7 +26,7 @@ Usable sites are kept (discovery) sites at which at least one founder of the blo
 sample whose likelihoods are uniform or sum to zero at a site contributes nothing there. Values
 are float64, accumulated per (sample, pair, bin) in site order.
 
-Owns: equal-Morgan binning, per-edge switch penalties, emission layout and site/bin aggregation.
+Owns: centre-anchored Morgan binning, per-edge switch penalties, emission layout and site/bin aggregation.
 Must not: read files, environment, live memory or clocks, or emit logs/warnings.
 Method: docs/methods/assembly.md#aj01.
 Invariant: Bins never cross blocks; binning is chromosome-mirror symmetric; evidence normalisation
@@ -51,7 +51,8 @@ from haplotype_reconstruction.science.shared.emissions import (
     robust_log_likelihood,
 )
 
-from ...shared.symmetry import ceil_snap as _ceil_snap
+from ...shared.symmetry import ceil_snap as _ceil_snap  # noqa: F401
+from ...shared.symmetry import split_center_anchored
 from ..pairs import emission_pair_index as pair_index  # noqa: F401 (re-exported to join/ and tests)
 from ..parameters import JoinParameters, path_strength
 from ..prepared import ASSEMBLY_CODES, assembly_likelihood, assembly_pair_code, scoring_alleles
@@ -78,12 +79,20 @@ def _symmetric_coalesce_bins(
     max_merge_morgans: float,
     coord_scale: float,
 ) -> list[tuple[int, int]]:
-    """Mirror-symmetric round-based coalescing of sparse join bins (< ``min_sites``) within a block.
+    """Mirror-symmetric, parity-cliff-free coalescing of sparse join bins (< ``min_sites``) within a block (D06-34).
 
-    Identical outside-in paired contraction logic to ``painting/states.py:_symmetric_coalesce_spans``:
-    merges adjacent bins whenever either bin has fewer than ``min_sites`` sites and their combined
-    genetic span is at most ``max_merge_morgans`` (within a coordinate-scaled ULP tolerance),
-    guaranteeing exact invariance under chromosome reversal.
+    Eliminates discrete ``run_len % 2 / % 4 == 3`` local-minimum graph-contraction cascades while preserving
+    exact chromosome-mirror symmetry, ``O(M)`` runtime on sparse arrays, ``<= max_merge_morgans`` span cap,
+    and an exact zero-work no-op on dense WGS where every bin already has at least ``min_sites`` sites:
+
+    1. Maximal contiguous runs of sparse bins (``e - s < min_sites``) are coalesced onto a center-anchored
+       fixed-width Morgan grid (:func:`split_center_anchored`) targeting ``min_sites + 1`` sites per bin
+       (capped at ``max_merge_morgans``), trimming at most the two ends of groups whose outer-endpoint span
+       exceeds ``max_merge_morgans``.
+    2. Remaining isolated sparse bins are absorbed symmetrically into their closest eligible neighbor
+       (``span_dm <= max_merge_morgans``, breaking ties by ``(sites, bp)`` and performing a symmetric
+       triple merge on exact mirror ties when within cap; over-cap multi-edge conflicts resolve
+       symmetrically without cascading).
     """
     m0 = len(spans)
     if m0 <= 1 or min_sites <= 1 or max_merge_morgans <= 0.0:
@@ -92,356 +101,189 @@ def _symmetric_coalesce_bins(
         return list(spans)
 
     dm_tol = max(_CEIL_SNAP_TOLERANCE * max(max_merge_morgans, 1e-6), _COORD_ULP_SCALE * coord_scale)
-    max_dm = max_merge_morgans + dm_tol
+    # Include subtractive roundoff at both endpoints even at the
+    # numerical tolerance itself, after reflecting map coordinates.
+    max_dm = max_merge_morgans + dm_tol + 4.0 * np.spacing(max(1.0, coord_scale))
 
     lo_site = [s for s, _ in spans]
     hi_site = [e for _, e in spans]
     lo_idx = np.fromiter(lo_site, dtype=np.int64, count=m0)
     hi_idx = np.fromiter((e - 1 for e in hi_site), dtype=np.int64, count=m0)
-    lo_pos = pos[lo_idx].tolist()
-    hi_pos = pos[hi_idx].tolist()
-    lo_m = m[lo_idx].tolist() if has_map else None
-    hi_m = m[hi_idx].tolist() if has_map else None
+    lo_pos = pos[lo_idx]
+    hi_pos = pos[hi_idx]
+    lo_m = m[lo_idx] if has_map else None
+    hi_m = m[hi_idx] if has_map else None
 
     def span_dm(u: int, v: int) -> float:
         if not has_map:
             return float((hi_pos[v] - lo_pos[u]) * fallback_rate)
-        diff = hi_m[v] - lo_m[u]  # type: ignore[index]
+        diff = float(hi_m[v] - lo_m[u])  # type: ignore[index]
         return diff if diff > 0.0 else 0.0
 
-    # Doubly-linked surviving bins; node u also indexes edge (u, nxt[u]) when nxt[u] != -1.
-    prev = [-1] + list(range(m0 - 1))
-    nxt = list(range(1, m0)) + [-1]
-    alive = [True] * m0
-    elig = [False] * m0
-    edm = [0.0] * m0
-    ecnt = [0] * m0
-    ebp = [0] * m0
-    is_best1 = [False] * m0
-    is_best2 = [False] * m0
-    in_stalled1 = [False] * m0
-    in_stalled2 = [False] * m0
-    stalled1_heads: set[int] = set()
-    stalled2_heads: set[int] = set()
-    active1_heads: set[int] = set()
-    dirty2: set[int] = set()
-    visit = [0] * m0
-    stamp = 0
+    def split_within_cap(items: list[tuple[int, int]], r_lo: int, r_hi: int, target_width: float) -> list[tuple[int, int]]:
+        """Group ``items[r_lo:r_hi]`` mirror-symmetrically so every multi-item group has ``span_dm <= max_dm``."""
+        n = r_hi - r_lo
+        if n <= 1:
+            return [(items[r_lo][0], items[r_hi - 1][1])]
+        u_first = items[r_lo][0]
+        u_last = items[r_hi - 1][1] - 1
+        g_span = span_dm(u_first, u_last)
+        w = min(float(target_width), max_merge_morgans)
+        if g_span <= max_dm and g_span <= w + dm_tol:
+            return [(u_first, u_last + 1)]
+        if n == 2 and g_span > max_dm:
+            return [items[r_lo], items[r_lo + 1]]
 
-    def edge_less(a: int, b: int) -> bool:
-        if edm[a] < edm[b] - dm_tol:
-            return True
-        if abs(edm[a] - edm[b]) <= dm_tol:
-            return (ecnt[a], ebp[a]) < (ecnt[b], ebp[b])
-        return False
-
-    def recompute_elig(u: int) -> None:
-        v = nxt[u]
-        if v == -1 or (hi_site[u] - lo_site[u] >= min_sites and hi_site[v] - lo_site[v] >= min_sites):
-            elig[u] = False
-            return
-        dm = span_dm(u, v)
-        if dm > max_dm:
-            elig[u] = False
-            return
-        elig[u] = True
-        edm[u] = dm
-        ecnt[u] = hi_site[v] - lo_site[u]
-        ebp[u] = int(hi_pos[v] - lo_pos[u])
-
-    def compute_best1(u: int) -> bool:
-        if not elig[u]:
-            return False
-        pu = prev[u]
-        if pu != -1 and elig[pu] and edge_less(pu, u):
-            return False
-        nu = nxt[u]
-        if nu != -1 and elig[nu] and edge_less(nu, u):
-            return False
-        return True
-
-    def compute_best2(u: int) -> bool:
-        if not elig[u] or in_stalled1[u]:
-            return False
-        has_blocked_nb = False
-        pu = prev[u]
-        if pu != -1:
-            if in_stalled1[pu]:
-                has_blocked_nb = True
-            elif elig[pu] and edge_less(pu, u):
-                return False
-        nu = nxt[u]
-        if nu != -1:
-            if in_stalled1[nu]:
-                has_blocked_nb = True
-            elif elig[nu] and edge_less(nu, u):
-                return False
-        return has_blocked_nb
-
-    def mark_dirty2(u: int) -> None:
-        dirty2.add(u)
-        pu = prev[u]
-        if pu != -1:
-            dirty2.add(pu)
-        nu = nxt[u]
-        if nu != -1:
-            dirty2.add(nu)
-
-    def clear_stalled1(u: int) -> tuple[int, int]:
-        h = u if u in stalled1_heads else prev[u]
-        stalled1_heads.remove(h)
-        v = nxt[h]
-        in_stalled1[h] = False
-        in_stalled1[v] = False
-        mark_dirty2(h)
-        mark_dirty2(v)
-        return h, v
-
-    def clear_stalled2(u: int) -> tuple[int, int]:
-        h = u if u in stalled2_heads else prev[u]
-        stalled2_heads.remove(h)
-        v = nxt[h]
-        in_stalled2[h] = False
-        in_stalled2[v] = False
-        return h, v
-
-    def classify_tier1_run(left: int, run_edges: int) -> None:
-        if run_edges == 2:
-            mid = nxt[left]
-            if span_dm(left, nxt[mid]) > max_dm:
-                stalled1_heads.add(left)
-                in_stalled1[left] = True
-                in_stalled1[mid] = True
-                mark_dirty2(left)
-                mark_dirty2(mid)
-                return
-        active1_heads.add(left)
-
-    def collect_merges(heads, is_best: list[bool], center_dirty: set[int]) -> list[tuple[int, int]]:
-        pending: list[tuple[int, int]] = []
-        for h in heads:
-            run_nodes: list[int] = []
-            cur = h
-            while cur != -1 and is_best[cur]:
-                run_nodes.append(cur)
-                cur = nxt[cur]
-            run_edges = len(run_nodes)
-            run_len = run_edges + 1
-            if run_len % 2 == 0:
-                for j in range(0, run_edges, 2):
-                    pending.append((run_nodes[j], 2))
-            elif run_len % 4 == 3:
-                half = run_len // 2
-                for j in range(0, half - 1, 2):
-                    pending.append((run_nodes[j], 2))
-                c_left = run_nodes[half - 1]
-                c_mid = run_nodes[half]
-                if span_dm(c_left, nxt[c_mid]) <= max_dm:
-                    pending.append((c_left, 3))
-                else:
-                    center_dirty.add(c_left)
-                    center_dirty.add(c_mid)
-                for j in range(half + 2, run_edges, 2):
-                    pending.append((run_nodes[j], 2))
-            else:
-                half = run_len // 2
-                for j in range(0, half, 2):
-                    pending.append((run_nodes[j], 2))
-                for j in range(half + 1, run_edges, 2):
-                    pending.append((run_nodes[j], 2))
-        return pending
-
-    any_elig = False
-    for u in range(m0 - 1):
-        recompute_elig(u)
-        if elig[u]:
-            any_elig = True
-    if not any_elig:
-        return list(spans)
-
-    for u in range(m0 - 1):
-        if elig[u]:
-            is_best1[u] = compute_best1(u)
-
-    idx = 0
-    while idx < m0 - 1:
-        if is_best1[idx]:
-            left = idx
-            while idx + 1 < m0 - 1 and is_best1[idx + 1]:
-                idx += 1
-            classify_tier1_run(left, idx - left + 1)
-        idx += 1
-
-    while True:
-        dirty_run1: set[int] = set()
-        if active1_heads:
-            heads1 = list(active1_heads)
-            active1_heads.clear()
-            pending = collect_merges(heads1, is_best1, dirty_run1)
-        elif stalled1_heads:
-            # Inner iteration 1 emitted no merges (all local_best runs are unmergeable triples, so
-            # every one is blocked). Any local_best edge of iteration 2 must touch a blocked triple,
-            # and any iteration-2 unmergeable triple is sealed on both sides so iteration 3 is empty.
-            if dirty2:
-                dirty_run2: set[int] = set()
-                for u in dirty2:
-                    if not alive[u]:
-                        continue
-                    if in_stalled2[u]:
-                        h2, v2 = clear_stalled2(u)
-                        dirty_run2.add(h2)
-                        dirty_run2.add(v2)
-                    old_b2 = is_best2[u]
-                    new_b2 = compute_best2(u)
-                    is_best2[u] = new_b2
-                    dirty_run2.add(u)
-                    if old_b2 and not new_b2:
-                        pu = prev[u]
-                        if pu != -1:
-                            dirty_run2.add(pu)
-                        nu = nxt[u]
-                        if nu != -1:
-                            dirty_run2.add(nu)
-                dirty2.clear()
-                stamp += 1
-                active2_heads: list[int] = []
-                for u in dirty_run2:
-                    if not alive[u] or not is_best2[u] or visit[u] == stamp:
-                        continue
-                    left = u
-                    while prev[left] != -1 and is_best2[prev[left]]:
-                        left = prev[left]
-                    cur = left
-                    run_edges = 0
-                    while cur != -1 and is_best2[cur]:
-                        visit[cur] = stamp
-                        if in_stalled2[cur]:
-                            clear_stalled2(cur)
-                        run_edges += 1
-                        cur = nxt[cur]
-                    if run_edges == 2 and span_dm(left, nxt[nxt[left]]) > max_dm:
-                        mid = nxt[left]
-                        stalled2_heads.add(left)
-                        in_stalled2[left] = True
-                        in_stalled2[mid] = True
-                    else:
-                        active2_heads.append(left)
-            else:
-                active2_heads = []
-            if not active2_heads:
-                break
-            pending = collect_merges(active2_heads, is_best2, dirty2)
+        idx_lo = np.fromiter((items[i][0] for i in range(r_lo, r_hi)), dtype=np.int64, count=n)
+        idx_hi = np.fromiter((items[i][1] - 1 for i in range(r_lo, r_hi)), dtype=np.int64, count=n)
+        if not has_map:
+            p0 = lo_pos[u_first]
+            p1 = hi_pos[u_last]
+            d_left = 0.5 * ((lo_pos[idx_lo] - p0) + (hi_pos[idx_hi] - p0)).astype(np.float64) * fallback_rate
+            d_right = 0.5 * ((p1 - hi_pos[idx_hi]) + (p1 - lo_pos[idx_lo])).astype(np.float64) * fallback_rate
         else:
-            break
+            m0_val = lo_m[u_first]  # type: ignore[index]
+            m1_val = hi_m[u_last]  # type: ignore[index]
+            d_left = 0.5 * ((lo_m[idx_lo] - m0_val) + (hi_m[idx_hi] - m0_val))  # type: ignore[index]
+            d_right = 0.5 * ((m1_val - hi_m[idx_hi]) + (m1_val - lo_m[idx_lo]))  # type: ignore[index]
 
-        # Clear stalled triples touching any merged node while pre-merge links are still intact.
-        for a, span_cnt in pending:
-            b = nxt[a]
-            nodes = (a, b) if span_cnt == 2 else (a, b, nxt[b])
-            for w in nodes:
-                if in_stalled1[w]:
-                    h1, v1 = clear_stalled1(w)
-                    dirty_run1.add(h1)
-                    dirty_run1.add(v1)
-                if in_stalled2[w]:
-                    h2, v2 = clear_stalled2(w)
-                    dirty2.add(h2)
-                    dirty2.add(v2)
-
-        for a, span_cnt in pending:
-            b = nxt[a]
-            if span_cnt == 2:
-                last = b
-                dead = (b,)
-            else:
-                last = nxt[b]
-                dead = (b, last)
-            after = nxt[last]
-            hi_site[a] = hi_site[last]
-            hi_pos[a] = hi_pos[last]
-            if has_map:
-                hi_m[a] = hi_m[last]  # type: ignore[index]
-            nxt[a] = after
-            if after != -1:
-                prev[after] = a
-            for d in dead:
-                alive[d] = False
-                elig[d] = False
-                is_best1[d] = False
-                is_best2[d] = False
-                prev[d] = -1
-                nxt[d] = -1
-
-        dirty_elig: set[int] = set()
-        for a, _ in pending:
-            dirty_elig.add(a)
-            pa = prev[a]
-            if pa != -1:
-                dirty_elig.add(pa)
-
-        dirty_best1: set[int] = set()
-        for u in dirty_elig:
-            recompute_elig(u)
-            dirty_best1.add(u)
-            dirty2.add(u)
-            pu = prev[u]
-            if pu != -1:
-                dirty_best1.add(pu)
-                dirty2.add(pu)
-            nu = nxt[u]
-            if nu != -1:
-                dirty_best1.add(nu)
-                dirty2.add(nu)
-
-        for u in dirty_best1:
-            if in_stalled1[u]:
-                h1, v1 = clear_stalled1(u)
-                dirty_run1.add(h1)
-                dirty_run1.add(v1)
-            old_b1 = is_best1[u]
-            new_b1 = compute_best1(u)
-            is_best1[u] = new_b1
-            dirty_run1.add(u)
-            if old_b1 and not new_b1:
-                pu = prev[u]
-                if pu != -1:
-                    dirty_run1.add(pu)
-                nu = nxt[u]
-                if nu != -1:
-                    dirty_run1.add(nu)
-
-        stamp += 1
-        for u in dirty_run1:
-            if not alive[u] or not is_best1[u] or visit[u] == stamp:
+        groups = split_center_anchored(r_lo, r_hi, d_left, d_right, g_span, w, coord_scale)
+        out_groups: list[tuple[int, int]] = []
+        for g_lo, g_hi in groups:
+            first_item, last_item = items[g_lo], items[g_hi - 1]
+            if g_hi - g_lo == 1 or span_dm(first_item[0], last_item[1] - 1) <= max_dm:
+                out_groups.append((first_item[0], last_item[1]))
                 continue
-            left = u
-            while prev[left] != -1 and is_best1[prev[left]]:
-                left = prev[left]
-            cur = left
-            run_edges = 0
-            while cur != -1 and is_best1[cur]:
-                visit[cur] = stamp
-                if in_stalled1[cur]:
-                    clear_stalled1(cur)
-                run_edges += 1
-                cur = nxt[cur]
-            classify_tier1_run(left, run_edges)
+            # Item midpoints fit a single grid cell, but endpoints may
+            # project past it. After excluding both edge items the entire
+            # interior lies between those two midpoints, hence fits. Keep
+            # one edge when its inclusion is feasible and strictly tighter.
+            # No recursive re-binning, even for nested large gaps.
+            keep_left = span_dm(first_item[0], items[g_hi - 2][1] - 1)
+            keep_right = span_dm(items[g_lo + 1][0], last_item[1] - 1)
+            if keep_left <= max_dm and keep_left < keep_right - dm_tol:
+                out_groups.append((first_item[0], items[g_hi - 2][1]))
+                out_groups.append(last_item)
+            elif keep_right <= max_dm and keep_right < keep_left - dm_tol:
+                out_groups.append(first_item)
+                out_groups.append((items[g_lo + 1][0], last_item[1]))
+            else:
+                out_groups.append(first_item)
+                if g_hi - g_lo > 2:
+                    out_groups.append((items[g_lo + 1][0], items[g_hi - 2][1]))
+                out_groups.append(last_item)
+        return out_groups
 
-    out: list[tuple[int, int]] = []
-    cur = 0
-    while cur != -1:
-        out.append((lo_site[cur], hi_site[cur]))
-        cur = nxt[cur]
-    return out
+    # Step 1: Center-anchored coalescing of each maximal contiguous run of sparse bins.
+    base_items = [(i, i + 1) for i in range(m0)]
+    cur: list[tuple[int, int]] = []
+    i = 0
+    while i < m0:
+        if hi_site[i] - lo_site[i] >= min_sites:
+            cur.append((i, i + 1))
+            i += 1
+            continue
+        r_lo = i
+        while i < m0 and hi_site[i] - lo_site[i] < min_sites:
+            i += 1
+        r_hi = i
+        if r_hi - r_lo == 1:
+            cur.append((r_lo, r_hi))
+            continue
+        run_dm = span_dm(r_lo, r_hi - 1)
+        run_sites = hi_site[r_hi - 1] - lo_site[r_lo]
+        if run_dm <= max_dm and (run_sites < 2 * min_sites or run_dm <= dm_tol):
+            cur.append((r_lo, r_hi))
+        else:
+            w_run = min(max_merge_morgans, run_dm * (float(min_sites) + 1.0) / max(float(run_sites), 1.0))
+            w_run = max(w_run, max(dm_tol, 1e-6 * max_merge_morgans))
+            cur.extend(split_within_cap(base_items, r_lo, r_hi, w_run))
+
+    # Step 2: Symmetric absorption of remaining isolated sparse bins into their closest eligible neighbor.
+    m1 = len(cur)
+    if m1 <= 1:
+        return [(lo_site[u0], hi_site[u1 - 1]) for u0, u1 in cur]
+
+    def cur_sites(idx: int) -> int:
+        u0, u1 = cur[idx]
+        return hi_site[u1 - 1] - lo_site[u0]
+
+    def cur_dm(a: int, b: int) -> float:
+        return span_dm(cur[a][0], cur[b][1] - 1)
+
+    def cur_bp(a: int, b: int) -> int:
+        return int(hi_pos[cur[b][1] - 1] - lo_pos[cur[a][0]])
+
+    def edge_cmp(a1: int, b1: int, a2: int, b2: int) -> int:
+        dm1 = cur_dm(a1, b1)
+        dm2 = cur_dm(a2, b2)
+        if dm1 < dm2 - dm_tol:
+            return -1
+        if dm2 < dm1 - dm_tol:
+            return 1
+        k1 = (hi_site[cur[b1][1] - 1] - lo_site[cur[a1][0]], cur_bp(a1, b1))
+        k2 = (hi_site[cur[b2][1] - 1] - lo_site[cur[a2][0]], cur_bp(a2, b2))
+        if k1 < k2:
+            return -1
+        if k2 < k1:
+            return 1
+        return 0
+
+    merge_edge = [False] * (m1 - 1)
+    for idx in range(m1):
+        if cur_sites(idx) >= min_sites:
+            continue
+        can_l = idx > 0 and cur_dm(idx - 1, idx) <= max_dm
+        can_r = idx + 1 < m1 and cur_dm(idx, idx + 1) <= max_dm
+        if can_l and not can_r:
+            merge_edge[idx - 1] = True
+        elif can_r and not can_l:
+            merge_edge[idx] = True
+        elif can_l and can_r:
+            c = edge_cmp(idx - 1, idx, idx, idx + 1)
+            if c < 0:
+                merge_edge[idx - 1] = True
+            elif c > 0:
+                merge_edge[idx] = True
+            elif cur_dm(idx - 1, idx + 1) <= max_dm:
+                merge_edge[idx - 1] = True
+                merge_edge[idx] = True
+
+    final_items: list[tuple[int, int]] = []
+    idx = 0
+    while idx < m1:
+        c_lo = idx
+        while idx < m1 - 1 and merge_edge[idx]:
+            idx += 1
+        c_hi = idx + 1
+        if c_hi - c_lo == 1:
+            final_items.append(cur[c_lo])
+        elif cur_dm(c_lo, c_hi - 1) <= max_dm:
+            final_items.append((cur[c_lo][0], cur[c_hi - 1][1]))
+        elif c_hi - c_lo == 3:
+            c = edge_cmp(c_lo, c_lo + 1, c_lo + 1, c_lo + 2)
+            if c < 0:
+                final_items.append((cur[c_lo][0], cur[c_lo + 1][1]))
+                final_items.append(cur[c_lo + 2])
+            elif c > 0:
+                final_items.append(cur[c_lo])
+                final_items.append((cur[c_lo + 1][0], cur[c_lo + 2][1]))
+            else:
+                final_items.extend(cur[c_lo:c_hi])
+        else:
+            final_items.extend(split_within_cap(cur, c_lo, c_hi, max_merge_morgans))
+        idx = c_hi
+
+    return [(lo_site[u0], hi_site[u1 - 1]) for u0, u1 in final_items]
 
 
 def morgan_bin_count_bound(span_morgans: float, site_count: int, max_bin_morgans: float) -> int:
-    """Strict O(1) upper bound on the number of non-empty equal-Morgan bins of one component.
+    """Strict O(1) upper bound on the number of non-empty center-anchored Morgan bins of one component (D06-08).
 
     Matches :func:`morgan_join_bins` for cost and memory sizing without scanning every site:
-    zero-span coldspots and single-site components yield 1 bin, empty components yield 0, and
-    recombining components never exceed ``min(site_count, n_int + (n_int even))`` (the optional +1
-    covers an exact-midpoint singleton slot under even ``n_int``).
+    zero-span coldspots, single-site components, and components with ``span <= max_bin_morgans``
+    yield 1 bin; empty components yield 0; larger recombining components occupy at most
+    ``2 * floor(0.5 * span / width + 0.5) + 1`` buckets on the center-anchored grid.
     """
     sites = int(site_count)
     if sites <= 0:
@@ -450,13 +292,15 @@ def morgan_bin_count_bound(span_morgans: float, site_count: int, max_bin_morgans
     width = float(max_bin_morgans)
     if sites == 1 or span <= 0.0 or width <= 0.0:
         return 1
-    n_int = max(1, _ceil_snap(span / width))
-    return min(sites, n_int + (1 if (n_int % 2) == 0 else 0))
+    if span <= width + _CEIL_SNAP_TOLERANCE * span:
+        return 1
+    k_max = max(0, int(math.floor(0.5 * (span / width) + 0.5)))
+    return min(sites, 2 * k_max + 1)
 
 
 @dataclass(frozen=True)
 class JoinBinning:
-    """Chromosome-mirror-symmetric equal-Morgan binning of one joined batch.
+    """Chromosome-mirror-symmetric centre-anchored Morgan binning of one joined batch.
 
     site_bins: per-block int64[L_j] compressed bin index in ``0 .. bin_counts[j] - 1``.
     bin_counts: number of non-empty bins per input component.
@@ -486,14 +330,12 @@ def morgan_join_bins(
     min_bin_sites: int = JoinParameters.min_bin_sites,
     max_merge_morgans: float = JoinParameters.bin_merge_max_morgans,
 ) -> JoinBinning:
-    """Build mirror-symmetric equal-Morgan bins per input component (empty bins omitted).
+    """Build mirror-symmetric center-anchored Morgan bins per input component (empty bins omitted; D06-08).
 
-    Inside each component j with genetic span ``S_j > 0``, sites are partitioned into
-    ``n_int = max(1, _ceil_snap(S_j / max_bin_morgans))`` equal-Morgan intervals measured
-    symmetrically from both component ends; sites at the exact midpoint occupy the centre slot so
-    mirror symmetry holds for both odd and even ``n_int``. Empty intervals are dropped, sparse
-    bins holding fewer than ``min_bin_sites`` sites are coalesced symmetrically while their
-    merged genetic span stays at most ``max_merge_morgans`` (an exact no-op on dense WGS), and
+    Inside each component j with genetic span ``S_j > 0``, sites are partitioned onto a center-anchored
+    fixed-width grid (:func:`split_center_anchored`) of spacing ``max_bin_morgans``. Empty cells
+    are dropped. Sparse cells with fewer than ``min_bin_sites`` sites can occur at the edges of
+    dense components too. Merging them requires a joint span at most ``max_merge_morgans``, and
     each kept bin receives the endpoint-midpoint Morgan centre ``0.5 * (M[start] + M[stop - 1])``.
     Components with ``S_j == 0`` (coldspots) or one site collapse to a single bin.
     """
@@ -531,43 +373,18 @@ def morgan_join_bins(
             bin_counts.append(1)
             center_parts.append(np.array([0.5 * (m[0] + m[-1])], dtype=np.float64))
             continue
-        n_int = max(1, _ceil_snap(span / max_width))
         if not has_map:
             m_left = (pos - pos[0]).astype(np.float64) * fallback_rate
             m_right = (pos[-1] - pos).astype(np.float64) * fallback_rate
+            coord_scale = 0.0
         else:
             m_left = m - m[0]
             m_right = m[-1] - m
-        diff = m_left - m_right
-        mid_eps = _MIDPOINT_TOLERANCE * span
-        left = diff < -mid_eps
-        right = diff > mid_eps
-        mid = ~(left | right)
-        raw = np.empty(length, dtype=np.int64)
-        even = (n_int % 2) == 0
-        half_max = (n_int // 2 - 1) if even else (n_int // 2)
-        right_top = n_int if even else (n_int - 1)
-        if np.any(left):
-            raw[left] = np.minimum(
-                half_max,
-                np.floor((m_left[left] / span) * n_int + _FLOOR_SNAP_TOLERANCE).astype(np.int64),
-            )
-        if np.any(mid):
-            raw[mid] = n_int // 2
-        if np.any(right):
-            raw[right] = right_top - np.minimum(
-                half_max,
-                np.floor((m_right[right] / span) * n_int + _FLOOR_SNAP_TOLERANCE).astype(np.int64),
-            )
-        # raw is non-decreasing in genomic order; compress empty intervals away in O(L).
-        change = np.flatnonzero(raw[1:] != raw[:-1]) + 1
-        first_idx = np.concatenate((np.zeros(1, dtype=np.int64), change))
-        counts = np.diff(first_idx, append=length)
-        n_bins = int(len(counts))
-        if n_bins > 1 and min_sites > 1 and max_merge > 0.0 and np.any(counts < min_sites):
-            spans = [(int(f), int(f + c)) for f, c in zip(first_idx, counts, strict=True)]
-            coord_scale = max(map_scale, span) if has_map else 0.0
-            merged = _symmetric_coalesce_bins(
+            coord_scale = max(map_scale, span, abs(float(m[0])), abs(float(m[-1])))
+        spans = split_center_anchored(0, length, m_left, m_right, span, max_width, coord_scale)
+        n_bins = len(spans)
+        if n_bins > 1 and min_sites > 1 and max_merge > 0.0 and any(e - s < min_sites for s, e in spans):
+            spans = _symmetric_coalesce_bins(
                 spans,
                 pos,
                 m,
@@ -577,9 +394,9 @@ def morgan_join_bins(
                 max_merge_morgans=max_merge,
                 coord_scale=coord_scale,
             )
-            first_idx = np.asarray([s for s, _ in merged], dtype=np.int64)
-            counts = np.asarray([e - s for s, e in merged], dtype=np.int64)
-            n_bins = int(len(counts))
+            n_bins = len(spans)
+        first_idx = np.fromiter((s for s, _ in spans), dtype=np.int64, count=n_bins)
+        counts = np.fromiter((e - s for s, e in spans), dtype=np.int64, count=n_bins)
         compressed = np.ascontiguousarray(np.repeat(np.arange(n_bins, dtype=np.int64), counts))
         site_bins_list.append(compressed)
         bin_counts.append(n_bins)

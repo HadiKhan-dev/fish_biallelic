@@ -228,7 +228,14 @@ Cost and scope: O(C + D); O(N C). These terms describe the unit’s work/storage
 <a id="ec17"></a>
 ## ec17 Calibration histograms and physical folds
 
-Admit calibration cells within the declared depth range, count depth/ALT histograms per sample, and assign physical-position folds. The split is relative to the contig's physical span `[p_lo, p_hi]` of kept sites (length `span`), not to absolute positions. The span holds `m = max(1, (span + 2 * fold_window_bp) // (4 * fold_window_bp))` mirrored cycles. Each half of the span, measured from its own end towards the midpoint, is cut into `2 m` quarters of `span / (4 m)` bp, and the quarters follow the pattern held-out, training, training, held-out (`H | T | T | H`) from the end inwards. The first quarter at each end is therefore held out, and inside the contig held-out and training blocks of two quarters alternate. The quarter width equals `fold_window_bp` only when the span is a whole multiple of four windows; with two cycles it lies between 0.75 and 1.25 windows. A span below six windows (6 Mb at the 1 Mb default) has one cycle: the outer quarters `4 * (pos - p_lo) < span` (stretch 0) and `4 * (p_hi - pos) < span` (stretch 1) are held out and the central half trains. Nine sites at 0, 0.5, ..., 4 Mb train on the central five, 1 to 3 Mb. If several cycles leave the training or the held-out side empty, the split falls back to one cycle; if an interior physical gap still leaves a side empty over a positive span with at least three sites, the same quarter rule applies to site-order rank. A contig whose sites share one position, or that none of these rules can split, trains on every site and holds none out. Every split is exact under chromosome mirroring and 0/1 REF/ALT exchange. Preserve complete-cell counts and fixed fold geometry. Training and held-out evidence stay separate; computational tiles do not define statistical folds. Fit and score the nested read-model candidates in the contig's canonical REF/ALT coding, then express fitted ALT-oriented parameters (heterozygote balance logits, genotype-mixture logits and pooled balance mean) in the input coding.
+Use sites at depths 1 through `maximum_fit_depth`. Counts in each fold are numbers of admitted
+cells. Training histograms, predictive scores and the exposure used for standard errors carry the
+same depth weight. From depth 36 to 49 at the default cap, the weight descends from one to zero
+by a cubic smoothstep. This reduces effective exposure in unusually deep libraries. The phase
+stage uses admitted cell counts. From either contig end, assign alternating held-out and training
+regions in a repeating H, T, T, H cycle of fixed physical windows. Short contigs use the outer
+quarters for prediction and the inner half for fitting. If a gap leaves a fold empty, try the
+physical quarters then ranks. Touching held-out runs at the centre form one stretch.
 
 Implementation: [science/evidence/read_model/calibrate.py](../../haplotype_reconstruction/science/evidence/read_model/calibrate.py).
 

@@ -6,7 +6,7 @@ Covers:
 - Exact contracts of ``state_meta``, ``state_float``, ``state_int``, ``state_bool``, ``is_finite_real``,
   ``is_int_value``, ``require_positive``, ``require_nonneg``, ``require_bounds``, ``require_int``, and
   ``require_choice`` across Python scalars, NumPy scalars, booleans, ``np.bool_``, NaN, Inf, and huge ints.
-- Runtime structural parity across all 19 ``science/**/*parameters*.py`` modules (37 dataclasses, 361 fields,
+- Runtime structural parity across all 19 ``science/**/*parameters*.py`` modules (37 dataclasses, 359 fields,
   zero missing ``provenance`` or ``units``, exact ``state_meta`` fields, plain Python/NumPy scalar types on
   module-level ``UPPER_CASE`` globals for Numba, ``MODEL_SCHEMA_VERSION == 3``, payload roundtrips, and
   ``SitePosteriorParameters.vector``).
@@ -56,10 +56,10 @@ SCIENCE = ROOT / "haplotype_reconstruction/science"
 # (dataclasses, fields, fields_with_provenance, fields_with_units, fields_with_role_meta)
 EXPECTED_COUNTS: dict[str, tuple[int, int, int, int, int]] = {
     "science.assembly.alleles.parameters": (1, 13, 13, 13, 0),
-    "science.assembly.count_rule.parameters": (1, 3, 3, 3, 3),
+    "science.assembly.count_rule.parameters": (1, 2, 2, 2, 2),
     "science.assembly.parameters": (4, 47, 47, 47, 20),
     "science.assembly.refinement.parameters": (1, 11, 11, 2, 2),
-    "science.discovery.parameters": (6, 51, 51, 46, 0),
+    "science.discovery.parameters": (6, 49, 49, 44, 0),
     "science.evidence.parameters": (2, 5, 5, 0, 0),
     "science.evidence.quality.parameters": (2, 19, 19, 9, 9),
     "science.evidence.read_model.parameters": (1, 9, 9, 0, 0),
@@ -253,7 +253,7 @@ def test_all_19_science_parameter_modules_metadata_types_and_roundtrips():
         assert (got_f, got_prov, got_units, got_role) == (want_f, want_prov, want_units, want_role), short_name
         total_fields += got_f
 
-    assert (total_dc, total_fields) == (37, 362)
+    assert (total_dc, total_fields) == (37, 359)
     # Preserve W1-STORE-PED schema bump and exact int type.
     assert budget_parameters.MODEL_SCHEMA_VERSION == 3
     assert type(budget_parameters.MODEL_SCHEMA_VERSION) is int

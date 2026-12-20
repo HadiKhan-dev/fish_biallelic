@@ -84,8 +84,7 @@ Source: [haplotype_reconstruction/science/assembly/count_rule/parameters.py](../
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
-| `bootstrap_resamples` | `2000` | replicates | Use 2000 sample bootstrap replicates for count-decision ambiguity intervals. |
-| `bootstrap_level` | `0.95` | probability | Central bootstrap interval probability 0.95 for the count margin. |
+| `bootstrap_level` | `0.95` | probability | Central probability of the joint count-margin interval before the carrier-omission guard. |
 | `shadow_combinations` | `2048` | configurations | For a passing total test, evaluate complete nearest-row shadow families through 2048 configurations; larger families retain the conventional incumbent and are flagged. |
 ## science.assembly.count_rule.parameters
 
@@ -121,8 +120,8 @@ Source: [haplotype_reconstruction/science/assembly/parameters.py](../../haplotyp
 |---|---|---|---|
 | `paths_per_endpoint` | `16` | paths/endpoint | Initial endpoint quota 16; saturation doubles it to test pool adequacy. |
 | `full_scores_per_kind` | `16` | proposals/kind/sweep | Exactly score the top 16 proposals per kind in a tier-one sweep. |
-| `max_bin_morgans` | `0.0005` | Morgans/bin | Target at most 0.05 cM (0.0005 M) per equal-Morgan emission bin inside each input component, omitting empty bins and dropping the legacy 2000-bin coarsening cap (Wave 0B H8: 100.00% identical to 0.025 cM across all 16 simulated contig-levels while 2-3x faster and 2.58 GB peak HWM at K = 30, S = 200, 1.5 M). |
-| `min_bin_sites` | `5` | sites/bin | Minimum sites per equal-Morgan join bin when coalescing sparse bins symmetrically within an input component (guarded by bin_merge_max_morgans); prevents 1-SNP bin explosion on sparse 10-12 sites/cM arrays while remaining an exact no-op on dense WGS. |
+| `max_bin_morgans` | `0.0005` | Morgans/bin | The 0.05 cM (0.0005 M) grid is centred on the input component. Omit empty bins before sparse merging. |
+| `min_bin_sites` | `5` | sites/bin | Target minimum sites per join bin. Merge short bins symmetrically within a component subject to bin_merge_max_morgans. Short end bins can occur even in dense data. |
 | `bin_merge_max_morgans` | `0.005` | Morgans | Genetic-span ceiling 0.50 cM (0.005 M) guarding mirror-symmetric coalescing of sparse join bins with fewer than min_bin_sites sites within an input component. |
 | `length_reference_morgans` | `0.015` | Morgans | Reference span 1.5 cM (0.015 M) of the continuous Morgan batch-length factor max(1, sqrt(min(L_M / 0.015, total_sites / length_reference_sites))), replacing the discontinuous site-counted 5000-site cliff (Wave 0B H9: zero regressions across 22 contig-levels and -34.6% L3 errors on 2x depth). |
 | `length_reference_sites` | `2000` | sites | Sparse-array site reference (2000 sites) matching the legacy 4.39 physical scale so sparse 10-12 sites/cM arrays with < 2000 sites do not suffer 9-10x Morgan penalty explosion while dense WGS and 20 Mb zero-recombination coldspots remain governed purely by length_reference_morgans = 0.015. |
@@ -270,7 +269,7 @@ Source: [haplotype_reconstruction/science/assembly/refinement/parameters.py](../
 | `LONG_WINDOW_MAX` | `64` | See model | Scientific tolerances, search domains and fixed refinement controls. |
 | `LONG_CORRECTION_MIN` | `4` | See model | Scientific tolerances, search domains and fixed refinement controls. |
 | `LONG_CORRECTION_MAX` | `16` | See model | Scientific tolerances, search domains and fixed refinement controls. |
-| `DEFAULT_SURROGATE_ONE_BIN_MORGANS` | `0.0025` | See model | Surrogate block sub-binning defaults (H10): blocks spanning at most 0.25 cM (matching discovery H2 L_target) stay a single surrogate bin (preserving the one-bin fast path on dense WGS and coldspots); wider blocks split symmetrically into up to 4 equal-Morgan sub-bins. |
+| `DEFAULT_SURROGATE_ONE_BIN_MORGANS` | `0.0025` | See model | Surrogate block sub-binning defaults (H10): blocks spanning at most 0.25 cM (matching discovery H2 L_target) stay a single surrogate bin (preserving the one-bin fast path on dense WGS and coldspots); wider blocks use a centred grid with up to three occupied cells at the default cap. |
 | `DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK` | `4` | See model | Scientific tolerances, search domains and fixed refinement controls. |
 | `DEFAULT_GENOTYPE_ERROR` | `0.01` | See model | Fixed robust-emission mixture weight (probability), recorded for model validation. |
 | `DEFAULT_RESET_RATE` | `COPYING_RATE` | See model | Ancestry-reset opportunities per Morgan per homologue: the run's copying rate (science.shared.copying). |
@@ -283,8 +282,8 @@ Source: [haplotype_reconstruction/science/assembly/refinement/parameters.py](../
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
-| `surrogate_one_bin_morgans` | `DEFAULT_SURROGATE_ONE_BIN_MORGANS` | See model | Maximum prepared-block genetic span (Morgans) kept as a single surrogate bin (0.25 cM, matching discovery H2 L_target); wider blocks split symmetrically into equal-Morgan sub-bins. |
-| `surrogate_max_bins_per_block` | `DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK` | See model | Maximum surrogate sub-bins per prepared block (bins); bounds per-block surrogate work. |
+| `surrogate_one_bin_morgans` | `DEFAULT_SURROGATE_ONE_BIN_MORGANS` | See model | Maximum prepared-block genetic span (Morgans) kept as a single surrogate bin (0.25 cM, matching discovery H2 L_target). Wider blocks use a grid centred on the genetic midpoint. |
+| `surrogate_max_bins_per_block` | `DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK` | See model | Upper bound on surrogate bins per block. The centred grid uses the largest odd cap within this limit. |
 | `sweep_limit` | `100` | See model | Maximum sweeps per fixed-K search (sweeps); reaching it records nonconvergence. |
 | `window_work_coefficient` | `DEFAULT_WINDOW_WORK_COEFFICIENT` | See model | Dimensionless work coefficient; next power of two above twice the 98-component normalized-charge maximum. |
 | `alternative_branches` | `16` | See model | Count-continuation leaf budget (histories); overflow retains the unresolved class. Independent histories run concurrently, results in input order; a stopped work account reruns them in sequence. |
@@ -340,13 +339,11 @@ Source: [haplotype_reconstruction/science/discovery/parameters.py](../../haploty
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
 | `target_morgans` | `0.0025` | Morgans | Target genetic span per discovery block (0.25 cM = 10 * l_max; Morgans); keeps diploid within-block switching <= 1% under COPYING_RATE = 2.0/M. |
-| `min_information_nats` | `25.0` | nats per active sample | Minimum cumulative per-active-sample empirical genotype mutual information (nats); calibrated for zero unrelated collision up to K = 30 across depths. |
-| `min_sites` | `4` | discovery sites | Hard structural lower bound on discovery sites per block (sites); prevents degenerate tiny blocks. |
-| `max_sites` | `800` | discovery sites | Hard execution upper cap on discovery sites per block (sites); bounds per-block memory and splits 0 cM/Mb coldspots with zero statistical penalty. |
-| `hard_desert_morgans` | `0.05` | Morgans | Hard inter-marker genetic desert pre-split threshold (5.0 cM; Morgans); prevents short orphan runs from pulling multi-cM deserts inside a block. |
-| `soft_desert_morgans` | `0.02` | Morgans | Soft inter-marker genetic desert break threshold (2.0 cM; Morgans); active once the current block reaches soft_desert_info_fraction * min_information_nats. |
-| `soft_desert_info_fraction` | `0.5` | fraction | Fraction of min_information_nats required before breaking at a soft desert (dimensionless); avoids tiny crumbs on sparse Poisson marker spacing. |
-| `tail_merge_span_factor` | `1.5` | multiplier | Tail-balancing merge span/information multiplier (dimensionless); merges a small final block into its predecessor when within this multiple of target/floor. |
+| `min_information_nats` | `25.0` | nats per active sample | Target genotype mutual information per active sample. An information deficit increases the block cost. |
+| `min_sites` | `4` | discovery sites | Prioritise blocks with at least this many sites, subject to span caps and chromosome symmetry. |
+| `max_sites` | `800` | discovery sites | Maximum discovery sites per block. Bounds both the predecessor search and per-block memory. |
+| `hard_desert_morgans` | `0.05` | Morgans | Reference gap for the stronger quadratic cost. It grows from zero above half this span. |
+| `soft_desert_morgans` | `0.02` | Morgans | Reference gap for the first quadratic cost. It grows from zero above half this span. |
 | `max_total_site_factor` | `4` | multiplier | Cap the index difference between outermost discovery sites to this multiple of max_sites. Midpoint padding and terminal flanks can extend the output beyond this limit. |
 ## science.discovery.parameters — FixedKModelParameters
 
@@ -366,7 +363,7 @@ Source: [haplotype_reconstruction/science/discovery/parameters.py](../../haploty
 | `landmark_budget` | `256` | anchors A | Maximum residual geometry anchors (records); strictly positive bound on proposal geometry. |
 | `residual_call_probability` | `0.8` | probability | Minimum residual allele posterior for a hard call (probability); leaves weaker strand evidence unknown. |
 | `min_residual_joint_known_fraction` | `0.1` | fraction of block sites | Minimum jointly called block fraction for residual distance (fraction of sites); assigns distance one below that evidence level. |
-| `max_cluster_hamming` | `0.1` | fraction of jointly called sites | Maximum pairwise residual disagreement (fraction of jointly called sites) before lifting. For a pool above landmark_budget this bounds the anchor diameter. Lifted records can be farther apart. |
+| `max_cluster_hamming` | `0.1` | fraction of jointly called sites | Maximum pairwise residual disagreement (fraction of jointly called sites) before lifting. For a pool above landmark_budget, verify every lifted pair as well. |
 | `candidate_call_probability` | `0.9` | probability | Minimum consensus allele probability counted as known (probability); defines consensus call coverage. |
 | `min_candidate_known_fraction` | `0.8` | fraction of block sites | Minimum called block fraction of an emitted consensus (fraction of sites); excludes incomplete birth rows. |
 | `min_dedup_joint_known_fraction` | `0.6` | fraction of block sites | Minimum shared called block fraction for duplicate comparison (fraction of sites); requires enough overlap to deduplicate rows. |
@@ -437,13 +434,12 @@ Source: [haplotype_reconstruction/science/discovery/parameters.py](../../haploty
 | `H_SUM_ERROR_CUTOFF` | `0.0625` | See model | Maximum count times float64 epsilon for the error enclosure. |
 | `SET_COUNT_ROUNDING_FLOOR` | `-1e-12` | See model | Allowed roundoff below zero description length (nats). |
 | `GAUGE_CUT_GW_PLANES` | `16` | See model | Extra gauge-cut starts from a finite rank-factorised max-cut SDP solve. Hyperplanes (starts); improves cut coverage while bounding proposal work. |
-| `GAUGE_CUT_GW_SEED` | `4134` | See model | Dimensionless RNG seed combined with CRC-32 of content-ordered int64 weights. |
+| `GAUGE_CUT_GW_SEED` | `4134` | See model | Fixed seed, independent of graph weights. |
 | `GAUGE_CUT_SDP_SWEEPS` | `2000` | See model | Maximum mixing sweeps; bounds work even on slowly converging symmetric graphs. |
 | `GAUGE_CUT_SDP_TOLERANCE` | `1e-20` | See model | Summed squared unit-vector movement per sweep; each vector moves < 1e-10. |
-| `GAUGE_CUT_SDP_MAX_RANK` | `8` | See model | The tolerance is a step-size stopping rule, not an SDP objective-error bound; only valid cuts enter scoring. Rank ceiling for Burer-Monteiro SDP (unchanged for K <= 24; keeps O(K^3) total). |
+| `GAUGE_CUT_SDP_MAX_RANK` | `8` | See model | The tolerance is a step-size stopping rule, not an SDP objective-error bound; only valid cuts enter scoring. Rank ceiling for Burer-Monteiro SDP (bounded rank across all K). |
 | `GAUGE_CUT_SDP_LARGE_K_THRESHOLD` | `16` | See model | Founder count above which GAUGE_CUT_SDP_LARGE_K_SWEEPS applies. |
 | `GAUGE_CUT_SDP_LARGE_K_SWEEPS` | `256` | See model | Mixing-sweep ceiling above GAUGE_CUT_SDP_LARGE_K_THRESHOLD. |
-| `GAUGE_CUT_SINGLETON_STARTS` | `16` | See model | Highest-degree singleton starts per cut search (unchanged for K <= 17). |
 | `GAUGE_CUT_LOCAL_SWEEPS` | `64` | See model | Sweep cap per _local_search_cut start (keeps O(K^3) independent of edge weight W). |
 | `DATA_BIRTH_ATTEMPTS_LOG_SCALE` | `6` | See model | Bounded-K complexity ceilings (keep discovery <= O(K^3 log K) time and RAM; preserve small-K behaviour). Multiplier on ceil(log2(K+1)) for data_birth_attempts (unchanged for K <= 11). |
 | `DATA_BIRTH_CHILDREN_LOG_SCALE` | `3` | See model | Multiplier on ceil(log2(K+1)) for data_birth_children (unchanged for K <= 11). |
@@ -1093,13 +1089,13 @@ Source: [haplotype_reconstruction/science/relatedness/parameters.py](../../haplo
 |---|---|---|---|
 | `minor_allele_frequency` | `0.05` | See model | Minimum minor allele frequency (fraction); selects informative sites for family fitting. |
 | `minimum_observed` | `0.5` | See model | Minimum observed-sample fraction (fraction); excludes poorly observed sites from family fitting. |
-| `coldspot_plateau_cap` | `16` | See model | Maximum sites kept symmetrically from any contiguous zero-Morgan plateau (ΔM = 0) on a contig with a supplied genetic map, and minimum per-contig site floor before the contig cap (sites; Wave 0B H6 check: bounds a 20 Mb / 100k-SNP coldspot to <= 16 sites and preserves 103 true parents where unbudgeted thinning loses 28). |
+| `coldspot_plateau_cap` | `16` | See model | Quota per genetic cell. Limits dense coldspots. A nonpositive value excludes coincident mapped sites before applying the ordinary density budget. |
 | `sites_per_morgan` | `2000.0` | See model | Target family-site density per Morgan of a contig's working genetic span (sites/Morgan; 20 sites/cM). Matches the map-free 10 kb spacing floor seamlessly at 5 cM/Mb (100 sites/Mb); selected in the Wave 0B H6 sweep across standing and sparse crosses without dense-WGS runtime inflation. |
 | `max_contig_sites` | `10000` | See model | Maximum family sites retained per contig (sites; Wave 0B H6 check: caps dense whole-genome terms memory 7.8x on 1M-site contigs while leaving standard crosses within budget). |
 | `map_free_bp_step` | `10000.0` | See model | Physical-spacing denominator for the fallback-span floor (bp per site; ceil(fallback_bp / map_free_bp_step) over the physical span measured by the fallback rate, i.e., the whole contig without a map file and any tail beyond a partial map's knots). Proven mandatory in Wave 0B H6 under a 10x-low 0.5 cM/Mb fallback map on 5 cM/Mb truth so the rate estimator retains >= 1,000 determined sites (4,907 with the floor vs 756 without). |
 | `max_sweeps` | `30` | See model | Maximum sweeps of each family search (sweeps); bounds search iterations. |
-| `support_unit_morgans` | `1.0` | See model | Nominal length of the support units (Morgans of the configured working map, DESIGN_417 D5). The family sites' axis pooled over contigs in configured order holds one unit below this length, else its whole units plus one for a remainder of at least support_tail_morgans; it is cut into that many equal-length buckets assigned from both ends, and empty buckets are omitted. Each occupied unit is weighted in the member and parent support shares by its Morgans between midpoint cuts to the neighbouring occupied units. |
-| `support_tail_morgans` | `0.5` | See model | Remainder (Morgans) of the pooled support axis, after its whole nominal units, from which the unit count is one higher; a shorter remainder adds no unit and lengthens every bucket (DESIGN_417 D5, the pedigree material rule). |
+| `support_unit_morgans` | `1.0` | See model | Pitch of the centred support grid on the pooled working map. Midpoint-cut lengths weight each occupied unit in the member and parent support shares. |
+| `support_tail_morgans` | `0.5` | See model | Minimum outer unit length in Morgans. Merge short ends locally, preserving a central split if two nominal units can be supported without dividing a plateau. |
 | `rate_estimate` | `'veto'` | See model | [genetic_map] rate_estimate. With adopt, shrink the estimated fallback rate toward the supplied rate on the log scale using interval precision, effective families, site support and grid distance. With veto or ignore the estimate is diagnostic. |
 | `source_populations` | `1` | See model | rl21: source populations the cohort descends from (count; the [input] source_populations setting). 1: one cohort allele frequency, a latent parent is a Hardy-Weinberg draw (no ancestry model runs). 2: a cross between two diverged populations or species; a latent parent's law is the marginal over ancestry classes at source-specific frequencies. Validated in the 4.19 study at depth 5 with pure or first-generation-hybrid parents (held-out interspecies F2 simulations: 1,274 misplaced sample pairs with one source, 45 with two, 29 in the one-population control); not shown to help at depth 1 (1,114 against 1,277) or for unsequenced later-generation parents; misdeclared for one population it splits sibships. An automatic choice was tested and rejected in the 4.19 study: a cross from few founders is itself an admixture of founder haplotypes, and no admixture statistic separated the two cases with a margin. |
 | `source_shares` | `(0.0, 0.5, 1.0)` | See model | rl21: the homologue types, each a share of source B constant over the genome (probability): a pure-A homologue, one transmitted by a first-generation hybrid (each site from A or B with probability 1/2 by Mendel) and a pure-B homologue. The classes are their unordered pairs: pure, first-generation hybrid, backcross, and F2 or later. A finer grid represents later backcrosses at (T (T + 1) / 2)^2 class pairs per family term for T types. |
@@ -1162,6 +1158,7 @@ Source: [haplotype_reconstruction/science/relatedness/parameters.py](../../haplo
 | `TERM_FLOOR` | `1e-300` | See model | Smallest class-pair site term before its logarithm (probability; rl21). |
 | `ANCESTRY_CHILD_CACHE_BYTES` | `128 * 1024 ** 2` | See model | Dense two-source ancestry_child materialization ceiling (bytes; rl21). |
 | `ANCESTRY_CHUNK_BYTES` | `128 * 1024 ** 2` | See model | Site/sample-chunk scratch budget for lazy two-source terms (bytes; rl21). |
+| `SPACING_ANCHOR_INTERVAL` | `16` | See model | Distance between physical anchors in read-sharing ranges. Only one site per anchor can displace an otherwise optimal greedy pick. Keeping them sixteen ranges apart limits the loss while bounding local reselection. |
 ## science.selection.parameters — PathModelParameters
 
 Source: [haplotype_reconstruction/science/selection/parameters.py](../../haplotype_reconstruction/science/selection/parameters.py).

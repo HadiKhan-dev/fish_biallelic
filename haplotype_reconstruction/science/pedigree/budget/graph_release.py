@@ -9,9 +9,10 @@ from ....core.kernels import bounded_team, kernel
 from ...shared.parameters import RELEASE_ERROR as RELEASE_ERROR
 from ..kernels.budget import OVERLOADS
 from .cluster import _describe_core, signatures
-from .directional import _absence_core, error_rates, predict_one
-from .nonpair_scoring import _nonpair_core, combine, evidence, evidence0, odds, predictors, rank0
+from .directional import _absence_core, error_rates
+from .nonpair_scoring import _evidence_scaled, _nonpair_core, combine, evidence0, odds, predictors, rank0
 from .pair_scoring import _spread_soft, pair_evidence
+from .preprocessing import _gbdt_eval_scaled, _gbdt_inv_scales
 from .parameters import (
     CO_CALLABLE,
     CO_RESIDUAL,
@@ -829,6 +830,7 @@ def _linkscore_core(
     visibility = math.exp(-private / 0.001) * (-math.expm1(-((mean_mass / 0.25) ** 2)))
     diffuse = math.exp(-((concentration / DIFFUSE_SCALE) ** 2))
     out = np.zeros(len(x))
+    inv_tau = _gbdt_inv_scales(trees)
     for c in range(len(x)):
         if not available[c]:
             continue
@@ -836,7 +838,7 @@ def _linkscore_core(
         a = int(x[c, X_SINGLE_DONOR])
         # Empirical direct identity odds after discounting limited exposure,
         # flat donor candidates and incompatible observations.
-        val = predict_one(q, base, trees)
+        val = _gbdt_eval_scaled(q, base, trees, inv_tau)
         obs = 2.0 * math.log(0.02 - math.expm1(-(q[0] * b) / 230.0))
         opp = 2.0 * math.log(0.02 - math.expm1(-q[37] / 4.0))
         # A plausible exact singleton helps orient the dyad even
@@ -959,6 +961,7 @@ def _assemble_core(
     direct = np.zeros(n)
     sib = np.zeros(n)
     dir_floor = math.ldexp(1.0, -103)
+    inv_tau_sib = _gbdt_inv_scales(t3)
     for c in range(n):
         if edges[c, 0] >= 0:
             continue
@@ -967,7 +970,7 @@ def _assemble_core(
             if d_val > 0.0:
                 direct[c] = d_val
         if v[c, 91] > 0.0 and v[c, 67] > 0.0:
-            strength = predict_one(v[c, :91], b3, t3)
+            strength = _gbdt_eval_scaled(v[c, :91], b3, t3, inv_tau_sib)
             evidence_v = -math.expm1(-v[c, 67] / 0.008)
             sib[c] = np.exp2(strength - 5.0) * evidence_v * v[c, 91]
     qd = estimate(direct, curves[4])
@@ -1004,9 +1007,10 @@ def _single_scores(a, base, trees, raw, ends, x, h, b, edges, p_edge=None):
     p_mat = np.empty((0, 0), np.float64) if p_edge is None else p_edge
     out = np.zeros(n)
     cached_spread = np.full(n, -1.0, np.float64)
+    inv_tau = _gbdt_inv_scales(trees)
     for c in prange(n):
         ci = np.int64(c)
-        rep, value = evidence(a[ci], h, base, trees)
+        rep, value = _evidence_scaled(a[ci], h, base, trees, inv_tau)
         if rep > 0.0:
             rival = _spread_soft(raw, ends, ci, int(x[ci, X_SINGLE_DONOR]), edges, p_mat)
             cached_spread[ci] = rival
@@ -1258,6 +1262,7 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
             if pre_edges[i, 0] >= 0 and edges[i, 0] < 0:
                 wave_withdrawn[i] = True
         tmp_s = np.zeros(1, np.float64)
+        inv_tau = _gbdt_inv_scales(trees)
         for _wave in range(n):
             aff_single = np.zeros(n, np.bool_)
             any_aff_single = False
@@ -1278,7 +1283,7 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
             for j in range(n):
                 if not aff_single[j]:
                     continue
-                rep, value = evidence(a[j], h, base, trees)
+                rep, value = _evidence_scaled(a[j], h, base, trees, inv_tau)
                 if rep > 0.0:
                     rival = _spread_soft(raw, ends, j, int(x[j, X_SINGLE_DONOR]), edges, p_edge_upd)
                     s_new = combine(rep, value, rival, b, h, a[j])

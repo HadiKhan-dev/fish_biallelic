@@ -84,7 +84,10 @@ def _make_rate_terms(
 
 
 def _ref_exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0):
-    """Verbatim pre-4.47 single-batch reference for _exogenous_counts (when n <= READ_BATCH_READS)."""
+    """Independent inverse distributions and explicit incidence expansion with common keyed uniforms."""
+    from scipy.stats import norm, poisson
+
+    seed = int(rng.integers(0, 2**63))
     sites = len(positions)
     out = np.zeros((sites, 2), dtype=np.int64)
     inside = allele >= 0
@@ -95,7 +98,7 @@ def _ref_exogenous_counts(positions, allele, depth, share, model, rng, duplicate
     retention = (1.0 - model.site_loss_fraction / 2.0) * (1.0 - model.site_loss_fine_fraction / 2.0)
     exo_depth = depth * retention * share / (1.0 - share) / float(model.exogenous_window_fraction)
     if not model.read_length_bp and not model.long_read_mean_bp:
-        n = rng.poisson(exo_depth, size=sites) * inside
+        n = poisson.ppf(reads._window_uniform(seed, 18, positions), exo_depth).astype(np.int64) * inside
         out[:, 1] = np.where(allele == 1, n, 0)
         out[:, 0] = n - out[:, 1]
         return out
@@ -104,23 +107,28 @@ def _ref_exogenous_counts(positions, allele, depth, share, model, rng, duplicate
     else:
         r, mean, sd = int(model.read_length_bp), float(model.fragment_mean_bp), float(model.fragment_sd_bp)
         _, f_max, covered = reads._paired_covered_bases(r, mean, sd)
-    n = int(rng.poisson(exo_depth * len(windows) * (width + f_max) / covered))
+    rate = exo_depth * (width + f_max) / covered
+    counts = poisson.ppf(reads._window_uniform(seed, 19, windows), rate).astype(np.int64)
+    n = int(counts.sum())
     if n == 0:
         return out
     depth_counts = np.zeros(sites, dtype=np.int64)
     dup_lam = duplicate / (1.0 - duplicate) if duplicate else 0.0
-    lo = windows[rng.integers(0, len(windows), size=n)] * width
-    start = lo - f_max + rng.integers(0, width + f_max, size=n)
+    lo = np.repeat(windows, counts) * width
+    bases = reads._splitmix64_vec(seed, 20, windows)
+    keys = np.concatenate([b + np.arange(c, dtype=np.uint64) for b, c in zip(bases, counts, strict=True)])
+    start = lo - f_max + np.floor(reads._window_uniform(seed, 21, keys) * (width + f_max)).astype(np.int64)
+    z = norm.ppf(reads._window_uniform(seed, 22, keys))
     hi = lo + width
     if model.long_read_mean_bp:
-        length = np.clip(np.rint(np.exp(rng.normal(mu, sigma, size=n))), f_min, f_max).astype(np.int64)
+        length = np.clip(np.rint(np.exp(mu + sigma * z)), f_min, f_max).astype(np.int64)
         ends = [(start, start + length)]
     else:
-        length = np.clip(np.rint(rng.normal(mean, sd, size=n)), reads.MINIMUM_FRAGMENT_BP, f_max).astype(np.int64)
+        length = np.clip(np.rint(mean + sd * z), reads.MINIMUM_FRAGMENT_BP, f_max).astype(np.int64)
         first_end = start + np.minimum(length, r)
         ends = [(start, first_end), (np.maximum(start + length - r, first_end), start + length)]
     spans = [(np.clip(a, lo, hi), np.clip(b, lo, hi)) for a, b in ends]
-    copies = rng.poisson(dup_lam, size=n) if dup_lam else None
+    copies = poisson.ppf(reads._window_uniform(seed, 23, keys), dup_lam).astype(np.int64) if dup_lam else None
     for a, b in spans:
         first, stop = np.searchsorted(positions, a), np.searchsorted(positions, b)
         size = np.maximum(stop - first, 0)
@@ -130,6 +138,7 @@ def _ref_exogenous_counts(positions, allele, depth, share, model, rng, duplicate
         hits, src = reads._expand_intervals(first[keep], size[keep])
         w = 1 + copies[keep][src] if copies is not None else None
         reads._accumulate_counts(depth_counts, hits, w)
+    depth_counts[~inside] = 0
     out[:, 1] = np.where(allele == 1, depth_counts, 0)
     out[:, 0] = depth_counts - out[:, 1]
     return out
@@ -477,11 +486,12 @@ def test_exogenous_counts_single_batch_bit_exact_and_subbatch_bounded(monkeypatc
         mp.setattr(reads, "READ_BATCH_READS", 5000)
         mp.setattr(reads, "READ_BATCH_INCIDENCES", 32)
         a = reads._exogenous_counts(dense_pos, dense_al, 40.0, 0.3, m_dense, np.random.default_rng(99), dup)
+        mp.setattr(reads, "READ_BATCH_READS", 17)
         b = reads._exogenous_counts(dense_pos, dense_al, 40.0, 0.3, m_dense, np.random.default_rng(99), dup)
     assert_array_equal(a, b)
     ref_dense = _ref_exogenous_counts(dense_pos, dense_al, 40.0, 0.3, m_dense, np.random.default_rng(99), dup)
     assert_array_equal(a, ref_dense)  # exact even with incidence sub-batching inside a single read batch
-    assert max_exp <= 32
+    assert max_exp == 0  # Interval differences never expand read-site incidences.
     assert a[:300, 1].sum() > 0 and a[:, 0].sum() == 0
 
     # Unbiased expected depth across many tiny incidence-capped batches.

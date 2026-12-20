@@ -22,9 +22,8 @@ class FamilyParameters:
     minimum_observed: float = field(default=0.5, metadata={"provenance": (
         "Minimum observed-sample fraction (fraction); excludes poorly observed sites from family fitting.")})
     coldspot_plateau_cap: int = field(default=16, metadata={"provenance": (
-        "Maximum sites kept symmetrically from any contiguous zero-Morgan plateau (ΔM = 0) on a contig with a supplied "
-        "genetic map, and minimum per-contig site floor before the contig cap (sites; Wave 0B H6 check: bounds a 20 Mb "
-        "/ 100k-SNP coldspot to <= 16 sites and preserves 103 true parents where unbudgeted thinning loses 28).")})
+        "Quota per genetic cell. Limits dense coldspots. A nonpositive value excludes coincident mapped "
+        "sites before applying the ordinary density budget.")})
     sites_per_morgan: float = field(default=2000.0, metadata={"provenance": (
         "Target family-site density per Morgan of a contig's working genetic span (sites/Morgan; 20 sites/cM). Matches "
         "the map-free 10 kb spacing floor seamlessly at 5 cM/Mb (100 sites/Mb); selected in the Wave 0B H6 sweep "
@@ -40,15 +39,11 @@ class FamilyParameters:
     max_sweeps: int = field(default=30, metadata={
         "provenance": "Maximum sweeps of each family search (sweeps); bounds search iterations."})
     support_unit_morgans: float = field(default=1.0, metadata={"provenance": (
-        "Nominal length of the support units (Morgans of the configured working map, DESIGN_417 D5). The family "
-        "sites' axis pooled over contigs in configured order holds one unit below this length, else its whole units "
-        "plus one for a remainder of at least support_tail_morgans; it is cut into that many equal-length buckets "
-        "assigned from both ends, and empty buckets are omitted. Each occupied unit is weighted in the member and "
-        "parent support shares by its Morgans between midpoint cuts to the neighbouring occupied units.")})
+        "Pitch of the centred support grid on the pooled working map. Midpoint-cut lengths weight each "
+        "occupied unit in the member and parent support shares.")})
     support_tail_morgans: float = field(default=0.5, metadata={"provenance": (
-        "Remainder (Morgans) of the pooled support axis, after its whole nominal units, from which the unit count is "
-        "one higher; a shorter remainder adds no unit and lengthens every bucket (DESIGN_417 D5, the pedigree "
-        "material rule).")})
+        "Minimum outer unit length in Morgans. Merge short ends locally, preserving a central split if "
+        "two nominal units can be supported without dividing a plateau.")})
     rate_estimate: str = field(default="veto", metadata={"provenance": (
         "[genetic_map] rate_estimate. With adopt, shrink the estimated fallback rate toward the supplied "
         "rate on the log scale using interval precision, effective families, site support and grid distance. "
@@ -231,3 +226,9 @@ ANCESTRY_CHILD_CACHE_BYTES = 128 * 1024**2  # Dense two-source ancestry_child ma
 ANCESTRY_CHUNK_BYTES = 128 * 1024**2  # Site/sample-chunk scratch budget for lazy two-source terms (bytes; rl21).
 
 __all__ = ["FamilyParameters", "RateParameters"]
+
+
+# Distance between physical anchors in read-sharing ranges. Only one site
+# per anchor can displace an otherwise optimal greedy pick. Keeping them
+# sixteen ranges apart limits the loss while bounding local reselection.
+SPACING_ANCHOR_INTERVAL = 16

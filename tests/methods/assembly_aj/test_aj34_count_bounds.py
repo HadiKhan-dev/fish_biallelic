@@ -17,7 +17,7 @@ from haplotype_reconstruction.science.assembly.count_rule.parameters import Coun
 
 pytestmark = pytest.mark.method_unit("aj34")
 
-CONFIG = CountRuleParameters(bootstrap_resamples=300)
+CONFIG = CountRuleParameters()
 # Code terms of a deletion (C = 1, t = 0.1 nats); CountCost is the criterion's own record, built directly here.
 COST = criterion.CountCost(3, 1.0, 0.1)
 

@@ -280,7 +280,7 @@ def test_p6_03_deaths_all_uncond_no_redundant_panel_scores_and_exact_order(monke
         code=criterion.founder_code(haps),
         samples=4,
         geometry=geom,
-        config=CountRuleParameters(bootstrap_resamples=20),
+        config=CountRuleParameters(),
         score=lambda p: objective.panel_scores(lay, np.asarray(p, dtype=np.int64), pen),
     )
     ps_calls = [0]
@@ -347,7 +347,7 @@ def test_p6_10_gallop_round_exponential_backoff_no_oscillation(monkeypatch):
         code=criterion.founder_code(haps),
         samples=20,
         geometry=geom,
-        config=CountRuleParameters(bootstrap_resamples=20),
+        config=CountRuleParameters(),
         score=lambda p: objective.panel_scores(lay, np.asarray(p, dtype=np.int64), pen),
     )
 
@@ -457,8 +457,9 @@ def test_p6_05_scores_and_uses_forward_bitmask_parity_and_bounded_ram(k):
         _, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         assert sc_l.shape == (2,) and uses_l.shape == (2, 30)
-        # Traceback kept array alone would be 2 * 1000 * 465 * 8 = 7.44 MiB; forward-only stays tiny.
-        assert peak < (2 << 20)
+        # Two 500-bin state copies would need 3,720,000 bytes (1,860,000 even for a single
+        # worker). Offsets plus the active frontier fit in 256 KiB on either team size.
+        assert peak < (256 << 10)
 
 
 # ---------------------------------------------------------------------------
@@ -535,7 +536,7 @@ def test_p6_07_shadow_decision_batched_bounds_and_deletion_sparse_forwards(monke
         code=criterion.founder_code(haps),
         samples=samples,
         geometry=geom,
-        config=CountRuleParameters(bootstrap_resamples=20),
+        config=CountRuleParameters(),
         score=_counting_score,
     )
     bv_calls = []
@@ -560,7 +561,7 @@ def test_p6_07_shadow_decision_batched_bounds_and_deletion_sparse_forwards(monke
         code=criterion.founder_code(haps),
         samples=samples,
         geometry=geom,
-        config=CountRuleParameters(bootstrap_resamples=20),
+        config=CountRuleParameters(),
         score=lambda p: objective.panel_scores(lay, np.asarray(p, dtype=np.int64), pen),
     )
     rem = pf.removal_scores()
