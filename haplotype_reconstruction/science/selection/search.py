@@ -35,7 +35,6 @@ from ...core.errors import InvariantError
 from ...core.progress import Progress
 from ...core.ties import (
     BOUNDARY_GUARD,
-    WIDE_CLASS_QUANTA,
     TieCounter,
     census,
     census_enabled,
@@ -69,8 +68,6 @@ from .parameters import (
     MERGE_EXACT_CODES_PER_ROUND,
     PROPOSAL_FREQUENCY_TIE,
     SNAP_MAX_ITERATIONS,
-    TIED_MOVE_MAX_CANDIDATES,
-    TRAJECTORY_SELECTION_CAP,
     PathSearchParameters,
     search_peak_founders,
 )
@@ -92,12 +89,15 @@ __all__ = [
 
 
 def winning_members(classes, objectives):
-    """Indices still tied before secondary preferences, following the value-first width guard."""
+    """Indices in the leader-anchored winning class before secondary preferences (D04-33)."""
     members = classes.members(0)
-    if classes.spans[0] > WIDE_CLASS_QUANTA * classes.quantum:
-        best = objectives[classes.winner]
-        return [int(i) for i in members if objectives[i] == best]
-    return members.tolist()
+    if len(members) <= 1:
+        return members.tolist()
+    best = float(objectives[classes.winner])
+    if math.isfinite(best):
+        band = float(classes.quantum)
+        return [int(i) for i in members if float(objectives[int(i)]) >= best - band]
+    return [int(i) for i in members if float(objectives[int(i)]) == best]
 
 
 class _LazyMerge(NamedTuple):
@@ -772,7 +772,6 @@ def double_removal_merges(
     use_rev = reverse_conventions(rep_reverse)
     quantum = float(tolerance)
     guard = BOUNDARY_GUARD * float(DECISION_MOTION)
-    wide_limit = WIDE_CLASS_QUANTA * quantum
 
     merge_rank: list | None = None
     sx: list[float] | None = None
@@ -818,70 +817,41 @@ def double_removal_merges(
         assert sx is not None and merge_rank is not None
         current = -1
         boundary_count = 0
-        wide_classes = 0
-        previous = 0.0
         start_value = 0.0
-        class0_wide = False
         class0_count = 0
         pos = 0
-        best_nw_m = -1
-        best_nw_rk = None
-        best_w_m = -1
-        best_w_rk = None
+        best_m = -1
+        best_rk = None
         for m in it:
             value = sx[m]
             if has_nan and math.isnan(value):
                 raise ValueError("tie classes of NaN are undefined")
-            if pos and value != previous:
-                gap = value - previous
+            if pos and value != start_value:
+                gap = value - start_value
                 if math.isfinite(gap) and abs(gap - quantum) <= guard:
                     boundary_count += 1
-            if pos == 0 or (value != previous and not (value - previous <= quantum)):
-                if pos:
-                    span = 0.0 if previous == start_value else previous - start_value
-                    if span > wide_limit:
-                        wide_classes += 1
-                    if current == 0:
-                        class0_wide = span > wide_limit
-                        class0_count = pos
-                        if ties is None and not has_nan:
-                            break
+            if pos == 0 or (value != start_value and not (value - start_value <= quantum)):
+                if pos and current == 0:
+                    class0_count = pos
+                    if ties is None and not has_nan:
+                        break
                 current += 1
                 start_value = value
-            previous = value
             if current == 0:
                 rk = merge_rank[m]
-                if best_nw_m < 0 or (
-                    (rk > best_nw_rk or (rk == best_nw_rk and m < best_nw_m))
+                if best_m < 0 or (
+                    (rk > best_rk or (rk == best_rk and m < best_m))
                     if use_rev
-                    else (rk < best_nw_rk or (rk == best_nw_rk and m < best_nw_m))
+                    else (rk < best_rk or (rk == best_rk and m < best_m))
                 ):
-                    best_nw_m = m
-                    best_nw_rk = rk
-                if value == start_value and (
-                    best_w_m < 0
-                    or (
-                        (rk > best_w_rk or (rk == best_w_rk and m < best_w_m))
-                        if use_rev
-                        else (rk < best_w_rk or (rk == best_w_rk and m < best_w_m))
-                    )
-                ):
-                    best_w_m = m
-                    best_w_rk = rk
+                    best_m = m
+                    best_rk = rk
             pos += 1
         if pos and current == 0:
-            span = 0.0 if previous == start_value else previous - start_value
-            if span > wide_limit:
-                wide_classes += 1
-            class0_wide = span > wide_limit
             class0_count = pos
-        elif pos and ties is not None:
-            span = 0.0 if previous == start_value else previous - start_value
-            if span > wide_limit:
-                wide_classes += 1
         if ties is not None:
-            ties.add_counts("ls.rank.merge_representative", 1, int(class0_count > 1), wide_classes, boundary_count)
-        return best_w_m if class0_wide else best_nw_m
+            ties.add_counts("ls.rank.merge_representative", 1, int(class0_count > 1), 0, boundary_count)
+        return best_m
 
     chosen = set()
     for k in range(len(panel)):
@@ -1115,9 +1085,7 @@ def search_input_key(
             "batch_trial_max_steps": BATCH_TRIAL_MAX_STEPS,
             "batch_snaps_max_steps": BATCH_SNAPS_MAX_STEPS,
             "batch_snaps_max_calls": BATCH_SNAPS_MAX_CALLS,
-            "tied_move_max_candidates": TIED_MOVE_MAX_CANDIDATES,
             "snap_max_iterations": SNAP_MAX_ITERATIONS,
-            "trajectory_selection_cap": TRAJECTORY_SELECTION_CAP,
             "bank_fit_k_factor": BANK_FIT_K_FACTOR,
             "bank_fit_k_extra": BANK_FIT_K_EXTRA,
             "round_backstop_mode": "bounded_by_start_k",
@@ -1133,13 +1101,14 @@ def search_input_key(
 
 def tied_cut(classes, limit: int, cap: int) -> tuple[int, bool]:
     """(how many proposals of tie-class order ``classes.order`` (core.ties.TieClasses) are
-    refitted, overflow). whole tie classes only, in class order, until at least
-    ``limit``; a class that would take the total past ``cap`` is left out whole (overflow: its
-    tied members are not refitted, and the caller counts and flags it). Order-invariant: no
-    member of a class is preferred to another."""
+    refitted, overflow). Whole tie classes are admitted until at least ``limit``; when a class
+    would take the total past ``cap``, retains the deterministic top ``min(total, cap)`` proposals
+    in ``classes.order`` (flagging overflow) instead of collapsing to ``take`` or ``0`` (D04-07)."""
     total = len(classes.order)
     if total <= limit:
         return total, False
+    if cap <= 0:
+        return 0, True
     order = classes.order
     take = 0
     while take < total and take < limit:
@@ -1148,7 +1117,7 @@ def tied_cut(classes, limit: int, cap: int) -> tuple[int, bool]:
         while end < total and classes.classes[int(order[end])] == cut_class:
             end += 1
         if end > cap:
-            return take, True
+            return min(total, cap), True
         take = end
     return take, False
 
@@ -1199,11 +1168,15 @@ def _merge_screen(
     solved = [False] * len(merges)
     position = {}
     solve = None
+    batch_row_cost = None
+    batch_code_sums = None
     if batch:
         first = np.asarray([merges[n][2][0] for n in batch], dtype=np.int64)
         second = np.asarray([merges[n][2][1] for n in batch], dtype=np.int64)
         rows = np.asarray([merges[n][2][2] for n in batch], dtype=np.int64)
-        _cost, certified, _free, code, lower, solve = screen.merge_batch(rows, first, second)
+        batch_row_cost, certified, _free, code, lower, solve = screen.merge_batch(rows, first, second)
+        batch_new_codes = row_code(rows, context.site_frequency)
+        batch_code_sums = screen.row_code_sum - screen.row_codes[first] - screen.row_codes[second] + batch_new_codes
         position = {n: t for t, n in enumerate(batch)}
         for t, n in enumerate(batch):
             k_out = _merge_k_out(merges[n][0])
@@ -1271,6 +1244,21 @@ def _merge_screen(
                 work["merge_cap_unsolved"] = work.get("merge_cap_unsolved", 0) + sum(
                     1 for n in range(len(merges)) if not solved[n]
                 )
+                # Conservative feasible-matching upper bound on description for still-unsolved merges (D04-32)
+                # so unsolved merges never retain an artificial optimistic bonus over exact-coded merges.
+                for n in range(len(merges)):
+                    if not solved[n]:
+                        k_out = _merge_k_out(merges[n][0])
+                        orig = merges[n][2]
+                        if n in pair_drops:
+                            upper_desc = screen.pair_drop_upper_bound(int(orig[0]), int(orig[1]))
+                        else:
+                            t_idx = position[n]
+                            assert batch_row_cost is not None and batch_code_sums is not None
+                            upper_desc = screen.merge_upper_bound(
+                                int(orig[0]), int(orig[1]), batch_row_cost[t_idx], float(batch_code_sums[t_idx])
+                            )
+                        values[n] = base[n] + _regularizer_from_description(k_out, merges[n][1], upper_desc)
                 break
             solve_merges(pending)
             spent += len(pending)
@@ -1570,9 +1558,6 @@ def search_panel(
             if collect:
                 # A diagnostic key stable across reruns: the start panel and its frequencies to 1e-6.
                 fit_key = f"{census_key}/fit{content_key(start_panel, np.round(start_frequencies, 6)).hex()[:16]}"
-            def _on_trajectory_cap() -> None:
-                work["trajectory_cap_backstop"] = work.get("trajectory_cap_backstop", 0) + 1
-
             result = fit_fixed(
                 panel,
                 frequencies,
@@ -1585,7 +1570,6 @@ def search_panel(
                 reverse=reverse,
                 census_sink=census_sink,
                 with_posteriors=False,
-                on_trajectory_cap=_on_trajectory_cap,
             )
             work["fit_calls"] += 1
             memo.add_fit(memo_key, result)

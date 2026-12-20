@@ -31,7 +31,9 @@ CHECKPOINT_MIN_STEP = 256
 __all__ = [
     "CHECKPOINT_MIN_STEP",
     "collect_active_sites",
+    "collect_active_sites_rho",
     "decode_sample_active",
+    "forward_backward_sample_active",
     "init_viterbi_scores",
     "precompute_adj_step_cost",
     "site_emissions",
@@ -509,3 +511,335 @@ def decode_sample_active(
                         cur = raw
         out_path[idx0] = cur
     return end_max, had_tie
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def collect_active_sites_rho(evidence, s, columns, use_columns, kept, hazards, active, step_rho):
+    """Collect informative kept sites of sample ``s`` and their entering redraw probabilities ``1 - exp(-mass)``."""
+    sites = kept.shape[0]
+    count = np.int64(0)
+    mass = 0.0
+    for f in range(sites):
+        if count > 0:
+            mass += hazards[f]
+        if not kept[f]:
+            continue
+        col = columns[f] if use_columns else f
+        ok, _, _, _ = centred_likelihoods(evidence[s, col, 0], evidence[s, col, 1], evidence[s, col, 2])
+        if not ok:
+            continue
+        active[count] = f
+        if count == 0:
+            step_rho[0] = 0.0
+        else:
+            rho = -math.expm1(-mass) if mass > 0.0 else 0.0
+            if rho > 1.0:
+                rho = 1.0
+            step_rho[count] = rho
+        mass = 0.0
+        count += 1
+    return count
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _exp_site_em(e, em_lin):
+    """Exponentiate max-shifted 7-code log emissions into ``em_lin[:7]`` in ``(0, 1]``."""
+    e_max = e[0]
+    for code in range(1, 7):
+        if e[code] > e_max:
+            e_max = e[code]
+    for code in range(7):
+        em_lin[code] = math.exp(e[code] - e_max)
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _fb_init_alpha(haps, hf, f, em_lin, alpha):
+    """Normalised ordered-pair forward distribution at the first active site ``f``."""
+    founders = hf.shape[0]
+    all_called = True
+    for a in range(founders):
+        ha = haps[a, f]
+        hf[a] = ha
+        if ha < 0:
+            all_called = False
+    tot = 0.0
+    z = 0
+    for a in range(founders):
+        ha = hf[a]
+        for b in range(a, founders):
+            code = ha + hf[b] if all_called else pair_code7(ha, hf[b])
+            v = em_lin[code]
+            alpha[z] = v
+            tot += v if a == b else 2.0 * v
+            z += 1
+    if tot > 1e-300:
+        inv = 1.0 / tot
+        for idx in range(z):
+            alpha[idx] *= inv
+    else:
+        inv_k2 = 1.0 / float(founders * founders)
+        for idx in range(z):
+            alpha[idx] = inv_k2
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _fb_fwd_step(alpha, new, row, haps, hf, f, em_lin, rho):
+    """Exact O(K^2) symmetric Li-Stephens ordered-pair forward transition + emission at site ``f``."""
+    founders = row.shape[0]
+    for a in range(founders):
+        row[a] = 0.0
+    z = 0
+    for a in range(founders):
+        for b in range(a, founders):
+            v = alpha[z]
+            row[a] += v
+            if b != a:
+                row[b] += v
+            z += 1
+    tot_a = 0.0
+    for a in range(founders):
+        tot_a += row[a]
+    stay = 1.0 - rho
+    jump = rho / float(founders)
+    stay2 = stay * stay
+    sj = stay * jump
+    jj_tot = (jump * jump) * tot_a
+    all_called = True
+    for a in range(founders):
+        ha = haps[a, f]
+        hf[a] = ha
+        if ha < 0:
+            all_called = False
+    tot = 0.0
+    z = 0
+    for a in range(founders):
+        ha = hf[a]
+        ra = row[a]
+        for b in range(a, founders):
+            code = ha + hf[b] if all_called else pair_code7(ha, hf[b])
+            pred = stay2 * alpha[z] + sj * (ra + row[b]) + jj_tot
+            v = pred * em_lin[code]
+            new[z] = v
+            tot += v if a == b else 2.0 * v
+            z += 1
+    if tot > 1e-300:
+        inv = 1.0 / tot
+        for idx in range(z):
+            alpha[idx] = new[idx] * inv
+    else:
+        inv_k2 = 1.0 / float(founders * founders)
+        for idx in range(z):
+            alpha[idx] = inv_k2
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _fb_bwd_step(beta, new, row, haps, hf, f, em_lin, rho):
+    """Exact O(K^2) symmetric Li-Stephens ordered-pair emission at site ``f`` + backward transition."""
+    founders = row.shape[0]
+    all_called = True
+    for a in range(founders):
+        ha = haps[a, f]
+        hf[a] = ha
+        if ha < 0:
+            all_called = False
+    for a in range(founders):
+        row[a] = 0.0
+    z = 0
+    for a in range(founders):
+        ha = hf[a]
+        for b in range(a, founders):
+            code = ha + hf[b] if all_called else pair_code7(ha, hf[b])
+            v = beta[z] * em_lin[code]
+            new[z] = v
+            row[a] += v
+            if b != a:
+                row[b] += v
+            z += 1
+    tot_b = 0.0
+    for a in range(founders):
+        tot_b += row[a]
+    stay = 1.0 - rho
+    jump = rho / float(founders)
+    stay2 = stay * stay
+    sj = stay * jump
+    jj_tot = (jump * jump) * tot_b
+    tot = 0.0
+    z = 0
+    for a in range(founders):
+        ra = row[a]
+        for b in range(a, founders):
+            v = stay2 * new[z] + sj * (ra + row[b]) + jj_tot
+            beta[z] = v
+            tot += v if a == b else 2.0 * v
+            z += 1
+    if tot > 1e-300:
+        inv = 1.0 / tot
+        for idx in range(z):
+            beta[idx] *= inv
+    else:
+        inv_k2 = 1.0 / float(founders * founders)
+        for idx in range(z):
+            beta[idx] = inv_k2
+
+
+@kernel(
+    overloads="i16[2]:ro, f32[3]:ro, i64, i64[1], b, b[1], b, i32[1], f64[1], i64*2, f64[2], f64[2], i16[1], f32[1], i16[1], f32[1]",
+    cache=True,
+    nogil=True,
+)
+def forward_backward_sample_active(
+    haps,
+    evidence,
+    s,
+    columns,
+    use_columns,
+    partial,
+    use_partial,
+    active,
+    step_rho,
+    count,
+    step,
+    ckpt,
+    seg_alpha,
+    out_top1,
+    out_p1,
+    out_top2,
+    out_p2,
+):
+    """Exact checkpointed O(K^2 L) forward-backward marginal pair posteriors over ``active[:count]`` (D05-18).
+
+    Uses ``O(sqrt(L) * K^2)`` memory via ``ckpt`` and ``seg_alpha``, strictly chromosome-mirror reversible,
+    writing the top-2 unordered pair states ``(out_top1, out_p1)`` and ``(out_top2, out_p2)`` at every
+    active site in forward order.
+    """
+    founders = haps.shape[0]
+    pairs = founders * (founders + 1) // 2
+    direct = count <= step
+    n_ckpt = 1 if direct else (count - 1) // step + 1
+
+    alpha = np.empty(pairs, np.float64)
+    beta = np.empty(pairs, np.float64)
+    new = np.empty(pairs, np.float64)
+    row = np.empty(founders, np.float64)
+    hf = np.empty(founders, np.int16)
+    e = np.empty(7, np.float64)
+    em_lin = np.empty(7, np.float64)
+
+    f0 = np.int64(active[0])
+    _load_site_em(evidence, s, columns, use_columns, partial, use_partial, f0, e)
+    _exp_site_em(e, em_lin)
+    _fb_init_alpha(haps, hf, f0, em_lin, alpha)
+    if direct:
+        for z in range(pairs):
+            seg_alpha[0, z] = alpha[z]
+    else:
+        for z in range(pairs):
+            ckpt[0, z] = alpha[z]
+
+    for pos in range(1, count):
+        f = np.int64(active[pos])
+        _load_site_em(evidence, s, columns, use_columns, partial, use_partial, f, e)
+        _exp_site_em(e, em_lin)
+        _fb_fwd_step(alpha, new, row, haps, hf, f, em_lin, step_rho[pos])
+        if direct:
+            for z in range(pairs):
+                seg_alpha[pos, z] = alpha[z]
+        elif pos % step == 0:
+            c_idx = pos // step
+            for z in range(pairs):
+                ckpt[c_idx, z] = alpha[z]
+
+    inv_k2 = 1.0 / float(founders * founders)
+    for z in range(pairs):
+        beta[z] = inv_k2
+
+    for c_idx in range(n_ckpt - 1, -1, -1):
+        seg_start = 0 if direct else c_idx * step
+        seg_end = (count - 1) if direct else (seg_start + step - 1)
+        if seg_end >= count:
+            seg_end = count - 1
+        if not direct:
+            for z in range(pairs):
+                v = ckpt[c_idx, z]
+                alpha[z] = v
+                seg_alpha[0, z] = v
+            for pos in range(seg_start + 1, seg_end + 1):
+                f = np.int64(active[pos])
+                _load_site_em(evidence, s, columns, use_columns, partial, use_partial, f, e)
+                _exp_site_em(e, em_lin)
+                _fb_fwd_step(alpha, new, row, haps, hf, f, em_lin, step_rho[pos])
+                r_off = pos - seg_start
+                for z in range(pairs):
+                    seg_alpha[r_off, z] = alpha[z]
+        for pos in range(seg_end, seg_start - 1, -1):
+            r_off = pos - seg_start
+            tot_p = 0.0
+            best1 = -1.0
+            best2 = -1.0
+            best3 = -1.0
+            arg1 = np.int16(0)
+            arg2 = np.int16(-1)
+            z = 0
+            for a in range(founders):
+                for b in range(a, founders):
+                    pv = (1.0 if a == b else 2.0) * seg_alpha[r_off, z] * beta[z]
+                    tot_p += pv
+                    if pv > best1:
+                        best3 = best2
+                        best2 = best1
+                        arg2 = arg1
+                        best1 = pv
+                        arg1 = np.int16(z)
+                    elif pv > best2:
+                        best3 = best2
+                        best2 = pv
+                        arg2 = np.int16(z)
+                    elif pv > best3:
+                        best3 = pv
+                    z += 1
+            if tot_p > 1e-300:
+                inv_p = 1.0 / tot_p
+                q1 = best1 * inv_p
+                q2 = best2 * inv_p if arg2 >= 0 and best2 > 0.0 else 0.0
+                q3 = best3 * inv_p if best3 > 0.0 else 0.0
+                # Smooth tie-safe taper against the 3rd-best state (D05-18):
+                # exact ties at the top-2 cutoff (|q_i - q3| <= 1e-11, absorbing forward/backward float64 ULP drift)
+                # drop cleanly to 0 with exact mirror/swap/permutation symmetry, while real gaps >= 1e-5 keep
+                # exact forward-backward marginals with C^1 continuity across [1e-11, 1e-5].
+                w1 = 1.0
+                w2 = 1.0
+                if best3 >= 0.0:
+                    g13 = q1 - q3
+                    if g13 <= 1e-11:
+                        w1 = 0.0
+                    elif g13 < 1e-5:
+                        u1 = (g13 - 1e-11) / (1e-5 - 1e-11)
+                        w1 = u1 * u1 * (3.0 - 2.0 * u1)
+                    g23 = q2 - q3
+                    if g23 <= 1e-11:
+                        w2 = 0.0
+                    elif g23 < 1e-5:
+                        u2 = (g23 - 1e-11) / (1e-5 - 1e-11)
+                        w2 = u2 * u2 * (3.0 - 2.0 * u2)
+                if w1 > 0.0:
+                    out_top1[pos] = arg1
+                    out_p1[pos] = np.float32(w1 * q1)
+                else:
+                    out_top1[pos] = np.int16(-1)
+                    out_p1[pos] = np.float32(0.0)
+                if arg2 >= 0 and q2 > 0.0 and w2 > 0.0:
+                    out_top2[pos] = arg2
+                    out_p2[pos] = np.float32(w2 * q2)
+                else:
+                    out_top2[pos] = np.int16(-1)
+                    out_p2[pos] = np.float32(0.0)
+            else:
+                out_top1[pos] = np.int16(-1)
+                out_p1[pos] = np.float32(0.0)
+                out_top2[pos] = np.int16(-1)
+                out_p2[pos] = np.float32(0.0)
+            if pos > 0:
+                f = np.int64(active[pos])
+                _load_site_em(evidence, s, columns, use_columns, partial, use_partial, f, e)
+                _exp_site_em(e, em_lin)
+                _fb_bwd_step(beta, new, row, haps, hf, f, em_lin, step_rho[pos])

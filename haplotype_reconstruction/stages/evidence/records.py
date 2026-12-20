@@ -50,11 +50,11 @@ __all__ = [
     "result_reader",
 ]
 EVIDENCE = "evidence"
-SCHEMA = 5
+SCHEMA = 6
 GL_FIELDS = tuple(CodedLikelihoods.__dataclass_fields__)
 GL_WINDOWS = ("pairs", "values", "codes8", "codes16", "codes32", "dense")
 ARRAYS = (
-    "positions", "counts", "likelihoods", "observed", "discovery_sites", "founder_excluded", "site_information",
+    "positions", "counts", "likelihoods", "observed", "discovery_sites", "founder_excluded", "founder_weights", "site_information",
     "cohort_frequencies", "loo_frequencies",
 )
 
@@ -195,6 +195,7 @@ def write(
                 "positions",
                 "discovery_sites",
                 "founder_excluded",
+                "founder_weights",
                 "site_information",
                 "cohort_frequencies",
                 "loo_frequencies",

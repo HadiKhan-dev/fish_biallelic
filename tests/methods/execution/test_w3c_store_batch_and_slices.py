@@ -1100,7 +1100,7 @@ def test_b010_trim_block_task_and_context_proposal_return_trim(tmp_path):
         calls=panel0.calls,
         posterior_alt=np.full(panel0.calls.shape, 0.9, dtype=np.float64),
         support=np.full(panel0.calls.shape, 3.0, dtype=np.float64),
-        unknown_slots=np.zeros(4, dtype=np.int8),
+        unknown_slots=np.array([0.125, 0.875, 1.5, 2.0], dtype=np.float64),
         multiplicity=np.ones(panel0.calls.shape[0], dtype=np.int64),
         witnessed=np.ones(panel0.calls.shape, dtype=bool),
     )
@@ -1135,6 +1135,7 @@ def test_b010_trim_block_task_and_context_proposal_return_trim(tmp_path):
     assert persisted[0].posterior_alt is not None and persisted[0].support is not None
     np.testing.assert_allclose(persisted[0].posterior_alt, prop.posterior_alt, rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(persisted[0].support, prop.support, rtol=1e-9, atol=1e-10)
+    # Exact by construction, the posterior means are stored and read back.
     np.testing.assert_array_equal(persisted[0].unknown_slots, prop.unknown_slots)
 
 

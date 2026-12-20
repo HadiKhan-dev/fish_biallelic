@@ -84,7 +84,6 @@ from haplotype_reconstruction.science.assembly.refinement.parameters import (
     GAIN_CARRY_BYTES,
     GAIN_PATCH_BYTES,
     HYBRID_FRONTIER,
-    INTERMEDIATE_FIXING_PROBE_CAP,
     SCORE_LEDGER_ENTRIES,
     RefinementParameters,
     alphabet_row_limit,
@@ -438,7 +437,8 @@ def test_r_new_1_intermediate_fixing_probe_cap_and_store_isolation(monkeypatch):
         cap for lbl, cap, _ in recorded if ".guard." in lbl or (".del" in lbl and "_" in lbl.split(".del")[-1])
     ]
     assert step1_or_start and all(c == 0 for c in step1_or_start)
-    assert step2_or_guard and all(c == INTERMEDIATE_FIXING_PROBE_CAP for c in step2_or_guard)
+    # D07-02: step >= 2 probes and overshoot guards now align exact fixing_probe_cap=0 with step=1.
+    assert step2_or_guard and all(c == 0 for c in step2_or_guard)
     _assert_zero_undeclared(proposals)
 
 
@@ -549,30 +549,29 @@ def test_r_new_2_founder_gate_rle_strip_parity_and_single_viterbi(monkeypatch):
     panel_tmp = _block_panel(probs)
     gate_tmp = FounderGate([panel_tmp], MAP, ev, leaves=[leaf])
     rows_tmp = np.arange(k, dtype=np.int64)[:, None]
-    row_bytes_est = length * 36 + int(np.count_nonzero(partial)) * k * 8
-    real_vit = fg_mod._pi_plus_viterbi_kernel
+    row_bytes_est = length * 40 + int(np.count_nonzero(partial)) * k * 8
+    real_fb = fg_mod._fb_diploid_accum_kernel
     for budget_bytes, expected_strip in ((1, 1), (int(2 * row_bytes_est + 256), 2)):
-        fwd_calls = [0]
+        fb_calls = [0]
 
-        def spy_vit(*args):
-            if not bool(args[12]):
-                fwd_calls[0] += 1
-            return real_vit(*args)
+        def spy_fb(*args):
+            fb_calls[0] += 1
+            return real_fb(*args)
 
-        monkeypatch.setattr(fg_mod, "_pi_plus_viterbi_kernel", spy_vit)
+        monkeypatch.setattr(fg_mod, "_fb_diploid_accum_kernel", spy_fb)
         monkeypatch.setattr(fg_mod, "_ACCUM_BUDGET_BYTES", budget_bytes)
         if expected_strip == 1:
             assert gate_tmp.strip_size(rows_tmp) == 1
         else:
             assert 2 <= gate_tmp.strip_size(rows_tmp) < k
         got_g, got_sw = mosaic_evidence_components(ev, cols, kept, partial, hazards, leaf, tested, leaf, True, FLOOR, 1)
-        # Single forward Viterbi pass over the 1 sample batch regardless of n_strips = 6 or 3.
-        assert fwd_calls[0] == 1
-        # Bit-identical by construction: identical ascending-sample accumulation of identical active sites.
-        assert_array_equal(got_g, ref_g)
-        assert_array_equal(got_sw, ref_sw)
+        expected_strips = (k + gate_tmp.strip_size(rows_tmp) - 1) // gate_tmp.strip_size(rows_tmp)
+        assert fb_calls[0] == expected_strips
+        # Allow for floating-point reduction order across strip sizes.
+        assert_allclose(got_g, ref_g, rtol=1e-9, atol=1e-10)
+        assert_allclose(got_sw, ref_sw, rtol=1e-9, atol=1e-10)
 
-    # FounderGate caches RLE pi+_s across bound_skips and distinct alternative panels with 0 extra Viterbi calls,
+    # FounderGate caches panel/row evidence across repeat bound_skips and distinct alternative prefetches,
     # and keeps admits() batched for "refinement" when strip_size < K while "join_birth" stays single-row.
     panel = _block_panel(probs)
     gate = FounderGate([panel], MAP, ev, leaves=[leaf])
@@ -580,20 +579,24 @@ def test_r_new_2_founder_gate_rle_strip_parity_and_single_viterbi(monkeypatch):
     monkeypatch.setattr(fg_mod, "_ACCUM_BUDGET_BYTES", 1)  # strip_size == 1 < K
     assert gate.strip_size(rows_all) == 1
 
-    # Fresh gate check: capture exact real_vit (already saved above).
-    fwd_calls = [0]
+    # Fresh gate check: capture exact real_fb (already saved above).
+    fb_calls = [0]
 
-    def spy_vit2(*args):
-        if not bool(args[12]):
-            fwd_calls[0] += 1
-        return real_vit(*args)
+    def spy_fb2(*args):
+        fb_calls[0] += 1
+        return real_fb(*args)
 
-    monkeypatch.setattr(fg_mod, "_pi_plus_viterbi_kernel", spy_vit2)
+    monkeypatch.setattr(fg_mod, "_fb_diploid_accum_kernel", spy_fb2)
     gate.bound_skips(rows_all, 1.0)
-    assert fwd_calls[0] == 1
-    gate.prefetch(rows_all, [0, 1, 2], np.delete(rows_all, 0, axis=0))
-    gate.prefetch(rows_all, [0, 1, 2], np.delete(rows_all, 1, axis=0))
-    assert fwd_calls[0] == 1
+    calls_after_bound = fb_calls[0]
+    assert calls_after_bound >= 1
+    gate.bound_skips(rows_all, 1.0)
+    assert fb_calls[0] == calls_after_bound
+    alt0 = np.delete(rows_all, 0, axis=0)
+    gate.prefetch(rows_all, [0, 1, 2], alt0)
+    calls_after_alt0 = fb_calls[0]
+    gate.prefetch(rows_all, [0, 1, 2], alt0)
+    assert fb_calls[0] == calls_after_alt0
 
     # Fresh gate: admits("refinement") calls carrier_evidence (batched), not _single_self_evidence_pair.
     gate2 = FounderGate([panel], MAP, ev, leaves=[leaf])
@@ -788,7 +791,8 @@ def test_incoming_overflow_p_fam_cap_and_release_roundtrip(monkeypatch):
     assert len(fam["panels"]) == 16
     assert rows in fam["panels"]
     assert fam["domain_size"] == 80
-    assert fam["evaluated"] == 1
+    # D07-03: evaluates up to alternative_branches (4) top-priority roots instead of collapsing to 1.
+    assert fam["evaluated"] == 4
     assert fam["source_replay_complete"] is False
     assert fam["enumeration_scope"] == "capped_incoming_panels"
 

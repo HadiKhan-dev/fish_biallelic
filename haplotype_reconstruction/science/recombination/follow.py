@@ -22,6 +22,7 @@ from . import junctions as junction_report
 from .junctions import contig_breakpoints
 from .map import (
     _EMPTY_F1,
+    _MAP_DENSITY_FLOOR_PER_BP,
     _add_point,
     _project,
     _ro,
@@ -235,20 +236,29 @@ def _follow_and_posterior_all(
                                 exposure[edge, bin_idx] += dist
                             else:
                                 idx = bin_idx
-                                uniform = (not has_map) or (lam <= 0.0)
-                                dens = (exp_val / dist) if uniform else (exp_val / lam)
-                                while idx < n_map_bins and bins[idx] < r_pos:
-                                    a = l_pos if l_pos > bins[idx] else bins[idx]
-                                    c = r_pos if r_pos < bins[idx + 1] else bins[idx + 1]
-                                    if c > a:
-                                        if uniform:
+                                if not has_map:
+                                    dens = exp_val / dist
+                                    while idx < n_map_bins and bins[idx] < r_pos:
+                                        a = l_pos if l_pos > bins[idx] else bins[idx]
+                                        c = r_pos if r_pos < bins[idx + 1] else bins[idx + 1]
+                                        if c > a:
                                             expected[edge, idx] += dens * (c - a)
-                                        else:
+                                            exposure[edge, idx] += c - a
+                                        idx += 1
+                                else:
+                                    eff_lam = lam + _MAP_DENSITY_FLOOR_PER_BP * dist
+                                    inv_eff = exp_val / eff_lam
+                                    while idx < n_map_bins and bins[idx] < r_pos:
+                                        a = l_pos if l_pos > bins[idx] else bins[idx]
+                                        c = r_pos if r_pos < bins[idx + 1] else bins[idx + 1]
+                                        if c > a:
                                             ma = centre_genetic[prev_b] if a == l_pos else bin_genetic[idx]
                                             mc = centre_genetic[b] if c == r_pos else bin_genetic[idx + 1]
-                                            expected[edge, idx] += dens * (mc - ma)
-                                        exposure[edge, idx] += c - a
-                                    idx += 1
+                                            expected[edge, idx] += inv_eff * (
+                                                (mc - ma) + _MAP_DENSITY_FLOOR_PER_BP * (c - a)
+                                            )
+                                            exposure[edge, idx] += c - a
+                                        idx += 1
                 else:
                     in_span = False
                 prev_b = b
@@ -449,6 +459,11 @@ def map_chromosome(
         )
         map_expected = expected
         map_exposure = exposure
+        # Canonical (n_edges, 1) per-edge totals whenever map bins exist so crossing
+        # _POSTERIOR_MATRIX_BUDGET_BYTES is strictly an internal RAM-chunking detail (D10-37).
+        if n_map_bins > 0:
+            expected = expected.sum(axis=1, keepdims=True)
+            exposure = exposure.sum(axis=1, keepdims=True)
     curve = aggregate_map(bins, crossover_rows, callable_rows, map_expected, map_exposure, knots, knot_genetic)
     applied = None
     if origin is not None:

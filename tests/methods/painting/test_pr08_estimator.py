@@ -49,15 +49,13 @@ def test_em_log_likelihood_never_falls_and_estimates_sit_on_the_grid(case):
     values = list(trajectory[:, 3]) + [fitted_map]
     for before, after in zip(values, values[1:]):
         assert after >= before - (EM_DECREASE_RELATIVE * abs(before) + EM_DECREASE_NATS)
-    step = CONFIG.estimate_grid
     for value, (low, high) in ((model.rate, RATE_BOUNDS), (model.share, SHARE_BOUNDS),
                                (model.error_rate, ERROR_RATE_BOUNDS), (model.mass, MASS_BOUNDS)):
         assert low <= value <= high
-        if low < value < high:
-            # Rounded to the named natural-log grid (1e-9 in grid units is rounding, not a grid step).
-            assert abs(math.log(value) / step - round(math.log(value) / step)) < 1e-9
-    # The last trajectory entry is the unrounded final update; the model rounds it.
-    np.testing.assert_allclose(math.log(model.rate), math.log(trajectory[-1, 0]), atol=step / 2 + 1e-12)
+    # v4.52.0 D08-11: estimate_chain returns continuous clipped float64 parameters without log-grid snapping.
+    np.testing.assert_allclose(model.rate, np.clip(trajectory[-1, 0], *RATE_BOUNDS), rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(model.share, np.clip(trajectory[-1, 1], *SHARE_BOUNDS), rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(model.error_rate, np.clip(trajectory[-1, 2], *ERROR_RATE_BOUNDS), rtol=1e-9, atol=1e-10)
     # The final pass's per-bin terms add up to its log-likelihood (bins summed over samples).
     np.testing.assert_allclose(model.fitted_bin_log_likelihood.sum(), model.fitted_log_likelihood,
                                rtol=1e-9, atol=1e-9)

@@ -170,27 +170,46 @@ def test_a11_13_two_level_rate_zero_exp_newton_matches_reference_bisection():
         # Tiny differences near float64 cancellation scale (~1e-12)
         -1e-12 * (x[None, :] - rng.uniform(-1.0, 1.0, size=(20, 1))) ** 2,
     ]
+    from haplotype_reconstruction.science.observation.estimate import _scan_pairs
+
+    log_step = math.log(grid[1]) - math.log(grid[0])
+    first_idx, second_idx = np.triu_indices(len(grid), k=1)
+    first_ro = np.ascontiguousarray(first_idx, dtype=np.int64)
+    second_ro = np.ascontiguousarray(second_idx, dtype=np.int64)
+    first_ro.flags.writeable = False
+    second_ro.flags.writeable = False
+
     for units in cases:
+        # 1. Exact pair-by-pair parity between zero-exp safeguarded Newton (_scan_pairs) and 80-step bisection.
+        u_ro = np.ascontiguousarray(units, dtype=np.float64)
+        u_ro.flags.writeable = False
+        got_ll = np.empty(len(first_ro), dtype=np.float64)
+        got_pi = np.empty(len(first_ro), dtype=np.float64)
+        _scan_pairs(u_ro, first_ro, second_ro, got_ll, got_pi)
+
         est = two_level_rate(units, 50_000, grid, fallback=1e-6)
         single = units.sum(axis=0)
         j1 = int(np.argmax(single))
         best_ll = -math.inf
         best_pair = (0, 0, 0.0)
-        for i in range(len(grid)):
-            for j in range(i + 1, len(grid)):
-                ll, pi = ref_pair(units[:, i], units[:, j])
-                if ll > best_ll:
-                    best_ll = ll
-                    best_pair = (i, j, pi)
+        for k_pair, (i, j) in enumerate(zip(first_idx, second_idx, strict=True)):
+            ll, pi = ref_pair(units[:, int(i)], units[:, int(j)])
+            np.testing.assert_allclose(got_ll[k_pair], ll, rtol=1e-9, atol=1e-9)
+            np.testing.assert_allclose(got_pi[k_pair], pi, rtol=1e-9, atol=1e-9)
+            if ll > best_ll:
+                best_ll = ll
+                best_pair = (int(i), int(j), pi)
         if best_ll <= single[j1] + 1e-12:
             # Flat/near-flat reduction can leave ~1e-16 float noise; check gain near 0.
             np.testing.assert_allclose(est.gain, 0.0, rtol=0.0, atol=1e-10)
         else:
-            i_b, j_b, pi_b = best_pair
-            assert est.outlier_rate == float(grid[i_b])  # raw grid value by construction
-            assert est.unexplained_rate == float(grid[j_b])
-            np.testing.assert_allclose(est.unexplained_share, pi_b, rtol=1e-9, atol=1e-10)
-            np.testing.assert_allclose(est.gain, best_ll - float(single[j1]), rtol=1e-9, atol=1e-9)
+            # 2. Continuous 2D parabolic refinement (D03-59) stays within half a log-grid step of the discrete winner.
+            i_b, j_b, _ = best_pair
+            assert abs(math.log(est.outlier_rate) - math.log(grid[i_b])) <= 0.5 * log_step + 1e-9
+            assert abs(math.log(est.unexplained_rate) - math.log(grid[j_b])) <= 0.5 * log_step + 1e-9
+            assert est.outlier_rate < est.unexplained_rate
+            assert 0.0 < est.unexplained_share < 1.0
+            assert est.gain > 0.0
 
 
 def test_a11_08_a37_07_pilot_decode_mirror_symmetry_negative_unknown_entry():

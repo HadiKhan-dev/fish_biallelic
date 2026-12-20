@@ -38,31 +38,47 @@ def production_tables(
     return ll, counted
 
 
-def site_emissions(base, base_kids, Ci, Cj, gi, gj, oi, oj, pos, unit, tau, tau_kids, xor, em, x, u):
-    """Fill em[:n], x[:n] and u[:n] (each selected site's material unit, from ``unit``) for the pair's jointly
-    observed selected sites; return (n, summed log row maxima).
+def _smooth_prob_gate(p: float, tau: float, width_logit: float = 1.0) -> float:
+    """Plain-Python oracle of ``rate._smooth_prob_gate`` (D03-30)."""
+    if tau <= 0.0:
+        return 1.0
+    if tau >= 1.0:
+        return 1.0 if p >= 1.0 else 0.0
+    if p <= 0.0:
+        return 0.0
+    if p >= 1.0:
+        return 1.0
+    l_tau = math.log(tau / (1.0 - tau))
+    l_p = math.log(p / (1.0 - p))
+    if l_p >= l_tau:
+        return 1.0
+    lo = l_tau - width_logit
+    if l_p <= lo:
+        return 0.0
+    t = (l_p - lo) / width_logit
+    return t * t * (3.0 - 2.0 * t)
 
-    Selection, from the leave-pair-out parental law w: xor, the (1, 1) posterior >= tau; else the most likely pair has
-    posterior >= tau and a heterozygous parent and, with tau_kids > 0, the other members (conditional on the prior,
-    both slots latent in base_kids) support that unordered pair with posterior >= tau_kids. Emission: the pair's
-    likelihood of each state (I_u I_v = 00, 01, 10, 11) averaged over w; xor stores (e00, (e01 + e10) / 2, e11) in
-    em[:, 0:3]. Rows are divided by their maxima."""
+
+def site_emissions(base, base_kids, Ci, Cj, gi, gj, oi, oj, pos, unit, tau, tau_kids, xor, em, x, u):
+    """Fill em[:n], x[:n] and u[:n] (each active site's material unit, from ``unit``) for the pair's jointly
+    observed sites; return ``(n, effective_sites)``.
+
+    Soft segregation weighting (D03-30): matches ``rate._site_emissions_window``."""
     n = 0
-    logm = 0.0
+    eff_sites = 0.0
     M = pos.shape[0]
     w = np.empty(9)
     wk = np.empty(9)
     e = np.empty(4)
+    width_logit = 1.0
     for site in range(M):
         if not (oi[site] and oj[site]):
             continue
         mx = -1e308
-        km = 0
         for k in range(9):
             w[k] = base[site, k] - Ci[site, k] - Cj[site, k]
             if w[k] > mx:
                 mx = w[k]
-                km = k
         tot = 0.0
         for k in range(9):
             w[k] = math.exp(w[k] - mx)
@@ -70,14 +86,16 @@ def site_emissions(base, base_kids, Ci, Cj, gi, gj, oi, oj, pos, unit, tau, tau_
         for k in range(9):
             w[k] /= tot
         if xor:
-            if w[4] < tau:
+            alpha = _smooth_prob_gate(w[4], tau, width_logit)
+            if alpha <= 0.0:
                 continue
         else:
-            if w[km] < tau:
-                continue
-            gu0 = km // 3
-            gv0 = km % 3
-            if gu0 != 1 and gv0 != 1:
+            a1 = _smooth_prob_gate(w[1], tau, width_logit)
+            a3 = _smooth_prob_gate(w[3], tau, width_logit)
+            a4 = _smooth_prob_gate(w[4], tau, width_logit)
+            a5 = _smooth_prob_gate(w[5], tau, width_logit)
+            a7 = _smooth_prob_gate(w[7], tau, width_logit)
+            if a1 <= 0.0 and a3 <= 0.0 and a4 <= 0.0 and a5 <= 0.0 and a7 <= 0.0:
                 continue
             if tau_kids > 0.0:
                 mk = -1e308
@@ -89,9 +107,18 @@ def site_emissions(base, base_kids, Ci, Cj, gi, gj, oi, oj, pos, unit, tau, tau_
                 for k in range(9):
                     wk[k] = math.exp(wk[k] - mk)
                     tk += wk[k]
-                support = wk[km] if gu0 == gv0 else wk[km] + wk[3 * gv0 + gu0]
-                if support / tk < tau_kids:
-                    continue
+                inv_tk = 1.0 / tk
+                g01 = _smooth_prob_gate((wk[1] + wk[3]) * inv_tk, tau_kids, width_logit)
+                g11 = _smooth_prob_gate(wk[4] * inv_tk, tau_kids, width_logit)
+                g12 = _smooth_prob_gate((wk[5] + wk[7]) * inv_tk, tau_kids, width_logit)
+                a1 *= g01
+                a3 *= g01
+                a4 *= g11
+                a5 *= g12
+                a7 *= g12
+            alpha = 1.0 - (1.0 - a1) * (1.0 - a3) * (1.0 - a4) * (1.0 - a5) * (1.0 - a7)
+            if alpha <= 0.0:
+                continue
         for s in range(4):
             e[s] = 0.0
         for gu in range(3):
@@ -117,20 +144,48 @@ def site_emissions(base, base_kids, Ci, Cj, gi, gj, oi, oj, pos, unit, tau, tau_
             m = max(e0, max(e1, e2))
             if m <= 0:
                 continue
-            em[n, 0] = e0 / m
-            em[n, 1] = e1 / m
-            em[n, 2] = e2 / m
+            e0 /= m
+            e1 /= m
+            e2 /= m
+            if alpha < 1.0:
+                bar = 0.25 * e0 + 0.5 * e1 + 0.25 * e2
+                om = 1.0 - alpha
+                b_fl = 1e-4 * om * om * bar
+                inv_b = 1.0 / (bar + b_fl)
+                em[n, 0] = bar * ((e0 + b_fl) * inv_b) ** alpha
+                em[n, 1] = bar * ((e1 + b_fl) * inv_b) ** alpha
+                em[n, 2] = bar * ((e2 + b_fl) * inv_b) ** alpha
+            else:
+                em[n, 0] = e0
+                em[n, 1] = e1
+                em[n, 2] = e2
         else:
             m = max(max(e[0], e[1]), max(e[2], e[3]))
             if m <= 0:
                 continue
-            for s in range(4):
-                em[n, s] = e[s] / m
+            e0 = e[0] / m
+            e1 = e[1] / m
+            e2 = e[2] / m
+            e3 = e[3] / m
+            if alpha < 1.0:
+                bar = 0.25 * (e0 + e1 + e2 + e3)
+                om = 1.0 - alpha
+                b_fl = 1e-4 * om * om * bar
+                inv_b = 1.0 / (bar + b_fl)
+                em[n, 0] = bar * ((e0 + b_fl) * inv_b) ** alpha
+                em[n, 1] = bar * ((e1 + b_fl) * inv_b) ** alpha
+                em[n, 2] = bar * ((e2 + b_fl) * inv_b) ** alpha
+                em[n, 3] = bar * ((e3 + b_fl) * inv_b) ** alpha
+            else:
+                em[n, 0] = e0
+                em[n, 1] = e1
+                em[n, 2] = e2
+                em[n, 3] = e3
         x[n] = pos[site]
         u[n] = unit[site]
-        logm += math.log(m)
+        eff_sites += alpha
         n += 1
-    return n, logm
+    return n, eff_sites
 
 
 def chain_loglik(em, x, u, n, c, rho, ell, xor, eps, out):
@@ -264,10 +319,10 @@ def pair_tables(xor, base, base_kids, C, g, obs, pos, unit, pairs, rates, rhos, 
         em = np.empty((M, 4))
         x = np.empty(M)
         u = np.empty(M, dtype=np.int64)
-        n, _ = site_emissions(
+        n, eff_s = site_emissions(
             base, base_kids, C[i], C[j], g64[i], g64[j], obs[i], obs[j], pos, unit, tau, tau_kids, xor, em, x, u
         )
-        counted[t] = n
+        counted[t] = eff_s
         if n == 0:
             continue
         for e, eps in enumerate(epss):

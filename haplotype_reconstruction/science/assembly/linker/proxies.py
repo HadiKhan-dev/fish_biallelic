@@ -24,7 +24,7 @@ import numpy as np
 
 from haplotype_reconstruction.core.kernels import kernel
 
-from ...shared.symmetry import ceil_snap as _ceil_snap
+from ...shared.symmetry import ceil_snap as _ceil_snap  # noqa: F401
 from ...shared.symmetry import symmetric_stride as _shared_symmetric_stride
 from ..parameters import LINKER_TARGET_SPACING_MORGANS, LinkerParameters
 
@@ -220,6 +220,178 @@ def _group_morgan_strata(m_int, span, g_count):
     return uniq[:n_occ], first_idx[:n_occ], counts[:n_occ]
 
 
+@kernel(overloads="f64[1], i64, i64, i64, i64, f64", cache=True, nogil=True)
+def _smooth_proxy_select_kernel(dm, target, lo_k, hi_k, cap, target_spacing):
+    """O(L) chromosome-mirror-exact continuous density water-filling selector over interior sites (D05-08).
+
+    Each interior site i receives weight w[i] = local_dm[i] + floor[i], where local_dm[i] is the symmetric local
+    Morgan spacing and floor[i] smoothly scales coldspot sites inside [lo_k, hi_k) by (cap / target) * arm_dm
+    while unmapped fallback tails outside [lo_k, hi_k) keep arm_dm. Capacity-constrained water-filling solves
+    sum_i min(1, lam * w[i]) = target in O(L) time, guaranteeing:
+      - Zero 2000->2001 collapse (at n_int = target + 1 only 1 site is dropped).
+      - Zero Delta-M = 0 -> 1e-12 slope cliff (coldspot weight varies continuously with local_dm).
+      - Coldspots in mixed arm+coldspot components stay bounded <= cap while arms receive the remaining budget.
+      - Bit-exact chromosome-mirror symmetry via paired symmetric reductions and two-ended cumulative selection.
+    """
+    n = len(dm) + 1
+    out = np.empty(target, dtype=np.int64)
+    # Symmetric sum of dm for bit-exact span under chromosome reversal.
+    m = n - 1
+    span = 0.0
+    for k in range(m // 2):
+        a = dm[k]
+        b = dm[m - 1 - k]
+        if a < 0.0:
+            a = 0.0
+        if b < 0.0:
+            b = 0.0
+        span += a + b
+    if m % 2 == 1:
+        c = dm[m // 2]
+        if c > 0.0:
+            span += c
+
+    ref_span = span if span > target_spacing else target_spacing
+    arm_dm = ref_span / float(n)
+    cold_frac = (float(cap) / float(target)) if cap > 0 else 1e-12
+    cold_floor = cold_frac * arm_dm
+    tail_floor = arm_dm
+
+    w = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        if i == 0:
+            local_m = dm[0] if dm[0] > 0.0 else 0.0
+        elif i == n - 1:
+            local_m = dm[n - 2] if dm[n - 2] > 0.0 else 0.0
+        else:
+            dl = dm[i - 1] if dm[i - 1] > 0.0 else 0.0
+            dr = dm[i] if dm[i] > 0.0 else 0.0
+            local_m = 0.5 * (dl + dr)
+        floor_i = cold_floor if (lo_k <= i < hi_k) else tail_floor
+        w[i] = local_m + floor_i
+
+    # Symmetric initial sum of weights.
+    w_sum = 0.0
+    for i in range(n // 2):
+        w_sum += w[i] + w[n - 1 - i]
+    if n % 2 == 1:
+        w_sum += w[n // 2]
+
+    t_float = float(target)
+    lam = t_float / w_sum if w_sum > 0.0 else 1.0
+    # Monotone piecewise-linear Newton water-filling: converges in ~1-6 passes.
+    for _ in range(64):
+        n_sat = 0
+        unsat_w = 0.0
+        for i in range(n // 2):
+            j = n - 1 - i
+            si = lam * w[i] >= 1.0
+            sj = lam * w[j] >= 1.0
+            if si:
+                n_sat += 1
+            if sj:
+                n_sat += 1
+            unsat_w += (0.0 if si else w[i]) + (0.0 if sj else w[j])
+        if n % 2 == 1:
+            mid = n // 2
+            if lam * w[mid] >= 1.0:
+                n_sat += 1
+            else:
+                unsat_w += w[mid]
+        if n_sat >= target or not (unsat_w > 0.0):
+            break
+        new_lam = (t_float - float(n_sat)) / unsat_w
+        if abs(new_lam - lam) <= 1e-13 * (new_lam if new_lam > 1.0 else 1.0):
+            lam = new_lam
+            break
+        lam = new_lam
+
+    # Ensure total mass >= target (preventing 1-ULP underflow collision in the two-ended walk).
+    total_p = 0.0
+    for i in range(n // 2):
+        pi = lam * w[i]
+        pj = lam * w[n - 1 - i]
+        if pi > 1.0:
+            pi = 1.0
+        if pj > 1.0:
+            pj = 1.0
+        total_p += pi + pj
+    if n % 2 == 1:
+        pm = lam * w[n // 2]
+        if pm > 1.0:
+            pm = 1.0
+        total_p += pm
+    if total_p < t_float:
+        lam *= 1.0 + 1e-12
+
+    # Exact mirror-symmetric two-ended cumulative walk.
+    half = target // 2
+    cum_l = 0.0
+    i = 0
+    kl = 0
+    while kl < half and i < n:
+        pi = lam * w[i]
+        if pi > 1.0:
+            pi = 1.0
+        cum_l += pi
+        if cum_l >= float(kl) + 0.5:
+            out[kl] = i
+            kl += 1
+        i += 1
+    cum_r = 0.0
+    j = n - 1
+    kr = 0
+    while kr < half and j >= 0:
+        pj = lam * w[j]
+        if pj > 1.0:
+            pj = 1.0
+        cum_r += pj
+        if cum_r >= float(kr) + 0.5:
+            out[target - 1 - kr] = j
+            kr += 1
+        j -= 1
+
+    if target % 2 == 1:
+        lo_mid = (out[half - 1] + 1) if half > 0 else 0
+        hi_mid = (out[target - half] - 1) if half > 0 else (n - 1)
+        if lo_mid >= hi_mid:
+            out[half] = lo_mid if lo_mid < n else n - 1
+        else:
+            span_mid = hi_mid - lo_mid + 1
+            lb = np.empty(span_mid, dtype=np.float64)
+            acc = cum_l
+            for idx in range(span_mid):
+                lb[idx] = acc
+                pi = lam * w[lo_mid + idx]
+                if pi > 1.0:
+                    pi = 1.0
+                acc += pi
+            ra = np.empty(span_mid, dtype=np.float64)
+            acc = cum_r
+            for idx in range(span_mid - 1, -1, -1):
+                ra[idx] = acc
+                pj = lam * w[lo_mid + idx]
+                if pj > 1.0:
+                    pj = 1.0
+                acc += pj
+            best_pos = lo_mid
+            best_diff = math.inf
+            center_idx = (n - 1) * 0.5
+            best_cdist = math.inf
+            for idx in range(span_mid):
+                diff = abs(lb[idx] - ra[idx])
+                site_i = lo_mid + idx
+                cdist = abs(float(site_i) - center_idx)
+                if diff < best_diff - 1e-12 * t_float or (
+                    abs(diff - best_diff) <= 1e-12 * t_float and cdist < best_cdist
+                ):
+                    best_diff = diff
+                    best_cdist = cdist
+                    best_pos = site_i
+            out[half] = best_pos
+    return out
+
+
 def _mutable_c_float64(array: np.ndarray) -> np.ndarray:
     arr = np.asarray(array, dtype=np.float64).reshape(-1)
     if arr.flags.c_contiguous and arr.flags.writeable:
@@ -287,19 +459,22 @@ def proxy_from_usable(
 
     pos_int = positions[e : total - e] if n_cand == total else positions[interior]
     cap = max(0, int(coldspot_cap))
+    target = _symmetric_target(len(interior), budget, allow_zero=(e > 0))
+    if target <= 0:
+        return np.concatenate((left_ep, right_ep)) if e > 0 else _nonempty_fallback(cand, limit)
 
     if not genetic_map.has_map:
         rate = float(genetic_map.fallback_rate_per_bp)
-        span = float(genetic_map.interval_morgans(float(pos_int[0]), float(pos_int[-1])))
-        if rate <= 0.0 or span <= 0.0:
+        if rate <= 0.0:
             # Map-free zero-rate contigs are not map coldspots: fall back directly to symmetric stride.
-            sel = symmetric_stride(interior, _symmetric_target(len(interior), budget, allow_zero=(e > 0)))
+            sel = symmetric_stride(interior, target)
             out = np.concatenate((left_ep, sel, right_ep))
             return out if len(out) > 0 else _nonempty_fallback(cand, limit)
-        # Relative positions from pos_int[0] avoid large-coordinate cancellation under mirroring/translation.
-        m_int = _mutable_c_float64((pos_int - pos_int[0]).astype(np.float64) * rate)
+        dm = _mutable_c_float64(np.diff(pos_int).astype(np.float64) * rate)
+        lo_k = 0
+        hi_k = 0
     else:
-        span = float(genetic_map.interval_morgans(float(pos_int[0]), float(pos_int[-1])))
+        dm = _mutable_c_float64(genetic_map.interval_morgans(pos_int[:-1], pos_int[1:]))
         knots = genetic_map.positions_bp
         if np.issubdtype(pos_int.dtype, np.integer):
             lo_k = 0 if pos_int[0] >= knots[0] else int(np.searchsorted(pos_int, math.ceil(knots[0]), side="left"))
@@ -312,132 +487,9 @@ def proxy_from_usable(
             lo_k = 0 if pos_int[0] >= knots[0] else int(np.searchsorted(pos_int, knots[0], side="left"))
             hi_k = len(pos_int) if pos_int[-1] <= knots[-1] else int(np.searchsorted(pos_int, knots[-1], side="right"))
 
-        # Check span <= 0.0 BEFORE coldspot capping so odd flat interiors are not coerced to even cap first.
-        if span <= 0.0:
-            if lo_k == 0 and hi_k == len(interior):
-                raw_target = min(budget, cap) if cap > 0 else 0
-                if raw_target == 0:
-                    return np.concatenate((left_ep, right_ep)) if e > 0 else _nonempty_fallback(cand, limit)
-                sel = symmetric_stride(interior, _symmetric_target(len(interior), raw_target, allow_zero=(e > 0)))
-            elif hi_k - lo_k == 0:
-                sel = symmetric_stride(interior, _symmetric_target(len(interior), budget, allow_zero=(e > 0)))
-            else:
-                if hi_k - lo_k >= 2 and (hi_k - lo_k) > cap:
-                    d_left_i = lo_k
-                    d_right_i = len(interior) - hi_k
-                    if d_left_i == d_right_i:
-                        t_mid = _symmetric_target(hi_k - lo_k, cap, allow_zero=True)
-                        mid_sel = symmetric_stride(interior[lo_k:hi_k], t_mid) if t_mid > 0 else interior[:0]
-                    else:
-                        rb = d_left_i > d_right_i
-                        mid_sel = symmetric_stride(interior[lo_k:hi_k], cap, right_bias=rb) if cap > 0 else interior[:0]
-                    interior = np.concatenate((interior[:lo_k], mid_sel, interior[hi_k:]))
-                if len(interior) > budget:
-                    sel = symmetric_stride(interior, _symmetric_target(len(interior), budget, allow_zero=(e > 0)))
-                else:
-                    sel = interior
-            out = np.concatenate((left_ep, sel, right_ep))
-            return out if len(out) > 0 else _nonempty_fallback(cand, limit)
-
-        m_int = _mutable_c_float64(genetic_map.cumulative_morgans(pos_int))
-        # Restrict coldspot plateau capping strictly to sites within [knots[0], knots[-1]].
-        if hi_k - lo_k >= 2 and (cap <= 0 or (hi_k - lo_k) > cap):
-            c_first = float(m_int[0])
-            c_last = float(m_int[-1])
-            m_mid = m_int if (lo_k == 0 and hi_k == len(m_int)) else _mutable_c_float64(m_int[lo_k:hi_k])
-            capped, keep_local = _cap_plateaus_kernel(m_mid, cap, c_first, c_last)
-            if capped:
-                if lo_k == 0 and hi_k == len(interior):
-                    interior = interior[keep_local]
-                    m_int = _mutable_c_float64(m_int[keep_local])
-                    pos_int = pos_int[keep_local]
-                else:
-                    keep_all = np.concatenate(
-                        (
-                            np.arange(0, lo_k, dtype=np.int64),
-                            keep_local + lo_k,
-                            np.arange(hi_k, len(interior), dtype=np.int64),
-                        )
-                    )
-                    interior = interior[keep_all]
-                    m_int = _mutable_c_float64(m_int[keep_all])
-                    pos_int = pos_int[keep_all]
-                if len(interior) == 0:
-                    return np.concatenate((left_ep, right_ep)) if e > 0 else _nonempty_fallback(cand, limit)
-                if len(interior) <= budget:
-                    return np.concatenate((left_ep, interior, right_ep))
-                span = float(genetic_map.interval_morgans(float(pos_int[0]), float(pos_int[-1])))
-                if span <= 0.0:
-                    sel = symmetric_stride(interior, _symmetric_target(len(interior), budget, allow_zero=(e > 0)))
-                    out = np.concatenate((left_ep, sel, right_ep))
-                    return out if len(out) > 0 else _nonempty_fallback(cand, limit)
-
-    # Odd stratum count G <= budget guarantees strict midpoint symmetry around the chromosome centre.
-    g_count = min(budget, max(1, _ceil_snap(span / float(target_spacing_morgans))))
-    if g_count % 2 == 0 and g_count > 1:
-        g_count = g_count - 1 if g_count == budget else g_count + 1
-    mid_stratum = g_count // 2
-
-    uniq, first_idx, counts = _group_morgan_strata(m_int, span, g_count)
-    n_occ = len(uniq)
-
-    # Water-filling allocation across occupied strata up to ``budget``.
-    lo, hi = 1, int(counts.max())
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if int(np.minimum(counts, mid).sum()) <= budget:
-            lo = mid
-        else:
-            hi = mid - 1
-    alloc = np.minimum(counts, lo).astype(np.int64)
-    rem = int(budget - alloc.sum())
-    if rem > 0:
-        spare = np.flatnonzero(counts > alloc)
-        if len(spare) > 0:
-            take_n = min(rem, len(spare))
-            # Avoid an odd pick from an even-sized spare list so remainder distribution stays mirror-exact.
-            if take_n % 2 == 1 and len(spare) % 2 == 0:
-                take_n -= 1
-            if take_n > 0:
-                alloc[symmetric_stride(spare, take_n)] += 1
-
-    # Exact centre-stratum parity safeguard: an even-sized centre stratum maps to itself under reversal,
-    # so an odd proper subset of it cannot be a palindrome. Adjust by 1 symmetrically on both orientations.
-    mid_pos = int(np.searchsorted(uniq, mid_stratum))
-    if mid_pos < n_occ and int(uniq[mid_pos]) == mid_stratum:
-        c_mid = int(counts[mid_pos])
-        k_mid = int(alloc[mid_pos])
-        if 0 < k_mid < c_mid and c_mid % 2 == 0 and k_mid % 2 == 1:
-            total_alloc = int(alloc.sum())
-            if k_mid == 1 and total_alloc < budget:
-                alloc[mid_pos] = 2
-            elif k_mid >= 2 or e > 0 or n_occ > 1:
-                alloc[mid_pos] = k_mid - 1
-
-    total_sel = int(alloc.sum())
-    out = np.empty(2 * e + total_sel, dtype=np.int64)
-    if e > 0:
-        out[:e] = left_ep
-    cursor = e
-    for idx in range(n_occ):
-        k = int(alloc[idx])
-        if k <= 0:
-            continue
-        s = int(first_idx[idx])
-        c = int(counts[idx])
-        if k >= c:
-            out[cursor : cursor + c] = interior[s : s + c]
-            cursor += c
-        elif k == 1:
-            pick = s + (c // 2 if int(uniq[idx]) > mid_stratum else (c - 1) // 2)
-            out[cursor] = interior[pick]
-            cursor += 1
-        else:
-            rb = int(uniq[idx]) > mid_stratum
-            out[cursor : cursor + k] = symmetric_stride(interior[s : s + c], k, right_bias=rb)
-            cursor += k
-    if e > 0:
-        out[cursor:] = right_ep
+    local_sel = _smooth_proxy_select_kernel(dm, target, lo_k, hi_k, cap, float(target_spacing_morgans))
+    sel = interior[local_sel]
+    out = np.concatenate((left_ep, sel, right_ep))
     return out if len(out) > 0 else _nonempty_fallback(cand, limit)
 
 

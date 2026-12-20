@@ -28,7 +28,7 @@ def test_two_l1_streams_keep_refined_order(monkeypatch):
             np.testing.assert_array_equal(rows, [[1, 1], [0, 0]])
 
 
-def test_identity_ignores_uninformative_boundaries():
+def test_identity_binds_interior_scoring_of_selected_samples_only():
     samples = np.array([2, 0])
     objective = np.array([True, False, True, True])
     neutral = np.ones((3, 4, 3), np.float32)
@@ -37,11 +37,10 @@ def test_identity_ignores_uninformative_boundaries():
     scoring = neutral.copy()
 
     def digest():
-        return local_scoring_identity("scope", objective, scoring, neutral, samples, 0, 4)
+        return local_scoring_identity("scope", objective, scoring, samples, 0, 4)
 
     base = digest()
-    scoring[2] = 0
-    scoring[0, 0] = 0
+    scoring[1] = 0
     assert digest() == base
     scoring[0, 2] = 0
     assert digest() != base

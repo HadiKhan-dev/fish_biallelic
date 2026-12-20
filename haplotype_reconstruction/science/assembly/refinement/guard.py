@@ -37,8 +37,9 @@ from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel, ro_view
 
+from ..prepared import ASSEMBLY_CODES
 from .emissions import CENTER
-from .objective import lex_better, pair_code7, row_max, unordered_pairs
+from .objective import _LEX_COST_EPS, lex_better, pair_code7, row_max, unordered_pairs
 from .overloads import overloads_for
 from .window import (
     _LOCAL_PROBE,
@@ -50,6 +51,7 @@ from .window import (
     LENGTH,
     RESIDENT,
     SITES,
+    _edge_cost,
     _hazard_sum,
     _hazard_sum_direct,
     _resolve_stream_bounds,
@@ -66,9 +68,61 @@ from .window import site_cost as cost_at
 
 @kernel(overloads=overloads_for(__name__, "_lex_take"), inline="always", nogil=True)
 def _lex_take(v, k, w, l, reverse):
-    """(v, k) replaces the running lexicographic maximum (w, l): strictly better, or (under the
-    convention reversal) exactly equal (the last state among exact ties)."""
-    return v > w or (v == w and (k < l or (reverse and k == l)))
+    """(v, k) replaces the running lexicographic maximum (w, l): strictly better under ULP-immune
+    Lagrangian tie-break, or (under the convention reversal) exactly equal (the last state among ties)."""
+    if not math.isfinite(w):
+        return math.isfinite(v) or (reverse and v == w and k == l)
+    if not math.isfinite(v):
+        return False
+    dv = (v - w) - _LEX_COST_EPS * (k - l)
+    return dv > 0.0 or (dv == 0.0 and (k < l or (reverse and k == l)))
+
+
+# Distinguishing LLR wall (nats) above which a boundary site acts as a hard interval stop (D07-11).
+# Calibrated below the single-site centred robust ceiling (~1.99 nats) so a single clean high-depth
+# SNP (>= 1.4 nats, >= 4:1 LR) is 100% opaque (O(1) fast path, zero leakage on disjoint intervals),
+# while weak/low-depth reads (0..1.4 nats) transition C^1-smoothly.
+_GUARD_WALL_HI = 1.4
+# Cap on weak distinguishing sites walked past a permeable boundary so soft flanks stay O(1) per event.
+_GUARD_SOFT_WALK_CAP = np.int64(64)
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _guard_smoothstep(x):
+    """C^1 cubic Hermite smoothstep clamped to [0, 1]."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    return x * x * (3.0 - 2.0 * x)
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _site_uv_evidence(win, s, site, hu, hv, hp):
+    """Distinguishing log-likelihood spread |e(u, p) - e(v, p)| for sample ``s`` at ``site`` (D07-11)."""
+    e = np.empty(ASSEMBLY_CODES)
+    fj, kj, rj = locate(win, s, site)
+    if not site_logs(win, s, fj, kj, rj, e):
+        return 0.0
+    if hp >= 0:
+        cu = pair_code7(hu, hp)
+        cv = pair_code7(hv, hp)
+        return abs(e[cu] - e[cv])
+    if hu >= 0 and hv >= 0:
+        d0 = abs(e[pair_code7(hu, np.int16(0))] - e[pair_code7(hv, np.int16(0))])
+        d1 = abs(e[pair_code7(hu, np.int16(1))] - e[pair_code7(hv, np.int16(1))])
+        return d0 if d0 > d1 else d1
+    mn = e[0]
+    mx = e[0]
+    if e[1] < mn:
+        mn = e[1]
+    if e[1] > mx:
+        mx = e[1]
+    if e[2] < mn:
+        mn = e[2]
+    if e[2] > mx:
+        mx = e[2]
+    return mx - mn
 
 
 # Initial per-sample event buffer cap in path_switch_events (2-tier allocation): typical paths have
@@ -152,7 +206,7 @@ def _trace_one_sample(
     R = np.empty(founders)
     Rc = np.empty(founders)
     Ry = np.zeros(founders, np.int64)
-    e = np.empty(7)
+    e = np.empty(ASSEMBLY_CODES)
     row = f_start[i].copy()
     cst = fcnt_start[i].copy()
     seen = False
@@ -189,9 +243,9 @@ def _trace_one_sample(
                             mass = _hazard_sum(hazards, haz_tree, haz_leaves, last + 1, j + 1)
                         else:
                             mass = _hazard_sum_direct(hazards, last + 1, j + 1)
-                        cj = gap_cost(mass, K_cost)
+                        cj = _edge_cost(win[0], win[1], hazards, s, last, j, mass, K_cost, gap_cost(mass, K_cost))
                     else:
-                        cj = gap_cost(mass, K_cost)
+                        cj = _edge_cost(win[0], win[1], hazards, s, last, j, mass, K_cost, gap_cost(mass, K_cost))
                     seen = True
                     last = j
                     mass = 0.0
@@ -203,12 +257,12 @@ def _trace_one_sample(
                             rmass = _hazard_sum(hazards, haz_tree, haz_leaves, fj + 1, nxt + 1)
                         else:
                             rmass = _hazard_sum_direct(hazards, fj + 1, nxt + 1)
-                        cj = gap_cost(rmass, K_cost)
+                        cj = _edge_cost(win[0], win[1], hazards, s, fj, nxt, rmass, K_cost, gap_cost(rmass, K_cost))
                     else:
                         rmass = 0.0
                         for t in range(fj + 1, nxt + 1):
                             rmass += hazards[t]
-                        cj = gap_cost(rmass, K_cost)
+                        cj = _edge_cost(win[0], win[1], hazards, s, fj, nxt, rmass, K_cost, gap_cost(rmass, K_cost))
                     nxt = fj
             else:
                 cj = cost_at(win, s, fj, kj, rj)
@@ -284,7 +338,7 @@ def _trace_one_sample(
     for q in range(states):
         v = row[q] + g_end[i, q]
         k = cst[q] + gcnt_end[i, q]
-        if v > best_value or (v == best_value and (k < best_cnt or (reverse and k == best_cnt))):
+        if _lex_take(v, k, best_value, best_cnt, reverse):
             best_value = v
             best_cnt = k
             end = q
@@ -1605,6 +1659,664 @@ def _shared_savings_impl(
                 pairing_a = int(shared[f]) + int(shared[f + 1])
                 pairing_b = int(shared[f + 2]) + int(shared[f + 3])
                 cost += 0.5 * rem_costs[e] * max(pairing_a, pairing_b)
+        if cost > 0.0:
+            total += min(saved[rem_sample[i]], cost)
+    return total, span_lo, span_hi
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _soft_interval_flanks(
+    n_act, act_sample, act_u, act_v, act_partner, intervals, haps, win, lo_bound, hi_bound, mat_site, suf_perm
+):
+    """Compute evidence-permeable soft flanks ``(soft_lo, soft_hi, perm_lo, perm_hi)`` around hard intervals (D07-11).
+
+    O(1) fast path when a boundary site's distinguishing LLR already meets ``_GUARD_WALL_HI`` (1.4 nats).
+    Otherwise walks at most ``_GUARD_SOFT_WALK_CAP`` weak distinguishing sites inside ``[lo_bound, hi_bound)``.
+    """
+    founders_n = haps.shape[0]
+    soft_lo = np.empty(n_act, np.int64)
+    soft_hi = np.empty(n_act, np.int64)
+    perm_lo = np.zeros(n_act, np.float64)
+    perm_hi = np.zeros(n_act, np.float64)
+    for a in range(n_act):
+        la = intervals[a, 0]
+        ha = intervals[a, 1]
+        soft_lo[a] = la
+        soft_hi[a] = ha
+        if la >= ha:
+            continue
+        s = act_sample[a]
+        u = act_u[a]
+        v = act_v[a]
+        if u == v:
+            continue
+        pu = suf_perm[u]
+        pv = suf_perm[v]
+        pt = act_partner[a]
+        ppt = suf_perm[pt] if pt >= 0 else np.int64(-1)
+        if lo_bound <= la < hi_bound:
+            use_p = la >= mat_site
+            hu = haps[pu if use_p else u, la]
+            hv = haps[pv if use_p else v, la]
+            hp = haps[ppt if use_p else pt, la] if pt >= 0 else np.int16(-1)
+            e_lo = _site_uv_evidence(win, s, la, hu, hv, hp)
+            if e_lo < _GUARD_WALL_HI:
+                perm_lo[a] = _guard_smoothstep((_GUARD_WALL_HI - e_lo) / _GUARD_WALL_HI)
+                acc_e = e_lo
+                s_lo = lo_bound - 1
+                walked = np.int64(0)
+                for i in range(la - 1, lo_bound - 1, -1):
+                    up = i >= mat_site
+                    iu = haps[pu if up else u, i]
+                    iv = haps[pv if up else v, i]
+                    if iu == iv or skipped(win, s, i):
+                        continue
+                    is_dist = iu >= 0 or iv >= 0
+                    if not is_dist:
+                        if pt >= 0:
+                            iw = haps[ppt if up else pt, i]
+                            is_dist = iw == iu or iw == iv
+                        else:
+                            for w in range(founders_n):
+                                if w != u and w != v:
+                                    iw = haps[suf_perm[w] if up else w, i]
+                                    if iw == iu or iw == iv:
+                                        is_dist = True
+                                        break
+                    if not is_dist:
+                        continue
+                    ip = haps[ppt if up else pt, i] if pt >= 0 else np.int16(-1)
+                    acc_e += _site_uv_evidence(win, s, i, iu, iv, ip)
+                    walked += 1
+                    if acc_e >= _GUARD_WALL_HI or walked >= _GUARD_SOFT_WALK_CAP:
+                        s_lo = i
+                        break
+                soft_lo[a] = s_lo
+        if lo_bound <= ha < hi_bound:
+            use_p = ha >= mat_site
+            hu = haps[pu if use_p else u, ha]
+            hv = haps[pv if use_p else v, ha]
+            hp = haps[ppt if use_p else pt, ha] if pt >= 0 else np.int16(-1)
+            e_hi = _site_uv_evidence(win, s, ha, hu, hv, hp)
+            if e_hi < _GUARD_WALL_HI:
+                perm_hi[a] = _guard_smoothstep((_GUARD_WALL_HI - e_hi) / _GUARD_WALL_HI)
+                acc_e = e_hi
+                s_hi = hi_bound
+                walked = np.int64(0)
+                for i in range(ha + 1, hi_bound):
+                    up = i >= mat_site
+                    iu = haps[pu if up else u, i]
+                    iv = haps[pv if up else v, i]
+                    if iu == iv or skipped(win, s, i):
+                        continue
+                    is_dist = iu >= 0 or iv >= 0
+                    if not is_dist:
+                        if pt >= 0:
+                            iw = haps[ppt if up else pt, i]
+                            is_dist = iw == iu or iw == iv
+                        else:
+                            for w in range(founders_n):
+                                if w != u and w != v:
+                                    iw = haps[suf_perm[w] if up else w, i]
+                                    if iw == iu or iw == iv:
+                                        is_dist = True
+                                        break
+                    if not is_dist:
+                        continue
+                    ip = haps[ppt if up else pt, i] if pt >= 0 else np.int16(-1)
+                    acc_e += _site_uv_evidence(win, s, i, iu, iv, ip)
+                    walked += 1
+                    if acc_e >= _GUARD_WALL_HI or walked >= _GUARD_SOFT_WALK_CAP:
+                        s_hi = i
+                        break
+                soft_hi[a] = s_hi
+    return soft_lo, soft_hi, perm_lo, perm_hi
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _seg_top2_update(p1, s1, p2, s2, node, val, sample):
+    """Maintain top-2 distinct-sample weights at segment-tree ``node`` (M3)."""
+    if sample == s1[node]:
+        if val > p1[node]:
+            p1[node] = val
+    elif val > p1[node]:
+        p2[node] = p1[node]
+        s2[node] = s1[node]
+        p1[node] = val
+        s1[node] = sample
+    elif sample == s2[node]:
+        if val > p2[node]:
+            p2[node] = val
+    elif val > p2[node]:
+        p2[node] = val
+        s2[node] = sample
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _bisect_left_i64(arr, n, target):
+    lo = np.int64(0)
+    hi = np.int64(n)
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if arr[mid] < target:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _bisect_right_i64(arr, n, target):
+    lo = np.int64(0)
+    hi = np.int64(n)
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if arr[mid] <= target:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _shared_savings_smooth_impl(
+    rem_sample,
+    rem_offsets,
+    rem_events,
+    rem_costs,
+    saved,
+    witness_weights,
+    focal,
+    first,
+    second,
+    haps,
+    win,
+    total_sites,
+    mat_site,
+    suf_perm,
+):
+    """Smooth shared_savings returning ``(total, span_lo, span_hi)`` (D07-10 / D07-11).
+
+    Replaces binary witness inclusion and hard 1-site boundary stops with:
+    1. Continuous witness activity weights ``witness_weights[s]`` in ``[0, 1]``;
+    2. Evidence-permeable soft boundary flanks around weak distinguishing sites (``< 2.0`` nats);
+    3. Strictly O(M log M + M_sites) 2-pass linear sweep-line per ``(u, v)`` group and zero global
+       ``missing_witness`` contagion across unrelated coalesced samples.
+    """
+    founders_n = haps.shape[0]
+    trans = np.empty((4, 2), np.int64)
+    n_events = len(rem_events)
+    one_way = np.ones(n_events, np.bool_)
+    n_queues = 2 * founders_n
+    q_head = np.full(n_queues, -1, np.int64)
+    q_tail = np.full(n_queues, -1, np.int64)
+    q_next = np.full(n_events, -1, np.int64)
+    touched = np.empty(n_queues, np.int64)
+    in_touched = np.zeros(n_queues, np.bool_)
+    for i in range(len(rem_sample)):
+        lo, hi = rem_offsets[i], rem_offsets[i + 1]
+        n_touched = 0
+        for e in range(hi - lo):
+            idx = lo + e
+            n = transition_list(first, second, rem_events[idx, 1], rem_events[idx, 2], trans)
+            if n != 1:
+                continue
+            u, v = trans[0, 0], trans[0, 1]
+            if focal != u and focal != v:
+                continue
+            if u == v:
+                q_self = u
+                q_opp = u
+            elif u == focal:
+                q_self = v
+                q_opp = founders_n + v
+            else:
+                q_self = founders_n + u
+                q_opp = u
+            partner = q_head[q_opp]
+            if partner >= 0:
+                nxt = q_next[partner]
+                q_head[q_opp] = nxt
+                if nxt < 0:
+                    q_tail[q_opp] = -1
+                one_way[partner] = False
+                one_way[idx] = False
+            else:
+                q_next[idx] = -1
+                tl = q_tail[q_self]
+                if tl >= 0:
+                    q_next[tl] = idx
+                else:
+                    q_head[q_self] = idx
+                    if not in_touched[q_self]:
+                        in_touched[q_self] = True
+                        touched[n_touched] = q_self
+                        n_touched += 1
+                q_tail[q_self] = idx
+        for t in range(n_touched):
+            qi = touched[t]
+            q_head[qi] = -1
+            q_tail[qi] = -1
+            in_touched[qi] = False
+    n_entries = 0
+    for i in range(len(rem_sample)):
+        for e in range(rem_offsets[i], rem_offsets[i + 1]):
+            if one_way[e]:
+                n_entries += transition_list(first, second, rem_events[e, 1], rem_events[e, 2], trans)
+    if n_entries == 0:
+        return 0.0, total_sites, np.int64(0)
+    ent_sample = np.empty(n_entries, np.int64)
+    ent_event = np.empty(n_entries, np.int64)
+    ent_u = np.empty(n_entries, np.int64)
+    ent_v = np.empty(n_entries, np.int64)
+    ent_partner = np.full(n_entries, -1, np.int64)
+    ent_site = np.empty(n_entries, np.int64)
+    ev_first = np.full(n_events, -1, np.int64)
+    ev_count = np.zeros(n_events, np.int64)
+    m = 0
+    for i in range(len(rem_sample)):
+        for e in range(rem_offsets[i], rem_offsets[i + 1]):
+            if not one_way[e]:
+                continue
+            before = rem_events[e, 1]
+            after = rem_events[e, 2]
+            n = transition_list(first, second, before, after, trans)
+            partner = -1
+            if n == 1:
+                x1, y1 = first[before], second[before]
+                x2, y2 = first[after], second[after]
+                partner = x1 if (x1 == x2 or x1 == y2) else y1
+            ev_first[e] = m
+            ev_count[e] = n
+            for t in range(n):
+                ent_sample[m] = rem_sample[i]
+                ent_event[m] = e
+                ent_u[m] = trans[t, 0]
+                ent_v[m] = trans[t, 1]
+                ent_partner[m] = partner
+                ent_site[m] = rem_events[e, 0]
+                m += 1
+    uv_sample = np.full(founders_n * founders_n, -1, np.int64)
+    uv_multi = np.zeros(founders_n * founders_n, np.bool_)
+    for e in range(n_entries):
+        s_e = ent_sample[e]
+        if witness_weights[s_e] <= 0.0 and saved[s_e] <= 0.0:
+            continue
+        key_uv = ent_u[e] * founders_n + ent_v[e]
+        prev_s = uv_sample[key_uv]
+        if prev_s < 0:
+            uv_sample[key_uv] = s_e
+        elif prev_s != s_e:
+            uv_multi[key_uv] = True
+    n_act = 0
+    for e in range(n_entries):
+        if uv_multi[ent_u[e] * founders_n + ent_v[e]]:
+            n_act += 1
+    if n_act == 0:
+        return 0.0, total_sites, np.int64(0)
+    act_idx = np.empty(n_act, np.int64)
+    act_sample = np.empty(n_act, np.int64)
+    act_event = np.empty(n_act, np.int64)
+    act_u = np.empty(n_act, np.int64)
+    act_v = np.empty(n_act, np.int64)
+    act_partner = np.empty(n_act, np.int64)
+    act_site = np.empty(n_act, np.int64)
+    lo_bound = total_sites
+    hi_bound = np.int64(0)
+    a_pos = 0
+    for e in range(n_entries):
+        if uv_multi[ent_u[e] * founders_n + ent_v[e]]:
+            act_idx[a_pos] = e
+            act_sample[a_pos] = ent_sample[e]
+            act_event[a_pos] = ent_event[e]
+            act_u[a_pos] = ent_u[e]
+            act_v[a_pos] = ent_v[e]
+            act_partner[a_pos] = ent_partner[e]
+            s_e = ent_site[e]
+            act_site[a_pos] = s_e
+            if s_e < lo_bound:
+                lo_bound = s_e
+            if s_e + 1 > hi_bound:
+                hi_bound = s_e + 1
+            a_pos += 1
+    if lo_bound < 0:
+        lo_bound = np.int64(0)
+    if hi_bound > total_sites:
+        hi_bound = total_sites
+    if lo_bound > hi_bound:
+        lo_bound = hi_bound
+    intervals = _compute_shared_intervals(
+        np.int64(n_act),
+        act_sample,
+        act_u,
+        act_v,
+        act_partner,
+        act_site,
+        haps,
+        win,
+        lo_bound,
+        hi_bound,
+        mat_site,
+        suf_perm,
+        np.bool_(False),
+    )
+    soft_lo, soft_hi, perm_lo, perm_hi = _soft_interval_flanks(
+        np.int64(n_act),
+        act_sample,
+        act_u,
+        act_v,
+        act_partner,
+        intervals,
+        haps,
+        win,
+        lo_bound,
+        hi_bound,
+        mat_site,
+        suf_perm,
+    )
+    span_lo = total_sites
+    span_hi = np.int64(0)
+    for e in range(n_act):
+        lv = soft_lo[e]
+        hv = soft_hi[e]
+        if lv < span_lo:
+            span_lo = lv
+        if hv + 1 > span_hi:
+            span_hi = hv + 1
+    if span_lo < lo_bound:
+        span_lo = lo_bound
+    if span_hi > hi_bound:
+        span_hi = hi_bound
+    order = np.argsort(act_event, kind="mergesort")
+    order2 = np.empty(n_act, np.int64)
+    tmp = np.empty(n_act, np.int64)
+    for i in range(n_act):
+        tmp[i] = act_sample[order[i]]
+    p = np.argsort(tmp, kind="mergesort")
+    for i in range(n_act):
+        order2[i] = order[p[i]]
+    order, order2 = order2, order
+    for i in range(n_act):
+        tmp[i] = intervals[order[i], 1]
+    p = np.argsort(tmp, kind="mergesort")
+    for i in range(n_act):
+        order2[i] = order[p[i]]
+    order, order2 = order2, order
+    for i in range(n_act):
+        tmp[i] = intervals[order[i], 0]
+    p = np.argsort(tmp, kind="mergesort")
+    for i in range(n_act):
+        order2[i] = order[p[i]]
+    order, order2 = order2, order
+    for i in range(n_act):
+        tmp[i] = act_v[order[i]]
+    p = np.argsort(tmp, kind="mergesort")
+    for i in range(n_act):
+        order2[i] = order[p[i]]
+    order, order2 = order2, order
+    for i in range(n_act):
+        tmp[i] = act_u[order[i]]
+    p = np.argsort(tmp, kind="mergesort")
+    for i in range(n_act):
+        order2[i] = order[p[i]]
+    order = order2
+    shared_w = np.zeros(n_entries, np.float64)
+    g0 = 0
+    while g0 < n_act:
+        a0 = order[g0]
+        gu = act_u[a0]
+        gv = act_v[a0]
+        g1 = g0 + 1
+        while g1 < n_act and act_u[order[g1]] == gu and act_v[order[g1]] == gv:
+            g1 += 1
+        # Forward sweep over full witnesses (w_wit >= 1 - 1e-12) for hard overlap & query left soft flanks.
+        best_hi1 = np.int64(0)
+        best_s1 = np.int64(-1)
+        best_hi2 = np.int64(0)
+        best_s2 = np.int64(-1)
+        n_part = 0
+        n_soft_hi = 0
+        n_soft_lo = 0
+        for x in range(g0, g1):
+            a = order[x]
+            la = intervals[a, 0]
+            ha = intervals[a, 1]
+            if la >= ha:
+                continue
+            sa = act_sample[a]
+            wa = witness_weights[sa]
+            if 0.0 < wa < 1.0 - 1e-12:
+                n_part += 1
+            idx_a = act_idx[a]
+            other_hi = best_hi1 if (best_s1 >= 0 and best_s1 != sa) else (best_hi2 if best_s2 >= 0 else np.int64(-1))
+            if other_hi >= 0:
+                if la < other_hi:
+                    shared_w[idx_a] = 1.0
+                elif perm_lo[a] > shared_w[idx_a] and soft_lo[a] < other_hi:
+                    shared_w[idx_a] = perm_lo[a]
+            if wa >= 1.0 - 1e-12:
+                if best_s1 == sa:
+                    if ha > best_hi1:
+                        best_hi1 = ha
+                elif best_s1 < 0 or ha > best_hi1:
+                    best_hi2, best_s2 = best_hi1, best_s1
+                    best_hi1, best_s1 = ha, sa
+                elif best_s2 == sa:
+                    if ha > best_hi2:
+                        best_hi2 = ha
+                elif best_s2 < 0 or ha > best_hi2:
+                    best_hi2, best_s2 = ha, sa
+                if perm_hi[a] > 0.0 and soft_hi[a] > ha:
+                    n_soft_hi += 1
+                if perm_lo[a] > 0.0 and soft_lo[a] < la:
+                    n_soft_lo += 1
+        # Backward sweep over full witnesses for hard overlap & query right soft flanks.
+        min_lo1 = np.int64(0)
+        min_s1 = np.int64(-1)
+        min_lo2 = np.int64(0)
+        min_s2 = np.int64(-1)
+        for x in range(g1 - 1, g0 - 1, -1):
+            a = order[x]
+            la = intervals[a, 0]
+            ha = intervals[a, 1]
+            if la >= ha:
+                continue
+            sa = act_sample[a]
+            wa = witness_weights[sa]
+            idx_a = act_idx[a]
+            other_lo = min_lo1 if (min_s1 >= 0 and min_s1 != sa) else (min_lo2 if min_s2 >= 0 else total_sites + 1)
+            if other_lo <= total_sites:
+                if other_lo < ha:
+                    shared_w[idx_a] = 1.0
+                elif perm_hi[a] > shared_w[idx_a] and other_lo < soft_hi[a]:
+                    shared_w[idx_a] = perm_hi[a]
+            if wa >= 1.0 - 1e-12:
+                if min_s1 == sa:
+                    if la < min_lo1:
+                        min_lo1 = la
+                elif min_s1 < 0 or la < min_lo1:
+                    min_lo2, min_s2 = min_lo1, min_s1
+                    min_lo1, min_s1 = la, sa
+                elif min_s2 == sa:
+                    if la < min_lo2:
+                        min_lo2 = la
+                elif min_s2 < 0 or la < min_lo2:
+                    min_lo2, min_s2 = la, sa
+        # Exact O(M log M) witness soft-flank passes (M3): for every query with shared_w < 1 (no hard overlap
+        # with any different-sample full witness), witness right flank overlaps iff hb <= la < soft_hi[b], and
+        # witness left flank overlaps iff soft_lo[b] < ha <= lb. Iterative segment tree with top-2 distinct-sample
+        # max permeability per node computes exact maxima without dropping shorter high-permeability witnesses.
+        if n_soft_hi > 0 or n_soft_lo > 0:
+            n_q = np.int64(0)
+            for x in range(g0, g1):
+                a = order[x]
+                if intervals[a, 0] < intervals[a, 1] and shared_w[act_idx[a]] < 1.0:
+                    n_q += 1
+            if n_q > 0:
+                q_act = np.empty(n_q, np.int64)
+                q_la = np.empty(n_q, np.int64)
+                qi = np.int64(0)
+                for x in range(g0, g1):
+                    a = order[x]
+                    if intervals[a, 0] < intervals[a, 1] and shared_w[act_idx[a]] < 1.0:
+                        q_act[qi] = a
+                        q_la[qi] = intervals[a, 0]
+                        qi += 1
+                size = np.int64(1)
+                while size < n_q:
+                    size <<= 1
+                p1 = np.zeros(2 * size, np.float64)
+                p2 = np.zeros(2 * size, np.float64)
+                s1 = np.full(2 * size, np.int64(-1), np.int64)
+                s2 = np.full(2 * size, np.int64(-1), np.int64)
+                if n_soft_hi > 0:
+                    for x in range(g0, g1):
+                        b = order[x]
+                        lb = intervals[b, 0]
+                        hb = intervals[b, 1]
+                        if lb >= hb:
+                            continue
+                        sb = act_sample[b]
+                        if witness_weights[sb] >= 1.0 - 1e-12 and perm_hi[b] > 0.0 and soft_hi[b] > hb:
+                            l_idx = _bisect_left_i64(q_la, n_q, hb)
+                            r_idx = _bisect_left_i64(q_la, n_q, soft_hi[b])
+                            pb = perm_hi[b]
+                            seg_l = l_idx + size
+                            seg_r = r_idx + size
+                            while seg_l < seg_r:
+                                if seg_l & 1:
+                                    _seg_top2_update(p1, s1, p2, s2, seg_l, pb, sb)
+                                    seg_l += 1
+                                if seg_r & 1:
+                                    seg_r -= 1
+                                    _seg_top2_update(p1, s1, p2, s2, seg_r, pb, sb)
+                                seg_l >>= 1
+                                seg_r >>= 1
+                    for q in range(n_q):
+                        a = q_act[q]
+                        sa = act_sample[a]
+                        idx_a = act_idx[a]
+                        best_w = shared_w[idx_a]
+                        v = np.int64(q) + size
+                        while v >= 1:
+                            wv = p1[v] if (s1[v] >= 0 and s1[v] != sa) else (p2[v] if s2[v] >= 0 else 0.0)
+                            if wv > best_w:
+                                best_w = wv
+                            v >>= 1
+                        shared_w[idx_a] = best_w
+                if n_soft_lo > 0:
+                    if n_soft_hi > 0:
+                        for v in range(2 * size):
+                            p1[v] = 0.0
+                            p2[v] = 0.0
+                            s1[v] = np.int64(-1)
+                            s2[v] = np.int64(-1)
+                    q_ha_raw = np.empty(n_q, np.int64)
+                    for q in range(n_q):
+                        q_ha_raw[q] = intervals[q_act[q], 1]
+                    p_ha = np.argsort(q_ha_raw, kind="mergesort")
+                    q_ha = np.empty(n_q, np.int64)
+                    q_act_ha = np.empty(n_q, np.int64)
+                    for q in range(n_q):
+                        idx_q = p_ha[q]
+                        q_ha[q] = q_ha_raw[idx_q]
+                        q_act_ha[q] = q_act[idx_q]
+                    for x in range(g0, g1):
+                        b = order[x]
+                        lb = intervals[b, 0]
+                        hb = intervals[b, 1]
+                        if lb >= hb:
+                            continue
+                        sb = act_sample[b]
+                        if witness_weights[sb] >= 1.0 - 1e-12 and perm_lo[b] > 0.0 and soft_lo[b] < lb:
+                            l_idx = _bisect_right_i64(q_ha, n_q, soft_lo[b])
+                            r_idx = _bisect_right_i64(q_ha, n_q, lb)
+                            pb = perm_lo[b]
+                            seg_l = l_idx + size
+                            seg_r = r_idx + size
+                            while seg_l < seg_r:
+                                if seg_l & 1:
+                                    _seg_top2_update(p1, s1, p2, s2, seg_l, pb, sb)
+                                    seg_l += 1
+                                if seg_r & 1:
+                                    seg_r -= 1
+                                    _seg_top2_update(p1, s1, p2, s2, seg_r, pb, sb)
+                                seg_l >>= 1
+                                seg_r >>= 1
+                    for q in range(n_q):
+                        a = q_act_ha[q]
+                        sa = act_sample[a]
+                        idx_a = act_idx[a]
+                        best_w = shared_w[idx_a]
+                        v = np.int64(q) + size
+                        while v >= 1:
+                            wv = p1[v] if (s1[v] >= 0 and s1[v] != sa) else (p2[v] if s2[v] >= 0 else 0.0)
+                            if wv > best_w:
+                                best_w = wv
+                            v >>= 1
+                        shared_w[idx_a] = best_w
+        if n_part > 0:
+            # Rare near-threshold partial witnesses (1e-9 < activity < 1e-3): exact smooth witness weight.
+            part_pos = np.empty(n_part, np.int64)
+            pp = 0
+            for x in range(g0, g1):
+                a = order[x]
+                if intervals[a, 0] < intervals[a, 1]:
+                    wa = witness_weights[act_sample[a]]
+                    if 0.0 < wa < 1.0 - 1e-12:
+                        part_pos[pp] = a
+                        pp += 1
+            for x in range(g0, g1):
+                a = order[x]
+                la = intervals[a, 0]
+                ha = intervals[a, 1]
+                idx_a = act_idx[a]
+                if la >= ha or shared_w[idx_a] >= 1.0:
+                    continue
+                sa = act_sample[a]
+                for pi in range(pp):
+                    b = part_pos[pi]
+                    sb = act_sample[b]
+                    if sb == sa:
+                        continue
+                    wb = witness_weights[sb]
+                    if wb <= shared_w[idx_a]:
+                        continue
+                    lb = intervals[b, 0]
+                    hb = intervals[b, 1]
+                    ov = 0.0
+                    if la < hb and lb < ha:
+                        ov = 1.0
+                    else:
+                        if perm_lo[a] > ov and soft_lo[a] < hb and lb < ha:
+                            ov = perm_lo[a]
+                        if perm_hi[a] > ov and la < hb and lb < soft_hi[a]:
+                            ov = perm_hi[a]
+                        if perm_lo[b] > ov and la < hb and soft_lo[b] < ha:
+                            ov = perm_lo[b]
+                        if perm_hi[b] > ov and la < soft_hi[b] and lb < ha:
+                            ov = perm_hi[b]
+                    cand_w = wb * ov
+                    if cand_w > shared_w[idx_a]:
+                        shared_w[idx_a] = cand_w
+        g0 = g1
+    total = 0.0
+    for i in range(len(rem_sample)):
+        cost = 0.0
+        for e in range(rem_offsets[i], rem_offsets[i + 1]):
+            f = ev_first[e]
+            if f < 0:
+                continue
+            if ev_count[e] == 1:
+                w_e = shared_w[f]
+                if w_e > 0.0:
+                    cost += w_e * rem_costs[e]
+            else:
+                pairing_a = shared_w[f] + shared_w[f + 1]
+                pairing_b = shared_w[f + 2] + shared_w[f + 3]
+                best_p = pairing_a if pairing_a > pairing_b else pairing_b
+                if best_p > 0.0:
+                    cost += 0.5 * rem_costs[e] * best_p
         if cost > 0.0:
             total += min(saved[rem_sample[i]], cost)
     return total, span_lo, span_hi

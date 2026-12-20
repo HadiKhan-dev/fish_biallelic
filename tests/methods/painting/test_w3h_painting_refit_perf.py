@@ -241,6 +241,7 @@ def test_b070_unit_batch_foreign_own_blocks_swap_perm_and_validation(monkeypatch
         minor=1,  # 2 * minor + 3 = 5 own classes, while unit_batches + foreign_read_share yields width = 2
         parameters=rs_params,
         unit_batches=True,
+        corrected_rows=tuple(range(n_samples)),  # D08-07: deep + zero foreign_depth yields genuine unit bypass
         foreign_read_share=0.05,
     )
     assert_array_equal(builder._swap_perm(1), np.array([0], dtype=np.int64))

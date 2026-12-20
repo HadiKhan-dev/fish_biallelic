@@ -85,12 +85,21 @@ def typical_bin_gap(blocks, sites_per_bin: int) -> float:
 
     blocks: one float64[L_b] array of ascending map coordinates (Morgans, a common origin) per block of the unit, in
     genomic order. Bins hold ``sites_per_bin`` sites and start anew in every block, as the binned objectives lay
-    them out (a block's last bin may be shorter); a bin's centre is its middle site. A unit with a single bin has no
-    change between bins to price and returns its whole span; fewer than two sites give 0.
+    them out (a block's last bin may be shorter); a bin's centre is its middle site. A unit with a single bin returns
+    its whole span; a single block with one full bin plus a partial second bin smoothly blends from whole span toward
+    the two-bin centre gap by the tail bin's fill fraction so +1 site across ``sites_per_bin`` never jumps (D03-63).
+    Fewer than two sites give 0.
     """
-    centres, first, last, sites = _bin_centres(blocks, sites_per_bin)
+    size = max(int(sites_per_bin), 1)
+    centres, first, last, sites = _bin_centres(blocks, size)
     if sites < 2:
         return 0.0
     if len(centres) < 2:
         return float(last - first)
-    return float(np.median(np.diff(np.asarray(centres, dtype=np.float64))))
+    gap = float(np.median(np.diff(np.asarray(centres, dtype=np.float64))))
+    if len(centres) == 2 and sites < 2 * size:
+        nonempty = [np.asarray(b) for b in blocks if len(b)]
+        if len(nonempty) == 1:
+            tail_fill = float(sites - size) / float(size)
+            return (1.0 - tail_fill) * float(last - first) + tail_fill * gap
+    return gap

@@ -2,9 +2,8 @@
 
 Kept free of post-join refinement, exchange, and gap_refit imports so
 JOIN_CODE_ROOTS binds only the modules that execute during a join batch (A17-12).
-Local scoring identity (A20-01 / A35-02) binds the batch's exact objective mask plus
-per-sample boundary float32 scoring triples, guaranteeing bit-identical join caching
-without whole-contig objective invalidation across ctx.l1 -> ctx.l2 -> final.
+Corrected joins bind the scored cells used by the batch. A change to read
+sharing outside the batch matters only if its effect reaches those cells.
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ from haplotype_reconstruction.contracts.panels import PreparedPanel
 from haplotype_reconstruction.contracts.payload import to_payload
 from haplotype_reconstruction.contracts.roles import require_schema
 from haplotype_reconstruction.core.digest import array_digest, json_digest
-from haplotype_reconstruction.science.assembly.evidence import objective_boundaries
+from haplotype_reconstruction.science.assembly.prepared import scoring_alleles
 from haplotype_reconstruction.store.container import CheckpointFile
 from haplotype_reconstruction.store.identity import CodeIdentity, code_dependency_identity
 from haplotype_reconstruction.store.protocol import Derivation, NumericalPolicy, publish, resume
@@ -90,13 +89,15 @@ def normalise_join_task(task: JoinTask) -> tuple[JoinTask, int, int]:
 
 
 def prepared_field_digests(prepared: Sequence[PreparedPanel]) -> dict[int, dict[str, dict[str, str]]]:
-    """Hash each prepared panel's four join-bound arrays once, keyed by ``panel.block``, for reuse across levels."""
+    """Hash each prepared panel's five join-bound arrays and their reading level once, keyed by ``panel.block``, for reuse across levels."""
     return {
         int(p.block): dict(
             positions={"array": array_digest(p.positions)},
             kept={"array": array_digest(p.kept)},
             released={"array": array_digest(p.released)},
             inference={"array": array_digest(p.inference)},
+            alt_probability={"array": array_digest(p.alt_probability)},
+            reading_level={"scalar": json_digest(p.reading_level)},
         )
         for p in prepared
     }
@@ -108,7 +109,7 @@ def _prepared_join_identity(
     source_blocks: Sequence[int] | None = None,
     field_digests: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Hash the prepared-panel fields bound by join derivations (excluding unused alt_probability/support)."""
+    """Hash the prepared-panel fields bound by join derivations (excluding unused support)."""
     if field_digests is not None and source_blocks is not None:
         return [
             dict(block=int(p.block), site_start=int(p.site_start), **field_digests[int(src_block)])
@@ -122,6 +123,8 @@ def _prepared_join_identity(
             kept={"array": array_digest(p.kept)},
             released={"array": array_digest(p.released)},
             inference={"array": array_digest(p.inference)},
+            alt_probability={"array": array_digest(p.alt_probability)},
+            reading_level={"scalar": json_digest(p.reading_level)},
         )
         for p in prepared
     ]
@@ -148,7 +151,7 @@ def objective_sites_mask(prepared: Sequence[PreparedPanel], sites: int) -> np.nd
     for panel in prepared:
         start = int(panel.site_start)
         kept = np.asarray(panel.kept, dtype=np.bool_)
-        mask[start : start + len(kept)] = kept & np.any(np.asarray(panel.inference) >= 0, axis=0)
+        mask[start : start + len(kept)] = kept & np.any(scoring_alleles(panel) >= 0, axis=0)
     return mask
 
 
@@ -156,29 +159,18 @@ def local_scoring_identity(
     base_scoring_identity: str,
     objective: np.ndarray,
     scoring: np.ndarray | None,
-    neutral: np.ndarray | None,
     samples: np.ndarray,
     first: int,
     stop: int,
     *,
     objective_digest: str | None = None,
 ) -> str:
-    """Exact batch-local scoring identity for read-sharing-corrected scoring views (A20-01 / A35-02).
+    """Bind the corrected scores of the selected samples over just this batch.
 
-    In ``science.assembly.evidence._stay_probabilities``, the read-sharing correction at a sample's
-    informative objective site ``j`` depends only on its immediately preceding and immediately following
-    informative objective sites. Therefore, within batch ``[first, stop)``:
-    - every interior informative objective site ``j_first(s) < j < j_last(s)`` is a pure function of
-      ``(base_scoring_identity, objective[first:stop])``;
-    - every non-objective or uninformative site is untouched (pure function of ``base_scoring_identity``);
-    - only each sample's first and last informative objective sites ``j_first(s)`` and ``j_last(s)`` inside
-      ``[first, stop)`` can be affected by ``objective`` outside ``[first, stop)``.
-
-    Hashing ``base_scoring_identity`` + ``objective[first:stop]`` + each sample's exact boundary float32
-    triples ``scoring[s, j_first(s)]`` and ``scoring[s, j_last(s)]`` (with their indices) is 100%
-    bit-identical to hashing the full slice, with zero false cache hits and full cache reuse across
-    distant block changes. When ``scoring`` is None, hashes the full ``objective`` mask safely (since any
-    sample uninformative at ``prev_obj``/``next_obj`` depends on earlier/later informative objective sites).
+    A fractional read-memory update retains part of the preceding state.
+    Even interior cells can change with the same called sites and identical
+    endpoint scores. Stream one sample at a time to bound scratch. With no
+    array the caller supplies the upstream identity and full objective mask.
     """
     obj = np.asarray(objective, dtype=np.bool_)
     first_i, stop_i = int(first), int(stop)
@@ -195,20 +187,11 @@ def local_scoring_identity(
             )
         )
     obj_slice = np.ascontiguousarray(obj[first_i:stop_i], dtype=np.bool_)
-    obj_local = np.flatnonzero(obj_slice)
-    sample_indices = np.asarray(samples, dtype=np.int64)
-    n_samples = len(sample_indices)
-    probe = scoring if neutral is None else neutral
-    bounds_idx = objective_boundaries(probe, sample_indices, obj_local + first_i, first_i)
-    bounds_val = np.zeros((n_samples, 2, 3), dtype=np.float32)
-    present = bounds_idx[:, 0] >= 0
-    bounds_val[present] = scoring[sample_indices[present, None], bounds_idx[present] + first_i]
     return json_digest(
         dict(
             base=base_scoring_identity,
             objective=array_digest(obj_slice),
-            boundary_sites=array_digest(bounds_idx),
-            boundary_values=array_digest(bounds_val),
+            scoring=_scoring_slice_digest(scoring, samples, first_i, stop_i),
         )
     )
 
@@ -220,7 +203,6 @@ def join_derivation(
     evidence_identity: str,
     scoring_identity: str | None = None,
     objective: np.ndarray | None = None,
-    neutral: np.ndarray | None = None,
     numerical_policy: NumericalPolicy | None = None,
     code: CodeIdentity | None = None,
     settings_identity: Mapping[str, Any] | None = None,
@@ -229,13 +211,10 @@ def join_derivation(
 ) -> Derivation:
     """Identity of precisely the normalized batch data, masks, branches and sources.
 
-    Cached PreparedPanel.digest is never read. Absolute bp positions, inference
-    and release arrays are bound directly (unused alt_probability/support are omitted).
-    L1 omits unused horizon controls. When ``scoring_identity`` is provided without
-    ``objective``, scoring is bound by upstream identity + (samples, site_span) with
-    zero array indexing; when ``objective`` is also provided (read-sharing correction
-    active), ``local_scoring_identity`` binds only the batch's objective slice and
-    per-sample boundary float32 triples for exact bit-identical locality.
+    Bind positions, calls, retention and ALT probabilities directly, omitting
+    support and the cached panel digest. L1 omits unused horizon controls.
+    Uncorrected arrays need only upstream identity and sample/site ranges.
+    For weighted read sharing, also bind the actual batch scores.
     """
     local, first, stop = normalise_join_task(task)
     settings = identity_value(local.settings) if settings_identity is None else dict(settings_identity)
@@ -261,12 +240,10 @@ def join_derivation(
         parameters["site_span"] = [first, stop]
         if objective is not None:
             sc_arr = scoring if isinstance(scoring, np.ndarray) else None
-            nu_arr = neutral if isinstance(neutral, np.ndarray) else None
             bound_scoring = local_scoring_identity(
                 scoring_identity,
                 objective,
                 sc_arr,
-                nu_arr,
                 task.samples,
                 first,
                 stop,

@@ -184,7 +184,12 @@ def _values(moments):
     return np.divide(exposure - square, exposure, out=np.full_like(exposure, np.nan), where=exposure > 0)
 
 
-def _lower_weight(total, rows, blocks, z):
+# Smooth dispersion ramp width below F = 1.0 (dimensionless dispersion units): full weight at F >= 1.0,
+# C^1 smoothstep attenuation to 0 at F <= 1.0 - _SUB_POISSON_RAMP with exact (1 - F) bias subtraction.
+_SUB_POISSON_RAMP = 0.05
+
+
+def _lower_weight(total, rows, blocks, z, sub_bias=0.0):
     if np.count_nonzero(rows[:, 1]) < 2 or np.count_nonzero(blocks[:, 1]) < 2:
         return 0.0
     deleted_rows, deleted_blocks = _values(total - rows), _values(total - blocks)
@@ -193,20 +198,28 @@ def _lower_weight(total, rows, blocks, z):
         return 0.0
     sample_se = np.sqrt(len(rows) - 1) * np.std(deleted_rows)
     block_se = np.sqrt(len(blocks) - 1) * np.std(deleted_blocks)
-    return max(0.0, float(point - z * (sample_se + block_se)))
+    return max(0.0, float(point - sub_bias - z * (sample_se + block_se)))
 
 
 def apply_tail(sharing: ReadSharing, depth: np.ndarray, positions: np.ndarray) -> ReadSharing:
     """Add working weights on the final evidence axis, preserving the fitted range and signed estimates."""
     if sharing.status != "resolved_within" or sharing.range_bp <= 0:
         return sharing
-    # The moment identity 1 - E[(a - d)^2] / E[a + d] = (1 - F) + phi is a conservative lower bound on phi only
-    # under assumption (F): F >= 1 (Poisson or overdispersed). Sub-Poisson depths inject spurious positive sharing.
-    if sharing.dispersion < 1.0 or (
-        math.isfinite(sharing.poisson_dispersion_se)
-        and sharing.poisson_dispersion + _UPPER_Z * sharing.poisson_dispersion_se < 1.0
-    ):
+    # The moment identity 1 - E[(a - d)^2] / E[a + d] = (1 - F) + phi is a conservative lower bound on phi under
+    # assumption (F): F >= 1 (Poisson or overdispersed). Below F = 1, subtract the sub-Poisson bias (1 - F) and
+    # smoothly C^1-ramp the tail weight to 0 across [1 - _SUB_POISSON_RAMP, 1] rather than toggling discontinuously
+    # at F == 1.0.
+    bias_pooled = max(0.0, 1.0 - float(sharing.dispersion))
+    if math.isfinite(sharing.poisson_dispersion_se):
+        upper_pois = float(sharing.poisson_dispersion) + _UPPER_Z * float(sharing.poisson_dispersion_se)
+        bias_pois = max(0.0, 1.0 - upper_pois)
+    else:
+        bias_pois = 0.0
+    sub_bias = max(bias_pooled, bias_pois)
+    if sub_bias >= _SUB_POISSON_RAMP:
         return sharing
+    s_disp = 1.0 - sub_bias / _SUB_POISSON_RAMP
+    disp_weight = s_disp * s_disp * (3.0 - 2.0 * s_disp)
     edges = sharing.edges
     stop = int(edges.searchsorted(sharing.range_bp))
     if stop >= len(edges) - 1:
@@ -239,7 +252,7 @@ def apply_tail(sharing: ReadSharing, depth: np.ndarray, positions: np.ndarray) -
     z = ndtri(1.0 - _ALPHA / len(selected))
     applied = np.zeros(len(edges) - 1)
     for i, b in enumerate(selected):
-        applied[b] = _lower_weight(total[i], rows[:, i], blocks[:, i], z)
+        applied[b] = disp_weight * _lower_weight(total[i], rows[:, i], blocks[:, i], z, sub_bias=sub_bias)
     if not applied.any():
         return sharing
     added_mass = float((sharing.pairs @ applied) * (2.0 / sharing.sites))

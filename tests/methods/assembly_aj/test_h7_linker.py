@@ -312,7 +312,8 @@ def test_h7_proxy_coldspot_protection_20mb():
     assert coldspot_count <= 64
     assert int(np.sum((px < 25_000) | (px >= 75_000))) >= 1900
 
-    # Standalone ΔM = 0 component (all sites on one coldspot) keeps 200 left + 200 right + <= 64 interior.
+    # Standalone ΔM = 0 component (all sites on one coldspot, no arms crowded out) keeps full symmetric budget
+    # smoothly without a 2000 -> 464 collapse (D05-08).
     gm_flat = ChromosomeGeneticMap(
         contig="all_cold",
         positions_bp=np.array([float(positions[0]), float(positions[9_999])]),
@@ -320,7 +321,7 @@ def test_h7_proxy_coldspot_protection_20mb():
         default_rate_cm_per_mb=0.0,
     )
     px_flat = proxy_from_usable(np.ones(10_000, dtype=np.bool_), 2000, positions[:10_000], gm_flat)
-    assert len(px_flat) == 200 + 64 + 200
+    assert len(px_flat) == 2000
     assert_array_equal(px_flat[:200], np.arange(200))
     assert_array_equal(px_flat[-200:], np.arange(9_800, 10_000))
     assert_array_equal(px_flat, 9_999 - px_flat[::-1])
@@ -397,14 +398,12 @@ def test_h7_proxy_200k_sites_compiled_kernels_and_bounds():
     # 100,000-site coldspot plateau is capped deterministically to <= 64 interior sites.
     assert int(np.sum((px_cold >= 50_000) & (px_cold < 150_000))) <= 64
 
-    # Both streaming hot-path kernels execute through their declared compiled Numba overloads (no undeclared fallback).
-    for fn in (linker_proxies._cap_plateaus_kernel, linker_proxies._group_morgan_strata):
-        compiled = set(fn.signatures)
-        declared = set(fn.kernel_declaration.overloads)
-        assert compiled == declared, f"{fn.__name__} compiled {compiled} != declared {declared}"
+    # Streaming smooth density selector executes through its declared compiled Numba overload (no undeclared fallback).
+    compiled = set(linker_proxies._smooth_proxy_select_kernel.signatures)
+    declared = set(linker_proxies._smooth_proxy_select_kernel.kernel_declaration.overloads)
+    assert compiled == declared, f"_smooth_proxy_select_kernel compiled {compiled} != declared {declared}"
 
-    # Direct algorithmic work checks: single-pass plateau capping reduces the 100k plateau to 64 sites,
-    # and stratum grouping partitions all remaining interior sites into <= G contiguous runs.
+    # Legacy helper kernels remain callable with declared overloads.
     m_cold = np.ascontiguousarray(gm_cold.cumulative_morgans(positions[200 : length - 200]), dtype=np.float64)
     capped, keep_local = linker_proxies._cap_plateaus_kernel(m_cold, 64, float(m_cold[0]), float(m_cold[-1]))
     assert capped
@@ -414,6 +413,8 @@ def test_h7_proxy_200k_sites_compiled_kernels_and_bounds():
     assert len(uniq) <= 201
     assert int(counts.sum()) == len(m_after)
     assert np.all(np.diff(first_idx) > 0)
+    for fn in (linker_proxies._cap_plateaus_kernel, linker_proxies._group_morgan_strata):
+        assert set(fn.signatures) == set(fn.kernel_declaration.overloads)
 
 
 @pytest.mark.method_unit("aj07")

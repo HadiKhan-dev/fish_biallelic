@@ -203,7 +203,7 @@ def test_gated_site_classes_recovers_conv_and_misfit_and_is_swap_equivariant():
         data["start"], data["error"], data["het"],
     )
     fit, (loss_w,) = fit_site_classes([profile])
-    loss_sites, _ = site_rates(profile, loss_w)
+    loss_sites, _ = site_rates(profile, loss_w, fit.component_shares)
     class_sites, class_weights = gated_site_classes(profile, fit)
 
     assert len(class_sites) > 0
@@ -303,7 +303,7 @@ def test_clean_sites_below_gate_produce_zero_overrides_and_untouched_view():
         data["start"], data["error"], data["het"],
     )
     fit, (loss_w,) = fit_site_classes([profile])
-    loss_sites, _ = site_rates(profile, loss_w)
+    loss_sites, _ = site_rates(profile, loss_w, fit.component_shares)
     class_sites, class_weights = gated_site_classes(profile, fit)
     assert len(loss_sites) == 0
     assert len(class_sites) == 0

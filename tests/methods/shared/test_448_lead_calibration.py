@@ -9,7 +9,7 @@ from haplotype_reconstruction.science.shared import calibration as cal, reads
 
 def test_failure_mle_weak_and_flat_terms():
     assert cal._failure_rate(np.full(100, 0.01)) == cal._FAILURE_BOUNDS[1]  # constrained endpoint
-    assert cal._failure_rate(np.zeros(20)) == cal._FAILURE_START  # no information
+    assert cal._failure_rate(np.zeros(20)) == cal._FAILURE_BOUNDS[0]  # continuous lower-bound limit (D03-64)
     # At a perfect indicator, m failed sites of n give the binomial MLE. Tolerance exceeds solver error.
     assert cal._failure_rate(np.array([np.inf] + [-np.inf] * 7)) == pytest.approx(0.125, abs=1e-9)
     rng = np.random.default_rng(448)

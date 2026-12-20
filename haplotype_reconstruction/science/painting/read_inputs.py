@@ -183,25 +183,46 @@ class _DeferredCoherentMatrices:
         return result
 
 
-def _override_site_mask(likelihoods, sites: np.ndarray) -> np.ndarray:
-    """bool[len(sites)]: sites whose GLs come from MissedLikelihoods.override_sites (skipping raw read_model gamma)."""
+def _gather_overrides(likelihoods, sites: np.ndarray, samples):
+    """Continuous class weights and sparse homozygous donor ratios on the requested axes.
+
+    Sites without an override use the ordinary count law. An unweighted
+    override replaces the entire law, suppressing the raw gamma factor.
+    """
+    from ..shared.observation import _take_override_gl
+
     n_sites = len(sites)
-    mask = np.zeros(n_sites, dtype=np.bool_)
+    empty = (np.empty(0, np.int64), np.empty((0, 0, 2), np.float64))
+    weights = np.zeros(n_sites, dtype=np.float64)
     if n_sites == 0:
-        return mask
+        return weights, empty
     cur = likelihoods
     while cur is not None and not isinstance(cur, MissedLikelihoods):
         cur = getattr(cur, "source", None)
     if cur is None or cur.override_sites is None or len(cur.override_sites) == 0:
-        return mask
+        return weights, empty
     ov = cur.override_sites
     cols = np.asarray(sites, dtype=np.int64)
     if np.any(cols < 0):
         cols = np.where(cols < 0, cols + cur.shape[1], cols)
     pos = np.searchsorted(ov, cols)
     in_bounds = pos < len(ov)
-    mask[in_bounds] = ov[pos[in_bounds]] == cols[in_bounds]
-    return mask
+    hit = np.zeros(n_sites, dtype=np.bool_)
+    hit[in_bounds] = ov[pos[in_bounds]] == cols[in_bounds]
+    if not np.any(hit):
+        return weights, empty
+    ov_w = getattr(cur, "override_weights", None)
+    if ov_w is not None:
+        weights[hit] = np.clip(np.asarray(ov_w, dtype=np.float64)[pos[hit]], 0.0, 1.0)
+    else:
+        weights[hit] = 1.0
+    ratios = getattr(cur, "donor_ratios", None)
+    if ratios is None:
+        return weights, empty
+    slots = np.full(n_sites, -1, dtype=np.int64)
+    slots[hit] = np.arange(np.count_nonzero(hit), dtype=np.int64)
+    batch = np.ascontiguousarray(_take_override_gl(ratios, samples, pos[hit]), dtype=np.float64)
+    return weights, (slots, batch)
 
 
 def _gather_site_inputs(likelihoods, observed, sites, samples, flags, alt_probability, background_frequency):
@@ -211,7 +232,8 @@ def _gather_site_inputs(likelihoods, observed, sites, samples, flags, alt_probab
         np.asarray(alt_probability, dtype=np.float64),
         np.asarray(background_frequency, dtype=np.float64)[None, :],
     ])
-    return gl, seen & flags, miss, homozygote_factor, _override_site_mask(likelihoods, sites), alt_rows
+    weights, donor = _gather_overrides(likelihoods, sites, samples)
+    return gl, seen & flags, miss, homozygote_factor, weights, alt_rows, donor
 
 
 class ReadEmissionBuilder:
@@ -259,7 +281,7 @@ class ReadEmissionBuilder:
                  parameters: ReadStateParameters, confidence_correlation=None, library=None, survivals=None, *,
                  cache_bytes: int = READ_STATE_CACHE_BYTES, map_work=None, unit_batches: bool = False,
                  label_correlation=None, foreign_read_share: float | np.ndarray = 0.0,
-                 corrected_rows=(), allele_misread=0.0,
+                 corrected_rows=(), contamination_weights=None, allele_misread=0.0,
                  heterozygote=None, het_inverse: float = 0.0):
         self.base = base
 
@@ -278,17 +300,30 @@ class ReadEmissionBuilder:
         )
         self.het_inverse = float(het_inverse)
         self.covering = np.asarray(covering, dtype=np.float64)
-        self.corrected = np.zeros(n, dtype=bool)
-        self.corrected[np.asarray(corrected_rows, dtype=np.int64)] = True
+        if contamination_weights is not None:
+            cw = np.clip(np.asarray(contamination_weights, dtype=np.float64), 0.0, 1.0)
+            self.contamination_weights = np.broadcast_to(cw, (n,)).copy()
+        else:
+            self.contamination_weights = np.zeros(n, dtype=np.float64)
+            if len(corrected_rows):
+                self.contamination_weights[np.asarray(corrected_rows, dtype=np.int64)] = 1.0
+        self.corrected = self.contamination_weights >= 1.0
         self.cohort = cohort
         self.allele_misread = allele_misread
         self.minor = int(minor)
         self.parameters = parameters
-        self._offset_widths = [
-            reads.offset_pilot_width(self.covering[self.library == index], law.loss, parameters)
-            if law.loss > 0.0 else parameters.offsets
-            for index, law in enumerate(self.survivals)
-        ]
+        self._offset_widths = []
+        for index, law in enumerate(self.survivals):
+            if law.loss > 0.0:
+                # Smoothly ramp pilot width from parameters.offsets to full offset_pilot_width across loss in (0, 0.01]
+                # so tiny positive loss near zero avoids a 3 -> 7..33 workspace jump while keeping full support at >= 1% (D08-06).
+                full_width = reads.offset_pilot_width(self.covering[self.library == index], law.loss, parameters)
+                s_ramp = min(max(float(law.loss) / 0.01, 0.0), 1.0)
+                w_ramp = s_ramp * s_ramp * (3.0 - 2.0 * s_ramp)
+                eff_width = int(round(parameters.offsets + w_ramp * (full_width - parameters.offsets)))
+                self._offset_widths.append(max(parameters.offsets, eff_width))
+            else:
+                self._offset_widths.append(parameters.offsets)
         self._max_offsets = max(self._offset_widths, default=parameters.offsets)
         self.confidence_correlation = confidence_correlation
         self.label_correlation = label_correlation
@@ -375,12 +410,14 @@ class ReadEmissionBuilder:
         # Any finite positive carry can require a gamma table.
         n_total = self.counts.shape[0]
         has_gamma = n_total > 0 and bool(
-            np.any((~self.corrected) & (self._sample_carry_bp(np.arange(n_total, dtype=np.int64)) > 0.0))
+            np.any((self.contamination_weights < 1.0) & (self._sample_carry_bp(np.arange(n_total, dtype=np.int64)) > 0.0))
         )
         gamma_bytes = 8 * len(sites) if has_gamma else 0
         tape_bytes = len(sites) * max(ALLELE_FACTOR_ROWS * width, 4 * classes + 9) * 8 + gamma_bytes
         matrices = (1 + int(confidence)) * pairs * n_bins * (4 * width * width + 16)
         if self.foreign_read_share:
+            # One donor slot per selected site and at most two ratios per cell.
+            tape_bytes += 24 * len(sites)
             # _plan_coherent_runs / _fill_coherent_runs: at most ceil(L_b / 2) unobserved runs per bin, each
             # allocating run_chain, run_for, run_fa, run_fv, run_ff, plus bin_k0/k1 and sched_site/run.
             max_runs = min(len(sites), (len(sites) + n_bins) // 2)
@@ -424,30 +461,44 @@ class ReadEmissionBuilder:
         )
         return carries[self.library[rows]]
 
-    def gamma_weights(self, rows: np.ndarray, bypass: np.ndarray) -> np.ndarray:
-        """Anchor the count law by estimated sharing, excluding corrected and bypassed samples."""
+    def gamma_weights(self, rows: np.ndarray, bypass: np.ndarray | None = None) -> np.ndarray:
+        """Anchor the count law by estimated sharing, attenuated continuously by contamination weight (D08-02, D08-07).
+
+        Decoupled from the deep-read own-class bypass because Beta-Binomial overdispersion and allele balance do
+        not vanish at ``depth == deep_bound``.
+        """
         weight = sharing_weight(self._sample_carry_bp(rows))
-        weight[self.corrected[rows] | bypass] = 0.0
+        weight *= 1.0 - self.contamination_weights[rows]
         return weight
 
+    def _operator_bypass(self, rows: np.ndarray, deep: np.ndarray) -> np.ndarray:
+        """bool[n]: samples whose entire read operator is exact identity (deep own-class split AND no active
+        foreign class AND no active BB/balance gamma anchoring; D08-07)."""
+        if not np.any(deep):
+            return deep
+        has_foreign = self.foreign_depth(rows) > 0.0
+        gw = self.gamma_weights(rows, deep)
+        has_gamma = (gw > 0.0) & ((self.heterozygote[rows] != 0.5) | (self.het_inverse > 0.0))
+        return deep & (~has_foreign) & (~has_gamma)
+
     def _build_coherent_tape(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops,
-                             miss=None, homozygote_factor=0.0, is_override=None):
-        bypass, trans_own, law_own, class_lik, cond_loss = self._site_parts_with_loss(rows, sites)
+                             miss=None, homozygote_factor=0.0, is_override=None, donor=None):
+        deep, trans_own, law_own, class_lik, cond_loss = self._site_parts_with_loss(rows, sites)
         depth = self.foreign_depth(rows)
-        depth[bypass] = 0.0
         counts = self.foreign_counts(rows, sites)
         survival, _ = self._foreign_survival(rows, sites)
         background = background_likelihoods(gl, gather_laws(self.cohort, sites, rows))
-        gamma_weight = self.gamma_weights(rows, bypass)
+        gamma_weight = self.gamma_weights(rows, deep)
+        op_bypass = self._operator_bypass(rows, deep)
         tape, initial = coherent_site_tables(
             (trans_own, law_own, class_lik), observed, alt_rows, gl, background, epsilon, starts, stops,
-            counts, self.error_rate[rows], cond_loss, survival, depth, bypass,
+            counts, self.error_rate[rows], cond_loss, survival, depth, op_bypass,
             self.allele_misread, miss=miss, homozygote_factor=homozygote_factor,
             het_q=self.heterozygote[rows], het_inv=self.het_inverse,
             apply_gamma=gamma_weight > 0.0, is_override=is_override, gamma_weight=gamma_weight,
-            background_prior=FOREIGN_BACKGROUND_PRIOR,
+            background_prior=FOREIGN_BACKGROUND_PRIOR, donor=donor,
         )
-        return tape, initial, bypass
+        return tape, initial, op_bypass
 
     def __call__(self, likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts,
                  bin_stops, config, *, robustness_epsilon, site_correlation, parts=None, columns=None,
@@ -534,14 +585,14 @@ class ReadEmissionBuilder:
             )
             return unit, flags, informative
         weight = np.ascontiguousarray(1.0 / de_cur, dtype=np.float64)
-        gl, seen, miss, homozygote_factor, is_override, alt_rows = _gather_site_inputs(
+        gl, seen, miss, homozygote_factor, is_override, alt_rows, donor = _gather_site_inputs(
             likelihoods, observed, sites, samples, flags, alt_probability, background_frequency,
         )
 
         if self.foreign_read_share:
             ctape, initial, bypass = self._build_coherent_tape(
                 rows, contig, gl, seen, alt_rows, robustness_epsilon, bin_starts, bin_stops,
-                miss=miss, homozygote_factor=homozygote_factor, is_override=is_override,
+                miss=miss, homozygote_factor=homozygote_factor, is_override=is_override, donor=donor,
             )
             confidence = None
             label = None
@@ -792,7 +843,7 @@ class ReadEmissionBuilder:
             full_weight = np.ascontiguousarray(1.0 / de_cur, dtype=np.float64)
             use_prefix = need_prefix
 
-        gl, seen, miss, homozygote_factor, is_override, alt_rows = _gather_site_inputs(
+        gl, seen, miss, homozygote_factor, is_override, alt_rows, donor = _gather_site_inputs(
             likelihoods, observed, sites, samples, flags, alt_probability, background_frequency,
         )
         if self.foreign_read_share:
@@ -804,15 +855,16 @@ class ReadEmissionBuilder:
             use_starts = bin_starts
             use_stops = bin_stops
             weight = full_weight
-        bypass = (
+        deep_rows = (
             self._bypassed(rows, int(contig[0]), int(contig[-1]) + 1)
             if len(rows) > 0
             else np.zeros(0, dtype=np.bool_)
         )
+        bypass = self._operator_bypass(rows, deep_rows) if len(rows) > 0 else deep_rows
         if can_cache and arr_entries is not None:
             full_matrices, full_log_scale, initial = self.own_blocks(
                 rows, contig, gl, seen, alt_rows, robustness_epsilon, use_starts, use_stops,
-                weight, bins=None, miss=miss, homozygote_factor=homozygote_factor, is_override=is_override,
+                weight, bins=None, miss=miss, homozygote_factor=homozygote_factor, is_override=is_override, donor=donor,
             )
             ro_bytes = sum(int(ref.nbytes) for ref, _ in arr_entries if ref is not None)
             entry_bytes = int(
@@ -833,19 +885,19 @@ class ReadEmissionBuilder:
 
         matrices, log_scale, initial = self.own_blocks(
             rows, contig, gl, seen, alt_rows, robustness_epsilon, use_starts, use_stops,
-            weight, bins=bins, miss=miss, homozygote_factor=homozygote_factor, is_override=is_override,
+            weight, bins=bins, miss=miss, homozygote_factor=homozygote_factor, is_override=is_override, donor=donor,
         )
         raw = np.ascontiguousarray(full_raw[:, :, bins]) if full_raw.size else full_raw
         return ReadEmissions(raw, matrices, log_scale, initial, self.minor, bypass=bypass), flags, informative
 
     def own_blocks(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops, weight, *, bins=None,
-                   miss=None, homozygote_factor=0.0, is_override=None):
+                   miss=None, homozygote_factor=0.0, is_override=None, donor=None):
         """(read matrices, log scales, entry class law) of the batch's whole read chain (the foreign class included
         when carried) for a consumer with gathered site inputs (``gl`` through the allele-loss channel at ``miss``)."""
         if self.foreign_read_share:
             ctape, initial, _ = self._build_coherent_tape(
                 rows, sites, gl, observed, alt_rows, epsilon, starts, stops,
-                miss=miss, homozygote_factor=homozygote_factor, is_override=is_override,
+                miss=miss, homozygote_factor=homozygote_factor, is_override=is_override, donor=donor,
             )
             matrices, log_scale = coherent_bin_matrices(ctape, initial, weight, bins=bins)
             return matrices, log_scale, initial
@@ -876,6 +928,9 @@ class ReadEmissionBuilder:
             local = np.flatnonzero(self.library[rows] == library)           # positions within the batch
             bypassed = self._bypassed(rows[local], first, last)
             deep[local[bypassed]] = True
+            if np.any(bypassed):
+                # Continuous conditional loss at deep sites matches the stationary library loss (D08-07).
+                cond_loss[local[bypassed]] = float(self.survivals[library].loss)
             shallow = local[~bypassed]
             if len(shallow):
                 comp_s, law_s, clik_s, closs_s = self._label_independent(
@@ -953,16 +1008,14 @@ class ReadEmissionBuilder:
 
     def foreign_depth(self, rows) -> np.ndarray:
         """float64[n]: the Poisson mean foreign depth m = 2 share covering of the samples ``rows`` (an index array or a
-        slice), zero for QC A's corrected rows (class docstring). The painting's operators, the pedigree's read gaps
-        and its map-scale frames all take it from here; each zeroes the samples that bypass the read state itself."""
-        depth = 2.0 * self.sample_read_share[rows] * self.covering[rows]
-        depth[self.corrected[rows]] = 0.0
+        slice), attenuated continuously by ``1 - contamination_weights`` (zero when fully QC-A corrected; D08-02)."""
+        depth = 2.0 * self.sample_read_share[rows] * self.covering[rows] * (1.0 - self.contamination_weights[rows])
         return depth
 
     def foreign_counts(self, rows, sites) -> np.ndarray:
         """float64[n, L, 2]: the REF/ALT counts the foreign class's donor ratios read for the samples ``rows`` (an
-        index array or a slice) at contig columns ``sites``: zero for QC A's corrected rows (class docstring), whose
-        ratios are then 1 at every site, as for an uncovered row."""
+        index array or a slice) at contig columns ``sites``: zero for fully QC-A corrected rows (foreign_depth == 0),
+        whose ratios are then 1 at every site, as for an uncovered row."""
         index = np.arange(self.counts.shape[0])[rows] if isinstance(rows, slice) else np.asarray(rows)
         sites = np.asarray(sites)
         if (isinstance(self.counts, np.ndarray) and self.counts.dtype == np.int32 and self.counts.ndim == 3
@@ -980,7 +1033,7 @@ class ReadEmissionBuilder:
             # copied
             picked = self.counts[rows][:, sites] if isinstance(rows, slice) else self.counts[np.ix_(rows, sites)]
             counts = np.ascontiguousarray(picked, dtype=np.float64)
-        counts[self.corrected[rows]] = 0.0
+        counts[self.contamination_weights[rows] >= 1.0] = 0.0
         return counts
 
     def _foreign_survival(self, rows, sites):
@@ -1020,9 +1073,8 @@ class ReadEmissionBuilder:
         else:
             rows = np.asarray(samples, dtype=np.int64)
         depth = self.foreign_depth(rows)
-        depth[deep] = 0.0
         survival, _ = self._foreign_survival(rows, contig)
-        return (deep, *foreign_chain(composed, laws, survival, depth))
+        return (self._operator_bypass(rows, deep), *foreign_chain(composed, laws, survival, depth))
 
     def _build_own_tape(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops,
                         miss, homozygote_factor, is_override):
@@ -1041,9 +1093,9 @@ class ReadEmissionBuilder:
                          homozygote_factor=0.0):
         rows = np.asarray(rows, dtype=np.int64)
         sites = np.asarray(sites, dtype=np.int64)
-        bypass, transition, law, class_lik, _ = self._site_parts_with_loss(rows, sites)
+        deep, transition, law, class_lik, _ = self._site_parts_with_loss(rows, sites)
         depth = self.foreign_depth(rows)
-        depth[bypass] = 0.0
+        op_bypass = self._operator_bypass(rows, deep)
         counts = np.empty((0, 0, 0))
         loss = np.empty(0)
         chain = None
@@ -1055,13 +1107,15 @@ class ReadEmissionBuilder:
             chain = foreign_chain(transition, law, survival, depth)
         background = background_likelihoods(gl, gather_laws(self.cohort, sites, rows))
         return ((transition, law, class_lik), observed, alt_rows, gl, background, epsilon, starts, stops,
-                counts, self.error_rate[rows], loss, depth, bypass, self.allele_misread, chain, miss, homozygote_factor)
+                counts, self.error_rate[rows], loss, depth, op_bypass, self.allele_misread, chain, miss, homozygote_factor)
 
     def _unit_batch(self, rows, contig):
         """Whether the batch ``rows`` over the contig columns ``contig`` is returned with one class (unit_batches and
-        every sample bypassing the read state)."""
-        return (self.unit_batches and len(rows) > 0 and len(contig) > 0
-                and bool(self._bypassed(rows, int(contig[0]), int(contig[-1]) + 1).all()))
+        every sample bypassing the full read operator; D08-07)."""
+        if not (self.unit_batches and len(rows) > 0 and len(contig) > 0):
+            return False
+        deep = self._bypassed(rows, int(contig[0]), int(contig[-1]) + 1)
+        return bool(self._operator_bypass(rows, deep).all())
 
     def _bypassed(self, rows, first, last):
         """bool[n]: the samples ``rows`` that bypass the read state over contig columns [first, last): those deep at

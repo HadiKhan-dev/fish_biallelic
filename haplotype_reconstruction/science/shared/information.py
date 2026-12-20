@@ -39,7 +39,7 @@ def _entropy3_sym(p0, p1, p2):
     return -(t0 + t2) - t1
 
 
-@kernel(overloads="f64[3]:ro, b[2]:ro, f64[2]:ro, b[1]:ro, b[1]:ro, i64", cache=True, parallel=True, nogil=True)
+@kernel(overloads="f64[3]:ro, b[2]:ro, f64[2]:ro, b[1]:ro, f64[1]:ro, f64", cache=True, parallel=True, nogil=True)
 def _site_info_chunk(gl, obs, cohort_freq, disc, active, n_act):
     """Per-active-sample empirical genotype mutual information (nats) on one site slice.
 
@@ -59,7 +59,8 @@ def _site_info_chunk(gl, obs, cohort_freq, disc, active, n_act):
         q0 = cohort_freq[j, 0]
         q1 = cohort_freq[j, 1]
         q2 = cohort_freq[j, 2]
-        n_obs = 0
+        n_obs = 0.0
+        contributors = 0
         sum_p0 = 0.0
         sum_p1 = 0.0
         sum_p2 = 0.0
@@ -79,12 +80,14 @@ def _site_info_chunk(gl, obs, cohort_freq, disc, active, n_act):
                 p0 = q0
                 p1 = q1
                 p2 = q2
-            sum_p0 += p0
-            sum_p1 += p1
-            sum_p2 += p2
-            sum_h += _entropy3_sym(p0, p1, p2)
-            n_obs += 1
-        if n_obs < 2:
+            w = active[s]
+            sum_p0 += w * p0
+            sum_p1 += w * p1
+            sum_p2 += w * p2
+            sum_h += w * _entropy3_sym(p0, p1, p2)
+            n_obs += w
+            contributors += 1
+        if contributors < 2:
             out[j] = 0.0
             continue
         inv_obs = 1.0 / float(n_obs)
@@ -116,6 +119,8 @@ def site_information(
     discovery_sites: np.ndarray | None = None,
     *,
     chunk_sites: int = 8192,
+    discovery_weights: np.ndarray | None = None,
+    sample_weights: np.ndarray | None = None,
 ) -> np.ndarray:
     """float64[L]: empirical genotype mutual information per active sample (nats) at every site.
 
@@ -125,7 +130,10 @@ def site_information(
     ``active_samples``: optional bool[N] active founder-view mask (default: samples with any
     observed site across the contig);
     ``discovery_sites``: optional bool[L] discovery-site mask (default: all True; non-discovery
-    sites receive exact 0.0).
+    sites receive exact 0.0);
+    ``sample_weights``: clean fraction for each active library.
+    ``discovery_weights``: optional float64[L] continuous weights in [0, 1] smoothly ramping low-depth
+    discovery sites up from 0 across the discovery depth threshold without a hard jump.
     """
     obs_is_pair = isinstance(observed, PairArray)
     obs_source = observed if obs_is_pair else np.ascontiguousarray(observed, dtype=np.bool_)
@@ -143,6 +151,12 @@ def site_information(
         disc = np.ascontiguousarray(discovery_sites, dtype=np.bool_)
         if disc.shape != (n_sites,):
             raise ValueError(f"discovery_sites must have shape ({n_sites},); got {disc.shape}")
+    if discovery_weights is not None:
+        dweights = np.ascontiguousarray(discovery_weights, dtype=np.float64)
+        if dweights.shape != (n_sites,):
+            raise ValueError(f"discovery_weights must have shape ({n_sites},); got {dweights.shape}")
+    else:
+        dweights = None
     if active_samples is None:
         if obs_is_pair:
             active = _ro_view(observation_counts(obs_source, axis=1) > 0, np.bool_)
@@ -155,14 +169,17 @@ def site_information(
         active = _ro_view(active_arr, np.bool_)
     if n_sites == 0:
         return np.zeros(0, dtype=np.float64)
-    n_act = int(np.count_nonzero(active))
+    # Weight both the empirical distribution and the mean conditional entropy,
+    # with the same fractional exposure in the coverage denominator.
+    active = _ro_view(active if sample_weights is None else active * sample_weights, np.float64)
+    n_act = float(np.sum(active))
     if n_act == 0:
         return np.zeros(n_sites, dtype=np.float64)
 
     is_dense = isinstance(likelihoods, np.ndarray)
     step = max(1, int(chunk_sites))
     if is_dense and not obs_is_pair and n_sites <= step:
-        return _site_info_chunk(
+        out = _site_info_chunk(
             _ro_view(likelihoods, np.float64),
             _ro_view(obs_source, np.bool_),
             _ro_view(q, np.float64),
@@ -170,19 +187,22 @@ def site_information(
             active,
             n_act,
         )
-
-    out = np.zeros(n_sites, dtype=np.float64)
-    for start in range(0, n_sites, step):
-        stop = min(n_sites, start + step)
-        if is_dense:
-            gl_chunk = _ro_view(likelihoods[:, start:stop], np.float64)
-        else:
-            gl_chunk = _ro_view(gather_likelihoods(likelihoods, slice(start, stop)), np.float64)
-        if obs_is_pair:
-            obs_chunk = _ro_view(gather_observed(obs_source, slice(start, stop)), np.bool_)
-        else:
-            obs_chunk = _ro_view(obs_source[:, start:stop], np.bool_)
-        q_chunk = _ro_view(q[start:stop], np.float64)
-        d_chunk = _ro_view(disc[start:stop], np.bool_)
-        out[start:stop] = _site_info_chunk(gl_chunk, obs_chunk, q_chunk, d_chunk, active, n_act)
+    else:
+        out = np.zeros(n_sites, dtype=np.float64)
+        for start in range(0, n_sites, step):
+            stop = min(n_sites, start + step)
+            if is_dense:
+                gl_chunk = _ro_view(likelihoods[:, start:stop], np.float64)
+            else:
+                gl_chunk = _ro_view(gather_likelihoods(likelihoods, slice(start, stop)), np.float64)
+            if obs_is_pair:
+                obs_chunk = _ro_view(gather_observed(obs_source, slice(start, stop)), np.bool_)
+            else:
+                obs_chunk = _ro_view(obs_source[:, start:stop], np.bool_)
+            q_chunk = _ro_view(q[start:stop], np.float64)
+            d_chunk = _ro_view(disc[start:stop], np.bool_)
+            out[start:stop] = _site_info_chunk(gl_chunk, obs_chunk, q_chunk, d_chunk, active, n_act)
+    if dweights is not None:
+        out = out * dweights
+        out[out < _INFO_ZERO_SNAP] = 0.0
     return out

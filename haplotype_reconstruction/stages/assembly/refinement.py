@@ -139,7 +139,7 @@ def refine(
         session.ties.reverse,
         session.ties.census,
         search_alleles_reversed=session.inputs.search_alleles_reversed,
-        corrected=session.inputs.evidence.corrected,
+        corrected=session.inputs.evidence.correction_weight,
         preserve_self_gate=bool(state.level == 1 and joined.record.stop_reason is None),
     )
     records = None if session.records is None else session.records.scoped(refined_key(state.level))

@@ -19,15 +19,15 @@ pytestmark = pytest.mark.method_unit("ls10")
 
 
 def _reference_cut(values, quantum, limit, cap):
-    """Whole classes of the chained (single-linkage, gap > quantum separates) sorted values, best first."""
+    """Leader-anchored classes (D01-02) with smooth cap retention (D04-07: never collapses cap -> 0)."""
     ordered = sorted(values, reverse=True)
-    sizes, size = [], 1
-    for previous, value in zip(ordered, ordered[1:]):
-        if previous - value <= quantum:
+    sizes, size, leader = [], 1, ordered[0]
+    for value in ordered[1:]:
+        if leader - value <= quantum:
             size += 1
         else:
             sizes.append(size)
-            size = 1
+            size, leader = 1, value
     sizes.append(size)
     if len(values) <= limit:
         return len(values), False
@@ -36,7 +36,7 @@ def _reference_cut(values, quantum, limit, cap):
         if take >= limit:
             break
         if take + size > cap:
-            return take, True
+            return min(len(values), cap), True
         take += size
     return take, False
 
@@ -49,10 +49,10 @@ Q = 2.0**-10
     [
         ([5.0, 4.0, 3.0], 8, 16, (3, False)),  # fewer proposals than the target: all
         ([9, 8, 7, 6, 5, 4, 3, 2, 1, 0], 8, 16, (8, False)),  # singletons up to the target
-        ([9, 8, 7, 6, 5, 4, 3, 2.0, 2.0 - Q / 2, 2.0 - Q, 1], 8, 16, (10, False)),  # a class crossing the target joins whole
-        ([9, 8, 7] + [5.0 - i * Q / 2 for i in range(14)] + [0], 8, 16, (3, True)),  # 3 + 14 > 16: left out whole
-        ([5.0 - i * Q / 2 for i in range(20)], 8, 16, (0, True)),  # a leading oversized class: no refit of this kind
-        ([9, 8, 7] + [5.0 - i * Q / 2 for i in range(13)] + [0], 8, 16, (16, False)),  # exactly at the cap: admitted
+        ([9, 8, 7, 6, 5, 4, 3, 2.0, 2.0 - Q / 2, 2.0 - Q, 1], 8, 16, (10, False)),  # leader-anchored class crossing target
+        ([9, 8, 7] + [5.0] * 14 + [0], 8, 16, (16, True)),  # 3 + 14 > 16: retains cap=16 (D04-07)
+        ([5.0] * 20, 8, 16, (16, True)),  # leading oversized class: retains cap=16 instead of 0 (D04-07)
+        ([9, 8, 7] + [5.0] * 13 + [0], 8, 16, (16, False)),  # exactly at the cap: admitted whole
     ],
 )
 def test_tied_cut_admits_whole_classes(values, limit, cap, expected):

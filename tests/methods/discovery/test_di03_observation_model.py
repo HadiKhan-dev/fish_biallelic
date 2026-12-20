@@ -44,9 +44,10 @@ def test_bins_are_consecutive_and_one_site_each_for_short_blocks(sites, snps_per
     width, bins = bin_layout(sites, snps_per_bin)
     edges = B.bins_of(sites, snps_per_bin)
     assert bins == len(edges)
-    assert width == edges[0][1] - edges[0][0]
+    assert width == max(1, snps_per_bin)
+    assert edges[0] == (0, min(sites, width))
     if sites <= snps_per_bin:
-        assert width == 1 and bins == sites
+        assert bins == 1
 
 
 @pytest.mark.parametrize("law", ["fair", "cohort"])

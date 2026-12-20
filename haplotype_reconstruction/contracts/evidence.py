@@ -16,7 +16,7 @@ from numpy.typing import NDArray
 
 from ..core.errors import InputError
 from ..core.ties import TieCounts
-from .likelihoods import CodedLikelihoods, LikelihoodView
+from .likelihoods import CodedLikelihoods, LikelihoodView, founder_likelihoods
 from .observations import PairArray
 from .roles import freeze_record_arrays, frozen_array, record_field, schema_field
 
@@ -53,9 +53,9 @@ class ContigEvidence:
     discovery_sites: bool[L] sites the discovery search uses: total depth over all N samples at
         least ``DiscoverySiteRule.minimum_total_depth`` (5) reads, whatever the cohort size
         (``evidence.config.DiscoverySiteRule``; base loader ``keep_flags``).
-    founder_excluded: bool[N] samples flagged by the contamination QC on this contig (all False
-        when the QC is off or did not apply). Founder construction sees them unobserved
-        (:meth:`founder_view`); painting and later stages use every sample's evidence.
+    founder_weights: float64[N] clean fractions for founder estimation on this contig.
+    founder_excluded: bool[N] samples with zero clean weight. Founder construction sees them
+        unobserved (:meth:`founder_view`). The reported QC flag is a separate decision.
     site_information: float64[L] empirical genotype mutual information per active founder-view
         sample (nats) at every site (exact 0 on monomorphs, fixed-het paralogs, unobserved or
         uniform-GL sites, and non-discovery sites; bitwise 0/1 REF/ALT swap invariant). Discovery
@@ -63,17 +63,18 @@ class ContigEvidence:
         discovery_sites)`` rather than stored on evidence.
     """
 
-    schema: int = schema_field(5)
+    schema: int = schema_field(6)
     payload_identity: str = record_field("obs", kw_only=True)
     contig: str = record_field("obs")
     sample_ids: tuple[str, ...] = record_field("obs")
     positions: NDArray[np.int64] = record_field("obs", units="bp")
     counts: NDArray[np.int32] | PairArray | None = record_field("obs", units="reads")
-    likelihoods: NDArray[np.float64] | CodedLikelihoods = record_field("evidence", units="probability")
+    likelihoods: NDArray[np.float64] | CodedLikelihoods | LikelihoodView = record_field("evidence", units="probability")
     observed: NDArray[np.bool_] | PairArray = record_field("evidence")
     discovery_sites: NDArray[np.bool_] = record_field("state")
     founder_excluded: NDArray[np.bool_] = record_field("state")
     site_information: NDArray[np.float64] = record_field("evidence", units="nats")
+    founder_weights: NDArray[np.float64] | None = record_field("state", units="probability", default=None, kw_only=True)
     cohort_frequencies: NDArray[np.float64] | None = record_field(
         "state",
         units="probability",
@@ -98,6 +99,9 @@ class ContigEvidence:
             object.__setattr__(self, "observed", frozen_array(self.observed, np.bool_))
         object.__setattr__(self, "discovery_sites", frozen_array(self.discovery_sites, np.bool_))
         object.__setattr__(self, "founder_excluded", frozen_array(self.founder_excluded, np.bool_))
+        clean = np.ones(len(self.sample_ids)) if self.founder_weights is None else self.founder_weights
+        clean = np.where(self.founder_excluded, 0.0, clean)
+        object.__setattr__(self, "founder_weights", frozen_array(clean, np.float64))
         info = np.asarray(self.site_information, np.float64)
         if info.shape != (len(self.positions),):
             raise ValueError(f"site_information must have shape ({len(self.positions)},); got {info.shape}")
@@ -121,18 +125,20 @@ class ContigEvidence:
         Excluded rows have no observations. Immutable counts and likelihoods are shared:
         consumers must mask unobserved cells before reading them, or materialise their
         neutral values (zero counts, likelihoods 1/3) in the block/view they already copy.
-        Site axis, discovery sites and site_information are unchanged. No exclusions returns self.
+        Partially clean rows get a lazy mixture with a flat likelihood on each gather.
+        Site axis, discovery sites and site_information are unchanged.
         """
+        gl = founder_likelihoods(self.likelihoods, self.founder_weights)
         if not self.founder_excluded.any():
-            return self
+            return self if gl is self.likelihoods else replace(self, likelihoods=gl)
         if isinstance(self.observed, PairArray):
             excluded = self.founder_excluded
             if self.observed.excluded is not None:
                 excluded = excluded | self.observed.excluded
-            return replace(self, observed=replace(self.observed, excluded=excluded))
+            return replace(self, likelihoods=gl, observed=replace(self.observed, excluded=excluded))
         observed = np.array(self.observed, copy=True)
         observed[self.founder_excluded] = False
-        return replace(self, observed=observed)
+        return replace(self, likelihoods=gl, observed=observed)
 
 
 @dataclass(frozen=True)

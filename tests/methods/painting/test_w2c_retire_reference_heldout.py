@@ -243,7 +243,7 @@ def test_records_reference_alias_matches_fine_painting_and_repaint(monkeypatch, 
     contig = "c1"
     file = store.contig(contig)
     publish(file, "assembly", "asm-id", {"schema": 1})
-    publish(file, "evidence", "ev-id", {"schema": 5})
+    publish(file, "evidence", "ev-id", {"schema": 6})
     publish(file, "payload", "pay-id", {"schema": 1})
     manifest = {
         "contigs": [contig],
@@ -475,7 +475,7 @@ def test_read_state_stage_builder_respects_custom_fixed_error(tmp_path):
         "evidence",
         ev_id,
         {
-            "schema": 5,
+            "schema": 6,
             "gl_encoding": "dense",
             "contig": contig,
             "sample_ids": [f"s{i}" for i in range(n_samples)],

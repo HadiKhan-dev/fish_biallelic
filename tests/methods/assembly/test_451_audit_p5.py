@@ -29,6 +29,8 @@ from haplotype_reconstruction.stages.assembly import records as asm_records
 from haplotype_reconstruction.stages.assembly import team as asm_team
 from haplotype_reconstruction.store.container import CheckpointFile
 
+from tests.support.site_posterior import symmetric_ball
+
 # Continuous float tolerance well above ULP drift and well below scientific scale (AGENTS.md §2.6).
 TOL = dict(rtol=1e-9, atol=1e-10)
 
@@ -317,7 +319,14 @@ def test_p5_05_symmetric_ball_marginals_invariant_when_ties_exceed_max_ball_cent
     gl[25] = [0.8, 0.15, 0.05]
 
     cfg = sp.settings()
-    q_ref, _, _, shell_ref, info_ref, bnd_ref, _ = sp.site_release_marginals(gl, obs, weights, cohort, cfg)
+    # The production dispatcher integrates these disjoint supports exactly. There
+    # is no omitted shell. Exercise the approximation separately on the same inputs.
+    exact, _, _, omitted, _, bound, _ = sp.site_release_marginals(gl, obs, weights, cohort, cfg)
+    assert_allclose(omitted, 0.0, **TOL)
+    assert_allclose(bound, 0.0, **TOL)
+    assert_allclose(exact[4:], 0.5, **TOL)
+
+    q_ref, _, _, shell_ref, info_ref, bnd_ref, _ = symmetric_ball(gl, obs, weights, cohort, cfg)
     assert int(info_ref[sp.INFO_METHOD]) == sp.METHOD_CORE_BALL
     # All 10 tied founders (4..13) must be conservatively guarded (shell >= 0.5).
     assert np.all(shell_ref[4:] >= 0.5)
@@ -328,14 +337,14 @@ def test_p5_05_symmetric_ball_marginals_invariant_when_ties_exceed_max_ball_cent
         perm = rng.permutation(k)
         ext = np.append(perm, k)
         w_p = np.ascontiguousarray(weights[:, ext][:, :, ext])
-        q_p, _, _, shell_p, _, bnd_p, _ = sp.site_release_marginals(gl, obs, w_p, cohort, cfg)
+        q_p, _, _, shell_p, _, bnd_p, _ = symmetric_ball(gl, obs, w_p, cohort, cfg)
         assert_allclose(q_p, q_ref[perm], **TOL)
         assert_allclose(shell_p, shell_ref[perm], **TOL)
         assert_allclose(bnd_p, bnd_ref, **TOL)
 
     # 0/1 REF/ALT swap equivariance: informed founders 0..3 flip q -> 1 - q, shell/boundary stay identical,
     # and all 10 exact-tied founders 4..13 remain conservatively guarded (withheld) under both orientations.
-    q_sw, _, _, shell_sw, _, bnd_sw, _ = sp.site_release_marginals(
+    q_sw, _, _, shell_sw, _, bnd_sw, _ = symmetric_ball(
         gl[:, ::-1].copy(), obs, weights, cohort[:, ::-1].copy(), cfg
     )
     assert_allclose(q_sw[:4], 1.0 - q_ref[:4], **TOL)
@@ -363,26 +372,9 @@ def test_p5_05_symmetric_ball_marginals_invariant_when_ties_exceed_max_ball_cent
     cfg_r1 = SitePosteriorParameters(ball_configurations=25).vector(False)
 
     def _run_sym_ball(w_in: np.ndarray):
-        constants, unaries, couplings, use, sample_guarded, any_guarded, _, mass, _ = sp._feedback_quadratics_and_guard(
-            gl_b, obs_b, w_in, coh_b, cfg_r1[sp.SETTING_HALF_BAND]
-        )
-        prior = np.zeros(k_b)
-        c0, u_pos, p_pos, scales = sp._empty_guard()
-        e_norm = np.empty((0, 0))
-        (
-            b_v, core, _, flips, sizes, ll, lp, _, _, info_v, active_bit, _,
-            single, pair, val, cand_b, cand_vals, n_cands,
-        ) = sp._compact_core_support_full(
-            constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, np.bool_(any_guarded),
-            prior, mass, cfg_r1, np.bool_(True), w_in, e_norm,
-        )
-        assert int(info_v[sp.INFO_METHOD]) == sp.METHOD_CORE_BALL
-        assert int(info_v[sp.INFO_RADIUS]) == 1
-        return sp._symmetric_ball_marginals(
-            constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, np.bool_(any_guarded),
-            prior, b_v, core, active_bit, flips, sizes, info_v[sp.INFO_RADIUS], ll, lp,
-            single, pair, val, cand_b, cand_vals, n_cands, cfg_r1, w_in, e_norm,
-        )
+        q, _, _, shell, info, boundary, _ = symmetric_ball(gl_b, obs_b, w_in, coh_b, cfg_r1)
+        assert int(info[sp.INFO_RADIUS]) == 1
+        return q, shell, boundary
 
     _q_b0, shell_b0, bnd_b0 = _run_sym_ball(w_b)
     assert np.all(shell_b0 >= 0.5)

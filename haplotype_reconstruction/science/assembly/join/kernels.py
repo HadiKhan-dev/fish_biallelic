@@ -50,6 +50,7 @@ SIGNATURES = overload_table(
         ),
         "join.certify.single_exclusions": "f64[1], i64[1]*3, i64[2], f64[1], i64, i64[2], i64",
         "join.certify.screen_births": "f64[1], i64[1]*3, i64[2], f64[1], i64[2], f64[1], f64[2], f64[1], f64",
+        "join.certify.screen_births_gains": "f64[1], i64[1]*3, i64[2], f64[1], i64[2], f64[1], f64[2], f64[1], f64, f64",
         "join.certify.structural_bounds": (
             "f64[1], i64[1]*3, i64[2], f64[1], i64, f64[2], i64[2], f64[2], b[3], b[3],"
             " i64[1], b[1], i64[2], i64[3], i64[3], i64"
@@ -70,6 +71,7 @@ SIGNATURES = overload_table(
         "join.objective.minimum_switches": "f64[1], i64[1]*3, i64[2], f64[1], i64",
         "join.objective.paint": "f64[1], i64[1]*3, i64[2], f64[1], i64, i64, f64, b",
         "join.objective.paint_both": "f64[1], i64[1]*3, i64[2], f64[1], i64, i64, f64",
+        "join.objective.posterior_paint_dense": "f64[1], i64[1]*3, i64[2], f64[1], i64, i64",
         "join.objective.pair_lists": "b[1]",
         "join.objective.record_covers": "f64[1], f64, i64[1], i64[1], b[1], b[2], lit(False)|lit(True)|b",
         "join.objective.scores_and_uses": "f64[1], i64[1]*3, i64[2], f64[1], i64",
@@ -86,7 +88,10 @@ SIGNATURES = overload_table(
         ),
         "join.proposals.block_restart_scores": "f64[1], i64[1]*4, i64[2], f64[1], i64",
         "join.proposals.conditional_fields": "f64[3], i32[2], i64[1]:A|i64[1], i64, i64",
+        "join.proposals._conditional_fields_posterior": "f64[3], f32[3]:A|f32[3], i64[1]:A|i64[1], i64, i64",
         "join.proposals.fixed_paint_delta": "f64[3], i32[2]:A|i32[2], i64[1]:A|i64[1], i64[1]:A|i64[1], i64",
+        "join.proposals._fixed_paint_delta_posterior": "f64[3], f32[3]:A|f32[3], i64[1]:A|i64[1], i64[1]:A|i64[1], i64",
+        "join.proposals._boundary_vote_matrix_posterior": "f32[3]:A|f32[3], i64, i64",
         "join.proposals.prefix_scores": "f64[1], i64[1]*4, i64[2], i64[2], i64[1], i64[1], f64[1], i64",
         "join.splice._junction_scores": (
             "f64[1], f64[1], i64[1], i64[1], i64[2], i64[1], i64[1], b[1], f64[1], f64[1], f64[1]"

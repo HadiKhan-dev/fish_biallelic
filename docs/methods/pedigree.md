@@ -118,6 +118,12 @@ naming one parent may still be released). Known released children of the target 
 `edges[j, 1] == c`) are excluded as rival complements, and singleton exclusion abstains (`spread == 0`) when no
 eligible rival remains.
 
+Only incompatible assertions compete. A partial names the same donor as the singleton and is also
+consistent with any proposed pair containing that donor. Neither possibility counts against naming
+the donor alone. A pair omitting that donor and a zero-parent assertion do compete with the partial.
+This rule also applies when recalculating support after a withdrawal and when assessing second-parent sets.
+An unresolved direction after cycle removal still blocks reissuing the same assertion as a partial.
+
 For absence, a low estimate from any single score supplies a rank. A seventh calibration curve evaluates
 the combined selection on the remaining eligible samples. The final allowance is at least the smallest
 individual estimate. The absence check uses the named graph before the final competition adjustment.

@@ -40,6 +40,10 @@ def _ro(array, dtype):
 
 _EMPTY_F1 = _ro(np.zeros(0, dtype=np.float64), np.float64)
 
+# Small physical-bp background recombination density floor (Morgans / bp; ~1e-7 of 1 cM/Mb)
+# regularizing map-based interval allocation continuously as genetic length lam -> 0 (D10-32).
+_MAP_DENSITY_FLOOR_PER_BP = 1e-15
+
 
 def _unique_coordinates(values):
     ordered = values[coordinate_order(values)]
@@ -60,14 +64,25 @@ def _project(axis, queries, values=None):
 
 
 def map_bins(positions, components, bin_bp):
-    """Map bin edges (bp, float64): equal-width bins spanning [lo, hi] (reversal-symmetric), split at component edges."""
+    """Map bin edges (bp, float64): coordinate-anchored fixed-width grid on [lo, hi], split at component edges.
+
+    Interior bin boundaries lie at integer multiples of ``bin_bp`` strictly inside ``(lo, hi)``,
+    so perturbing a terminal site never shifts interior bin edges across the chromosome (D10-31).
+    """
     if len(positions) == 0:
         return np.zeros(1, dtype=np.float64)
     lo, hi = float(positions[0]), float(positions[-1])
     if hi <= lo:
         return np.array([lo], dtype=np.float64)
-    n_bins = max(1, int(math.ceil((hi - lo) / float(bin_bp))))
-    bins = np.linspace(lo, hi, n_bins + 1, dtype=np.float64)
+    step = float(bin_bp)
+    first_k = math.floor(lo / step) + 1
+    last_k = math.ceil(hi / step) - 1
+    if last_k >= first_k:
+        interior = np.arange(first_k, last_k + 1, dtype=np.float64) * step
+        interior = interior[(interior > lo) & (interior < hi)]
+        bins = np.r_[lo, interior, hi]
+    else:
+        bins = np.array([lo, hi], dtype=np.float64)
     changes = np.flatnonzero(components[1:] != components[:-1])
     return _unique_coordinates(np.r_[bins, positions[changes], positions[changes + 1]])
 
@@ -158,10 +173,15 @@ def _posterior_intervals(
         positive = lam > 0.0
         odd_mean = lam / tangent if positive else 1.0
         expected = lam * tangent + switch[i] * (odd_mean - lam * tangent)
-        if not has_map or lam <= 0.0:
+        if not has_map:
             add_interval(bins, counts, left, right, expected / distance)
         else:
-            add_genetic_interval(bins, counts, left, right, expected / lam, map_positions_bp, map_genetic_morgans)
+            eff_lam = lam + _MAP_DENSITY_FLOOR_PER_BP * distance
+            if lam > 0.0:
+                add_genetic_interval(
+                    bins, counts, left, right, expected / eff_lam, map_positions_bp, map_genetic_morgans
+                )
+            add_interval(bins, counts, left, right, expected * _MAP_DENSITY_FLOOR_PER_BP / eff_lam)
         add_interval(bins, exposure, left, right, 1.0)
     return counts, exposure
 
@@ -211,17 +231,19 @@ def _aggregate_crossovers(bins, crossovers, ranks, map_bins_m, map_left_m, map_r
                 else:
                     counts[idx] += 1.0
             continue
+        dist = right - left
         length = map_right_m[row] - map_left_m[row] if has_map else 0.0
+        eff_length = (length + _MAP_DENSITY_FLOOR_PER_BP * dist) if has_map else dist
         while idx < n and bins[idx] < right:
             a = max(left, bins[idx])
             b = min(right, bins[idx + 1])
             if b > a:
-                if length > 0.0:
+                if has_map:
                     ml = map_left_m[row] if a == left else map_bins_m[idx]
                     mr = map_right_m[row] if b == right else map_bins_m[idx + 1]
-                    counts[idx] += (mr - ml) / length
+                    counts[idx] += ((mr - ml) + _MAP_DENSITY_FLOOR_PER_BP * (b - a)) / eff_length
                 else:
-                    counts[idx] += (b - a) / (right - left)
+                    counts[idx] += (b - a) / dist
             idx += 1
     return counts
 

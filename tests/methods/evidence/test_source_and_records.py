@@ -104,7 +104,7 @@ def _evidence():
 def test_read_support_is_inclusive_and_evidence_is_map_free_with_site_information():
     reads = _evidence()
     evidence = prepare_contig(reads, _parameters()).evidence
-    assert evidence.schema == 5
+    assert evidence.schema == 6
     assert not hasattr(evidence, "block_spans")
     assert not hasattr(evidence, "n_blocks")
     assert not hasattr(evidence, "block")
@@ -169,7 +169,7 @@ def test_evidence_publication_reads_only_bound_records_and_projects_into_destina
     with pytest.raises(CheckpointMismatch):
         records.complete(file, other)
     loaded = records.load(file, expected_identity=identity)
-    assert loaded.schema == 5
+    assert loaded.schema == 6
     assert loaded.counts is None and loaded.payload_identity == "consumed-source"
     assert_array_equal(loaded.site_information, evidence.site_information)  # stored array round trip
     meta = records.load_arrays(file, ("positions", "discovery_sites", "site_information"), expected_identity=identity)
@@ -208,3 +208,35 @@ def test_short_lag_curve_recovers_planted_poisson_sharing_and_round_trips(rng, t
         records.load_read_sharing(file, "other-payload")
     assert (saved.status, saved.range_bp) == (curve.status, curve.range_bp)
     assert_array_equal(saved.excess, curve.excess)  # stored array round trip
+
+
+@pytest.mark.method_unit("ec25", "ec26")
+@pytest.mark.parametrize("compact", [False, True])
+def test_fractional_founder_view_survives_checkpoint_block_and_pilot_projection(tmp_path, compact):
+    import pickle
+
+    from haplotype_reconstruction.contracts.likelihoods import gather_likelihoods, slice_likelihoods
+    from haplotype_reconstruction.stages.observation.tasks import _pilot_blocks_from_windows
+
+    prepared = _compact_evidence()[0] if compact else prepare_contig(_dense_reads(), _parameters())
+    original = prepared.evidence
+    gl = gather_likelihoods(original.likelihoods, slice(None)).copy()
+    weight = np.array([1.0, 0.38, 1.0])
+    prepared = replace(prepared, evidence=replace(original, founder_weights=weight))
+    file = CheckpointFile(tmp_path / "c1.ckpt", kind="contig", name="c1")
+    identity = records.identity(_parameters(), "weighted", original.sample_ids)
+    records.write(file, prepared, identity, payload_identity="weighted")
+    ev = records.load(file, expected_identity=identity)
+    fv = ev.founder_view().founder_view()
+    expected = gl.copy()
+    expected[1] = 0.38 * gl[1] + 0.62 / 3.0
+    assert_allclose(gather_likelihoods(fv.likelihoods, slice(None)), expected, rtol=1e-9, atol=1e-10)
+    segment = pickle.loads(pickle.dumps(slice_likelihoods(fv.likelihoods, 1, 7)))
+    assert_allclose(segment.gather(np.array([2, 1]), [2, 0]), expected[[2, 1]][:, [3, 1]], rtol=1e-9, atol=1e-10)
+    blocks = _pilot_blocks_from_windows(
+        file, identity, ev.sample_ids, ev.positions, ev.discovery_sites, ev.founder_excluded, False,
+        np.array([[1, 7]]), np.array([0]), founder_weights=ev.founder_weights,
+    )
+    projected = gather_likelihoods(blocks[0][1].likelihoods, slice(None))
+    assert_allclose(projected, expected[:, 1:7], rtol=1e-9, atol=1e-10)
+    assert_array_equal(gather_likelihoods(ev.likelihoods, slice(None)), gl)  # unchanged stored input

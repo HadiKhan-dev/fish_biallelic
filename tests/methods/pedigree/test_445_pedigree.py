@@ -426,6 +426,7 @@ def _ref_scan_scalar(local: np.ndarray, raw: np.ndarray, ends: np.ndarray):
             if c == p:
                 continue
             lo = 0
+            d_long = 0
             for hi in ends:
                 old = -1
                 pa, pb = -1, -1
@@ -445,11 +446,12 @@ def _ref_scan_scalar(local: np.ndarray, raw: np.ndarray, ends: np.ndarray):
                     dyad[c, p, D_DONOR_HOMO] += int(a == d0)
                     dyad[c, p, D_EXPOSED] += int(l != r)
                     if l or r:
-                        run = 0
+                        run = max(0, run - 4)
                     else:
                         run += 1
                         dyad[c, p, D_INCOMPATIBLE] += 1
-                        dyad[c, p, D_LONGEST_TRACT] = max(run, int(dyad[c, p, D_LONGEST_TRACT]))
+                        if run > d_long:
+                            d_long = run
                     u, v = int(raw[p, k, 0]), int(raw[p, k, 1])
                     sa, sb = min(u, v), max(u, v)
                     if sa != pa or sb != pb:
@@ -464,6 +466,7 @@ def _ref_scan_scalar(local: np.ndarray, raw: np.ndarray, ends: np.ndarray):
                             dyad[c, p, D_FORCED_EXCHANGES] += 1
                         old = hit
                 lo = int(hi)
+            dyad[c, p, D_LONGEST_TRACT] = min(int(dyad[c, p, D_INCOMPATIBLE]), d_long)
         seen = np.zeros(n, dtype=np.bool_)
         for p in range(n):
             if p == c:
@@ -676,7 +679,7 @@ def test_a27_03_derived_cache_respects_editable_sources_and_contig_inode_replace
             reverse=False,
             numerical_policy=policy,
         )
-        publish(cfile, "evidence", ev_id, {"schema": 5})
+        publish(cfile, "evidence", ev_id, {"schema": 6})
         publish(cfile, "painting/refit_reference", p_id, {"schema": ReferenceProjection.schema})
         publish(
             cfile,
@@ -805,8 +808,8 @@ def test_a27_15_and_a25_16_pedigree_ties_fast_decode_and_legacy_manifest_compat(
 
 def test_a27_02_lazy_parent_only_observed_counts_stops_early_and_breaks_ties(monkeypatch):
     # 6 samples, 3 contigs. Parents in pairs are {1, 3} and {2, 4}.
-    # Contig 0 breaks (1, 3) (counts 100 vs 80), ties (2, 4) (both 50).
-    # Contig 1 breaks (2, 4) (counts 70 vs 90). Contig 2 must NEVER be opened!
+    # D09-29: canonical_ranks sums genome-wide observed sites across all contigs first,
+    # then breaks ties contig-by-contig; _observed_counts_for_parents still reads only parent row spans.
     matrix = {
         "c0": np.array([10, 100, 50, 80, 50, 20], dtype=np.int64),
         "c1": np.array([10, 40, 70, 40, 90, 20], dtype=np.int64),
@@ -847,9 +850,9 @@ def test_a27_02_lazy_parent_only_observed_counts_stops_early_and_breaks_ties(mon
     ranks_lazy = slots.canonical_ranks(gen, bound.sample_ids, pairs)
     ranks_full = slots.canonical_ranks([matrix["c0"], matrix["c1"], matrix["c2"]], bound.sample_ids, pairs)
 
-    assert opened == ["c0", "c1"], f"expected c2 never opened, got {opened}"
+    assert opened == ["c0", "c1", "c2"], f"expected all contigs summed for genome-wide totals, got {opened}"
     # Adjacent parent indices (1..4) coalesce into one span (1, 5) per contig; samples 0 and 5 are never read.
-    assert rows_read == [("c0", (1, 5)), ("c1", (1, 5))]
+    assert rows_read == [("c0", (1, 5)), ("c1", (1, 5)), ("c2", (1, 5))]
     for a, b in pairs:
         assert (ranks_lazy[a] < ranks_lazy[b]) == (ranks_full[a] < ranks_full[b])
 

@@ -50,7 +50,7 @@ from .gauge_fb import (
     SiteEvidence,
     YieldData,
     _NEG_GUARD,
-    _is_flat_gl,
+    _gl_info_weight,
     site_em_tile_log,
     site_zone_fb_bwd_chunk,
     site_zone_fb_fwd_chunk,
@@ -111,10 +111,17 @@ _MAX_HALF_MASS_STEPS = 256
 _ZONE_CHUNK_SITES = 16_384
 _ZONE_CHUNK_BYTES = 16 << 20
 
+# Smooth exponential-decay orientation pooling (D10-17): per-step decay gamma = 1e-12 in log-mass space plus
+# conjugate prior mass 1e-12 per bin gives C^inf crossover at local mass ~1e-12 (eliminating both the 1e-12
+# presence cliff and the 256-bin cap), shrinks exp(-40) numerical tails smoothly to 0.5, preserves honest 50/50
+# local bins and nearest-distance dominance to <1e-11, and never underflows at any B.
+_ORIENT_LOG_GAMMA = math.log(1e-12)
+_ORIENT_PRIOR_MASS = 1e-12
+
 _OVERLOADS = overload_table(
     {
         "_cal_ref_sample_bounds": "i64[1]:ro, i32[1]:ro, i64, i64",
-        "_interior_epsilon_score_stream": "f64[2]:ro, i64[1], i64[1], i32[1]:ro, i64, i64[1], b[2], f64, f64",
+        "_interior_epsilon_score_stream": "f64[2]:ro, i64[1], i64[1], i32[1]:ro, i64, i64[1], f64[2], f64, f64",
         "_contract_sparse_core": (
             "f64[3], i64, f64[3], b, i64, i64, f64[2]:ro, f64[2]:ro, b, f64[2]:ro, f64[2]:ro, b, i64, i64"
         ),
@@ -124,8 +131,7 @@ _OVERLOADS = overload_table(
         "_step_log_fwd_2d": "f64[2], i64, i64, f64*5, f64[1]",
         "_step_log_bwd_2d": "f64[2], i64, i64, f64*5, f64[1]",
         "_boundary_step_log_dense": "f64[2], i64, i64, f64*4, f64[1], b, omit(-1.0)|f64",
-        "_mark_zone_unresolved": "f64[3]:ro, i64[1]:ro, f64[3]:ro, i64[1], b[2]",
-        "_resolve_orient_distances": "f64[3]:ro, i64[1]:ro, i64[1], b[2]",
+        "_pool_orient_ratios": "f64[3]:ro, i64[1]:ro, i64[1]:ro",
     }
 )
 
@@ -350,6 +356,161 @@ def padded_switch_zone(
     return np.cumsum(diff[:-1]) > 0
 
 
+def _smoothstep_scalar(u: float) -> float:
+    if u <= 0.0:
+        return 0.0
+    if u >= 1.0:
+        return 1.0
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _smoothstep_f64(x: np.ndarray) -> np.ndarray:
+    u = np.clip(x, 0.0, 1.0)
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _taper_band(x: float, cap: float, taper_frac: float) -> float:
+    """1.0 for x <= cap, C^1 cubic taper to 0.0 at (1 + taper_frac) * cap."""
+    if x <= cap:
+        return 1.0
+    if cap <= 0.0:
+        return 0.0
+    span = taper_frac * cap
+    if span <= 0.0 or x >= cap + span:
+        return 0.0
+    return 1.0 - _smoothstep_scalar((x - cap) / span)
+
+
+def padded_switch_zone_weights(
+    edge_weights: np.ndarray,
+    n_bins: int,
+    bin_distance_morgans: np.ndarray | None,
+    bin_site_counts: np.ndarray | None,
+    *,
+    min_bins: int = SWITCH_ZONE_PAD_BINS,
+    min_morgans: float = SWITCH_ZONE_PAD_MORGANS,
+    min_sites: int = SWITCH_ZONE_PAD_MIN_SITES,
+    max_sites: int = SWITCH_ZONE_PAD_MAX_SITES,
+    taper_frac: float = 0.2,
+) -> np.ndarray:
+    """float64[B] in [0, 1]: C^1-smooth symmetric switch-zone weights around active interior edges (D10-14).
+
+    ``edge_weights`` float64[B - 1] in [0, 1] gives the activation strength of each edge ``e`` (between bins
+    ``e - 1`` and ``e``). Core bins within the ``padded_switch_zone`` flank keep weight ``w_e`` verbatim; outer
+    margin bins taper C^1-smoothly over a ``taper_frac`` band in ``(min_morgans, min_sites, max_sites)``.
+    Strictly chromosome-mirror symmetric.
+    """
+    out = np.zeros(max(0, int(n_bins)), dtype=np.float64)
+    if n_bins <= 1 or min_bins <= 0 or len(edge_weights) == 0:
+        return out
+    ew = np.asarray(edge_weights, dtype=np.float64)
+    active = np.flatnonzero(ew > 0.0)
+    if len(active) == 0:
+        return out
+    use_geom = (
+        bin_distance_morgans is not None
+        and bin_site_counts is not None
+        and len(bin_distance_morgans) == n_bins - 1
+        and len(bin_site_counts) == n_bins
+    )
+    dm = np.asarray(bin_distance_morgans, dtype=np.float64) if use_geom else None
+    counts = np.asarray(bin_site_counts, dtype=np.int64) if use_geom else None
+    min_m = float(min_morgans)
+    min_s = float(min_sites)
+    max_s = float(max_sites)
+    tf = float(taper_frac)
+    for idx in active.tolist():
+        e = idx + 1
+        w_e = float(ew[idx])
+        if w_e > 1.0:
+            w_e = 1.0
+        # Left flank: b = e - 1, e - 2, ...
+        # Track genetic distance & sites accumulated BEFORE entering bin b, matching padded_switch_zone's
+        # stop condition so every core bin in padded_switch_zone receives weight 1.0 and outer bins taper C^1.
+        dm_before = 0.0
+        sites_before = 0
+        for step in range(e):
+            b = e - 1 - step
+            if step < min_bins:
+                w_flank = 1.0
+            elif not use_geom:
+                break
+            else:
+                w_need = max(_taper_band(dm_before, min_m, tf), _taper_band(float(sites_before), min_s, tf))
+                w_cap = _taper_band(float(sites_before), max_s, tf)
+                w_flank = w_need * w_cap
+                if w_flank <= 0.0:
+                    break
+            val = w_e * w_flank
+            if val > out[b]:
+                out[b] = val
+            if dm is not None:
+                dm_before = 0.5 * float(dm[e - 1]) if step == 0 else dm_before + float(dm[b])
+            if counts is not None:
+                sites_before += int(counts[b])
+        # Right flank: b = e, e + 1, ... (exact mirror of left flank)
+        dm_before = 0.0
+        sites_before = 0
+        for step in range(n_bins - e):
+            b = e + step
+            if step < min_bins:
+                w_flank = 1.0
+            elif not use_geom:
+                break
+            else:
+                w_need = max(_taper_band(dm_before, min_m, tf), _taper_band(float(sites_before), min_s, tf))
+                w_cap = _taper_band(float(sites_before), max_s, tf)
+                w_flank = w_need * w_cap
+                if w_flank <= 0.0:
+                    break
+            val = w_e * w_flank
+            if val > out[b]:
+                out[b] = val
+            if dm is not None:
+                dm_before = 0.5 * float(dm[e - 1]) if step == 0 else dm_before + float(dm[b - 1])
+            if counts is not None:
+                sites_before += int(counts[b])
+    return out
+
+
+def interior_bin_weights(
+    x_default: np.ndarray,
+    x_mirror: np.ndarray,
+    min_distance: int = INTERIOR_SWITCH_DISTANCE,
+    *,
+    bin_distance_morgans: np.ndarray | None = None,
+    bin_site_counts: np.ndarray | None = None,
+    min_morgans: float = INTERIOR_MARGIN_MORGANS,
+    min_sites: int = INTERIOR_MARGIN_MIN_SITES,
+    max_sites: int = INTERIOR_MARGIN_MAX_SITES,
+) -> np.ndarray:
+    """float64[N, B] in [0, 1]: C^1-tapered interior weights (1.0 deep interior, 0.0 inside switch margin; D10-14)."""
+    n_samples, _, n_bins = x_default.shape
+    weights = np.ones((n_samples, n_bins), dtype=np.float64)
+    if n_bins <= 1 or min_distance <= 0:
+        return weights
+    sw_edge = np.zeros((n_samples, n_bins - 1), dtype=np.bool_)
+    for track in (x_default, x_mirror):
+        u0 = np.minimum(track[:, 0], track[:, 1])
+        u1 = np.maximum(track[:, 0], track[:, 1])
+        sw_edge |= (u0[:, 1:] != u0[:, :-1]) | (u1[:, 1:] != u1[:, :-1])
+    for n in range(n_samples):
+        if not sw_edge[n].any():
+            continue
+        excl = padded_switch_zone_weights(
+            sw_edge[n].astype(np.float64),
+            n_bins,
+            bin_distance_morgans,
+            bin_site_counts,
+            min_bins=min_distance,
+            min_morgans=min_morgans,
+            min_sites=min_sites,
+            max_sites=max_sites,
+        )
+        weights[n] = 1.0 - excl
+    return np.ascontiguousarray(weights, dtype=np.float64)
+
+
 def interior_bin_mask(
     x_default: np.ndarray,
     x_mirror: np.ndarray,
@@ -460,36 +621,39 @@ def _cal_ref_sample_bounds(offsets, markers, abs_lo, abs_hi):
 
 @kernel(overloads=_OVERLOADS["_interior_epsilon_score_stream"], parallel=True, cache=True, nogil=True)
 def _interior_epsilon_score_stream(coefficients, starts, stops, markers, abs_lo, obs_bins, interior, d, eps):
-    """Exact zero-copy streaming derivative of negative log likelihood w.r.t. common eps over ALL interior cells.
+    """Exact zero-copy streaming derivative of negative log likelihood w.r.t. common eps over weighted interior cells.
 
-    Evaluates every interior cell directly in place without striding or copy buffers, so the objective is strictly
-    invariant under chromosome mirror, sample permutation, 0/1 allele swap, and periodic site patterns (M-H20, A37-04).
+    Accepts either bool[N, B] or continuous float64[N, B] interior weights (D10-13/D10-14). Evaluates every interior
+    cell directly in place without striding or copy buffers, so the objective is strictly invariant under chromosome
+    mirror, sample permutation, 0/1 allele swap, and periodic site patterns (M-H20, A37-04).
     """
     n_samples = len(starts)
     span = len(obs_bins)
     rows = np.empty(n_samples, dtype=np.float64)
-    valid_counts = np.empty(n_samples, dtype=np.int64)
+    valid_weights = np.empty(n_samples, dtype=np.float64)
     keep = 1.0 - eps
     for n in prange(n_samples):
         score = 0.0
-        n_valid = 0
+        w_valid = 0.0
         for i in range(starts[n], stops[n]):
             rel = int(markers[i]) - abs_lo
             if 0 <= rel < span:
                 b = obs_bins[rel]
-                if b >= 0 and interior[n, b]:
-                    a0 = coefficients[i, 0]
-                    a1 = coefficients[i, 1]
-                    a2 = coefficients[i, 2]
-                    bg = coefficients[i, 3]
-                    a = a0 + d * (a1 + d * a2)
-                    q = keep * a + eps * bg
-                    if q > 0.0:
-                        score -= (bg - a) / q
-                        n_valid += 1
+                if b >= 0:
+                    w = interior[n, b]
+                    if w > 0.0:
+                        a0 = coefficients[i, 0]
+                        a1 = coefficients[i, 1]
+                        a2 = coefficients[i, 2]
+                        bg = coefficients[i, 3]
+                        a = a0 + d * (a1 + d * a2)
+                        q = keep * a + eps * bg
+                        if q > 0.0:
+                            score -= w * (bg - a) / q
+                            w_valid += w
         rows[n] = score
-        valid_counts[n] = n_valid
-    return rows, valid_counts
+        valid_weights[n] = w_valid
+    return rows, valid_weights
 
 
 def _readonly_contiguous(arr: np.ndarray, dtype) -> np.ndarray:
@@ -509,41 +673,47 @@ def interior_release_epsilon(
     *,
     min_cells: int = CAL_REF_MIN_CELLS,
 ) -> float:
-    """Fit 1-D strictly concave common outlier rate on all interior cal_ref cells in place; return min(saved, eps_int).
+    """Empirical-Bayes 1-D strictly concave common outlier rate on weighted interior cal_ref cells (D10-13).
 
-    Falls back cleanly to ``saved_epsilon`` when ``cal_ref`` is absent, ``saved_epsilon`` is already at the floor,
-    or fewer than ``min_cells`` valid interior cells exist. Streaming in place uses zero copy RAM (and ``O(shard_bytes + N)`` when ``cal_ref`` provides ``iter_shards()``)
-    and is strictly invariant under chromosome mirror, sample permutation, and 0/1 allele swap (M-H20 / A37-04).
+    Adds a conjugate Beta prior of strength ``m_0 = max(0, min_cells)`` pseudo-observations centered at
+    ``eps_0 = min(max(saved_epsilon, CAL_REF_RATE_FLOOR), CAL_REF_RATE_LIMIT)``, yielding a strictly monotone
+    posterior score ``S_EB(eps) = S_data(eps) + m_0 * (eps - eps_0) / (eps * (1 - eps))`` that transitions C^inf
+    smoothly for all cell counts ``n >= 0`` (eliminating the 63 -> 64 cell cliff) and reduces identically to
+    ``saved_epsilon`` when zero valid interior cells exist. Returns ``min(saved_epsilon, eps_int)``.
     """
     saved = float(saved_epsilon)
     if cal_ref is None or saved <= CAL_REF_RATE_FLOOR or len(obs_bins) == 0 or interior.size == 0:
         return saved
     offsets = _readonly_contiguous(cal_ref.offsets, np.int64)
     n_samples = len(offsets) - 1
-    if n_samples != interior.shape[0] or n_samples == 0:
+    if n_samples != interior.shape[0] or n_samples == 0 or int(offsets[-1]) == 0:
         return saved
     obs_bins_w = np.require(obs_bins, dtype=np.int64, requirements=("C", "W"))
-    interior_w = np.require(interior, dtype=np.bool_, requirements=("C", "W"))
+    interior_w = np.require(interior, dtype=np.float64, requirements=("C", "W"))
     abs_lo_i = int(abs_lo)
     abs_hi_i = abs_lo_i + len(obs_bins_w)
     d = float(allele_misread)
-    min_c = int(min_cells)
+    m0 = float(max(0, int(min_cells)))
+    eps0 = min(max(saved, CAL_REF_RATE_FLOOR), CAL_REF_RATE_LIMIT)
+
+    def _eb_score(data_slope: float, eps: float) -> float:
+        if m0 <= 0.0:
+            return data_slope
+        return data_slope + m0 * (eps - eps0) / (eps * (1.0 - eps))
+
     iter_shards_fn = getattr(cal_ref, "iter_shards", None)
     if callable(iter_shards_fn):
-        if int(offsets[-1]) < min_c:
-            return saved
         min_marker = getattr(cal_ref, "min_marker", None)
         max_marker = getattr(cal_ref, "max_marker", None)
-        if min_c > 0 and (
-            (min_marker is not None and int(min_marker) >= abs_hi_i)
-            or (max_marker is not None and int(max_marker) < abs_lo_i)
+        if (min_marker is not None and int(min_marker) >= abs_hi_i) or (
+            max_marker is not None and int(max_marker) < abs_lo_i
         ):
             return saved
 
-        def _stream_eval(eps_values: tuple[float, ...]) -> list[tuple[float, int]]:
+        def _stream_eval(eps_values: tuple[float, ...]) -> list[tuple[float, float]]:
             k_eps = len(eps_values)
             row_sums = [np.zeros(n_samples, dtype=np.float64) for _ in range(k_eps)]
-            counts = [0] * k_eps
+            weights = [0.0] * k_eps
             eps_f = tuple(float(e) for e in eps_values)
             for r0, r1, local_offsets, slab in iter_shards_fn():
                 r0_i, r1_i = int(r0), int(r1)
@@ -556,7 +726,7 @@ def interior_release_epsilon(
                         f"calibration reference shard slab ({r0_i}, {r1_i}) exceeds {n_samples} samples"
                     )
                 inter_s = interior_w[r0_i:r1_i]
-                if not bool(inter_s.any()):
+                if not bool(np.any(inter_s > 0)):
                     continue
                 loc_off = _readonly_contiguous(local_offsets, np.int64)
                 if len(loc_off) != (r1_i - r0_i) + 1:
@@ -574,28 +744,34 @@ def interior_release_epsilon(
                     if int((sp_s - st_s).sum()) == 0:
                         continue
                     for j, ev in enumerate(eps_f):
-                        rows_s, vc_s = _interior_epsilon_score_stream(
+                        rows_s, vw_s = _interior_epsilon_score_stream(
                             coeffs_s, st_s, sp_s, marks_s, abs_lo_i, obs_bins_w, inter_s, d, ev
                         )
                         row_sums[j][r0_i:r1_i] += rows_s
-                        counts[j] += int(vc_s.sum())
-            return [(float(np.sort(row_sums[j]).sum()), counts[j]) for j in range(k_eps)]
+                        weights[j] += float(np.sort(vw_s).sum())
+            return [(float(np.sort(row_sums[j]).sum()), weights[j]) for j in range(k_eps)]
 
-        (s_lo, n_lo), (s_hi, n_hi) = _stream_eval((CAL_REF_RATE_FLOOR, CAL_REF_RATE_LIMIT))
-        if n_lo < min_c or not math.isfinite(s_lo):
+        (d_lo, w_lo), (d_hi, w_hi) = _stream_eval((CAL_REF_RATE_FLOOR, CAL_REF_RATE_LIMIT))
+        if w_lo <= 0.0 or not math.isfinite(d_lo):
             return saved
+        s_lo = _eb_score(d_lo, CAL_REF_RATE_FLOOR)
         if s_lo >= 0.0:
             eps_int = CAL_REF_RATE_FLOOR
-        elif n_hi < min_c or not math.isfinite(s_hi):
+        elif w_hi <= 0.0 or not math.isfinite(d_hi):
             return saved
-        elif s_hi <= 0.0:
-            eps_int = CAL_REF_RATE_LIMIT
         else:
-            eps_int = float(
-                brentq(
-                    lambda e: _stream_eval((e,))[0][0], CAL_REF_RATE_FLOOR, CAL_REF_RATE_LIMIT, xtol=CAL_REF_RATE_FLOOR
+            s_hi = _eb_score(d_hi, CAL_REF_RATE_LIMIT)
+            if s_hi <= 0.0:
+                eps_int = CAL_REF_RATE_LIMIT
+            else:
+                eps_int = float(
+                    brentq(
+                        lambda e: _eb_score(_stream_eval((e,))[0][0], e),
+                        CAL_REF_RATE_FLOOR,
+                        CAL_REF_RATE_LIMIT,
+                        xtol=CAL_REF_RATE_FLOOR,
+                    )
                 )
-            )
         return min(saved, eps_int)
     markers = _readonly_contiguous(cal_ref.markers, np.int32)
     coefficients = _readonly_contiguous(cal_ref.coefficients, np.float64)
@@ -605,30 +781,37 @@ def interior_release_epsilon(
             starts, stops = _advance_marker_bounds(offsets, markers, cursor, abs_lo_i, abs_hi_i)
         else:
             starts, stops = _cal_ref_sample_bounds(offsets, markers, abs_lo_i, abs_hi_i)
-    if int((stops - starts).sum()) < min_c:
+    if int((stops - starts).sum()) == 0:
         return saved
 
-    def slope_and_count(eps: float) -> tuple[float, int]:
+    def slope_and_weight(eps: float) -> tuple[float, float]:
         with bounded_team(n_samples):
-            rows, vcounts = _interior_epsilon_score_stream(
+            rows, vweights = _interior_epsilon_score_stream(
                 coefficients, starts, stops, markers, abs_lo_i, obs_bins_w, interior_w, d, float(eps)
             )
-        return float(np.sort(rows).sum()), int(vcounts.sum())
+        return float(np.sort(rows).sum()), float(np.sort(vweights).sum())
 
-    s_lo, n_lo = slope_and_count(CAL_REF_RATE_FLOOR)
-    if n_lo < int(min_cells) or not math.isfinite(s_lo):
+    d_lo, w_lo = slope_and_weight(CAL_REF_RATE_FLOOR)
+    if w_lo <= 0.0 or not math.isfinite(d_lo):
         return saved
+    s_lo = _eb_score(d_lo, CAL_REF_RATE_FLOOR)
     if s_lo >= 0.0:
         eps_int = CAL_REF_RATE_FLOOR
     else:
-        s_hi, n_hi = slope_and_count(CAL_REF_RATE_LIMIT)
-        if n_hi < int(min_cells) or not math.isfinite(s_hi):
+        d_hi, w_hi = slope_and_weight(CAL_REF_RATE_LIMIT)
+        if w_hi <= 0.0 or not math.isfinite(d_hi):
             return saved
+        s_hi = _eb_score(d_hi, CAL_REF_RATE_LIMIT)
         if s_hi <= 0.0:
             eps_int = CAL_REF_RATE_LIMIT
         else:
             eps_int = float(
-                brentq(lambda e: slope_and_count(e)[0], CAL_REF_RATE_FLOOR, CAL_REF_RATE_LIMIT, xtol=CAL_REF_RATE_FLOOR)
+                brentq(
+                    lambda e: _eb_score(slope_and_weight(e)[0], e),
+                    CAL_REF_RATE_FLOOR,
+                    CAL_REF_RATE_LIMIT,
+                    xtol=CAL_REF_RATE_FLOOR,
+                )
             )
     return min(saved, eps_int)
 
@@ -824,19 +1007,20 @@ def _joint_bin_posteriors_g(alpha, beta):
 
 @kernel(overloads=_OVERLOADS["read_sharing_temper"], cache=True, nogil=True)
 def read_sharing_temper(pos_z, gl_z, carry_bp, cutoff_mult):
-    """Exact O(W) Kish read-sharing design effect float64[W] via forward+backward Laplace recurrence.
+    """Exact O(W) Kish read-sharing design effect float64[W] via forward+backward Laplace recurrence (D10-16).
 
-    Computes ``1 + sum_{j != i, obs[j]} exp(-|pos[i] - pos[j]| / carry_bp)`` in exact O(W) time (eliminating the
-    O(W * D) inner loop; ``cutoff_mult`` is retained for signature compatibility). Returns >= 1.0 everywhere; equals
-    1.0 exactly when carry_bp <= 0.0, non-finite, or a site is unobserved. Strictly mirror-symmetric.
+    Computes ``1 + w[i] * sum_{j != i} w[j] * exp(-|pos[i] - pos[j]| / carry_bp)`` in exact O(W) time using
+    smooth site-information weights ``w[i] = _gl_info_weight(gl_z[i])`` in ``[0, 1]`` (``0`` on flat/unobserved GLs,
+    ``1`` on covered informative GLs, C^1 smoothstep on ``(1e-6, 1e-3)`` relative spread). Returns >= 1.0 everywhere;
+    equals 1.0 exactly when carry_bp <= 0.0, non-finite, or a site is unobserved. Strictly mirror-symmetric.
     """
     W = len(pos_z)
     out = np.ones(W, dtype=np.float64)
     if not (carry_bp > 0.0) or not math.isfinite(carry_bp) or W <= 1:
         return out
-    obs = np.empty(W, dtype=np.bool_)
+    wts = np.empty(W, dtype=np.float64)
     for i in range(W):
-        obs[i] = not _is_flat_gl(float(gl_z[i, 0]), float(gl_z[i, 1]), float(gl_z[i, 2]))
+        wts[i] = _gl_info_weight(float(gl_z[i, 0]), float(gl_z[i, 1]), float(gl_z[i, 2]))
     inv_c = 1.0 / carry_bp
     acc = 0.0
     prev = pos_z[0]
@@ -846,9 +1030,10 @@ def read_sharing_temper(pos_z, gl_z, carry_bp, cutoff_mult):
             x = d * inv_c
             acc = acc * math.exp(-x) if x < 700.0 else 0.0
             prev = pos_z[i]
-        if obs[i]:
-            out[i] += acc
-            acc += 1.0
+        wi = wts[i]
+        if wi > 0.0:
+            out[i] += wi * acc
+            acc += wi
     acc = 0.0
     prev = pos_z[W - 1]
     for i in range(W - 1, -1, -1):
@@ -857,9 +1042,10 @@ def read_sharing_temper(pos_z, gl_z, carry_bp, cutoff_mult):
             x = d * inv_c
             acc = acc * math.exp(-x) if x < 700.0 else 0.0
             prev = pos_z[i]
-        if obs[i]:
-            out[i] += acc
-            acc += 1.0
+        wi = wts[i]
+        if wi > 0.0:
+            out[i] += wi * acc
+            acc += wi
     return out
 
 
@@ -1377,67 +1563,50 @@ def _map_parent_homologues(model, parent_idx: int) -> ParentHomologues:
 
 @dataclass(frozen=True)
 class _ZoneOrientCache:
-    """Read-only nearest-present resolution distances for ``orient_zone_slice_from_posts``."""
+    """Read-only segment-bounded smooth orientation ratios for ``orient_zone_slice_from_posts`` (D10-17)."""
 
     breaks: np.ndarray
     q_bins: np.ndarray
-    q_dist: np.ndarray
+    q_ratio: np.ndarray
+
+    @property
+    def q_dist(self) -> np.ndarray:
+        """Backward-compatible alias exposing the pooled query orientation table."""
+        return self.q_ratio
 
 
-@kernel(overloads=_OVERLOADS["_mark_zone_unresolved"], cache=True, nogil=True)
-def _mark_zone_unresolved(z_gp, sb, posts, all_bins, q_need):
-    """Mark upper-triangle pairs ``(u < v)`` active in ``z_gp`` yet absent (``denom <= 1e-12``) from ``posts[b]``."""
-    w, S, _ = z_gp.shape
-    n_q = len(all_bins)
-    found = False
-    i = 0
-    hint = 0
-    while i < w:
-        b = sb[i]
-        j = i + 1
-        while j < w and sb[j] == b:
-            j += 1
-        if hint < n_q and all_bins[hint] == b:
-            qi = hint
-        elif hint + 1 < n_q and all_bins[hint + 1] == b:
-            qi = hint + 1
-        else:
-            lo = 0
-            hi = n_q
-            while lo < hi:
-                mid = (lo + hi) >> 1
-                if all_bins[mid] < b:
-                    lo = mid + 1
-                else:
-                    hi = mid
-            qi = lo
-        hint = qi
-        ps = 0.0
-        for u in range(S):
-            for v in range(S):
-                ps += posts[b, u, v]
-        if ps > 0.0:
-            p = 0
-            for u in range(S):
-                for v in range(u + 1, S):
-                    if not q_need[qi, p] and posts[b, u, v] + posts[b, v, u] <= 1e-12:
-                        for t in range(i, j):
-                            if z_gp[t, u, v] + z_gp[t, v, u] > 0.0:
-                                q_need[qi, p] = True
-                                found = True
-                                break
-                    p += 1
-        i = j
-    return found
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _combine_orient_pool(a_uv, a_vu, a_log, b_uv, b_vu, b_log):
+    """Log-rescaled symmetric combination of two normalized (uv, vu, log_mass) orientation pools."""
+    if a_log <= _NEG_GUARD:
+        return b_uv, b_vu, b_log
+    if b_log <= _NEG_GUARD:
+        return a_uv, a_vu, a_log
+    hi = a_log if a_log >= b_log else b_log
+    wa = math.exp(a_log - hi)
+    wb = math.exp(b_log - hi)
+    wt = wa + wb
+    inv_wt = 1.0 / wt
+    return (wa * a_uv + wb * b_uv) * inv_wt, (wa * a_vu + wb * b_vu) * inv_wt, hi + math.log(wt)
 
 
-@kernel(overloads=_OVERLOADS["_resolve_orient_distances"], cache=True, nogil=True)
-def _resolve_orient_distances(posts, breaks, q_bins, q_need):
-    """Smallest in-segment distance ``d >= 1`` resolving each needed ``(q_bins[q], u < v)`` pair (``-1`` if absent)."""
+@kernel(overloads=_OVERLOADS["_pool_orient_ratios"], cache=True, nogil=True)
+def _pool_orient_ratios(posts, breaks, q_bins):
+    """O(B * S^2) exact segment-bounded log-rescaled exponential-decay orientation pooling (D10-17).
+
+    Eliminates both the ``1e-12`` local-presence discontinuity and the 256-bin half-mass search cap:
+    every bin ``b`` smoothly combines its local ``posts[b, u, v]`` / ``posts[b, v, u]`` with the symmetrically
+    decayed in-segment neighbor pool (attenuated by ``alpha_nbr = 1e-10``, preserving honest 50/50 local bins
+    to ``< 1e-10``) and a tiny symmetric prior ``1e-300``. Strictly chromosome-mirror symmetric and never
+    underflows even across multi-thousand-bin unbroken segments.
+    """
     B, S, _ = posts.shape
-    n_q, u_off = q_need.shape
+    n_q = len(q_bins)
+    u_off = S * (S - 1) // 2
     n_br = len(breaks)
-    q_dist = np.zeros((n_q, u_off), dtype=np.int32)
+    q_ratio = np.full((n_q, u_off), 0.5, dtype=np.float64)
+    if n_q == 0 or u_off == 0:
+        return q_ratio
     pair_u = np.empty(u_off, dtype=np.int32)
     pair_v = np.empty(u_off, dtype=np.int32)
     pi = 0
@@ -1446,26 +1615,9 @@ def _resolve_orient_distances(posts, breaks, q_bins, q_need):
             pair_u[pi] = u
             pair_v[pi] = v
             pi += 1
-    max_seg = 1
-    ql = 0
-    br_idx = 0
-    while ql < n_q:
-        b0 = q_bins[ql]
-        while br_idx < n_br and breaks[br_idx] <= b0:
-            br_idx += 1
-        seg_lo = 0 if br_idx == 0 else breaks[br_idx - 1]
-        seg_hi = B if br_idx == n_br else breaks[br_idx]
-        qr = ql + 1
-        while qr < n_q and q_bins[qr] < seg_hi:
-            qr += 1
-        if seg_hi - seg_lo > max_seg:
-            max_seg = seg_hi - seg_lo
-        ql = qr
-    s_half = np.empty(max_seg, dtype=np.int32)
-    empty_f64 = np.empty(0, dtype=np.float64)
-    empty_i32 = np.empty(0, dtype=np.int32)
-    prev_buf = np.empty(n_q, dtype=np.int32)
-    need_pair = np.empty(u_off, dtype=np.bool_)
+    left_uv = np.empty(n_q, dtype=np.float64)
+    left_vu = np.empty(n_q, dtype=np.float64)
+    left_log = np.empty(n_q, dtype=np.float64)
     ql = 0
     br_idx = 0
     while ql < n_q:
@@ -1478,166 +1630,60 @@ def _resolve_orient_distances(posts, breaks, q_bins, q_need):
         while qr < n_q and q_bins[qr] < seg_hi:
             qr += 1
         for p in range(u_off):
-            need_pair[p] = False
-        # Fast d = 1 pass resolves typical adjacent-bin switches without scanning full segments.
-        for q in range(ql, qr):
-            b = q_bins[q]
-            has_l = b - 1 >= seg_lo
-            has_r = b + 1 < seg_hi
-            for p in range(u_off):
-                if not q_need[q, p]:
-                    continue
-                u = pair_u[p]
-                v = pair_v[p]
-                m_uv = 0.0
-                m_vu = 0.0
-                if has_l:
-                    m_uv += posts[b - 1, u, v]
-                    m_vu += posts[b - 1, v, u]
-                if has_r:
-                    m_uv += posts[b + 1, u, v]
-                    m_vu += posts[b + 1, v, u]
-                if m_uv + m_vu > 1e-12:
-                    q_dist[q, p] = 1
-                else:
-                    need_pair[p] = True
-        # Single O(seg_len) forward + backward pass per pair still unresolved after d = 1.
-        seg_len = seg_hi - seg_lo
-        for p in range(u_off):
-            if not need_pair[p]:
-                continue
             u = pair_u[p]
             v = pair_v[p]
-            last_pos = np.int32(-1)
-            n_half = 0
-            max_half = 0.0
+            l_uv = 0.5
+            l_vu = 0.5
+            l_log = NEG
             qp = ql
             for k in range(seg_lo, seg_hi):
-                d_k = posts[k, u, v] + posts[k, v, u]
-                if qp < qr and q_bins[qp] == k:
-                    prev_buf[qp] = last_pos
+                while qp < qr and q_bins[qp] == k:
+                    left_uv[qp] = l_uv
+                    left_vu[qp] = l_vu
+                    left_log[qp] = l_log
                     qp += 1
-                if d_k > 1e-12:
-                    last_pos = np.int32(k)
-                elif d_k > 5e-13 - 1e-24:
-                    s_half[n_half] = np.int32(k)
-                    n_half += 1
-                    if d_k > max_half:
-                        max_half = d_k
-            # Two-sided resolution for sub-threshold bins where one side exceeds 5e-13 - 1e-24 (necessary for a
-            # pair to sum above 1e-12). Complement-skip jump tables traverse zero/sub-complement runs in O(1),
-            # and the per-query loop is bounded by _MAX_HALF_MASS_STEPS (256) so adversarial multi-level bands
-            # stay strictly O(seg_len) instead of Theta(seg_len^2) while keeping exact mirror symmetry and
-            # falling back to the exact nearest single-sided bin (> 1e-12) or -1 (0.5) if exhausted.
-            use_half = n_half > 0
-            comp_floor = 0.0
-            if use_half:
-                comp_floor = 1e-12 - max_half - 1e-24
-                if comp_floor < 0.0:
-                    comp_floor = 0.0
-                d_buf = np.empty(seg_len, dtype=np.float64)
-                prev_comp = np.empty(seg_len, dtype=np.int32)
-                next_comp = np.empty(seg_len, dtype=np.int32)
-                last_half_pos = np.empty(seg_len, dtype=np.int32)
-                first_half_pos = np.empty(seg_len, dtype=np.int32)
-                cur_h = np.int32(-1)
-                cur_c = np.int32(-1)
-                hp_i = 0
-                for off in range(seg_len):
-                    kk = seg_lo + off
-                    dv = posts[kk, u, v] + posts[kk, v, u]
-                    d_buf[off] = dv
-                    if hp_i < n_half and s_half[hp_i] == kk:
-                        cur_h = np.int32(hp_i)
-                        hp_i += 1
-                    last_half_pos[off] = cur_h
-                    if dv > comp_floor:
-                        cur_c = np.int32(kk)
-                    prev_comp[off] = cur_c
-                cur_h = np.int32(n_half)
-                cur_c = np.int32(-1)
-                hp_i = n_half - 1
-                for off in range(seg_len - 1, -1, -1):
-                    kk = seg_lo + off
-                    if hp_i >= 0 and s_half[hp_i] == kk:
-                        cur_h = np.int32(hp_i)
-                        hp_i -= 1
-                    first_half_pos[off] = cur_h
-                    if d_buf[off] > comp_floor:
-                        cur_c = np.int32(kk)
-                    next_comp[off] = cur_c
-            else:
-                d_buf = empty_f64
-                prev_comp = empty_i32
-                next_comp = empty_i32
-                last_half_pos = empty_i32
-                first_half_pos = empty_i32
-            next_pos = np.int32(-1)
+                m_uv = posts[k, u, v]
+                m_vu = posts[k, v, u]
+                m_s = m_uv + m_vu
+                if m_s > 0.0:
+                    inv_d = 1.0 / (m_s + _ORIENT_PRIOR_MASS)
+                    p_uv = (m_uv + 0.5 * _ORIENT_PRIOR_MASS) * inv_d
+                    p_vu = (m_vu + 0.5 * _ORIENT_PRIOR_MASS) * inv_d
+                    w_log = math.log(m_s) + math.log(m_s * inv_d)
+                    l_uv, l_vu, l_log = _combine_orient_pool(l_uv, l_vu, l_log, p_uv, p_vu, w_log)
+                if l_log > _NEG_GUARD:
+                    l_log += _ORIENT_LOG_GAMMA
+            r_uv = 0.5
+            r_vu = 0.5
+            r_log = NEG
             qp = qr - 1
-            hp = n_half
             for k in range(seg_hi - 1, seg_lo - 1, -1):
-                if qp >= ql and q_bins[qp] == k:
-                    if q_need[qp, p] and q_dist[qp, p] == 0:
-                        pb = prev_buf[qp]
-                        nb = next_pos
-                        best_d = seg_len + 1
-                        if pb >= 0 and k - pb < best_d:
-                            best_d = k - pb
-                        if nb >= 0 and nb - k < best_d:
-                            best_d = nb - k
-                        if use_half:
-                            while hp > 0 and s_half[hp - 1] > k:
-                                hp -= 1
-                            lp = hp - 1
-                            while lp >= 0 and s_half[lp] >= k:
-                                lp -= 1
-                            rp = hp
-                            # Every single bin within best_d has d_k <= 1e-12, so both sides must lie in-segment.
-                            max_d = best_d
-                            if k - seg_lo + 1 < max_d:
-                                max_d = k - seg_lo + 1
-                            if seg_hi - k < max_d:
-                                max_d = seg_hi - k
-                            steps = 0
-                            while (lp >= 0 or rp < n_half) and steps < _MAX_HALF_MASS_STEPS:
-                                steps += 1
-                                dl = k - s_half[lp] if lp >= 0 else max_d + 1
-                                dr = s_half[rp] - k if rp < n_half else max_d + 1
-                                cand_d = dl if dl < dr else dr
-                                if cand_d >= max_d:
-                                    break
-                                li = k - cand_d
-                                ri = k + cand_d
-                                if dl < dr and d_buf[ri - seg_lo] <= comp_floor:
-                                    nxt = np.int64(next_comp[ri - seg_lo])
-                                    if nxt < 0 or nxt - k >= max_d:
-                                        lp = -1
-                                    else:
-                                        lp = np.int64(last_half_pos[2 * k - nxt - seg_lo])
-                                    continue
-                                if dr < dl and d_buf[li - seg_lo] <= comp_floor:
-                                    prv = np.int64(prev_comp[li - seg_lo])
-                                    if prv < 0 or k - prv >= max_d:
-                                        rp = n_half
-                                    else:
-                                        rp = np.int64(first_half_pos[2 * k - prv - seg_lo])
-                                    continue
-                                if d_buf[li - seg_lo] + d_buf[ri - seg_lo] > 1e-12 - 1e-24:
-                                    m_uv = posts[li, u, v] + posts[ri, u, v]
-                                    m_vu = posts[li, v, u] + posts[ri, v, u]
-                                    if m_uv + m_vu > 1e-12:
-                                        best_d = cand_d
-                                        break
-                                if dl == cand_d:
-                                    lp -= 1
-                                if dr == cand_d:
-                                    rp += 1
-                        q_dist[qp, p] = np.int32(best_d) if best_d <= seg_len else np.int32(-1)
+                m_uv = posts[k, u, v]
+                m_vu = posts[k, v, u]
+                m_s = m_uv + m_vu
+                if m_s > 0.0:
+                    inv_d = 1.0 / (m_s + _ORIENT_PRIOR_MASS)
+                    p_uv = (m_uv + 0.5 * _ORIENT_PRIOR_MASS) * inv_d
+                    p_vu = (m_vu + 0.5 * _ORIENT_PRIOR_MASS) * inv_d
+                    w_log = math.log(m_s) + math.log(m_s * inv_d)
+                else:
+                    p_uv = 0.5
+                    p_vu = 0.5
+                    w_log = NEG
+                while qp >= ql and q_bins[qp] == k:
+                    c_uv, c_vu, c_log = _combine_orient_pool(
+                        left_uv[qp], left_vu[qp], left_log[qp], r_uv, r_vu, r_log
+                    )
+                    if m_s > 0.0:
+                        c_uv, c_vu, c_log = _combine_orient_pool(c_uv, c_vu, c_log, p_uv, p_vu, w_log)
+                    q_ratio[qp, p] = c_uv if c_log > _NEG_GUARD else 0.5
                     qp -= 1
-                if posts[k, u, v] + posts[k, v, u] > 1e-12:
-                    next_pos = np.int32(k)
+                if m_s > 0.0:
+                    r_uv, r_vu, r_log = _combine_orient_pool(r_uv, r_vu, r_log, p_uv, p_vu, w_log)
+                if r_log > _NEG_GUARD:
+                    r_log += _ORIENT_LOG_GAMMA
         ql = qr
-    return q_dist
+    return q_ratio
 
 
 def build_zone_orient_cache(
@@ -1646,17 +1692,12 @@ def build_zone_orient_cache(
     site_bin: np.ndarray,
     set_breaks: Sequence[int],
 ) -> _ZoneOrientCache:
-    """Precompute nearest-present in-segment resolution distances across all zones in strict ``O((B + B_zone) S^2)``.
-
-    Single-bin presence (``> 1e-12``) is exact across the full segment; two-sided sub-threshold half-mass search
-    (summing ``posts[b - d] + posts[b + d] > 1e-12``) is capped at ``_MAX_HALF_MASS_STEPS`` (256) iterations per
-    query bin after complement-skip jumps, falling back to the nearest single-bin match (or ``-1``) if exhausted.
-    """
+    """Precompute segment-bounded smooth orientation ratios across all zone bins in strict ``O(B * S^2)`` (D10-17)."""
     B, S, _ = posts.shape
     breaks = np.asarray(sorted({int(c) for c in set_breaks if 0 < c < B}), dtype=np.int64)
     u_off = S * (S - 1) // 2
     if u_off == 0 or B == 0 or not zones:
-        return _ZoneOrientCache(breaks, np.empty(0, dtype=np.int64), np.empty((0, u_off), dtype=np.int32))
+        return _ZoneOrientCache(breaks, np.empty(0, dtype=np.int64), np.empty((0, u_off), dtype=np.float64))
     bin_parts = []
     all_sorted = True
     prev_max = -1
@@ -1676,56 +1717,19 @@ def build_zone_orient_cache(
         prev_max = int(u[-1])
         bin_parts.append(u)
     if not bin_parts:
-        return _ZoneOrientCache(breaks, np.empty(0, dtype=np.int64), np.empty((0, u_off), dtype=np.int32))
+        return _ZoneOrientCache(breaks, np.empty(0, dtype=np.int64), np.empty((0, u_off), dtype=np.float64))
     all_bins = bin_parts[0] if len(bin_parts) == 1 else np.concatenate(bin_parts)
     if not all_sorted:
         all_bins = np.unique(all_bins)
-    all_bins_w = np.require(all_bins, dtype=np.int64, requirements=("C", "W"))
-    q_need = np.zeros((len(all_bins_w), u_off), dtype=np.bool_)
     posts_ro = _readonly_contiguous(posts, np.float64)
-    any_found = False
-    tri_u: np.ndarray | None = None
-    tri_v: np.ndarray | None = None
-    for s_lo, s_hi, z_gp in zones:
-        if s_hi <= s_lo:
-            continue
-        if isinstance(z_gp, np.ndarray):
-            if _mark_zone_unresolved(
-                _readonly_contiguous(z_gp, np.float64),
-                _readonly_contiguous(site_bin[s_lo:s_hi], np.int64),
-                posts_ro,
-                all_bins_w,
-                q_need,
-            ):
-                any_found = True
-        else:
-            # Lazy _ChunkedZonePosterior: avoid running a redundant full site-zone FB pass just to discover
-            # which pairs are absent from posts[b]. Marking every pair absent from posts[b] for bins covered by
-            # this zone yields exact identical q_dist entries for every active pair in orient_zone_slice_from_posts.
-            if tri_u is None:
-                tri_u, tri_v = np.triu_indices(S, k=1)
-            assert tri_v is not None
-            sb_z = site_bin[s_lo:s_hi]
-            u_bins = (
-                np.asarray(sb_z[np.r_[True, sb_z[1:] != sb_z[:-1]]], dtype=np.int64)
-                if len(sb_z) > 1 and not np.any(sb_z[1:] < sb_z[:-1])
-                else np.unique(sb_z).astype(np.int64, copy=False)
-            )
-            q_idx = np.searchsorted(all_bins_w, u_bins)
-            for bi_val, qi_val in zip(u_bins.tolist(), q_idx.tolist(), strict=True):
-                mat = posts_ro[bi_val]
-                if float(mat.sum()) > 0.0:
-                    absent = (mat[tri_u, tri_v] + mat[tri_v, tri_u]) <= 1e-12
-                    if bool(absent.any()):
-                        q_need[qi_val] |= absent
-                        any_found = True
-    if not any_found:
-        return _ZoneOrientCache(breaks, np.empty(0, dtype=np.int64), np.empty((0, u_off), dtype=np.int32))
-    row_has = q_need.any(axis=1)
-    q_bins = np.require(all_bins_w[row_has], dtype=np.int64, requirements=("C", "W"))
-    q_need_c = np.require(q_need[row_has], dtype=np.bool_, requirements=("C", "W"))
-    q_dist = _resolve_orient_distances(posts_ro, _readonly_contiguous(breaks, np.int64), q_bins, q_need_c)
-    return _ZoneOrientCache(breaks, q_bins, q_dist)
+    active = np.array([float(posts_ro[int(b)].sum()) > 0.0 for b in all_bins], dtype=np.bool_)
+    q_bins = np.ascontiguousarray(all_bins[active], dtype=np.int64)
+    if len(q_bins) == 0:
+        return _ZoneOrientCache(breaks, q_bins, np.empty((0, u_off), dtype=np.float64))
+    q_ratio = _pool_orient_ratios(
+        posts_ro, _readonly_contiguous(breaks, np.int64), _readonly_contiguous(q_bins, np.int64)
+    )
+    return _ZoneOrientCache(breaks, q_bins, q_ratio)
 
 
 def orient_zone_slice_from_posts(
@@ -1736,23 +1740,19 @@ def orient_zone_slice_from_posts(
     *,
     _cache: _ZoneOrientCache | None = None,
 ) -> np.ndarray:
-    """Project unordered site-level z_gp_slice[w, S, S] onto the anchored/framed orientation of ``posts``.
+    """Project unordered site-level z_gp_slice[w, S, S] onto the anchored/framed orientation of ``posts`` (D10-17).
 
-    Each bin ``b`` uses its own ``posts[b]`` orientation for every unordered pair ``{u, v}`` present in ``posts[b]``
-    (``posts[b, u, v] + posts[b, v, u] > 1e-12``), preserving bin-local orientation and honest 50/50 unoriented bins.
-    Any active unordered pair absent from ``posts[b]`` expands symmetrically outward ``d = 1, 2, ...`` across the
-    same unbroken segment ``[seg_lo, seg_hi)`` (never crossing ``set_breaks``), summing ``posts[b - d] + posts[b + d]``
-    until resolved (exact for single-bin presence ``> 1e-12`` across the full segment; two-sided sub-threshold
-    half-mass pairing is bounded by ``_MAX_HALF_MASS_STEPS = 256`` steps per query bin after complement-skip jumps,
-    falling back to the nearest single-bin match or 0.5). Unanchored partitions
-    (``posts[b].sum() <= 0``) stay strictly zero. Depends only on bin ``b``, ``posts``, and ``set_breaks`` so
-    ``windowed=True`` and ``windowed=False`` are identical; strictly symmetric under chromosome reversal and 0/1 swap.
+    Uses smooth segment-bounded exponential-decay orientation pooling (``_pool_orient_ratios``), preserving honest
+    50/50 local bins to ``< 1e-10`` while eliminating both the ``1e-12`` local-presence jump and the 256-bin cap.
+    Unanchored partitions (``posts[b].sum() <= 0``) stay strictly zero. Depends only on bin ``b``, ``posts``, and
+    ``set_breaks`` so ``windowed=True`` and ``windowed=False`` are identical; strictly mirror- and 0/1-swap symmetric.
     """
     B, S, _ = posts.shape
     w = z_gp_slice.shape[0]
     if w == 0:
         return np.zeros((0, S, S), dtype=np.float64)
     idx = np.arange(S)
+    tri_u, tri_v = np.triu_indices(S, 1)
     cache = _cache
     out = np.zeros((w, S, S), dtype=np.float64)
     i = 0
@@ -1762,44 +1762,19 @@ def orient_zone_slice_from_posts(
         while j < w and int(site_bin_slice[j]) == b:
             j += 1
         if posts[b].sum() > 0.0:
+            if cache is None:
+                cache = build_zone_orient_cache(((0, w, z_gp_slice),), posts, site_bin_slice, set_breaks)
+            qi = int(np.searchsorted(cache.q_bins, b, side="left"))
+            if qi >= len(cache.q_bins) or int(cache.q_bins[qi]) != b:
+                cache = build_zone_orient_cache(((0, w, z_gp_slice),), posts, site_bin_slice, set_breaks)
+                qi = int(np.searchsorted(cache.q_bins, b, side="left"))
             chunk = z_gp_slice[i:j]
             w_sym = chunk + chunk.transpose(0, 2, 1)
-            mat_b = posts[b]
-            denom_b = mat_b + mat_b.T
-            present = denom_b > 1e-12
-            ratio = np.where(present, mat_b / np.maximum(denom_b, 1e-300), 0.5)
-            unresolved = (~present) & (w_sym.max(axis=0) > 0.0)
-            unresolved[idx, idx] = False
-            if unresolved.any():
-                if cache is None:
-                    cache = build_zone_orient_cache(((0, w, z_gp_slice),), posts, site_bin_slice, set_breaks)
-                qi = int(np.searchsorted(cache.q_bins, b, side="left"))
-                br_i = int(np.searchsorted(cache.breaks, b, side="right"))
-                seg_lo = 0 if br_i == 0 else int(cache.breaks[br_i - 1])
-                seg_hi = B if br_i == len(cache.breaks) else int(cache.breaks[br_i])
-                u_arr, v_arr = np.nonzero(np.triu(unresolved, 1))
-                p_idx = u_arr * (2 * S - u_arr - 1) // 2 + (v_arr - u_arr - 1)
-                dists = cache.q_dist[qi, p_idx]
-                ok = dists > 0
-                if ok.any():
-                    uu = u_arr[ok]
-                    vv = v_arr[ok]
-                    dd = dists[ok].astype(np.int64)
-                    li = b - dd
-                    ri = b + dd
-                    hl = li >= seg_lo
-                    hr = ri < seg_hi
-                    m_uv = np.zeros(len(uu), dtype=np.float64)
-                    m_vu = np.zeros(len(uu), dtype=np.float64)
-                    if hl.any():
-                        m_uv[hl] += posts[li[hl], uu[hl], vv[hl]]
-                        m_vu[hl] += posts[li[hl], vv[hl], uu[hl]]
-                    if hr.any():
-                        m_uv[hr] += posts[ri[hr], uu[hr], vv[hr]]
-                        m_vu[hr] += posts[ri[hr], vv[hr], uu[hr]]
-                    den = m_uv + m_vu
-                    ratio[uu, vv] = m_uv / den
-                    ratio[vv, uu] = m_vu / den
+            ratio = np.full((S, S), 0.5, dtype=np.float64)
+            if len(tri_u) > 0:
+                r_uv = cache.q_ratio[qi]
+                ratio[tri_u, tri_v] = r_uv
+                ratio[tri_v, tri_u] = 1.0 - r_uv
             part = w_sym * ratio[None, :, :]
             part[:, idx, idx] = chunk[:, idx, idx]
             out[i:j] = part
@@ -2245,7 +2220,7 @@ def refine_sample_posteriors(
     copy_rate = _resolve_copy_switch_rate(model, refine)
     prot_index = refine.protected_index if refine.protected_index is not None else index_protected(refine.protected)
 
-    y_active = yield_ctx is not None and not bool(yield_ctx.corrected[n])
+    y_active = yield_ctx is not None and yield_ctx.corrected[n] < 1.0
     if y_active:
         y_slot_all = yield_ctx.table.site_slot
         y_rho_ro = _readonly_contiguous(yield_ctx.table.state_rho, np.float64)
@@ -2274,7 +2249,8 @@ def refine_sample_posteriors(
     else:
         chunk_limit = max(1, int(zone_chunk_sites))
     scalar_params = (f_rate, f_len, ldest_w, float(eps_em), float(allele_misread))
-    yield_tail = (y_rho_ro, y_counts_ro, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv)
+    clean_weight = 1.0 - float(yield_ctx.corrected[n]) if y_active else 0.0
+    yield_tail = (y_rho_ro, y_counts_ro, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv, clean_weight)
 
     def _build_zone_meta(
         lo_b: int,
@@ -2370,16 +2346,17 @@ def refine_sample_posteriors(
         )
 
     if not linked:
-        # Unlinked sample: trigger on MAP unordered switch or total-variation jump in symmetrised gposts
+        # Unlinked sample: smooth C^1 switch-zone weights on [0.5 * tv_thresh, tv_thresh] + outer flank taper (D10-14)
         sym_gp = 0.5 * (gposts + gposts.transpose(0, 2, 1))
         tv = 0.5 * np.abs(sym_gp[1:] - sym_gp[:-1]).sum(axis=(1, 2))
         map_x = model.X[n]
         u0 = np.minimum(map_x[0], map_x[1])
         u1 = np.maximum(map_x[0], map_x[1])
         map_sw = (u0[1:] != u0[:-1]) | (u1[1:] != u1[:-1])
-        sw_edges = np.flatnonzero(map_sw | (tv > tv_thresh)) + 1
-        in_zone = padded_switch_zone(
-            sw_edges,
+        w_tv = _smoothstep_f64((tv - 0.5 * tv_thresh) / max(0.5 * tv_thresh, 1e-12))
+        w_edge = np.where(map_sw, 1.0, w_tv)
+        zone_w = padded_switch_zone_weights(
+            w_edge,
             B,
             refine.bin_distance_morgans,
             bin_site_counts,
@@ -2388,6 +2365,7 @@ def refine_sample_posteriors(
             min_sites=SWITCH_ZONE_PAD_MIN_SITES,
             max_sites=SWITCH_ZONE_PAD_MAX_SITES,
         )
+        in_zone = zone_w > 0.0
         if in_zone.any() and (return_zones or refine.return_parent_state):
             init_prior_u = None
             if in_zone[0]:
@@ -2407,18 +2385,47 @@ def refine_sample_posteriors(
                 W = s_hi - s_lo
                 if W <= 0:
                     continue
+                has_taper = bool(np.any(zone_w[lo_b : hi_b + 1] < 1.0))
+
+                def _blend_u_z(z_arr: np.ndarray, abs_lo: int, abs_hi: int, _taper: bool = has_taper) -> np.ndarray:
+                    if not _taper or len(z_arr) == 0:
+                        return z_arr
+                    sb_sub = site_bin[abs_lo:abs_hi]
+                    w_sub = zone_w[sb_sub]
+                    if bool(np.all(w_sub >= 1.0)):
+                        return z_arr
+                    w3 = w_sub[:, None, None]
+                    return np.ascontiguousarray(w3 * z_arr + (1.0 - w3) * prop_bin[sb_sub], dtype=np.float64)
+
+                def _blend_u_hom(
+                    h0_arr: np.ndarray, h1_arr: np.ndarray, abs_lo: int, abs_hi: int, _taper: bool = has_taper
+                ) -> tuple[np.ndarray, np.ndarray]:
+                    if not _taper or len(h0_arr) == 0:
+                        return h0_arr, h1_arr
+                    sb_sub = site_bin[abs_lo:abs_hi]
+                    w_sub = zone_w[sb_sub]
+                    if bool(np.all(w_sub >= 1.0)):
+                        return h0_arr, h1_arr
+                    w2 = w_sub[:, None]
+                    assert my_bin_h0 is not None and my_bin_h1 is not None
+                    return (
+                        np.ascontiguousarray(w2 * h0_arr + (1.0 - w2) * my_bin_h0[sb_sub], dtype=np.float64),
+                        np.ascontiguousarray(w2 * h1_arr + (1.0 - w2) * my_bin_h1[sb_sub], dtype=np.float64),
+                    )
+
                 chunk_this = W > chunk_limit or (lazy_zones and total_in_sites > chunk_limit) or (not return_zones)
                 if not chunk_this:
                     post_g = _run_site_zone(
                         lo_b, hi_b, s_lo, s_hi, 0, 0, init_prior_u,
                         _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
                     )
-                    z_gp = _collapse_post_g(post_g, S)
+                    z_gp = _blend_u_z(_collapse_post_g(post_g, S), s_lo, s_hi)
                     zones.append((s_lo, s_hi, z_gp))
                     if refine.return_parent_state:
                         if G == 2:
                             h0 = post_g[:, :, :, 0].sum(axis=2) + post_g[:, :, :, 1].sum(axis=1)
                             h1 = post_g[:, :, :, 0].sum(axis=1) + post_g[:, :, :, 1].sum(axis=2)
+                            h0, h1 = _blend_u_hom(h0, h1, s_lo, s_hi)
                         else:
                             h0 = z_gp.sum(axis=2)
                             h1 = z_gp.sum(axis=1)
@@ -2435,7 +2442,7 @@ def refine_sample_posteriors(
                         i1 = min(W, i0 + runner.chunk_w)
                         pg_c = runner.eval_chunk(c_idx)
                         if z_full is not None:
-                            z_full[i0:i1] = _collapse_post_g(pg_c, S)
+                            z_full[i0:i1] = _blend_u_z(_collapse_post_g(pg_c, S), s_lo + i0, s_lo + i1)
                         if refine.return_parent_state:
                             if G == 2:
                                 h0_c = pg_c[:, :, :, 0].sum(axis=2) + pg_c[:, :, :, 1].sum(axis=1)
@@ -2444,6 +2451,7 @@ def refine_sample_posteriors(
                                 z_c = pg_c.reshape(i1 - i0, S, S)
                                 h0_c = z_c.sum(axis=2)
                                 h1_c = z_c.sum(axis=1)
+                            h0_c, h1_c = _blend_u_hom(h0_c, h1_c, s_lo + i0, s_lo + i1)
                             _record_site_hom_slice(
                                 my_site_hom, h0_c, h1_c, s_lo + i0, s_lo + i1, lo_b, hi_b, bin_first, bin_last
                             )
@@ -2456,21 +2464,27 @@ def refine_sample_posteriors(
                         zones.append((
                             s_lo, s_hi,
                             _ChunkedZonePosterior(
-                                W, chunk_limit, S, lambda a, b, _r=runner, _S=S: _collapse_post_g(_r.eval_slice(a, b), _S)
+                                W,
+                                chunk_limit,
+                                S,
+                                lambda a, b, _r=runner, _S=S, _sl=s_lo, _bf=_blend_u_z: _bf(
+                                    _collapse_post_g(_r.eval_slice(a, b), _S), _sl + a, _sl + b
+                                ),
                             ),
                         ))
         parent_out = ParentHomologues(my_bin_h0, my_bin_h1, my_site_hom) if refine.return_parent_state else None
         return prop_bin, zones, parent_out
 
-    # Linked sample: own meiosis/free switch zones union parent site-level switch zones
+    # Linked sample: own meiosis/free switch zones union parent site-level switch zones (D10-14)
     n0, n1 = post_bin.shape[1], post_bin.shape[2]
     cur0 = np.where(model.V[n, 0] < 2, model.V[n, 0], 2 + model.X[n, 0]) if kind0 == 1 else model.X[n, 0]
     cur1 = np.where(model.V[n, 1] < 2, model.V[n, 1], 2 + model.X[n, 1]) if kind1 == 1 else model.X[n, 1]
     own_sw = (cur0[1:] != cur0[:-1]) | (cur1[1:] != cur1[:-1])
     tv_state = 0.5 * np.abs(post_bin[1:] - post_bin[:-1]).sum(axis=(1, 2))
-    sw_edges = np.flatnonzero(own_sw | (tv_state > tv_thresh)) + 1
-    own_zone = padded_switch_zone(
-        sw_edges,
+    w_tv = _smoothstep_f64((tv_state - 0.5 * tv_thresh) / max(0.5 * tv_thresh, 1e-12))
+    w_edge = np.where(own_sw, 1.0, w_tv)
+    own_w = padded_switch_zone_weights(
+        w_edge,
         B,
         refine.bin_distance_morgans,
         bin_site_counts,
@@ -2479,6 +2493,7 @@ def refine_sample_posteriors(
         min_sites=SWITCH_ZONE_PAD_MIN_SITES,
         max_sites=SWITCH_ZONE_PAD_MAX_SITES,
     )
+    own_zone = own_w > 0.0
 
     par_zone = np.zeros(B, dtype=np.bool_)
     if kind0 == 1:
@@ -2597,16 +2612,21 @@ def refine_sample_posteriors(
                 elif b in own_post_by_bin:
                     pg_own = own_post_by_bin[b][ov0 - bf : ov1 - bf]
                 d0 = ov0 - abs_lo
+                wb_val = float(own_w[b])
                 if need_gauge_cf:
                     z_g0 = np.zeros((wb, S, S), dtype=np.float64)
                     z_g1 = np.zeros((wb, S, S), dtype=np.float64)
                     if pg_own is not None:
+                        pg_use = pg_own
+                        if wb_val < 1.0:
+                            assert joint_g_bin is not None
+                            pg_use = wb_val * pg_own + (1.0 - wb_val) * joint_g_bin[b][None, :, :, :]
                         contract_site_zone_meiosis(
-                            z_g0, 0, np.ascontiguousarray(pg_own[:, :, :, 0]), kind0, kind1,
+                            z_g0, 0, np.ascontiguousarray(pg_use[:, :, :, 0]), kind0, kind1,
                             q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
                         )
                         contract_site_zone_meiosis(
-                            z_g1, 0, np.ascontiguousarray(pg_own[:, :, :, 1]), kind0, kind1,
+                            z_g1, 0, np.ascontiguousarray(pg_use[:, :, :, 1]), kind0, kind1,
                             q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
                         )
                     else:
@@ -2627,6 +2647,10 @@ def refine_sample_posteriors(
                 else:
                     if pg_own is not None:
                         pg_3d = pg_own.reshape(wb, n0, n1) if pg_own.ndim == 4 else pg_own
+                        if wb_val < 1.0:
+                            pg_3d = np.ascontiguousarray(
+                                wb_val * pg_3d + (1.0 - wb_val) * post_bin[b][None, :, :], dtype=np.float64
+                            )
                         contract_site_zone_meiosis(
                             z_sub, d0, pg_3d, kind0, kind1,
                             q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
@@ -2667,12 +2691,16 @@ def refine_sample_posteriors(
                     continue
                 q0_h0, q0_h1, q0_site = _parent_bin_slice(kind0, p0_state, b)
                 q1_h0, q1_h1, q1_site = _parent_bin_slice(kind1, p1_state, b)
+                wb_val = float(own_w[b])
 
                 if need_gauge_cf:
                     z_g0 = np.zeros((wb, S, S), dtype=np.float64)
                     z_g1 = np.zeros((wb, S, S), dtype=np.float64)
                     if b in own_post_g_by_bin:
                         pg = own_post_g_by_bin[b]
+                        if wb_val < 1.0:
+                            assert joint_g_bin is not None
+                            pg = wb_val * pg + (1.0 - wb_val) * joint_g_bin[b][None, :, :, :]
                         contract_site_zone_meiosis(
                             z_g0, 0, np.ascontiguousarray(pg[:, :, :, 0]), kind0, kind1,
                             q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
@@ -2697,8 +2725,13 @@ def refine_sample_posteriors(
                         np.ascontiguousarray(z_g0.sum(axis=1) + z_g1.sum(axis=2), dtype=np.float64),
                     )
                 elif b in own_post_by_bin:
+                    pg_3d = own_post_by_bin[b]
+                    if wb_val < 1.0:
+                        pg_3d = np.ascontiguousarray(
+                            wb_val * pg_3d + (1.0 - wb_val) * post_bin[b][None, :, :], dtype=np.float64
+                        )
                     contract_site_zone_meiosis(
-                        z_gp, b_lo_i, own_post_by_bin[b], kind0, kind1,
+                        z_gp, b_lo_i, pg_3d, kind0, kind1,
                         q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
                     )
                 else:
@@ -2770,9 +2803,11 @@ __all__ = [
     "contract_site_zone_meiosis",
     "extract_carry_bp",
     "interior_bin_mask",
+    "interior_bin_weights",
     "interior_release_epsilon",
     "orient_zone_slice_from_posts",
     "padded_switch_zone",
+    "padded_switch_zone_weights",
     "read_sharing_temper",
     "refine_sample_posteriors",
     "topological_waves",

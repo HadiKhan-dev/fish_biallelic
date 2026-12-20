@@ -355,21 +355,21 @@ def test_b146_cluster_cache_is_bounded_lru():
 
 
 def test_b025_wide_class_anchored_bands_and_leading_class_admission():
-    # 20 samples chained at 0.5 * q steps -> span = 9.5 * q > 4 * q (single wide class!).
+    # 20 samples spaced at 0.5 * q steps: leader-anchored balls (D01-02 / D04-04) partition them into
+    # bounded-span classes (span <= q, wide_classes == 0) instead of chaining into one wide class.
     q = 0.01
     n = 20
     excess = 10.0 - np.arange(n, dtype=np.float64) * (0.5 * q)
     obs = np.where(np.arange(n) % 2 == 0, 50, 80).astype(np.int64)
     order, groups, classes = moves.data_birth_order(excess, obs, range(n), q, reverse=False)
-    assert classes is not None and classes.wide_classes == 1
-    # Groups are partitioned into anchored bands (cls, band, -obs), contiguous and best-band first!
+    assert classes is not None and classes.wide_classes == 0
+    # Leader-anchored classes partition the 20 samples into multiple span-<=q groups, contiguous and best-first.
     assert len(set(groups)) > 1
-    assert all(len(g) == 3 and g[0] == 0 for g in groups)
-    # Within band 0 (samples 0 and 1, excess 10.0 and 9.995), sample 1 (obs=80) precedes sample 0 (obs=50)!
-    assert groups[0] == (0, 0, -80) and order[0] == 1
-    assert groups[1] == (0, 0, -50) and order[1] == 0
-    # Groups appear in non-decreasing (cls, band, -obs) order so identical groups are contiguous.
-    assert groups == sorted(groups)
+    # Within leader class 0 (samples 0, 1, 2 within 1.0 * q of 10.0), obs=80 (sample 1) precedes obs=50!
+    assert order[0] == 1 and groups[0][0] == 0
+    assert groups[0][-1] == 80
+    # Groups appear in non-decreasing (class, -obs) order so identical groups are contiguous.
+    assert groups == sorted(groups, key=lambda g: (g[0], -g[1]))
 
     # collect_birth_starts: overlarge leading class (total == 0, len(unique) > hard_cap) admits hard_cap!
     keys_all = [bytes([i]) for i in range(10)]

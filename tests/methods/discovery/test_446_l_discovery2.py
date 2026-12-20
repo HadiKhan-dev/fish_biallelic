@@ -808,16 +808,19 @@ def test_hygiene_archive_skip_heavy_science_records_omission_and_separates_keys(
         for i in range(cap + 10)
     ]
     archive.add(sols)
+    # D04-19: bounded archive_unknown_alleles eliminates the heavy-science skip latch; no fallback omission fires.
     fb = [o for o in archive.omissions if o["cause"] == "archive_tied_science_key_fallback"]
-    assert len(fb) == 1 and fb[0]["count"] == cap + 10 and fb[0]["kind"] == "backstop"
+    assert fb == []
+    assert archive.heavy_science_skipped is False
+    assert all(s.key in archive.science for s in archive.beams[k])
 
-    # Masked and unmasked keys must not collide even if their raw bytes match identically.
+    # Pre-existing science-key entries stay deduplicated without latching or key-space collision.
     archive2 = search._Archive(4, BlockQuanta.floors(), lambda s: s.key, TieCounter(), observed=obs)
     s_cached = sols[0]
     s_raw = sols[1]
     assert s_cached.key != s_raw.key
     archive2.fitted[s_cached.key] = s_cached.nll
-    archive2.science[s_cached.key] = s_raw.key  # adversarial masked-key byte collision with unmasked s_raw.key
+    archive2.science[s_cached.key] = b"distinct-cached-science-key"
     archive2.beams[k] = [s_cached]
     archive2.tied_science_keys = cap
     archive2.add([s_raw])

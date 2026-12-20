@@ -43,7 +43,7 @@ def project(sharing, parameters):
     if jackknife is None:
         return None
     n = int(jackknife.active.sum())
-    if n == 0:
+    if n < 2:
         return None
     grid, weights = read_library_records.template_weights(parameters, sharing.edges, sharing.pairs, jackknife.bins)
     contributions = -math.sqrt((n - 1) / n) * (jackknife.centered @ weights)
@@ -58,14 +58,38 @@ _LOO_SAMPLE_CHUNK = 256
 _SPILL_HEADER = struct.Struct("<IIII")
 _PROJECTION_BUFFER_BYTES = 64 << 20
 _PROJECTION_SPILL_BYTES = 4 << 30
+# Smooth ridge floor for studentised jackknife ratios (eliminates the scale == 0 -> -inf vs O(1/delta) cliff).
+_SCALE_FLOOR_REL = 1e-6
+_SCALE_FLOOR_ABS = 1e-12
+
+
+def _regularized_scale(scale: np.ndarray, score: np.ndarray) -> np.ndarray:
+    """Return smooth ridge-regularized denominator sqrt(scale^2 + floor^2) for Studentised template ratios."""
+    grid_scale = float(np.max(scale)) if scale.size else 0.0
+    score_scale = float(np.max(np.abs(score))) if score.size else 0.0
+    floor = max(_SCALE_FLOOR_REL * max(grid_scale, score_scale), _SCALE_FLOOR_ABS)
+    return np.hypot(scale, floor)
+
+
+def _shrunk_ratios(score: np.ndarray, raw_scale: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """Symmetric Tikhonov shrinkage ``(score * raw_scale) / (raw_scale^2 + floor^2)`` (M5 / D02-13).
+
+    Agrees with ``score / raw_scale`` to ``O((floor / raw_scale)^2)`` for healthy templates while
+    staying cleanly ``0.0`` when ``raw_scale == 0`` so zero-dispersion templates never fabricate huge T."""
+    return (score * raw_scale) / (scale * scale)
 
 
 def _template_maximum(score, contributions):
-    scale = np.sqrt(np.einsum("ij,ij->j", contributions, contributions))
-    usable = scale > 0
-    if not np.any(usable):
-        return None, None, usable, scale
-    ratios = np.divide(score, scale, out=np.full_like(score, -np.inf), where=usable)
+    n_grid = len(score)
+    if n_grid == 0:
+        return None, None, np.zeros(0, dtype=bool), np.zeros(0, dtype=np.float64)
+    raw_scale = np.sqrt(np.einsum("ij,ij->j", contributions, contributions))
+    grid_scale = float(np.max(raw_scale)) if raw_scale.size else 0.0
+    if grid_scale == 0.0:
+        return None, None, np.zeros(n_grid, dtype=bool), np.zeros(n_grid, dtype=np.float64)
+    scale = _regularized_scale(raw_scale, score)
+    usable = np.ones(n_grid, dtype=bool)
+    ratios = _shrunk_ratios(score, raw_scale, scale)
     winner = int(np.argmax(ratios))
     return float(ratios[winner]), winner, usable, scale
 
@@ -74,17 +98,19 @@ def _leave_one_out_maximum(score, contributions, part_numerator, part_deletions)
     """Compute ``_template_maximum(score - part_numerator, contributions - part_deletions)[0]`` in sample chunks."""
     n_samples = contributions.shape[0]
     n_grid = len(score)
+    if n_grid == 0:
+        return None
     sum_sq = np.zeros(n_grid, dtype=np.float64)
     for start in range(0, n_samples, _LOO_SAMPLE_CHUNK):
         stop = min(n_samples, start + _LOO_SAMPLE_CHUNK)
         diff = contributions[start:stop] - part_deletions[start:stop]
         sum_sq += np.einsum("ij,ij->j", diff, diff)
-    scale = np.sqrt(sum_sq)
-    usable = scale > 0
-    if not np.any(usable):
+    raw_scale = np.sqrt(sum_sq)
+    if float(np.max(raw_scale)) == 0.0:
         return None
     loo_score = score - part_numerator
-    ratios = np.divide(loo_score, scale, out=np.full(n_grid, -np.inf, dtype=np.float64), where=usable)
+    scale = _regularized_scale(raw_scale, loo_score)
+    ratios = _shrunk_ratios(loo_score, raw_scale, scale)
     return float(ratios[int(np.argmax(ratios))])
 
 
@@ -121,7 +147,9 @@ def _finalize_sharing_scan(
     statistic, winner, usable, scale = _template_maximum(score, contributions)
     if winner is None:
         return row
-    standardized = contributions[:, usable] / scale[usable]
+    raw_scale = np.sqrt(np.einsum("ij,ij->j", contributions, contributions))
+    shrink = raw_scale[usable] / (scale[usable] * scale[usable])
+    standardized = contributions[:, usable] * shrink
     rng = np.random.default_rng(draw_seed)
     exceedances = 0
     # Batching bounds the number of live sign vectors. The draw order is independent of the CPU budget.

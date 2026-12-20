@@ -153,9 +153,11 @@ def test_ec29_prepared_panel_digest_contract(rng):
         assert not getattr(panel, name).flags.writeable
 
     base = panel.digest
-    # Fields outside join/refinement content (block, alt_probability, support) must NOT change the digest.
+    # Fields outside join/refinement content (block, support) must NOT change the digest.
     assert replace(panel, block=99).digest == base
-    assert replace(panel, alt_probability=np.full_like(panel.alt_probability, 0.5)).digest == base
+    # Graded likelihoods depend on both values even at identical hard calls.
+    assert replace(panel, alt_probability=np.full_like(panel.alt_probability, 0.5)).digest != base
+    assert replace(panel, reading_level=0.85).digest != base
     assert replace(panel, support=np.zeros_like(panel.support)).digest == base
 
     # Every bound field (site_start, positions, kept, released, inference) MUST change the digest.

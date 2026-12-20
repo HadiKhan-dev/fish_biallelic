@@ -258,7 +258,8 @@ def test_pilot_decode_units_handles_uncalled_founder_allele_with_unknown_prior()
     grid = np.array([1e-6, 1e-3, 1e-1], dtype=np.float64)
     decode_rate = 1e-6
 
-    # (a) Known pair (0, 0) wins with uncalled site 0 (code 6 -> 0.5*(l0+l2)) and called REF site 1 (code 0 -> l0).
+    # (a) Known pair (0, 0) leads with uncalled site 0 (code 6 -> 0.5*(l0+l2)) and called REF site 1 (code 0 -> l0);
+    # under D03-47 soft-marginal Boltzmann decoding (beta = 4.0), unit_ll equals w_known * expected_ll exactly.
     unit_ll, unit_cells = decode_units(
         likelihoods,
         background,
@@ -279,7 +280,26 @@ def test_pilot_decode_units_handles_uncalled_founder_allele_with_unknown_prior()
     expected_ll = np.log((1.0 - grid) * p_site0 + grid * background[0, 0]) + np.log(
         (1.0 - grid) * p_site1 + grid * background[0, 1]
     )
-    np.testing.assert_allclose(unit_ll[0], expected_ll, rtol=RTOL, atol=ATOL)
+    # Exact analytic Boltzmann weight of state (0, 0) against (0, U) and (U, U) at decode_rate.
+    f_alt_a = q2[0] + 0.5 * q1[0]
+    f_ref_a = q0[0] + 0.5 * q1[0]
+    u1_s0 = UNKNOWN_ALLELE_PRIOR * (
+        (f_ref_a[0] * likelihoods[0, 0, 0] + f_alt_a[0] * likelihoods[0, 0, 1])
+        + (f_ref_a[0] * likelihoods[0, 0, 1] + f_alt_a[0] * likelihoods[0, 0, 2])
+    )
+    u1_s1 = f_ref_a[1] * likelihoods[0, 1, 0] + f_alt_a[1] * likelihoods[0, 1, 1]
+    sc_k0 = math.log((1.0 - decode_rate) * p_site0 + decode_rate * background[0, 0]) + math.log(
+        (1.0 - decode_rate) * p_site1 + decode_rate * background[0, 1]
+    )
+    sc_u1 = math.log((1.0 - decode_rate) * u1_s0 + decode_rate * background[0, 0]) + math.log(
+        (1.0 - decode_rate) * u1_s1 + decode_rate * background[0, 1]
+    )
+    sc_u2 = math.log(background[0, 0]) + math.log(background[0, 1])
+    sc_max = max(sc_k0, sc_u1, sc_u2)
+    w_k0 = math.exp(4.0 * (sc_k0 - sc_max)) / (
+        math.exp(4.0 * (sc_k0 - sc_max)) + math.exp(4.0 * (sc_u1 - sc_max)) + math.exp(4.0 * (sc_u2 - sc_max))
+    )
+    np.testing.assert_allclose(unit_ll[0], w_k0 * expected_ll, rtol=RTOL, atol=ATOL)
 
     # (b) Verify exact u_cnt == 1 score using UNKNOWN_ALLELE_PRIOR * (with_ref + with_alt) on an uncalled site:
     # compute the exact unknown_entry indifference threshold between state (0, unk) and (0, 0) on a single uncalled site.
@@ -299,13 +319,30 @@ def test_pilot_decode_units_handles_uncalled_founder_allele_with_unknown_prior()
     threshold = ll_u1 - ll_k0
     assert threshold > 0.5
 
+    # Under D03-47 soft-marginal Boltzmann decoding, the exact 3-state posterior weight of (0, 0) crosses smoothly
+    # across the (0, U)/(0, 0) indifference threshold (with small residual (U, U) mass at +/-1e-4, and clean 0 -> 1
+    # cell transition at +/-0.2 nats). Verify exact ll_u1 formula to RTOL via unit_ll at threshold +/- 1e-4.
+    ll_u2 = math.log(float(b_one[0, 0]))
+    grid_k0 = np.log((1.0 - grid) * p_k0 + grid * float(b_one[0, 0]))
+    for ue in (threshold - 1e-4, threshold + 1e-4):
+        got_ll, _ = decode_units(
+            l_one, b_one, obs_one, lat_one, snps_per_bin=1, cohort=c_one,
+            switch_penalty=5.0, unknown_entry=ue, decode_rate=decode_rate, grid=grid,
+        )
+        s0, s1, s2 = ll_k0, ll_u1 - ue, ll_u2 - 2.0 * ue
+        sm = max(s0, s1, s2)
+        wk = math.exp(4.0 * (s0 - sm)) / (
+            math.exp(4.0 * (s0 - sm)) + math.exp(4.0 * (s1 - sm)) + math.exp(4.0 * (s2 - sm))
+        )
+        np.testing.assert_allclose(got_ll[0], wk * grid_k0, rtol=RTOL, atol=ATOL)
+
     _, cells_u1 = decode_units(
         l_one, b_one, obs_one, lat_one, snps_per_bin=1, cohort=c_one,
-        switch_penalty=5.0, unknown_entry=threshold - 1e-4, decode_rate=decode_rate, grid=grid,
+        switch_penalty=5.0, unknown_entry=threshold - 0.2, decode_rate=decode_rate, grid=grid,
     )
     _, cells_k0 = decode_units(
         l_one, b_one, obs_one, lat_one, snps_per_bin=1, cohort=c_one,
-        switch_penalty=5.0, unknown_entry=threshold + 1e-4, decode_rate=decode_rate, grid=grid,
+        switch_penalty=5.0, unknown_entry=threshold + 0.2, decode_rate=decode_rate, grid=grid,
     )
     assert int(cells_u1[0]) == 0
     assert int(cells_k0[0]) == 1

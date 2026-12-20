@@ -2,7 +2,8 @@
 
 The cavity weights of a chain with zero-distance edges come from the merged-chain route (assembly, u10). Here a whole
 component refit is run both ways (the second with the merge switched off, which sends every sample to the log-space
-recurrences as before 4.50) and its released calls, release mask and background slots must be the same.
+recurrences as before 4.50) and its released calls and release mask must be the same. Posterior mean background
+copies agree up to roundoff.
 """
 
 import numpy as np
@@ -52,7 +53,8 @@ def test_refit_over_zero_distance_stretches_matches_the_log_space_route(monkeypa
 
     assert_array_equal(result, want)  # refitted calls
     assert_array_equal(released, want_released)
-    assert_array_equal(slots, want_slots)  # MAP background copy counts
+    # Posterior expectations differ at roundoff between the two recurrences.
+    assert_allclose(slots, want_slots, rtol=1e-9, atol=1e-10)
     # Posteriors and carrier support are sums over samples of cavity weights that agree to about 1e-11 between the
     # routes; 1e-9 is far above that and far below the release thresholds' scale.
     assert_allclose(probabilities, want_probabilities, rtol=1e-9, atol=1e-10)
@@ -91,7 +93,7 @@ def test_private_cohort_gather_and_reversal_preserve_refit_proposals():
     for normal, swapped in zip(before[1], after[1], strict=True):
         assert_array_equal(swapped.calls, np.where(normal.calls >= 0, 1 - normal.calls, -1))
         assert_array_equal(swapped.witnessed, normal.witnessed)
-        assert_array_equal(swapped.unknown_slots, normal.unknown_slots)
+        assert_allclose(swapped.unknown_slots, normal.unknown_slots, rtol=1e-9, atol=1e-10)
         assert_array_equal(swapped.multiplicity, normal.multiplicity)
         # The reversed coding subtracts from one, well below this tolerance and the release threshold.
         assert_allclose(swapped.posterior_alt, 1.0 - normal.posterior_alt, rtol=1e-9, atol=1e-10)

@@ -35,6 +35,7 @@ from haplotype_reconstruction.science.shared.emissions import (
     robust_log_likelihood,
 )
 
+from ..prepared import ASSEMBLY_CODES, assembly_likelihood, scoring_alleles
 from ...shared.copying import reset_probability, switch_cost
 from ..parameters import path_strength
 from .capabilities import EvidenceWindows
@@ -49,6 +50,8 @@ from .parameters import (
     alphabet_row_limit,
 )
 from .window import (
+    _SAMPLE_INFO_WEIGHT_FLOOR,
+    _site_info_weight,
     informative_samples,
     map_normalisers,
 )
@@ -182,7 +185,7 @@ def _be_write_site_codes(local, site, r, is_full, codes, c_pos):
 @kernel(overloads=(), cache=True, nogil=True)
 def _be_accum_sample(evidence, sample, off, kept_sites, kept_bins, k0, k1, codes, c_base, n_pairs, is_full, out):
     """Accumulate binned surrogate emissions for one ``(block, sample)`` over ``kept_sites[k0:k1]``."""
-    logs = np.empty(7, np.float64)
+    logs = np.empty(ASSEMBLY_CODES, np.float64)
     for ki in range(k0, k1):
         site = kept_sites[ki]
         index = off + site
@@ -191,17 +194,26 @@ def _be_accum_sample(evidence, sample, off, kept_sites, kept_bins, k0, k1, codes
         )
         if not informative:
             continue
+        w = _site_info_weight(p0, p1, p2)
+        if w < _SAMPLE_INFO_WEIGHT_FLOOR:
+            continue
         if is_full:
-            logs[0] = robust_log_likelihood(p0) - CENTER
-            logs[1] = robust_log_likelihood(p1) - CENTER
-            logs[2] = robust_log_likelihood(p2) - CENTER
+            logs[0] = w * (robust_log_likelihood(p0) - CENTER)
+            logs[1] = w * (robust_log_likelihood(p1) - CENTER)
+            logs[2] = w * (robust_log_likelihood(p2) - CENTER)
         else:
             for code in range(7):
-                logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
+                logs[code] = w * (robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER)
         bin_index = kept_bins[ki]
         row_base = c_base + (ki - k0) * n_pairs
+        extended = False
         for p in range(n_pairs):
-            out[sample, p, bin_index] += logs[codes[row_base + p]]
+            code = codes[row_base + p]
+            if code >= 7 and not extended:
+                for c in range(7, ASSEMBLY_CODES):
+                    logs[c] = w * (robust_log_likelihood(assembly_likelihood(p0, p1, p2, c)) - CENTER)
+                extended = True
+            out[sample, p, bin_index] += logs[code]
 
 
 @kernel(overloads=(), cache=True, nogil=True)
@@ -389,6 +401,34 @@ def binned_emissions(evidence, offsets, leaves, keeps, full, site_bins, outputs)
 _binned_emissions_kernel = binned_emissions
 
 
+@kernel(
+    overloads="f32[3]:ro, i64[1]:ro, list(b[1]), list(i64[1]), i64[1], i64[2]",
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def binned_informative_counts(evidence, offsets, keeps, site_bins, bin_offsets, out):
+    """Exact count of informative kept sites per (sample, surrogate_bin) into zeroed ``out`` (int64 (S, total_bins))."""
+    n_blocks = len(keeps)
+    samples = len(evidence)
+    if n_blocks == 0 or samples == 0:
+        return
+    for s in prange(samples):
+        for b in range(n_blocks):
+            off = offsets[b]
+            kept = keeps[b]
+            sb = site_bins[b]
+            b_off = bin_offsets[b]
+            for site in range(len(kept)):
+                if not kept[site]:
+                    continue
+                index = off + site
+                if _site_info_weight(
+                    evidence[s, index, 0], evidence[s, index, 1], evidence[s, index, 2]
+                ) >= _SAMPLE_INFO_WEIGHT_FLOOR:
+                    out[s, b_off + sb[site]] += 1
+
+
 def binned_emissions(evidence, offsets, leaves, keeps, full, site_bins, outputs):
     """Python boundary normalising ``evidence`` and ``offsets`` to zero-copy read-only views."""
     return _binned_emissions_kernel(ro_view(evidence), ro_view(offsets), leaves, keeps, full, site_bins, outputs)
@@ -450,6 +490,23 @@ def coded_leaf(panel, identity=None):
     return np.ascontiguousarray(np.where(panel.inference >= 0, panel.inference, -2 - owner), np.int16)
 
 
+def scoring_leaf(panel, identity=None):
+    """Encode a graded allele and its latent source together.
+
+    Codes below 2 keep their original meanings. The six intermediate
+    probabilities use 2 + 6 * owner + grade. At K=30, the refinement
+    alphabet has at most 480 owners and fits comfortably in int16.
+    """
+    values = scoring_alleles(panel)
+    if not np.any(values > 1) and np.array_equal(values, panel.inference):
+        return coded_leaf(panel, identity)
+    owner = np.arange(panel.rows, dtype=np.int32)[:, None] if identity is None else np.asarray(identity, np.int32)
+    result = np.where(values < 0, -2 - owner, np.where(values > 1, values + 6 * owner, values))
+    if result.max(initial=0) > np.iinfo(np.int16).max or result.min(initial=0) < np.iinfo(np.int16).min:
+        raise ValueError("graded prepared row exceeds int16 storage")
+    return np.ascontiguousarray(result, np.int16)
+
+
 def component_evidence(evidence, panels):
     """Frozen float32[S,L_c,3] evidence: a view when the component's site slice is C-contiguous,
     otherwise a contiguous copy, including adjacent interior spans across multiple samples."""
@@ -466,12 +523,12 @@ class ComponentWorkspace:
 
     panels: the prepared panels of the component's blocks (model.components.PreparedPanel).
     evidence: float32 (S, L_c, 3) component evidence (component_evidence), frozen (C-contiguous, read-only).
-    leaves: typed List of the blocks' coded calls int16 (R_b, L_b): the called allele, or -2 - local
-        row where uncalled (objective.pair_code7); every likelihood reads them. offsets: int64 (B + 1)
+    leaves: typed List of the blocks' coded calls int16 (R_b, L_b): binary alleles, graded
+        owner codes and -2 - local row where uncalled (objective.pair_code7). offsets: int64 (B + 1)
         block site offsets, frozen. kept: bool (L_c), frozen, the objective's sites: kept sites with at least one
         called local row (candidate-independent). partial: bool (L_c), frozen, kept sites where a local row is
         uncalled (the only sites where pair codes 3-6 occur). windows: stages.assembly.storage.Windows over them, the
-        robust log evidence of the seven pair codes and the switch costs (resident or streamed).
+        base and graded predictive log evidence and the switch costs (resident or streamed).
     count_samples: int64 evidence rows of the informative samples (informative_samples), the
         samples the count rule reads (its S); None when every sample is
         informative (or, degenerate, none is: every score is then 0 and every row is kept).
@@ -519,8 +576,14 @@ class ComponentWorkspace:
         # Coded leaves: the called allele or -2 - local row where uncalled (objective.pair_code7); latent: the
         # latent identities of blocks that hold exchange rows (coded_leaf), None elsewhere.
         self.leaves = List(
-            [coded_leaf(panel, None if latent is None else latent[block]) for block, panel in enumerate(self.panels)]
+            [scoring_leaf(panel, None if latent is None else latent[block]) for block, panel in enumerate(self.panels)]
         )
+        # The founder gate examines a binary mutation of a structural row.
+        # Keep its latent identities separately from the scoring alphabet.
+        self.gate_leaves = [
+            coded_leaf(panel, None if latent is None else latent[b]) if np.any(self.leaves[b] > 1)
+            else self.leaves[b] for b, panel in enumerate(self.panels)
+        ]
         self.offsets = frozen(np.asarray([0, *np.cumsum([panel.sites for panel in self.panels])], np.int64), np.int64)
         self.samples = int(evidence.shape[0])
         site_bins, bin_counts, bin_centers = morgan_surrogate_bins(
@@ -539,16 +602,19 @@ class ComponentWorkspace:
         # the site would only weigh same-row against different-row pairs through the uniform allele prior.
         self.kept = frozen(
             np.concatenate(
-                [np.asarray(panel.kept, np.bool_) & np.any(panel.inference >= 0, axis=0) for panel in self.panels]
+                [np.asarray(panel.kept, np.bool_) & np.any(self.leaves[b] >= 0, axis=0) for b, panel in enumerate(self.panels)]
             ),
             np.bool_,
         )
         self.partial = frozen(
-            self.kept & np.concatenate([np.any(panel.inference < 0, axis=0) for panel in self.panels]),
+            self.kept & np.concatenate([np.any((leaf < 0) | (leaf > 1), axis=0) for leaf in self.leaves]),
             np.bool_,
         )
         informative = informative_samples(evidence, self.kept)
         self.count_samples = None if informative.all() or not informative.any() else np.flatnonzero(informative)
+        self.bin_informative_counts: NDArray[np.int64] = np.zeros(
+            (self.samples, int(bin_counts.sum())), dtype=np.int64
+        )
         self.emissions = self._binned_emissions()
         positions = np.concatenate([np.asarray(panel.positions, np.int64) for panel in self.panels])
         self.hazards = frozen(map_hazards(positions, genetic_map, reset_rate, map_probability_floor), np.float64)
@@ -575,6 +641,9 @@ class ComponentWorkspace:
             Callable[[NDArray[np.float32], NDArray[np.bool_], NDArray[np.bool_], NDArray[np.float64]], EvidenceWindows],
             windows_factory,
         )(evidence, self.kept, self.partial, self.hazards)
+        graded = np.concatenate([np.any(leaf > 1, axis=0) for leaf in self.leaves])
+        if graded.any():
+            self.windows.set_graded_sites(graded)
         self.message_step = message_step
         self._normalisers: dict[int, NDArray[np.float64]] = {}
         self._cost_lock = threading.Lock()
@@ -603,8 +672,9 @@ class ComponentWorkspace:
         keeps, outputs, site_bins_list, full = List(), List(), List(), []
         for panel, sb, m_b in zip(self.panels, self.site_bins, self.bin_counts.tolist(), strict=True):
             kept = np.asarray(panel.kept, np.bool_)
-            called = panel.inference >= 0
-            full.append(bool(np.all(called[:, kept])))
+            leaf = self.leaves[len(full)]
+            called = leaf >= 0
+            full.append(bool(np.all((called & (leaf <= 1))[:, kept])))
             keeps.append(np.ascontiguousarray(kept & np.any(called, axis=0)))
             sb_arr = (
                 np.array(sb, dtype=np.int64, order="C", copy=True)
@@ -616,6 +686,10 @@ class ComponentWorkspace:
         binned_emissions(
             self.evidence, self.offsets, self.leaves, keeps, np.asarray(full, np.bool_), site_bins_list, outputs
         )
+        bin_offsets = np.ascontiguousarray(np.r_[0, np.cumsum(self.bin_counts)], dtype=np.int64)
+        binned_informative_counts(
+            self.evidence, self.offsets, keeps, site_bins_list, bin_offsets, self.bin_informative_counts
+        )
         return list(outputs)
 
 
@@ -623,7 +697,9 @@ __all__ = [
     "LEAF_ROW_CAPACITY",
     "check_alphabet_bound",
     "binned_emissions",
+    "binned_informative_counts",
     "coded_leaf",
+    "scoring_leaf",
     "map_hazards",
     "morgan_surrogate_bins",
     "surrogate_block_bins",

@@ -18,6 +18,7 @@ from .alleles.gap_refit import (
     cavity_workspace_bytes,
     cavity_zipper_unmask,
     local_row_multiplicity,
+    dominant_single_carrier_subbin,
     single_carrier_block_calls,
 )
 from .alleles.parameters import SitePosteriorParameters
@@ -64,6 +65,7 @@ __all__ = [
     "endpoint_midpoint_intervals",
     "cavity_zipper_unmask",
     "local_row_multiplicity",
+    "dominant_single_carrier_subbin",
     "single_carrier_block_calls",
     "site_release_marginals",
     "guard_withholds",

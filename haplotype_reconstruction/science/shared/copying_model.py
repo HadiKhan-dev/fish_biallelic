@@ -43,6 +43,7 @@ from numpy.typing import NDArray
 
 from ...core.errors import InvariantError
 from ...core.kernels import bounded_team, kernel, ro_view
+from ...core.ties import BlockQuanta
 from .misfit import cohort_law, site_frequency
 from .parameters import (
     CHAIN_HIGH,
@@ -91,6 +92,7 @@ class ReleaseStatistics(TypedDict):
     conditional_flip_gains: NDArray[np.float64]
     supporters: NDArray[np.int64]
     carrier_mass: NDArray[np.float64]
+    direct_support: NDArray[np.float64]
     occupancy: NDArray[np.float64]
     has_depth: NDArray[np.bool_]
     unknown_slots: NDArray[np.int8]
@@ -1826,8 +1828,14 @@ def _release_one_sample(
                 if exact_gain < -favourable_margin:
                     support_rows[worker, a, site] = 1 if carrier > 0.5 else 0
                     mass_rows[worker, a, site] = carrier
-                elif carrier > 0.5 and exact_gain <= favourable_margin:
-                    band_cells[sample] += 1
+                else:
+                    if favourable_margin > 0.0 and exact_gain < 0.0:
+                        # Smooth C^1 ramp across exact_gain in [-favourable_margin, 0] eliminates the 0 -> carrier
+                        # cliff in carrier_mass while keeping neutral/opposing evidence (exact_gain >= 0) at 0 (D03-37).
+                        ug = -exact_gain / favourable_margin
+                        mass_rows[worker, a, site] = carrier * (ug * ug * (3.0 - 2.0 * ug))
+                    if carrier > 0.5 and exact_gain <= favourable_margin:
+                        band_cells[sample] += 1
                 if keep_gains and carrier > 0.5:
                     sample_gains[sample, a, site] = exact_gain
         elif favourable_margin < 0.0:
@@ -1843,6 +1851,19 @@ def _release_one_sample(
                 for p in range(n_tri):
                     backward[p] = future[p]
     unknown_slots[sample] = slots
+
+
+# Resolve half-carrier decisions over the measured probability noise band,
+# independently of the MAP unknown-copy reporting band.
+_CARRIER_BAND = BlockQuanta.floors().probability
+
+
+@kernel(overloads="f64, f64, f64", cache=True, inline="always", nogil=True)
+def _favourable_credit(carrier, gain, margin):
+    """Credit for one counted supporter, tapering on the favourable side of both tests."""
+    p = min(1.0, max(0.0, (carrier - 0.5) / _CARRIER_BAND))
+    g = min(1.0, max(0.0, (-gain - margin) / margin)) if margin > 0.0 else 1.0
+    return p * p * (3.0 - 2.0 * p) * g * g * (3.0 - 2.0 * g)
 
 
 @kernel(
@@ -1875,6 +1896,7 @@ def _release_samples_kernel(panel, gl, observed, pi, rates, favourable_margin, c
     gains = np.zeros((k, length))
     supporters = np.zeros((k, length), dtype=np.int64)
     carrier_mass = np.zeros((k, length))
+    credit = np.zeros((k, length))
     occupancy = np.zeros((s, length))
     width = max(1, min(batch, n))
     gain_rows = np.empty((width, k, length))
@@ -1929,6 +1951,7 @@ def _release_samples_kernel(panel, gl, observed, pi, rates, favourable_margin, c
         gain_total = gains.reshape(gain_size)
         support_total = supporters.reshape(gain_size)
         mass_total = carrier_mass.reshape(gain_size)
+        credit_total = credit.reshape(gain_size)
         for tile in prange((gain_size + COMBINE_TILE - 1) // COMBINE_TILE):
             low = np.int64(tile) * COMBINE_TILE
             high = min(gain_size, low + COMBINE_TILE)
@@ -1937,6 +1960,11 @@ def _release_samples_kernel(panel, gl, observed, pi, rates, favourable_margin, c
                     gain_total[element] += gain_matrix[row_index, element]
                     support_total[element] += support_matrix[row_index, element]
                     mass_total[element] += mass_matrix[row_index, element]
+                    # A counted cell has its full carrier probability in mass_matrix.
+                    if support_matrix[row_index, element]:
+                        credit_total[element] += _favourable_credit(
+                            mass_matrix[row_index, element], gain_matrix[row_index, element], favourable_margin
+                        )
         occupancy_matrix = occupancy_rows.reshape((width, occupancy_size))
         occupancy_total = occupancy.reshape(occupancy_size)
         for tile in prange((occupancy_size + COMBINE_TILE - 1) // COMBINE_TILE):
@@ -1950,6 +1978,7 @@ def _release_samples_kernel(panel, gl, observed, pi, rates, favourable_margin, c
         gains,
         supporters,
         carrier_mass,
+        credit,
         occupancy,
         unknown_slots,
         count_band_sites,
@@ -1985,7 +2014,7 @@ def release_statistics(
 ) -> ReleaseStatistics:
     """The release E-step of a fitted (panel, frequencies) (see ``_release_samples``):
     conditional_flip_gains (K, L), favourable carriers by count (supporters, int64) and by mass
-    (carrier_mass) (K, L), occupancy (S, L); has_depth and unknown_slots (2 without depth) per
+    (carrier_mass) and their tapered maximum (direct_support) (K, L), occupancy (S, L); has_depth and unknown_slots (2 without depth) per
     sample, the MAP counts under the relative band ``unknown_count_band``, with unknown_band_sites
     (observed sites where the band took a smaller count than the strict MAP, summed over samples)
     and unknown_gaps (per sample the smallest relative gap between a site's two largest count
@@ -2000,6 +2029,7 @@ def release_statistics(
             gains,
             supporters,
             carrier_mass,
+            credit,
             occupancy,
             slots,
             count_band_sites,
@@ -2039,6 +2069,7 @@ def release_statistics(
         conditional_flip_gains=gains,
         supporters=supporters,
         carrier_mass=carrier_mass,
+        direct_support=np.maximum(credit, carrier_mass, out=credit),
         occupancy=occupancy,
         has_depth=has_depth,
         unknown_slots=np.where(has_depth, slots, 2).astype(np.int8),

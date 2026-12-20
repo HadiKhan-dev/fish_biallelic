@@ -27,7 +27,10 @@ def random_calls(rng, blocks=3, founders=5, sites=8, missing=0.2):
 
 def distance(a, c):
     both = (a >= 0) & (c >= 0)
-    return int(((a != c) & both).sum()), int(both.sum())
+    mis = float(((a != c) & both).sum())
+    ov = float(both.sum())
+    # Laplace-regularized mismatch rate (D06-27): smooth in overlap and eliminates 0-overlap cliff.
+    return (mis + geometry._LAPLACE_ALPHA) / (ov + 2.0 * geometry._LAPLACE_ALPHA), int(ov)
 
 
 @pytest.mark.parametrize("seed", range(6))
@@ -51,7 +54,7 @@ def test_nearest_options_are_all_equally_nearest_called_site_rows(seed):
         covered = tuple(sorted(rng.choice(5, size=3, replace=False).tolist()))
         d = {r: distance(calls[block][row], calls[block][r])[0] for r in covered}
         best = min(d.values())
-        expected = tuple(r for r in covered if d[r] == best)
+        expected = tuple(r for r in covered if d[r] <= best + 1e-12)
         assert forward.nearest_options(block, row, covered) == expected
         assert backward.nearest_options(block, row, covered) == expected  # the domain ignores the convention
         assert forward.nearest(block, row, covered) == expected[0]  # lowest row normally
@@ -59,13 +62,14 @@ def test_nearest_options_are_all_equally_nearest_called_site_rows(seed):
 
 
 def test_uncalled_sites_never_separate_rows_and_cache_is_keyed_by_cover():
-    calls = [np.array([[0, 1, -1, -1], [0, 1, 1, 1], [0, -1, 0, 0], [1, 0, 1, 1]], np.int8)]
+    calls = [np.array([[0, 1, -1, -1], [0, 1, 1, 1], [0, 1, 0, 0], [0, -1, 0, 0], [1, 0, 1, 1]], np.int8)]
     g = geometry.RowGeometry(calls)
-    # Row 0 agrees with rows 1 and 2 on every site called in both; row 3 differs at both called sites.
-    assert g.nearest_options(0, 0, (1, 2, 3)) == (1, 2)
+    # Rows 1 and 2 both match row 0 on both called sites (0/2 -> Laplace 0.5/3); row 3 has only 1/1 overlap (0.5/2);
+    # row 4 mismatches on both called sites (2.5/3). Uncalled sites on row 0 never separate rows 1 and 2.
+    assert g.nearest_options(0, 0, (1, 2, 3, 4)) == (1, 2)
     # A different cover is a different question (the cache key holds the whole cover).
-    assert g.nearest_options(0, 0, (3,)) == (3,)
-    assert g.nearest_options(0, 0, (2, 3)) == (2,)
+    assert g.nearest_options(0, 0, (4,)) == (4,)
+    assert g.nearest_options(0, 0, (3, 4)) == (3,)
 
 
 def test_novel_paths_need_a_private_cell_and_nothing_else():

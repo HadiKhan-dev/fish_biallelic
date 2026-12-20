@@ -106,6 +106,7 @@ def allele_evidence(
     map_work=None,
     allele_misread: float = 0.0,
     yield_ctx: PhaseYieldContext | None = None,
+    founder_weights: np.ndarray | None = None,
 ) -> np.ndarray:
     """float64 [S, m]: E(x, j), the summed carrier evidence for allele 1 of every state at the component's released
     sites. X int64 [N, 2, B] (the solve's MAP labels), site_bin int64 [m], alleles int8 [S, m], site_gl float32
@@ -131,6 +132,9 @@ def allele_evidence(
         bins = site_bin[lo:hi]
         columns = np.arange(lo, hi)
         lg = _robust_log(site_gl[rows, lo:hi], gather_laws(cohort, columns, rows), eps, allele_misread)
+        if founder_weights is not None:
+            # Each carrier supplies its clean fraction of the robust log ratio.
+            lg *= founder_weights[rows, None, None]
         part = np.zeros((S, hi - lo))
         evidence_terms(
             np.ascontiguousarray(X0[:, bins]),
@@ -164,6 +168,7 @@ def allele_evidence(
             yield_ctx.inverse,
             eps,
             allele_misread=allele_misread,
+            founder_weights=founder_weights,
         )
     return out
 
@@ -194,6 +199,7 @@ def own_terms(
     yield_ctx: PhaseYieldContext | None = None,
     sample: int = -1,
     site_slot: np.ndarray | None = None,
+    founder_weight: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """One sample's own pair at the released sites: (own_state int64 [2, m] (-1: none), own_flip float64 [2, m]),
     the labels of its MAP pair (labels int64 [2, m]) whose evidence holds its reads, and their flip probabilities with
@@ -215,7 +221,7 @@ def own_terms(
         yield_ctx is not None
         and sample >= 0
         and site_slot is not None
-        and not bool(yield_ctx.corrected[sample])
+        and yield_ctx.corrected[sample] < 1.0
     ):
         sample_yield_carrier_terms(
             e0,
@@ -231,13 +237,13 @@ def own_terms(
             yield_ctx.inverse,
             eps,
             allele_misread=allele_misread,
-            corrected=False,
+            corrected=float(yield_ctx.corrected[sample]),
         )
     for t, (lab, a, e, valid) in enumerate(((labels[0], a0, e0, v0), (labels[1], a1, e1, v1))):
         if not valid.any():
             continue
         state[t, valid] = lab[valid]
-        rest = evidence[lab[valid], cols[valid]] - e[valid]
+        rest = evidence[lab[valid], cols[valid]] - founder_weight * e[valid]
         flip[t, valid] = flip_probabilities(rest[None, :], a[valid][None, :].astype(np.int8), logit_prior)[0]
     return state, flip
 

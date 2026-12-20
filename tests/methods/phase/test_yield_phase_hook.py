@@ -191,9 +191,10 @@ def _build_4a_4b_fixture(seed: int = 808):
     )
 
 
-def test_own_terms_exact_cancellation_with_allele_evidence():
+@pytest.mark.parametrize("correction", [1e-8, 0.35, 1.0])
+def test_own_terms_exact_cancellation_with_allele_evidence(correction):
     """own_terms with yield_ctx (full & non-zero-offset windows) cancels sample n's exact contribution
-    in allele_evidence, and QC-A corrected rows skip ordered-yield consistently in both."""
+    in allele_evidence, including partial and complete QC-A replacement."""
     rng = np.random.default_rng(711)
     N, S, B, m = 8, 5, 2, 14
     state_classes = ((0,), (1,), (2,), (3,))
@@ -231,8 +232,8 @@ def test_own_terms_exact_cancellation_with_allele_evidence():
     laws2 = np.ascontiguousarray(laws3[..., [0, 2]])
     excluded = np.zeros(N, dtype=np.bool_)
     excluded[0] = True
-    corrected = np.zeros(N, dtype=np.bool_)
-    corrected[n_corr] = True
+    corrected = np.zeros(N)
+    corrected[n_corr] = correction
 
     yctx = PhaseYieldContext(
         table=table,
@@ -243,13 +244,14 @@ def test_own_terms_exact_cancellation_with_allele_evidence():
         corrected=corrected,
     )
     cohort = CohortColumns(laws2, np.arange(m, dtype=np.int64))
-    E_full = allele_evidence(X, site_bin, alleles, gl, excluded, eps, cohort, allele_misread=d_mis, yield_ctx=yctx)
+    weights = np.linspace(0.15, 1.0, N)
+    E_full = allele_evidence(X, site_bin, alleles, gl, excluded, eps, cohort, allele_misread=d_mis, yield_ctx=yctx, founder_weights=weights)
     logit_prior = allele_prior(int((alleles == 1).sum()), int((alleles >= 0).sum()))
 
     for n_check in (n_ord, n_corr):
         excl_wo = excluded.copy()
         excl_wo[n_check] = True
-        E_wo = allele_evidence(X, site_bin, alleles, gl, excl_wo, eps, cohort, allele_misread=d_mis, yield_ctx=yctx)
+        E_wo = allele_evidence(X, site_bin, alleles, gl, excl_wo, eps, cohort, allele_misread=d_mis, yield_ctx=yctx, founder_weights=weights)
         flips_wo = flip_probabilities(E_wo, alleles, logit_prior)
 
         labels_n = np.stack([X[n_check, 0, site_bin], X[n_check, 1, site_bin]], axis=0)
@@ -258,7 +260,7 @@ def test_own_terms_exact_cancellation_with_allele_evidence():
         # Full-length own_terms
         st_full, fl_full = own_terms(
             labels_n, alleles, gl[n_check], eps, False, E_full, logit_prior, cohort_n, d_mis,
-            yield_ctx=yctx, sample=n_check, site_slot=table.site_slot,
+            yield_ctx=yctx, sample=n_check, founder_weight=weights[n_check], site_slot=table.site_slot,
         )
         # Windowed own_terms across non-zero-offset slices [0, 5), [5, 10), [10, 14)
         st_win = np.empty_like(st_full)
@@ -267,7 +269,7 @@ def test_own_terms_exact_cancellation_with_allele_evidence():
             st_win[:, lo:hi], fl_win[:, lo:hi] = own_terms(
                 labels_n[:, lo:hi], alleles[:, lo:hi], gl[n_check, lo:hi], eps, False,
                 E_full[:, lo:hi], logit_prior, cohort_n[lo:hi], d_mis,
-                yield_ctx=yctx, sample=n_check, site_slot=table.site_slot[lo:hi],
+                yield_ctx=yctx, sample=n_check, founder_weight=weights[n_check], site_slot=table.site_slot[lo:hi],
             )
         assert_array_equal(st_win, st_full)
         assert_allclose(fl_win, fl_full, rtol=RTOL, atol=ATOL)
@@ -558,6 +560,7 @@ def test_execute_contig_sparse_pair_array_site_error_and_miss_exclusions(tmp_pat
         observed=obs.observed,
         loo_frequencies=obs.loo_frequencies,
         founder_excluded=obs.excluded,
+        founder_weights=1.0 - obs.excluded,
         counts=pair_counts,
         n_sites=L,
     )
@@ -732,6 +735,7 @@ def test_execute_contig_multicomponent_offset_and_all_excluded_yield(monkeypatch
     ev = SimpleNamespace(
         contig="chrMC", sample_ids=sample_ids, positions=pos_all, likelihoods=gl_all,
         observed=obs_all, loo_frequencies=loo_all, founder_excluded=np.zeros(N, dtype=np.bool_),
+        founder_weights=np.ones(N),
         counts=pair_counts, n_sites=L0 + L1,
     )
     painting = SimpleNamespace(

@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 
 from haplotype_reconstruction.contracts.phase import PhaseRates
-from haplotype_reconstruction.science.phase import release_kernels as rk
 from haplotype_reconstruction.science.phase.release import anchor_mask, bin_orientation, release_sample
+from haplotype_reconstruction.science.phase.release_kernels import _QUANTILE_HALF_BAND
 from haplotype_reconstruction.science.phase.parameters import PhaseParameters
 from tests.methods.phase import _fp_builders as fb
 
@@ -19,7 +19,6 @@ pytestmark = pytest.mark.method_unit("fp18")
 
 def _ranking_from_mask(mask):
     """Labels in rank order from a complete pairwise mask over labels 0..S-1."""
-    S = len(mask)
     wins = mask.sum(axis=1)
     return list(np.argsort(-wins, kind="stable")), wins
 
@@ -96,13 +95,37 @@ def test_mass_ordered_like_label_order_selects_the_same_mass_as_label_order():
 
 
 def _reference_orientation(ordered, site_bin, tau_g, B):
+    """Independent reference C^1-smooth cumulative-weight quantile median matching D10-19."""
     out = np.full(B, np.nan)
     het = ordered[1] + ordered[2]
     certainty = np.maximum(ordered[1], ordered[2]) / np.where(het > 0, het, 1)
+    tau_lo = max(0.5, 1.0 - 10.0 * (1.0 - tau_g))
+    span = tau_g - tau_lo
     for b in range(B):
-        sites = (site_bin == b) & (het >= tau_g)
-        if sites.any():
-            out[b] = np.median(certainty[sites])
+        sites = (site_bin == b) & (het > tau_lo)
+        if not sites.any():
+            continue
+        h = het[sites]
+        if span > 0.0:
+            u = np.clip((h - tau_lo) / span, 0.0, 1.0)
+            w = np.where(h >= tau_g, 1.0, u * u * (3.0 - 2.0 * u))
+        else:
+            w = np.ones_like(h)
+        vals = certainty[sites]
+        pos = w > 0.0
+        if not np.any(pos):
+            continue
+        vals_p, w_p = vals[pos], w[pos]
+        uniq, inv = np.unique(vals_p, return_inverse=True)
+        w_grp = np.bincount(inv, weights=w_p)
+        tot = float(w_grp.sum())
+        half = 0.5 * tot
+        eta = min(float(_QUANTILE_HALF_BAND), half)
+        cum = np.r_[0.0, np.cumsum(w_grp)]
+        uu = np.clip((cum - (half - eta)) / (2.0 * eta), 0.0, 1.0)
+        ss = uu * uu * (3.0 - 2.0 * uu)
+        med = float(np.sum(np.diff(ss) * uniq))
+        out[b] = tot * med + (1.0 - tot) * 1.0 if tot < 1.0 else med
     return out
 
 
@@ -115,6 +138,10 @@ def test_bin_orientation_is_the_median_over_confident_heterozygous_sites(seed):
     ordered[:, rng.random(m) < 0.5] = np.array([[0.001], [0.7], [0.298], [0.001]])
     got = bin_orientation(ordered, site_bin, 0.9, B)
     np.testing.assert_allclose(got, _reference_orientation(ordered, site_bin, 0.9, B), rtol=0, atol=1e-10)
+    # Exact chromosome-mirror invariance across reversed site/bin order.
+    got_rev = bin_orientation(ordered[:, ::-1].copy(), (B - 1) - site_bin[::-1].copy(), 0.9, B)
+    # Allow for floating-point reduction order below the scale of a call.
+    np.testing.assert_allclose(got_rev, got[::-1], rtol=1e-9, atol=1e-10)
     assert np.isnan(got[B - 1])
 
 
@@ -208,3 +235,15 @@ def test_the_set_statistic_does_not_read_the_runs_outlier_rate(epsilon):
     released, site_bin = _gauge_release(pairs, alleles, E=E, label_switch=0.005, epsilon=epsilon)
     assert released.set_breaks == ()
     assert released.undetermined[site_bin != 3].sum() == 0
+
+
+def test_posterior_anchors_do_not_require_a_heterozygote_in_the_decoded_path():
+    pairs = [(0, 1)] * B
+    E = fb.pair_emissions(pairs, S)[None]
+    alleles = _alleles([[0] * B, [1] * B, [0] * B, [1] * B])
+    ordinary, _ = _gauge_release(pairs, alleles, E=E)
+    same_posterior, _ = _gauge_release([(0, 0)] * B, alleles, E=E)
+    assert np.any(~ordinary.undetermined)
+    np.testing.assert_array_equal(same_posterior.calls, ordinary.calls)
+    np.testing.assert_array_equal(same_posterior.undetermined, ordinary.undetermined)
+    assert same_posterior.set_breaks == ordinary.set_breaks

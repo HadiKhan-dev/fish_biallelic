@@ -263,10 +263,10 @@ CONTAMINATION_COLUMNS = (
     alpha_lower_bound: 1 when a corrected library has no named donor and own_error is 2 % or more: foreign reads may
         have been absorbed as error, so alpha may understate the contamination (the library is marked interpret_with_care) (1).
     z: robust z of alpha over the cohort (1).
-    corrected: 1 when the library's likelihoods are corrected from the reference decode onward (alpha and z both above their lines).
-    donor: the sequenced library named as the source of the foreign reads, empty when none (text).
-    correction_alpha: the foreign read fraction the correction uses: the donor law's when a donor is named (1).
-    donor_residual: the best candidate donor's same-homozygote residual; a donor is named at or below its line (1).
+    corrected: 1 when the contamination correction has positive weight from the reference decode onward.
+    donor: sequenced library with largest accepted donor weight, empty when none (text).
+    correction_alpha: mean foreign fraction of the donor and population models before likelihood attenuation (1).
+    donor_residual: same-homozygote residual of the named donor or the strongest rejected candidate (1).
     tier: clean, corrected, or interpret_with_care (corrected above the care line, or alpha a lower bound) (text).
 """
 
@@ -290,7 +290,7 @@ def contamination_rows(decision) -> list[list[str]]:
     for i, name in enumerate(sample_ids):
         flagged = bool(decision["flagged"][i])
         has_donor = flagged and donor[i] >= 0
-        alpha = float(decision["donor_alpha"][i] if has_donor else decision["alpha"][i])
+        alpha = float(decision["correction_alpha"][i])
         care = bool(decision["interpret_with_care"][i])
         bound = bool(decision["alpha_lower_bound"][i]) if "alpha_lower_bound" in decision else False
         rows.append([

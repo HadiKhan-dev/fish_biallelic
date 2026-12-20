@@ -470,26 +470,27 @@ def test_p6_06_geometry_caches_large_blocks_with_chunked_hamming(monkeypatch):
     """RowGeometry caches O(K) _row_distances even when block_calls.size > _MAX_DISTANCE_CELLS."""
     rng = np.random.default_rng(45106)
     calls = rng.choice(np.array([-1, 0, 1], dtype=np.int8), size=(8, 300))
-    # Force chunked Hamming path by lowering _MAX_DISTANCE_CELLS below 8 * 300 = 2400.
-    ref_d = geometry._hamming_distances(calls[0], calls, 301)
+    # Force chunked Laplace distance path by lowering _MAX_DISTANCE_CELLS below 8 * 300 = 2400 (D06-27).
+    ref_d = geometry._laplace_distances(calls[0], calls)
     monkeypatch.setattr(geometry, "_MAX_DISTANCE_CELLS", 200)
-    chunked_d = geometry._hamming_distances(calls[0], calls, 301)
-    assert_array_equal(chunked_d, ref_d)
+    chunked_d = geometry._laplace_distances(calls[0], calls)
+    # Allow for floating-point reduction order below the scale of a call.
+    assert_allclose(chunked_d, ref_d, rtol=1e-9, atol=1e-10)
 
     geom = geometry.RowGeometry([calls])
-    ham_calls = [0]
-    orig_ham = geometry._hamming_distances
+    dist_calls = [0]
+    orig_dist = geometry._laplace_distances
 
-    def _spy_ham(*a, **kw):
-        ham_calls[0] += 1
-        return orig_ham(*a, **kw)
+    def _spy_dist(*a, **kw):
+        dist_calls[0] += 1
+        return orig_dist(*a, **kw)
 
-    monkeypatch.setattr(geometry, "_hamming_distances", _spy_ham)
+    monkeypatch.setattr(geometry, "_laplace_distances", _spy_dist)
     opt1 = geom.nearest_options(0, 0, (1, 2, 3))
     opt2 = geom.nearest_options(0, 0, (4, 5, 6, 7))
     opt3 = geom.nearest_options(0, 0, (2, 5, 7))
     # Computed ONCE for row 0, then served from O(K) _row_distances cache for all covered subsets!
-    assert ham_calls[0] == 1
+    assert dist_calls[0] == 1
     assert (0, 0) in geom._row_distances
     assert len(opt1) >= 1 and len(opt2) >= 1 and len(opt3) >= 1
 

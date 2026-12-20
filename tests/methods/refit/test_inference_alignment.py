@@ -112,6 +112,7 @@ def _fixture(seed: int, *, n_samples: int = 48, K: int = 4, n_sites: int = 80, n
     ev = SimpleNamespace(
         contig="c1", sample_ids=sample_ids, positions=positions, likelihoods=gl, observed=counts.sum(axis=2) > 0,
         loo_frequencies=laws, founder_excluded=np.zeros(n_samples, dtype=np.bool_), counts=counts, n_sites=n_sites,
+        founder_weights=np.ones(n_samples),
         founder_view=lambda: ev,
     )
     read_model = SimpleNamespace(error_and_heterozygote=lambda: (err, het), heterozygote_inverse_concentration=0.0)

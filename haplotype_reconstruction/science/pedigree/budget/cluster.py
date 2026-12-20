@@ -454,9 +454,9 @@ def _describe_core(d, m, h, b):
                 continue
             v = d[i, j, D_KNOWN]
             coverage = v / b
-            if coverage <= 0:
-                gate = 0.0
-                continue
+            cov_gate = -math.expm1(-50.0 * coverage)
+            if cov_gate < gate:
+                gate = cov_gate
             # Small cost at low coverage. Ties are compared symmetrically.
             value = (d[i, j, D_INCOMPATIBLE] + 0.5) / (v + 1.0)
             if value < best:
@@ -466,7 +466,7 @@ def _describe_core(d, m, h, b):
             elif value < second:
                 second = value
             q1 = (d[i, j, D_INCOMPATIBLE] - d[i, j, D_LONGEST_TRACT]) / b
-            conflict = d[i, j, D_INCOMPATIBLE] / v
+            conflict = d[i, j, D_INCOMPATIBLE] / max(1, v)
             q12 = math.exp(-40.0 * conflict) * coverage
             least = min(least, q1)
             xj2 = x[j, 2]
@@ -479,29 +479,46 @@ def _describe_core(d, m, h, b):
         z[i, 66] = support / max(0.01, near)
         z[i, 67] = least
         z[i, 68] = xmean9_clamped
-        if top >= 0 and best < second:
-            v = d[i, top, D_KNOWN]
-            mv = max(1, v)
-            coverage = v / b
-            conflict = d[i, top, D_INCOMPATIBLE] / mv
-            q9 = d[i, top, D_FORCED_EXCHANGES] / h
-            q10 = d[top, i, D_FORCED_EXCHANGES] / h
-            z[i, 69] = conflict
-            z[i, 70] = (d[i, top, D_INCOMPATIBLE] - d[i, top, D_LONGEST_TRACT]) / b
-            z[i, 71] = d[i, top, D_LONGEST_TRACT] / mv
-            z[i, 72] = d[i, top, D_IDENTICAL] / mv
-            z[i, 73] = d[i, top, D_DONOR_HOMO] / mv
-            z[i, 74] = d[i, top, D_DONOR_CHANGES] / h
-            z[i, 75] = (d[top, i, D_DONOR_CHANGES] - d[i, top, D_DONOR_CHANGES]) / h
-            z[i, 76] = q9
-            z[i, 77] = q10
-            z[i, 78] = q9 - q10
-            z[i, 79] = math.exp(-40.0 * conflict) * coverage
-            for k in range(6):
-                z[i, 80 + k] = x[top, k]
-            for k in range(7, 10):
-                z[i, 79 + k] = x[top, k]
-            z[i, 89] = x[top, 11]
+        if top >= 0:
+            # Tie-invariant Boltzmann/softmax average over peers (D09-11):
+            # matches top peer when well-separated while remaining smooth and permutation-invariant
+            # across exact ties and peer swaps instead of zeroing 21 features at best == second.
+            w_tot = 0.0
+            for j in range(n):
+                if i == j:
+                    continue
+                v = d[i, j, D_KNOWN]
+                value = (d[i, j, D_INCOMPATIBLE] + 0.5) / (v + 1.0)
+                diff_v = value - best
+                if diff_v > 0.1:
+                    continue
+                wj = math.exp(-500.0 * diff_v)
+                w_tot += wj
+                mv = max(1, v)
+                coverage = v / b
+                conflict = d[i, j, D_INCOMPATIBLE] / mv
+                q9 = d[i, j, D_FORCED_EXCHANGES] / h
+                q10 = d[j, i, D_FORCED_EXCHANGES] / h
+                z[i, 69] += wj * conflict
+                z[i, 70] += wj * ((d[i, j, D_INCOMPATIBLE] - d[i, j, D_LONGEST_TRACT]) / b)
+                z[i, 71] += wj * (d[i, j, D_LONGEST_TRACT] / mv)
+                z[i, 72] += wj * (d[i, j, D_IDENTICAL] / mv)
+                z[i, 73] += wj * (d[i, j, D_DONOR_HOMO] / mv)
+                z[i, 74] += wj * (d[i, j, D_DONOR_CHANGES] / h)
+                z[i, 75] += wj * ((d[j, i, D_DONOR_CHANGES] - d[i, j, D_DONOR_CHANGES]) / h)
+                z[i, 76] += wj * q9
+                z[i, 77] += wj * q10
+                z[i, 78] += wj * (q9 - q10)
+                z[i, 79] += wj * (math.exp(-40.0 * conflict) * coverage)
+                for k in range(6):
+                    z[i, 80 + k] += wj * x[j, k]
+                for k in range(7, 10):
+                    z[i, 79 + k] += wj * x[j, k]
+                z[i, 89] += wj * x[j, 11]
+            if w_tot > 0.0:
+                inv_w = 1.0 / w_tot
+                for col in range(69, 90):
+                    z[i, col] *= inv_w
         z[i, 90] = max_m2
-        z[i, 91] = int(top >= 0 and gate > 0)
+        z[i, 91] = gate if top >= 0 else 0.0
     return z

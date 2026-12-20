@@ -1151,6 +1151,7 @@ def test_refit_chromosome_pair_array_and_site_miss_persistence_filter():
         observed=observed,
         loo_frequencies=syn["laws"],
         founder_excluded=excluded,
+        founder_weights=1.0 - excluded,
         counts=pair_counts,
         n_sites=n_sites,
         founder_view=lambda: ev,
@@ -1436,7 +1437,8 @@ def test_yield_kernels_compile_only_declared_overloads():
 
     for kern in (
         refit_yl._sample_site_depths,
-        refit_yl._windowed_dp_from_counts,
+        refit_yl._laplace_site_stats,
+        refit_yl._laplace_dp_from_counts,
         refit_yl._founder_yield_core,
         refit_yl._refit_yield_loss_kernel,
         shared_yl.library_allele_balance,
@@ -1671,13 +1673,13 @@ def test_c11_astra_isolated_pair_fixture_and_k22_paired_controls():
         cnt_f1 = np.ascontiguousarray(np.stack([dp - alt, alt], axis=-1), dtype=np.int32)
         mu_f1, sdp_f1, den_f1 = contig_depth_profile(cnt_f1, excluded)
 
-        W_O_f1, W_C_f1 = refit_yl._windowed_dp_from_counts(
-            refit_yl._frozen(cnt_f1, np.int32),
-            refit_yl._frozen(np.arange(n_sites, dtype=np.int64), np.int64),
-            refit_yl._frozen(sdp_f1, np.int64),
-            float(den_f1),
-            refit_yl._frozen(pos_f1, np.int64),
-            150,
+        idx_f1_ro = refit_yl._frozen(np.arange(n_sites, dtype=np.int64), np.int64)
+        pos_f1_ro = refit_yl._frozen(pos_f1, np.int64)
+        W_C_f1, kish_f1, _ = refit_yl._laplace_site_stats(
+            idx_f1_ro, refit_yl._frozen(sdp_f1, np.int64), float(den_f1), pos_f1_ro, 150
+        )
+        W_O_f1 = refit_yl._laplace_dp_from_counts(
+            refit_yl._frozen(cnt_f1, np.int32), idx_f1_ro, refit_yl._frozen(kish_f1, np.float64), pos_f1_ro, 150
         )
         _r, _fs, d1, d2, _ph, _ex, iso_f1 = refit_yl._founder_yield_em(
             refit_yl._frozen(W_O_f1, np.float64),
@@ -1722,13 +1724,13 @@ def test_c11_astra_isolated_pair_fixture_and_k22_paired_controls():
         mu_id, sdp_id, den_id = contig_depth_profile(cnt_id, excluded)
 
         # Verify full rank df = (3, 76) and iso_bip_pair == False!
-        W_O_id, W_C_id = refit_yl._windowed_dp_from_counts(
-            refit_yl._frozen(cnt_id, np.int32),
-            refit_yl._frozen(np.arange(n_sites, dtype=np.int64), np.int64),
-            refit_yl._frozen(sdp_id, np.int64),
-            float(den_id),
-            refit_yl._frozen(pos_f1, np.int64),
-            150,
+        idx_id_ro = refit_yl._frozen(np.arange(n_sites, dtype=np.int64), np.int64)
+        pos_id_ro = refit_yl._frozen(pos_f1, np.int64)
+        W_C_id, kish_id, _ = refit_yl._laplace_site_stats(
+            idx_id_ro, refit_yl._frozen(sdp_id, np.int64), float(den_id), pos_id_ro, 150
+        )
+        W_O_id = refit_yl._laplace_dp_from_counts(
+            refit_yl._frozen(cnt_id, np.int32), idx_id_ro, refit_yl._frozen(kish_id, np.float64), pos_id_ro, 150
         )
         _r, _fs, d1, d2, _ph, _ex, iso_id = refit_yl._founder_yield_em(
             refit_yl._frozen(W_O_id, np.float64),
@@ -1964,6 +1966,7 @@ def test_c14b_all_five_move_regimes_provenance_and_summary(monkeypatch):
     ev = SimpleNamespace(
         contig="chrT", sample_ids=sample_ids, positions=positions, likelihoods=gl, observed=observed,
         loo_frequencies=laws, founder_excluded=excluded, counts=counts, n_sites=L, founder_view=lambda: ev,
+        founder_weights=1.0 - excluded,
     )
     read_model = SimpleNamespace(
         error_and_heterozygote=lambda: (np.full(N, 0.005), np.full(N, 0.5)),
@@ -2407,3 +2410,12 @@ def test_adv3_02_three_way_tie_freezes_only_copainted_rows():
     # 0 has 6 het carriers (3 w/1, 3 w/3), 1 has 6 het carriers (3 w/0, 3 w/2), 2 has 6 het carriers (3 w/1, 3 w/3)
     # -> exact 3-way gain tie among {0, 1, 2} with chain edges (0,1) and (1,2) -> all three frozen!
     assert_array_equal(rel_c[:, 0], [-1, -1, -1, 0])
+
+
+def test_fractional_founder_exposure_applies_to_depth_and_normalizer():
+    counts = np.arange(42, dtype=np.int32).reshape(3, 7, 2)
+    weight = np.array([0.0, 0.23, 1.0])
+    for cached in (False, True):
+        mu, dp, total, *_ = contig_depth_profile(counts, weight == 0, return_depth=cached, sample_weights=weight)
+        np.testing.assert_allclose(dp, weight @ counts.sum(axis=2), rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(total, weight @ mu, rtol=1e-9, atol=1e-10)

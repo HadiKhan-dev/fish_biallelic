@@ -31,6 +31,7 @@ from ...core.ties import (
     TieCounter,
     census,
     census_enabled,
+    conv_key,
     fixed_policy,
     improves,
     reverse_conventions,
@@ -63,13 +64,11 @@ from .parameters import (
     SEARCH_MAX_STARTS,
     SNAP_MAX_ITERATIONS,
     TASK_WORKSPACE_BASE_BYTES,
-    TIED_MOVE_MAX_CANDIDATES,
-    TRAJECTORY_SELECTION_CAP,
     SelectionParameters,
     search_peak_founders,
 )
 from ..shared.copying_model import LANE_WIDTH, RELEASE_SAMPLE_BATCH, PreparedBlock, workspace_bytes
-from .release import PathRelease, context_witnessed, local_panel, release, release_with_witness
+from .release import PathRelease, local_panel, release, release_with_witness
 from .search import (
     DECISION_MOTION,
     SEARCH_INPUT_KEY_VERSION,
@@ -148,9 +147,78 @@ def _best_outcome(outcomes, tolerance, ties, *, reverse: bool) -> tuple[SearchOu
     )
     tied_list = list(tied.values()) if len(tied) > 1 else []
     if len(tied_list) > SEARCH_MAX_STARTS:
+        # Score-ordered retention within the capped tied outcome set instead of arbitrary dict order (D04-30).
+        tied_list.sort(
+            key=lambda out: (-float(out.selection_objective), conv_key(out.fit.panel.tobytes(), reverse=reverse))
+        )
         tied_list = tied_list[:SEARCH_MAX_STARTS]
         ties.note("ls.start.outcome.overflow", inside_tie=True)
     return winner, tied_list
+
+
+def _smooth_alternative_weight(delta: float, tolerance: float) -> float:
+    """C^1 smoothstep taper in [0, 1] across ``delta in [tolerance, 2 * tolerance]`` (D04-30).
+
+    Exact 1.0 inside the tie band (``delta <= tolerance``) and exact 0.0 beyond ``2 * tolerance``,
+    eliminating the sharp jump in consensus allele probabilities when a runner-up crosses ``tolerance``.
+    """
+    if tolerance <= 0.0:
+        return 1.0 if delta <= 0.0 else 0.0
+    if delta <= tolerance:
+        return 1.0
+    if delta >= 2.0 * tolerance:
+        return 0.0
+    u = (delta - tolerance) / tolerance
+    return 1.0 - u * u * (3.0 - 2.0 * u)
+
+
+def _near_outcomes(outcomes, outcome, alternatives, tolerance):
+    """Use the same class leader as the exact tie test, independent of representative order."""
+    leader = max(float(o.selection_objective) for o in outcomes)
+    exact = {o.fit.panel.tobytes() for o in alternatives} | {outcome.fit.panel.tobytes()}
+    near = {}
+    for cand in outcomes:
+        if len(cand.fit.panel) != len(outcome.fit.panel):
+            continue
+        key = cand.fit.panel.tobytes()
+        delta = leader - float(cand.selection_objective)
+        if key not in exact and tolerance < delta < 2.0 * tolerance:
+            if key not in near or delta < near[key][1]:
+                near[key] = (cand, delta)
+    return tuple(near.values())
+
+
+def _blend_near_alternatives_probability(panel: LocalPanel, outcome, near_outcomes, tolerance: float) -> LocalPanel:
+    """Smoothly taper ``panel.alt_probability`` toward near-tied runner-up consensus across ``(tol, 2*tol)`` (D04-30)."""
+    if not near_outcomes or panel.calls.shape[0] == 0:
+        return panel
+    k = panel.calls.shape[0]
+    kept_mask = np.asarray(panel.kept, dtype=np.bool_)
+    base_prob = np.asarray(panel.alt_probability[:, kept_mask], dtype=np.float64)
+    out_prob = base_prob.copy()
+    win_rows = outcome.fit.panel
+    for alt, delta in near_outcomes:
+        if len(alt.fit.panel) != k or np.array_equal(alt.fit.panel, win_rows):
+            continue
+        w = _smooth_alternative_weight(delta, tolerance)
+        if w <= 0.0:
+            continue
+        alt_prob = np.asarray(alt.fit.allele_probability, dtype=np.float64)
+        matches = align_tied_rows(win_rows, alt.fit.panel)
+        for i, js in enumerate(matches):
+            if not js:
+                continue
+            lat_ok = np.all(alt.fit.panel[list(js)] == win_rows[i : i + 1], axis=0)
+            p_stack = np.vstack([base_prob[i : i + 1], alt_prob[list(js)]])
+            p_cons = np.where(lat_ok, _least_confident(p_stack), 0.5)
+            p_blend = (1.0 - w) * base_prob[i] + w * p_cons
+            # Take the value nearer 0.5 across multiple near-tied alternatives (order- & swap-equivariant).
+            out_prob[i] = np.where(np.abs(p_blend - 0.5) < np.abs(out_prob[i] - 0.5), p_blend, out_prob[i])
+    if np.array_equal(out_prob, base_prob):
+        return panel
+    full_prob = np.array(panel.alt_probability, dtype=np.float64, copy=True)
+    full_prob[:, kept_mask] = out_prob
+    return replace(panel, alt_probability=full_prob)
 
 
 def _least_confident(probabilities) -> np.ndarray:
@@ -165,8 +233,15 @@ def _least_confident(probabilities) -> np.ndarray:
     return np.where(low >= 0.5, low, np.where(high <= 0.5, high, 0.5))
 
 
+def _rescued_cells(own: PathRelease, minimum: float) -> np.ndarray:
+    """Released cells that lacked sufficient direct count and carrier mass."""
+    direct = own.supporters if own.direct_support is None else own.direct_support
+    return (own.calls >= 0) & (direct < minimum)
+
+
 def _consensus_panel_with_witness(
-    task, outcome, path_release, alternatives, prepared, release_config, context=None, *, census_sink=None, reverse: bool = False
+    task, outcome, path_release, alternatives, prepared, release_config, context=None, *, census_sink=None, reverse: bool = False,
+    near=(), tolerance=0.0,
 ):
     """Consensus LocalPanel across tied alternatives plus (withheld_rows, surviving_context_witnessed)."""
     if len(alternatives) > SEARCH_MAX_STARTS:
@@ -197,22 +272,15 @@ def _consensus_panel_with_witness(
             )
         )
         if has_ctx and getattr(own, "context_cells", 0) > 0:
-            cw_a = context_witnessed(alternative.fit.panel, context, task.witness)
-            cand = (own.calls >= 0) & (own.supporters < release_config.min_supporters) & cw_a
-            if int(cand.sum()) == int(own.context_cells):
-                rescued_a = cand
-            else:
-                direct_a = release(alternative.fit, prepared, release_config)
-                rescued_a = (own.calls >= 0) & (direct_a.calls < 0)
+            rescued_a = _rescued_cells(own, release_config.min_supporters)
         else:
             rescued_a = np.zeros(own.calls.shape, dtype=np.bool_)
-        released.append(
-            (
-                alternative.fit.panel,
-                local_panel(task.block, task.site_start, task.positions, task.kept, alternative.fit, own),
-                rescued_a,
-            )
-        )
+        # Each fit still has its own row labels here. The consensus below can merge
+        # indistinguishable founders and sort them into a different order.
+        own_panel = local_panel(task.block, task.site_start, task.positions, task.kept, alternative.fit, own)
+        if near:
+            own_panel = _blend_near_alternatives_probability(own_panel, alternative, near, tolerance)
+        released.append((alternative.fit.panel, own_panel, rescued_a))
     m = len(released)
     representative = released[0][1]
     k, length = representative.calls.shape
@@ -422,12 +490,8 @@ def _apply_incumbent_tie_mask(
     )
     surviving_witnessed = int(path_release.context_cells)
     if surviving_witnessed > 0 and context is not None and witness is not None and len(context):
-        cw_mask = context_witnessed(fit.panel, context, witness)
-        if np.any(withheld_calls_mask & (path_release.calls >= 0) & cw_mask):
-            if direct is None:
-                direct = release(fit, prepared, release_config)
-            rescued_mask = (path_release.calls >= 0) & (direct.calls < 0)
-            surviving_witnessed = int(np.count_nonzero(rescued_mask & ~withheld_calls_mask))
+        rescued_mask = _rescued_cells(path_release, release_config.min_supporters)
+        surviving_witnessed = int(np.count_nonzero(rescued_mask & ~withheld_calls_mask))
     return masked_panel, withheld_rows, surviving_witnessed
 
 
@@ -437,13 +501,13 @@ def _searched_starts(starts, prepared, config, memo, context, ties, reverse, cen
     if len(starts) <= 1:
         return starts
     if len(starts) > SEARCH_MAX_STARTS:
+        # Prefer fewer-founder starts before deterministic key tie-break (D04-30).
         keyed = []
         for panel in starts:
             rows, mass = canonical_start(panel)
-            keyed.append((rows.astype(np.int8).tobytes(), mass.tobytes(), panel))
+            keyed.append((len(rows), conv_key((rows.astype(np.int8).tobytes(), mass.tobytes()), reverse=reverse), panel))
         keyed.sort(key=lambda item: (item[0], item[1]))
-        chosen = keyed[-SEARCH_MAX_STARTS:] if reverse_conventions(reverse) else keyed[:SEARCH_MAX_STARTS]
-        starts = [item[2] for item in chosen]
+        starts = [item[2] for item in keyed[:SEARCH_MAX_STARTS]]
         ties.note("ls.start.set.overflow", inside_tie=True)
     tolerance = config.search.decision_tolerance
     fits = [
@@ -460,14 +524,22 @@ def _searched_starts(starts, prepared, config, memo, context, ties, reverse, cen
     )
     best = winning_members(classes, values)
     fewest = min(len(fits[n].panel) for n in best)
-    distinct: dict[tuple[bytes, bytes], np.ndarray] = {}
+    distinct: dict[tuple[bytes, bytes], tuple[float, np.ndarray]] = {}
     for n in best:
         if len(fits[n].panel) == fewest:
-            distinct.setdefault((fits[n].panel.tobytes(), fits[n].frequencies.tobytes()), starts[n])
-    searched = [distinct[key] for key in sorted(distinct)]
-    if len(searched) > SEARCH_MAX_STARTS:
-        searched = searched[-SEARCH_MAX_STARTS:] if reverse_conventions(reverse) else searched[:SEARCH_MAX_STARTS]
+            key = (fits[n].panel.tobytes(), fits[n].frequencies.tobytes())
+            prev = distinct.get(key)
+            if prev is None or values[n] > prev[0]:
+                distinct[key] = (float(values[n]), starts[n])
+    if len(distinct) > SEARCH_MAX_STARTS:
+        ranked_keys = sorted(
+            distinct,
+            key=lambda key: (-distinct[key][0], conv_key(key, reverse=reverse)),
+        )[:SEARCH_MAX_STARTS]
+        searched = [distinct[key][1] for key in sorted(ranked_keys)]
         ties.note("ls.start.set.overflow", inside_tie=True)
+    else:
+        searched = [distinct[key][1] for key in sorted(distinct)]
     ties.note(
         "ls.start.set", inside_tie=len(searched) > 1, wide=classes.wide_classes, boundary=len(classes.boundary_gaps)
     )
@@ -526,9 +598,7 @@ def _block_round_input_key(
             "batch_start_round": BATCH_START_ROUND,
             "caps": {
                 "merge_exact_codes_per_round": MERGE_EXACT_CODES_PER_ROUND,
-                "tied_move_max_candidates": TIED_MOVE_MAX_CANDIDATES,
                 "snap_max_iterations": SNAP_MAX_ITERATIONS,
-                "trajectory_selection_cap": TRAJECTORY_SELECTION_CAP,
                 "batch_trial_max_steps": BATCH_TRIAL_MAX_STEPS,
                 "batch_snaps_max_steps": BATCH_SNAPS_MAX_STEPS,
                 "batch_snaps_max_calls": BATCH_SNAPS_MAX_CALLS,
@@ -808,6 +878,12 @@ def select_block(
         and task.incumbent_release is not None
         and not census_active
         and getattr(task.incumbent_release, "context_cells", 0) == 0
+        and (
+            context is None
+            or task.witness is None
+            or not len(context)
+            or getattr(task.incumbent_release, "direct_support", None) is not None
+        )
         and np.array_equal(outcome.fit.panel, incumbent.fit.panel)
         and np.array_equal(outcome.fit.frequencies, incumbent.fit.frequencies)
     )
@@ -829,10 +905,16 @@ def select_block(
     panel = local_panel(task.block, task.site_start, task.positions, task.kept, outcome.fit, path_release)
     withheld_by_ties = 0
     context_witnessed_count = int(path_release.context_cells)
+    near = ()
+    if not reuse_block and not retained and len(outcomes) > 1:
+        near = _near_outcomes(outcomes, outcome, alternatives, tolerance)
     if alternatives and (not retained or any(np.array_equal(outcome.fit.panel, alt.fit.panel) for alt in alternatives)):
         panel, withheld_by_ties, context_witnessed_count = _consensus_panel_with_witness(
-            task, outcome, path_release, alternatives, prepared, config.release, context, census_sink=census_sink, reverse=reverse
+            task, outcome, path_release, alternatives, prepared, config.release, context,
+            census_sink=census_sink, reverse=reverse, near=near, tolerance=tolerance,
         )
+    elif near:
+        panel = _blend_near_alternatives_probability(panel, outcome, near, tolerance)
     elif retained and task.incumbent_panel is not None and task.incumbent_withheld_by_ties:
         if reuse and task.witness is None:
             panel = task.incumbent_panel
@@ -922,7 +1004,7 @@ def block_task_bytes(task: BlockTask, samples: int, *, threads: int | None = Non
     peak = search_peak_founders(_founders(task))
     data = 232 * n_samples * sites
     trajectories = workspace_bytes(sites, peak, threads=planned_threads)
-    release = 4 * 8 * RELEASE_SAMPLE_BATCH * (peak + 1) * sites
+    release = (4 * RELEASE_SAMPLE_BATCH + 1) * 8 * (peak + 1) * sites
     bank = search_bytes(n_samples, sites, peak, threads=planned_threads) if task.proposals else 0
     return TASK_WORKSPACE_BASE_BYTES + data + trajectories + release + bank + 2 * _memo_bytes(task.memo, sites, peak)
 

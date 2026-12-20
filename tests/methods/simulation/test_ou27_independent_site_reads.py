@@ -207,7 +207,8 @@ def test_sample_blocks_give_the_same_counts(model):
 
 def test_per_sample_draw_order_follows_the_documented_stream():
     # Each sample draws, from simulation.sample_reads(seed, index): gamma factors over its sites, Poisson depths,
-    # the dropout start, then the class binomials in class order (an empty class draws nothing).
+    # then the class binomials in class order (an empty class draws nothing); the dropout tract start comes from
+    # the isolated dropout stream simulation.read_batch(seed, index, key=0) so width 0->1 never shifts rng.
     samples, sites, depth = 4, 120, 3.0
     alpha, fraction, error, het = 0.4, 0.1, 0.02, 0.5
     h0, h1 = _random_haplotypes(1, samples, sites)
@@ -221,7 +222,8 @@ def test_per_sample_draw_order_follows_the_documented_stream():
         lam = np.full(sites, depth * inputs.factor[i] / (1 - width / sites))
         lam = lam * g.gamma(1 / alpha, alpha, size=sites)
         d = g.poisson(lam)
-        start = int(g.integers(0, sites - width + 1))
+        drop_rng = stream("simulation.read_batch", seed=inputs.seed, index=i, key=0)
+        start = int(drop_rng.integers(0, sites - width + 1))
         d[start : start + width] = 0
         dosage = h0[i].astype(int) + h1[i]
         alt = np.zeros(sites, np.int64)

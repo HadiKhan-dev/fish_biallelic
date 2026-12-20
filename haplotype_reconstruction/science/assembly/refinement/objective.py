@@ -65,6 +65,7 @@ from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel, ro_view
 
+from ..prepared import ASSEMBLY_CODES, assembly_pair_code
 from ..pairs import finish_transition, founder_maxima
 from .emissions import CENTER
 from .overloads import overloads_for
@@ -80,6 +81,10 @@ def pair_code7(x, y):
     """Pair code of two coded alleles (called allele 0/1, or -2 - prepared row when uncalled): dosage
     0-2 when both are called, 3 + the known allele when one is, else 6 when both copy the same
     prepared row (one latent allele) and 5 when they do not (science.shared.emissions.pair_code)."""
+    if x > 1 or y > 1:
+        a = 2 + (x - 2) % 6 if x > 1 else x
+        b = 2 + (y - 2) % 6 if y > 1 else y
+        return assembly_pair_code(a, b, x == y)
     if x >= 0 and y >= 0:
         return x + y
     if x >= 0:
@@ -209,18 +214,34 @@ def row_max(row):
     return m0
 
 
+# Scale-safe Lagrangian tie-break constants (D07-09): strictly transitive (exact Bellman optimality and
+# forward/backward duality), immune to +/-1..100 ULP float drift while preserving exact scores well below 1e-9 nats.
+_LEX_COST_EPS = 2.0**-45
+_LEX_COUNT_EPS = 2.0**-38
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _lex_better_eps(v, k, w, l, eps):
+    """(v, k) beats (w, l) under Lagrangian tie-break (v - eps * k, -k), safe for -inf."""
+    if not math.isfinite(w):
+        return math.isfinite(v) or v > w
+    if not math.isfinite(v):
+        return False
+    dv = (v - w) - eps * (k - l)
+    return dv > 0.0 or (dv == 0.0 and k < l)
+
+
 @kernel(overloads=overloads_for(__name__, "lex_better"), cache=True, inline="always", nogil=True)
 def lex_better(v, k, w, l):
-    """(v, k) beats (w, l) lexicographically: higher score, then lower switch cost."""
-    return v > w or (v == w and k < l)
+    """(v, k) beats (w, l) lexicographically: higher score, then lower switch cost (ULP-immune Lagrangian)."""
+    return _lex_better_eps(v, k, w, l, _LEX_COST_EPS)
 
 
 @kernel(overloads=overloads_for(__name__, "transition_lex"), cache=True, inline="always", nogil=True)
 def transition_lex(row, cst, c, R, Rc):
-    """transition() on the lexicographic pair (score, switch cost of the maximum path): among exact
-    score ties the lower switch cost; a one-homologue change adds c, a change of both 2c (the
-    stay route wins exact pair ties, then the first founder's route). R, Rc: float64 (K,).
-    Segment/column layout with selects (bitwise the plain scan's values)."""
+    """transition() on the lexicographic pair (score, switch cost of the maximum path): among score ties
+    (resolved via ULP-immune Lagrangian tie-break) the lower switch cost; a one-homologue change adds c,
+    a change of both 2c (the stay route wins ties, then the first founder's route). R, Rc: float64 (K,)."""
     if not c < np.inf:
         return
     K = len(R)
@@ -228,7 +249,7 @@ def transition_lex(row, cst, c, R, Rc):
     G = R[0]
     Gc = Rc[0]
     for x in range(1, K):
-        take = R[x] > G or (R[x] == G and Rc[x] < Gc)
+        take = lex_better(R[x], Rc[x], G, Gc)
         G = R[x] if take else G
         Gc = Rc[x] if take else Gc
     both = G - 2.0 * c
@@ -240,15 +261,15 @@ def transition_lex(row, cst, c, R, Rc):
         for t in range(K - a):
             rb = R[a + t]
             rbc = Rc[a + t]
-            useb = rb > ra or (rb == ra and rbc < rac)
+            useb = lex_better(rb, rbc, ra, rac)
             w = (rb if useb else ra) - c
             wc = (rbc if useb else rac) + c
             v = row[q + t]
             k = cst[q + t]
-            take = w > v or (w == v and wc < k)
+            take = lex_better(w, wc, v, k)
             v = w if take else v
             k = wc if take else k
-            take = both > v or (both == v and both_c < k)
+            take = lex_better(both, both_c, v, k)
             row[q + t] = both if take else v
             cst[q + t] = both_c if take else k
         q += K - a
@@ -257,7 +278,7 @@ def transition_lex(row, cst, c, R, Rc):
 @kernel(overloads=overloads_for(__name__, "emit"), cache=True, inline="always", nogil=True)
 def emit(row, dos, i, e):
     """row[q] += the centred emission of pair code dos[i, q] (e: the site's uncentred log evidence of
-    the seven codes, window.site_logs), every state."""
+    the predictive codes, window.site_logs), every state."""
     for q in range(len(row)):
         row[q] += e[dos[i, q]] - CENTER
 
@@ -265,7 +286,7 @@ def emit(row, dos, i, e):
 @kernel(overloads=overloads_for(__name__, "centred"), cache=True, inline="always", nogil=True)
 def centred(e, ec):
     """ec[code] = e[code] - CENTER, the subtraction emit() makes per state, once per site."""
-    for x in range(7):
+    for x in range(min(len(e), len(ec))):
         ec[x] = e[x] - CENTER
 
 
@@ -324,7 +345,7 @@ def forward_sites_reference(row, dos, lo, win, s, j0, j1, R, e):
     the window does not hold, and the reference of the direct route."""
     K = len(R)
     Rn = np.empty(K)
-    ec = np.empty(7)
+    ec = np.empty(ASSEMBLY_CODES)
     scanned = False
     for j in range(j0, j1):
         f, k, r = locate(win, s, j)
@@ -359,7 +380,7 @@ def forward_sites(row, dos, lo, win, s, j0, j1, R, e):
     else:
         K = len(R)
         Rn = np.empty(K)
-        ec = np.empty(7)
+        ec = np.empty(ASSEMBLY_CODES)
         costs = win[7]
         scanned = False
         for j in range(j0, j1):
@@ -381,7 +402,7 @@ def backward_sites_reference(row, dos, lo, win, s, j0, j1, R, e):
     and the reference of the direct route."""
     K = len(R)
     Rn = np.empty(K)
-    ec = np.empty(7)
+    ec = np.empty(ASSEMBLY_CODES)
     owed = False
     owed_c = 0.0
     for j in range(j1 - 1, j0 - 1, -1):
@@ -417,7 +438,7 @@ def backward_sites(row, dos, lo, win, s, j0, j1, R, e):
     else:
         K = len(R)
         Rn = np.empty(K)
-        ec = np.empty(7)
+        ec = np.empty(ASSEMBLY_CODES)
         costs = win[7]
         owed = False
         owed_c = 0.0
@@ -438,10 +459,9 @@ def backward_sites(row, dos, lo, win, s, j0, j1, R, e):
             finish_transition(row, owed_c, R)
 
 
-@kernel(overloads=overloads_for(__name__, "lex_founder_maxima"), cache=True, inline="always", nogil=True)
-def lex_founder_maxima(row, cst, R, Rc):
-    """(R[x], Rc[x]) = the lexicographic maximum (score, then lower switch cost) of the states containing
-    founder x: transition_lex()'s first scan, with its comparisons in its order."""
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _lex_founder_maxima_eps(row, cst, R, Rc, eps):
+    """Founder maxima with explicit Lagrangian tie-break tolerance ``eps``."""
     K = len(R)
     for x in range(K):
         R[x] = -np.inf
@@ -453,12 +473,12 @@ def lex_founder_maxima(row, cst, R, Rc):
         for t in range(K - a):
             v = row[q + t]
             k = cst[q + t]
-            take = v > m or (v == m and k < mc)
+            take = _lex_better_eps(v, k, m, mc, eps)
             m = v if take else m
             mc = k if take else mc
             r = R[a + t]
             rc = Rc[a + t]
-            take = v > r or (v == r and k < rc)
+            take = _lex_better_eps(v, k, r, rc, eps)
             R[a + t] = v if take else r
             Rc[a + t] = k if take else rc
         R[a] = m
@@ -466,15 +486,22 @@ def lex_founder_maxima(row, cst, R, Rc):
         q += K - a
 
 
+@kernel(overloads=overloads_for(__name__, "lex_founder_maxima"), cache=True, inline="always", nogil=True)
+def lex_founder_maxima(row, cst, R, Rc):
+    """(R[x], Rc[x]) = the lexicographic maximum (score, then lower switch cost) of the states containing
+    founder x: transition_lex()'s first scan, with its comparisons in its order."""
+    _lex_founder_maxima_eps(row, cst, R, Rc, _LEX_COST_EPS)
+
+
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
-def _lex_fused_step_inc(row, cst, c, inc, R, Rc, Rn, Rcn, ec, dos, i, emit_here):
+def _lex_fused_step_inc(row, cst, c, inc, R, Rc, Rn, Rcn, ec, dos, i, emit_here, eps=_LEX_COST_EPS):
     """Fused lexicographic transition + optional emission + next-site maxima scan with switch increment ``inc``
     (``c`` for float64 switch-cost lex, ``1`` for int64 switch-count lex)."""
     K = len(R)
     G = R[0]
     Gc = Rc[0]
     for x in range(1, K):
-        take = R[x] > G or (R[x] == G and Rc[x] < Gc)
+        take = _lex_better_eps(R[x], Rc[x], G, Gc, eps)
         G = R[x] if take else G
         Gc = Rc[x] if take else Gc
     both = G - 2.0 * c
@@ -491,27 +518,27 @@ def _lex_fused_step_inc(row, cst, c, inc, R, Rc, Rn, Rcn, ec, dos, i, emit_here)
         for t in range(K - a):
             rb = R[a + t]
             rbc = Rc[a + t]
-            useb = rb > ra or (rb == ra and rbc < rac)
+            useb = _lex_better_eps(rb, rbc, ra, rac, eps)
             w = (rb if useb else ra) - c
             wc = (rbc if useb else rac) + inc
             v = row[q + t]
             k = cst[q + t]
-            take = w > v or (w == v and wc < k)
+            take = _lex_better_eps(w, wc, v, k, eps)
             v = w if take else v
             k = wc if take else k
-            take = both > v or (both == v and both_c < k)
+            take = _lex_better_eps(both, both_c, v, k, eps)
             v = both if take else v
             k = both_c if take else k
             if emit_here:
                 v += ec[dos[i, q + t]]
             row[q + t] = v
             cst[q + t] = k
-            take = v > m or (v == m and k < mc)
+            take = _lex_better_eps(v, k, m, mc, eps)
             m = v if take else m
             mc = k if take else mc
             r = Rn[a + t]
             rc = Rcn[a + t]
-            take = v > r or (v == r and k < rc)
+            take = _lex_better_eps(v, k, r, rc, eps)
             Rn[a + t] = v if take else r
             Rcn[a + t] = k if take else rc
         Rn[a] = m
@@ -524,15 +551,13 @@ def lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, i, emit_here):
     """Complete the rest of transition_lex(row, cst, c, R, Rc) given (R, Rc) = lex_founder_maxima(row, cst)
     (c finite), then, when emit_here, emit()'s addition ec[dos[i, q]] (ec = the site's e[code] - CENTER), in one
     pass over the states that also collects the resulting row's founder maxima into (Rn, Rcn) with
-    lex_founder_maxima()'s comparisons in its order. Every state takes transition_lex()'s operations, then emit()'s,
-    so rows, switch costs and maxima are bitwise theirs; only the separate scan of the next transition is gone."""
-    _lex_fused_step_inc(row, cst, c, c, R, Rc, Rn, Rcn, ec, dos, i, emit_here)
+    lex_founder_maxima()'s comparisons in its order."""
+    _lex_fused_step_inc(row, cst, c, c, R, Rc, Rn, Rcn, ec, dos, i, emit_here, _LEX_COST_EPS)
 
 
-@kernel(overloads=overloads_for(__name__, "lex_emit_scan"), cache=True, inline="always", nogil=True)
-def lex_emit_scan(row, cst, Rn, Rcn, ec, dos, i):
-    """emit() with centred evidence ec, collecting the emitted row's founder maxima into (Rn, Rcn)
-    (lex_founder_maxima()'s comparisons in its order)."""
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _lex_emit_scan_eps(row, cst, Rn, Rcn, ec, dos, i, eps):
+    """emit() with centred evidence ec and explicit Lagrangian tie-break tolerance ``eps``."""
     K = len(Rn)
     for x in range(K):
         Rn[x] = -np.inf
@@ -545,17 +570,24 @@ def lex_emit_scan(row, cst, Rn, Rcn, ec, dos, i):
             v = row[q + t] + ec[dos[i, q + t]]
             k = cst[q + t]
             row[q + t] = v
-            take = v > m or (v == m and k < mc)
+            take = _lex_better_eps(v, k, m, mc, eps)
             m = v if take else m
             mc = k if take else mc
             r = Rn[a + t]
             rc = Rcn[a + t]
-            take = v > r or (v == r and k < rc)
+            take = _lex_better_eps(v, k, r, rc, eps)
             Rn[a + t] = v if take else r
             Rcn[a + t] = k if take else rc
         Rn[a] = m
         Rcn[a] = mc
         q += K - a
+
+
+@kernel(overloads=overloads_for(__name__, "lex_emit_scan"), cache=True, inline="always", nogil=True)
+def lex_emit_scan(row, cst, Rn, Rcn, ec, dos, i):
+    """emit() with centred evidence ec, collecting the emitted row's founder maxima into (Rn, Rcn)
+    (lex_founder_maxima()'s comparisons in its order)."""
+    _lex_emit_scan_eps(row, cst, Rn, Rcn, ec, dos, i, _LEX_COST_EPS)
 
 
 @kernel(overloads=(), cache=True, nogil=True)
@@ -565,7 +597,7 @@ def forward_sites_lex_reference(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
     K = len(R)
     Rn = np.empty(K)
     Rcn = np.empty(K)
-    ec = np.empty(7)
+    ec = np.empty(ASSEMBLY_CODES)
     scanned = False
     for j in range(j0, j1):
         f, k, r = locate(win, s, j)
@@ -600,7 +632,7 @@ def forward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
         K = len(R)
         Rn = np.empty(K)
         Rcn = np.empty(K)
-        ec = np.empty(7)
+        ec = np.empty(ASSEMBLY_CODES)
         costs = win[7]
         scanned = False
         for j in range(j0, j1):
@@ -626,7 +658,7 @@ def backward_sites_lex_reference(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
     K = len(R)
     Rn = np.empty(K)
     Rcn = np.empty(K)
-    ec = np.empty(7)
+    ec = np.empty(ASSEMBLY_CODES)
     owed = False
     owed_c = 0.0
     for j in range(j1 - 1, j0 - 1, -1):
@@ -663,7 +695,7 @@ def backward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
         K = len(R)
         Rn = np.empty(K)
         Rcn = np.empty(K)
-        ec = np.empty(7)
+        ec = np.empty(ASSEMBLY_CODES)
         costs = win[7]
         owed = False
         owed_c = 0.0
@@ -704,7 +736,7 @@ def normalise(row):
 def _score_dosages_sample(rows, s, s0, dosages, dos_base, win, lo, hi, founders):
     """Advance one sample's forward score row over ``[lo, hi)`` using a hoisted dosage table."""
     R = np.empty(founders)
-    e = np.empty(7)
+    e = np.empty(ASSEMBLY_CODES)
     forward_sites(rows[s - s0], dosages, dos_base, win, s, lo, hi, R, e)
 
 
@@ -712,7 +744,7 @@ def _score_dosages_sample(rows, s, s0, dosages, dos_base, win, lo, hi, founders)
 def _score_direct_sample(rows, s, s0, haps, win, lo, hi, founders):
     """Advance one sample's forward score row over ``[lo, hi)`` directly from coded alleles."""
     R = np.empty(founders)
-    e = np.empty(7)
+    e = np.empty(ASSEMBLY_CODES)
     forward_sites_direct(rows[s - s0], haps, np.int64(0), win, s, lo, hi, R, e)
 
 
@@ -802,7 +834,7 @@ def forward_sites_direct_reference(row, haps, col0, win, s, j0, j1, R, e):
     and the reference of the direct route."""
     K = len(R)
     Rn = np.empty(K)
-    ec = np.empty(7)
+    ec = np.empty(ASSEMBLY_CODES)
     scanned = False
     for j in range(j0, j1):
         f, k, r = locate(win, s, j)
@@ -825,7 +857,7 @@ def forward_sites_direct(row, haps, col0, win, s, j0, j1, R, e):
     else:
         K = len(R)
         Rn = np.empty(K)
-        ec = np.empty(7)
+        ec = np.empty(ASSEMBLY_CODES)
         costs = win[7]
         scanned = False
         for j in range(j0, j1):
@@ -875,10 +907,10 @@ def _switches_step(row, count, c, R, Rc, Rn, Rcn, ec, dos, i, scanned):
     switch per changed homologue) or the emission alone, then (R, Rc) = the emitted row's founder maxima."""
     if c < np.inf:
         if not scanned:
-            lex_founder_maxima(row, count, R, Rc)
-        _lex_fused_step_inc(row, count, c, np.int64(1), R, Rc, Rn, Rcn, ec, dos, i, True)
+            _lex_founder_maxima_eps(row, count, R, Rc, _LEX_COUNT_EPS)
+        _lex_fused_step_inc(row, count, c, np.int64(1), R, Rc, Rn, Rcn, ec, dos, i, True, _LEX_COUNT_EPS)
     else:
-        lex_emit_scan(row, count, Rn, Rcn, ec, dos, i)
+        _lex_emit_scan_eps(row, count, Rn, Rcn, ec, dos, i, _LEX_COUNT_EPS)
     for x in range(len(R)):
         R[x] = Rn[x]
         Rc[x] = Rcn[x]
@@ -894,8 +926,8 @@ def _score_switches_sample_reference(rows, counts, s, s0, dos, lo, hi, win, foun
     Rc = np.empty(founders, np.int64)
     Rn = np.empty(founders)
     Rcn = np.empty(founders, np.int64)
-    e = np.empty(7)
-    ec = np.empty(7)
+    e = np.empty(ASSEMBLY_CODES)
+    ec = np.empty(ASSEMBLY_CODES)
     scanned = False
     for j in range(lo, hi):
         f, k, r = locate(win, s, j)
@@ -921,7 +953,7 @@ def _score_switches_sample(rows, counts, s, s0, dos, lo, hi, win, founders):
         Rc = np.empty(founders, np.int64)
         Rn = np.empty(founders)
         Rcn = np.empty(founders, np.int64)
-        ec = np.empty(7)
+        ec = np.empty(ASSEMBLY_CODES)
         costs = win[7]
         scanned = False
         for j in range(lo, hi):
@@ -943,6 +975,7 @@ def score_switches_direct(haps, win, s0, s1):
     states = len(first)
     rows = np.zeros((s1 - s0, states))
     counts = np.zeros((s1 - s0, states), np.int64)
+    scales = np.zeros(s1 - s0)
     step = min(capacity(win), max(1, SCORE_DOSAGE_BYTES // max(1, states)))
     fwd_flag = np.bool_(False)
     for lo in range(0, sites, step):
@@ -951,6 +984,12 @@ def score_switches_direct(haps, win, s0, s1):
         dos = pair_dosages(haps, first, second, lo, hi)
         for s in prange(s0, s1):
             _score_switches_sample(rows, counts, np.int64(s), s0, dos, lo, hi, win, founders)
+            row = rows[s - s0]
+            top = row_max(row)
+            if math.isfinite(top) and abs(top) > 1024.0:
+                for q in range(states):
+                    row[q] -= top
+                scales[s - s0] += top
     scores = np.empty(s1 - s0)
     switches = np.empty(s1 - s0, np.int64)
     for s in prange(s0, s1):
@@ -959,10 +998,10 @@ def score_switches_direct(haps, win, s0, s1):
         m = row[0]
         k = count[0]
         for q in range(1, len(row)):
-            if row[q] > m or (row[q] == m and count[q] < k):
+            if _lex_better_eps(row[q], count[q], m, k, _LEX_COUNT_EPS):
                 m = row[q]
                 k = count[q]
-        scores[s - s0] = m
+        scores[s - s0] = m + scales[s - s0]
         switches[s - s0] = k
     return scores, switches
 

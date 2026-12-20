@@ -118,7 +118,7 @@ def test_p4_01_lazy_merges_preserve_scientific_outputs_and_bound_materialization
 
 def test_p4_04_block_reuse_guards_and_proposal_dedup_consistency(monkeypatch):
     """P4-04: (a) complete_proposals strips empty/all-uncalled proposals and deduplicates matching _proposal_set_digest;
-    (b) select_block withholds next_block_key when len(bank) > l2_bank_cap or TRAJECTORY_SELECTION_CAP fires."""
+    (b) select_block withholds next_block_key when len(bank) > l2_bank_cap."""
     rng = np.random.default_rng(45104)
     d = B.simulate_block(rng, n=18, length=10, k=3, depth=3.0)
     gl, obs, iv = d["gl"], d["observed"], B.intervals(rng, 10)
@@ -138,34 +138,10 @@ def test_p4_04_block_reuse_guards_and_proposal_dedup_consistency(monkeypatch):
     # All-uncalled / empty proposals digest to () (same as empty tuple).
     assert _proposal_set_digest((p_empty, p_all_unc)) == ()
 
-    # 2. select_block withholds next_block_key when trajectory_cap_backstop triggers (TRAJECTORY_SELECTION_CAP = 0).
+    # 2. Do not reuse a block when the candidate bank no longer fits.
     sel_cfg = SelectionParameters()
     disc_cfg = DiscoveryParameters()
     settings = (sel_cfg, disc_cfg, 1.0, 0.01)
-    task0 = BlockTask(
-        index=0,
-        block=0,
-        site_start=0,
-        positions=np.arange(10, dtype=np.int64) * 100,
-        kept=np.ones(10, dtype=np.bool_),
-        columns=np.arange(10, dtype=np.int64),
-        intervals=iv,
-        latent=d["founders"],
-        proposals=(),
-        founders=None,
-        incumbent=None,
-        incumbent_release=None,
-        memo=None,
-        keep_memo=False,
-        label="p4_04_traj",
-    )
-    monkeypatch.setattr(fit, "TRAJECTORY_SELECTION_CAP", 0)
-    res_traj = select_block(task0, gl, obs, settings, reverse=False)
-    monkeypatch.undo()
-    if dict(res_traj.outcome.work).get("trajectory_cap_backstop", 0) > 0:
-        assert rounds._BLOCK_KEY_SEP not in res_traj.outcome.input_key
-
-    # 3. select_block withholds next_block_key when len(bank) > l2_bank_cap (l2 k_ref shrinks below bank cap).
     monkeypatch.setattr(rounds, "BANK_MAX_ROWS_FLOOR", 1)
     monkeypatch.setattr(rounds, "BANK_MAX_ROWS_FACTOR", 1)
     monkeypatch.setattr(bank, "BANK_MAX_ROWS_FLOOR", 64)

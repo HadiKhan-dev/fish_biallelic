@@ -549,17 +549,36 @@ ALT and a REF donor base. The observation misread probability acts on every mole
 same raw cohort redraw likelihood enters the numerator and the denominator. A mirror pair swaps the own homologue
 classes and leaves the foreign class in place. Unobserved sites have unit factors.
 
+At a site with a [conversion or misfit mixture](refit.md#fr09), each
+component of the mixture has its own replacement ratio. For a homozygote
+with ALT probability $p_j$ and an opposite donor with ALT probability $q_j$
+under the same conversion channel, replacing one of $n$ reads, $a$ of them
+ALT, has ratio
+$$
+R_j = (a/n) q_j/p_j + (1-a/n)(1-q_j)/(1-p_j).
+$$
+Average these ratios with the component probabilities conditional on the
+observed counts and the recipient genotype. The cohort redraw has ratio one.
+This is equivalent to taking a ratio of two mixtures. Multiplying an already
+converted genotype likelihood by a replacement factor based on ordinary
+sequencing error can give an incorrect homozygote more support than the
+allele actually read. If the only read is replaced and read loss is zero,
+both recipient homozygotes give the same likelihood for a fixed donor.
+The two sparse ratios are interpolated for donor misreading and conditional
+read loss before the missed-allele calculation.
+
 Heterozygous configurations use a one-read shift of the minor-class split, averaging the donor allele
 and the own-read split under separate conditional distributions. A missed allele takes the surviving
 homozygote branch. This factorization approximates their joint posterior.
 
-The libraries that QC A corrected ([Contamination](#contamination)) carry no foreign depth: $m=0$ for them in the
+Libraries with full QC A correction ([Contamination](#contamination)) carry no foreign depth: $m=0$ for them in the
 repaint and in every later consumer of the corrected likelihoods (pedigree preparation and family phase). Their corrected likelihood is already a fitted foreign-read model, with its own
 $\alpha$ (0.010 to 0.24 on TroMau) and a population or donor law, so the class would explain the contaminant's reads
 a second time. With no entry and no arrival their foreign class is unreachable, and its factor is zero at the row's
 observed sites. A GL-anchored or unit factor there let the unreachable class dominate the max-normalised backward
 messages on long reads and underflowed the own classes. The correction is site by site, so it does not model a long
-contaminant read that spans many sites.
+contaminant read that spans many sites. Partial correction reduces the
+foreign depth in proportion to the remaining uncorrected weight.
 
 <a id="conditional-read-history"></a>
 ### Conditional read history

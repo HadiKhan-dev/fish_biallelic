@@ -276,35 +276,98 @@ def _score_target(
     miss,
     off,
     worst_cov,
+    child_w,
 ):
     n = len(scale)
-    descendant = np.zeros(n, np.bool_)
-    descendant[c] = True
-    queue = np.empty(n, np.int32)
-    queue[0] = c
-    qstart = 0
-    qstop = 1
-    while qstart < qstop:
-        u = queue[qstart]
-        qstart += 1
-        for pos in range(child_off[u], child_off[u + 1]):
-            ch = child_idx[pos]
-            if not descendant[ch]:
-                descendant[ch] = True
-                queue[qstop] = ch
-                qstop += 1
+    use_soft = len(child_w) > 0
+    desc_prob = np.zeros(n, np.float64)
+    desc_prob[c] = 1.0
+    if use_soft:
+        # Exact max-product descendant propagation (D09-03) via sparse-CSR indexed binary
+        # max-heap Dijkstra on w in (0, 1]: O((N + M) log N) per target instead of dense O(N^3).
+        heap_v = np.empty(n, np.int32)
+        heap_pos = np.full(n, -1, np.int32)
+        heap_v[0] = np.int32(c)
+        heap_pos[c] = 0
+        h_sz = 1
+        while h_sz > 0:
+            u = heap_v[0]
+            heap_pos[u] = -1
+            h_sz -= 1
+            if h_sz > 0:
+                last_v = heap_v[h_sz]
+                last_p = desc_prob[last_v]
+                pos_h = 0
+                while True:
+                    left = (pos_h << 1) + 1
+                    if left >= h_sz:
+                        break
+                    right = left + 1
+                    best_c = left
+                    if right < h_sz and desc_prob[heap_v[right]] > desc_prob[heap_v[left]]:
+                        best_c = right
+                    cv = heap_v[best_c]
+                    if desc_prob[cv] > last_p:
+                        heap_v[pos_h] = cv
+                        heap_pos[cv] = pos_h
+                        pos_h = best_c
+                    else:
+                        break
+                heap_v[pos_h] = last_v
+                heap_pos[last_v] = pos_h
+            du = desc_prob[u]
+            for epos in range(child_off[u], child_off[u + 1]):
+                ch = child_idx[epos]
+                cand_d = du * child_w[epos]
+                if cand_d > desc_prob[ch]:
+                    desc_prob[ch] = cand_d
+                    idx = heap_pos[ch]
+                    if idx < 0:
+                        idx = h_sz
+                        h_sz += 1
+                    while idx > 0:
+                        par = (idx - 1) >> 1
+                        pv = heap_v[par]
+                        if cand_d > desc_prob[pv]:
+                            heap_v[idx] = pv
+                            heap_pos[pv] = idx
+                            idx = par
+                        else:
+                            break
+                    heap_v[idx] = ch
+                    heap_pos[ch] = idx
+    else:
+        queue = np.empty(n, np.int32)
+        queue[0] = c
+        qstart = 0
+        qstop = 1
+        while qstart < qstop:
+            u = queue[qstart]
+            qstart += 1
+            for pos in range(child_off[u], child_off[u + 1]):
+                ch = child_idx[pos]
+                if desc_prob[ch] < 1.0:
+                    desc_prob[ch] = 1.0
+                    queue[qstop] = ch
+                    qstop += 1
     rank = np.full(n, 2.0)
-    available = True
+    min_cov_gate = 1.0
     eligible = 0
+    eligible_mass = 0.0
+    denom_b = max(1, b)
     for j in range(n):
-        if j == c or j == a or descendant[j]:
+        if j == c or j == a or desc_prob[j] >= 1.0 - 1.0e-12:
             continue
-        if cov[j] == 0:
-            available = False
-            break
-        rank[j] = (miss[j] + 0.5) / (cov[j] + 1.0)
+        dp = desc_prob[j]
+        g_j = -math.expm1(-50.0 * (cov[j] / denom_b))
+        eff_g = (1.0 - dp) * g_j + dp * 1.0
+        if eff_g < min_cov_gate:
+            min_cov_gate = eff_g
+        raw_r = (miss[j] + 0.5) / (cov[j] + 1.0)
+        rank[j] = (1.0 - dp) * raw_r + dp * 2.0
         eligible += 1
-    if not available or eligible < 3:
+        eligible_mass += 1.0 - dp
+    if min_cov_gate <= 0.0 or eligible < 3:
         return
     # A disjunction contains at least two alternatives, including every
     # tie at the boundary. Preserve competitors just as compatible as
@@ -324,38 +387,82 @@ def _score_target(
         elif rv < third:
             third = rv
     width = 0
-    dispersed = 0.0
-    count = b
-    conflict = 0.0
-    local = 0.0
-    gap = 0.0
-    corroborated = True
+    eff_width = 0.0
+    # Smooth Boltzmann/Laplace-weighted top-candidate summaries & continuous corroboration (D09-16)
+    # plus C1 coverage-ratio localized-error rescue & soft subset concentration (D09-17).
+    w1_sum = 0.0
+    count_num = 0.0
+    conflict_num = 0.0
+    local_num = 0.0
+    gap_num = 0.0
+    ws_sum = 0.0
+    disp_num = 0.0
+    corrob_w = 1.0
     for j in range(n):
-        if j == c or j == a or descendant[j]:
+        if j == c or j == a or desc_prob[j] >= 1.0 - 1.0e-12:
             continue
         rem_cov = cov[j] - worst_cov[j]
         can_drop = n_comp > 1 and rem_cov > 0
-        loco = (miss[j] - off[j] + 0.5) / (rem_cov + 1.0) if can_drop else rank[j]
-        # Coverage-matched localized-error rescue: compare discounted mismatches on the full
-        # denominator only when at least half of coverage survives the dropped component, so a
-        # true parent with 1 erroneous chromosome still ties a 0-mismatch leader without letting
-        # a mostly discordant / 1-bin-left decoy slip in.
-        loco_matched = (miss[j] - off[j] + 0.5) / (cov[j] + 1.0)
-        if rank[j] <= second or (can_drop and rem_cov * 2 >= cov[j] and loco_matched <= first):
+        dp = desc_prob[j]
+        available = 1.0 - dp
+        loco = available * ((miss[j] - off[j] + 0.5) / (rem_cov + 1.0)) + 2.0 * dp if can_drop else rank[j]
+        # C1-smooth coverage-matched localized-error rescue (D09-17):
+        # full loco_matched credit for rem_cov / cov >= 0.5, smoothly interpolating back to rank[j] below 0.5.
+        # Dropping a discordant component cannot restore an excluded descendant.
+        loco_matched = available * ((miss[j] - off[j] + 0.5) / (cov[j] + 1.0)) + 2.0 * dp
+        if can_drop:
+            rem_ratio = rem_cov / max(1, cov[j])
+            deficit = max(0.0, 0.5 - rem_ratio) * 2.0
+            eff_loco = loco_matched + (rank[j] - loco_matched) * (deficit * deficit)
+        else:
+            eff_loco = rank[j]
+        in_set = rank[j] <= second or (can_drop and eff_loco <= first)
+        if in_set:
             members[c, j] = True
             width += 1
-        if rank[j] == second:
-            dispersed = max(dispersed, loco)
-        if rank[j] <= second and children[j] == 0:
-            corroborated = False
-        if rank[j] == first:
-            count = min(count, cov[j])
-            conflict = max(conflict, miss[j] / (1.0 + cov[j]))
-            local = max(local, d[c, j, D_INCOMPATIBLE] / d[c, j, D_KNOWN] if d[c, j, D_KNOWN] > 0 else 1.0)
-            gap = max(gap, abs(depth[a] - depth[j]))
+            eff_width += available
+        else:
+            m_gap = rank[j] - second
+            if can_drop:
+                l_gap = eff_loco - first
+                if l_gap < m_gap:
+                    m_gap = l_gap
+            if m_gap < 0.1:
+                eff_width += available * math.exp(-200.0 * max(0.0, m_gap))
+        # Continuous corroboration weight over leading candidates (D09-16).
+        c_j = -math.expm1(-2.0 * max(0.0, children[j]))
+        d2_j = max(0.0, rank[j] - second)
+        if d2_j < 0.1:
+            w2_j = math.exp(-500.0 * d2_j)
+            cand_corrob = 1.0 - w2_j * (1.0 - c_j)
+            if cand_corrob < corrob_w:
+                corrob_w = cand_corrob
+        # Boltzmann-weighted summaries around rank == first (D09-16).
+        d1_j = rank[j] - first
+        if d1_j < 0.1:
+            w1_j = math.exp(-500.0 * max(0.0, d1_j))
+            w1_sum += w1_j
+            count_num += w1_j * cov[j]
+            conflict_num += w1_j * (miss[j] / (1.0 + cov[j]))
+            loc_j = d[c, j, D_INCOMPATIBLE] / d[c, j, D_KNOWN] if d[c, j, D_KNOWN] > 0 else 1.0
+            local_num += w1_j * loc_j
+            gap_num += w1_j * abs(depth[a] - depth[j])
+        # Laplace-weighted dispersed error around rank == second (D09-16).
+        ds_j = abs(rank[j] - second)
+        if ds_j < 0.1:
+            ws_j = math.exp(-500.0 * ds_j)
+            ws_sum += ws_j
+            disp_num += ws_j * loco
     if width >= eligible:
         members[c, :] = False
         return
+    excl_frac = max(0.0, (eligible_mass - eff_width) / max(1.0, eligible_mass - 2.0))
+    conc_factor = -math.expm1(-6.0 * excl_frac)
+    count = count_num / w1_sum if w1_sum > 0.0 else float(b)
+    conflict = conflict_num / w1_sum if w1_sum > 0.0 else 0.0
+    local = local_num / w1_sum if w1_sum > 0.0 else 0.0
+    gap = gap_num / w1_sum if w1_sum > 0.0 else 0.0
+    dispersed = disp_num / ws_sum if ws_sum > 0.0 else 0.0
     # Single joint rank. A missing parent, wrong anchor and a true
     # complement outside the proposed set are all failures in the fit.
     mass = -math.expm1(-((pairs / 0.2) ** 2))
@@ -364,18 +471,21 @@ def _score_target(
     comparison = math.sqrt((-math.expm1(-10.0 * third)) * math.exp(-6.0 * second))
     # One missing parent and two related substitutes can fit almost
     # perfectly when the rest of the panel supplies little confirmation.
-    context = math.exp(-6.0 * dispersed) / (1.0 + (0.16 / pairs) ** 4)
+    p4 = pairs * pairs
+    p4 = p4 * p4
+    p0_4 = 0.16 * 0.16
+    p0_4 = p0_4 * p0_4
+    context = math.exp(-6.0 * dispersed) * (p4 / (p4 + p0_4))
     # Relatives may jointly stand in for a missing parent. Discount
     # mismatched generations most where identical genotypes recur.
     # If all leading candidates already have named offspring elsewhere
     # and the runner's conflict is localized, that is evidence of a
     # genuine ambiguity. It can soften but never reverse the penalty.
     burden = (gap / 0.5) ** 4 * related / (1.0 + related) + (singles / 0.02) ** 2 + background
-    if corroborated:
-        contrast = max(0.0, second - dispersed) / (dispersed + 0.001)
-        burden /= 1.0 + (contrast * math.exp(-120.0 * dispersed)) ** 2
+    contrast = max(0.0, second - dispersed) / (dispersed + 0.001)
+    burden /= 1.0 + corrob_w * (contrast * math.exp(-120.0 * dispersed)) ** 2
     rank0 = mass * evidence_v * strength * comparison * context / (1.0 + (singles / 0.07) ** 2)
-    scale[c] = rank0 * math.exp(-burden)
+    scale[c] = rank0 * math.exp(-burden) * min_cov_gate * conc_factor
 
 
 @kernel(overloads=OVERLOADS["second_set._propose_batch_par"], cache=True, nogil=True, parallel=True)
@@ -397,6 +507,7 @@ def _propose_batch_par(
     related,
     members,
     scale,
+    child_w,
 ):
     n = len(raw)
     n_comp = len(ends)
@@ -442,11 +553,12 @@ def _propose_batch_par(
             miss,
             off,
             worst_cov,
+            child_w,
         )
 
 
 @kernel(overloads=OVERLOADS["second_set._propose_core"], cache=True, nogil=True)
-def _propose_core(d, b, raw, ends, kind, edges, exposures):
+def _propose_core(d, b, raw, ends, kind, edges, exposures, soft=None):
     n = len(kind)
     members = np.zeros((n, n), np.bool_)
     scale = np.zeros(n)
@@ -459,32 +571,67 @@ def _propose_core(d, b, raw, ends, kind, edges, exposures):
     if m_targets == 0:
         return members, scale
     private, unexplained, sharing, depth = exposures
-    pairs = np.sum(kind == 0) / n
+    if soft is not None:
+        p_mat, pair_probs = soft
+        pairs = np.sum(pair_probs) / n
+    else:
+        p_mat = np.empty((0, 0), np.float64)
+        pairs = np.sum(kind == 0) / n
     singles = np.sum(kind == 2) / n
     if pairs <= 0.0:
         return members, scale
-    children = np.zeros(n, np.int64)
-    for i in range(n):
-        p0 = edges[i, 0]
-        p1 = edges[i, 1]
-        if p0 >= 0:
-            children[p0] += 1
-        if p1 >= 0:
-            children[p1] += 1
+    children = np.zeros(n, np.float64)
     child_off = np.zeros(n + 1, np.int32)
-    for i in range(n):
-        child_off[i + 1] = child_off[i] + np.int32(children[i])
-    child_idx = np.empty(child_off[n], np.int32)
-    cursor = child_off[:-1].copy()
-    for i in range(n):
-        p0 = edges[i, 0]
-        p1 = edges[i, 1]
-        if p0 >= 0:
-            child_idx[cursor[p0]] = i
-            cursor[p0] += 1
-        if p1 >= 0:
-            child_idx[cursor[p1]] = i
-            cursor[p1] += 1
+    if p_mat.shape[0] > 0:
+        deg = np.zeros(n, np.int32)
+        for ch in range(n):
+            for u in range(n):
+                if ch == u:
+                    continue
+                pe = p_mat[ch, u]
+                if pe > 0.0:
+                    children[u] += pe
+                    deg[u] += 1
+        for u in range(n):
+            child_off[u + 1] = child_off[u] + deg[u]
+        m_edges = child_off[n]
+        child_idx = np.empty(m_edges, np.int32)
+        child_w = np.empty(m_edges, np.float64)
+        cursor = child_off[:-1].copy()
+        for ch in range(n):
+            for u in range(n):
+                if ch == u:
+                    continue
+                pe = p_mat[ch, u]
+                if pe > 0.0:
+                    pos_e = cursor[u]
+                    child_idx[pos_e] = np.int32(ch)
+                    child_w[pos_e] = 1.0 if pe > 1.0 else pe
+                    cursor[u] = pos_e + 1
+    else:
+        children_i = np.zeros(n, np.int64)
+        for i in range(n):
+            p0 = edges[i, 0]
+            p1 = edges[i, 1]
+            if p0 >= 0:
+                children_i[p0] += 1
+            if p1 >= 0:
+                children_i[p1] += 1
+        for i in range(n):
+            children[i] = float(children_i[i])
+            child_off[i + 1] = child_off[i] + np.int32(children_i[i])
+        child_idx = np.empty(child_off[n], np.int32)
+        child_w = np.empty(0, np.float64)
+        cursor = child_off[:-1].copy()
+        for i in range(n):
+            p0 = edges[i, 0]
+            p1 = edges[i, 1]
+            if p0 >= 0:
+                child_idx[cursor[p0]] = np.int32(i)
+                cursor[p0] += 1
+            if p1 >= 0:
+                child_idx[cursor[p1]] = np.int32(i)
+                cursor[p1] += 1
     targets = np.empty(m_targets, np.int64)
     pos = 0
     for c in range(n):
@@ -515,6 +662,7 @@ def _propose_core(d, b, raw, ends, kind, edges, exposures):
             related,
             members,
             scale,
+            child_w,
         )
     else:
         # Same raw panel for each anchor. Keep donor parallelism and share its read-only runs.
@@ -544,12 +692,13 @@ def _propose_core(d, b, raw, ends, kind, edges, exposures):
                 miss,
                 off,
                 worst_cov,
+                child_w,
             )
     return members, scale
 
 
 @kernel(overloads=OVERLOADS["second_set.propose"], cache=True, nogil=True)
-def propose(x, p, d, b, raw, ends, kind, edges, exposures=None):
+def propose(x, p, d, b, raw, ends, kind, edges, exposures=None, soft=None):
     n = len(kind)
     if n < 5 or not np.any(kind == 3):
         return np.zeros((n, n), np.bool_), np.zeros(n)
@@ -560,12 +709,17 @@ def propose(x, p, d, b, raw, ends, kind, edges, exposures=None):
         exp = exposure_from_tables(x, p, d, b, lp, er, sig)
     else:
         exp = exposures
-    return _propose_core(d, b, raw, ends, kind, edges, exp)
+    if soft is None:
+        return _propose_core(d, b, raw, ends, kind, edges, exp)
+    return _propose_core(d, b, raw, ends, kind, edges, exp, soft)
 
 
 @kernel(overloads=OVERLOADS["second_set.release"], cache=True, nogil=True)
-def release(x, p, d, b, raw, ends, kind, edges, curve, exposures=None):
-    members, score = propose(x, p, d, b, raw, ends, kind, edges, exposures)
+def release(x, p, d, b, raw, ends, kind, edges, curve, exposures=None, soft=None):
+    if soft is None:
+        members, score = propose(x, p, d, b, raw, ends, kind, edges, exposures)
+    else:
+        members, score = propose(x, p, d, b, raw, ends, kind, edges, exposures, soft)
     risk = estimate(score, curve)
     for i in range(len(kind)):
         if risk[i] > RELEASE_ERROR:

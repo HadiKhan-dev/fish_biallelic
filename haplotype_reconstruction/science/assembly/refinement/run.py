@@ -579,7 +579,7 @@ def refine_component(
         np.arange(int(view.offsets[-1]), dtype=np.int64),
         reset_rate=settings.config.reset_rate,
         map_probability_floor=settings.config.map_probability_floor,
-        leaves=view.leaves,
+        leaves=view.gate_leaves,
     )
     # Deterministic bootstrap streams per component and decision: the span's content key and sizes, never its
     # coordinates, so a chromosome read from its other end draws the same resamples.

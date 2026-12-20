@@ -23,6 +23,8 @@ No truth, pedigree or founder panel enters fitting.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 from numba import prange
 
@@ -279,6 +281,8 @@ def calibrate(
     )
     scores = {name: (float(blocks[:, column].sum()), None) for column, name in enumerate(candidates)}
     selected, comparisons = select(blocks, list(candidates), config, exposure)
+    if selected is not None and len(candidates) > 1:
+        candidates = _bma_blend_selected(candidates, scores, selected)
     near = sum(abs(step["z"]) < _SELECTION_TIE_Z for step in comparisons if np.isfinite(step["z"]))
     tie_events = {
         "ev.read_model.select.band": dict(decisions=len(comparisons), inside_tie=int(near), wide=0, boundary=0)
@@ -300,6 +304,60 @@ def calibrate(
             applied=False, selected=None, fallback_reason="no finite predictive fit", **common
         )
     return candidates[selected], ReadModelDecision(applied=True, selected=selected, fallback_reason=None, **common)
+
+
+def _bma_blend_selected(
+    candidates: dict[str, ReadModelFit],
+    scores: dict[str, tuple[float, float | None]],
+    selected: str,
+) -> dict[str, ReadModelFit]:
+    """Pseudo-BMA smooth model averaging of finite nested candidates on held-out predictive log-likelihood (D03-06).
+
+    Computes exact Boltzmann weights ``w_m = exp(S_m - max S) / sum_k exp(S_k - max S)`` across finite candidates:
+    when one model wins decisively (> 25 nats), ``w_selected == 1`` to < 1e-11 (unchanged); near ``gain == 0``
+    the deployed ``(error_logit, balance_logit, heterozygote_inverse_concentration, mixing)`` transitions smoothly
+    (C^infinity) without a discontinuity across the binomial / sample_binomial / sample_joint boundaries.
+    """
+    finite_names = [name for name in candidates if np.isfinite(scores[name][0])]
+    if len(finite_names) <= 1 or selected not in finite_names:
+        return candidates
+    vals = np.array([float(scores[name][0]) for name in finite_names], dtype=np.float64)
+    shifted = vals - float(vals.max())
+    weights = np.exp(np.clip(shifted, -700.0, 0.0))
+    weights /= float(weights.sum())
+    sel_idx = finite_names.index(selected)
+    if 1.0 - float(weights[sel_idx]) <= 1e-12:
+        return candidates
+    base = candidates[selected]
+    e_logit = np.zeros_like(base.error_logit, dtype=np.float64)
+    b_logit = np.zeros_like(base.balance_logit, dtype=np.float64)
+    u_het = np.zeros(base.n_samples, dtype=np.float64)
+    u_skew = np.zeros(base.n_samples, dtype=np.float64)
+    inv_conc = 0.0
+    for w, name in zip(weights, finite_names, strict=True):
+        wf = float(w)
+        if wf <= 0.0:
+            continue
+        model = candidates[name]
+        e_logit += wf * np.asarray(model.error_logit, dtype=np.float64)
+        b_logit += wf * np.asarray(model.balance_logit, dtype=np.float64)
+        inv_conc += wf * float(model.heterozygote_inverse_concentration)
+        uh, us = fits._mixing_to_sym(model.mixing[:, 0], model.mixing[:, 1])
+        u_het += wf * np.asarray(uh, dtype=np.float64)
+        u_skew += wf * np.asarray(us, dtype=np.float64)
+    m0, m1 = fits._sym_to_mixing(u_het, u_skew)
+    mixing = np.column_stack((m0, m1))
+    log_conc = None if inv_conc <= 1e-16 else float(-np.log(inv_conc))
+    blended = replace(
+        base,
+        error_logit=e_logit,
+        balance_logit=b_logit,
+        log_concentration=log_conc,
+        mixing=mixing,
+    )
+    out = dict(candidates)
+    out[selected] = blended
+    return out
 
 
 def _step(gains, config: ReadModelParameters):

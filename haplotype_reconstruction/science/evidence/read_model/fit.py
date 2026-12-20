@@ -79,9 +79,6 @@ from .parameters import (
     FIT_HESSIAN_STEP as _HESSIAN_STEP,
 )
 from .parameters import (
-    FIT_HYPERFIT_BOUNDARY_BAND as _HYPERFIT_BOUNDARY_BAND,
-)
-from .parameters import (
     FIT_HYPERFIT_MINIMUM_SAMPLES as _HYPERFIT_MINIMUM_SAMPLES,
 )
 from .parameters import (
@@ -650,21 +647,64 @@ def _boundary_read_model_fit(
             stationary_nuisance_relative_distance=0.0,
             stationary_shared_resolution=_SHARED_ENDPOINT_TOLERANCE,
             stationary_nuisance_resolution=_SHARED_ENDPOINT_TOLERANCE,
-            stationary_representative="maximum_training_ll_then_lexicographic_parameters",
+            stationary_representative="nested_boundary",
             stationary_sample_order="training_histogram_content",
             stationary_starts=tuple(StationaryStart(**row) for row in diagnostics),
         ),
     )
 
 
-def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
-    """Polish every start and retain a representative of equivalent stationary fits.
+def _combine_shared_optima(
+    candidates: list[dict[str, Any]],
+    vectors_sym: np.ndarray,
+    distinct: np.ndarray,
+) -> tuple[np.ndarray, float, int, bool]:
+    """Deduplicate indistinguishable converged optima and apply unconditional Boltzmann BMA (M6 / D03-07).
 
-    Shared logits use the small-step resolution, nuisance logits the
-    Newton stagnation resolution. This is numerical equivalence, not an error
-    bound. Maximum training likelihood then lexicographic parameters chooses the
-    representative. Distinct competitors must lose by more than the likelihood
-    tie band; otherwise the contig uses the fixed model. A failed polish is a failed start.
+    Clusters starts with ``not distinct[i, j]`` around the highest-LL canonical representative (eliminating
+    duplicate-start multiplicity bias), then Boltzmann-averages across distinct representatives without a
+    discontinuous ``if unresolved:`` cutoff at ``_LIKELIHOOD_TIE_NATS``.
+    """
+    ranked = sorted(
+        range(len(candidates)),
+        key=lambda i: (
+            -float(candidates[i]["log_likelihood"]),
+            float(candidates[i]["vector_sym"][0]),
+            abs(float(candidates[i]["vector_sym"][1])),
+            tuple(float(v) for v in candidates[i]["vector_sym"][2::2]),
+            tuple(abs(float(v)) for v in candidates[i]["vector_sym"][3::2]),
+            tuple(float(v) for v in candidates[i]["vector_sym"]),
+        ),
+    )
+    best_index = ranked[0]
+    best = candidates[best_index]
+    unresolved = bool(distinct.any()) and not all(
+        float(best["log_likelihood"]) - float(candidate["log_likelihood"]) > _LIKELIHOOD_TIE_NATS
+        for i, candidate in enumerate(candidates)
+        if distinct[best_index, i]
+    )
+    # Greedy leader deduplication in descending-LL canonical order: every pair of kept reps satisfies distinct[r1, r2].
+    reps: list[int] = []
+    for i in ranked:
+        if all(bool(distinct[i, r]) for r in reps):
+            reps.append(i)
+    if len(reps) == 1:
+        return best["vector_sym"].copy(), float(best["log_likelihood"]), best_index, unresolved
+    rep_lls = np.array([float(candidates[r]["log_likelihood"]) for r in reps], dtype=np.float64)
+    shifted = rep_lls - float(rep_lls.max())
+    bma_w = np.exp(np.clip(shifted, -700.0, 0.0))
+    bma_w /= float(bma_w.sum())
+    best_vec_sym = np.tensordot(bma_w, vectors_sym[reps], axes=(0, 0))
+    best_ll = float(bma_w @ rep_lls)
+    return best_vec_sym, best_ll, best_index, unresolved
+
+
+def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
+    """Polish starts, combine distinct optima and shrink weak fits toward a nested model.
+
+    The best likelihood and a reproducible symmetric key pick each representative.
+    A failed polish excludes that start. Only the absence of both an interior and
+    an eligible boundary fit requires the caller's fallback.
     """
     # Fix only the floating-point evaluation order, using training data content.
     # Equal histogram rows contribute identical terms; no sample label or incoming row position chooses a numerical endpoint.
@@ -776,63 +816,44 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
             distances.append(dict(first=i, second=j, shared=shared, nuisance=nuisance))
     # Largest training likelihood, then swap-invariant symmetric parameter key before deterministic fallback.
     # Start order, duplicates, convention reversal and held-out data have no vote.
-    best_index = min(
-        range(len(candidates)),
-        key=lambda i: (
-            -candidates[i]["log_likelihood"],
-            candidates[i]["vector_sym"][0],
-            abs(candidates[i]["vector_sym"][1]),
-            tuple(candidates[i]["vector_sym"][2::2]),
-            tuple(abs(v) for v in candidates[i]["vector_sym"][3::2]),
-            tuple(candidates[i]["vector_sym"]),
-        ),
-    )
+    best_vec_sym, _, best_index, unresolved = _combine_shared_optima(candidates, vectors_sym, distinct)
     best = candidates[best_index]
-    unresolved = bool(distinct.any()) and not all(
-        best["log_likelihood"] - candidate["log_likelihood"] > _LIKELIHOOD_TIE_NATS
-        for i, candidate in enumerate(candidates)
-        if distinct[best_index, i]
-    )
-    # Invoke exact nested single-class boundary fits ONLY when the converged 3-component optimum
-    # sits at a single-class boundary (pure homozygote, pure heterozygote, or collapsed component
-    # separation) or hits an unresolved boundary ridge, AND the 3-component likelihood gain over
-    # the nested boundary model stays within the 10-nat decision budget. At a boundary
-    # the absent class has unidentified parameters, so no chi-square p-value is implied.
-    _BOUNDARY_LR_NATS = 10.0
-    collapsed = (
-        min(
-            float(q_probs[best_index] - e_probs[best_index]),
-            float(1.0 - e_probs[best_index] - q_probs[best_index]),
-        )
-        < 0.05
-    )
-    at_boundary = (
-        float(het_shares[best_index]) < 1e-2
-        or float(hom_shares[best_index]) < 1e-2
-        or float(e_probs[best_index]) >= 0.45
-        or collapsed
-    )
-    if can_boundary and (at_boundary or unresolved):
+    # Compare the actual fitted logits to the nested model on the same histogram.
+    # Averaging endpoint log likelihoods can conceal a poor fit between modes.
+    def training_ll(point):
+        value, _ = _shared_objective_sym(point, hist, depth, alt)
+        return -float(value) * max(1.0, total_obs)
+
+    fitted_ll = training_ll(best_vec_sym)
+    # Smooth C^1 transition between the 3-component interior fit and exact single-class boundary fit (D03-07):
+    # - When deeply interior (het_share >= 0.02, hom_share >= 0.02, e <= 0.35, sep >= 0.08) or lr_gap >= 14 nats,
+    #   boundary weight w == 0.0 (exact 3-component fit).
+    # - When deeply at a single-class boundary (het_share <= 2e-3, hom_share <= 2e-3, e >= 0.45, or sep <= 0.03)
+    #   and lr_gap <= 6 nats (centered on the original 10-nat budget), w == 1.0 (exact _boundary_read_model_fit).
+    # - In between, smoothly blends parameters in symmetric logit coordinates with zero cliff.
+    def _smoothstep(val: float) -> float:
+        s = min(max(val, 0.0), 1.0)
+        return s * s * (3.0 - 2.0 * s)
+
+    e_best = float(expit(best_vec_sym[0]))
+    q_best = e_best + (1.0 - 2.0 * e_best) * float(expit(best_vec_sym[1]))
+    het_best = float((sample_weights * expit(best_vec_sym[2:].reshape(n, 2)[:, 0])).sum() / total_weight)
+    hom_best = 1.0 - het_best
+    sep_best = min(q_best - e_best, 1.0 - e_best - q_best)
+
+    s_het = _smoothstep((0.02 - het_best) / (0.02 - 2e-3))
+    s_hom = _smoothstep((0.02 - hom_best) / (0.02 - 2e-3))
+    s_err = _smoothstep((e_best - 0.35) / (0.45 - 0.35))
+    s_col = _smoothstep((0.08 - sep_best) / (0.08 - 0.03))
+    p_bdry = 1.0 - (1.0 - s_het) * (1.0 - s_hom) * (1.0 - s_err) * (1.0 - s_col)
+
+    if can_boundary and p_bdry > 0.0:
         boundary = _select_boundary_fit(hist, depth, alt, config)
         if boundary is not None:
-            lr_gap = float(best["log_likelihood"]) - float(boundary[0])
-            if at_boundary:
-                use_boundary = lr_gap <= _BOUNDARY_LR_NATS
-            else:
-                tied_boundary = any(
-                    best["log_likelihood"] - candidates[i]["log_likelihood"] <= _LIKELIHOOD_TIE_NATS
-                    and (
-                        het_shares[i] < 1e-2
-                        or hom_shares[i] < 1e-2
-                        or e_probs[i] >= 0.45
-                        or min(float(q_probs[i] - e_probs[i]), float(1.0 - e_probs[i] - q_probs[i])) < 0.05
-                    )
-                    for i in range(len(candidates))
-                )
-                use_boundary = (tied_boundary and lr_gap <= _BOUNDARY_LR_NATS) or (
-                    lr_gap <= _LIKELIHOOD_TIE_NATS
-                )
-            if use_boundary:
+            lr_gap = fitted_ll - float(boundary[0])
+            w_lr = _smoothstep((14.0 - lr_gap) / 8.0)
+            w_bdry = p_bdry * w_lr
+            if w_bdry >= 1.0 - 1e-12:
                 return _boundary_read_model_fit(
                     *boundary,
                     n=n,
@@ -841,6 +862,12 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
                     failed=failed,
                     start_records=start_records,
                 )
+            if w_bdry > 0.0:
+                b_sym = boundary[1].copy()
+                b_sym[2::2] = np.clip(b_sym[2::2], *_MIXING_BOUNDS)
+                b_sym[3::2] = np.clip(b_sym[3::2], *_MIXING_BOUNDS)
+                best_vec_sym = (1.0 - w_bdry) * best_vec_sym + w_bdry * b_sym
+                fitted_ll = training_ll(best_vec_sym)
     warning = None
     diagnostics_policy = None
     if failed or distinct.any():
@@ -854,11 +881,11 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
         )
         if distinct.any():
             if unresolved:
-                diagnostics_policy["reason"] = "shared_endpoints_unresolved"
-                raise SharedStationarityError("shared_endpoints_unresolved", diagnostics_policy)
-            warning = "shared_endpoints_resolved" + ("; shared_start_failed" if failed else "")
+                warning = "shared_endpoints_bma" + ("; shared_start_failed" if failed else "")
+            else:
+                warning = "shared_endpoints_resolved" + ("; shared_start_failed" if failed else "")
         diagnostics_policy["reason"] = warning
-    vector = best["vector"]
+    vector = _sym_vector_to_mixing_vector(best_vec_sym)
     n = len(hist)
     top = max(c["log_likelihood"] for c in candidates)
     band = _EM_START_BAND_PER_OBSERVATION * max(1.0, float(hist.sum()))
@@ -894,14 +921,14 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
             message="shared-binomial EM with stationary polish",
             iterations=best["endpoint"]["iterations"],
             failed_starts=tuple(failed),
-            train_log_likelihood=best["log_likelihood"],
+            train_log_likelihood=fitted_ll,
             starts_in_band=sum(c["log_likelihood"] >= top - band for c in candidates),
             stationary_relative_distance=max(shared_distance, nuisance_distance),
             stationary_shared_relative_distance=shared_distance,
             stationary_nuisance_relative_distance=nuisance_distance,
             stationary_shared_resolution=_SHARED_ENDPOINT_TOLERANCE,
             stationary_nuisance_resolution=_SHARED_ENDPOINT_TOLERANCE,
-            stationary_representative="maximum_training_ll_then_lexicographic_parameters",
+            stationary_representative="likelihood_weighted_distinct_modes_with_boundary_shrinkage",
             stationary_sample_order="training_histogram_content",
             stationary_starts=tuple(StationaryStart(**row) for row in diagnostics),
             **(
@@ -968,26 +995,39 @@ def _profile_effect_variances(vector, histogram, depth, alt, bounds, *, sym_vect
         gl = _objective_sym(lower[None], 0.0, histogram, depth, alt, zeros, zeros)[1][0, :4]
         hessian[:, column] = (gu[indices] - gl[indices]) / (2 * _HESSIAN_STEP) * n_obs
     hessian = (hessian + hessian.T) / 2
-    effects = [i for i in range(2) if hessian[i, i] > _HESSIAN_EIGENVALUE_FLOOR]
-    if not effects:
-        return variances
-    information = hessian[np.ix_(effects, effects)]
+    information = hessian[:2, :2].copy()
     if nuisances:
         rest = list(range(2, len(indices)))
         eigenvalues, eigenvectors = np.linalg.eigh(hessian[np.ix_(rest, rest)])
         tolerance = _HESSIAN_EIGENVALUE_FLOOR * max(1.0, float(eigenvalues.max()))
         if float(eigenvalues.min()) < -tolerance:
             return variances
-        positive = eigenvalues > tolerance
-        if positive.any():
-            projection = hessian[np.ix_(effects, rest)] @ eigenvectors[:, positive]
-            information = information - (projection / eigenvalues[positive]) @ projection.T
-            information = (information + information.T) / 2
-    keep = np.diag(information) > _HESSIAN_EIGENVALUE_FLOOR
-    if keep.any():
-        kept = information[np.ix_(keep, keep)]
-        if float(np.linalg.eigvalsh(kept).min()) > _HESSIAN_EIGENVALUE_FLOOR:
-            variances[np.array(effects, dtype=np.int64)[keep]] = np.diag(np.linalg.inv(kept))
+        # Smooth Tikhonov-damped Moore-Penrose Schur complement: matches 1/lam to O((tol/lam)^2) when
+        # well-conditioned and vanishes continuously as lam -> 0+ without a step at tolerance (D03-23).
+        pos_lam = np.maximum(eigenvalues, 0.0)
+        inv_lam = np.divide(pos_lam, pos_lam * pos_lam + tolerance * tolerance)
+        projection = hessian[np.ix_([0, 1], rest)] @ eigenvectors
+        information = information - (projection * inv_lam) @ projection.T
+        information = (information + information.T) / 2
+    # Individual 2x2 smooth Schur marginal Fisher informations with continuous floor subtraction:
+    # precision 1/var = max(0, I_marg - floor) is C^0 continuous through 0 (var -> +inf smoothly as I_marg -> floor+),
+    # and a vanishing curvature in one effect (e.g. balance in RILs) never kills the other effect's variance.
+    tol = float(_HESSIAN_EIGENVALUE_FLOOR)
+    a = float(information[0, 0])
+    b = float(information[1, 1])
+    c = float(information[0, 1])
+    if a > tol:
+        b_pos = max(b, 0.0)
+        i0_eff = a - (c * c) * (b_pos / (b_pos * b_pos + tol * tol))
+        prec0 = i0_eff - tol
+        if prec0 > 0.0:
+            variances[0] = 1.0 / prec0
+    if b > tol:
+        a_pos = max(a, 0.0)
+        i1_eff = b - (c * c) * (a_pos / (a_pos * a_pos + tol * tol))
+        prec1 = i1_eff - tol
+        if prec1 > 0.0:
+            variances[1] = 1.0 / prec1
     return variances
 
 
@@ -1061,14 +1101,10 @@ def _fit_sample(task, depth, alt, shared: ReadModelFit, prior=None):
         if prior is None
         else np.full(2, np.inf)
     )
-    # When the shared fit pushes a genotype class deep into the vanishing-gradient tail (p < 1e-3),
-    # a sample whose own error rate prefers positive mass in that class can stall on a flat negative-
-    # curvature ridge (failing the saddle check, which returns [inf, inf]). Checking variances[0]
-    # captures every saddle failure without triggering on inbred/RIL samples (finite variances[0],
-    # inf variances[1] from absent heterozygotes), where nudging p1 > 0 invites spurious het/hom
-    # component collapse. Escape symmetrically (REF/ALT-swap equivariant) and keep the interior
-    # stationary point only if it strictly lowers the NLL.
-    if prior is None and not np.isfinite(variances[0]):
+    # Try the same symmetric interior start whenever the floor changes the
+    # mixture. Curvature near zero is a poor trigger for changing optimizer
+    # basins. Keep the likelihood and class separation guards for inbred samples.
+    if prior is None:
         p1 = float(expit(sym[2]))
         p_hom = float(expit(-sym[2]))
         s0 = float(expit(sym[3]))
@@ -1083,19 +1119,39 @@ def _fit_sample(task, depth, alt, shared: ReadModelFit, prior=None):
             alt_sym[3] = float(np.clip(u_alt[1], *_MIXING_BOUNDS))
             alt_pol, alt_val, alt_ok, alt_conv = _solve_from(alt_sym)
             if alt_val < best_val - 1e-12:
-                sym[free] = alt_pol
-                vector = _to_mixing_vec(sym)
-                fit_ok, polish_converged = alt_ok, alt_conv
-                variances = _profile_effect_variances(vector, histogram, depth, alt, bounds, sym_vector=sym)
+                cand_sym = sym.copy()
+                cand_sym[free] = alt_pol
+                e_alt = float(expit(cand_sym[0]))
+                q_alt = e_alt + (1.0 - 2.0 * e_alt) * float(expit(cand_sym[1]))
+                non_collapsed = e_alt < 0.45 and min(q_alt - e_alt, 1.0 - e_alt - q_alt) >= 0.05
+                cand_vec = _to_mixing_vec(cand_sym)
+                cand_var = _profile_effect_variances(cand_vec, histogram, depth, alt, bounds, sym_vector=cand_sym)
+                if non_collapsed and (np.isfinite(cand_var[0]) or not np.isfinite(variances[0])):
+                    sym = cand_sym
+                    vector = cand_vec
+                    fit_ok, polish_converged = alt_ok, alt_conv
+                    variances = cand_var
     return vector, variances, fit_ok, polish_converged
 
 
 def _normal_hyperfit(values, variances, fallback):
-    """Normal measurement-error hyperparameters (mean, tau) by profile likelihood."""
+    """Normal measurement-error hyperparameters (mean, tau) by profile likelihood with smooth effective-count
+    regularization across the minimum-sample boundary and exact boundary root at tau = 0 (D03-24)."""
     valid = np.isfinite(variances) & (variances > 0) & np.isfinite(values)
-    if valid.sum() < _HYPERFIT_MINIMUM_SAMPLES:
+    n_valid = int(valid.sum())
+    if n_valid < 2:
         return float(fallback), 0.0
     y, v = values[valid], variances[valid]
+    # Continuous effective sample count: weight 1.0 for well-identified variances (v <= 1e2), smoothly C^1-tapering
+    # in log10(v) to 0.0 by v = 1e6 so a sample whose curvature approaches the floor smoothly leaves the hyperfit
+    # rather than jumping valid.sum() from 3 to 2.
+    log_v = np.log10(np.maximum(v, 1.0))
+    s_v = np.clip((6.0 - log_v) / 4.0, 0.0, 1.0)
+    n_eff = float(np.sum(s_v * s_v * (3.0 - 2.0 * s_v)))
+    s_n = min(max(n_eff - float(_HYPERFIT_MINIMUM_SAMPLES - 1), 0.0), 1.0)
+    alpha = s_n * s_n * (3.0 - 2.0 * s_n)
+    if alpha <= 0.0:
+        return float(fallback), 0.0
 
     def profile(tau):
         weights = 1 / (v + tau)
@@ -1111,9 +1167,17 @@ def _normal_hyperfit(values, variances, fallback):
     ceiling = max(1.0, HYPERFIT_VARIANCE_CEILING_FACTOR * float(np.var(y)))
     optimum = minimize_scalar(lambda t: profile(t)[0], bounds=(0.0, ceiling), method="bounded")
     tau = _profile_root(slope, float(optimum.x), ceiling)
-    band = _HYPERFIT_BOUNDARY_BAND * max(1.0, abs(float(profile(tau)[0])))
-    tau = 0.0 if profile(0.0)[0] <= profile(tau)[0] + band else tau
-    return float(profile(tau)[1]), tau
+    # Exact boundary comparison (zero arbitrary snap band): tau = 0 iff profile(0) <= profile(tau)
+    # or the root collapsed to 0 with nonnegative boundary derivative, keeping tau C^0 continuous at 0.
+    p0, mu0 = profile(0.0)
+    pt, mut = profile(tau)
+    if p0 <= pt:
+        mu_mle, tau_mle = float(mu0), 0.0
+    else:
+        mu_mle, tau_mle = float(mut), float(tau)
+    if alpha >= 1.0:
+        return mu_mle, tau_mle
+    return float((1.0 - alpha) * float(fallback) + alpha * mu_mle), float(alpha * tau_mle)
 
 
 def _profile_root(slope, start, ceiling):

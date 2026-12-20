@@ -28,6 +28,7 @@ Option 4B decouples scientific switching resolution from pattern-table storage:
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections import OrderedDict
 
@@ -593,11 +594,13 @@ def state_switch_cost(bin_reset: float, k: int) -> float:
 
 
 def bin_layout(n_sites: int, snps_per_bin: int) -> tuple[int, int]:
-    """(snps per bin, bins): ``snps_per_bin`` sites per bin when the block has more sites than
-    that, else one bin per site (retained for legacy observation/unit callers)."""
-    if 1 < snps_per_bin < n_sites:
-        return snps_per_bin, int(math.ceil(n_sites / snps_per_bin))
-    return 1, n_sites
+    """(snps per bin, bins): uniform ``max(1, snps_per_bin)`` sites per bin for all positive block lengths
+    (eliminates the ``n_sites == snps_per_bin`` -> ``snps_per_bin + 1`` layout discontinuity, D04-41)."""
+    n = int(n_sites)
+    width = max(1, int(snps_per_bin))
+    if n <= 0:
+        return width, 0
+    return width, int(math.ceil(n / width))
 
 
 class FixedKWorkspace:
@@ -797,6 +800,9 @@ class FixedKWorkspace:
         self.assignments: _TrackedOrderedDict = _TrackedOrderedDict()
         self.transitions: _TrackedOrderedDict = _TrackedOrderedDict()
         self.fixed_point_keys: OrderedDict = OrderedDict()
+        # Compact eviction-immune certificate digests (D04-59): LRU eviction of fixed_point_keys
+        # never flips certifies_fixed_point_key from True back to False.
+        self._fixed_point_digests: set[tuple[bool, bytes]] = set()
         self.endpoint_family_counts: dict[str, int] = {}
         self.fit_schedule_counts = dict(
             family_starts=0,
@@ -931,9 +937,19 @@ class FixedKWorkspace:
             return self.state_key(rows) if packed is None else packed
         return self.state_key(rows[order])
 
+    @staticmethod
+    def _fixed_point_digest(key: tuple) -> bytes:
+        k_val, length_val, packed = key
+        h = hashlib.blake2b(digest_size=20)
+        h.update(int(k_val).to_bytes(8, "little", signed=False))
+        h.update(int(length_val).to_bytes(8, "little", signed=False))
+        h.update(packed)
+        return h.digest()
+
     def _remember_fixed_point(self, entry: tuple) -> None:
         self.fixed_point_keys[entry] = None
         self.fixed_point_keys.move_to_end(entry)
+        self._fixed_point_digests.add((bool(entry[0]), self._fixed_point_digest(entry[1])))
         while len(self.fixed_point_keys) > FIXED_POINT_CACHE_ENTRIES:
             self.fixed_point_keys.popitem(last=False)
 
@@ -974,16 +990,26 @@ class FixedKWorkspace:
 
     def certifies_fixed_point_key(self, key: tuple, schedule_reverse=None) -> bool:
         if schedule_reverse is not None:
-            entry = (bool(schedule_reverse), key)
+            rev_flag = bool(schedule_reverse)
+            entry = (rev_flag, key)
             if entry in self.fixed_point_keys:
                 self.fixed_point_keys.move_to_end(entry)
                 return True
-            return False
+            return (rev_flag, self._fixed_point_digest(key)) in self._fixed_point_digests
         fwd = (False, key)
         rev_entry = (True, key)
         if fwd in self.fixed_point_keys and rev_entry in self.fixed_point_keys:
             self.fixed_point_keys.move_to_end(fwd)
             self.fixed_point_keys.move_to_end(rev_entry)
+            return True
+        digest = self._fixed_point_digest(key)
+        has_fwd = (fwd in self.fixed_point_keys) or ((False, digest) in self._fixed_point_digests)
+        has_rev = (rev_entry in self.fixed_point_keys) or ((True, digest) in self._fixed_point_digests)
+        if has_fwd and has_rev:
+            if fwd in self.fixed_point_keys:
+                self.fixed_point_keys.move_to_end(fwd)
+            if rev_entry in self.fixed_point_keys:
+                self.fixed_point_keys.move_to_end(rev_entry)
             return True
         return False
 

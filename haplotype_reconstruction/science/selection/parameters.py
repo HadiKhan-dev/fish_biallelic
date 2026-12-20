@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from ...core.ties import NOISE_SCALE
 from ..shared.copying import COPYING_RATE
+from ..shared.parameters import FOUNDER_CALL_PROBABILITY
 
 __all__ = [
     "CHAIN_LOW", "CHAIN_HIGH", "PathModelParameters", "PathSearchParameters", "CandidateBankParameters",
@@ -27,7 +28,7 @@ __all__ = [
     "UNKNOWN_CENSUS_WINDOW", "TASK_WORKSPACE_BASE_BYTES", "SEARCH_GROWTH", "PARAMETER_PROVENANCE", "RACE_MIN_STARTS",
     "RACE_PROBE_ITERATIONS", "RACE_KEEP", "race_keep", "race_min_starts", "BATCH_START_ROUND",
     "BATCH_TRIAL_MAX_STEPS", "BATCH_SNAPS_MAX_STEPS", "BATCH_SNAPS_MAX_CALLS",
-    "TIED_MOVE_MAX_CANDIDATES", "SNAP_MAX_ITERATIONS", "TRAJECTORY_SELECTION_CAP",
+    "SNAP_MAX_ITERATIONS",
     "BANK_COMPLETION_ROW_FACTOR", "BANK_MAX_ROWS_FACTOR", "BANK_MAX_ROWS_FLOOR",
     "BANK_FIT_K_FACTOR", "BANK_FIT_K_EXTRA", "BANK_TIE_SET_CAP", "BANK_MAX_SOURCES", "SEARCH_MAX_STARTS",
     "search_peak_founders",
@@ -158,7 +159,9 @@ class PathReleaseParameters:
     """Release of a selected panel's alleles (release.py): the one-bit conditional allele
     probability reaches ``min_call_probability`` and the favourable samples (whose own evidence
     favours the allele by more than ``favourable_margin`` nats) include ``min_supporters``
-    carriers by count (posterior carrier probability above 1/2) or by expected carrier mass.
+    carriers by tapered count or by expected carrier mass. Count credit rises smoothly
+    over one probability quantum above 1/2 and one gain margin beyond the favourable
+    cutoff. The reported integer count still uses the original strict inequalities.
     ``favourable_margin`` is the ``cell`` tie quantum of core.ties (2^-14 nats), separating
     symmetric-evidence cells with exactly zero gain from favourable evidence under GL noise.
     ``unknown_count_band``: a site's MAP number of unknown copies (0, 1, 2; reported as the panel's unknown
@@ -166,13 +169,13 @@ class PathReleaseParameters:
     smaller count. The ``probability`` tie quantum of core.ties is 2^-15: posterior masses of
     different integer counts can tie exactly."""
 
-    min_call_probability: float = field(default=0.85, metadata={"units": "probability", "provenance": (
+    min_call_probability: float = field(default=FOUNDER_CALL_PROBABILITY, metadata={"units": "probability", "provenance": (
         "Release an allele only when its one-bit conditional posterior reaches 0.85. The release is what local "
         "selection itself uses (candidate bank, context witness), what is published and what the stages after assembly "
-        "read. Assembly's emissions read the stored posterior at this same level, without the supporter rule "
-        "(science.assembly.prepared.read_alleles).")})
+        "read. Assembly uses graded likelihoods centred on this level without the supporter rule "
+        "(science.assembly.prepared.scoring_alleles).")})
     min_supporters: float = field(default=2.0, metadata={"units": "samples or expected carrier mass", "provenance": (
-        "Require favourable carrier count or mass at least 2 unless an explicit context witness rescues it. The rule "
+        "Require tapered favourable carrier count or mass at least 2 unless an explicit context witness rescues it. The rule "
         "belongs to the release: it is not applied in what assembly's emissions read, because a confident allele with "
         "one carrier is informative for linking (on known truth, of the 30 wrong-link events that perfect alleles "
         "would turn, 15 turn when the withheld cells alone are filled).")})
@@ -274,9 +277,7 @@ BATCH_START_ROUND = 2
 BATCH_TRIAL_MAX_STEPS = 4
 BATCH_SNAPS_MAX_STEPS = 4
 BATCH_SNAPS_MAX_CALLS = 32
-TIED_MOVE_MAX_CANDIDATES = 8
 SNAP_MAX_ITERATIONS = 32
-TRAJECTORY_SELECTION_CAP = 32
 BANK_COMPLETION_ROW_FACTOR = 4
 BANK_MAX_ROWS_FACTOR = 8
 BANK_MAX_ROWS_FLOOR = 32
@@ -325,16 +326,10 @@ PARAMETER_PROVENANCE = {
         "evaluations to O(1) instead of O(log L_b) before falling back to the single snap."),
     "BATCH_SNAPS_MAX_CALLS": (
         "Maximum total _batch_snaps selection evaluations across one _context_snaps call (32), matching "
-        "SNAP_MAX_ITERATIONS and TRAJECTORY_SELECTION_CAP so each fit performs O(1) cubic matchings."),
-    "TIED_MOVE_MAX_CANDIDATES": (
-        "Maximum exact-objective tie evaluations in _tied_move (min(K, 8)); larger ties keep-current symmetrically "
-        "in O(1) to keep fixed-K GEM within O(N L K^3 log K) across all rounds."),
+        "SNAP_MAX_ITERATIONS and bounding the matching work of context snaps."),
     "SNAP_MAX_ITERATIONS": (
         "Maximum outer iterations of _context_snaps per fit (min(update_backstop, 32)), bounding O(K^3) "
         "context.matched calls to O(1) per fit (O(K^3 log K) whole search)."),
-    "TRAJECTORY_SELECTION_CAP": (
-        "Maximum intermediate distinct-panel selection evaluations tracked for trajectory_best per fit (start and "
-        "endpoint are always evaluated), bounding multi-row O(K^3) context.claims to O(1) per fit."),
     "BANK_COMPLETION_ROW_FACTOR": (
         "Maximum distinct tied donor-completion rows added to the candidate bank per founder (4 * max(1, K)), "
         "discarding overflowing tie-size classes whole so len(bank) stays O(K) instead of O(K^2)."),

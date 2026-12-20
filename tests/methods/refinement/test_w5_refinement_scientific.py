@@ -3,7 +3,7 @@
 Covers:
 - B-051: refinement `_gate_admits` signed `G_free` summation across all absent rows & normalized `mean_sw1`.
 - B-052: `transition_intervals` double-uncalled `< 0` handling & `removed_events_raw` unshifted sites in guard.
-- B-054: `refinement.run` passes `leaves=view.leaves` into `founder_gate`.
+- B-054: `refinement.run` passes `leaves=view.gate_leaves` into `founder_gate`.
 - B-177: `long_repair` & `bridge_search` founder canonicalization, `convention` tie-breaks, and `> TOL` pre-filter.
 - B-188: `seeded_search.best_intervals` excludes whole wishes agreeing with incumbent at endpoints.
 - B-189: `beam._beam_forward_loop` transitive 2-pass selection & preservation of `> incumbent + quantum` offers.
@@ -303,13 +303,12 @@ def test_b052_removed_events_raw_and_acceptance_uncredited_switches():
 
 
 # ---------------------------------------------------------------------------
-# B-054: refinement.run passes leaves=view.leaves to founder_gate
+# B-054: refinement.run passes leaves=view.gate_leaves to founder_gate
 # ---------------------------------------------------------------------------
 
 
 def test_b054_refinement_run_passes_workspace_leaves_to_founder_gate(monkeypatch):
-    """refinement.run.refine_component forwards view.leaves into founder_gate(...) so shared-owner
-    uncalled codes match ComponentWorkspace."""
+    """The gate reads the structural leaves and preserves the owners of uncalled alleles."""
     fixture = B.make_component(5401, founders=2, blocks=3, sites=4, samples=6, uncalled=0.2)
     captured = {}
 
@@ -325,7 +324,30 @@ def test_b054_refinement_run_passes_workspace_leaves_to_founder_gate(monkeypatch
         0, fixture.component, fixture.panels, None, settings, B.team(1), None, workspace=ws
     )
     assert "leaves" in captured["kwargs"]
-    assert captured["kwargs"]["leaves"] is ws.leaves
+    assert captured["kwargs"]["leaves"] is ws.gate_leaves
+    for gate, scoring in zip(ws.gate_leaves, ws.leaves, strict=True):
+        # A structural input needs no recoding or duplicate storage.
+        assert_array_equal(gate, scoring)
+        assert np.shares_memory(gate, scoring)
+
+    # A graded input keeps the binary mutation test separate. Build the
+    # expected uncalled owner codes independently from the prepared rows.
+    from dataclasses import replace
+
+    panels = []
+    for panel in fixture.panels:
+        alt = np.where(panel.inference < 0, 0.5, np.where(panel.inference == 1, 0.86, 0.14))
+        panels.append(replace(panel, reading_level=0.85, alt_probability=alt))
+    fixture.panels = tuple(panels)
+    graded = B.workspace(fixture)
+    refinement_run.refine_component(
+        0, fixture.component, fixture.panels, None, settings, B.team(1), None, workspace=graded
+    )
+    assert captured["kwargs"]["leaves"] is graded.gate_leaves
+    assert any(np.any(leaf > 1) for leaf in graded.leaves)
+    for panel, leaf in zip(fixture.panels, graded.gate_leaves, strict=True):
+        owner = np.arange(panel.rows)[:, None]
+        assert_array_equal(leaf, np.where(panel.inference < 0, -2 - owner, panel.inference))
 
 
 # ---------------------------------------------------------------------------

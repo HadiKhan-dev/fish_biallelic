@@ -39,7 +39,7 @@ def test_p9_01_site_error_no_lgamma_cancellation_at_small_inv(inv):
     weights[:, :, 2] = 0.05
     redraw = np.array([[0.02]], dtype=np.float64)
     cohort = np.full((n, l_sites, 3), 1.0 / 3.0, dtype=np.float64)
-    eligible = np.ones(n, dtype=np.bool_)
+    eligible = np.ones(n, dtype=np.float64)
     rates = np.array([0.0, 0.05, 0.25], dtype=np.float64)
     miss = np.zeros(l_sites, dtype=np.float64)
 

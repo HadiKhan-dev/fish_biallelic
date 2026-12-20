@@ -1,8 +1,8 @@
-"""ec31: consecutive-gap single-linkage tie classes. Values are sorted stably; consecutive values whose gap is at
-most the quantum share a class (membership compares each value with its predecessor); boundary and width events are
-recorded; inside ordinary classes the order is secondary then content key, inside wide classes value first; equal
-non-finite endpoints and NaN follow explicit guards; reversal never changes class membership. TieCounter
-accumulates the decisions."""
+"""ec31: leader-anchored tie classes. Values are sorted stably; starting from each unassigned leader value, every
+subsequent value within v - v_leader <= q joins that class so every class has span <= q by construction (no wide
+class collapse); boundary events are recorded; inside every class the order is secondary then content key; equal
+non-finite endpoints and NaN follow explicit guards; reversal never changes class membership. TieCounter accumulates
+the decisions."""
 
 import numpy as np
 import pytest
@@ -15,7 +15,7 @@ Q = 2.0**-4  # a power of two, so multiples of Q / 4 below are exact and gaps eq
 
 
 def _reference(values, q, content=None, secondary=None, descending=False, reverse=False):
-    """Classes and decision order written from the documentation."""
+    """Leader-anchored classes and decision order written from the documentation."""
     n = len(values)
     sign = -1.0 if descending else 1.0
     keys = list(range(n)) if content is None else list(content)
@@ -24,7 +24,7 @@ def _reference(values, q, content=None, secondary=None, descending=False, revers
     classes, spans, current, previous, start = [0] * n, [], -1, None, None
     for position, i in enumerate(exact):
         v = sign * values[i]
-        if position == 0 or (v != previous and not (v - previous <= q)):
+        if position == 0 or (v != start and not (v - start <= q)):
             if position:
                 spans.append(0.0 if previous == start else previous - start)
             current += 1
@@ -33,13 +33,12 @@ def _reference(values, q, content=None, secondary=None, descending=False, revers
         previous = v
     spans.append(0.0 if previous == start else previous - start)
     spans = [s if np.isfinite(s) else 0.0 for s in spans]
-    wide = [s > ties.WIDE_CLASS_QUANTA * q for s in spans]
     rank = {key: r for r, key in enumerate(sorted(set(keys)))}
 
     def decision(i):
         c = classes[i]
         last = -rank[keys[i]] if reverse else rank[keys[i]]
-        return (c, sign * values[i] if wide[c] else 0.0, second[i], last)
+        return (c, second[i], last)
 
     return classes, sorted(range(n), key=decision), spans
 
@@ -49,12 +48,13 @@ def test_a_gap_equal_to_the_quantum_joins_and_a_larger_gap_splits():
     assert ties.tie_classes([1.0, 1.0 + 1.5 * Q], Q).classes.tolist() == [0, 1]
 
 
-def test_membership_chains_through_predecessors():
-    # each gap 0.9 Q: one class although its span is 2.7 Q (not distance from the best value)
+def test_membership_is_leader_anchored_without_chaining():
+    # Each consecutive gap is 0.9 Q, so leader-anchored balls partition at distance > Q from each class leader.
     result = ties.tie_classes([0.0, 0.9 * Q, 1.8 * Q, 2.7 * Q, 4.0 * Q], Q)
-    assert result.classes.tolist() == [0, 0, 0, 0, 1]
-    np.testing.assert_allclose(result.spans, [2.7 * Q, 0.0], rtol=1e-9, atol=0.0)
+    assert result.classes.tolist() == [0, 0, 1, 1, 2]
+    np.testing.assert_allclose(result.spans, [0.9 * Q, 0.9 * Q, 0.0], rtol=1e-9, atol=1e-10)
     assert result.tied_winner and result.winner == 0
+    assert not result.wide and result.wide_classes == 0
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5, 6])
@@ -63,15 +63,15 @@ def test_membership_chains_through_predecessors():
 def test_classes_and_order_agree_with_the_reference(seed, descending, reverse):
     rng = np.random.default_rng(seed)
     n = 40
-    values = (rng.integers(0, 60, n) * (Q / 4)).tolist()  # exact multiples: chains, equal gaps and wide classes
+    values = (rng.integers(0, 60, n) * (Q / 4)).tolist()
     content = [bytes([int(b)]) for b in rng.integers(0, 6, n)]
     secondary = [int(s) for s in rng.integers(0, 3, n)]
     got = ties.tie_classes(values, Q, content=content, secondary=secondary, descending=descending, reverse=reverse)
     classes, order, spans = _reference(values, Q, content, secondary, descending, reverse)
     assert got.classes.tolist() == classes
     assert got.order.tolist() == order
-    np.testing.assert_allclose(got.spans, spans, rtol=0, atol=1e-10)  # differences of exact multiples
-    assert got.wide_classes == sum(s > ties.WIDE_CLASS_QUANTA * Q for s in spans)
+    np.testing.assert_allclose(got.spans, spans, rtol=1e-9, atol=1e-10)  # differences of exact multiples
+    assert got.wide_classes == 0 and np.all(got.spans <= Q + 1e-12)
 
 
 @pytest.mark.parametrize("seed", [7, 8, 9])
@@ -95,14 +95,15 @@ def test_secondary_preferences_come_before_content_and_never_reverse():
         assert order[:2] == ([1, 2] if not reverse else [2, 1])
 
 
-def test_wide_classes_are_ordered_by_value():
-    values = [0.0, 0.9 * Q, 1.8 * Q, 2.7 * Q, 3.6 * Q, 4.5 * Q]  # span 4.5 Q > 4 Q: wide
+def test_leader_anchored_balls_prevent_wide_class_collapse():
+    values = [0.0, 0.9 * Q, 1.8 * Q, 2.7 * Q, 3.6 * Q, 4.5 * Q]
     content = [5, 4, 3, 2, 1, 0]
     result = ties.tie_classes(values, Q, content=content)
-    assert result.wide and result.wide_classes == 1
-    assert result.order.tolist() == [0, 1, 2, 3, 4, 5]  # value first, not content
+    assert not result.wide and result.wide_classes == 0
+    assert result.classes.tolist() == [0, 0, 1, 1, 2, 2]
+    assert result.order.tolist() == [1, 0, 3, 2, 5, 4]  # content order inside each span<=Q ball
     narrow = ties.tie_classes(values[:4], Q, content=content[:4])
-    assert not narrow.wide and narrow.order.tolist() == [3, 2, 1, 0]  # content inside an ordinary class
+    assert not narrow.wide and narrow.order.tolist() == [1, 0, 3, 2]
 
 
 def test_non_finite_guards():
@@ -143,14 +144,14 @@ def test_counter_accumulates_typed_counts():
     assert fresh.record() == counter.record()
 
 
-def test_truncation_keeps_or_drops_the_whole_cut_class():
+def test_truncation_uses_fixed_budget_deterministic_order():
     values = [0.0, 1.0, 1.0 + Q / 2, 1.0 + Q, 3.0, 4.0]
     result = ties.tie_classes(values, Q)
     items = list("abcdef")
-    assert ties.truncate(items, result, 2) == ["a", "b", "c", "d"]  # the class cut at 2 is kept whole
-    assert ties.truncate(items, result, 2, cap=3) == ["a"]  # beyond the cap: the cut class is dropped
+    assert ties.truncate(items, result, 2) == ["a", "b"]  # fixed-budget limit retention
+    assert ties.truncate(items, result, 2, cap=3) == ["a", "b"]  # no drop below limit
     one = ties.tie_classes([0.0, Q / 2, Q, 1.5 * Q], Q)
-    assert ties.truncate(list("wxyz"), one, 1, cap=2) == list("wxyz")  # a first class beyond the cap stays whole
+    assert ties.truncate(list("wxyz"), one, 1, cap=2) == ["w"]  # bounded by limit even at start == 0
 
 
 def test_class_sort_and_winner_follow_the_decision_order():

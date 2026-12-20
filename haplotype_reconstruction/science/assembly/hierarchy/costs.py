@@ -9,6 +9,7 @@ from dataclasses import replace
 from haplotype_reconstruction.contracts.assembly import JoinTask
 from haplotype_reconstruction.core.kernels import samples_per_thread
 
+from ..prepared import ASSEMBLY_CODES
 from ..join.emissions import morgan_bin_count_bound
 
 # Cost only: estimated Python beam/archive residence in bytes per path-pair.
@@ -70,8 +71,8 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
     """Upper estimate of one batch join's peak bytes over its informative samples S.
 
     The batch keeps a float32 evidence slice of its samples over its sites; as much again covers
-    transient copies (the search's flat emission layout while it is built). Linker scans keep seven
-    float32 log emissions and seven float64 weights per sample and proxy site, plus uint8 pair codes per
+    transient copies (the search's flat emission layout while it is built). Linker scans keep up to 52
+    float32 log emissions and as many float64 weights per sample and proxy site, plus uint8 pair codes per
     proxy site; its concurrent gap fits keep forward and backward pair messages (2 x 8 S K_b^2 per
     block and gap). The search keeps float64 Morgan-binned emissions (S, K_b * (K_b + 1) // 2, m_b)
     with their static totals (counted 1.25 times: the batch's peak is close to it when it dominates),
@@ -129,7 +130,7 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
         founders.append(component.founders)
     bin_counts = _component_bins(task)
     span = sum(site_counts)
-    # objective.painting_both keeps one chunk's forward scores (tensor_budget_mb); both tracebacks read them.
+    # One sample tile of posterior messages, emissions and pair masses at a time.
     total = config.tensor_budget_mb * 1024**2 + 2 * 12 * samples * span
     total_bins = 0
     for sites, haps, bins in zip(site_counts, founders, bin_counts, strict=True):
@@ -138,7 +139,7 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
         folded = haps * (haps + 1) // 2
         total_bins += bins
         total += (
-            samples * proxy_sites * 7 * 12
+            samples * proxy_sites * ASSEMBLY_CODES * 12
             + proxy_sites * (ordered + folded)
             + 10 * samples * folded * (bins + 1)
             + 4 * samples * bins
@@ -166,7 +167,10 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
     # objective.scores_and_uses keeps one sample's forward scores per thread (a panel of 2 rows or more; one block too).
     kept_forward_bytes = threads * 8 * total_bins * (n_pairs + rows)
     # A painting chunk holds at least one sample per thread, which can pass tensor_budget_mb (objective._paint_chunks).
-    total += max(0, kept_forward_bytes - config.tensor_budget_mb * 1024**2)
+    # Per-thread posterior forward table, largest emission block, output
+    # and one contiguous block slice. The primary and exploratory passes do not overlap.
+    posterior_bytes = threads * 12 * (total_bins + widest_bins) * n_pairs
+    total += max(0, max(kept_forward_bytes, posterior_bytes) - config.tensor_budget_mb * 1024**2)
     splice_row_bytes = 8 * b_slots * queries
     splice_buf_bytes = (
         min(samples * splice_row_bytes, max(splice_row_bytes, join_splice._SPLICE_BUFFER_BYTES)) + splice_row_bytes

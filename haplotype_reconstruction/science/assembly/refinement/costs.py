@@ -12,6 +12,7 @@ import heapq
 
 import numpy as np
 
+from ..prepared import scoring_alleles
 from . import checkpoints
 from .parameters import (
     COARSE_WINDOW_MAX,
@@ -40,7 +41,7 @@ from .parameters import (
 )
 from .objective import SCORE_DOSAGE_BYTES
 from .polish_cache import search_store_bytes
-from .window import PARTIAL_SITE_BYTES, RESIDENT_BYTES, WINDOW_SITE_BYTES, resident_bytes, window_sites
+from .window import PARTIAL_SITE_BYTES, RESIDENT_BYTES, WINDOW_SITE_BYTES, indexed_hazard_bytes, resident_bytes, window_sites
 
 __all__ = [
     "component_bytes",
@@ -105,7 +106,9 @@ def _panel_partials(panels) -> int:
         inf = getattr(panel, "inference", None)
         if inf is None:
             continue
-        has_uncalled = np.any(inf < 0, axis=0)
+        if getattr(panel, "reading_level", None) is not None:
+            inf = scoring_alleles(panel)
+        has_uncalled = np.any((inf < 0) | (inf > 1), axis=0)
         kept = getattr(panel, "kept", None)
         if kept is not None and len(kept) == len(has_uncalled):
             total += int(np.count_nonzero(has_uncalled & np.asarray(kept, np.bool_)))
@@ -135,7 +138,7 @@ def component_bytes(
         8 * samples * (panel.rows * (panel.rows + 1) // 2) * b for panel, b in zip(panels, block_bins, strict=True)
     )
     # The original and reversed coded leaves plus the polish beam's canonical byte keys.
-    leaves = sum(panel.rows * (6 * panel.sites + 64) for panel in panels)
+    leaves = sum(panel.rows * (8 * panel.sites + 64) for panel in panels)
     # One more cost array: an evicted array can stay referenced by an active search while its
     # replacement is built.
     # The polish beam's compact ragged per-bin table is retained only up to BEAM_LOGS_CACHE_BYTES
@@ -154,7 +157,7 @@ def component_bytes(
     if not (tables <= RESIDENT_BYTES):
         width = min(sites, window_sites(samples))
         tables = samples * width * 28 + samples * min(partials, width) * PARTIAL_SITE_BYTES
-    return tables + 12 * samples * sites + emissions + leaves + beam_table + COMPONENT_BASE_BYTES
+    return tables + 12 * samples * sites + indexed_hazard_bytes(samples, sites) + emissions + leaves + beam_table + COMPONENT_BASE_BYTES
 
 
 def component_work(samples: int, sites: int, founders: int) -> int:

@@ -488,10 +488,10 @@ Source: [`CONTAMINATION_COLUMNS`](../../haplotype_reconstruction/outputs/reports
 | 3 | `own_error` | the library's own read error fitted with alpha (1). |
 | 4 | `alpha_lower_bound` | 1 when a corrected library has no named donor and own_error is 2 % or more: foreign reads may have been absorbed as error, so alpha may understate the contamination (the library is marked interpret_with_care) (1). |
 | 5 | `z` | robust z of alpha over the cohort (1). |
-| 6 | `corrected` | 1 when the library's likelihoods are corrected from the reference decode onward (alpha and z both above their lines). |
-| 7 | `donor` | the sequenced library named as the source of the foreign reads, empty when none (text). |
-| 8 | `correction_alpha` | the foreign read fraction the correction uses: the donor law's when a donor is named (1). |
-| 9 | `donor_residual` | the best candidate donor's same-homozygote residual; a donor is named at or below its line (1). |
+| 6 | `corrected` | 1 when the contamination correction has positive weight from the reference decode onward. |
+| 7 | `donor` | sequenced library with largest accepted donor weight, empty when none (text). |
+| 8 | `correction_alpha` | mean foreign fraction of the donor and population models before likelihood attenuation (1). |
+| 9 | `donor_residual` | same-homozygote residual of the named donor or the strongest rejected candidate (1). |
 | 10 | `tier` | clean, corrected, or interpret_with_care (corrected above the care line, or alpha a lower bound) (text). |
 
 ## recombination/coverage.csv

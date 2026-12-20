@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from ..join.diagnostics import JoinOutcome, JoinSummary
 
 
+from ..prepared import scoring_alleles
 from ..alternatives import (
     AMBIGUOUS_K,
     COMMON_COHORT_PARENT_JOIN,
@@ -95,12 +96,12 @@ def join_view(task: JoinTask) -> str:
 
     Per input component, in local founder order: positions, the kept mask and the inference calls after the
     batch's common usable-site masks, the atomic span offsets and site starts (which evidence columns are read),
-    the source-row partition, and the inference calls of the rows the founders copy at every site, the common
+    the source-row partition, posterior probabilities at called sites for row distances, and the inference calls of the rows the founders copy at every site, the common
     usable-site masks aside (the count rule's founder gate reads them at the prepared panels' kept sites,
     count_rule.founder_gate). The founder count is the calls' shape. The search, its tie conventions and its outcome
     (local row paths, likelihoods, families in local terms) are a function of these arrays and of what all branches
     of one batch share: the prepared panels, cohort, evidence and settings. Views are therefore compared only between
-    branches of one batch. Prepared-row identities beyond their equality pattern, released calls, ALT probabilities,
+    branches of one batch. Prepared-row identities beyond their equality pattern, released calls, uncalled posteriors,
     supporters, breaks and count calls are not read by the search (the census label, which does read the rows, is
     handled by run_batch).
     """
@@ -113,6 +114,10 @@ def join_view(task: JoinTask) -> str:
                     block.positions,
                     block.kept,
                     block.inference,
+                    grades,
+                    # The count rule uses posterior distances on jointly called
+                    # cells. Uncalled cells include fills outside the common mask.
+                    np.where(grades >= 0, block.alt_probability, 0.5),
                     block.atomic_offsets,
                     block.atomic_site_starts,
                     source_partition(block.rows),
@@ -120,6 +125,7 @@ def join_view(task: JoinTask) -> str:
                 )
             ]
             for block, whole in zip(_input_blocks(task), unmasked, strict=True)
+            for grades in (scoring_alleles(block),)
         ]
     )
 

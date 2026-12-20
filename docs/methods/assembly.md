@@ -20,11 +20,19 @@ The application chain caches count-free raw/founder evidence. An `AssemblyEviden
 
 where l_j and r_j are the *stay probabilities* of the sample's single-homologue read classes towards j from its left and from its right, under its library's fitted three-class [read chain](painting.md) (reads of both homologues, of homologue 1 only, of homologue 2 only). The left term counts only when the sample's previous informative site also looked homozygous, and the right term only when its next informative site does; a term that does not count is 0, so a site with a homozygous-looking neighbour on one side only is corrected at half that side's stay probability. For a single-homologue class h, s_h is the probability that the class persists from the sample's previous objective site to j (the diagonal entry of the chain's operators composed over the sites between); l_j is the mean of s_1 and s_2, clipped to [0, 1]. The right term is the same persistence read backwards from the sample's next objective site n by Bayes' rule on the site class laws: for class h it is law_j(h) s_h(j to n) / law_n(h), and r_j is the mean over the two classes, clipped to [0, 1]. The correction is therefore the same when the chromosome is read in the opposite direction. Only the heterozygote of the raw triple moves: L(0) and L(2) are unchanged there, and the corrected triple is then centred as every other cell on its own cohort likelihood (with the outlier mixture and the allele misread), so in the centred view the homozygote values of a corrected cell fall where its heterozygote rises; the floor and the predictive codes of pairs with unknown alleles read those centred values.
 
-Two memories run along a sample, over the whole contig. The stay probabilities restart at each of the sample's objective sites and compose the chain over every site in between. The condition on a neighbouring site is the look of the sample's previous (for the left term) or next (for the right term) informative kept cell, whether or not an objective reads that site: next to a cell that showed both alleles that side contributes nothing (the reads were sampling both homologues, so the look is a change of read class and evidence against a heterozygous pair), and a homozygous-looking kept cell that no objective reads lets the neighbouring objective site be corrected from its side. A site between two cells that showed both alleles is charged in full. At a sample's first objective site the left term is 0 and at its last the right term is 0; the other term can still count, so both sites can be corrected. phi is 0 for a sample that bypasses the read state (deep at every site): its cells stay the uncorrected ones bit for bit. It is not 0 where no read is shared: a class then persists only by chance, and s_h is the site's class law of h (the chance that fresh reads again cover one homologue, one half at depth 1). A library without detected read sharing takes the same chain at survival zero and is corrected by that mass. The rule exchanges with REF and ALT, reads no panel and adds no declared constant.
+A forward and backward read chain propagate over all sites of the contig. At a
+confident informative site each restarts. With a fractional site weight it keeps
+part of the preceding state. The site weight takes the highest certainty across
+founder rows. Certainty rises smoothly over the last 0.05 below the configured
+allele threshold (default 0.85) and is zero off the kept mask. Flat evidence
+contributes no update. Batch planning uses the same threshold for proxy weights.
+Comparisons between alternative panels keep the common usable-site restriction.
 
 What it replaces and why. Without the correction the join and the refinement's proposal surrogate need the cost of a change multiplied by the shared path divisor (4), which stands for this dependence. The figures that follow were measured with the one-sided form of the rule that came before the present one (the left term alone, at full weight) and have not been measured again with the two-sided form. On known truth (71 simulated contigs of ten designs, the best path on the true panel under the refinement objective), the sample-sites given a wrong founder pair fell on long reads from 5.2 % (divisor 4, no correction) to 0.59 % with the correction at the copying model's own cost (the exact read-state kernel: 0.27 to 0.49 %), on short reads from 0.061 % to 0.048 %, and on the clean control from 0.084 % to 0.053 %, where the correction with divisor 4 was worse than without (lab435, agents/d2_objective). No planted tail exchange, merge or drop of founder rows was preferred on the corrected evidence. A second form was tried in its place: the shared-read fraction the chain implies, q_h = 2 s_h^(1/n) - 1 at the implied depth n = -log2 law_j(h) (n reads each kept or drawn afresh from either homologue persist with probability ((1 + q) / 2)^n), which is zero without shared reads. It reaches nearly the same paths on the true panel (0.70 % on long reads, 0.047 % on short reads, 0.055 % on the clean control), but in whole-pipeline runs it made a wrong link or lost a founder row at junctions with few carriers on each of three clean long-read seeds, where the stay probability did not (lab435); the stay probability was kept. Neither form has a measured margin at those junctions: the outcome there follows the search's trajectory. Its known weakness is the one the second form removes: it is not zero without shared reads and it falls with depth at a fixed shared fraction, so part of what it does is a depth-dependent discount of independent evidence. What the correction misses against the read-state kernel: persistence is charged only where a pair's two founders differ, so the edges of homozygous-by-descent segments are located less sharply. The floor of the centred site term is still needed.
 
-The strength follows the view, per role and contig. The view carries the correction when at least one of its cells differs from the centred view; its joins and its refinement surrogate then charge the copying cost alone (`ASSEMBLY_PATH_DIVISOR`, 1). Where no cell differs the scoring view is the centred view bit for bit and both keep the shared path divisor, because the cost alone on uncorrected evidence failed on known truth: that is the case with `[assembly] read_classes = 1`, and for a contig all of whose samples bypass the read state. One function decides it from the view (`science.assembly.parameters.path_strength`); the join's settings and the refinement's carry the view's flag, and their identities bind it. The view is corrected per sample: one sample with a corrected cell makes the strength the cost alone for the whole contig, and the samples deep at every site then read the uncorrected evidence at that strength. A library without read sharing is corrected by the chance mass above and read at the cost alone; neither the known-truth check nor the whole-pipeline comparisons covered such a library: every library of every design, the short-read ones included, shares reads.
+The binned switch-cost multiplier varies with the contig's mean stay probability.
+A smoothstep from zero to a mean stay of 0.05 interpolates from 4 to 1. Each role
+uses the resulting value in its joins and refinement proposals.
 
 Not corrected: the neutral view (level planning and the linker read it: the linker's model was not tested on the corrected view); discovery and local selection (there the correction removes true homozygotes' evidence); and the painting. The chain is opened by [stages/assembly/read_memory.py](../../haplotype_reconstruction/stages/assembly/read_memory.py) from the painting's read-state builder fitted from the evidence records with the run's detection threshold, own classes only, always three classes here. Its identity (the read-state settings, every analysed contig's evidence identity and the observation product) is bound into every assembly role's identity. The corrected cells pass through an exponential and a logarithm, so the last bits of the scoring view, and with them the identity of a join (which binds the digest of its evidence), can differ between node types with different mathematical libraries: a level resumed on another node type then computes its joins again instead of reusing them, a cost and never a different kind of result.
 
@@ -47,11 +55,11 @@ Cost and scope: O(levels). These terms describe the unit’s work/storage dimens
 
 <a id="u03"></a>
 <a id="prepared-panels"></a>
-## u03 Prepared panels: local selection's panels, read at the release level without the supporter rule
+## u03 Prepared panels and predictive allele probabilities
 
 Assembly starts from each block's local panel. Local selection releases an allele when its posterior reaches the
 release level (`min_call_probability`) and enough carriers support it (`min_supporters`, or a context witness).
-`inference`, what every likelihood of assembly and founder refinement and the count rule's row geometry read, is the
+The structural reading `inference`, used for mutation tests and binary exchange proposals, is the
 posterior local selection stored for the allele, calibrated against held-out carriers and failed sites
 ([di30](discovery.md#di30)) and then read at the same level with the supporter rule left out: ALT when
 P(ALT) reaches the level, REF when P(REF) does, unknown otherwise and at every not-kept site. The stored posterior
@@ -62,6 +70,27 @@ the level is a call, and the rule is the same with REF and ALT exchanged. The le
 passed to assembly; assembly declares none. For a row that local selection merged from tied alternative panels the
 stored posterior is the least confident alternative's ([tie consensus](selection.md#ls24)), so the reading calls its
 allele only where every alternative's posterior reaches the level on the same side.
+
+Linker, join and fixed-count refinement likelihoods integrate over a graded
+reading of the stored posterior. For release level $t$, set
+$h=\min(0.10,t-0.5,1-t)$. Map confidence $c$ to the interval from 0.5
+to 1 linearly over $[t-h,t+h]$, saturate at either end, then round to the
+nearest eighth and reflect for REF. At $t=1$ the interval collapses and only
+certain alleles are called. At the default $t=0.85$, a posterior on either
+side of the level receives probability 0.75 for the indicated allele.
+This grid reduces the size of the probability jumps to one eighth and
+retains discrete edges. It makes no claim that the posterior is calibrated.
+
+A pair of different source rows uses the sum of two independent Bernoulli
+alleles. Two copies of one source draw the allele once and have zero
+heterozygote mass. The nine probabilities need 45 unordered pairs and seven
+additional shared-allele cases, all addressable by a one-byte index. The
+fixed-count windows calculate additional classes only at graded sites.
+Shadow distances use the stored posterior at jointly graded sites.
+The binary founder gate assesses discrete mutations. Exchange proposals
+also edit binary cells. When a component has graded cells, its final polish
+compares the starting and edited paths with the same graded likelihoods
+before the edits can be retained.
 
 `released` stays local selection's calls, supporter rule included. They are what is published and what every stage
 after assembly reads: the painting, the context refit, the [founder refit](refit.md), the pedigree and the phase work
@@ -81,13 +110,11 @@ on 12 of the designs with none lost and no planted error preferred, and a replay
 simulated chromosomes with this reading leaves 34,030 founder allele errors against 35,357, with no chromosome-scale
 change.
 
-Two other readings were tried. Reading the posterior at the three levels the emission codes have (REF, unknown, ALT:
+In earlier experiments, reading the posterior at three levels (REF, unknown, ALT:
 a call from posterior 3/4) adds the cells of confidence 0.75 to 0.85, where the posterior is overconfident (about
 29 % of them are wrong), and with them the search took exchanges that no other reading took: one chromosome went from
 8,066 to 37,061 founder allele errors, another gained 10,112 with its long phase switches rising from 6 to 13, and a
-shared test run went from 387 to 502 founder errors and misses; it was rejected. An emission that integrates over the
-posterior (five allele levels in the pair codes) prefers the same repairs as this reading, about 2 % of the event
-founder errors, at 1.0 to 1.3 times the kernel cost, and is not built. The posterior itself is not calibrated where it
+shared test run went from 387 to 502 founder errors and misses; it was rejected. A five-level prototype preferred the same repairs in that experiment. The posterior itself is not calibrated where it
 is confident (a stated error below 1e-12 is wrong 0.03 % of the time), which no reading of it changes; those errors
 are rows that are not one founder and systematic sites.
 
@@ -122,11 +149,47 @@ Above the exact-enumeration ceiling, run damped loopy BP, then deterministic asc
 
 BP uses the incoming odds from the previous iteration for every bit in a sample, including direct positive-sum evaluations on cancellation. For a bounded ball, add the core complement of every selected centre before deduplicating the union, including distant complements. This preserves a partner for every retained configuration at up to twice the support cost. Score each configuration with its own full likelihood and prior. Background frequencies and fixed non-core alleles can favour one partner over the other.
 
+For release, first check whether the likelihood separates into small groups of founders.
+A probability shared by every ordered pair of founders depends only on the total number of ALT
+alleles, as does a common weight on pairing a founder with background. Subtract the minima of
+these two weight tables and keep their contributions at each possible total. Connect every
+founder touched by the same sample's residual weights, including terms on different pairs.
+The sample sums over pairs before taking a logarithm, so separate pairs in that sum can be dependent.
+If each connected group fits the exact-bit limit, enumerate its local assignments and combine
+their ALT counts by forward and backward recursions. Without a shared weight, the groups
+normalise independently. These exact marginals have zero omitted shell. The diagnostic method,
+core size and convergence still describe the initial mode search.
+
+Weak, nonuniform links can connect these groups even when each sample has a unique
+unordered pair with more than half its weight. If the graph of those majority pairs fits
+the same per-group limit, bound the remaining mass of each sample by its lowest and highest
+genotype likelihoods. Multiplying and summing the bounds within groups gives lower and upper
+masses for each allele and for the other groups. A lower ALT probability uses the lower ALT
+mass against the upper REF mass, and conversely for the upper probability. Use this enclosure
+only when the lower total mass exceeds half the upper total mass. Report its midpoint and
+pass its half-width to the same release guard as the shell mass. The default guard of three
+therefore withholds a call whose interval crosses the threshold. This step costs O(N K²)
+at fixed exact width and never enumerates the unrestricted joint space.
+
+Otherwise, for an enumerated core, two modes with the same fixed active alleles outside
+the core describe the same set of states. Integrate the core once per distinct outside
+assignment and weight those disjoint sets by their summed likelihoods. For a sparse ball,
+use the local one- and two-flip gains of uncovered modes. Integrate small groups without
+a high flip barrier by evaluating their local quadratic from the mode's fields. If a
+likelihood risks cancellation, sum non-negative terms instead. A table of contributions
+by endpoint group supplies all the non-incident sums without repeated scans of every
+founder pair. The secondary-mode search uses a 40-nat peak window.
+
 Implementation: [science/assembly/alleles/site_posterior.py](../../haplotype_reconstruction/science/assembly/alleles/site_posterior.py).
 
-Parameters by name: `MAX_EXACT_BITS`, `SITE_CERTAIN_NATS`, `SITE_BALL_CONFIGURATIONS`, `SITE_BALL_MINIMUM_RADIUS`, `SITE_SHELL_GUARD`, `SITE_BP_DAMPING`, `SITE_BP_TOLERANCE`, `SITE_BP_ITERATIONS`, `SITE_ASCENT_BACKSTOP`, `SITE_RECENTRE_BACKSTOP`, `SITE_IMPROVEMENT`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `MAX_EXACT_BITS`, `SITE_BASIN_DROP_NATS`, `SITE_CERTAIN_NATS`, `SITE_BALL_CONFIGURATIONS`, `SITE_BALL_MINIMUM_RADIUS`, `SITE_SHELL_GUARD`, `SITE_BP_DAMPING`, `SITE_BP_TOLERANCE`, `SITE_BP_ITERATIONS`, `SITE_ASCENT_BACKSTOP`, `SITE_RECENTRE_BACKSTOP`, `SITE_IMPROVEMENT`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: m is the number of free founder alleles. BP costs O(N m²) per iteration and ascent O(N m²) per step, under their named iteration/backstop limits. An exact uncertain-core cube costs O(N (m² + 2^c)) with c <= `MAX_EXACT_BITS` (default 10). A radius-r core ball has O(c^r) support; radius three costs O(N m³) per support evaluation and O(c³) support storage, with recentring bounded by `SITE_RECENTRE_BACKSTOP`.
+
+With the exact-bit limit fixed, the count recursion costs at most O(N m² + m³)
+time and O(m² + N) extra space. The search keeps O(m) candidate modes. A complete
+set of local group calculations costs at most O(N m²) per candidate, including
+the cancellation fallback. Neither route enumerates the Cartesian product of the groups.
 
 <a id="u10"></a>
 ## u10 Founder alleles: context-refit site posterior with background state
@@ -629,13 +692,19 @@ Cost and scope: O(shadow_combinations S m K²) for the bounded family scoring ro
 
 Final assembly keeps reducing linked components until its stopping rule is met. With B prepared blocks, each level touches the full L-site input before proxy thinning and refinement. The approved complexity exception for exact assembly is O(L log B) across reducing levels at fixed batch width. The one- and two-level context assemblies have bounded depth. Within one level the ordered refined and unrefined level-one contexts are merged into the component spans by two linear scans. For read-sharing identities, scan in both directions only as far as each sample's first and last informative objective sites.
 
-Bind the complete join input and parameter closure into a content digest, publish one checked result and reuse it only on exact derivation agreement. Keep level-plan spans and diagnostic census labels separate from scientific identity. Physical record location and cache object identity do not choose the search path.
+The join identity binds the input components, common masks, branches, settings,
+prepared calls and their ALT probabilities. Corrected joins also stream the selected
+samples' scoring rows into the digest. With fractional read memory, interior scores can
+change even if the first and last informative scores agree. Workers receive the ALT
+probabilities for posterior row distances. Two branches can share a search only when
+their called probabilities, input calls and source partitions agree.
 
 Implementation: [stages/assembly/records.py](../../haplotype_reconstruction/stages/assembly/records.py), [science/assembly/hierarchy/batch.py](../../haplotype_reconstruction/science/assembly/hierarchy/batch.py).
 
 Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
 
-Cost and scope: O(sites x K). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Per level this costs O(K L) for panel fields plus O(N L) for corrected
+evidence. The scoring digest reads a single sample slice at a time.
 
 <a id="aj37"></a>
 ## aj37 Founder gate (count rule)
@@ -644,28 +713,74 @@ The tie convention orders paths first by their individual allele-swap and revers
 
 A count decision compares a larger panel X+ (K1 = K + 1 rows) with a smaller one. The path-code test ([aj30](#aj30)) sums per-sample gains d_s that mix three things: genuine sequence novelty of a distinct biological founder, copying-chain switches saved by a pedigree recombinant (one-switch or multi-switch mosaic of the other rows), and hemizygous-deletion or reference-bias allelic-dropout shadows (where losing reads from an existing founder a in carrier (a, p) makes the carrier appear homozygous (p, p)). Summed over carriers, both recombinants and allelic-dropout shadows can pay any fixed code without being biological founders. Before the path-code test may keep or add X+, X+ must pass the founder gate; the gate is asked only when the path-code test would keep X+, and a larger panel it refuses is withheld (the smaller panel stands without ambiguity).
 
-The gate is asked of every count decision at every level, level one to the whole contig: join births (the extra row r is the added path; a birth's gated decision is the one its panel's birth memo keeps), join deaths of the shadow family and of the final census (r is the death tested; a pure mosaic without a private cell is deleted by the path-code test and never reaches the gate), and refinement deletion probes (r is the reported death-class member). Each decision supplies the rows of X+ (K rows), r, the alternative rows A and the decision's path-code threshold C_K = sum_b log R_b - log(K (K - 1) / (K + 1)), the description length of r as a path through the span's prepared rows ([aj30](#aj30)). A is the decision's smaller panel: X+ without r in a join, or the refit panel Y whose scores the probe compared in refinement. Because a refinement refit can re-link rows to absorb r's material while fragmenting a dropped founder across several rows of X+, refinement matches each row of Y to at most one identical row of X+ and evaluates every remaining absent row of X+ against Y (or r alone if no row is absent). X+ passes refinement's gate when the residual evidence summed over the absent rows exceeds C_K, the residuals entering with their signs (`sum_r G_free(r | Y) > C_K`): a negative allelic-dropout shadow row cannot hide behind positive rows. When that sum does not pay the code, X+ still passes if Y re-links rows (at least two absent rows), every row of X+ passes the self-gate against its own siblings (`min_r G_free(r | X+ without r) > C_K`, so X+ holds no single-row recombinant or allelic-dropout shadow), and one of two conditions holds: the span is an intermediate level-one component feeding level two, where short-span compression of two founders into joined rows of Y must not drop a founder before wider spans see it; or, on wider spans (level two and above, or a terminal level-one contig), the summed residual plus the mean over the absent rows of their positive one-dimensional mosaic switch costs exceeds C_K (`sum_r G_free(r | Y) + mean_r max(0, sw1(r | Y)) > C_K`). In this second case neither panel owns sequence the other lacks: the absent rows of each are mosaics of the other's rows. The two truths that produce it, a true panel that a smaller refit covers with joined rows and a panel whose extra rows are recombinants of its founders, are not separated by any statistic of the gate, and the switch-cost condition is a guard whose answer depends on the span's length through C_K: it refuses recombinant rows on long spans and also true panels there. The refinement's optimistic deletion bound, which proves a round's keep over every row at once, may skip a round only if every row of the panel passes against the remaining rows under the bound's own threshold. What a skipped round proves is the first condition and the self-gate, not the switch-cost condition, so on wider spans a skipped round can keep a panel that the evaluated round would have refused (in known-truth fixtures 35 of 1,944 rounds, the skipped answer the true one each time; in replayed pipeline components none of 275).
+The gate is used for join births and deaths and refinement deletion probes at every
+level. It tests whether the larger panel's additional sequence is explained by a
+mosaic of the smaller panel. The threshold is the path-code price in [aj30](#aj30).
 
-Founder-novelty statistic. Over the span's objective sites (kept sites with a called prepared row, as founder refinement's objective F reads them, [RC01](refinement.md#rc01)) and for the decision's scored samples (the batch's informative samples `task.samples` in joins; the scoring view in refinement):
+1. A diploid copying model assigns a posterior weight to each unordered pair of
+   founder rows at each informative site. Checkpointed forward and backward passes
+   integrate over the carrier paths. A sample can support several possible partners.
+2. For a tested row, accumulate its weighted emission, the carrier mass and the
+   alternative emissions at each site. If the tested row and its partner agree on
+   an allele and the alternative predicts a heterozygote, pool the relevant carrier
+   evidence before comparing ordinary and dropout explanations. Unknown alleles that
+   copy the same prepared row share a latent allele.
+3. Run two tempered single-copy forward and backward passes through the alternative
+   rows. One uses the difference in data emissions divided by carrier mass plus one.
+   The other uses sequence mismatches, charging for unknown alleles and recognising
+   shared latent codes. Both use genetic-map copying costs and inverse temperature 8.
+4. Use the smaller residual as `G_free`. Near ties, blend the posterior switch costs
+   from the two passes. The sequence-based upper bound can rule out a candidate
+   before running the diploid calculation.
 
-1. pi+_s is s's maximum-path diplotype under X+ by F's own recurrence over the unordered row pairs: robust pair-code emissions e (the centred log evidence of the pair's code, floored at `CENTRED_FLOOR`) at s's informative sites, and the map's switch cost `log(1 - rho (1 - 1/K)) - log(rho / K)` per changed homologue, `rho = 1 - exp(-H)` over the reset hazards H since s's previous informative site (`reset_rate`, default `DEFAULT_RESET_RATE`, floored at `MAP_PROBABILITY_FLOOR`). Traceback uses checkpoints every `CHECKPOINT_STEP` informative sites so worker memory stays bounded up to K = 30 and long contigs.
-2. Hemizygous-deletion / allelic-dropout null emission `e_null(s, f, x)` for each carrier s of r with partner p at site f and each candidate row x of A:
-   - When `p != r` and `r_f`, `x_f`, `p_f` are all called with `r_f != x_f` and `r_f == p_f` (so x predicts a heterozygote while r predicts homozygosity for partner p's allele, the signature of a hemizygous deletion or allelic dropout on x), these carriers are pooled at the site before one maximum is taken, `max(sum_s e_s(r, p), sum_s e_s(x, p))`, not a sum of per-carrier maxima: a site where every such carrier shows dropout earns at most zero, partial dropout with heterozygous reads counts against r, and read noise on a genuine founder cancels across carriers.
-   - Otherwise (heterozygosity-explaining sites `r_f != p_f` where `x_f == p_f`, homozygous `(r, r)` sites comparing opposite homozygotes, agreed sites and uncalled sites), `e_null(s, f, x) = e_s(x, x if p == r else p)`.
-3. Dual shared copying-model mosaics `z_data`, `z_seq` in `A^L`: at every covered site f (`N_f > 0` carriers of r in pi+), accumulate `E_r[f] = sum_s e_s(r, p)` and `E_null[x, f] = sum_s e_null(s, f, x)` in deterministic ascending sample order. Fit two S-invariant shared row-level mosaics with the map's per-homologue switch cost `c(rho_f, K_a) = log(1 - rho_f (1 - 1/K_a)) - log(rho_f / K_a)` (`K_a = |A|`):
-   - `z_data`: 1-D Viterbi over covered sites on the per-carrier mean emissions `E_null[x, f] / N_f`.
-   - `z_seq` (whenever r has at least one kept called site): single-copy haplotype-sequence copying mosaic matching r's coded allele against `alternative[x, f]` over all covered or kept-called sites using `SEQUENCE_MISMATCH_RATE` (`e = 0.12`), charging `0` only when the two codes are identical (agreeing called alleles, or the same unknown label in both rows), the mismatch penalty `ln((1 - e) / e)` on a called disagreement, and the unknown penalty `ln(2 (1 - e))` whenever the codes differ and either is unknown, including an uncalled r against a called `x`. Solved over the lexicographic additive pair `(dp_seq, dp_data)` where `dp_data` accumulates `E_null[x, f]` on covered sites (`0` on uncovered kept-called sites), breaking discrete sequence ties within `_SEQ_TIE_TOL * (1 + scale)` (`1e-11`) by higher cohort data support in a two-pass row-order-invariant selection. This catches short exact recombinant tails above the `SEQUENCE_MISMATCH_RATE` (`0.12`, ~6 differing called SNPs at typical map switch costs) statistical distinguishability floor whose per-carrier mean data contrast falls below `c(rho_f, K_a)`, without overfitting isolated or small clustered private SNPs at large K.
-4. Residual non-dropout sequence evidence `G_free = sum_{f: N_f > 0} [E_r[f] - E_null[z_f, f]]`, and covered-site mosaic switch cost `sw1 = sum_{covered switches j of z} c(rho_j, K_a)` (counted once for the shared mosaic, independent of carrier count `N_f`, projecting `z_seq` onto covered-to-covered state transitions). Both `z_data` and `z_seq` are scored on the cohort data over covered sites, and the mosaic yielding the strictly smaller `G_free` (breaking exact ties by smaller covered-site `sw1`) is selected. Any exact one-switch or multi-switch recombinant of A whose segments exceed the `SEQUENCE_MISMATCH_RATE` (`0.12`, ~6 differing called SNPs) statistical distinguishability floor of `z_seq` (or whose per-carrier mean data contrast pays `c(rho_f, K_a)` in `z_data`) gives `G_free ~ 0 << C_K`; sub-floor ultra-short recombinant segments remain inside the large-K birthday-paradox floor against private-SNP clusters and, when shared by many carriers, can still yield `G_free > C_K` because `G_free` sums across carriers while `z_data` averages per carrier. Any allelic-dropout shadow of a row of A gives `G_free <= 0` and `sw1 = 0`, and a genuine biological founder yields heterozygote-over-homozygote and opposite-homozygote evidence across its carriers that grows with depth.
+A single additional row passes when its residual exceeds the path-code price.
+The gate also reports its margin and an uncertainty band of the larger of one nat
+and 5% of that price. For a smaller panel refitted after deletion, sum signed
+residuals over unmatched rows. When the sum falls short, a rearrangement of surviving
+rows can count toward keeping the panel only if all its rows pass the self-gate.
+The contribution increases smoothly with the fraction of edited blocks up to half
+a span. Wider spans use the mean positive switch cost of unmatched rows. Intermediate
+first-level components can retain a self-supported panel after full rearrangement.
 
-Rule. Against an unrefitted subset `A = X+ without r` (joins and the refinement self-gate), r is a founder iff `G_free > C_K` (strictly). Against a refit smaller panel Y in refinement, X+ passes iff `sum_r max(0, G_free(r | Y)) > C_K`, or `len(absent) >= 2`, `min_r G_free(r | X+ without r) > C_K`, and either the span is an intermediate level-one component feeding level two or `sum_r max(0, G_free(r | Y) + sw1(r | Y)) > C_K`. A row with no informative carrier has `G_free = sw1 = 0` and is never kept.
+A mapped deletion may skip the refit only if both the [score and bootstrap
+bounds](refinement.md#rc10) and the founder evidence prove a clear keep.
+A single-block pure subset needs a self-gate margin beyond the uncertainty
+band. Across multiple blocks the smaller panel can rearrange the surviving
+paths. Even tied scores can give different founder evidence. The following
+lower bound applies to every rearrangement.
 
-REF/ALT: swapping the alleles maps p0 to p2 and every called allele a to 1 - a, so every pair code reads the swapped evidence of its mirror code, `r_f == p_f` and `r_f != x_f` are invariant, and every `e_r`, `e_null`, sequence match/mismatch emission, `z_data`, `z_seq`, `G_free` and `sw1` is unchanged. Depth enters only through the evidence, so the rule scales naturally with coverage. Aside from `SEQUENCE_MISMATCH_RATE`, `CENTRED_FLOOR`, `DEFAULT_RESET_RATE`, `MAP_PROBABILITY_FLOOR` and the path code are the run's own. A span without a genetic map or evidence (unit fixtures of other machinery) runs the path-code test alone.
+At each site take the least contrast between the current row and any
+prepared allele, also allowing zero for an intact path. For an unknown
+allele allow the most favourable shared or independent latent. Both
+copying posteriors average these contrasts. Where the K current rows
+are locally distinct, at least one is missing from any K − 1 paths.
+For each possible omission sum the extra loss forced by excluding that
+row across the block. Two or more omissions cost at least the sum of the
+two smallest such losses.
+
+Exactly one omission fixes all remaining rows within the block up to
+permutation. Condition on the first and last retained copying states.
+Outside evidence only changes the mixture weights of these endpoint pairs.
+Use the least conditional mean loss over all pairs and both copying models
+to tighten the single-omission bound. Take the cheaper of the single and
+multiple omission bounds in each block. This calculation uses O(L K³)
+time and O(K²) scratch per worker beyond the carrier statistics and site and block
+arrays. The full comparison runs when either bound is inconclusive,
+including unresolved copy symmetries. A proven keep can avoid a shadow
+enumeration that would otherwise exhaust its budget.
+Without a founder gate the path-code bound alone can still certify a skip.
 
 Implementation: [science/assembly/count_rule/founder_gate.py](../../haplotype_reconstruction/science/assembly/count_rule/founder_gate.py), [science/assembly/join/count_step.py](../../haplotype_reconstruction/science/assembly/join/count_step.py), [science/assembly/join/search.py](../../haplotype_reconstruction/science/assembly/join/search.py), [science/assembly/hierarchy/batch.py](../../haplotype_reconstruction/science/assembly/hierarchy/batch.py), [science/assembly/refinement/count.py](../../haplotype_reconstruction/science/assembly/refinement/count.py), [science/assembly/refinement/run.py](../../haplotype_reconstruction/science/assembly/refinement/run.py), [stages/assembly/refinement.py](../../haplotype_reconstruction/stages/assembly/refinement.py), [stages/assembly/final.py](../../haplotype_reconstruction/stages/assembly/final.py).
 
 Parameters by name: `SEQUENCE_MISMATCH_RATE`, `CENTRED_FLOOR`, `DEFAULT_RESET_RATE`, `MAP_PROBABILITY_FLOOR`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: pi+ is O(S n K^2 / 2) per pass over S samples and n informative sites, the order of one evaluation of F on X+; join births and stripped join deaths evaluate only the focal row in one pass, while panel-wide calls (unstripped join deaths, deletion-bound self-gate and refinement absent-row chunks) run in `ceil(T / strip_size)` passes (one pass whenever `T <= strip_size`, at most O(S n K^3) when stripped at large K and L). Accumulation is O(S n K_a) and the shared mosaic Viterbi is O(L K_a) per tested row. Only decisions the path-code test accepts run the gate, concurrent callers share an internal lock and cache, and results are cached per span, panel and alternative. Memory: checkpointed per-worker traceback (`CHECKPOINT_STEP` stride) plus capped sample-batch (`_BATCH_BUF_BUDGET`) and accumulation-strip (`_ACCUM_BUDGET_BYTES`) buffers keep `working_bytes` bounded (monotonic in K and under 1 GiB even at K = 30, L = 10^6 sites and 76 threads); join batch and refinement component memory estimates include it for their threads. Linear in sites, at most cubic in K (K = 30 included).
+For S samples and L sites the diploid pass costs O(S L K²) per strip of tested
+rows. Up to K strips are needed when memory limits each strip to one row.
+The sample batch accounts for forward checkpoints, offsets, backward vectors,
+the dense accumulation buffers and the largest segment of shared latent alleles.
+Batch buffers target 160 MiB and accumulated statistics target 256 MiB. Each
+allocation must fit at least one sample or row. The memory estimate allows for that
+minimum and counts per-worker scratch separately.
 
 <!-- named mechanism anchors -->
 

@@ -433,8 +433,11 @@ def test_a30_08_10_11_12_fused_equivalence_atomic_bind_and_selective_io(tmp_path
     assert_array_equal(prod.callable_offsets, sp_off_r)
     assert_allclose(prod.callable_spans, sp_rows_r, rtol=RTOL, atol=ATOL)
     assert_array_equal(prod.marker_counts, mc_ref)
-    assert_allclose(prod.expected_crossovers, exp_ref, rtol=RTOL, atol=ATOL)
-    assert_allclose(prod.exposure, exu_ref, rtol=RTOL, atol=ATOL)
+    # D10-37: Recombination.expected_crossovers / exposure always use canonical (n_edges, 1) totals independent of RAM budget.
+    assert prod.expected_crossovers.shape == (9, 1)
+    assert prod.exposure.shape == (9, 1)
+    assert_allclose(prod.expected_crossovers, exp_ref.sum(axis=1, keepdims=True), rtol=RTOL, atol=ATOL)
+    assert_allclose(prod.exposure, exu_ref.sum(axis=1, keepdims=True), rtol=RTOL, atol=ATOL)
 
     # _decidable_matrix fallback on overlapping/unsorted synthetic spans
     f_arr = np.array([20.0, 60.0], dtype=np.float64)

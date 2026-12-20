@@ -315,6 +315,7 @@ def test_a31_contamination_header_quotes_special_chars_and_header_parses(tmp_pat
         "flagged": np.array([False, True, True], dtype=np.bool_),
         "donor": np.array([-1, 0, 1], dtype=np.int32),
         "donor_alpha": np.array([0.0, 0.24, 0.39], dtype=np.float64),
+        "correction_alpha": np.array([0.05, 0.24, 0.39]),
         "residual": np.array([0.5, 0.01, 0.02], dtype=np.float64),
         "interpret_with_care": np.array([False, False, True], dtype=np.bool_),
         "alpha_lower_bound": np.array([False, False, True], dtype=np.bool_),
@@ -400,10 +401,12 @@ def test_a32_contamination_csv_order_finite_and_flagged_libraries(tmp_path):
         "flagged": np.array([False, True, False], dtype=np.bool_),
         "donor": np.array([-1, 0, -1], dtype=np.int32),
         "donor_alpha": np.array([0.0, 0.28, 0.0], dtype=np.float64),
+        "correction_alpha": np.array([0.0, 0.29, 0.0]),
         "residual": np.array([float("nan"), 0.02, float("inf")], dtype=np.float64),
         "interpret_with_care": np.array([False, False, False], dtype=np.bool_),
     }
     rows = contamination_rows(decision)
+    assert rows[1][7] == "0.29000"  # mixture mean formatted in the report
     joined = ",".join(cell for row in rows for cell in row).lower()
     assert "nan" not in joined and "inf" not in joined
 

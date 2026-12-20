@@ -414,17 +414,15 @@ def release_family_kind(status: str) -> Literal["biological", "unverified", "dia
 
 
 def strip_prepared_for_join(prepared: tuple[PreparedPanel, ...]) -> tuple[PreparedPanel, ...]:
-    """Return prepared panels with unused ``alt_probability`` and ``support`` (~88% of panel bytes)
-    replaced by zero-width float64 arrays for join IPC transport.
+    """Omit support from join IPC. Keep ALT probabilities for row distances.
 
-    Join search, linker EM, count rule and founder gate never read ``alt_probability`` or ``support``,
-    while ``materialise`` slices row axes safely on zero-width (R, 0) arrays. Completion records and
-    final exchange panels retain the full arrays on the contig worker.
+    Materialisation preserves the zero-width support array. Completion and
+    exchange on the contig worker still use the original full panels.
     """
     empty_by_rows: dict[int, NDArray[np.float64]] = {}
     stripped = []
     for panel in prepared:
-        if panel.alt_probability.shape[1] == 0 and panel.support.shape[1] == 0:
+        if panel.support.shape[1] == 0:
             stripped.append(panel)
             continue
         rows = panel.rows
@@ -433,7 +431,7 @@ def strip_prepared_for_join(prepared: tuple[PreparedPanel, ...]) -> tuple[Prepar
             blank = np.empty((rows, 0), dtype=np.float64)
             blank.flags.writeable = False
             empty_by_rows[rows] = blank
-        stripped.append(replace(panel, alt_probability=blank, support=blank))
+        stripped.append(replace(panel, support=blank))
     return tuple(stripped)
 
 
@@ -462,7 +460,7 @@ class JoinTask:
         freeze_record_arrays(self)
 
     def stripped_for_transport(self) -> JoinTask:
-        """Return a JoinTask with unused prepared ``alt_probability``/``support`` stripped for IPC."""
+        """Return a JoinTask with unused prepared ``support`` stripped for IPC."""
         stripped = strip_prepared_for_join(self.prepared)
         if all(a is b for a, b in zip(stripped, self.prepared, strict=True)):
             return self

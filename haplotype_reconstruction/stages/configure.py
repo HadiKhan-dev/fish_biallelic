@@ -125,7 +125,7 @@ def stage_configs(
     from ..science.assembly.parameters import AssemblyParameters
     from ..science.discovery.parameters import DiscoveryParameters
     from ..science.evidence.parameters import EvidenceParameters
-    from ..science.painting.parameters import FOREIGN_READ_SHARE_FLOOR, PaintingParameters
+    from ..science.painting.parameters import PaintingParameters
     from ..science.pedigree.parameters import PedigreeParameters
     from ..science.phase.parameters import PhaseParameters
     from ..science.recombination.parameters import RecombinationParameters
@@ -167,8 +167,6 @@ def stage_configs(
 
             ordered = read_breakpoint_table(ordered_path).rows
     share = float(settings.painting.foreign_read_share)
-    if 0.0 <= share < FOREIGN_READ_SHARE_FLOOR:
-        share = 0.0     # a negligible declared share switches the foreign class off
     return StageConfigs(
         evidence,
         DiscoveryParameters(),

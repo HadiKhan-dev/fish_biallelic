@@ -45,7 +45,8 @@ def materialise_founders(allele_probabilities, rng: np.random.Generator) -> list
     """Concrete founder haplotypes (int8 0/1) from template probabilities float[H, L, 2].
 
     Each site takes its most probable allele; exact ties (including unknown (0.5, 0.5) cells) are
-    resolved by ``rng``, haplotype by haplotype, so no reference bias enters the truth.
+    resolved using a fixed-length vector drawn unconditionally per haplotype from ``rng``, so
+    crossing an exact tie at one site never shifts the RNG stream for other sites or haplotypes.
     """
     result = []
     for haplotype in allele_probabilities:
@@ -55,9 +56,10 @@ def materialise_founders(allele_probabilities, rng: np.random.Generator) -> list
         if np.any(~np.isfinite(values)) or np.any(values < 0.0) or np.any(np.sum(values, axis=1) <= 0.0):
             raise InputError("founder template probabilities must be finite, nonnegative, with positive mass")
         alleles = np.argmax(values, axis=1).astype(np.int8)
+        tie_breakers = rng.integers(0, 2, size=len(values), dtype=np.int8)
         tied = values[:, 0] == values[:, 1]
         if np.any(tied):
-            alleles[tied] = rng.integers(0, 2, size=int(np.sum(tied)), dtype=np.int8)
+            alleles[tied] = tie_breakers[tied]
         result.append(alleles)
     return result
 

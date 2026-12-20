@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from functools import partial
 
 import numpy as np
 from scipy.optimize import minimize
+
+
+def _smoothstep(val: float) -> float:
+    """Monotone C^1 cubic smoothstep clamped to [0, 1]."""
+    s = min(max(float(val), 0.0), 1.0)
+    return s * s * (3.0 - 2.0 * s)
+
+
+_ZERO_LOSS_ACTIVATION_BAND = 0.02
+_ANCHORED_KKT_HARD = 3e-7
+_ANCHORED_KKT_LIMIT = 1e-4
 
 
 def _row_moments(row, *, depth, short, gaps, quadruples, blocks, pair_blocks, quartet_blocks, distances):
@@ -139,7 +151,7 @@ def _shape_row(row, *, depth, site_bin, gap_index, bins, unique):
     return squared, exposure
 
 
-def _anchored_shape(depth, rows, gaps, edges, grid, loss, map_work):
+def _anchored_shape(depth, rows, gaps, edges, grid, loss, map_work, *, return_gap: bool = False):
     """Fit unit covering masses using the actual depth-exposure-weighted gaps in each lag bin."""
     unique, gap_index = np.unique(gaps, return_inverse=True)
     bins = len(edges) - 1
@@ -159,7 +171,7 @@ def _anchored_shape(depth, rows, gaps, edges, grid, loss, map_work):
     den = np.bincount(bin_index, weights=exposure, minlength=bins)
     active_bins = den > 0
     if active_bins.sum() < 2:
-        return None
+        return (None, math.inf) if return_gap else None
     # cumulated weights and weighted distances give E[(1 - gap / length)+] for each bin and grid length.
     first = np.searchsorted(bin_index, np.arange(bins))
     stop = np.searchsorted(bin_index, np.arange(bins), side="right")
@@ -180,7 +192,7 @@ def _anchored_shape(depth, rows, gaps, edges, grid, loss, map_work):
                    method="SLSQP", options={"ftol": 1e-14, "maxiter": 1200})
     p = np.maximum(0, opt.x)
     if not np.isfinite(p).all() or p.sum() <= 0:
-        return None
+        return (None, math.inf) if return_gap else None
     p /= p.sum()
     gradient = gram @ p - b
     # Polish a boundary iterate by exact quadratic minimization along feasible two-coordinate transfers.
@@ -197,15 +209,21 @@ def _anchored_shape(depth, rows, gaps, edges, grid, loss, map_work):
         p[leave] -= amount
         p[enter] += amount
         gradient += amount * (gram[:, enter] - gram[:, leave])
-    if p @ gradient - gradient.min() > 3e-7:
-        return None
-    return p
+    kkt_gap = float(p @ gradient - gradient.min())
+    if kkt_gap > _ANCHORED_KKT_LIMIT:
+        return (None, kkt_gap) if return_gap else None
+    return (p, kkt_gap) if return_gap else p
 
 
 def check_zero_loss(law, depth, rows, positions, edges, parameters, z, *, map_work=map):
-    """Return the effective law and the evidence for changing a fitted zero within an inferred library."""
-    if law.status != "fitted" or law.loss != 0.:
+    """Return the effective law and the evidence for correcting a small/zero fitted loss within an inferred library.
+
+    Activates smoothly over ``law.loss in [0, 0.02]`` instead of exact equality ``law.loss == 0.0``, and shrinks
+    the corrected loss continuously across every statistical gate boundary so crossing any gate by ``+-eps``
+    produces zero jump in ``loss`` or ``weights`` (D03-11)."""
+    if law.status != "fitted" or float(law.loss) >= _ZERO_LOSS_ACTIVATION_BAND:
         return law, None
+    w_zero = _smoothstep((_ZERO_LOSS_ACTIVATION_BAND - float(law.loss)) / _ZERO_LOSS_ACTIVATION_BAND)
     x = np.asarray(positions, dtype=np.int64)
     distances = parameters.loss_contrast_gap_bp
     gaps = np.diff(x)
@@ -236,20 +254,47 @@ def check_zero_loss(law, depth, rows, positions, edges, parameters, z, *, map_wo
     loss, quartet, quality_variance, mismatch = values
     info.update(paired_loss=float(loss), quartet_loss=float(quartet), quality_variance=float(quality_variance),
                 pair_minus_triplet=float(mismatch), cluster_se=se.tolist())
-    if loss <= z * se[0] or quartet <= z * se[1]:
+    z_f = float(z)
+    if loss <= z_f * se[0] or quartet <= z_f * se[1]:
         return law, dict(info, status="zero_supported_or_unresolved")
-    if loss > parameters.maximum_loss or quality_variance < -z * se[2] or abs(mismatch) > z * se[3]:
+    if loss > parameters.maximum_loss or quality_variance < -z_f * se[2] or abs(mismatch) > z_f * se[3]:
         return law, dict(info, status="loss_model_unresolved")
     intensity = _matched_intensity(depth, rows, x, short, parameters.loss_cluster_bp, map_work)
     info["matched_intensity"] = intensity
     if any(intensity.get(key) is None for key in ("excess", "sample_se", "block_se")):
         return law, dict(info, status="intensity_unresolved")
-    if intensity["excess"] <= z * max(intensity["sample_se"], intensity["block_se"]):
+    se_int = max(float(intensity["sample_se"]), float(intensity["block_se"]))
+    if float(intensity["excess"]) <= z_f * se_int:
         return law, dict(info, status="intensity_not_supported")
-    masses = _anchored_shape(depth, rows, gaps, edges, law.grid, loss, map_work)
+    z_band = max(0.5 * z_f, 0.5)
+    w_loss = _smoothstep((float(loss) / max(float(se[0]), 1e-30) - z_f) / z_band)
+    w_quart = _smoothstep((float(quartet) / max(float(se[1]), 1e-30) - z_f) / z_band)
+    cap_band = max(0.05, 0.1 * float(parameters.maximum_loss))
+    w_cap = _smoothstep((float(parameters.maximum_loss) - float(loss)) / cap_band)
+    w_qv = _smoothstep((float(quality_variance) / max(float(se[2]), 1e-30) + z_f) / z_band)
+    w_mis = _smoothstep((z_f - abs(float(mismatch)) / max(float(se[3]), 1e-30)) / z_band)
+    w_int = _smoothstep((float(intensity["excess"]) / max(se_int, 1e-30) - z_f) / z_band)
+    w_gates = w_zero * w_loss * w_quart * w_cap * w_qv * w_mis * w_int
+    if w_gates <= 0.0:
+        return law, dict(info, status="zero_supported_or_unresolved")
+    masses, kkt_gap = _anchored_shape(depth, rows, gaps, edges, law.grid, loss, map_work, return_gap=True)
     if masses is None:
         return law, dict(info, status="shape_unresolved")
+    if kkt_gap <= _ANCHORED_KKT_HARD:
+        w_kkt = 1.0
+    else:
+        w_kkt = _smoothstep(
+            (math.log10(_ANCHORED_KKT_LIMIT) - math.log10(max(kkt_gap, 1e-30)))
+            / (math.log10(_ANCHORED_KKT_LIMIT) - math.log10(_ANCHORED_KKT_HARD))
+        )
+    w_corr = w_gates * w_kkt
+    if w_corr <= 0.0:
+        return law, dict(info, status="shape_unresolved")
+    base_loss = float(law.loss)
+    loss_eff = base_loss + w_corr * max(0.0, float(loss) - base_loss)
+    target_weights = masses * (1.0 - loss_eff) / law.grid
+    weights_eff = (1.0 - w_corr) * law.weights + w_corr * target_weights
     # Keep the inherited memoryless regime. The read-state stage refits its carry
     # on the original sharing curve across all measured lags at the corrected loss.
-    corrected = replace(law, weights=masses * (1 - loss) / law.grid, loss=float(loss))
-    return corrected, dict(info, status="corrected")
+    corrected = replace(law, weights=weights_eff, loss=float(loss_eff))
+    return corrected, dict(info, status="corrected", correction_weight=float(w_corr))

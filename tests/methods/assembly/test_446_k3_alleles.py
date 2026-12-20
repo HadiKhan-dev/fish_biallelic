@@ -696,3 +696,32 @@ def test_site_posterior_bounds_and_overloads_one_to_one():
             extra = set(decl.dispatcher.signatures) - set(decl.overloads)
             assert not extra, f"undeclared overloads on {decl.function}: {extra}"
     assert seen == exact_checked
+
+
+@pytest.mark.parametrize("mode", ["mixed", "sparse", "all_guarded"])
+def test_disjoint_component_cubes_reuse_fields_and_match_positive_enumeration(mode):
+    """Check shared fixed terms across disjoint components including exact zeros and inactive bits."""
+    k, n = 30, 12
+    rng = np.random.default_rng(45203)
+    gl, obs, w, cohort = _make_site_inputs(rng, n, k, mode)
+    obs[2] = False
+    consts, unaries, couplings, _, _, _, _, use, sg = _build_quads(gl, obs, w, cohort)
+    c0, u_pos, e_norm, scales = sp._feedback_positive_terms_factorized(gl, obs, w, cohort, sg)
+    c_all, u_all, p_all, _ = sp._feedback_positive_terms_masked(gl, obs, w, cohort, use)
+    group = np.arange(k, dtype=np.int64) % 8
+    group[-2:] = -1
+    b = rng.integers(0, 2, k)
+    b[:2] = 1
+    base, field = np.zeros(n), np.zeros((n, k))
+    sp._local_fields_impl(
+        consts, unaries, couplings, c0, u_pos, np.empty((0, 0, 0, 0)), scales, use, sg, np.bool_(True),
+        b, base, field, w, e_norm,
+    )
+    fixed = np.full((n, 8), -1.0)
+    for g in range(8):
+        core = np.flatnonzero(group == g)[::-1].copy()
+        got = sp._component_cube(base, field, couplings, use, b, core, group, c0, u_pos, w, e_norm, scales, sg, fixed)
+        expected = _brute_core_cube(c_all, u_all, p_all, use, b, core)
+        assert_allclose(got, expected, **_FTOL)
+    # The dominant pair in sample zero forces the positive-sum fallback.
+    assert (fixed[0] >= 0.0).all()

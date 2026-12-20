@@ -56,13 +56,12 @@ def test_every_panel_nll_is_at_most_the_null_with_its_entry_costs(seed, config):
 
 
 @pytest.mark.parametrize("scale", [0.0, 1.0, 100.0, 1e4, 1e6, 1e8, 1e10])
-def test_quanta_are_powers_of_two_above_floor_and_scaled_magnitude(scale):
+def test_quanta_are_continuous_above_floor_and_scaled_magnitude(scale):
     quanta = BlockQuanta.for_scale(scale)
     for kind in KINDS:
         floor, factor = QUANTUM_KINDS[kind]
         value = getattr(quanta, kind)
-        assert math.frexp(value)[0] == 0.5  # exactly a power of two
-        assert value == power_of_two_ceiling(max(floor, factor * scale))
+        np.testing.assert_allclose(value, max(floor, factor * scale), rtol=1e-9, atol=1e-10)
         # The floor sits NOISE_MARGIN above the kind's measured noise motion.
         assert floor == power_of_two_ceiling(NOISE_MARGIN * NOISE_MOTION[kind])
 
@@ -81,13 +80,13 @@ def test_search_keeps_the_block_quanta_of_its_null_nll(known_block, known_result
     assert workspace.quanta == BlockQuanta.for_scale(scale)
 
 
-def test_tie_classes_chain_consecutive_gaps():
+def test_tie_classes_are_leader_anchored_balls():
     q = 0.125
     values = [0.0, 0.6 * q, 1.2 * q, 3.0 * q, 3.5 * q]
     classes = tie_classes(values, q)
-    # 0 and 1.2q differ by more than q yet share a class through 0.6q (single linkage).
-    np.testing.assert_array_equal(classes.classes, B.chained_classes(values, q))
-    np.testing.assert_array_equal(classes.classes, [0, 0, 0, 1, 1])
+    # 0 and 1.2q differ by more than q from leader 0, so leader-anchored balls start a new class at 1.2q.
+    np.testing.assert_array_equal(classes.classes, [0, 0, 1, 2, 2])
+    assert np.all(classes.spans <= q + 1e-12) and classes.wide_classes == 0
 
 
 def test_tie_class_order_secondary_then_content_and_reversal_of_content_only():

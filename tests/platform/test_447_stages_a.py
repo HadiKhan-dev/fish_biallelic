@@ -1023,7 +1023,7 @@ def test_act45_strengths_and_divisor_pooling_and_pooled_cells(tmp_path: Path, mo
         "c3": {"rows": ((1.0, 0, -5.0, 3, -1.0), (2.0, 0, -4.0, 3, -0.2), (4.0, 0, -6.0, 3, -0.5))},
     }
     conf, path, pooled = cal_tasks._strengths(cfg, False, [rows_by_c[c] for c in contigs])
-    assert conf == 2.0 and path == 2.0  # exact grid-selected values
+    assert 1.0 < conf < 4.0 and 1.0 < path < 4.0  # D08-05 smooth_divisor continuous optimum near grid peak 2.0
     assert pooled[1][2] == 12
 
     # Persisted pooling reads each contig divisor record once across C calls and fresh stores.

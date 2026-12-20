@@ -399,13 +399,14 @@ class TestBatchBSel1eW1:
             def state(self, *_args, **_kwargs):
                 nonlocal calls
                 calls += 1
-                raise AssertionError("workspace.state must not be called when len(moves) > K")
+                return {"log_likelihood": -10.0}
 
         panel = np.array([[0, 0, 0, 0, 0, 0], [1, 1, 1, 1, 1, 1]], dtype=np.int64)
         freq = np.array([0.5, 0.5])
         moves = [(0, np.array([s], dtype=np.intp)) for s in range(3)]  # 3 > K=2
+        # D04-27: above cap, tests O(1) symmetric simultaneous flip (1-2 calls) rather than O(len(moves)).
         assert sel_fit._tied_move(panel, freq, moves, _CountingWorkspace(), -10.0) is None
-        assert calls == 0
+        assert 1 <= calls <= 2
 
     def test_sel1e_batched_halving_drop_add_and_tie_class_preservation(self):
         tol = 2.0**-10

@@ -122,7 +122,8 @@ class PathRelease:
     allele; supporters int64[K, L_kept] favourable carriers by count; unknown_copy_fraction:
     posterior unknown-state occupancy over all copies (report); has_depth bool[N];
     unknown_slots int8[N]; unknown_mass float; favourable_band_cells: observed carrier cells whose
-    gain lies inside the favourable band (diagnostic; defaults to zero)."""
+    gain lies inside the favourable band (diagnostic, defaults to zero). direct_support
+    is the maximum of tapered count and favourable mass for context rescue."""
 
     calls: NDArray[np.int8] = record_field("call")
     probability: NDArray[np.float64] = record_field("state", units="probability")
@@ -133,6 +134,7 @@ class PathRelease:
     unknown_mass: float = record_field("state")
     favourable_band_cells: int = record_field("diagnostic", default=0)
     context_cells: int = record_field("state", default=0)
+    direct_support: NDArray[np.float64] | None = record_field("state", units="expected count", default=None)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -164,7 +166,7 @@ class ContextProposal:
     of the component's refitted founders (canonical search-frame lexicographic order, reversed
     when ``search_alleles_reversed=True``; -1 uncalled), ``multiplicity``
     the number of the component's assembled founders carrying each, ``posterior_alt``/``support``
-    the refit's ALT posterior and carrier support, ``unknown_slots`` the MAP number of background
+    the refit's ALT posterior and carrier support, ``unknown_slots`` the posterior mean number of background
     copies per sample (2 without depth), ``witnessed`` where the refit itself released
     the call (site posterior and carrier support passed; not a completion-filled fallback;
     None when unavailable). Otherwise ``calls`` are the block's current selected calls
@@ -176,7 +178,7 @@ class ContextProposal:
     calls: NDArray[np.int8] = record_field("state")
     posterior_alt: NDArray[np.float64] | None = record_field("report", units="probability", default=None)
     support: NDArray[np.float64] | None = record_field("report", units="expected count", default=None)
-    unknown_slots: NDArray[np.int8] | None = record_field("report", units="copies", default=None)
+    unknown_slots: NDArray[np.float64] | None = record_field("report", units="expected copies", default=None)
     multiplicity: NDArray[np.int64] | None = record_field("state", units="count", default=None)
     witnessed: NDArray[np.bool_] | None = record_field("state", default=None)
 

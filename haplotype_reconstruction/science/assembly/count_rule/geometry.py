@@ -9,10 +9,8 @@ callers evaluate or explicitly flag that domain. The scalar helper chooses a rep
 for scalar diagnostic queries. A founder without a private cell is a pure mosaic
 of the others: its sequence part q is exactly zero.
 
-Distances are measured on the pre-fill inference calls, the calls every likelihood of the join and
-of founder refinement reads (-1 at a completion fill and at every not-kept site). A completion fill
-is a published call that no likelihood sees, so it never makes two rows differ or agree here: the
-nearest rows and shadows see exactly the alleles the scores they feed see. A path close to another owns the
+Distances use the same eligible cells as the graded likelihood. Expected mismatch
+uses the stored posterior probabilities at those cells. A path close to another owns the
 sequence of its private cells; the count rule's sequence test prices it (a near-duplicate's few differing sites
 must pay a founder's whole path code), so no near-identity rate is declared.
 
@@ -31,51 +29,116 @@ from collections.abc import Sequence
 
 import numpy as np
 
+from ..prepared import scoring_alleles
+
 # Per-RowGeometry LRU caps so arbitrary cover subsets never retain O(B R_b 2^{R_b}) memory.
 _NEAREST_CACHE_ENTRIES = 4096
 _DISTANCE_CACHE_SLOTS = 1_048_576
 _MAX_DISTANCE_ROWS = 512
 _MAX_DISTANCE_CELLS = 16 << 20
+# Laplace smoothing prior (Beta(alpha, alpha) at alpha = 0.5): yields smooth distance 0.5 at
+# zero overlap (eliminating the overlap == 0 -> n_sites + 1 cliff; D06-27) and prefers 99/100
+# matches over 1/1 matches while preserving exact REF/ALT and mirror symmetry.
+_LAPLACE_ALPHA = 0.5
+# Tie tolerance on continuous Laplace distances in nearest_options (well above ULP drift,
+# far below any 1-site or allele-probability difference).
+_DISTANCE_TIE_REL = 1e-12
 
 
-def _hamming_distances(target: np.ndarray, candidates: np.ndarray, no_overlap: int) -> np.ndarray:
+def _laplace_distances(
+    target: np.ndarray,
+    candidates: np.ndarray,
+    target_prob: np.ndarray | None = None,
+    candidate_probs: np.ndarray | None = None,
+) -> np.ndarray:
+    """float64[n_rows] Laplace-regularised expected allele mismatch rates over jointly called sites (D06-27).
+
+    ``d(t, c) = (sum_{both} [p_t (1 - p_c) + (1 - p_t) p_c] + alpha) / (overlap + 2 * alpha)`` with
+    ``alpha = 0.5``. Continuous in soft allele probabilities and overlap, strictly REF/ALT and
+    chromosome-mirror invariant, and smoothly bounded in ``(0, 1)`` (``0.5`` when ``overlap == 0``).
+    """
     n_rows, n_sites = candidates.shape
     if n_rows == 0:
-        return np.empty(0, dtype=np.int64)
+        return np.empty(0, dtype=np.float64)
+    use_probs = target_prob is not None and candidate_probs is not None
     if candidates.size <= _MAX_DISTANCE_CELLS:
         both = (target >= 0)[None, :] & (candidates >= 0)
-        distance = ((candidates != target[None, :]) & both).sum(axis=1, dtype=np.int64)
-        distance[both.sum(axis=1, dtype=np.int64) == 0] = no_overlap
-        return distance
-    # Stream across sites in bounded chunks so large L3/L4 blocks never allocate O(K * L) bool buffers.
+        overlap = both.sum(axis=1, dtype=np.int64).astype(np.float64)
+        if use_probs:
+            tp = np.clip(np.asarray(target_prob, dtype=np.float64), 0.0, 1.0)
+            cp = np.clip(np.asarray(candidate_probs, dtype=np.float64), 0.0, 1.0)
+            mismatch = np.where(both, tp[None, :] * (1.0 - cp) + (1.0 - tp[None, :]) * cp, 0.0).sum(
+                axis=1, dtype=np.float64
+            )
+        else:
+            mismatch = ((candidates != target[None, :]) & both).sum(axis=1, dtype=np.int64).astype(np.float64)
+        return (mismatch + _LAPLACE_ALPHA) / (overlap + 2.0 * _LAPLACE_ALPHA)
+    # Stream across sites in bounded chunks so large L3/L4 blocks never allocate O(K * L) buffers.
     chunk = max(1, _MAX_DISTANCE_CELLS // max(1, n_rows))
-    distance = np.zeros(n_rows, dtype=np.int64)
-    overlap = np.zeros(n_rows, dtype=np.int64)
+    mismatch = np.zeros(n_rows, dtype=np.float64)
+    overlap = np.zeros(n_rows, dtype=np.float64)
     for start in range(0, n_sites, chunk):
         stop = min(n_sites, start + chunk)
         t_seg = target[start:stop]
         c_seg = candidates[:, start:stop]
         both = (t_seg >= 0)[None, :] & (c_seg >= 0)
-        distance += ((c_seg != t_seg[None, :]) & both).sum(axis=1, dtype=np.int64)
         overlap += both.sum(axis=1, dtype=np.int64)
-    distance[overlap == 0] = no_overlap
-    return distance
+        if use_probs:
+            tp = np.clip(np.asarray(target_prob[start:stop], dtype=np.float64), 0.0, 1.0)
+            cp = np.clip(np.asarray(candidate_probs[:, start:stop], dtype=np.float64), 0.0, 1.0)
+            mismatch += np.where(both, tp[None, :] * (1.0 - cp) + (1.0 - tp[None, :]) * cp, 0.0).sum(
+                axis=1, dtype=np.float64
+            )
+        else:
+            mismatch += ((c_seg != t_seg[None, :]) & both).sum(axis=1, dtype=np.int64)
+    return (mismatch + _LAPLACE_ALPHA) / (overlap + 2.0 * _LAPLACE_ALPHA)
+
+
+def _usable_alt_probability(block_calls: np.ndarray, prob: np.ndarray | None) -> np.ndarray | None:
+    """Return float64 ``alt_probability`` iff shape matches and it is not a placeholder all-0.5 array (m5b)."""
+    if prob is None:
+        return None
+    arr = np.asarray(prob, dtype=np.float64)
+    if arr.shape != block_calls.shape or not arr.size:
+        return None
+    n_rows, n_sites = block_calls.shape
+    chunk = max(1, _MAX_DISTANCE_CELLS // max(1, n_rows))
+    for start in range(0, n_sites, chunk):
+        stop = min(n_sites, start + chunk)
+        seg_c = block_calls[:, start:stop] >= 0
+        if np.any(seg_c) and np.any(np.abs(arr[:, start:stop][seg_c] - 0.5) > 1e-12):
+            return arr
+    return None
 
 
 class RowGeometry:
     """Called-site distances between the rows of a batch's blocks (computed lazily, cached).
 
     ``calls``: per block, int8[K_b, L_b] alleles of its rows (-1 = no call).
-    nearest(b, r, covered): sigma_b(r), the covered row nearest to r (Hamming over sites called in
-    both; ties to the lowest row, or highest under reversal).
+    ``alt_probabilities``: optional per-block float64[K_b, L_b] posterior P(ALT) on called sites.
+    nearest(b, r, covered): sigma_b(r), the covered row nearest to r by Laplace-regularised
+    expected allele distance over jointly called sites (ties to the lowest row, or highest under reversal).
     """
 
-    def __init__(self, calls: Sequence[np.ndarray], *, reverse: bool = False):
+    def __init__(
+        self,
+        calls: Sequence[np.ndarray],
+        *,
+        alt_probabilities: Sequence[np.ndarray | None] | None = None,
+        reverse: bool = False,
+    ):
         self.reverse = reverse
         self.calls = [np.asarray(value, dtype=np.int8) for value in calls]
+        if alt_probabilities is None:
+            self.alt_probabilities: list[np.ndarray | None] = [None] * len(self.calls)
+        else:
+            self.alt_probabilities = [
+                _usable_alt_probability(block_calls, prob)
+                for block_calls, prob in zip(self.calls, alt_probabilities, strict=True)
+            ]
         self._lock = threading.Lock()
         self._nearest_options: OrderedDict[tuple[int, int, tuple[int, ...]], tuple[int, ...]] = OrderedDict()
-        self._row_distances: OrderedDict[tuple[int, int], tuple[int, ...]] = OrderedDict()
+        self._row_distances: OrderedDict[tuple[int, int], tuple[float, ...]] = OrderedDict()
         self._distance_slots = 0
         self._stream_key: str | None = None
 
@@ -99,16 +162,20 @@ class RowGeometry:
 
     @classmethod
     def from_panels(cls, panels, *, reverse: bool = False) -> RowGeometry:
-        """Geometry of a sequence of panels over their ``inference`` calls (prepared panels for
-        founder refinement, a batch's materialised components for the join)."""
-        return cls([panel.inference for panel in panels], reverse=reverse)
+        """Geometry over scoring eligibility and stored ``alt_probability`` posteriors
+        (prepared panels for founder refinement, a batch's materialised components for the join)."""
+        return cls(
+            [scoring_alleles(panel) for panel in panels],
+            alt_probabilities=[getattr(panel, "alt_probability", None) for panel in panels],
+            reverse=reverse,
+        )
 
     def nearest(self, block: int, row: int, covered: tuple[int, ...]) -> int:
         options = self.nearest_options(block, row, covered)
         return options[-1] if self.reverse else options[0]
 
     def nearest_options(self, block, row, covered):
-        """All equally nearest rows, cached in a bounded thread-safe LRU independently of convention."""
+        """All equally nearest rows (within float tie tolerance), cached in a bounded thread-safe LRU."""
         if not covered:
             return ()
         block_i, row_i = int(block), int(row)
@@ -124,11 +191,12 @@ class RowGeometry:
                 self._row_distances.move_to_end(rkey)
 
         block_calls = self.calls[block_i]
-        n_rows, n_sites = block_calls.shape
-        no_overlap = n_sites + 1
-        # Cached entry stores only an O(n_rows) tuple of ints; chunked _hamming_distances bounds transient RAM.
+        block_probs = self.alt_probabilities[block_i]
+        n_rows, _ = block_calls.shape
+        # Cached entry stores only an O(n_rows) tuple of floats; chunked _laplace_distances bounds transient RAM.
         if dist_row is None and n_rows <= _MAX_DISTANCE_ROWS:
-            computed = tuple(_hamming_distances(block_calls[row_i], block_calls, no_overlap).tolist())
+            t_prob = None if block_probs is None else block_probs[row_i]
+            computed = tuple(_laplace_distances(block_calls[row_i], block_calls, t_prob, block_probs).tolist())
             with self._lock:
                 existing = self._row_distances.get(rkey)
                 if existing is not None:
@@ -143,24 +211,18 @@ class RowGeometry:
                     dist_row = computed
 
         if dist_row is not None:
-            best = no_overlap
-            winners: list[int] = []
-            for candidate in covered:
-                c_int = int(candidate)
-                d = dist_row[c_int]
-                if d < best:
-                    best = d
-                    winners = [c_int]
-                elif d == best:
-                    winners.append(c_int)
-            found = tuple(winners)
+            dists = [dist_row[int(candidate)] for candidate in covered]
+            best = min(dists)
+            tol = _DISTANCE_TIE_REL * max(1.0, abs(best))
+            found = tuple(int(candidate) for candidate, d in zip(covered, dists, strict=True) if d <= best + tol)
         else:
-            distance = _hamming_distances(block_calls[row_i], block_calls[list(covered)], no_overlap)
-            best = int(distance.min())
-            if best == no_overlap:
-                found = tuple(int(c) for c in covered)
-            else:
-                found = tuple(int(covered[i]) for i in np.flatnonzero(distance == best))
+            cov_list = [int(c) for c in covered]
+            t_prob = None if block_probs is None else block_probs[row_i]
+            c_probs = None if block_probs is None else block_probs[cov_list]
+            distance = _laplace_distances(block_calls[row_i], block_calls[cov_list], t_prob, c_probs)
+            best = float(distance.min())
+            tol = _DISTANCE_TIE_REL * max(1.0, abs(best))
+            found = tuple(int(covered[i]) for i in np.flatnonzero(distance <= best + tol))
 
         if len(covered) <= _MAX_DISTANCE_ROWS:
             with self._lock:

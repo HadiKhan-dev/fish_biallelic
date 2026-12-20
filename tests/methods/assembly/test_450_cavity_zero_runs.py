@@ -27,7 +27,7 @@ def _log_route(log_em, intervals, background, lanes=1):
     """The unmerged chain through the kernel: a zero-distance edge puts every sample on the log-space route."""
     weights = log_em.copy()
     flags = np.zeros(len(weights), dtype=np.bool_)
-    slots = cavity._carrier_weights_kernel(weights, ro_view(intervals), RATE, background, BAND, lanes, flags, True)
+    slots = cavity._carrier_weights_kernel(weights, ro_view(intervals), RATE, background, BAND, lanes, flags, True, np.empty((0, 0)))
     return weights, slots, flags
 
 
@@ -157,3 +157,21 @@ def test_unmerged_retries_stay_within_one_slab(monkeypatch):
     assert_array_equal(got_log, [False, True, False, True, False, True, False])
     assert_allclose(got, want, equal_nan=True, **TOL)
     assert_array_equal(got_slots, want_slots)
+
+
+@pytest.mark.parametrize("zero", [True, False])
+def test_mean_background_uses_own_emission_in_linear_merged_and_log_paths(zero):
+    e = _emissions(45229, 3, 12, 4, scale=1.0)
+    iv = _intervals(12, [1, 2, 3, 5, 6, 7] if zero else [])
+    for direct in (False, True):
+        weights = e.copy()
+        means = np.full(weights.shape[:2], np.nan)
+        flags = np.zeros(len(e), bool)
+        if direct:
+            cavity._carrier_weights_kernel(weights, ro_view(iv), RATE, 0.08, BAND, 2, flags, True, means)
+        else:
+            cavity._carrier_weights_lanes(weights, iv, RATE, 0.08, BAND, 2, flags, expected_out=means)
+        post = weights * np.exp(e)
+        post /= post.sum(axis=(2, 3), keepdims=True)
+        assert_allclose(means, cavity.expected_background_copies(post), **TOL)
+        assert np.max(np.abs(means - cavity.expected_background_copies(weights))) > 0.001

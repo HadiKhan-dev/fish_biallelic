@@ -136,9 +136,9 @@ def test_settings_reach_their_declared_stage_fields(path, tmp_path):
     # The share is declared, never estimated: without the option the setting's default applies.
     default = stage_configs(load_settings(path, cwd=tmp_path))
     assert default.painting.foreign_read_share == 0.001  # stored and read back: exact
-    # a declared share below the floor (0.0001) switches the foreign class off; at the floor it is kept
+    # Small positive declared shares pass through continuously without a floor snap to 0 (D10-38).
     below = stage_configs(load_settings(path, overrides=["painting.foreign_read_share=0.00005"], cwd=tmp_path))
-    assert below.painting.foreign_read_share == 0.0
+    assert below.painting.foreign_read_share == 0.00005  # stored and read back: exact
     at_floor = stage_configs(load_settings(path, overrides=["painting.foreign_read_share=0.0001"], cwd=tmp_path))
     assert at_floor.painting.foreign_read_share == 0.0001  # stored and read back: exact
 

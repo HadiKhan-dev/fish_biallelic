@@ -1,6 +1,6 @@
 """Keep decisions stable under numerical noise through explicit, named tie policies.
 
-Owns the six shared quanta, assembly quanta, single-linkage classes, width and boundary
+Owns the six shared quanta, assembly quanta, leader-anchored tie classes, boundary
 guards, content conventions and typed counters (EC30-34). Assembly path/linkage
 orders belong to science.assembly.orders. Reversal, discovery keep settings and
 census sinks are explicit arguments supplied by stages; this module performs no I/O.
@@ -40,20 +40,16 @@ NOISE_MARGIN = 16.0
 NOISE_SCALE = 2.0**10
 
 
-def _power_of_two_ceiling(target: float) -> float:
-    """Round a positive finite target up to a power of two; domain/overflow errors propagate."""
-    if not math.isfinite(target) or target <= 0.0:
-        raise ValueError("power-of-two ceiling requires a positive finite value")
-    mantissa, exponent = math.frexp(target)
-    return target if mantissa == 0.5 else math.ldexp(1.0, exponent)
-
-
 def noise_quantum(motion: float) -> float:
     """The smallest power of two at least NOISE_MARGIN times ``motion`` (a contrast's motion under GL_NOISE).
 
     No mutation. motion must be positive and finite; math domain/overflow errors propagate.
     """
-    return _power_of_two_ceiling(NOISE_MARGIN * float(motion))
+    target = NOISE_MARGIN * float(motion)
+    if not math.isfinite(target) or target <= 0.0:
+        raise ValueError("noise quantum requires a positive finite value")
+    mantissa, exponent = math.frexp(target)
+    return target if mantissa == 0.5 else math.ldexp(1.0, exponent)
 
 
 # Contrast motions at relative GL noise 1e-6, in each kind's comparison units (nats except probability).
@@ -66,7 +62,7 @@ NOISE_MOTION: dict[str, float] = {
     "cell": 2e-6,
     "probability": 1e-6,
 }
-# (floor, relative factor of the scale) per decision kind; quantum = power of two at least max(floor, factor x scale).
+# (floor, relative factor of the scale) per decision kind; quantum = max(floor, factor x |scale|) (continuous in scale).
 # Floors exceed each kind's motion by NOISE_MARGIN; relative factors use NOISE_SCALE where motion is unrecorded.
 QUANTUM_KINDS: dict[str, tuple[float, float]] = {
     "nll": (noise_quantum(NOISE_MOTION["nll"]), 2.0**-30 * NOISE_SCALE),
@@ -76,14 +72,14 @@ QUANTUM_KINDS: dict[str, tuple[float, float]] = {
     "cell": (noise_quantum(NOISE_MOTION["cell"]), 0.0),
     "probability": (noise_quantum(NOISE_MOTION["probability"]), 0.0),
 }
-# A tie class wider than this many quanta has no valley around it: reported, and ordered by value inside.
+# Retained for backward compatibility with downstream diagnostics/imports; leader-anchored balls cap span <= q.
 WIDE_CLASS_QUANTA = 4.0
-# A consecutive gap within this many noise motions of q is a boundary-guard event.
+# A leader-anchored distance within this many noise motions of q is a boundary-guard event.
 BOUNDARY_GUARD = 10.0
 
 
 def tie_quantum(scale: float, kind: str) -> float:
-    """The power of two at least max(floor, factor x |scale|) of ``kind`` (see QUANTUM_KINDS).
+    """The continuous tie quantum max(floor, factor x |scale|) of ``kind`` (see QUANTUM_KINDS).
 
     No mutation. Unknown kind raises KeyError; numeric conversion/domain errors propagate.
     """
@@ -91,8 +87,7 @@ def tie_quantum(scale: float, kind: str) -> float:
     scale_value = abs(float(scale))
     if not math.isfinite(scale_value):
         raise ValueError("tie quantum scale must be finite")
-    target = max(floor, factor * scale_value)
-    return _power_of_two_ceiling(target)
+    return max(floor, factor * scale_value)
 
 
 @dataclass(frozen=True)
@@ -218,15 +213,14 @@ def _fused_block_scale(likelihood, observed, cohort):
 
 @dataclass(frozen=True)
 class TieClasses:
-    """Consecutive-gap single-linkage tie classes of a value array.
+    """Leader-anchored tie classes of a value array (each class spans at most q).
 
-    order: int64[n] element indices in decision order: (class, secondary, content), or (class, value, secondary,
-        content) inside a wide class (width guard).
+    order: int64[n] element indices in decision order: (class, secondary, content).
     classes: int64[n] class index of each element (original indexing; 0 = the best class).
-    spans: float64[C] max - min of each class.
+    spans: float64[C] max - min of each class (guaranteed <= quantum by construction).
     quantum: the q used.
-    wide_classes: number of classes spanning more than WIDE_CLASS_QUANTA x q (width-guard events).
-    boundary_gaps: consecutive gaps (sorted values) within the boundary guard of q, i.e. |gap - q| <= guard
+    wide_classes: retained for compatibility (always 0 under leader-anchored balls).
+    boundary_gaps: leader-anchored distances within the boundary guard of q, i.e. |gap - q| <= guard
         (boundary-guard events; empty when no motion is given).
     """
 
@@ -272,7 +266,7 @@ def _exact_key(value):
 
 @kernel(overloads="f64[1]:?|f64[1]:A|f64[1]:A:ro, i64[1], f64*3, b", cache=True, nogil=True)
 def _class_membership(x, exact_order, sign, quantum, guard, with_guard):
-    """Scan consecutive float64 gaps with explicit non-finite and boundary guards."""
+    """Partition sorted float64 values into leader-anchored balls (v - v_leader <= q) with boundary guards."""
     n = len(x)
     classes = np.empty(n, dtype=np.int64)
     spans = np.empty(n, dtype=np.float64)
@@ -283,12 +277,12 @@ def _class_membership(x, exact_order, sign, quantum, guard, with_guard):
     for position in range(n):
         i = exact_order[position]
         value = sign * x[i]
-        if position and with_guard and value != previous:
-            gap = value - previous
+        if position and with_guard and value != start_value:
+            gap = value - start_value
             if np.isfinite(gap) and abs(gap - quantum) <= guard:
                 boundary[boundary_count] = gap
                 boundary_count += 1
-        if position == 0 or (value != previous and not (value - previous <= quantum)):
+        if position == 0 or (value != start_value and not (value - start_value <= quantum)):
             if position:
                 spans[current] = 0.0 if previous == start_value else previous - start_value
             current += 1
@@ -310,17 +304,17 @@ def tie_classes(
     motion: float | None = None,
     reverse: bool = False,
 ) -> TieClasses:
-    """Consecutive-gap single-linkage tie classes of ``values`` and the decision order.
+    """Leader-anchored tie classes of ``values`` and the decision order.
 
     values: finite or infinite floats (NaN is refused). quantum: q > 0. content: one exact key per element (bytes,
     str, ints, tuples, integer arrays); None means the elements are exchangeable and their index order is used.
     secondary: optional exact keys applied after the class and before the content key (e.g. founder count).
     descending: larger values first (scores); the default puts smaller values first (NLLs, costs).
     motion: the measured noise motion of the compared quantity (e.g. NOISE_MOTION[kind]); enables the boundary guard.
-    Sorting is by exact value (ties by content key); a new class starts where the gap to the previous value exceeds q;
-    inside a class wider than WIDE_CLASS_QUANTA x q the order stays by value (width guard). Under
-    reverse_conventions(reverse) the content key (or index) order inside a class is reversed; classes, values and
-    secondary keys (stated preferences) are not.
+    Sorting is by exact value (ties by content key); starting from each unassigned leader value v_leader, every
+    subsequent value within v - v_leader <= q joins that class, so every class has span <= q by construction and no
+    non-local width collapse can fire. Under reverse_conventions(reverse) the content key (or index) order inside a
+    class is reversed; classes, values and secondary keys (stated preferences) are not.
 
         No inputs are mutated. Raises ValueError for NaN or nonpositive q, TypeError for floating content keys; key-
     length/index errors propagate.
@@ -345,23 +339,20 @@ def tie_classes(
         0.0 if motion is None else BOUNDARY_GUARD * float(motion),
         motion is not None,
     )
+    wide_classes = 0
     if len(spans_array) == n:
         if secondary is not None:
             for i in range(n):
                 _exact_key(secondary[i])
         order = exact_arr
-        wide_classes = 0
     else:
-        wide = spans_array > WIDE_CLASS_QUANTA * quantum
-        wide_classes = int(np.count_nonzero(wide))
         second = [(_exact_key(secondary[i]) if secondary is not None else ()) for i in range(n)]
         last = (
             [conv_key(key, reverse=reverse) for key in keys] if reverse_conventions(reverse) else keys
         )  # the arbitrary component
         cls_list = classes.tolist()
-        wide_list = wide.tolist()
         order = np.asarray(
-            sorted(range(n), key=lambda i: ((c := cls_list[i]), sx[i] if wide_list[c] else 0.0, second[i], last[i])),
+            sorted(range(n), key=lambda i: (cls_list[i], second[i], last[i])),
             dtype=np.int64,
         )
     return TieClasses(
@@ -527,7 +518,7 @@ def class_winner(
     kind: str = "",
     reverse: bool = False,
 ):
-    """The first item of :func:`class_sort`: the best consecutive-gap class, chained from the best value,
+    """The first item of :func:`class_sort`: the best leader-anchored class, anchored at the best value,
     cut by secondary and content keys.
 
         Returns None for empty items. Mutates a supplied counter through class_sort; all callback/classification
@@ -718,13 +709,14 @@ ASSEMBLY_MOTION: dict[str, tuple[float, float]] = {
 
 
 def quantum(kind: str, scale: float = 0.0) -> float:
-    """The tie quantum of an assembly decision kind at ``scale`` (a power of two).
+    """The continuous tie quantum max(floor, factor x |scale|) of an assembly decision kind.
 
     No mutation; an unknown kind raises KeyError and numeric conversion errors propagate.
+    Non-finite scales return the kind's floor.
     """
     floor, factor = ASSEMBLY_QUANTA[kind]
-    target = max(floor, factor * abs(float(scale)) if math.isfinite(scale) else floor)
-    return _power_of_two_ceiling(target)
+    scale_value = abs(float(scale))
+    return max(floor, factor * scale_value) if math.isfinite(scale_value) else floor
 
 
 def motion(kind: str, scale: float = 0.0) -> float | None:
@@ -746,10 +738,10 @@ def relevant_boundaries(
     descending: bool,
     cut: int | None = None,
 ) -> int:
-    """Boundary-guard events of one decision: the gaps that decide it lying within BOUNDARY_GUARD noise motions of
-    q -- for a winner the gap between the best class and the next plus consecutive gaps inside the best class, for a
-    truncation that keeps ``cut`` items the gaps entering, inside and leaving the class the cut falls in. Gaps
-    elsewhere in the list do not decide the winner or truncation.
+    """Boundary-guard events of one decision: the leader-anchored distances that decide it lying within
+    BOUNDARY_GUARD noise motions of q -- for a winner the leader-to-next-leader distance after the best class plus
+    member distances inside the best class, for a truncation that keeps ``cut`` items the distances entering, inside
+    and leaving the class the cut falls in. Gaps elsewhere in the list do not decide the winner or truncation.
 
     Inputs are unchanged; values and classes must share one element axis. NumPy/index errors propagate.
     """
@@ -761,9 +753,7 @@ def relevant_boundaries(
     classes = np.asarray(ties_value.classes)
     count = int(classes.max()) + 1
     low = np.full(count, np.inf)
-    high = np.full(count, -np.inf)
     np.minimum.at(low, classes, signed)
-    np.maximum.at(high, classes, signed)
     if cut is None:
         focus_class = 0
         targets: tuple[int, ...] = (0,)
@@ -774,15 +764,15 @@ def relevant_boundaries(
     events = 0
     for c in targets:
         if 0 <= c < count - 1:
-            gap = low[c + 1] - high[c]
+            gap = low[c + 1] - low[c]
             if np.isfinite(gap) and abs(gap - quantum_value) <= guard:
                 events += 1
     members = signed[classes == focus_class]
     if len(members) >= 2:
-        members.sort()
-        for i in range(1, len(members)):
-            if members[i] != members[i - 1]:
-                gap = float(members[i] - members[i - 1])
+        leader = low[focus_class]
+        for value in members.tolist():
+            if value != leader:
+                gap = float(value - leader)
                 if math.isfinite(gap) and abs(gap - quantum_value) <= guard:
                     events += 1
     return events
@@ -830,31 +820,19 @@ def count_vector_classes(
 
 
 def truncate(items: list, ties_value: TieClasses, limit: int, cap: int | None = None) -> list:
-    """The first ``limit`` items in decision order, extended by the members of the class the cut falls in, so the
-    whole cut class is kept to avoid content-order dependence. When it would take the list beyond ``cap``
-    items (default 2 x limit), the whole class is dropped and only the classes before it are kept;
-    a first class larger than the cap is kept whole. ``items`` are in
-    the original indexing of ``ties_value``.
+    """Keep up to ``limit`` items in deterministic tie-class decision order ``(class, secondary, content)``.
 
-        Does not mutate items or tie arrays. Nonempty inputs require a positive limit and matching element axes;
-    index errors propagate.
+    Fixed-budget retention avoids both the all-or-nothing cut-class collapse at ``end == cap + 1`` and
+    unbounded first-class retention at ``start == 0``. ``cap`` is accepted for signature compatibility and
+    does not expand the budget beyond ``limit``. ``items`` are in the original indexing of ``ties_value``.
+
+        Does not mutate items or tie arrays. Nonpositive limits return an empty list; index errors propagate.
     """
+    del cap
     if limit <= 0:
         return []
     order = ties_value.order.tolist()
-    if len(order) <= limit:
-        return [items[i] for i in order]
-    cap = 2 * limit if cap is None else cap
-    classes = ties_value.classes.tolist()
-    cut_class = classes[order[limit - 1]]
-    start = limit - 1
-    while start > 0 and classes[order[start - 1]] == cut_class:
-        start -= 1
-    end = limit
-    while end < len(order) and classes[order[end]] == cut_class:
-        end += 1
-    kept = order[:end] if (end <= cap or start == 0) else order[:start]
-    return [items[i] for i in kept]
+    return [items[i] for i in order[:limit]]
 
 
 def census_key(*parts) -> str:
@@ -912,7 +890,7 @@ class TiePolicy:
     fixed_quantum: float | None = None
 
     def quantum(self, scale: float = 0.0) -> float:
-        """Return this decision's power-of-two quantum at its magnitude."""
+        """Return this decision's continuous quantum at its magnitude."""
         if self.fixed_quantum is not None:
             return self.fixed_quantum
         return quantum(self.kind, scale) if self.kind in ASSEMBLY_QUANTA else tie_quantum(scale, self.kind)
@@ -971,7 +949,7 @@ def policy(name: str, *, kind: str | None = None, reverse: bool = False) -> TieP
 
 
 def fixed_policy(name: str, quantum: float, *, reverse: bool) -> TiePolicy:
-    """Bind a named single-linkage decision to its caller's fixed quantum.
+    """Bind a named leader-anchored decision to its caller's fixed quantum.
 
     The owning parameters module documents the constant and provenance. This does
     not convert anchored bands or incumbent preferences into class rules. No input

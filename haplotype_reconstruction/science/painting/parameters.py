@@ -448,8 +448,8 @@ class PaintingParameters:
         'off: read_classes = 1'; stages/painting/read_state.py).
     foreign_read_share: fraction of called reads assigned to the foreign class (dimensionless): reads from another
         sample of the cross. One declared value for every library, never estimated (the user setting defaults to
-        0.001, and a setting below FOREIGN_READ_SHARE_FLOOR arrives here as zero; this record's default of zero is
-        the class switched off). The class has one entry whatever the number
+        0.001, and positive shares are accepted continuously without snapping below FOREIGN_READ_SHARE_FLOOR; this
+        record's default of zero is the class switched off). The class has one entry whatever the number
         of founders: a foreign read is unlabelled, its allele at a site follows the cohort frequency, and it persists
         along the library's read survival. Foreign occupancy is twice the share times covering depth per homologue.
     read_state: the read state's model constants (ReadStateParameters).

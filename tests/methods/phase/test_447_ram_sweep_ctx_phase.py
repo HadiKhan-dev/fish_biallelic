@@ -200,7 +200,7 @@ def test_item1_refit_component_streaming_parity_and_bound(monkeypatch, has_dup, 
     assert_array_equal(got[0], ref[0])
     assert_allclose(got[1], ref[1], **_POST_TOL)
     assert_allclose(got[2], ref[2], **_POST_TOL)
-    assert_array_equal(got[3], ref[3])
+    assert_allclose(got[3], ref[3], rtol=1e-9, atol=1e-10)  # posterior mean, allow recurrence roundoff
     assert got[4] == ref[4]
     assert_array_equal(got[5], ref[5])
     assert [(e.kind, e.key) for e in got_events] == [(e.kind, e.key) for e in ref_events]
@@ -230,7 +230,7 @@ def test_item1_refit_component_gap_budget_alone_and_log_fallback_and_symmetries(
     )
     assert_array_equal(got[0], ref[0])
     assert_allclose(got[1], ref[1], **_POST_TOL)
-    assert_array_equal(got[3], ref[3])
+    assert_allclose(got[3], ref[3], rtol=1e-9, atol=1e-10)  # posterior mean, allow recurrence roundoff
     assert_array_equal(got[5], ref[5])
 
     # 2. Extreme opposing emissions at 0 cM (forces log-space fallback in _carrier_weights / _cavity_span_lanes).
@@ -250,7 +250,7 @@ def test_item1_refit_component_gap_budget_alone_and_log_fallback_and_symmetries(
     )
     assert_array_equal(got_ext[0], ref_ext[0])
     assert_allclose(got_ext[1], ref_ext[1], **_POST_TOL)
-    assert_array_equal(got_ext[3], ref_ext[3])
+    assert_allclose(got_ext[3], ref_ext[3], rtol=1e-9, atol=1e-10)  # posterior mean, allow recurrence roundoff
 
     # 3. 0/1 REF/ALT swap equivariance and chromosome-mirror symmetry under tight streaming budget.
     monkeypatch.setattr(context_refit, "_CAVITY_GRID_BUDGET_BYTES", 1024)
@@ -261,7 +261,7 @@ def test_item1_refit_component_gap_budget_alone_and_log_fallback_and_symmetries(
     )
     assert_array_equal(complement_calls(sw[0]), got[0])
     assert_allclose(1.0 - sw[1], got[1], **_POST_TOL)
-    assert_array_equal(sw[3], got[3])
+    assert_allclose(sw[3], got[3], rtol=1e-9, atol=1e-10)  # posterior mean, allow recurrence roundoff
 
     mir = context_refit.refit_component(
         h[:, ::-1].copy(), gl[:, ::-1].copy(), obs[:, ::-1].copy(), starts, stops, iv[::-1].copy(),
@@ -269,7 +269,7 @@ def test_item1_refit_component_gap_budget_alone_and_log_fallback_and_symmetries(
     )
     assert_array_equal(mir[0][:, ::-1], got[0])
     assert_allclose(mir[1][:, ::-1], got[1], **_POST_TOL)
-    assert_array_equal(mir[3][:, ::-1], got[3])
+    assert_allclose(mir[3][:, ::-1], got[3], rtol=1e-9, atol=1e-10)  # posterior mean, allow recurrence roundoff
 
     # 4. Chunked _sum_carried_subbin_mass matches full sum.
     rng = np.random.default_rng(99)
@@ -325,7 +325,8 @@ def test_item2_cavity_workspace_bytes_follows_the_chunked_routes():
 
     def transient(samples, bins):
         total = gap_refit.cavity_workspace_bytes(samples, l_sites, bins, k, threads)
-        slots = 2 * samples * bins
+        # One int8 MAP and one float64 mean per sample for both sub-bins and blocks.
+        slots = 2 * (1 + 8) * samples * bins
         return total - samples * l_sites * (3 * 8 + 2 * 8 + 1) - (33 * k + 8 * 14) * l_sites - slots
 
     site_work = threads * 8 * n * (k * k + 8 * k + 16)
@@ -409,7 +410,7 @@ def test_item3_site_posterior_loopy_bp_factorized_and_compact_scratch(mode):
 
 @pytest.mark.parametrize("k", [14, 22])
 def test_item3_site_release_marginals_matches_dense_p_pos(k):
-    """site_release_marginals (factorized p_pos) matches dense _compact_core_support_guarded + _symmetric_ball_marginals."""
+    """site_release_marginals (factorized p_pos) matches dense p_pos across core, ball, and uncovered-basin mixture."""
     rng = np.random.default_rng(700 + k)
     n = 24
     raw = rng.exponential(0.5, (n, k, k))
@@ -439,7 +440,7 @@ def test_item3_site_release_marginals_matches_dense_p_pos(k):
         consts, unaries, couplings, c0, u_pos, p_pos, scales, use, sg, np.bool_(True),
         prior, mass_r, cfg, np.bool_(True), ew, ee,
     )
-    b, core, rows, flips, sizes, ll, lp, _, _, info_r, act, mm, single, pair, val, cb, cv, nc = res
+    b, core, rows, flips, sizes, ll, lp, _, _, info_r, act, _mm, single, pair, val, cb, cv, nc = res
     if info_r[sp.INFO_METHOD] == sp.METHOD_CORE_BALL:
         q_r, sh_r, bnd_r = sp._symmetric_ball_marginals(
             consts, unaries, couplings, c0, u_pos, p_pos, scales, use, sg, np.bool_(True),
@@ -448,10 +449,215 @@ def test_item3_site_release_marginals_matches_dense_p_pos(k):
         )
     else:
         q_r, sh_r, bnd_r, _ = sp.support_marginals(b, core, rows, np.zeros(rows.shape, np.bool_), ll, lp)
+
+    # Mirror D05-14 + m1 + F3 uncovered-basin Boltzmann mixture using the dense p_pos evaluation path.
+    if nc > 0:
+        in_core = np.zeros(k, dtype=np.bool_)
+        in_core[core] = True
+        c_len = len(core)
+        n_active = int(np.count_nonzero(act))
+        is_ball = info_r[sp.INFO_METHOD] == sp.METHOD_CORE_BALL
+        radius = int(info_r[sp.INFO_RADIUS])
+        multi_ball_active = is_ball and c_len <= 60 and radius > 0
+        in_sub = np.zeros(k, dtype=np.bool_)
+        has_sub = False
+        has_ucomp_sub = False
+        if multi_ball_active:
+            sub_pos, n_sub = sp._select_sub_core(
+                core, single, pair, int(cfg[sp.SETTING_EXACT_BITS]), cfg[sp.SETTING_IMPROVEMENT]
+            )
+            if n_sub > radius:
+                has_sub = True
+                in_sub[core[sub_pos[:n_sub]]] = True
+                if float(cv[0]) >= float(val) - float(cfg[sp.SETTING_MULTIMODAL_NATS]):
+                    diff0 = act & (cb[0] != b)
+                    d0_u = int(np.count_nonzero(diff0 & in_core))
+                    if not np.any(diff0 & ~in_core) and (c_len - radius) <= d0_u < c_len and d0_u > 0:
+                        has_ucomp_sub = True
+
+        def _is_covered(vec: np.ndarray) -> bool:
+            diff = act & (vec != b)
+            if not np.any(diff):
+                return True
+            if np.any(diff & ~in_core):
+                return False
+            if not is_ball:
+                return True
+            d_core = int(np.count_nonzero(diff & in_core))
+            if d_core <= radius or (multi_ball_active and d_core >= c_len - radius):
+                return True
+            if has_sub:
+                out_sub = act & in_core & ~in_sub
+                if not np.any(diff & out_sub) or not np.any((~diff) & out_sub):
+                    return True
+                if has_ucomp_sub and not np.any((vec != cb[0]) & out_sub):
+                    return True
+            return False
+
+        base_u = np.zeros(len(use), dtype=np.float64)
+        field_u = np.zeros((len(use), k), dtype=np.float64)
+        uniq_b: list[np.ndarray] = []
+        uniq_val: list[float] = []
+        for idx in range(int(nc)):
+            vc = float(cv[idx])
+            if vc < val - 40.0 or _is_covered(cb[idx]):
+                continue
+            hit = next((ui for ui, ub in enumerate(uniq_b) if np.array_equal(cb[idx, act], ub[act])), -1)
+            if hit >= 0:
+                if vc > uniq_val[hit]:
+                    uniq_val[hit] = vc
+            else:
+                uniq_b.append(cb[idx].copy())
+                uniq_val.append(vc)
+            comp = np.where(act, 1 - cb[idx], cb[idx]).astype(np.int64)
+            if not _is_covered(comp) and not any(np.array_equal(comp[act], ub[act]) for ub in uniq_b):
+                sp._local_fields_impl(
+                    consts, unaries, couplings, c0, u_pos, p_pos, scales, use, sg, np.bool_(True),
+                    comp, base_u, field_u, ew, ee,
+                )
+                vcomp = float(sp._log_posterior(base_u, use, prior, comp))
+                if vcomp >= val - 40.0:
+                    uniq_b.append(comp)
+                    uniq_val.append(vcomp)
+        if uniq_b:
+            comp0 = np.where(act, 1 - b, b).astype(np.int64)
+            add_comp0 = False
+            vcomp0 = -np.inf
+            if multi_ball_active and c_len == n_active:
+                sp._local_fields_impl(
+                    consts, unaries, couplings, c0, u_pos, p_pos, scales, use, sg, np.bool_(True),
+                    comp0, base_u, field_u, ew, ee,
+                )
+                vcomp0 = float(sp._log_posterior(base_u, use, prior, comp0))
+                if float(cv[0]) > vcomp0:
+                    diff0 = act & (cb[0] != b)
+                    if not np.any(diff0 & ~in_core) and int(np.count_nonzero(diff0 & in_core)) >= c_len - radius:
+                        vcomp0 = float(cv[0])
+                add_comp0 = vcomp0 >= val - 40.0
+            elif not any(np.array_equal(comp0[act], ub[act]) for ub in uniq_b):
+                sp._local_fields_impl(
+                    consts, unaries, couplings, c0, u_pos, p_pos, scales, use, sg, np.bool_(True),
+                    comp0, base_u, field_u, ew, ee,
+                )
+                vcomp0 = float(sp._log_posterior(base_u, use, prior, comp0))
+                if vcomp0 >= val - 40.0:
+                    uniq_b.append(comp0)
+                    uniq_val.append(vcomp0)
+            max_v = max([float(val), *uniq_val] + ([vcomp0] if add_comp0 else []))
+            w_primary = np.exp(float(val) - max_v) + (np.exp(vcomp0 - max_v) if add_comp0 else 0.0)
+            w_u = np.exp(np.asarray(uniq_val, dtype=np.float64) - max_v)
+            z_tot = w_primary + float(w_u.sum())
+            q_num = np.where(act, w_primary * q_r, 0.0)
+            single_u = np.empty(k, dtype=np.float64)
+            pair_u = np.zeros((k, k), dtype=np.float64)
+            saddle_u = np.zeros((k, k), dtype=np.float64)
+            exact_bits_u = int(cfg[sp.SETTING_EXACT_BITS])
+            for ub, wu in zip(uniq_b, w_u, strict=True):
+                sp._local_fields_impl(
+                    consts, unaries, couplings, c0, u_pos, p_pos, scales, use, sg, np.bool_(True),
+                    ub, base_u, field_u, ew, ee,
+                )
+                sp._flip_gains_impl(
+                    couplings, c0, u_pos, p_pos, scales, use, sg, np.bool_(True),
+                    prior, ub, base_u, field_u, single_u, pair_u, saddle_u, ew, ee,
+                )
+                adj = np.zeros((k, k), dtype=bool)
+                for i in range(k):
+                    if not act[i]:
+                        continue
+                    for j in range(i + 1, k):
+                        if not act[j]:
+                            continue
+                        inter_ij = abs(float(pair_u[i, j] - single_u[i] - single_u[j]))
+                        if inter_ij > sp._COMPONENT_INTERACTION_NATS or float(saddle_u[i, j]) > sp._COMPONENT_INTERACTION_NATS:
+                            adj[i, j] = adj[j, i] = True
+                vis = np.zeros(k, dtype=bool)
+                qu = np.zeros(k, dtype=np.float64)
+                for root in range(k):
+                    if not act[root] or vis[root]:
+                        continue
+                    comp_nodes = [root]
+                    vis[root] = True
+                    head = 0
+                    while head < len(comp_nodes):
+                        cur_n = comp_nodes[head]
+                        head += 1
+                        for nxt in range(k):
+                            if act[nxt] and not vis[nxt] and adj[cur_n, nxt]:
+                                vis[nxt] = True
+                                comp_nodes.append(nxt)
+                    sz = len(comp_nodes)
+                    if sz == 1:
+                        i0 = comp_nodes[0]
+                        pf = 1.0 / (1.0 + np.exp(-float(np.clip(single_u[i0], -500.0, 500.0))))
+                        qu[i0] = (1.0 - pf) if ub[i0] else pf
+                    elif sz == 2:
+                        lo_i, hi_i = (comp_nodes[0], comp_nodes[1]) if comp_nodes[0] < comp_nodes[1] else (comp_nodes[1], comp_nodes[0])
+                        vals4 = np.array([0.0, single_u[lo_i], single_u[hi_i], pair_u[lo_i, hi_i]], dtype=np.float64)
+                        w4 = np.exp(vals4 - vals4.max())
+                        w4 /= w4.sum()
+                        pf_lo = float(w4[1] + w4[3])
+                        pf_hi = float(w4[2] + w4[3])
+                        qu[lo_i] = (1.0 - pf_lo) if ub[lo_i] else pf_lo
+                        qu[hi_i] = (1.0 - pf_hi) if ub[hi_i] else pf_hi
+                    else:
+                        use_exact_comp = False
+                        if sz <= exact_bits_u:
+                            all_soft = True
+                            for a, ia in enumerate(comp_nodes):
+                                best_g = float(single_u[ia])
+                                for bb, ib in enumerate(comp_nodes):
+                                    if bb == a:
+                                        continue
+                                    pv = float(pair_u[ia, ib] if ia < ib else pair_u[ib, ia])
+                                    if pv > best_g:
+                                        best_g = pv
+                                if best_g <= -sp._SOFT_COMPONENT_GAIN_NATS:
+                                    all_soft = False
+                                    break
+                            use_exact_comp = all_soft
+                        if use_exact_comp:
+                            comp_arr = np.asarray(comp_nodes, dtype=np.int64)
+                            comp_ll = sp._core_cube_impl(
+                                consts, unaries, couplings, c0, u_pos, p_pos, scales, use, sg,
+                                np.bool_(True), ub, comp_arr, ew, ee,
+                            )
+                            codes = np.arange(1 << sz, dtype=np.int64)
+                            bits = (codes[:, None] >> np.arange(sz)[None, :]) & 1
+                            lw_c = comp_ll + bits @ prior[comp_arr]
+                            wc = np.exp(lw_c - lw_c.max())
+                            wc /= wc.sum()
+                            qu[comp_arr] = wc @ bits
+                        else:
+                            lws = [0.0] + [float(single_u[ia]) for ia in comp_nodes]
+                            pairs_l = []
+                            for a in range(sz):
+                                ia = comp_nodes[a]
+                                for bb in range(a + 1, sz):
+                                    ib = comp_nodes[bb]
+                                    pv = float(pair_u[ia, ib] if ia < ib else pair_u[ib, ia])
+                                    pairs_l.append((a, bb, pv))
+                                    lws.append(pv)
+                            mx_c = max(lws)
+                            zc = float(np.exp(-mx_c))
+                            fm = np.zeros(sz, dtype=np.float64)
+                            for a, ia in enumerate(comp_nodes):
+                                w1 = float(np.exp(float(single_u[ia]) - mx_c))
+                                zc += w1
+                                fm[a] += w1
+                            for a, bb, pv in pairs_l:
+                                w2 = float(np.exp(pv - mx_c))
+                                zc += w2
+                                fm[a] += w2
+                                fm[bb] += w2
+                            for a, ia in enumerate(comp_nodes):
+                                pf = float(fm[a] / zc)
+                                qu[ia] = (1.0 - pf) if ub[ia] else pf
+                q_num += float(wu) * np.where(act, qu, 0.0)
+            q_r = np.where(act, np.clip(q_num / z_tot, 0.0, 1.0), q_r)
+            sh_r = np.where(act, sh_r * (w_primary / z_tot), sh_r)
     q_r[~act] = 0.5
     sh_r[~act] = 0.0
-    q_r[mm] = 0.5
-    sh_r[mm] = 0.0
 
     assert_array_equal(info_got, info_r)
     assert ins_got == ins_r
@@ -460,6 +666,80 @@ def test_item3_site_release_marginals_matches_dense_p_pos(k):
     assert_allclose(q_got, q_r, **_FTOL)
     assert_allclose(sh_got, sh_r, **_FTOL)
     assert_allclose(bnd_got, bnd_r, **_FTOL)
+    # Verify exact 0/1 REF/ALT swap equivariance on the guarded site.
+    q_rev, _, _, sh_rev, info_rev, _, _ = sp.site_release_marginals(
+        np.ascontiguousarray(gl[:, ::-1]), obs, w, np.ascontiguousarray(cohort[:, ::-1]), cfg
+    )
+    assert_array_equal(info_rev, info_got)
+    assert_allclose(q_got, 1.0 - q_rev, **_FTOL)
+    assert_allclose(sh_got, sh_rev, **_FTOL)
+
+
+def test_m1_site_release_marginals_active_complement_boltzmann_symmetry():
+    """m1: active-bit complement closure {b, ~b_active} removes the 2x Boltzmann misweighting on multi-clique
+    METHOD_CORE_BALL sites (matching exact 2^12 enumeration to < 1e-4) while preserving REF/ALT swap equivariance."""
+    k = 12
+    codes = (np.arange(1 << k)[:, None] >> np.arange(k)[None, :]) & 1
+    cfg = sp.settings()
+    gl_het = np.array([0.05, 0.90, 0.05], dtype=np.float64)
+
+    def _exact_k12(gl_arr, w_arr, coh_arr):
+        log_joint = np.zeros(1 << k, dtype=np.float64)
+        for s in range(len(gl_arr)):
+            e = gl_arr[s] / gl_arr[s].sum()
+            q0, q2 = float(coh_arr[s, 0]), float(coh_arr[s, 1])
+            q1 = max(0.0, 1.0 - q0 - q2)
+            q_bg = q2 + 0.5 * q1
+            ws = w_arr[s]
+            val = np.full(1 << k, ws[k, k] * (q0 * e[0] + q1 * e[1] + q2 * e[2]), dtype=np.float64)
+            for i in range(k):
+                bi = codes[:, i]
+                val += (ws[i, k] + ws[k, i]) * ((1.0 - q_bg) * e[bi] + q_bg * e[bi + 1])
+                val += ws[i, i] * e[2 * bi]
+                for j in range(i + 1, k):
+                    val += (ws[i, j] + ws[j, i]) * e[bi + codes[:, j]]
+            log_joint += np.log(np.maximum(val, sp.TINY_LIKELIHOOD))
+        p = np.exp(log_joint - log_joint.max())
+        p /= p.sum()
+        return p @ codes
+
+    for bias_a, bias_b in ((0.5, 0.5), (0.0, 0.5), (0.0, 0.0), (1.0, 0.3)):
+        rows_gl, rows_w = [], []
+        for base in (0, 6):
+            for i in range(6):
+                u, v = base + i, base + ((i + 1) % 6)
+                for _ in range(2):
+                    wm = np.zeros((k + 1, k + 1), dtype=np.float64)
+                    wm[u, v] = 1.0
+                    rows_w.append(wm)
+                    rows_gl.append(gl_het)
+        for f_idx, bval in ((0, bias_a), (6, bias_b)):
+            e2 = float(np.exp(bval))
+            gb = np.array([1.0, 0.5 * (1.0 + e2), e2], dtype=np.float64)
+            gb /= gb.sum()
+            wm = np.zeros((k + 1, k + 1), dtype=np.float64)
+            wm[f_idx, f_idx] = 1.0
+            rows_w.append(wm)
+            rows_gl.append(gb)
+        gl = np.ascontiguousarray(rows_gl, dtype=np.float64)
+        w = np.ascontiguousarray(rows_w, dtype=np.float64)
+        obs = np.ones(len(gl), dtype=np.bool_)
+        coh = np.full((len(gl), 2), 0.25, dtype=np.float64)
+
+        q_got, _, _, _, info_got, _, _ = sp.site_release_marginals(gl, obs, w, coh, cfg)
+        q_ex = _exact_k12(gl, w, coh)
+        assert info_got[sp.INFO_METHOD] == sp.METHOD_CORE_BALL
+        assert info_got[sp.INFO_CORE] == k
+        # Eliminates the 0.018..0.029 2x Boltzmann misweighting error (now < 1e-4 vs exact 2^12).
+        assert_allclose(q_got, q_ex, rtol=1e-3, atol=1e-4)
+        q_rev, _, _, _, _, _, _ = sp.site_release_marginals(
+            np.ascontiguousarray(gl[:, ::-1]), obs, w, np.ascontiguousarray(coh[:, ::-1]), cfg
+        )
+        if bias_a != 0.0 or bias_b == 0.0:
+            assert_allclose(q_got, 1.0 - q_rev, **_FTOL)
+        else:
+            # Eliminates the 5.7e-2 swap violation (residual ~4.4e-5 is pure ball-volume vs single-mode curvature).
+            assert_allclose(q_got, 1.0 - q_rev, rtol=1e-3, atol=1e-4)
 
 
 # ---------------------------------------------------------------------------
@@ -1578,13 +1858,18 @@ def test_adv47_08_03_07_streamed_cal_ref_working_set_alloc_and_dead_helper(tmp_p
         eps_s = sr_mod.interior_release_epsilon(cal_s, 10, obs_bins, interior, 0.005, 0.4, min_cells=10)
         assert shard_calls[0] >= 1
         assert_allclose(eps_s, eps_m, **_FTOL)
-        # Non-overlapping marker span short-circuits without scanning shards.
+        # Non-overlapping marker span and floor-saved epsilon short-circuit without scanning shards.
         before = shard_calls[0]
         assert sr_mod.interior_release_epsilon(cal_s, 10_000, obs_bins, interior, 0.005, 0.4, min_cells=10) == 0.4
         assert shard_calls[0] == before
-        # min_cells short-circuit without scanning shards.
-        assert sr_mod.interior_release_epsilon(cal_s, 10, obs_bins, interior, 0.005, 0.4, min_cells=10**9) == 0.4
+        assert sr_mod.interior_release_epsilon(cal_s, 10, obs_bins, interior, 0.005, sr_mod.CAL_REF_RATE_FLOOR, min_cells=10) == sr_mod.CAL_REF_RATE_FLOOR
         assert shard_calls[0] == before
+        # D10-13: min_cells is a conjugate Empirical-Bayes Beta prior strength m_0 rather than a hard cutoff,
+        # so min_cells=10**9 streams shards identically to monolithic cal_m and shrinks tightly toward saved=0.4.
+        eps_m_eb = sr_mod.interior_release_epsilon(cal_m, 10, obs_bins, interior, 0.005, 0.4, min_cells=10**9)
+        eps_s_eb = sr_mod.interior_release_epsilon(cal_s, 10, obs_bins, interior, 0.005, 0.4, min_cells=10**9)
+        assert_allclose(eps_s_eb, eps_m_eb, **_FTOL)
+        assert_allclose(eps_s_eb, 0.4, rtol=1e-4, atol=1e-4)
 
     # phase_working_set_bytes includes max shard size (not 0, and not full sum of all shards).
     f_sh = store_s.contig(contig)

@@ -60,6 +60,7 @@ def run_contig(
     site_miss=None,
     read_model=None,
     corrected_rows: tuple[int, ...] = (),
+    contamination_weights: np.ndarray | None = None,
 ) -> FounderRefit:
     """Resume or refit; reject mismatched payload/sample axes before any science. ``priors``: the run's class
     priors (record founder_refit/priors); None only for a one-contig call outside the graph. ``emission_cohort``:
@@ -93,6 +94,7 @@ def run_contig(
             painting, evidence, parameters,
             reverse=ties.reverse, priors=priors, emission_cohort=emission_cohort,
             site_miss=site_miss, read_model=read_model, corrected_rows=corrected_rows,
+            contamination_weights=contamination_weights,
         )
         publish(
             file, "founder_refit/diagnostics", expected,
@@ -145,6 +147,7 @@ def run(
     read_model = records.deployed_read_model(store, manifest, contig, len(evidence.sample_ids))
     _, contamination = contamination_records.decision(store, manifest)
     corrected_rows = tuple(int(i) for i in np.flatnonzero(np.asarray(contamination["flagged"], dtype=bool)))
+    contamination_weights = contamination.get("flag_weight")
     site = _site_miss_with_overrides(store, manifest, contig, evidence, painting, read_model=read_model)
     run_contig(
         file, expected, painting, evidence, resolved.parameters.founder_refit,
@@ -153,6 +156,7 @@ def run(
         # the painting's emissions read the calibration's held-out redraw law (painting.tasks.run)
         emission_cohort=calibration_records.reference_law(store, manifest, contig, evidence.loo_frequencies),
         site_miss=site, read_model=read_model, corrected_rows=corrected_rows,
+        contamination_weights=contamination_weights,
     )
     return expected
 
@@ -277,7 +281,7 @@ def miss_fit_run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -
 
         def _contig_rates(args):
             c, profile, weight, where = args
-            sites, values = site_rates(profile, weight)
+            sites, values = site_rates(profile, weight, fit.component_shares)
             keep = np.isin(profile.sites, sites)
             # the hard sites' normalized loss weight in their direction (signed rate > 0: ALT loss)
             held = np.where(values > 0.0, weight[keep, 0], weight[keep, 1])

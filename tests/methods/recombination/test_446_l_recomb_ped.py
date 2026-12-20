@@ -54,8 +54,35 @@ RTOL, ATOL = 1e-9, 1e-10
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+def _ref_continuous_mix_max(counts, grid):
+    """Independent SciPy Brent continuous max of mixture log-likelihood over [grid[0], grid[-1]] (D10-35)."""
+    from scipy.optimize import minimize_scalar
+
+    sums = junctions.mixture_terms(counts, grid).sum(1)
+    best = float(sums.max())
+    n_g = len(grid)
+    if n_g <= 1:
+        return best
+    arr = np.asarray(counts, dtype=np.float64).reshape(-1, 2)
+
+    def _neg_obj(p: float) -> float:
+        return -float(junctions.mixture_terms(arr, np.array([p], dtype=np.float64)).sum())
+
+    for g in range(n_g):
+        sg = float(sums[g])
+        if (g > 0 and sg < float(sums[g - 1])) or (g < n_g - 1 and sg < float(sums[g + 1])):
+            continue
+        lo = float(grid[0 if g == 0 else g - 1])
+        hi = float(grid[n_g - 1 if g == n_g - 1 else g + 1])
+        opt = minimize_scalar(_neg_obj, bounds=(lo, hi), method="bounded", options={"xatol": 1e-13})
+        val = -float(opt.fun)
+        if val > best:
+            best = val
+    return best
+
+
 def _ref_pairing_scores(loci, parents):
-    """Pure-NumPy O(J^2) reference matching pre-edit mixture_terms definition."""
+    """Pure-NumPy/SciPy O(J^2) continuous reference matching D10-35 pairing log-LR definition."""
     n_loci = len(loci)
     scores = np.full((n_loci, n_loci), -np.inf, dtype=np.float64)
     if n_loci < 2 or len(parents) == 0:
@@ -80,10 +107,10 @@ def _ref_pairing_scores(loci, parents):
                     n_l.append(nv)
             if not n_l:
                 continue
-            paired = float(junctions.mixture_terms(np.stack([kd_l, n_l], axis=1), junctions.DISCORDANCE_GRID).sum(1).max())
+            paired = _ref_continuous_mix_max(np.stack([kd_l, n_l], axis=1), junctions.DISCORDANCE_GRID)
             ind = max(
-                float(junctions.mixture_terms(np.stack([kh_l, n_l], axis=1), junctions.SWITCH_GRID).sum(1).max()),
-                float(junctions.mixture_terms(np.stack([kt_l, n_l], axis=1), junctions.SWITCH_GRID).sum(1).max()),
+                _ref_continuous_mix_max(np.stack([kh_l, n_l], axis=1), junctions.SWITCH_GRID),
+                _ref_continuous_mix_max(np.stack([kt_l, n_l], axis=1), junctions.SWITCH_GRID),
             )
             scores[i, j] = scores[j, i] = paired - ind
     return scores
@@ -571,7 +598,8 @@ def test_n5_graph_release_selective_cs_none_reset(monkeypatch):
     orig_ls = graph_release._linkscore_core
 
     def _spy_ls(*args):
-        seen_cs.append(np.asarray(args[-1]).copy())
+        # _linkscore_core(..., has_tr, cached_spread, p_edge) (D09-03 appended p_edge after cached_spread).
+        seen_cs.append(np.asarray(args[-2]).copy())
         seen_args.append(args)
         return orig_ls(*args)
 
@@ -597,14 +625,14 @@ def test_n5_graph_release_selective_cs_none_reset(monkeypatch):
     )
     assert len(seen_cs) == 1
     cs_used = seen_cs[0]
-    assert int(cs_used[1]) == -1, "affected KIND_PARTIAL parent 1 must reset cs_none to -1"
-    assert int(cs_used[5]) >= 0, "unaffected KIND_PARTIAL parent 5 must NOT reset cs_none to -1"
-    assert np.all(np.delete(cs_used, 1) >= 0)
+    assert float(cs_used[1]) == -1.0, "affected KIND_PARTIAL parent 1 must reset cs_none to -1"
+    assert float(cs_used[5]) >= 0.0, "unaffected KIND_PARTIAL parent 5 must NOT reset cs_none to -1"
+    assert np.all(np.delete(cs_used, 1) >= 0.0)
 
     # Confirm updated score/link for affected sample 1 matches full uncached cs_none = -1 identically.
     ls_args = list(seen_args[0])
-    ls_args[-1] = np.full(n, -1, dtype=np.int64)
-    ls_args[-2] = np.zeros(n, dtype=np.bool_)
+    ls_args[-2] = np.full(n, -1.0, dtype=np.float64)
+    ls_args[-3] = np.zeros(n, dtype=np.bool_)
     ref_link = orig_ls(*ls_args)
     assert_allclose(res[2][1, parameters.KIND_PARTIAL], ref_link[1], rtol=RTOL, atol=ATOL)
     assert_allclose(res[6][2][1], ref_link[1], rtol=RTOL, atol=ATOL)
@@ -704,10 +732,11 @@ def test_n14_pedigree_linear_and_nlogn_fixes():
     d = np.full((nn, nn, 8), 0, dtype=np.int32)
     d[:, :, parameters.D_KNOWN] = 100
     d[:, :, parameters.D_INCOMPATIBLE] = 1
-    children = np.ones(nn, dtype=np.int64)
+    children = np.ones(nn, dtype=np.float64)
     child_off = np.zeros(nn + 1, dtype=np.int32)
     child_idx = np.empty(0, dtype=np.int32)
     depth = np.zeros(nn, dtype=np.float64)
+    child_w_empty = np.empty(0, dtype=np.float64)
     for miss_vals in (
         np.array([0, 0, 1, 1, 1, 5, 5, 9, 12, 20, 30, 40], dtype=np.int64),
         np.array([0, 0, 500, 400, 300, 600, 700, 800, 900, 1000, 1100, 1200], dtype=np.int64),
@@ -719,7 +748,7 @@ def test_n14_pedigree_linear_and_nlogn_fixes():
         scale = np.zeros(nn, dtype=np.float64)
         second_set._score_target(
             0, np.int32(1), d, 100, 2, children, child_off, child_idx, depth,
-            0.5, 0.0, 0.0, 0.0, 0.0, members, scale, cov, miss_vals, off, wcov,
+            0.5, 0.0, 0.0, 0.0, 0.0, members, scale, cov, miss_vals, off, wcov, child_w_empty,
         )
         rank = np.full(nn, 2.0)
         rank[2:] = (miss_vals[2:] + 0.5) / (cov[2:] + 1.0)
@@ -768,4 +797,4 @@ def test_overloads_clean_for_recombination_and_pedigree():
         if decl.module == "haplotype_reconstruction.science.recombination.junctions" and decl.overloads
     }
     assert set(junctions._OVERLOADS.keys()) == j_funcs
-    assert len(ped_budget_kernels.OVERLOADS) == 56
+    assert len(ped_budget_kernels.OVERLOADS) == 57

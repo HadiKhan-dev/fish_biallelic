@@ -35,7 +35,6 @@ from haplotype_reconstruction.core.concurrency import ThreadSource
 from haplotype_reconstruction.core.progress import Progress
 from haplotype_reconstruction.core.ties import (
     NOISE_MOTION,
-    WIDE_CLASS_QUANTA,
     BlockQuanta,
     TieCounter,
     block_scale,
@@ -60,11 +59,16 @@ from .moves import (
     replacements,
     soft_births,
 )
-from .panel import FixedKSolution, deduplicate, known_content_key, solution_tie_mask, unknown_alleles, whole_class_cut
+from .panel import (
+    FixedKSolution,
+    archive_unknown_alleles,
+    deduplicate,
+    known_content_key,
+    solution_tie_mask,
+    whole_class_cut,
+)
 from ..shared.misfit import cohort_law, site_frequency, start_copy_mass
 from .parameters import (
-    ARCHIVE_TIED_SCIENCE_BASE,
-    ARCHIVE_TIED_SCIENCE_PER_FOUNDER,
     DiscoveryParameters,
     SearchParameters,
 )
@@ -372,7 +376,12 @@ class _Archive:
         self.max_k = 0
 
     def known_key(self, solution) -> bytes:
-        """The panel's science (rows with alleles no assigned carrier observes masked)."""
+        """The panel's science (rows with alleles no assigned carrier observes masked).
+
+        Uses bounded-cost ``archive_unknown_alleles`` (D04-19) so every panel—including heavily
+        tied high-K panels—deduplicates cleanly in O(N * B_hmm * K + N * L * K) without any
+        permanent latch or namespace split.
+        """
         key = self.science.get(solution.key)
         if key is None:
             if self.observed is None or solution.assignments is None:
@@ -380,7 +389,7 @@ class _Archive:
             else:
                 key = known_content_key(
                     solution.haplotypes,
-                    unknown_alleles(
+                    archive_unknown_alleles(
                         solution.assignments,
                         self.observed,
                         solution.k,
@@ -405,30 +414,8 @@ class _Archive:
 
     def add(self, solutions) -> None:
         touched: dict[int, None] = {}
-        by_science_cache: dict[int, dict[tuple[bool, bytes], FixedKSolution]] = {}
+        by_science_cache: dict[int, dict[bytes, FixedKSolution]] = {}
         ordered_in = sorted(solutions, key=lambda panel: (panel.key, panel.nll))
-        # Skip whole-batch heavily-tied _unknown_alleles_binned once past the O(K) archive cap so
-        # direct O(K^2) tied calls stay <= O(N B_hmm K^3) while preserving 0/1-swap/perm/mirror symmetry.
-        # Latch once triggered (saved in SearchState.snapshot) so later batches never flip back and
-        # re-evaluate skipped panels or split equivalent-science entries; tag keys so masked/raw never collide.
-        if self.heavy_science_skipped:
-            skip_heavy_science = True
-        else:
-            batch_max_k = max(self.max_k, max((panel.k for panel in ordered_in), default=0))
-            tied_cap = max(int(ARCHIVE_TIED_SCIENCE_BASE), int(ARCHIVE_TIED_SCIENCE_PER_FOUNDER) * max(1, batch_max_k))
-            seen_heavy: set[bytes] = set()
-            for panel in ordered_in:
-                if panel.key in seen_heavy or not self._is_heavily_tied(panel):
-                    continue
-                prev = self.fitted.get(panel.key)
-                if (prev is None and panel.key not in self.science) or (
-                    prev is not None and panel.nll < prev - self.quantum
-                ):
-                    seen_heavy.add(panel.key)
-            skip_heavy_science = (self.tied_science_keys + len(seen_heavy)) > tied_cap
-            if skip_heavy_science:
-                self.heavy_science_skipped = True
-        skipped_by_k: dict[int, int] = {}
         for solution in ordered_in:
             previous = self.fitted.get(solution.key)
             if previous is not None and not solution.nll < previous - self.quantum:
@@ -441,18 +428,10 @@ class _Archive:
                 by_science = {}
                 kept_panels: list | None = None
                 for idx, entry in enumerate(panels):
-                    cached_sci = self.science.get(entry.key)
-                    if cached_sci is not None:
-                        tag_key = (True, cached_sci)
-                    elif self._is_heavily_tied(entry) and skip_heavy_science:
-                        tag_key = (False, entry.key)
-                    else:
-                        tag_key = (True, self.known_key(entry))
-                        if self._is_heavily_tied(entry):
-                            self.tied_science_keys += 1
-                    prev_entry = by_science.get(tag_key)
+                    sci_key = self.known_key(entry)
+                    prev_entry = by_science.get(sci_key)
                     if prev_entry is None:
-                        by_science[tag_key] = entry
+                        by_science[sci_key] = entry
                         if kept_panels is not None:
                             kept_panels.append(entry)
                     else:
@@ -461,7 +440,7 @@ class _Archive:
                         if self._prefers(entry, prev_entry):
                             kept_panels = [p for p in kept_panels if p is not prev_entry]
                             kept_panels.append(entry)
-                            by_science[tag_key] = entry
+                            by_science[sci_key] = entry
                         touched[solution.k] = None
                 if kept_panels is not None:
                     panels[:] = kept_panels
@@ -470,24 +449,16 @@ class _Archive:
                 panels[:] = [entry for entry in panels if entry.key != solution.key]
                 old_science = self.science.pop(solution.key, None)
                 if old_science is not None:
-                    prev_entry = by_science.get((True, old_science))
+                    prev_entry = by_science.get(old_science)
                     if prev_entry is not None and prev_entry.key == solution.key:
-                        del by_science[(True, old_science)]
-                prev_raw = by_science.get((False, solution.key))
-                if prev_raw is not None and prev_raw.key == solution.key:
-                    del by_science[(False, solution.key)]
+                        del by_science[old_science]
                 touched[solution.k] = None
             # Panels that differ only at alleles no assigned carrier observes are the same science: one archive
             # entry, the lower NLL beyond the quantum, else the canonical (smaller) key -- a label.
-            heavy = self._is_heavily_tied(solution)
-            if skip_heavy_science and heavy and solution.key not in self.science:
-                science = (False, solution.key)
-                skipped_by_k[solution.k] = skipped_by_k.get(solution.k, 0) + 1
-            else:
-                was_cached = solution.key in self.science
-                science = (True, self.known_key(solution))
-                if heavy and not was_cached:
-                    self.tied_science_keys += 1
+            was_cached = solution.key in self.science
+            science = self.known_key(solution)
+            if self._is_heavily_tied(solution) and not was_cached:
+                self.tied_science_keys += 1
             twin = by_science.get(science)
             if twin is not None:
                 if self._prefers(solution, twin):
@@ -497,16 +468,6 @@ class _Archive:
             panels.append(solution)
             by_science[science] = solution
             touched[solution.k] = None
-        for k_skip in sorted(skipped_by_k):
-            self.omissions.append(
-                dict(
-                    kind="backstop",
-                    cause="archive_tied_science_key_fallback",
-                    count=int(skipped_by_k[k_skip]),
-                    scope=f"K={k_skip} archive heavily-tied science deduplication",
-                    count_kind="exact",
-                )
-            )
         for k in touched:
             ordered, classes = self._ordered(self.beams[k])
             kept, _ = whole_class_cut(
@@ -814,13 +775,16 @@ class SearchState:
         return omitted
 
     def winning_scores(self, values=None, classes=None):
-        """The complete score class after the wide-class rule and the smaller-K prior."""
+        """The complete score class under leader-anchored score bands and the smaller-K prior (D04-04)."""
         if values is None:
             _, classes, values = self.selection()
-        group = [score for score, cls in zip(values, classes.classes, strict=False) if cls == 0]
-        if classes.spans[0] > WIDE_CLASS_QUANTA * self.quanta.nll:
-            maximum = max(score.log_score for score in group)
-            group = [score for score in group if score.log_score == maximum]
+        ordered = [values[int(index)] for index in classes.order if int(classes.classes[int(index)]) == 0]
+        maximum = max(score.log_score for score in ordered)
+        band = float(classes.quantum)
+        if math.isfinite(maximum):
+            group = [score for score in ordered if score.log_score >= maximum - band]
+        else:
+            group = [score for score in ordered if score.log_score == maximum]
         best_k = min(score.k for score in group)
         return tuple(score for score in group if score.k == best_k)
 

@@ -100,6 +100,7 @@ def build_emission_builder(
     allele_misread: float = 0.0,
     read_setup: Any = None,
     corrected_rows: tuple[int, ...] = (),
+    contamination_weights: np.ndarray | None = None,
     fixed_error: float | None = None,
     label_correlation: float | None = None,
     resident: ContigEvidence | None = None,
@@ -121,6 +122,7 @@ def build_emission_builder(
         label_correlation=label_correlation,
         read_setup=read_setup,
         corrected_rows=corrected_rows,
+        contamination_weights=contamination_weights,
         allele_misread=allele_misread,
         fixed_error=fixed_error,
         resident=(resident.counts, resident.positions) if resident is not None and resident.counts is not None else None,
@@ -164,6 +166,7 @@ def run_contig(
         return build_emission_builder(
             file, evidence_identity, cohort, confidence_correlation, parameters,
             batch=batch, allele_misread=allele_misread, read_setup=read_setup, fixed_error=fixed_error,
+            contamination_weights=getattr(source.likelihoods, "contamination_weights", None),
             resident=source if isinstance(source, ContigEvidence) else None,
         )
 

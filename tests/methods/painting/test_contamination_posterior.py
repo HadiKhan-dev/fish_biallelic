@@ -57,16 +57,17 @@ def test_laws_are_equivariant_under_the_allele_swap():
 
 
 def test_law_entries_below_the_float32_resolution_of_the_named_mass_name_nothing():
-    # one site; pair (0,0) -> dosage 0 carries nearly all mass, (0,1) -> dosage 1 a tiny or a resolved mass
+    # v4.52.0 D08-10: float64 accumulation preserves small positive minor masses without float32 ULP zeroing,
+    # while genuinely zero minor mass leaves a one-dosage site.
     named = [[0], [1]]
-    for minor, kept in ((1e-10, False), (1e-6, True)):
+    for minor, kept in ((0.0, False), (1e-10, True), (1e-6, True)):
         painting = _painting(named, [[[[0, 0], [0, 1], [2, 2], [2, 2]]]], [[[1.0 - minor, minor, 0.0, 0.0]]], (1,),
                              positions=[100])
         law = model.painted_genotype_laws(painting, np.array([100]))[0, 0]
         assert law[0] > 0.999
         assert (law[1] > 0) == kept
         _, _, soft = model.population_cells(np.array([3]), np.array([6]), law[None, :], np.array([0.4]))
-        assert len(soft.bins) == int(kept)  # an unresolved entry leaves a one-dosage site (cells)
+        assert len(soft.bins) == int(kept)
 
 
 def _reference_laws(painting, positions):

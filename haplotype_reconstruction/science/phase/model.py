@@ -617,14 +617,19 @@ class LabelModel:
                 break
         return records, kept
 
-    def _pairing_flip_tail(self, p, remaining, keep, margin, last_het, fin_lim):
+    def _pairing_flip_tail(
+        self, p, remaining, keep, margin, last_het, fin_lim, *, children=None, mark=None, tol=0.0
+    ):
         """O(deg(p) * B) strictly monotone fallback once exact per-parent re-solve caps are hit.
 
         Evaluates swapping X[p, :, j:] together with flipping V[c, k, j:] on every copied child track of p (leaving
         every descendant's labels X unchanged, so the exact change in J is local to edge j - 1 plus p's suffix
-        emission symmetry difference). Applies accepted swaps in one O(deg(p) * B) cumulative-XOR pass. Unaccepted
-        or non-finite edges with lower bound ``<= -pairing_odds`` are recorded as ``0.0`` so ``ambiguous_pairings``
-        stays conservative when exact Viterbi re-solves are capped.
+        emission symmetry difference). Applies accepted swaps in one O(deg(p) * B) cumulative-XOR pass.
+        For disjoint parents, runs one batch ``pairing_child_scores`` over the remaining unaccepted edges to
+        obtain exact child Viterbi gains; never clobbers clearly decided finite negative gains to ``0.0`` (D10-09),
+        recording ``0.0`` for non-finite or within-tolerance undecided edges.
+        With overlapping descendants the forced flip is only a feasible alternative.
+        Its gain can prove improvement but cannot certify a rejected alternative.
         """
         records, kept = [], []
         if not remaining:
@@ -634,11 +639,15 @@ class LabelModel:
         V = self.V
         parity = 0
         flip_edges: list[int] = []
+        pending_idx: list[int] = []
+        pending_j: list[int] = []
         for j in remaining:
             if j > last_het:
                 continue
             gain, ok = self._flip_edge_gain(p, j, tracks, suf_p_em, parity, fin_lim)
             if not ok:
+                pending_idx.append(len(records))
+                pending_j.append(j)
                 records.append((p, j, 0.0))
                 continue
             if keep and gain > margin:
@@ -648,7 +657,9 @@ class LabelModel:
                 parity ^= 1
                 flip_edges.append(j)
             else:
-                records.append((p, j, 0.0 if gain <= -self.pairing_odds else gain))
+                pending_idx.append(len(records))
+                pending_j.append(j)
+                records.append((p, j, max(0.0, gain) if children is None else gain))
         if flip_edges:
             diff = np.zeros(self.B, dtype=np.int8)
             np.add.at(diff, flip_edges, 1)
@@ -659,6 +670,57 @@ class LabelModel:
             for c, k in tracks:
                 mask = flip & (V[c, k] < 2)
                 V[c, k, mask] ^= 1
+        if children is not None and pending_j:
+            # One O(deg(p) * B * S^2) batch exact Viterbi delta pass over all unaccepted edges
+            # after flip_edges are applied (never clobbers clearly decided negative gains to 0.0).
+            if mark is None:
+                mark = self._mark()
+            pend_arr = np.asarray(pending_j, dtype=np.int64)
+            deltas = np.zeros(len(pending_j), dtype=np.float64)
+            ok_arr = np.ones(len(pending_j), dtype=np.bool_)
+            for c in children:
+                kinds = self.kinds(c)
+                cur = self._current(c, kinds)
+                d_c, ok_c = kernels.pairing_child_scores(
+                    c,
+                    kinds,
+                    self.parents(c),
+                    bool(self.par[c, 0] == p),
+                    bool(self.par[c, 1] == p),
+                    pend_arr,
+                    self.E,
+                    self.X,
+                    self.V,
+                    self.par,
+                    self.desc[c],
+                    self.child_tracks[c],
+                    mark,
+                    self.S,
+                    self.lstay,
+                    self.lmove,
+                    self.mstay,
+                    self.mmove,
+                    self.ain,
+                    self.astay,
+                    self.bout,
+                    self.init_copy,
+                    self.init_bottom,
+                    self.ldest,
+                    cur[0],
+                    cur[1],
+                    self.bstay,
+                )
+                deltas += d_c
+                ok_arr &= ok_c
+            post_suf = self._parent_suffix_em_diff(p, fin_lim) if flip_edges else suf_p_em
+            for u, (rec_pos, j) in enumerate(zip(pending_idx, pending_j, strict=True)):
+                dp, dp_ok = self._parent_swap_delta(p, j, post_suf, fin_lim)
+                use_est = bool(ok_arr[u]) and dp_ok
+                gain_est = dp + float(deltas[u]) if use_est else float("nan")
+                if not use_est or not math.isfinite(gain_est) or abs(gain_est + self.pairing_odds) <= tol:
+                    records[rec_pos] = (p, j, 0.0)
+                else:
+                    records[rec_pos] = (p, j, float(gain_est))
         return records, kept
 
     def pairing_pass(self, keep=True):
@@ -723,7 +785,9 @@ class LabelModel:
             while pos < len(active):
                 rem = active[pos:]
                 if accepts >= _PAIRING_EXACT_ACCEPT_CAP:
-                    t_rec, t_kept = self._pairing_flip_tail(p, rem, keep, margin, last_het, fin_lim)
+                    t_rec, t_kept = self._pairing_flip_tail(
+                        p, rem, keep, margin, last_het, fin_lim, children=children, mark=mark, tol=tol
+                    )
                     records.extend(t_rec)
                     kept.extend(t_kept)
                     break
@@ -792,21 +856,31 @@ class LabelModel:
                     )
                     if bad_est or above_band or in_band:
                         if rechecks >= _PAIRING_EXACT_RECHECK_CAP:
-                            hint = 0.0 if bad_est else float(gain_est)
+                            # Record 0.0 only for genuinely undecided edges (bad_est or within +/-tol of
+                            # -pairing_odds); never clobber clearly decided gains (D10-09).
+                            hint = 0.0 if (bad_est or abs(gain_est + self.pairing_odds) <= tol) else float(gain_est)
                             if keep and (bad_est or gain_est > margin - tol):
                                 if tracks is None:
                                     tracks = [(int(t // 2), int(t % 2)) for t in self.child_tracks[p]]
                                 f_gain, f_ok = self._flip_edge_gain(p, j, tracks, suf_p_em, 0, fin_lim)
                                 if f_ok and f_gain > margin:
                                     t_rec, t_kept = self._pairing_flip_tail(
-                                        p, rem[idx:], keep, margin, last_het, fin_lim
+                                        p,
+                                        rem[idx:],
+                                        keep,
+                                        margin,
+                                        last_het,
+                                        fin_lim,
+                                        children=children,
+                                        mark=mark,
+                                        tol=tol,
                                     )
                                     records.extend(t_rec)
                                     kept.extend(t_kept)
                                     break
-                                if f_ok:
+                                if f_ok and f_gain > hint:
                                     hint = f_gain
-                            records.append((p, j, 0.0 if hint <= -self.pairing_odds else hint))
+                            records.append((p, j, hint))
                             continue
                         charged = bad_est or in_band
                         if charged:

@@ -109,15 +109,103 @@ def _int_array_digest(array: NDArray[np.int64]) -> bytes:
     return blake2b(buf.view(np.uint8), digest_size=32, person=b"sel_i64").digest()
 
 
+def _partial_sinkhorn_newton(
+    log_k: NDArray[np.float64],
+    *,
+    max_iterations: int = 128,
+    tol: float = 1e-12,
+) -> NDArray[np.float64]:
+    """Solve the strictly convex partial-Sinkhorn dual for ``log_k: float64[F, K]`` via reduced damped Newton.
+
+    Eliminates the larger side analytically via ``u_i*(v) = -log(1 + sum_j exp(A_ij + v_j))`` so row
+    residuals vanish identically at every step and the Schur-complement Hessian
+    ``H(v) = diag(c + exp(v)) - P.T @ P`` is SPD of size ``min(F, K) x min(F, K)`` (<= 30 x 30).
+    Uses overflow-safe logsumexp evaluation, small Levenberg ridge (``1e-12 * I``), and exact
+    cancellation-free Armijo backtracking so ``L = 100..800+`` blocks converge cleanly without stalling.
+    """
+    log_k = np.asarray(log_k, dtype=np.float64)
+    f_count, k_count = log_k.shape
+    if f_count == 0 or k_count == 0:
+        return np.zeros((f_count, k_count), dtype=np.float64)
+    if not np.any(np.isfinite(log_k)):
+        return np.zeros((f_count, k_count), dtype=np.float64)
+    transposed = f_count < k_count
+    a_mat = log_k.T if transposed else log_k
+    k_dim = int(a_mat.shape[1])
+    fin = np.isfinite(a_mat)
+    safe_a = np.where(fin, a_mat, -np.inf)
+
+    # Symmetric overflow-safe initialization: v_j = -0.5 * max(0, max_i A_ij) <= 0.
+    v = -0.5 * np.maximum(0.0, np.max(safe_a, axis=0))
+    eye_k = np.eye(k_dim, dtype=np.float64)
+
+    def _eval_reduced(vv: NDArray[np.float64]):
+        if np.any(vv > 500.0):
+            return None, None, None
+        m = safe_a + vv[None, :]
+        row_max = np.maximum(0.0, np.max(m, axis=1))
+        exp_m = np.where(fin, np.exp(np.where(fin, m - row_max[:, None], -np.inf)), 0.0)
+        denom = np.exp(-row_max) + np.sum(exp_m, axis=1)
+        lse = row_max + np.log(denom)
+        p_mat = exp_m / denom[:, None]
+        t_vec = np.exp(vv)
+        return lse, p_mat, t_vec
+
+    lse, p_mat, t_vec = _eval_reduced(v)
+    for _ in range(max(int(max_iterations), 1)):
+        c_vec = p_mat.sum(axis=0)
+        grad = c_vec + t_vec - 1.0
+        if float(np.max(np.abs(grad))) < tol:
+            break
+        hess = np.diag(c_vec + t_vec) - p_mat.T @ p_mat
+        ridge = 1e-12
+        step = None
+        for _ in range(10):
+            try:
+                chol = np.linalg.cholesky(hess + ridge * eye_k)
+                step = np.linalg.solve(chol.T, np.linalg.solve(chol, -grad))
+                break
+            except np.linalg.LinAlgError:
+                ridge *= 100.0
+        if step is None:
+            step = -grad
+        slope = float(np.dot(grad, step))
+        if slope >= 0.0:
+            step = -grad
+            slope = float(np.dot(grad, step))
+        # Keep exp(v + alpha * step) well within float64 range (lse is already overflow-free).
+        alpha = 1.0
+        pos_step = step > 1e-12
+        if np.any(pos_step):
+            alpha = min(alpha, float(np.min(np.maximum(20.0 - v[pos_step], 0.0) / step[pos_step])))
+        if alpha <= 0.0:
+            alpha = 1.0
+        sum_step = float(np.sum(step))
+        accepted = False
+        for _ in range(40):
+            v_new = v + alpha * step
+            lse_new, p_new, t_new = _eval_reduced(v_new)
+            if lse_new is not None:
+                df = float(np.sum(lse_new - lse) + np.sum(t_new - t_vec)) - alpha * sum_step
+                if math.isfinite(df) and df <= 1e-4 * alpha * slope:
+                    v, lse, p_mat, t_vec = v_new, lse_new, p_new, t_new
+                    accepted = True
+                    break
+            alpha *= 0.5
+        if not accepted:
+            break
+    out = p_mat.T if transposed else p_mat
+    return np.ascontiguousarray(out, dtype=np.float64)
+
+
 class ContextFounders:
     """The assembled context's founders in one block, for the dictionary code.
 
     ``founders`` holds local rows of the covering component's assembled founders (-1 = no call).
-    Founders without a called site claim no row, and founders with identical called alleles and
-    called masks deduplicate to a single claimer (first occurrence retained in ``source``, every
-    matching input index retained in ``members``, and uncalled entries normalised to -1 in
-    ``founders``), so locally identical assembled founders cannot claim multiple distinct panel
-    rows at edit-ball cost while preserving full witness union across all merged input rows.
+    Each founder with at least one called site retains one claim, even when
+    several founders have the same local calls. Their shared member list
+    pools witnesses without changing the number of claims. Uncalled entries
+    are normalised to -1.
 
     Any founder may claim any panel row; a claimed row is coded by reference to its founder plus its
     edits, log V(n_f, d) with V(n, d) = sum_{j<=d} C(n, j) for d differing sites among the founder's
@@ -143,20 +231,26 @@ class ContextFounders:
         self.ceiling = _row_ceiling(self.site_frequency)
         called = founders >= 0
         informative = called.any(axis=1)
-        # Deduplicate identical (called alleles, called mask) rows so equal local context rows are one claimer,
-        # keeping all member input indices so witness masks union symmetrically across merged rows.
+        # Retain founder multiplicity (D04-28): every informative input row remains a claimer so two
+        # distinct assembled founders becoming locally identical do not collapse 2 -> 1 and trigger a
+        # tens-of-nats free-row cliff. Identical (called alleles, called mask) rows share their full
+        # input-index group in ``self.members`` so witness masks union symmetrically across equal rows.
+        inf_idx = np.flatnonzero(informative)
         groups: dict[tuple[bytes, bytes], list[int]] = {}
-        for index in np.flatnonzero(informative):
+        row_keys: list[tuple[bytes, bytes]] = []
+        for index in inf_idx:
             masked = np.where(called[index], founders[index], -1)
             key = (masked.tobytes(), called[index].tobytes())
+            row_keys.append(key)
             groups.setdefault(key, []).append(int(index))
-        members = tuple(np.asarray(indices, dtype=np.int64) for indices in groups.values())
-        for member in members:
-            member.flags.writeable = False
-        source = np.asarray([int(member[0]) for member in members], dtype=np.int64)
+        group_arrays = {key: np.asarray(indices, dtype=np.int64) for key, indices in groups.items()}
+        for arr in group_arrays.values():
+            arr.flags.writeable = False
+        members = tuple(group_arrays[key] for key in row_keys)
+        source = np.ascontiguousarray(inf_idx, dtype=np.int64)
         self.called = np.ascontiguousarray(called[source])
         self.founders = np.ascontiguousarray(np.where(self.called, founders[source], -1), dtype=np.int64)
-        # First-occurrence index and full input-index group per unique claimer (uninformative rows dropped).
+        # Input-row index and full identical-template input-index group per informative claimer.
         self.source = source
         self.members = members
         self.n_called = self.called.sum(axis=1)
@@ -210,6 +304,44 @@ class ContextFounders:
             cost[f] = _edit_codes(int(n_called[f]))[np.asarray(distance[f], dtype=np.int64)]
         cost += (self.ceiling - row_codes)[None, :]  # a claim replaces the row's own code by the founder's edit code
         return cost
+
+    def soft_claimer_weights(
+        self,
+        panel: NDArray[np.int64],
+        *,
+        temperature: float = 0.5,
+        max_iterations: int = 128,
+    ) -> NDArray[np.float64]:
+        """``float64[F, K]``: entropic partial-Sinkhorn soft matching probabilities between context founders
+        and panel rows (D04-53 / M1a).
+
+        Solves the unique strictly-convex log-domain partial-matching fixed point
+        ``u_f * (1 + sum_r K_fr * v_r) = 1``, ``v_r * (1 + sum_f u_f * K_fr) = 1`` with
+        ``K_fr = exp(-(edit_code[f, r] - row_code[r]) / temperature)`` and ``P_fr = u_f * K_fr * v_r``
+        by minimizing the reduced strictly convex dual
+        ``phi(v) = sum_i log(1 + sum_j exp(log_K[i, j] + v_j)) + sum_j exp(v_j) - sum_j v_j``
+        via overflow-safe damped Newton with Cholesky solve and Armijo backtracking
+        (O(min(F, K)^3) per step, converging to < 1e-12 residual even at L = 800+).
+        Properties: ``sum_r P_fr < 1`` and ``sum_f P_fr < 1``, C^infty smooth in all costs with zero
+        ``1e-9`` slack cliff, exact zero-temperature limit matching optimal partial bipartite matchings
+        (splitting ties equally), and strictly invariant under founder order, row order, 0/1 REF/ALT
+        swap, and chromosome mirror.
+        """
+        panel = np.asarray(panel, dtype=np.int64)
+        f_count = len(self.founders)
+        k = int(panel.shape[0])
+        if f_count == 0 or k == 0:
+            return np.zeros((f_count, k), dtype=np.float64)
+        distance = self._columns(panel)
+        codes = row_code(panel, self.site_frequency)
+        edit = np.empty((f_count, k), dtype=np.float64)
+        for f in range(f_count):
+            edit[f] = _edit_codes(int(self.n_called[f]))[np.asarray(distance[f], dtype=np.int64)]
+        # Net claim cost change (negative = founder f explains row r cheaper than coding r free).
+        delta = edit - codes[None, :]
+        tau = max(float(temperature), 1e-6)
+        log_k = -delta / tau
+        return _partial_sinkhorn_newton(log_k, max_iterations=int(max_iterations))
 
     def optimal_claimers(self, panel: NDArray[np.int64]) -> tuple[NDArray[np.bool_], tuple[tuple[int, ...], ...]]:
         """``(always_claimed bool[K], claimers tuple[tuple[int, ...], ...])`` across all equal-cost shortest-description
@@ -1359,6 +1491,119 @@ class ContextScreen:
             return False
 
         visit(start)
+
+    def _incumbent_optimal_matching(self) -> tuple[NDArray[np.int64], NDArray[np.int64], float, int]:
+        """Cache a deterministic optimal matching of the incumbent panel for O(F) conservative upper bounds (D04-32)."""
+        cached = getattr(self, "_inc_opt_match", None)
+        if cached is not None:
+            return cached
+        f_count = len(self.context)
+        if f_count == 0 or self.rows == 0:
+            res = (
+                np.full(self.rows, -1, dtype=np.int64),
+                np.full(f_count, -1, dtype=np.int64),
+                0.0,
+                0,
+            )
+            self._inc_opt_match = res
+            return res
+        # Order founders canonically by (n_called, sorted costs) so the matching is founder-order invariant.
+        f_order = sorted(
+            range(f_count),
+            key=lambda f: (int(self.context.n_called[f]), tuple(sorted(float(v) for v in self.cost[f]))),
+        )
+        ordered_cost = np.ascontiguousarray(self.cost[f_order], dtype=np.float64)
+        sizes = matching_costs(ordered_cost)
+        free, _ = _shortest_description(
+            [code for code, _ in sizes], self.rows, self.context.ceiling, self.row_code_sum
+        )
+        m_opt = self.rows - free
+        opt_total, ord_assign = sizes[m_opt]
+        match_r = np.full(self.rows, -1, dtype=np.int64)
+        match_f = np.full(f_count, -1, dtype=np.int64)
+        for pos_f, r in enumerate(ord_assign):
+            if r >= 0:
+                orig_f = f_order[pos_f]
+                match_f[orig_f] = int(r)
+                match_r[int(r)] = orig_f
+        res = (match_r, match_f, float(opt_total), int(m_opt))
+        self._inc_opt_match = res
+        return res
+
+    def merge_upper_bound(
+        self,
+        i: int,
+        j: int,
+        new_row_cost: NDArray[np.float64],
+        new_code_sum: float,
+    ) -> float:
+        """Conservative feasible-matching upper bound on the shortest description of a K-1 merge (D04-32).
+
+        Constructed in O(F) from the incumbent optimal matching with edges incident to ``i`` and ``j`` removed
+        plus the best still-unmatched founder for the merged row (and compared with the all-free matching),
+        guaranteeing ``exact_desc <= merge_upper_bound`` so unsolved merges never receive an optimistic bonus.
+        """
+        rows = self.rows - 1
+        dictionary = _free_dictionary(rows, self.context.ceiling)
+        best = float(dictionary[rows]) + float(new_code_sum)
+        match_r, match_f, opt_total, m_opt = self._incumbent_optimal_matching()
+        if m_opt > 0:
+            c_rem = opt_total
+            m_rem = m_opt
+            fi = int(match_r[i])
+            fj = int(match_r[j])
+            if fi >= 0:
+                c_rem -= float(self.cost[fi, i])
+                m_rem -= 1
+            if fj >= 0 and fj != fi:
+                c_rem -= float(self.cost[fj, j])
+                m_rem -= 1
+            cand0 = c_rem + float(dictionary[rows - m_rem]) + float(new_code_sum)
+            if cand0 < best:
+                best = cand0
+            if m_rem < rows and len(new_row_cost) > 0:
+                min_f = math.inf
+                for f in range(len(new_row_cost)):
+                    if match_f[f] < 0 or f == fi or f == fj:
+                        v = float(new_row_cost[f])
+                        if v < min_f:
+                            min_f = v
+                if math.isfinite(min_f):
+                    cand1 = c_rem + min_f + float(dictionary[rows - (m_rem + 1)]) + float(new_code_sum)
+                    if cand1 < best:
+                        best = cand1
+        elif len(new_row_cost) > 0 and rows >= 1:
+            min_f = float(np.min(new_row_cost))
+            if math.isfinite(min_f):
+                cand1 = min_f + float(dictionary[rows - 1]) + float(new_code_sum)
+                if cand1 < best:
+                    best = cand1
+        return float(best)
+
+    def pair_drop_upper_bound(self, i: int, j: int) -> float:
+        """Conservative feasible-matching upper bound on the shortest description of a K-2 pair drop (D04-32)."""
+        rows = self.rows - 2
+        kept_codes = self.row_code_sum - float(self.row_codes[i]) - float(self.row_codes[j])
+        if rows <= 0:
+            return 0.0
+        dictionary = _free_dictionary(rows, self.context.ceiling)
+        best = float(dictionary[rows]) + kept_codes
+        match_r, _match_f, opt_total, m_opt = self._incumbent_optimal_matching()
+        if m_opt > 0:
+            c_rem = opt_total
+            m_rem = m_opt
+            fi = int(match_r[i])
+            fj = int(match_r[j])
+            if fi >= 0:
+                c_rem -= float(self.cost[fi, i])
+                m_rem -= 1
+            if fj >= 0 and fj != fi:
+                c_rem -= float(self.cost[fj, j])
+                m_rem -= 1
+            cand = c_rem + float(dictionary[rows - m_rem]) + kept_codes
+            if cand < best:
+                best = cand
+        return float(best)
 
     def pair_drop_minima_lower(self, i: int, j: int) -> float:
         """A lower bound of the shortest description length (edit code plus dictionary term) of a merge whose

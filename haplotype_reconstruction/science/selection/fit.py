@@ -43,8 +43,6 @@ from .parameters import (
     EXACT_FIRST_UPDATE_MAX_K,
     FLIP_TIE,
     SNAP_MAX_ITERATIONS,
-    TIED_MOVE_MAX_CANDIDATES,
-    TRAJECTORY_SELECTION_CAP,
     PathSearchParameters,
 )
 from ..shared.copying_model import COUNTS, EXACT, FLIPS, PathState, PathWorkspace, PreparedBlock, WorkspaceBuffers
@@ -75,6 +73,27 @@ def tied_within(values: NDArray[np.float64], tie: float = FLIP_TIE, *, reverse: 
     return np.flatnonzero(flat >= best - tie * abs(best))
 
 
+def _non_colliding_combined(panel: NDArray[np.int64], combined: NDArray[np.bool_]) -> NDArray[np.bool_]:
+    """Symmetric maximal subset of row flips in ``combined`` whose target rows avoid all row collisions."""
+    if not combined.any():
+        return combined
+    trial_all = np.where(combined, 1 - panel, panel)
+    if not has_duplicate_rows(trial_all):
+        return combined
+    touched = combined.any(axis=1)
+    target_counts: dict[bytes, int] = {}
+    row_bytes: list[bytes] = []
+    for r in range(len(panel)):
+        rb = np.ascontiguousarray(trial_all[r], dtype=np.int8).tobytes()
+        row_bytes.append(rb)
+        target_counts[rb] = target_counts.get(rb, 0) + 1
+    out = combined.copy()
+    for r in range(len(panel)):
+        if touched[r] and target_counts[row_bytes[r]] > 1:
+            out[r, :] = False
+    return out
+
+
 def _tied_move(panel, frequencies, moves, workspace, objective, tolerance=1e-6):
     """Among tied GEM moves ((founder, sites to flip), gains within FLIP_TIE), the one whose flipped
     panel has the best exact objective, as (founder, changed, trial panel, trial log likelihood).
@@ -83,10 +102,37 @@ def _tied_move(panel, frequencies, moves, workspace, objective, tolerance=1e-6):
     independent or unobserved prior flips across founders with f != 0.5), test flipping the entire
     tie class simultaneously (row-permutation invariant) and accept if it avoids row collisions and
     improves strictly over every single tied move; otherwise return None (mutually-exclusive tie:
-    keep-current). When ``len(moves) > min(len(panel), TIED_MOVE_MAX_CANDIDATES)`` (a massive simultaneous
-    tie across founders or exact-escape cells), return None immediately to keep-current symmetrically in O(1)
-    instead of running O(K) or O(K L) HMM evaluations."""
-    if len(moves) > min(len(panel), TIED_MOVE_MAX_CANDIDATES):
+    keep-current). Evaluate all founder moves (at most K). A larger class can
+    only be a set of one-bit moves already tied by exact gain. Find any
+    collisions in O(K²L) and score a surviving singleton or the joint move
+    without repeating a full likelihood calculation per site.
+    """
+    if len(moves) > len(panel):
+        collisions = set()
+        for i in range(len(panel)):
+            for j in range(i):
+                diff = np.flatnonzero(panel[i] != panel[j])
+                if len(diff) == 1:
+                    collisions.add((i, int(diff[0])))
+                    collisions.add((j, int(diff[0])))
+        valid = [(i, indices) for i, indices in moves if (i, int(indices[0])) not in collisions]
+        if not valid:
+            return "collision"
+        combined = np.zeros(panel.shape, dtype=bool)
+        for founder, changed in valid:
+            combined[founder, changed] = True
+        safe_combined = _non_colliding_combined(panel, combined)
+        if safe_combined.any():
+            trial_all = np.where(safe_combined, 1 - panel, panel)
+            if not has_duplicate_rows(trial_all):
+                all_score = workspace.state(trial_all, frequencies, COUNTS)["log_likelihood"]
+                all_gain = (
+                    all_score
+                    + regularizer(trial_all, frequencies, site_frequency=workspace.prepared.site_frequency)
+                    - objective
+                )
+                if all_gain > tolerance:
+                    return -1, safe_combined, trial_all, all_score
         return None
     candidates = []
     for founder, changed in moves:
@@ -107,16 +153,18 @@ def _tied_move(panel, frequencies, moves, workspace, objective, tolerance=1e-6):
     combined = np.zeros(panel.shape, dtype=bool)
     for _gain, founder, changed, _trial, _score in tied:
         combined[founder, changed] = True
-    trial_all = np.where(combined, 1 - panel, panel)
-    if not has_duplicate_rows(trial_all):
-        all_score = workspace.state(trial_all, frequencies, COUNTS)["log_likelihood"]
-        all_gain = (
-            all_score
-            + regularizer(trial_all, frequencies, site_frequency=workspace.prepared.site_frequency)
-            - objective
-        )
-        if all_gain > tolerance and all_gain > best + max(tolerance, FLIP_TIE * abs(best)):
-            return -1, combined, trial_all, all_score
+    safe_combined = _non_colliding_combined(panel, combined)
+    if safe_combined.any():
+        trial_all = np.where(safe_combined, 1 - panel, panel)
+        if not has_duplicate_rows(trial_all):
+            all_score = workspace.state(trial_all, frequencies, COUNTS)["log_likelihood"]
+            all_gain = (
+                all_score
+                + regularizer(trial_all, frequencies, site_frequency=workspace.prepared.site_frequency)
+                - objective
+            )
+            if all_gain > tolerance and all_gain > best + max(tolerance, FLIP_TIE * abs(best)):
+                return -1, safe_combined, trial_all, all_score
     return None
 
 
@@ -638,7 +686,6 @@ def fit_fixed(
     census_sink: Callable[[TieCensus], None] | None = None,
     reverse: bool = False,
     with_posteriors: bool = True,
-    on_trajectory_cap: Callable[[], None] | None = None,
 ) -> PathFit:
     """GEM fit from (panel, frequencies) (frequencies None = uniform) at fixed K. ``buffers``: the
     block search's shared trajectory storage (shared.copying_model.WorkspaceBuffers). ``census_key``: when the
@@ -646,8 +693,7 @@ def fit_fixed(
     objective the caller selects fits by, (panel, frequencies, log likelihood) -> value (the
     context-coded selection objective of a context round). The GEM climbs the context-free objective,
     so it can pass through and then leave a state the selection prefers; with ``selection`` the best
-    tracked state (the start and accepted states through TRAJECTORY_SELECTION_CAP panel changes)
-    is returned when it beats
+    tracked state (the start and every accepted panel or frequency update) is returned when it beats
     the endpoint by more than ``search_config.decision_tolerance`` (the outer decisions' tie quantum), its
     frequencies refitted at its fixed panel (frequency-only EM steps, each kept only when the selection
     objective rises; the context code of a fixed panel does not depend on the frequencies). The returned
@@ -683,7 +729,6 @@ def fit_fixed(
     score = workspace.state(panel, frequencies, COUNTS)["log_likelihood"]
     objective = score + regularizer(panel, frequencies, site_frequency=prepared.site_frequency)
     best = None
-    panel_changes = 0
     if selection is not None:
         best = (selection(panel, frequencies, score), panel.copy(), frequencies.copy(), score, -1)
     converged = False
@@ -726,8 +771,7 @@ def fit_fixed(
                                 trial_objective,
                             )
                             gem = True
-                            panel_changes += 1
-                            if best is not None and panel_changes <= TRAJECTORY_SELECTION_CAP:
+                            if best is not None:
                                 assert selection is not None  # The best record exists only with this objective.
                                 value = selection(panel, frequencies, score)
                                 if value > best[0]:
@@ -745,9 +789,29 @@ def fit_fixed(
                     trial = panel.copy()
                     trial[founder, changed] = 1 - trial[founder, changed]
                     if has_duplicate_rows(trial):
-                        termination = "row_collision_requires_outer_selection"
-                        break
-                    trial_score = workspace.state(trial, frequencies, COUNTS)["log_likelihood"]
+                        # Before aborting on a single-founder collision, check whether other improving
+                        # founders avoid row collision (D04-27); abort only when all improving moves collide.
+                        alt_sums = sums.copy()
+                        alt_sums[founder] = -np.inf
+                        alt_choice = None
+                        while True:
+                            alt_max = float(alt_sums.max())
+                            if not (alt_max > tolerance):
+                                break
+                            alt_f = tied_within(alt_sums)
+                            alt_moves = [(int(a), positive[int(a)] > 0) for a in alt_f if alt_sums[int(a)] > tolerance]
+                            res = _tied_move(panel, frequencies, alt_moves, workspace, objective, tolerance=tolerance)
+                            if res == "collision":
+                                alt_sums[alt_f] = -np.inf
+                                continue
+                            alt_choice = res
+                            break
+                        if alt_choice is None:
+                            termination = "row_collision_requires_outer_selection"
+                            break
+                        founder, changed, trial, trial_score = alt_choice
+                    else:
+                        trial_score = workspace.state(trial, frequencies, COUNTS)["log_likelihood"]
                 else:
                     moves = [(int(a), positive[int(a)] > 0) for a in founders]
                     choice = _tied_move(panel, frequencies, moves, workspace, objective, tolerance=tolerance)
@@ -775,8 +839,7 @@ def fit_fixed(
                 assert trial_score is not None  # Each accepted/tied trial carries its COUNTS score.
                 panel, score = trial, trial_score
                 objective = trial_score + regularizer(trial, frequencies, site_frequency=prepared.site_frequency)
-                panel_changes += 1
-                if best is not None and panel_changes <= TRAJECTORY_SELECTION_CAP:
+                if best is not None:
                     assert selection is not None  # The best record exists only with this objective.
                     value = selection(panel, frequencies, score)
                     if value > best[0]:
@@ -793,7 +856,7 @@ def fit_fixed(
         if trial_objective >= objective - tolerance:
             frequency_gain = trial_objective - objective
             frequencies, score, objective = trial_frequencies, trial_score, trial_objective
-            if best is not None and panel_changes <= TRAJECTORY_SELECTION_CAP:
+            if best is not None:
                 assert selection is not None  # The best record exists only with this objective.
                 value = selection(panel, frequencies, score)
                 if value > best[0]:
@@ -824,17 +887,12 @@ def fit_fixed(
             founder, site = np.unravel_index(int(cells[0]), exact.shape)
             changed = np.zeros(panel.shape[1], dtype=bool)
             changed[site] = True
-        elif len(cells) > min(len(panel), TIED_MOVE_MAX_CANDIDATES):
-            converged = True
-            termination = "tied_exact_flips"
-            break
         else:
+            # One index per tied cell keeps the list linear in the panel size.
             moves = []
             for cell in cells:
                 a, site = np.unravel_index(int(cell), exact.shape)
-                one = np.zeros(panel.shape[1], dtype=bool)
-                one[site] = True
-                moves.append((int(a), one))
+                moves.append((int(a), np.asarray([site], dtype=np.intp)))
             choice = _tied_move(panel, frequencies, moves, workspace, objective, tolerance=tolerance)
             if choice == "collision":
                 termination = "row_collision_requires_outer_selection"
@@ -848,37 +906,67 @@ def fit_fixed(
             trial = panel.copy()
             trial[founder, changed] = 1 - trial[founder, changed]
             if has_duplicate_rows(trial):
-                termination = "row_collision_requires_outer_selection"
-                break
-            trial_score = workspace.state(trial, frequencies, COUNTS)["log_likelihood"]
+                # Try next best non-colliding exact improving cell(s) before aborting (D04-27).
+                alt_exact = exact.copy()
+                alt_exact[founder, changed] = -np.inf
+                alt_choice = None
+                while True:
+                    alt_max = float(alt_exact.max())
+                    if not (alt_max > tolerance):
+                        break
+                    alt_cells = [int(c) for c in tied_within(alt_exact) if alt_exact.flat[int(c)] > tolerance]
+                    alt_moves = []
+                    for cell in alt_cells:
+                        a, site = np.unravel_index(int(cell), exact.shape)
+                        alt_moves.append((int(a), np.asarray([site], dtype=np.intp)))
+                    res = _tied_move(panel, frequencies, alt_moves, workspace, objective, tolerance=tolerance)
+                    if res == "collision":
+                        for cell in alt_cells:
+                            alt_exact.flat[cell] = -np.inf
+                        continue
+                    alt_choice = res
+                    break
+                if alt_choice is None:
+                    termination = "row_collision_requires_outer_selection"
+                    break
+                founder, changed, trial, trial_score = alt_choice
+            else:
+                trial_score = workspace.state(trial, frequencies, COUNTS)["log_likelihood"]
         assert trial_score is not None  # Each accepted/tied trial carries its COUNTS score.
         panel, score = trial, trial_score
         objective = trial_score + regularizer(trial, frequencies, site_frequency=prepared.site_frequency)
-        panel_changes += 1
-        if best is not None and panel_changes <= TRAJECTORY_SELECTION_CAP:
+        if best is not None:
             assert selection is not None  # The best record exists only with this objective.
             value = selection(panel, frequencies, score)
             if value > best[0]:
                 best = (value, panel.copy(), frequencies.copy(), score, update)
     selected, selected_update, endpoint_selection, selected_selection = "endpoint", -1, None, None
     if best is not None:
-        if panel_changes > TRAJECTORY_SELECTION_CAP and on_trajectory_cap is not None:
-            on_trajectory_cap()
         assert selection is not None  # The best record exists only with this objective.
         endpoint_selection = selected_selection = selection(panel, frequencies, score)
-        if best[0] > endpoint_selection + search_config.decision_tolerance:
-            selected_selection, panel, frequencies, score, selected_update = best
-            selected, converged = "trajectory_best", False
-            frequencies, score, selected_selection, _ = refit_frequencies(
-                panel,
-                frequencies,
-                score,
-                lambda f, s, panel=panel: selection(panel, f, s),
+        # Apples-to-apples trajectory-best comparison (D04-26): never roll back from a converged endpoint
+        # onto an identical panel, and refit candidate frequencies before comparing across decision_tolerance
+        # so stale intermediate frequencies do not cause discontinuous endpoint <-> trajectory_best jumps.
+        same_panel = np.array_equal(canonical(best[1])[0], canonical(panel)[0])
+        if not same_panel and best[0] > endpoint_selection - search_config.decision_tolerance:
+            best_panel = best[1]
+            ref_freq, ref_score, ref_sel, _ = refit_frequencies(
+                best_panel,
+                best[2],
+                best[3],
+                lambda f, s, panel=best_panel: selection(panel, f, s),
                 workspace,
                 tolerance,
-                search_config.update_backstop(len(panel), panel.shape[1]),
+                search_config.update_backstop(len(best_panel), best_panel.shape[1]),
             )
-            objective = score + regularizer(panel, frequencies, site_frequency=prepared.site_frequency)
+            if ref_sel > endpoint_selection + search_config.decision_tolerance:
+                selected_selection = ref_sel
+                panel = best_panel
+                frequencies = ref_freq
+                score = ref_score
+                selected_update = best[4]
+                selected, converged = "trajectory_best", False
+                objective = score + regularizer(panel, frequencies, site_frequency=prepared.site_frequency)
     snaps = snap_ties = 0
     if selection is not None and context is not None and len(context):
         snapped = _context_snaps(

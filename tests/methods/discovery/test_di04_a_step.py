@@ -262,8 +262,8 @@ def test_state_change_cost_is_the_copying_cost_at_the_blocks_bin_gap():
     np.testing.assert_allclose(block_bin_reset(evidence(24), config, genetic_map), rho(800), **tol)
     # 20 sites: bins of 8, 8 and 4 sites, centres 800 and 600 bp apart: the median, 700 bp.
     np.testing.assert_allclose(block_bin_reset(evidence(20), config, genetic_map), rho(700), **tol)
-    # A short block has one bin per site: adjacent sites, 100 bp.
-    np.testing.assert_allclose(block_bin_reset(evidence(6), config, genetic_map), rho(100), **tol)
+    # A short block (6 <= 8 sites) has a single bin spanning its sites: 500 bp (D04-41 + D03-63).
+    np.testing.assert_allclose(block_bin_reset(evidence(6), config, genetic_map), rho(500), **tol)
     # Only discovery sites count: every other site of 32 kept, so 16 sites 200 bp apart and centres 1,600 bp apart.
     kept = np.arange(32) % 2 == 0
     np.testing.assert_allclose(block_bin_reset(evidence(32, kept), config, genetic_map), rho(1600), **tol)

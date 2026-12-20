@@ -252,9 +252,10 @@ def test_f8_founder_gate_enforces_max_rows_across_entrypoints():
 
 
 def test_f7_working_bytes_samples_and_hierarchy_costs():
-    """F-7: passing samples clamps the RLE floor on tiny spans while samples=None preserves the 256 MiB floor."""
+    """F-7 / F5: passing samples clamps the gate LRU cache estimate on tiny spans while samples=None keeps the full
+    sample-independent LRU bound (without dead Viterbi RLE cache over-booking)."""
     wb_none = working_bytes(50, 4, 1)
-    assert wb_none > 2 * fg_mod._PI_RLE_BUDGET_BYTES
+    assert wb_none > fg_mod._gate_cache_bytes(50, 4, None)
     wb_0 = working_bytes(50, 4, 1, samples=0)
     wb_16 = working_bytes(50, 4, 1, samples=16)
     wb_huge = working_bytes(50, 4, 1, samples=10_000_000)

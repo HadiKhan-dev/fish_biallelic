@@ -121,5 +121,13 @@ def pilot_fit(
         allele_misread=observation.allele_misread,
         grid=grid,
     )
-    enough = cells >= observation.unit_cell_threshold(int(likelihoods.shape[1]))
-    return PilotFit(evidence.block, units[enough], units.sum(axis=0), int(cells.sum()), rows, int(cells[enough].sum()))
+    thr = float(observation.unit_cell_threshold(int(likelihoods.shape[1])))
+    # Smooth C^1 unit retention ramp across [0.8 * thr, thr] eliminating the hard cell-count cliff (D03-47).
+    lo_thr = 0.8 * thr
+    span_thr = max(thr - lo_thr, 1.0)
+    u_thr = np.clip((cells.astype(np.float64) - lo_thr) / span_thr, 0.0, 1.0)
+    unit_w = np.where(cells > lo_thr, u_thr * u_thr * (3.0 - 2.0 * u_thr), 0.0)
+    keep = unit_w > 0.0
+    weighted_units = units[keep] * unit_w[keep, None]
+    weighted_cells = int(round(float(np.sum(cells[keep] * unit_w[keep]))))
+    return PilotFit(evidence.block, weighted_units, units.sum(axis=0), int(cells.sum()), rows, weighted_cells)

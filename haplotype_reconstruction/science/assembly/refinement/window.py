@@ -41,8 +41,8 @@ Window tuple (the Numba argument of every kernel):
     (ev, kept, partial, hazards, logs, plogs, pmap, costs, meta, reverse)
     ev       float32 (S, L, 3): the component's evidence (normalised genotype likelihoods), forward order
     kept     bool (L,): the objective's sites (kept, with a called prepared row)
-    partial  bool (L,): sites where a prepared row is uncalled (pair codes 3-6 can be read there)
-    hazards  float64 (L,): physical-edge reset hazards (component_workspace.map_hazards)
+    partial  bool (L,) or (2 L,): partial-site mask and optional second plane marking graded sites
+    hazards  float64 (L + optional checkpoints,): physical-edge reset hazards (component_workspace.map_hazards)
     logs     float64 (R, C, 3): codes 0-2 of rows (samples) meta[FIRST] .., columns (sites) meta[BASE] ..
     plogs    float64 (R, P, 4): codes 3-6 of the window's partial sites (slot pmap[column])
     pmap     int64 (C,): partial slot of a column, or -1
@@ -68,6 +68,7 @@ from numba.core.errors import NumbaWarning
 
 from haplotype_reconstruction.core.kernels import kernel, ro_view
 
+from ..prepared import ASSEMBLY_CODES, assembly_likelihood
 from .emissions import CENTER, centred_likelihoods, predictive_likelihood, robust_log_likelihood
 from .overloads import overloads_for
 
@@ -171,36 +172,75 @@ if hasattr(os, "register_at_fork"):
 
 
 # ------------------------------------------------------------------ one sample-site from the evidence
+# Smooth informativity scale (D07-06): relative GL spread (max - min) / max ramps C^1 from 0 to 1 on
+# (0, _SITE_INFO_SPREAD_SCALE); every real read (even error ~ 0.45 -> spread ~ 0.18) stays exact 1.0,
+# while (1, 1, 1 + eps) dust smoothly approaches 0 without triggering an O(log K) normaliser jump.
+_SITE_INFO_SPREAD_SCALE = 1e-2
+_SAMPLE_INFO_WEIGHT_FLOOR = 1e-4
+_NORM_WIDTH = 0.2
+_NORM_ORDER = 24
+_NORM_GROUPS = 212  # at most ceil(42 / 0.2) + one group including the current site
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _site_info_weight(p0, p1, p2):
+    """C^1 smooth informativity weight in [0, 1] of centred likelihood triple (p0, p1, p2) (D07-06)."""
+    q0 = np.float64(p0)
+    q1 = np.float64(p1)
+    q2 = np.float64(p2)
+    if not (q0 + q1 + q2 > 0.0):
+        return 0.0
+    v_max = q0 if q0 > q1 else q1
+    if q2 > v_max:
+        v_max = q2
+    v_min = q0 if q0 < q1 else q1
+    if q2 < v_min:
+        v_min = q2
+    if not (v_max > 0.0) or v_max == v_min:
+        return 0.0
+    if not math.isfinite(v_max) or not math.isfinite(v_min):
+        return 1.0
+    u = ((v_max - v_min) / v_max) / _SITE_INFO_SPREAD_SCALE
+    if u >= 1.0:
+        return 1.0
+    if u <= 0.0:
+        return 0.0
+    return u * u * (3.0 - 2.0 * u)
+
+
 @kernel(overloads=overloads_for(__name__, "informative_at"), inline="always", nogil=True)
 def informative_at(ev, kept, s, f):
-    """Forward site f carries evidence for sample s: an objective site where its likelihoods are informative."""
+    """Forward site f carries evidence for sample s: an objective site whose smooth informativity weight
+    reaches _SAMPLE_INFO_WEIGHT_FLOOR (suppressing float32 dust while keeping every real read exact)."""
     if not kept[f]:
         return False
-    informative, _, _, _ = centred_likelihoods(ev[s, f, 0], ev[s, f, 1], ev[s, f, 2])
-    return informative
+    return _site_info_weight(ev[s, f, 0], ev[s, f, 1], ev[s, f, 2]) >= _SAMPLE_INFO_WEIGHT_FLOOR
 
 
 @kernel(overloads=overloads_for(__name__, "site_values"), inline="always", nogil=True)
 def site_values(ev, kept, partial, s, f, e):
-    """e[0..6] = the robust log evidence of the seven pair codes of sample s at forward site f (centred view,
-    science.shared.emissions; read relative to CENTER = 0)
+    """e[0..6] = the smooth informativity-weighted robust log evidence of the seven pair codes of sample s
+    at forward site f (centred view, science.shared.emissions; read relative to CENTER = 0)
     (codes 3-6 only at partial sites); returns False (e untouched) where the site is skipped."""
     if not kept[f]:
         return False
     informative, p0, p1, p2 = centred_likelihoods(ev[s, f, 0], ev[s, f, 1], ev[s, f, 2])
     if not informative:
         return False
+    w = _site_info_weight(p0, p1, p2)
+    if w < _SAMPLE_INFO_WEIGHT_FLOOR:
+        return False
     q0 = np.float64(p0)
     q1 = np.float64(p1)
     q2 = np.float64(p2)
-    e[0] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 0))
-    e[1] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 1))
-    e[2] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 2))
+    e[0] = CENTER + w * (robust_log_likelihood(predictive_likelihood(q0, q1, q2, 0)) - CENTER)
+    e[1] = CENTER + w * (robust_log_likelihood(predictive_likelihood(q0, q1, q2, 1)) - CENTER)
+    e[2] = CENTER + w * (robust_log_likelihood(predictive_likelihood(q0, q1, q2, 2)) - CENTER)
     if partial[f]:
-        e[3] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 3))
-        e[4] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 4))
-        e[5] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 5))
-        e[6] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 6))
+        e[3] = CENTER + w * (robust_log_likelihood(predictive_likelihood(q0, q1, q2, 3)) - CENTER)
+        e[4] = CENTER + w * (robust_log_likelihood(predictive_likelihood(q0, q1, q2, 4)) - CENTER)
+        e[5] = CENTER + w * (robust_log_likelihood(predictive_likelihood(q0, q1, q2, 5)) - CENTER)
+        e[6] = CENTER + w * (robust_log_likelihood(predictive_likelihood(q0, q1, q2, 6)) - CENTER)
     return True
 
 
@@ -219,6 +259,131 @@ def switch_cost(rho, founders):
 def gap_cost(mass, founders):
     """float32 switch cost of a gap of reset hazard `mass` (rho = 1 - exp(-mass))."""
     return np.float32(switch_cost(-math.expm1(-mass), founders))
+
+
+# The forward and reverse recurrences restart at every tile. This affects
+# only storage and work, never how far an uncertain observation can see.
+_SURVIVAL_TILE = 64
+
+
+def indexed_hazard_bytes(samples, sites):
+    """Bound on the window's copy of the map and two directional checkpoint pairs."""
+    return 8 * (sites + 4 * samples * ((sites + _SURVIVAL_TILE - 1) // _SURVIVAL_TILE))
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _anchor_weight(ev, kept, s, f):
+    if not kept[f]:
+        return 0.0
+    value = _site_info_weight(ev[s, f, 0], ev[s, f, 1], ev[s, f, 2])
+    # A marker newly entering the Viterbi chain starts with zero anchor weight.
+    return max(0.0, (value - _SAMPLE_INFO_WEIGHT_FLOOR) / (1.0 - _SAMPLE_INFO_WEIGHT_FLOOR))
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _anchor_step(exists, reset, weight, mass):
+    """Probability of an anchor and joint probability of a reset since the nearest one."""
+    if weight >= 1.0:
+        return 1.0, 0.0
+    reset += (exists - reset) * (-math.expm1(-mass))
+    return exists + (1.0 - exists) * weight, (1.0 - weight) * reset
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _index_anchor_sample(ev, kept, hazards, s, tiles, out):
+    sites = len(kept)
+    for reverse in range(2):
+        step = 1 if reverse == 0 else -1
+        start = 0 if reverse == 0 else sites - 1
+        exists, reset = 0.0, 0.0
+        for t in range(sites):
+            if t % _SURVIVAL_TILE == 0:
+                idx = sites + 4 * (s * tiles + t // _SURVIVAL_TILE) + 2 * reverse
+                out[idx] = exists
+                out[idx + 1] = reset
+            f = start + t * step
+            mass = hazards[f + reverse] if t else 0.0
+            exists, reset = _anchor_step(exists, reset, _anchor_weight(ev, kept, s, f), mass)
+
+
+@kernel(overloads="f32[3]:ro, b[1]:ro, f64[1]:ro", cache=True, parallel=True, nogil=True)
+def _indexed_hazards(ev, kept, hazards):
+    """Window vector with physical hazards first, then optional fractional-anchor checkpoints.
+
+    No extra storage for hard observations. Otherwise each sample stores
+    four floats per tile, independent of the map, K and window orientations.
+    The physical hazard tree and map normaliser see only the original prefix.
+    """
+    samples, sites = len(ev), len(kept)
+    if len(hazards) != sites or sites <= _SURVIVAL_TILE:
+        return hazards
+    weak = np.zeros(samples, np.bool_)
+    for sample in prange(samples):
+        s = np.int64(sample)
+        for f in range(sites):
+            weight = _anchor_weight(ev, kept, s, f)
+            if weight < 1.0 and informative_at(ev, kept, s, f):
+                weak[s] = True
+                break
+    if not weak.any():
+        return hazards
+    tiles = (sites + _SURVIVAL_TILE - 1) // _SURVIVAL_TILE
+    out = np.zeros(sites + 4 * samples * tiles)
+    out[:sites] = hazards
+    for sample in prange(samples):
+        s = np.int64(sample)
+        if weak[s]:
+            _index_anchor_sample(ev, kept, hazards, s, tiles, out)
+    return out
+
+
+def indexed_hazards(ev, kept, hazards):
+    """Shared immutable hazard and anchor data for all windows of the component."""
+    return ro_view(_indexed_hazards(ro_view(ev), ro_view(kept), ro_view(hazards)))
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _anchor_extension(ev, kept, hazards, s, f, reverse):
+    """Conditional log survival from f to the nearest retained outer marker.
+
+    Work forwards from a checkpoint in traversal order, including f.
+    A direct point query on a raw map instead starts at the chromosome end.
+    """
+    sites = len(kept)
+    end = sites - 1 - f if reverse else f
+    start = 0
+    exists, reset = 0.0, 0.0
+    if len(hazards) > sites:
+        tile = end // _SURVIVAL_TILE
+        tiles = (sites + _SURVIVAL_TILE - 1) // _SURVIVAL_TILE
+        start = tile * _SURVIVAL_TILE
+        idx = sites + 4 * (s * tiles + tile) + 2 * reverse
+        exists, reset = hazards[idx], hazards[idx + 1]
+    for t in range(start, end + 1):
+        j = sites - 1 - t if reverse else t
+        mass = hazards[j + reverse] if t else 0.0
+        exists, reset = _anchor_step(exists, reset, _anchor_weight(ev, kept, s, j), mass)
+    if exists <= 0.0 or reset <= 0.0:
+        return 0.0
+    if reset >= exists:
+        return np.inf
+    return -math.log1p(-reset / exists)
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _edge_cost(ev, kept, hazards, s, a, b, mass, founders, ordinary):
+    """Average no-redraw probabilities across nearest anchors on both sides of this cut."""
+    if mass <= 0.0:
+        return ordinary
+    wa = _anchor_weight(ev, kept, s, a)
+    wb = _anchor_weight(ev, kept, s, b)
+    if wa >= 1.0 and wb >= 1.0:
+        return ordinary
+    if wa < 1.0:
+        mass += _anchor_extension(ev, kept, hazards, s, a, 0)
+    if wb < 1.0:
+        mass += _anchor_extension(ev, kept, hazards, s, b, 1)
+    return gap_cost(mass, founders)
 
 
 @kernel(overloads=overloads_for(__name__, "cost_value"), cache=True, nogil=True)
@@ -240,14 +405,15 @@ def cost_value(ev, kept, hazards, s, f, founders, reverse):
             if informative_at(ev, kept, s, t):
                 if t - f > _LOCAL_PROBE:
                     mass = _hazard_sum_direct(hazards, f + 1, t + 1)
-                return gap_cost(mass, K)
+                return _edge_cost(ev, kept, hazards, s, f, t, mass, K, gap_cost(mass, K))
         return np.float32(np.inf)
     i = f - 1
     while i >= 0 and not informative_at(ev, kept, s, i):
         i -= 1
     if i < 0:
         return np.float32(np.inf)
-    return gap_cost(_hazard_sum_direct(hazards, i + 1, f + 1), K)
+    mass = _hazard_sum_direct(hazards, i + 1, f + 1)
+    return _edge_cost(ev, kept, hazards, s, i, f, mass, K, gap_cost(mass, K))
 
 
 # ------------------------------------------------------------------ kernel accessors
@@ -262,6 +428,18 @@ def locate(win, s, j):
     if k < 0 or k >= meta[LENGTH] or r < 0 or s >= meta[LAST]:
         return f, -1, -1
     return f, k, r
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _graded_logs(ev, s, f, e, offset):
+    """Evaluate extra predictive classes only where a panel has graded alleles."""
+    p0 = np.float64(ev[s, f, 0])
+    p1 = np.float64(ev[s, f, 1])
+    p2 = np.float64(ev[s, f, 2])
+    w = _site_info_weight(p0, p1, p2)
+    for code in range(7, ASSEMBLY_CODES):
+        value = robust_log_likelihood(assembly_likelihood(p0, p1, p2, code))
+        e[code] = offset + w * (value - CENTER)
 
 
 @kernel(overloads=overloads_for(__name__, "site_logs"), inline="always", nogil=True)
@@ -285,8 +463,11 @@ def site_logs(win, s, f, k, r, e):
             e[4] = plogs[r, slot, 1]
             e[5] = plogs[r, slot, 2]
             e[6] = plogs[r, slot, 3]
-        return True
-    return site_values(win[0], win[1], win[2], s, f, e)
+    elif not site_values(win[0], win[1], win[2], s, f, e):
+        return False
+    if len(win[2]) > len(win[1]) and win[2][len(win[1]) + f]:
+        _graded_logs(win[0], s, f, e, CENTER)
+    return True
 
 
 @kernel(overloads=overloads_for(__name__, "site_cost"), inline="always", nogil=True)
@@ -346,6 +527,10 @@ def held_site(win, r, k, ec):
         ec[4] = plogs[r, slot, 1] - CENTER
         ec[5] = plogs[r, slot, 2] - CENTER
         ec[6] = plogs[r, slot, 3] - CENTER
+        if len(win[2]) > len(win[1]):
+            f = win[8][BASE] + k
+            if win[2][len(win[1]) + f]:
+                _graded_logs(win[0], win[8][FIRST] + r, f, ec, 0.0)
     return True
 
 
@@ -443,12 +628,14 @@ def _fill_logs_memo_sample(s, s0, ev, kept, partial, logs, plogs, pmap, base, c0
         h = _memo_slot(x0, x1, x2)
         if not (used[h] and keys[h, 0] == x0 and keys[h, 1] == x1 and keys[h, 2] == x2):
             informative, p0, p1, p2 = centred_likelihoods(x0, x1, x2)
+            w = _site_info_weight(p0, p1, p2) if informative else 0.0
+            informative = w >= _SAMPLE_INFO_WEIGHT_FLOOR
             if informative:
                 q0 = np.float64(p0)
                 q1 = np.float64(p1)
                 q2 = np.float64(p2)
                 for c in range(n_codes):
-                    values[h, c] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, c))
+                    values[h, c] = CENTER + w * (robust_log_likelihood(predictive_likelihood(q0, q1, q2, c)) - CENTER)
             keys[h, 0] = x0
             keys[h, 1] = x1
             keys[h, 2] = x2
@@ -536,14 +723,16 @@ def _fill_partial_memo_sample(s, s0, ev, kept, partial, plogs, pmap, pcols, n_pa
         h = _memo_slot(x0, x1, x2)
         if not (used[h] and keys[h, 0] == x0 and keys[h, 1] == x1 and keys[h, 2] == x2):
             informative, p0, p1, p2 = centred_likelihoods(x0, x1, x2)
+            w = _site_info_weight(p0, p1, p2) if informative else 0.0
+            informative = w >= _SAMPLE_INFO_WEIGHT_FLOOR
             if informative:
                 q0 = np.float64(p0)
                 q1 = np.float64(p1)
                 q2 = np.float64(p2)
-                values[h, 0] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 3))
-                values[h, 1] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 4))
-                values[h, 2] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 5))
-                values[h, 3] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 6))
+                values[h, 0] = CENTER + w * (robust_log_likelihood(predictive_likelihood(q0, q1, q2, 3)) - CENTER)
+                values[h, 1] = CENTER + w * (robust_log_likelihood(predictive_likelihood(q0, q1, q2, 4)) - CENTER)
+                values[h, 2] = CENTER + w * (robust_log_likelihood(predictive_likelihood(q0, q1, q2, 5)) - CENTER)
+                values[h, 3] = CENTER + w * (robust_log_likelihood(predictive_likelihood(q0, q1, q2, 6)) - CENTER)
             keys[h, 0] = x0
             keys[h, 1] = x1
             keys[h, 2] = x2
@@ -824,7 +1013,7 @@ def _get_cost_index(
     with entry.lock:
         haz_tree = entry.haz_tree
         if haz_tree is None:
-            haz_tree = _build_hazard_tree(hazards)
+            haz_tree = _build_hazard_tree(hazards[:sites])
             entry.haz_tree = haz_tree
         todo = missed[~entry.indexed[missed]]
         if todo.size:
@@ -986,11 +1175,11 @@ def _fill_costs_fwd0_sample(s, s0, ev, kept, hazards, costs, unit, base, f0, f1,
         if not seen:
             costs[r, f - base] = np.inf
         elif last == f - 1:
-            costs[r, f - base] = unit[f - lo]
+            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, last, f, hazards[f], K, unit[f - lo])
         else:
             if f - last > _LOCAL_PROBE:
                 mass = _hazard_sum_direct(hazards, last + 1, f + 1)
-            costs[r, f - base] = gap_cost(mass, K)
+            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, last, f, mass, K, gap_cost(mass, K))
         seen = True
         mass = 0.0
         last = f
@@ -1026,14 +1215,14 @@ def _fill_costs_fwd_sample(
         if not seen:
             costs[r, f - base] = np.inf
         elif last == f - 1:
-            costs[r, f - base] = unit[f - lo]
+            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, last, f, hazards[f], K, unit[f - lo])
         else:
             if need_pre_mass:
                 mass = _hazard_sum(hazards, haz_tree, haz_leaves, i + 1, f + 1)
                 need_pre_mass = False
             elif f - last > _LOCAL_PROBE:
                 mass = _hazard_sum_direct(hazards, last + 1, f + 1)
-            costs[r, f - base] = gap_cost(mass, K)
+            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, last, f, mass, K, gap_cost(mass, K))
         seen = True
         mass = 0.0
         last = f
@@ -1051,14 +1240,15 @@ def _fill_costs_rev0_sample(s, s0, ev, kept, hazards, costs, unit, base, f0, f1,
         if nxt >= sites:
             costs[r, f - base] = np.inf
         elif nxt == f + 1:
-            costs[r, f - base] = unit[nxt - lo]
+            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, hazards[nxt], K, unit[nxt - lo])
         elif nxt - f > _LOCAL_PROBE:
-            costs[r, f - base] = gap_cost(_hazard_sum_direct(hazards, f + 1, nxt + 1), K)
+            mass = _hazard_sum_direct(hazards, f + 1, nxt + 1)
+            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, mass, K, gap_cost(mass, K))
         else:
             mass = 0.0
             for t in range(f + 1, nxt + 1):
                 mass += hazards[t]
-            costs[r, f - base] = gap_cost(mass, K)
+            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, mass, K, gap_cost(mass, K))
         nxt = f
 
 
@@ -1102,23 +1292,26 @@ def _fill_costs_rev_sample(
         if nxt >= sites:
             costs[r, f - base] = np.inf
         elif nxt == f + 1:
-            costs[r, f - base] = unit[nxt - lo]
+            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, hazards[nxt], K, unit[nxt - lo])
         elif from_idx and nxt >= f1:
-            costs[r, f - base] = gap_cost(_hazard_sum(hazards, haz_tree, haz_leaves, f + 1, nxt + 1), K)
+            mass = _hazard_sum(hazards, haz_tree, haz_leaves, f + 1, nxt + 1)
+            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, mass, K, gap_cost(mass, K))
         elif nxt - f > _LOCAL_PROBE:
-            costs[r, f - base] = gap_cost(_hazard_sum_direct(hazards, f + 1, nxt + 1), K)
+            mass = _hazard_sum_direct(hazards, f + 1, nxt + 1)
+            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, mass, K, gap_cost(mass, K))
         else:
             mass = 0.0
             for t in range(f + 1, nxt + 1):
                 mass += hazards[t]
-            costs[r, f - base] = gap_cost(mass, K)
+            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, mass, K, gap_cost(mass, K))
         nxt = f
 
 
 @kernel(overloads=overloads_for(__name__, "_fill_costs"), cache=True, parallel=True, nogil=True)
 def _fill_costs(ev, kept, hazards, costs, base, s0, s1, c0, c1, founders, reverse):
     """Switch costs of columns [c0, c1) (forward sites base + c) for samples [s0, s1) in either orientation,
-    forward, the cost entering each informative site from the sample's previous
+    with the window's indexed_hazards prepared once per component. In forward
+    order the cost enters each informative site from the sample's previous
     informative site (the hazards summed onwards from it); reversed, the forward cost of its next informative
     site. A gap of one edge, the common case, reads the per-site cost table. Boundary gaps exceeding
     `_LOCAL_PROBE` resolve via the lazy chunked `prev_inf`/`next_inf` index and zero-subtraction canonical
@@ -1417,7 +1610,7 @@ def _boundary_costs_sample(s, ev, kept, hazards, offsets, blocks, K, out):
             if seen:
                 if f - last > _LOCAL_PROBE:
                     mass = _hazard_sum_direct(hazards, last + 1, f + 1)
-                value = np.float32(gap_cost(mass, K))
+                value = _edge_cost(ev, kept, hazards, s, last, f, mass, K, gap_cost(mass, K))
             else:
                 value = np.float32(np.inf)
             while c < blocks + 1 and offsets[c] <= f:
@@ -1450,7 +1643,7 @@ _boundary_costs_kernel = boundary_costs
 
 def boundary_costs(ev, kept, hazards, offsets, founders):
     """Python boundary normalising shared inputs to zero-copy read-only views."""
-    return _boundary_costs_kernel(ro_view(ev), ro_view(kept), ro_view(hazards), ro_view(offsets), founders)
+    return _boundary_costs_kernel(ro_view(ev), ro_view(kept), indexed_hazards(ev, kept, hazards), ro_view(offsets), founders)
 
 
 boundary_costs.__doc__ = _boundary_costs_kernel.__doc__
@@ -1526,8 +1719,7 @@ block_informative.overloads = _block_informative_kernel.overloads  # type: ignor
 
 @kernel(overloads=overloads_for(__name__, "informative_samples"), cache=True, parallel=True, nogil=True)
 def informative_samples(ev, kept):
-    """bool (S,): samples with evidence at one of the component's objective sites. Every other sample's F_s is
-    exactly 0 for every panel (no site step ever runs). A sample's scan stops at its first such site."""
+    """Match the scored site mask, including its numerical dust floor."""
     samples, sites = ev.shape[0], ev.shape[1]
     result = np.zeros(samples, np.bool_)
     for s in prange(samples):
@@ -1553,26 +1745,97 @@ informative_samples.overloads = _informative_samples_kernel.overloads  # type: i
 
 @kernel(overloads=(), cache=True, nogil=True)
 def _map_normaliser_sample(ev, kept, hazards, sites, founders, s):
-    """Panel-independent max-path normaliser of sample ``s``."""
-    seen = False
-    mass = 0.0
+    """Expected start and stay costs for independent Bernoulli information, within float64 accuracy.
+
+    For every pair i < j the stay term has weight w_i w_j prod_{i<t<j}(1-w_t).
+    Store the distribution of the last observation in groups spanning at most 0.2 hazard.
+    For a group starting D hazard ago and an event u later than its start,
+
+        log stay(D-u) = log stay(D) + log(1 + a * expm1(u)),
+        a = (K-1) exp(-D) / (1 + (K-1) exp(-D)).
+
+    The series argument is in [0, exp(0.2)-1]. The first 24 moments leave
+    error below 2e-18 per copy. Beyond 42 hazard, replacing the whole group
+    by its uniform-reset limit costs <= (K-1) exp(-41.8) per copy. Retain
+    its probability mass. Both storage and work per marker are bounded.
+    """
+    if founders <= 1.0:
+        return 0.0
+    # The ordinary one-predecessor case needs no moment updates.
+    ages = np.empty(_NORM_GROUPS)
+    moments = np.empty((_NORM_GROUPS, _NORM_ORDER + 1))
+    start = np.int64(0)
+    groups = np.int64(0)
+    distant = 0.0
     last = np.int64(-1)
+    log_k = math.log(founders)
+    c = 1.0 - 1.0 / founders
+    surv_all = 1.0
     total = 0.0
     for j in range(sites):
-        if seen and j - last <= _LOCAL_PROBE:
-            mass += hazards[j]
-        if not informative_at(ev, kept, s, j):
+        if not kept[j]:
             continue
-        if seen:
-            if j - last > _LOCAL_PROBE:
-                mass = _hazard_sum_direct(hazards, last + 1, j + 1)
-            total += 2.0 * math.log1p(-(-math.expm1(-mass)) * (1.0 - 1.0 / founders))  # noqa: B002 - stay term
-        else:
-            total = -2.0 * math.log(founders)
-            seen = True
-        mass = 0.0
+        w = _site_info_weight(ev[s, j, 0], ev[s, j, 1], ev[s, j, 2])
+        if w < _SAMPLE_INFO_WEIGHT_FLOOR:
+            continue
+        gap = _hazard_sum_direct(hazards, last + 1, j + 1) if last >= 0 else 0.0
+        if groups == 0 and w == 1.0:
+            if last >= 0:
+                total += math.log1p(math.expm1(-gap) * c)
+            surv_all = 0.0
+            last = j
+            continue
+        if groups == 0 and last >= 0:
+            # Seed the fractional run with the most recent certain predecessor.
+            groups = 1
+            start = 0
+            ages[0] = 0.0
+            moments[0, 0] = 1.0
+            for k in range(1, _NORM_ORDER + 1):
+                moments[0, k] = 0.0
+        for offset in range(groups):
+            g = (start + offset) % _NORM_GROUPS
+            ages[g] += gap
+        while groups > 0 and ages[start] >= 42.0:
+            distant += moments[start, 0]
+            start = (start + 1) % _NORM_GROUPS
+            groups -= 1
+        mean = -log_k * distant
+        distant *= 1.0 - w
+        for offset in range(groups):
+            g = (start + offset) % _NORM_GROUPS
+            age = ages[g]
+            mean += math.log1p(math.expm1(-age) * c) * moments[g, 0]
+            r = (founders - 1.0) * math.exp(-age)
+            a = r / (1.0 + r)
+            power = a
+            for k in range(1, _NORM_ORDER + 1):
+                mean += power * moments[g, k] / k
+                power *= -a
+            for k in range(_NORM_ORDER + 1):
+                moments[g, k] *= 1.0 - w
+        total += w * mean
+        surv_all *= 1.0 - w
         last = j
-    return total
+        if w == 1.0:
+            groups = 0
+            distant = 0.0
+            continue
+        g = (start + groups - 1) % _NORM_GROUPS
+        if groups == 0 or ages[g] > _NORM_WIDTH:
+            g = (start + groups) % _NORM_GROUPS
+            groups += 1
+            ages[g] = 0.0
+            moments[g, 0] = w
+            for k in range(1, _NORM_ORDER + 1):
+                moments[g, k] = 0.0
+        else:
+            shift = math.expm1(ages[g])
+            power = w
+            for k in range(_NORM_ORDER + 1):
+                moments[g, k] += power
+                power *= shift
+    return 2.0 * (total - (1.0 - surv_all) * log_k)
 
 
 @kernel(overloads=overloads_for(__name__, "map_normalisers"), cache=True, parallel=True, nogil=True)

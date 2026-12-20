@@ -36,7 +36,6 @@ from haplotype_reconstruction.science.phase.component import (
     phase_contig,
 )
 from haplotype_reconstruction.science.phase.parameters import (
-    CAL_REF_MIN_CELLS,
     PhaseParameters,
 )
 from haplotype_reconstruction.science.phase.release import (
@@ -500,7 +499,10 @@ def test_interior_release_epsilon_matches_common_epsilon_and_edge_cases():
 
     cal_ref = _synthetic_cal_ref(rng, inputs, interior_eps=0.005, switch_eps=0.40, switch_bins=~interior)
     obs_bins = np.searchsorted(inputs.painting.bins.edges, inputs.observations.positions, side="right") - 1
-    eps_got = interior_release_epsilon(cal_ref, 0, obs_bins, interior, 0.002, 0.05)
+    # D10-13: min_cells=0 recovers exact unshrunk MLE matching observation_fit.common_epsilon;
+    # default min_cells=64 applies smooth conjugate Empirical-Bayes shrinkage between MLE and saved_epsilon.
+    eps_mle = interior_release_epsilon(cal_ref, 0, obs_bins, interior, 0.002, 0.05, min_cells=0)
+    eps_eb = interior_release_epsilon(cal_ref, 0, obs_bins, interior, 0.002, 0.05)
 
     # Exact parity against observation_fit.common_epsilon on the same interior cells (no striding here)
     keep_mask = interior[:, obs_bins]
@@ -517,13 +519,15 @@ def test_interior_release_epsilon_matches_common_epsilon_and_edge_cases():
     )
     eps_ref = min(0.05, float(observation_fit.common_epsilon(cells_ref, 0.002)))
     # Same 1-D brentq root to xtol=1e-12; tolerance well above rounding.
-    assert_allclose(eps_got, eps_ref, rtol=1e-9, atol=1e-10)
-    assert eps_got < 0.03  # inflated switch cells excluded!
+    assert_allclose(eps_mle, eps_ref, rtol=1e-9, atol=1e-10)
+    assert eps_mle <= eps_eb <= 0.05  # EB shrinks smoothly toward saved_epsilon
+    assert eps_eb < 0.03  # inflated switch cells excluded!
 
-    # Edge cases: missing cal_ref, empty sw >= 2, too few interior cells, saved_eps == 0 (all return input verbatim by construction).
+    # Edge cases: missing cal_ref, empty interior, saved_eps == 0 return input verbatim; large min_cells pulls smoothly toward saved_eps.
     assert interior_release_epsilon(None, 0, obs_bins, interior, 0.0, 0.05) == 0.05
     assert interior_release_epsilon(cal_ref, 0, obs_bins, np.zeros_like(interior), 0.0, 0.05) == 0.05
-    assert interior_release_epsilon(cal_ref, 0, obs_bins, interior, 0.0, 0.05, min_cells=10_000) == 0.05
+    eps_strong_prior = interior_release_epsilon(cal_ref, 0, obs_bins, interior, 0.0, 0.05, min_cells=10_000)
+    assert eps_eb < eps_strong_prior <= 0.05
     assert interior_release_epsilon(cal_ref, 0, obs_bins, interior, 0.0, 0.0) == 0.0
 
     # Shared outliers at every fifth site detect accidental subsampling of the stream.
@@ -540,10 +544,12 @@ def test_interior_release_epsilon_matches_common_epsilon_and_edge_cases():
             # Sites with s % 5 == 0 are pure outlier (a0=0, bg=1); all other sites are clean (a0=1, bg=0.1).
             coeffs_s[idx] = (0.0, 0.0, 0.0, 1.0) if (s % 5 == 0) else (1.0, 0.0, 0.0, 0.1)
     cal_stag = CalibrationReference(coeffs_s, offs_s, marks_s)
-    eps_full = interior_release_epsilon(cal_stag, 0, obs_stag, inter_stag, 0.0, 0.5, min_cells=16)
-    # The log likelihood per cell is 0.2 log(eps) + 0.8 log(1 - 0.9 eps).
-    # Allow for convergence of the one-dimensional solver.
+    eps_full = interior_release_epsilon(cal_stag, 0, obs_stag, inter_stag, 0.0, 0.5, min_cells=0)
+    # The unshrunk log likelihood per cell is 0.2 log(eps) + 0.8 log(1 - 0.9 eps), MLE = 0.2 / 0.9.
     assert_allclose(eps_full, 0.2 / 0.9, rtol=1e-9, atol=1e-10)
+    # With conjugate EB prior min_cells=16 centered at 0.5, root lies strictly between MLE and 0.5.
+    eps_full_eb = interior_release_epsilon(cal_stag, 0, obs_stag, inter_stag, 0.0, 0.5, min_cells=16)
+    assert eps_full < eps_full_eb < 0.25
 
 
 def test_edge_cases_empty_single_bin_unanchored_and_read_setup():

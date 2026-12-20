@@ -4,9 +4,14 @@ A decision names its compared quantity, units, direction, scale, quantum and exa
 
 ## Classes, bands and strict improvements
 
-`core.ties.tie_classes` sorts exact values, then starts a new class when the gap from the preceding value exceeds the quantum. This is consecutive-gap single linkage: membership is not distance from the first element or the best score. NaN values are refused; equal infinities can remain together. Within a class the order is secondary scientific key followed by exact content. If its span exceeds `WIDE_CLASS_QUANTA` times the quantum, value order takes precedence within that wide class. A class can therefore span more than one quantum without making all members exchangeable.
+`core.ties.tie_classes` sorts exact values and groups each unassigned leader with
+the following values at most one quantum from it. Guards record comparisons near
+that boundary. Within a class the stated secondary order precedes the content key.
+Reversing the convention reverses the content order only.
 
-The shared kinds are `nll`, `h_step`, `improvement`, `sample`, `cell` and `probability`. Their quantum is a power of two rounded upward from the larger of the kind's floor and relative factor times the absolute decision scale. Floors derive from `NOISE_MOTION`, `NOISE_MARGIN` and `GL_NOISE`. Assembly kinds use `ASSEMBLY_QUANTA` and their recorded motions. A fixed policy uses its supplied positive finite width unchanged. Values and source expressions belong in the generated reference, not copied defaults in methods prose.
+The shared kinds are `nll`, `h_step`, `improvement`, `sample`, `cell` and `probability`.
+Their quantum is the larger of the kind's floor and its factor times the absolute
+scale. A separately specified `noise_quantum` still rounds its bound up to a power of two.
 
 `improves` accepts a gain only beyond the quantum; equality is not improvement. `threshold_band` distinguishes values below, within and above the inclusive uncertainty band. These are scalar rules and do not introduce a content convention. Boundary census records gaps near the quantum using `BOUNDARY_GUARD`; width and boundary counts diagnose sensitivity, not grounds to silently enlarge a tolerance.
 

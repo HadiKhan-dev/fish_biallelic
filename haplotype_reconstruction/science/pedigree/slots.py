@@ -5,10 +5,10 @@ metadata, so no sex is recorded and none is inferred: the slots carry no biologi
 maternal nor paternal).
 
 * ``unordered``: two observed parents. Their order is a canonical label independent of input order: the parent
-  with more observed sites (read depth > 0) first, compared over the run's contigs in configured order until they
-  differ; the sample name decides only between parents whose observed patterns have identical counts on every
-  contig. Renaming samples preserves the order only when their count vectors differ; the convention reversal
-  (core.ties) flips the label.
+  with more genome-wide observed sites (read depth > 0) first, breaking genome-wide ties over the run's contigs in
+  configured order until they differ; the sample name decides only between parents whose observed patterns have
+  identical counts on every contig. Renaming samples preserves the order only when their count vectors differ; the
+  convention reversal (core.ties) flips the label.
 * ``single``: one observed parent, in slot 0.
 * ``none``: no observed parent.
 
@@ -59,26 +59,27 @@ class ParentOrientation:
 
 
 def canonical_ranks(observed_counts, sample_ids, pairs=None) -> np.ndarray:
-    """int64 [N]: canonical sample ranks by (-observed sites per contig, compared contig by contig, then name).
+    """int64 [N]: canonical sample ranks by (-genome-wide observed sites, then -per-contig counts, then name).
 
-    ``observed_counts`` is an iterable yielding int64 [N] observed-site counts per contig in configured order (it
-    may be a generator: consumption stops once every pair of ``pairs``, an iterable of (a, b), differs on some
-    contig; None consumes all). The name is a last resort for identical count vectors.
+    ``observed_counts`` is an iterable yielding int64 [N] observed-site counts per contig in configured order.
+    All contigs are summed to compare genome-wide totals before breaking ties contig-by-contig and finally by name.
+    ``pairs`` is accepted for API compatibility.
     """
+    del pairs
     names = [str(name) for name in sample_ids]
     n = len(names)
-    pending = None if pairs is None else {(int(a), int(b)) for a, b in pairs if a >= 0 and b >= 0 and a != b}
     columns = []
+    totals = np.zeros(n, dtype=np.int64)
     for counts in observed_counts:
         counts = np.asarray(counts, dtype=np.int64)
         if counts.shape != (n,):
             raise InputError(f"observed-site counts shape {counts.shape} must be ({n},)")
         columns.append(counts)
-        if pending is not None:
-            pending = {(a, b) for a, b in pending if counts[a] == counts[b]}
-            if not pending:
-                break
-    keys = [tuple(-int(column[sample]) for column in columns) + (names[sample],) for sample in range(n)]
+        totals += counts
+    keys = [
+        (-int(totals[sample]),) + tuple(-int(column[sample]) for column in columns) + (names[sample],)
+        for sample in range(n)
+    ]
     order = sorted(range(n), key=lambda sample: keys[sample])
     ranks = np.empty(n, dtype=np.int64)
     ranks[np.asarray(order, dtype=np.int64)] = np.arange(n, dtype=np.int64)

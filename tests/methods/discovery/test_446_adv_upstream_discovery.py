@@ -119,43 +119,28 @@ def test_archive_skip_heavy_science_is_sticky_and_deduplicates_rebuild(monkeypat
     archive = search._Archive(8, quanta, lambda s: s.key, TieCounter(), observed=obs)
 
     calls = 0
-    orig_unknown = search.unknown_alleles
+    orig_unknown = search.archive_unknown_alleles
 
     def counted_unknown(*args, **kwargs):
         nonlocal calls
         calls += 1
         return orig_unknown(*args, **kwargs)
 
-    monkeypatch.setattr(search, "unknown_alleles", counted_unknown)
+    monkeypatch.setattr(search, "archive_unknown_alleles", counted_unknown)
 
-    # Batch 1 trips skip_heavy_science and latches it.
+    # D04-19: bounded archive_unknown_alleles deduplicates heavy batches cleanly without latching heavy_science_skipped.
     archive.add(heavy_batch)
-    assert archive.heavy_science_skipped is True
-    assert calls == 0 and archive.tied_science_keys == 0
+    assert archive.heavy_science_skipped is False
+    assert calls == len(heavy_batch)
+    assert [o for o in archive.omissions if o["cause"] == "archive_tied_science_key_fallback"] == []
 
-    # Batch 2 (single non-heavy panel) must not flip back and call unknown_alleles on surviving heavy entries.
+    # Subsequent light and heavy batches continue computing bounded science keys uniformly (no arrival hysteresis).
     archive.add([light_sol])
-    assert calls == 1  # only light_sol
-    assert archive.tied_science_keys == 0
-
-    # Alternating single heavy + light batches stay skipped and keep tied_science_keys == 0.
+    assert calls == len(heavy_batch) + 1
     for j in range(5):
         archive.add([make_sol(cap + 25 + j, nll=9.5 - 0.1 * j)])
-    assert calls == 1 and archive.tied_science_keys == 0
-    assert "heavy_science_skipped" not in search._ARCHIVE_UNSAVED
-
-    # Duplicate-in-batch / strict-improvement replacements on cached heavy entries are counted against tied_cap.
-    archive_imp = search._Archive(8, quanta, lambda s: s.key, TieCounter(), observed=obs)
-    for i in range(cap):
-        s = make_sol(i, nll=20.0)
-        archive_imp.fitted[s.key] = 20.0
-        archive_imp.science[s.key] = s.key
-    archive_imp.tied_science_keys = cap
-    improved = [make_sol(i, nll=5.0) for i in range(3)] + [make_sol(0, nll=6.0)]
-    calls_before = calls
-    archive_imp.add(improved)
-    assert archive_imp.heavy_science_skipped is True
-    assert calls == calls_before
+    assert archive.heavy_science_skipped is False
+    assert calls == len(heavy_batch) + 6
 
     # Duplicate-science entries pre-existing in beams[k] are evicted during by_science rebuild (no orphan leak).
     archive_dup = search._Archive(8, quanta, lambda s: s.key, TieCounter(), observed=obs)

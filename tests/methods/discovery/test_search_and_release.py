@@ -97,9 +97,11 @@ def test_other_counts_can_bridge_the_score_class_but_only_selected_count_wins():
     other = score([[0, 0], [0, 1], [1, 1]], -10.0 + 0.75 * q)
     state.class_scores = {1: (a, b), 2: (bridge,), 3: (other,)}
     selected, margin, ties = state.margin_and_ties()
-    assert selected.k == 1 and ties == 1
-    assert {row.solution.key for row in state.winning_scores()} == {a.solution.key, b.solution.key}
-    # The chained distances are separated from the tie quantum by a quarter of its width.
+    # Under leader-anchored bands (D01-02 / D04-04), ``other`` (-10 + 0.75 q) anchors the top band [-10 - 0.25 q, ...],
+    # admitting ``a`` (-10.0) without chaining across ``bridge`` to ``b`` (-10 - 1.5 q); smaller K=1 wins.
+    assert selected.k == 1 and ties == 0
+    assert {row.solution.key for row in state.winning_scores()} == {a.solution.key}
+    # Margin is selected - best other-K score = -10.0 - (-10.0 + 0.75 q) = -0.75 q.
     assert_allclose(margin, -0.75 * q, atol=1e-10, rtol=0)
 
 

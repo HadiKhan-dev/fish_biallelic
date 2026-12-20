@@ -33,7 +33,6 @@ from haplotype_reconstruction.science.assembly.refinement.objective import selec
 from haplotype_reconstruction.science.assembly.refinement.parameters import (
     DOMINANCE_CACHE_BYTES,
     HYBRID_FRONTIER,
-    INTERMEDIATE_FIXING_PROBE_CAP,
     RefinementParameters,
 )
 from tests.methods.refinement import _builders as B
@@ -305,11 +304,11 @@ def test_p1_4_r3b_exit_refits_capped_final_and_probes_direct_step1(monkeypatch):
     eng_a.converge = rec_conv
     res_a = count.count_pass(eng_a, geom, X10, cost, rule, team, ("p1-4a", 1), record_hidden_failures=False)
     assert len(res_a.rows) == 4
-    exact_calls = [(lbl, k, cap) for lbl, k, cap in calls_a if lbl == "exact.k4"]
-    assert exact_calls == [("exact.k4", 4, 0)]
-    assert res_a.final_fit == "exact.k4"
+    # D07-02: step >= 2 gallop probes already run with exact fixing_probe_cap=0, so no degraded
+    # capped fit is produced and no trailing exact.k4 cleanup refit is needed.
+    assert calls_a and all(cap == 0 for _, _, cap in calls_a)
 
-    # Also verify _SteppedReplay runs the trailing exact (fix_cap=0) step when _supports_fixing_probe_cap is True.
+    # Also verify _SteppedReplay runs multi-drop replay steps with exact fixing_probe_cap=0.
     eng_rep = _StubEngine(score_a, samples=samples, blocks=2, rows_per_block=k0)
     eng_rep._supports_fixing_probe_cap = True
     rep_calls: list[tuple[str, int]] = []
@@ -327,12 +326,12 @@ def test_p1_4_r3b_exit_refits_capped_final_and_probes_direct_step1(monkeypatch):
     path = count._DeletionPath(start=ref0, steps=[("r2", (4, 5), ref4)])
     dummy = count.CountPass(
         rows=ref4, scores=np.zeros(samples), F=0.0, founders_before=6, fits=(), decisions=(),
-        final_fit="exact.k4", weak_junctions=(), ambiguous=False,
+        final_fit="r2.del4_5", weak_junctions=(), ambiguous=False,
     )
     replayed = count._SteppedReplay(eng_rep, alt0, path).finish(dummy, team)
     assert replayed is not None and replayed is not count._MERGED
-    assert ("r2.del3_4", INTERMEDIATE_FIXING_PROBE_CAP) in rep_calls
-    assert rep_calls[-1] == ("exact.k4", 0)
+    assert ("r2.del3_4", 0) in rep_calls
+    assert all(cap == 0 for _, cap in rep_calls)
 
     # (b) lo=6 set by rejecting multi-step 8 -> 6 (because batch refit from K=8 is trapped in a suboptimal panel
     #     that drops a true founder), then 8 -> 7 succeeds, and direct 7 -> 6 MUST be probed and succeed!
@@ -451,7 +450,9 @@ def test_p1_6_site_exchange_early_exit_no_spurious_wide_collapse(monkeypatch):
     samples = 4
     current = -float(1 << 20)
     q = ties.quantum("refine_F", abs(current))
-    assert ties.quantum("refine_F", abs(current) * (1.0 + 4e-9) + 2.0 * float(ACCEPTANCE_GAIN_FLOOR)) == 2.0 * q
+    # W1A D01-01 removed the 2x dyadic jump in ties.quantum; verify continuous scaling across 2**20.
+    q_upper = ties.quantum("refine_F", abs(current) * (1.0 + 4e-9) + 2.0 * float(ACCEPTANCE_GAIN_FLOOR))
+    assert q < q_upper < 1.0001 * q
     gains = [100.0 - m * q for m in (0.0, 0.8, 1.6, 2.4, 4.3, 6.0, 7.7, 9.4)]
     next_g = 100.0 - 3.2 * q
     all_gains = [*gains, next_g]

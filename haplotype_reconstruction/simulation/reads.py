@@ -135,6 +135,7 @@ fixed by the read model and the contig, so the counts are the same at any worker
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
 from collections import OrderedDict
 from dataclasses import dataclass, replace
@@ -685,12 +686,45 @@ def _window_candidates(positions, target, lo: int, span: int, f_max: int, rate: 
     )
 
 
-def _apply_dropout(counts: np.ndarray, alt: np.ndarray | None, width: int, rng, sample_state, disp) -> None:
-    """Zero one contiguous dropout tract of ``width`` sites and record state for structure copy scaling."""
+def _dropout_width(sites: int, dropout_fraction: float) -> int:
+    """Dropout tract length in sites without IEEE-754 decimal truncation (e.g. 100 * 0.29 -> 29)."""
+    if sites <= 0 or dropout_fraction <= 0.0:
+        return 0
+    return min(sites - 1, max(0, int(math.floor(sites * dropout_fraction + 1e-12))))
+
+
+def _dropout_stream(rng: np.random.Generator, dropout_key: tuple[int, int] | None) -> np.random.Generator:
+    """Return an isolated dropout RNG stream that never advances ``rng``."""
+    if dropout_key is not None:
+        # Batch index 0 is never used by _batches (which uses rng for b == 0 and key=b>=1 for later batches).
+        return stream("simulation.read_batch", seed=dropout_key[0], index=dropout_key[1], key=0)
+    bg_state = rng.bit_generator.state
+    inner = bg_state.get("state") if isinstance(bg_state, dict) else None
+    if isinstance(inner, dict) and "state" in inner and "inc" in inner:
+        s0 = int(inner["state"]) & ((1 << 64) - 1)
+        s1 = int(inner["inc"]) & ((1 << 64) - 1)
+        return np.random.default_rng(np.random.SeedSequence([s0, s1, 0xD007]))
+    digest = hashlib.sha256(repr(bg_state).encode("utf-8")).digest()
+    words = [int.from_bytes(digest[k : k + 4], "little") for k in range(0, 16, 4)]
+    return np.random.default_rng(np.random.SeedSequence(words))
+
+
+def _apply_dropout(
+    counts: np.ndarray,
+    alt: np.ndarray | None,
+    width: int,
+    rng,
+    sample_state,
+    disp,
+    *,
+    dropout_key: tuple[int, int] | None = None,
+) -> None:
+    """Zero one contiguous dropout tract of ``width`` sites from an isolated stream and record state."""
     cut = 0
     if width:
         sites = len(counts)
-        cut = int(rng.integers(0, sites - width + 1))
+        drop_rng = _dropout_stream(rng, dropout_key)
+        cut = int(drop_rng.integers(0, sites - width + 1))
         counts[cut : cut + width] = 0
         if alt is not None:
             alt[cut : cut + width] = 0
@@ -1097,7 +1131,7 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                 lib_present=lib_present, peak_window_sites=peak_window_sites, grid=grid,
             )
         else:
-            counts = sample(*args, target, rng, sample_state=sample_state)
+            counts = sample(*args, target, rng, sample_state=sample_state, batch_key=(inputs.seed, i))
             if contamination is not None:
                 # Independent sites: split own vs donor reads before structural thinning/duplications so recipient
                 # deletions retain donor reads and recipient duplications are not double-attenuated by (1 - share)^2.
@@ -1642,14 +1676,14 @@ def _fragment_envelopes(positions, target, lo, span, f_max, *, return_bounds: bo
     return edges, widths, local
 
 
-def _site_sample(hap0, hap1, positions, depth, model, factor, site_factor, rng, *, sample_state=None):
+def _site_sample(hap0, hap1, positions, depth, model, factor, site_factor, rng, *, sample_state=None, batch_key=None):
     """REF/ALT counts int64[L, 2] of one sample under the independent-site sampler, from its own stream (a
     contaminated library's own reads are split from its donor reads before the structure, and the donor reads are
     added after it: _split_site_contamination)."""
     sites = len(hap0)
     if sites == 0:
         return np.zeros((0, 2), dtype=np.int64)
-    width = int(sites * model.dropout_fraction)
+    width = _dropout_width(sites, model.dropout_fraction)
     lam = np.full(sites, depth * factor / (1 - width / sites))
     if site_factor is not None:
         lam = lam * site_factor
@@ -1658,7 +1692,7 @@ def _site_sample(hap0, hap1, positions, depth, model, factor, site_factor, rng, 
         disp = rng.gamma(1 / model.count_dispersion, model.count_dispersion, size=sites)
         lam = lam * disp
     counts = rng.poisson(lam=lam)
-    _apply_dropout(counts, None, width, rng, sample_state, disp)
+    _apply_dropout(counts, None, width, rng, sample_state, disp, dropout_key=batch_key)
     dosage = hap0.astype(np.int64) + hap1
     alt = np.zeros_like(counts)
     for genotype, probability in enumerate(
@@ -2157,7 +2191,7 @@ def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, r
     r = int(model.read_length_bp)
     mean, sd = float(model.fragment_mean_bp), float(model.fragment_sd_bp)
     f_min, f_max, covered_per_fragment = _paired_covered_bases(r, mean, sd)
-    width = int(sites * model.dropout_fraction)
+    width = _dropout_width(sites, model.dropout_fraction)
     pos_c = np.ascontiguousarray(positions, dtype=np.int64)
     h0_c = np.ascontiguousarray(hap0, dtype=np.int8)
     h1_c = np.ascontiguousarray(hap1, dtype=np.int8)
@@ -2368,7 +2402,7 @@ def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, r
                         _emit_frag_hits(
                             site, which_h[frag_sub], frag_sub, mark, dup_per_frag, draw_dup=False, err_rng=err_rng
                         )
-    _apply_dropout(counts, alt, width, rng, sample_state, disp)
+    _apply_dropout(counts, alt, width, rng, sample_state, disp, dropout_key=batch_key)
     return np.stack((counts - alt, alt), axis=-1).astype(np.int64, copy=False)
 
 
@@ -2628,7 +2662,7 @@ def _long_read_sample(hap0, hap1, positions, depth, model, factor, site_factor, 
         return np.zeros((0, 2), dtype=np.int64)
     mu, sigma, f_min, f_max, covered_per_read = _long_read_lengths(model)
     mean_err = _mean_error(model) if model.reference_pull else 0.0
-    width = int(sites * model.dropout_fraction)
+    width = _dropout_width(sites, model.dropout_fraction)
     lo = int(positions[0]) - f_max
     span = int(positions[-1]) + 1 - lo
     counts = np.zeros(sites, dtype=np.int64)
@@ -2797,5 +2831,5 @@ def _long_read_sample(hap0, hap1, positions, depth, model, factor, site_factor, 
                 mismap_rng = None
             for site, read_sub in _iter_interval_chunks(keep_idx, f_k, sz_k, max_inc):
                 _emit_lr_hits(site, read_sub, mismap_rng=mismap_rng)
-    _apply_dropout(counts, alt, width, rng, sample_state, disp)
+    _apply_dropout(counts, alt, width, rng, sample_state, disp, dropout_key=batch_key)
     return np.stack((counts - alt, alt), axis=-1).astype(np.int64, copy=False)

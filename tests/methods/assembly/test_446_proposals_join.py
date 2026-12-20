@@ -247,10 +247,14 @@ def test_join_objective_painting_both_and_pair_segments_parity():
     lay.flat[:] = rng.choice([-2.0, -1.0, 0.0, 1.0], size=lay.flat.shape)  # ties present
     rows = np.asarray([rng.permutation(k + 1)[:k] for _ in range(blocks)], dtype=np.int64).T.copy()
     pen = emissions.as_penalties(1.0, lay.total_bins)
+    # 4.52 D06-36: painting_both returns posterior pair marginals (one tensor for both tie conventions); their values
+    # are checked against path enumeration in test_445_assembly_join. Here: a distribution per sample and bin, and
+    # invariance to the sample chunking (1 MiB budget against 64 MiB).
     fwd, rev, differs = objective.painting_both(lay, rows, pen, 1, lambda: None)
-    fwd_ref = objective.painting(lay, rows, pen, 1, lambda: None)
-    assert_array_equal(fwd, fwd_ref)
-    assert differs == bool(np.any(fwd != rev))
+    assert rev is fwd and differs is False
+    assert fwd.shape == (s, lay.total_bins, k * (k + 1) // 2)
+    assert_allclose(fwd.sum(axis=2), 1.0, rtol=1e-5, atol=1e-5)  # float32 marginals
+    assert_allclose(objective.painting_both(lay, rows, pen, 64, lambda: None)[0], fwd, rtol=1e-6, atol=1e-7)
 
     # pair_segments exact pair_segment_dp (pruned vs unpruned) and O(K^2 + P) interval_values parity
     assert not hasattr(pair_segments, "regions")

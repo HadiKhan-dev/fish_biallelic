@@ -42,3 +42,48 @@ def test_library_split_needs_distinct_read_carry(long_library):
         assert library.tolist() == [0] * len(depths)
         assert laws == strengths == [None]
         assert all(not report["accepted"] for report in reports)
+
+
+def test_second_split_and_loss_correction_respect_first_split_strength(monkeypatch):
+    """A barely accepted 6+3 split must still pool the strong 3+3 descendants."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from haplotype_reconstruction.science.shared import reads
+    from haplotype_reconstruction.stages.painting import read_state
+
+    params = ReadStateParameters(detection_z=4.0)
+    positions = np.array([1, 101])
+    depth = np.repeat(np.arange(9)[:, None], len(positions), axis=1)
+    contrast = 4.0
+
+    def sharing(rows, *_):
+        key = int(rows[0, 0]), len(rows)
+        excess, carry = {
+            (0, 9): (0.25, 120), (0, 6): (0.1 + contrast * 0.01, 500),
+            (6, 3): (0.1, 5), (0, 3): (0.3, 1000), (3, 3): (0.05, 10),
+        }[key]
+        return SimpleNamespace(excess=[excess], standard_error=[0.01 / np.sqrt(2)], edges=[0, 100], carry=carry)
+
+    pooled = sharing(depth)
+    monkeypatch.setattr(read_state, "_count_inputs", lambda *_: (dict(contig="x"), None, positions, depth))
+    monkeypatch.setattr(read_state.evidence_records, "load_read_sharing", lambda *_: pooled)
+    monkeypatch.setattr(read_state, "read_sharing", sharing)
+    monkeypatch.setattr(reads, "_correlation_curves", lambda *a, rows, **kw: rows)
+    monkeypatch.setattr(reads, "_two_means", lambda rows, *_: rows >= len(rows) - 3)
+    monkeypatch.setattr(reads, "fit_survival", lambda est, *_: replace(
+        reads.no_survival(params), status="fitted", carry_bp=float(est.carry)
+    ))
+    monkeypatch.setattr(read_state, "check_zero_loss", lambda law, d, rows, *a, **kw: (
+        replace(law, loss=0.01 * len(rows)), dict(status="corrected")
+    ))
+    monkeypatch.setattr(reads, "refit_carry", lambda est, loss: est.carry * (1.0 + loss))
+    for contrast, size in ((4.0 - 1e-5, 1), (4.0 + 1e-5, 3), (7.0, 3)):
+        laws, strengths = read_state._library_laws(None, "", params)[-2:]
+        assert len(laws) == size
+        if contrast < 6:
+            for law, strength in zip(laws, strengths):
+                np.testing.assert_allclose([law.carry_bp, law.loss, strength["applied_loss"]],
+                                           [130.8, 0.09, 0.09], rtol=1e-8, atol=1e-9)
+        else:
+            np.testing.assert_allclose([law.carry_bp for law in laws], [1030.0, 10.3, 5.15], rtol=1e-9)

@@ -223,147 +223,279 @@ def reduced(z, raw, sizes):
     return np.ascontiguousarray(z[:, keep]), np.ascontiguousarray(raw[:, keep]), lens
 
 
+def reduced_weights(z, raw, sizes):
+    """Deduplicate identical consecutive columns while returning exact run-length column weights (D09-01)."""
+    sizes = np.asarray(sizes, dtype=np.int64)
+    sizes = np.ascontiguousarray(sizes[sizes > 0], dtype=np.int64)
+    if z.shape[0] == 0 or z.shape[1] == 0 or len(sizes) == 0:
+        return (
+            np.ascontiguousarray(z[:, :0]),
+            np.ascontiguousarray(raw[:, :0]),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+        )
+    keep, lens = boundaries(z, raw, sizes)
+    kept_idx = np.flatnonzero(keep)
+    b = z.shape[1]
+    weights = np.empty(len(kept_idx), dtype=np.int64)
+    if len(kept_idx) > 0:
+        weights[:-1] = np.diff(kept_idx)
+        weights[-1] = b - kept_idx[-1]
+    return np.ascontiguousarray(z[:, keep]), np.ascontiguousarray(raw[:, keep]), lens, weights
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _sorted_sparse_dot(k1, v1, lo1, hi1, k2, v2, lo2, hi2):
+    """Dot product of two sorted sparse (key, value) segments in O(len1 + len2)."""
+    acc = 0.0
+    i = lo1
+    j = lo2
+    while i < hi1 and j < hi2:
+        a = k1[i]
+        b = k2[j]
+        if a == b:
+            acc += v1[i] * v2[j]
+            i += 1
+            j += 1
+        elif a < b:
+            i += 1
+        else:
+            j += 1
+    return acc
+
+
 @kernel(overloads=OVERLOADS["preprocessing.occupancy"], cache=True, nogil=True, parallel=True)
 def occupancy(raw, ends):
-    """Soft evidence that intact source copies recur in the observed panel."""
+    """Soft evidence that intact source copies recur in the observed panel.
+
+    Per component, computes the exact distributional allele-sharing overlap
+    ``Pr({a, b} intersect {p, q} != empty)`` between each pair's empirical diploid
+    genotype distributions (and homozygous fraction on the diagonal), eliminating
+    modal-tie wildcard and mode-swap cliffs while matching exact flat-donor overlap.
+    """
     n, b, _ = raw.shape
     n_comp = len(ends)
     if b == 0 or n == 0 or n_comp == 0:
         return np.zeros(n), np.zeros(n)
-    width = max(int(raw.max()) + 1, 1)
-    dense = width <= _DENSE_WIDTH_LIMIT
-    max_len = 0
-    lo = 0
-    for ci in range(n_comp):
-        end = ends[ci]
-        span = end - lo
-        if span > max_len:
-            max_len = span
-        lo = end
-    modes_all = np.empty((n_comp, n, 2), np.int32)
     used = np.zeros(n)
     dev = np.zeros(n)
-    n_chunks = 1 if n < 16 else 16
-    w2 = width * width
-    touch_cap = max_len if max_len < w2 else w2
-    if touch_cap < 1:
-        touch_cap = 1
-    for ch in prange(n_chunks):
-        i_lo = (ch * n) // n_chunks
-        i_hi = ((ch + 1) * n) // n_chunks
-        if dense:
-            counts = np.zeros(w2, np.int32)
-            touched = np.empty(touch_cap, np.int32)
-            keys = np.empty(0, np.int64)
-            scratch = np.empty(0, np.int64)
-            r_counts = np.empty(0, np.int64)
-        else:
-            counts = np.empty(0, np.int32)
-            touched = np.empty(0, np.int32)
-            keys = np.empty(max(1, max_len), np.int64)
-            scratch = np.empty(max(1, max_len), np.int64)
-            r_counts = np.empty(256, np.int64)
-        for i in range(i_lo, i_hi):
-            u_acc = 0.0
-            d_acc = 0.0
-            first = 0
-            for ci in range(n_comp):
-                end = ends[ci]
-                total = 0
-                hi = 0
-                top = np.int64(-1)
-                if dense:
-                    n_touched = 0
-                    for j in range(first, end):
-                        u = raw[i, j, 0]
-                        v = raw[i, j, 1]
-                        if u < 0 or v < 0:
-                            continue
-                        lo_v = u if u <= v else v
-                        hi_v = v if u <= v else u
-                        key = lo_v * width + hi_v
-                        total += 1
-                        c_new = counts[key] + np.int32(1)
-                        counts[key] = c_new
-                        if c_new == 1:
-                            touched[n_touched] = np.int32(key)
-                            n_touched += 1
-                        if c_new > hi:
-                            hi = int(c_new)
-                            top = key
-                        elif c_new == hi:
-                            top = -1
-                    for tk in range(n_touched):
-                        counts[touched[tk]] = 0
-                    if total == 0:
-                        modes_all[ci, i, 0] = -2
-                        modes_all[ci, i, 1] = -1
-                    elif top >= 0:
-                        modes_all[ci, i, 0] = top // width
-                        modes_all[ci, i, 1] = top % width
-                    else:
-                        modes_all[ci, i, 0] = -1
-                        modes_all[ci, i, 1] = -1
-                else:
-                    for j in range(first, end):
-                        u = raw[i, j, 0]
-                        v = raw[i, j, 1]
-                        if u < 0 or v < 0:
-                            continue
-                        lo_lbl = u if u <= v else v
-                        hi_lbl = v if u <= v else u
-                        keys[total] = (np.int64(lo_lbl) << 16) | np.int64(hi_lbl)
-                        total += 1
-                    if total > 0:
-                        _radix_sort_u32_inplace(keys, scratch, r_counts, total)
-                        run_start = 0
-                        while run_start < total:
-                            cur = keys[run_start]
-                            run_end = run_start + 1
-                            while run_end < total and keys[run_end] == cur:
-                                run_end += 1
-                            cnt = run_end - run_start
-                            if cnt > hi:
-                                hi = cnt
-                                top = cur
-                            elif cnt == hi:
-                                top = np.int64(-1)
-                            run_start = run_end
-                    if total == 0:
-                        modes_all[ci, i, 0] = -2
-                        modes_all[ci, i, 1] = -1
-                    elif top >= 0:
-                        modes_all[ci, i, 0] = top >> 16
-                        modes_all[ci, i, 1] = top & np.int64(0xFFFF)
-                    else:
-                        modes_all[ci, i, 0] = -1
-                        modes_all[ci, i, 1] = -1
-                u_acc += total
-                d_acc += total - hi
-                first = end
-            used[i] = u_acc
-            dev[i] = d_acc
     together = np.zeros((n, n))
     available = np.zeros((n, n))
-    for i in prange(n):
-        first = 0
-        for ci in range(n_comp):
-            end = ends[ci]
-            span = end - first
+    first = 0
+    for ci in range(n_comp):
+        end = ends[ci]
+        span = end - first
+        if span <= 0:
             first = end
-            a = modes_all[ci, i, 0]
-            if a == -2:
-                continue
-            b0 = modes_all[ci, i, 1]
-            for j in range(i + 1):
-                p = modes_all[ci, j, 0]
-                if p == -2:
+            continue
+        has_obs = np.zeros(n, np.bool_)
+        self_ov = np.zeros(n, np.float64)
+        n_al = np.zeros(n, np.int64)
+        n_het = np.zeros(n, np.int64)
+        # First pass per component: compute flat stats (used, dev), self-homozygosity,
+        # and exact sparse allele/het-genotype sizes per sample in parallel.
+        for i in prange(n):
+            total = 0
+            hom_cnt = 0
+            first_key = np.int64(-1)
+            all_same = True
+            for j in range(first, end):
+                u = raw[i, j, 0]
+                v = raw[i, j, 1]
+                if u < 0 or v < 0:
                     continue
-                q = modes_all[ci, j, 1]
+                lo_l = u if u <= v else v
+                hi_l = v if u <= v else u
+                key = (np.int64(lo_l) << np.int64(16)) | np.int64(hi_l)
+                if total == 0:
+                    first_key = key
+                elif key != first_key:
+                    all_same = False
+                if lo_l == hi_l:
+                    hom_cnt += 1
+                total += 1
+            if total == 0:
+                continue
+            has_obs[i] = True
+            used[i] += total
+            self_ov[i] = hom_cnt / total
+            if all_same:
+                lo_l = first_key >> np.int64(16)
+                hi_l = first_key & np.int64(0xFFFF)
+                if lo_l == hi_l:
+                    n_al[i] = 1
+                    n_het[i] = 0
+                else:
+                    n_al[i] = 2
+                    n_het[i] = 1
+                continue
+            keys = np.empty(total, np.int64)
+            scratch = np.empty(total, np.int64)
+            r_counts = np.empty(256, np.int64)
+            pos = 0
+            for j in range(first, end):
+                u = raw[i, j, 0]
+                v = raw[i, j, 1]
+                if u < 0 or v < 0:
+                    continue
+                lo_l = u if u <= v else v
+                hi_l = v if u <= v else u
+                keys[pos] = (np.int64(lo_l) << np.int64(16)) | np.int64(hi_l)
+                pos += 1
+            _radix_sort_u32_inplace(keys, scratch, r_counts, total)
+            hi_cnt = 0
+            het_u = 0
+            al_raw = np.empty(2 * total, np.int64)
+            al_n = 0
+            rs = 0
+            while rs < total:
+                cur = keys[rs]
+                re = rs + 1
+                while re < total and keys[re] == cur:
+                    re += 1
+                cnt = re - rs
+                if cnt > hi_cnt:
+                    hi_cnt = cnt
+                lo_l = cur >> np.int64(16)
+                hi_l = cur & np.int64(0xFFFF)
+                al_raw[al_n] = lo_l
+                al_n += 1
+                if lo_l != hi_l:
+                    het_u += 1
+                    al_raw[al_n] = hi_l
+                    al_n += 1
+                rs = re
+            dev[i] += total - hi_cnt
+            al_raw[:al_n].sort(kind="mergesort")
+            al_u = 1
+            for k in range(1, al_n):
+                if al_raw[k] != al_raw[k - 1]:
+                    al_u += 1
+            n_al[i] = al_u
+            n_het[i] = het_u
+        al_off = np.zeros(n + 1, np.int64)
+        het_off = np.zeros(n + 1, np.int64)
+        for i in range(n):
+            al_off[i + 1] = al_off[i] + n_al[i]
+            het_off[i + 1] = het_off[i] + n_het[i]
+        al_keys = np.empty(al_off[n], np.int64)
+        al_vals = np.empty(al_off[n], np.float64)
+        het_keys = np.empty(het_off[n], np.int64)
+        het_vals = np.empty(het_off[n], np.float64)
+        # Second pass: populate sorted sparse allele and het-genotype probability lists.
+        for i in prange(n):
+            if not has_obs[i]:
+                continue
+            a_lo = al_off[i]
+            h_lo = het_off[i]
+            total = 0
+            first_key = np.int64(-1)
+            all_same = True
+            for j in range(first, end):
+                u = raw[i, j, 0]
+                v = raw[i, j, 1]
+                if u < 0 or v < 0:
+                    continue
+                lo_l = u if u <= v else v
+                hi_l = v if u <= v else u
+                key = (np.int64(lo_l) << np.int64(16)) | np.int64(hi_l)
+                if total == 0:
+                    first_key = key
+                elif key != first_key:
+                    all_same = False
+                total += 1
+            if all_same:
+                lo_l = first_key >> np.int64(16)
+                hi_l = first_key & np.int64(0xFFFF)
+                al_keys[a_lo] = lo_l
+                al_vals[a_lo] = 1.0
+                if lo_l != hi_l:
+                    al_keys[a_lo + 1] = hi_l
+                    al_vals[a_lo + 1] = 1.0
+                    het_keys[h_lo] = first_key
+                    het_vals[h_lo] = 1.0
+                continue
+            keys = np.empty(total, np.int64)
+            scratch = np.empty(total, np.int64)
+            r_counts = np.empty(256, np.int64)
+            pos = 0
+            for j in range(first, end):
+                u = raw[i, j, 0]
+                v = raw[i, j, 1]
+                if u < 0 or v < 0:
+                    continue
+                lo_l = u if u <= v else v
+                hi_l = v if u <= v else u
+                keys[pos] = (np.int64(lo_l) << np.int64(16)) | np.int64(hi_l)
+                pos += 1
+            _radix_sort_u32_inplace(keys, scratch, r_counts, total)
+            inv_tot = 1.0 / total
+            al_pairs = np.empty(2 * total, np.int64)
+            al_cnts = np.empty(2 * total, np.int64)
+            al_n = 0
+            h_pos = h_lo
+            rs = 0
+            while rs < total:
+                cur = keys[rs]
+                re = rs + 1
+                while re < total and keys[re] == cur:
+                    re += 1
+                cnt = re - rs
+                lo_l = cur >> np.int64(16)
+                hi_l = cur & np.int64(0xFFFF)
+                al_pairs[al_n] = lo_l
+                al_cnts[al_n] = cnt
+                al_n += 1
+                if lo_l != hi_l:
+                    het_keys[h_pos] = cur
+                    het_vals[h_pos] = cnt * inv_tot
+                    h_pos += 1
+                    al_pairs[al_n] = hi_l
+                    al_cnts[al_n] = cnt
+                    al_n += 1
+                rs = re
+            # Pack (allele << 32) | cnt to sort by allele while preserving count in one pass.
+            packed = np.empty(al_n, np.int64)
+            for k in range(al_n):
+                packed[k] = (al_pairs[k] << np.int64(32)) | al_cnts[k]
+            packed.sort(kind="mergesort")
+            a_pos = a_lo
+            k = 0
+            while k < al_n:
+                cur_a = packed[k] >> np.int64(32)
+                c_sum = packed[k] & np.int64(0xFFFFFFFF)
+                k += 1
+                while k < al_n and (packed[k] >> np.int64(32)) == cur_a:
+                    c_sum += packed[k] & np.int64(0xFFFFFFFF)
+                    k += 1
+                al_keys[a_pos] = cur_a
+                al_vals[a_pos] = c_sum * inv_tot
+                a_pos += 1
+        # Third pass: accumulate exact distributional allele-sharing overlap into lower triangle.
+        for i in prange(n):
+            if not has_obs[i]:
+                continue
+            a_lo_i = al_off[i]
+            a_hi_i = al_off[i + 1]
+            h_lo_i = het_off[i]
+            h_hi_i = het_off[i + 1]
+            available[i, i] += span
+            together[i, i] += span * self_ov[i]
+            for j in range(i):
+                if not has_obs[j]:
+                    continue
                 available[i, j] += span
-                same = (a == b0) if j == i else (a == p or a == q or b0 == p or b0 == q)
-                if same or a < 0 or p < 0:
-                    together[i, j] += span
+                ov = _sorted_sparse_dot(
+                    al_keys, al_vals, a_lo_i, a_hi_i, al_keys, al_vals, al_off[j], al_off[j + 1]
+                ) - _sorted_sparse_dot(
+                    het_keys, het_vals, h_lo_i, h_hi_i, het_keys, het_vals, het_off[j], het_off[j + 1]
+                )
+                if ov < 0.0:
+                    ov = 0.0
+                elif ov > 1.0:
+                    ov = 1.0
+                together[i, j] += span * ov
+        first = end
     flat = used / b * np.exp(-25 * dev / np.maximum(used, 1.0))
     reuse = np.zeros(n)
     for i in prange(n):

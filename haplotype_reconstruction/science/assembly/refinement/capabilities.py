@@ -62,6 +62,7 @@ class EvidenceWindows(Protocol):
     resident: bool
     capacity: int
 
+    def set_graded_sites(self, sites: NDArray[np.bool_]) -> None: ...
     def view(self, founders: int, reverse: bool = False) -> tuple: ...
     def samples_view(self, founders: int, s0: int, s1: int, reverse: bool = False) -> tuple: ...
     def lease(self, founders: int) -> AbstractContextManager[object]: ...
@@ -86,6 +87,7 @@ class ComponentWorkspaceView(Protocol):
 
     panels: Sequence[PreparedPanel]
     leaves: Sequence[NDArray[np.int16]]
+    gate_leaves: Sequence[NDArray[np.int16]]
     offsets: NDArray[np.int64]
     evidence: NDArray[np.float32]
     kept: NDArray[np.bool_]

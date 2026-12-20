@@ -30,6 +30,7 @@ from ...core.ties import (
     WIDE_CLASS_QUANTA,
     census,
     census_enabled,
+    conv_key,
     fixed_policy,
     improves,
     reverse_conventions,
@@ -123,8 +124,8 @@ def _cap_bank_rows(
     *,
     reverse: bool,
 ) -> tuple[np.ndarray, bool]:
-    """Deduplicate and cap candidate-bank rows to ``<= cap``, keeping ``priority_panels`` rows first and trimming
-    excess sorted rows deterministically via ``reverse_conventions``."""
+    """Deduplicate and cap candidate-bank rows to ``<= cap``, keeping ``priority_panels`` rows first
+    and ranking novel extra rows by proposal frequency descending before deterministic byte tie-break (D04-24)."""
     nonempty_prio = [np.asarray(p, dtype=np.int64) for p in priority_panels if len(p)]
     prio = _unique_binary_rows(np.vstack(nonempty_prio)) if nonempty_prio else np.empty((0, length), dtype=np.int64)
     rev = reverse_conventions(reverse)
@@ -134,22 +135,37 @@ def _cap_bank_rows(
     nonempty_extra = [np.asarray(p, dtype=np.int64) for p in extra_panels if len(p)]
     if not nonempty_extra:
         return prio, False
-    extra = _unique_binary_rows(np.vstack(nonempty_extra))
+    stacked_extra = np.vstack(nonempty_extra)
+    extra = _unique_binary_rows(stacked_extra)
     prio_pack = _pack_binary_rows(prio)
     extra_pack = _pack_binary_rows(extra) if prio_pack is not None else None
-    if prio_pack is not None and extra_pack is not None:
+    all_pack = _pack_binary_rows(stacked_extra) if extra_pack is not None else None
+    if prio_pack is not None and extra_pack is not None and all_pack is not None:
         prio_keys = set(prio_pack[1])
         extra_keys = extra_pack[1]
+        freq_counts: dict[bytes, int] = {}
+        for key in all_pack[1]:
+            freq_counts[key] = freq_counts.get(key, 0) + 1
     else:
         prio_keys = set(_row_key_list(prio, pack=False))
         extra_keys = _row_key_list(extra, pack=False)
+        freq_counts = {}
+        for key in _row_key_list(stacked_extra, pack=False):
+            freq_counts[key] = freq_counts.get(key, 0) + 1
     novel_idx = [i for i, key in enumerate(extra_keys) if key not in prio_keys]
     if not novel_idx:
         return prio, False
     room = cap - len(prio)
     capped = len(novel_idx) > room
     if capped:
-        novel_idx = novel_idx[-room:] if (rev and room > 0) else novel_idx[:room]
+        if room <= 0:
+            novel_idx = []
+        else:
+            # Prefer rows supported by more extra panels before tie-breaking by canonical/reversed bytes.
+            novel_idx = sorted(
+                novel_idx,
+                key=lambda i: (-freq_counts.get(extra_keys[i], 0), conv_key(extra_keys[i], reverse=reverse)),
+            )[:room]
     if not novel_idx:
         return prio, capped
     return _unique_binary_rows(np.vstack((prio, extra[novel_idx]))), capped
@@ -235,8 +251,32 @@ def complete_proposals(
     base_rows: list[np.ndarray] = [original]
     class_rows: dict[int, dict[bytes, np.ndarray]] = {}
     class_panels: dict[int, set[int]] = {}
-    overflowed_size: int | None = None
+    bucket_overflowed: set[int] = set()
     panel_overflowed: set[int] = set()
+    rev_conv = reverse_conventions(reverse)
+
+    def _swap_canon(row: np.ndarray) -> bytes:
+        r0 = np.ascontiguousarray(row, dtype=np.int8)
+        r1 = (1 - r0).astype(np.int8)
+        cands = (r0.tobytes(), r1.tobytes(), r0[::-1].tobytes(), r1[::-1].tobytes())
+        return max(cands) if rev_conv else min(cands)
+
+    def _trim_bucket(bucket: dict[bytes, np.ndarray]) -> dict[bytes, np.ndarray]:
+        if len(bucket) <= alt_cap:
+            return bucket
+        orbits: dict[bytes, list[tuple[bytes, np.ndarray]]] = {}
+        for k_b, r_b in bucket.items():
+            orbits.setdefault(_swap_canon(r_b), []).append((k_b, r_b))
+        out: dict[bytes, np.ndarray] = {}
+        for o_key in sorted(orbits):
+            members = orbits[o_key]
+            if len(out) + len(members) <= alt_cap:
+                for k_b, r_b in members:
+                    out[k_b] = r_b
+            else:
+                break
+        return out
+
     for panel_idx, panel in enumerate(proposals):
         fixed: list[np.ndarray] = []
         options: list[np.ndarray] = []
@@ -260,23 +300,36 @@ def complete_proposals(
                 options.append(donors)
                 tie_size = len(donors)
                 class_panels.setdefault(tie_size, set()).add(panel_idx)
-                if overflowed_size is not None and tie_size >= overflowed_size:
-                    panel_overflowed.add(panel_idx)
-                    continue
                 bucket = class_rows.setdefault(tie_size, {})
                 for d_row, d_key in zip(donors, _row_key_list(donors, pack=all_binary), strict=True):
                     if d_key not in orig_keys:
                         bucket.setdefault(d_key, d_row)
                 if len(bucket) > alt_cap:
-                    overflowed_size = tie_size
-                    for drop_size in [s for s in class_rows if s >= tie_size]:
-                        del class_rows[drop_size]
-                        panel_overflowed.update(class_panels.get(drop_size, ()))
+                    bucket_overflowed.add(tie_size)
+                    panel_overflowed.update(class_panels.get(tie_size, ()))
+                    if len(bucket) > 2 * alt_cap:
+                        class_rows[tie_size] = _trim_bucket(bucket)
+        # Retain top variant_cap deterministic completions instead of collapsing options -> [] (D04-24).
+        # Order options and choices by 0/1-swap-invariant canonical row key so truncation is
+        # invariant to proposal row order and equivariant under 0/1 REF/ALT allele exchange.
         if options and math.prod(len(choices) for choices in options) > variant_cap:
             panel_overflowed.add(panel_idx)
-            options = []
+            ordered_options = []
+            for choices in options:
+                c_order = sorted(
+                    range(len(choices)),
+                    key=lambda idx: (
+                        _swap_canon(choices[idx]),
+                        conv_key(choices[idx].astype(np.int8).tobytes(), reverse=reverse),
+                    ),
+                )
+                ordered_options.append(choices[c_order])
+            ordered_options.sort(key=lambda ch: (len(ch), tuple(_swap_canon(c) for c in ch)))
+            combo_iter = itertools.islice(itertools.product(*ordered_options), max(0, int(variant_cap)))
+        else:
+            combo_iter = itertools.product(*options)
         variants: dict[bytes, np.ndarray] = {}
-        for choice in itertools.product(*options):
+        for choice in combo_iter:
             rows = fixed + list(choice)
             if rows:
                 variant = _unique_binary_rows(np.asarray(rows))
@@ -289,22 +342,38 @@ def complete_proposals(
             sources.append(np.empty((0, length), np.int64))
             if fixed:
                 base_rows.append(np.asarray(fixed, dtype=np.int64))
+    for tie_size in bucket_overflowed:
+        if tie_size in class_rows:
+            class_rows[tie_size] = _trim_bucket(class_rows[tie_size])
+        panel_overflowed.update(class_panels.get(tie_size, ()))
     base_panel = _unique_binary_rows(np.vstack(base_rows)) if base_rows else np.empty((0, length), np.int64)
     base_keys = set(_row_key_list(base_panel, pack=all_binary))
     kept_alts: list[np.ndarray] = []
     kept_alt_keys: set[bytes] = set()
     for tie_size in sorted(class_rows):
-        if overflowed_size is not None and tie_size >= overflowed_size:
-            panel_overflowed.update(class_panels.get(tie_size, ()))
-            continue
         new_items = [
             (key, row) for key, row in class_rows[tie_size].items() if key not in base_keys and key not in kept_alt_keys
         ]
-        if len(kept_alt_keys) + len(new_items) <= alt_cap:
+        room_alt = alt_cap - len(kept_alt_keys)
+        if len(new_items) <= room_alt:
             for key, row in new_items:
                 kept_alt_keys.add(key)
                 kept_alts.append(row)
         else:
+            # Fill cleanly up to alt_cap by whole Klein-four (0/1-swap & mirror) orbits instead of
+            # wiping out the entire straddling tie-size tier (D04-24).
+            if room_alt > 0:
+                orbits: dict[bytes, list[tuple[bytes, np.ndarray]]] = {}
+                for key, row in new_items:
+                    orbits.setdefault(_swap_canon(row), []).append((key, row))
+                for o_key in sorted(orbits):
+                    members = orbits[o_key]
+                    if len(kept_alt_keys) + len(members) <= alt_cap:
+                        for key, row in members:
+                            kept_alt_keys.add(key)
+                            kept_alts.append(row)
+                    else:
+                        break
             for drop_size in sorted(class_rows):
                 if drop_size >= tie_size:
                     panel_overflowed.update(class_panels.get(drop_size, ()))
@@ -608,11 +677,10 @@ def nested_tie_set(
     cap: int | None = BANK_TIE_SET_CAP,
     on_cap=None,
 ):
-    """Every scored bank entry tied with the best under nested anchored tie classes (``levels`` as
-    (value, quantum, motion) triples), after the stated prior fewer founders: at each level the best class
-    goes on to the next (a class wider than the width guard keeps only the entries exactly at its
-    best value). A set: the result does not depend on the order of ``entries`` (returned in (K,
-    canonical key) order). Counts the decision in ``counter`` at every level."""
+    """Every scored bank entry tied with the best under nested leader-anchored tie classes (``levels`` as
+    (value, quantum, motion) triples), after the stated prior fewer founders (D04-23). A set: the result
+    does not depend on the order of ``entries`` (returned in (K, canonical key) order). When ``cap`` binds,
+    retains the best-scoring entries by actual level values before deterministic key tie-break."""
     candidates = sorted(entries, key=lambda entry: (entry.solution.k, entry.solution.key))
     inside = False
     wide = boundary = 0
@@ -626,9 +694,6 @@ def nested_tie_set(
         members = [int(index) for index in np.flatnonzero(classes.classes == 0)]
         if position == 0:
             inside = len(members) > 1
-        if len(members) > 1 and classes.spans[0] > WIDE_CLASS_QUANTA * quantum:
-            best = min(values[index] for index in members)
-            members = [index for index in members if values[index] == best]
         candidates = [candidates[index] for index in members]
         if len(candidates) == 1:
             break
@@ -637,7 +702,15 @@ def nested_tie_set(
         counter.note(kind, inside_tie=inside, wide=wide, boundary=boundary)
     result = [entry for entry in candidates if entry.solution.k == fewest]
     if cap is not None and cap > 0 and len(result) > cap:
-        result = result[-cap:] if reverse_conventions(reverse) else result[:cap]
+        # Score-ordered retention within the capped tie class instead of arbitrary lexicographic prefix cliff (D04-23).
+        scored_result = sorted(
+            result,
+            key=lambda entry: (
+                tuple(value(entry) for value, _q, _m in levels),
+                conv_key(entry.solution.key, reverse=reverse),
+            ),
+        )[:cap]
+        result = sorted(scored_result, key=lambda entry: (entry.solution.k, entry.solution.key))
         if counter is not None:
             counter.note(f"{kind}.overflow" if kind else "ls.bank.tie.overflow", inside_tie=True)
         if on_cap is not None:
@@ -1300,6 +1373,17 @@ def _bank_search(
         state["budget_bound"] = True
         if ties is not None:
             ties.note("ls.bank.joint_fit.overflow", inside_tie=True)
+        # Fit a deterministically capped bank_fit_cap-row joint panel rather than skipping the joint fit (D04-24).
+        if bank_fit_cap > 0:
+            joint_panel, _ = _cap_bank_rows(
+                [sources[0]] if sources else [],
+                [bank],
+                bank_fit_cap,
+                n_sites,
+                reverse=reverse,
+            )
+            if len(joint_panel):
+                fit_and_score([joint_panel])
     selected = state["selected"] = select("r0")
     if not selected:
         # A wholly omitted initial family supplies no selected panel. The public bank

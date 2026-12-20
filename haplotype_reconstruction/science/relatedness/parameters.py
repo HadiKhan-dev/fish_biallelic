@@ -50,10 +50,9 @@ class FamilyParameters:
         "one higher; a shorter remainder adds no unit and lengthens every bucket (DESIGN_417 D5, the pedigree "
         "material rule).")})
     rate_estimate: str = field(default="veto", metadata={"provenance": (
-        "[genetic_map] rate_estimate (owner, 14 Nov 2026): with adopt, the estimated genome-wide recombination rate "
-        "becomes the working fallback rate (contigs without a map file and stretches beyond a file's knots) when its "
-        "gate passes, the supplied rate lies outside its 95 % interval and at least minimum_adoption_families "
-        "informative families were used; with veto or ignore it is a diagnostic and nothing downstream reads it.")})
+        "[genetic_map] rate_estimate. With adopt, shrink the estimated fallback rate toward the supplied "
+        "rate on the log scale using interval precision, effective families, site support and grid distance. "
+        "With veto or ignore the estimate is diagnostic.")})
 
     @property
     def infers_rate(self) -> bool:
@@ -168,11 +167,11 @@ class RateParameters:
     """
 
     site_posterior: float = field(default=0.99, metadata={"provenance": (
-        "Minimum posterior of a parental genotype pair to select a site (probability), omitting the focal "
+        "Posterior for full weight on a parental genotype pair (probability), omitting the focal "
         "siblings' direct likelihoods conditional on the fitted family and population, including all-member "
         "class weights in the two-source model. Emissions average over every parental genotype pair.")})
     segregation_posterior: float = field(default=0.9, metadata={"provenance": (
-        "Minimum posterior of that unordered parental pair with both slots latent, omitting the same two direct "
+        "Posterior for full weight on that unordered parental pair with both slots latent, omitting the same two direct "
         "likelihoods (probability). This limits reliance on sequenced parents. With two sources, all-member class "
         "weights can supply support even without other siblings.")})
     minimum_information: int = field(default=2, metadata={"provenance": (
@@ -194,10 +193,8 @@ class RateParameters:
         "places on 5/5 saved runs against finer and extended 0..0.3 grids, and within -0.4% of true 5 cM/Mb up to 6% "
         "unmodelled site error.")})
     inconsistency_nats: float = field(default=RELEASE_LOG_ODDS, metadata={"provenance": (
-        "Family exclusion threshold (nats): a family whose own composite maximum exceeds its value at the "
-        "leave-one-family-out maximiser by more than this is dropped, one family at a time. The release error budget "
-        "as log odds (science/shared/parameters.py; 10 nats until 4.32): byte-identical pedigree outputs on two "
-        "designs (lab433 arm k).")})
+        "Discrepancy scale in nats for robust family weights. A family at this loss relative to its "
+        "own best rate has half weight.")})
     bootstrap_replicates: int = field(default=1000, metadata={
         "provenance": "Percentile-bootstrap replicates of the interval (count)."})
     bootstrap_seed: int = field(default=417, metadata={
@@ -210,21 +207,17 @@ class RateParameters:
         "chromosomes (owner, 13 Nov 2026: the amount of material decides, never a count of chromosomes); five units "
         "are about five Morgans of material at the estimated rate, the unit length being nominal.")})
     minimum_determined_sites: float = field(default=1000.0, metadata={"provenance": (
-        "Minimum meiosis-weighted mean of the families' median determined sites per pair (sites); the depth and design "
+        "Diagnostic floor for the information-weighted mean of the families' median determined sites per pair (sites); the depth and design "
         "guard: 1x runs score 2-200, 5x runs 3,000-20,000.")})
     maximum_half_width: float = field(default=0.25, metadata={"provenance": (
         "Maximum 95 % interval half-width relative to the estimate (fraction); about 60 expected crossovers "
         "(informative meioses x genome Morgans) reach it.")})
     minimum_adoption_families: int = field(default=5, metadata={"provenance": (
-        "Minimum informative families for rate_estimate = adopt to adopt the estimate (count); structural: with fewer, "
-        "between-family variation in the rate (sex, background) cannot be measured, whatever the interval.")})
+        "Reference number of effective families in the shrinkage penalty for the estimated log rate.")})
     edge_low: float = field(default=0.21, metadata={
-        "provenance": "An estimate at or below this lies at the low grid edge and falls back (cM/Mb)."})
+        "provenance": "An estimate at or below this triggers a low-edge diagnostic (cM/Mb)."})
     edge_high: float = field(default=49.0, metadata={
-        "provenance": "An estimate at or above this lies at the high grid edge and falls back (cM/Mb)."})
-    working_digits: int = field(default=3, metadata={"provenance": (
-        "Significant digits of an adopted working rate (digits); far below the interval's width, so the working map's "
-        "identity does not depend on last-bit arithmetic.")})
+        "provenance": "An estimate at or above this triggers a high-edge diagnostic (cM/Mb)."})
 
 
 # Fixed numerical and workspace controls; not user settings.

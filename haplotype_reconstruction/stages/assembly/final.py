@@ -167,10 +167,11 @@ def advance(session: AssemblySession, state: HierarchyState, *, cores: int = 1) 
         evidence,
         join_settings(
             session.parameters, session.inputs.genetic_map, state.level, session.ties,
-            corrected=evidence.corrected,
+            corrected=evidence.correction_weight,
         ),
         batch_size=session.parameters.batch_size,
         min_informative=session.parameters.min_boundary_informative_samples,
+        release_level=session.inputs.release_level,
         records=None if records is None else records.scoped(f"l{state.level}"),
         release_alternatives=state.alternatives,
         parent=key,
@@ -321,7 +322,7 @@ def run_exchange(
             session.ties.reverse,
             session.ties.census,
             search_alleles_reversed=session.inputs.search_alleles_reversed,
-            corrected=session.inputs.evidence.corrected,
+            corrected=session.inputs.evidence.correction_weight,
         )
         contexts = macro_contexts(components, l1_context)
         scoring = session.inputs.evidence.scoring if session.storage is None else session.storage.scoring_ref
@@ -412,7 +413,7 @@ def publish_refinement_index(session: AssemblySession, state: HierarchyState, jo
         session.inputs.genetic_map,
         session.ties.reverse,
         search_alleles_reversed=session.inputs.search_alleles_reversed,
-        corrected=session.inputs.evidence.corrected,
+        corrected=session.inputs.evidence.correction_weight,
         preserve_self_gate=bool(state.level == 1 and joined_level.record.stop_reason is None),
     )
     scope = records.scoped(refined_key(state.level))

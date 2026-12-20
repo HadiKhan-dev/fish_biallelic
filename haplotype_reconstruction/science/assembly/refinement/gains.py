@@ -23,12 +23,14 @@ from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel, ro_view
 
+from ..prepared import ASSEMBLY_CODES
 from ..pairs import founder_maxima
 from .messages import DOSAGE_BYTES, segments
 from .objective import (
     centred,
     forward_sites,
     forward_sites_lex,
+    lex_better,
     lex_founder_maxima,
     normalise,
     pair_code7,
@@ -241,13 +243,13 @@ def max_close(row, g):
 
 @kernel(overloads=overloads_for(__name__, "lex_close"), cache=True, inline="always", nogil=True)
 def lex_close(row, cnt, g, gcnt):
-    """The lexicographic maximum of (row + g, cnt + gcnt) over the states."""
+    """The lexicographic maximum of (row + g, cnt + gcnt) over the states (ULP-immune Lagrangian)."""
     best = -np.inf
     best_cnt = 0.0
     for q in range(len(row)):
         v = row[q] + g[q]
         n = cnt[q] + gcnt[q]
-        if v > best or (v == best and n < best_cnt):
+        if lex_better(v, n, best, best_cnt):
             best = v
             best_cnt = n
     return best, best_cnt
@@ -350,7 +352,7 @@ def _focal_sites_reference(base_dos, base_lo, cand_patch, patch_lo, focal, win, 
     the window does not hold, and the reference of the direct route."""
     K = len(R)
     Rn = np.empty(K)
-    ec = np.empty(7)
+    ec = np.empty(ASSEMBLY_CODES)
     scanned = False
     for j in range(j0, j1):
         f, k, r = locate(win, s, j)
@@ -374,7 +376,7 @@ def _dense_blocks_focal(base_dos, base_lo, cand_patch, patch_base, focal, win, o
     _focal_sites_reference()'s."""
     K = len(R)
     Rn = np.empty(K)
-    ec = np.empty(7)
+    ec = np.empty(ASSEMBLY_CODES)
     costs = win[7]
     patch_lo = offsets[b0] - patch_base
     for b in range(b0, b1):
@@ -405,26 +407,26 @@ def _dense_blocks_focal(base_dos, base_lo, cand_patch, patch_base, focal, win, o
 @kernel(overloads=(), cache=True, nogil=True)
 def _lex_step_cell(row, cst, pos, ra, rac, rb, rbc, c, both, both_c, emit, m, mc, Rn, Rcn, b_idx):
     """Single-state lexicographic fused transition + emission + founder-maxima update (inlined)."""
-    useb = rb > ra or (rb == ra and rbc < rac)
+    useb = lex_better(rb, rbc, ra, rac)
     w = (rb if useb else ra) - c
     wc = (rbc if useb else rac) + c
     v = row[pos]
     k = cst[pos]
-    take = w > v or (w == v and wc < k)
+    take = lex_better(w, wc, v, k)
     v = w if take else v
     k = wc if take else k
-    take = both > v or (both == v and both_c < k)
+    take = lex_better(both, both_c, v, k)
     v = both if take else v
     k = both_c if take else k
     v += emit
     row[pos] = v
     cst[pos] = k
-    take = v > m or (v == m and k < mc)
+    take = lex_better(v, k, m, mc)
     m = v if take else m
     mc = k if take else mc
     r = Rn[b_idx]
     rc = Rcn[b_idx]
-    take = v > r or (v == r and k < rc)
+    take = lex_better(v, k, r, rc)
     Rn[b_idx] = v if take else r
     Rcn[b_idx] = k if take else rc
     return m, mc
@@ -436,12 +438,12 @@ def _lex_emit_cell(row, cst, pos, emit, m, mc, Rn, Rcn, b_idx):
     v = row[pos] + emit
     k = cst[pos]
     row[pos] = v
-    take = v > m or (v == m and k < mc)
+    take = lex_better(v, k, m, mc)
     m = v if take else m
     mc = k if take else mc
     r = Rn[b_idx]
     rc = Rcn[b_idx]
-    take = v > r or (v == r and k < rc)
+    take = lex_better(v, k, r, rc)
     Rn[b_idx] = v if take else r
     Rcn[b_idx] = k if take else rc
     return m, mc
@@ -454,7 +456,7 @@ def _lex_fused_step_focal(row, cst, c, R, Rc, Rn, Rcn, ec, base_dos, base_i, can
     G = R[0]
     Gc = Rc[0]
     for x in range(1, K):
-        take = R[x] > G or (R[x] == G and Rc[x] < Gc)
+        take = lex_better(R[x], Rc[x], G, Gc)
         G = R[x] if take else G
         Gc = Rc[x] if take else Gc
     both = G - 2.0 * c
@@ -553,7 +555,7 @@ def _focal_sites_lex_reference(base_dos, base_lo, cand_patch, patch_lo, focal, w
     K = len(R)
     Rn = np.empty(K)
     Rcn = np.empty(K)
-    ec = np.empty(7)
+    ec = np.empty(ASSEMBLY_CODES)
     scanned = False
     for j in range(j0, j1):
         f, k, r = locate(win, s, j)
@@ -585,7 +587,7 @@ def _dense_blocks_lex_focal(
     K = len(R)
     Rn = np.empty(K)
     Rcn = np.empty(K)
-    ec = np.empty(7)
+    ec = np.empty(ASSEMBLY_CODES)
     costs = win[7]
     patch_lo = offsets[b0] - patch_base
     for b in range(b0, b1):
@@ -821,7 +823,7 @@ def _eval_gain_task(
     sl = cross_slot[i]
     R = np.empty(founders)
     Rc = np.empty(founders if use_lex else 0)
-    e = np.empty(7)
+    e = np.empty(ASSEMBLY_CODES)
     if sl < 0:
         row = f_pool[fi, s].copy()
         cnt = fc_pool[fi, s].copy() if use_lex else np.empty(0)

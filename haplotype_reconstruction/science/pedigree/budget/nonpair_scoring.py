@@ -99,8 +99,8 @@ assert len(PREDICTOR_NAMES) == 24 and len(set(PREDICTOR_NAMES)) == 24
 
 
 @kernel(overloads=OVERLOADS["nonpair_scoring.evidence0"], cache=True, nogil=True)
-def evidence0(x, d, b, h, e):
-    """Evaluate evidence against all visible parents, after exact pair decisions."""
+def evidence0(x, d, b, h, e, p_edge=None):
+    """Evaluate evidence against all visible parents, using soft child-exclusion weights when supplied (D09-03)."""
     n = len(x)
     v = np.zeros((n, 5))
     denom_b = max(1, b)
@@ -112,11 +112,19 @@ def evidence0(x, d, b, h, e):
         max_changes = 0
         for j in range(n):
             max_changes = max(max_changes, d[j, c, D_DONOR_CHANGES])
-            if j == c or e[j, 0] == c or e[j, 1] == c:
+            if j == c:
+                continue
+            if p_edge is not None:
+                p_jc = p_edge[j, c]
+            else:
+                p_jc = 1.0 if (e[j, 0] == c or e[j, 1] == c) else 0.0
+            if p_jc >= 1.0 - 1.0e-12:
                 continue
             coverage = d[c, j, D_KNOWN] / denom_b
             diff = (d[c, j, D_INCOMPATIBLE] - d[c, j, D_LONGEST_TRACT]) / denom_b
-            least = min(least, diff * (-math.expm1(-h * coverage / 2.0)))
+            raw_term = diff * (-math.expm1(-h * coverage / 2.0))
+            eff_term = (1.0 - p_jc) * raw_term + p_jc * 1.0
+            least = min(least, eff_term)
             order += 1
         if order == 0:
             continue
@@ -137,55 +145,67 @@ def rank0(v):
 
 
 @kernel(overloads=OVERLOADS["nonpair_scoring._nonpair_core"], cache=True, nogil=True)
-def _nonpair_core(x, p, d, h, b, flat, reuse, co, e, block, s, z):
+def _nonpair_core(x, p, d, h, b, flat, reuse, co, e, block, s, z, p_edge=None):
     n = len(p)
     v = np.zeros((n, 66))
     allowed = np.zeros((n, 2), np.bool_)
-    near = np.empty(4)
-    index = np.empty(4, np.int32)
+    near = np.empty(3)
     denom_h = max(1, h)
     denom_b = max(1, b)
     for c in range(n):
         if block[c] or e[c, 0] >= 0:
             continue
         near[:] = 2.0
-        index[:] = -1
         checked = 0
         median_noise = 0.0
         mean_error = 0.0
         overlap = 1.0
         close = 0.0
-        viable = True
+        w_sum = 0.0
         for j in range(n):
-            if j == c or c == e[j, 0] or c == e[j, 1]:
+            if j == c:
                 continue
+            if p_edge is not None:
+                p_jc = p_edge[j, c]
+            else:
+                p_jc = 1.0 if (c == e[j, 0] or c == e[j, 1]) else 0.0
+            if p_jc >= 1.0 - 1.0e-12:
+                continue
+            w_rival = 1.0 - p_jc
             use = d[c, j, D_KNOWN]
-            if use == 0:
-                viable = False
-                break
+            cov_j = use / denom_b
+            eff_cov = w_rival * cov_j + p_jc * 1.0
+            overlap = min(overlap, eff_cov)
             checked += 1
-            median_noise += d[c, j, D_DONOR_CHANGES] / denom_h
-            overlap = min(overlap, use / denom_b)
-            mean_error += d[c, j, D_INCOMPATIBLE] / use
-            rate = (d[c, j, D_INCOMPATIBLE] + 0.5) / (use + 1.0)
-            close += np.exp(-40 * rate)
-            for k in range(4):
-                # Equal smoothed rates can correspond to different raw
-                # fractions. Order such values by observed bin count. The
-                # identity-bearing fields of tied neighbors stay suppressed.
-                if rate < near[k] or (rate == near[k] and index[k] >= 0 and use > d[c, index[k], D_KNOWN]):
-                    for u in range(3, k, -1):
+            wj = w_rival * (-math.expm1(-50.0 * cov_j))
+            w_sum += wj
+            median_noise += wj * (d[c, j, D_DONOR_CHANGES] / denom_h)
+            mean_error += wj * (d[c, j, D_INCOMPATIBLE] / max(1, use))
+            raw_rate = (d[c, j, D_INCOMPATIBLE] + 0.5) / (use + 1.0)
+            rate = w_rival * raw_rate + p_jc * 2.0
+            close += wj * np.exp(-40 * raw_rate)
+            for k in range(3):
+                if rate < near[k]:
+                    for u in range(2, k, -1):
                         near[u] = near[u - 1]
-                        index[u] = index[u - 1]
                     near[k] = rate
-                    index[k] = j
                     break
-        if not viable or checked < 3:
+        if overlap <= 0.0 or checked < 1:
             continue
+        # Pad remaining comparator ranks smoothly for small cohorts (checked in {1, 2}, D09-13).
+        if checked == 1:
+            near[1] = near[0]
+            near[2] = near[0]
+        elif checked == 2:
+            near[2] = near[1]
         allowed[c, 0] = True
         a = int(x[c, X_SINGLE_DONOR])
         u = x[c]
-        allowed[c, 1] = a >= 0 and u[X_SINGLE_SCORE] > u[X_SINGLE_RUNNER] and e[a, 0] != c and e[a, 1] != c
+        if a >= 0:
+            p_ac = p_edge[a, c] if p_edge is not None else (1.0 if (e[a, 0] == c or e[a, 1] == c) else 0.0)
+        else:
+            p_ac = 1.0
+        allowed[c, 1] = a >= 0 and u[X_SINGLE_SCORE] > u[X_SINGLE_RUNNER] and p_ac < 1.0 - 1.0e-12
         y = v[c]
         y[0] = z[c, 0]
         y[1] = u[X_PANEL_MASS]
@@ -229,46 +249,111 @@ def _nonpair_core(x, p, d, h, b, flat, reuse, co, e, block, s, z):
         y[28] = fv / (fv + CORROB_SCALE)
         y[33] = flat[a] if a >= 0 else 0.0
         reuse_a = reuse[a] if a >= 0 else 0.0
-        y[34] = reuse[a] if allowed[c, 1] else reuse[c]
-        y[35] = rank(u, h, y[16], y[17], y[22], y[27]) / (
-            1.0 + (reuse_a / REUSE_SCALE) ** 4 * (1.0 + FLAT_REUSE_WEIGHT * y[33])
+        w_ac = (1.0 - p_ac) if allowed[c, 1] else 0.0
+        sm_w = w_ac * (-math.expm1(-200.0 * max(0.0, u[X_SINGLE_SCORE] - u[X_SINGLE_RUNNER]))) if allowed[c, 1] else 0.0
+        y[35] = (
+            w_ac
+            * rank(u, h, y[16], y[17], y[22], y[27])
+            / (1.0 + (reuse_a / REUSE_SCALE) ** 4 * (1.0 + FLAT_REUSE_WEIGHT * y[33]))
+            if allowed[c, 1]
+            else 0.0
         )
-        if not allowed[c, 1]:
-            y[16:34] = 0.0
-            y[35] = 0.0
+        # Smooth margin attenuation across single-donor ties (D09-10) instead of abrupt 19-feature cliff.
+        for col in range(16, 34):
+            y[col] *= sm_w
+        y[34] = sm_w * reuse_a + (1.0 - sm_w) * reuse[c]
+        # Symmetric smooth kernel-weighted neighbor quantiles around near[0..2] (D09-12 + D09-03):
+        # matches exact rank-k peer when well-separated, averages tied peers symmetrically,
+        # and blends low-mass ranks (e.g. near-confirmed children when < 3 non-child comparators
+        # exist) smoothly toward rank k - 1 so crossing p_jc = 1 - 1e-12 has zero jump.
+        prev0 = prev1 = prev2 = prev3 = prev4 = prev5 = prev6 = prev7 = prev8 = 0.0
         for k in range(3):
-            j = index[k]
-            q = d[c, j]
-            g = d[j, c]
-            tied = (k > 0 and near[k] == near[k - 1]) or (k < 3 and near[k] == near[k + 1])
+            rk = near[k]
+            wk_sum = 0.0
+            f0 = f1 = f2 = f3 = f4 = f5 = f6 = f7 = f8 = 0.0
+            for j in range(n):
+                if j == c:
+                    continue
+                if p_edge is not None:
+                    p_jc = p_edge[j, c]
+                else:
+                    p_jc = 1.0 if (c == e[j, 0] or c == e[j, 1]) else 0.0
+                if p_jc >= 1.0 - 1.0e-12:
+                    continue
+                w_rival = 1.0 - p_jc
+                q = d[c, j]
+                uj = q[D_KNOWN]
+                raw_rj = (q[D_INCOMPATIBLE] + 0.5) / (uj + 1.0)
+                rj = w_rival * raw_rj + p_jc * 2.0
+                diff_r = abs(rj - rk)
+                if diff_r > 0.1:
+                    continue
+                wk = w_rival * math.exp(-500.0 * diff_r)
+                wk_sum += wk
+                muj = max(1, uj)
+                g = d[j, c]
+                f0 += wk * (q[D_INCOMPATIBLE] / muj)
+                f1 += wk * ((q[D_INCOMPATIBLE] - q[D_LONGEST_TRACT]) / denom_b)
+                f2 += wk * (q[D_LONGEST_TRACT] / muj)
+                f3 += wk * (uj / denom_b)
+                f4 += wk * (q[D_IDENTICAL] / muj)
+                f5 += wk * (q[D_DONOR_CHANGES] / denom_h)
+                f6 += wk * ((q[D_FORCED_EXCHANGES] - g[D_FORCED_EXCHANGES]) / denom_h)
+                f7 += wk * (q[D_FORCED_EXCHANGES] / denom_h)
+                f8 += wk * (q[D_DONOR_HOMO] / muj)
+            if wk_sum > 0.0:
+                inv_wk = 1.0 / wk_sum
+                c0 = f0 * inv_wk
+                c1 = f1 * inv_wk
+                c2 = f2 * inv_wk
+                c3 = f3 * inv_wk
+                c4 = f4 * inv_wk
+                c5 = f5 * inv_wk
+                c6 = f6 * inv_wk
+                c7 = f7 * inv_wk
+                c8 = f8 * inv_wk
+                if k > 0 and wk_sum < 1.0:
+                    alpha_k = wk_sum * wk_sum * (3.0 - 2.0 * wk_sum)
+                    om_k = 1.0 - alpha_k
+                    c0 = alpha_k * c0 + om_k * prev0
+                    c1 = alpha_k * c1 + om_k * prev1
+                    c2 = alpha_k * c2 + om_k * prev2
+                    c3 = alpha_k * c3 + om_k * prev3
+                    c4 = alpha_k * c4 + om_k * prev4
+                    c5 = alpha_k * c5 + om_k * prev5
+                    c6 = alpha_k * c6 + om_k * prev6
+                    c7 = alpha_k * c7 + om_k * prev7
+                    c8 = alpha_k * c8 + om_k * prev8
+            elif k > 0:
+                c0, c1, c2, c3, c4, c5, c6, c7, c8 = prev0, prev1, prev2, prev3, prev4, prev5, prev6, prev7, prev8
+            else:
+                c0 = c1 = c2 = c3 = c4 = c5 = c6 = c7 = c8 = 0.0
+            prev0, prev1, prev2, prev3, prev4, prev5, prev6, prev7, prev8 = c0, c1, c2, c3, c4, c5, c6, c7, c8
             if k < 2:
                 r = 36 + 9 * k
-                y[r] = q[D_INCOMPATIBLE] / q[D_KNOWN]
-                y[r + 1] = (q[D_INCOMPATIBLE] - q[D_LONGEST_TRACT]) / denom_b
-                y[r + 2] = q[D_LONGEST_TRACT] / q[D_KNOWN]
-                y[r + 3] = q[D_KNOWN] / denom_b
-                y[r + 4] = q[D_IDENTICAL] / q[D_KNOWN]
-                y[r + 5] = q[D_DONOR_CHANGES] / denom_h
-                y[r + 6] = (q[D_FORCED_EXCHANGES] - g[D_FORCED_EXCHANGES]) / denom_h
-                y[r + 7] = q[D_FORCED_EXCHANGES] / denom_h
-                y[r + 8] = q[D_DONOR_HOMO] / q[D_KNOWN]
-                if tied:
-                    y[r + 1 : r + 9] = 0.0
+                y[r] = c0
+                y[r + 1] = c1
+                y[r + 2] = c2
+                y[r + 3] = c3
+                y[r + 4] = c4
+                y[r + 5] = c5
+                y[r + 6] = c6
+                y[r + 7] = c7
+                y[r + 8] = c8
             else:
                 # d3_coverage and d3_forcing are zero-split across both h_models heads (A26-13).
-                y[54] = q[D_INCOMPATIBLE] / q[D_KNOWN]
-                y[55] = (q[D_INCOMPATIBLE] - q[D_LONGEST_TRACT]) / denom_b
-                y[56] = q[D_LONGEST_TRACT] / q[D_KNOWN]
-                y[57] = q[D_IDENTICAL] / q[D_KNOWN]
-                y[58] = q[D_DONOR_CHANGES] / denom_h
-                y[59] = (q[D_FORCED_EXCHANGES] - g[D_FORCED_EXCHANGES]) / denom_h
-                y[60] = q[D_DONOR_HOMO] / q[D_KNOWN]
-                if tied:
-                    y[55:61] = 0.0
-        y[61] = median_noise / checked
+                y[54] = c0
+                y[55] = c1
+                y[56] = c2
+                y[57] = c4
+                y[58] = c5
+                y[59] = c6
+                y[60] = c8
+        w_denom = max(1.0e-12, w_sum)
+        y[61] = median_noise / w_denom
         y[62] = overlap
-        y[63] = mean_error / checked
-        y[64] = close / checked
+        y[63] = mean_error / w_denom
+        y[64] = close / w_denom
         y[65] = z[c, 3] / denom_h
     return v, allowed
 

@@ -613,7 +613,7 @@ def test_gap3_pedigree_phase_recomb_shared_dsl_tables_and_record_support_adoptio
         assert "overload_table" in src
         assert "types.Array" not in src
 
-    assert len(ped_budget.OVERLOADS) == 56
+    assert len(ped_budget.OVERLOADS) == 57
     assert len(ped_decision.OVERLOADS) == 2
     assert isinstance(obs_records._CACHE, rs.DerivationCache)
     assert isinstance(ped_records._DERIVED, rs.DerivationCache)

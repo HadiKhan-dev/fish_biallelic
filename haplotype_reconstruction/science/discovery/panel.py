@@ -711,19 +711,25 @@ def deduplicate(
     quanta: BlockQuanta | None = None,
     reverse: bool,
 ) -> tuple[FixedKSolution, ...]:
-    """Distinct complete panels (by key), each with its lowest-NLL fit (a later fit replaces an
-    earlier one only when better by more than the ``nll`` quantum), in tie-class order of NLL, then
-    smaller K, then key (sort_solutions: the (nll, K, key) order with tie classes), optionally the
-    first beam_width (the cut falls inside a class by K and key)."""
+    """Distinct complete panels (by key), each with its canonical lowest-NLL fit (order-independent
+    comparison by ``(nll, not fixed_point, iterations)``, eliminating arrival-order hysteresis, D04-60),
+    in tie-class order of NLL, then smaller K, then key (sort_solutions), optionally the first
+    beam_width (the cut falls inside a class by K and key)."""
     solutions = [solution for solution in solutions if has_distinct_rows(solution)]
-    q = _nll_quantum(solutions, quanta)
-    q = fixed_policy("discovery.panel.dedup", q, reverse=reverse).quantum()
     unique: dict[bytes, FixedKSolution] = {}
     for solution in solutions:
         previous = unique.get(solution.key)
-        if previous is None or solution.nll < previous.nll - q:
-            unique[solution.key] = solution
-        elif solution.fixed_point and not previous.fixed_point and not previous.nll < solution.nll - q:
+        if previous is None or (
+            math.isnan(solution.nll),
+            solution.nll,
+            not solution.fixed_point,
+            solution.iterations,
+        ) < (
+            math.isnan(previous.nll),
+            previous.nll,
+            not previous.fixed_point,
+            previous.iterations,
+        ):
             unique[solution.key] = solution
     ordered = sort_solutions(unique.values(), quanta, reverse=reverse)
     return tuple(ordered if beam_width is None else ordered[:beam_width])
@@ -924,6 +930,254 @@ def _unknown_alleles_binned(
                         for ai in range(n_act):
                             seen[active_f[ai], l] = True
     return ~seen
+
+
+@kernel(
+    overloads=(
+        "i64, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i64[1]:ro, i32[1]:ro, i64[1]:ro, i64[1]:ro, "
+        "b[2]:?"
+    ),
+    cache=True, nogil=True,
+)
+def _archive_unknown_alleles_binned(
+    k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, tie_offsets, tie_states, first, second, observed
+):
+    """O(N * B_hmm * K + N * L * K) permutation-, swap-, and mirror-invariant observability mask for archive dedup (D04-19).
+
+    Exact for every untied segment and every tied segment with ``<= 4 * k`` states; for heavily tied segments
+    (``t1 - t0 > 4 * k``) conservatively treats all ``k`` founders as active on that sample's observed sites
+    without scanning O(K^2) tie states or latching a permanent skip flag.
+    """
+    n, length = observed.shape
+    seen = np.zeros((k, length), dtype=np.bool_)
+    if k == 0 or len(bin_starts) == 0:
+        return ~seen
+    seen_f = np.zeros(k, dtype=np.int64)
+    active_f = np.empty(k, dtype=np.int32)
+    stamp = np.int64(0)
+    max_scan = 4 * k
+    for s in range(n):
+        for seg in range(seg_offsets[s], seg_offsets[s + 1]):
+            lo = bin_starts[seg_bstart[seg]]
+            hi = bin_stops[seg_bstop[seg] - 1]
+            t0 = tie_offsets[seg]
+            t1 = tie_offsets[seg + 1]
+            if t1 == t0:
+                a = int(seg_a[seg])
+                b = int(seg_b[seg])
+                if a < k and b < k and a != b:
+                    for l in range(lo, hi):
+                        if observed[s, l]:
+                            seen[a, l] = True
+                            seen[b, l] = True
+                elif a < k:
+                    for l in range(lo, hi):
+                        if observed[s, l]:
+                            seen[a, l] = True
+            elif (t1 - t0) > max_scan:
+                for l in range(lo, hi):
+                    if observed[s, l]:
+                        for f in range(k):
+                            seen[f, l] = True
+            else:
+                stamp += np.int64(1)
+                n_act = 0
+                for ti in range(t0, t1):
+                    st = tie_states[ti]
+                    a = int(first[st])
+                    b = int(second[st])
+                    if a < k and seen_f[a] != stamp:
+                        seen_f[a] = stamp
+                        active_f[n_act] = np.int32(a)
+                        n_act += 1
+                    if b < k and seen_f[b] != stamp:
+                        seen_f[b] = stamp
+                        active_f[n_act] = np.int32(b)
+                        n_act += 1
+                    if n_act == k:
+                        break
+                for l in range(lo, hi):
+                    if observed[s, l]:
+                        for ai in range(n_act):
+                            seen[active_f[ai], l] = True
+    return ~seen
+
+
+def archive_unknown_alleles(
+    assignments: np.ndarray,
+    observed: np.ndarray,
+    k: int,
+    tie_mask: np.ndarray | None = None,
+    *,
+    bin_assignments: BinAssignments | None = None,
+) -> np.ndarray:
+    """Bounded-cost observability mask for archive science deduplication (D04-19)."""
+    observed = np.ascontiguousarray(observed, dtype=np.bool_)
+    if bin_assignments is not None:
+        state_first, state_second = _state_pairs(int(k))
+        return _archive_unknown_alleles_binned(
+            int(k),
+            bin_assignments.bin_starts,
+            bin_assignments.bin_stops,
+            bin_assignments.seg_offsets,
+            bin_assignments.seg_bstart,
+            bin_assignments.seg_bstop,
+            bin_assignments.seg_a,
+            bin_assignments.seg_b,
+            bin_assignments.tie_offsets,
+            bin_assignments.tie_states,
+            state_first,
+            state_second,
+            observed,
+        )
+    return unknown_alleles(assignments, observed, k, tie_mask=tie_mask, bin_assignments=None)
+
+
+@kernel(overloads="b[2]:?, i64, u8[2]", cache=True, nogil=True)
+def _carrier_observation_weight_from_membership(observed, k, mask):
+    """float64[K, L]: per-(founder, site) continuous carrier observation weight from tie_mask (D04-13)."""
+    n, length = observed.shape
+    weights = np.zeros((k, length), dtype=np.float64)
+    if k == 0 or length == 0 or n == 0:
+        return weights
+    n_pairs = k * (k + 1) // 2
+    n_states = mask.shape[1]
+    founder_w = np.zeros(k, dtype=np.float64)
+    for s in range(n):
+        cnt = 0
+        for st in range(n_states):
+            if mask[s, st] != 0:
+                cnt += 1
+        if cnt == 0:
+            continue
+        share = 1.0 / float(cnt)
+        founder_w.fill(0.0)
+        st_idx = 0
+        for a in range(k):
+            for b in range(a, k):
+                if mask[s, st_idx] != 0:
+                    founder_w[a] += share
+                    founder_w[b] += share
+                st_idx += 1
+        for a in range(k):
+            if mask[s, n_pairs + a] != 0:
+                founder_w[a] += share
+        for f in range(k):
+            fw = founder_w[f]
+            if fw > 0.0:
+                for l in range(length):
+                    if observed[s, l]:
+                        weights[f, l] += fw
+    return weights
+
+
+@kernel(
+    overloads=(
+        "i64, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i64[1]:ro, i32[1]:ro, i64[1]:ro, i64[1]:ro, "
+        "b[2]:?"
+    ),
+    cache=True, nogil=True,
+)
+def _carrier_observation_weight_binned(
+    k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, tie_offsets, tie_states, first, second, observed
+):
+    """float64[K, L]: continuous per-(founder, site) carrier observation weight across RLE segments (D04-13)."""
+    n, length = observed.shape
+    weights = np.zeros((k, length), dtype=np.float64)
+    if k == 0 or len(bin_starts) == 0:
+        return weights
+    f_share = np.zeros(k, dtype=np.float64)
+    active_f = np.empty(k, dtype=np.int32)
+    for s in range(n):
+        for seg in range(seg_offsets[s], seg_offsets[s + 1]):
+            lo = bin_starts[seg_bstart[seg]]
+            hi = bin_stops[seg_bstop[seg] - 1]
+            t0 = tie_offsets[seg]
+            t1 = tie_offsets[seg + 1]
+            if t1 == t0:
+                a = int(seg_a[seg])
+                b = int(seg_b[seg])
+                if a < k and b < k and a != b:
+                    for l in range(lo, hi):
+                        if observed[s, l]:
+                            weights[a, l] += 1.0
+                            weights[b, l] += 1.0
+                elif a < k and b == a:
+                    for l in range(lo, hi):
+                        if observed[s, l]:
+                            weights[a, l] += 2.0
+                elif a < k:
+                    for l in range(lo, hi):
+                        if observed[s, l]:
+                            weights[a, l] += 1.0
+            else:
+                share = 1.0 / float(t1 - t0)
+                n_act = 0
+                for ti in range(t0, t1):
+                    st = tie_states[ti]
+                    a = int(first[st])
+                    b = int(second[st])
+                    if a < k:
+                        if f_share[a] == 0.0:
+                            active_f[n_act] = np.int32(a)
+                            n_act += 1
+                        f_share[a] += share
+                    if b < k:
+                        if f_share[b] == 0.0:
+                            active_f[n_act] = np.int32(b)
+                            n_act += 1
+                        f_share[b] += share
+                for l in range(lo, hi):
+                    if observed[s, l]:
+                        for ai in range(n_act):
+                            f_idx = int(active_f[ai])
+                            weights[f_idx, l] += f_share[f_idx]
+                for ai in range(n_act):
+                    f_share[int(active_f[ai])] = 0.0
+    return weights
+
+
+def carrier_observation_weight(
+    assignments: np.ndarray,
+    observed: np.ndarray,
+    k: int,
+    tie_mask: np.ndarray | None = None,
+    *,
+    bin_assignments: BinAssignments | None = None,
+) -> np.ndarray:
+    """float64[K, L]: continuous per-(founder, site) carrier observation support weight (D04-13).
+
+    Equals 0.0 wherever ``unknown_alleles`` is True, >= 1.0 whenever at least one full carrier
+    observes the site, and fractional in (0, 1) for tied/uncertain carriers so ``smooth_set_code``
+    interpolates smoothly from cohort major-allele price to fitted-allele price without a jump.
+    """
+    observed = np.ascontiguousarray(observed, dtype=np.bool_)
+    if bin_assignments is not None:
+        state_first, state_second = _state_pairs(int(k))
+        return _carrier_observation_weight_binned(
+            int(k),
+            bin_assignments.bin_starts,
+            bin_assignments.bin_stops,
+            bin_assignments.seg_offsets,
+            bin_assignments.seg_bstart,
+            bin_assignments.seg_bstop,
+            bin_assignments.seg_a,
+            bin_assignments.seg_b,
+            bin_assignments.tie_offsets,
+            bin_assignments.tie_states,
+            state_first,
+            state_second,
+            observed,
+        )
+    if tie_mask is not None:
+        return _carrier_observation_weight_from_membership(observed, int(k), np.ascontiguousarray(tie_mask, dtype=np.uint8))
+    assignments = np.asarray(assignments, dtype=np.int64)
+    out = np.zeros((int(k), observed.shape[1]), dtype=np.float64)
+    for copy in (0, 1):
+        rows = assignments[:, copy]
+        for founder in np.unique(rows[(rows >= 0) & (rows < k)]):
+            out[int(founder)] += observed[rows == founder].sum(axis=0, dtype=np.float64)
+    return out
 
 
 def unknown_alleles(
@@ -1261,6 +1515,8 @@ __all__ = [
     "has_distinct_rows",
     "sort_solutions",
     "deduplicate",
+    "archive_unknown_alleles",
+    "carrier_observation_weight",
     "unknown_alleles",
     "known_content_key",
     "whole_class_cut",

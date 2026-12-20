@@ -209,6 +209,7 @@ def contig_depth_profile(
     *,
     depth_floor: float = YIELD_DEPTH_FLOOR,
     return_depth: bool = False,
+    sample_weights: np.ndarray | None = None,
 ):
     """Compute contig-wide per-sample mean depths ``mu[N]``, non-excluded site depth sums ``site_dp[L_ev]``,
     and the normalization denominator ``denom = sum_{n not excluded} mu[n]`` directly from int32 counts
@@ -266,117 +267,282 @@ def contig_depth_profile(
         inv_sites = 1.0 / float(n_sites)
         mu = np.maximum(sample_totals.astype(np.float64) * inv_sites, float(depth_floor))
     denom = float(mu[~excl_a].sum()) if np.any(~excl_a) else 0.0
+    if sample_weights is not None:
+        # Keep the site's exposure and its denominator on the same population
+        # as the carrier fit. Revisit only fractional rows, using the cache if present.
+        site_dp = site_dp.astype(np.float64)
+        for row in np.flatnonzero((~excl_a) & (sample_weights < 1.0)):
+            missing = 1.0 - float(sample_weights[row])
+            denom -= missing * mu[row]
+            for left in range(0, n_sites, 65536):
+                right = min(n_sites, left + 65536)
+                if depth_arr is not None:
+                    depth = depth_arr[row, left:right]
+                elif isinstance(counts, np.ndarray):
+                    depth = counts[row, left:right].sum(axis=1, dtype=np.int64)
+                else:
+                    block = counts.gather(slice(row, row + 1), np.arange(left, right))
+                    depth = block[0].sum(axis=1, dtype=np.int64)
+                site_dp[left:right] -= missing * depth
     if return_depth:
         return mu, site_dp, denom, depth_arr
     return mu, site_dp, denom
 
 
-@kernel(overloads="i32[2]:ro, i64[1]:ro, i64[1]:ro, f64, i64[1]:ro, i64", cache=True, parallel=True, nogil=True)
-def _windowed_dp_from_depth(depth, site_indices, site_dp, denom, positions, half_bp):
-    """Exact O(N * m) physical-window depth sums W_O[N, m] and W_C[m] from pre-summed int32 depth[N, L_ev]."""
-    n_samples = depth.shape[0]
+@kernel(overloads="f64", cache=True, inline="always", nogil=True)
+def _smoothstep_scalar(u):
+    """C^1 cubic Hermite step: 0 for u <= 0, 3u^2 - 2u^3 on (0, 1), 1 for u >= 1."""
+    if u <= 0.0:
+        return 0.0
+    if u >= 1.0:
+        return 1.0
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _smoothstep_arr(u: np.ndarray) -> np.ndarray:
+    """Vectorized C^1 cubic Hermite step on [0, 1]."""
+    t = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _weighted_quantile(values: np.ndarray, weights: np.ndarray, q: float) -> float:
+    """Continuous weighted quantile in ``weights`` (D08-22): smoothly drops zero-weight founders as w -> 0+."""
+    w = np.asarray(weights, dtype=np.float64)
+    v = np.asarray(values, dtype=np.float64)
+    pos = w > 0.0
+    if not np.any(pos):
+        return float(np.quantile(v, q)) if len(v) else 1.0
+    vp = v[pos]
+    wp = w[pos]
+    if len(vp) == 1:
+        return float(vp[0])
+    order = np.argsort(vp, kind="mergesort")
+    vs = vp[order]
+    ws = wp[order]
+    total = float(ws.sum())
+    if total <= 0.0:
+        return float(np.quantile(vs, q))
+    cdf = (np.cumsum(ws) - 0.5 * ws) / total
+    return float(np.interp(float(q), cdf, vs))
+
+
+_LAPLACE_SCALE_RATIO = 0.4
+
+
+@kernel(overloads="i64[1]:ro, i64[1]:ro|f64[1]:ro, f64, i64[1]:ro, i64", cache=True, nogil=True)
+def _laplace_site_stats(site_indices, site_dp, denom, positions, half_bp):
+    """O(m) exact two-pass variance-matched Laplace kernel exp(-|dx|/(0.4 * half_bp)) site depth stats (D08-22).
+
+    Variance matching: boxcar ``[-half_bp, +half_bp]`` has std ``half_bp / sqrt(3) ≈ 0.577 * half_bp``; Laplace with
+    scale ``0.4 * half_bp`` has std ``0.4 * sqrt(2) * half_bp ≈ 0.566 * half_bp`` and places 91.8% of kernel mass
+    inside ``±half_bp``, preserving sharp localization on 1-3 kb CNVs while removing all bp-edge cliffs.
+    Returns ``(W_C_eff, kish_scale, mean_dp)``, each float64[m]:
+    - ``W_C_eff[s] = (S1[s] * kish[s]) / denom`` matches Kish effective Poisson count ``E[W_O_eff] = Var[W_O_eff]``;
+    - ``kish_scale[s] = S1[s] / S2[s]`` (1.0 when half_bp <= 0 or S2 <= 0);
+    - ``mean_dp[s] = S1[s] / max(N1[s], 1.0)`` is the smooth kernel-weighted mean site depth.
+    Exact under 0/1 swap and contig reversal; strictly C^0 continuous in bp ``positions``.
+    """
     m = site_indices.shape[0]
     inv_denom = 1.0 / denom
-    W_O = np.empty((n_samples, m), dtype=np.float64)
     W_C = np.empty(m, dtype=np.float64)
-
+    kish = np.ones(m, dtype=np.float64)
+    mean_dp = np.empty(m, dtype=np.float64)
+    if m == 0:
+        return W_C, kish, mean_dp
     if half_bp <= 0:
         for s in range(m):
-            W_C[s] = float(site_dp[site_indices[s]]) * inv_denom
+            dp_s = float(site_dp[site_indices[s]])
+            W_C[s] = dp_s * inv_denom
+            kish[s] = 1.0
+            mean_dp[s] = dp_s
+        return W_C, kish, mean_dp
+    inv_scale = 1.0 / (_LAPLACE_SCALE_RATIO * float(half_bp))
+    d1 = np.empty(m, dtype=np.float64)
+    d1[0] = 0.0
+    for s in range(1, m):
+        dx = float(positions[s] - positions[s - 1])
+        d1[s] = math.exp(-dx * inv_scale) if dx > 0.0 else 1.0
+    f1 = np.empty(m, dtype=np.float64)
+    f2 = np.empty(m, dtype=np.float64)
+    fn = np.empty(m, dtype=np.float64)
+    acc1 = 0.0
+    acc2 = 0.0
+    accn = 0.0
+    for s in range(m):
+        dp_s = float(site_dp[site_indices[s]])
+        dec = d1[s]
+        acc1 = acc1 * dec + dp_s
+        acc2 = acc2 * (dec * dec) + dp_s
+        accn = accn * dec + 1.0
+        f1[s] = acc1
+        f2[s] = acc2
+        fn[s] = accn
+    b1 = 0.0
+    b2 = 0.0
+    bn = 0.0
+    for idx in range(m):
+        s = m - 1 - idx
+        dp_s = float(site_dp[site_indices[s]])
+        if s < m - 1:
+            dec = d1[s + 1]
+            b1 = b1 * dec + dp_s
+            b2 = b2 * (dec * dec) + dp_s
+            bn = bn * dec + 1.0
+        else:
+            b1 = dp_s
+            b2 = dp_s
+            bn = 1.0
+        s1_val = (f1[s] + b1) - dp_s
+        s2_val = (f2[s] + b2) - dp_s
+        n1_val = (fn[s] + bn) - 1.0
+        k_val = (s1_val / s2_val) if s2_val > 0.0 else 1.0
+        kish[s] = k_val
+        W_C[s] = (s1_val * k_val) * inv_denom
+        mean_dp[s] = s1_val / (n1_val if n1_val > 1.0 else 1.0)
+    return W_C, kish, mean_dp
+
+
+@kernel(
+    overloads="i32[2]:ro, i64[1]:ro, f64[1]:ro, i64[1]:ro, i64",
+    cache=True, parallel=True, nogil=True,
+)
+def _laplace_dp_from_depth(depth, site_indices, kish, positions, half_bp):
+    """Exact O(N * m) Kish-scaled Laplace kernel depth sums W_O[N, m] from int32 depth[N, L_ev] (D08-22)."""
+    n_samples = depth.shape[0]
+    m = site_indices.shape[0]
+    W_O = np.empty((n_samples, m), dtype=np.float64)
+    if m == 0 or n_samples == 0:
+        return W_O
+    if half_bp <= 0:
         for n in prange(n_samples):
             for s in range(m):
                 W_O[n, s] = float(depth[n, site_indices[s]])
-        return W_O, W_C
-
-    lo = np.empty(m, dtype=np.int64)
-    hi = np.empty(m, dtype=np.int64)
-    left = 0
-    right = 0
-    for s in range(m):
-        ps = positions[s]
-        while left < m and positions[left] < ps - half_bp:
-            left += 1
-        while right < m and positions[right] <= ps + half_bp:
-            right += 1
-        lo[s] = left
-        hi[s] = right
-
-    pref_c = np.empty(m + 1, dtype=np.int64)
-    pref_c[0] = 0
-    acc_c = np.int64(0)
-    for s in range(m):
-        acc_c += site_dp[site_indices[s]]
-        pref_c[s + 1] = acc_c
-    for s in range(m):
-        W_C[s] = float(pref_c[hi[s]] - pref_c[lo[s]]) * inv_denom
-
+        return W_O
+    inv_scale = 1.0 / (_LAPLACE_SCALE_RATIO * float(half_bp))
+    d1 = np.empty(m, dtype=np.float64)
+    d1[0] = 0.0
+    for s in range(1, m):
+        dx = float(positions[s] - positions[s - 1])
+        d1[s] = math.exp(-dx * inv_scale) if dx > 0.0 else 1.0
     for n in prange(n_samples):
-        pref = np.empty(m + 1, dtype=np.int64)
-        pref[0] = 0
-        acc = np.int64(0)
+        fwd = np.empty(m, dtype=np.float64)
+        acc = 0.0
         for s in range(m):
-            acc += np.int64(depth[n, site_indices[s]])
-            pref[s + 1] = acc
-        for s in range(m):
-            W_O[n, s] = float(pref[hi[s]] - pref[lo[s]])
-    return W_O, W_C
+            v = float(depth[n, site_indices[s]])
+            acc = acc * d1[s] + v
+            fwd[s] = acc
+        bwd = 0.0
+        for idx in range(m):
+            s = m - 1 - idx
+            v = float(depth[n, site_indices[s]])
+            if s < m - 1:
+                bwd = bwd * d1[s + 1] + v
+            else:
+                bwd = v
+            W_O[n, s] = ((fwd[s] + bwd) - v) * kish[s]
+    return W_O
 
 
-@kernel(overloads="i32[3]:ro, i64[1]:ro, i64[1]:ro, f64, i64[1]:ro, i64", cache=True, parallel=True, nogil=True)
-def _windowed_dp_from_counts(counts, site_indices, site_dp, denom, positions, half_bp):
-    """Exact O(N * m) physical-window depth sums W_O[N, m] and expected-scale sums W_C[m] via int64 prefix sums.
-
-    Parallel over samples n; exact integer prefix sums eliminate floating-point cancellation across long contigs
-    and guarantee bit-identical output under 0/1 REF/ALT swap.
-    """
+@kernel(
+    overloads="i32[3]:ro, i64[1]:ro, f64[1]:ro, i64[1]:ro, i64",
+    cache=True, parallel=True, nogil=True,
+)
+def _laplace_dp_from_counts(counts, site_indices, kish, positions, half_bp):
+    """Exact O(N * m) Kish-scaled Laplace kernel depth sums W_O[N, m] from int32 counts[N, L_ev, 2] (D08-22)."""
     n_samples = counts.shape[0]
     m = site_indices.shape[0]
-    inv_denom = 1.0 / denom
     W_O = np.empty((n_samples, m), dtype=np.float64)
-    W_C = np.empty(m, dtype=np.float64)
-
+    if m == 0 or n_samples == 0:
+        return W_O
     if half_bp <= 0:
-        for s in range(m):
-            W_C[s] = float(site_dp[site_indices[s]]) * inv_denom
         for n in prange(n_samples):
             for s in range(m):
                 c = site_indices[s]
                 W_O[n, s] = float(np.int64(counts[n, c, 0]) + np.int64(counts[n, c, 1]))
-        return W_O, W_C
-
-    lo = np.empty(m, dtype=np.int64)
-    hi = np.empty(m, dtype=np.int64)
-    left = 0
-    right = 0
-    for s in range(m):
-        ps = positions[s]
-        while left < m and positions[left] < ps - half_bp:
-            left += 1
-        while right < m and positions[right] <= ps + half_bp:
-            right += 1
-        lo[s] = left
-        hi[s] = right
-
-    pref_c = np.empty(m + 1, dtype=np.int64)
-    pref_c[0] = 0
-    acc_c = np.int64(0)
-    for s in range(m):
-        acc_c += site_dp[site_indices[s]]
-        pref_c[s + 1] = acc_c
-    for s in range(m):
-        W_C[s] = float(pref_c[hi[s]] - pref_c[lo[s]]) * inv_denom
-
+        return W_O
+    inv_scale = 1.0 / (_LAPLACE_SCALE_RATIO * float(half_bp))
+    d1 = np.empty(m, dtype=np.float64)
+    d1[0] = 0.0
+    for s in range(1, m):
+        dx = float(positions[s] - positions[s - 1])
+        d1[s] = math.exp(-dx * inv_scale) if dx > 0.0 else 1.0
     for n in prange(n_samples):
-        pref = np.empty(m + 1, dtype=np.int64)
-        pref[0] = 0
-        acc = np.int64(0)
+        fwd = np.empty(m, dtype=np.float64)
+        acc = 0.0
         for s in range(m):
             c = site_indices[s]
-            acc += np.int64(counts[n, c, 0]) + np.int64(counts[n, c, 1])
-            pref[s + 1] = acc
-        for s in range(m):
-            W_O[n, s] = float(pref[hi[s]] - pref[lo[s]])
-    return W_O, W_C
+            v = float(np.int64(counts[n, c, 0]) + np.int64(counts[n, c, 1]))
+            acc = acc * d1[s] + v
+            fwd[s] = acc
+        bwd = 0.0
+        for idx in range(m):
+            s = m - 1 - idx
+            c = site_indices[s]
+            v = float(np.int64(counts[n, c, 0]) + np.int64(counts[n, c, 1]))
+            if s < m - 1:
+                bwd = bwd * d1[s + 1] + v
+            else:
+                bwd = v
+            W_O[n, s] = ((fwd[s] + bwd) - v) * kish[s]
+    return W_O
+
+
+@kernel(
+    overloads="i64[2]:ro, i64[1]:ro, i64, f64, f64[1]",
+    cache=True, parallel=True, nogil=True,
+)
+def _laplace_chunk_bwd_exit(dp_chunk, pos_chunk, half_bp, gap_decay, bwd_state):
+    """Advance incoming right-boundary Laplace state backwards across ``dp_chunk[N, cm]`` and ``gap_decay``."""
+    n_samples, cm = dp_chunk.shape
+    if cm == 0 or n_samples == 0:
+        return
+    inv_scale = 1.0 / (_LAPLACE_SCALE_RATIO * float(half_bp))
+    d1 = np.empty(cm, dtype=np.float64)
+    d1[0] = 0.0
+    for s in range(1, cm):
+        dx = float(pos_chunk[s] - pos_chunk[s - 1])
+        d1[s] = math.exp(-dx * inv_scale) if dx > 0.0 else 1.0
+    for n in prange(n_samples):
+        acc = bwd_state[n] + float(dp_chunk[n, cm - 1])
+        for idx in range(1, cm):
+            s = cm - 1 - idx
+            acc = acc * d1[s + 1] + float(dp_chunk[n, s])
+        bwd_state[n] = acc * gap_decay
+
+
+@kernel(
+    overloads="i64[2]:ro, f64[1]:ro, i64[1]:ro, i64, f64[1], f64[1]",
+    cache=True, parallel=True, nogil=True,
+)
+def _laplace_chunk_with_boundaries(dp_chunk, kish_chunk, pos_chunk, half_bp, fwd_in, bwd_in):
+    """Exact chunked Laplace pass over int64 dp_chunk[N, cm] with incoming boundary states fwd_in[N] (at pos_chunk[0])
+    and bwd_in[N] (at pos_chunk[-1]), writing W_O[N, cm] and updating fwd_in in place to the chunk's exit state."""
+    n_samples, cm = dp_chunk.shape
+    W_O = np.empty((n_samples, cm), dtype=np.float64)
+    if cm == 0 or n_samples == 0:
+        return W_O
+    inv_scale = 1.0 / (_LAPLACE_SCALE_RATIO * float(half_bp))
+    d1 = np.empty(cm, dtype=np.float64)
+    d1[0] = 0.0
+    for s in range(1, cm):
+        dx = float(pos_chunk[s] - pos_chunk[s - 1])
+        d1[s] = math.exp(-dx * inv_scale) if dx > 0.0 else 1.0
+    for n in prange(n_samples):
+        fwd = np.empty(cm, dtype=np.float64)
+        acc = fwd_in[n] + float(dp_chunk[n, 0])
+        fwd[0] = acc
+        for s in range(1, cm):
+            acc = acc * d1[s] + float(dp_chunk[n, s])
+            fwd[s] = acc
+        fwd_in[n] = acc
+        bwd = bwd_in[n] + float(dp_chunk[n, cm - 1])
+        W_O[n, cm - 1] = ((fwd[cm - 1] + bwd) - float(dp_chunk[n, cm - 1])) * kish_chunk[cm - 1]
+        for idx in range(1, cm):
+            s = cm - 1 - idx
+            v = float(dp_chunk[n, s])
+            bwd = bwd * d1[s + 1] + v
+            W_O[n, s] = ((fwd[s] + bwd) - v) * kish_chunk[s]
+    return W_O
 
 
 @kernel(overloads="i64, i64, i64[1], i64[1], b[1], b[1]", cache=True, inline="always", nogil=True)
@@ -580,7 +746,7 @@ def _run_poisson_em_pairs(K, n_het, em_iters, r_null, prior_alpha, H, diag_O, he
     cache=True, inline="always", nogil=True,
 )
 def _yield_deviance_fstat(s, wc, W_O, mu, n_valid, valid_n, valid_a, valid_c, r, r_null, rank):
-    """Compute Quasi-Poisson deviance, residual Pearson dispersion phi, df1, df2, and F-statistic (A24-18)."""
+    """Compute Quasi-Poisson deviance, residual Pearson dispersion phi, df1, df2, and F-statistic (A24-18, D08-21)."""
     dev = 0.0
     chi2 = 0.0
     for i in range(n_valid):
@@ -589,13 +755,13 @@ def _yield_deviance_fstat(s, wc, W_O, mu, n_valid, valid_n, valid_a, valid_c, r,
         o = W_O[n, s]
         lam0 = e * r_null
         lam1 = 0.5 * e * (r[valid_a[i]] + r[valid_c[i]])
-        if o > 0.0 and lam1 > 1e-30 and lam0 > 1e-30:
-            dev += 2.0 * (o * math.log(lam1 / lam0) - (lam1 - lam0))
+        if o > 0.0:
+            dev += 2.0 * (o * math.log((lam1 + 1e-30) / (lam0 + 1e-30)) - (lam1 - lam0))
         else:
             dev += 2.0 * (lam0 - lam1)
-        if lam1 > 1e-6:
-            diff = o - lam1
-            chi2 += (diff * diff) / lam1
+        lam_eff = lam1 if lam1 > 1e-6 else 1e-6
+        diff = o - lam1
+        chi2 += (diff * diff) / lam_eff
     if dev < 0.0:
         dev = 0.0
     df1 = np.int32(rank - 1)
@@ -1156,6 +1322,264 @@ def _founder_yield_reg_at_sites(W_O, mu, W_C, x0, x1, site_bin, excluded, cols, 
     return rho_reg, exp_hap, iso_bip
 
 
+@kernel(
+    overloads=(
+        "i64, f64[2]:ro, f64[1]:ro*2, i64[2]:ro*2, f64[2]:ro, i64[1]:ro, b[1]:ro, i64*2, i64,"
+        " f64[1], i32[1], f64[1]*2"
+    ),
+    cache=True, nogil=True,
+)
+def _founder_yield_weighted_site(
+    s, W_O, mu, W_C, x0, x1, W_bin, site_bin, excluded, K, em_iters, max_het,
+    f_stat, df1_out, df2_out, phi_out,
+):
+    """Per-site weighted Quasi-Poisson EM F-test using continuous carrier weights W_bin[N, B] (D08-17, D08-02)."""
+    n_samples = W_O.shape[0]
+    n_bins = x0.shape[1]
+    b = site_bin[s]
+    wc = W_C[s]
+    if b < 0 or b >= n_bins or wc <= 0.0:
+        return
+    H = np.zeros(K, dtype=np.float64)
+    tot_O = 0.0
+    tot_E = 0.0
+    n_eff = 0.0
+    valid_n = np.empty(n_samples, dtype=np.int64)
+    valid_a = np.empty(n_samples, dtype=np.int64)
+    valid_c = np.empty(n_samples, dtype=np.int64)
+    valid_w = np.empty(n_samples, dtype=np.float64)
+    diag_O = np.zeros(K, dtype=np.float64)
+    het_map = np.full(K * K, -1, dtype=np.int64)
+    het_a = np.empty(max_het, dtype=np.int64)
+    het_c = np.empty(max_het, dtype=np.int64)
+    het_O = np.zeros(max_het, dtype=np.float64)
+    n_valid = np.int64(0)
+    n_het = np.int64(0)
+    for n in range(n_samples):
+        if excluded[n]:
+            continue
+        w = W_bin[n, b]
+        if w <= 0.0:
+            continue
+        a = x0[n, b]
+        c = x1[n, b]
+        if a < 0 or a >= K or c < 0 or c >= K:
+            continue
+        e_raw = mu[n] * wc
+        if e_raw <= 1e-12:
+            continue
+        e_w = w * e_raw
+        o_w = w * W_O[n, s]
+        tot_O += o_w
+        tot_E += e_w
+        n_eff += w
+        H[a] += 0.5 * e_w
+        H[c] += 0.5 * e_w
+        valid_n[n_valid] = n
+        valid_a[n_valid] = a
+        valid_c[n_valid] = c
+        valid_w[n_valid] = w
+        if o_w > 0.0:
+            if a == c:
+                diag_O[a] += o_w
+            else:
+                lo_r = a if a < c else c
+                hi_r = c if a < c else a
+                key = lo_r * K + hi_r
+                pid = het_map[key]
+                if pid < 0:
+                    pid = n_het
+                    het_map[key] = pid
+                    het_a[pid] = lo_r
+                    het_c[pid] = hi_r
+                    n_het += 1
+                het_O[pid] += o_w
+        n_valid += 1
+    active_flag = np.zeros(K, dtype=np.bool_)
+    k_act = np.int64(0)
+    for f in range(K):
+        if H[f] > 1e-9:
+            active_flag[f] = True
+            k_act += 1
+    if k_act < 2:
+        return
+    iso_loc = np.empty(K, dtype=np.bool_)
+    rank = _bin_dsu_rank(K, n_valid, valid_a, valid_c, active_flag, iso_loc)
+    df2 = n_eff - float(rank)
+    if rank < 2 or df2 <= 1e-9 or tot_O <= 0.0 or tot_E <= 0.0:
+        return
+    r_null = tot_O / tot_E
+    r = np.empty(K, dtype=np.float64)
+    M = np.empty(K, dtype=np.float64)
+    _run_poisson_em_pairs(K, n_het, em_iters, r_null, 0.0, H, diag_O, het_a, het_c, het_O, r, M)
+    dev = 0.0
+    chi2 = 0.0
+    for i in range(n_valid):
+        n = valid_n[i]
+        w = valid_w[i]
+        e_raw = mu[n] * wc
+        o_raw = W_O[n, s]
+        lam0 = e_raw * r_null
+        lam1 = 0.5 * e_raw * (r[valid_a[i]] + r[valid_c[i]])
+        if o_raw > 0.0:
+            dev += w * 2.0 * (o_raw * math.log((lam1 + 1e-30) / (lam0 + 1e-30)) - (lam1 - lam0))
+        else:
+            dev += w * 2.0 * (lam0 - lam1)
+        lam_eff = lam1 if lam1 > 1e-6 else 1e-6
+        diff = o_raw - lam1
+        chi2 += w * (diff * diff) / lam_eff
+    if dev < 0.0:
+        dev = 0.0
+    phi = chi2 / df2
+    if phi < 1.0:
+        phi = 1.0
+    df1 = np.int32(rank - 1)
+    phi_out[s] = phi
+    df1_out[s] = df1
+    df2_out[s] = df2
+    f_stat[s] = (dev / float(df1)) / phi
+
+
+@kernel(
+    overloads="f64[2]:ro, f64[1]:ro*2, i64[2]:ro*2, f64[2]:ro, i64[1]:ro, b[1]:ro, i64*2",
+    cache=True, parallel=True, nogil=True,
+)
+def _founder_yield_weighted_core(W_O, mu, W_C, x0, x1, W_bin, site_bin, excluded, K, em_iters):
+    """Weighted full-K Quasi-Poisson F-test kernel over continuous carrier weights W_bin[N, B] (D08-17, D08-02)."""
+    n_samples, m = W_O.shape
+    f_stat = np.zeros(m, dtype=np.float64)
+    df1_out = np.zeros(m, dtype=np.int32)
+    df2_out = np.zeros(m, dtype=np.float64)
+    phi_out = np.ones(m, dtype=np.float64)
+    if m == 0 or K < 2 or n_samples == 0 or x0.shape[1] == 0:
+        return f_stat, df1_out, df2_out, phi_out
+    max_het = max(np.int64(1), min(np.int64(n_samples), K * (K - 1) // 2))
+    for s in prange(m):
+        _founder_yield_weighted_site(
+            np.int64(s), W_O, mu, W_C, x0, x1, W_bin, site_bin, excluded, K, em_iters, max_het,
+            f_stat, df1_out, df2_out, phi_out,
+        )
+    return f_stat, df1_out, df2_out, phi_out
+
+
+@kernel(
+    overloads=(
+        "i64, f64[2]:ro, f64[1]:ro*2, i64[2]:ro*2, f64[2]:ro, i64[1]:ro, b[1]:ro, i64[1]:ro, i64*2, f64, i64,"
+        " f64[2]*2, b[2]"
+    ),
+    cache=True, nogil=True,
+)
+def _founder_yield_reg_weighted_site(
+    j, W_O, mu, W_C, x0, x1, W_bin, site_bin, excluded, cols, K, em_iters, prior_alpha, max_het,
+    rho_reg, exp_hap, iso_bip,
+):
+    n_samples = W_O.shape[0]
+    n_bins = x0.shape[1]
+    s = cols[j]
+    b = site_bin[s]
+    wc = W_C[s]
+    if b < 0 or b >= n_bins or wc <= 0.0:
+        return
+    H = np.zeros(K, dtype=np.float64)
+    tot_O = 0.0
+    tot_E = 0.0
+    n_eff = 0.0
+    valid_a = np.empty(n_samples, dtype=np.int64)
+    valid_c = np.empty(n_samples, dtype=np.int64)
+    diag_O = np.zeros(K, dtype=np.float64)
+    het_map = np.full(K * K, -1, dtype=np.int64)
+    het_a = np.empty(max_het, dtype=np.int64)
+    het_c = np.empty(max_het, dtype=np.int64)
+    het_O = np.zeros(max_het, dtype=np.float64)
+    n_valid = np.int64(0)
+    n_het = np.int64(0)
+    for n in range(n_samples):
+        if excluded[n]:
+            continue
+        w = W_bin[n, b]
+        if w <= 0.0:
+            continue
+        a = x0[n, b]
+        c = x1[n, b]
+        if a < 0 or a >= K or c < 0 or c >= K:
+            continue
+        e_raw = mu[n] * wc
+        if e_raw <= 1e-12:
+            continue
+        e_w = w * e_raw
+        o_w = w * W_O[n, s]
+        tot_O += o_w
+        tot_E += e_w
+        n_eff += w
+        H[a] += 0.5 * e_w
+        H[c] += 0.5 * e_w
+        valid_a[n_valid] = a
+        valid_c[n_valid] = c
+        if o_w > 0.0:
+            if a == c:
+                diag_O[a] += o_w
+            else:
+                lo_r = a if a < c else c
+                hi_r = c if a < c else a
+                key = lo_r * K + hi_r
+                pid = het_map[key]
+                if pid < 0:
+                    pid = n_het
+                    het_map[key] = pid
+                    het_a[pid] = lo_r
+                    het_c[pid] = hi_r
+                    n_het += 1
+                het_O[pid] += o_w
+        n_valid += 1
+    active_flag = np.zeros(K, dtype=np.bool_)
+    k_act = np.int64(0)
+    for f in range(K):
+        exp_hap[f, j] = H[f]
+        if H[f] > 1e-9:
+            active_flag[f] = True
+            k_act += 1
+    if k_act < 2:
+        return
+    iso_loc = np.empty(K, dtype=np.bool_)
+    rank = _bin_dsu_rank(K, n_valid, valid_a, valid_c, active_flag, iso_loc)
+    for f in range(K):
+        iso_bip[f, j] = iso_loc[f]
+    if rank < 2 or n_eff <= float(rank) + 1e-9 or tot_O <= 0.0 or tot_E <= 0.0:
+        return
+    r_null = tot_O / tot_E
+    rr = np.empty(K, dtype=np.float64)
+    M = np.empty(K, dtype=np.float64)
+    _run_poisson_em_pairs(K, n_het, em_iters, r_null, prior_alpha, H, diag_O, het_a, het_c, het_O, rr, M)
+    inv_rn = 1.0 / (r_null if r_null > 1e-12 else 1e-12)
+    for f in range(K):
+        rho_reg[f, j] = rr[f] * inv_rn
+
+
+@kernel(
+    overloads="f64[2]:ro, f64[1]:ro*2, i64[2]:ro*2, f64[2]:ro, i64[1]:ro, b[1]:ro, i64[1]:ro, i64*2, f64",
+    cache=True, parallel=True, nogil=True,
+)
+def _founder_yield_reg_weighted_at_sites(
+    W_O, mu, W_C, x0, x1, W_bin, site_bin, excluded, cols, K, em_iters, prior_alpha
+):
+    """Regularized yield EM with continuous carrier weights W_bin[N, B] on F-test-passing sites (D08-17, D08-02)."""
+    n_samples = W_O.shape[0]
+    n_bins = x0.shape[1]
+    n_sel = cols.shape[0]
+    rho_reg = np.ones((K, n_sel), dtype=np.float64)
+    exp_hap = np.zeros((K, n_sel), dtype=np.float64)
+    iso_bip = np.zeros((K, n_sel), dtype=np.bool_)
+    if n_sel == 0 or K < 2 or n_samples == 0 or n_bins == 0:
+        return rho_reg, exp_hap, iso_bip
+    max_het = max(np.int64(1), min(np.int64(n_samples), K * (K - 1) // 2))
+    for j in prange(n_sel):
+        _founder_yield_reg_weighted_site(
+            np.int64(j), W_O, mu, W_C, x0, x1, W_bin, site_bin, excluded, cols, K, em_iters, prior_alpha, max_het,
+            rho_reg, exp_hap, iso_bip,
+        )
+    return rho_reg, exp_hap, iso_bip
+
+
 def _founder_yield_em(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, prior_alpha):
     """Full [K, m] Quasi-Poisson EM wrapper (compatibility entry point for direct unit tests)."""
     return _founder_yield_core(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, prior_alpha, True)
@@ -1186,19 +1610,18 @@ def estimate_component_yields(
     gain_rho_min: float = COPY_GAIN_RHO_MIN,
     depth: np.ndarray | None = None,
     median_site_dp: float | None = None,
+    sample_bin_weights: np.ndarray | None = None,
 ) -> ComponentYieldEstimate:
-    """Estimate multi-scale per-founder loss-clamped read yields for one painted component.
+    """Estimate multi-scale per-founder loss-clamped read yields for one painted component (D08-22, D08-17, D08-02).
 
-    Each window in ``windows_bp`` is tested at the Bonferroni-adjusted threshold
-    ``f_alpha / len(windows_bp)``; when multiple windows flag a site, the window with the
-    smallest omnibus F-test p-value (earliest window on exact ties) supplies ``rho_loss``.
-
-    The reference scale at a tested site is the upper quantile ``ref_quantile`` of the well-carried non-bipartite
-    founders' yields, capped at the inverse of the window's relative cohort depth (A24-06, 4.45): when more than a
-    quarter of the founders carry a duplication or collapsed paralog the quantile alone lands on a gained founder and
-    calls intact founders deleted; the window depth relative to the contig median anchors intact copy number at 1.
-    Sites passing the relaxed copy-gain test ``gain_f_alpha / len(windows_bp)`` with some founder's unclamped
-    normalized yield >= ``gain_rho_min`` are returned as ``gain_sites`` / ``gain_rho`` (M-B16 arm B2; transient).
+    Each scale in ``windows_bp`` uses a Kish-scaled Laplace distance kernel ``exp(-|dx|/scale)`` (exact O(N * m),
+    C^0 continuous in marker bp positions, 0/1-swap and reversal invariant; single-site when scale <= 0). Exposure
+    filtering uses a C^1 smoothstep weight on ``[0.5 * min_exposure, 1.5 * min_exposure]`` inside a continuous
+    weighted quantile and smooth shrinkage ``r_norm -> 1.0``. Across scales, active windows are softly blended by
+    their excess log10 p-value above ``f_alpha / len(windows)`` (and ``gain_f_alpha / len(windows)``) with a C^1
+    activation ramp over one decade ``[0.1 * alpha, alpha]``, eliminating all boundary/scale/exposure cliffs while
+    preserving clean-null FPR. Optional ``sample_bin_weights`` float64[N, B] weights each carrier continuously by
+    posterior pair mass and ``1 - contamination_weight``.
     """
     site_idx = np.asarray(site_indices, dtype=np.int64)
     pos_a = np.asarray(positions, dtype=np.int64)
@@ -1223,12 +1646,13 @@ def estimate_component_yields(
     per_window_alpha = float(f_alpha) / float(len(windows))
     raw_gain_alpha = float(gain_f_alpha) / float(len(windows))
     per_window_test_alpha = max(per_window_alpha, raw_gain_alpha)
+    log10_loss_thr = -math.log10(max(per_window_alpha, 1e-300))
+    log10_gain_thr = -math.log10(max(raw_gain_alpha, 1e-300))
     site_bin = (np.searchsorted(np.asarray(bin_edges, dtype=np.int64), pos_a, side="right") - 1).astype(np.int64)
 
-    site_dp_arr = np.asarray(site_dp, dtype=np.int64)
+    site_dp_arr = np.asarray(site_dp, dtype=np.float64)
     if median_site_dp is None:
         positive_dp = site_dp_arr[site_dp_arr > 0]
-        # Contig median positive site depth (non-excluded samples): invariant under 0/1 swap, permutations and reversal.
         med_site_dp = float(np.median(positive_dp)) if len(positive_dp) else 1.0
     else:
         med_site_dp = float(median_site_dp)
@@ -1236,254 +1660,193 @@ def estimate_component_yields(
     x0_ro = _frozen(x0, np.int64)
     x1_ro = _frozen(x1, np.int64)
     excl_ro = _frozen(excluded, np.bool_)
+    wbin_ro = None if sample_bin_weights is None else _frozen(np.clip(sample_bin_weights, 0.0, 1.0), np.float64)
 
-    best_active = np.zeros(m, dtype=np.bool_)
-    best_gain_active = np.zeros(m, dtype=np.bool_)
     best_pval = np.ones(m, dtype=np.float64)
     best_phi = np.ones(m, dtype=np.float64)
     best_f = np.zeros(m, dtype=np.float64)
-    # A24-14: sparse active-site yield maps instead of two redundant dense [K, m] arrays.
-    loss_rho_map: dict[int, np.ndarray] = {}
-    gain_rho_map: dict[int, np.ndarray] = {}
+    # Per-site soft multi-scale accumulators: gc -> list of (score_excess, ramp_weight, rho_vec).
+    loss_terms: dict[int, list[tuple[float, float, np.ndarray]]] = {}
+    gain_terms: dict[int, list[tuple[float, float, np.ndarray]]] = {}
 
-    def _apply_window(c0: int, c1: int, half_bp: int, W_O_chunk: np.ndarray, W_C_chunk: np.ndarray) -> None:
+    def _apply_window(
+        c0: int, c1: int, W_O_chunk: np.ndarray, W_C_chunk: np.ndarray, mean_dp_chunk: np.ndarray
+    ) -> None:
         cm = c1 - c0
         wo_ro = _frozen(W_O_chunk, np.float64)
         wc_ro = _frozen(W_C_chunk, np.float64)
         sb_ro = _frozen(site_bin[c0:c1], np.int64)
-        # A24-14: screen all sites with unpenalized F-test only; run regularized rr EM lazily on passing sites.
         with bounded_team(cm):
-            _, f_stat, df1, df2, phi, _, _ = _founder_yield_core(
-                wo_ro, mu_ro, wc_ro, x0_ro, x1_ro, sb_ro, excl_ro, K, int(em_iters), float(prior_alpha), False,
-            )
-        valid = (df1 > 0) & (df2 > 0) & (f_stat > 0.0)
+            if wbin_ro is None:
+                _, f_stat, df1, df2, phi, _, _ = _founder_yield_core(
+                    wo_ro, mu_ro, wc_ro, x0_ro, x1_ro, sb_ro, excl_ro, K, int(em_iters), float(prior_alpha), False,
+                )
+            else:
+                f_stat, df1, df2, phi = _founder_yield_weighted_core(
+                    wo_ro, mu_ro, wc_ro, x0_ro, x1_ro, wbin_ro, sb_ro, excl_ro, K, int(em_iters),
+                )
+        valid = (df1 > 0) & (df2 > 0.0) & (f_stat > 0.0)
         pval = np.ones(cm, dtype=np.float64)
         if np.any(valid):
             pval[valid] = f_dist.sf(f_stat[valid], df1[valid], df2[valid])
         win_tested = pval < per_window_test_alpha
 
-        # A window supplies a site's yields when it passes either test and improves the site's best p-value.
-        take = win_tested & (pval < best_pval[c0:c1])
-        if np.any(take):
-            cols = np.flatnonzero(take).astype(np.int64)
+        if np.any(win_tested):
+            cols = np.flatnonzero(win_tested).astype(np.int64)
             with bounded_team(len(cols)):
-                r_act, h_act, bip_act = _founder_yield_reg_at_sites(
-                    wo_ro, mu_ro, wc_ro, x0_ro, x1_ro, sb_ro, excl_ro,
-                    _frozen(cols, np.int64), K, int(em_iters), float(prior_alpha),
-                )
-            # Window-level relative cohort depth: mean site depth over the closed physical window / contig median.
-            if int(half_bp) <= 0:
-                n_win = np.ones(len(cols), dtype=np.float64)
-            else:
-                lo_w = np.searchsorted(pos_a, pos_a[c0 + cols] - int(half_bp), side="left")
-                hi_w = np.searchsorted(pos_a, pos_a[c0 + cols] + int(half_bp), side="right")
-                n_win = np.maximum(1, hi_w - lo_w).astype(np.float64)
-            win_rel_dp = (W_C_chunk[cols] * float(denom)) / np.maximum(n_win * med_site_dp, 1e-9)
-            ref_scale = np.ones(len(cols), dtype=np.float64)
-            # P8-11: vectorize ref_scale quantile over columns where all K founders pass exposure/bipartite mask.
-            ok_mat = (h_act > float(min_exposure)) & (~bip_act)
-            all_ok = ok_mat.all(axis=0)
-            q_ref = float(ref_quantile)
+                if wbin_ro is None:
+                    r_act, h_act, bip_act = _founder_yield_reg_at_sites(
+                        wo_ro, mu_ro, wc_ro, x0_ro, x1_ro, sb_ro, excl_ro,
+                        _frozen(cols, np.int64), K, int(em_iters), float(prior_alpha),
+                    )
+                else:
+                    r_act, h_act, bip_act = _founder_yield_reg_weighted_at_sites(
+                        wo_ro, mu_ro, wc_ro, x0_ro, x1_ro, wbin_ro, sb_ro, excl_ro,
+                        _frozen(cols, np.int64), K, int(em_iters), float(prior_alpha),
+                    )
+            win_rel_dp = mean_dp_chunk[cols] / max(med_site_dp, 1e-9)
             inv_win_cap = 1.0 / np.maximum(win_rel_dp, 1e-6)
-            if np.any(all_ok):
-                upper_all = np.maximum(1e-6, np.quantile(r_act[:, all_ok], q_ref, axis=0))
-                ref_scale[all_ok] = np.minimum(upper_all, inv_win_cap[all_ok])
-            if not np.all(all_ok):
-                for j in np.flatnonzero(~all_ok):
-                    ok = ok_mat[:, j]
-                    vals = r_act[ok, j] if np.any(ok) else r_act[:, j]
-                    if len(vals) > 0:
-                        upper = max(1e-6, float(np.quantile(vals, q_ref)))
-                        ref_scale[j] = min(upper, float(inv_win_cap[j]))
-            r_norm = np.clip(r_act / ref_scale[None, :], float(rho_floor), float(rho_ceiling))
-            r_norm[h_act <= float(min_exposure)] = 1.0
-            r_norm[bip_act] = 1.0
+            # C^1 smooth exposure reliability weight on [0.5 * min_exposure, 1.5 * min_exposure] (D08-22).
+            exp_span = max(float(min_exposure), 1e-12)
+            w_exp = _smoothstep_arr((h_act - 0.5 * float(min_exposure)) / exp_span)
+            w_ok = np.where(bip_act, 0.0, w_exp)
+            ref_scale = np.ones(len(cols), dtype=np.float64)
+            q_ref = float(ref_quantile)
+            for j in range(len(cols)):
+                upper = max(1e-6, _weighted_quantile(r_act[:, j], w_ok[:, j], q_ref))
+                ref_scale[j] = min(upper, float(inv_win_cap[j]))
+            r_raw = np.clip(r_act / ref_scale[None, :], float(rho_floor), float(rho_ceiling))
+            r_norm = 1.0 + w_ok * (r_raw - 1.0)
             gcols = c0 + cols
-            gain_ok = pval[cols] < raw_gain_alpha
-            if np.any(gain_ok):
-                for j in np.flatnonzero(gain_ok):
-                    gc = int(gcols[j])
-                    gain_rho_map[gc] = r_norm[:, j].copy()
-                    best_gain_active[gc] = True
-            loss_ok = pval[cols] < per_window_alpha
-            if np.any(loss_ok):
-                for j in np.flatnonzero(loss_ok):
-                    gc = int(gcols[j])
-                    loss_rho_map[gc] = np.minimum(r_norm[:, j], 1.0)
-                    best_active[gc] = True
-            # A relaxed-only window cannot replace a loss-active window (its p-value is larger by construction).
-            best_pval[gcols] = pval[cols]
-            best_phi[gcols] = phi[cols]
-            best_f[gcols] = f_stat[cols]
-        # Track best p-value on untested sites for diagnostics without touching rho
-        diag_better = (~best_gain_active[c0:c1]) & (~best_active[c0:c1]) & (pval < best_pval[c0:c1])
-        if np.any(diag_better):
-            dcols = np.flatnonzero(diag_better)
-            gdcols = c0 + dcols
-            best_pval[gdcols] = pval[dcols]
-            best_phi[gdcols] = phi[dcols]
-            best_f[gdcols] = f_stat[dcols]
+            p_cols = pval[cols]
+            for j in range(len(cols)):
+                gc = int(gcols[j])
+                pv = float(p_cols[j])
+                neg_log10_p = -math.log10(max(pv, 1e-300))
+                if pv < raw_gain_alpha:
+                    s_g = max(0.0, neg_log10_p - log10_gain_thr)
+                    w_g = float(_smoothstep_scalar(s_g))
+                    if w_g > 0.0:
+                        gain_terms.setdefault(gc, []).append((s_g, w_g, r_norm[:, j].copy()))
+                if pv < per_window_alpha:
+                    s_l = max(0.0, neg_log10_p - log10_loss_thr)
+                    w_l = float(_smoothstep_scalar(s_l))
+                    if w_l > 0.0:
+                        loss_terms.setdefault(gc, []).append((s_l, w_l, np.minimum(r_norm[:, j], 1.0)))
 
-    # Stream halo-padded site chunks when counts are lazy (PairArray) or W_O would exceed 128 MiB.
+        better = pval < best_pval[c0:c1]
+        if np.any(better):
+            bcols = np.flatnonzero(better)
+            gbcols = c0 + bcols
+            best_pval[gbcols] = pval[bcols]
+            best_phi[gbcols] = phi[bcols]
+            best_f[gbcols] = f_stat[bcols]
+
+    site_idx_ro = _frozen(site_idx, np.int64)
+    site_dp_ro = _frozen(site_dp_arr, np.float64)
+    pos_ro = _frozen(pos_a, np.int64)
+
+    # Stream bounded chunks when counts are lazy (PairArray) or W_O would exceed _YIELD_CHUNK_TARGET_BYTES.
     chunk_target_bytes = max(1, int(_YIELD_CHUNK_TARGET_BYTES))
     has_depth = depth is not None and isinstance(depth, np.ndarray)
     need_chunk = ((not has_depth) and (not isinstance(counts, np.ndarray))) or (n_samples * m * 8 > chunk_target_bytes)
     if not need_chunk:
-        site_idx_ro = _frozen(site_idx, np.int64)
-        site_dp_ro = _frozen(site_dp_arr, np.int64)
-        pos_ro = _frozen(pos_a, np.int64)
         depth_ro = _frozen(depth, np.int32) if has_depth else None
         counts_ro = None if has_depth else _frozen(counts, np.int32)
         for half_bp in windows:
+            hbp = int(half_bp)
+            W_C, kish, mean_dp = _laplace_site_stats(site_idx_ro, site_dp_ro, float(denom), pos_ro, hbp)
+            kish_ro = _frozen(kish, np.float64)
             with bounded_team(n_samples):
                 if depth_ro is not None:
-                    W_O, W_C = _windowed_dp_from_depth(
-                        depth_ro, site_idx_ro, site_dp_ro, float(denom), pos_ro, int(half_bp)
-                    )
+                    W_O = _laplace_dp_from_depth(depth_ro, site_idx_ro, kish_ro, pos_ro, hbp)
                 else:
-                    W_O, W_C = _windowed_dp_from_counts(
-                        counts_ro, site_idx_ro, site_dp_ro, float(denom), pos_ro, int(half_bp)
-                    )
-            _apply_window(0, m, int(half_bp), W_O, W_C)
-            del W_O, W_C
+                    W_O = _laplace_dp_from_counts(counts_ro, site_idx_ro, kish_ro, pos_ro, hbp)
+            _apply_window(0, m, W_O, W_C, mean_dp)
+            del W_O, W_C, kish, mean_dp
     else:
-        max_half_bp = max(windows)
         chunk_sites = max(1, chunk_target_bytes // max(1, n_samples * 16))
-        inv_denom = 1.0 / float(denom)
 
         def _read_dp_i64(p0: int, p1: int) -> np.ndarray:
             ev = site_idx[p0:p1]
             if has_depth:
-                return depth[:, ev].astype(np.int64, copy=False)
+                return np.ascontiguousarray(depth[:, ev], dtype=np.int64)
             raw_c = counts[:, ev] if isinstance(counts, np.ndarray) else counts.gather(slice(None), ev)
             out_dp = np.asarray(raw_c[:, :, 0], dtype=np.int64).copy()
             out_dp += raw_c[:, :, 1]
             return out_dp
 
-        def _sweep_prefix_at(
-            ptr: int, acc: np.ndarray, targets: np.ndarray, out: np.ndarray, sign: int, step_sites: int,
-        ) -> tuple[int, np.ndarray]:
-            bm = len(targets)
-            k = 0
-            if targets[0] == ptr:
-                k1 = int(np.searchsorted(targets, ptr, side="right"))
-                if sign < 0:
-                    out[:, :k1] = -acc[:, None]
-                else:
-                    out[:, :k1] += acc[:, None]
-                k = k1
-            last_t = int(targets[-1])
-            while k < bm:
-                p_end = min(last_t, ptr + step_sites)
-                k1 = int(np.searchsorted(targets, p_end, side="right"))
-                blk = _read_dp_i64(ptr, p_end)
-                if k1 == k:
-                    acc += blk.sum(axis=1, dtype=np.int64)
-                else:
-                    np.cumsum(blk, axis=1, out=blk)
-                    offsets = targets[k:k1] - (ptr + 1)
-                    if offsets[0] == offsets[-1]:
-                        col = acc + blk[:, int(offsets[0])]
-                        if sign < 0:
-                            out[:, k:k1] = -col[:, None]
-                        else:
-                            out[:, k:k1] += col[:, None]
-                    elif sign < 0:
-                        out[:, k:k1] = -acc[:, None]
-                        out[:, k:k1] -= blk[:, offsets]
-                    else:
-                        out[:, k:k1] += acc[:, None]
-                        out[:, k:k1] += blk[:, offsets]
-                    acc += blk[:, -1]
-                del blk
-                ptr = p_end
-                k = k1
-            return ptr, acc
-
-        c0 = 0
-        while c0 < m:
-            c1 = min(m, c0 + chunk_sites)
-            h0 = int(np.searchsorted(pos_a, pos_a[c0] - max_half_bp, side="left"))
-            h1 = int(np.searchsorted(pos_a, pos_a[c1 - 1] + max_half_bp, side="right"))
-            if h1 - h0 > 2 * chunk_sites:
-                # Dense/colocated cluster or wide window: expand across the contiguous dense run and stream exact
-                # int64 two-pointer prefix sums in bounded sub-chunks (O(|W| N L) time, <= chunk_target_bytes RAM).
-                run_c1 = c1
-                run_h1 = h1
-                while run_c1 < m:
-                    next_c1 = min(m, run_c1 + chunk_sites)
-                    next_h0 = int(np.searchsorted(pos_a, pos_a[run_c1] - max_half_bp, side="left"))
-                    next_h1 = int(np.searchsorted(pos_a, pos_a[next_c1 - 1] + max_half_bp, side="right"))
-                    if next_h1 - next_h0 <= 2 * chunk_sites:
-                        break
-                    run_c1 = next_c1
-                    run_h1 = next_h1
-                sub_sites = max(1, chunk_target_bytes // max(1, n_samples * 32))
-                pref_c = np.empty((run_h1 - h0) + 1, dtype=np.int64)
-                pref_c[0] = 0
-                np.cumsum(site_dp_arr[site_idx[h0:run_h1]], dtype=np.int64, out=pref_c[1:])
-                pos_run = pos_a[h0:run_h1]
-                for half_bp in windows:
-                    hbp = int(half_bp)
-                    if hbp <= 0:
-                        for b0 in range(c0, run_c1, sub_sites):
-                            b1 = min(run_c1, b0 + sub_sites)
-                            w_o_i = _read_dp_i64(b0, b1)
-                            w_o_f = w_o_i.astype(np.float64)
-                            del w_o_i
-                            w_c_f = site_dp_arr[site_idx[b0:b1]].astype(np.float64) * inv_denom
-                            _apply_window(b0, b1, hbp, w_o_f, w_c_f)
-                            del w_o_f, w_c_f
-                        continue
-                    left_ptr = h0
-                    right_ptr = h0
-                    left_acc = np.zeros(n_samples, dtype=np.int64)
-                    right_acc = np.zeros(n_samples, dtype=np.int64)
-                    for b0 in range(c0, run_c1, sub_sites):
-                        b1 = min(run_c1, b0 + sub_sites)
-                        bp_sub = pos_a[b0:b1]
-                        lo = h0 + np.searchsorted(pos_run, bp_sub - hbp, side="left")
-                        hi = h0 + np.searchsorted(pos_run, bp_sub + hbp, side="right")
-                        w_o_i = np.empty((n_samples, b1 - b0), dtype=np.int64)
-                        left_ptr, left_acc = _sweep_prefix_at(left_ptr, left_acc, lo, w_o_i, -1, sub_sites)
-                        right_ptr, right_acc = _sweep_prefix_at(right_ptr, right_acc, hi, w_o_i, 1, sub_sites)
-                        w_o_f = w_o_i.astype(np.float64)
-                        del w_o_i
-                        w_c_f = (pref_c[hi - h0] - pref_c[lo - h0]).astype(np.float64) * inv_denom
-                        _apply_window(b0, b1, hbp, w_o_f, w_c_f)
-                        del w_o_f, w_c_f
-                del pref_c
-                c0 = run_c1
+        for half_bp in windows:
+            hbp = int(half_bp)
+            W_C_full, kish_full, mean_dp_full = _laplace_site_stats(site_idx_ro, site_dp_ro, float(denom), pos_ro, hbp)
+            if hbp <= 0:
+                for c0 in range(0, m, chunk_sites):
+                    c1 = min(m, c0 + chunk_sites)
+                    w_o_f = _read_dp_i64(c0, c1).astype(np.float64)
+                    _apply_window(c0, c1, w_o_f, W_C_full[c0:c1], mean_dp_full[c0:c1])
+                    del w_o_f
                 continue
-            halo_ev = site_idx[h0:h1]
-            local_idx_ro = _frozen(np.arange(h1 - h0, dtype=np.int64), np.int64)
-            halo_dp_ro = _frozen(site_dp_arr[halo_ev], np.int64)
-            halo_pos_ro = _frozen(pos_a[h0:h1], np.int64)
-            i0, i1 = c0 - h0, c1 - h0
-            if has_depth:
-                halo_depth_ro = _frozen(depth[:, halo_ev], np.int32)
-                for half_bp in windows:
+            inv_scale = 1.0 / (_LAPLACE_SCALE_RATIO * float(hbp))
+            chunks = [(c0, min(m, c0 + chunk_sites)) for c0 in range(0, m, chunk_sites)]
+            n_chunks = len(chunks)
+            bwd_bounds = [np.zeros(n_samples, dtype=np.float64) for _ in range(n_chunks)]
+            if n_chunks > 1:
+                bwd_state = np.zeros(n_samples, dtype=np.float64)
+                for k in range(n_chunks - 1, 0, -1):
+                    c0, c1 = chunks[k]
+                    bwd_bounds[k] = bwd_state.copy()
+                    dx_gap = max(0.0, float(pos_a[c0] - pos_a[c0 - 1]))
+                    gap_decay = math.exp(-dx_gap * inv_scale)
+                    dp_ch = _read_dp_i64(c0, c1)
                     with bounded_team(n_samples):
-                        W_O_h, W_C_h = _windowed_dp_from_depth(
-                            halo_depth_ro, local_idx_ro, halo_dp_ro, float(denom), halo_pos_ro, int(half_bp)
+                        _laplace_chunk_bwd_exit(
+                            _frozen(dp_ch, np.int64),
+                            _frozen(pos_a[c0:c1], np.int64),
+                            hbp,
+                            gap_decay,
+                            bwd_state,
                         )
-                    _apply_window(c0, c1, int(half_bp), W_O_h[:, i0:i1], W_C_h[i0:i1])
-                    del W_O_h, W_C_h
-                del halo_depth_ro
-            else:
-                halo_counts = (
-                    counts[:, halo_ev] if isinstance(counts, np.ndarray) else counts.gather(slice(None), halo_ev)
-                )
-                halo_counts_ro = _frozen(halo_counts, np.int32)
-                for half_bp in windows:
-                    with bounded_team(n_samples):
-                        W_O_h, W_C_h = _windowed_dp_from_counts(
-                            halo_counts_ro, local_idx_ro, halo_dp_ro, float(denom), halo_pos_ro, int(half_bp)
-                        )
-                    _apply_window(c0, c1, int(half_bp), W_O_h[:, i0:i1], W_C_h[i0:i1])
-                    del W_O_h, W_C_h
-                del halo_counts, halo_counts_ro
-            c0 = c1
+                    del dp_ch
+                bwd_bounds[0] = bwd_state.copy()
+            fwd_state = np.zeros(n_samples, dtype=np.float64)
+            for k, (c0, c1) in enumerate(chunks):
+                if c0 > 0:
+                    dx = max(0.0, float(pos_a[c0] - pos_a[c0 - 1]))
+                    fwd_state *= math.exp(-dx * inv_scale)
+                dp_ch = _read_dp_i64(c0, c1)
+                with bounded_team(n_samples):
+                    w_o_f = _laplace_chunk_with_boundaries(
+                        _frozen(dp_ch, np.int64),
+                        _frozen(kish_full[c0:c1], np.float64),
+                        _frozen(pos_a[c0:c1], np.int64),
+                        hbp,
+                        fwd_state,
+                        bwd_bounds[k],
+                    )
+                del dp_ch
+                _apply_window(c0, c1, w_o_f, W_C_full[c0:c1], mean_dp_full[c0:c1])
+                del w_o_f
+
+    def _blend_terms(terms: list[tuple[float, float, np.ndarray]], clamp_upper_one: bool) -> np.ndarray:
+        max_s = max(s for s, _, _ in terms)
+        weights = np.array([w * math.exp(min(s, 20.0) - min(max_s, 20.0)) for s, w, _ in terms], dtype=np.float64)
+        w_sum = float(weights.sum())
+        if w_sum <= 0.0:
+            return np.ones(K, dtype=np.float64)
+        weights /= w_sum
+        delta = np.zeros(K, dtype=np.float64)
+        for wt, (_, _, rho_v) in zip(weights.tolist(), terms, strict=True):
+            delta += wt * (rho_v - 1.0)
+        # Noisy-OR combined activation weight: C^1 smooth from 0 at pval >= alpha to 1 at pval <= 0.1 * alpha.
+        prod_inactive = 1.0
+        for _, w, _ in terms:
+            prod_inactive *= 1.0 - w
+        w_eff = 1.0 - prod_inactive
+        out_v = 1.0 + w_eff * delta
+        return np.minimum(out_v, 1.0) if clamp_upper_one else out_v
+
+    loss_rho_map = {gc: _blend_terms(t, clamp_upper_one=True) for gc, t in loss_terms.items()}
+    gain_rho_map = {gc: _blend_terms(t, clamp_upper_one=False) for gc, t in gain_terms.items()}
 
     active_list = sorted(gc for gc, vec in loss_rho_map.items() if float(vec.min()) < 1.0 - 1e-12)
     active_cols = np.asarray(active_list, dtype=np.int64)
@@ -1510,15 +1873,28 @@ def estimate_component_yields(
     )
 
 
+@kernel(overloads="f64, f64", cache=True, inline="always", nogil=True)
+def _yield_sup_ramp(diff, quantum):
+    """C^1 smoothstep carrier-support indicator centered at ``quantum`` (0 for <= 0.5q, 1 for >= 1.5q)."""
+    lo = 0.5 * quantum
+    if diff <= lo:
+        return 0.0
+    hi = 1.5 * quantum
+    if diff >= hi:
+        return 1.0
+    u = (diff - lo) / quantum
+    return u * u * (3.0 - 2.0 * u)
+
+
 @kernel(
     overloads=(
-        "i64, i8[2]:ro, i64[2]:ro*2, f64[2]:ro*3, b[2]:ro, i32[3]:ro, f64[3]:ro, f64[2]:ro,"
+        "i64, i8[2]:ro, i64[2]:ro*2, f64[2]:ro*3, b[2]:ro, i32[3]:ro, f64[3]:ro, f64[2]:ro*2,"
         " f64[1]:ro*5, f64*4, i64, f64, b, f64*2, i8[2]"
     ),
     cache=True, nogil=True,
 )
 def _refit_yield_loss_site(
-    j, refit_base, lab0, lab1, pair_mass, mass_first, mass_second, observed, counts, laws, rho,
+    j, refit_base, lab0, lab1, pair_mass, mass_first, mass_second, observed, counts, laws, rho, base_prior,
     err, log_e, log_1me, b_alt, b_ref, inverse, eps, allele_misread, release_log_odds, min_supporters,
     loss_threshold, use_bb, conc, lgamma_conc, out,
 ):
@@ -1526,12 +1902,19 @@ def _refit_yield_loss_site(
     N = lab0.shape[0]
     cur = np.empty(K, dtype=np.int8)
     dep = np.zeros(K, dtype=np.bool_)
+    w_dep = np.zeros(K, dtype=np.float64)
+    eff_prior = np.zeros(K, dtype=np.float64)
+    band = 0.20
     n_dep = 0
     for r in range(K):
         cur[r] = refit_base[r, j]
-        if rho[r, j] < loss_threshold:
+        wd = _smoothstep_scalar((loss_threshold - rho[r, j]) / band)
+        w_dep[r] = wd
+        if wd > 0.0:
             dep[r] = True
             n_dep += 1
+            if cur[r] >= 0:
+                eff_prior[r] = (1.0 - wd) * base_prior[r, j]
     if n_dep == 0:
         for r in range(K):
             out[r, j] = cur[r]
@@ -1579,10 +1962,8 @@ def _refit_yield_loss_site(
             mf = mass_first[n, j]
             hom_e[a] += dh
             hom_n[a] += 1
-            if dh > REFIT_TIE_QUANTUM:
-                hom_s1[a] += mf
-            elif dh < -REFIT_TIE_QUANTUM:
-                hom_s0[a] += mf
+            hom_s1[a] += mf * _yield_sup_ramp(dh, REFIT_TIE_QUANTUM)
+            hom_s0[a] += mf * _yield_sup_ramp(-dh, REFIT_TIE_QUANTUM)
         else:
             if da and dc:
                 together[a, c] = True
@@ -1594,14 +1975,10 @@ def _refit_yield_loss_site(
                 pair_e[a, c, 0] += d0
                 pair_e[a, c, 1] += d1
                 pair_n[a, c] += 1
-                if d0 > REFIT_TIE_QUANTUM:
-                    pair_s1[a, c, 0] += mf
-                elif d0 < -REFIT_TIE_QUANTUM:
-                    pair_s0[a, c, 0] += mf
-                if d1 > REFIT_TIE_QUANTUM:
-                    pair_s1[a, c, 1] += mf
-                elif d1 < -REFIT_TIE_QUANTUM:
-                    pair_s0[a, c, 1] += mf
+                pair_s1[a, c, 0] += mf * _yield_sup_ramp(d0, REFIT_TIE_QUANTUM)
+                pair_s0[a, c, 0] += mf * _yield_sup_ramp(-d0, REFIT_TIE_QUANTUM)
+                pair_s1[a, c, 1] += mf * _yield_sup_ramp(d1, REFIT_TIE_QUANTUM)
+                pair_s0[a, c, 1] += mf * _yield_sup_ramp(-d1, REFIT_TIE_QUANTUM)
             if dc:
                 ms = mass_second[n, j]
                 d0 = lg01 - lg00
@@ -1609,14 +1986,10 @@ def _refit_yield_loss_site(
                 pair_e[c, a, 0] += d0
                 pair_e[c, a, 1] += d1
                 pair_n[c, a] += 1
-                if d0 > REFIT_TIE_QUANTUM:
-                    pair_s1[c, a, 0] += ms
-                elif d0 < -REFIT_TIE_QUANTUM:
-                    pair_s0[c, a, 0] += ms
-                if d1 > REFIT_TIE_QUANTUM:
-                    pair_s1[c, a, 1] += ms
-                elif d1 < -REFIT_TIE_QUANTUM:
-                    pair_s0[c, a, 1] += ms
+                pair_s1[c, a, 0] += ms * _yield_sup_ramp(d0, REFIT_TIE_QUANTUM)
+                pair_s0[c, a, 0] += ms * _yield_sup_ramp(-d0, REFIT_TIE_QUANTUM)
+                pair_s1[c, a, 1] += ms * _yield_sup_ramp(d1, REFIT_TIE_QUANTUM)
+                pair_s0[c, a, 1] += ms * _yield_sup_ramp(-d1, REFIT_TIE_QUANTUM)
 
     active = np.zeros(K, dtype=np.bool_)
     n_act = 0
@@ -1629,6 +2002,7 @@ def _refit_yield_loss_site(
             out[r, j] = cur[r]
         return
 
+    sup_floor = float(min_supporters) - 0.5
     frozen = np.zeros(K, dtype=np.bool_)
     in_conflict = np.zeros(K, dtype=np.bool_)
     gain = np.zeros(K, dtype=np.float64)
@@ -1644,21 +2018,26 @@ def _refit_yield_loss_site(
             e1, s0m, s1m, _n_sc = _yield_row_evidence_stats(
                 r, hom_e, hom_s0, hom_s1, hom_n, pair_e, pair_s0, pair_s1, pair_n, cur, K,
             )
-            sup1 = np.int64(math.floor(s1m + 0.5))
-            sup0 = np.int64(math.floor(s0m + 0.5))
+            b0 = refit_base[r, j]
+            pr = eff_prior[r]
             if cur[r] == 0:
-                if e1 > REFIT_TIE_QUANTUM and sup1 >= min_supporters:
-                    gain[r] = e1
+                # Departing base 0 pays pr; returning to base 1 regains pr; fill has pr == 0.
+                net = (e1 - pr) if b0 == 0 else ((e1 + pr) if b0 == 1 else e1)
+                need_sup = (b0 != 1) or (pr == 0.0)
+                if net > REFIT_TIE_QUANTUM and ((not need_sup) or s1m >= sup_floor):
+                    gain[r] = net
                     want[r] = 1
             elif cur[r] == 1:
-                if -e1 > REFIT_TIE_QUANTUM and sup0 >= min_supporters:
-                    gain[r] = -e1
+                net = (-e1 - pr) if b0 == 1 else ((-e1 + pr) if b0 == 0 else -e1)
+                need_sup = (b0 != 0) or (pr == 0.0)
+                if net > REFIT_TIE_QUANTUM and ((not need_sup) or s0m >= sup_floor):
+                    gain[r] = net
                     want[r] = 0
             else:
-                if e1 >= release_log_odds and e1 > REFIT_TIE_QUANTUM and sup1 >= min_supporters:
+                if e1 >= release_log_odds and e1 > REFIT_TIE_QUANTUM and s1m >= sup_floor:
                     gain[r] = e1
                     want[r] = 1
-                elif -e1 >= release_log_odds and -e1 > REFIT_TIE_QUANTUM and sup0 >= min_supporters:
+                elif -e1 >= release_log_odds and -e1 > REFIT_TIE_QUANTUM and s0m >= sup_floor:
                     gain[r] = -e1
                     want[r] = 0
             if gain[r] > best_gain:
@@ -1690,9 +2069,7 @@ def _refit_yield_loss_site(
             else:
                 cur[r] = want[r]
 
-    # P8-05: synchronous monotone fixed-point release withholding so a founder withheld to -1 can never
-    # support, release, or flip a co-carried depressed partner; synchronous updates preserve founder-row
-    # permutation invariance and 0/1 REF/ALT swap equivariance in <= n_act rounds (O(K^3) worst case).
+    # P8-05: synchronous monotone fixed-point release withholding with continuous prior & supporter attenuation (D08-23).
     next_col = np.empty(K, dtype=np.int8)
     for _ in range(n_act + 1):
         changed = False
@@ -1704,19 +2081,35 @@ def _refit_yield_loss_site(
             if cur[r] < 0:
                 next_col[r] = -1
                 continue
+            b0 = refit_base[r, j]
+            keep_base = b0 >= 0 and cur[r] == b0
             e1, s0m, s1m, n_sc = _yield_row_evidence_stats(
                 r, hom_e, hom_s0, hom_s1, hom_n, pair_e, pair_s0, pair_s1, pair_n, cur, K,
             )
-            if n_sc == 0:
+            wd = w_dep[r]
+            if n_sc == 0 and (not keep_base or wd >= 1.0):
                 next_col[r] = -1
                 changed = True
                 continue
-            sup1 = np.int64(math.floor(s1m + 0.5))
-            sup0 = np.int64(math.floor(s0m + 0.5))
-            keep_call = (
-                (cur[r] == 1 and e1 >= release_log_odds and e1 > REFIT_TIE_QUANTUM and sup1 >= min_supporters)
-                or (cur[r] == 0 and -e1 >= release_log_odds and -e1 > REFIT_TIE_QUANTUM and sup0 >= min_supporters)
-            )
+            pr = eff_prior[r]
+            e_signed = e1 if cur[r] == 1 else -e1
+            s_signed = s1m if cur[r] == 1 else s0m
+            if keep_base:
+                # Attenuate the release-odds, tie-quantum and supporter deficits by w_dep so base-called
+                # cells hold smoothly as w_dep -> 0+ (zero rho = loss_threshold -> loss_threshold - eps cliff)
+                # while matching flat-prior FR10 identically at w_dep == 1.0 (D08-23 / M8).
+                base_sup = sup_floor if sup_floor > 0.0 else 0.0
+                keep_credit = pr if pr > 0.0 else (1.0 - wd) * release_log_odds
+                tie_credit = pr if pr > 0.0 else (1.0 - wd) * REFIT_TIE_QUANTUM
+                keep_call = (
+                    wd * (release_log_odds - e_signed) <= keep_credit
+                    and wd * (REFIT_TIE_QUANTUM - e_signed) < tie_credit
+                    and wd * (sup_floor - s_signed) <= (1.0 - wd) * base_sup
+                )
+            else:
+                signed_pr = -pr if b0 >= 0 else 0.0
+                post = e_signed + signed_pr
+                keep_call = post >= release_log_odds and post > REFIT_TIE_QUANTUM and s_signed >= sup_floor
             if not keep_call:
                 next_col[r] = -1
                 changed = True
@@ -1755,7 +2148,7 @@ def _yield_row_evidence_stats(r, hom_e, hom_s0, hom_s1, hom_n, pair_e, pair_s0, 
 
 @kernel(
     overloads=(
-        "i8[2]:ro, i64[2]:ro, i64[2]:ro, f64[2]:ro*3, b[2]:ro, i32[3]:ro, f64[3]:ro, f64[2]:ro, f64[1]:ro*5, "
+        "i8[2]:ro, i64[2]:ro, i64[2]:ro, f64[2]:ro*3, b[2]:ro, i32[3]:ro, f64[3]:ro, f64[2]:ro*2, f64[1]:ro*5, "
         "f64*4, i64, f64"
     ),
     cache=True, parallel=True, nogil=True,
@@ -1771,6 +2164,7 @@ def _refit_yield_loss_kernel(
     counts,
     laws,
     rho,
+    base_prior,
     err,
     log_e,
     log_1me,
@@ -1783,18 +2177,8 @@ def _refit_yield_loss_kernel(
     min_supporters,
     loss_threshold,
 ):
-    """Re-evaluate ONLY depressed-yield founders (rho[r, j] < loss_threshold) under ordered read-yield GLs.
-
-    Intact founders (rho[r, j] >= loss_threshold) are held strictly fixed at ``refit_base``; so is a depressed founder
-    with no observed carrier at the site (A24-05: no evidence, the upstream call stands). The depressed founders with
-    carriers move by steepest-gain single-row coordinate ascent (A24-01, 4.45; the 4.38 synchronous Jacobi sweeps
-    could 2-cycle on a co-painted depressed pair): each step applies the single most profitable flip or fill (gain >
-    REFIT_TIE_QUANTUM with >= ``min_supporters`` rounded carrier-row masses; a fill also needs ``release_log_odds``).
-    Tied best moves that share an observed carrier are an unidentifiable conflict: all are withheld (-1) and frozen;
-    tied moves on rows without a shared carrier commute and are applied together. At the fixed point every active
-    unfrozen row passes the release gate or is withheld. Exactly invariant under founder-row and sample permutations
-    and 0/1 REF/ALT swap; parallel over active sites j with fixed 0..N-1 sample order.
-    """
+    """Re-evaluate depressed-yield founders (rho[r, j] < loss_threshold) under ordered read-yield GLs with
+    continuous C^1 prior attenuation across [loss_threshold - 0.20, loss_threshold] (D08-23)."""
     K, M = refit_base.shape
     out = np.empty((K, M), dtype=np.int8)
     use_bb = inverse >= _BB_LGAMMA_INV_MIN
@@ -1804,8 +2188,8 @@ def _refit_yield_loss_kernel(
     for j in prange(M):
         _refit_yield_loss_site(
             np.int64(j), refit_base, lab0, lab1, pair_mass, mass_first, mass_second, observed, counts, laws, rho,
-            err, log_e, log_1me, b_alt, b_ref, inverse, eps, allele_misread, release_log_odds, min_supporters,
-            loss_threshold, use_bb, conc, lgamma_conc, out,
+            base_prior, err, log_e, log_1me, b_alt, b_ref, inverse, eps, allele_misread, release_log_odds,
+            min_supporters, loss_threshold, use_bb, conc, lgamma_conc, out,
         )
     return out
 
@@ -1835,15 +2219,16 @@ def refit_yield_loss(
     skip_ev_sites=(),
     skip_sorted: bool = False,
     loss_threshold: float = YIELD_LOSS_THRESHOLD,
+    prior_penalties: np.ndarray | None = None,
+    sample_weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Loss-only founder refit at F-test-active sites not gated by Front-1A ``site_miss``.
+    """Loss-only founder refit at F-test-active sites not gated by Front-1A ``site_miss`` (D08-23).
 
-    Returns ``(new_released, new_inference)``. Only founders with ``rho < loss_threshold`` at eligible active
-    sites can change; intact founders (``rho >= loss_threshold``) and all Front-1A gated loss/conversion/misfit
-    sites remain strictly unchanged in ``released``. ``panel_kept`` bool[L]: the panel's discovery sites; at every
-    re-evaluated column the inference is the released call at kept sites and -1 elsewhere (M-B12, 4.45: fills reach the
-    inference and withheld cells leave it). ``excluded_rows``: sample indices or a bool[N] sample mask whose carriers
-    are not read (A24-11).
+    Returns ``(new_released, new_inference)``. Founders with ``rho < loss_threshold`` transition smoothly from their
+    primary refit prior (``prior_penalties``, default ``RELEASE_LOG_ODDS``) at ``rho = loss_threshold`` down to a flat
+    prior at ``rho <= loss_threshold - 0.20``, eliminating the ``rho = 0.70`` cliff while preserving intact founders
+    (``rho >= loss_threshold``) and exact flat-prior FR10 on strong deletions. Optional ``sample_weights`` float64[N]
+    weights carrier masses continuously by ``1 - contamination_weight``.
     """
     y_sites = np.asarray(yield_sites, dtype=np.int64)
     y_rho = np.asarray(yield_rho, dtype=np.float64)
@@ -1876,6 +2261,7 @@ def refit_yield_loss(
         else excl_arr.astype(np.int64).reshape(-1)
     ) if excl_arr.size else None
 
+    sw = None if sample_weights is None else np.clip(np.asarray(sample_weights, dtype=np.float64), 0.0, 1.0)
     mf_arr = pair_mass if mass_first is None else mass_first
     ms_arr = pair_mass if mass_second is None else mass_second
     err_f, log_e, log_1me, b_alt, b_ref = sample_read_scalars(error, het)
@@ -1897,6 +2283,8 @@ def refit_yield_loss(
         obs_sub = np.array(observed[:, sc], dtype=np.bool_, copy=True)
         if excl_sel is not None:
             obs_sub[excl_sel] = False
+        if sw is not None:
+            obs_sub[sw <= 0.0] = False
         laws_sub = np.ascontiguousarray(gather_laws(cohort, fe), dtype=np.float64)
         cnt_sub = np.ascontiguousarray(
             counts[:, fe] if is_dense_counts else counts.gather(slice(None), fe),
@@ -1904,18 +2292,30 @@ def refit_yield_loss(
         )
         rho_sub = np.ascontiguousarray(y_rho[:, el], dtype=np.float64)
         base_sub = released_base[:, fc]
+        if prior_penalties is not None:
+            bp_sub = np.ascontiguousarray(
+                prior_penalties[:, el] if prior_penalties.shape[1] == len(y_sites) else prior_penalties[:, fc],
+                dtype=np.float64,
+            )
+            bp_sub = np.where(np.isfinite(bp_sub), bp_sub, float(RELEASE_LOG_ODDS))
+        else:
+            bp_sub = np.full(base_sub.shape, float(RELEASE_LOG_ODDS), dtype=np.float64)
+        pm_sub = pair_mass[:, sc] if sw is None else pair_mass[:, sc] * sw[:, None]
+        mf_sub = mf_arr[:, sc] if sw is None else mf_arr[:, sc] * sw[:, None]
+        ms_sub = ms_arr[:, sc] if sw is None else ms_arr[:, sc] * sw[:, None]
         with bounded_team(s1 - s0):
             new_sub = _refit_yield_loss_kernel(
                 _frozen(base_sub, np.int8),
                 _frozen(labels[:, 0, sc], np.int64),
                 _frozen(labels[:, 1, sc], np.int64),
-                _frozen(pair_mass[:, sc], np.float64),
-                _frozen(mf_arr[:, sc], np.float64),
-                _frozen(ms_arr[:, sc], np.float64),
+                _frozen(pm_sub, np.float64),
+                _frozen(mf_sub, np.float64),
+                _frozen(ms_sub, np.float64),
                 _frozen(obs_sub, np.bool_),
                 _frozen(cnt_sub, np.int32),
                 _frozen(laws_sub, np.float64),
                 _frozen(rho_sub, np.float64),
+                _frozen(bp_sub, np.float64),
                 err_f,
                 log_e,
                 log_1me,
@@ -1932,7 +2332,7 @@ def refit_yield_loss(
         released_sub = np.where(depressed, new_sub, base_sub).astype(np.int8)
         new_released[:, fc] = released_sub
         new_inference[:, fc] = np.where(kept_arr[fc][None, :], released_sub, np.int8(-1)).astype(np.int8)
-        del obs_sub, laws_sub, cnt_sub, rho_sub, new_sub, released_sub
+        del obs_sub, laws_sub, cnt_sub, rho_sub, bp_sub, new_sub, released_sub
     return new_released, new_inference
 
 
@@ -2080,14 +2480,13 @@ def _artefact_withhold_site(
             for g in range(G1):
                 d = _logaddexp(grid[3, g] + l_alt, grid[2, g] + lb) - lb
                 a1_acc[a, g] += pm * d
-                if d > carrier_llr:
-                    a1_sup[a, g] += pm
+                a1_sup[a, g] += pm * _yield_sup_ramp(d, carrier_llr)
             # H_par on a homozygous carrier: allele fraction 1/2.
             dpar = lg1 - lb
             par_acc[a] += pm * dpar
-            if dpar > carrier_llr:
-                par_sh[a] += pm
-                par_sa[a] += pm
+            sp = pm * _yield_sup_ramp(dpar, carrier_llr)
+            par_sh[a] += sp
+            par_sa[a] += sp
             continue
         lg_13, lg_23 = _paralog_logs(
             ref, alt, scalars[n, 4], scalars[n, 5], scalars[n, 6], scalars[n, 7],
@@ -2102,60 +2501,73 @@ def _artefact_withhold_site(
                 for g in range(G1):
                     d = _logaddexp(grid[1, g] + lg1, grid[0, g] + lb) - lb
                     a1_acc[r, g] += pm * d
-                    if d > carrier_llr:
-                        a1_sup[r, g] += pm
+                    a1_sup[r, g] += pm * _yield_sup_ramp(d, carrier_llr)
             else:
                 # Predicted heterozygote: the flip makes the homozygote 2 x_p (a wrong-partner flip).
                 l_flip = lg0 if xp == 0 else lg2
                 d = l_flip - lb
+                sp_d = pm * _yield_sup_ramp(d, carrier_llr)
                 for g in range(G1):
                     a1_acc[r, g] += pm * d
-                    if d > carrier_llr:
-                        a1_sup[r, g] += pm
+                    a1_sup[r, g] += sp_d
             l_par = lg_13 if xp == 0 else lg_23
             dpar = l_par - lb
             par_acc[r] += pm * dpar
-            if dpar > carrier_llr:
-                par_sa[r] += pm
-                if xr == xp:
-                    par_sh[r] += pm
+            sp_p = pm * _yield_sup_ramp(dpar, carrier_llr)
+            par_sa[r] += sp_p
+            if xr == xp:
+                par_sh[r] += sp_p
 
+    # D08-24: Temperature-calibrated smoothmax (beta = 2.0) over DROPOUT_RATE_GRID (C^inf, strictly <= max_g a1_acc so
+    # zero null FPR inflation, max penalty log(G1) / 2.0 instead of log(G1)), posterior-weighted continuous supporters
+    # with single-division normalization, and C^1 smoothstep row admission into the pooled site_sum.
+    beta = 2.0
+    log_g1 = math.log(float(G1))
+    grid_w = np.zeros((K, G1), dtype=np.float64)
+    row_w = np.zeros(K, dtype=np.float64)
     site_sum = 0.0
     site_sup = 0.0
-    best_grid = np.full(K, -1, dtype=np.int64)
-    active = 0
+    n_pos_w = 0
     for r in range(K):
         if released[r, j] < 0:
             continue
-        best = 0.0
-        best_sup = 0.0
-        best_g = 0
+        m_top = a1_acc[r, 0]
+        for g in range(1, G1):
+            if a1_acc[r, g] > m_top:
+                m_top = a1_acc[r, g]
+        sum_exp = 0.0
+        sup_num = 0.0
         for g in range(G1):
-            if a1_acc[r, g] > best:
-                best = a1_acc[r, g]
-                best_sup = a1_sup[r, g]
-                best_g = g
-        llr_a1[r, j] = best
-        sup_a1[r, j] = math.floor(best_sup + 0.5)
+            ew = math.exp(beta * (a1_acc[r, g] - m_top))
+            grid_w[r, g] = ew
+            sum_exp += ew
+            sup_num += ew * a1_sup[r, g]
+        lse = m_top + (math.log(sum_exp) - log_g1) / beta
+        llr_val = lse if lse > 0.0 else 0.0
+        inv_sum = 1.0 / sum_exp if sum_exp > 0.0 else (1.0 / float(G1))
+        for g in range(G1):
+            grid_w[r, g] = grid_w[r, g] * inv_sum
+        exp_sup = (sup_num / sum_exp) if sum_exp > 0.0 else 0.0
+        llr_a1[r, j] = llr_val
+        sup_a1[r, j] = exp_sup
         llr_par[r, j] = par_acc[r]
-        sup_hom[r, j] = math.floor(par_sh[r] + 0.5)
-        sup_all[r, j] = math.floor(par_sa[r] + 0.5)
-        if llr_a1[r, j] > site_row_floor and sup_a1[r, j] >= 1.0:
-            site_sum += llr_a1[r, j]
-            site_sup += best_sup
-            best_grid[r] = best_g
-            active += 1
-    # Each shared carrier supplies one observation. Split its pair weight evenly between the two
-    # participating hypotheses (mean LLR), and test its combined contribution once for support.
-    # Only overlapping rows require revisiting the likelihood, using the same per-row maximizing rates.
-    if active >= 2:
+        sup_hom[r, j] = par_sh[r]
+        sup_all[r, j] = par_sa[r]
+        wr = _smoothstep_scalar(llr_val - site_row_floor) * _smoothstep_scalar((exp_sup - 0.5) / 0.5)
+        row_w[r] = wr
+        if wr > 0.0:
+            site_sum += wr * llr_val
+            site_sup += wr * exp_sup
+            n_pos_w += 1
+    # Smooth pairwise overlap adjustment weighted by row_w[a] * row_w[c] using posterior grid weights.
+    if n_pos_w >= 2:
         for n in range(N):
             a, c = lab0[n, b], lab1[n, b]
             if excluded[n] or a == c or a < 0 or c < 0 or a >= K or c >= K:
                 continue
-            ga, gc = best_grid[a], best_grid[c]
+            w_ac = row_w[a] * row_w[c]
             pm = pair_mass[n, b]
-            if ga < 0 or gc < 0 or pm <= 0.0:
+            if w_ac <= 0.0 or pm <= 0.0:
                 continue
             ref, alt = np.int64(counts[n, j, 0]), np.int64(counts[n, j, 1])
             dp = ref + alt
@@ -2169,28 +2581,39 @@ def _artefact_withhold_site(
             xa, xc = released[a, j], released[c, j]
             if xa == xc:
                 lb = lg0 if xa == 0 else lg2
-                da = _logaddexp(grid[1, ga] + lg1, grid[0, ga] + lb) - lb
-                dc = _logaddexp(grid[1, gc] + lg1, grid[0, gc] + lb) - lb
+                da = 0.0
+                dc = 0.0
+                for g in range(G1):
+                    dg = _logaddexp(grid[1, g] + lg1, grid[0, g] + lb) - lb
+                    da += grid_w[a, g] * dg
+                    dc += grid_w[c, g] * dg
             else:
                 da = (lg0 if xc == 0 else lg2) - lg1
                 dc = (lg0 if xa == 0 else lg2) - lg1
             avg = 0.5 * (da + dc)
-            site_sum -= pm * avg
-            site_sup += pm * (int(avg > carrier_llr) - int(da > carrier_llr) - int(dc > carrier_llr))
-    pooled = site_sum >= site_sum_llr and math.floor(site_sup + 0.5) >= min_supporters
+            eff_pm = w_ac * pm
+            site_sum -= eff_pm * avg
+            site_sup += eff_pm * (
+                _yield_sup_ramp(avg, carrier_llr)
+                - _yield_sup_ramp(da, carrier_llr)
+                - _yield_sup_ramp(dc, carrier_llr)
+            )
+    min_sup_thr = float(min_supporters) - 0.5
+    gain_sup_thr = paralog_gain_min - 0.5
+    pooled = site_sum >= site_sum_llr and site_sup >= min_sup_thr
     slot = gain_slot[j]
     for r in range(K):
         if released[r, j] < 0:
             continue
-        arm_a = (llr_a1[r, j] >= row_llr and sup_a1[r, j] >= min_supporters) or (
-            pooled and llr_a1[r, j] > site_row_floor and sup_a1[r, j] >= 1.0
+        arm_a = (llr_a1[r, j] >= row_llr and sup_a1[r, j] >= min_sup_thr) or (
+            pooled and row_w[r] > 0.0
         )
-        arm_b1 = llr_par[r, j] >= paralog_hom_llr and sup_hom[r, j] >= min_supporters
+        arm_b1 = llr_par[r, j] >= paralog_hom_llr and sup_hom[r, j] >= min_sup_thr
         arm_b2 = (
             slot >= 0
             and gain_rho[r, slot] >= gain_rho_min
             and llr_par[r, j] >= paralog_gain_llr
-            and sup_all[r, j] >= paralog_gain_min
+            and sup_all[r, j] >= gain_sup_thr
         )
         if arm_a or arm_b1 or arm_b2:
             withheld[r, j] = True
@@ -2254,6 +2677,7 @@ def withhold_artefact_alleles(
     min_supporters: int,
     *,
     excluded_rows=(),
+    sample_weights: np.ndarray | None = None,
     return_stats: bool = False,
 ):
     """Release unknown every called founder cell that allelic dropout (H_A1) or a copy gain / paralog (H_par)
@@ -2292,6 +2716,10 @@ def withhold_artefact_alleles(
         masses = np.asarray(bin_masses, dtype=np.float64)
         if masses.ndim == 3:
             masses = masses[:, :, 0]
+        if sample_weights is not None:
+            sw = np.clip(np.asarray(sample_weights, dtype=np.float64), 0.0, 1.0)
+            masses = masses * sw[:, None]
+            excluded = excluded | (sw <= 0.0)
         err_f, log_e, log_1me, b_alt, b_ref = sample_read_scalars(error, het)
         one_me = 1.0 - err_f
         w13 = b_alt / (b_alt + 2.0 * b_ref)

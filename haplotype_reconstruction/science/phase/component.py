@@ -49,17 +49,19 @@ from ..painting.api import (
 from .agreement import (
     agreed_bin_resets,
     agreement,
+    align_unlinked_parent_segments,
     edge_chains,
-    high_noncopy,
+    noncopy_support,
+    noncopy_weight,
     unanchored_frame_bins,
     withhold_local_phase,
 )
 from .allele_evidence import allele_evidence, allele_prior, flip_probabilities
-from .inputs import _state_alleles, edge_rates
+from .inputs import _state_allele_probs, _state_alleles, _state_alleles_and_mixture_floor, edge_rates
 from .junctions import JunctionInputs, junction_candidates, withheld_joins
 from .kernels import _NEG_E_F32, _NEG_E_THRESHOLD, unpack_emissions_f32
 from .model import LabelModel
-from .painting_inputs import component_bin_edges, paint_parity, tie_boundaries, tie_break_bins
+from .painting_inputs import component_bin_edges, paint_parity_scores, tie_boundaries, tie_break_bins
 from .parameters import CAL_REF_RATE_FLOOR, MEIOSIS_RESET_TOLERANCE, SITE_WINDOW, PhaseParameters
 from .release import (
     ReleaseInputs,
@@ -72,7 +74,7 @@ from .switch_refine import (
     SwitchRefineContext,
     component_site_morgans,
     copy_switch_rate_from_reset,
-    interior_bin_mask,
+    interior_bin_weights,
     interior_release_epsilon,
     topological_waves,
 )
@@ -627,9 +629,10 @@ def _forced_breaks(inputs, models, parents, bin_edges, painting_ties, *, ties=No
         )
         for m in models
     ]
-    junctions = [junction_candidates(state) for state in final]
-    withheld = withheld_joins(final[0], junctions[0])
-    for sample, j_bins in withheld_joins(final[1], junctions[1]).items():
+    support = [{}, {}]
+    junctions = [junction_candidates(state, scores=weights) for state, weights in zip(final, support, strict=True)]
+    withheld = withheld_joins(final[0], junctions[0], scores=support[0])
+    for sample, j_bins in withheld_joins(final[1], junctions[1], scores=support[1]).items():
         withheld[sample] = sorted(set(withheld.get(sample, ())) | set(j_bins))
     pairing = {}
     for solved in models:
@@ -662,6 +665,24 @@ def _release_sites(inputs, bin_edges, bins):
     return indices, site_bins[indices], alleles[:, panel_columns], panel_columns
 
 
+def _release_sites_with_mix(inputs, bin_edges, bins):
+    """Project refit alleles and continuous within-class allele mixture floor onto release sites (FP13, D10-06)."""
+    positions, source = inputs.observations.positions, inputs.refit.positions
+    columns = np.searchsorted(source, positions)
+    valid = columns < len(source)
+    valid[valid] &= source[columns[valid]] == positions[valid]
+    site_bins = np.searchsorted(bin_edges, positions, side="right") - 1
+    indices = np.flatnonzero(valid & (site_bins >= 0) & (site_bins < bins))
+    alleles, mix_floor = _state_alleles_and_mixture_floor(
+        inputs.painting.states, inputs.refit.inference, inputs.painting.states.n_states
+    )
+    panel_columns = columns[indices]
+    site_mix = mix_floor[:, panel_columns]
+    if not np.any(site_mix > 0.0):
+        site_mix = None
+    return indices, site_bins[indices], alleles[:, panel_columns], panel_columns, site_mix
+
+
 def _uncertainty(
     model,
     inputs,
@@ -673,8 +694,9 @@ def _uncertainty(
     yield_ctx=None,
     *,
     prior_bounds: tuple[float, float],
+    mix_flips: np.ndarray | None = None,
 ):
-    """Allele uncertainty with fixed chunk and carrier addition order (FP14).
+    """Allele uncertainty with fixed chunk and carrier addition order (FP14, D10-06).
 
     ``map_work`` runs the fixed chunks concurrently.
     """
@@ -683,9 +705,13 @@ def _uncertainty(
     evidence = allele_evidence(
         model.X, site_bins, site_alleles, site_gl, excluded, epsilon, site_cohort,
         map_work=map_work, allele_misread=inputs.painting.allele_misread, yield_ctx=yield_ctx,
+        founder_weights=inputs.observations.founder_weights,
     )
     prior = allele_prior(inputs.refit.prior_ones, inputs.refit.prior_called, prior_bounds=prior_bounds)
-    return AlleleUncertainty(evidence, flip_probabilities(evidence, site_alleles, prior), prior)
+    flips = flip_probabilities(evidence, site_alleles, prior)
+    if mix_flips is not None:
+        flips = np.maximum(flips, mix_flips)
+    return AlleleUncertainty(evidence, flips, prior)
 
 
 def _component_copy_switch_rate(transitions, bin_distance_morgans: np.ndarray) -> float:
@@ -740,11 +766,11 @@ def _sample_noncopy_high(
     threshold: float,
     n_bins: int,
 ) -> tuple[np.ndarray, tuple[np.ndarray, ...]]:
-    """Per-sample propagated noncopy indicator and slot supports, matching ``agreement.high_noncopy``."""
+    """Per-sample propagated noncopy weight and slot supports, matching the dense pass."""
     if n_bins <= 0:
         empty = np.zeros(0, dtype=bool)
         return empty, tuple(np.zeros((2, 0), dtype=np.float64) for _ in chains_pair)
-    high = np.ones(n_bins, dtype=bool)
+    high = np.ones(n_bins, dtype=np.float64)
     supports: list[np.ndarray] = []
     for solve_idx, chain in enumerate(chains_pair):
         sup = np.zeros((2, n_bins), dtype=np.float64)
@@ -754,9 +780,9 @@ def _sample_noncopy_high(
                 q0, q1 = chain[slot, 0], chain[slot, 1]
                 psup = support_map[parent][solve_idx]
                 sup[slot] = (1.0 - (q0 + q1)) + q0 * psup[0] + q1 * psup[1]
-        high &= (sup >= threshold).any(axis=0)
+        np.minimum(high, sup.max(axis=0), out=high)
         supports.append(sup)
-    return high, tuple(supports)
+    return noncopy_weight(high, threshold), tuple(supports)
 
 
 def _orientation_flip_starts(
@@ -844,26 +870,7 @@ def _edge_chain_one(
     flip = np.zeros(n_bins, dtype=bool)
     x_mat, y_mat = model_views[0].X[parent], model_views[1].X[parent]
     if np.all(par[parent] < 0):
-        if unanchored_p is not None:
-            u = np.asarray(unanchored_p, dtype=bool)
-            reset = reset | u
-            if n_bins > 1:
-                reset[1:] |= u[:-1]
-            blocked = blocked | u
-        segment = np.cumsum(reset)
-        comparable = (
-            (x_mat[0] != x_mat[1])
-            & (np.minimum(x_mat[0], x_mat[1]) == np.minimum(y_mat[0], y_mat[1]))
-            & (np.maximum(x_mat[0], x_mat[1]) == np.maximum(y_mat[0], y_mat[1]))
-        )
-        swapped = comparable & (y_mat[0] == x_mat[1])
-        size = int(segment[-1]) + 1
-        n_comparable = np.bincount(segment[comparable], minlength=size)
-        n_swapped = np.bincount(segment[swapped], minlength=size)
-        has_swaps = n_swapped > 0
-        mixed = n_swapped < n_comparable
-        blocked |= (has_swaps & mixed)[segment]
-        flip = (has_swaps & ~mixed)[segment]
+        reset, blocked, flip = align_unlinked_parent_segments(x_mat, y_mat, reset, blocked, unanchored_p)
     blocked |= (np.where(flip, y_mat[1], y_mat[0]) != x_mat[0]) | (np.where(flip, y_mat[0], y_mat[1]) != x_mat[1])
     va = np.where(a[0] >= tau, 0, np.where(a[1] >= tau, 1, -1))
     vb = np.where(b[0] >= tau, 0, np.where(b[1] >= tau, 1, -1))
@@ -876,7 +883,8 @@ def _edge_chain_one(
 
 
 def _prepare_release_context(
-    solves, inputs, sites, breaks, uncertainties, parameters, workspace, *, bin_edges, site_indices, yield_ctx
+    solves, inputs, sites, breaks, uncertainties, parameters, workspace, *, bin_edges, site_indices, yield_ctx,
+    mix_flips: np.ndarray | None = None,
 ):
     """Build shared per-component release metadata and per-sample job arguments for pending releases."""
     # Interior departure rate from painting's saved cal_ref[sw >= 2] (no-op fallback to saved eps if absent)
@@ -886,7 +894,7 @@ def _prepare_release_context(
         cal_ref = _resolve_calibration_reference(workspace.calibration_reference)
         if cal_ref is not None:
             bin_sites = np.asarray(inputs.painting.bins.stops - inputs.painting.bins.starts, dtype=np.int64)
-            interior = interior_bin_mask(
+            interior = interior_bin_weights(
                 solves[0].X,
                 solves[1].X,
                 bin_distance_morgans=inputs.genetic_map.distance_morgans,
@@ -931,7 +939,7 @@ def _prepare_release_context(
     jobs = [
         _release_arguments(
             solved, inputs, sites, breaks, uncertainty, parameters, workspace,
-            eps_release=eps_release, yield_ctx=yield_ctx,
+            eps_release=eps_release, yield_ctx=yield_ctx, mix_flips=mix_flips,
         )
         for solved, uncertainty in zip(solves, uncertainties, strict=True)
     ]
@@ -943,7 +951,8 @@ def _prepare_release_context(
 
 
 def _sample_releases(
-    solves, inputs, sites, breaks, uncertainties, parameters, workspace, *, bin_edges, site_indices, yield_ctx=None
+    solves, inputs, sites, breaks, uncertainties, parameters, workspace, *, bin_edges, site_indices, yield_ctx=None,
+    mix_flips: np.ndarray | None = None,
 ):
     """Release samples in topological generation waves W_0, W_1, ... across both solves (FP15-FP19, AB_cap).
 
@@ -1002,7 +1011,7 @@ def _sample_releases(
     bin_de, site_pos, site_cum_morgans, bin_first, bin_last, jobs, copy_switch_rate, protected_index, bin_cum = (
         _prepare_release_context(
             solves, inputs, sites, breaks, uncertainties, parameters, workspace,
-            bin_edges=bin_edges, site_indices=site_indices, yield_ctx=yield_ctx,
+            bin_edges=bin_edges, site_indices=site_indices, yield_ctx=yield_ctx, mix_flips=mix_flips,
         )
     )
 
@@ -1105,6 +1114,7 @@ def _stream_component_releases(
     lo: int,
     need_component_memo: bool,
     release_allocate: Callable[..., np.ndarray] | None = None,
+    mix_flips: np.ndarray | None = None,
 ):
     """Stream sample releases, agreement, resets, and meiosis chains in bounded wave sub-batches.
 
@@ -1274,7 +1284,7 @@ def _stream_component_releases(
     if pending_samples:
         rel_ctx = _prepare_release_context(
             solves, inputs, sites, breaks, uncertainties, parameters, workspace,
-            bin_edges=bin_edges, site_indices=site_indices, yield_ctx=yield_ctx,
+            bin_edges=bin_edges, site_indices=site_indices, yield_ctx=yield_ctx, mix_flips=mix_flips,
         )
         stack = list(pending_samples)
         while stack:
@@ -1289,13 +1299,13 @@ def _stream_component_releases(
 
     carry_bp = workspace.read_carry_bp
     map_work = workspace.map_work or map
-    paint_states: np.ndarray | None = None
+    paint_state_probs: tuple[np.ndarray, np.ndarray] | None = None
 
-    def _ensure_paint_states() -> np.ndarray:
-        nonlocal paint_states
-        if paint_states is None:
-            paint_states = _state_alleles(painting.states, painting.panel_inference, painting.states.n_states)
-        return paint_states
+    def _ensure_paint_state_probs() -> tuple[np.ndarray, np.ndarray]:
+        nonlocal paint_state_probs
+        if paint_state_probs is None:
+            paint_state_probs = _state_allele_probs(painting.states, painting.panel_inference, painting.states.n_states)
+        return paint_state_probs
 
     b_per_site = 11 if workspace.scores else 3
     per_sample_bytes = max(1, 3 * b_per_site * len(site_bins))
@@ -1356,7 +1366,7 @@ def _stream_component_releases(
                     if painting.eligible[n] and high_n.any():
                         need_ps = True
                 del r_pair
-                ps_arr = _ensure_paint_states() if need_ps else None
+                ps_probs = _ensure_paint_state_probs() if need_ps else None
 
                 def _consume(sample: int):
                     rel0, rel1 = sub_rel[sample]
@@ -1365,8 +1375,8 @@ def _stream_component_releases(
                         tie_starts = np.searchsorted(site_indices, painting_ties[sample], side="right")
                         withhold_local_phase(
                             ag, high_sub[sample], site_bins, tie_starts,
-                            lambda value, s=sample: paint_parity(
-                                painting, s, value.calls, value.undetermined, site_bins, panel_columns, ps_arr
+                            lambda value, s=sample: paint_parity_scores(
+                                painting, s, value.calls, value.undetermined, site_bins, panel_columns, ps_probs
                             ),
                         )
                     sb0, sb1 = tuple(rel0.set_breaks), tuple(rel1.set_breaks)
@@ -1417,15 +1427,15 @@ def _stream_component_releases(
                 support_map[n] = sups
             if flip_st_n is not None and high_n.any():
                 assert ss_n is not None
-                ps_arr = _ensure_paint_states()
+                ps_probs = _ensure_paint_state_probs()
                 calls_s = np.asarray(contig_calls[n, idx_key], dtype=np.int8)
                 und_s = np.ascontiguousarray(contig_und[n, idx_key] != 0, dtype=bool)
                 ag_tmp = AgreedRelease(calls_s, und_s, ss_n, None)
                 tie_starts = np.searchsorted(site_indices, painting_ties[n], side="right")
                 withhold_local_phase(
                     ag_tmp, high_n, site_bins, tie_starts,
-                    lambda value, s=n: paint_parity(
-                        painting, s, value.calls, value.undetermined, site_bins, panel_columns, ps_arr
+                    lambda value, s=n: paint_parity_scores(
+                        painting, s, value.calls, value.undetermined, site_bins, panel_columns, ps_probs
                     ),
                 )
                 contig_und[n, idx_key] = np.where(und_s, 3, 0)
@@ -1476,7 +1486,10 @@ def _release_law(cohort, sample, left, right):
     return dosage_frequencies(gather_laws(cohort, slice(left, right), slice(sample, sample + 1))[0])
 
 
-def _release_arguments(model, inputs, sites, breaks, uncertainty, parameters, workspace, *, eps_release, yield_ctx=None):
+def _release_arguments(
+    model, inputs, sites, breaks, uncertainty, parameters, workspace, *, eps_release, yield_ctx=None,
+    mix_flips: np.ndarray | None = None,
+):
     """Every sample's release inputs from one fixed solve, in run order."""
     site_bins, alleles, site_gl, site_cohort = sites
     break_bins, tie_cuts = breaks
@@ -1504,6 +1517,9 @@ def _release_arguments(model, inputs, sites, breaks, uncertainty, parameters, wo
             allele_misread=inputs.painting.allele_misread,
             release_epsilon=eps_release,
             yield_ctx=yield_ctx,
+            founder_weight=(1.0 if inputs.observations.founder_weights is None
+                            else float(inputs.observations.founder_weights[sample])),
+            mix_flips=mix_flips,
         )
         values.append((model, sample, context))
     return values
@@ -1596,7 +1612,9 @@ def _phase_component_with_ties(
     junctions, withheld, pairing, break_bins, tie_cuts = _forced_breaks(
         inputs, models, parents, bin_edges, painting_ties, ties=ties, theta_m=rates.theta_m
     )
-    site_indices, site_bins, site_alleles, panel_columns = _release_sites(inputs, bin_edges, model.B)
+    site_indices, site_bins, site_alleles, panel_columns, site_mix_flips = _release_sites_with_mix(
+        inputs, bin_edges, model.B
+    )
     if workspace.prepare_likelihoods is None:
         raw_gl = (
             inputs.observations.likelihoods[:, site_indices]
@@ -1626,6 +1644,7 @@ def _phase_component_with_ties(
             map_work=chunks,
             yield_ctx=yield_ctx,
             prior_bounds=parameters.prior_bounds,
+            mix_flips=site_mix_flips,
         )
         for solved in models
     )
@@ -1674,6 +1693,7 @@ def _phase_component_with_ties(
             lo=lo,
             need_component_memo=need_component_memo,
             release_allocate=emission_allocate,
+            mix_flips=site_mix_flips,
         )
         del site_gl, site_cohort, yield_ctx
         if not keep_emissions:
@@ -1772,14 +1792,14 @@ def _phase_component_with_ties(
         bin_edges=bin_edges,
         site_indices=site_indices,
         yield_ctx=yield_ctx,
+        mix_flips=site_mix_flips,
     )
     del site_gl, site_cohort, yield_ctx
     if not keep_emissions:
         del models, model, mirror
-    high = high_noncopy(model_views, releases, parameters.phase_posterior, map_work=map_work)
-    # Each painting state's allele on the original painting panel: the painting's order of a phased heterozygote
-    # under its label posterior (paint_parity, FP20).
-    paint_states = _state_alleles(painting.states, painting.panel_inference, painting.states.n_states)
+    high = noncopy_weight(noncopy_support(model_views, releases, map_work=map_work), parameters.phase_posterior)
+    # Each painting state's continuous allele probabilities on the original painting panel (paint_parity_scores, D10-25).
+    paint_state_probs = _state_allele_probs(painting.states, painting.panel_inference, painting.states.n_states)
 
     def agree_sample(sample):
         agreed = agreement(releases[0][sample], releases[1][sample], site_bins)
@@ -1787,8 +1807,8 @@ def _phase_component_with_ties(
             tie_starts = np.searchsorted(site_indices, painting_ties[sample], side="right")
             withhold_local_phase(
                 agreed, high[sample], site_bins, tie_starts,
-                lambda value: paint_parity(
-                    painting, sample, value.calls, value.undetermined, site_bins, panel_columns, paint_states
+                lambda value: paint_parity_scores(
+                    painting, sample, value.calls, value.undetermined, site_bins, panel_columns, paint_state_probs
                 ),
             )
         return agreed

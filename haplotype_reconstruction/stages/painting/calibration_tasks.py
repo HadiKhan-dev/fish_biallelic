@@ -280,7 +280,7 @@ _DIVISOR_POOLED_MAX = 32
 
 
 def _strengths(config, read, contigs):
-    """Pool the scalar held-out scores and select the two strengths with the existing tie rule (single pass)."""
+    """Pool the scalar held-out scores and select continuous strengths in log-divisor space (D08-05)."""
     if read:
         return float(config.confidence_divisor), float(config.path_divisor), ()
     grid = sorted(set(config.divisor_grid))
@@ -297,8 +297,10 @@ def _strengths(config, read, contigs):
                 cells[d] += row[3]
                 paths[d].append(row[4])
     pooled = tuple((float(d), fsum(densities[d]), cells[d], fsum(paths[d])) for d in grid)
-    confidence = min(pooled, key=lambda x: (-x[1], x[0]))[0]
-    path = min(pooled, key=lambda x: (-x[3], x[0]))[0]
+    if all(row[2] == 0 for row in pooled):
+        return float(grid[0]), float(grid[0]), pooled
+    confidence = science.smooth_divisor(grid, [row[1] for row in pooled])
+    path = science.smooth_divisor(grid, [row[3] for row in pooled])
     return confidence, path, pooled
 
 

@@ -266,10 +266,10 @@ def test_act54_b_l2_sparse_radix_sort_and_mergesort_paths():
     ends = np.array([b_c], dtype=np.int64)
     flat_got, reuse_got = preprocessing.occupancy(raw, ends)
 
-    # Pure-Python reference
-    modes = np.full((n_s, 2), -1, dtype=np.int64)
+    # Pure-Python reference (D09-08: exact distributional allele-sharing overlap)
     used = np.zeros(n_s)
     dev = np.zeros(n_s)
+    dists: list[dict[tuple[int, int], float]] = []
     for i in range(n_s):
         cnts: dict[tuple[int, int], int] = {}
         tot = 0
@@ -282,28 +282,31 @@ def test_act54_b_l2_sparse_radix_sort_and_mergesort_paths():
             tot += 1
         used[i] = tot
         if tot == 0:
-            modes[i, 0] = -2
+            dists.append({})
             continue
         hi = max(cnts.values())
-        tops = [k for k, c in cnts.items() if c == hi]
-        if len(tops) == 1:
-            modes[i, 0], modes[i, 1] = tops[0]
         dev[i] = tot - hi
+        dists.append({k: c / tot for k, c in cnts.items()})
     flat_ref = used / b_c * np.exp(-25.0 * dev / np.maximum(used, 1.0))
     tog = np.zeros((n_s, n_s))
     avail = np.zeros((n_s, n_s))
     for i in range(n_s):
-        a, b0 = modes[i]
-        if a == -2:
+        if not dists[i]:
             continue
         for j in range(i + 1):
-            p, q = modes[j]
-            if p == -2:
+            if not dists[j]:
                 continue
             avail[i, j] += b_c
-            same = (a == b0) if j == i else (a in (p, q) or b0 in (p, q))
-            if same or a < 0 or p < 0:
-                tog[i, j] += b_c
+            if i == j:
+                ov = sum(p for (u, v), p in dists[i].items() if u == v)
+            else:
+                ov = sum(
+                    pi * pj
+                    for (a, b0), pi in dists[i].items()
+                    for (p, q), pj in dists[j].items()
+                    if a in (p, q) or b0 in (p, q)
+                )
+            tog[i, j] += b_c * ov
     reuse_ref = np.zeros(n_s)
     for i in range(n_s):
         for j in range(i + 1):
@@ -375,7 +378,8 @@ def test_t2_37_scan_single_in_best_pair_and_int64_lb_res():
     assert int(x[2, ped_params.X_SINGLE_DONOR]) == 3
     assert x[2, ped_params.X_SINGLE_IN_BEST_PAIR] == 0.0  # exact: 0/1 indicator
     assert int(x[4, ped_params.X_SINGLE_DONOR]) == 5
-    assert x[4, ped_params.X_SINGLE_IN_BEST_PAIR] == 0.0  # exact: 0/1 indicator
+    # D09-10: smooth exponential decay exp(-100 * (containing - best)) across the best-pair tie boundary.
+    assert_allclose(x[4, ped_params.X_SINGLE_IN_BEST_PAIR], math.exp(-100.0 * (0.5 - 0.4)), rtol=RTOL, atol=ATOL)
 
     # Confirm lb_res subtraction at scan.py widens all three operands to np.int64 (no int32 wrap at > 2^30).
     scan_src = (REPO_ROOT / "haplotype_reconstruction/science/pedigree/budget/scan.py").read_text(encoding="utf-8")
@@ -519,7 +523,7 @@ def test_act54_b_l3_site_error_overlapping_sweepline(monkeypatch):
 def test_act17_orient_half_mass_cap_mirror_and_linear_scaling():
     assert switch_refine._MAX_HALF_MASS_STEPS == 256
 
-    # 1. Sparse match at d = 2,000 across empty bins still resolves in 1 jump (no false truncation).
+    # 1. Sparse match at d = 2,000 across empty bins still resolves smoothly without underflow (D10-17).
     b_sp = 5000
     posts_sp = np.zeros((b_sp, 3, 3), dtype=np.float64)
     posts_sp[:, 1, 2] = 1.0
@@ -528,34 +532,43 @@ def test_act17_orient_half_mass_cap_mirror_and_linear_scaling():
     z_sp = np.zeros((1, 3, 3), dtype=np.float64)
     z_sp[0, 0, 1] = z_sp[0, 1, 0] = 0.5
     out_sp = switch_refine.orient_zone_slice_from_posts(z_sp, posts_sp, np.array([2500], dtype=np.int64), ())
-    assert_allclose(out_sp[0, 0, 1], 1.0, rtol=RTOL, atol=ATOL)
+    prior = switch_refine._ORIENT_PRIOR_MASS
+    exp_sp = (6e-13 + 0.5 * prior) / (6e-13 + prior)
+    assert_allclose(out_sp[0, 0, 1], exp_sp, rtol=RTOL, atol=ATOL)
 
-    # 2. Tightened s_half floor (5e-13 - 1e-24) still pairs 9.9e-13 with 4.995e-13.
+    # 2. Symmetric unequal-mass bins at d = 5 combine smoothly with conjugate prior mass (D10-17).
     posts_t = np.zeros((20, 3, 3), dtype=np.float64)
     posts_t[:, 1, 2] = 1.0
-    posts_t[5, 0, 1] = 9.9e-13
-    posts_t[15, 0, 1] = 4.995e-13
+    m1, m2 = 9.9e-13, 4.995e-13
+    posts_t[5, 0, 1] = m1
+    posts_t[15, 0, 1] = m2
     out_t = switch_refine.orient_zone_slice_from_posts(z_sp, posts_t, np.array([10], dtype=np.int64), ())
-    assert_allclose(out_t[0, 0, 1], 1.0, rtol=RTOL, atol=ATOL)
+    w1, w2 = m1 * (m1 / (m1 + prior)), m2 * (m2 / (m2 + prior))
+    p1, p2 = (m1 + 0.5 * prior) / (m1 + prior), (m2 + 0.5 * prior) / (m2 + prior)
+    assert_allclose(out_t[0, 0, 1], (w1 * p1 + w2 * p2) / (w1 + w2), rtol=RTOL, atol=ATOL)
 
-    # 3. Exhausting _MAX_HALF_MASS_STEPS falls back to nearest single-sided bin (> 1e-12), or 0.5 if absent.
+    # 3. D10-17 continuous pooling eliminates the 256-bin cap truncation: nearest populated bins dominate smoothly.
     cap = switch_refine._MAX_HALF_MASS_STEPS
     b_cap = 2 * (cap + 120) + 1
     mid = b_cap // 2
     posts_c = np.zeros((b_cap, 3, 3), dtype=np.float64)
     posts_c[:, 1, 2] = 1.0
-    posts_c[0, 0, 1] = 0.99e-12  # forces comp_floor = 0.01e-12
+    posts_c[0, 0, 1] = 0.99e-12
     for d in range(1, cap + 20):
         posts_c[mid - d, 0, 1] = 0.55e-12
-        posts_c[mid + d, 0, 1] = 0.44e-12  # sum 0.99e-12 <= 1e-12, not skippable
+        posts_c[mid + d, 0, 1] = 0.44e-12
     posts_c[mid - (cap + 40), 0, 1] = 0.6e-12
-    posts_c[mid + (cap + 40), 0, 1] = 0.6e-12  # beyond step cap
+    posts_c[mid + (cap + 40), 0, 1] = 0.6e-12
     out_c = switch_refine.orient_zone_slice_from_posts(z_sp, posts_c, np.array([mid], dtype=np.int64), ())
-    assert_allclose(out_c[0, 0, 1], 0.5, rtol=RTOL, atol=ATOL)
-    # Add a single-sided bin (> 1e-12) at d = cap + 80 -> must be used as fallback.
+    m_l, m_r = 0.55e-12, 0.44e-12
+    wl, wr = m_l * (m_l / (m_l + prior)), m_r * (m_r / (m_r + prior))
+    pl, pr = (m_l + 0.5 * prior) / (m_l + prior), (m_r + 0.5 * prior) / (m_r + prior)
+    exp_d1 = (wl * pl + wr * pr) / (wl + wr)
+    assert_allclose(out_c[0, 0, 1], exp_d1, rtol=RTOL, atol=ATOL)
+    # Adding a distant opposing bin at d = cap + 80 does not discontinuously override the nearer d = 1 evidence.
     posts_c[mid + (cap + 80), 1, 0] = 2e-12
     out_fb = switch_refine.orient_zone_slice_from_posts(z_sp, posts_c, np.array([mid], dtype=np.int64), ())
-    assert_allclose(out_fb[0, 1, 0], 1.0, rtol=RTOL, atol=ATOL)
+    assert_allclose(out_fb[0, 0, 1], exp_d1, rtol=RTOL, atol=ATOL)
 
     # 4. Strict mirror symmetry on T2-ADV F1 adversarial witness where the step cap fires.
     b_m = 900
@@ -949,7 +962,7 @@ def test_linear_ram_refine_and_release_chunked_parity(monkeypatch):
 
 
 def test_447_overloads_and_repo_invariants():
-    assert len(ped_budget_kernels.OVERLOADS) == 56
+    assert len(ped_budget_kernels.OVERLOADS) == 57
     checked_mods = {
         directional.__name__,
         preprocessing.__name__,

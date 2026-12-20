@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from ...store.namespace import StoreLocation
     from ..configure import ResolvedConfiguration
 
+import math
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
@@ -159,7 +160,9 @@ def read_state_builder(
             resident = counts, evidence.positions
         builder = stage_builder(
             base, file, evidence_identity, cohort, None, painting.parameters, unit_batches=True,
-            read_setup=setup, corrected_rows=corrected_rows, allele_misread=painting.allele_misread,
+            read_setup=setup, corrected_rows=corrected_rows,
+            contamination_weights=getattr(evidence.likelihoods, "contamination_weights", None),
+            allele_misread=painting.allele_misread,
             resident=resident,
         )
         # The native kernels run one sample-parallel batch and write the parts once. This saves CPU by
@@ -337,6 +340,7 @@ def _direct_batch_samples(builder: ReadEmissionBuilder, sites: np.ndarray, reque
         # The robust fallback can include every sample. Own transitions, own laws, observations,
         # count ratios and the joint occupancy chain are live alongside the original tape.
         width = classes + 1
+        table_bytes += 24 * n_sites  # sparse donor ratios and slots
         table_bytes += n_sites * 8 * (classes**2 + 5 * classes + width**2 + width + 20)
     per_sample = max(1, int(part_bytes + max(transient, table_bytes)))
     return max(1, min(int(requested), int(budget) // per_sample))
@@ -357,7 +361,7 @@ def _apply_read_state_direct(
     from ...core.kernels import bounded_team
     from ...science.painting.emissions import gather_sites, informative_sites, mix_window, read_design_effect
     from ...science.painting.parameters import FOREIGN_BACKGROUND_PRIOR
-    from ...science.painting.read_inputs import _override_site_mask
+    from ...science.painting.read_inputs import _gather_overrides
     from ...science.painting.read_operator import (
         _build_site_tables_coherent,
         _compact_codes,
@@ -406,7 +410,6 @@ def _apply_read_state_direct(
         if miss is None
         else np.require(miss, dtype=np.float64, requirements=("C", "W"))
     )
-    is_override = _override_site_mask(evidence.likelihoods, sites_arr)
     pi_d = np.require(donor_prior(len(alt_rows), FOREIGN_BACKGROUND_PRIOR), dtype=np.float64, requirements=("C", "W"))
     site_corr = painted.transitions.site_correlation
     first_site, last_site = int(sites_arr[0]), int(sites_arr[-1]) + 1
@@ -414,9 +417,11 @@ def _apply_read_state_direct(
     def project_batch(start, stop):
         # Keep every temporary, including all fallback copies, scoped to one batch.
         rows = np.arange(start, stop, dtype=np.int64)
-        bypass = builder._bypassed(rows, first_site, last_site)
-        if not bypass.all():
+        deep = builder._bypassed(rows, first_site, last_site)
+        # A deep sample may still need gamma or a foreign donor.
+        if not builder._operator_bypass(rows, deep).all():
             samples = slice(start, stop)
+            is_override, donor = _gather_overrides(evidence.likelihoods, sites_arr, samples)
             gl, flags = gather_sites(evidence.likelihoods, evidence.observed, sites_arr, samples)
             gl_a = np.require(gl, dtype=np.float64, requirements=("C", "W"))
             seen_a = np.require(flags, dtype=np.bool_, requirements=("C", "W"))
@@ -433,6 +438,7 @@ def _apply_read_state_direct(
             weight = np.ascontiguousarray(1.0 / de, dtype=np.float64)
             if builder.foreign_read_share:
                 bypass_p, trans_own, law_own, class_lik, cond_loss = builder._site_parts_with_loss(rows, sites_arr)
+                bypass_p = builder._operator_bypass(rows, bypass_p)
                 if not bypass_p.all() and law_own.shape[2] > 1:
                     trans_a = np.require(trans_own, dtype=np.float64, requirements=("C", "W"))
                     law_a = np.require(law_own, dtype=np.float64, requirements=("C", "W"))
@@ -463,7 +469,7 @@ def _apply_read_state_direct(
                         _build_site_tables_coherent(
                             clik_a, law_a, seen_a, counts_a, err_a, loss_a, byp_a, gl_a, miss_a,
                             float(homozygote_factor), float(builder.allele_misread), gamma_site,
-                            kappa_own, r_ref, r_alt,
+                            kappa_own, r_ref, r_alt, *donor,
                         )
                     claim_threads()
                     fallback = project_coherent_read_state(
@@ -567,8 +573,8 @@ def execute_contig(
     from ...core.errors import InvariantError
     from ...engine.cpu import claim_threads, current_budget
     from ...science.phase.component import _EMISSION_ALLOC_BYTES, phase_contig
-    from ...science.phase.site_error import adjust_likelihoods, fit_site_error
-    from ...science.shared.observation import MissedLikelihoods, miss_likelihoods, miss_rates
+    from ...science.phase.site_error import adjust_likelihoods, adjust_likelihoods_mixture, fit_site_error
+    from ...science.shared.observation import miss_likelihoods, miss_rates
     from ...science.shared.yield_loss import PhaseYieldContext, build_state_yield_table
     from ...science.phase.window import site_windows
     from ...science.shared.cohort import painting_cohort
@@ -621,11 +627,13 @@ def execute_contig(
     def map_work(function: Callable[[T], R], items: Iterable[T]) -> list[R]:
         return budget.thread_map(function, items, label="family-phase independent work")
 
+    # Every changed row must invalidate cached evidence, even for a partial
+    # correction. Only the corrected fraction is unavailable to count models.
+    correction = _phase_correction_weights(evidence.likelihoods, len(evidence.sample_ids), corrected_rows)
     site_error = None
     site_miss = None
     if read_model is not None and evidence.counts is not None:
-        eligible = ~evidence.founder_excluded
-        eligible[list(corrected_rows)] = False
+        eligible = evidence.founder_weights * (1.0 - correction)
         # both hypotheses under the allele-loss law the rewrite is later read with (refit fr09)
         site_miss, site_miss_factor = miss_rates(evidence.likelihoods, slice(None))
         site_error = fit_site_error(
@@ -634,29 +642,13 @@ def execute_contig(
         )
         error, balance = read_model.error_and_heterozygote()
         inverse = read_model.heterozygote_inverse_concentration
-    corrected = frozenset(corrected_rows)
     has_any_yield = (
         read_model is not None
         and evidence.counts is not None
         and any(c.yield_sites is not None and len(c.yield_sites) > 0 for c in refit.components)
     )
     if has_any_yield:
-        corrected_mask = np.zeros(len(evidence.sample_ids), dtype=np.bool_)
-        if corrected_rows:
-            corrected_mask[np.asarray(corrected_rows, dtype=np.int64)] = True
-        override_sites = (
-            evidence.likelihoods.override_sites
-            if isinstance(evidence.likelihoods, MissedLikelihoods)
-            else None
-        )
-        override_mask: np.ndarray | None = None
-        if override_sites is not None and len(override_sites) > 0:
-            n_sites = len(evidence.positions)
-            sites_arr = np.asarray(override_sites, dtype=np.int64)
-            valid = sites_arr[(sites_arr >= 0) & (sites_arr < n_sites)]
-            if len(valid) > 0:
-                override_mask = np.zeros(n_sites, dtype=np.bool_)
-                override_mask[valid] = True
+        override_w_arr = _dense_override_weights(evidence.likelihoods, len(evidence.positions))
         yield_comp_count = sum(1 for c in refit.components if c.yield_sites is not None and len(c.yield_sites) > 0)
         yield_lock = threading.Lock()
         yield_union: tuple[np.ndarray, np.ndarray] | None = None
@@ -678,13 +670,26 @@ def execute_contig(
         ):
             return None
         abs_cols = observations.absolute_site_indices[indices]
-        exclude_mask = np.zeros(len(indices), dtype=np.bool_)
+        skip_w = np.zeros(len(indices), dtype=np.float64)
         if site_error is not None and site_error.prevalence:
-            exclude_mask |= site_error.direction[abs_cols] >= 0
-        if site_miss is not None and np.any(site_miss[abs_cols] != 0.0):
-            exclude_mask |= site_miss[abs_cols] != 0.0
-        if override_mask is not None:
-            exclude_mask |= override_mask[abs_cols]
+            p_err_all = getattr(site_error, "p_err", None)
+            if p_err_all is not None:
+                w_se = _smoothstep_arr(p_err_all[abs_cols].sum(axis=1) / 0.5)
+            else:
+                w_se = (site_error.direction[abs_cols] >= 0).astype(np.float64)
+            skip_w = 1.0 - (1.0 - skip_w) * (1.0 - w_se)
+        if site_miss is not None:
+            miss_abs = np.abs(site_miss[abs_cols])
+            if np.any(miss_abs > 0.0):
+                # Smoothly attenuate FR10 yield LLR over |site_miss| in [0, 0.25] (aligned with W3B refit; D10-04).
+                w_miss = _smoothstep_arr(miss_abs / 0.25)
+                skip_w = 1.0 - (1.0 - skip_w) * (1.0 - w_miss)
+        if override_w_arr is not None:
+            ov_w = override_w_arr[abs_cols]
+            if np.any(ov_w > 0.0):
+                w_ov = _smoothstep_arr(ov_w / 0.5)
+                skip_w = 1.0 - (1.0 - skip_w) * (1.0 - w_ov)
+        exclude_mask = skip_w >= 1.0
         states = painting.components[component].states
         table = build_state_yield_table(
             comp_refit.yield_sites,
@@ -696,6 +701,13 @@ def execute_contig(
         )
         if table is None:
             return None
+        skip_active = skip_w[table.active_cols]
+        if np.any(skip_active > 0.0):
+            keep_active = 1.0 - skip_active
+            attenuated_rho = np.ascontiguousarray(
+                1.0 + (table.state_rho - 1.0) * keep_active[None, :], dtype=np.float64
+            )
+            table = replace(table, state_rho=attenuated_rho)
         abs_active = abs_cols[table.active_cols]
         counts_src = evidence.counts
         assert counts_src is not None
@@ -732,7 +744,7 @@ def execute_contig(
             error=np.asarray(error, dtype=np.float64),
             het=np.asarray(balance, dtype=np.float64),
             inverse=float(inverse),
-            corrected=corrected_mask,
+            corrected=correction,
         )
 
     def prepare_likelihoods(observations: PhaseObservations, indices: np.ndarray, site_bins: np.ndarray) -> np.ndarray:
@@ -745,7 +757,24 @@ def execute_contig(
             output = np.empty(shape, dtype=np.float32)
             windows = ((0, shape[1]),)
         updates = []
-        if site_error is not None and site_error.prevalence:
+        use_mixture = (
+            site_error is not None
+            and site_error.prevalence
+            and getattr(site_error, "p_err", None) is not None
+            and getattr(site_error, "mean_rates", None) is not None
+        )
+        if use_mixture:
+            columns = observations.absolute_site_indices[indices]
+            p_err_c = site_error.p_err[columns]
+            mean_rates_c = site_error.mean_rates[columns]
+            p_tot_c = p_err_c[:, 0] + p_err_c[:, 1]
+            for left, right in windows:
+                active = left + np.flatnonzero(p_tot_c[left:right] > 1e-12)
+                if active.size:
+                    sites = columns[active]
+                    miss, homozygote_factor = miss_rates(evidence.likelihoods, sites)
+                    updates.append((active, sites, p_err_c[active], mean_rates_c[active], miss, homozygote_factor))
+        elif site_error is not None and site_error.prevalence:
             columns = observations.absolute_site_indices[indices]
             direction = site_error.direction[columns]
             for left, right in windows:
@@ -770,18 +799,33 @@ def execute_contig(
                     for lo in range(left, right, copy_chunk):
                         hi = min(right, lo + copy_chunk)
                         output[sample, lo:hi] = gather_likelihoods(likelihoods, indices[lo:hi], sample_slice)[0]
-            if sample not in corrected:
-                for active, sites, direction, rate, miss, homozygote_factor in updates:
+            clean = 1.0 - correction[sample]
+            if clean > 0.0:
+                for active, sites, param_a, param_b, miss, homozygote_factor in updates:
                     sample_counts = evidence.counts[sample, sites]
-                    adjust_likelihoods(
-                        output[sample], sample_counts, active, direction, rate,
-                        error[sample], balance[sample], inverse,
-                    )
-                    if np.any(miss != 0.0):
-                        rewritten = (sample_counts > 0).any(axis=1)  # adjust_likelihoods' cells
-                        cells = active[rewritten]
-                        output[sample, cells] = miss_likelihoods(output[sample, cells], miss[rewritten],
-                                                                 homozygote_factor)
+                    if use_mixture or clean < 1.0:
+                        if use_mixture:
+                            probs = param_a if clean == 1.0 else clean * param_a
+                            rates = param_b
+                        else:
+                            # A directed error call is a unit mass on that direction.
+                            probs = clean * (param_a[:, None] == np.array([0, 2]))
+                            rates = np.column_stack((param_b, param_b))
+                        adjust_likelihoods_mixture(
+                            output[sample], sample_counts, active, probs, rates,
+                            error[sample], balance[sample], inverse,
+                            miss=miss, homozygote_factor=homozygote_factor,
+                        )
+                    else:
+                        adjust_likelihoods(
+                            output[sample], sample_counts, active, param_a, param_b,
+                            error[sample], balance[sample], inverse,
+                        )
+                        if np.any(miss != 0.0):
+                            rewritten = (sample_counts > 0).any(axis=1)  # adjust_likelihoods' cells
+                            cells = active[rewritten]
+                            output[sample, cells] = miss_likelihoods(output[sample, cells], miss[rewritten],
+                                                                     homozygote_factor)
             if windowed:
                 discard_pages(output[sample])
 
@@ -948,17 +992,125 @@ def publish_contig(
     return claim_or_load(file, records.KEY, expected.identity, load=_load, compute=_compute)
 
 
+def _smoothstep_scalar(u: float) -> float:
+    if u <= 0.0:
+        return 0.0
+    if u >= 1.0:
+        return 1.0
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _smoothstep_arr(x: np.ndarray) -> np.ndarray:
+    u = np.clip(x, 0.0, 1.0)
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _phase_correction_weights(likelihoods: Any, n_samples: int, corrected_rows: tuple[int, ...]) -> np.ndarray:
+    """Per-library correction, including through the sparse allele-loss view."""
+    weights = getattr(likelihoods, "contamination_weights", None)
+    if weights is not None:
+        return np.clip(np.asarray(weights, dtype=np.float64), 0.0, 1.0)
+    correction = np.zeros(n_samples)
+    if corrected_rows:
+        correction[np.asarray(corrected_rows, dtype=np.int64)] = 1.0
+    return correction
+
+
+def _dense_override_weights(likelihoods: Any, n_sites: int) -> np.ndarray | None:
+    """Resolve sparse or dense site-class override weights on a ``MissedLikelihoods`` view to float64 [n_sites].
+
+    W3B's ``_WeightedMissedLikelihoods`` stores ``override_weights`` parallel to ``override_sites`` (length
+    ``len(override_sites)``), whereas dense synthetic fixtures may attach a length-``n_sites`` vector and legacy
+    boolean override views omit ``override_weights`` altogether (defaulting to ``1.0`` at valid ``override_sites``).
+    """
+    from ...science.shared.observation import MissedLikelihoods
+
+    cur = likelihoods
+    while cur is not None and not isinstance(cur, MissedLikelihoods):
+        cur = getattr(cur, "source", None)
+    if cur is None or n_sites <= 0:
+        return None
+    override_sites = cur.override_sites
+    override_weights = getattr(cur, "override_weights", None)
+    if override_sites is not None and len(override_sites) > 0:
+        sites_arr = np.asarray(override_sites, dtype=np.int64)
+        in_bounds = (sites_arr >= 0) & (sites_arr < n_sites)
+        if override_weights is not None and len(override_weights) == len(override_sites):
+            if not np.any(in_bounds):
+                return None
+            out = np.zeros(n_sites, dtype=np.float64)
+            out[sites_arr[in_bounds]] = np.clip(
+                np.asarray(override_weights, dtype=np.float64)[in_bounds], 0.0, 1.0
+            )
+            return out
+        if override_weights is not None and len(override_weights) == n_sites:
+            return np.clip(np.asarray(override_weights, dtype=np.float64), 0.0, 1.0)
+        if not np.any(in_bounds):
+            return None
+        out = np.zeros(n_sites, dtype=np.float64)
+        out[sites_arr[in_bounds]] = 1.0
+        return out
+    if override_weights is not None and len(override_weights) == n_sites:
+        return np.clip(np.asarray(override_weights, dtype=np.float64), 0.0, 1.0)
+    return None
+
+
+def _resolve_phase_read_model(decisions: Any, fixed_error: float, n_samples: int) -> ReadModelFit:
+    """Resolve family phase's read model with smooth shrinkage between fitted and fixed_model (D10-01).
+
+    When ``decisions.applied`` is False or no selected candidate exists, returns ``fixed_model``. When applied,
+    smoothly shrinks ``(error_logit, balance_logit, inv_conc, mixing)`` from ``fixed_model`` toward the selected
+    fitted model over ``min(fold_observations) in [0, 64]`` using a C^1 cubic smoothstep so sparse/borderline
+    contigs transition continuously without snapping discontinuously between fixed and fitted models, while all
+    real contigs (``min_fold >= 64``) match the fitted model identically. Strictly 0/1 REF/ALT swap equivariant.
+    """
+    from ...science.evidence.read_model.fit import fixed_model
+
+    base = fixed_model(fixed_error, n_samples)
+    if not getattr(decisions, "applied", False):
+        return base
+    selected = getattr(decisions, "selected", None)
+    candidates = getattr(decisions, "candidates", None)
+    if selected is None or not candidates or selected not in candidates:
+        return base
+    fitted = candidates[selected]
+    fold_obs = getattr(decisions, "fold_observations", ())
+    if fold_obs:
+        n_eff = float(min(int(v) for v in fold_obs))
+        w = _smoothstep_scalar(n_eff / 64.0)
+    else:
+        obs_used = int(getattr(decisions, "observations_used", 0))
+        w = _smoothstep_scalar(float(obs_used) / 64.0) if obs_used > 0 else 1.0
+    if w <= 0.0:
+        return base
+    if w >= 1.0:
+        return fitted
+    err_logit = w * np.asarray(fitted.error_logit, dtype=np.float64) + (1.0 - w) * np.asarray(
+        base.error_logit, dtype=np.float64
+    )
+    bal_logit = w * np.asarray(fitted.balance_logit, dtype=np.float64) + (1.0 - w) * np.asarray(
+        base.balance_logit, dtype=np.float64
+    )
+    mix = w * np.asarray(fitted.mixing, dtype=np.float64) + (1.0 - w) * np.asarray(base.mixing, dtype=np.float64)
+    inv_conc = w * float(fitted.heterozygote_inverse_concentration)
+    log_conc = None if inv_conc <= 0.0 else float(-math.log(inv_conc))
+    return replace(
+        fitted,
+        error_logit=err_logit,
+        balance_logit=bal_logit,
+        log_concentration=log_conc,
+        mixing=mix,
+    )
+
+
 def _phase_evidence(reader, contig):
     """Open checked counts and GLs together so paired evidence can share their dictionary."""
-    from ...science.evidence.read_model.fit import fixed_model
     from ..evidence import records
 
     evidence = reader.require(reader.request(records, "evidence", contig, counts=True), contig)
     decisions = required_product(reader, records, "summary", contig).read_model
-    if decisions.applied:
-        return evidence, decisions.candidates[decisions.selected]
     fixed_error = reader.manifest["parameters"]["evidence"]["read_model"]["fixed_error"]
-    return evidence, fixed_model(fixed_error, len(evidence.sample_ids))
+    return evidence, _resolve_phase_read_model(decisions, fixed_error, len(evidence.sample_ids))
 
 
 def _load_phase_inputs(loaders):

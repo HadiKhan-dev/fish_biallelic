@@ -158,8 +158,8 @@ def site_log_emissions(likelihoods, observed, haplotypes, cohort=None):
 
 
 def bins_of(length, snps_per_bin):
-    """Bin edges: snps_per_bin sites per bin when the block has more sites than that, else one bin per site."""
-    width = snps_per_bin if 1 < snps_per_bin < length else 1
+    """Bin edges: uniform ``max(1, snps_per_bin)`` sites per bin for all block lengths (D04-41)."""
+    width = max(1, int(snps_per_bin))
     return [(start, min(start + width, length)) for start in range(0, length, width)]
 
 

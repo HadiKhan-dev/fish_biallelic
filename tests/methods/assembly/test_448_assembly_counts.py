@@ -92,7 +92,10 @@ def test_gate_complementary_row_orbits_and_identical_copies():
     panels = tuple(_panel(b, np.array([[0], [1]], np.int8)) for b in range(4))
     rows = np.array([[0, 0, 0, 0], [1, 1, 1, 1], [0, 0, 0, 1]])
     h = np.array([2.56, .67, .001], np.float32)
-    evidence = np.array([[h] * 4, [h[::-1], np.ones(3), np.ones(3), h]], np.float32)
+    # Four copies of the two-sample cohort: the forward-backward gate (4.52 D06-02) shares responsibility between
+    # rows 0 and 2 on the three blocks where they are identical, so one copy (1.87 nats) no longer clears the
+    # 2.37-nat threshold; four copies give 7.46 nats, a clear margin for the invariance checks below.
+    evidence = np.array([[h] * 4, [h[::-1], np.ones(3), np.ones(3), h]] * 4, np.float32)
     genetic_map = ChromosomeGeneticMap("synthetic", default_rate_cm_per_mb=1.)
     threshold = criterion.founder_code([2] * 4).at(3).threshold
     gate = founder_gate(panels, genetic_map, evidence)

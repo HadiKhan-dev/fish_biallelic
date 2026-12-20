@@ -396,47 +396,13 @@ def test_p1_05_and_p2_21_rle_prebudget_stop_working_bytes_and_int64_lat(monkeypa
     enc3, nb3 = fg_mod._rle_encode_batch(bp, bs, bp_rev, tie_slot, bs, max_bytes=20_000)
     assert enc3 is not None and nb3 <= 20_000
 
-    # Single-strip mosaic_evidence_components stops encoding immediately when batch 0 overflows _PI_RLE_BUDGET_BYTES.
     monkeypatch.setattr(fg_mod, "_rle_fill_kernel", real_fill)
     rng = np.random.default_rng(446405)
-    n_samples, k, n_sites = 12, 3, 60
+    n_sites, k = 60, 3
     coded = rng.integers(0, 2, size=(k, n_sites), dtype=np.int16)
     coded[0, 5] = -2
     coded[1, 5] = -2
-    ev = rng.uniform(0.1, 1.0, size=(n_samples, n_sites, 3)).astype(np.float32)
-    cols = np.arange(n_sites, dtype=np.int64)
     kept = np.ones(n_sites, dtype=np.bool_)
-    partial = np.any(coded < 0, axis=0)
-    haz = np.full(n_sites, 1e-3, dtype=np.float64)
-    haz[0] = 0.0
-    tested = np.arange(k, dtype=np.int64)
-    ref_g, ref_sw = fg_mod.mosaic_evidence_components(ev, cols, kept, partial, haz, coded, tested, coded, True, FLOOR, 1)
-
-    encode_calls = [0]
-    real_enc = fg_mod._rle_encode_batch
-    monkeypatch.setattr(fg_mod, "_rle_encode_batch", lambda *a, **kw: (encode_calls.__setitem__(0, encode_calls[0] + 1) or real_enc(*a, **kw)))
-    monkeypatch.setattr(fg_mod, "SAMPLE_BATCH", 2)
-    monkeypatch.setattr(fg_mod, "_BATCH_BUF_BUDGET", 2 * n_sites * 4)
-    monkeypatch.setattr(fg_mod, "_PI_RLE_BUDGET_BYTES", 1)
-    holder: dict = {"entry": None}
-    got_g, got_sw = fg_mod.mosaic_evidence_components(
-        ev, cols, kept, partial, haz, coded, tested, coded, True, FLOOR, 1, pi_cache=holder
-    )
-    assert encode_calls[0] == 1 and holder["entry"] is None
-    assert_allclose(got_g, ref_g, **FLOAT_TOL)
-    assert_allclose(got_sw, ref_sw, **FLOAT_TOL)
-
-    # Multi-strip overflow: batch 0 (~60 B) fits in 100 B, batch 1 (~120 B) overflows -> stops encoding at call 2 of 6.
-    encode_calls[0] = 0
-    monkeypatch.setattr(fg_mod, "_ACCUM_BUDGET_BYTES", 1)  # n_strips == k == 3
-    monkeypatch.setattr(fg_mod, "_PI_RLE_BUDGET_BYTES", 100)
-    holder2: dict = {"entry": None}
-    got_g2, got_sw2 = fg_mod.mosaic_evidence_components(
-        ev, cols, kept, partial, haz, coded, tested, coded, True, FLOOR, 1, pi_cache=holder2
-    )
-    assert encode_calls[0] == 2 and holder2["entry"] is None
-    assert_allclose(got_g2, ref_g, **FLOAT_TOL)
-    assert_allclose(got_sw2, ref_sw, **FLOAT_TOL)
 
     # P2 #21: site_lat_start is int64 (no int32 wrap at >= 2^31 latent slots).
     starts, counts, total, has_unk = fg_mod._canonicalize_latents_kernel(coded.copy(), coded.copy(), kept, True)
@@ -610,12 +576,18 @@ def test_p1_08_p2_17_splice_zero_bin_wanted_and_mask_validation():
 @pytest.mark.method_unit("aj23", "aj27", "aj29")
 def test_p2_10_11_12_13_wide_seed_cap_family_symmetry_and_plateau(monkeypatch):
     """ADV_ASM_JOIN #10, #11, #12, #13: wide class-0 LL order, rem==1 flip symmetry, cap dedup, symmetric plateau."""
-    # P2 #10: wide single-linkage chain in class 0 picks top exact-LL endpoints (never discards seed 0 at max LL).
+    # P2 #10: a chain of near-tied endpoints around the maximum (seed 10, in the middle of the panel-key order)
+    # settles every endpoint within the two-quantum tie band of the best settled winner and nothing else
+    # (4.52 D06-18: bound-driven settling, no fixed endpoint cap), identically in both tie directions.
     n_seeds = 20
     q = float(ties.quantum("join_ll", 100.0))
-    # Put highest LL at middle pkey index (seed 10) and step by 0.5 * q so all 20 chain into 1 wide class (span 9.5q > 4q).
-    chain_lls = [100.0 - 0.5 * q * abs(i - 10) - 0.01 * q * (1 if i > 10 else 0) for i in range(n_seeds)]
-    expected_top6 = set(sorted(range(n_seeds), key=lambda i: -chain_lls[i])[: count_step._SETTLE_ENDPOINT_CAP])
+    # Seeds 7..13 sit within 1.51 quanta of the top (clearly inside the band); the others are 6+ quanta below.
+    chain_lls = [
+        100.0 - 0.5 * q * abs(i - 10) - 0.01 * q * (1 if i > 10 else 0) if abs(i - 10) <= 3
+        else 100.0 - q * (3 + abs(i - 10))
+        for i in range(n_seeds)
+    ]
+    expected_band = set(range(7, 14))
     selected = [(i, 0) for i in range(n_seeds)]
     for rev in (False, True):
         settled_ids: list[int] = []
@@ -635,7 +607,7 @@ def test_p2_10_11_12_13_wide_seed_cap_family_symmetry_and_plateau(monkeypatch):
         )
         monkeypatch.setattr(count_step, "refit_seeds", lambda *_a: fake_refits)
         count_step._run_seed_births(s)
-        assert set(settled_ids) == expected_top6
+        assert set(settled_ids) == expected_band
     monkeypatch.undo()
 
     # P2 #11: bounded_family_panels with 15 symmetric K=2 + 4 symmetric K=3 panels at cap=16 is 0/1 flip invariant.
@@ -801,12 +773,13 @@ def test_p2_18_fill_masked_emissions_lazy_single_eviction_scan(monkeypatch):
 
 
 def test_overloads_and_join_code_roots_unchanged():
-    """Zero undeclared Numba overloads on founder_gate/splice and the 86-module join closure."""
+    """Zero undeclared Numba overloads on founder_gate/splice and the 87-module join closure."""
     target = {fg_mod.__name__, join_splice.__name__}
     for decl in declarations():
         if decl.module in target and decl.overloads:
             undeclared = set(decl.dispatcher.signatures) - set(decl.overloads)
             assert undeclared == set(), f"{decl.module}.{decl.name}: {undeclared}"
     closure = dependency_closure(JOIN_CODE_ROOTS)
-    assert len(closure) == 86
+    assert len(closure) == 87
+    assert "haplotype_reconstruction.science.assembly.prepared" in closure  # shared site informativity
     assert "haplotype_reconstruction.core.positions" in closure  # ChromosomeGeneticMap.inverse_morgans

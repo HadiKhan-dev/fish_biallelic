@@ -13,16 +13,16 @@ from scipy.special import expit, logsumexp
 from ...core.kernels import kernel, overload_table
 from ...core.numerics import log_add
 from ..shared.cohort import dosage_frequencies, gather_laws
-from ..shared.observation import count_log_likelihoods, hom_log_likelihood
+from ..shared.observation import count_log_likelihoods, hom_log_likelihood, miss_likelihoods
 from ..shared.yield_loss import _BB_LGAMMA_INV_MIN, _rising_log_sum
-from .inputs import _state_alleles
+from .inputs import _state_allele_probs
 from .parameters import SITE_ERROR_BATCH, SITE_ERROR_BISECTIONS, SITE_ERROR_PREVALENCE_BOUNDARY
 
 _OVERLOADS = overload_table(
     {
         "_lse3": "f64*3",
         "_apply_miss_logs": "f64*5",
-        "_score_kernel": "i64[2]*2, f64[1]*2, f64, f64[3], f64[2], f64[3]:?, b[1], f64[1], f64, f64[1], f64",
+        "_score_kernel": "i64[2]*2, f64[1]*2, f64, f64[3], f64[2], f64[3]:?, f64[1], f64[1], f64, f64[1], f64",
         "_solve_mode_and_prep": "f64[1]:?, i64",
         "_eval_ell_diff_single": "f64[1]:?, f64[1], f64*4",
         "_eval_ell_diff_batch": "f64[1]:?, f64[1], f64*2, f64[1]*2",
@@ -34,13 +34,15 @@ _GL_X24, _GL_W24 = (np.ascontiguousarray(arr, dtype=np.float64) for arr in np.po
 
 @dataclass(frozen=True)
 class SiteErrorFit:
-    """Contig spike-and-slab wrong-read excess fit gated by the 1D Jeffreys marginal log Bayes factor.
+    """Contig spike-and-slab wrong-read excess fit weighted smoothly by the 1D Jeffreys marginal Bayes factor.
 
-    direction: int8 [L], selected homozygote dosage (0 or 2), or -1 when unselected.
-    rate: float64 [L], conditional posterior mean excess rate for selected sites, else 0.
-    probability: float64 [L], winning direction posterior probability when prevalence > 0, else 0.
-    prevalence: float, MLE slab prevalence in [0, 1] when ``gain > 0`` (and ``L > 0``), else 0.
+    direction: int8 [L], summary winning homozygote dosage (0 or 2) above ``site_error_direction_posterior``, else -1.
+    rate: float64 [L], conditional posterior mean excess rate for summary-selected sites, else 0.
+    probability: float64 [L], model-averaged winning direction posterior probability when prevalence > 0, else 0.
+    prevalence: float, model-averaged slab prevalence ``expit(gain) * pi_hat`` in [0, 1] (0 when ``pi_hat == 0`` or ``L == 0``).
     gain: float, exact parameter-free 1D Jeffreys marginal log Bayes factor (nats; 0 when ``L == 0``).
+    p_err: optional float64 [L, 2], continuous model-averaged per-site error posteriors ``(P(err0 | data), P(err2 | data))`` (D10-02).
+    mean_rates: optional float64 [L, 2], conditional posterior mean excess rates for ``(dir=0, dir=2)`` (D10-02/03).
     """
 
     direction: np.ndarray
@@ -48,6 +50,8 @@ class SiteErrorFit:
     probability: np.ndarray
     prevalence: float
     gain: float
+    p_err: np.ndarray | None = None
+    mean_rates: np.ndarray | None = None
 
 
 # Bound per-worker _project / _score sample scratch (~3.9 MiB/worker at SITE_ERROR_BATCH=384, P=4 vs ~146 MiB).
@@ -91,8 +95,8 @@ def _project_hits(painting, positions, *, components=None):
         bins, sites, columns = bins[inside], sites[inside], columns[inside] + left
         if not len(sites):
             continue
-        state_alleles = _state_alleles(component.states, panel.released[:, columns], component.states.n_states)
-        hits.append((component, bins, sites, state_alleles))
+        p_ref, p_alt = _state_allele_probs(component.states, panel.released[:, columns], component.states.n_states)
+        hits.append((component, bins, sites, p_ref, p_alt))
     return hits
 
 
@@ -100,7 +104,7 @@ def _fill_projected_weights(hits, weights, s0: int, s1: int, dst_offset: int) ->
     """Populate ``weights[dst_offset : dst_offset + (s1 - s0)]`` for sample slice ``[s0, s1)``."""
     sl = slice(s0, s1)
     dst = slice(dst_offset, dst_offset + (s1 - s0))
-    for component, bins, sites, state_alleles in hits:
+    for component, bins, sites, p_ref, p_alt in hits:
         elig_c = np.asarray(component.eligible[sl], dtype=bool)
         if not np.any(elig_c):
             weights[dst, sites, :] = 0.0
@@ -108,10 +112,11 @@ def _fill_projected_weights(hits, weights, s0: int, s1: int, dst_offset: int) ->
         pairs = np.asarray(component.pair_states[sl, bins])
         masses = np.where(elig_c[:, None, None], np.asarray(component.pair_masses[sl, bins], dtype=np.float64), 0.0)
         site = np.arange(len(sites))[None, :, None]
-        first, second = state_alleles[pairs[..., 0], site], state_alleles[pairs[..., 1], site]
-        dosage = np.where((first >= 0) & (second >= 0), first + second, -1)
-        for value in range(3):
-            weights[dst, sites, value] = np.where(dosage == value, masses, 0.0).sum(axis=2)
+        r0, a0 = p_ref[pairs[..., 0], site], p_alt[pairs[..., 0], site]
+        r1, a1 = p_ref[pairs[..., 1], site], p_alt[pairs[..., 1], site]
+        weights[dst, sites, 0] = (masses * (r0 * r1)).sum(axis=2)
+        weights[dst, sites, 1] = (masses * (r0 * a1 + a0 * r1)).sum(axis=2)
+        weights[dst, sites, 2] = (masses * (a0 * a1)).sum(axis=2)
 
 
 def _project(painting, positions, *, components=None):
@@ -216,7 +221,8 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
     rd_scalar = redraw.shape[0] == 1 and redraw.shape[1] == 1
     rd0 = redraw[0, 0] if rd_scalar else 0.0
     for n in range(N):
-        if not eligible[n]:
+        sample_weight = eligible[n]
+        if sample_weight <= 0.0:
             continue
         le_n = log_err[n]
         l1e_n = log_1merr[n]
@@ -286,8 +292,8 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
                         l1e = log_1mex[n, step]
                         adj0 = (a_cnt * le if a_cnt > 0 else 0.0) + (r_cnt * l1e if r_cnt > 0 else 0.0)
                         adj1 = (r_cnt * le if r_cnt > 0 else 0.0) + (a_cnt * l1e if a_cnt > 0 else 0.0)
-                        out[j, 0, step] += log_add(oth0, lp0 + adj0) - base
-                        out[j, 1, step] += log_add(oth1, lp2 + adj1) - base
+                        out[j, 0, step] += sample_weight * (log_add(oth0, lp0 + adj0) - base)
+                        out[j, 1, step] += sample_weight * (log_add(oth1, lp2 + adj1) - base)
                 else:
                     wu = 1.0 - (w0 + w1 + w2)
                     if wu < 0.0:
@@ -352,10 +358,10 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
                         adj1 = (r_cnt * le if r_cnt > 0 else 0.0) + (a_cnt * l1e if a_cnt > 0 else 0.0)
                         a0_0 = lw0 + log_add(oth0_0, lp0_0 + adj0) if w0 > 0.0 else -np.inf
                         a0_2 = lw2 + log_add(oth0_2, lp0_2 + adj0) if w2 > 0.0 else -np.inf
-                        out[j, 0, step] += _lse3(a0_0, a0_2, rest) - null_v
+                        out[j, 0, step] += sample_weight * (_lse3(a0_0, a0_2, rest) - null_v)
                         a1_0 = lw0 + log_add(oth1_0, lp2_0 + adj1) if w0 > 0.0 else -np.inf
                         a1_2 = lw2 + log_add(oth1_2, lp2_2 + adj1) if w2 > 0.0 else -np.inf
-                        out[j, 1, step] += _lse3(a1_0, a1_2, rest) - null_v
+                        out[j, 1, step] += sample_weight * (_lse3(a1_0, a1_2, rest) - null_v)
             else:
                 cr0, cr1, cr2 = _apply_miss_logs(r0, r1, r2, mj, hf)
                 if w0 == 1.0 or w2 == 1.0:
@@ -375,9 +381,9 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
                         adj0 = (a_cnt * le if a_cnt > 0 else 0.0) + (r_cnt * l1e if r_cnt > 0 else 0.0)
                         adj1 = (r_cnt * le if r_cnt > 0 else 0.0) + (a_cnt * l1e if a_cnt > 0 else 0.0)
                         a0, a1, a2 = _apply_miss_logs(adj0, r1, r2, mj, hf)
-                        out[j, 0, step] += _lse3(a0 + lp0, a1 + lp1, a2 + lp2) - base
+                        out[j, 0, step] += sample_weight * (_lse3(a0 + lp0, a1 + lp1, a2 + lp2) - base)
                         b0, b1, b2 = _apply_miss_logs(r0, r1, adj1, mj, hf)
-                        out[j, 1, step] += _lse3(b0 + lp0, b1 + lp1, b2 + lp2) - base
+                        out[j, 1, step] += sample_weight * (_lse3(b0 + lp0, b1 + lp1, b2 + lp2) - base)
                 else:
                     wu = 1.0 - (w0 + w1 + w2)
                     if wu < 0.0:
@@ -433,11 +439,11 @@ def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, el
                         a0, a1, a2 = _apply_miss_logs(adj0, r1, r2, mj, hf)
                         a0_0 = lw0 + _lse3(a0 + lp0_0, a1 + lp1_0, a2 + lp2_0) if w0 > 0.0 else -np.inf
                         a0_2 = lw2 + _lse3(a0 + lp0_2, a1 + lp1_2, a2 + lp2_2) if w2 > 0.0 else -np.inf
-                        out[j, 0, step] += _lse3(a0_0, a0_2, rest) - null_v
+                        out[j, 0, step] += sample_weight * (_lse3(a0_0, a0_2, rest) - null_v)
                         b0, b1, b2 = _apply_miss_logs(r0, r1, adj1, mj, hf)
                         a1_0 = lw0 + _lse3(b0 + lp0_0, b1 + lp1_0, b2 + lp2_0) if w0 > 0.0 else -np.inf
                         a1_2 = lw2 + _lse3(b0 + lp0_2, b1 + lp1_2, b2 + lp2_2) if w2 > 0.0 else -np.inf
-                        out[j, 1, step] += _lse3(a1_0, a1_2, rest) - null_v
+                        out[j, 1, step] += sample_weight * (_lse3(a1_0, a1_2, rest) - null_v)
     return out
 
 
@@ -452,7 +458,8 @@ def _score(ref, alt, error, balance, inverse, weights, redraw, cohort, eligible,
     evidence (the same likelihood under both hypotheses), but every part is weighted by how well it explains the
     reads. A cell painted homozygote d with mass 1 has the ratio L1_d / L0_d exactly; a cell without painted
     homozygote mass is skipped. ``miss`` [L]: the sites' allele-loss rates (refit fr09; None or 0: the clean law),
-    applied to both hypotheses."""
+    applied to both hypotheses. Each sample contributes its remaining clean fraction
+    of the log likelihood ratio, with zero contribution for an excluded library."""
     ref_raw = np.asarray(ref)
     alt_raw = np.asarray(alt)
     n_samples, n_sites = int(ref_raw.shape[0]), int(ref_raw.shape[1])
@@ -466,7 +473,7 @@ def _score(ref, alt, error, balance, inverse, weights, redraw, cohort, eligible,
         else (rd_raw if rd_raw.shape == (n_samples, n_sites) else np.broadcast_to(rd_raw, (n_samples, n_sites)))
     )
     coh_b = np.broadcast_to(np.asarray(cohort, dtype=np.float64), (n_samples, n_sites, 3))
-    el_a = np.ascontiguousarray(eligible, dtype=np.bool_)
+    el_a = np.ascontiguousarray(eligible, dtype=np.float64)
     rates_a = np.ascontiguousarray(rates, dtype=np.float64)
     miss_a = (
         np.zeros(n_sites, dtype=np.float64)
@@ -1019,7 +1026,7 @@ def fit_site_error(painting, positions, counts, cohort, eligible, read_model, pa
                 block_comps.append(tuple(item[2] for item in sorted(active, key=lambda item: item[1])))
     miss_arr = None if miss is None else np.asarray(miss)
     n_samples = len(painting.sample_ids)
-    elig_arr = np.asarray(eligible, dtype=bool)
+    elig_arr = np.asarray(eligible, dtype=np.float64)
     redraw_val = float(painting.robustness_epsilon)
     broadcast_cohort = isinstance(cohort, np.ndarray) and cohort.ndim == 3 and cohort.shape[0] == 1 and n_samples > 1
     sample_step = max(1, int(_SITE_ERROR_SAMPLE_CHUNK))
@@ -1075,20 +1082,27 @@ def fit_site_error(painting, positions, counts, cohort, eligible, read_model, pa
         )
 
     list(map_work(score, blocks))
-    prevalence, gain = _prevalence_and_lbf(log_bayes)
+    pi_hat, gain = _prevalence_and_lbf(log_bayes)
     if not math.isfinite(gain):
         gain = 0.0
-    if n_sites == 0 or not (gain > 0.0) or not math.isfinite(prevalence):
-        prevalence = 0.0
     direction = np.full(n_sites, -1, dtype=np.int8)
-    rate = np.zeros(n_sites)
-    confidence = np.zeros(n_sites)
-    if prevalence:
+    rate = np.zeros(n_sites, dtype=np.float64)
+    confidence = np.zeros(n_sites, dtype=np.float64)
+    p_err = np.zeros((n_sites, 2), dtype=np.float64)
+    if n_sites == 0 or not math.isfinite(pi_hat) or pi_hat <= 0.0:
+        prevalence = 0.0
+        mean_rate[:] = 0.0
+    else:
+        # Smooth Bayesian model averaging P(H_1 | data) = expit(log BF_J) eliminates the binary gain > 0
+        # discontinuity while keeping exact 0.0 on clean contigs where pi_hat == 0 (D10-02).
+        w_model = float(expit(gain))
+        prevalence = float(w_model * pi_hat)
         with np.errstate(divide="ignore"):
-            odds = np.log(prevalence) - np.log1p(-prevalence)
+            odds = np.log(pi_hat) - np.log1p(-pi_hat)
 
         def select(block):
-            mass = probability[block] * expit(log_bayes[block] + odds)[:, None]
+            mass = probability[block] * (w_model * expit(log_bayes[block] + odds))[:, None]
+            p_err[block] = mass
             winner = np.argmax(mass, axis=1)
             winning_mass = np.take_along_axis(mass, winner[:, None], axis=1)[:, 0]
             winning_rate = np.take_along_axis(mean_rate[block], winner[:, None], axis=1)[:, 0]
@@ -1098,7 +1112,7 @@ def fit_site_error(painting, positions, counts, cohort, eligible, read_model, pa
             confidence[block] = winning_mass
 
         list(map_work(select, blocks))
-    return SiteErrorFit(direction, rate, confidence, prevalence, gain)
+    return SiteErrorFit(direction, rate, confidence, prevalence, gain, p_err=p_err, mean_rates=mean_rate)
 
 
 def adjust_likelihoods(output, counts, columns, direction, rate, error, balance, inverse):
@@ -1114,3 +1128,81 @@ def adjust_likelihoods(output, counts, columns, direction, rate, error, balance,
     major = np.where(homozygote == 0, ref, alt)
     logs[np.arange(len(logs)), homozygote] = hom_log_likelihood(minor, major, effective)
     output[columns[covered]] = np.exp(logs - logsumexp(logs, axis=1, keepdims=True))
+
+
+def adjust_likelihoods_mixture(
+    output, counts, columns, p_err, mean_rates, error, balance, inverse, miss=None, homozygote_factor=0.0
+):
+    """In-place soft 3-component BMA GL update for one sample's covered release sites (D10-02/D10-03).
+
+    Averages the clean normalized input genotype likelihoods ``gl_clean`` (preserving VCF base-quality GLs and
+    already-applied allele-loss attenuation as ``p_err -> 0``) with the float64 log-space count-model error
+    components ``H_err0`` and ``H_err2`` (preventing float32 homozygote underflow and applying ``miss_likelihoods``
+    when ``miss != 0``):
+
+        ``gl_out = (1 - p0 - p2) * gl_clean + p0 * gl_err0 + p2 * gl_err2``.
+
+    Continuous in ``(p0, p2, h0, h2)`` everywhere (zero discontinuity at ``p0 + p2 = 0`` even when VCF GLs differ
+    from ``count_log_likelihoods``), strictly 0/1 REF/ALT swap equivariant, and identical to ``adjust_likelihoods``
+    in the hard limit ``p_d -> 1``.
+    """
+    p0_all = np.clip(p_err[:, 0], 0.0, 1.0)
+    p2_all = np.clip(p_err[:, 1], 0.0, 1.0)
+    covered = (counts > 0).any(axis=1) & ((p0_all + p2_all) > 1e-12)
+    if not np.any(covered):
+        return
+    cols_c = columns[covered]
+    ref, alt = counts[covered].T
+    p0 = p0_all[covered]
+    p2 = p2_all[covered]
+    p_tot = p0 + p2
+    over = p_tot > 1.0
+    if np.any(over):
+        p0 = p0.copy()
+        p2 = p2.copy()
+        scale = 1.0 / p_tot[over]
+        p0[over] *= scale
+        p2[over] *= scale
+    p_clean = np.maximum(0.0, 1.0 - p0 - p2)
+    h0 = mean_rates[covered, 0]
+    h2 = mean_rates[covered, 1]
+
+    gl_in = np.asarray(output[cols_c], dtype=np.float64)
+    in_sum = gl_in.sum(axis=1, keepdims=True)
+    gl_clean = np.divide(gl_in, in_sum, out=np.full_like(gl_in, 1.0 / 3.0), where=in_sum > 0.0)
+    gl_out = p_clean[:, None] * gl_clean
+
+    logs_base = count_log_likelihoods(ref[None], alt[None], np.array([error]), np.array([balance]), inverse)[0]
+    span = 1.0 - 2.0 * error
+    miss_c = None if miss is None else np.asarray(miss[covered], dtype=np.float64)
+    has_miss = miss_c is not None and bool(np.any(miss_c != 0.0))
+
+    has0 = p0 > 0.0
+    if np.any(has0):
+        logs0 = logs_base[has0].copy()
+        logs0[:, 0] = hom_log_likelihood(alt[has0], ref[has0], error + span * h0[has0])
+        gl0 = np.exp(logs0 - logsumexp(logs0, axis=1, keepdims=True))
+        if has_miss:
+            m0 = miss_c[has0]
+            nz0 = m0 != 0.0
+            if np.any(nz0):
+                gl0[nz0] = miss_likelihoods(gl0[nz0], m0[nz0], homozygote_factor)
+                s0 = gl0[nz0].sum(axis=1, keepdims=True)
+                gl0[nz0] = np.divide(gl0[nz0], s0, out=np.full_like(gl0[nz0], 1.0 / 3.0), where=s0 > 0.0)
+        gl_out[has0] += p0[has0, None] * gl0
+
+    has2 = p2 > 0.0
+    if np.any(has2):
+        logs2 = logs_base[has2].copy()
+        logs2[:, 2] = hom_log_likelihood(ref[has2], alt[has2], error + span * h2[has2])
+        gl2 = np.exp(logs2 - logsumexp(logs2, axis=1, keepdims=True))
+        if has_miss:
+            m2 = miss_c[has2]
+            nz2 = m2 != 0.0
+            if np.any(nz2):
+                gl2[nz2] = miss_likelihoods(gl2[nz2], m2[nz2], homozygote_factor)
+                s2 = gl2[nz2].sum(axis=1, keepdims=True)
+                gl2[nz2] = np.divide(gl2[nz2], s2, out=np.full_like(gl2[nz2], 1.0 / 3.0), where=s2 > 0.0)
+        gl_out[has2] += p2[has2, None] * gl2
+
+    output[cols_c] = gl_out

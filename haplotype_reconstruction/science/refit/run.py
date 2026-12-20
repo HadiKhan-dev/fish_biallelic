@@ -54,6 +54,7 @@ def _update_yield_filled_classes(
     corr_mask: np.ndarray,
     *,
     packed: bool,
+    sample_weights: np.ndarray | None = None,
 ) -> None:
     """Assign carrier classes to cells newly filled by FR10 (A24-08)."""
     if len(y_sites) == 0:
@@ -79,7 +80,13 @@ def _update_yield_filled_classes(
         het1 = obs_c & (lc == r_f) & (la != r_f) & (la >= 0)
         if np.any(het1):
             het1 = het1 & (published[np.maximum(la, 0), j_f] >= 0)
-        w_car = float(masses[hom | het0, s_idx, 1].sum() + masses[het1, s_idx, 2].sum())
+        if sample_weights is not None:
+            w_car = float(
+                (masses[hom | het0, s_idx, 1] * sample_weights[hom | het0]).sum()
+                + (masses[het1, s_idx, 2] * sample_weights[het1]).sum()
+            )
+        else:
+            w_car = float(masses[hom | het0, s_idx, 1].sum() + masses[het1, s_idx, 2].sum())
         n_car = int(math.floor(w_car + 0.5))
         if n_car >= 1:
             cell_class[r_f, j_f] = np.int8(sum(1 for edge in CARRIER_CLASS_EDGES if n_car >= edge))
@@ -159,30 +166,85 @@ def _chunk_plan(
     return chunks
 
 
-def _artefact_carriers(component, panel):
-    """(lab0, lab1 int64[N, B], site_bin int64[L], pair_mass float64[N, B]) of the artefact withholding (M-B16): the
-    released singleton founder rows of each sample's two tracks per bin, each panel column's bin, and the posterior
-    mass of the decoded pair path where both tracks are released singletons (0 elsewhere: such cells are not read)."""
-    labels = np.asarray(component.labels, dtype=np.int64)
-    lab0 = np.ascontiguousarray(labels[:, 0, :])
-    lab1 = np.ascontiguousarray(labels[:, 1, :])
-    site_bin = (np.searchsorted(component.bins.edges, np.asarray(panel.positions, dtype=np.int64), side="right")
-                - 1).astype(np.int64)
+def _ungated_bin_carriers(component):
+    """(lab0, lab1 int64[N, B], pair_mass float64[N, B]) from the painting's decoded pair path with no 0.9 release
+    gate (D08-17): both tracks are singleton anchored classes and the sample is eligible, weighted continuously by
+    the pair's posterior mass from ``pair_masses``."""
     if component.paths is None or component.pair_states is None or component.pair_masses is None:
-        raise InvariantError("the refit's artefact withholding needs the painting's pair path and pair masses")
-    paths = np.asarray(component.paths, dtype=np.int64)
-    eligible = np.asarray(component.eligible, dtype=np.bool_)[:, None]
-    both = (lab0 >= 0) & (lab1 >= 0) & eligible
-    lab0 = np.ascontiguousarray(np.where(both, lab0, -1), dtype=np.int64)
-    lab1 = np.ascontiguousarray(np.where(both, lab1, -1), dtype=np.int64)
-    carriers = np.where(both[:, :, None], np.transpose(paths, (0, 2, 1)), -1).astype(np.int64)
+        raise InvariantError("the refit's continuous carriers need the painting's pair path and pair masses")
+    carriers = carrier_pairs(component)
+    states = component.states
+    rows = np.full(states.n_states, -1, dtype=np.int64)
+    for state, members in enumerate(states.classes):
+        if len(members) == 1:
+            rows[state] = members[0]
+    both = (carriers[:, :, 0] >= 0) & (carriers[:, :, 1] >= 0)
+    lab0 = np.ascontiguousarray(np.where(both, rows[np.maximum(carriers[:, :, 0], 0)], -1), dtype=np.int64)
+    lab1 = np.ascontiguousarray(np.where(both, rows[np.maximum(carriers[:, :, 1], 0)], -1), dtype=np.int64)
     masses = _carrier_bin_masses(
         _frozen(component.pair_states, np.uint8),
         _frozen(component.pair_masses, np.float32),
         _frozen(carriers, np.int64),
     )
-    pair_mass = np.where(both, masses[:, :, 0], 0.0)
-    return lab0, lab1, site_bin, np.ascontiguousarray(pair_mass, dtype=np.float64)
+    pair_mass = np.ascontiguousarray(np.where(both, masses[:, :, 0], 0.0), dtype=np.float64)
+    return lab0, lab1, pair_mass
+
+
+def _artefact_carriers(component, panel):
+    """(lab0, lab1 int64[N, B], site_bin int64[L], pair_mass float64[N, B]) of the artefact withholding (M-B16,
+    D08-17): ungated decoded singleton founder rows per bin weighted continuously by posterior pair mass."""
+    lab0, lab1, pair_mass = _ungated_bin_carriers(component)
+    site_bin = (np.searchsorted(component.bins.edges, np.asarray(panel.positions, dtype=np.int64), side="right")
+                - 1).astype(np.int64)
+    return lab0, lab1, site_bin, pair_mass
+
+
+def _smoothstep_scalar_f(u: float) -> float:
+    if u <= 0.0:
+        return 0.0
+    if u >= 1.0:
+        return 1.0
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _site_miss_skip_weights(site_miss: SiteMiss | None) -> tuple[np.ndarray, np.ndarray]:
+    """(sorted ev_sites int64[M], skip_weights float64[M] in [0, 1]) for smooth FR10 attenuation (D08-18, D08-19)."""
+    if site_miss is None:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
+    weights: dict[int, float] = {}
+    if len(site_miss.sites):
+        for s_ev, rate in zip(
+            np.asarray(site_miss.sites, dtype=np.int64).tolist(),
+            np.asarray(site_miss.rates, dtype=np.float64).tolist(),
+            strict=True,
+        ):
+            w = _smoothstep_scalar_f(abs(float(rate)) / 0.25)
+            if w > 0.0:
+                weights[s_ev] = max(weights.get(s_ev, 0.0), w)
+    if site_miss.has_classes and site_miss.class_sites is not None:
+        cs = np.asarray(site_miss.class_sites, dtype=np.int64)
+        cw = getattr(site_miss, "class_weights", None)
+        if cw is not None and len(cw) == len(cs):
+            ov_w = np.clip(1.0 - np.asarray(cw[:, 0], dtype=np.float64), 0.0, 1.0)
+            for s_ev, ov in zip(cs.tolist(), ov_w.tolist(), strict=True):
+                w = _smoothstep_scalar_f(float(ov) / 0.5)
+                if w > 0.0:
+                    weights[s_ev] = max(weights.get(s_ev, 0.0), w)
+        else:
+            for s_ev in cs.tolist():
+                weights[s_ev] = 1.0
+    if site_miss.has_overrides and site_miss.override_sites is not None:
+        ov_sites = np.asarray(site_miss.override_sites, dtype=np.int64)
+        has_cls = site_miss.has_classes and site_miss.class_sites is not None
+        cls_set = set(np.asarray(site_miss.class_sites, dtype=np.int64).tolist()) if has_cls else set()
+        for s_ev in ov_sites.tolist():
+            if s_ev not in cls_set:
+                weights[s_ev] = 1.0
+    if not weights:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
+    ev_sorted = np.asarray(sorted(weights.keys()), dtype=np.int64)
+    w_sorted = np.asarray([weights[int(k)] for k in ev_sorted.tolist()], dtype=np.float64)
+    return ev_sorted, w_sorted
 
 
 def _prepare_refit_context(
@@ -431,6 +493,7 @@ def refit_chromosome(
     painting: Painting, evidence: ContigEvidence, config: RefitParameters, *, reverse: bool = False,
     priors: AcceptancePriors | None = None, emission_cohort=None, site_miss: SiteMiss | None = None,
     read_model=None, corrected_rows: tuple[int, ...] = (),
+    contamination_weights: np.ndarray | None = None,
 ) -> FounderRefit:
     """Refit every painted component of one chromosome; the painting is unchanged.
 
@@ -444,11 +507,11 @@ def refit_chromosome(
     counts each carrier by its mass of the row (4.36); the class priors' histogram (chromosome_histogram) scores the
     same cells. ``site_miss``: the run's site allele-loss rates on this contig (FR09, science.refit.miss; None: m = 0
     everywhere). When ``evidence.counts`` and ``read_model`` are both supplied, also runs the per-founder Quasi-Poisson
-    read-yield channel and loss-only refit (FR10, science.refit.yield_loss), excluding both ``evidence.founder_excluded``
-    and QC-A ``corrected_rows`` and strictly skipping Front-1A gated ``site_miss`` loss/conversion/misfit sites, and
-    then the artefact withholding (M-B16, science.refit.yield_loss.withhold_artefact_alleles: allelic dropout and copy
-    gain / paralog, on every called cell, site-miss classes included). Each component's inference is its published
-    calls at the panel's kept sites, -1 elsewhere (M-B12).
+    read-yield channel and loss-only refit (FR10, science.refit.yield_loss), weighting samples continuously by
+    ``1 - contamination_weights`` (and excluding ``evidence.founder_excluded`` and ``corrected_rows``) and smoothly
+    attenuating Front-1A ``site_miss`` loss/conversion/misfit sites, followed by artefact withholding (M-B16,
+    science.refit.yield_loss.withhold_artefact_alleles). Each component's inference is its published calls at the
+    panel's kept sites, -1 elsewhere (M-B12).
     """
     if emission_cohort is None:
         emission_cohort = evidence.loo_frequencies
@@ -458,28 +521,36 @@ def refit_chromosome(
 
     use_yield = evidence.counts is not None and read_model is not None
     depth_cache = None
+    yield_sample_weights = None
     if use_yield:
         counts_source = evidence.counts
         positions_all = np.asarray(evidence.positions, dtype=np.int64)
         yield_excluded = np.asarray(evidence.founder_excluded, dtype=np.bool_).copy()
-        if corrected_rows:
+        if contamination_weights is None:
+            contamination_weights = getattr(evidence.likelihoods, "contamination_weights", None)
+        if contamination_weights is not None:
+            cw = np.clip(np.asarray(contamination_weights, dtype=np.float64), 0.0, 1.0)
+            yield_excluded |= cw >= 1.0
+            if np.any((cw > 0.0) & (cw < 1.0)):
+                yield_sample_weights = np.where(yield_excluded, 0.0, 1.0 - cw)
+        elif corrected_rows:
             yield_excluded[np.asarray(corrected_rows, dtype=np.int64)] = True
+        clean = evidence.founder_weights
+        if np.any((clean > 0.0) & (clean < 1.0)):
+            yield_sample_weights = np.where(yield_excluded, 0.0, clean) if yield_sample_weights is None else (
+                yield_sample_weights * clean
+            )
         # A24-16: fuse contig_depth_profile + estimate_component_yields counts scan into one pass within RAM cap.
-        mu, site_dp, denom, depth_cache = contig_depth_profile(counts_source, yield_excluded, return_depth=True)
+        mu, site_dp, denom, depth_cache = contig_depth_profile(
+            counts_source, yield_excluded, return_depth=True, sample_weights=yield_sample_weights
+        )
         positive_dp = site_dp[site_dp > 0]
         med_site_dp = float(np.median(positive_dp)) if len(positive_dp) else 1.0
         err_s, het_s = read_model.error_and_heterozygote()
         inv_conc = float(read_model.heterozygote_inverse_concentration)
         yield_cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
-        skip_parts = []
-        if site_miss is not None:
-            if len(site_miss.sites):
-                skip_parts.append(np.asarray(site_miss.sites, dtype=np.int64))
-            if site_miss.has_classes and site_miss.class_sites is not None:
-                skip_parts.append(np.asarray(site_miss.class_sites, dtype=np.int64))
-            if site_miss.has_overrides and site_miss.override_sites is not None:
-                skip_parts.append(np.asarray(site_miss.override_sites, dtype=np.int64))
-        skip_ev_sites = np.unique(np.concatenate(skip_parts)) if skip_parts else np.zeros(0, dtype=np.int64)
+        skip_ev_all, skip_w_all = _site_miss_skip_weights(site_miss)
+        skip_ev_sites = skip_ev_all[skip_w_all >= 1.0] if len(skip_ev_all) else np.zeros(0, dtype=np.int64)
 
     classes = len(priors.cells)
     changed_by_class = np.zeros(classes, dtype=np.int64)
@@ -493,12 +564,30 @@ def refit_chromosome(
         active_cols = np.zeros(0, dtype=np.int64)
         active_rho = np.ones((n_rows_p, 0), dtype=np.float64)
         if use_yield:
+            if (
+                component.paths is not None
+                and component.pair_states is not None
+                and component.pair_masses is not None
+            ):
+                y_lab0, y_lab1, y_bin_mass = _ungated_bin_carriers(component)
+                if yield_sample_weights is not None:
+                    y_bin_w = y_bin_mass * yield_sample_weights[:, None]
+                else:
+                    y_bin_w = y_bin_mass
+            else:
+                y_lab0 = component.labels[:, 0, :]
+                y_lab1 = component.labels[:, 1, :]
+                y_bin_w = (
+                    None
+                    if yield_sample_weights is None
+                    else np.repeat(yield_sample_weights[:, None], y_lab0.shape[1], axis=1)
+                )
             y_est = estimate_component_yields(
                 counts_source,
                 sites,
                 positions_all[sites],
-                component.labels[:, 0, :],
-                component.labels[:, 1, :],
+                y_lab0,
+                y_lab1,
                 component.bins.edges,
                 yield_excluded,
                 n_rows_p,
@@ -507,24 +596,27 @@ def refit_chromosome(
                 denom,
                 depth=depth_cache,
                 median_site_dp=med_site_dp,
+                sample_bin_weights=y_bin_w,
             )
             active_cols = y_est.active_sites
             active_rho = y_est.rho_loss
-            if len(active_cols) and len(skip_ev_sites):
+            if len(active_cols) and len(skip_ev_all):
                 ev_act = sites[active_cols]
-                pos = np.searchsorted(skip_ev_sites, ev_act, side="left")
-                in_skip = pos < len(skip_ev_sites)
-                in_skip[in_skip] = skip_ev_sites[pos[in_skip]] == ev_act[in_skip]
-                keep_yield = ~in_skip
-                active_cols = active_cols[keep_yield]
-                active_rho = np.ascontiguousarray(active_rho[:, keep_yield], dtype=np.float64)
+                pos = np.searchsorted(skip_ev_all, ev_act, side="left")
+                in_skip = pos < len(skip_ev_all)
+                in_skip[in_skip] = skip_ev_all[pos[in_skip]] == ev_act[in_skip]
+                if np.any(in_skip):
+                    active_rho = active_rho.copy()
+                    sw_hit = skip_w_all[pos[in_skip]]
+                    active_rho[:, in_skip] = 1.0 - (1.0 - active_rho[:, in_skip]) * (1.0 - sw_hit[None, :])
+                    keep_yield = active_rho.min(axis=0) < 1.0 - 1e-12
+                    active_cols = active_cols[keep_yield]
+                    active_rho = np.ascontiguousarray(active_rho[:, keep_yield], dtype=np.float64)
 
         n_active = len(active_cols)
         kept = np.asarray(panel.kept, dtype=np.bool_)
         stream_yield = bool(n_active and n_active * n_samples * 29 > max(0, int(_YIELD_BUFFER_BYTES)))
-        corr_mask = np.zeros(n_samples, dtype=np.bool_) if n_active else None
-        if corr_mask is not None and corrected_rows:
-            corr_mask[np.asarray(corrected_rows, dtype=np.int64)] = True
+        corr_mask = yield_excluded if n_active else None
         active_labels = np.empty((n_samples, 2, n_active), dtype=np.int16) if (n_active and not stream_yield) else None
         active_masses = np.empty((n_samples, n_active, 3), dtype=np.float64) if (n_active and not stream_yield) else None
         active_observed = np.empty((n_samples, n_active), dtype=np.bool_) if (n_active and not stream_yield) else None
@@ -574,6 +666,10 @@ def refit_chromosome(
                     a1 = int(np.searchsorted(active_cols, c1, side="left"))
                     if a1 > a0:
                         local_a = active_cols[a0:a1] - c0
+                        cc_a = cell_class[:, c0 + local_a]
+                        prior_a = np.where(
+                            cc_a >= 0, priors.threshold[np.maximum(cc_a, 0)], float(RELEASE_LOG_ODDS)
+                        )
                         pub_new, inf_new = refit_yield_loss(
                             pub_c,
                             inf_c,
@@ -594,15 +690,18 @@ def refit_chromosome(
                             int(config.min_supporters),
                             mass_first=masses[:, :, 1],
                             mass_second=masses[:, :, 2],
-                            excluded_rows=corrected_rows,
+                            excluded_rows=yield_excluded,
                             skip_ev_sites=skip_ev_sites,
                             skip_sorted=True,
+                            prior_penalties=prior_a,
+                            sample_weights=yield_sample_weights,
                         )
                         ym_c = pub_new != pub_c
                         yield_moved[:, c0:c1] = ym_c
                         _update_yield_filled_classes(
                             cell_class[:, c0:c1], ym_c, panel.released[:, c0:c1], pub_new, local_a,
                             labels, masses, observed, corr_mask, packed=False,
+                            sample_weights=yield_sample_weights,
                         )
                         published[:, c0:c1] = pub_new
                         inference[:, c0:c1] = inf_new
@@ -635,6 +734,10 @@ def refit_chromosome(
                 assert active_labels is not None and active_masses is not None and active_observed is not None
                 assert yield_sites is not None and yield_rho is not None and corr_mask is not None
                 published_before = published
+                cc_act = cell_class[:, yield_sites]
+                prior_act = np.where(
+                    cc_act >= 0, priors.threshold[np.maximum(cc_act, 0)], float(RELEASE_LOG_ODDS)
+                )
                 published, inference = refit_yield_loss(
                     published,
                     inference,
@@ -655,14 +758,17 @@ def refit_chromosome(
                     int(config.min_supporters),
                     mass_first=active_masses[:, :, 1],
                     mass_second=active_masses[:, :, 2],
-                    excluded_rows=corrected_rows,
+                    excluded_rows=yield_excluded,
                     skip_ev_sites=skip_ev_sites,
                     skip_sorted=True,
+                    prior_penalties=prior_act,
+                    sample_weights=yield_sample_weights,
                 )
                 yield_moved = published != published_before
                 _update_yield_filled_classes(
                     cell_class, yield_moved, panel.released, published, yield_sites,
                     active_labels, active_masses, active_observed, corr_mask, packed=True,
+                    sample_weights=yield_sample_weights,
                 )
                 del active_labels, active_masses, active_observed
         assert published is not None and inference is not None and yield_moved is not None
@@ -692,6 +798,7 @@ def refit_chromosome(
                 float(painting.allele_misread),
                 int(config.min_supporters),
                 excluded_rows=yield_excluded,
+                sample_weights=yield_sample_weights,
             )
             del lab0, lab1, site_bin, bin_masses
         final_moved = yield_moved if withheld is None else yield_moved | withheld

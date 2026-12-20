@@ -161,6 +161,8 @@ def test_description_tie_prefers_the_larger_matching():
 
 
 def test_equal_founders_deduplicate_to_one_claimer():
+    """D04-28: identical local context founders retain multiplicity (avoiding Hamming 1 -> 0 jumps)
+    while sharing identical-template peer groups in ``members`` for symmetric witness union."""
     rng = np.random.default_rng(4)
     row = rng.integers(0, 2, size=10)
     near = row.copy()
@@ -168,34 +170,34 @@ def test_equal_founders_deduplicate_to_one_claimer():
     panel = np.vstack([row, near])
     one_ctx = ContextFounders(row[None, :])
     two_ctx = ContextFounders(np.vstack([row, row]))
-    assert len(two_ctx) == 1 and two_ctx.source.tolist() == [0]
-    assert [m.tolist() for m in two_ctx.members] == [[0, 1]]
+    assert len(two_ctx) == 2 and two_ctx.source.tolist() == [0, 1]
+    assert [m.tolist() for m in two_ctx.members] == [[0, 1], [0, 1]]
     one = one_ctx.claims(panel)
     two = two_ctx.claims(panel)
-    assert one[1] == 1 and two[1] == 1  # equal local founders collapse to 1 claimer; near stays free
-    assert one[0].tolist() == two[0].tolist()
-    np.testing.assert_allclose(two[2], one[2], rtol=1e-9, atol=1e-10)
-    # Different called masks remain separate claimers even when agreeing on shared called sites.
+    assert one[1] == 1 and two[1] == 0  # two copies claim both exact row and 1-edit near row
+    assert two[0].tolist() == [True, True]
+    assert two[2] < one[2]
+    # Different called masks remain separate claimers with normalized negative sentinels (-1).
     partial = row.copy()
     partial[0] = -1
     partial_alt_sentinel = row.copy()
     partial_alt_sentinel[0] = -2
     mixed = ContextFounders(np.vstack([row, partial, row, partial_alt_sentinel]))
-    assert len(mixed) == 2 and mixed.source.tolist() == [0, 1]
-    assert [m.tolist() for m in mixed.members] == [[0, 2], [1, 3]]
-    assert int(mixed.founders[1, 0]) == -1  # negative uncalled sentinels normalize to -1
+    assert len(mixed) == 4 and mixed.source.tolist() == [0, 1, 2, 3]
+    assert [m.tolist() for m in mixed.members] == [[0, 2], [1, 3], [0, 2], [1, 3]]
+    assert int(mixed.founders[1, 0]) == -1 and int(mixed.founders[3, 0]) == -1
     # Any negative sentinel as the first occurrence also normalizes to -1 in founders.
     sentinel_first = ContextFounders(partial_alt_sentinel[None, :])
     assert int(sentinel_first.founders[0, 0]) == -1
     # Founders without any called site are dropped and claim nothing.
     blank = ContextFounders(np.vstack([np.full(10, -1), row, row]))
-    assert len(blank) == 1 and blank.source.tolist() == [1]
-    assert [m.tolist() for m in blank.members] == [[1, 2]]
+    assert len(blank) == 2 and blank.source.tolist() == [1, 2]
+    assert [m.tolist() for m in blank.members] == [[1, 2], [1, 2]]
 
 
 def test_equal_claimer_dedup_is_swap_equivariant():
     """Exchanging REF and ALT (0 <-> 1, keeping -1 uncalled, and f -> 1 - f) preserves claimer count,
-    source indices, claimed mask, free-row count and description length."""
+    source indices, claimed mask, free-row count and description length (with multiplicity retained, D04-28)."""
     rng = np.random.default_rng(77)
     length = 12
     site_frequency = rng.uniform(0.1, 0.9, size=length)
@@ -211,8 +213,8 @@ def test_equal_claimer_dedup_is_swap_equivariant():
 
     ctx = ContextFounders(founders, site_frequency=site_frequency)
     ctx_sw = ContextFounders(swapped_founders, site_frequency=swapped_freq)
-    assert len(ctx) == len(ctx_sw) == 2
-    assert ctx.source.tolist() == ctx_sw.source.tolist() == [1, 2]
+    assert len(ctx) == len(ctx_sw) == 4
+    assert ctx.source.tolist() == ctx_sw.source.tolist() == [1, 2, 3, 4]
     claimed, free, desc = ctx.claims(panel)
     claimed_sw, free_sw, desc_sw = ctx_sw.claims(swapped_panel)
     assert free == free_sw

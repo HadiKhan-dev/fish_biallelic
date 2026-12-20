@@ -49,7 +49,7 @@ def _pair_table(terms, *, hold_out, params):
     tables, _, sites = rate._tabulate_plans(
         terms, plans, weights, np.zeros(len(terms.positions), dtype=np.int64), 1, params, 1, include_units=False,
     )
-    return tables[0][0], int(sites[0][0])
+    return tables[0][0], float(sites[0][0])
 
 
 def test_two_source_rate_gate_conditions_on_the_all_sibling_fit():
@@ -61,7 +61,8 @@ def test_two_source_rate_gate_conditions_on_the_all_sibling_fit():
     assert held_count == 0
     # The production fit uses those all-member class weights even with zero other siblings.
     fitted = rate._family_tables(terms, np.array([-1, -1, 0, 0]), np.array([[0, 1]]), params, 1)
-    assert fitted[0].sites == count  # median of a single integer count
+    # Soft site weighting yields continuous effective site count matching single-pair tabulation.
+    np.testing.assert_allclose(fitted[0].sites, count, rtol=1e-9, atol=1e-10)
     # Unit summation can reorder floating additions while retaining the same rate profile.
     np.testing.assert_allclose(fitted[0].table[0], current, rtol=1e-9, atol=1e-10)
 

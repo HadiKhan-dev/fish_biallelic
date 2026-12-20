@@ -82,7 +82,8 @@ def test_edge_release_aligns_each_reset_segment_and_blocks_mixed_orientation():
     b = a.copy()
     b[1, 0, :, 0] = [0, 0.925]
     source, support, reset = edge_chains(model, other, a, b, [0.1, 0.1, 0.1, 0.5, 0.1], starts, 0.9)[(0, 1, 0)]
-    assert_array_equal(reset, [True, True, True, False, True, False])
+    # D10-26: local transition break between swapped bin 2 and unswapped bin 3 resets bin 3 locally.
+    assert_array_equal(reset, [True, True, True, True, True, False])
     assert_array_equal(source, [0, -1, -1, -1, 0, -1])
     # Support is a direct input selection followed by a float32 conversion.
     assert_array_equal(support, np.array([0.925, 0, 0, 0, 0.93, 0], dtype=np.float32))

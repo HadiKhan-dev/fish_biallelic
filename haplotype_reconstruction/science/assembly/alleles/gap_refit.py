@@ -100,6 +100,7 @@ __all__ = [
     "cavity_zipper_unmask",
     "cavity_workspace_bytes",
     "non_dropout_llr",
+    "dominant_single_carrier_subbin",
     "single_carrier_block_calls",
     "gap_refit_component",
 ]
@@ -118,6 +119,8 @@ class UnmaskResult:
     subbins: CavitySubbins | None = None
     sub_carrier_mass: np.ndarray | None = None
     relapse_budget_exhausted: bool = False
+    expected_bg_copies: np.ndarray | None = None
+    unmask_score: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -146,6 +149,124 @@ class GapRefitResult:
     def recovered(self) -> np.ndarray:
         """bool[K, B]: unmasked (founder, block) cells that passed non-dropout and released at least one call."""
         return self.unmasked & self.nondrop_passed & (self.called_counts > 0)
+
+
+# Smooth transition scales for D05-03 / D05-10 / D05-11 / D05-13 (strictly 3-way symmetric).
+_SOFTMIN_TAU = 0.25
+_NONDROP_SHRINK_SCALE = 1.0  # nats above nondrop_min_llr over which single-carrier posterior ramps smoothly from 0.5 to q
+
+
+def _smoothstep_arr(x: np.ndarray) -> np.ndarray:
+    """C^1 cubic smoothstep clipped to [0, 1]."""
+    u = np.clip(x, 0.0, 1.0)
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _smoothstep_scalar(x: float) -> float:
+    """Scalar C^1 cubic smoothstep clipped to [0, 1]."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _softmin2(a: np.ndarray, b: np.ndarray, tau: float = _SOFTMIN_TAU) -> np.ndarray:
+    """Conservative C^infty smooth minimum ``<= min(a, b)``, overflow-safe."""
+    m = np.minimum(a, b)
+    return m - tau * np.log(np.exp((m - a) / tau) + np.exp((m - b) / tau))
+
+
+def _established_weight(car_mass: np.ndarray, unmasked: np.ndarray, established_floor: float) -> np.ndarray:
+    """float64[K]: empirical-Bayes carrier-support weight in [0, 1] replacing binary ``>= 1.8`` switch (D05-03).
+
+    Exact 0.0 for single-carrier foreign rows (``max_kept <= 0.70 * floor``, ~1.26 at floor=1.8),
+    exact 1.0 for clear multi-carrier flanks (``max_kept >= 1.05 * floor``, ~1.89 at floor=1.8),
+    and C^1 cubic smoothstep in between so crossing ``established_floor`` scales unmasking evidence
+    progressively per block rather than flipping an entire founder row at once.
+    """
+    if established_floor <= 0.0:
+        return np.ones(car_mass.shape[0], dtype=np.float64)
+    kept_cm = np.where(~unmasked, car_mass, 0.0)
+    max_kept = np.max(kept_cm, axis=1) if kept_cm.shape[1] > 0 else np.zeros(car_mass.shape[0], dtype=np.float64)
+    lo = 0.70 * established_floor
+    hi = 1.05 * established_floor
+    return _smoothstep_arr((max_kept - lo) / max(hi - lo, 1e-12))
+
+
+def _unmask_cell_scores(
+    delta_own: np.ndarray,
+    delta_mix: np.ndarray,
+    car_mass: np.ndarray,
+    dup: np.ndarray,
+    unmasked: np.ndarray,
+    unmask_log_odds: float,
+    zero_mass_cap: float,
+    established_floor: float,
+) -> np.ndarray:
+    """float64[K, B]: continuous unmasking evidence score combining establishment support, hurt, and zero-carrier mass (D05-03, D05-10)."""
+    est_w = _established_weight(car_mass, unmasked, established_floor)
+    own_scale = max(0.25 * unmask_log_odds, 0.5)
+    s_own = (-delta_own - unmask_log_odds) / own_scale
+    s_mix = (-delta_mix) / 1.0
+    hurt_score = _softmin2(s_own, s_mix, tau=_SOFTMIN_TAU)
+    zero_scale = max(0.25 * zero_mass_cap, 0.05)
+    zero_score = (zero_mass_cap - car_mass) / zero_scale
+    cell_ev = np.where(dup, np.maximum(hurt_score, zero_score), hurt_score)
+    # Continuous empirical-Bayes gating: est_w=0 gives -2.0 (foreign rows never unmask); est_w=1 gives cell_ev.
+    return est_w[:, None] * cell_ev - (1.0 - est_w[:, None]) * 2.0
+
+
+def _rescue_log_odds_score(
+    c_exc: np.ndarray,
+    l_exc: np.ndarray,
+    r_exc: np.ndarray,
+    is_bh: np.ndarray,
+    do_wb: np.ndarray,
+    dm_wb: np.ndarray,
+    pos_flip_excess: np.ndarray,
+    cm_b: np.ndarray,
+    delta_own_b: np.ndarray,
+    delta_mix_b: np.ndarray,
+    established_floor: float,
+    flank_excess: float,
+    unmask_log_odds: float,
+    hurt_mass_ratio: float,
+) -> np.ndarray:
+    """float64[K, B]: smooth combined log-odds rescue score replacing brittle 7-predicate ``pos_flip <= 0`` veto (D05-11)."""
+    tau = _SOFTMIN_TAU
+    flip_thr = float(unmask_log_odds)
+    # Continuous hurt severity in [0, 1] from base-mask (delta_own, delta_mix).
+    hurt_sev = _smoothstep_arr((-delta_own_b - (flip_thr - 1.0)) / 2.0) * _smoothstep_arr((-delta_mix_b + 0.5) / 1.5)
+    # Smooth hurt-adjusted site-flip allowance: flip_thr (~6.91) when not hurt -> ~0.15*flip_thr (~1.04) when strongly hurt
+    # (never collapses to a brittle 0.0 zero-tolerance veto against 1 noisy site!).
+    eff_flip_cap = np.maximum(flip_thr * (1.0 - 0.85 * hurt_sev), 0.5)
+
+    s_center = (c_exc - established_floor) / 0.5
+    lr_margin = _softmin2(l_exc - flank_excess, r_exc - flank_excess, tau=tau)
+    bh_margin = np.maximum(l_exc, r_exc) - established_floor
+    f_margin = np.where(is_bh, np.maximum(lr_margin, bh_margin), lr_margin)
+    s_flank = f_margin / 0.5
+    s_ev = _softmin2(do_wb, dm_wb, tau=tau)
+    s_flip = (eff_flip_cap - pos_flip_excess) / np.maximum(0.5 * eff_flip_cap, 0.5)
+    gc_cap = hurt_mass_ratio * np.maximum(c_exc, 1e-6)
+    s_gc = (gc_cap - cm_b) / np.maximum(0.25 * gc_cap, 0.1)
+
+    # Overflow-safe normalized softmin across the 4 base predicates + hurt_sev-weighted garbage-collector term.
+    neg_terms = (-s_center / tau, -s_flank / tau, -s_ev / tau, -s_flip / tau)
+    m = np.maximum(np.maximum(neg_terms[0], neg_terms[1]), np.maximum(neg_terms[2], neg_terms[3]))
+    gc_arg = -s_gc / tau
+    m = np.where(hurt_sev > 0.0, np.maximum(m, gc_arg), m)
+    gc_diff = np.where(hurt_sev > 0.0, gc_arg - m, 0.0)
+    acc = (
+        np.exp(neg_terms[0] - m)
+        + np.exp(neg_terms[1] - m)
+        + np.exp(neg_terms[2] - m)
+        + np.exp(neg_terms[3] - m)
+        + np.where(hurt_sev > 0.0, hurt_sev * np.exp(gc_diff), 0.0)
+    )
+    denom = 4.0 + hurt_sev
+    return -tau * (m + np.log(np.maximum(acc / denom, 1e-300)))
 
 
 def zipper_iteration_budget(
@@ -382,6 +503,7 @@ def _accumulate_pass1_chunk(
     active_cav: np.ndarray | None,
     tot_m: np.ndarray,
     w_top: np.ndarray,
+    w_second: np.ndarray,
     top_cnt: np.ndarray,
     top_s: np.ndarray,
     top_row: np.ndarray,
@@ -396,10 +518,21 @@ def _accumulate_pass1_chunk(
             r_int = int(r)
             w_col = w_u[:, r_int]
             tot_m[u_idx, r_int] += float(w_col.sum())
+            n_col = len(w_col)
+            if n_col == 0:
+                continue
             lmax = float(np.max(w_col))
+            if n_col >= 2:
+                # Top-2 values within this chunk to track global second-highest carrier weight smoothly (D05-13b).
+                part = np.partition(w_col, n_col - 2)
+                lsec = float(part[n_col - 2])
+            else:
+                lsec = -np.inf
             prev = float(w_top[u_idx, r_int])
+            prev2 = float(w_second[u_idx, r_int])
             if lmax > prev:
                 hits = np.flatnonzero(w_col == lmax)
+                w_second[u_idx, r_int] = max(prev, lsec)
                 w_top[u_idx, r_int] = lmax
                 top_cnt[u_idx, r_int] = len(hits)
                 if len(hits) == 1:
@@ -411,8 +544,11 @@ def _accumulate_pass1_chunk(
                 else:
                     top_s[u_idx, r_int] = -1
             elif lmax == prev:
+                w_second[u_idx, r_int] = prev
                 top_cnt[u_idx, r_int] += int(np.count_nonzero(w_col == lmax))
                 top_s[u_idx, r_int] = -1
+            elif lmax > prev2:
+                w_second[u_idx, r_int] = lmax
 
 
 def _cavity_block_stats(
@@ -674,7 +810,7 @@ def cavity_workspace_bytes(
     site_work = lanes_max * 8 * n * (k * k + 8 * k + 16)
     # The widest block and sub-bin are each bounded by the component's site count.
     outputs = ((4 * 8 + 1) * k + 8 * (INFO_FIELDS + 4)) * n_sites
-    slots = 2 * n * bins  # int8 background copies, sub-bins and at most as many blocks
+    slots = 18 * n * bins  # int8 MAP + float64 posterior mean, sub-bins and at most as many blocks
     return slices + grids + kernels + carrier_reductions + site_work + outputs + slots
 
 
@@ -725,13 +861,29 @@ def _finalize_wb_flip(
     site_flip_floor: float,
     out_pos_flip: np.ndarray,
 ) -> None:
-    """Apply the per-site ``site_flip_floor`` hinge once after summing raw site flips across all sample chunks."""
+    """Apply the C^1 smooth Huber hinge around ``site_flip_floor`` (matching ``cavity._wb_rescue_engine_kernel``, D05-11)."""
     floor = float(site_flip_floor)
+    hw = 0.25 if floor >= 1.0 else (0.25 * floor if floor > 0.0 else 0.0)
+    lo_f = floor - hw
+    hi_f = floor + hw
+    inv_4hw = (0.25 / hw) if hw > 0.0 else 0.0
     for r, b, off0, blk_len in entries:
         seg = flip_acc[off0 : off0 + blk_len]
-        mask = seg > floor
-        if np.any(mask):
-            out_pos_flip[r, b] = float(np.sum(seg[mask] - floor))
+        if hw > 0.0:
+            hi_m = seg >= hi_f
+            mid_m = (seg > lo_f) & (~hi_m)
+            val = 0.0
+            if np.any(hi_m):
+                val += float(np.sum(seg[hi_m] - floor))
+            if np.any(mid_m):
+                d = seg[mid_m] - lo_f
+                val += float(np.sum(d * d * inv_4hw))
+            if val > 0.0:
+                out_pos_flip[r, b] = val
+        else:
+            mask = seg > floor
+            if np.any(mask):
+                out_pos_flip[r, b] = float(np.sum(seg[mask] - floor))
 
 
 def _sync_h_work(
@@ -1121,6 +1273,19 @@ def cavity_zipper_unmask(
     sub_intervals_cw = _require_cw(sub_intervals, np.float64)
     _claim = _bind_claim(claim_threads)
 
+    expected_sub = np.zeros((n, n_sub)) if has_callbacks or return_cavity else None
+
+    def block_means():
+        if expected_sub is None or is_identity:
+            return expected_sub
+        out = np.zeros((n, bins))
+        for bi in range(bins):
+            lo, hi = int(blk_sub_starts_cw[bi]), int(blk_sub_stops_cw[bi])
+            if hi > lo:
+                sizes = (sub_stops[lo:hi] - sub_starts[lo:hi]).astype(np.float64)
+                out[:, bi] = (expected_sub[:, lo:hi] @ sizes) / max(float(sizes.sum()), 1.0)
+        return out
+
     if no_unmask:
         count_band_s = float(parameters.background_count_band if count_band_override is None else count_band_override)
         unmasked_z = np.zeros((k, bins), dtype=np.bool_)
@@ -1129,7 +1294,7 @@ def cavity_zipper_unmask(
             return UnmaskResult(
                 unmasked_z, delta_z, np.zeros((k, bins), dtype=np.float64), None,
                 np.zeros((n, bins), dtype=np.int8), 0, subbins=subbins,
-                sub_carrier_mass=np.zeros((k, 0), dtype=np.float64),
+                sub_carrier_mass=np.zeros((k, 0), dtype=np.float64), expected_bg_copies=block_means(),
             )
         slots_sub_s = np.empty((n, n_sub), dtype=np.int8)
         cm_sub_s = np.zeros((k, n_sub), dtype=np.float64)
@@ -1142,7 +1307,7 @@ def cavity_zipper_unmask(
             _claim(s1 - s0)
             sl_c = _carrier_weights(
                 cav_c, sub_intervals_cw, float(rate), float(unknown_mass), count_band_s,
-                is_log_out=is_log_s[s0:s1],
+                is_log_out=is_log_s[s0:s1], expected_out=expected_sub[s0:s1],
             )
             slots_sub_s[s0:s1] = sl_c
             cm_sub_s += _carrier_marginals(cav_c, k).sum(axis=0).T
@@ -1168,6 +1333,7 @@ def cavity_zipper_unmask(
                     )
         res_s = UnmaskResult(
             unmasked_z, delta_z, car_mass_s, None, slots_s, 0, subbins=subbins, sub_carrier_mass=cm_sub_s,
+            expected_bg_copies=block_means(),
         )
         if on_cavity_subbin is not None:
             _stream_cavity_subbins(
@@ -1195,7 +1361,6 @@ def cavity_zipper_unmask(
     cav_mask_key: bytes | None = None
     stats_partner_masked = False
 
-    unmask_threshold = -float(parameters.unmask_log_odds)
     flip_threshold = float(parameters.unmask_log_odds)
     site_flip_floor = float(parameters.rescue_site_flip_floor)
     hurt_mass_ratio = float(parameters.rescue_hurt_mass_ratio)
@@ -1275,7 +1440,8 @@ def cavity_zipper_unmask(
                 _fill_cav(unm_sub)
             _claim(n)
             cav_em_sub = None
-            return _carrier_weights(cav, sub_intervals_cw, float(rate), float(unknown_mass), count_band)
+            return _carrier_weights(cav, sub_intervals_cw, float(rate), float(unknown_mass), count_band,
+                                    expected_out=expected_sub)
 
         def _run_mask_stats(
             unm_sub: np.ndarray,
@@ -1443,7 +1609,7 @@ def cavity_zipper_unmask(
             p1_unm_rows_by_blk: dict[int, np.ndarray] = {}
             p1_active_cav: np.ndarray | None = None
             p1_is_log: np.ndarray | None = None
-            p1_tot_m = p1_w_top = p1_top_cnt = p1_top_s = p1_top_row = None
+            p1_tot_m = p1_w_top = p1_w_second = p1_top_cnt = p1_top_s = p1_top_row = None
             eval_chunk = sample_chunk
             if capture_p1:
                 assert unm_mask is not None
@@ -1467,6 +1633,7 @@ def cavity_zipper_unmask(
                     p1_is_log = np.zeros(n, dtype=np.bool_) if is_log_out is None else is_log_out
                     p1_tot_m = np.zeros((m_act_p1, k), dtype=np.float64)
                     p1_w_top = np.full((m_act_p1, k), -np.inf, dtype=np.float64)
+                    p1_w_second = np.full((m_act_p1, k), -np.inf, dtype=np.float64)
                     p1_top_cnt = np.zeros((m_act_p1, k), dtype=np.int64)
                     p1_top_s = np.full((m_act_p1, k), -1, dtype=np.int64)
                     p1_top_row = np.zeros((m_act_p1, k, s_states), dtype=np.float64)
@@ -1508,17 +1675,18 @@ def cavity_zipper_unmask(
                 sl_c = _carrier_weights(
                     cav_c, sub_intervals_cw, float(rate), float(unknown_mass), count_band,
                     is_log_out=None if is_log_target is None else is_log_target[s0:s1],
+                    expected_out=expected_sub[s0:s1] if slots_out is not None else None,
                 )
                 if slots_out is not None:
                     slots_out[s0:s1] = sl_c
                 if on_chunk is not None:
                     on_chunk(s0, s1, cav_c, sl_c)
                 if capture_p1:
-                    assert p1_tot_m is not None and p1_w_top is not None
+                    assert p1_tot_m is not None and p1_w_top is not None and p1_w_second is not None
                     assert p1_top_cnt is not None and p1_top_s is not None and p1_top_row is not None
                     _accumulate_pass1_chunk(
                         cav_c, s0, s1, k, p1_active_subs, p1_sub_owner, p1_unm_rows_by_blk,
-                        p1_active_cav, p1_tot_m, p1_w_top, p1_top_cnt, p1_top_s, p1_top_row,
+                        p1_active_cav, p1_tot_m, p1_w_top, p1_w_second, p1_top_cnt, p1_top_s, p1_top_row,
                     )
                 _claim(n_sub)
                 cm_c, do_c, dm_c = _cavity_block_stats(
@@ -1543,6 +1711,7 @@ def cavity_zipper_unmask(
                         "is_log": p1_is_log,
                         "tot_m": p1_tot_m,
                         "w_top": p1_w_top,
+                        "w_second": p1_w_second,
                         "top_cnt": p1_top_cnt,
                         "top_s": p1_top_s,
                         "top_row": p1_top_row,
@@ -1669,7 +1838,7 @@ def cavity_zipper_unmask(
                     _claim(s1 - s0)
                     sl_c = _carrier_weights(
                         cav_c, sub_intervals_cw, float(rate), float(unknown_mass), count_band,
-                        is_log_out=is_log[s0:s1],
+                        is_log_out=is_log[s0:s1], expected_out=expected_sub[s0:s1],
                     )
                     slots_sub[s0:s1] = sl_c
                     if on_cavity_chunk is not None:
@@ -1705,8 +1874,13 @@ def cavity_zipper_unmask(
                 np.copyto(cav[s0:s1], em_c)
                 del em_c
                 _claim(s1 - s0)
-                slots_sub[s0:s1] = _carrier_weights(cav[s0:s1], sub_intervals_cw, float(rate), float(unknown_mass), count_band)
+                slots_sub[s0:s1] = _carrier_weights(
+                    cav[s0:s1], sub_intervals_cw, float(rate), float(unknown_mass), count_band,
+                    expected_out=expected_sub[s0:s1],
+                )
 
+    unmask_log_odds_f = float(parameters.unmask_log_odds)
+    last_unmask_score = np.zeros((k, bins), dtype=np.float64)
     for it in range(max_iters):
         key = unmasked.tobytes()
         if key in seen_masks:
@@ -1720,19 +1894,21 @@ def cavity_zipper_unmask(
         use_pm = it >= 1
         cm_sub, car_mass, delta_own, delta_mix = _run_mask_stats(unm_sub, key, partner_mask=use_pm, unm_mask=unmasked)
 
-        established = np.any((~unmasked) & (car_mass >= established_floor), axis=1)
         cand = dup | unmasked
         cand[:, 1:] |= unmasked[:, :-1]
         cand[:, :-1] |= unmasked[:, 1:]
-        hurt = (delta_own < unmask_threshold) & (delta_mix < 0.0)
-        new_unmasked = cand & established[:, None] & (hurt | (dup & (car_mass < zero_mass_cap)))
+        # Smooth empirical-Bayes carrier-support weighting (D05-03) + smooth hurt/zero-carrier score (D05-10).
+        last_unmask_score = _unmask_cell_scores(
+            delta_own, delta_mix, car_mass, dup, unmasked, unmask_log_odds_f, zero_mass_cap, established_floor
+        )
+        new_unmasked = cand & (last_unmask_score > 0.0)
         if np.array_equal(new_unmasked, unmasked):
             break
         unmasked = new_unmasked
 
     # Post-convergence whole-block two-sided symmetrized excess-mass rescue (V3b_STRICT_HURT_BH)
     # with exact internal Morgan propagation (A15-02), partner code=2 masking (A15-03), fused
-    # site-flip opposition, strict garbage-collector guard on hurt_base cells, and monotone
+    # site-flip opposition, smooth combined log-odds rescue score (D05-11), and monotone
     # whole-block relapse verification up to _relapse_round_budget(k) rounds (failing closed row-wise to
     # u_base with re-verification of remaining rescued rows if still relapsing when exhausted).
     u_base = unmasked
@@ -1746,7 +1922,8 @@ def cavity_zipper_unmask(
                 u_base_sub, base_key, partner_mask=True, unm_mask=u_base
             )
         cm_b = car_mass
-        hurt_b = (delta_own < unmask_threshold) & (delta_mix < 0.0)
+        do_b = delta_own
+        dm_b = delta_mix
 
         active_blocks = np.ascontiguousarray(np.any(cand_rescue, axis=0), dtype=np.bool_)
         trial = u_base & (~dup)
@@ -1768,21 +1945,11 @@ def cavity_zipper_unmask(
                         is_bh[members, b] = True
 
             flank_excess = float(parameters.rescue_flank_excess)
-            ok_lr = (l_exc >= flank_excess) & (r_exc >= flank_excess)
-            ok_bh = is_bh & (np.maximum(l_exc, r_exc) >= established_floor)
-            ok_hurt_gc = (~hurt_b) | (
-                (pos_flip_excess <= 0.0) & (cm_b < hurt_mass_ratio * np.maximum(c_exc, 1e-6))
+            rescue_score = _rescue_log_odds_score(
+                c_exc, l_exc, r_exc, is_bh, do_wb, dm_wb, pos_flip_excess, cm_b, do_b, dm_b,
+                established_floor, flank_excess, unmask_log_odds_f, hurt_mass_ratio,
             )
-            rescued = (
-                cand_rescue
-                & (class_id >= 0)
-                & (c_exc >= established_floor)
-                & (ok_lr | ok_bh)
-                & (do_wb > 0.0)
-                & (dm_wb > 0.0)
-                & (pos_flip_excess <= flip_threshold)
-                & ok_hurt_gc
-            )
+            rescued = cand_rescue & (class_id >= 0) & (rescue_score > 0.0)
             if np.any(rescued):
                 u_cur = u_base & (~rescued)
                 relapse = np.zeros_like(u_cur)
@@ -1806,9 +1973,13 @@ def cavity_zipper_unmask(
                             do_chk[:, wide_res] = do_w[:, wide_res]
                             dm_chk[:, wide_res] = dm_w[:, wide_res]
 
-                    est_v = np.any((~u_mask) & (cm_chk >= established_floor), axis=1)
-                    hurt_v = (do_chk < unmask_threshold) & (dm_chk < 0.0)
-                    return still_mask & est_v[:, None] & (hurt_v | (cm_chk < zero_mass_cap) | (pos_flip_v > flip_threshold))
+                    est_w_v = _established_weight(cm_chk, u_mask, established_floor)
+                    own_scale = max(0.25 * unmask_log_odds_f, 0.5)
+                    hurt_s_v = _softmin2((-do_chk - unmask_log_odds_f) / own_scale, (-dm_chk) / 1.0, tau=_SOFTMIN_TAU)
+                    zero_s_v = (zero_mass_cap - cm_chk) / max(0.25 * zero_mass_cap, 0.05)
+                    flip_s_v = (pos_flip_v - flip_threshold) / max(0.25 * flip_threshold, 0.5)
+                    rel_ev = est_w_v[:, None] * np.maximum(np.maximum(hurt_s_v, zero_s_v), flip_s_v) - (1.0 - est_w_v[:, None]) * 2.0
+                    return still_mask & (rel_ev > 0.0)
 
                 for _relapse_round in range(_relapse_round_budget(k)):
                     still_res = rescued & (~u_cur)
@@ -1860,6 +2031,7 @@ def cavity_zipper_unmask(
             converged_iters,
             subbins=subbins,
             sub_carrier_mass=cm_sub,
+            expected_bg_copies=block_means(),
             relapse_budget_exhausted=relapse_budget_exhausted,
         )
         if on_cavity_subbin is not None:
@@ -1888,6 +2060,7 @@ def cavity_zipper_unmask(
             converged_iters,
             subbins=subbins,
             relapse_budget_exhausted=relapse_budget_exhausted,
+            unmask_score=last_unmask_score,
         )
 
     assert slots_sub is not None and cav is not None
@@ -1902,6 +2075,8 @@ def cavity_zipper_unmask(
         subbins=subbins,
         sub_carrier_mass=cm_sub,
         relapse_budget_exhausted=relapse_budget_exhausted,
+        expected_bg_copies=block_means(),
+        unmask_score=last_unmask_score,
     )
 
 
@@ -1913,36 +2088,44 @@ def non_dropout_llr(
     orig_row: np.ndarray,
     partner_row: np.ndarray | None,
     nondrop_posterior: float,
+    *,
+    site_weights: np.ndarray | None = None,
 ) -> float:
-    """Strictly 0/1 REF/ALT-equivariant non-dropout log-likelihood ratio against ``orig_row``.
+    """Strictly 0/1 REF/ALT-equivariant smooth non-dropout log-likelihood ratio against ``orig_row`` (D05-13c, D05-14).
 
-    Sums log-likelihood gains of the dominant carrier on observed, non-multimodal sites where
-    ``max(q_r, 1 - q_r) >= nondrop_posterior`` and the refitted call differs from ``orig_row``,
-    excluding allelic-dropout / deletion-shadow sites (``HOM_over_HET``, where the refitted call
-    matches ``partner_row`` while ``orig_row`` differed from ``partner_row``).
+    Weights each observed differing site continuously by its refit certainty ``smoothstep((p_flip - 0.5) /
+    (nondrop_posterior - 0.5)) * (2 * p_flip - 1)`` (zero at ``p_flip <= 0.5``, C^1 smooth across
+    ``nondrop_posterior``, exact ``2 * p_flip - 1`` above it), excluding allelic-dropout / deletion-shadow
+    sites (``HOM_over_HET``, where the refitted allele matches ``partner_row`` while ``orig_row`` differed).
+    ``multi_blk`` is accepted for API compatibility; competing basins are already blended into ``q_r``
+    by Boltzmann weights (D05-14).
     """
-    thr = float(nondrop_posterior)
-    alt_high = q_r >= thr
-    ref_high = (1.0 - q_r) >= thr
-    valid = obs_s & (orig_row >= 0) & (~multi_blk) & (alt_high | ref_high)
+    del multi_blk
+    span = max(float(nondrop_posterior) - 0.5, 1e-6)
+    valid = obs_s & (orig_row >= 0)
     if partner_row is not None:
-        valid &= partner_row >= 0
+        valid = valid & (partner_row >= 0)
     if not np.any(valid):
         return 0.0
     lgl = np.log(np.maximum(gl_s, TINY_LIKELIHOOD))
     nd_llr = 0.0
     for off in np.flatnonzero(valid):
-        c_a = 1 if alt_high[off] else 0
         o_a = int(orig_row[off])
-        if c_a == o_a:
+        c_a = 1 - o_a
+        p_flip = float(q_r[off]) if o_a == 0 else float(1.0 - q_r[off])
+        if p_flip <= 0.5:
             continue
-        if partner_row is None:
-            nd_llr += float(lgl[off, 2 * c_a] - lgl[off, 2 * o_a])
-        else:
+        if partner_row is not None:
             pa = int(partner_row[off])
             if c_a == pa and o_a != pa:
                 continue
-            nd_llr += float(lgl[off, c_a + pa] - lgl[off, o_a + pa])
+            delta = float(lgl[off, c_a + pa] - lgl[off, o_a + pa])
+        else:
+            delta = float(lgl[off, 2 * c_a] - lgl[off, 2 * o_a])
+        w_q = _smoothstep_scalar((p_flip - 0.5) / span) * (2.0 * p_flip - 1.0)
+        if site_weights is not None:
+            w_q *= float(site_weights[off])
+        nd_llr += w_q * delta
     return nd_llr
 
 
@@ -1953,10 +2136,11 @@ def _hom_over_het_llr(
 ) -> float:
     """Strictly 0/1 REF/ALT-equivariant homozygous-over-heterozygous LLR for a (r, r) single carrier.
 
-    Evaluates ``max(lgl[0], lgl[2]) - lgl[1]`` across all observed non-multimodal sites so balanced
+    Evaluates ``max(lgl[0], lgl[2]) - lgl[1]`` across all observed sites so balanced
     heterozygous sites (``q_r == 0.5``) are properly penalized rather than dropped.
     """
-    valid = obs_s & (~multi_blk)
+    del multi_blk
+    valid = obs_s
     if not np.any(valid):
         return 0.0
     lgl = np.log(np.maximum(gl_s[valid], TINY_LIKELIHOOD))
@@ -1972,37 +2156,93 @@ def _carrier_marginals(cav_sub: np.ndarray, k: int) -> np.ndarray:
     )
 
 
-def _dominant_single_carrier(
+def _carrier_dominance_weight(
+    tot_m: float, w_top: float, w_second: float, min_m: float, max_m: float, top_w: float
+) -> float:
+    """Smooth C^1 carrier-dominance weight in [0, 1] centered on ``[min_m, max_m]``, ``top_w``, and sample tie gap (D05-13a,b)."""
+    half_m = min(0.05, 0.25 * (max_m - min_m)) if max_m > min_m else 0.0
+    lo_m = max(0.0, min_m - half_m)
+    hi_m = max_m + half_m
+    half_t = 0.05 if top_w > 0.0 else 0.0
+    lo_t = max(0.0, top_w - half_t)
+    if tot_m <= lo_m or tot_m >= hi_m or w_top <= lo_t or w_top <= w_second:
+        return 0.0
+    w_min = _smoothstep_scalar((tot_m - lo_m) / max(2.0 * half_m, 1e-12)) if half_m > 0.0 else 1.0
+    w_max = _smoothstep_scalar((hi_m - tot_m) / max(2.0 * half_m, 1e-12)) if half_m > 0.0 else 1.0
+    w_t = _smoothstep_scalar((w_top - lo_t) / max(2.0 * half_t, 1e-12)) if half_t > 0.0 else 1.0
+    w_gap = _smoothstep_scalar((w_top - w_second) / 0.10) if math.isfinite(w_second) else 1.0
+    return w_min * w_max * w_t * w_gap
+
+
+def _partner_dominance(row: np.ndarray, r: int, k: int, unmasked: np.ndarray) -> tuple[tuple[int, ...], float]:
+    """Taper the known-partner requirement across the same 0.10 gap as the sample tie.
+
+    A tied or stronger unknown partner still cannot license a call. Equal
+    known partners share the full scoring distribution irrespective of rank.
+    """
+    top = float(np.max(row))
+    if top <= 0.0:
+        return (), 0.0
+    rival = max((float(w) for p, w in enumerate(row) if p >= k or (p != r and unmasked[p])), default=0.0)
+    if top <= rival:
+        return (), 0.0
+    partners = tuple(int(p) for p in np.flatnonzero(row == top))
+    return partners, _smoothstep_scalar((top - rival) / 0.10)
+
+
+def dominant_single_carrier_subbin(
     w_s: np.ndarray,
     cav_sub: np.ndarray,
-    u: int,
     r: int,
     k: int,
     unmasked_blk: np.ndarray,
     min_m: float,
     max_m: float,
     top_w: float,
-) -> tuple[int, tuple[int, ...]]:
-    """Return ``(s_top, tied_partners)`` when founder ``r`` has a unique dominant carrier with known partner(s)."""
+) -> tuple[int, tuple[int, ...], np.ndarray | None, float]:
+    """Return ``(s_top, tied_partners, partner_weights, w_car)`` for smooth partner-marginalized scoring (D05-13)."""
+    if len(w_s) == 0:
+        return -1, (), None, 0.0
     w_top = float(np.max(w_s))
     tot_m = float(w_s.sum())
-    if tot_m < min_m or tot_m > max_m or w_top < top_w:
-        return -1, ()
+    if len(w_s) >= 2:
+        part = np.partition(w_s, len(w_s) - 2)
+        w_second = float(part[len(w_s) - 2])
+    else:
+        w_second = -np.inf
+    w_car = _carrier_dominance_weight(tot_m, w_top, w_second, min_m, max_m, top_w)
+    if w_car <= 0.0:
+        return -1, (), None, 0.0
     top_samples = np.flatnonzero(w_s == w_top)
     if len(top_samples) != 1:
-        return -1, ()
+        return -1, (), None, 0.0
     s_top = int(top_samples[0])
-    w_rj_s = cav_sub[s_top, u, r, :] + cav_sub[s_top, u, :, r]
-    w_rj_s[r] = cav_sub[s_top, u, r, r]
-    # Score every partner tied for maximum flanking cavity weight (conservative minimum LLR preserves
-    # row-permutation invariance and 0/1 swap equivariance); unknown or unmasked partners cannot pass.
-    tied = np.flatnonzero(w_rj_s == float(np.max(w_rj_s)))
-    if len(tied) == 0:
-        return -1, ()
-    partners = tuple(int(p_raw) for p_raw in tied)
-    if any(p >= k or (p != r and bool(unmasked_blk[p])) for p in partners):
-        return -1, ()
-    return s_top, partners
+    w_rj_s = cav_sub[s_top, r, :] + cav_sub[s_top, :, r]
+    w_rj_s[r] = cav_sub[s_top, r, r]
+    partners, weight = _partner_dominance(w_rj_s, r, k, unmasked_blk)
+    if weight <= 0.0:
+        return -1, (), None, 0.0
+    return s_top, partners, np.ascontiguousarray(w_rj_s, dtype=np.float64), w_car * weight
+
+
+def _connected_scores(scores: list[float], weights: list[float]) -> list[float]:
+    """Sum evidence connected to each bin through supported same-carrier bins.
+
+    A contribution from v to u is multiplied by the product of dominance
+    weights on the inclusive path between them. Two scans give all such
+    sums in linear time. A zero weight splits a run continuously, a fully
+    supported run gives the original total at every bin.
+    """
+    result = []
+    left = 0.0
+    for value, weight in zip(scores, weights, strict=True):
+        left = weight * (value + left)
+        result.append(left)
+    right = 0.0
+    for i in range(len(scores) - 1, -1, -1):
+        result[i] += weights[i] * right
+        right = weights[i] * (scores[i] + right)
+    return result
 
 
 def _score_single_carrier_runs(
@@ -2011,7 +2251,7 @@ def _score_single_carrier_runs(
     intact_mask: np.ndarray,
     gl_blk: np.ndarray,
     obs_blk: np.ndarray,
-    dom_by_row: dict[int, tuple[list[int], list[tuple[int, ...]]]],
+    dom_by_row: dict[int, tuple],
     q_blk: np.ndarray,
     shell_blk: np.ndarray,
     multi_blk: np.ndarray,
@@ -2021,18 +2261,61 @@ def _score_single_carrier_runs(
     nd_min: float,
     s_starts: np.ndarray,
     s_stops: np.ndarray,
+    *,
+    unmasked_blk: np.ndarray | None = None,
+    q_out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Aggregate contiguous dominant-carrier sub-bin runs into non-dropout LLRs and released calls."""
+    """Aggregate contiguous dominant-carrier sub-bin runs into smooth partner-marginalized LLRs and calls (D05-13)."""
     k, length = h_inf_blk.shape
     calls = np.full((k, length), -1, dtype=np.int8)
     passed = np.zeros(k, dtype=np.bool_)
     nd_llrs = np.zeros(k, dtype=np.float64)
     called_counts = np.zeros(k, dtype=np.int64)
     m_sub = int(len(s_starts))
+    nd_span = max(float(nd_p) - 0.5, 1e-6)
+    unm_mask = np.zeros(k, dtype=np.bool_) if unmasked_blk is None else np.asarray(unmasked_blk, dtype=np.bool_)
+
+    def _partner_llr(s_top: int, r_int: int, p: int, is_intact: bool, u_lo: int, u_hi: int) -> float:
+        if is_intact:
+            if p != r_int:
+                # Smoothly weight partner sites by refit confirmation confidence (D05-13c) so a stale
+                # assembly error in h_inf_blk[p] receives 0 weight without a hard cliff at nd_p.
+                h_p = h_inf_blk[p, u_lo:u_hi]
+                q_p = q_blk[p, u_lo:u_hi]
+                p_match = np.where(h_p == 1, q_p, np.where(h_p == 0, 1.0 - q_p, 0.0))
+                p_conf = _smoothstep_arr((p_match - 0.5) / nd_span)
+                return non_dropout_llr(
+                    gl_blk[s_top, u_lo:u_hi],
+                    obs_blk[s_top, u_lo:u_hi],
+                    q_blk[r_int, u_lo:u_hi],
+                    multi_blk[u_lo:u_hi],
+                    h_p,
+                    h_p,
+                    nd_p,
+                    site_weights=p_conf,
+                )
+            return _hom_over_het_llr(
+                gl_blk[s_top, u_lo:u_hi], obs_blk[s_top, u_lo:u_hi], multi_blk[u_lo:u_hi]
+            )
+        p_row = h_inf_blk[p, u_lo:u_hi] if p != r_int else None
+        return non_dropout_llr(
+            gl_blk[s_top, u_lo:u_hi],
+            obs_blk[s_top, u_lo:u_hi],
+            q_blk[r_int, u_lo:u_hi],
+            multi_blk[u_lo:u_hi],
+            h_inf_blk[r_int, u_lo:u_hi],
+            p_row,
+            nd_p,
+        )
+
     for r in active_rows:
         r_int = int(r)
         is_intact = bool(intact_mask[r_int])
-        dom_sample, dom_partners = dom_by_row[r_int]
+        entry = dom_by_row[r_int]
+        dom_sample = entry[0]
+        dom_partners = entry[1]
+        dom_pweights = entry[2] if len(entry) >= 3 else None
+        dom_cweights = entry[3] if len(entry) >= 4 else None
 
         passed_llrs: list[float] = []
         failed_llrs: list[float] = []
@@ -2047,61 +2330,82 @@ def _score_single_carrier_runs(
             while j < m_sub and dom_sample[j] == s_top:
                 j += 1
 
-            run_nd_llr = 0.0
+            scores = []
+            weights = []
             for u in range(i, j):
                 u_lo, u_hi = int(s_starts[u]), int(s_stops[u])
-                u_llr = float("inf")
-                for p in dom_partners[u]:
-                    if is_intact:
-                        if p != r_int:
-                            # Intersect the partner's assembly row with its current refit posterior so a
-                            # stale error in h_inf_blk[p] cannot masquerade as HET_over_HOM evidence.
-                            p_alt = (h_inf_blk[p, u_lo:u_hi] == 1) & (q_blk[p, u_lo:u_hi] >= nd_p)
-                            p_ref = (h_inf_blk[p, u_lo:u_hi] == 0) & ((1.0 - q_blk[p, u_lo:u_hi]) >= nd_p)
-                            p_row = np.where(p_alt, 1, np.where(p_ref, 0, -1)).astype(np.int8)
-                            p_llr = non_dropout_llr(
-                                gl_blk[s_top, u_lo:u_hi],
-                                obs_blk[s_top, u_lo:u_hi],
-                                q_blk[r_int, u_lo:u_hi],
-                                multi_blk[u_lo:u_hi],
-                                p_row,
-                                p_row,
-                                nd_p,
-                            )
-                        else:
-                            p_llr = _hom_over_het_llr(
-                                gl_blk[s_top, u_lo:u_hi], obs_blk[s_top, u_lo:u_hi], multi_blk[u_lo:u_hi]
-                            )
+                pw = None if dom_pweights is None else dom_pweights[u]
+                w_car = 1.0 if dom_cweights is None else float(dom_cweights[u])
+                if pw is not None:
+                    # Continuous risk-averse partner marginalization (D05-13b):
+                    # u_llr = -log(sum_p (pi_p / pi_max) * exp(-max(LLR_p, 0))) + sum_p pi_p * min(LLR_p, 0)
+                    # Exact LLR_0 for a lone partner, exact 0.0 on a 50/50 tie with a deletion shadow,
+                    # C^1 smooth across partner weights and LLR=0, strictly row-permutation invariant.
+                    pw_tot = float(np.sum(pw))
+                    pw_max = float(np.max(pw)) if len(pw) > 0 else 0.0
+                    if pw_tot > 0.0 and pw_max > 0.0:
+                        inv_tot = 1.0 / pw_tot
+                        inv_max = 1.0 / pw_max
+                        terms: list[tuple[float, float]] = []
+                        neg_sum = 0.0
+                        for p in range(len(pw)):
+                            wp = float(pw[p])
+                            if wp <= 0.0:
+                                continue
+                            pi_p = wp * inv_tot
+                            if p >= k or (p != r_int and bool(unm_mask[p])):
+                                p_llr = 0.0
+                            else:
+                                p_llr = _partner_llr(s_top, r_int, p, is_intact, u_lo, u_hi)
+                            if p_llr < 0.0:
+                                neg_sum += pi_p * p_llr
+                                terms.append((wp * inv_max, 0.0))
+                            else:
+                                terms.append((wp * inv_max, p_llr))
+                        # Sort terms by (ratio, llr) for bit-exact founder-row permutation invariance.
+                        terms.sort()
+                        max_arg = -math.inf
+                        for ratio_p, pos_llr in terms:
+                            arg = math.log(ratio_p) - pos_llr
+                            if arg > max_arg:
+                                max_arg = arg
+                        acc = 0.0
+                        for ratio_p, pos_llr in terms:
+                            acc += math.exp((math.log(ratio_p) - pos_llr) - max_arg)
+                        u_llr = -(max_arg + math.log(max(acc, 1e-300))) + neg_sum
+                        if abs(u_llr) == 0.0:
+                            u_llr = 0.0
                     else:
-                        p_row = h_inf_blk[p, u_lo:u_hi] if p != r_int else None
-                        p_llr = non_dropout_llr(
-                            gl_blk[s_top, u_lo:u_hi],
-                            obs_blk[s_top, u_lo:u_hi],
-                            q_blk[r_int, u_lo:u_hi],
-                            multi_blk[u_lo:u_hi],
-                            h_inf_blk[r_int, u_lo:u_hi],
-                            p_row,
-                            nd_p,
-                        )
-                    if p_llr < u_llr:
-                        u_llr = p_llr
-                run_nd_llr += u_llr
+                        u_llr = 0.0
+                else:
+                    # Legacy 2-tuple dom_by_row (e.g. context_refit): conservative minimum across tied partners.
+                    u_llr = float("inf")
+                    for p in dom_partners[u]:
+                        p_llr = _partner_llr(s_top, r_int, p, is_intact, u_lo, u_hi)
+                        if p_llr < u_llr:
+                            u_llr = p_llr
+                scores.append(u_llr)
+                weights.append(w_car)
 
-            if run_nd_llr > nd_min:
+            local = _connected_scores(scores, weights)
+            peak = max(local)
+            if peak > nd_min:
                 passed[r_int] = True
-                passed_llrs.append(run_nd_llr)
-                for u in range(i, j):
-                    u_lo, u_hi = int(s_starts[u]), int(s_stops[u])
-                    for off in range(u_lo, u_hi):
-                        if multi_blk[off]:
-                            continue
-                        qi = float(q_blk[r_int, off])
-                        if qi >= thr or (1.0 - qi) >= thr:
-                            if not guard_withholds(qi, float(shell_blk[r_int, off]), thr, settings):
-                                calls[r_int, off] = 1 if qi >= thr else 0
-                                count += 1
+                passed_llrs.append(peak)
             else:
-                failed_llrs.append(run_nd_llr)
+                failed_llrs.append(peak)
+            for u, score in enumerate(local, start=i):
+                u_lo, u_hi = int(s_starts[u]), int(s_stops[u])
+                w_nd = _smoothstep_scalar((score - nd_min) / _NONDROP_SHRINK_SCALE)
+                for off in range(u_lo, u_hi):
+                    qi = float(q_blk[r_int, off])
+                    q_eff = 0.5 + w_nd * (qi - 0.5)
+                    if q_out is not None:
+                        q_out[r_int, off] = q_eff
+                    if w_nd > 0.0 and (q_eff >= thr or (1.0 - q_eff) >= thr):
+                        if not guard_withholds(q_eff, float(shell_blk[r_int, off]) * w_nd, thr, settings):
+                            calls[r_int, off] = 1 if q_eff >= thr else 0
+                            count += 1
             i = j
 
         if passed_llrs:
@@ -2129,7 +2433,8 @@ def single_carrier_block_calls(
     intact_blk: np.ndarray | None = None,
     sub_starts: np.ndarray | None = None,
     sub_stops: np.ndarray | None = None,
-    dom_by_row: dict[int, tuple[list[int], list[tuple[int, ...]]]] | None = None,
+    dom_by_row: dict[int, tuple] | None = None,
+    q_out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Evaluate the 1-carrier dominance and non-dropout gates for unmasked (and optional intact) rows.
 
@@ -2185,6 +2490,7 @@ def single_carrier_block_calls(
         return _score_single_carrier_runs(
             h_inf_blk, active_rows, intact_mask, gl_blk, obs_blk, dom_by_row,
             q_blk, shell_blk, multi_blk, settings, thr, nd_p, nd_min, s_starts, s_stops,
+            unmasked_blk=unmasked_blk, q_out=q_out,
         )
 
     if cav_b.ndim == 3:
@@ -2207,20 +2513,27 @@ def single_carrier_block_calls(
         return calls, passed, nd_llrs, called_counts
 
     w_r = _carrier_marginals(cav_sub, k)
-    dom_by_row: dict[int, tuple[list[int], list[tuple[int, ...]]]] = {}
+    dom_by_row_w: dict[int, tuple] = {}
     for r in active_rows:
         r_int = int(r)
         dom_sample = [-1] * m_sub
         dom_partners: list[tuple[int, ...]] = [()] * m_sub
+        dom_pweights: list[np.ndarray | None] = [None] * m_sub
+        dom_cweights: list[float] = [0.0] * m_sub
         for u in range(m_sub):
-            s_top, partners = _dominant_single_carrier(w_r[:, u, r_int], cav_sub, u, r_int, k, unmasked_blk, min_m, max_m, top_w)
+            s_top, partners, pw, w_car = dominant_single_carrier_subbin(
+                w_r[:, u, r_int], cav_sub[:, u], r_int, k, unmasked_blk, min_m, max_m, top_w
+            )
             dom_sample[u] = s_top
             dom_partners[u] = partners
-        dom_by_row[r_int] = (dom_sample, dom_partners)
+            dom_pweights[u] = pw
+            dom_cweights[u] = w_car
+        dom_by_row_w[r_int] = (dom_sample, dom_partners, dom_pweights, dom_cweights)
 
     return _score_single_carrier_runs(
-        h_inf_blk, active_rows, intact_mask, gl_blk, obs_blk, dom_by_row,
+        h_inf_blk, active_rows, intact_mask, gl_blk, obs_blk, dom_by_row_w,
         q_blk, shell_blk, multi_blk, settings, thr, nd_p, nd_min, s_starts, s_stops,
+        unmasked_blk=unmasked_blk, q_out=q_out,
     )
 
 
@@ -2250,7 +2563,7 @@ def _eligible_single_carrier_subbins(
     w_r = _carrier_marginals(cav_sub, k)
     for u in range(m_sub):
         for r in active_rows:
-            if _dominant_single_carrier(w_r[:, u, r], cav_sub, u, int(r), k, unmasked_blk, min_m, max_m, top_w)[0] >= 0:
+            if dominant_single_carrier_subbin(w_r[:, u, r], cav_sub[:, u], int(r), k, unmasked_blk, min_m, max_m, top_w)[0] >= 0:
                 eligible[u] = True
                 break
     return eligible
@@ -2357,6 +2670,7 @@ def _refit_unmasked_blocks_chunked(
         is_log = prefilled_pass1["is_log"]  # type: ignore[assignment]
         tot_m = prefilled_pass1["tot_m"]  # type: ignore[assignment]
         w_top = prefilled_pass1["w_top"]  # type: ignore[assignment]
+        w_second = prefilled_pass1["w_second"]  # type: ignore[assignment]
         top_cnt = prefilled_pass1["top_cnt"]  # type: ignore[assignment]
         top_s = prefilled_pass1["top_s"]  # type: ignore[assignment]
         top_row = prefilled_pass1["top_row"]  # type: ignore[assignment]
@@ -2383,6 +2697,7 @@ def _refit_unmasked_blocks_chunked(
 
         tot_m = np.zeros((m_act, k), dtype=np.float64)
         w_top = np.full((m_act, k), -np.inf, dtype=np.float64)
+        w_second = np.full((m_act, k), -np.inf, dtype=np.float64)
         top_cnt = np.zeros((m_act, k), dtype=np.int64)
         top_s = np.full((m_act, k), -1, dtype=np.int64)
         top_row = np.zeros((m_act, k, s), dtype=np.float64)
@@ -2398,7 +2713,7 @@ def _refit_unmasked_blocks_chunked(
             _carrier_weights(cav_c, sub_intervals, float(rate), float(unknown_mass), count_band, is_log_out=is_log[s0:s1])
             _accumulate_pass1_chunk(
                 cav_c, s0, s1, k, active_subs_list, sub_owner, unm_rows_by_blk,
-                active_cav, tot_m, w_top, top_cnt, top_s, top_row,
+                active_cav, tot_m, w_top, w_second, top_cnt, top_s, top_row,
             )
             del cav_c
 
@@ -2410,7 +2725,7 @@ def _refit_unmasked_blocks_chunked(
     nd_min = float(parameters.nondrop_min_llr)
     no_intact = np.zeros(k, dtype=np.bool_)
 
-    dom_by_block: dict[int, dict[int, tuple[list[int], list[tuple[int, ...]]]]] = {}
+    dom_by_block: dict[int, dict[int, tuple]] = {}
     last_elig_sb_of_block: dict[int, int] = {}
     sb_to_block: dict[int, int] = {}
     elig_subs_list: list[int] = []
@@ -2420,9 +2735,9 @@ def _refit_unmasked_blocks_chunked(
         unm_blk = unmask.unmasked[:, b_int]
         sb0, sb1 = int(blk_sub_starts[b_int]), int(blk_sub_stops[b_int])
         m_b = sb1 - sb0
-        blk_dom: dict[int, tuple[list[int], list[tuple[int, ...]]]] = {}
+        blk_dom: dict[int, tuple] = {}
         for r in unm_rows_by_blk[b_int]:
-            blk_dom[int(r)] = ([-1] * m_b, [()] * m_b)
+            blk_dom[int(r)] = ([-1] * m_b, [()] * m_b, [None] * m_b, [0.0] * m_b)
         blk_elig: list[int] = []
         for u_off, sb in enumerate(range(sb0, sb1)):
             u_idx = sub_to_act[sb]
@@ -2431,18 +2746,19 @@ def _refit_unmasked_blocks_chunked(
                 r_int = int(r)
                 tm = float(tot_m[u_idx, r_int])
                 wt = float(w_top[u_idx, r_int])
+                ws = float(w_second[u_idx, r_int])
                 st = int(top_s[u_idx, r_int])
-                if tm < min_m or tm > max_m or wt < top_w or top_cnt[u_idx, r_int] != 1 or st < 0:
+                w_car = _carrier_dominance_weight(tm, wt, ws, min_m, max_m, top_w)
+                if w_car <= 0.0 or top_cnt[u_idx, r_int] != 1 or st < 0:
                     continue
                 row = top_row[u_idx, r_int]
-                tied = np.flatnonzero(row == float(np.max(row)))
-                if len(tied) == 0:
-                    continue
-                partners = tuple(int(p_raw) for p_raw in tied)
-                if any(p >= k or (p != r_int and bool(unm_blk[p])) for p in partners):
+                partners, partner_weight = _partner_dominance(row, r_int, k, unm_blk)
+                if partner_weight <= 0.0:
                     continue
                 blk_dom[r_int][0][u_off] = st
                 blk_dom[r_int][1][u_off] = partners
+                blk_dom[r_int][2][u_off] = np.ascontiguousarray(row, dtype=np.float64)
+                blk_dom[r_int][3][u_off] = w_car * partner_weight
                 sb_ok = True
             if sb_ok:
                 blk_elig.append(sb)
@@ -2455,7 +2771,7 @@ def _refit_unmasked_blocks_chunked(
             sb_to_block[sb] = b_int
             elig_subs_list.append(sb)
 
-    del tot_m, w_top, top_cnt, top_s, top_row
+    del tot_m, w_top, w_second, top_cnt, top_s, top_row
     if not elig_subs_list:
         return
 
@@ -2485,13 +2801,15 @@ def _refit_unmasked_blocks_chunked(
             sb0, sb1 = int(blk_sub_starts[b_int]), int(blk_sub_stops[b_int])
             rel_starts = sub_starts[sb0:sb1] - lo
             rel_stops = sub_stops[sb0:sb1] - lo
+            q_eff_blk = q_blk.copy()
             blk_calls, blk_passed, blk_nd, blk_cnt = _score_single_carrier_runs(
                 h_inf_work[:, lo:hi], unm_rows_by_blk[b_int], no_intact, gl_work[:, lo:hi], obs_work[:, lo:hi],
                 dom_by_block.pop(b_int), q_blk, shell_blk, multi_blk, settings, thr, nd_p, nd_min, rel_starts, rel_stops,
+                unmasked_blk=unmask.unmasked[:, b_int], q_out=q_eff_blk,
             )
             for r in unm_rows_by_blk[b_int]:
                 calls[r, lo:hi] = blk_calls[r]
-                posterior_alt[r, lo:hi] = q_blk[r]
+                posterior_alt[r, lo:hi] = q_eff_blk[r]
                 nondrop_passed[r, b_int] = blk_passed[r]
                 nondrop_llrs[r, b_int] = blk_nd[r]
                 called_counts[r, b_int] = blk_cnt[r]
@@ -2725,6 +3043,7 @@ def gap_refit_component(
                 rel_starts = sb_layout.starts[s0:s1] - lo
                 rel_stops = sb_layout.stops[s0:s1] - lo
 
+            q_eff_blk = q_blk.copy()
             blk_calls, blk_passed, blk_nd, blk_cnt = single_carrier_block_calls(
                 h_inf_work[:, lo:hi],
                 unm_blk,
@@ -2738,10 +3057,11 @@ def gap_refit_component(
                 parameters,
                 sub_starts=rel_starts,
                 sub_stops=rel_stops,
+                q_out=q_eff_blk,
             )
             for r in np.flatnonzero(unm_blk):
                 calls[r, lo:hi] = blk_calls[r]
-                posterior_alt[r, lo:hi] = q_blk[r]
+                posterior_alt[r, lo:hi] = q_eff_blk[r]
                 nondrop_passed[r, b] = blk_passed[r]
                 nondrop_llrs[r, b] = blk_nd[r]
                 called_counts[r, b] = blk_cnt[r]

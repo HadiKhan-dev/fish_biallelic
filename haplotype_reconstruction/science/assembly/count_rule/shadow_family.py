@@ -279,6 +279,231 @@ def _bnb_shadow_family(
     return decisions, selected, complete, unresolved
 
 
+def _bounded_shadow_subset(choices, incumbent: tuple, budget: int, *, reverse: bool) -> list[tuple]:
+    """Deterministic, reverse- and chromosome-mirror-symmetric subset of up to ``budget`` canonical shadow paths (m3 / D06-06).
+
+    Avoids the ``budget -> 1`` collapse when a passing family exceeds ``budget`` without materialising
+    ``itertools.product(*choices)``: admits both corners (``incumbent`` and its opposite), atomic
+    slot-mirror pairs/quadruples of 1-slot perturbations from both corners, then atomic mirror-dual
+    outer/inner interleaved mixed-radix orbits up to ``budget``, returned in canonical sorted order.
+    Uses sparse corner-diff keys when ``n_var > 64`` so large-length domains run in
+    ``O(budget * len(choices))`` time and memory.
+    """
+    if budget <= 1:
+        return [incumbent]
+    first_corner = tuple(opts[0] for opts in choices)
+    last_corner = tuple(opts[-1] for opts in choices)
+    varying = [i for i, opts in enumerate(choices) if len(opts) > 1]
+    n_var = len(varying)
+    if n_var == 0:
+        return [incumbent]
+
+    max_rank = budget * 4 + 8
+    # When n_var > 64 and every varying slot has distinct endpoints, any sparse diff with <= 30 edits
+    # from first_corner is strictly disjoint from any <= 30-edit diff from last_corner (triangle
+    # inequality on Hamming distance >= n_var > 64), giving O(1)-size exact path keys without O(L)
+    # list copies during candidate search.
+    use_sparse = n_var > 64 and max_rank < (1 << 30) and all(choices[s][0] != choices[s][-1] for s in varying)
+
+    if use_sparse:
+        picked_keys: set[tuple] = {(False, ()), (True, ())}
+
+        def _admit_key_orbit(candidates: list[tuple]) -> None:
+            new_items: set[tuple] = set()
+            for cand in candidates:
+                if cand not in picked_keys:
+                    new_items.add(cand)
+            if new_items and len(picked_keys) + len(new_items) <= budget:
+                picked_keys.update(new_items)
+
+        distinct_cache: dict[int, bool] = {}
+
+        def _opts_distinct(opts) -> bool:
+            oid = id(opts)
+            cached = distinct_cache.get(oid)
+            if cached is not None:
+                return cached
+            is_dist = len(set(opts)) == len(opts)
+            if len(distinct_cache) < 1024:
+                distinct_cache[oid] = is_dist
+            return is_dist
+
+        for step in range((n_var + 1) // 2):
+            rem_b = budget - len(picked_keys)
+            if rem_b < 2:
+                break
+            s_l = varying[step]
+            s_r = varying[n_var - 1 - step]
+            pair_slots = (s_l,) if s_l == s_r else (s_l, s_r)
+            opts_l = choices[s_l]
+            opts_r = choices[s_r]
+            n_l = len(opts_l)
+            n_r = len(opts_r)
+            max_opt = max(n_l, n_r)
+            j_start = 1
+            if rem_b < 4 and s_l != s_r and _opts_distinct(opts_l) and _opts_distinct(opts_r):
+                j_start = min(n_l, n_r)
+            for j in range(j_start, max_opt):
+                rem_b = budget - len(picked_keys)
+                if rem_b < 2:
+                    break
+                if rem_b < 4 and s_l != s_r and j < min(n_l, n_r) and _opts_distinct(opts_l) and _opts_distinct(opts_r):
+                    break
+                orbit: list[tuple] = []
+                for slot in pair_slots:
+                    opts = choices[slot]
+                    n_opt = len(opts)
+                    if j >= n_opt:
+                        continue
+                    v_lo = opts[j]
+                    v_hi = opts[n_opt - 1 - j]
+                    orbit.append((False, () if v_lo == opts[0] else ((slot, v_lo),)))
+                    orbit.append((True, () if v_hi == opts[-1] else ((slot, v_hi),)))
+                _admit_key_orbit(orbit)
+
+        if len(picked_keys) < budget:
+            order_lr: list[int] = []
+            order_rl: list[int] = []
+            for step in range(n_var // 2):
+                s_l = varying[step]
+                s_r = varying[n_var - 1 - step]
+                order_lr.append(s_l)
+                order_lr.append(s_r)
+                order_rl.append(s_r)
+                order_rl.append(s_l)
+            if n_var % 2 == 1:
+                mid = varying[n_var // 2]
+                order_lr.append(mid)
+                order_rl.append(mid)
+            orders = (order_lr,) if order_lr == order_rl else (order_lr, order_rl)
+            rank = 0
+            while len(picked_keys) < budget and rank < max_rank:
+                orbit = []
+                exhausted = False
+                for slot_order in orders:
+                    rem = rank
+                    edits_fwd: list[tuple[int, object]] = []
+                    edits_bwd: list[tuple[int, object]] = []
+                    for slot in slot_order:
+                        if rem == 0:
+                            break
+                        opts = choices[slot]
+                        base = len(opts)
+                        rem, digit = divmod(rem, base)
+                        if digit != 0:
+                            v_f = opts[digit]
+                            v_b = opts[base - 1 - digit]
+                            if v_f != opts[0]:
+                                edits_fwd.append((slot, v_f))
+                            if v_b != opts[-1]:
+                                edits_bwd.append((slot, v_b))
+                    if rem > 0:
+                        exhausted = True
+                        break
+                    edits_fwd.sort()
+                    edits_bwd.sort()
+                    orbit.append((False, tuple(edits_fwd)))
+                    orbit.append((True, tuple(edits_bwd)))
+                if exhausted:
+                    break
+                _admit_key_orbit(orbit)
+                rank += 1
+
+        materialized: list[tuple] = []
+        for from_hi, edits in picked_keys:
+            base_arr = list(last_corner if from_hi else first_corner)
+            for slot, val in edits:
+                base_arr[slot] = val
+            materialized.append(tuple(base_arr))
+        materialized.sort()
+        return materialized
+
+    picked: set[tuple] = {incumbent}
+    other_corner = first_corner if reverse else last_corner
+    if len(picked) < budget:
+        picked.add(other_corner)
+
+    def _admit_orbit(candidates: list[tuple]) -> None:
+        new_items: set[tuple] = set()
+        for cand in candidates:
+            if cand not in picked:
+                new_items.add(cand)
+        if new_items and len(picked) + len(new_items) <= budget:
+            picked.update(new_items)
+
+    # Atomic 1-slot perturbations around both corners: pair slot k from the front with slot k from the back.
+    for step in range((n_var + 1) // 2):
+        rem_b = budget - len(picked)
+        if rem_b <= 0 or (n_var >= 2 and rem_b < 2):
+            break
+        s_l = varying[step]
+        s_r = varying[n_var - 1 - step]
+        pair_slots = (s_l,) if s_l == s_r else (s_l, s_r)
+        max_opt = max(len(choices[s]) for s in pair_slots)
+        for j in range(1, max_opt):
+            rem_b = budget - len(picked)
+            if rem_b <= 0 or (n_var >= 2 and rem_b < 2):
+                break
+            orbit = []
+            for slot in pair_slots:
+                opts = choices[slot]
+                n_opt = len(opts)
+                if j >= n_opt:
+                    continue
+                p_lo = list(first_corner)
+                p_lo[slot] = opts[j]
+                orbit.append(tuple(p_lo))
+                p_hi = list(last_corner)
+                p_hi[slot] = opts[n_opt - 1 - j]
+                orbit.append(tuple(p_hi))
+            _admit_orbit(orbit)
+
+    # Fill remaining budget with atomic 4-element mirror/reverse orbits using outer/inner interleaved
+    # mixed-radix slot orders (order_lr and its exact chromosome-mirror dual order_rl).
+    if len(picked) < budget:
+        order_lr = []
+        order_rl = []
+        for step in range(n_var // 2):
+            s_l = varying[step]
+            s_r = varying[n_var - 1 - step]
+            order_lr.append(s_l)
+            order_lr.append(s_r)
+            order_rl.append(s_r)
+            order_rl.append(s_l)
+        if n_var % 2 == 1:
+            mid = varying[n_var // 2]
+            order_lr.append(mid)
+            order_rl.append(mid)
+        orders = (order_lr,) if order_lr == order_rl else (order_lr, order_rl)
+        rank = 0
+        while len(picked) < budget and rank < max_rank:
+            orbit = []
+            exhausted = False
+            for slot_order in orders:
+                rem = rank
+                p_fwd = list(first_corner)
+                p_bwd = list(last_corner)
+                for slot in slot_order:
+                    if rem == 0:
+                        break
+                    opts = choices[slot]
+                    base = len(opts)
+                    rem, digit = divmod(rem, base)
+                    p_fwd[slot] = opts[digit]
+                    p_bwd[slot] = opts[base - 1 - digit]
+                if rem > 0:
+                    exhausted = True
+                    break
+                orbit.append(tuple(p_fwd))
+                orbit.append(tuple(p_bwd))
+            if exhausted:
+                break
+            _admit_orbit(orbit)
+            rank += 1
+
+    return sorted(picked)
+
+
 def shadow_family_decision(
     choices,
     larger,
@@ -340,8 +565,19 @@ def shadow_family_decision(
         return decision, details
     admitted = combinations <= budget
     enumerate_family = admitted and total_passes
-    paths = itertools.product(*choices) if enumerate_family else [incumbent]
-    decisions = evaluate(paths, enumerate_family and combinations > 1)
+    if enumerate_family:
+        paths = itertools.product(*choices)
+        multiple = combinations > 1
+    elif total_passes and budget >= 1 and combinations > 1:
+        # Smooth bounded subset evaluation on overflow (D06-06): evaluate up to ``budget`` canonical
+        # shadow paths instead of collapsing from ``budget`` down to 1; pass multiple=False so
+        # refinement's scorer evaluates only the bounded subset rather than the full Cartesian product.
+        paths = _bounded_shadow_subset(choices, incumbent, budget, reverse=reverse)
+        multiple = False
+    else:
+        paths = [incumbent]
+        multiple = False
+    decisions = evaluate(paths, multiple)
     if decision_options is not None:
         decision_options.extend(decisions)
     unresolved = total_passes and len({d.accept_larger for d in decisions}) > 1

@@ -9,7 +9,6 @@ import numpy as np
 from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.core.ties import (
-    WIDE_CLASS_QUANTA,
     SharedCounter,
     add_decision,
     census,
@@ -91,9 +90,9 @@ def _exchange_cmp(X, p, a1, b1, a2, b2, reverse):
 
 @kernel(overloads=overloads_for(__name__, "_exchange_winner"), cache=True, nogil=True)
 def _exchange_winner(gains, pa, pb, X, p, q, floor, reverse):
-    """The chosen suffix exchange among those with gain > floor: the best tie class of the exact gains (quantum
-    q), inside it the content-smallest exchange (_exchange_cmp); a class wider than WIDE_CLASS_QUANTA x q keeps value
-    order (content among exactly equal values). Returns (index or -1, class size, wide)."""
+    """The chosen suffix exchange among those with gain > floor: the best leader-anchored tie class of the exact
+    gains (best - value <= q, span <= q by construction), inside it the content-smallest exchange (_exchange_cmp).
+    Returns (index or -1, class size, wide=False)."""
     # L3: equal values and equal resulting paths keep pair enumeration order.
     # This final stable order is independent of NumPy/Numba quicksort internals.
     n = len(gains)
@@ -111,21 +110,15 @@ def _exchange_winner(gains, pa, pb, X, p, q, floor, reverse):
     order = eligible[np.argsort(values, kind="mergesort")]
     best = gains[order[0]]
     size = 1
-    previous = best
     while size < m:
         value = gains[order[size]]
-        if not (previous - value <= q):
+        if value != best and not (best - value <= q):
             break
-        previous = value
         size += 1
-    wide = (best - previous) > WIDE_CLASS_QUANTA * q
+    wide = False
     winner = order[0]
     for t in range(1, size):
         i = order[t]
-        if wide and gains[i] != gains[winner]:
-            if gains[i] > gains[winner]:
-                winner = i
-            continue
         if _exchange_cmp(X, p, pa[i], pb[i], pa[winner], pb[winner], reverse) < 0:
             winner = i
     return winner, size, wide
@@ -185,9 +178,9 @@ def path_class_order(
     motion_value: float | None = None,
     reverse: bool = False,
 ):
-    """Vectorised tie classes of ``values`` with the lexicographic ``paths`` (int[n, B]) as content keys, the same
-    rules as core.ties.tie_classes (single-linkage classes over the exactly sorted values, content order inside a
-    class, value order inside a class wider than WIDE_CLASS_QUANTA x q).
+    """Vectorised leader-anchored tie classes of ``values`` with the lexicographic ``paths`` (int[n, B]) as
+    content keys, matching core.ties.tie_classes (leader-anchored balls v - v_leader <= q, span <= q by
+    construction, content order inside each class, wide = 0).
 
     Returns (order int64[n] in decision order, classes int64[n] per element (0 = best), wide classes, boundary gaps)."""
     values = np.asarray(values, dtype=np.float64)
@@ -197,45 +190,39 @@ def path_class_order(
     paths = np.asarray(paths, dtype=np.int64).reshape(n, -1)
     if np.isnan(values).any():
         raise ValueError("tie classes of NaN are undefined")
+    q = float(quantum_value)
+    if not np.isfinite(q) or q <= 0.0:
+        raise ValueError("the tie quantum must be positive and finite")
     sign = -1.0 if descending else 1.0
     signed = sign * values
     # One mixed-radix code per path orders the paths exactly as their columns do (two sort keys
     # instead of B + 1; the same stable sorts, so the same permutations).
     codes = path_codes(paths)
     columns = (codes,) if codes is not None else tuple(paths[:, column] for column in range(paths.shape[1] - 1, -1, -1))
-    exact = np.lexsort(columns + (signed,))
-    ordered = signed[exact]
-    with np.errstate(invalid="ignore"):
-        gaps = np.diff(ordered)
-    new = np.ones(n, dtype=bool)
-    # A new class where the gap exceeds q (equal values, inf - inf included, never split).
-    new[1:] = (ordered[1:] != ordered[:-1]) & ~(gaps <= quantum_value)
-    class_sorted = np.cumsum(new) - 1
-    starts = np.flatnonzero(new)
-    ends = np.r_[starts[1:], n] - 1
-    with np.errstate(invalid="ignore"):
-        spans = ordered[ends] - ordered[starts]
-    spans = np.where(np.isfinite(spans), spans, 0.0)
-    wide = spans > ties.WIDE_CLASS_QUANTA * quantum_value
-    value_key = np.where(wide[class_sorted], ordered, 0.0)
-    # Content order inside a class: lexicographic paths, reversed under the convention
-    # reversal; classes and values are not reversed.
-    direction = -1 if reverse else 1
-    if codes is not None:
-        content = (direction * codes[exact],)
+    exact = np.lexsort(columns + (signed,)).astype(np.int64)
+    classes, spans_array, boundary_arr = ties._class_membership(
+        values,
+        exact,
+        sign,
+        q,
+        0.0 if motion_value is None else ties.BOUNDARY_GUARD * float(motion_value),
+        motion_value is not None,
+    )
+    if len(spans_array) == n:
+        order = exact
     else:
-        sorted_paths = paths[exact]
-        content = tuple(direction * sorted_paths[:, column] for column in range(paths.shape[1] - 1, -1, -1))
-    inner = np.lexsort(content + (value_key, class_sorted))
-    order = exact[inner]
-    classes = np.empty(n, dtype=np.int64)
-    classes[exact] = class_sorted
-    boundary: tuple[float, ...] = ()
-    if motion_value is not None and n > 1:
-        guard = ties.BOUNDARY_GUARD * float(motion_value)
-        finite = np.isfinite(gaps) & (gaps != 0.0)
-        boundary = tuple(float(gap) for gap in gaps[finite & (np.abs(gaps - quantum_value) <= guard)])
-    return order.astype(np.int64), classes, int(np.count_nonzero(wide)), boundary
+        class_sorted = classes[exact]
+        # Content order inside a class: lexicographic paths, reversed under the convention
+        # reversal; classes are not reversed.
+        direction = -1 if reverse else 1
+        if codes is not None:
+            content = (direction * codes[exact],)
+        else:
+            sorted_paths = paths[exact]
+            content = tuple(direction * sorted_paths[:, column] for column in range(paths.shape[1] - 1, -1, -1))
+        inner = np.lexsort(content + (class_sorted,))
+        order = exact[inner]
+    return order.astype(np.int64), classes, 0, tuple(boundary_arr.tolist())
 
 
 def linkage_order(result: ties.TieClasses, links, contents, kind: str = "beam", *, reverse: bool = False) -> list:

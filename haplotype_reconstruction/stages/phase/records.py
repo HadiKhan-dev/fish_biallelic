@@ -139,6 +139,7 @@ def canonical_component_inputs(
         slice_observed(evidence.observed, left, right),
         evidence.founder_excluded,
         CohortColumns(cohort, columns),
+        evidence.founder_weights,
     )
     phase_painting = PhasePainting(
         PhaseStates(

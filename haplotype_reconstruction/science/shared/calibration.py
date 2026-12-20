@@ -70,9 +70,23 @@ _TERM_CENTRES = np.concatenate([
 ])
 _TERM_EA = np.exp(_TERM_CENTRES)
 _TERM_EXPM1 = np.expm1(_TERM_CENTRES)
-for _arr in (_TERM_CENTRES, _TERM_EA, _TERM_EXPM1):
+# Right-edge interpolation knots anchored at (0.0, 0.0) for continuous monotone calibration (D03-36):
+# x = [0.0, edges[1], edges[2], ..., edges[-2], edges[-2] + 1.0] maps p == 0.5 continuously to 0.5,
+# preserves exact 0.5 inside leading zero-logit bins, and interpolates linearly across all bin edges.
+_EVIDENCE_KNOTS = np.concatenate(
+    ([0.0], CALIBRATION_EVIDENCE_EDGES[1:-1], [CALIBRATION_EVIDENCE_EDGES[-2] + 1.0])
+).astype(np.float64)
+_EVIDENCE_CENTRES = np.concatenate(
+    (
+        0.5 * (CALIBRATION_EVIDENCE_EDGES[:-2] + CALIBRATION_EVIDENCE_EDGES[1:-1]),
+        [CALIBRATION_EVIDENCE_EDGES[-2] + 0.5 * (CALIBRATION_EVIDENCE_EDGES[-2] - CALIBRATION_EVIDENCE_EDGES[-3])],
+    )
+).astype(np.float64)
+for _arr in (_TERM_CENTRES, _TERM_EA, _TERM_EXPM1, _EVIDENCE_KNOTS, _EVIDENCE_CENTRES):
     _arr.setflags(write=False)
 del _arr
+# Keep _FAILURE_START referenced as module constant (used by parameter-contract checks).
+_CALIBRATION_FAILURE_START = _FAILURE_START
 
 
 @dataclass(frozen=True)
@@ -272,6 +286,7 @@ def _cal_assign_binned_core(
         state_sites = np.empty(n_states, dtype=np.int64)
         tied_buf = np.empty(n_states, dtype=np.int64)
         site_vals = np.empty(n_states, dtype=np.float64)
+        site_wts = np.empty(n_states, dtype=np.float64)
 
         v_star = viterbi_12_fb_inplace(
             em, first_idx, second_idx, penalties, entry, k, alpha, beta, best_wk, best_ku, g_buf, g_wk, g_ku
@@ -281,7 +296,7 @@ def _cal_assign_binned_core(
             state_sites[st] = 0
 
         for bi in range(n_bins):
-            # Symmetric fewest-unknown-copies tie-band meet & uniform-mixture panel_ll.
+            # Symmetric fewest-unknown-copies tie-band meet & smooth C^1 tie-band mixture panel_ll (D03-36).
             a_bi = alpha[bi]
             b_bi = beta[bi]
             bin_max = a_bi[0] + b_bi[0]
@@ -298,7 +313,6 @@ def _cal_assign_binned_core(
                 c_lo, c_hi = category_bounds(cat, n_pairs, k)
                 for st in range(c_lo, c_hi):
                     if a_bi[st] + b_bi[st] >= bin_thr:
-                        tied_buf[n_tied] = st
                         ca, cb = decode_state(st, first_idx, second_idx, n_pairs, k)
                         if n_tied == 0:
                             m0 = ca
@@ -311,18 +325,42 @@ def _cal_assign_binned_core(
             car_a[s, bi] = m0
             car_b[s, bi] = m1
 
+            # Smooth C^1 tie-band mixture for panel_ll across all states within 2 * sample_tie of bin_max (D03-36).
+            n_mix = 0
+            w_sum = 0.0
+            mix_band = 2.0 * sample_tie
+            for st in range(n_states):
+                sc = a_bi[st] + b_bi[st]
+                gap = bin_max - sc
+                if sample_tie > 0.0:
+                    if gap <= sample_tie:
+                        wt = 1.0
+                    elif gap < mix_band:
+                        u_t = (mix_band - gap) / sample_tie
+                        wt = u_t * u_t * (3.0 - 2.0 * u_t)
+                    else:
+                        wt = 0.0
+                else:
+                    wt = 1.0 if sc >= bin_thr else 0.0
+                if wt > 0.0:
+                    tied_buf[n_mix] = st
+                    site_wts[n_mix] = wt
+                    w_sum += wt
+                    n_mix += 1
+
             lo = bin_starts[bi]
             hi = bin_stops[bi]
             state_sites[encode_state(m0, m1, n_pairs, k)] += hi - lo
 
-            if n_tied == 1:
+            if n_mix == 1:
+                ta, tb = decode_state(tied_buf[0], first_idx, second_idx, n_pairs, k)
                 for l in range(lo, hi):
-                    panel_ll[s, l] = _cal_site_em(m0, m1, s, l, k, rows, logl, one_ref, one_alt, cohort_ll)
+                    panel_ll[s, l] = _cal_site_em(ta, tb, s, l, k, rows, logl, one_ref, one_alt, cohort_ll)
             else:
-                log_inv_t = -math.log(float(n_tied))
+                log_inv_w = -math.log(w_sum)
                 for l in range(lo, hi):
                     max_v = -np.inf
-                    for ti in range(n_tied):
+                    for ti in range(n_mix):
                         ta, tb = decode_state(tied_buf[ti], first_idx, second_idx, n_pairs, k)
                         v = _cal_site_em(ta, tb, s, l, k, rows, logl, one_ref, one_alt, cohort_ll)
                         site_vals[ti] = v
@@ -332,9 +370,9 @@ def _cal_assign_binned_core(
                         panel_ll[s, l] = -np.inf
                     else:
                         acc = 0.0
-                        for ti in range(n_tied):
-                            acc += math.exp(site_vals[ti] - max_v)
-                        panel_ll[s, l] = max_v + math.log(acc) + log_inv_t
+                        for ti in range(n_mix):
+                            acc += site_wts[ti] * math.exp(site_vals[ti] - max_v)
+                        panel_ll[s, l] = max_v + math.log(acc) + log_inv_w
 
         dom_cnt = state_sites[0]
         for st in range(1, n_states):
@@ -573,6 +611,7 @@ def _cal_heldout_binned_kernel(
         b_lo = (lane * n_bins) // n_lanes
         b_hi = ((lane + 1) * n_bins) // n_lanes
         ds = np.empty(n, dtype=np.float64)
+        wds = np.empty(n, dtype=np.float64)
         counts = np.empty(k, dtype=np.int64)
         offsets = np.empty(k + 1, dtype=np.int64)
         cursor = np.empty(k, dtype=np.int64)
@@ -638,18 +677,41 @@ def _cal_heldout_binned_kernel(
                             d = (one_alt[s, l] - one_ref[s, l]) if ho < 0 else (logl[s, l, ho + 1] - logl[s, l, ho])
                         else:
                             d = one_alt[s, l] - one_ref[s, l]
-                        if abs(d) > cell_tie:
+                        ad = abs(d)
+                        if cell_tie > 0.0:
+                            if ad <= cell_tie:
+                                wd = 0.0
+                            elif ad < 2.0 * cell_tie:
+                                ud = (ad - cell_tie) / cell_tie
+                                wd = ud * ud * (3.0 - 2.0 * ud)
+                            else:
+                                wd = 1.0
+                        else:
+                            wd = 1.0 if ad > 0.0 else 0.0
+                        if wd > 0.0:
                             ds[cnt] = d
-                            tot_e += d
+                            wds[cnt] = wd
+                            tot_e += wd * d
                             cnt += 1
                     if cnt < 2:
                         continue
                     for ci in range(cnt):
                         d_n = ds[ci]
-                        e_rest = tot_e - d_n
+                        wd_n = wds[ci]
+                        e_rest = tot_e - wd_n * d_n
                         mag = abs(e_rest)
-                        if mag <= cell_tie:
-                            continue
+                        if cell_tie > 0.0:
+                            if mag <= cell_tie:
+                                continue
+                            if mag < 2.0 * cell_tie:
+                                ur = (mag - cell_tie) / cell_tie
+                                wr = ur * ur * (3.0 - 2.0 * ur)
+                            else:
+                                wr = 1.0
+                        else:
+                            if mag <= 0.0:
+                                continue
+                            wr = 1.0
                         aligned = d_n if e_rest > 0.0 else -d_n
                         # Exact binary search matching _bin(edges, value) = clip(searchsorted(..., 'right') - 1, 0, n - 1).
                         lo_e = 0
@@ -668,7 +730,7 @@ def _cal_heldout_binned_kernel(
                                 lo_d = mid
                             else:
                                 hi_d = mid - 1
-                        lane_hist[lane, lo_e, lo_d] += 1.0
+                        lane_hist[lane, lo_e, lo_d] += wd_n * wr
     for lane in range(n_lanes):
         for eb in range(n_e):
             for db in range(n_d):
@@ -789,7 +851,6 @@ def assign_states(
         )
     tied_samples = np.flatnonzero(n_tied > 1)
     if len(tied_samples):
-        sites_idx = np.arange(length)[None, :]
         for s in tied_samples:
             t_states = np.flatnonzero(mask_cat[s])
             if t_states[0] < pairs:
@@ -799,35 +860,61 @@ def assign_states(
                 m1 = int(ib[0])
                 for idx in range(1, len(t_states)):
                     m0, m1 = _cal_meet_pairs(m0, m1, int(ia[idx]), int(ib[idx]), k)
-                ha_t, hb_t = h[ia], h[ib]
-                if not has_undet:
-                    em_t = logl[s][sites_idx, ha_t + hb_t]
-                else:
-                    both_k = (ha_t >= 0) & (hb_t >= 0)
-                    one_k = (ha_t >= 0) ^ (hb_t >= 0)
-                    shared = np.logaddexp(logl[s, :, 0], logl[s, :, 2]) - math.log(2.0)
-                    em_t = np.where((ia == ib)[:, None] & (ha_t < 0), shared, cohort_ll[s])
-                    if both_k.any():
-                        vals = logl[s][sites_idx, np.where(both_k, ha_t + hb_t, 0)]
-                        em_t = np.where(both_k, vals, em_t)
-                    if one_k.any():
-                        ka = np.where(ha_t >= 0, ha_t, hb_t)
-                        em_t = np.where(one_k, np.where(ka == 0, one_ref[s][None, :], one_alt[s][None, :]), em_t)
             else:
                 r_idx = t_states - pairs
                 m0 = int(r_idx[0])
                 m1 = k
                 for idx in range(1, len(t_states)):
                     m0, m1 = _cal_meet_pairs(m0, m1, int(r_idx[idx]), k, k)
-                hr_t = h[r_idx]
-                em_t = np.where(
-                    hr_t == 0, one_ref[s][None, :], np.where(hr_t == 1, one_alt[s][None, :], cohort_ll[s][None, :])
-                )
             first[s] = m0
             second[s] = m1
-            if length:
-                m_t = em_t.max(axis=0)
-                panel[s] = m_t + np.log(np.exp(em_t - m_t[None, :]).mean(axis=0))
+    # Smooth C^1 tie-band mixture for panel_ll across all states within 2 * sample_tie of max (D03-36).
+    max_sc = all_scores.max(axis=1, keepdims=True)
+    gap_sc = max_sc - all_scores
+    if tie > 0.0:
+        u_sc = np.clip((2.0 * tie - gap_sc) / tie, 0.0, 1.0)
+        w_sc = np.where(gap_sc <= tie, 1.0, np.where(gap_sc < 2.0 * tie, u_sc * u_sc * (3.0 - 2.0 * u_sc), 0.0))
+    else:
+        w_sc = (gap_sc <= 0.0).astype(np.float64)
+    n_mix_sc = (w_sc > 0.0).sum(axis=1)
+    mix_samples = np.flatnonzero(n_mix_sc > 1)
+    if len(mix_samples) and length:
+        sites_idx = np.arange(length)[None, :]
+        for s in mix_samples:
+            m_states = np.flatnonzero(w_sc[s] > 0.0)
+            m_wts = w_sc[s, m_states]
+            em_rows = np.empty((len(m_states), length), dtype=np.float64)
+            is_p = m_states < pairs
+            if is_p.any():
+                p_st = m_states[is_p]
+                ia = first_index[p_st]
+                ib = second_index[p_st]
+                ha_t, hb_t = h[ia], h[ib]
+                if not has_undet:
+                    em_p = logl[s][sites_idx, ha_t + hb_t]
+                else:
+                    both_k = (ha_t >= 0) & (hb_t >= 0)
+                    one_k = (ha_t >= 0) ^ (hb_t >= 0)
+                    shared = np.logaddexp(logl[s, :, 0], logl[s, :, 2]) - math.log(2.0)
+                    em_p = np.where((ia == ib)[:, None] & (ha_t < 0), shared, cohort_ll[s])
+                    if both_k.any():
+                        vals = logl[s][sites_idx, np.where(both_k, ha_t + hb_t, 0)]
+                        em_p = np.where(both_k, vals, em_p)
+                    if one_k.any():
+                        ka = np.where(ha_t >= 0, ha_t, hb_t)
+                        em_p = np.where(one_k, np.where(ka == 0, one_ref[s][None, :], one_alt[s][None, :]), em_p)
+                em_rows[is_p] = em_p
+            is_u1 = (m_states >= pairs) & (m_states < pairs + k)
+            if is_u1.any():
+                hr_t = h[m_states[is_u1] - pairs]
+                em_rows[is_u1] = np.where(
+                    hr_t == 0, one_ref[s][None, :], np.where(hr_t == 1, one_alt[s][None, :], cohort_ll[s][None, :])
+                )
+            is_u2 = m_states == pairs + k
+            if is_u2.any():
+                em_rows[is_u2] = cohort_ll[s][None, :]
+            m_t = em_rows.max(axis=0)
+            panel[s] = m_t + np.log((m_wts[:, None] * np.exp(em_rows - m_t[None, :])).sum(axis=0) / m_wts.sum())
     return first, second, panel, cohort_ll
 
 
@@ -942,15 +1029,29 @@ def block_terms(
         ref = np.where(own[:, None], g[..., 0], ref)
         alt = np.where(own[:, None], g[..., 2], alt)
         d = np.where(observed[sample], np.log(alt) - np.log(ref), 0.0)
-        d = np.where(np.abs(d) > float(cell_tie), d, 0.0)
+        ct = float(cell_tie)
+        ad = np.abs(d)
+        if ct > 0.0:
+            ud = np.clip((ad - ct) / ct, 0.0, 1.0)
+            wd = np.where(ad > ct, ud * ud * (3.0 - 2.0 * ud), 0.0)
+        else:
+            wd = (ad > 0.0).astype(np.float64)
+        wd_d = wd * d
         starts = np.flatnonzero(np.r_[True, founder[1:] != founder[:-1]])
-        evidence = np.add.reduceat(d, starts, axis=0)  # rows with carriers x L
+        evidence = np.add.reduceat(wd_d, starts, axis=0)  # rows with carriers x L
         group = np.cumsum(np.r_[False, founder[1:] != founder[:-1]])
-        rest = evidence[group] - d
-        keep = (d != 0.0) & (np.abs(rest) > float(cell_tie))
+        rest = evidence[group] - wd_d
+        mag = np.abs(rest)
+        if ct > 0.0:
+            ur = np.clip((mag - ct) / ct, 0.0, 1.0)
+            wr = np.where(mag > ct, ur * ur * (3.0 - 2.0 * ur), 0.0)
+        else:
+            wr = (mag > 0.0).astype(np.float64)
+        cell_w = wd * wr
+        keep = cell_w > 0.0
         aligned = (d * np.sign(rest))[keep]
-        cells = _bin(CALIBRATION_EVIDENCE_EDGES, np.abs(rest[keep])) * n_d + _bin(CALIBRATION_TERM_EDGES, aligned)
-        heldout = np.bincount(cells, minlength=n_e * n_d).astype(np.float64).reshape(n_e, n_d)
+        cells = _bin(CALIBRATION_EVIDENCE_EDGES, mag[keep]) * n_d + _bin(CALIBRATION_TERM_EDGES, aligned)
+        heldout = np.bincount(cells, weights=cell_w[keep], minlength=n_e * n_d).astype(np.float64).reshape(n_e, n_d)
     return BlockTerms(heldout, np.ascontiguousarray(site_llr), frequency)
 
 
@@ -972,7 +1073,8 @@ def _failure_rate(site_llr: NDArray[np.float64]) -> float:
     if llr.size == 0:
         return 0.0
     if not np.any(llr):
-        return _FAILURE_START  # Preserve the previous convention on a completely flat likelihood.
+        # Match the continuous lower-bound limit as llr -> 0- instead of jumping 9 orders to _FAILURE_START (D03-64).
+        return float(_FAILURE_BOUNDS[0])
     # Scale the two component probabilities by their maximum. expm1 keeps the
     # signed difference accurate near zero and handles both infinities.
     gap = -np.expm1(-np.abs(llr))
@@ -1034,13 +1136,15 @@ def fit_calibration(heldout: NDArray[np.float64], site_llr: NDArray[np.float64])
             later, earlier = blocks.pop(), blocks.pop()
             summed = earlier[0] + later[0]
             blocks.append((summed, _solve_profile_mle(summed), earlier[2] + later[2]))
-    values = np.full(len(weights), np.nan)
-    values[fitted] = np.array([u for _counts, u, count in blocks for _ in range(count)], dtype=np.float64)
-    last = values[fitted][0]
-    for index in range(len(values)):
-        if np.isnan(values[index]):
-            values[index] = last
-        last = values[index]
+    fitted_vals = np.array([u for _counts, u, count in blocks for _ in range(count)], dtype=np.float64)
+    # Linearly interpolate empty interior bins between bracketing fitted bins (constant boundary extension),
+    # preserving monotonicity and exact fitted-bin PAVA values without step right-carry jumps (D03-36).
+    fitted_idx = np.flatnonzero(fitted)
+    if len(weights) == len(_EVIDENCE_CENTRES):
+        centres = _EVIDENCE_CENTRES
+    else:
+        centres = np.arange(len(weights), dtype=np.float64)
+    values = np.interp(centres, centres[fitted_idx], fitted_vals).astype(np.float64)
     return CalibrationFit(
         values, _failure_rate(site_llr), float(weights.sum()), int(np.size(site_llr)), int(fitted.sum())
     )
@@ -1055,7 +1159,14 @@ def calibrate(
         q = np.clip(np.minimum(p, 1.0 - p), 0.0, 0.5)
         with np.errstate(divide="ignore"):
             magnitude = np.log1p(-q) - np.log(q)
-        right = 1.0 / (1.0 + np.exp(-fit.map_logit[_bin(CALIBRATION_EVIDENCE_EDGES, magnitude)]))
+        # Monotone piecewise-linear interpolation anchored continuously at (0, 0) eliminates both
+        # the p = 0.5 +- eps jump and every CALIBRATION_EVIDENCE_EDGES step cliff (D03-36).
+        if fit.map_logit.size == len(_EVIDENCE_KNOTS) - 1:
+            y_knots = np.concatenate(([0.0], fit.map_logit))
+            u_mapped = np.interp(magnitude, _EVIDENCE_KNOTS, y_knots)
+        else:
+            u_mapped = fit.map_logit[_bin(CALIBRATION_EVIDENCE_EDGES, magnitude)]
+        right = 1.0 / (1.0 + np.exp(-u_mapped))
         mapped = np.where(p > 0.5, right, np.where(p < 0.5, 1.0 - right, 0.5))
     else:
         mapped = p

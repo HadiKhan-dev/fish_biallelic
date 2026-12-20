@@ -99,9 +99,22 @@ def test_failing_total_evaluates_only_the_conventional_incumbent(reverse):
 @pytest.mark.parametrize("budget", [5, 1])
 def test_budget_overflow_with_a_passing_total_is_count_unverified(budget):
     decision, details, calls, _ = decide(CHOICES, PASSING, accept, budget=budget)
-    assert calls == [([(3, 0, 1, 4)], False)]
-    assert details["count_unverified"] and not details["complete"] and details["evaluated"] == 1
-    assert decision.label == (3, 0, 1, 4) and decision.accept_larger
+    # D06-06 + m3: budget overflow evaluates a reverse- and chromosome-mirror-symmetric bounded subset
+    # up to `budget` (multiple=False) rather than collapsing from 2048 to 1, while still marking
+    # count_unverified and incomplete. All 3 reversal orbits of 2x3 CHOICES have size 2, so the
+    # largest symmetric subset fitting budget=5 has size 4.
+    expected = 4 if budget == 5 else 1
+    assert len(calls) == 1 and calls[0][1] is False and len(calls[0][0]) == expected
+    assert details["count_unverified"] and not details["complete"] and details["evaluated"] == expected
+    assert decision.accept_larger
+    if budget == 1:
+        assert calls == [([(3, 0, 1, 4)], False)]
+        assert decision.label == (3, 0, 1, 4)
+    else:
+        _, _, calls_rev, _ = decide(
+            tuple(tuple(reversed(opts)) for opts in CHOICES), PASSING, accept, budget=budget, reverse=True
+        )
+        assert set(calls[0][0]) == set(calls_rev[0][0])
 
 
 def test_budget_is_inclusive():

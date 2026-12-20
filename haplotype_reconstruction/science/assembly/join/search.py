@@ -1069,16 +1069,8 @@ class PanelSearch:
         self.claim()
         return objective.panel_scores(self.layout, self.rows(paths), self.penalty)
 
-    def _paint_both(self, paths, penalty) -> tuple[np.ndarray, np.ndarray, bool]:
-        """Both reverse=False and reverse=True Viterbi paintings of a panel in one forward pass."""
-        self.claim()
-        return objective.painting_both(
-            self.layout,
-            self.rows(paths),
-            penalty,
-            self.config.tensor_budget_mb,
-            self.claim,
-        )
+    def _paint_tiles(self, panel, penalty):
+        return objective.posterior_tiles(self.layout, self.rows(panel), penalty, self.config.tensor_budget_mb, self.claim)
 
     def _exact(self, trial):
         trial_scores = self._score(trial)
@@ -1500,22 +1492,27 @@ class PanelSearch:
         )
         return values, True
 
-    def _painted_proposals(self, panel, local, eligible, painted):
-        """Proposals depending on the primary Viterbi painting (replace, local, onesided, splice, cycle)."""
+    def _painted_proposals(self, panel, local, eligible):
+        """Reduce exact posterior fields over sample tiles before selecting permutations."""
         k = len(panel)
         blocks = self.blocks
         candidate_array = self.candidate_array
         proposals: dict[str, Any] = {kind: [] for kind in ("replace", "local", "onesided", "splice", "cycle")}
         offsets = self.layout.offsets
-        fields = []
-        corrections = []
-        for b in range(blocks):
-            painting = np.ascontiguousarray(painted[:, offsets[b] : offsets[b + 1]])
-            unary, pair = conditional_fields(
-                self.layout.block(b), painting, local[:, b], k, int(self.layout.founders[b])
-            )
-            fields.append(unary)
-            corrections.append(pair)
+        fields = [np.zeros((k, int(self.layout.founders[b]))) for b in range(blocks)]
+        corrections = [np.zeros((k, k)) for _ in range(blocks)]
+        cached = None
+        for samples, painted in self._paint_tiles(panel, self.penalty):
+            for b in range(blocks):
+                unary, pair = conditional_fields(
+                    self.layout.block(b)[samples], painted[:, offsets[b] : offsets[b + 1]],
+                    local[:, b], k, int(self.layout.founders[b]),
+                )
+                fields[b] += unary
+                corrections[b] += pair
+            if len(painted) == self.layout.samples:
+                cached = [(samples, painted)]
+            del painted
         gains = np.zeros((k, len(self.candidates)))
         for b in range(blocks):
             gains += fields[b][:, candidate_array[:, b]]
@@ -1524,7 +1521,10 @@ class PanelSearch:
         local_screened = len(proposals["local"])
         preference = np.zeros((k, k))
         pair_gain = np.zeros((k, k))
-        block_delta_cache: dict[tuple[int, tuple[int, ...]], float] = {}
+        # Larger cycles depend on the pooled fields. Stage their distinct
+        # block changes for at most one additional posterior pass.
+        cycle_tasks = []
+        deltas: dict[tuple[int, tuple[int, ...]], float] = {}
         ident = np.arange(k)
         for boundary in range(blocks - 1, 0, -1):
             preference += fields[boundary][:, local[:, boundary]]
@@ -1544,39 +1544,43 @@ class PanelSearch:
                 if len(moved) == 2:
                     # Pure 2-cycle swap (i <-> j): exact algebraic identity with splice delta[i, j].
                     gain = float(delta[int(moved[0]), int(moved[1])])
+                    proposals["cycle"].append((gain, ("cycle", boundary, perm_tuple)))
                 else:
-                    gain = 0.0
+                    keys = []
                     for b in range(boundary, blocks):
-                        ckey = (b, perm_tuple)
-                        b_gain = block_delta_cache.get(ckey)
-                        if b_gain is None:
-                            old_b = local[:, b]
-                            new_b = old_b[permutation]
-                            if np.array_equal(old_b, new_b):
-                                b_gain = 0.0
-                            else:
-                                b_gain = float(
-                                    fixed_paint_delta(
-                                        self.layout.block(b),
-                                        painted[:, offsets[b] : offsets[b + 1]],
-                                        old_b,
-                                        new_b,
-                                        k,
-                                    )
-                                )
-                            block_delta_cache[ckey] = b_gain
-                        gain += b_gain
-                proposals["cycle"].append((float(gain), ("cycle", boundary, perm_tuple)))
+                        if not np.array_equal(local[:, b], local[permutation, b]):
+                            key = (b, perm_tuple)
+                            keys.append(key)
+                            deltas[key] = 0.0
+                    cycle_tasks.append((boundary, perm_tuple, keys))
+        if deltas:
+            tiles = cached if cached is not None else self._paint_tiles(panel, self.penalty)
+            for samples, painted in tiles:
+                for key in deltas:
+                    b, perm_tuple = key
+                    deltas[key] += float(fixed_paint_delta(
+                        self.layout.block(b)[samples], painted[:, offsets[b] : offsets[b + 1]],
+                        local[:, b], local[list(perm_tuple), b], k,
+                    ))
+                del painted
+        for boundary, perm_tuple, keys in cycle_tasks:
+            gain = sum(deltas[key] for key in keys)
+            proposals["cycle"].append((float(gain), ("cycle", boundary, perm_tuple)))
         return proposals, local_screened
 
-    def _exploratory_proposals(self, panel, exploratory):
-        """Proposals depending on the exploratory (lower-penalty) painting (switch_splice, switch_cycle)."""
+    def _exploratory_proposals(self, panel):
+        """Pool all posterior boundary votes at the exploratory switch price."""
         k = len(panel)
         blocks = self.blocks
         offsets = self.layout.offsets
         proposals: dict[str, Any] = {"switch_splice": [], "switch_cycle": []}
+        totals = np.zeros((blocks, k, k))
+        for _, painted in self._paint_tiles(panel, EXPLORATORY_PENALTY_FRACTION * self.base_penalty):
+            for boundary in range(1, blocks):
+                totals[boundary] += boundary_vote_matrix(painted, int(offsets[boundary]), k)
+            del painted
         for boundary in range(blocks - 1, 0, -1):
-            votes = boundary_vote_matrix(exploratory, int(offsets[boundary]), k)
+            votes = totals[boundary]
             switch_gain = votes + votes.T - np.diag(votes)[:, None] - np.diag(votes)[None, :]
             proposals["switch_splice"].extend(
                 boundary_proposals(switch_gain, boundary, None, "splice", reverse=self.tie_settings.reverse)
@@ -1703,11 +1707,7 @@ class PanelSearch:
         proposal_counts["onesided"] = (blocks - 1) * k * (k - 1)
         proposal_counts["splice"] = (blocks - 1) * k * (k - 1) // 2
         proposal_counts["switch_splice"] = proposal_counts["splice"]
-        # Painting-dependent generators under both traceback tie conventions: the Viterbi
-        # painting's choice among equal-score states is a convention, so both paintings are computed
-        # in one forward pass and the second generator pass is skipped whenever both paintings agree.
-        painted_f, painted_t, painted_diff = self._paint_both(panel, self.penalty)
-        expl_f, expl_t, expl_diff = self._paint_both(panel, EXPLORATORY_PENALTY_FRACTION * self.base_penalty)
+        # Each posterior integrates over both traceback conventions.
         merged: dict[str, Any] = {}
 
         def _merge_generated(generated):
@@ -1723,15 +1723,10 @@ class PanelSearch:
                     if description not in bucket or gain > bucket[description]:
                         bucket[description] = gain
 
-        generated, local_screened = self._painted_proposals(panel, local, eligible, painted_f)
+        generated, local_screened = self._painted_proposals(panel, local, eligible)
         proposal_counts["local"] = local_screened
         _merge_generated(generated)
-        if painted_diff:
-            generated_t, _ = self._painted_proposals(panel, local, eligible, painted_t)
-            _merge_generated(generated_t)
-        _merge_generated(self._exploratory_proposals(panel, expl_f))
-        if expl_diff:
-            _merge_generated(self._exploratory_proposals(panel, expl_t))
+        _merge_generated(self._exploratory_proposals(panel))
         for kind, bucket in merged.items():
             if isinstance(bucket, ScoredEdits):
                 proposals[kind] = bucket

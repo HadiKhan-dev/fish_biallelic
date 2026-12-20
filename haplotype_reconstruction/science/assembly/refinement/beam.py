@@ -1341,6 +1341,8 @@ def _load_unit_chunk(
                 for k in range(ncols, 1 + mp):
                     out_log[si, t, k] = 0.0
     else:
+        has_bits = len(col_offsets) > 0
+        total_bins = bin_offsets[len(bin_offsets) - 1]
         for si in range(cs_cur):
             s = s0 + si
             pos = 0
@@ -1350,12 +1352,18 @@ def _load_unit_chunk(
                 nbins = e.shape[2]
                 for t in range(nbins):
                     t_out = pos + t
-                    flag = False
-                    for z in range(npairs):
-                        v = e[s, z, t]
-                        out_log[si, t_out, 1 + z] = v
-                        if v != 0.0:
-                            flag = True
+                    if has_bits:
+                        bit = s * total_bins + (lo + t_out)
+                        flag = ((np.uint64(col_offsets[bit >> 6]) >> np.uint64(bit & 63)) & np.uint64(1)) != np.uint64(0)
+                        for z in range(npairs):
+                            out_log[si, t_out, 1 + z] = e[s, z, t]
+                    else:
+                        flag = False
+                        for z in range(npairs):
+                            v = e[s, z, t]
+                            out_log[si, t_out, 1 + z] = v
+                            if v != 0.0:
+                                flag = True
                     out_log[si, t_out, 0] = 1.0 if flag else 0.0
                     for z in range(npairs, mp):
                         out_log[si, t_out, 1 + z] = 0.0
@@ -1609,17 +1617,25 @@ def _beam_template_tiled(
                         has = True
                         break
             else:
-                for b in range(groups[a, 0], groups[c - 1, 1]):
-                    eb = emissions[b]
-                    for t in range(eb.shape[2]):
-                        for z in range(eb.shape[1]):
-                            if eb[s, z, t] != 0.0:
-                                has = True
+                if len(col_offsets) > 0:
+                    total_bins = bin_offsets[len(bin_offsets) - 1]
+                    for j in range(bin_offsets[groups[a, 0]], bin_offsets[groups[c - 1, 1]]):
+                        bit = s * total_bins + j
+                        if ((np.uint64(col_offsets[bit >> 6]) >> np.uint64(bit & 63)) & np.uint64(1)) != np.uint64(0):
+                            has = True
+                            break
+                else:
+                    for b in range(groups[a, 0], groups[c - 1, 1]):
+                        eb = emissions[b]
+                        for t in range(eb.shape[2]):
+                            for z in range(eb.shape[1]):
+                                if eb[s, z, t] != 0.0:
+                                    has = True
+                                    break
+                            if has:
                                 break
                         if has:
                             break
-                    if has:
-                        break
             active_s[s] = has
             if has:
                 for z in range(q):
@@ -2479,8 +2495,12 @@ def _beam_template_budget(
 def _leaf_content_keys(leaves, search_alleles_reversed):
     # Keep row identities for the beam and reflect only allele bytes in its
     # alphabetical keys. REF/ALT exchange then leaves the beam order unchanged.
+    def reflected(block):
+        # A graded allele occupies six slots per owner, in ascending ALT order.
+        return np.where(block > 1, block + 5 - 2 * ((block - 2) % 6), complement_calls(block))
+
     return tuple(
-        tuple(row.tobytes() for row in (complement_calls(block) if search_alleles_reversed else block))
+        tuple(row.tobytes() for row in (reflected(block) if search_alleles_reversed else block))
         for block in leaves
     )
 
@@ -2822,6 +2842,18 @@ def _detach_flank(arr: np.ndarray, owner) -> np.ndarray:
     return _require_cw(arr, np.float64)
 
 
+def _pack_informative_bits(inf: np.ndarray) -> np.ndarray:
+    """Pack bool (S, total_bins) informative mask into little-endian int64 words for streaming mode (D07-29)."""
+    flat = np.ascontiguousarray(inf, dtype=np.bool_).ravel()
+    if flat.size == 0:
+        return np.empty(0, dtype=np.int64)
+    packed_u8 = np.packbits(flat, bitorder="little")
+    rem = packed_u8.size & 7
+    if rem:
+        packed_u8 = np.pad(packed_u8, (0, 8 - rem), mode="constant")
+    return np.ascontiguousarray(packed_u8.view(np.int64))
+
+
 class WindowBeam:
     """The component's beam proposer (fixed binned inputs, templates and coarse context)."""
 
@@ -2839,6 +2871,14 @@ class WindowBeam:
         self._bin_pair_counts = np.repeat(np.asarray(pair_counts, np.int64), self.bin_counts)
         self._dense_logs_lazy = None
         self._emissions_list = None
+        raw_bin_inf = getattr(workspace, "bin_informative_counts", None)
+        explicit_inf = None
+        if raw_bin_inf is not None:
+            raw_arr = np.asarray(raw_bin_inf)
+            if raw_arr.shape == (self.n_samples, int(self.bin_offsets[-1])):
+                explicit_inf = np.ascontiguousarray(raw_arr > 0, dtype=np.bool_)
+        self._has_explicit_inf = explicit_inf is not None
+        self._packed_informative = np.empty(0, dtype=np.int64)
         total_cols = int(self._bin_pair_counts.sum() + self.bin_offsets[-1])
         raw_table_bytes = 8 * self.n_samples * total_cols
         if raw_table_bytes > int(BEAM_LOGS_CACHE_BYTES):
@@ -2847,16 +2887,30 @@ class WindowBeam:
             self._flat_logs = None
             self._col_offsets = None
             self._emissions_list = self._get_emissions_list()
-            self.informative = _informative_flags(self._emissions_list, self.bin_offsets)
+            if explicit_inf is not None:
+                self.informative = explicit_inf
+                self._packed_informative = _pack_informative_bits(explicit_inf)
+            else:
+                self.informative = _informative_flags(self._emissions_list, self.bin_offsets)
         elif self._min_pairs == self._max_pairs:
             self._dense_logs = rank_table(List(emissions), self.bin_offsets, self._max_pairs)
             self._flat_logs = None
             self._col_offsets = None
-            self.informative = np.ascontiguousarray(self._dense_logs[:, :, 0] != 0.0)
+            if explicit_inf is not None:
+                self._dense_logs[:, :, 0] = explicit_inf
+                self.informative = explicit_inf
+            else:
+                self.informative = np.ascontiguousarray(self._dense_logs[:, :, 0] != 0.0)
         else:
             self._dense_logs = None
             self._col_offsets = np.r_[0, np.cumsum(1 + self._bin_pair_counts)].astype(np.int64)
-            self._flat_logs, self.informative = rank_table_ragged(List(emissions), self.bin_offsets, self._col_offsets)
+            self._flat_logs, inf_raw = rank_table_ragged(List(emissions), self.bin_offsets, self._col_offsets)
+            if explicit_inf is not None:
+                if len(self._col_offsets) > 1:
+                    self._flat_logs[:, self._col_offsets[:-1]] = explicit_inf
+                self.informative = explicit_inf
+            else:
+                self.informative = inf_raw
         centers = np.asarray(workspace.bin_centers_morgans, np.float64)
         hazards = np.zeros(len(centers), np.float64)
         if len(centers) > 1:
@@ -2891,7 +2945,10 @@ class WindowBeam:
         if self._dense_logs is not None:
             return self._dense_logs
         if self._dense_logs_lazy is None:
-            self._dense_logs_lazy = rank_table(List(self.ws.emissions), self.bin_offsets, self._max_pairs)
+            arr = rank_table(List(self.ws.emissions), self.bin_offsets, self._max_pairs)
+            if self._has_explicit_inf:
+                arr[:, :, 0] = self.informative
+            self._dense_logs_lazy = arr
         return self._dense_logs_lazy
 
     @property
@@ -3245,7 +3302,10 @@ class WindowBeam:
                                     u_em = List.empty_list(_F64_3)
                                     for b in range(a_u, c_u):
                                         u_em.append(em_all[b])
-                                    logs_l.append(_slice_unit_logs_emissions(u_em, int(unit_max_pairs[u]), 0, n_samples))
+                                    sliced = _slice_unit_logs_emissions(u_em, int(unit_max_pairs[u]), 0, n_samples)
+                                    if self._has_explicit_inf:
+                                        sliced[:, :, 0] = self.informative[:, lo:hi]
+                                    logs_l.append(sliced)
                                 cc_l.append(np.ascontiguousarray(self.rho[:, lo:hi]))
                             p = get_alphabet(u)
                             cols_l.append(np.ascontiguousarray(haps[:, lo:hi]))
@@ -3471,7 +3531,8 @@ class WindowBeam:
                             s_coff, s_em = self._col_offsets, empty_em
                         else:
                             s_mode = np.int64(3)
-                            s_dense, s_flat, s_coff = empty_dense, empty_flat, empty_col_off
+                            s_dense, s_flat = empty_dense, empty_flat
+                            s_coff = self._packed_informative if self._has_explicit_inf else empty_col_off
                             s_em = self._get_emissions_list()
                         s_rho = _require_cw(self.rho, np.float64)
 

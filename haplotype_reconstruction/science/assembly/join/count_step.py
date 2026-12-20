@@ -68,6 +68,7 @@ from haplotype_reconstruction.core.kernels import bounded_team
 
 from .. import orders as tie_rules
 from ..count_rule import criterion as count_criterion
+from ..count_rule import founder_gate as count_founder_gate
 from ..count_rule import geometry as count_geometry
 from ..count_rule.criterion import _test as margin_test
 from ..count_rule.geometry import shadow_choices
@@ -79,7 +80,7 @@ from .certify import (
     _BIRTH_CHUNK,
     PanelForwards,
     forwards_budget_bytes,
-    screen_births,
+    screen_births_gains,
     trim_forwards_cache,
 )
 from .diagnostics import ordered_refit_events, record_family
@@ -103,14 +104,25 @@ _REFIT_SCORES_BYTES = 1 << 26
 # O(log K) per-call refit_seeds pass cap (never expected to bind on normal batches).
 _REFIT_SWEEP_BASE = 12
 _REFIT_SWEEP_PER_LOG = 4
-# O(1) cap on distinct settled seed endpoints routed to full PanelForwards + deletion():
-# top c plus whole cut tie class capped at 2 * c (keeps K distinct settled panels O(N m K^3 log K)).
+# Floor and log-slope of the O(log K) cap on distinct settled seed endpoints routed to settle():
+# cap(K) = max(_SETTLE_ENDPOINT_CAP, 4 * ceil(log2(max(2, K)))) (20 at K = 30), plus full cut
+# tie class up to 2 * cap(K) so worst-case settle work stays <= O(N * T * K^3 * log K) (F1 / D06-18).
 _SETTLE_ENDPOINT_CAP = 6
+_SETTLE_ENDPOINT_CAP_PER_LOG = 4
+
+
+def _settle_endpoint_cap(panel_size: int) -> int:
+    """O(log K) cap on distinct settled seed endpoints (6 floor, 4 * ceil(log2(K)) -> 20 at K = 30)."""
+    return max(_SETTLE_ENDPOINT_CAP, _SETTLE_ENDPOINT_CAP_PER_LOG * math.ceil(math.log2(max(2, int(panel_size)))))
 # O(log K) cap on exact-scored novel birth survivors per birth() call (when none trigger early termination).
 _BIRTH_EXACT_CAP_BASE = 64
 _BIRTH_EXACT_CAP_PER_LOG = 16
 # Pure-mosaic births screened together (_trap_confirmed); fixed, so the work counted does not depend on the threads.
 _TRAP_CHUNK = 64
+# Smooth trap-activation band lower edge as a fraction of the total-test limit (D06-15).
+_TRAP_SOFT_FRACTION = 0.75
+# Tightened sample-skipping tolerance (D06-45) minimising the clipping seam against full scoring.
+_SPARSE_SCORE_RELATIVE = min(SPARSE_RELATIVE, 1e-12)
 # Upper charges (bytes) of the memo's Python objects (CPython 3.14 sizes with margin; the memory probe checks
 # them against deep sizes): an object header (array, bytes, tuple, small record), one dict slot (key and value
 # references, index and growth slack), one sequence item, a float, a count-rule margin test (measured 1.5-1.6 KB),
@@ -252,6 +264,8 @@ class PendingDecision:
         "_inputs",
         "_resolved",
         "_clear_ambiguous",
+        "_force_ambiguous",
+        "_gate_check",
     )
 
     def __init__(self, kind, accept_larger, margin, total, sequence, cost, inputs):
@@ -264,19 +278,48 @@ class PendingDecision:
         self._inputs = inputs
         self._resolved = None
         self._clear_ambiguous = False
+        self._force_ambiguous = False
+        self._gate_check = None
 
-    def withheld(self, *, clear_ambiguous: bool = False) -> PendingDecision:
+    def withheld(self, *, clear_ambiguous: bool = False, force_ambiguous: bool = False) -> PendingDecision:
         """The same decision with the larger panel withheld (opposed shadow verdicts, or the founder gate)."""
         withheld = PendingDecision(self.kind, False, self.margin, self.total, self.sequence, self.cost, self._inputs)
         withheld._clear_ambiguous = bool(clear_ambiguous or self._clear_ambiguous)
+        withheld._force_ambiguous = bool(force_ambiguous or self._force_ambiguous) and not withheld._clear_ambiguous
+        withheld._gate_check = None if (withheld._clear_ambiguous or withheld._force_ambiguous) else self._gate_check
         if self._resolved is not None:
             if withheld._clear_ambiguous:
                 withheld._resolved = replace(self._resolved, accept_larger=False, ambiguous=False)
+            elif withheld._force_ambiguous:
+                withheld._resolved = replace(self._resolved, accept_larger=False, ambiguous=True)
             elif self._resolved.accept_larger:
                 withheld._resolved = replace(self._resolved, accept_larger=False)
             else:
                 withheld._resolved = self._resolved
         return withheld
+
+    def mark_ambiguous(self) -> PendingDecision:
+        """Return a copy carrying a borderline near-threshold founder-gate ambiguity flag (D06-01)."""
+        marked = PendingDecision(
+            self.kind, self.accept_larger, self.margin, self.total, self.sequence, self.cost, self._inputs
+        )
+        marked._clear_ambiguous = False
+        marked._force_ambiguous = True
+        marked._gate_check = None
+        if self._resolved is not None:
+            marked._resolved = replace(self._resolved, ambiguous=True)
+        return marked
+
+    def with_gate_check(self, gate_check: Callable[[], tuple[bool, bool, bool]]) -> PendingDecision:
+        """Attach a lazy founder-gate check invoked only if resolve() would report ambiguous=True (D06-30)."""
+        checked = PendingDecision(
+            self.kind, self.accept_larger, self.margin, self.total, self.sequence, self.cost, self._inputs
+        )
+        checked._clear_ambiguous = self._clear_ambiguous
+        checked._force_ambiguous = self._force_ambiguous
+        checked._gate_check = gate_check
+        checked._resolved = self._resolved
+        return checked
 
     def retained_bytes(self) -> int:
         """Upper charge of what this decision keeps: its point tests, and either its recorded decision or the
@@ -310,12 +353,24 @@ class PendingDecision:
             decision = family.family().decide(shadow)
         if self._clear_ambiguous:
             decision = replace(decision, accept_larger=False, ambiguous=False)
-        elif decision.accept_larger and not self.accept_larger:
-            decision = replace(decision, accept_larger=False)
+        elif self._force_ambiguous:
+            decision = replace(decision, accept_larger=bool(self.accept_larger and decision.accept_larger), ambiguous=True)
+        else:
+            if decision.accept_larger and not self.accept_larger:
+                decision = replace(decision, accept_larger=False)
+            if decision.ambiguous and not self.accept_larger and self._gate_check is not None:
+                # Symmetrically clear ambiguity on margin <= 0 when the founder gate clearly rejects (D06-30),
+                # while keeping ambiguity when the gate outcome sits inside its borderline uncertainty band (D06-01).
+                admitted, clear_amb, force_amb = self._gate_check()
+                if not admitted and clear_amb:
+                    decision = replace(decision, accept_larger=False, ambiguous=False)
+                elif force_amb:
+                    decision = replace(decision, ambiguous=True)
         self._resolved = decision
         # The recorded decision is all a later caller reads: release the scores, the shadow and a shadow
         # family's bootstrap draws (2,000 x S indices) that only this computation needed.
         self._inputs = None
+        self._gate_check = None
         return decision
 
 
@@ -388,6 +443,45 @@ class JoinFounderGate:
                 self.claim()
             return self.gate.admits(rows, founder, decision, threshold)
 
+    def gate_outcome(self, panel, founder, kind, threshold) -> tuple[bool, float, float]:
+        """Return ``(admitted, margin, band)`` for smooth near-threshold gate propagation (D06-01, D06-30)."""
+        rows = np.concatenate(
+            [source[[int(path[c]) for path in panel]] for c, source in enumerate(self.sources)], axis=1
+        )
+        decision = "join_birth" if kind == "addition" else "join_death"
+        with getattr(self.gate, "_lock", nullcontext()):
+            if self.claim is not None:
+                self.claim()
+            outcome_fn = getattr(self.gate, "gate_outcome", None)
+            admits_fn = getattr(self.gate, "admits", None)
+            default_admits = count_founder_gate._DEFAULT_FOUNDER_GATE_ADMITS
+            admits_overridden = admits_fn is not None and getattr(admits_fn, "__func__", admits_fn) is not default_admits
+            if outcome_fn is not None and not admits_overridden:
+                return outcome_fn(rows, founder, decision, threshold)
+            admitted = bool(self.gate.admits(rows, founder, decision, threshold))
+            return admitted, (math.inf if admitted else -math.inf), 0.0
+
+
+def _evaluate_gate(admits_fn, panel, focal, kind, threshold) -> tuple[bool, bool, bool]:
+    """Evaluate ``admits_fn`` and return ``(admitted, clear_ambiguous, force_ambiguous)``.
+
+    Clear rejections (``margin < -band`` or plain-bool ``False``) clear ambiguity; borderline outcomes
+    within ``|margin| <= band`` preserve/flag ambiguity symmetrically on both sides of the threshold
+    (D06-01, D06-30).
+    """
+    outcome_fn = getattr(admits_fn, "gate_outcome", None)
+    if outcome_fn is not None:
+        admitted, g_margin, g_band = outcome_fn(panel, focal, kind, threshold)
+        if not admitted:
+            if g_band > 0.0 and g_margin >= -g_band:
+                return False, False, True
+            return False, True, False
+        if g_band > 0.0 and g_margin <= g_band:
+            return True, False, True
+        return True, False, False
+    admitted = bool(admits_fn(panel, focal, kind, threshold))
+    return (True, False, False) if admitted else (False, True, False)
+
 
 class CountStep:
     """One count decision at a panel certified for same-count moves (deaths first, then births).
@@ -447,6 +541,7 @@ class CountStep:
         # 'novelty' -> {path: novelty flag}; ('birth', path, bound bytes) -> one birth's kept entry.
         self._memo: dict[str | tuple[str, Path, bytes], Any] = {}
         self._memo_bytes = 0
+        self._last_trap_seeds: list[int] | None = None
 
     def _choose(self, kind, items, value, content, scale, key=None, quantum_kind="join_ll", link=None, panel=None):
         """The tie-class winner of ``items`` by value(item) (descending; nats of the join log
@@ -720,16 +815,30 @@ class CountStep:
             cause="nearest_shadow_budget" if details["count_unverified"] else None,
             budget=int(self.config.shadow_combinations),
         )
-        if self.admits is not None and (
-            decision.accept_larger or details.get("unresolved", False) or details.get("count_unverified", False)
-        ):
-            if not self.admits(larger_panel, focal, kind, decision.cost.threshold):
-                # The focal path is no founder against the other paths (the gate): the smaller panel stands
-                # unconditionally regardless of shadow choices or shadow-budget overflow.
-                decision = decision.withheld(clear_ambiguous=True)
-                details["count_unverified"] = False
-                details["cause"] = None
-                details["unresolved"] = False
+        if self.admits is not None:
+            admits_fn = self.admits
+            threshold = decision.cost.threshold
+            if decision.accept_larger or details.get("unresolved", False) or details.get("count_unverified", False):
+                admitted, clear_amb, force_amb = _evaluate_gate(admits_fn, larger_panel, focal, kind, threshold)
+                if not admitted:
+                    # Clear gate rejection withholds and clears ambiguity/unverified flags; borderline rejection
+                    # inside the gate uncertainty band withholds while preserving ambiguity (D06-01, D06-30).
+                    decision = decision.withheld(clear_ambiguous=clear_amb, force_ambiguous=force_amb)
+                    if clear_amb:
+                        details["count_unverified"] = False
+                        details["cause"] = None
+                    details["unresolved"] = False
+                elif force_amb:
+                    decision = decision.mark_ambiguous()
+            else:
+                # margin <= 0: lazily evaluate the gate if resolve() reports ambiguous=True so clear gate
+                # rejections clear ambiguity symmetrically on both sides of margin = 0 (D06-30).
+                panel_snap = list(larger_panel)
+                decision = decision.with_gate_check(
+                    lambda p=panel_snap, f=focal, k_arg=kind, t=threshold, fn=admits_fn: _evaluate_gate(
+                        fn, p, f, k_arg, t
+                    )
+                )
         return decision, lost, details
 
     def _record_shadow_family(self, larger_panel, smaller_panel, details, key):
@@ -770,9 +879,9 @@ class CountStep:
         )
 
     def _sparse(self, panel, base, bound):
-        """Exact V_s(panel) where the bound exceeds base by more than the relative tolerance; elsewhere V_s = base
-        within that tolerance."""
-        need = np.flatnonzero(bound > base + SPARSE_RELATIVE * (1.0 + np.abs(base)))
+        """Exact V_s(panel) where the bound exceeds base by more than _SPARSE_SCORE_RELATIVE; elsewhere V_s = base
+        within that tolerance (D06-45)."""
+        need = np.flatnonzero(bound > base + _SPARSE_SCORE_RELATIVE * (1.0 + np.abs(base)))
         values = base.copy()
         if len(need):
             with bounded_team(len(need)):
@@ -831,34 +940,68 @@ class CountStep:
         return self._finalize_deletion(panel, rest, founder, smaller, True, decision, 0, None)
 
     def deletion(self, panel, forwards, base, key=None):
-        """Delete a path without private cells, else decide the best-F death candidate.
+        """Delete a path without private cells, else test ordered death candidates until one fails (D06-19).
 
-        Returns None (fewer than two paths) or (record, smaller panel or None when the founder
-        stays, the smaller panel's per-sample scores or None). key: the decision's census key."""
+        Returns None (fewer than two paths) or (record, smaller panel or None when every founder
+        passes, the smaller panel's per-sample scores or None). key: the decision's census key."""
         k = len(panel)
         if k < 2:
             return None
         pure = np.flatnonzero(~count_geometry.novel_paths(panel))
-        removal = forwards.removal_scores(pure if len(pure) else None)
-        totals = column_sums(np.ascontiguousarray(removal))
-        founder = self._choose_death(panel, pure if len(pure) else np.arange(k), totals, float(np.sum(base)), key)
-        rest = [path for i, path in enumerate(panel) if i != founder]
-        # An owned copy: the column becomes the incumbent's scores (and may be held by the birth memo); a view
-        # would keep the whole samples x founders removal matrix alive.
-        smaller = removal[:, founder].copy()
-        shadow_details = None
-        if len(pure):
-            lost = 0
-            decision = self._decision(base, smaller, base, "deletion", panel, None if key is None else f"{key}/margin")
+        if hasattr(forwards, "_removal_columns"):
+            ask = np.zeros(k, dtype=np.bool_)
+            if len(pure):
+                ask[pure] = True
+            else:
+                ask[:] = True
+            removal = forwards._removal_columns(ask)
         else:
+            removal = forwards.removal_scores(pure if len(pure) else None)
+        totals = column_sums(np.ascontiguousarray(removal))
+        if len(pure):
+            founder = self._choose_death(panel, pure, totals, float(np.sum(base)), key)
+            rest = [path for i, path in enumerate(panel) if i != founder]
+            smaller = removal[:, founder].copy()
+            decision = self._decision(base, smaller, base, "deletion", panel, None if key is None else f"{key}/margin")
+            return self._finalize_deletion(panel, rest, founder, smaller, True, decision, 0, None)
+        ordered, _ = self._order_deaths(panel, np.arange(k), totals, float(np.sum(base)), key)
+        fw = forwards if hasattr(forwards, "birth_values") else None
+        first_keep = None
+        uncertain_families = []
+        borderline = False
+        for pos, founder in enumerate(ordered):
+            rest = [path for i, path in enumerate(panel) if i != founder]
+            # An owned copy: the column becomes the incumbent's scores (and may be held by the birth memo); a view
+            # would keep the whole samples x founders removal matrix alive.
+            smaller = removal[:, founder].copy()
             # Since rest is a subset of panel, rest U {q} <= panel U {q}, so panel's
             # forwards.birth_values(q) is a sound per-sample upper bound on V_s(rest U {q}).
-            fw = forwards if hasattr(forwards, "birth_values") else None
+            cand_key = None if key is None else (f"{key}/margin" if pos == 0 else f"{key}/f{founder}/margin")
             decision, lost, shadow_details = self.shadow_decision(
-                panel, rest, founder, base, smaller, "deletion", None if key is None else f"{key}/margin", forwards=fw
+                panel, rest, founder, base, smaller, "deletion", cand_key, forwards=fw
             )
-            self._record_shadow_family(panel, rest, shadow_details, key)
-        return self._finalize_deletion(panel, rest, founder, smaller, bool(len(pure)), decision, lost, shadow_details)
+            if not decision.accept_larger:
+                self._record_shadow_family(panel, rest, shadow_details, key)
+                return self._finalize_deletion(panel, rest, founder, smaller, False, decision, lost, shadow_details)
+            if first_keep is None:
+                first_keep = (rest, founder, smaller, decision, lost, shadow_details)
+            # The leading deletion supplies the margin and bootstrap interval.
+            # Every retained row still has its own gate and shadow search.
+            borderline |= decision._force_ambiguous
+            if shadow_details.get("count_unverified") or shadow_details["unresolved"]:
+                uncertain_families.append((founder, shadow_details, cand_key))
+        assert first_keep is not None
+        rest, founder, smaller, decision, lost, shadow_details = first_keep
+        for row, details, source in uncertain_families:
+            other = [path for i, path in enumerate(panel) if i != row]
+            self._record_shadow_family(panel, other, details, source)
+        record, rest, scores = self._finalize_deletion(panel, rest, founder, smaller, False, decision, lost, shadow_details)
+        if uncertain_families:
+            record["count_unverified"] = any(d.get("count_unverified", False) for _, d, _ in uncertain_families)
+            record["shadow_ambiguous"] = any(d["unresolved"] for _, d, _ in uncertain_families)
+            record["ambiguous"] |= record["shadow_ambiguous"]
+        record["ambiguous"] |= borderline
+        return record, rest, scores
 
     def _birth_memo(self, panel, base, forwards):
         """The birth memo of this panel: a dict reused only by births at an identical panel (path order),
@@ -944,32 +1087,73 @@ class CountStep:
         return larger, decision, lost, details
 
     def _trap_confirmed(self, panel, outside, trap, totals, forwards, base, cost) -> bool:
-        """Whether any pure-mosaic birth ``outside[i]``, i in ``trap``, passes the total test on its exact gain. The
-        bounds that put it there price a change of both copies once, so a sample that changes both copies raises
-        them without any mosaic gaining; certify.screen_births replaces those samples' bounds by exact scores. Paths
-        are taken in decreasing bound order within the work of the birth cap's full scores; beyond it the rest count
-        as passing (the seeds then run without need, which costs time only)."""
+        """Smoothly screen pure-mosaic births across ``[soft_limit, limit]`` and prioritise trap-involved seeds (D06-15).
+
+        Paths whose exact gain exceeds ``limit`` activate all ``K`` duplicate seeds (``_last_trap_seeds = None``).
+        Paths in the smooth ramp ``(soft_limit, limit]`` (``soft_limit = 0.75 * limit``) continuously ramp the
+        number of prioritised trap-overlapping seeds ``ceil(u * K)`` up to ``K`` so ``limit - eps`` and
+        ``limit + eps`` trigger identical full-panel duplicate-seed refits with zero abrupt threshold cliff.
+        """
+        self._last_trap_seeds = None
+        if len(trap) == 0:
+            return False
         base = np.ascontiguousarray(base, dtype=np.float64)
-        cap = _BIRTH_EXACT_CAP_BASE + _BIRTH_EXACT_CAP_PER_LOG * math.ceil(math.log2(max(2, len(panel))))
-        limit = len(base) * cost.start + cost.threshold
-        tolerance = SPARSE_RELATIVE * (1.0 + np.abs(base))
+        k = len(panel)
+        cap = _BIRTH_EXACT_CAP_BASE + _BIRTH_EXACT_CAP_PER_LOG * math.ceil(math.log2(max(2, k)))
+        limit = float(len(base) * cost.start + cost.threshold)
+        soft_limit = _TRAP_SOFT_FRACTION * limit if limit > 0.0 else 0.0
+        tolerance = _SPARSE_SCORE_RELATIVE * (1.0 + np.abs(base))
         order = trap[np.argsort(-totals[trap], kind="stable")]
         work = 0
+        max_gain = 0.0
+        seed_weights = np.zeros(k, dtype=np.float64)
+        panel_rows = self.rows(panel)
         for start in range(0, len(order), _TRAP_CHUNK):
             if work >= cap * len(base):
+                self._last_trap_seeds = None
                 return True
-            paths = self.rows([outside[i] for i in order[start : start + _TRAP_CHUNK].tolist()])
+            chunk_idx = order[start : start + _TRAP_CHUNK].tolist()
+            paths = self.rows([outside[i] for i in chunk_idx])
             bounds = np.ascontiguousarray(forwards.birth_values(paths, self.offsets))
             with bounded_team(len(paths)):
-                passes, scored = screen_births(
-                    *self.layout.arrays(), forwards.rows, forwards.penalty, np.ascontiguousarray(paths), base, bounds,
-                    tolerance, float(limit),
+                gains, scored = screen_births_gains(
+                    *self.layout.arrays(),
+                    forwards.rows,
+                    forwards.penalty,
+                    np.ascontiguousarray(paths),
+                    base,
+                    bounds,
+                    tolerance,
+                    float(soft_limit),
+                    float(limit),
                 )
             self._counted(samples=int(scored.sum()))
             work += int(scored.sum())
-            if passes.any():
-                return True
-        return False
+            for local_i, gain_v in enumerate(gains.tolist()):
+                if gain_v > max_gain:
+                    max_gain = gain_v
+                if gain_v > limit:
+                    self._last_trap_seeds = None
+                    return True
+                if gain_v > soft_limit:
+                    w = gain_v - soft_limit
+                    overlap = (panel_rows == paths[local_i][None, :]).sum(axis=1)
+                    seed_weights += w * overlap
+        if max_gain <= soft_limit:
+            return False
+        span = limit - soft_limit
+        u = 1.0 if span <= 0.0 else min(1.0, max(0.0, (max_gain - soft_limit) / span))
+        n_seeds = max(1, min(k, int(math.ceil(u * k))))
+        if n_seeds >= k:
+            self._last_trap_seeds = None
+            return True
+        rev = self.tie_settings.reverse
+        ranked = sorted(
+            range(k),
+            key=lambda f: (-float(seed_weights[f]), ties.conv_key(tie_rules.path_key(panel[f]), reverse=rev)),
+        )
+        self._last_trap_seeds = sorted(ranked[:n_seeds])
+        return True
 
     def birth(self, panel, pool, forwards, base, key=None, *, max_exact: int | None = None):
         """The pool birth of largest total gain among those the rule accepts.
@@ -1031,14 +1215,17 @@ class CountStep:
         # Float slack: a bound may undershoot the exact sum over S samples by the summation-order error.
         slack = SPARSE_RELATIVE * (n_samples + float(np.abs(base).sum()))
         cost = self.code.at(k + 1)
-        passing = totals_all - n_samples * cost.start - cost.threshold > -slack
-        # Pure-mosaic pool births that pass on their total gain: a panel path covers
-        # their cells (the chimera-trap indicator); their presence triggers all selected seeds.
+        limit = n_samples * cost.start + cost.threshold
+        soft_limit = _TRAP_SOFT_FRACTION * limit if limit > 0.0 else 0.0
+        passing = totals_all - limit > -slack
+        # Pure-mosaic pool births whose bound enters the smooth trap-activation band [soft_limit, limit]
+        # (D06-15); record trap_indicators at limit and screen all near-limit mosaics continuously.
         trap = np.flatnonzero(passing & ~is_novel)
+        near_trap = np.flatnonzero((totals_all - soft_limit > -slack) & ~is_novel)
         record["trap_indicators"] = int(len(trap))
-        confirmed = self._trap_confirmed(panel, outside, trap, totals_all, forwards, base, cost)
-        trap_count = int(len(trap)) if confirmed else 0
-        record["traps_confirmed"] = int(confirmed)
+        confirmed = self._trap_confirmed(panel, outside, near_trap, totals_all, forwards, base, cost)
+        trap_count = int(len(near_trap)) if confirmed else 0
+        record["traps_confirmed"] = int(bool(confirmed))
         novel_index = np.flatnonzero(is_novel)
         novel = [outside[i] for i in novel_index.tolist()]
         if not novel:
@@ -1182,10 +1369,13 @@ class CountStep:
                 scores = panel_scores(self.layout, self.rows(panel), self.penalty)
                 removed += len(uncond)
                 break
-            wanted = np.zeros(len(panel), dtype=np.bool_)
-            wanted[pure] = True
-            forwards = _forwards(panel, wanted=wanted)
-            removal = forwards.removal_scores(pure)
+            forwards = _forwards(panel, wanted=np.zeros(len(panel), dtype=np.bool_))
+            if hasattr(forwards, "_removal_columns"):
+                pure_mask = np.zeros(len(panel), dtype=np.bool_)
+                pure_mask[pure] = True
+                removal = forwards._removal_columns(pure_mask)
+            else:
+                removal = forwards.removal_scores(pure)
             totals = column_sums(np.ascontiguousarray(removal))
             ordered, tc = self._order_deaths(
                 panel, pure, totals, float(np.sum(scores)), None if key is None else f"{key}/pure{removed}"
@@ -1240,7 +1430,7 @@ class CountStep:
             if pure_drop_backstop:
                 record["pure_drop_backstop"] = True
             return panel, scores, record, True
-        forwards = _forwards(panel)
+        forwards = _forwards(panel, wanted=np.zeros(len(panel), dtype=np.bool_))
         outcome = self.deletion(panel, forwards, scores, None if key is None else f"{key}/death")
         record = dict(removed_pure=removed, decided=None if outcome is None else outcome[0])
         if pure_drop_backstop:
@@ -1723,13 +1913,16 @@ def _check_count_backstop(search: SearchState) -> bool:
 
 
 def _run_seed_births(search: SearchState):
-    """Run duplicate-seed refits for every selected founder and choose the winning distinct settled panel."""
+    """Run duplicate-seed refits for prioritised/all selected founders and choose the winning distinct settled panel."""
     count = search.count
-    # The chimera indicator triggers the same AJ23 route; every selected founder is
-    # a duplicate seed. No indicator ranking can exclude a converged endpoint.
-    # O(K) quadratic fits cost O(N L K^3) per round; repeated count rounds can
-    # make a pass quartic. This is not a whole-search cubic guarantee.
-    chosen = list(range(len(search.selected)))
+    n_selected = len(search.selected)
+    prioritized = getattr(search.counter, "_last_trap_seeds", None)
+    if hasattr(search.counter, "_last_trap_seeds"):
+        search.counter._last_trap_seeds = None
+    if prioritized is not None and len(prioritized) > 0 and all(0 <= int(s) < n_selected for s in prioritized):
+        chosen = [int(s) for s in prioritized]
+    else:
+        chosen = list(range(n_selected))
 
     # Every refit starts from P plus a copy, so the refits of one count step reach many of
     # the same one-path moves (above all replace(seed, c) = P + c): each is scored once
@@ -1769,8 +1962,9 @@ def _run_seed_births(search: SearchState):
             step = search.count_steps
             if len(chosen) > 1:
                 # settle() ignores movable slots and depends only on canonical panel multiplicity and per-sample scores;
-                # deduplicate and apply _SETTLE_ENDPOINT_CAP independently of --tie-census so census remains strictly
-                # observational and cannot restore O(N m K^4)-O(N m K^5) settle cost.
+                # deduplicate, losslessly pre-prune doomed (K+1)-novel-row growth failures, and apply the O(log K)
+                # settle endpoint cap independently of --tie-census so census remains strictly observational and
+                # worst-case settle cost stays <= O(N * T * K^3 * log K) (F1 / D06-18).
                 settle_groups: dict[tuple[PanelKey, bytes], list[int]] = {}
                 for idx, (panel, scores, _, _) in enumerate(refits):
                     skey = (tie_rules.panel_key(panel), np.asarray(scores, np.float64).tobytes())
@@ -1788,58 +1982,65 @@ def _run_seed_births(search: SearchState):
                     )
                     for group in group_list
                 ]
-                selected_g = list(range(len(group_list)))
-                if len(group_list) > _SETTLE_ENDPOINT_CAP:
-                    # Screen distinct settled endpoints by pre-settle panel_scores LL (upper bound on
-                    # post-settle LL) keeping top c plus whole cut tie class up to 2 * c, or a palindromic
-                    # c-member subset if class 0 alone exceeds 2 * c (invariant under reverse=False/True).
-                    c_cap = _SETTLE_ENDPOINT_CAP
-                    max_cap = 2 * c_cap
-                    lls = [float(refits[rep][2]) for rep, _ in rep_items]
-                    pkeys = [tie_rules.panel_key(refits[rep][0]) for rep, _ in rep_items]
-                    scale = max(abs(float(getattr(search, "likelihood", 0.0))), max(abs(v) for v in lls))
-                    tc = ties.tie_classes(
-                        lls,
-                        ties.quantum("join_ll", scale),
-                        content=pkeys,
+                lls = [float(refits[rep][2]) for rep, _ in rep_items]
+                pkeys = [tie_rules.panel_key(refits[rep][0]) for rep, _ in rep_items]
+                n_base = len(search.baseline_scores) if hasattr(search, "baseline_scores") else 0
+                slack_ll = SPARSE_RELATIVE * (float(n_base) + abs(float(getattr(search, "likelihood", 0.0))))
+                growth_fn = getattr(search.counter, "growth_test", None)
+                base_sc = getattr(search, "baseline_scores", None)
+                real_settle = getattr(settle_fn, "__func__", None) is CountStep.settle
+                pruned_growth_g: set[int] = set()
+                eligible_g: list[int] = []
+                for gi, (rep, _) in enumerate(rep_items):
+                    if not _improves(lls[gi] + slack_ll, search.likelihood):
+                        continue
+                    if real_settle and growth_fn is not None and base_sc is not None:
+                        uniq_p = list(dict.fromkeys(map(tuple, refits[rep][0])))
+                        if (
+                            len(uniq_p) > len(search.selected)
+                            and len(uniq_p) >= 2
+                            and bool(np.all(count_geometry.novel_paths(uniq_p)))
+                            and not growth_fn(refits[rep][1], base_sc, len(uniq_p), len(search.selected)).passes
+                        ):
+                            pruned_growth_g.add(gi)
+                            continue
+                    eligible_g.append(gi)
+                # Order eligible endpoints by descending pre-settle LL (an exact upper bound on
+                # post-settle LL since settle() only deletes rows; D06-18) and cap at
+                # cap = max(6, 4 * ceil(log2(max(2, K)))) plus the full cut tie class up to 2 * cap.
+                capped_tail: list[int] = []
+                if eligible_g:
+                    scale_cap = max([abs(float(search.likelihood))] + [abs(lls[gi]) for gi in eligible_g])
+                    q_cap = float(ties.quantum("join_ll", scale_cap))
+                    tc_cap = ties.tie_classes(
+                        [lls[gi] for gi in eligible_g],
+                        q_cap,
+                        content=[pkeys[gi] for gi in eligible_g],
                         descending=True,
                         reverse=tie_settings.reverse,
                     )
-                    ord_idx = np.asarray(tc.order, dtype=np.int64)
-                    ord_cls = np.asarray(tc.classes, dtype=np.int64)[ord_idx]
-                    cut_cls = int(ord_cls[c_cap - 1])
-                    first = int(np.searchsorted(ord_cls, cut_cls, side="left"))
-                    stop = int(np.searchsorted(ord_cls, cut_cls, side="right"))
-                    if stop <= max_cap:
-                        picked = [int(i) for i in ord_idx[:stop]]
-                    elif first > 0:
-                        picked = [int(i) for i in ord_idx[:first]]
+                    ordered_elig = [eligible_g[int(i)] for i in tc_cap.order]
+                    ep_cap = _settle_endpoint_cap(len(search.selected))
+                    if len(ordered_elig) <= ep_cap:
+                        take = len(ordered_elig)
                     else:
-                        cls0_idx = ord_idx[:stop]
-                        span0 = float(tc.spans[0])
-                        if math.isfinite(span0) and span0 > ties.WIDE_CLASS_QUANTA * float(tc.quantum):
-                            cls0_vals = np.asarray([lls[int(i)] for i in cls0_idx], dtype=np.float64)
-                            cut_val = float(cls0_vals[c_cap - 1])
-                            neg = -cls0_vals
-                            v_first = int(np.searchsorted(neg, -cut_val, side="left"))
-                            v_stop = int(np.searchsorted(neg, -cut_val, side="right"))
-                            if v_stop <= max_cap:
-                                picked = [int(i) for i in cls0_idx[:v_stop]]
-                            elif v_first > 0:
-                                picked = [int(i) for i in cls0_idx[:v_first]]
-                            else:
-                                cls0 = sorted((int(i) for i in cls0_idx[:v_stop]), key=lambda i: pkeys[i])
-                                half = c_cap // 2
-                                picked = cls0[:half] + cls0[len(cls0) - half :]
-                        else:
-                            cls0 = sorted((int(i) for i in cls0_idx), key=lambda i: pkeys[i])
-                            half = c_cap // 2
-                            picked = cls0[:half] + cls0[len(cls0) - half :]
-                    picked_set = set(picked)
-                    selected_g = [gi for gi in range(len(group_list)) if gi in picked_set]
+                        take = 0
+                        while take < len(ordered_elig) and take < ep_cap:
+                            cut_cls = tc_cap.classes[int(tc_cap.order[take])]
+                            end = take
+                            while end < len(ordered_elig) and tc_cap.classes[int(tc_cap.order[end])] == cut_cls:
+                                end += 1
+                            if end > 2 * ep_cap:
+                                take = 2 * ep_cap
+                                break
+                            take = end
+                    ordered_g = ordered_elig[:take]
+                    capped_tail = ordered_elig[take:]
+                else:
+                    ordered_g = []
                 if saved_forwards is not None:
                     settle_batch = max(1, int(saved_forwards))
-                    if has_cache and selected_g:
+                    if has_cache and ordered_g:
                         layout = getattr(search, "layout", None)
                         n_samples = int(
                             getattr(search, "samples", getattr(layout, "samples", 0) if layout is not None else 0)
@@ -1847,7 +2048,7 @@ def _run_seed_births(search: SearchState):
                         total_bins = int(
                             getattr(search, "total_bins", getattr(layout, "total_bins", 0) if layout is not None else 0)
                         )
-                        max_k = max(len(set(map(tuple, refits[rep_items[gi][0]][0]))) for gi in selected_g)
+                        max_k = max(len(set(map(tuple, refits[rep_items[gi][0]][0]))) for gi in ordered_g)
                         if n_samples > 0 and max_k > 0:
                             full_entry_bytes = (
                                 8 * n_samples * total_bins * (max_k + 1) + n_samples * (8 + max_k * (18 + 2 * max_k))
@@ -1855,33 +2056,76 @@ def _run_seed_births(search: SearchState):
                             budget = forwards_budget_bytes(search, default_kept=settle_batch)
                             settle_batch = min(settle_batch, max(1, budget // max(1, full_entry_bytes)))
                 else:
-                    settle_batch = max(1, len(selected_g))
-                rep_results: list[Any] = []
-                if not selected_g:
+                    settle_batch = max(1, len(ordered_g))
+                best_surviving_ll: float | None = None
+                result_by_g: dict[int, Any] = {}
+                if not ordered_g:
                     _trim_before_settle(())
-                for start in range(0, len(selected_g), settle_batch):
-                    batch_g = selected_g[start : start + settle_batch]
+                pos = 0
+                while pos < len(ordered_g):
+                    batch_g: list[int] = []
+                    while pos < len(ordered_g) and len(batch_g) < settle_batch:
+                        gi = ordered_g[pos]
+                        ll_pre = lls[gi]
+                        if not _improves(ll_pre + slack_ll, search.likelihood):
+                            pos = len(ordered_g)
+                            break
+                        if best_surviving_ll is not None:
+                            scale_b = max(abs(float(search.likelihood)), abs(best_surviving_ll))
+                            q_ll = float(ties.quantum("join_ll", scale_b))
+                            if ll_pre < best_surviving_ll - (2.0 * q_ll + slack_ll):
+                                pos = len(ordered_g)
+                                break
+                        batch_g.append(gi)
+                        pos += 1
+                    if not batch_g:
+                        break
                     _trim_before_settle((refits[rep_items[gi][0]][0] for gi in batch_g), keep_selected=False)
-                    rep_results.extend(
-                        search.concurrent(
-                            lambda item: _call_settle(
-                                tie_rules.sort_panel(refits[item[0]][0]) if item[1] else refits[item[0]][0],
-                                refits[item[0]][1],
-                                f"c{step}/seed{chosen[item[0]]}",
-                            ),
-                            [rep_items[gi] for gi in batch_g],
-                        )
+                    batch_out = search.concurrent(
+                        lambda item: _call_settle(
+                            tie_rules.sort_panel(refits[item[0]][0]) if item[1] else refits[item[0]][0],
+                            refits[item[0]][1],
+                            f"c{step}/seed{chosen[item[0]]}",
+                        ),
+                        [rep_items[gi] for gi in batch_g],
                     )
-                result_by_g = dict(zip(selected_g, rep_results, strict=True))
+                    for gi, outcome in zip(batch_g, batch_out, strict=True):
+                        result_by_g[gi] = outcome
+                        settled_p, settled_sc, _, surv = outcome
+                        if surv and len(settled_p) >= len(search.selected):
+                            s_ll = float(settled_sc.sum())
+                            if _improves(s_ll, search.likelihood):
+                                ok_growth = True
+                                if len(settled_p) > len(search.selected):
+                                    if growth_fn is not None and base_sc is not None:
+                                        ok_growth = growth_fn(
+                                            settled_sc, base_sc, len(settled_p), len(search.selected)
+                                        ).passes
+                                if ok_growth and (best_surviving_ll is None or s_ll > best_surviving_ll):
+                                    best_surviving_ll = s_ll
+                capped_skipped_g: set[int] = set()
+                for gi in capped_tail:
+                    if best_surviving_ll is not None:
+                        scale_b = max(abs(float(search.likelihood)), abs(best_surviving_ll))
+                        q_ll = float(ties.quantum("join_ll", scale_b))
+                        if lls[gi] < best_surviving_ll - (2.0 * q_ll + slack_ll):
+                            continue
+                    capped_skipped_g.add(gi)
                 settles: list[Any] = [None] * len(chosen)
                 for gi, (group, (rep, _)) in enumerate(zip(group_list, rep_items, strict=True)):
                     outcome = result_by_g.get(gi)
                     if outcome is None:
+                        if gi in capped_skipped_g:
+                            skip_rec = dict(removed_pure=0, decided=None, skipped_settle_cap=True)
+                        elif gi in pruned_growth_g:
+                            skip_rec = dict(removed_pure=0, decided=None, pruned_by_bound=True, pruned_by_growth_bound=True)
+                        else:
+                            skip_rec = dict(removed_pure=0, decided=None, pruned_by_bound=True)
                         for idx in group:
                             settles[idx] = (
                                 list(refits[idx][0]),
                                 np.asarray(refits[idx][1], np.float64).copy(),
-                                dict(removed_pure=0, decided=None, skipped_settle_cap=True),
+                                dict(skip_rec),
                                 False,
                             )
                         continue

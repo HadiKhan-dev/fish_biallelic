@@ -980,20 +980,45 @@ def transmission_logliks(emission, types, gaps, rate, ranges, out):
                     out[r, n, b, a] = total
 
 
+def _sample_type_weights(sample_shares: np.ndarray, types: np.ndarray) -> np.ndarray:
+    """float64 [N, T]: continuous piecewise-linear interpolation weights of each sample's hybrid index
+    (``share[1] / 2 + share[2]``) onto the sorted transmitted-share grid ``types`` (D03-27).
+
+    Exact one-hot at every grid knot, Lipschitz continuous across every interval (eliminating the discrete
+    ``argmin`` cliff at midpoints like ``0.125`` and ``0.875``), and symmetric under source A <-> B exchange.
+    """
+    n = int(sample_shares.shape[0])
+    t_len = int(len(types))
+    out = np.zeros((n, t_len), dtype=np.float64)
+    if n == 0 or t_len == 0:
+        return out
+    if t_len == 1:
+        out[:, 0] = 1.0
+        return out
+    index = np.clip(sample_shares[:, 1] * 0.5 + sample_shares[:, 2], float(types[0]), float(types[-1]))
+    hi = np.clip(np.searchsorted(types, index, side="right"), 1, t_len - 1)
+    lo = hi - 1
+    span = types[hi] - types[lo]
+    frac = np.clip(np.where(span > 0.0, (index - types[lo]) / np.maximum(span, _TINY), 0.0), 0.0, 1.0)
+    rows = np.arange(n, dtype=np.int64)
+    out[rows, lo] = 1.0 - frac
+    out[rows, hi] = frac
+    return out
+
+
 def composition(emission, sample_shares, gaps, ranges, shares, classes, rate):
-    """(float64 [R, N, T, T], class types int64 [K], sample types int64 [N], transmitted shares [T]).
+    """(float64 [R, N, T, T], class types int64 [K], sample type weights float64 [N, T], transmitted shares [T]).
 
     The first array is, for each site range and sample, the log-likelihood ratio of the sample's reads between
     having received homologues of transmitted shares (types[a], types[b]) and its own ancestry chain: what the
     sample's ancestry along the map says about its parents' classes, counted at the scale of its ancestry blocks
     (not per site). A class transmits homologues of share (m1 + m2) / 2; a sequenced sample transmits its own
-    hybrid index, rounded to the nearest listed share."""
+    continuous hybrid index, linearly interpolated onto ``types``."""
     shares = np.asarray(shares, dtype=np.float64)
     transmitted = (shares[classes[:, 0]] + shares[classes[:, 1]]) / 2.0
     types = np.unique(transmitted)
     class_type = np.searchsorted(types, transmitted).astype(np.int64)
-    index = sample_shares[:, 1] / 2.0 + sample_shares[:, 2]
-    sample_type = np.abs(index[:, None] - types[None, :]).argmin(axis=1).astype(np.int64)
+    sample_type = _sample_type_weights(np.asarray(sample_shares, dtype=np.float64), types)
     ranges = np.ascontiguousarray(ranges, dtype=np.int64).reshape(-1, 2)
     out = np.empty((len(ranges), emission.shape[0], len(types), len(types)))
     own = np.empty((len(ranges), emission.shape[0]))
@@ -1015,8 +1040,7 @@ class CompositionAccumulator:
         self.types = np.require(np.unique(transmitted), dtype=np.float64, requirements=("C", "W"))
         self.class_type = np.searchsorted(self.types, transmitted).astype(np.int64)
         self.sample_shares = np.ascontiguousarray(sample_shares, dtype=np.float64)
-        index = self.sample_shares[:, 1] / 2.0 + self.sample_shares[:, 2]
-        self.sample_type = np.abs(index[:, None] - self.types[None, :]).argmin(axis=1).astype(np.int64)
+        self.sample_type = _sample_type_weights(self.sample_shares, self.types)
         self.spans = [(int(a), int(b)) for a, b in ranges]
         self.rate = float(rate)
         n_ranges = len(self.spans)

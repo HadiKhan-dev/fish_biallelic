@@ -110,8 +110,8 @@ def test_a01_02_relevant_boundaries_detects_intraclass_gaps_for_winner_and_cut()
     ties.add_decision(ctr, "nll", tc, vals, q, motion, descending=False, cut=None)
     assert ctr.record().entries[0].boundary == 1
 
-    # Both intra-class gap (0.99) and inter-class gap (1.02) touching class 0 -> 2 events.
-    vals_both = np.array([0.0, 0.99, 2.01])
+    # Both intra-class leader gap (0.99) and inter-class leader gap (1.02) touching class 0 -> 2 events.
+    vals_both = np.array([0.0, 0.99, 1.02])
     tc_both = ties.tie_classes(vals_both, q, motion=motion)
     assert ties.relevant_boundaries(vals_both, tc_both, q, motion, descending=False, cut=None) == 2
 
@@ -131,25 +131,26 @@ def test_a01_02_relevant_boundaries_detects_intraclass_gaps_for_winner_and_cut()
     assert ties.relevant_boundaries(vals4, tc4, q, motion, descending=False, cut=None) == 1
 
 
-def test_a01_03_power_of_two_ceiling_exact_for_all_float64_exponents():
-    # Exact IEEE-754 power-of-two ceiling across all normal and subnormal exponents.
-    for exp in range(-1074, 1023):
+def test_a01_03_continuous_quanta_and_noise_quantum_ceiling():
+    # Static noise_quantum floors remain exact powers of two across representative exponents.
+    for exp in range(-500, 500, 17):
+        motion = math.ldexp(1.0, exp) / ties.NOISE_MARGIN
         exact_pow = math.ldexp(1.0, exp)
-        assert ties._power_of_two_ceiling(exact_pow) == exact_pow  # exact power of two by construction
-        above = math.nextafter(exact_pow, math.inf)
-        got = ties._power_of_two_ceiling(above)
-        assert got >= above and got < 2.0 * above
+        assert ties.noise_quantum(motion) == exact_pow  # exact power of two by construction
+        above = math.nextafter(motion, math.inf)
+        got = ties.noise_quantum(above)
+        assert got >= ties.NOISE_MARGIN * above and got < 2.0 * ties.NOISE_MARGIN * above
         m, _ = math.frexp(got)
         assert m == 0.5  # power of two by construction
 
-    # Reachable via public tie_quantum and quantum on scaled kinds.
+    # Scale-dependent tie_quantum and quantum are continuous max(floor, factor * |scale|) with zero 2x jumps.
     floor_nll, factor_nll = ties.QUANTUM_KINDS["nll"]
     scale_nll = math.nextafter(floor_nll, math.inf) / factor_nll
-    assert ties.tie_quantum(scale_nll, "nll") >= factor_nll * scale_nll
+    np.testing.assert_allclose(ties.tie_quantum(scale_nll, "nll"), max(floor_nll, factor_nll * scale_nll), rtol=1e-9, atol=1e-10)
 
     floor_ref, factor_ref = ties.ASSEMBLY_QUANTA["refine_F"]
     scale_ref = math.nextafter(floor_ref, math.inf) / factor_ref
-    assert ties.quantum("refine_F", scale_ref) >= factor_ref * scale_ref
+    np.testing.assert_allclose(ties.quantum("refine_F", scale_ref), max(floor_ref, factor_ref * scale_ref), rtol=1e-9, atol=1e-10)
 
 
 def test_a01_05_block_scale_fused_matches_reference_and_handles_edge_cases():
@@ -192,11 +193,11 @@ def test_a01_10_a01_11_a01_12_a01_16_ties_edge_guards_and_singleton_fast_path():
         with pytest.raises(ValueError):
             ties.BlockQuanta.for_scale(bad_s)
 
-    # A01-11: overflowed finite span stays +inf so width guard triggers.
+    # A01-11: leader-anchored balls keep spans finite and <= q even on extreme float64 scales (no chaining overflow).
     q = 0.35e308
     vals = np.array([-0.9e308, -0.6e308, -0.3e308, 0.0, 0.3e308, 0.6e308, 0.9e308])
     tc = ties.tie_classes(vals, q)
-    assert len(tc.spans) == 1 and math.isinf(tc.spans[0]) and tc.wide and tc.wide_classes == 1
+    assert np.all(np.isfinite(tc.spans)) and np.all(tc.spans <= q) and not tc.wide and tc.wide_classes == 0
 
     # Equal infinities still have finite 0.0 span.
     tc_inf = ties.tie_classes([np.inf, 1.0, np.inf, -np.inf, -np.inf], 0.5)

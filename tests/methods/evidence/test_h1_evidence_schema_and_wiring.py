@@ -1,4 +1,4 @@
-"""H1 unit and integration tests: map-free ContigEvidence schema 4, site_information,
+"""H1 unit and integration tests: map-free ContigEvidence schema 6, site_information,
 and dynamic partition_blocks wiring into observation (configured map) and discovery (working map).
 """
 
@@ -213,14 +213,14 @@ def _publish_adopted_rate(store: CheckpointStore, manifest: dict, adopted_rate_c
 
 
 def test_h1_evidence_schema_4_contract_roundtrip_and_schema_3_rejection(tmp_path):
-    """ContigEvidence schema == 4 drops block_spans, stores frozen site_information, round-trips
+    """ContigEvidence schema 6 drops block_spans, stores frozen site_information, round-trips
     through CheckpointFile (dense + paired), and rejects legacy schema == 3 records cleanly."""
     reads = _synthetic_reads("c1", n_samples=12, n_sites=64)
     prepared = prepare_contig(reads, _ev_params())
     ev = prepared.evidence
 
-    assert ev.schema == 5
-    assert evidence_records.SCHEMA == 5
+    assert ev.schema == 6
+    assert evidence_records.SCHEMA == 6
     assert not hasattr(ev, "block_spans")
     assert not hasattr(ev, "n_blocks")
     assert not hasattr(ev, "block")
@@ -238,12 +238,12 @@ def test_h1_evidence_schema_4_contract_roundtrip_and_schema_3_rejection(tmp_path
     ident = evidence_records.identity(_ev_params(), "pid-1", ev.sample_ids)
     evidence_records.write(file, prepared, ident, payload_identity="pid-1")
     loaded = evidence_records.load(file, expected_identity=ident)
-    assert loaded.schema == 5
+    assert loaded.schema == 6
     assert_array_equal(loaded.site_information, ev.site_information)  # stored array round trip
     assert not loaded.site_information.flags.writeable
 
-    # Legacy schema == 3 and 4 records are rejected before constructing ContigEvidence or reading items.
-    for old_schema in (3, 4):
+    # Legacy schema 3 to 5 records are rejected before constructing ContigEvidence or reading items.
+    for old_schema in (3, 4, 5):
         legacy = CheckpointFile(tmp_path / f"legacy_{old_schema}.ckpt", kind="contig", name="c1")
         publish(
             legacy,
@@ -329,7 +329,9 @@ def test_h1_site_information_degenerate_zeros_founder_exclusion_and_swap_invaria
 
     def filter_with_exclusion(*args, **kwargs):
         site_dec, _samples, sharing = real_filter_sites(*args, **kwargs)
-        return site_dec, SimpleNamespace(flagged=flagged_mask), sharing
+        return site_dec, SimpleNamespace(
+            applied=True, significance_threshold=30.0, lrt=40.0 * flagged_mask, flagged=flagged_mask
+        ), sharing
 
     monkeypatch.setattr(evidence_run, "filter_sites", filter_with_exclusion)
     ev_excl = prepare_contig(reads, _ev_params()).evidence
@@ -572,3 +574,33 @@ def test_h1_shared_information_kernel_catalog_dependencies_and_overloads():
             if sig not in declared:
                 undeclared.append((decl.module, decl.function, sig))
     assert not undeclared, f"Undeclared compiled Numba overloads: {undeclared}"
+
+
+def test_qc_flag_boundary_preserves_continuous_founder_contributions(monkeypatch):
+    from types import SimpleNamespace
+
+    from haplotype_reconstruction.science.evidence import run as evidence_run
+
+    reads = _synthetic_reads("c1", n_samples=12, n_sites=64)
+    original = evidence_run.filter_sites
+    delta = 0.0
+
+    def filter_at_boundary(*args, **kwargs):
+        site, _, sharing = original(*args, **kwargs)
+        lrt = np.zeros(reads.n_samples)
+        lrt[1] = 30.0 + delta
+        return site, SimpleNamespace(applied=True, significance_threshold=30.0, lrt=lrt, flagged=lrt >= 30.0), sharing
+
+    monkeypatch.setattr(evidence_run, "filter_sites", filter_at_boundary)
+    results = []
+    for delta in (-6.0, -1e-6, 1e-6, 6.0):
+        prepared = prepare_contig(reads, _ev_params())
+        ev = prepared.evidence
+        assert prepared.decisions.sample_quality.flagged[1] == (delta >= 0)
+        assert ev.founder_excluded[1] == (delta >= 6.0)
+        results.append(ev)
+    for name in ("site_information", "cohort_frequencies", "loo_frequencies"):
+        full, below, above, absent = [getattr(ev, name) for ev in results]
+        assert np.max(np.abs(full - absent)) > 1e-5
+        # A 2e-6 LRT increment gives 2.5e-7 weight change. LOO storage is float32.
+        assert_allclose(below, above, rtol=1e-6, atol=2e-7)

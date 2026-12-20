@@ -22,9 +22,8 @@ from .objective import pair_founders
 from .parameters import LONG_CORRECTION_MIN, LONG_WINDOW_MAX
 
 
-# Snap finite effective flanks to a 1e-11 nat grid so 1-4 ULP block-normalisation subtraction noise
-# does not defeat cache reuse across near-identical alternatives, while preserving every difference
-# >= 1e-11 nats (5 orders of magnitude below refine_F / CANONICAL_TOL).
+# Canonical exact float64 representation (+0.0 normalized) for effective flank keys (D07-19):
+# avoids lossy 1e-11 grid quantization aliasing and magnitude-cutoff regime switches across calls.
 _FLANK_SNAP = 1e11
 _FLANK_MAX = 4.0e7
 # Byte bound on cached (active_samples, c_first) beam-window metadata across K / state counts
@@ -38,11 +37,9 @@ def _beam_meta_bytes(entry) -> int:
 
 
 def _snap_flank(arr: np.ndarray) -> np.ndarray:
-    """Canonical byte-stable representation of an effective flank array."""
+    """Canonical byte-stable exact float64 representation of an effective flank array (D07-19)."""
     if arr.size == 0:
-        return np.empty(arr.shape, np.int64)
-    if np.all(np.isfinite(arr)) and float(np.max(np.abs(arr))) <= _FLANK_MAX:
-        return np.rint(arr * _FLANK_SNAP).astype(np.int64)
+        return np.empty(arr.shape, np.float64)
     return np.ascontiguousarray(arr + 0.0, np.float64)
 
 
@@ -653,8 +650,8 @@ class GainBook:
         else:
             l_eff = np.empty((0, left.shape[1]), np.float64)
             r_eff = np.empty((0, right.shape[1]), np.float64)
-        g_val = float(gain)
-        g_key = int(round(g_val * _FLANK_SNAP)) if np.isfinite(g_val) and abs(g_val) <= _FLANK_MAX else g_val.hex()
+        g_val = float(gain) + 0.0
+        g_key = g_val.hex()
         return digest(
             int(a),
             int(c),

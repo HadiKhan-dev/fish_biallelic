@@ -39,6 +39,7 @@ from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel, ro_view
 
+from ..prepared import ASSEMBLY_CODES
 from ..pairs import transition
 from .objective import (
     backward_sites,
@@ -87,7 +88,7 @@ def _fwd_stretch_sample(s, founders, b0, b1, out_base, lo, dos, win, offsets, ou
     """Advance one sample's carried forward messages over blocks ``[b0, b1)``."""
     R = np.empty(founders)
     Rc = np.empty(founders if use_lex else 0)
-    e = np.empty(7)
+    e = np.empty(ASSEMBLY_CODES)
     row = out[b0 - out_base, s].copy()
     cnt = out_cnt[b0 - out_base, s].copy() if use_lex else np.empty(0)
     for b in range(b0, b1):
@@ -108,7 +109,7 @@ def _bwd_stretch_sample(s, founders, b0, b1, out_base, lo, dos, win, offsets, ou
     """Advance one sample's stored backward messages over blocks ``[b0, b1)`` right to left."""
     R = np.empty(founders)
     Rc = np.empty(founders if use_lex else 0)
-    e = np.empty(7)
+    e = np.empty(ASSEMBLY_CODES)
     row = out[b1 - out_base, s].copy()
     cnt = out_cnt[b1 - out_base, s].copy() if use_lex else np.empty(0)
     for b in range(b1 - 1, b0 - 1, -1):
@@ -127,7 +128,7 @@ def _advance_sample(s, founders, b0, b1, lo, dos, win, offsets, out, out_cnt, us
     """Advance one sample's forward message in place over blocks ``[b0, b1)``."""
     R = np.empty(founders)
     Rc = np.empty(founders if use_lex else 0)
-    e = np.empty(7)
+    e = np.empty(ASSEMBLY_CODES)
     row = out[s]
     cnt = out_cnt[s] if use_lex else np.empty(0)
     for b in range(b0, b1):
@@ -166,7 +167,7 @@ def _update_fwd_sample(s, s0, founders, states, b0, b1, lo, dos, win, offsets, c
     cnt = np.empty(states if use_lex else 0)
     R = np.empty(founders)
     Rc = np.empty(founders if use_lex else 0)
-    e = np.empty(7)
+    e = np.empty(ASSEMBLY_CODES)
     for b in range(b0, b1):
         if not (dirty[s - s0] or changed[b]):
             continue
@@ -196,7 +197,7 @@ def _update_bwd_sample(
     cnt = np.empty(states if use_lex else 0)
     R = np.empty(founders)
     Rc = np.empty(founders if use_lex else 0)
-    e = np.empty(7)
+    e = np.empty(ASSEMBLY_CODES)
     for b in range(b1 - 1, b0 - 1, -1):
         if not (dirty[s - s0] or changed[b]):
             continue

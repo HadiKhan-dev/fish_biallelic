@@ -2,7 +2,7 @@
 
 Covers:
 - Parameter & Numba overload hygiene: ``TRIO_SCAN_CANDIDATE_CAP == 128`` (plain ``int``,
-  ``BudgetConstants`` field count unchanged at 14), ``len(OVERLOADS) == 56``, ``scan.scan``
+  ``BudgetConstants`` field count unchanged at 14), ``len(OVERLOADS) == 57``, ``scan.scan``
   declares ``omit(128)|i64`` with zero duplicates or undeclared compiles under
   ``install_signature_guard()``, and all ``overloads=()`` inline helpers emit zero standalone signatures.
 - Bit-identical parity with exact brute-force scanning whenever ``N - 1 <= candidate_cap``
@@ -137,7 +137,7 @@ def test_parameter_and_overload_hygiene():
     assert TRIO_SCAN_CANDIDATE_CAP == 128
     assert type(TRIO_SCAN_CANDIDATE_CAP) is int
     assert len(dataclasses.fields(parameters.BudgetConstants)) == 14
-    assert len(ped_budget_kernels.OVERLOADS) == 56
+    assert len(ped_budget_kernels.OVERLOADS) == 57
 
     scan_sigs = set(ped_budget_kernels.OVERLOADS["scan.scan"])
     assert len(scan_sigs) == len(ped_budget_kernels.OVERLOADS["scan.scan"])

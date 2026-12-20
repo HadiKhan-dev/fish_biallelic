@@ -68,6 +68,57 @@ def agreed_bin_resets(
     return reset, blocked
 
 
+def align_unlinked_parent_segments(
+    x_mat: np.ndarray,
+    y_mat: np.ndarray,
+    reset: np.ndarray,
+    blocked: np.ndarray,
+    unanchored_p: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Align default/mirror unlinked-parent homologue orders with local orientation-transition breaks (D10-26).
+
+    Instead of invalidating an entire multi-Mb segment when a single bin swaps labels between default and mirror
+    solves, breaks and blocks locally across consecutive comparable bins whose relative solve orientation changes
+    (preserving exact chromosome-mirror symmetry and aligning each surviving sub-segment cleanly).
+    """
+    B = x_mat.shape[1]
+    reset = np.asarray(reset, dtype=bool).copy()
+    blocked = np.asarray(blocked, dtype=bool).copy()
+    if B == 0:
+        return reset, blocked, np.zeros(0, dtype=bool)
+    if unanchored_p is not None:
+        u = np.asarray(unanchored_p, dtype=bool)
+        reset |= u
+        if B > 1:
+            reset[1:] |= u[:-1]
+        blocked |= u
+    segment = np.cumsum(reset)
+    comparable = (
+        (x_mat[0] != x_mat[1])
+        & (np.minimum(x_mat[0], x_mat[1]) == np.minimum(y_mat[0], y_mat[1]))
+        & (np.maximum(x_mat[0], x_mat[1]) == np.maximum(y_mat[0], y_mat[1]))
+    )
+    swapped = comparable & (y_mat[0] == x_mat[1])
+    comp_idx = np.flatnonzero(comparable)
+    if len(comp_idx) >= 2:
+        c_seg = segment[comp_idx]
+        c_swap = swapped[comp_idx]
+        changed = (c_seg[1:] == c_seg[:-1]) & (c_swap[1:] != c_swap[:-1])
+        for k in np.flatnonzero(changed):
+            b_prev = int(comp_idx[k])
+            b_cur = int(comp_idx[k + 1])
+            reset[b_prev + 1 : b_cur + 1] = True
+            blocked[b_prev : b_cur + 1] = True
+    segment = np.cumsum(reset)
+    size = int(segment[-1]) + 1
+    n_swapped = np.bincount(segment[swapped & ~blocked], minlength=size)
+    n_same = np.bincount(segment[(comparable & ~swapped) & ~blocked], minlength=size)
+    mixed = (n_swapped > 0) & (n_same > 0)
+    blocked |= mixed[segment]
+    flip = ((n_swapped > 0) & ~mixed)[segment]
+    return reset, blocked, flip
+
+
 def edge_chains(model, mirror, chains, mirrored_chains, theta_m, starts, tau, *, unanchored=None, map_work=map):
     """{(parent, child, slot): (source int8 [B], support float32 [B], reset bool [B])} for every linked homologue of
     the component, from both solves' release chains (release_sample's "chain").
@@ -100,28 +151,8 @@ def edge_chains(model, mirror, chains, mirrored_chains, theta_m, starts, tau, *,
         flip = np.zeros(B, dtype=bool)
         X, Y = model.X[p], mirror.X[p]
         if np.all(model.par[p] < 0):
-            if unanchored is not None:
-                u = np.asarray(unanchored[p], dtype=bool)
-                reset = reset | u
-                if B > 1:
-                    reset[1:] |= u[:-1]
-                blocked = blocked | u
-            segment = np.cumsum(reset)
-            comparable = (
-                (X[0] != X[1])
-                & (np.minimum(X[0], X[1]) == np.minimum(Y[0], Y[1]))
-                & (np.maximum(X[0], X[1]) == np.maximum(Y[0], Y[1]))
-            )
-            swapped = comparable & (Y[0] == X[1])
-            # One integer count per segment. The tests below are the per-segment orientation decisions
-            # applied to every bin, without rescanning all bins for each segment.
-            size = int(segment[-1]) + 1
-            n_comparable = np.bincount(segment[comparable], minlength=size)
-            n_swapped = np.bincount(segment[swapped], minlength=size)
-            has_swaps = n_swapped > 0
-            mixed = n_swapped < n_comparable
-            blocked |= (has_swaps & mixed)[segment]
-            flip = (has_swaps & ~mixed)[segment]
+            u_p = None if unanchored is None else unanchored[p]
+            reset, blocked, flip = align_unlinked_parent_segments(X, Y, reset, blocked, u_p)
         blocked |= (np.where(flip, Y[1], Y[0]) != X[0]) | (np.where(flip, Y[0], Y[1]) != X[1])
         va = np.where(a[0] >= tau, 0, np.where(a[1] >= tau, 1, -1))
         vb = np.where(b[0] >= tau, 0, np.where(b[1] >= tau, 1, -1))
@@ -155,15 +186,15 @@ def agreement(first: SampleRelease, second: SampleRelease, site_bin: np.ndarray)
     return AgreedRelease(calls, undetermined, np.flatnonzero(starts), scores)
 
 
-def high_noncopy(models, releases, threshold, *, map_work=map):
-    """Bins where each solve has at least one track with high propagated noncopy support."""
+def noncopy_support(models, releases, *, map_work=map):
+    """float64 [N, B]: minimum over solves of each sample's maximum track propagated noncopy support (D10-25)."""
     if models[0].B <= 0:
-        return np.zeros((models[0].N, 0), dtype=bool)
+        return np.zeros((models[0].N, 0), dtype=np.float64)
 
     def scan_bins(start):
         stop = min(start + ORIGIN_BIN_BATCH, models[0].B)
         bins = slice(start, stop)
-        high = np.ones((models[0].N, stop - start), dtype=bool)
+        out = np.ones((models[0].N, stop - start), dtype=np.float64)
         for model, solved in zip(models, releases, strict=True):
             support = np.zeros((model.N, 2, stop - start), dtype=np.float64)
             # A child's support depends on both parental tracks in this solve. Independent bin batches run together.
@@ -172,55 +203,122 @@ def high_noncopy(models, releases, threshold, *, map_work=map):
                     if parent >= 0:
                         q0, q1 = solved[child].chain[slot, :, bins]
                         support[child, slot] = (1.0 - (q0 + q1)) + q0 * support[parent, 0] + q1 * support[parent, 1]
-            high &= (support >= threshold).any(axis=1)
-        return high
+            np.minimum(out, support.max(axis=1), out=out)
+        return out
 
     return np.concatenate(tuple(map_work(scan_bins, range(0, models[0].B, ORIGIN_BIN_BATCH))), axis=1)
 
 
+def high_noncopy(models, releases, threshold, *, map_work=map):
+    """Bins where each solve has at least one track with high propagated noncopy support."""
+    if models[0].B <= 0:
+        return np.zeros((models[0].N, 0), dtype=bool)
+    return noncopy_support(models, releases, map_work=map_work) >= threshold
+
+
+_FLANK_DECAY_MASS = 8.0
+_PARITY_MIN_MASS = 0.5
+_PARITY_MIN_BALANCE = 0.5
+
+
+def noncopy_weight(support, threshold):
+    """Taper from ten times the tolerated residual copy mass to full noncopy support."""
+    lo = max(0.5, 1.0 - 10.0 * (1.0 - threshold))
+    if threshold <= lo:
+        return (support >= threshold).astype(np.float64)
+    u = np.clip((support - lo) / (threshold - lo), 0.0, 1.0)
+    return u * u * (3.0 - 2.0 * u)
+
+
+@kernel(overloads="f64[1], i64[1], i64[1], f64[1], f64[1], i64", cache=True, nogil=True)
+def _flank_evidence(high, bins, frames, total, net, step):
+    """Expected flank mass and signed parity from one side of each bin.
+
+    A low bin extends the nearest low stretch. A high bin carries the
+    preceding flank through the noncopy interval. Propagate the two
+    alternatives separately so a weak boundary cannot split an entire
+    tract. Empty bins participate in the recurrence but supply no evidence.
+    """
+    n = len(bins)
+    out = np.zeros((n, 2))
+    prev = -1
+    low_tot = low_net = carried_tot = carried_net = 0.0
+    for k in range(n):
+        i = k if step > 0 else n - 1 - k
+        if prev < 0 or frames[i] != frames[prev]:
+            low_tot = low_net = carried_tot = carried_net = 0.0
+        else:
+            for empty in range(bins[prev] + step, bins[i], step):
+                h = high[empty]
+                carried_tot = h * (low_tot + carried_tot)
+                carried_net = h * (low_net + carried_net)
+                low_tot *= 1.0 - h
+                low_net *= 1.0 - h
+        out[i, 0] = low_tot + carried_tot
+        out[i, 1] = low_net + carried_net
+        h = high[bins[i]]
+        carried_tot = h * out[i, 0]
+        carried_net = h * out[i, 1]
+        decay = np.exp(-total[i] / _FLANK_DECAY_MASS)
+        low_tot = (1.0 - h) * (total[i] + decay * low_tot)
+        low_net = (1.0 - h) * (net[i] + decay * low_net)
+        prev = i
+    return out
+
+
 def _disputed_bins(high, frame_starts, site_bin, parity):
-    """Select the sites in determinate, opposing bins of a bounded high-support tract."""
-    # Number runs on the full bin axis so a missing whole run cannot connect two observed stretches.
-    run = np.cumsum(np.r_[False, high[1:] != high[:-1]])
+    """Select the sites in determinate, opposing bins of a bounded high-support tract (D10-25).
+
+    Accepts either continuous ``(w_same, w_swap)`` float64 arrays from ``paint_parity_scores`` or legacy ``int8``
+    parity arrays from ``paint_parity``. Uses bin-level continuous parity balance (avoiding single-site veto) and
+    cumulative-mass exponentially decayed flank windows (avoiding single-nearest-bin cliff). Exact mirror symmetry.
+    """
+    if isinstance(parity, tuple):
+        w_same = np.asarray(parity[0], dtype=np.float64)
+        w_swap = np.asarray(parity[1], dtype=np.float64)
+    else:
+        arr = np.asarray(parity)
+        w_same = (arr == 0).astype(np.float64)
+        w_swap = (arr == 1).astype(np.float64)
     new_group = np.r_[True, site_bin[1:] != site_bin[:-1], False]
     new_group[frame_starts] = True
     group_starts = np.flatnonzero(new_group[:-1])
     group_bins = site_bin[group_starts]
-    group_runs = run[group_bins]
     group_frames = np.searchsorted(frame_starts, group_starts, side="right")
-    zero = np.logical_or.reduceat(parity == 0, group_starts)
-    one = np.logical_or.reduceat(parity == 1, group_starts)
-    informative = zero ^ one
-    changes = (group_frames[1:] != group_frames[:-1]) | (group_runs[1:] != group_runs[:-1])
-    stretches = np.r_[0, 1 + np.flatnonzero(changes), len(group_starts)]
-    mask = np.zeros(len(group_starts), dtype=bool)
-    for preceding, start, stop, following in zip(stretches, stretches[1:], stretches[2:], stretches[3:]):
-        if not high[group_bins[start]] or group_frames[start - 1] != group_frames[stop]:
-            continue
-        if group_runs[start] - group_runs[start - 1] != 1 or group_runs[stop] - group_runs[start] != 1:
-            continue
-        left = np.flatnonzero(informative[preceding:start])
-        right = np.flatnonzero(informative[stop:following])
-        if len(left) and len(right):
-            flank_order = one[preceding + left[-1]]
-            if flank_order == one[stop + right[0]]:
-                mask[start:stop] = informative[start:stop] & (one[start:stop] != flank_order)
+    s_same = np.add.reduceat(w_same, group_starts)
+    s_swap = np.add.reduceat(w_swap, group_starts)
+    s_tot = s_same + s_swap
+    s_net = s_swap - s_same
+    high = np.require(high, dtype=np.float64, requirements=("C", "W"))
+    group_bins = np.require(group_bins, dtype=np.int64, requirements=("C", "W"))
+    left = _flank_evidence(high, group_bins, group_frames, s_tot, s_net, 1)
+    right = _flank_evidence(high, group_bins, group_frames, s_tot, s_net, -1)
+    strength = high[group_bins]
+    mask = (strength * s_tot > _PARITY_MIN_MASS) & (strength * np.abs(s_net) > _PARITY_MIN_BALANCE * s_tot)
+    for flank in (left, right):
+        mass, signed = flank.T
+        mask &= (mass > _PARITY_MIN_MASS) & (np.abs(signed) > _PARITY_MIN_BALANCE * mass) & (signed * s_net < 0.0)
     return np.repeat(mask, np.diff(np.r_[group_starts, len(site_bin)]))
 
 
 def withhold_local_phase(agreed, high, site_bin, tie_starts, parity):
-    """Update phase flags and scores of the newly agreed release in the native phase frames. ``parity`` int8 [L_r]:
-    the painting's allele order at each phased heterozygote relative to the call (1 reversed, 0 the same, -1 none;
-    painting_inputs.paint_parity), or a callable of ``agreed`` returning it, evaluated only where it is needed."""
+    """Update phase flags and scores of the newly agreed release in the native phase frames. ``parity`` is either
+    continuous ``(w_same, w_swap)`` float64 [L_r] (``painting_inputs.paint_parity_scores``, D10-25), legacy
+    ``int8 [L_r]`` (``painting_inputs.paint_parity``), or a callable of ``agreed`` returning either."""
     if not len(site_bin) or not high.any():
         return
     g0, g1 = agreed.calls.T
     phased = (g0 >= 0) & (g1 >= 0) & (g0 != g1) & ~agreed.undetermined
     if callable(parity):
         parity = parity(agreed)
-    parity = np.where(phased, parity, np.int8(-1))
+    if isinstance(parity, tuple):
+        w_same = np.where(phased, np.asarray(parity[0], dtype=np.float64), 0.0)
+        w_swap = np.where(phased, np.asarray(parity[1], dtype=np.float64), 0.0)
+        parity_in: np.ndarray | tuple[np.ndarray, np.ndarray] = (w_same, w_swap)
+    else:
+        parity_in = np.where(phased, parity, np.int8(-1))
     frame_starts = np.union1d(agreed.set_starts, tie_starts)
-    mask = _disputed_bins(high, frame_starts, site_bin, parity) & phased
+    mask = _disputed_bins(high, frame_starts, site_bin, parity_in) & phased
     agreed.undetermined[mask] = True
     if agreed.scores is not None:
         agreed.scores[1, mask] = -1.0
@@ -268,8 +366,10 @@ def _agree_sites(calls_a, und_a, calls_b, und_b, starts, scores):
 __all__ = [
     "agreed_bin_resets",
     "agreement",
+    "align_unlinked_parent_segments",
     "edge_chains",
     "high_noncopy",
+    "noncopy_support",
     "unanchored_frame_bins",
     "withhold_local_phase",
 ]

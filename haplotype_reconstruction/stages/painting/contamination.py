@@ -123,12 +123,27 @@ def _parse_index_item(item: Any) -> tuple[str, Any, int]:
 class CorrectedLikelihoods(LikelihoodView):
     """Copy-on-write likelihood view replacing only flagged sample rows without copying unflagged libraries."""
 
-    def __init__(self, source: Any, flagged: np.ndarray, rows: np.ndarray) -> None:
+    def __init__(
+        self,
+        source: Any,
+        flagged: np.ndarray,
+        rows: np.ndarray,
+        *,
+        contamination_weights: np.ndarray | None = None,
+    ) -> None:
         self.source = source
         self.flagged = np.asarray(flagged, dtype=np.int64)
         self.rows = np.ascontiguousarray(rows, dtype=np.float64)
         self.rows.flags.writeable = False
         self._row_of = {int(sample): pos for pos, sample in enumerate(self.flagged)}
+        if contamination_weights is None:
+            cw = np.zeros(self.source.shape[0], dtype=np.float64)
+            if self.flagged.size:
+                cw[self.flagged] = 1.0
+        else:
+            cw = np.clip(np.asarray(contamination_weights, dtype=np.float64), 0.0, 1.0).copy()
+        cw.flags.writeable = False
+        self.contamination_weights = cw
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -220,7 +235,10 @@ class CorrectedLikelihoods(LikelihoodView):
                 if row_positions
                 else np.empty((0, len(cols), 3), dtype=np.float64)
             )
-            return CorrectedLikelihoods(copy(cols, samples, **kwargs), sub_flagged, sub_rows)
+            sub_cw = np.ascontiguousarray(self.contamination_weights[selected], dtype=np.float64)
+            return CorrectedLikelihoods(
+                copy(cols, samples, **kwargs), sub_flagged, sub_rows, contamination_weights=sub_cw,
+            )
 
         return resident
 
@@ -622,6 +640,24 @@ def _select_donor(candidates: np.ndarray, ranking: np.ndarray, sample_ids: tuple
     return int(min((int(candidates[k]) for k in tied), key=lambda idx: (sample_ids[idx], idx)))
 
 
+def _select_donors(candidates: np.ndarray, ranking: np.ndarray, sample_ids: tuple[str, ...]) -> list[int]:
+    """Select up to ``_DONOR_BMA_MAX_CANDIDATES`` top finite donor candidates within the BMA window (D08-03),
+    ordered by descending statistic with deterministic tie-breaking by sample_ids."""
+    if len(candidates) == 0:
+        return []
+    finite_rank = np.where(np.isfinite(ranking), ranking, -np.inf)
+    best_score = float(finite_rank.max())
+    if not np.isfinite(best_score):
+        return [_select_donor(candidates, ranking, sample_ids)]
+    cutoff = best_score - float(science._DONOR_BMA_STAT_WINDOW)
+    keep = np.flatnonzero(finite_rank >= cutoff)
+    ordered = sorted(
+        (int(k) for k in keep.tolist()),
+        key=lambda k: (-float(finite_rank[k]), sample_ids[int(candidates[k])], int(candidates[k])),
+    )
+    return [int(candidates[k]) for k in ordered[: int(science._DONOR_BMA_MAX_CANDIDATES)]]
+
+
 def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
     """Publish the run's contamination decision from every analysed contig's cells."""
     del resolved
@@ -713,9 +749,10 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
 
             population = threaded_each(_fit_library, range(n))
             soft_by_sample = None
-            _, _, flags = science.population_flags(
+            _, _, flag_weight = science.contamination_weights(
                 population, alpha_floor=CONTAMINATION_ALPHA_FLOOR, z_floor=CONTAMINATION_Z_FLOOR,
             )
+            flags = flag_weight > 0.0
             flagged = np.flatnonzero(flags)
             errors = np.array([fit.error for fit in population])
 
@@ -800,23 +837,24 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
 
         def scan(item: tuple[int, int]):
             pos_f, i = item
-            # rank donors by the likelihood-ratio statistic on each pair's own shared sites (log likelihoods over
-            # different site sets are not comparable), all candidates at once; refine the best one
+            # Rank donors by LRT statistic on each pair's shared sites and retain top BMA candidates (D08-03).
             candidates = np.flatnonzero(np.arange(n) != i)
             row_alt = flagged_alt[pos_f] if flagged_alt is not None else totals["donor_alt"][i]
             row_ref = flagged_ref[pos_f] if flagged_ref is not None else totals["donor_ref"][i]
             ranking = science.donor_statistics(row_alt[candidates], row_ref[candidates],
                                                float(heterozygote[i]), errors[candidates])
-            # A23-B9 + A37-15b: mask non-finite entries before argmax and break exact ties by sample_ids.
-            j = _select_donor(candidates, ranking, sample_ids)
-            best = science.fit_donor(row_alt[j], row_ref[j], float(heterozygote[i]), float(errors[j]))
-            same = science.same_homozygote_fraction(row_alt[j], row_ref[j])
-            return j, best, same
+            top_donors = _select_donors(candidates, ranking, sample_ids)
+            fits = []
+            for j in top_donors:
+                fit_j = science.fit_donor(row_alt[j], row_ref[j], float(heterozygote[i]), float(errors[j]))
+                same_j = science.same_homozygote_fraction(row_alt[j], row_ref[j])
+                fits.append((j, fit_j, same_j))
+            return tuple(fits)
 
         flagged_items = list(enumerate(flagged.tolist()))
         scanned = dict(zip(flagged.tolist(), threaded_each(scan, flagged_items), strict=True))
-        # the unflagged libraries' own same-homozygote minor fraction, pooled over every partner
-        unflagged = np.setdiff1d(np.arange(n), flagged)
+        # Continuous clean-weighted median of same-homozygote minor fraction over all libraries (D08-02):
+        # matches nanmedian(own[unflagged]) when weights are binary and varies continuously across thresholds.
         if pooled_alt is None:
             pooled_alt = totals["donor_alt"].sum(axis=1)
             pooled_ref = totals["donor_ref"].sum(axis=1)
@@ -824,21 +862,27 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
             pooled_alt = pooled_alt + totals["donor_alt"].sum(axis=1)
             pooled_ref = pooled_ref + totals["donor_ref"].sum(axis=1)
         assert pooled_ref is not None
-        own = np.array([science.same_homozygote_fraction(pooled_alt[i], pooled_ref[i]) for i in unflagged])
-        baseline = float(np.nanmedian(own)) if np.isfinite(own).any() else 0.0
+        own_all = np.array([science.same_homozygote_fraction(pooled_alt[i], pooled_ref[i]) for i in range(n)])
+        baseline = science.weighted_median(own_all, 1.0 - flag_weight)
         outcome = science.decide(population, [scanned.get(i) for i in range(n)],
                                  alpha_floor=CONTAMINATION_ALPHA_FLOOR, z_floor=CONTAMINATION_Z_FLOOR,
                                  donor_residual=CONTAMINATION_DONOR_RESIDUAL, baseline=baseline)
-        correction_alpha = np.where(outcome.donor >= 0, outcome.donor_alpha, outcome.alpha)
+        correction_alpha = outcome.correction_alpha
         # with no named donor, a large own error means the fit took foreign reads that do not follow the cohort
         # frequency as error: alpha is then a lower bound (one unsequenced source at 20 % read 0.037 in 4.49) and the
         # library is marked for care
         at_bound = outcome.flagged & (outcome.donor < 0) & (outcome.error >= CONTAMINATION_ABSORBED_ERROR)
+        donor_weights_payload = [
+            [[int(j), float(w), float(a), float(e)] for j, w, a, e in items]
+            for items in (outcome.donor_weights or (() for _ in range(n)))
+        ]
         return dict(
             schema=SCHEMA, sample_ids=list(sample_ids),
             alpha=outcome.alpha, error=outcome.error, statistic=outcome.statistic, z=outcome.z,
-            flagged=outcome.flagged, donor=outcome.donor, donor_alpha=outcome.donor_alpha,
+            flagged=outcome.flagged, flag_weight=flag_weight,
+            donor=outcome.donor, donor_alpha=outcome.donor_alpha,
             donor_error=outcome.donor_error, donor_statistic=outcome.donor_statistic,
+            donor_weights=donor_weights_payload, correction_alpha=correction_alpha,
             residual=outcome.residual, same_homozygote_baseline=baseline, heterozygote=heterozygote,
             alpha_lower_bound=at_bound,
             interpret_with_care=outcome.flagged & ((correction_alpha > CONTAMINATION_CARE_ALPHA) | at_bound),
@@ -874,7 +918,14 @@ def corrected_evidence_with_rows(
 
     with stamp_scope():
         _, product = decision(store, manifest)
-        flagged = np.flatnonzero(np.asarray(product["flagged"], dtype=bool))
+        flagged_bool = np.asarray(product["flagged"], dtype=bool)
+        if "flag_weight" in product and product["flag_weight"] is not None:
+            flag_weight = np.clip(np.asarray(product["flag_weight"], dtype=np.float64), 0.0, 1.0)
+            active_mask = flag_weight > 0.0
+        else:
+            flag_weight = flagged_bool.astype(np.float64)
+            active_mask = flagged_bool
+        flagged = np.flatnonzero(active_mask)
         if flagged.size == 0:
             return evidence, ()
         if tuple(product["sample_ids"]) != tuple(evidence.sample_ids):
@@ -891,10 +942,22 @@ def corrected_evidence_with_rows(
         fraction_sum = np.asarray(cells_payload["fraction_sum"], dtype=np.float64)
         observed_count = np.asarray(cells_payload["observed_count"], dtype=np.int64)
         donor = np.asarray(product["donor"], dtype=np.int64)
+        raw_dw = product.get("donor_weights")
+        # Resolve per-flagged-library BMA donor tuples [(j, w_j, alpha_j, error_j), ...] (D08-03).
+        bma_donors: dict[int, list[tuple[int, float, float, float]]] = {}
         donor_counts: dict[int, int] = {}
-        for i in flagged:
-            if donor[i] >= 0:
-                j = int(donor[i])
+        for i_arr in flagged:
+            i = int(i_arr)
+            entries: list[tuple[int, float, float, float]] = []
+            if raw_dw is not None and i < len(raw_dw) and raw_dw[i]:
+                for item in raw_dw[i]:
+                    j, w_j, a_j, e_j = int(item[0]), float(item[1]), float(item[2]), float(item[3])
+                    if j >= 0 and w_j > 0.0:
+                        entries.append((j, w_j, a_j, e_j))
+            elif donor[i] >= 0:
+                entries.append((int(donor[i]), 1.0, float(product["donor_alpha"][i]), float(product["donor_error"][i])))
+            bma_donors[i] = entries
+            for j, _, _, _ in entries:
                 donor_counts[j] = donor_counts.get(j, 0) + 1
         donors = sorted(donor_counts)
         donor_idx = {j: pos for pos, j in enumerate(donors)}
@@ -912,8 +975,7 @@ def corrected_evidence_with_rows(
     corrected_rows = np.empty((len(flagged), evidence.likelihoods.shape[1], 3), dtype=np.float64)
     donor_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     # Only flagged samples use counts. Donor fallbacks use the original evidence, independently of correction order.
-    # Group by donor so donor_cache holds at most one donor at a time while writing corrected_rows[pos] in order.
-    # Repaint and phase already opened the raw counts with the checked genotype dictionary.
+    # Group by primary donor so donor_cache holds at most one repeated donor at a time while writing corrected_rows.
     resident = getattr(evidence, "counts", None)
     count_source = (
         nullcontext({"counts": resident})
@@ -924,13 +986,16 @@ def corrected_evidence_with_rows(
         source = arrays["counts"]
         columns = np.arange(source.shape[1], dtype=np.int64)
         for pos in sorted(range(len(flagged)), key=lambda p: (int(donor[flagged[p]]), p)):
-            i = flagged[pos]
+            i = int(flagged[pos])
             counts = source[i] if isinstance(source, np.ndarray) else source.gather(slice(i, i + 1), columns)[0]
             alt = counts[:, 1].astype(np.int64)
             depth = np.add(counts[:, 0], counts[:, 1], dtype=np.int64)
-            q = science.leave_one_out_frequency(alt, depth, fraction_sum, observed_count)
-            if donor[i] >= 0:
-                j = int(donor[i])
+            q_loo = science.leave_one_out_frequency(alt, depth, fraction_sum, observed_count)
+            het_i = float(product["heterozygote"][i])
+            entries = bma_donors[i]
+            components: list[tuple[float, float, float, np.ndarray]] = []
+            w_donor_sum = 0.0
+            for j, w_j, a_j, e_j in entries:
                 remaining = donor_counts[j]
                 cached = donor_cache.get(j)
                 if cached is None:
@@ -946,18 +1011,38 @@ def corrected_evidence_with_rows(
                 donor_counts[j] = remaining
                 if remaining == 0:
                     donor_cache.pop(j, None)
-                q = science.donor_frequency(
-                    painted[donor_idx[j]], float(product["error"][j]), donor_gl_row, q,
+                q_j = science.donor_frequency(
+                    painted[donor_idx[j]], float(product["error"][j]), donor_gl_row, q_loo,
                     background, epsilon=painting.robustness_epsilon, allele_misread=painting.allele_misread,
                 )
                 del donor_gl_row, background
-                alpha, error = float(product["donor_alpha"][i]), float(product["donor_error"][i])
-            else:
-                alpha, error = float(product["alpha"][i]), float(product["error"][i])
-            corrected_rows[pos] = science.corrected_likelihoods(
-                alt, depth, error, float(product["heterozygote"][i]), alpha, q
-            )
-    likelihoods = CorrectedLikelihoods(evidence.likelihoods, flagged, corrected_rows)
+                components.append((w_j, a_j, e_j, q_j))
+                w_donor_sum += w_j
+            w_pop = max(0.0, 1.0 - w_donor_sum)
+            if w_pop > 0.0 or not components:
+                components.append((
+                    w_pop if w_pop > 0.0 else 1.0,
+                    float(product["alpha"][i]),
+                    float(product["error"][i]),
+                    q_loo,
+                ))
+            row_gl = science.bma_corrected_likelihoods(alt, depth, het_i, components)
+            w_i = float(flag_weight[i])
+            if w_i < 1.0:
+                # Smooth log-GL interpolation between raw evidence (w=0) and BMA contamination model (w=1) (D08-02).
+                orig = gather_likelihoods(evidence.likelihoods, slice(None), slice(i, i + 1))[0]
+                orig_sum = orig.sum(axis=1, keepdims=True)
+                orig_norm = np.divide(orig, orig_sum, out=np.full_like(orig, 1.0 / 3.0), where=orig_sum > 0.0)
+                log_mix = (1.0 - w_i) * np.log(np.maximum(orig_norm, 1e-300)) + w_i * np.log(np.maximum(row_gl, 1e-300))
+                log_mix -= log_mix.max(axis=1, keepdims=True)
+                mix_gl = np.exp(log_mix)
+                mix_gl /= mix_gl.sum(axis=1, keepdims=True)
+                mix_gl[depth == 0] = 1.0 / 3.0
+                row_gl = mix_gl
+            corrected_rows[pos] = row_gl
+    likelihoods = CorrectedLikelihoods(
+        evidence.likelihoods, flagged, corrected_rows, contamination_weights=flag_weight,
+    )
     return replace(evidence, likelihoods=likelihoods), tuple(flagged.tolist())
 
 

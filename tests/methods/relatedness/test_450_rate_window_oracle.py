@@ -67,7 +67,7 @@ def test_window_tables_equal_plain_chain(xor, width):
     got, got_sites = rate_reference.production_tables(
         xor, base, kids, child, scaled, observed, pos, unit, pairs, RATES, RHOS, ELLS, EPSS, tau, tau_kids, units
     )
-    np.testing.assert_array_equal(got_sites, want_sites)  # counts of selected sites
+    np.testing.assert_allclose(got_sites, want_sites, **TOL)  # continuous effective site weights (D03-30)
     assert np.all(np.isfinite(want))
     np.testing.assert_allclose(got, want, **TOL)
     # rho == 0 and a zero length both switch the artefact process off, whatever the other value is.
@@ -86,7 +86,7 @@ def test_window_tables_equal_plain_chain(xor, width):
         xor, base, kids, child_g, scaled_g, observed_g, pos, unit, pairs, RATES, RHOS, ELLS, EPSS, tau, tau_kids, units,
         offset=pad,
     )
-    np.testing.assert_array_equal(shifted_sites, want_sites)
+    np.testing.assert_allclose(shifted_sites, want_sites, **TOL)
     np.testing.assert_allclose(shifted, want, **TOL)
 
 
@@ -104,7 +104,7 @@ def test_unit_window_records_its_units_of_the_whole_chain(xor):
             hi - lo,
         )
         # The chain runs over the whole contig; only the window's units are recorded, and the count is the contig's.
-        np.testing.assert_array_equal(got_sites, want_sites)
+        np.testing.assert_allclose(got_sites, want_sites, **TOL)
         np.testing.assert_allclose(got, want[..., lo:hi], **TOL)
 
 
@@ -120,7 +120,7 @@ def test_mirrored_contig_gives_mirrored_units(xor):
         xor, base[back], kids[back], child[:, back], scaled[:, back], observed[:, back],
         pos[-1] + pos[0] - pos[back], (units - 1) - unit[back], pairs, RATES, RHOS, ELLS, EPSS, 0.5, 0.0, units,
     )
-    np.testing.assert_array_equal(sites_f, sites_m)
+    np.testing.assert_allclose(sites_f, sites_m, **TOL)
     # Each unit's term is the mean of its forward and reverse increments, so mirroring only reorders the additions.
     np.testing.assert_allclose(mirrored[..., back], forward, **TOL)
 

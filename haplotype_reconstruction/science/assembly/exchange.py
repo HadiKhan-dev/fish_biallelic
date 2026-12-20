@@ -100,7 +100,9 @@ from .refinement.window import _LOCAL_PROBE, _hazard_sum_direct, gap_cost, infor
 from .site_viterbi import (
     CHECKPOINT_MIN_STEP,
     collect_active_sites,
+    collect_active_sites_rho,
     decode_sample_active,
+    forward_backward_sample_active,
     precompute_adj_step_cost,
     site_emissions,
 )
@@ -523,6 +525,188 @@ def paint(haps, evidence, kept, hazards):
 
 paint.kernel_declaration = _paint_viterbi.kernel_declaration  # type: ignore[attr-defined]
 paint.overloads = _paint_viterbi.overloads  # type: ignore[attr-defined]
+
+
+# Posterior lock and candidate thresholds (D05-18): purity > 0.5 guarantees unique locked partner with zero tie-break.
+_POSTERIOR_LOCK_PURITY = 0.85
+_POSTERIOR_LOCK_MIN_USE = 0.50
+_POSTERIOR_MEMBER_MIN_PROB = 0.25
+
+
+@kernel(
+    overloads="i64, i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro, i64[1], b[1], i64*2, i16[2], f32[2], i16[2], f32[2]",
+    nogil=True,
+    cache=True,
+)
+def _paint_posterior_sample(
+    s,
+    haps,
+    evidence,
+    kept,
+    hazards,
+    empty_cols,
+    empty_partial,
+    pairs,
+    sites,
+    states,
+    state_prob,
+    alt_states,
+    alt_prob,
+):
+    """Exact checkpointed O(K^2 L) forward-backward marginal painting for sample ``s`` (D05-18)."""
+    active = np.empty(sites, np.int32)
+    step_rho = np.empty(sites, np.float64)
+    count = collect_active_sites_rho(evidence, s, empty_cols, False, kept, hazards, active, step_rho)
+    if count == 0:
+        return
+    step = int(math.sqrt(float(count)))
+    if step < CHECKPOINT_MIN_STEP:
+        step = CHECKPOINT_MIN_STEP
+    direct = count <= step
+    n_ckpt = 1 if direct else (count - 1) // step + 1
+    seg_len = count if direct else step
+    ckpt = np.empty((n_ckpt, pairs), np.float64)
+    seg_alpha = np.empty((seg_len, pairs), np.float64)
+    top1 = np.empty(count, np.int16)
+    p1 = np.empty(count, np.float32)
+    top2 = np.empty(count, np.int16)
+    p2 = np.empty(count, np.float32)
+    forward_backward_sample_active(
+        haps, evidence, s, empty_cols, np.bool_(False), empty_partial, np.bool_(False),
+        active, step_rho, np.int64(count), np.int64(step), ckpt, seg_alpha, top1, p1, top2, p2,
+    )
+    first_f = active[0]
+    last_f = active[count - 1]
+    for f in range(first_f + 1):
+        states[s, f] = top1[0]
+        state_prob[s, f] = p1[0]
+        alt_states[s, f] = top2[0]
+        alt_prob[s, f] = p2[0]
+    for idx in range(count - 1):
+        f1 = active[idx]
+        f2 = active[idx + 1]
+        st1, q1 = top1[idx], np.float64(p1[idx])
+        at1, aq1 = top2[idx], np.float64(p2[idx])
+        st2, q2 = top1[idx + 1], np.float64(p1[idx + 1])
+        at2, aq2 = top2[idx + 1], np.float64(p2[idx + 1])
+        states[s, f1] = st1
+        state_prob[s, f1] = p1[idx]
+        alt_states[s, f1] = at1
+        alt_prob[s, f1] = p2[idx]
+        span = float(f2 - f1)
+        for f in range(f1 + 1, f2):
+            wl = float(f2 - f) / span
+            wr = float(f - f1) / span
+            if st1 == st2:
+                states[s, f] = st1
+                state_prob[s, f] = np.float32(wl * q1 + wr * q2)
+                if at1 == at2:
+                    alt_states[s, f] = at1
+                    alt_prob[s, f] = np.float32(wl * aq1 + wr * aq2)
+                else:
+                    v_l = wl * aq1
+                    v_r = wr * aq2
+                    if v_l > v_r + 1e-11:
+                        alt_states[s, f] = at1
+                        alt_prob[s, f] = np.float32(v_l)
+                    elif v_r > v_l + 1e-11:
+                        alt_states[s, f] = at2
+                        alt_prob[s, f] = np.float32(v_r)
+                    else:
+                        alt_states[s, f] = np.int16(-1)
+                        alt_prob[s, f] = np.float32(0.0)
+            else:
+                v_l = wl * q1
+                v_r = wr * q2
+                if v_l > v_r or (v_l == v_r and st1 <= st2):
+                    states[s, f] = st1
+                    state_prob[s, f] = np.float32(v_l)
+                    alt_states[s, f] = st2
+                    alt_prob[s, f] = np.float32(v_r)
+                else:
+                    states[s, f] = st2
+                    state_prob[s, f] = np.float32(v_r)
+                    alt_states[s, f] = st1
+                    alt_prob[s, f] = np.float32(v_l)
+    for f in range(last_f, sites):
+        states[s, f] = top1[count - 1]
+        state_prob[s, f] = p1[count - 1]
+        alt_states[s, f] = top2[count - 1]
+        alt_prob[s, f] = p2[count - 1]
+
+
+@kernel(overloads="i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro", parallel=True, nogil=True, cache=True)
+def _paint_posterior(haps, evidence, kept, hazards):
+    """Exact forward-backward top-2 marginal unordered pair states and probabilities (D05-18)."""
+    founders, sites = haps.shape
+    samples = evidence.shape[0]
+    pairs = founders * (founders + 1) // 2
+    states = np.full((samples, sites), -1, np.int16)
+    state_prob = np.zeros((samples, sites), np.float32)
+    alt_states = np.full((samples, sites), -1, np.int16)
+    alt_prob = np.zeros((samples, sites), np.float32)
+    if sites == 0 or founders == 0 or samples == 0:
+        return states, state_prob, alt_states, alt_prob
+    empty_cols = np.empty(0, np.int64)
+    empty_partial = np.empty(0, np.bool_)
+    for s in prange(samples):
+        _paint_posterior_sample(
+            np.int64(s), haps, evidence, kept, hazards, empty_cols, empty_partial,
+            np.int64(pairs), np.int64(sites), states, state_prob, alt_states, alt_prob,
+        )
+    return states, state_prob, alt_states, alt_prob
+
+
+def posterior_paint(haps, evidence, kept, hazards):
+    """Return ``(states, state_prob, alt_states, alt_prob)`` from exact forward-backward marginal posteriors (D05-18).
+
+    Canonicalises founder row order by mirror-invariant content key before running ``_paint_posterior``
+    and maps both ``states`` and ``alt_states`` back to the caller's founder indices.
+    """
+    haps_ro = frozen(haps, np.int16)
+    evidence_ro = frozen(evidence, np.float32)
+    kept_ro = frozen(kept, np.bool_)
+    hazards_ro = frozen(hazards, np.float64)
+    founders = haps_ro.shape[0]
+    if founders > 255:
+        raise InvariantError("exchange.posterior_paint int16 pair states support at most 255 founders")
+    if founders <= 1 or haps_ro.shape[1] == 0:
+        states, state_prob, alt_states, alt_prob = _paint_posterior(haps_ro, evidence_ro, kept_ro, hazards_ro)
+        return (
+            frozen(states, np.int16),
+            frozen(state_prob, np.float32),
+            frozen(alt_states, np.int16),
+            frozen(alt_prob, np.float32),
+        )
+    order = _mirror_row_order(haps_ro)
+    if np.array_equal(order, np.arange(founders, dtype=np.int64)):
+        states, state_prob, alt_states, alt_prob = _paint_posterior(haps_ro, evidence_ro, kept_ro, hazards_ro)
+        return (
+            frozen(states, np.int16),
+            frozen(state_prob, np.float32),
+            frozen(alt_states, np.int16),
+            frozen(alt_prob, np.float32),
+        )
+    canon_haps = frozen(haps_ro[order], np.int16)
+    states, state_prob, alt_states, alt_prob = _paint_posterior(canon_haps, evidence_ro, kept_ro, hazards_ro)
+    first_c, second_c = pair_tables(founders)
+    oa = order[first_c]
+    ob = order[second_c]
+    lo = np.minimum(oa, ob)
+    hi = np.maximum(oa, ob)
+    state_map = frozen((lo * founders - lo * (lo - 1) // 2 + (hi - lo)).astype(np.int16), np.int16)
+    _remap_states_inplace(states, state_map)
+    _remap_states_inplace(alt_states, state_map)
+    return (
+        frozen(states, np.int16),
+        frozen(state_prob, np.float32),
+        frozen(alt_states, np.int16),
+        frozen(alt_prob, np.float32),
+    )
+
+
+posterior_paint.kernel_declaration = _paint_posterior.kernel_declaration  # type: ignore[attr-defined]
+posterior_paint.overloads = _paint_posterior.overloads  # type: ignore[attr-defined]
 
 
 @kernel(overloads="f64[1], f64[1], i64[2], i64[1]*3, f64[1], f64[1], i64[2]", cache=True, nogil=True)
@@ -1316,6 +1500,77 @@ def locked_partners(states, founders, chunks):
     return partner
 
 
+@kernel(overloads="i16[2]:ro, f32[2]:ro, i16[2]:ro, f32[2]:ro, i64, i64", parallel=True, nogil=True, cache=True)
+def _posterior_locked_partners_kernel(states, state_prob, alt_states, alt_prob, founders, chunks):
+    """int16 (K, L): founder ``u`` locked to ``v`` via posterior partner purity >= 0.85 (D05-18)."""
+    samples, sites = states.shape
+    first, second = unordered_pairs(founders)
+    partner = np.full((founders, sites), -1, np.int16)
+    for chunk in prange(chunks):
+        use_mass = np.zeros(founders, np.float64)
+        pair_mass = np.zeros((founders, founders), np.float64)
+        for f in range(sites * chunk // chunks, sites * (chunk + 1) // chunks):
+            for v in range(founders):
+                use_mass[v] = 0.0
+                for u in range(founders):
+                    pair_mass[v, u] = 0.0
+            for s in range(samples):
+                z1 = states[s, f]
+                q1 = np.float64(state_prob[s, f]) if z1 >= 0 else 0.0
+                if z1 >= 0 and q1 > 0.0:
+                    a, b = first[z1], second[z1]
+                    use_mass[a] += q1
+                    pair_mass[a, b] += q1
+                    if b != a:
+                        use_mass[b] += q1
+                        pair_mass[b, a] += q1
+                z2 = alt_states[s, f]
+                q2 = np.float64(alt_prob[s, f]) if z2 >= 0 else 0.0
+                if z2 >= 0 and q2 > 0.0:
+                    a, b = first[z2], second[z2]
+                    use_mass[a] += q2
+                    pair_mass[a, b] += q2
+                    if b != a:
+                        use_mass[b] += q2
+                        pair_mass[b, a] += q2
+            for v in range(founders):
+                um = use_mass[v]
+                if um < _POSTERIOR_LOCK_MIN_USE:
+                    continue
+                best_u = -1
+                best_m = -1.0
+                for u in range(founders):
+                    if u != v:
+                        mv = pair_mass[v, u]
+                        if mv > best_m:
+                            best_m = mv
+                            best_u = u
+                if best_u >= 0 and best_m >= _POSTERIOR_LOCK_PURITY * um:
+                    partner[v, f] = np.int16(best_u)
+    return partner
+
+
+def posterior_locked_partners(states, state_prob, alt_states, alt_prob, founders, chunks):
+    """int16 (K, L): founder ``u`` locked to ``v`` via posterior partner purity >= 0.85 (D05-18).
+
+    Aggregates both top-1 and top-2 forward-backward posterior pair probabilities per sample so a
+    ±eps Viterbi tie flip in one uncertain sample cannot shatter a locked run. Because purity > 0.50,
+    any locked partner ``u`` is mathematically unique with zero tie-breaking needed.
+    """
+    return _posterior_locked_partners_kernel(
+        frozen(states, np.int16),
+        frozen(state_prob, np.float32),
+        frozen(alt_states, np.int16),
+        frozen(alt_prob, np.float32),
+        int(founders),
+        int(chunks),
+    )
+
+
+posterior_locked_partners.kernel_declaration = _posterior_locked_partners_kernel.kernel_declaration  # type: ignore[attr-defined]
+posterior_locked_partners.overloads = _posterior_locked_partners_kernel.overloads  # type: ignore[attr-defined]
+
+
 def pair_tables(founders: int) -> tuple[np.ndarray, np.ndarray]:
     """first[q], second[q] of the unordered pairs, in the objective's order."""
     upper = np.triu_indices(int(founders))
@@ -1492,6 +1747,201 @@ def candidates(states: np.ndarray, partner: np.ndarray) -> list[dict[str, Any]]:
 
 
 _default_candidates = candidates
+
+
+def _run_anchors_posterior(
+    states: np.ndarray,
+    state_prob: np.ndarray,
+    alt_states: np.ndarray,
+    alt_prob: np.ndarray,
+    v: int,
+    inside: int,
+    outside: int,
+    first: np.ndarray,
+    second: np.ndarray,
+) -> set[int]:
+    """Founders paired with ``v`` at ``outside`` by samples carrying ``v`` at ``inside`` (top-1 & top-2 posterior, D05-18)."""
+    if outside < 0 or outside >= states.shape[1]:
+        return set()
+    p_min = _POSTERIOR_MEMBER_MIN_PROB
+    s1_in = states[:, inside]
+    p1_in = state_prob[:, inside]
+    s2_in = alt_states[:, inside]
+    p2_in = alt_prob[:, inside]
+    u1 = (s1_in >= 0) & (p1_in >= p_min) & ((first[np.maximum(s1_in, 0)] == v) | (second[np.maximum(s1_in, 0)] == v))
+    u2 = (s2_in >= 0) & (p2_in >= p_min) & ((first[np.maximum(s2_in, 0)] == v) | (second[np.maximum(s2_in, 0)] == v))
+    users = u1 | u2
+    if not np.any(users):
+        return set()
+    out: set[int] = set()
+    for arr_s, arr_p in ((states[users, outside], state_prob[users, outside]), (alt_states[users, outside], alt_prob[users, outside])):
+        ok = (arr_s >= 0) & (arr_p >= p_min)
+        if np.any(ok):
+            z = arr_s[ok]
+            a, b = first[z], second[z]
+            out.update(np.where(a == v, b, a)[(a == v) | (b == v)].tolist())
+    return out
+
+
+@kernel(overloads="i16[2]:ro, f32[2]:ro, i16[2]:ro, f32[2]:ro, i64*3, i64[1]*2", cache=True, nogil=True)
+def _run_carriers_posterior_numba(states, state_prob, alt_states, alt_prob, v, left, right, first, second):
+    """int64 sample rows carrying founder ``v`` with posterior >= 0.25 anywhere on ``[left, right)`` (D05-18)."""
+    samples = states.shape[0]
+    out = np.empty(samples, np.int64)
+    n = 0
+    for s in range(samples):
+        hit = False
+        for f in range(left, right):
+            z1 = states[s, f]
+            if z1 >= 0 and state_prob[s, f] >= _POSTERIOR_MEMBER_MIN_PROB and (first[z1] == v or second[z1] == v):
+                hit = True
+                break
+            z2 = alt_states[s, f]
+            if z2 >= 0 and alt_prob[s, f] >= _POSTERIOR_MEMBER_MIN_PROB and (first[z2] == v or second[z2] == v):
+                hit = True
+                break
+        if hit:
+            out[n] = s
+            n += 1
+    return out[:n]
+
+
+@kernel(overloads="i16[2]:ro, f32[2]:ro, i16[2]:ro, f32[2]:ro, i64*2, i64[1], i64*3, i64[1]*2", cache=True, nogil=True)
+def _extended_bounds_posterior_numba(
+    states, state_prob, alt_states, alt_prob, v, u, carriers, left, right, max_ext, first, second
+):
+    """Posterior-weighted outward scan from ``[left, right)`` matching ``posterior_locked_partners`` purity (D05-18)."""
+    sites = states.shape[1]
+    n_car = len(carriers)
+    stop_lim = sites if max_ext < 0 or right + max_ext > sites else right + max_ext
+    stop = right
+    while stop < stop_lim:
+        car_use = 0.0
+        car_uv = 0.0
+        for ci in range(n_car):
+            s = carriers[ci]
+            z1 = states[s, stop]
+            q1 = np.float64(state_prob[s, stop]) if z1 >= 0 else 0.0
+            if z1 >= 0 and q1 > 0.0:
+                a, b = first[z1], second[z1]
+                if a == v or b == v:
+                    car_use += q1
+                    if (a == v and b == u) or (b == v and a == u):
+                        car_uv += q1
+            z2 = alt_states[s, stop]
+            q2 = np.float64(alt_prob[s, stop]) if z2 >= 0 else 0.0
+            if z2 >= 0 and q2 > 0.0:
+                a, b = first[z2], second[z2]
+                if a == v or b == v:
+                    car_use += q2
+                    if (a == v and b == u) or (b == v and a == u):
+                        car_uv += q2
+        if car_use < _POSTERIOR_LOCK_MIN_USE or car_uv < _POSTERIOR_LOCK_PURITY * car_use:
+            break
+        stop += 1
+    start_lim = 0 if max_ext < 0 or left - max_ext < 0 else left - max_ext
+    start = left
+    while start > start_lim:
+        f = start - 1
+        car_use = 0.0
+        car_uv = 0.0
+        for ci in range(n_car):
+            s = carriers[ci]
+            z1 = states[s, f]
+            q1 = np.float64(state_prob[s, f]) if z1 >= 0 else 0.0
+            if z1 >= 0 and q1 > 0.0:
+                a, b = first[z1], second[z1]
+                if a == v or b == v:
+                    car_use += q1
+                    if (a == v and b == u) or (b == v and a == u):
+                        car_uv += q1
+            z2 = alt_states[s, f]
+            q2 = np.float64(alt_prob[s, f]) if z2 >= 0 else 0.0
+            if z2 >= 0 and q2 > 0.0:
+                a, b = first[z2], second[z2]
+                if a == v or b == v:
+                    car_use += q2
+                    if (a == v and b == u) or (b == v and a == u):
+                        car_uv += q2
+        if car_use < _POSTERIOR_LOCK_MIN_USE or car_uv < _POSTERIOR_LOCK_PURITY * car_use:
+            break
+        start = f
+    return start, stop
+
+
+def _candidates_posterior_impl(
+    states: np.ndarray,
+    state_prob: np.ndarray,
+    alt_states: np.ndarray,
+    alt_prob: np.ndarray,
+    partner: np.ndarray,
+    *,
+    max_ext_mult: int | None = None,
+) -> list[dict[str, Any]]:
+    """Posterior-weighted candidate generator mirroring ``_candidates_impl`` without Viterbi tie cliffs (D05-18)."""
+    founders, sites = partner.shape
+    if founders == 0 or sites == 0:
+        return []
+    first, second = pair_tables(founders)
+    states_ro = frozen(states, np.int16)
+    p1_ro = frozen(state_prob, np.float32)
+    alt_ro = frozen(alt_states, np.int16)
+    p2_ro = frozen(alt_prob, np.float32)
+    found = []
+    offered: set[tuple[int, int, int, int, int]] = set()
+    ext_cache: dict[tuple[int, int, tuple[int, ...]], tuple[int, int]] = {}
+    for v in range(founders):
+        row = partner[v]
+        bounds = np.r_[0, np.flatnonzero(row[1:] != row[:-1]) + 1, sites]
+        strict_runs = []
+        for left, right in zip(bounds[:-1].tolist(), bounds[1:].tolist(), strict=True):
+            u = int(row[left])
+            if u < 0:
+                continue
+            car_arr = _run_carriers_posterior_numba(states_ro, p1_ro, alt_ro, p2_ro, v, int(left), int(right), first, second)
+            strict_runs.append((int(left), int(right), u, car_arr, car_arr.tolist()))
+        n_strict = len(strict_runs)
+        use_cap = max_ext_mult is not None and n_strict > max_ext_mult
+        base_ext = max(1, (int(max_ext_mult) * sites) // n_strict) if use_cap and max_ext_mult is not None else -1
+        for left, right, u, car_arr, carriers in strict_runs:
+            anchors = _run_anchors_posterior(states_ro, p1_ro, alt_ro, p2_ro, v, left, left - 1, first, second)
+            anchors |= _run_anchors_posterior(states_ro, p1_ro, alt_ro, p2_ro, v, right - 1, right, first, second)
+            for w in sorted(anchors - {u, v}):
+                offered.add((v, u, int(w), left, right))
+                found.append(dict(v=v, u=u, w=int(w), start=left, stop=right, carriers=carriers, extended=False))
+            if use_cap:
+                max_ext = max(right - left, base_ext)
+                start, stop = (
+                    int(x)
+                    for x in _extended_bounds_posterior_numba(
+                        states_ro, p1_ro, alt_ro, p2_ro, int(v), int(u), car_arr, int(left), int(right), int(max_ext), first, second
+                    )
+                )
+            else:
+                ext_key = (v, u, tuple(carriers))
+                cached_ext = ext_cache.get(ext_key)
+                if cached_ext is not None and left < cached_ext[1]:
+                    start, stop = cached_ext
+                else:
+                    start, stop = (
+                        int(x)
+                        for x in _extended_bounds_posterior_numba(
+                            states_ro, p1_ro, alt_ro, p2_ro, int(v), int(u), car_arr, int(left), int(right), -1, first, second
+                        )
+                    )
+                    ext_cache[ext_key] = (start, stop)
+            if (start, stop) == (left, right):
+                continue
+            anchors |= _run_anchors_posterior(states_ro, p1_ro, alt_ro, p2_ro, v, start, start - 1, first, second)
+            anchors |= _run_anchors_posterior(states_ro, p1_ro, alt_ro, p2_ro, v, stop - 1, stop, first, second)
+            for w in sorted(anchors - {u, v}):
+                key = (v, u, int(w), start, stop)
+                if key in offered:
+                    continue
+                offered.add(key)
+                found.append(dict(v=v, u=u, w=int(w), start=start, stop=stop, carriers=carriers, extended=True))
+    found.sort(key=lambda candidate: (candidate["v"], candidate["start"], candidate["stop"], candidate["w"]))
+    return found
 
 
 def exchange_row(v: np.ndarray, u: np.ndarray, w: np.ndarray) -> np.ndarray:
@@ -2680,13 +3130,24 @@ def exchange_pass(
     for _ in range(round_cap):
         haps = coded_alleles(panels, rows, latent)
         haps_called = np.ascontiguousarray(np.where(haps >= 0, haps, -1), dtype=np.int8)
-        states = paint(haps, evidence, kept, hazards)
-        partner = locked_partners(frozen(states, np.int16), founders, max(1, int(team.threads())))
-        found = (
-            _candidates_impl(states, partner, max_ext_mult=int(_EXCHANGE_MAX_SITES_PER_FOUNDER))
-            if candidates is _default_candidates
-            else candidates(states, partner)
-        )
+        if candidates is _default_candidates:
+            states, state_prob, alt_states, alt_prob = posterior_paint(haps, evidence, kept, hazards)
+            partner = posterior_locked_partners(
+                frozen(states, np.int16),
+                frozen(state_prob, np.float32),
+                frozen(alt_states, np.int16),
+                frozen(alt_prob, np.float32),
+                founders,
+                max(1, int(team.threads())),
+            )
+            found = _candidates_posterior_impl(
+                states, state_prob, alt_states, alt_prob, partner, max_ext_mult=int(_EXCHANGE_MAX_SITES_PER_FOUNDER)
+            )
+            del state_prob, alt_states, alt_prob
+        else:
+            states = paint(haps, evidence, kept, hazards)
+            partner = locked_partners(frozen(states, np.int16), founders, max(1, int(team.threads())))
+            found = candidates(states, partner)
         found, capped = _cap_exchange_candidates(found, states, haps_called, kept, founders)
         record: dict[str, Any] = dict(candidates=len(found) + capped, copies=0, scored=0, passing=0, F=None)
         if capped:
@@ -3614,6 +4075,8 @@ __all__ = [
     "offers_site_exchange",
     "paint",
     "pair_tables",
+    "posterior_locked_partners",
+    "posterior_paint",
     "site_exchange_coarse_grid",
     "site_exchange_pass",
     "site_exchange_prices",

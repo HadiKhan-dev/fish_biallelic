@@ -799,8 +799,12 @@ def _reference_release_statistics(panel, frequencies, prepared, favourable_margi
                 if eg < -favourable_margin:
                     supporters[a, site] += 1 if carrier > 0.5 else 0
                     carrier_mass[a, site] += carrier
-                elif carrier > 0.5 and obs_s and eg <= favourable_margin:
-                    band_cells[sample] += 1
+                else:
+                    if favourable_margin > 0.0 and eg < 0.0:
+                        ug = -eg / favourable_margin
+                        carrier_mass[a, site] += carrier * (ug * ug * (3.0 - 2.0 * ug))
+                    if carrier > 0.5 and obs_s and eg <= favourable_margin:
+                        band_cells[sample] += 1
                 if keep_gains and carrier > 0.5 and obs_s:
                     sample_gains[sample, a, site] = eg
             if site > 0:

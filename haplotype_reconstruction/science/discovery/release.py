@@ -20,7 +20,6 @@ from numba import prange
 from scipy.optimize import linear_sum_assignment
 
 from ...contracts.discovery import DiscoveredBlock, DiscoveryOmission, DiscoverySearchStatus
-from ...contracts.panels import unknown_copy_mass
 from ...core.kernels import kernel
 from ...core.ties import BlockQuanta, fixed_policy
 from ..shared.misfit import cohort_law
@@ -283,8 +282,9 @@ def _release_binned_kernel(
         f_start = offsets[founder]
         f_stop = offsets[founder + 1]
         ev = np.zeros(length, dtype=np.float64)
-        sup = np.zeros(length, dtype=np.int64)
+        sup_w = np.zeros(length, dtype=np.float64)
         last_sup = np.full(length, -1, dtype=np.int64)
+        last_sup_w = np.zeros(length, dtype=np.float64)
         f_eval = 0
         f_band = 0
         for member in range(f_start, f_stop):
@@ -309,13 +309,27 @@ def _release_binned_kernel(
                     g2 = g2 if g2 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
                     contribution = math.log(g2) - math.log(g0)
                     f_eval += 1
-                    if abs(contribution) > cell_tie:
-                        ev[site] += w * contribution
+                    ac = abs(contribution)
+                    if cell_tie <= 0.0:
+                        cw = 1.0 if ac > 0.0 else 0.0
+                    elif ac <= cell_tie:
+                        cw = 0.0
+                        if contribution != 0.0:
+                            f_band += 1
+                    elif ac >= 2.0 * cell_tie:
+                        cw = 1.0
+                    else:
+                        u = (ac - cell_tie) / cell_tie
+                        cw = u * u * (3.0 - 2.0 * u)
+                    if cw > 0.0:
+                        ev[site] += w * cw * contribution
                         if sample != last_sup[site]:
-                            sup[site] += 1
+                            sup_w[site] += cw
                             last_sup[site] = sample
-                    elif contribution != 0.0:
-                        f_band += 1
+                            last_sup_w[site] = cw
+                        elif cw > last_sup_w[site]:
+                            sup_w[site] += cw - last_sup_w[site]
+                            last_sup_w[site] = cw
             elif partner < k:
                 for site in range(lo, hi):
                     if not observed[sample, site]:
@@ -334,13 +348,27 @@ def _release_binned_kernel(
                         cost1 = -math.log(g2)
                     contribution = cost0 - cost1
                     f_eval += 1
-                    if abs(contribution) > cell_tie:
-                        ev[site] += w * contribution
+                    ac = abs(contribution)
+                    if cell_tie <= 0.0:
+                        cw = 1.0 if ac > 0.0 else 0.0
+                    elif ac <= cell_tie:
+                        cw = 0.0
+                        if contribution != 0.0:
+                            f_band += 1
+                    elif ac >= 2.0 * cell_tie:
+                        cw = 1.0
+                    else:
+                        u = (ac - cell_tie) / cell_tie
+                        cw = u * u * (3.0 - 2.0 * u)
+                    if cw > 0.0:
+                        ev[site] += w * cw * contribution
                         if sample != last_sup[site]:
-                            sup[site] += 1
+                            sup_w[site] += cw
                             last_sup[site] = sample
-                    elif contribution != 0.0:
-                        f_band += 1
+                            last_sup_w[site] = cw
+                        elif cw > last_sup_w[site]:
+                            sup_w[site] += cw - last_sup_w[site]
+                            last_sup_w[site] = cw
             else:
                 for site in range(lo, hi):
                     if not observed[sample, site]:
@@ -362,19 +390,33 @@ def _release_binned_kernel(
                     cost1 = -math.log(v1 if v1 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR)
                     contribution = cost0 - cost1
                     f_eval += 1
-                    if abs(contribution) > cell_tie:
-                        ev[site] += w * contribution
+                    ac = abs(contribution)
+                    if cell_tie <= 0.0:
+                        cw = 1.0 if ac > 0.0 else 0.0
+                    elif ac <= cell_tie:
+                        cw = 0.0
+                        if contribution != 0.0:
+                            f_band += 1
+                    elif ac >= 2.0 * cell_tie:
+                        cw = 1.0
+                    else:
+                        u = (ac - cell_tie) / cell_tie
+                        cw = u * u * (3.0 - 2.0 * u)
+                    if cw > 0.0:
+                        ev[site] += w * cw * contribution
                         if sample != last_sup[site]:
-                            sup[site] += 1
+                            sup_w[site] += cw
                             last_sup[site] = sample
-                    elif contribution != 0.0:
-                        f_band += 1
+                            last_sup_w[site] = cw
+                        elif cw > last_sup_w[site]:
+                            sup_w[site] += cw - last_sup_w[site]
+                            last_sup_w[site] = cw
         evaluated[founder] = f_eval
         banded[founder] = f_band
         for site in range(length):
-            support = sup[site]
+            sw = sup_w[site]
             evidence = ev[site]
-            supporters[founder, site] = support
+            supporters[founder, site] = int(math.floor(sw + 0.5))
             major_prob = 1.0 / (1.0 + math.exp(-abs(evidence)))
             if evidence >= 0.0:
                 value = major_prob
@@ -382,12 +424,53 @@ def _release_binned_kernel(
                 exponential = math.exp(evidence)
                 value = exponential / (1.0 + exponential)
             probability[founder, site] = value
-            if support >= min_supporters and major_prob >= min_call_probability:
+            if sw >= float(min_supporters) and major_prob >= min_call_probability:
                 if evidence > 0.0:
                     calls[founder, site] = 1
                 elif evidence < 0.0:
                     calls[founder, site] = 0
     return probability, supporters, calls, evaluated, banded
+
+
+def soft_align_tied_rows(ref_rows: np.ndarray, other_rows: np.ndarray, *, temperature: float = 0.5) -> np.ndarray:
+    """float64[K, K]: entropic Sinkhorn soft row-alignment transport matrix over Hamming/L1 distance (D04-49).
+
+    Doubly stochastic when both panels share founder count ``K``, C^infty smooth in pairwise row distances,
+    exact uniform over optimal matchings as ``temperature -> 0``, and strictly equivariant under row
+    permutation, 0/1 REF/ALT swap, and chromosome mirror.
+    """
+    ref = np.asarray(ref_rows, dtype=np.float64)
+    other = np.asarray(other_rows, dtype=np.float64)
+    k1 = int(ref.shape[0])
+    k2 = int(other.shape[0])
+    if k1 == 0 or k2 == 0 or ref.shape[1] != other.shape[1]:
+        return np.zeros((k1, k2), dtype=np.float64)
+    if k1 == 1 and k2 == 1:
+        return np.ones((1, 1), dtype=np.float64)
+    dist = np.abs(ref[:, None, :] - other[None, :, :]).sum(axis=2)
+    tau = max(float(temperature), 1e-6)
+    log_k = -(dist - dist.min(axis=1, keepdims=True)) / tau
+    u = np.zeros(k1, dtype=np.float64)
+    v = np.zeros(k2, dtype=np.float64)
+    for _ in range(40):
+        # Row normalization in log domain
+        a = log_k + v[None, :]
+        m_a = np.max(a, axis=1, keepdims=True)
+        u_new = -(m_a[:, 0] + np.log(np.sum(np.exp(a - m_a), axis=1)))
+        # Column normalization in log domain (when square; else row-stochastic)
+        if k1 == k2:
+            b = log_k + u_new[:, None]
+            m_b = np.max(b, axis=0, keepdims=True)
+            v_new = -(m_b[0, :] + np.log(np.sum(np.exp(b - m_b), axis=0)))
+        else:
+            v_new = v
+        if np.max(np.abs(u_new - u)) < 1e-12 and np.max(np.abs(v_new - v)) < 1e-12:
+            u, v = u_new, v_new
+            break
+        u, v = u_new, v_new
+    p = np.exp(log_k + u[:, None] + v[None, :])
+    row_sums = p.sum(axis=1, keepdims=True)
+    return np.ascontiguousarray(np.divide(p, row_sums, out=np.full_like(p, 1.0 / k2), where=row_sums > 0.0))
 
 
 def align_tied_rows(ref_rows: np.ndarray, other_rows: np.ndarray) -> list[tuple[int, ...]]:
@@ -506,19 +589,16 @@ def _shared_alternative_calls(haplotypes, unknown, probability, support, calls, 
         comp_calls = np.asarray([all_calls[a][i] for a, i in members], dtype=np.int8)
         comp_prob = np.asarray([all_prob[a][i] for a, i in members], dtype=np.float64)
         comp_sup = np.asarray([all_sup[a][i] for a, i in members])
-        agreed = (
-            (comp_calls[0] >= 0)
-            & np.all(comp_rows == comp_rows[0:1], axis=0)
-            & np.all(comp_calls == comp_calls[0:1], axis=0)
-        )
-        alt = comp_calls[0] == 1
-        out_prob = np.where(
-            agreed,
-            np.where(alt, np.min(comp_prob, axis=0), np.max(comp_prob, axis=0)),
-            0.5,
-        )
-        out_sup = np.where(agreed, np.min(comp_sup, axis=0), 0)
-        out_calls = np.where(agreed, comp_calls[0], -1).astype(np.int8)
+        # Decouple latent_agreed from call_agreed (D04-49): preserve least-confident posterior and support
+        # whenever the aligned latent alleles agree even if one alternative's call crosses 0.85 -> -1.
+        latent_agreed = (comp_rows[0] >= 0) & np.all(comp_rows == comp_rows[0:1], axis=0)
+        call_agreed = latent_agreed & (comp_calls[0] >= 0) & np.all(comp_calls == comp_calls[0:1], axis=0)
+        low_p = np.min(comp_prob, axis=0)
+        high_p = np.max(comp_prob, axis=0)
+        least_conf = np.where(low_p >= 0.5, low_p, np.where(high_p <= 0.5, high_p, 0.5))
+        out_prob = np.where(latent_agreed, least_conf, 0.5)
+        out_sup = np.where(latent_agreed, np.min(comp_sup, axis=0), 0)
+        out_calls = np.where(call_agreed, comp_calls[0], -1).astype(np.int8)
         for founder in panel0_founders:
             calls[founder] = out_calls
             probability[founder] = out_prob
@@ -680,21 +760,26 @@ def materialise(
         support[:, kept_mask] = supporters_kept
         calls[:, kept_mask] = calls_kept
 
-    # D-proc uses the same fixed forward content convention throughout the winning class.
-    # The displayed panel can reverse under a tie audit. Its label must not choose a
-    # different unknown-copy prior for the entire contig when the winning set is the same.
-    calibration = min((solution, *search.alternatives), key=lambda panel: panel.key)
-    calibration_rle = calibration.bin_assignments
+    # D-proc averages unexplained copy mass smoothly across the entire winning tie class
+    # (order-, convention-, swap-, and mirror-invariant; eliminates lexicographic min-key cliff, D04-21).
+    winning_panels = (solution, *search.alternatives)
     has_depth = observed_kept.any(axis=1)
     copies = 2 * int(np.count_nonzero(has_depth))
-    if calibration_rle is not None:
-        u_sum = math.fsum(np.asarray(calibration_rle.unknown_float, dtype=np.float64)[has_depth].tolist())
-        # Keep u_sum as first argument so an unexpected NaN propagates to DiscoveredBlock.__post_init__ rather than clamping to 0.
-        u_copies = min(max(u_sum, 0.0), float(copies))
-        u_mass = 1.0 if copies == 0 else u_copies / float(copies)
+    u_values: list[float] = []
+    for panel in winning_panels:
+        panel_rle_cal = panel.bin_assignments
+        if panel_rle_cal is not None:
+            u_sum = math.fsum(np.asarray(panel_rle_cal.unknown_float, dtype=np.float64)[has_depth].tolist())
+            # Keep u_sum as first argument so an unexpected NaN propagates to DiscoveredBlock.__post_init__.
+            u_p = min(max(u_sum, 0.0), float(copies))
+        else:
+            u_p = float(int(np.asarray(panel.unknown_slots)[has_depth].sum()))
+        u_values.append(u_p)
+    if any(math.isnan(v) for v in u_values):
+        u_copies = float("nan")
     else:
-        u_copies = float(int(np.asarray(calibration.unknown_slots)[has_depth].sum()))
-        u_mass = unknown_copy_mass(calibration.unknown_slots, has_depth)
+        u_copies = math.fsum(sorted(u_values)) / float(len(u_values))
+    u_mass = 1.0 if copies == 0 else u_copies / float(copies)
 
     return DiscoveredBlock(
         block=int(block),
@@ -717,4 +802,4 @@ def materialise(
     )
 
 
-__all__ = ["DiscoveredBlock", "align_tied_rows", "release_alleles", "materialise"]
+__all__ = ["DiscoveredBlock", "align_tied_rows", "soft_align_tied_rows", "release_alleles", "materialise"]

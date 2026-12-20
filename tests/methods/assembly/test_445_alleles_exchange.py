@@ -310,7 +310,13 @@ def test_a15_04_step_b_monotone_hom_bridge_withholds_multimodal_alleles():
             gl_arr, obs, w, cohort, cfg
         )
         assert int(info[site_posterior.INFO_MULTIMODAL]) == 1
-        assert_allclose(q[:4], np.full(4, 0.5), rtol=1e-9, atol=1e-10)
+        # D05-14: Boltzmann mixture across the two Step-B basins reflects the true log-odds gap (<= 1.69 nats ->
+        # max(q, 1-q) <= 0.85 < 0.90 release threshold, and exact 0.5 when gap == 0) instead of a binary 0.5 wipe,
+        # so all 4 bimodal founders in Clique 1 remain cleanly withheld from release while varying continuously.
+        assert np.all((q[:4] > 0.10) & (q[:4] < 0.90))
+        assert_allclose(q[0], q[1], rtol=1e-9, atol=1e-6)
+        assert_allclose(q[2], q[3], rtol=1e-9, atol=1e-6)
+        assert_allclose(q[0] + q[2], 1.0, rtol=1e-9, atol=1e-6)
 
 
 def test_a37_08_core_ball_ref_alt_swap_symmetry():

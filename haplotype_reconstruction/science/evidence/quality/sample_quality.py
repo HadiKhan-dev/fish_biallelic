@@ -130,9 +130,6 @@ from .parameters import (
     SAMPLE_ERROR_GRID_BOTTOM as _ERROR_GRID_BOTTOM,
 )
 from .parameters import (
-    SAMPLE_ERROR_GRID_RATIO as _ERROR_GRID_RATIO,
-)
-from .parameters import (
     SAMPLE_ERROR_SEPARATION as _ERROR_SEPARATION,
 )
 from .parameters import (
@@ -158,17 +155,83 @@ from .parameters import (
 )
 
 
-def balance_support(balance: Mapping) -> tuple[tuple[float, float], str | None]:
+def _smoothstep(val: float) -> float:
+    """Monotone C^1 cubic smoothstep clamped to [0, 1]."""
+    s = min(max(float(val), 0.0), 1.0)
+    return s * s * (3.0 - 2.0 * s)
+
+
+_CARRIER_TAIL_RATIO = 3.0
+_LOG_CARRIER_BAND = math.log(_CARRIER_TAIL_RATIO * _CARRIER_TAIL_RATIO)
+_ERROR_GRID_STEPS = 12
+_CONTAMINATION_HALF_WIDTH = 6.0
+
+
+def contamination_posterior(
+    lrt: np.ndarray,
+    threshold: float | None,
+    *,
+    half_width: float = _CONTAMINATION_HALF_WIDTH,
+) -> np.ndarray:
+    """Smooth C^1 contamination weight in [0, 1] centered at ``threshold`` (D03-01).
+
+    Returns 0.0 for lrt <= threshold - half_width (or non-finite / missing threshold), 1.0 for
+    lrt >= threshold + half_width, and a cubic smoothstep in between (0.5 at lrt == threshold).
+    """
+    arr = np.asarray(lrt, dtype=np.float64)
+    if threshold is None or not np.isfinite(threshold) or half_width <= 0.0:
+        return np.zeros_like(arr, dtype=np.float64)
+    lo = float(threshold) - float(half_width)
+    span = 2.0 * float(half_width)
+    s = np.clip((arr - lo) / span, 0.0, 1.0)
+    out = s * s * (3.0 - 2.0 * s)
+    return np.where(np.isfinite(arr), out, 0.0)
+
+
+def balance_support(
+    balance: Mapping,
+    *,
+    artefact_separation: float | None = None,
+) -> tuple[tuple[float, float], str | None]:
     """The own-heterozygote balance interval from r4's record, and r4's reason when it is widened.
 
-    (h0, h0), unless r4 recorded an unresolved class labelling or no certified balance fit: its h0 is then one of two
-    candidate clean balances, and the interval spans both component means."""
+    Smoothly widens (h0, h0) toward (min(h0, artefact_mean), max(h0, artefact_mean)) as r4 approaches
+    unresolved class labelling, uncertified gradient, or a 50/50 clean/artefact split (D03-17),
+    remaining exact (h0, h0) on well-separated certified cohorts and strictly REF/ALT reflection equivariant."""
     h0 = float(balance["h0"])
     reason = balance.get("reason") or ""
-    if reason.startswith(_AMBIGUOUS_BALANCE) and balance.get("artefact_mean") is not None:
-        other = float(balance["artefact_mean"])
+    artefact_mean = balance.get("artefact_mean")
+    if artefact_mean is None:
+        return (h0, h0), None
+    other = float(artefact_mean)
+    explicit_amb = reason.startswith(_AMBIGUOUS_BALANCE)
+    if explicit_amb:
         return (min(h0, other), max(h0, other)), reason
-    return (h0, h0), None
+    w_amb = 0.0
+    scale = float(balance.get("separation_scale") or 0.0)
+    if scale > 0.0:
+        sep_raw = balance.get("artefact_separation") if artefact_separation is None else artefact_separation
+        sep = 3.0 if sep_raw is None else float(sep_raw)
+        ramp_width = 1.0 if sep >= 1.0 else max(0.25 * sep, 1e-12)
+        z_lab = (abs(h0 - 0.5) - abs(other - 0.5)) / scale
+        w_lab = _smoothstep((z_lab - (sep - ramp_width)) / ramp_width)
+    else:
+        w_lab = 0.0
+    pg = balance.get("projected_gradient")
+    if pg is not None and np.isfinite(pg):
+        w_cert = _smoothstep((math.log10(max(float(pg), 1e-30)) - (-8.5)) / 0.5)
+    else:
+        w_cert = 0.0
+    pi_clean = balance.get("pi_clean")
+    if pi_clean is not None and np.isfinite(pi_clean):
+        w_pi = _smoothstep((0.55 - float(pi_clean)) / 0.05)
+    else:
+        w_pi = 0.0
+    w_amb = 1.0 - (1.0 - w_lab) * (1.0 - w_cert) * (1.0 - w_pi)
+    if w_amb <= 0.0:
+        return (h0, h0), None
+    other_eff = h0 + w_amb * (other - h0)
+    return (min(h0, other_eff), max(h0, other_eff)), None
 
 
 # ---------------------------------------------------------------------------------------------
@@ -266,6 +329,46 @@ def _binned_sums(position, block_start, block_stop, block_first, block_end, lowe
                 out[c] += count * weight
 
 
+@kernel(overloads="i64[1]:ro, f64[1]:ro, f64[1]:ro, i64[1]*6, f64[1], f64[1]", cache=True, parallel=True, nogil=True)
+def _binned_sums_weighted(
+    position, prefix_w, self_excl, block_start, block_stop, block_first, block_end, lower, upper, weights, out
+):
+    """Weighted counterpart of ``_binned_sums`` using prefix sums of per-cell eligibility weights (D03-18/D03-40).
+
+    ``prefix_w`` has length ``len(position) + 1`` with ``prefix_w[0] == 0.0`` and ``prefix_w[i + 1] - prefix_w[i]``
+    equal to cell ``i``'s eligibility weight; ``self_excl[c]`` is subtracted when ``lower[b] == 0`` so each cell
+    (or split 50/50 site pair) excludes its own physical site weight at distance 0."""
+    for i in prange(len(block_start)):
+        start, stop, first, end = block_start[i], block_stop[i], block_first[i], block_end[i]
+        x0 = position[start]
+        for b in range(len(weights)):
+            low, high, weight = lower[b], upper[b], weights[b]
+            strict = low == 0
+            left_low = first + np.searchsorted(position[first:end], x0 - high, side="right")
+            if strict:
+                left_high = first + np.searchsorted(position[first:end], x0, side="left")
+            else:
+                left_high = first + np.searchsorted(position[first:end], x0 - low, side="right")
+            right_low = first + np.searchsorted(position[first:end], x0 + low, side="left")
+            right_high = first + np.searchsorted(position[first:end], x0 + high, side="left")
+            for c in range(start, stop):
+                x = position[c]
+                while left_low < end and position[left_low] <= x - high:
+                    left_low += 1
+                while left_high < end and (position[left_high] < x if strict else position[left_high] <= x - low):
+                    left_high += 1
+                while right_low < end and position[right_low] < x + low:
+                    right_low += 1
+                while right_high < end and position[right_high] < x + high:
+                    right_high += 1
+                total = (prefix_w[left_high] - prefix_w[left_low]) + (prefix_w[right_high] - prefix_w[right_low])
+                if strict:
+                    total -= self_excl[c]
+                    if total < 0.0:
+                        total = 0.0
+                out[c] += total * weight
+
+
 _BLOCKS_PER_THREAD = 4
 """Work blocks per thread for the binned sums: a sample's cells are split into blocks so the sum runs in parallel over
 cells rather than samples (a cohort of fewer samples than threads, or one deep sample, would otherwise idle threads)."""
@@ -343,19 +446,101 @@ class _Collector:
         self.reach = int(self.bin_upper.max()) if len(self.bin_upper) else 0
         self.bounds = region_bounds
         self.regions = len(region_bounds) + 1
-        self.context = (np.zeros(0, np.int64), np.zeros(0, np.int64))  # (sample, position) of cells weighed last
+        self.context = (
+            np.zeros(0, np.int64),
+            np.zeros(0, np.int64),
+            np.zeros(0, np.float64),
+        )  # (sample, position, cell_weight) of cells weighed last
         self.table = carrier_thresholds(255, error_rate, level)
+        self._table_lo = carrier_thresholds(255, error_rate, min(1.0, level * _CARRIER_TAIL_RATIO))
+        self._table_hi = carrier_thresholds(255, error_rate, level / _CARRIER_TAIL_RATIO)
+        self._p_cache: dict[tuple[int, int], float] = {}
         self.observed = np.zeros(n_samples, np.int64)
         self.eligible = np.zeros(n_samples, np.int64)
         self.minor_cells = np.zeros(n_samples, np.int64)
         self.codes, self.weights, self.entries, self.pending_entries = [], [], 0, 0
         self._structured = int(n_samples) * int(self.regions) > _MAX_SAMPLE_REGION
-        self.open = []  # position-ordered chunks of (sample, position, orientation, depth, k) not yet weighed
+        self.open = []  # position-ordered chunks of (sample, pos, orient, d, k, cell_w, self_excl)
         self.open_cells = 0
         self._ready_chunk = self._ready_pos = self._ready_cells = 0
         self._ready_boundary: int | None = None
         self.columns = [[] for _ in range(8)]
         self.passing_sites = self.contributing = self.tied = 0
+
+    def _ensure_tables(self, deepest: int) -> None:
+        if deepest >= len(self.table):
+            new_max = max(deepest, 2 * len(self.table))
+            self.table = carrier_thresholds(new_max, self.error_rate, self.level)
+            self._table_lo = carrier_thresholds(new_max, self.error_rate, min(1.0, self.level * _CARRIER_TAIL_RATIO))
+            self._table_hi = carrier_thresholds(new_max, self.error_rate, self.level / _CARRIER_TAIL_RATIO)
+
+    def _soft_carrier_prob(self, d_val: int, k_val: int) -> float:
+        key = (d_val, k_val)
+        cached = self._p_cache.get(key)
+        if cached is not None:
+            return cached
+        tail = float(binom.sf(k_val - 1, d_val, self.error_rate))
+        if tail <= 0.0:
+            val = 1.0
+        else:
+            hi_level = self.level * _CARRIER_TAIL_RATIO
+            val = _smoothstep((math.log(hi_level) - math.log(tail)) / _LOG_CARRIER_BAND)
+        self._p_cache[key] = val
+        return val
+
+    def _orientation_soft_eligibility(self, observed, dep, minor, site_mask):
+        """Compute smooth non-carrier-elsewhere eligibility weight ``w_elig[site, sample]`` in [0, 1]
+        plus compact O(L) site summaries ``(n_hard, hard_id, log_soft)`` for strip-mode parity (D03-18)."""
+        m, n = dep.shape
+        w_elig = np.zeros((m, n), dtype=np.float64)
+        n_hard = np.zeros(m, dtype=np.int32)
+        sc_dtype = np.int64 if n >= 2**31 else np.int32
+        hard_id = np.full(m, -1, dtype=sc_dtype)
+        log_soft = np.zeros(m, dtype=np.float64)
+        if not np.any(site_mask):
+            return w_elig, n_hard, hard_id, log_soft
+        active = observed & site_mask[:, None]
+        is_hard = active & (minor >= self._table_hi[dep])
+        is_soft = active & (minor >= self._table_lo[dep]) & ~is_hard
+        n_hard = is_hard.sum(axis=1, dtype=np.int32)
+        one_hard = site_mask & (n_hard == 1)
+        if np.any(one_hard):
+            hard_id[one_hard] = np.argmax(is_hard[one_hard], axis=1).astype(sc_dtype)
+        # Only sites with n_hard <= 1 can have positive eligibility weight.
+        cand = site_mask & (n_hard <= 1)
+        log1m = np.zeros((m, n), dtype=np.float64)
+        soft_s, soft_n = np.nonzero(is_soft & cand[:, None])
+        if len(soft_s):
+            for si, ni in zip(soft_s.tolist(), soft_n.tolist(), strict=True):
+                p_c = self._soft_carrier_prob(int(dep[si, ni]), int(minor[si, ni]))
+                if p_c >= 1.0:
+                    # Treat exact boundary 1.0 as hard carrier.
+                    is_hard[si, ni] = True
+                elif p_c > 0.0:
+                    lv = math.log1p(-p_c)
+                    log1m[si, ni] = lv
+                    log_soft[si] += lv
+            # Refresh n_hard / hard_id only if any soft cell hit exact 1.0.
+            n_hard_new = is_hard.sum(axis=1, dtype=np.int32)
+            if not np.array_equal(n_hard_new, n_hard):
+                n_hard = n_hard_new
+                hard_id.fill(-1)
+                one_hard = site_mask & (n_hard == 1)
+                if np.any(one_hard):
+                    hard_id[one_hard] = np.argmax(is_hard[one_hard], axis=1).astype(sc_dtype)
+                cand = site_mask & (n_hard <= 1)
+        zero_hard = cand & (n_hard == 0)
+        if np.any(zero_hard):
+            zh_sites = np.flatnonzero(zero_hard)
+            obs_zh = observed[zh_sites]
+            diff_log = log_soft[zh_sites, None] - log1m[zh_sites]
+            w_elig[zh_sites] = np.where(obs_zh, np.exp(np.minimum(diff_log, 0.0)), 0.0)
+        one_hard = cand & (n_hard == 1)
+        if np.any(one_hard):
+            oh_sites = np.flatnonzero(one_hard)
+            oh_samples = hard_id[oh_sites]
+            w_elig[oh_sites, oh_samples] = np.exp(np.minimum(log_soft[oh_sites], 0.0))
+        return w_elig, n_hard, hard_id, log_soft
 
     def _reduce(self):
         if len(self.codes) > 1:
@@ -365,36 +550,69 @@ class _Collector:
         self.entries = sum(len(code) for code in self.codes)
         self.pending_entries = 0
 
-    def _weigh(self, sample, position, orientation, d, k, neighbours, *, presorted: bool = False):
-        """Histogram eligible cells, each weighing 1 / (1 + sum of phi over its library's other cells within reach),
-        the other cells being ``neighbours`` (sample, position: every eligible cell within reach of these)."""
+    def _weigh(
+        self,
+        sample,
+        position,
+        orientation,
+        d,
+        k,
+        neighbours,
+        *,
+        cell_weight=None,
+        self_excl=None,
+        presorted: bool = False,
+    ):
+        """Histogram eligible cells, each weighing ``cell_w / (1 + sum of cell_w_m * phi over its library's other
+        eligible cells within reach)``, reducing identically to unweighted counts when ``cell_w == 1``."""
         if not len(sample):
             return
+        cw = np.ones(len(sample), dtype=np.float64) if cell_weight is None else np.asarray(cell_weight, dtype=np.float64)
+        se = cw if self_excl is None else np.asarray(self_excl, dtype=np.float64)
         region = np.searchsorted(self.bounds, position, side="right").astype(np.int64)
         if self.reach > 0:
             if presorted and not len(neighbours[0]):
-                sums = np.zeros(len(sample))
-                sorted_position = np.ascontiguousarray(position)
+                sums = np.zeros(len(sample), dtype=np.float64)
+                sorted_position = np.ascontiguousarray(position, dtype=np.int64)
                 sorted_position.flags.writeable = False
+                prefix_w = np.empty(len(sample) + 1, dtype=np.float64)
+                prefix_w[0] = 0.0
+                np.cumsum(cw, out=prefix_w[1:])
+                prefix_w.flags.writeable = False
+                se_ro = np.ascontiguousarray(se, dtype=np.float64)
+                se_ro.flags.writeable = False
                 blocks = _sum_blocks(sample, get_num_threads())
                 with bounded_team(len(blocks[0])):
-                    _binned_sums(sorted_position, *blocks, self.bin_lower, self.bin_upper, self.bin_weight, sums)
-                weight = 1.0 / (1.0 + sums)
+                    _binned_sums_weighted(
+                        sorted_position, prefix_w, se_ro, *blocks, self.bin_lower, self.bin_upper, self.bin_weight, sums
+                    )
+                weight = cw / (1.0 + sums)
             else:
+                nbr_w = neighbours[2] if len(neighbours) > 2 else np.ones(len(neighbours[0]), dtype=np.float64)
                 all_sample = np.concatenate((neighbours[0], sample))
                 all_position = np.concatenate((neighbours[1], position))
+                all_cw = np.concatenate((nbr_w, cw))
+                all_se = np.concatenate((nbr_w, se))
                 order = np.lexsort((all_position, all_sample))
-                sums = np.zeros(len(order))
-                sorted_position = np.ascontiguousarray(all_position[order])
+                sums = np.zeros(len(order), dtype=np.float64)
+                sorted_position = np.ascontiguousarray(all_position[order], dtype=np.int64)
                 sorted_position.flags.writeable = False
+                prefix_w = np.empty(len(order) + 1, dtype=np.float64)
+                prefix_w[0] = 0.0
+                np.cumsum(all_cw[order], out=prefix_w[1:])
+                prefix_w.flags.writeable = False
+                se_ro = np.ascontiguousarray(all_se[order], dtype=np.float64)
+                se_ro.flags.writeable = False
                 blocks = _sum_blocks(all_sample[order], get_num_threads())
                 with bounded_team(len(blocks[0])):
-                    _binned_sums(sorted_position, *blocks, self.bin_lower, self.bin_upper, self.bin_weight, sums)
-                shared = np.empty(len(order))
+                    _binned_sums_weighted(
+                        sorted_position, prefix_w, se_ro, *blocks, self.bin_lower, self.bin_upper, self.bin_weight, sums
+                    )
+                shared = np.empty(len(order), dtype=np.float64)
                 shared[order] = sums
-                weight = 1.0 / (1.0 + shared[len(neighbours[0]):])
+                weight = cw / (1.0 + shared[len(neighbours[0]):])
         else:
-            weight = np.ones(len(sample))
+            weight = cw
         if int(d.min()) < 0 or int(k.min()) < 0:
             raise ValueError("eligible cell depths and minor counts must be non-negative")
         exceeds = self._structured or int(d.max()) >= _CODE or int(k.max()) >= _CODE
@@ -424,48 +642,125 @@ class _Collector:
         """alt, dep: int64 (sites, samples) of consecutive passing sites; positions: int64[sites], increasing.
 
         When ``record_open=False``, updates cohort counters and near-private carrier records without buffering
-        eligible cells into ``self.open``, returning ``(minor_is_alt, sole_carrier)`` for a second sample-strip pass.
+        eligible cells into ``self.open``, returning compact O(L) site eligibility summaries for a second
+        sample-strip pass.
         """
         n = self.n
         self.passing_sites += len(positions)
         if not len(positions):
             if not record_open:
                 sc_dtype = np.int64 if n >= 2**31 else np.int32
-                return np.zeros(0, dtype=np.bool_), np.empty(0, dtype=sc_dtype)
+                return (
+                    np.zeros(0, dtype=np.bool_),
+                    np.zeros(0, dtype=np.bool_),
+                    np.zeros(0, dtype=np.int32),
+                    np.empty(0, dtype=sc_dtype),
+                    np.zeros(0, dtype=np.float64),
+                    np.zeros(0, dtype=np.int32),
+                    np.empty(0, dtype=sc_dtype),
+                    np.zeros(0, dtype=np.float64),
+                )
             return None
         deepest = int(dep.max())
-        if deepest >= len(self.table):
-            self.table = carrier_thresholds(max(deepest, 2 * len(self.table)), self.error_rate, self.level)
-        # At equal read totals neither allele is minor; exclude exact 50/50 ties from minor-allele direction so
-        # direct assess_counts calls stay strictly REF/ALT-swap symmetric even when reverse=False (A37-14).
-        alt_total, ref_total = alt.sum(axis=1), (dep - alt).sum(axis=1)
+        self._ensure_tables(deepest)
+        ref = dep - alt
+        alt_total, ref_total = alt.sum(axis=1), ref.sum(axis=1)
         has_minor = alt_total != ref_total
+        equal = (alt_total == ref_total) & (alt_total > 0)
         minor_is_alt = alt_total < ref_total
-        minor = np.where(minor_is_alt[:, None], alt, dep - alt)
+        minor = np.where(minor_is_alt[:, None], alt, ref)
         observed = dep > 0
         self.observed += observed.sum(axis=0)
         threshold = self.table[dep]
         carrier = observed & has_minor[:, None] & (minor >= threshold)
         carriers = carrier.sum(axis=1)
-        eligible = observed & has_minor[:, None] & (carriers[:, None] - carrier == 0)
+        # Smooth continuous non-carrier-elsewhere eligibility weight (D03-18) + symmetric 0.5/0.5 split
+        # across both orientations on exact 50/50 read-total sites (D03-40).
+        w_main, nh_main, hid_main, ls_main = self._orientation_soft_eligibility(observed, dep, minor, has_minor)
+        if np.any(equal):
+            w_eq_alt, nh_eq_alt, hid_eq_alt, ls_eq_alt = self._orientation_soft_eligibility(observed, dep, alt, equal)
+            w_eq_ref, nh_eq_ref, hid_eq_ref, ls_eq_ref = self._orientation_soft_eligibility(observed, dep, ref, equal)
+            w_eq_alt *= 0.5
+            w_eq_ref *= 0.5
+            w_eq_tot = w_eq_alt + w_eq_ref
+        else:
+            sc_dtype = np.int64 if n >= 2**31 else np.int32
+            w_eq_alt = w_eq_ref = w_eq_tot = None
+            nh_eq_alt = np.zeros(len(positions), dtype=np.int32)
+            hid_eq_alt = np.full(len(positions), -1, dtype=sc_dtype)
+            ls_eq_alt = np.zeros(len(positions), dtype=np.float64)
+            nh_eq_ref = np.zeros(len(positions), dtype=np.int32)
+            hid_eq_ref = np.full(len(positions), -1, dtype=sc_dtype)
+            ls_eq_ref = np.zeros(len(positions), dtype=np.float64)
+
+        # Combine soft eligibility counts for reporting (exact integer match whenever weights are 0/1).
+        soft_elig_main = w_main > 0.0
+        self.eligible += (w_main >= 0.5).sum(axis=0)
+        self.minor_cells += ((w_main >= 0.5) & (minor > 0)).sum(axis=0)
+        if w_eq_tot is not None:
+            self.eligible += (w_eq_tot >= 0.5).sum(axis=0)
+            self.minor_cells += (((w_eq_alt > 0.0) & (alt > 0)) | ((w_eq_ref > 0.0) & (ref > 0))).sum(axis=0)
+
         if record_open:
-            site, sample = np.nonzero(eligible)
-            d, k = dep[site, sample], minor[site, sample]
-            self.eligible += np.bincount(sample, minlength=n)
-            self.minor_cells += np.bincount(sample[k > 0], minlength=n)
-            # Composite weights need every cell within reach on both sides: cells within reach of the tile's last site
-            # stay open until the next tile, and the last weighed cells within reach are kept as left context.
-            cells = (
-                sample.astype(np.int64),
-                positions[site].astype(np.int64),
-                minor_is_alt[site].astype(np.int64),
-                d.astype(np.int64),
-                k.astype(np.int64),
-            )
-            # Cells arrive in position order, so the complete cells are a prefix of the open ones. They are weighed once
-            # they outnumber the cells they must be weighed against (the left context and the rest of the open cells):
-            # each weighing then sorts at most about twice its own cells, so a long read-sharing reach costs no more
-            # than a short one per cell (4.22 EVQ). A cell's weight does not depend on when it is weighed.
+            parts = []
+            site, sample = np.nonzero(soft_elig_main)
+            if len(site):
+                w_c = w_main[site, sample]
+                parts.append(
+                    (
+                        sample.astype(np.int64),
+                        positions[site].astype(np.int64),
+                        minor_is_alt[site].astype(np.int64),
+                        dep[site, sample].astype(np.int64),
+                        minor[site, sample].astype(np.int64),
+                        w_c,
+                        w_c,
+                    )
+                )
+            if w_eq_tot is not None:
+                s_a, n_a = np.nonzero(w_eq_alt > 0.0)
+                if len(s_a):
+                    parts.append(
+                        (
+                            n_a.astype(np.int64),
+                            positions[s_a].astype(np.int64),
+                            np.ones(len(s_a), dtype=np.int64),
+                            dep[s_a, n_a].astype(np.int64),
+                            alt[s_a, n_a].astype(np.int64),
+                            w_eq_alt[s_a, n_a],
+                            w_eq_tot[s_a, n_a],
+                        )
+                    )
+                s_r, n_r = np.nonzero(w_eq_ref > 0.0)
+                if len(s_r):
+                    parts.append(
+                        (
+                            n_r.astype(np.int64),
+                            positions[s_r].astype(np.int64),
+                            np.zeros(len(s_r), dtype=np.int64),
+                            dep[s_r, n_r].astype(np.int64),
+                            ref[s_r, n_r].astype(np.int64),
+                            w_eq_ref[s_r, n_r],
+                            w_eq_tot[s_r, n_r],
+                        )
+                    )
+            if len(parts) == 1:
+                cells = parts[0]
+            elif len(parts) > 1:
+                # Preserve position ordering across merged main and exact-50/50 split cells.
+                merged = tuple(np.concatenate([p[idx] for p in parts]) for idx in range(7))
+                ord_p = np.argsort(merged[1], kind="mergesort")
+                cells = tuple(col[ord_p] for col in merged)
+            else:
+                cells = (
+                    np.zeros(0, np.int64),
+                    np.zeros(0, np.int64),
+                    np.zeros(0, np.int64),
+                    np.zeros(0, np.int64),
+                    np.zeros(0, np.int64),
+                    np.zeros(0, np.float64),
+                    np.zeros(0, np.float64),
+                )
             if len(cells[0]):
                 self.open.append(cells)
                 self.open_cells += len(cells[0])
@@ -491,40 +786,36 @@ class _Collector:
             else:
                 ready = self.open_cells
             if ready and ready >= len(self.context[0]) + self.open_cells - ready:
-                cells = tuple(np.concatenate(columns) for columns in zip(*self.open, strict=True))
-                complete = np.zeros(len(cells[0]), bool)
+                all_open = tuple(np.concatenate(columns) for columns in zip(*self.open, strict=True))
+                complete = np.zeros(len(all_open[0]), bool)
                 complete[:ready] = True
-                self._weigh(*(column[:ready] for column in cells), self._neighbours(cells, complete))
-                rest = tuple(column[ready:].copy() for column in cells)  # a copy frees the weighed cells' buffer
+                self._weigh(
+                    all_open[0][:ready],
+                    all_open[1][:ready],
+                    all_open[2][:ready],
+                    all_open[3][:ready],
+                    all_open[4][:ready],
+                    self._neighbours(all_open, complete),
+                    cell_weight=all_open[5][:ready],
+                    self_excl=all_open[6][:ready],
+                )
+                rest = tuple(column[ready:].copy() for column in all_open)
                 self.open = [rest] if len(rest[0]) else []
                 self.open_cells = len(rest[0])
                 self._ready_chunk = self._ready_pos = self._ready_cells = 0
-            minor_elig_site = None
-            sole_carrier = None
+            minor_elig_site = (soft_elig_main & (minor > 0)).any(axis=1)
         else:
-            minor_elig = eligible & (minor > 0)
-            self.eligible += eligible.sum(axis=0)
-            self.minor_cells += minor_elig.sum(axis=0)
-            minor_elig_site = minor_elig.any(axis=1)
-            sc_dtype = np.int64 if n >= 2**31 else np.int32
-            sole_carrier = np.full(len(positions), -2, dtype=sc_dtype)
-            sole_carrier[has_minor & (carriers == 0)] = -1
-            one = np.flatnonzero(has_minor & (carriers == 1))
-            if len(one):
-                sole_carrier[one] = np.argmax(carrier[one], axis=1)
+            minor_elig_site = (soft_elig_main & (minor > 0)).any(axis=1)
+            if w_eq_tot is not None:
+                minor_elig_site = minor_elig_site | (((w_eq_alt > 0.0) & (alt > 0)) | ((w_eq_ref > 0.0) & (ref > 0))).any(axis=1)
 
         # Near-private carriers (at most two per site) for the inherited-segment report.
         near = np.flatnonzero((carriers >= 1) & (carriers <= 2))
-        # At equal totals either allele could have been chosen: count the tie whenever one of them gives cells.
         has_cells = np.zeros(len(positions), bool)
         has_cells[near] = True
-        if minor_elig_site is None:
-            has_cells[site[k > 0]] = True
-        else:
-            has_cells[minor_elig_site] = True
-        equal = (alt_total == ref_total) & (alt_total > 0)
+        has_cells[minor_elig_site] = True
         alt_carriers = (observed & (alt >= threshold)).sum(axis=1)
-        ref_carriers = (observed & (dep - alt >= threshold)).sum(axis=1)
+        ref_carriers = (observed & (ref >= threshold)).sum(axis=1)
         contributing_tie = equal & (has_cells | (alt_carriers <= 2) | (ref_carriers <= 2))
         self.contributing += int((has_cells | contributing_tie).sum())
         self.tied += int(contributing_tie.sum())
@@ -552,31 +843,45 @@ class _Collector:
         for column, value in zip(self.columns, values, strict=False):
             column.append(value)
         if not record_open:
-            return minor_is_alt, sole_carrier
+            # Pack non-equal summary into (nh_a, hid_a, ls_a) and equal-ref summary into (nh_r, hid_r, ls_r).
+            nh_a = np.where(equal, nh_eq_alt, nh_main)
+            hid_a = np.where(equal, hid_eq_alt, hid_main)
+            ls_a = np.where(equal, ls_eq_alt, ls_main)
+            return minor_is_alt, equal, nh_a, hid_a, ls_a, nh_eq_ref, hid_eq_ref, ls_eq_ref
         return None
 
     def _neighbours(self, cells, complete):
-        """The other cells a complete cell can reach: the left context and the open (not yet complete) cells. The next
-        context is every weighed cell (old context and these complete cells) still within reach of a cell that is yet
-        to be weighed: the open cells, and the later tiles' cells, which lie beyond this tile (Sol review 2, 28)."""
+        """The other cells a complete cell can reach: the left context and the open (not yet complete) cells."""
         open_cells = ~complete
         neighbours = (
             np.concatenate((self.context[0], cells[0][open_cells])),
             np.concatenate((self.context[1], cells[1][open_cells])),
+            np.concatenate((self.context[2], cells[5][open_cells])),
         )
         if self.reach > 0 and complete.any():
             merged = (
                 np.concatenate((self.context[0], cells[0][complete])),
                 np.concatenate((self.context[1], cells[1][complete])),
+                np.concatenate((self.context[2], cells[5][complete])),
             )
             earliest = int(cells[1][open_cells].min()) if open_cells.any() else int(cells[1][complete].max())
             keep = merged[1] >= earliest - self.reach
-            self.context = (merged[0][keep], merged[1][keep])
+            self.context = (merged[0][keep], merged[1][keep], merged[2][keep])
         return neighbours
 
     def finish(self):
         if self.open:
-            self._weigh(*(np.concatenate(columns) for columns in zip(*self.open, strict=True)), self.context)
+            all_open = tuple(np.concatenate(columns) for columns in zip(*self.open, strict=True))
+            self._weigh(
+                all_open[0],
+                all_open[1],
+                all_open[2],
+                all_open[3],
+                all_open[4],
+                self.context,
+                cell_weight=all_open[5],
+                self_excl=all_open[6],
+            )
         self._reduce()
         weight = self.weights[0] if self.weights else np.zeros(0)
         if self._structured:
@@ -1562,20 +1867,54 @@ def assess_counts(
         # Exact two-pass sample-strip collection bounds open-cell scratch to O(L + _SAMPLE_STRIP_BUDGET) when
         # unresolved or contig-wide read-sharing reach would otherwise retain O(N L) cells (AUDIT-05 §3.4).
         minor_is_alt_all = np.zeros(n_sel, dtype=np.bool_)
+        equal_all = np.zeros(n_sel, dtype=np.bool_)
         sc_dtype = np.int64 if n_samples >= 2**31 else np.int32
-        sole_carrier = np.full(n_sel, -2, dtype=sc_dtype)
+        nh_a_all = np.zeros(n_sel, dtype=np.int32)
+        hid_a_all = np.full(n_sel, -1, dtype=sc_dtype)
+        ls_a_all = np.zeros(n_sel, dtype=np.float64)
+        nh_r_all = np.zeros(n_sel, dtype=np.int32)
+        hid_r_all = np.full(n_sel, -1, dtype=sc_dtype)
+        ls_r_all = np.zeros(n_sel, dtype=np.float64)
         for start in range(0, n_sel, chunk_sites):
             stop = min(n_sel, start + chunk_sites)
             columns = selected[start:stop]
             alt = np.asarray(counts[:, columns, 1].T, np.int64)
             dep = np.asarray(counts[:, columns, :].sum(axis=2, dtype=np.int64).T, np.int64)
-            mia, sc = collector.add(alt, dep, passing_positions[start:stop], record_open=False)
+            mia, eq, nh_a, hid_a, ls_a, nh_r, hid_r, ls_r = collector.add(
+                alt, dep, passing_positions[start:stop], record_open=False
+            )
             minor_is_alt_all[start:stop] = mia
-            sole_carrier[start:stop] = sc
+            equal_all[start:stop] = eq
+            nh_a_all[start:stop] = nh_a
+            hid_a_all[start:stop] = hid_a
+            ls_a_all[start:stop] = ls_a
+            nh_r_all[start:stop] = nh_r
+            hid_r_all[start:stop] = hid_r
+            ls_r_all[start:stop] = ls_r
         full_sites = n_sel == counts.shape[1]
         strip = max(1, _SAMPLE_STRIP_BUDGET // max(1, n_sel))
-        empty_nbr = (np.zeros(0, np.int64), np.zeros(0, np.int64))
-        no_carrier = sole_carrier == -1
+        empty_nbr = (np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0, np.float64))
+        has_eq = bool(np.any(equal_all))
+        non_eq = ~equal_all
+
+        def _strip_weights(dep_s, k_s, mask_site, nh_v, hid_v, ls_v, s_ids):
+            cand = (dep_s > 0) & mask_site[None, :] & (
+                (nh_v[None, :] == 0) | ((nh_v[None, :] == 1) & (hid_v[None, :] == s_ids))
+            )
+            so, si = np.nonzero(cand)
+            if not len(so):
+                return so, si, np.zeros(0, dtype=np.float64)
+            d_c = dep_s[so, si]
+            k_c = k_s[so, si]
+            w_c = np.exp(np.minimum(ls_v[si], 0.0))
+            # For nh == 0 sites, divide out this sample's own (1 - p_carrier) factor if it is soft.
+            in_soft = (nh_v[si] == 0) & (k_c >= collector._table_lo[d_c]) & (k_c < collector._table_hi[d_c])
+            for idx in np.flatnonzero(in_soft).tolist():
+                p_c = collector._soft_carrier_prob(int(d_c[idx]), int(k_c[idx]))
+                if 0.0 < p_c < 1.0:
+                    w_c[idx] = math.exp(min(ls_v[si[idx]] - math.log1p(-p_c), 0.0))
+            return so, si, w_c
+
         for s_lo in range(0, n_samples, strip):
             s_hi = min(n_samples, s_lo + strip)
             sub = counts[s_lo:s_hi] if full_sites else counts[s_lo:s_hi, selected]
@@ -1583,16 +1922,50 @@ def assess_counts(
             alt_s = np.asarray(sub[..., 1], dtype=np.int64)
             dep_s = ref_s + alt_s
             s_ids = np.arange(s_lo, s_hi, dtype=sc_dtype)[:, None]
-            elig = (dep_s > 0) & (no_carrier[None, :] | (sole_carrier[None, :] == s_ids))
-            s_off, site_idx = np.nonzero(elig)
-            if len(s_off):
-                samp = np.ascontiguousarray(s_off + s_lo, dtype=np.int64)
-                pos = np.ascontiguousarray(passing_positions[site_idx], dtype=np.int64)
-                mia_c = minor_is_alt_all[site_idx]
-                orient = mia_c.astype(np.int64)
-                d_c = dep_s[s_off, site_idx]
-                k_c = np.where(mia_c, alt_s[s_off, site_idx], ref_s[s_off, site_idx])
-                collector._weigh(samp, pos, orient, d_c, k_c, empty_nbr, presorted=True)
+            minor_s = np.where(minor_is_alt_all[None, :], alt_s, ref_s)
+            so_m, si_m, w_m = _strip_weights(dep_s, minor_s, non_eq, nh_a_all, hid_a_all, ls_a_all, s_ids)
+            if not has_eq:
+                if len(so_m):
+                    samp = np.ascontiguousarray(so_m + s_lo, dtype=np.int64)
+                    pos = np.ascontiguousarray(passing_positions[si_m], dtype=np.int64)
+                    orient = minor_is_alt_all[si_m].astype(np.int64)
+                    d_c = dep_s[so_m, si_m]
+                    k_c = minor_s[so_m, si_m]
+                    collector._weigh(samp, pos, orient, d_c, k_c, empty_nbr, cell_weight=w_m, self_excl=w_m, presorted=True)
+            else:
+                so_a, si_a, w_a = _strip_weights(dep_s, alt_s, equal_all, nh_a_all, hid_a_all, ls_a_all, s_ids)
+                so_r, si_r, w_r = _strip_weights(dep_s, ref_s, equal_all, nh_r_all, hid_r_all, ls_r_all, s_ids)
+                w_a *= 0.5
+                w_r *= 0.5
+                # Build per-(s_off, site) total weight on equal sites for exact distance-0 self_excl parity.
+                eq_tot: dict[tuple[int, int], float] = {}
+                for a_s, a_i, a_w in zip(so_a.tolist(), si_a.tolist(), w_a.tolist(), strict=True):
+                    eq_tot[(a_s, a_i)] = eq_tot.get((a_s, a_i), 0.0) + a_w
+                for r_s, r_i, r_w in zip(so_r.tolist(), si_r.tolist(), w_r.tolist(), strict=True):
+                    eq_tot[(r_s, r_i)] = eq_tot.get((r_s, r_i), 0.0) + r_w
+                se_a = np.array([eq_tot[(a_s, a_i)] for a_s, a_i in zip(so_a.tolist(), si_a.tolist(), strict=True)], dtype=np.float64)
+                se_r = np.array([eq_tot[(r_s, r_i)] for r_s, r_i in zip(so_r.tolist(), si_r.tolist(), strict=True)], dtype=np.float64)
+                parts = []
+                if len(so_m):
+                    parts.append((so_m + s_lo, passing_positions[si_m], minor_is_alt_all[si_m].astype(np.int64), dep_s[so_m, si_m], minor_s[so_m, si_m], w_m, w_m))
+                if len(so_a):
+                    parts.append((so_a + s_lo, passing_positions[si_a], np.ones(len(so_a), dtype=np.int64), dep_s[so_a, si_a], alt_s[so_a, si_a], w_a, se_a))
+                if len(so_r):
+                    parts.append((so_r + s_lo, passing_positions[si_r], np.zeros(len(so_r), dtype=np.int64), dep_s[so_r, si_r], ref_s[so_r, si_r], w_r, se_r))
+                if parts:
+                    merged = tuple(np.concatenate([p[idx] for p in parts]) for idx in range(7))
+                    ord_p = np.lexsort((merged[1], merged[0]))
+                    collector._weigh(
+                        np.ascontiguousarray(merged[0][ord_p], dtype=np.int64),
+                        np.ascontiguousarray(merged[1][ord_p], dtype=np.int64),
+                        np.ascontiguousarray(merged[2][ord_p], dtype=np.int64),
+                        np.ascontiguousarray(merged[3][ord_p], dtype=np.int64),
+                        np.ascontiguousarray(merged[4][ord_p], dtype=np.int64),
+                        empty_nbr,
+                        cell_weight=merged[5][ord_p],
+                        self_excl=merged[6][ord_p],
+                        presorted=True,
+                    )
         return _assess(
             n_samples,
             (),
@@ -1652,15 +2025,17 @@ def _grids(error_rate, interval, config):
     # Bound the foreign amplitude by the lower clean balance in either orientation.
     floor = config.heterozygote_floor_ratio * min(interval[0], 1.0 - interval[1])
     ceiling = 0.5 * floor
-    if not ceiling > _MINIMUM_FOREIGN_RANGE * minimum:
+    # Hard abort only when no positive foreign range exists (ceiling <= minimum); for
+    # minimum < ceiling < _MINIMUM_FOREIGN_RANGE * minimum, attenuate LRT smoothly in _assess (D03-02).
+    if not ceiling > minimum:
         return None, (
             f"foreign ceiling {ceiling:.3g} (half the balance floor) not above {_MINIMUM_FOREIGN_RANGE:g} x "
             f"the detection floor {minimum:.3g} (the larger of half the minimum foreign fraction and "
             f"{_ERROR_SEPARATION:g} x the clean error rate {error_rate:.3g})"
         )
     bottom = _ERROR_GRID_BOTTOM * error_rate
-    steps = max(int(math.ceil(math.log(minimum / bottom) / math.log(_ERROR_GRID_RATIO))), 1)
-    errors = np.exp(np.linspace(math.log(bottom), math.log(minimum), steps + 1))
+    # Fixed smooth geometric step count eliminates discrete grid-size jumps across powers of _ERROR_GRID_RATIO (D03-54).
+    errors = np.exp(np.linspace(math.log(bottom), math.log(minimum), _ERROR_GRID_STEPS + 1))
     means = np.unique(np.array([interval[0], 0.5 * (interval[0] + interval[1]), interval[1]]))
     balances = np.array([(h, rho) for h in means for rho in _HET_DISPERSION_GRID])
     fractions = np.exp(np.linspace(math.log(minimum), math.log(ceiling), _FOREIGN_GRID + 1))[1:]
@@ -1701,17 +2076,25 @@ def _assess(
     )
     flagged = np.zeros(n_samples, bool)
     reason = grids = None
-    if int((collector.observed > 0).sum()) < config.minimum_samples:
+    n_obs = int((collector.observed > 0).sum())
+    n_floor = max(1, config.minimum_samples // 2) if config.minimum_samples > 1 else 0
+    w_samples = 1.0
+    if n_obs <= n_floor or (config.minimum_samples >= 2 and n_obs < 2):
         reason = f"fewer than {config.minimum_samples} samples with observed cells"
     elif not len(sample):
         reason = "no eligible cells"
     else:
+        if n_obs < config.minimum_samples:
+            w_samples = _smoothstep((n_obs - n_floor) / max(config.minimum_samples - n_floor, 1))
         grids, reason = _grids(error_rate, interval, config)
     threshold = minimum = ceiling = population_share = None
     limits = np.full((n_samples, 2), np.nan)
     capped = np.zeros((n_samples, 2), bool)
     if reason is None:
         errors, balances, fractions, minimum, ceiling = grids
+        w_range = _smoothstep((ceiling / minimum - 1.0) / max(_MINIMUM_FOREIGN_RANGE - 1.0, 1e-12))
+        w_att = w_samples * w_range
+        log_step = math.log(fractions[1] / fractions[0]) if len(fractions) > 1 else 0.0
         threshold = float(chi2.isf(2.0 * config.carrier_tail_level / (len(fractions) * n_samples), 1))
         offsets = np.searchsorted(sample, np.arange(n_samples + 1))
         groups = [
@@ -1740,12 +2123,27 @@ def _assess(
                 dispersion[s] = float(het_mass @ balances[:, 1] / het_mass.sum())
             profile = np.maximum(alternative[s], null[s])
             best = ties.conv_argmax(profile, reverse=reverse)
-            lrt[s] = 2.0 * (profile[best] - null[s])
-            share[s] = alternative_share[s, best] if profile[best] > null[s] else 0.0
+            peak_ll = float(profile[best])
+            sh_val = float(alternative_share[s, best]) if peak_ll > null[s] else 0.0
+            frac_val = float(fractions[best])
+            # Deterministic 3-point log-parabolic peak refinement eliminates discrete 24-point grid snaps (D03-54).
+            if sh_val > 0.0 and 0 < best < len(fractions) - 1 and log_step > 0.0:
+                y0, y1, y2 = float(profile[best - 1]), peak_ll, float(profile[best + 1])
+                denom = y0 - 2.0 * y1 + y2
+                if denom < -1e-12 and y1 >= y0 and y1 >= y2:
+                    delta = min(max(0.5 * (y0 - y2) / denom, -0.5), 0.5)
+                    peak_ll = max(y1, y1 - 0.25 * (y0 - y2) * delta)
+                    frac_val = float(fractions[best] * math.exp(delta * log_step))
+                    if delta >= 0.0:
+                        sh_val = float((1.0 - delta) * alternative_share[s, best] + delta * alternative_share[s, best + 1])
+                    else:
+                        sh_val = float((1.0 + delta) * alternative_share[s, best] - delta * alternative_share[s, best - 1])
+            lrt[s] = w_att * 2.0 * (peak_ll - null[s])
+            share[s] = sh_val
             # A zero-weight component has no identifiable amplitude. A flat
             # profile can select different grid cells under REF/ALT roundoff.
             if share[s] > 0.0:
-                fraction[s] = fractions[best]
+                fraction[s] = frac_val
             artefact[s], peak[s] = artefact_share[s], artefact_peak[s]
         flagged = np.isfinite(lrt) & (lrt >= threshold)
     return SampleQualityDecision(

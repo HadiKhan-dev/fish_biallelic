@@ -45,12 +45,13 @@ def test_replays_explore_alternatives_in_fifo_prefix_order():
 
 def test_a_family_that_does_not_fit_the_budget_is_not_subset():
     result, forced = run(tree, max_branches=2)
-    # After the primary, two alternatives are pending but only one more execution is allowed: none is run.
-    assert forced == [()]
-    assert not result.complete and result.attempted == 1
+    # D06-04: runs up to max_branches highest-priority continuations (no 4->1 collapse), and records any
+    # remaining pending families as unresolved_replay_budget with complete=False.
+    assert forced == [(), (B,)]
+    assert not result.complete and result.attempted == 2
     families = result.unresolved_families
     assert {family["status"] for family in families} == {"unresolved_replay_budget"}
-    assert sorted(family["reason"] for family in families) == ["start", "tier1"]
+    assert sorted(family["reason"] for family in families) == ["tier1"]
     assert all(family["unresolved_search"] for family in families)
 
 

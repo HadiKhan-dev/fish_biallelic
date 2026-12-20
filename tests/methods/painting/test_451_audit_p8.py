@@ -107,7 +107,7 @@ def test_p8_01_deep_biased_sites_never_overflow_or_nan_in_read_operator():
     r_alt = np.empty((1, 3, 4), dtype=np.float64)
     read_operator._build_site_tables_coherent(
         class_lik, law, seen, counts, err, np.full((1, 3), 0.05), byp, gl, miss, 0.0, 0.0,
-        gamma_site, kappa_own, r_ref, r_alt,
+        gamma_site, kappa_own, r_ref, r_alt, np.empty(0, np.int64), np.empty((0, 0, 2)),
     )
     assert np.all(np.isfinite(kappa_own))
     assert np.all(np.isfinite(r_ref))

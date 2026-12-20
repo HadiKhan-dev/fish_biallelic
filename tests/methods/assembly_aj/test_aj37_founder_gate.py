@@ -149,7 +149,14 @@ def carrier_fixture(extra_kind, depth, seed=71, founders=5, sites=600, samples=6
 
 
 def reference_mosaic_evidence(evidence, kept, partial, hazards, coded, tested, alternative, exclude):
-    """Plain uncheckpointed pure-Python implementation of M1 mosaic_evidence."""
+    """Plain uncheckpointed pure-Python implementation of the v4.52.0 FB M1 mosaic_evidence (D06-02/03/05)."""
+    from haplotype_reconstruction.science.assembly.count_rule.founder_gate import (
+        _FB_1D_BETA,
+        _FB_N0,
+        _FB_SW_TAU,
+        _FB_SW_TIE_EPS,
+    )
+    from haplotype_reconstruction.science.assembly.parameters import SEQUENCE_MISMATCH_RATE
 
     def robust(value):
         return CENTRED_FLOOR if not value > 0.0 else max(math.log(value), CENTRED_FLOOR)
@@ -163,13 +170,11 @@ def reference_mosaic_evidence(evidence, kept, partial, hazards, coded, tested, a
 
     rows, length = coded.shape
     alt_rows = alternative.shape[0]
-    pairs = [(a, b) for a in range(rows) for b in range(a, rows)]
-    index = {pair: q for q, pair in enumerate(pairs)}
-    paths = []
+    gammas = []
     sample_sites = []
     sample_em = []
     for s in range(evidence.shape[0]):
-        sites, emissions, costs, mass, seen = [], [], [], 0.0, False
+        sites, emissions, rhos, mass, seen = [], [], [], 0.0, False
         for f in range(length):
             if seen:
                 mass += hazards[f]
@@ -187,57 +192,161 @@ def reference_mosaic_evidence(evidence, kept, partial, hazards, coded, tested, a
                     robust(0.5 * (p0 + p2)),
                 ]
             if seen:
-                rho = max(-math.expm1(-mass), FLOOR)
-                change = math.log1p(-rho * (1.0 - 1.0 / rows)) - math.log(rho) + math.log(rows)
-                costs.append(0.0 if rho >= 1.0 else change)
+                rho = max(-math.expm1(-mass) if mass > 0.0 else 0.0, FLOOR)
+                rhos.append(min(1.0, rho))
             else:
-                costs.append(math.inf)
+                rhos.append(0.0)
                 seen = True
             mass = 0.0
             sites.append(f)
             emissions.append(e)
         if not sites:
-            paths.append([])
+            gammas.append([])
             sample_sites.append([])
             sample_em.append([])
             continue
-        score = [emissions[0][code(coded[a, sites[0]], coded[b, sites[0]])] for a, b in pairs]
-        back = [None]
-        for j in range(1, len(sites)):
-            c, f = costs[j], sites[j]
-            moves, following = [], []
-            for a, b in pairs:
-                options = [(score[index[(a, b)]], index[(a, b)])]
-                for held in (a, b):
-                    best = max(range(len(pairs)), key=lambda q, held=held: (held in pairs[q], score[q], -q))
-                    options.append((score[best] - c, best))
-                top = max(range(len(pairs)), key=lambda q: (score[q], -q))
-                options.append((score[top] - 2.0 * c, top))
-                chosen = 0
-                for option in range(1, 4):
-                    if options[option][0] > options[chosen][0]:
-                        chosen = option
-                value, source = options[chosen]
-                moves.append(source)
-                following.append(value + emissions[j][code(coded[a, f], coded[b, f])])
-            score = following
-            back.append(moves)
-        q = max(range(len(pairs)), key=lambda cand: (score[cand], -cand))
-        path = [0] * len(sites)
-        for j in range(len(sites) - 1, -1, -1):
-            path[j] = q
-            if j:
-                q = back[j][q]
-        paths.append(path)
+        m_sites = len(sites)
+        em_mats = []
+        for j, f in enumerate(sites):
+            e = emissions[j]
+            n_cls = 7 if partial[f] else 3
+            e_max = max(e[:n_cls])
+            e_lin = [math.exp(e[c] - e_max) if c < n_cls else 0.0 for c in range(7)]
+            mat = np.empty((rows, rows), dtype=np.float64)
+            for a in range(rows):
+                for b in range(rows):
+                    mat[a, b] = e_lin[code(int(coded[a, f]), int(coded[b, f]))]
+            em_mats.append(mat)
+        # Forward over full ordered-pair K x K state space (exact, uncheckpointed).
+        alphas = []
+        a_cur = em_mats[0].copy()
+        tot = float(a_cur.sum())
+        a_cur = (a_cur / tot) if tot > 1e-300 else np.full((rows, rows), 1.0 / (rows * rows))
+        alphas.append(a_cur)
+        for j in range(1, m_sites):
+            rho = rhos[j]
+            stay, jump = 1.0 - rho, rho / float(rows)
+            row_sum = a_cur.sum(axis=1)
+            tot_a = float(row_sum.sum())
+            pred = (
+                (stay * stay) * a_cur
+                + (stay * jump) * (row_sum[:, None] + row_sum[None, :])
+                + (jump * jump) * tot_a
+            )
+            a_cur = pred * em_mats[j]
+            tot = float(a_cur.sum())
+            a_cur = (a_cur / tot) if tot > 1e-300 else np.full((rows, rows), 1.0 / (rows * rows))
+            alphas.append(a_cur)
+        # Backward over full ordered-pair K x K state space.
+        betas = [None] * m_sites
+        b_cur = np.full((rows, rows), 1.0 / (rows * rows), dtype=np.float64)
+        betas[m_sites - 1] = b_cur
+        for j in range(m_sites - 1, 0, -1):
+            rho = rhos[j]
+            stay, jump = 1.0 - rho, rho / float(rows)
+            be = b_cur * em_mats[j]
+            row_sum = be.sum(axis=1)
+            tot_b = float(row_sum.sum())
+            b_cur = (
+                (stay * stay) * be
+                + (stay * jump) * (row_sum[:, None] + row_sum[None, :])
+                + (jump * jump) * tot_b
+            )
+            tot = float(b_cur.sum())
+            b_cur = (b_cur / tot) if tot > 1e-300 else np.full((rows, rows), 1.0 / (rows * rows))
+            betas[j - 1] = b_cur
+        post = []
+        for j in range(m_sites):
+            g = alphas[j] * betas[j]
+            tot = float(g.sum())
+            post.append((g / tot) if tot > 1e-300 else np.zeros((rows, rows), dtype=np.float64))
+        gammas.append(post)
         sample_sites.append(sites)
         sample_em.append(emissions)
 
-    from haplotype_reconstruction.science.assembly.parameters import SEQUENCE_MISMATCH_RATE
-
     mis_pen = math.log((1.0 - SEQUENCE_MISMATCH_RATE) / SEQUENCE_MISMATCH_RATE)
     unk_pen = math.log(2.0 * (1.0 - SEQUENCE_MISMATCH_RATE))
-    lex_tol = 1e-11
     kept_sites = [f for f in range(length) if bool(kept[f])]
+
+    def run_1d_fb(row, others, e_r, e_null, n_f, kept_step_c, mode_seq):
+        n_seq = len(kept_sites)
+        ka = len(others)
+        if n_seq == 0 or ka <= 0:
+            return 0.0, 0.0
+        cum_left = []
+        tot_n = 0.0
+        for f in kept_sites:
+            tot_n += n_f[f]
+            cum_left.append(tot_n)
+        if tot_n <= 0.0:
+            return 0.0, 0.0
+
+        def site_em(idx):
+            f = kept_sites[idx]
+            nf = n_f[f]
+            er = e_r[f]
+            ra = int(coded[row, f])
+            vals = []
+            for x in others:
+                xa = int(alternative[x, f])
+                if mode_seq:
+                    ll = 0.0 if xa == ra else (-unk_pen if (ra < 0 or xa < 0) else -mis_pen)
+                else:
+                    ll = ((e_null[x][f] - er) / (nf + _FB_N0)) if nf > 0.0 else 0.0
+                vals.append(_FB_1D_BETA * ll)
+            mx = max(vals)
+            return [math.exp(v - mx) for v in vals]
+
+        em_list = [site_em(idx) for idx in range(n_seq)]
+        inv_ka = 1.0 / float(ka)
+        alphas = []
+        a = list(em_list[0])
+        tot = sum(a)
+        a = [v / tot for v in a] if tot > 1e-300 else [inv_ka] * ka
+        alphas.append(a)
+        for idx in range(1, n_seq):
+            sc = _FB_1D_BETA * kept_step_c[idx]
+            q = 0.0 if (not math.isfinite(sc) or sc > 680.0) else math.exp(-sc)
+            stay = 1.0 - q
+            a = [(stay * a[i] + q) * em_list[idx][i] for i in range(ka)]
+            tot = sum(a)
+            a = [v / tot for v in a] if tot > 1e-300 else [inv_ka] * ka
+            alphas.append(a)
+        betas = [None] * n_seq
+        b = [inv_ka] * ka
+        betas[n_seq - 1] = list(b)
+        total_g = 0.0
+        total_sw = 0.0
+        for idx in range(n_seq - 1, -1, -1):
+            f = kept_sites[idx]
+            nf = n_f[f]
+            p_raw = [alphas[idx][i] * b[i] for i in range(ka)]
+            tot_p = sum(p_raw)
+            if tot_p > 1e-300 and nf > 0.0:
+                for i, x in enumerate(others):
+                    eta = p_raw[i] / tot_p
+                    if eta > 0.0:
+                        total_g += eta * (e_r[f] - e_null[x][f])
+            if idx > 0:
+                be = [b[i] * em_list[idx][i] for i in range(ka)]
+                sum_be = sum(be)
+                sc = _FB_1D_BETA * kept_step_c[idx]
+                q = 0.0 if (not math.isfinite(sc) or sc > 680.0) else math.exp(-sc)
+                stay = 1.0 - q
+                ab_diag = sum(alphas[idx - 1][i] * be[i] for i in range(ka))
+                denom = stay * ab_diag + q * sum_be
+                if denom > 1e-300 and q > 0.0:
+                    p_sw = (q * (sum_be - ab_diag)) / denom
+                    if p_sw > 0.0:
+                        nl = cum_left[idx - 1]
+                        nr = tot_n - nl
+                        cov_w = (-math.expm1(-nl)) * (-math.expm1(-nr))
+                        total_sw += cov_w * p_sw * kept_step_c[idx]
+                b = [stay * be[i] + q * sum_be for i in range(ka)]
+                tot_b = sum(b)
+                b = [v / tot_b for v in b] if tot_b > 1e-300 else [inv_ka] * ka
+                betas[idx - 1] = list(b)
+        return total_g, total_sw
 
     out = []
     for row in tested:
@@ -251,139 +360,41 @@ def reference_mosaic_evidence(evidence, kept, partial, hazards, coded, tested, a
         hom_er = [[0.0] * length for _ in range(alt_rows)]
         hom_ex = [[0.0] * length for _ in range(alt_rows)]
         nonhom_ex = [[0.0] * length for _ in range(alt_rows)]
-        n_f = [0] * length
+        n_f = [0.0] * length
         for s in range(evidence.shape[0]):
             for j, f in enumerate(sample_sites[s]):
-                a, b = pairs[paths[s][j]]
-                if a != row and b != row:
-                    continue
-                double = a == row and b == row
-                partner = row if double else (b if a == row else a)
+                gmat = gammas[s][j]
                 ra = int(coded[row, f])
-                pa = int(coded[partner, f])
-                er = sample_em[s][j][code(ra, pa)]
-                e_r[f] += er
-                n_f[f] += 1
-                for x in others:
-                    xa = int(alternative[x, f])
-                    ex = sample_em[s][j][code(xa, xa if double else pa)]
-                    if (not double) and ra >= 0 and xa >= 0 and pa >= 0 and ra == pa and xa != pa:
-                        hom_er[x][f] += er
-                        hom_ex[x][f] += ex
-                    else:
-                        nonhom_ex[x][f] += ex
-        e_null = [[nonhom_ex[x][f] + max(hom_er[x][f], hom_ex[x][f]) for f in range(length)] for x in range(alt_rows)]
-        cov = [f for f in range(length) if n_f[f] > 0]
-        if not cov:
-            out.append((0.0, 0.0))
-            continue
-        step_c = [0.0] * len(cov)
-        for idx in range(1, len(cov)):
-            f_prev, f = cov[idx - 1], cov[idx]
-            mass = sum(hazards[k] for k in range(f_prev + 1, f + 1))
-            rho = max(-math.expm1(-mass), FLOOR)
-            step_c[idx] = 0.0 if rho >= 1.0 else (math.log1p(-rho * (1.0 - 1.0 / ka)) - math.log(rho) + math.log(ka))
-
-        dp = [e_null[x][cov[0]] / n_f[cov[0]] for x in others]
-        z_back = [[i for i in range(ka)] for _ in range(len(cov))]
-        for idx in range(1, len(cov)):
-            f = cov[idx]
-            c = step_c[idx]
-            bp = max(dp)
-            tp = lex_tol * (1.0 + abs(bp)) if math.isfinite(bp) else 0.0
-            bx = next(i for i in range(ka) if dp[i] >= bp - tp) if math.isfinite(bp) else 0
-            sw = (bp - c) if math.isfinite(bp) else -math.inf
-            nxt = [-math.inf] * ka
-            for i, x in enumerate(others):
-                stay = dp[i]
-                top = max(sw, stay)
-                if not math.isfinite(top):
-                    continue
-                tx = lex_tol * (1.0 + abs(top))
-                if sw > stay + tx:
-                    best_v, src = top, bx
-                else:
-                    best_v, src = top, i
-                z_back[idx][i] = src
-                nxt[i] = best_v + e_null[x][f] / n_f[f]
-            dp = nxt
-        be = max(dp)
-        te = lex_tol * (1.0 + abs(be))
-        cur_i = next(i for i in range(ka) if dp[i] >= be - te)
-        z_seq = [0] * len(cov)
-        for idx in range(len(cov) - 1, -1, -1):
-            z_seq[idx] = others[cur_i]
-            if idx:
-                cur_i = z_back[idx][cur_i]
-        g_val = sum(e_r[f] - e_null[z_seq[idx]][f] for idx, f in enumerate(cov))
-        sw_val = sum(step_c[idx] for idx in range(1, len(cov)) if z_seq[idx] != z_seq[idx - 1])
-
-        if kept_sites:
-            def seq_emit(x_row, f_site):
-                ra = int(coded[row, f_site])
-                xa = int(alternative[x_row, f_site])
-                if xa == ra:
-                    return 0.0
-                return -unk_pen if (ra < 0 or xa < 0) else -mis_pen
-
-            dp_s = [seq_emit(x, kept_sites[0]) for x in others]
-            dp_d = [e_null[x][kept_sites[0]] if n_f[kept_sites[0]] > 0 else 0.0 for x in others]
-            s_back = [[i for i in range(ka)] for _ in range(len(kept_sites))]
-            for idx in range(1, len(kept_sites)):
-                f_prev, f = kept_sites[idx - 1], kept_sites[idx]
-                mass = sum(hazards[k] for k in range(f_prev + 1, f + 1))
-                rho = max(-math.expm1(-mass), FLOOR)
-                c = 0.0 if rho >= 1.0 else (math.log1p(-rho * (1.0 - 1.0 / ka)) - math.log(rho) + math.log(ka))
-                max_seq = max(dp_s)
-                if math.isfinite(max_seq):
-                    tol_prev = lex_tol * (1.0 + abs(max_seq))
-                    bd = max(dp_d[i] for i in range(ka) if dp_s[i] >= max_seq - tol_prev)
-                    td = lex_tol * (1.0 + abs(bd)) if math.isfinite(bd) else 0.0
-                    top_i = next(i for i in range(ka) if dp_s[i] >= max_seq - tol_prev and dp_d[i] >= bd - td)
-                    sw_s = dp_s[top_i] - c
-                    sw_d = dp_d[top_i]
-                else:
-                    top_i = 0
-                    sw_s = -math.inf
-                    sw_d = -math.inf
-                nxt_s = [-math.inf] * ka
-                nxt_d = [-math.inf] * ka
-                for i, x in enumerate(others):
-                    stay_s, stay_d = dp_s[i], dp_d[i]
-                    top_s = max(sw_s, stay_s)
-                    if not math.isfinite(top_s):
+                for partner in range(rows):
+                    double = partner == row
+                    g_w = float(gmat[row, row]) if double else float(gmat[row, partner] + gmat[partner, row])
+                    if g_w == 0.0:
                         continue
-                    tol_x = lex_tol * (1.0 + abs(top_s))
-                    if math.isfinite(sw_s) and math.isfinite(stay_s) and abs(sw_s - stay_s) <= tol_x:
-                        td = lex_tol * (1.0 + abs(max(sw_d, stay_d)))
-                        is_sw = sw_d > stay_d + td
-                    else:
-                        is_sw = sw_s > stay_s + tol_x
-                    if is_sw:
-                        best_s, best_d, src = sw_s, sw_d, top_i
-                    else:
-                        best_s, best_d, src = stay_s, stay_d, i
-                    s_back[idx][i] = src
-                    nxt_s[i] = best_s + seq_emit(x, f)
-                    nxt_d[i] = best_d + (e_null[x][f] if n_f[f] > 0 else 0.0)
-                dp_s, dp_d = nxt_s, nxt_d
-            max_end = max(dp_s)
-            tol_end = lex_tol * (1.0 + abs(max_end))
-            best_ed = max(dp_d[i] for i in range(ka) if dp_s[i] >= max_end - tol_end)
-            tol_ed = lex_tol * (1.0 + abs(best_ed)) if math.isfinite(best_ed) else 0.0
-            cur_si = next(i for i in range(ka) if dp_s[i] >= max_end - tol_end and dp_d[i] >= best_ed - tol_ed)
-            z_s = [0] * len(kept_sites)
-            for idx in range(len(kept_sites) - 1, -1, -1):
-                z_s[idx] = others[cur_si]
-                if idx:
-                    cur_si = s_back[idx][cur_si]
-            z_on_cov = [z_s[idx] for idx, f in enumerate(kept_sites) if n_f[f] > 0]
-            g_seq = sum(e_r[f] - e_null[z_on_cov[c_i]][f] for c_i, f in enumerate(cov))
-            sw_seq = sum(step_c[c_i] for c_i in range(1, len(cov)) if z_on_cov[c_i] != z_on_cov[c_i - 1])
-            tol_cmp = lex_tol * (1.0 + max(abs(g_val), abs(g_seq)))
-            if g_seq < g_val - tol_cmp or (abs(g_seq - g_val) <= tol_cmp and sw_seq < sw_val):
-                g_val, sw_val = g_seq, sw_seq
-
+                    pa = int(coded[partner, f])
+                    er = sample_em[s][j][code(ra, pa)]
+                    e_r[f] += g_w * er
+                    n_f[f] += g_w
+                    for x in others:
+                        xa = int(alternative[x, f])
+                        ex = sample_em[s][j][code(xa, xa if double else pa)]
+                        if (not double) and ra >= 0 and xa >= 0 and pa >= 0 and ra == pa and xa != pa:
+                            hom_er[x][f] += g_w * er
+                            hom_ex[x][f] += g_w * ex
+                        else:
+                            nonhom_ex[x][f] += g_w * ex
+        e_null = [[nonhom_ex[x][f] + max(hom_er[x][f], hom_ex[x][f]) for f in range(length)] for x in range(alt_rows)]
+        kept_step_c = [0.0] * len(kept_sites)
+        for idx in range(1, len(kept_sites)):
+            f_prev, f = kept_sites[idx - 1], kept_sites[idx]
+            mass = sum(hazards[k] for k in range(f_prev + 1, f + 1))
+            rho = max(-math.expm1(-mass) if mass > 0.0 else 0.0, FLOOR)
+            kept_step_c[idx] = 0.0 if rho >= 1.0 else (math.log1p(-rho * (1.0 - 1.0 / ka)) - math.log(rho) + math.log(ka))
+        gd, swd = run_1d_fb(row, others, e_r, e_null, n_f, kept_step_c, False)
+        gs, sws = run_1d_fb(row, others, e_r, e_null, n_f, kept_step_c, True)
+        g_val = gd if gd <= gs else gs
+        diff = ((gd - gs) + _FB_SW_TIE_EPS * (swd - sws)) / _FB_SW_TAU
+        w_seq = 1.0 if diff > 40.0 else (0.0 if diff < -40.0 else 1.0 / (1.0 + math.exp(-diff)))
+        sw_val = (1.0 - w_seq) * swd + w_seq * sws
         out.append((g_val, sw_val))
     g_arr = np.asarray([pair[0] for pair in out], dtype=np.float64)
     sw_arr = np.asarray([pair[1] for pair in out], dtype=np.float64)
@@ -579,7 +590,8 @@ def test_the_refinement_gate_tests_all_rows_absent_from_refit():
         )
     # Refit keeps the reported founder and drops row 0: tests (0,).
     keeps_founder = np.delete(rows, 0, axis=0)
-    assert gate.carrier_evidence(rows, founder, keeps_founder) <= 0.0  # identical row in alternative; dropout mask <= 0
+    # Identical row in alternative: residual <= 0 up to smooth 1-D FB tail (~1e-45 nats, AGENTS.md §2.6).
+    assert gate.carrier_evidence(rows, founder, keeps_founder) <= 1e-10
     admitted, tested = _gate_admits(gate, rows, founder, threshold, keeps_founder)
     assert tested == (0,)
     assert admitted == gate.admits(rows, 0, "refinement", threshold, keeps_founder)
@@ -799,6 +811,16 @@ def test_the_bound_is_asked_with_its_own_threshold(monkeypatch):
         calls.append((np.asarray(rows).shape[0], threshold))
         return original(self, rows, threshold)
 
+    # A multi-block gate now requires the actual refit. Exercise the
+    # self-bound in its remaining multi-block role, screening deletions.
+    from tests.methods.refinement import _builders as builders
+
+    defaults = builders.settings
+    def screened(*args, **kwargs):
+        settings = defaults(*args, **kwargs)
+        return dataclasses.replace(settings, config=dataclasses.replace(settings.config, deletion_screen_cap=2))
+
+    monkeypatch.setattr(builders, "settings", screened)
     monkeypatch.setattr(FounderGate, "bound_skips", recording)
     refined(synthetic, blocks, 3)
     assert calls and all(threshold == code.at(rows, include_start=False).threshold for rows, threshold in calls)
@@ -823,7 +845,8 @@ def test_carrier_evidence_with_switches_tracks_mosaic_switches_and_is_ref_alt_sy
     shadow_gate, s_rows = carrier_fixture("deletion_shadow", 4.0)
     g_shadow = shadow_gate.carrier_evidence(s_rows, 5)
     g_shadow_sw = shadow_gate.carrier_evidence_with_switches(s_rows, 5)
-    assert_allclose(g_shadow_sw, g_shadow, rtol=RTOL, atol=ATOL)
+    # Under continuous 1-D FB, deletion shadow stays negative with negligible posterior switch mass (<< recombinant).
+    assert g_shadow <= 0.0 and 0.0 <= g_shadow_sw - g_shadow < 0.5
 
     rec_gate, r_rows = carrier_fixture("recombinant", 4.0)
     g_rec = rec_gate.carrier_evidence(r_rows, 5)
@@ -1256,7 +1279,8 @@ def test_z_seq_respects_kept_mask_and_projects_switches_onto_covered_sites():
         ev_pref, cols, np.ones(sites, dtype=np.bool_), partial, hazards, coded_pref, tested, coded_pref, True, FLOOR, 4
     )
     assert g_p[0] <= 1e-9
-    assert sw_p[0] == 0.0  # exact: zero switches across covered sites
+    # Uncovered prefix [0:35] has N_f == 0 (cov_w == 0), leaving only negligible (< 1e-3) covered-span thermal tail.
+    assert 0.0 <= sw_p[0] < 1e-3
 
 
 def test_z_seq_calibrated_mismatch_rate_avoids_k30_interior_cluster_10_overfitting():

@@ -290,8 +290,9 @@ def run_bounded_replays(run, *, max_branches=MAX_BRANCHES, loop: ReplayLoop | No
     branches, excluded, failed_choices, failures = state.branches, state.excluded, state.failed_choices, state.failures
 
     # Index visited/queued prefixes by an integer trie with interned family IDs so each unique choice.panels
-    # tuple is hashed at most once (avoiding O(T_ch^2 M_tie^2 K B) Python tuple rehashing), and stop building
-    # prefix tuples as soon as len(branches) + len(pending) > max_branches (recording each unrun family once).
+    # tuple is hashed at most once (avoiding O(T_ch^2 M_tie^2 K B) Python tuple rehashing), and stop queueing
+    # new prefixes once len(branches) + len(pending) >= max_branches (recording each unrun family once while
+    # still running up to max_branches highest-priority continuations; D06-04).
     fam_ids: dict[tuple, int] = {}
     fast_fam: dict[tuple[str, str | None, int], tuple[tuple, int]] = {}
     trie_children: dict[tuple[int, int, tuple], int] = {}
@@ -356,9 +357,6 @@ def run_bounded_replays(run, *, max_branches=MAX_BRANCHES, loop: ReplayLoop | No
         if state.current is None:
             if not (pending and state.attempted < max_branches):
                 break
-            # Do not evaluate a convenient subset of a family already known not to fit.
-            if branches and len(branches) + len(pending) > max_branches:
-                break
             forced = pending.pop(0)
             forced_node = pending_nodes.pop(0)
             if forced_node in trie_visited:
@@ -386,7 +384,7 @@ def run_bounded_replays(run, *, max_branches=MAX_BRANCHES, loop: ReplayLoop | No
         for at, choice in enumerate(choices):
             fid = get_fid(choice)
             used = used_panels.setdefault((node, fid), set())
-            if len(branches) + len(pending) > max_branches:
+            if len(branches) + len(pending) >= max_branches:
                 if fid not in overflow_fids:
                     for panel in choice.panels:
                         if panel not in used:
@@ -397,7 +395,7 @@ def run_bounded_replays(run, *, max_branches=MAX_BRANCHES, loop: ReplayLoop | No
                 for panel in choice.panels:
                     if panel in used:
                         continue
-                    if len(branches) + len(pending) > max_branches:
+                    if len(branches) + len(pending) >= max_branches:
                         if fid not in overflow_fids:
                             state.overflow_choices.append(choice)
                             overflow_fids.add(fid)

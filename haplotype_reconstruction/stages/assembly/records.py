@@ -255,6 +255,7 @@ def encode_prepared(prepared: Sequence[PreparedPanel]) -> dict:
     return dict(
         schema=SCHEMA,
         block=np.asarray([p.block for p in prepared], np.int64),
+        reading_levels=tuple(p.reading_level for p in prepared),
         site_start=np.asarray([p.site_start for p in prepared], np.int64),
         sites=np.asarray([p.sites for p in prepared], np.int64),
         rows=np.asarray([p.rows for p in prepared], np.int64),
@@ -291,6 +292,7 @@ def decode_prepared(record: Mapping[str, Any]) -> tuple[PreparedPanel, ...]:
         panels.append(
             PreparedPanel(
                 block=block,
+                reading_level=record["reading_levels"][len(panels)],
                 site_start=start,
                 positions=record["positions"][site : site + sites],
                 kept=record["kept"][site : site + sites],

@@ -107,7 +107,7 @@ def test_bh06_02_transmission_passages_hmix_continuity_and_parity(ref, alt, inv)
     em = transmission_passages._bin_evidence_yield(
         labels, bins, alleles, gl, cohort, 0.0, flips, own_state, own_flip, 0.0,
         site_slot, state_rho, counts_active,
-        err, math.log(err), math.log1p(-err), b_alt, b_ref, inv,
+        err, math.log(err), math.log1p(-err), b_alt, b_ref, inv, 1.0,
     )
     assert np.all(np.isfinite(em))
     # Exact hemizygous continuity: h=0 (rx=0, a=0; ry=1, a=1) == h=2 (hom-ALT)

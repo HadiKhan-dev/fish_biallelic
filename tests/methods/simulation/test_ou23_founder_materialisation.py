@@ -28,24 +28,32 @@ def _probabilities(seed, haplotypes, sites, tie_share):
 
 def test_maximum_allele_and_tie_draws_in_haplotype_then_site_order():
     probabilities, tied = _probabilities(1, 5, 300, 0.2)
-    tied[2] = False  # a tie-free haplotype between tied ones consumes no draw
+    tied[2] = False  # fixed-length draw keeps downstream haplotypes invariant to tie counts
     probabilities[2, :, 0] = np.where(probabilities[2, :, 0] == probabilities[2, :, 1], 0.9, probabilities[2, :, 0])
     result = np.asarray(materialise_founders(probabilities, np.random.default_rng(7)))
     reference_rng = np.random.default_rng(7)
     expected = np.argmax(probabilities, axis=2).astype(np.int8)
     for h in range(5):
+        tie_breakers = reference_rng.integers(0, 2, size=300, dtype=np.int8)
         if tied[h].any():
-            expected[h, tied[h]] = reference_rng.integers(0, 2, size=int(tied[h].sum()), dtype=np.int8)
+            expected[h, tied[h]] = tie_breakers[tied[h]]
     np.testing.assert_array_equal(result, expected)
     assert result.dtype == np.int8
 
 
-def test_tie_free_templates_consume_no_draw():
+def test_fixed_length_draws_prevent_tie_rng_desynchronisation():
     probabilities, _ = _probabilities(2, 4, 100, 0.0)
-    rng = np.random.default_rng(3)
-    before = rng.bit_generator.state
-    materialise_founders(probabilities, rng)
-    assert rng.bit_generator.state == before
+    rng_free = np.random.default_rng(3)
+    res_free = np.asarray(materialise_founders(probabilities, rng_free))
+    perturbed = probabilities.copy()
+    perturbed[0, 5] = [0.5, 0.5]
+    rng_tied = np.random.default_rng(3)
+    res_tied = np.asarray(materialise_founders(perturbed, rng_tied))
+    assert rng_free.bit_generator.state == rng_tied.bit_generator.state
+    # Every site other than (0, 5) is identical across tie/non-tie transitions.
+    mask = np.ones_like(res_free, dtype=bool)
+    mask[0, 5] = False
+    np.testing.assert_array_equal(res_free[mask], res_tied[mask])
 
 
 def test_ties_are_resolved_without_reference_bias():

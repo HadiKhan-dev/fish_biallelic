@@ -187,7 +187,7 @@ def run(
                 memory = open_read_memory(
                     root, contig, resolved.parameters.painting, prepared_panels,
                     len(source.positions), evidence=evidence, label="" if context is None else f" context {context}",
-                    reader=reader, store=store,
+                    reader=reader, store=store, release_level=release_level,
                 )
             pressure = memory_pressure()
             depth_budget = (
@@ -202,9 +202,8 @@ def run(
             shared_refs.pop("neutral", None)
             view = replace(view, neutral=view.scoring)
             release_output(neutral_key, missing_ok=True)
-        # Base scoring identity excludes whole-contig objective_digest (A20-01 / A35-02): join_derivation
-        # binds each batch's exact local objective slice and boundary float32 triples so distant block edits
-        # across ctx.l1 -> ctx.l2 -> final never invalidate unchanged join batches.
+        # Weighted read memory may carry evidence across multiple informative sites.
+        # Each corrected join also binds its own scored slice in join_derivation.
         scoring_identity = json_digest(
             dict(
                 evidence=evidence_request.identity,

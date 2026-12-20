@@ -104,7 +104,9 @@ def test_partial_proposal_uses_all_closest_donors_and_drops_overflowing_combinat
     assert {tuple(source[0]) for source in generous[1:]} == {(0, 1, 0), (0, 1, 1)}
     tight, tight_rows, _, overflow = bank.complete_proposals(latent, (proposal,), 1)
     assert overflow == 1 and len(tight) == 2
-    assert_array_equal(tight[1], [[1, 0, 0]])
+    # D04-24: retains variant_cap=1 deterministic completion instead of stripping partial rows to [[1, 0, 0]].
+    assert len(tight[1]) == 2 and [1, 0, 0] in tight[1].tolist()
+    assert tuple(tight[1][0]) in {(0, 1, 0), (0, 1, 1)}
     assert_array_equal(rows, tight_rows)
 
 

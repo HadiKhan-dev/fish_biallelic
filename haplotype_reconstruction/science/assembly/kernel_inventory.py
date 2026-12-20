@@ -7,7 +7,7 @@ The engine owns parallel compilation, cache publication and admission.
 """
 
 from ..shared import calibration
-from . import evidence, exchange, orders, pairs, site_viterbi
+from . import evidence, exchange, orders, pairs, prepared, site_viterbi
 from .alleles import cavity, gap_refit, polynomials, site_posterior
 from .count_rule import founder_gate
 from .hierarchy import batch as hierarchy_batch
@@ -39,6 +39,7 @@ MODULES = (
     evidence,
     orders,
     pairs,
+    prepared,
     site_viterbi,
     exchange,
     cavity,

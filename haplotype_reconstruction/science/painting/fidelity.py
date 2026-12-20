@@ -661,7 +661,10 @@ def top_pair_masses(faithful_mass, n_states, k):
     """(states uint8 [N, B, k, 2], masses float32 [N, B, k]): per sample and bin the k largest posterior masses of
     unordered label pairs (first <= second) with both tracks copying faithfully, from ``faithful_mass`` [N, S*S, B]
     (the ordered pair and its swap summed: the masses qF reads), in decreasing mass, equal masses in (first, second)
-    order. 1 - their sum is the remainder (other pairs and every state with a panel-error track). Slots beyond the
+    order. Retained masses near the dropped (k + 1)-th pair mass ``m_next`` are smoothly C^1 tapered to zero over
+    ``[m_next, 1.25 * m_next]`` so swapping ranks k and k + 1 causes zero jump in stored pair masses, contamination
+    laws, or refit carrier weights (D08-13); when ``m_next <= 0`` (all positive pairs fit) every mass is untouched.
+    1 - their sum is the remainder (other pairs and every state with a panel-error track). Slots beyond the
     S (S + 1) / 2 pairs hold pair (0, 0) at mass 0. Single pass per (sample, bin), parallel over both."""
     n_samples, _, n_bins = faithful_mass.shape
     states = np.zeros((n_samples, n_bins, k, 2), dtype=np.uint8)
@@ -671,7 +674,7 @@ def top_pair_masses(faithful_mass, n_states, k):
     if k <= 4:
         for task in prange(n_samples * n_bins):
             sample, bin_index = task // n_bins, task % n_bins
-            m0 = m1 = m2 = m3 = -1.0
+            m0 = m1 = m2 = m3 = m4 = -1.0
             f0 = f1 = f2 = f3 = 0
             s0 = s1 = s2 = s3 = 0
             for first in range(n_states):
@@ -680,51 +683,89 @@ def top_pair_masses(faithful_mass, n_states, k):
                     m = faithful_mass[sample, row_f + second, bin_index]
                     if second != first:
                         m += faithful_mass[sample, second * n_states + first, bin_index]
-                    if m > m3:
+                    if m > m4:
                         if m > m0:
+                            m4 = m3
                             m3, f3, s3 = m2, f2, s2
                             m2, f2, s2 = m1, f1, s1
                             m1, f1, s1 = m0, f0, s0
                             m0, f0, s0 = m, first, second
                         elif m > m1:
+                            m4 = m3
                             m3, f3, s3 = m2, f2, s2
                             m2, f2, s2 = m1, f1, s1
                             m1, f1, s1 = m, first, second
                         elif m > m2:
+                            m4 = m3
                             m3, f3, s3 = m2, f2, s2
                             m2, f2, s2 = m, first, second
-                        else:
+                        elif m > m3:
+                            m4 = m3
                             m3, f3, s3 = m, first, second
+                        else:
+                            m4 = m
+            m_next = m1 if k == 1 else (m2 if k == 2 else (m3 if k == 3 else m4))
+            taper = m_next > 0.0
+            inv_band = (4.0 / m_next) if taper else 0.0
             if k >= 1 and m0 >= 0.0:
                 states[sample, bin_index, 0, 0] = f0
                 states[sample, bin_index, 0, 1] = s0
-                masses[sample, bin_index, 0] = min(1.0, max(0.0, m0))
+                eff = m0
+                if taper:
+                    t = (m0 - m_next) * inv_band
+                    if t <= 0.0:
+                        eff = 0.0
+                    elif t < 1.0:
+                        eff = m0 * (t * t * (3.0 - 2.0 * t))
+                masses[sample, bin_index, 0] = min(1.0, max(0.0, eff))
             if k >= 2 and m1 >= 0.0:
                 states[sample, bin_index, 1, 0] = f1
                 states[sample, bin_index, 1, 1] = s1
-                masses[sample, bin_index, 1] = min(1.0, max(0.0, m1))
+                eff = m1
+                if taper:
+                    t = (m1 - m_next) * inv_band
+                    if t <= 0.0:
+                        eff = 0.0
+                    elif t < 1.0:
+                        eff = m1 * (t * t * (3.0 - 2.0 * t))
+                masses[sample, bin_index, 1] = min(1.0, max(0.0, eff))
             if k >= 3 and m2 >= 0.0:
                 states[sample, bin_index, 2, 0] = f2
                 states[sample, bin_index, 2, 1] = s2
-                masses[sample, bin_index, 2] = min(1.0, max(0.0, m2))
+                eff = m2
+                if taper:
+                    t = (m2 - m_next) * inv_band
+                    if t <= 0.0:
+                        eff = 0.0
+                    elif t < 1.0:
+                        eff = m2 * (t * t * (3.0 - 2.0 * t))
+                masses[sample, bin_index, 2] = min(1.0, max(0.0, eff))
             if k >= 4 and m3 >= 0.0:
                 states[sample, bin_index, 3, 0] = f3
                 states[sample, bin_index, 3, 1] = s3
-                masses[sample, bin_index, 3] = min(1.0, max(0.0, m3))
+                eff = m3
+                if taper:
+                    t = (m3 - m_next) * inv_band
+                    if t <= 0.0:
+                        eff = 0.0
+                    elif t < 1.0:
+                        eff = m3 * (t * t * (3.0 - 2.0 * t))
+                masses[sample, bin_index, 3] = min(1.0, max(0.0, eff))
         return states, masses
+    kp1 = k + 1
     for task in prange(n_samples * n_bins):
         sample, bin_index = task // n_bins, task % n_bins
-        top_m = np.full(k, -1.0, dtype=np.float64)
-        top_f = np.zeros(k, dtype=np.uint8)
-        top_s = np.zeros(k, dtype=np.uint8)
+        top_m = np.full(kp1, -1.0, dtype=np.float64)
+        top_f = np.zeros(kp1, dtype=np.uint8)
+        top_s = np.zeros(kp1, dtype=np.uint8)
         for first in range(n_states):
             row_f = first * n_states
             for second in range(first, n_states):
                 m = faithful_mass[sample, row_f + second, bin_index]
                 if second != first:
                     m += faithful_mass[sample, second * n_states + first, bin_index]
-                if m > top_m[k - 1]:
-                    pos = k - 1
+                if m > top_m[k]:
+                    pos = k
                     while pos > 0 and m > top_m[pos - 1]:
                         top_m[pos] = top_m[pos - 1]
                         top_f[pos] = top_f[pos - 1]
@@ -733,11 +774,21 @@ def top_pair_masses(faithful_mass, n_states, k):
                     top_m[pos] = m
                     top_f[pos] = first
                     top_s[pos] = second
+        m_next = top_m[k]
+        taper = m_next > 0.0
+        inv_band = (4.0 / m_next) if taper else 0.0
         for slot in range(k):
             if top_m[slot] >= 0.0:
                 states[sample, bin_index, slot, 0] = top_f[slot]
                 states[sample, bin_index, slot, 1] = top_s[slot]
-                masses[sample, bin_index, slot] = min(1.0, max(0.0, top_m[slot]))
+                eff = top_m[slot]
+                if taper:
+                    t = (eff - m_next) * inv_band
+                    if t <= 0.0:
+                        eff = 0.0
+                    elif t < 1.0:
+                        eff = eff * (t * t * (3.0 - 2.0 * t))
+                masses[sample, bin_index, slot] = min(1.0, max(0.0, eff))
     return states, masses
 
 
@@ -1002,9 +1053,9 @@ def rate_update(
     previous: float | None = None,
 ) -> float:
     """The reset rate r in RATE_BOUNDS maximising rate_objective: a 61-point log-spaced scan over pre-hoisted
-    positive-length edge arrays followed by bounded Brent refinement in log(r). ``previous`` is kept when the search
-    does not improve on it (the update never lowers the objective)."""
-    from scipy.optimize import minimize_scalar
+    positive-length edge arrays followed by exact analytic-derivative brentq (with bounded Brent fallback) in log(r)
+    across the top-2 local scan maxima. ``previous`` is kept when the search does not improve on it."""
+    from scipy.optimize import brentq, minimize_scalar
 
     low, high = RATE_BOUNDS
     morg = np.asarray(morgans, dtype=np.float64)
@@ -1023,6 +1074,14 @@ def rate_update(
         rho = reset_probabilities(d_pos, math.exp(log_rate))
         return float(np.sum(m * np.log(rho) + sb * np.log1p(-rho * q_b) + sc * np.log1p(-rho * q_c)))
 
+    def grad(log_rate: float) -> float:
+        rd = math.exp(log_rate) * d_pos
+        raw_rho = -np.expm1(-rd)
+        unfloored = raw_rho > MINIMUM_SWITCH_PROBABILITY
+        rho = np.where(unfloored, raw_rho, MINIMUM_SWITCH_PROBABILITY)
+        drho = np.where(unfloored, rd * np.exp(-rd), 0.0)
+        return float(np.sum((m / rho - sb * q_b / (1.0 - q_b * rho) - sc * q_c / (1.0 - q_c * rho)) * drho))
+
     if float(np.sum(m)) <= 0.0:
         # no expected move over edges of positive length: the objective falls with r, its maximum on RATE_BOUNDS is low
         if previous is not None and objective(math.log(low)) < objective(math.log(float(previous))):
@@ -1031,17 +1090,45 @@ def rate_update(
 
     grid = np.linspace(math.log(low), math.log(high), RESET_RATE_SCAN_POINTS)
     values = [objective(float(x)) for x in grid]
+    n_grid = len(grid)
+    # Refine the top-2 local maxima on the log-rate scan (plus overall argmax) so a +-eps tie between
+    # competing scan modes never switches the search bracket discontinuously (D08-27).
+    local_max = [
+        i for i in range(n_grid)
+        if (i == 0 or values[i] >= values[i - 1]) and (i == n_grid - 1 or values[i] >= values[i + 1])
+    ]
     best = int(np.argmax(values))
-    lo, hi = float(grid[max(0, best - 1)]), float(grid[min(len(grid) - 1, best + 1)])
-    res = minimize_scalar(lambda x: -objective(x), bounds=(lo, hi), method="bounded", options={"xatol": 1e-12})
-    found = float(min(high, max(low, math.exp(float(res.x)))))
-    found_val = objective(math.log(found))
-    grid_rate = low if best == 0 else (high if best == len(grid) - 1 else float(math.exp(float(grid[best]))))
-    if values[best] > found_val:
-        found, found_val = grid_rate, values[best]
-    if previous is not None and found_val < objective(math.log(float(previous))):
+    if best not in local_max:
+        local_max.append(best)
+    local_max.sort(key=lambda idx: -values[idx])
+    best_rate = low if best == 0 else (high if best == n_grid - 1 else float(math.exp(float(grid[best]))))
+    best_val = values[best]
+    seen_brackets: set[tuple[int, int]] = set()
+    for peak in local_max[:2]:
+        lo_i = max(0, peak - 1)
+        hi_i = min(n_grid - 1, peak + 1)
+        if (lo_i, hi_i) in seen_brackets:
+            continue
+        seen_brackets.add((lo_i, hi_i))
+        lo, hi = float(grid[lo_i]), float(grid[hi_i])
+        g_lo = grad(lo)
+        g_hi = grad(hi)
+        if g_lo > 0.0 and g_hi < 0.0:
+            x_star = float(brentq(grad, lo, hi, xtol=1e-14, rtol=1e-14))
+        else:
+            res = minimize_scalar(lambda x: -objective(x), bounds=(lo, hi), method="bounded", options={"xatol": 1e-12})
+            x_star = float(res.x)
+        cand = float(min(high, max(low, math.exp(x_star))))
+        cand_val = objective(math.log(cand))
+        if cand_val > best_val:
+            best_rate, best_val = cand, cand_val
+    for boundary in (low, high):
+        b_val = objective(math.log(boundary))
+        if b_val > best_val:
+            best_rate, best_val = boundary, b_val
+    if previous is not None and best_val < objective(math.log(float(previous))):
         return float(previous)
-    return found
+    return best_rate
 
 
 def fidelity_objective(share: float, rate: float, counts, edge_bp: np.ndarray) -> float:
@@ -1096,11 +1183,57 @@ def _fidelity_neg_value_and_grad(
     return -val, np.array([-g_log_share, -g_log_rate], dtype=np.float64)
 
 
+def _fidelity_val_grad_hess(
+    u: float,
+    v: float,
+    counts: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float],
+    edge_bp: np.ndarray,
+) -> tuple[float, float, float, float, float, float]:
+    """Exact value, gradient, and 2x2 Hessian of ``fidelity_objective`` in ``(u, v) = (log share, log rate)``."""
+    s, kf, e, ke, ie, if_ = counts
+    share = math.exp(u)
+    rate = math.exp(v)
+    rd = rate * edge_bp
+    raw_z = -np.expm1(-rd)
+    unfloored = raw_z > MINIMUM_SWITCH_PROBABILITY
+    z = np.where(unfloored, raw_z, MINIMUM_SWITCH_PROBABILITY)
+    a = share * z
+    one_m_s = 1.0 - share
+    b = one_m_s * z
+    one_m_a = 1.0 - a
+    one_m_b = 1.0 - b
+    val = float(
+        np.sum(s * np.log(a) + kf * np.log1p(-a) + e * np.log(b) + ke * np.log1p(-b))
+        + ie * u
+        + if_ * math.log1p(-share)
+    )
+    s_over_1ms = share / one_m_s
+    g_u = float(
+        np.sum(s - kf * (a / one_m_a) - e * s_over_1ms + ke * (a / one_m_b))
+        + ie
+        - if_ * s_over_1ms
+    )
+    dz_dv = np.where(unfloored, rd * np.exp(-rd), 0.0)
+    a_term = (s + e) / z - kf * (share / one_m_a) - ke * (one_m_s / one_m_b)
+    g_v = float(np.sum(a_term * dz_dv))
+    s_over_1ms2 = share / (one_m_s * one_m_s)
+    inv_1ma2 = 1.0 / (one_m_a * one_m_a)
+    inv_1mb2 = 1.0 / (one_m_b * one_m_b)
+    h_uu = float(
+        np.sum(-kf * a * inv_1ma2 - e * s_over_1ms2 + ke * a * (1.0 - z) * inv_1mb2)
+        - if_ * s_over_1ms2
+    )
+    h_uv = float(np.sum((-kf * inv_1ma2 + ke * inv_1mb2) * share * dz_dv))
+    da_dz = -(s + e) / (z * z) - kf * (share * share) * inv_1ma2 - ke * (one_m_s * one_m_s) * inv_1mb2
+    h_vv = float(np.sum((da_dz * dz_dv + a_term * (1.0 - rd)) * dz_dv))
+    return val, g_u, g_v, h_uu, h_uv, h_vv
+
+
 def fidelity_update(counts, edge_bp: np.ndarray, previous: tuple[float, float]) -> tuple[float, float]:
     """(share, rate) in SHARE_BOUNDS x ERROR_RATE_BOUNDS maximising fidelity_objective: bounded quasi-Newton (L-BFGS-B)
-    with exact analytic gradient in (log share, log rate) from the previous values, from FIDELITY_RATE_STARTS
-    log-spaced rates across the bounds at the previous share, and from the moment start (the error bins' share; the
-    rate of the run ends per error bp); the previous values are kept unless the best start improves on them."""
+    with exact analytic gradient in (log share, log rate) followed by safeguarded analytic 2x2 Newton polishing to
+    machine-gradient accuracy, from the previous values, the unconditional tract-prior start, FIDELITY_RATE_STARTS
+    log-spaced rates, and the regularized moment start; the previous values are kept unless the best start improves."""
     from scipy.optimize import minimize
 
     s = np.asarray(counts[0], dtype=np.float64)
@@ -1119,18 +1252,22 @@ def fidelity_update(counts, edge_bp: np.ndarray, previous: tuple[float, float]) 
     def clip(value, low_high):
         return min(low_high[1], max(low_high[0], value))
 
-    starts = [(math.log(previous[0]), math.log(previous[1]))]
-    # deterministic rate starts across the bounds at the previous share: at a saturated rate (z = 1 on long edges) the
-    # objective is flat in the rate and a local search from there cannot move (Sol R3 #5)
+    starts = [(clip(math.log(previous[0]), bounds[0]), clip(math.log(previous[1]), bounds[1]))]
+    # Unconditional interior start at the shared tract prior avoids start-set discontinuities on flat/bimodal
+    # surfaces (D08-27); deterministic rate starts across the bounds escape saturated-rate plateaus (Sol R3 #5).
+    t_share, t_rate = tract_start()
+    starts.append((clip(math.log(t_share), bounds[0]), clip(math.log(t_rate), bounds[1])))
     for log_rate in np.linspace(bounds[1][0], bounds[1][1], FIDELITY_RATE_STARTS):
         starts.append((clip(math.log(previous[0]), bounds[0]), float(log_rate)))
+    # Unconditional regularized moment start (pseudocount floor prevents divide-by-zero without an on/off branch).
     error_bins = float(np.sum(s) + np.sum(ke))
     faithful_bins = float(np.sum(e) + np.sum(kf))
     error_bp = float(np.sum((s + ke) * edge_bp))
-    if error_bins > 0.0 and faithful_bins > 0.0 and error_bp > 0.0 and float(np.sum(e)) > 0.0:
-        share0 = error_bins / (error_bins + faithful_bins)
-        rate0 = float(np.sum(e)) / error_bp / max(1.0 - share0, 1e-12)
-        starts.append((clip(math.log(share0), bounds[0]), clip(math.log(rate0), bounds[1])))
+    exits = float(np.sum(e))
+    share0 = (error_bins + 1e-12) / (error_bins + faithful_bins + 2e-12)
+    share0 = float(min(SHARE_BOUNDS[1], max(SHARE_BOUNDS[0], share0)))
+    rate0 = (exits + 1e-12) / (max(error_bp, 0.0) + 1e-12) / max(1.0 - share0, 1e-12)
+    starts.append((clip(math.log(share0), bounds[0]), clip(math.log(max(rate0, ERROR_RATE_BOUNDS[0])), bounds[1])))
     best = (fidelity_objective(*previous, counts_f64, edge_bp), (previous[0], previous[1]))
     for x0 in starts:
         result = minimize(
@@ -1140,12 +1277,60 @@ def fidelity_update(counts, edge_bp: np.ndarray, previous: tuple[float, float]) 
             method="L-BFGS-B",
             jac=True,
             bounds=bounds,
-            options={"ftol": 1e-15, "gtol": 1e-12},
+            options={"ftol": 0.0, "gtol": 1e-12},
         )
         candidate = (float(math.exp(result.x[0])), float(math.exp(result.x[1])))
         value = fidelity_objective(*candidate, counts_f64, edge_bp)
         if value > best[0]:
             best = (value, candidate)
+    # Safeguarded 2x2 analytic Newton polish on the winning point: drives interior gradients to ~1e-13 where
+    # function-value line searches stall at sqrt(eps_mach) ~ 1e-8 (essential once D08-11 removes log-grid rounding).
+    u = clip(math.log(best[1][0]), bounds[0])
+    v = clip(math.log(best[1][1]), bounds[1])
+    for _ in range(8):
+        val, g_u, g_v, h_uu, h_uv, h_vv = _fidelity_val_grad_hess(u, v, counts_f64, edge_bp)
+        free_u = not ((u <= bounds[0][0] and g_u <= 0.0) or (u >= bounds[0][1] and g_u >= 0.0))
+        free_v = not ((v <= bounds[1][0] and g_v <= 0.0) or (v >= bounds[1][1] and g_v >= 0.0))
+        gnorm = max(abs(g_u) if free_u else 0.0, abs(g_v) if free_v else 0.0)
+        if gnorm <= 1e-13:
+            break
+        du = 0.0
+        dv = 0.0
+        if free_u and free_v:
+            det = h_uu * h_vv - h_uv * h_uv
+            if h_uu < 0.0 and h_vv < 0.0 and det > 0.0:
+                du = -(h_vv * g_u - h_uv * g_v) / det
+                dv = -(-h_uv * g_u + h_uu * g_v) / det
+            else:
+                break
+        elif free_u and h_uu < 0.0:
+            du = -g_u / h_uu
+        elif free_v and h_vv < 0.0:
+            dv = -g_v / h_vv
+        else:
+            break
+        if abs(du) <= 1e-14 and abs(dv) <= 1e-14:
+            break
+        step = 1.0
+        accepted = False
+        for _ in range(6):
+            nu = clip(u + step * du, bounds[0])
+            nv = clip(v + step * dv, bounds[1])
+            nval, ng_u, ng_v, _, _, _ = _fidelity_val_grad_hess(nu, nv, counts_f64, edge_bp)
+            n_free_u = not ((nu <= bounds[0][0] and ng_u <= 0.0) or (nu >= bounds[0][1] and ng_u >= 0.0))
+            n_free_v = not ((nv <= bounds[1][0] and ng_v <= 0.0) or (nv >= bounds[1][1] and ng_v >= 0.0))
+            ngnorm = max(abs(ng_u) if n_free_u else 0.0, abs(ng_v) if n_free_v else 0.0)
+            if nval >= val - 1e-12 * max(1.0, abs(val)) and ngnorm < gnorm:
+                u, v = nu, nv
+                accepted = True
+                break
+            step *= 0.5
+        if not accepted:
+            break
+    polished = (float(math.exp(u)), float(math.exp(v)))
+    polished_val = fidelity_objective(*polished, counts_f64, edge_bp)
+    if polished_val >= best[0] - 1e-12 * max(1.0, abs(best[0])):
+        return polished
     return best[1]
 
 
@@ -1363,17 +1548,17 @@ def estimate_chain(
         rate, share, error_rate, mass = next_rate, next_share, next_error_rate, next_mass
         trajectory.append((rate, share, error_rate, map_objective))
     del amplitudes
-    step = float(config.estimate_grid)
+    # Keep continuous clipped float64 MAP/MLE parameters without log-grid quantization (D08-11).
     model = model_for(
         morgans,
         n_labels,
-        _round_log(rate, step, *RATE_BOUNDS),
-        _round_log(share, step, *SHARE_BOUNDS),
-        _round_log(error_rate, step, *ERROR_RATE_BOUNDS),
+        float(min(RATE_BOUNDS[1], max(RATE_BOUNDS[0], rate))),
+        float(min(SHARE_BOUNDS[1], max(SHARE_BOUNDS[0], share))),
+        float(min(ERROR_RATE_BOUNDS[1], max(ERROR_RATE_BOUNDS[0], error_rate))),
         site_correlation,
         trajectory,
         edge_bp=edge_bp,
-        mass=_round_log(mass, step, *MASS_BOUNDS) if (estimate_mass and n_classes >= 1) else float(mass),
+        mass=float(min(MASS_BOUNDS[1], max(MASS_BOUNDS[0], mass))) if (estimate_mass and n_classes >= 1) else float(mass),
     )
     if not final_likelihood:
         return model

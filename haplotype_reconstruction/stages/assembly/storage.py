@@ -23,6 +23,7 @@ from haplotype_reconstruction.science.assembly.refinement.window import (
     WINDOW_SITE_BYTES,
     _fill_costs,
     _fill_logs,
+    indexed_hazards,
     refill,
 )
 
@@ -82,7 +83,9 @@ class Windows:
         self.evidence = frozen(evidence, np.float32)
         self.kept = frozen(kept, np.bool_)
         self.partial = frozen(partial, np.bool_)
+        self._site_flags = self.partial
         self.hazards = frozen(hazards, np.float64)
+        self._cost_map = indexed_hazards(self.evidence, self.kept, self.hazards)
         self.samples, self.sites = int(evidence.shape[0]), int(evidence.shape[1])
         self.resident = bool(resident)
         self.capacity = self.sites if self.resident else (min(self.sites, max(1, int(capacity))) if self.sites else 0)
@@ -97,6 +100,10 @@ class Windows:
         self._local = threading.local()
         self._logs: tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.int64]] | None = None
         self._costs: dict[tuple[int, bool], WindowView] = {}
+
+    def set_graded_sites(self, sites: NDArray[np.bool_]) -> None:
+        """Attach the optional second flag plane before opening any views."""
+        self._site_flags = frozen(np.concatenate((self.partial, sites)), np.bool_)
 
     # ---------------------------------------------------------------- resident
     def _resident_logs(self) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.int64]]:
@@ -133,7 +140,7 @@ class Windows:
             _fill_costs(
                 self.evidence,
                 self.kept,
-                self.hazards,
+                self._cost_map,
                 costs,
                 0,
                 0,
@@ -147,8 +154,8 @@ class Windows:
             found = (
                 self.evidence,
                 self.kept,
-                self.partial,
-                self.hazards,
+                self._site_flags,
+                self._cost_map,
                 logs,
                 plogs,
                 pmap,
@@ -184,7 +191,7 @@ class Windows:
         pmap = np.full(size, -1, np.int64)
         costs = np.empty((rows, size), np.float32)
         meta = np.array([0, 0, 0, 0, int(founders), -1, self.sites, 0], np.int64)
-        return (self.evidence, self.kept, self.partial, self.hazards, logs, plogs, pmap, costs, meta)
+        return (self.evidence, self.kept, self._site_flags, self._cost_map, logs, plogs, pmap, costs, meta)
 
     def window_bytes(self, founders: int | None = None) -> int:
         """Bytes of one consumer's window (0 for a resident component: its tables are the workspace's)."""
@@ -232,8 +239,8 @@ class Windows:
         win = (
             self.evidence,
             self.kept,
-            self.partial,
-            self.hazards,
+            self._site_flags,
+            self._cost_map,
             np.empty((rows, size, 3)),
             np.empty((rows, max(1, partials), 4)),
             np.full(size, -1, np.int64),

@@ -83,16 +83,16 @@ def test_copy_frequencies_take_one_extra_count_spread_uniformly():
     np.testing.assert_allclose(copy_frequencies(assignments, 3), expected, rtol=1e-9, atol=1e-10)
 
 
-@pytest.mark.parametrize("sites, centre_gap", [(41, 10), (5, 1), (11, 6), (12, 6)])
+@pytest.mark.parametrize("sites, centre_gap", [(41, 10.0), (5, 4.0), (11, 9.6), (12, 10.0)])
 def test_uniform_intervals_reproduce_the_bin_reset(sites, centre_gap):
-    """Evenly spaced sites whose copying reset between the fixed-K model's bin centres is the block's bin reset: the
-    gap between bin centres in site intervals follows its layout (10 sites per bin; one site per bin when a block
-    has no more sites than that; a short last bin: centres 4 and 10 at 11 or 12 sites)."""
+    """Evenly spaced sites whose copying reset between the fixed-K model's bin centres is the block's bin reset:
+    uniform 10-site bins with smooth single-to-two-bin gap blending across ``snps_per_bin`` (D04-41 + D03-63)."""
     from haplotype_reconstruction.science.discovery.fixed_k.workspace import bin_layout
     from haplotype_reconstruction.science.shared.copying import typical_bin_gap
 
     expected = typical_bin_gap([np.arange(sites, dtype=float)], bin_layout(sites, 10)[0])
-    assert expected == centre_gap  # exact: integer site counts
+    # Tolerance above float arithmetic rounding, well below site-spacing scale.
+    np.testing.assert_allclose(expected, centre_gap, rtol=1e-9, atol=1e-10)
     for reset in (1e-4, 0.01, 0.3):
         gap = uniform_intervals(sites, reset, 10)
         assert gap.shape == (sites - 1,) and np.all(gap == gap[0])

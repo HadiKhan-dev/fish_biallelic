@@ -132,6 +132,59 @@ def paint_parity(painted, sample, calls, undetermined, site_bin, panel_cols, sta
     return out
 
 
+def paint_parity_scores(painted, sample, calls, undetermined, site_bin, panel_cols, state_probs):
+    """(w_same, w_swap) float64 [L_r]: continuous painting-posterior parity masses at phased heterozygotes (D10-25).
+
+    Eliminates the site-level ``> 0.5`` majority cliff and uses continuous per-class allele probabilities
+    ``state_probs = (p_ref, p_alt)`` (``_state_allele_probs``, D10-06) so pooled classes with mixed rows and
+    partial posterior masses contribute smoothly to bin-level parity evidence. Exact mirror, REF/ALT, and call-swap
+    symmetries; ``O(L_r P)``. Products without ``paths``/``pair_masses`` fall back cleanly to released singletons.
+    """
+    n_sites = len(site_bin)
+    w_same = np.zeros(n_sites, dtype=np.float64)
+    w_swap = np.zeros(n_sites, dtype=np.float64)
+    g0, g1 = np.asarray(calls).T
+    phased = (g0 >= 0) & (g1 >= 0) & (g0 != g1) & ~np.asarray(undetermined)
+    idx = np.flatnonzero(phased)
+    if not len(idx):
+        return w_same, w_swap
+    if getattr(painted, "paths", None) is None or getattr(painted, "pair_masses", None) is None:
+        singleton = np.asarray([rows[0] if len(rows) == 1 else -1 for rows in painted.member_sets], dtype=np.intp)
+        a, b = singleton[np.asarray(painted.member_ids[sample])][:, site_bin[idx]]
+        cols = np.asarray(panel_cols, dtype=np.int64)[idx]
+        a0, a1 = painted.panel_inference[a, cols], painted.panel_inference[b, cols]
+        comparable = (a >= 0) & (b >= 0) & (a0 >= 0) & (a1 >= 0) & (a0 != a1)
+        w_same[idx] = np.where(comparable & (a0 == g0[idx]), 1.0, 0.0)
+        w_swap[idx] = np.where(comparable & (a0 != g0[idx]), 1.0, 0.0)
+        return w_same, w_swap
+    p_ref, p_alt = state_probs
+    d0 = np.asarray(painted.paths[sample, 0], dtype=np.int64)[:, None]
+    d1 = np.asarray(painted.paths[sample, 1], dtype=np.int64)[:, None]
+    pairs = np.asarray(painted.pair_states[sample], dtype=np.int64)
+    x, y = pairs[..., 0], pairs[..., 1]
+    direct = (x == d0).astype(np.int8) + (y == d1)
+    swapped = (y == d0).astype(np.int8) + (x == d1)
+    first_b = np.where(direct > swapped, x, y)
+    second_b = np.where(direct > swapped, y, x)
+    placed_b = direct != swapped
+    sb = np.asarray(site_bin, dtype=np.int64)[idx]
+    first = first_b[sb]
+    second = second_b[sb]
+    placed = placed_b[sb]
+    masses = np.where(placed, np.asarray(painted.pair_masses[sample], dtype=np.float64)[sb], 0.0)
+    columns = np.asarray(panel_cols, dtype=np.int64)[idx, None]
+    r0 = p_ref[first, columns]
+    a0 = p_alt[first, columns]
+    r1 = p_ref[second, columns]
+    a1 = p_alt[second, columns]
+    p_01 = r0 * a1
+    p_10 = a0 * r1
+    is_01 = g0[idx, None] == 0
+    w_same[idx] = (masses * np.where(is_01, p_01, p_10)).sum(axis=1)
+    w_swap[idx] = (masses * np.where(is_01, p_10, p_01)).sum(axis=1)
+    return w_same, w_swap
+
+
 def _require_solves(painted, solves):
     """Refuse anything but the component's two phase solves (default and mirror), each a label path [N, 2, B]: an
     omitted or extra solve would change which gaps both solves support (4.34 review B #2)."""
@@ -372,6 +425,6 @@ def coverage(painting, positions, samples):
 
 
 __all__ = [
-    "PaintedChunk", "component_bin_edges", "guarded_gaps", "paint_parity", "tie_boundaries", "tie_break_bins",
-    "coverage",
+    "PaintedChunk", "component_bin_edges", "guarded_gaps", "paint_parity", "paint_parity_scores", "tie_boundaries",
+    "tie_break_bins", "coverage",
 ]

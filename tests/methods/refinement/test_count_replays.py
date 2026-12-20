@@ -60,7 +60,7 @@ def test_common_block_options_bound_every_deletion_and_certify_the_skip():
     # terms of 60 samples (at 10 per founder the exact call is still clear, band [11.6, 128.8], but the bound is
     # 0.1 nats short of proving it and the round runs).
     fixture = count_fixture(copies=20)
-    engine, _, rows, budget = count_inputs(fixture)
+    engine, geometry, rows, budget = count_inputs(fixture)
     work = engine.workspace
     sigma, offsets = count.option_scores(work.leaves, work.offsets, work.windows.view(2), 2)
     normalisers = engine.normalisers(2, budget)
@@ -77,8 +77,18 @@ def test_common_block_options_bound_every_deletion_and_certify_the_skip():
     component, result = B.refine(fixture)
     assert_array_equal(component.rows, rows)
     (round_,) = result.decisions
-    assert round_.accept_larger and not round_.ambiguous and round_.skipped_by_bound
-    assert not round_.refitted and round_.band_bound > 5
+    # With the founder gate the common score bound does not settle the
+    # evidence of a relinked alternative. Require the actual refit.
+    assert round_.accept_larger and not round_.ambiguous and not round_.skipped_by_bound
+    assert round_.refitted
+    # The path-only decision is still certified without any refits.
+    bare = count.count_pass(
+        engine, geometry, rows, code(fixture), CountRuleParameters(bootstrap_resamples=200),
+        budget, ("subset-proof", 1), gate=None,
+    )
+    deletion = next(d for d in bare.decisions if d.kind == "deletion")
+    assert deletion.accept_larger and deletion.skipped_by_bound
+    assert not deletion.refitted and deletion.band_bound > 5
 
 
 @pytest.mark.method_unit("rc12")

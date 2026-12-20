@@ -11,8 +11,8 @@ from haplotype_reconstruction.science.selection.parameters import SelectionParam
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("gap,expected", [(0.7, 5), (0.9, 0)])
-def test_starts_and_outcomes_share_the_width_guard(monkeypatch, reverse, gap, expected):
+@pytest.mark.parametrize("gap", [0.7, 0.9])
+def test_starts_and_outcomes_share_the_width_guard(monkeypatch, reverse, gap):
     cfg = SelectionParameters()
     q = cfg.search.decision_tolerance
     values = -np.arange(6) * gap * q
@@ -29,11 +29,13 @@ def test_starts_and_outcomes_share_the_width_guard(monkeypatch, reverse, gap, ex
     monkeypatch.setattr(rounds, "selection_objective", lambda fit, context: fit.score)
     ties = TieCounter()
     chosen = rounds._searched_starts(starts, None, cfg, None, None, ties, reverse, None)
-    assert len(chosen) == 1
-    np.testing.assert_array_equal(chosen[0], starts[expected])
+    # Leader-anchored bands (D01-02 / D04-30): only starts within q of leader 0.0 (indices 0, 1) join class 0;
+    # neither gap chains down to index 5 (no 4q -> 0 snap, wide == 0).
+    assert len(chosen) == 2
+    assert {p.tobytes() for p in chosen} == {starts[0].tobytes(), starts[1].tobytes()}
     winner, alternatives = rounds._best_outcome(outcomes, q, ties, reverse=reverse)
-    assert winner is outcomes[expected] and not alternatives
-    assert all(e.wide == int(gap > 0.8) for e in ties.record().entries)
+    assert {o.fit.panel.tobytes() for o in (winner, *alternatives)} == {starts[0].tobytes(), starts[1].tobytes()}
+    assert all(e.wide == 0 for e in ties.record().entries)
 
 
 def test_frequencies_can_open_a_flip_during_an_em_tail():

@@ -173,8 +173,8 @@ def test_t2_49_pure_drop_plan_defers_multi_member_tie_classes_and_fixes_11_path(
 
 @pytest.mark.method_unit("aj21", "aj23")
 def test_act52_tie_census_is_strictly_observational(monkeypatch):
-    """ACT-52 / T2-50 / K-02: census preserves _SETTLE_ENDPOINT_CAP, dedup, duplicate collapse, and all_uncond."""
-    # 1. _run_seed_births: 20 distinct seeds, top 6 fail settle, seed 19 would survive with LL=10.0.
+    """ACT-52 / T2-50 / K-02 / D06-18: census preserves lossless bound-driven settling, dedup, duplicate collapse, and all_uncond."""
+    # 1. _run_seed_births: 20 distinct seeds, batch size 3; seed 2 survives at LL=96.0, pruning seeds 3..19 by exact upper bound.
     n_seeds = 20
     selected = [(i, 0) for i in range(n_seeds)]
     lls = [float(100 - 2 * i) for i in range(n_seeds)]
@@ -187,12 +187,14 @@ def test_act52_tie_census_is_strictly_observational(monkeypatch):
         def fake_settle(panel, scores, key=None):
             sid = int(key.split("seed")[1])
             settled.append(sid)
-            survives = sid == 19
+            survives = sid in (2, 19)
             return list(panel), scores.copy(), dict(removed_pure=0, decided=None), survives
 
         s = SimpleNamespace(
             selected=selected,
             likelihood=0.0,
+            baseline_scores=np.zeros(2),
+            forwards_kept=3,
             count_steps=1,
             count={"seed_refits": 0},
             events=[],
@@ -200,18 +202,19 @@ def test_act52_tie_census_is_strictly_observational(monkeypatch):
             seed_families={},
             label=label,
             tie_settings=TieSettings(census=census_sink),
-            counter=SimpleNamespace(settle=fake_settle, label=label),
+            counter=SimpleNamespace(settle=fake_settle, growth_test=free_growth_test, label=label),
             concurrent=lambda fn, items: [fn(i) for i in items],
             class_winner=lambda _k, cands, *_a, **_kw: cands[0],
             panel_link=lambda _p: 0.0,
         )
         best, cands = count_step._run_seed_births(s)
-        skipped = [e["seed"] for e in s.events if e["stage"] == "count_seed" and e["settle"].get("skipped_settle_cap")]
-        return settled, best, cands, skipped
+        pruned = [e["seed"] for e in s.events if e["stage"] == "count_seed" and e["settle"].get("pruned_by_bound")]
+        best_key = None if best is None else (float(best[0]), list(best[1]))
+        return settled, best_key, len(cands), pruned
 
     sink: list = []
     base = _run_seed_case(None, None)
-    assert base[0] == [0, 1, 2, 3, 4, 5] and base[1] is None and len(base[3]) == 14
+    assert base[0] == [0, 1, 2] and base[1] is not None and base[1][0] == 96.0 and base[3] == list(range(3, 20))
     assert _run_seed_case(sink.append, None) == base
     assert _run_seed_case(sink.append, "b0") == base
 
@@ -219,8 +222,8 @@ def test_act52_tie_census_is_strictly_observational(monkeypatch):
     same_p = selected + [(200, 1)]
     same_sc = np.array([50.0, 0.0])
     monkeypatch.setattr(count_step, "refit_seeds", lambda *_a: [(list(same_p), same_sc.copy(), 50.0, [])] * n_seeds)
-    settled_same, _, _, skipped_same = _run_seed_case(sink.append, "b0")
-    assert len(settled_same) == 1 and skipped_same == []
+    settled_same, _, _, pruned_same = _run_seed_case(sink.append, "b0")
+    assert len(settled_same) == 1 and pruned_same == []
     monkeypatch.undo()
 
     # 3. settle() duplicate collapse + all_uncond bulk drop run identically under census without O(K) PanelForwards.
@@ -841,9 +844,10 @@ def test_t2_53_54_55_slots_validation_cap_family_and_replay_loop_doc():
 
 @pytest.mark.method_unit("aj01", "aj02")
 def test_447_join_code_roots_overloads_and_hygiene():
-    """JOIN_CODE_ROOTS covers 86 modules with no forbidden imports/tokens or undeclared join overloads."""
+    """JOIN_CODE_ROOTS covers 87 modules with no forbidden imports/tokens or undeclared join overloads."""
     closure = dependency_closure(JOIN_CODE_ROOTS)
-    assert len(closure) == 86
+    assert len(closure) == 87
+    assert "haplotype_reconstruction.science.assembly.prepared" in closure  # shared site informativity
     assert "haplotype_reconstruction.core.positions" in closure  # ChromosomeGeneticMap.inverse_morgans
     for py_file in sorted(JOIN_DIR.glob("*.py")):
         text = py_file.read_text()

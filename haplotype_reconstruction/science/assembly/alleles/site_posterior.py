@@ -45,6 +45,7 @@ from .parameters import (
     MAX_EXACT_BITS,
     POLYNOMIAL_CANCELLATION,
     SITE_ASCENT_BACKSTOP,
+    SITE_BASIN_DROP_NATS,
     SITE_BALL_CONFIGURATIONS,
     SITE_BALL_MINIMUM_RADIUS,
     SITE_BP_DAMPING,
@@ -84,6 +85,8 @@ _MIN_MULTIMODAL_MASS = 0.25
 # Minimum non-monotone saddle weight (nats) connecting active founders in Step B component search (A15-04).
 _COMPONENT_INTERACTION_NATS = 0.05
 _STRONG_COMPONENT_INTERACTION_NATS = 1.5
+# Minimum local 1- or 2-bit flip gain (nats) for a small active component to be barrier-free (F3 / D05-14).
+_SOFT_COMPONENT_GAIN_NATS = 2.0
 _MAX_CORE_REFRESHES = 2
 # Maximum deduplicated multi-centre balls in METHOD_CORE_BALL symmetric union (covers up to 2^3 tied pairs; A37-08).
 _MAX_BALL_CENTERS = 8
@@ -196,6 +199,11 @@ def _saddle_weight(l00, l10, l01, l11):
     return (2.0 * ws if ws > 0.0 else 0.0) + (2.0 * wd if wd > 0.0 else 0.0)
 
 
+# Smooth GL spread ramp width and carrier-support ramp width (D05-24).
+_FEEDBACK_SPREAD_SCALE = 1e-6  # C^1 smoothstep on [0, 1e-6]: exact 0 at flat GL, exact 1 for spread >= 1e-6
+_SUPPORT_RAMP_WIDTH = 0.05  # C^1 smoothstep above 0.5 + half_band eliminating integer +-1 support cliff
+
+
 @kernel(overloads="f64[1]:A|f64[1], f64[1]", cache=True, nogil=True)
 def _feedback_evidence(gl, e):
     """e = gl / sum(gl) (in place); False when the sample is uninformative (no mass or flat evidence)."""
@@ -205,6 +213,31 @@ def _feedback_evidence(gl, e):
     for genotype in range(3):
         e[genotype] = gl[genotype] / total
     return not np.max(e) - np.min(e) < FEEDBACK_UNIFORM_TOLERANCE
+
+
+@kernel(overloads="f64[1]:A|f64[1], f64[1]", cache=True, nogil=True)
+def _feedback_evidence_weight(gl, e):
+    """e = gl / sum(gl) (in place); return C^1 smooth spread weight in [0, 1] (D05-24a).
+
+    Exact 0.0 on zero/flat GLs (max(e) == min(e)), smooth on (0, 1e-6), exact 1.0 on real informative
+    GLs (spread >= 1e-6), eliminating the discontinuous 1e-12 drop in carried_mass and support.
+    """
+    total = gl.sum()
+    if total <= 0.0:
+        return 0.0
+    for genotype in range(3):
+        e[genotype] = gl[genotype] / total
+    e_max = e[0] if e[0] > e[1] else e[1]
+    if e[2] > e_max:
+        e_max = e[2]
+    e_min = e[0] if e[0] < e[1] else e[1]
+    if e[2] < e_min:
+        e_min = e[2]
+    spread = e_max - e_min
+    if spread <= 0.0:
+        return 0.0
+    u = spread / _FEEDBACK_SPREAD_SCALE
+    return 1.0 if u >= 1.0 else u * u * (3.0 - 2.0 * u)
 
 
 @kernel(overloads="f64[1], f64[2], f64, f64, i8[1], i64[1], f64[1], f64[2]", cache=True, nogil=True)
@@ -226,18 +259,28 @@ def _feedback_quadratic(e, w, q0, q2, fixed, bit_index, unary, coupling):
     return constant
 
 
+@kernel(overloads="f64[2], i64, f64[1], f64[1], f64, f64", cache=True, nogil=True)
+def _carrier_support_weighted(w, k, support, carried_mass, half_band, weight):
+    """Smooth GL-weighted carrier support and mass of each founder from one sample's pair weights (D05-24)."""
+    inside = 0
+    lo_c = 0.5 + half_band
+    lo_in = 0.5 - half_band
+    for i in range(k):
+        carried = w[i, :].sum() + w[:, i].sum() - w[i, i]
+        carried_mass[i] += weight * carried
+        if carried > lo_c:
+            u = (carried - lo_c) / _SUPPORT_RAMP_WIDTH
+            s_w = 1.0 if u >= 1.0 else u * u * (3.0 - 2.0 * u)
+            support[i] += weight * s_w
+        elif carried >= lo_in:
+            inside += 1
+    return inside
+
+
 @kernel(overloads="f64[2], i64, f64[1], f64[1], f64", cache=True, nogil=True)
 def _carrier_support(w, k, support, carried_mass, half_band):
     """Carrier support of each founder from one sample's pair weights (in place)."""
-    inside = 0
-    for i in range(k):
-        carried = w[i, :].sum() + w[:, i].sum() - w[i, i]
-        carried_mass[i] += carried
-        if carried > 0.5 + half_band:
-            support[i] += 1.0
-        elif carried >= 0.5 - half_band:
-            inside += 1
-    return inside
+    return _carrier_support_weighted(w, k, support, carried_mass, half_band, 1.0)
 
 
 @kernel(overloads=_fb("f64"), cache=True, nogil=True)
@@ -254,14 +297,17 @@ def _exact_feedback(gl, observed, weights, cohort, half_band):
     e = np.empty(3)
     inside = 0
     for sample in range(n):
-        if not observed[sample] or not _feedback_evidence(gl[sample], e):
+        if not observed[sample]:
+            continue
+        w_gl = _feedback_evidence_weight(gl[sample], e)
+        if not (w_gl > 0.0):
             continue
         w = weights[sample]
         unary = np.zeros(k)
         coupling = np.zeros((k, k))
         q0, q2 = cohort[sample, 0], cohort[sample, 1]
         constant = _feedback_quadratic(e, w, q0, q2, fixed, bit_index, unary, coupling)
-        inside += _carrier_support(w, k, support, carried_mass, half_band)
+        inside += _carrier_support_weighted(w, k, support, carried_mass, half_band, w_gl)
         values = quadratic_values(constant, unary, coupling)
         w_sum = 0.0
         for i in range(s):
@@ -313,7 +359,10 @@ def _feedback_quadratics_and_guard(gl, observed, weights, cohort, half_band):
     e = np.empty(3)
     inside = 0
     for sample in range(n):
-        if not observed[sample] or not _feedback_evidence(gl[sample], e):
+        if not observed[sample]:
+            continue
+        w_gl = _feedback_evidence_weight(gl[sample], e)
+        if not (w_gl > 0.0):
             continue
         use[sample] = True
         lo = min(e[0], e[1], e[2])
@@ -323,7 +372,7 @@ def _feedback_quadratics_and_guard(gl, observed, weights, cohort, half_band):
             any_guarded = True
         w = weights[sample]
         constants[sample] = _feedback_quadratic(e, w, cohort[sample, 0], cohort[sample, 1], fixed, bit_index, unaries[sample], couplings[sample])
-        inside += _carrier_support(w, k, support, carried_mass, half_band)
+        inside += _carrier_support_weighted(w, k, support, carried_mass, half_band, w_gl)
     return constants, unaries, couplings, use, sample_guarded, any_guarded, support, carried_mass, inside
 
 
@@ -2227,6 +2276,40 @@ def _append_unique_mask(masks, n_centers, cm):
     return n_centers + 1
 
 
+@kernel(overloads="i64[1], f64[1], f64[2], i64, f64", cache=True, nogil=True)
+def _select_sub_core(core, single, pair, exact_bits, improvement):
+    """Select up to ``exact_bits`` most-uncertain core positions via leader-anchored whole-class admission (D05-15b,c)."""
+    c = len(core)
+    u_score = np.empty(c, np.float64)
+    for t in range(c):
+        ci = core[t]
+        sc = single[ci]
+        for u_t in range(c):
+            if u_t != t:
+                cu = core[u_t]
+                pv = pair[ci, cu] if ci < cu else pair[cu, ci]
+                if pv > sc:
+                    sc = pv
+        u_score[t] = sc
+    u_order = np.argsort(-u_score, kind="mergesort")
+    sub_pos = np.empty(exact_bits, np.int64)
+    n_sub = np.int64(0)
+    pos_u = 0
+    while pos_u < c:
+        leader_v = u_score[u_order[pos_u]]
+        cls_end = pos_u + 1
+        while cls_end < c and (leader_v - u_score[u_order[cls_end]]) <= improvement:
+            cls_end += 1
+        cls_size = cls_end - pos_u
+        if n_sub + cls_size > exact_bits:
+            break
+        for p_u in range(pos_u, cls_end):
+            sub_pos[n_sub] = u_order[p_u]
+            n_sub += 1
+        pos_u = cls_end
+    return sub_pos, n_sub
+
+
 @kernel(
     overloads=(
         f"f64[1], f64[2], f64[3], {_CORE}, f64[1], i64[1], i64[1], b[1],"
@@ -2315,70 +2398,83 @@ def _symmetric_ball_marginals(
             pos = cls_end
 
     # 2a. Exact single-bit ties (|single[ci]| <= improvement): admit whole class or none.
+    n_centers_pre_s2a = n_centers
     s2a_masks = np.empty(max(1, c), np.int64)
     n_s2a = np.int64(0)
-    omitted_tie_founder = np.zeros(m, np.bool_)
-    any_omitted_tie = False
+    n_eff_s2a = 0.0
     for t in range(c):
-        if single[core[t]] >= -improvement:
-            cm = base_mask ^ (np.int64(1) << t)
-            seen = False
-            for k_i in range(n_centers):
-                if center_masks[k_i] == cm:
-                    seen = True
-                    break
-            if not seen:
+        cm = base_mask ^ (np.int64(1) << t)
+        seen = False
+        for k_i in range(n_centers_pre_s2a):
+            if center_masks[k_i] == cm:
+                seen = True
+                break
+        if not seen:
+            s_val = single[core[t]]
+            # Continuous effective single-bit tie mass (2 * sigmoid(single) = 1.0 at exact tie, decays smoothly).
+            n_eff_s2a += 2.0 * _logistic(s_val)
+            if s_val >= -improvement:
                 s2a_masks[n_s2a] = cm
                 n_s2a += 1
-    if n_s2a > 0:
-        if n_centers + n_s2a <= _MAX_BALL_CENTERS:
-            for k_i in range(n_s2a):
-                center_masks[n_centers] = s2a_masks[k_i]
-                n_centers += 1
-        else:
-            any_omitted_tie = True
-            for t in range(c):
-                if single[core[t]] >= -improvement:
-                    omitted_tie_founder[core[t]] = True
+    if n_s2a > 0 and n_centers + n_s2a <= _MAX_BALL_CENTERS:
+        for k_i in range(n_s2a):
+            center_masks[n_centers] = s2a_masks[k_i]
+            n_centers += 1
+    slack_a = float(_MAX_BALL_CENTERS - n_centers_pre_s2a)
+    if n_eff_s2a > slack_a:
+        u_oa = (n_eff_s2a - slack_a) / 1.0
+        ov_a = 1.0 if u_oa >= 1.0 else u_oa * u_oa * (3.0 - 2.0 * u_oa)
+    else:
+        ov_a = 0.0
 
-    # 2b. Barrier-separated exact pair ties in core: admit whole class or none (conservatively guard shell if radius < 2).
+    # 2b. Barrier-separated exact pair ties in core: admit whole class or none (smooth Boltzmann guard if radius < 2).
+    n_centers_pre_s2b = n_centers
     s2b_masks = np.empty(_MAX_BALL_CENTERS, np.int64)
     n_s2b = np.int64(0)
+    n_eff_s2b = 0.0
     pair_overflow = False
+    bar_w = np.empty(c, np.float64)
+    for t in range(c):
+        neg_s = -single[core[t]]
+        if neg_s <= 0.0:
+            bar_w[t] = 0.0
+        elif neg_s >= 1.0:
+            bar_w[t] = 1.0
+        else:
+            bar_w[t] = neg_s * neg_s * (3.0 - 2.0 * neg_s)
     for t1 in range(c):
         i1 = core[t1]
-        if single[i1] >= -improvement:
-            continue
+        bw1 = bar_w[t1]
         for t2 in range(t1 + 1, c):
             i2 = core[t2]
-            if single[i2] < -improvement and pair[i1, i2] >= -improvement:
+            bw12 = bw1 * bar_w[t2]
+            if bw12 > 0.0 or (single[i1] < -improvement and single[i2] < -improvement):
+                p_val = pair[i1, i2]
                 cm = base_mask ^ (np.int64(1) << t1) ^ (np.int64(1) << t2)
                 seen = False
-                for k_i in range(n_centers):
+                for k_i in range(n_centers_pre_s2b):
                     if center_masks[k_i] == cm:
                         seen = True
                         break
                 if not seen:
-                    if n_centers + n_s2b < _MAX_BALL_CENTERS:
-                        s2b_masks[n_s2b] = cm
-                    else:
-                        pair_overflow = True
-                    n_s2b += 1
+                    if bw12 > 0.0:
+                        n_eff_s2b += bw12 * 2.0 * _logistic(p_val)
+                    if single[i1] < -improvement and single[i2] < -improvement and p_val >= -improvement:
+                        if n_centers + n_s2b < _MAX_BALL_CENTERS:
+                            s2b_masks[n_s2b] = cm
+                        else:
+                            pair_overflow = True
+                        n_s2b += 1
     if n_s2b > 0 and not pair_overflow:
         for k_i in range(n_s2b):
             center_masks[n_centers] = s2b_masks[k_i]
             n_centers += 1
-    elif pair_overflow and radius < 2:
-        any_omitted_tie = True
-        for t1 in range(c):
-            i1 = core[t1]
-            if single[i1] >= -improvement:
-                continue
-            for t2 in range(t1 + 1, c):
-                i2 = core[t2]
-                if single[i2] < -improvement and pair[i1, i2] >= -improvement:
-                    omitted_tie_founder[i1] = True
-                    omitted_tie_founder[i2] = True
+    slack_b = float(_MAX_BALL_CENTERS - n_centers_pre_s2b)
+    if radius < 2 and n_eff_s2b > slack_b:
+        u_ob = (n_eff_s2b - slack_b) / 1.0
+        ov_b = 1.0 if u_ob >= 1.0 else u_ob * u_ob * (3.0 - 2.0 * u_ob)
+    else:
+        ov_b = 0.0
 
     # 3. Disjoint-XOR closure for independent tied pairs/bits within radius (whole-wave admission).
     n = len(use)
@@ -2431,14 +2527,46 @@ def _symmetric_ball_marginals(
     # A cap on the original centres must never truncate a complementary pair.
     # Pair after selection, even for a lone centre or a distant complement.
     # B(c,R) maps exactly to B(~c,R), so deduplication also preserves symmetry.
-    paired = np.empty(2 * n_centers, np.int64)
-    paired[:n_centers] = center_masks[:n_centers]
+    # When a strongly pinned core founder suppresses global ~b while cand_b[0] holds the
+    # unpinned-core complement optimum inside B(~b, R), also pair with b ^ cand_b[0] so both
+    # complementary halves receive identical full-radius balls (F3 / D05-14).
     all_bits = (np.int64(1) << c) - 1
-    for i in range(n_centers):
+    has_unpinned_comp = False
+    unpinned_comp_mask = np.int64(0)
+    if n_cands > 0 and cand_vals[0] >= value - mm_nats:
+        diff_m0 = np.int64(0)
+        outside0 = False
+        d0 = 0
+        for i in range(m):
+            if active_bit[i] and cand_b[0, i] != b[i]:
+                t = core_pos[i]
+                if t < 0:
+                    outside0 = True
+                    break
+                diff_m0 |= np.int64(1) << t
+                d0 += 1
+        if not outside0 and d0 >= c - radius and diff_m0 != all_bits and diff_m0 != 0:
+            has_unpinned_comp = True
+            unpinned_comp_mask = diff_m0
+    n_orig_centers = n_centers
+    paired_cap = 4 * n_orig_centers if has_unpinned_comp else 2 * n_orig_centers
+    paired = np.empty(paired_cap, np.int64)
+    paired[:n_orig_centers] = center_masks[:n_orig_centers]
+    for i in range(n_orig_centers):
         n_centers = _append_unique_mask(paired, n_centers, all_bits ^ center_masks[i])
+        if has_unpinned_comp:
+            n_centers = _append_unique_mask(paired, n_centers, unpinned_comp_mask ^ center_masks[i])
     center_masks = paired
 
-    # Enumerate union U = union_k B(center_k, radius) via exact core bitmasks.
+    # Adaptive top-exact_bits uncertain sub-cube union (D05-15b,c): keeps the <= exact_bits most-uncertain core
+    # founders exactly enumerated across c = 10 -> 11 and ball_radius step-downs in O(N * K^2) time, using
+    # leader-anchored whole-class admission for exact founder-permutation and 0/1-swap equivariance.
+    exact_bits = int(settings[SETTING_EXACT_BITS])
+    sub_pos, n_sub = _select_sub_core(core, single, pair, exact_bits, improvement)
+    sub_count = (np.int64(1) << n_sub) if n_sub > radius else np.int64(0)
+    extra_rows = (3 * sub_count) if has_unpinned_comp else (2 * sub_count)
+
+    # Enumerate union U = union_k B(center_k, radius) U Cube(sub_core, b) U Cube(sub_core, ~b).
     count = len(sizes)
     flip_masks = np.zeros(count, np.int64)
     for cfg in range(1, count):
@@ -2447,7 +2575,7 @@ def _symmetric_ball_marginals(
             fm |= np.int64(1) << np.int64(flips[cfg, a])
         flip_masks[cfg] = fm
 
-    total_rows = n_centers * count
+    total_rows = n_centers * count + extra_rows
     all_masks = np.empty(total_rows, np.int64)
     all_lw = np.empty(total_rows, np.float64)
     all_dist = np.empty(total_rows, np.int8)
@@ -2477,6 +2605,76 @@ def _symmetric_ball_marginals(
             all_masks[off + cfg] = cm ^ flip_masks[cfg]
             all_lw[off + cfg] = centre_ll + ll_tmp[cfg] + lp_abs[cfg]
             all_dist[off + cfg] = sizes[cfg]
+
+    if sub_count > 0:
+        sub_core = np.empty(n_sub, np.int64)
+        sub_mask_bits = np.int64(0)
+        for s_i in range(n_sub):
+            sp_t = sub_pos[s_i]
+            sub_core[s_i] = core[sp_t]
+            sub_mask_bits |= np.int64(1) << sp_t
+        base_out = base_mask & (all_bits ^ sub_mask_bits)
+        comp_out = (all_bits ^ base_mask) & (all_bits ^ sub_mask_bits)
+        b_comp = b.copy()
+        for t in range(c):
+            b_comp[core[t]] = 1 - b[core[t]]
+        sub_ll_fwd = _core_cube_impl(
+            constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded,
+            b, sub_core, weights, e_norm,
+        )
+        sub_ll_cmp = _core_cube_impl(
+            constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded,
+            b_comp, sub_core, weights, e_norm,
+        )
+        lp_out_fwd = 0.0
+        lp_out_cmp = 0.0
+        for t in range(c):
+            bit_t = np.int64(1) << t
+            if (sub_mask_bits & bit_t) == 0:
+                if (base_out & bit_t) != 0:
+                    lp_out_fwd += prior[core[t]]
+                if (comp_out & bit_t) != 0:
+                    lp_out_cmp += prior[core[t]]
+        off_sub = n_centers * count
+        for code in range(sub_count):
+            mk_sub = np.int64(0)
+            lp_in = 0.0
+            for s_i in range(n_sub):
+                if ((code >> s_i) & 1) != 0:
+                    mk_sub |= np.int64(1) << sub_pos[s_i]
+                    lp_in += prior[sub_core[s_i]]
+            all_masks[off_sub + code] = base_out | mk_sub
+            all_lw[off_sub + code] = sub_ll_fwd[code] + lp_out_fwd + lp_in
+            all_dist[off_sub + code] = np.int8(0)
+            all_masks[off_sub + sub_count + code] = comp_out | mk_sub
+            all_lw[off_sub + sub_count + code] = sub_ll_cmp[code] + lp_out_cmp + lp_in
+            all_dist[off_sub + sub_count + code] = np.int8(0)
+        if has_unpinned_comp:
+            ucomp_out = (unpinned_comp_mask ^ base_mask) & (all_bits ^ sub_mask_bits)
+            b_ucomp = b.copy()
+            for t in range(c):
+                if (unpinned_comp_mask & (np.int64(1) << t)) != 0:
+                    b_ucomp[core[t]] = 1 - b[core[t]]
+            sub_ll_ucmp = _core_cube_impl(
+                constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded,
+                b_ucomp, sub_core, weights, e_norm,
+            )
+            lp_out_ucmp = 0.0
+            for t in range(c):
+                bit_t = np.int64(1) << t
+                if (sub_mask_bits & bit_t) == 0 and (ucomp_out & bit_t) != 0:
+                    lp_out_ucmp += prior[core[t]]
+            off_uc = off_sub + 2 * sub_count
+            for code in range(sub_count):
+                mk_sub = np.int64(0)
+                lp_in = 0.0
+                for s_i in range(n_sub):
+                    if ((code >> s_i) & 1) != 0:
+                        mk_sub |= np.int64(1) << sub_pos[s_i]
+                        lp_in += prior[sub_core[s_i]]
+                all_masks[off_uc + code] = ucomp_out | mk_sub
+                all_lw[off_uc + code] = sub_ll_ucmp[code] + lp_out_ucmp + lp_in
+                all_dist[off_uc + code] = np.int8(0)
 
     order = np.argsort(all_masks, kind="mergesort")
     u_masks = np.empty(total_rows, np.int64)
@@ -2549,14 +2747,448 @@ def _symmetric_ball_marginals(
                     shell[core[t]] += p_u
     for t in range(c):
         q[core[t]] = min(1.0, max(0.0, q[core[t]]))
-    if any_omitted_tie:
-        for i in range(m):
-            if omitted_tie_founder[i]:
-                if shell[i] < 0.5:
-                    shell[i] = 0.5
-                if boundary < 0.5:
-                    boundary = 0.5
+    # Smooth Boltzmann omitted-tie shell floor (D05-15d): hits 0.5 at exact ties when overflowing
+    # _MAX_BALL_CENTERS, decays smoothly with sigmoid(gain) and overflow weight instead of a binary cliff.
+    if ov_a > 0.0:
+        for t in range(c):
+            ci = core[t]
+            fl = ov_a * _logistic(single[ci])
+            if fl > shell[ci]:
+                shell[ci] = fl
+            if fl > boundary:
+                boundary = fl
+    if ov_b > 0.0:
+        for t1 in range(c):
+            bw1 = bar_w[t1]
+            if bw1 <= 0.0:
+                continue
+            i1 = core[t1]
+            for t2 in range(t1 + 1, c):
+                bw12 = bw1 * bar_w[t2]
+                if bw12 > 0.0:
+                    i2 = core[t2]
+                    fl = ov_b * bw12 * _logistic(pair[i1, i2])
+                    if fl > shell[i1]:
+                        shell[i1] = fl
+                    if fl > shell[i2]:
+                        shell[i2] = fl
+                    if fl > boundary:
+                        boundary = fl
     return q, shell, boundary
+
+
+@kernel(overloads=_fb("b[1], i64"), cache=True, nogil=True)
+def _bounded_pair_marginals(gl, observed, weights, cohort, use, exact_bits):
+    """Enclose marginals when a small amount of pair uncertainty connects otherwise small groups.
+
+    A strict majority unordered pair is unique. Its likelihood is known for
+    each assignment within its group. Bound *all* other mass by the minimum
+    and maximum genotype likelihood. These bounds multiply across samples,
+    so two independent sets of local tables bound every joint assignment.
+    Decline if the lower bound does not account for a majority of the upper
+    normaliser, or if the majority graph needs a larger cube.
+    """
+    k = weights.shape[1] - 1
+    n = len(use)
+    empty = np.empty(0)
+    if exact_bits < 1:
+        return empty, empty
+    links = np.zeros((k, k))
+    pairs = np.empty((n, 2), np.int64)
+    main = np.zeros(n)
+    tail = np.zeros(n)
+    for s in range(n):
+        if not use[s]:
+            continue
+        w = weights[s]
+        a, b = 0, 0
+        for i in range(k + 1):
+            for j in range(i, k + 1):
+                mass = w[i, j] if i == j else w[i, j] + w[j, i]
+                if mass > main[s]:
+                    tail[s] += main[s]
+                    main[s] = mass
+                    a, b = i, j
+                else:
+                    tail[s] += mass
+        if main[s] <= tail[s]:
+            return empty, empty
+        pairs[s, 0], pairs[s, 1] = a, b
+        if b < k:
+            links[a, b] = 1.0
+
+    group, sizes, groups = _interaction_components(links, np.ones(k, np.bool_), 0.0)
+    width = sizes.max()
+    if width > exact_bits:
+        return empty, empty
+    offsets = np.zeros(groups, np.int64)
+    bit = np.empty(k, np.int64)
+    for i in range(k):
+        g = group[i]
+        bit[i] = offsets[g]
+        offsets[g] += 1
+    lower = np.zeros((groups, 1 << width))
+    upper = np.zeros_like(lower)
+    for s in range(n):
+        if not use[s]:
+            continue
+        a, b = pairs[s, 0], pairs[s, 1]
+        g = group[a] if a < k else 0
+        e = gl[s] / gl[s].sum()
+        q0, q2 = cohort[s, 0], cohort[s, 1]
+        q1 = max(0.0, 1.0 - q0 - q2)
+        p = q2 + 0.5 * q1
+        lo, hi = tail[s] * e.min(), tail[s] * e.max()
+        for code in range(1 << sizes[g]):
+            if a == k:
+                v = q0 * e[0] + q1 * e[1] + q2 * e[2]
+            else:
+                i = (code >> bit[a]) & 1
+                if b == k:
+                    v = (1.0 - p) * e[i] + p * e[i + 1]
+                else:
+                    v = e[i + ((code >> bit[b]) & 1)]
+            lower[g, code] += math.log(max(_TINY, main[s] * v + lo))
+            upper[g, code] += math.log(max(_TINY, main[s] * v + hi))
+
+    # For a founder in group g, all other groups contribute the same
+    # log-normaliser ratio to the uncertainty in either allele's odds.
+    gaps = np.empty(groups)
+    gap = 0.0
+    for g in range(groups):
+        zl, zu = -np.inf, -np.inf
+        for code in range(1 << sizes[g]):
+            zl = _lse2(zl, lower[g, code])
+            zu = _lse2(zu, upper[g, code])
+        gaps[g] = max(0.0, zu - zl)
+        gap += gaps[g]
+    if gap >= math.log(2.0):
+        return empty, empty
+    mid, radius = np.empty(k), np.empty(k)
+    for i in range(k):
+        g = group[i]
+        rlo, rhi, alo, ahi = -np.inf, -np.inf, -np.inf, -np.inf
+        for code in range(1 << sizes[g]):
+            if (code >> bit[i]) & 1:
+                alo = _lse2(alo, lower[g, code])
+                ahi = _lse2(ahi, upper[g, code])
+            else:
+                rlo = _lse2(rlo, lower[g, code])
+                rhi = _lse2(rhi, upper[g, code])
+        rest = gap - gaps[g]
+        lo = math.exp(alo - _lse2(alo, rhi + rest))
+        hi = math.exp(ahi + rest - _lse2(ahi + rest, rlo))
+        mid[i] = 0.5 * (lo + hi)
+        radius[i] = 0.5 * max(0.0, hi - lo)
+    return mid, radius
+
+
+@kernel(overloads=_fb("b[1], i64"), cache=True, nogil=True)
+def _factor_marginals(gl, observed, weights, cohort, use, exact_bits):
+    """Exact marginalisation when each sample has a small residual support.
+
+    A mass shared by every ordered founder pair, or by every founder with
+    background, depends only on the total number of ALT bits. Condition on
+    that count. All other terms of *one sample* must remain together, since
+    its likelihood sums over pairs before the log. No small entry is dropped.
+    Return an empty vector if a component exceeds the ordinary cube limit.
+    """
+    k = weights.shape[1] - 1
+    n = len(use)
+    links = np.zeros((k, k))
+    anchor = np.full(n, -1, np.int64)
+    pair_floor = np.zeros(n)
+    bg_floor = np.zeros(n)
+    by_count = False
+    if exact_bits < 1:
+        return np.empty(0)
+    for s in range(n):
+        if not use[s]:
+            continue
+        w = weights[s]
+        floor = w[0, 0]
+        bg = w[0, k] + w[k, 0]
+        for i in range(k):
+            bg = min(bg, w[i, k] + w[k, i])
+            for j in range(k):
+                floor = min(floor, w[i, j])
+        pair_floor[s] = floor
+        bg_floor[s] = bg
+        by_count = by_count or floor > 0.0 or bg > 0.0
+        touched = 0
+        for i in range(k):
+            involved = w[i, k] + w[k, i] > bg
+            if not involved:
+                for j in range(k):
+                    if w[i, j] > floor or w[j, i] > floor:
+                        involved = True
+                        break
+            if involved:
+                touched += 1
+                if touched > exact_bits:
+                    return np.empty(0)
+                if anchor[s] < 0:
+                    anchor[s] = i
+                else:
+                    links[anchor[s], i] = 1.0
+    group, sizes, groups = _interaction_components(links, np.ones(k, np.bool_), 0.0)
+    width = sizes.max()
+    if width > exact_bits:
+        return np.empty(0)
+
+    # The local tables have at most 2**exact_bits entries. A sample with
+    # no residual can go into any one table, including a background-only row.
+    nodes = np.empty((groups, width), np.int64)
+    for g in range(groups):
+        nodes[g, :sizes[g]] = np.flatnonzero(group == g)
+    limit = k if by_count else 0
+    max_states = 1 << width
+    population = np.zeros(max_states, np.int64)
+    if by_count:
+        for code in range(1, max_states):
+            population[code] = population[code >> 1] + (code & 1)
+    local = np.empty((groups, max_states))
+    prefix = np.empty((groups + 1, limit + 1))
+    after = np.empty(limit + 1)
+    before = np.empty(limit + 1)
+    log_alt = np.full(k, -np.inf)
+    log_total = -np.inf
+    e = np.empty(3)
+    ur = np.empty((width, 2))
+    pr = np.empty((width, width, 3))
+    vals = np.empty(max_states)
+    d0 = np.empty(max_states // 2)
+    d1 = np.empty(max_states // 2)
+    for total in range(limit + 1):
+        local.fill(0.0)
+        for s in range(n):
+            if not use[s]:
+                continue
+            w = weights[s]
+            e[:] = gl[s] / gl[s].sum()
+            q0, q2 = cohort[s, 0], cohort[s, 1]
+            q1 = max(0.0, 1.0 - q0 - q2)
+            p = q2 + 0.5 * q1
+            f0 = (1.0 - p) * e[0] + p * e[1]
+            f1 = (1.0 - p) * e[1] + p * e[2]
+            ref = k - total
+            floor = pair_floor[s]
+            constant = w[k, k] * (q0 * e[0] + q1 * e[1] + q2 * e[2])
+            constant += bg_floor[s] * (ref * f0 + total * f1)
+            constant += floor * (ref * ref * e[0] + 2 * ref * total * e[1] + total * total * e[2])
+            g = group[anchor[s]] if anchor[s] >= 0 else 0
+            c = sizes[g]
+            for a in range(c):
+                i = nodes[g, a]
+                bg = w[i, k] + w[k, i] - bg_floor[s]
+                ur[a, 0] = bg * f0 + (w[i, i] - floor) * e[0]
+                ur[a, 1] = bg * f1 + (w[i, i] - floor) * e[2]
+                for d in range(a):
+                    j = nodes[g, d]
+                    mass = (w[i, j] - floor) + (w[j, i] - floor)
+                    for z in range(3):
+                        pr[d, a, z] = mass * e[z]
+            _positive_quadratic_values(constant, ur[:c], pr, vals, d0, d1)
+            for code in range(1 << c):
+                local[g, code] += math.log(max(vals[code], _TINY))
+
+        # Prefix and suffix count convolutions. Without a shared floor,
+        # the single count slot sums all assignments independently.
+        prefix.fill(-np.inf)
+        prefix[0, 0] = 0.0
+        for g in range(groups):
+            for code in range(1 << sizes[g]):
+                m = population[code]
+                for prev in range(total + 1 - m):
+                    prefix[g + 1, prev + m] = _lse2(prefix[g + 1, prev + m], prefix[g, prev] + local[g, code])
+        log_total = _lse2(log_total, prefix[groups, total])
+        after.fill(-np.inf)
+        after[total] = 0.0
+        for g in range(groups - 1, -1, -1):
+            before.fill(-np.inf)
+            for code in range(1 << sizes[g]):
+                m = population[code]
+                log_mass = -np.inf
+                for prev in range(total + 1 - m):
+                    suffix = local[g, code] + after[prev + m]
+                    before[prev] = _lse2(before[prev], suffix)
+                    log_mass = _lse2(log_mass, prefix[g, prev] + suffix)
+                for a in range(sizes[g]):
+                    if (code >> a) & 1:
+                        i = nodes[g, a]
+                        log_alt[i] = _lse2(log_alt[i], log_mass)
+            before, after = after, before
+    return np.minimum(1.0, np.exp(log_alt - log_total))
+
+
+@kernel(
+    overloads=f"f64[1], f64[2], f64[3], {_CORE}, {_FAC}, i64[1], i64[1], i8[2], f64[1], b[1], f64, i64[2], f64[1], i64",
+    cache=True, nogil=True,
+)
+def _cube_union_marginals(
+    constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, weights, e_norm,
+    b, core, rows, log_likelihood, active, peak, candidates, scores, n_candidates,
+):
+    """Combine disjoint exact core cubes under the uniform site-release prior.
+
+    Only the fixed active bits identify a cube. Multiple ascent endpoints can
+    lead to the same cube, even from opposite sides of its internal modes.
+    Each retained assignment contributes once, with its own likelihood.
+    """
+    k = len(b)
+    outside = active.copy()
+    for i in core:
+        outside[i] = False
+    seen = np.empty((2 * n_candidates + 2, k), np.int64)
+    seen[0] = b
+    n_seen = 1
+    q = np.zeros(k)
+    flags = np.zeros(rows.shape, np.bool_)
+    zero_prior = np.zeros(len(rows))
+    # Reuse the mode's likelihoods. Include the active-bit complements of
+    # competing starts and, when there is competition, of the mode itself.
+    log_total = -np.inf
+    for idx in range(-1, 2 * n_candidates + 1):
+        if idx == -1:
+            centre = b
+            ll = log_likelihood
+        else:
+            if idx == 2 * n_candidates:
+                if n_seen == 1:
+                    break
+                centre = b.copy()
+            else:
+                if scores[idx // 2] < peak - SITE_BASIN_DROP_NATS:
+                    continue
+                centre = candidates[idx // 2].copy()
+            if idx == 2 * n_candidates or idx % 2:
+                for i in range(k):
+                    if outside[i]:
+                        centre[i] = 1 - centre[i]
+            duplicate = False
+            for j in range(n_seen):
+                same = True
+                for i in range(k):
+                    if outside[i] and centre[i] != seen[j, i]:
+                        same = False
+                        break
+                if same:
+                    duplicate = True
+                    break
+            if duplicate:
+                continue
+            seen[n_seen] = centre
+            n_seen += 1
+            ll = _core_cube_impl(
+                constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded,
+                centre, core, weights, e_norm,
+            )
+            # Screen complements on the best assignment in the whole cube.
+            if ll.max() < peak - SITE_BASIN_DROP_NATS:
+                continue
+        local, _, _, _ = support_marginals(centre, core, rows, flags, ll, zero_prior)
+        best = ll.max()
+        log_z = best + math.log(np.exp(ll - best).sum())
+        combined = _lse2(log_total, log_z)
+        q += math.exp(log_z - combined) * (local - q)
+        log_total = combined
+    return q
+
+
+@kernel(overloads="f64, f64[2], f64[2], f64[1], i64[1], i64[1], f64[1]", cache=True, nogil=True)
+def _outside_component_mass(c0, u_pos, w, e, b, group, fixed):
+    """Positive mass of terms incident to neither endpoint of each component.
+
+    Group the terms at b by the components of their endpoints. Excluding
+    group g removes its row and column. Prefix and suffix sums avoid both
+    cancellation and a full scan per exclusion. Inactive bits use the last bin.
+    """
+    groups = len(fixed)
+    table = np.zeros((groups + 1, groups + 1))
+    for i in range(len(b)):
+        gi = group[i] if group[i] >= 0 else groups
+        table[gi, gi] += u_pos[i, b[i]]
+        for j in range(i + 1, len(b)):
+            gj = group[j] if group[j] >= 0 else groups
+            table[gi, gj] += (w[i, j] + w[j, i]) * e[b[i] + b[j]]
+    fixed[:] = c0
+    for i in range(groups + 1):
+        prefix = 0.0
+        for g in range(groups):
+            if g != i:
+                fixed[g] += prefix
+            prefix += table[i, g]
+        suffix = table[i, groups]
+        for g in range(groups - 1, -1, -1):
+            if g != i:
+                fixed[g] += suffix
+            suffix += table[i, g]
+
+
+@kernel(
+    overloads="f64[1], f64[2], f64[3], b[1], i64[1], i64[1], i64[1], f64[1], f64[3], f64[3], f64[2], f64[1], b[1], f64[2]",
+    cache=True, nogil=True,
+)
+def _component_cube(base, field, couplings, use, b, core, group, c0, u_pos, weights, e_norm, scales, guarded, fixed):
+    """Exact small-component log likelihoods from Q(b) and its local fields.
+
+    Eliminate only the component's own terms from each field to recover the
+    unary with the outside fixed. The constant then follows by evaluating the
+    reduced polynomial at b. Component sizes are bounded by the exact-bit limit.
+    """
+    c = len(core)
+    g = group[core[0]]
+    size = 1 << c
+    ll = np.zeros(size)
+    unary = np.empty(c)
+    coupling = np.zeros((c, c))
+    u_r = np.empty((c, 2))
+    p_r = np.empty((c, c, 3))
+    d0 = np.empty(size // 2)
+    d1 = np.empty(size // 2)
+    for s in range(len(use)):
+        if not use[s]:
+            continue
+        constant = base[s]
+        for a in range(c):
+            i = core[a]
+            term = field[s, i]
+            for d in range(c):
+                if a != d and b[core[d]]:
+                    term -= couplings[s, i, core[d]]
+            unary[a] = term
+            if b[i]:
+                constant -= term
+            for d in range(a):
+                j = core[d]
+                coupling[a, d] = couplings[s, i, j]
+                if b[i] and b[j]:
+                    constant -= coupling[a, d]
+        values = quadratic_values(constant, unary, coupling)
+        if guarded[s] and values.min() < POLYNOMIAL_CANCELLATION * scales[s]:
+            # Build the non-incident terms once per guarded sample and basin.
+            # Across disjoint components each bit visits all its neighbours once.
+            w = weights[s]
+            e = e_norm[s]
+            if fixed[s, g] < 0.0:
+                _outside_component_mass(c0[s], u_pos[s], w, e, b, group, fixed[s])
+            for a in range(c):
+                i = core[a]
+                u_r[a, 0] = u_pos[s, i, 0]
+                u_r[a, 1] = u_pos[s, i, 1]
+                for j in range(len(b)):
+                    if group[j] != g:
+                        wij = w[i, j] + w[j, i]
+                        u_r[a, 0] += wij * e[b[j]]
+                        u_r[a, 1] += wij * e[b[j] + 1]
+                for d in range(a):
+                    j = core[d]
+                    for dosage in range(3):
+                        p_r[d, a, dosage] = (w[i, j] + w[j, i]) * e[dosage]
+            _positive_quadratic_values(fixed[s, g], u_r, p_r, values, d0, d1)
+        for code in range(size):
+            ll[code] += math.log(max(values[code], _TINY))
+    return ll
 
 
 @kernel(overloads=_fb("f64[1]"), cache=True, nogil=True)
@@ -2581,12 +3213,20 @@ def site_release_marginals(gl, observed, weights, cohort, settings):
         c0, u_pos, p_pos, scales = _empty_guard()
         e_norm = np.empty((0, 0))
     (
-        b, core, rows, flips, sizes, log_likelihood, log_prior, _, _, info, active_bit, multimodal_bits,
+        b, core, rows, flips, sizes, log_likelihood, log_prior, _, _, info, active_bit, _multimodal_bits,
         single, pair, value, cand_b, cand_vals, n_cands,
     ) = _compact_core_support_full(
         constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, np.bool_(any_guarded),
         prior, mass, settings, np.bool_(True), weights, e_norm,
     )
+    # Keep search diagnostics, including multimodality, even when independent
+    # likelihood factors allow exact integration with no omitted shell.
+    independent = _factor_marginals(gl, observed, weights, cohort, use, int(settings[SETTING_EXACT_BITS]))
+    if len(independent):
+        return independent, count, mass, np.zeros(k), info, 0.0, inside
+    bounded, radius = _bounded_pair_marginals(gl, observed, weights, cohort, use, int(settings[SETTING_EXACT_BITS]))
+    if len(bounded):
+        return bounded, count, mass, radius, info, radius.max(), inside
     if info[INFO_METHOD] == METHOD_CORE_BALL:
         q, shell, boundary = _symmetric_ball_marginals(
             constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, np.bool_(any_guarded),
@@ -2594,13 +3234,401 @@ def site_release_marginals(gl, observed, weights, cohort, settings):
             single, pair, value, cand_b, cand_vals, n_cands, settings, weights, e_norm,
         )
     else:
-        q, shell, boundary, _ = support_marginals(b, core, rows, np.zeros(rows.shape, np.bool_), log_likelihood, log_prior)
+        q = _cube_union_marginals(
+            constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, np.bool_(any_guarded),
+            weights, e_norm, b, core, rows, log_likelihood, active_bit, value, cand_b, cand_vals, n_cands,
+        )
+        shell = np.zeros(k)
+        boundary = 0.0
+
+    # Only the sparse ball needs local approximations for uncovered optima.
+    if info[INFO_METHOD] == METHOD_CORE_BALL and n_cands > 0:
+        in_core = np.zeros(k, np.bool_)
+        c_len = len(core)
+        for t in range(c_len):
+            in_core[core[t]] = True
+        n_active = 0
+        for i in range(k):
+            if active_bit[i]:
+                n_active += 1
+        radius = int(info[INFO_RADIUS])
+        multi_ball_active = c_len <= 60 and radius > 0
+        in_sub = np.zeros(k, np.bool_)
+        has_sub = False
+        has_ucomp_sub = False
+        if multi_ball_active:
+            sub_pos, n_sub = _select_sub_core(core, single, pair, int(settings[SETTING_EXACT_BITS]), settings[SETTING_IMPROVEMENT])
+            if n_sub > radius:
+                has_sub = True
+                for s_i in range(n_sub):
+                    in_sub[core[sub_pos[s_i]]] = True
+                if cand_vals[0] >= value - settings[SETTING_MULTIMODAL_NATS]:
+                    d0_u = 0
+                    out0_u = False
+                    for i in range(k):
+                        if active_bit[i] and cand_b[0, i] != b[i]:
+                            if in_core[i]:
+                                d0_u += 1
+                            else:
+                                out0_u = True
+                                break
+                    if not out0_u and d0_u >= c_len - radius and d0_u < c_len and d0_u > 0:
+                        has_ucomp_sub = True
+        uniq_b = np.empty((2 * n_cands + 1, k), np.int64)
+        uniq_val = np.empty(2 * n_cands + 1, np.float64)
+        n_uniq = 0
+        n_samp = len(use)
+        base_u = np.zeros(n_samp, np.float64)
+        field_u = np.zeros((n_samp, k), np.float64)
+        comp_b = np.empty(k, np.int64)
+        for idx in range(n_cands):
+            val_c = cand_vals[idx]
+            if val_c < value - SITE_BASIN_DROP_NATS:
+                continue
+            same_as_b = True
+            outside = False
+            d_core = 0
+            diff_out_sub = 0
+            same_out_sub = 0
+            diff_out_ucomp = 0
+            for i in range(k):
+                if active_bit[i]:
+                    differs = cand_b[idx, i] != b[i]
+                    if differs:
+                        same_as_b = False
+                        if in_core[i]:
+                            d_core += 1
+                            if has_sub and not in_sub[i]:
+                                diff_out_sub += 1
+                        else:
+                            outside = True
+                    elif has_sub and in_core[i] and not in_sub[i]:
+                        same_out_sub += 1
+                    if has_ucomp_sub and in_core[i] and not in_sub[i] and cand_b[idx, i] != cand_b[0, i]:
+                        diff_out_ucomp += 1
+            if same_as_b:
+                continue
+            # Skip candidates already enumerated inside the core cube, symmetric ball union, or sub-cube.
+            if not outside:
+                if d_core <= radius:
+                    continue
+                if multi_ball_active and d_core >= c_len - radius:
+                    continue
+                if has_sub and (diff_out_sub == 0 or same_out_sub == 0 or (has_ucomp_sub and diff_out_ucomp == 0)):
+                    continue
+            # Deduplicate uncovered basins on active bits (keeping highest log-posterior).
+            found_u = -1
+            for u_i in range(n_uniq):
+                same_u = True
+                for i in range(k):
+                    if active_bit[i] and cand_b[idx, i] != uniq_b[u_i, i]:
+                        same_u = False
+                        break
+                if same_u:
+                    found_u = u_i
+                    break
+            if found_u >= 0:
+                if val_c > uniq_val[found_u]:
+                    uniq_val[found_u] = val_c
+            else:
+                for i in range(k):
+                    uniq_b[n_uniq, i] = cand_b[idx, i]
+                uniq_val[n_uniq] = val_c
+                n_uniq += 1
+            # Pair every uncovered basin with its exact active-bit complement ~b_u (when uncovered) so
+            # Boltzmann weighting preserves exact 0/1 REF/ALT swap equivariance on symmetric sites.
+            comp_same_b = True
+            comp_outside = False
+            comp_d_core = 0
+            comp_diff_out = 0
+            comp_same_out = 0
+            comp_diff_ucomp = 0
+            for i in range(k):
+                cv = (1 - cand_b[idx, i]) if active_bit[i] else cand_b[idx, i]
+                comp_b[i] = cv
+                if active_bit[i]:
+                    differs = cv != b[i]
+                    if differs:
+                        comp_same_b = False
+                        if in_core[i]:
+                            comp_d_core += 1
+                            if has_sub and not in_sub[i]:
+                                comp_diff_out += 1
+                        else:
+                            comp_outside = True
+                    elif has_sub and in_core[i] and not in_sub[i]:
+                        comp_same_out += 1
+                    if has_ucomp_sub and in_core[i] and not in_sub[i] and cv != cand_b[0, i]:
+                        comp_diff_ucomp += 1
+            comp_covered = comp_same_b
+            if not comp_covered and not comp_outside:
+                if comp_d_core <= radius:
+                    comp_covered = True
+                elif multi_ball_active and comp_d_core >= c_len - radius:
+                    comp_covered = True
+                elif has_sub and (comp_diff_out == 0 or comp_same_out == 0 or (has_ucomp_sub and comp_diff_ucomp == 0)):
+                    comp_covered = True
+            if not comp_covered:
+                found_c = -1
+                for u_i in range(n_uniq):
+                    same_u = True
+                    for i in range(k):
+                        if active_bit[i] and comp_b[i] != uniq_b[u_i, i]:
+                            same_u = False
+                            break
+                    if same_u:
+                        found_c = u_i
+                        break
+                if found_c < 0:
+                    _local_fields_impl(
+                        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded,
+                        np.bool_(any_guarded), comp_b, base_u, field_u, weights, e_norm,
+                    )
+                    val_comp = _log_posterior(base_u, use, prior, comp_b)
+                    if val_comp >= value - SITE_BASIN_DROP_NATS:
+                        for i in range(k):
+                            uniq_b[n_uniq, i] = comp_b[i]
+                        uniq_val[n_uniq] = val_comp
+                        n_uniq += 1
+        if n_uniq > 0:
+            # Close the active-bit complement pair {b, ~b_active} symmetrically with {b_u, ~b_u} (m1):
+            # - When multi_ball_active and all active bits are in core (c_len == n_active), U is closed under
+            #   active-bit complement and covers both B(b, r) and B(~b_active, r) (strictly disjoint whenever
+            #   n_uniq > 0, since an uncovered state implies c_len >= 2*r + 2). Weighting U by
+            #   exp(V(b)) + exp(V(~b_active)) matches the {b_u, ~b_u} pair weight in uniq_b, fixing the 2x
+            #   Boltzmann bias and restoring exact REF/ALT swap equivariance on tied multi-clique sites.
+            # - Otherwise (c_len < n_active or single-ball mode), ~b_active is outside U: keep w_primary = exp(V(b))
+            #   (preserving exact 50/50 symmetry on tied basins with outside-of-core flips) and append ~b_active to
+            #   uniq_b if not already present and within 40 nats of value.
+            for i in range(k):
+                comp_b[i] = (1 - b[i]) if active_bit[i] else b[i]
+            comp_b0_in_u = multi_ball_active and c_len == n_active
+            add_comp_b_to_primary = False
+            val_comp_b = -np.inf
+            if comp_b0_in_u:
+                _local_fields_impl(
+                    constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded,
+                    np.bool_(any_guarded), comp_b, base_u, field_u, weights, e_norm,
+                )
+                val_comp_b = _log_posterior(base_u, use, prior, comp_b)
+                # When a pinned core founder suppresses global ~b while cand_b[0] holds the
+                # unpinned complement optimum covered inside B(~b, radius), use the peak of the
+                # complement-side macro-basin so primary keeps its true 2-basin weight (F3).
+                if cand_vals[0] > val_comp_b:
+                    d0_c = 0
+                    out0_c = False
+                    for i in range(k):
+                        if active_bit[i] and cand_b[0, i] != b[i]:
+                            if in_core[i]:
+                                d0_c += 1
+                            else:
+                                out0_c = True
+                                break
+                    if not out0_c and d0_c >= c_len - radius:
+                        val_comp_b = cand_vals[0]
+                if val_comp_b >= value - SITE_BASIN_DROP_NATS:
+                    add_comp_b_to_primary = True
+            else:
+                found_b0 = -1
+                for u_i in range(n_uniq):
+                    same_u = True
+                    for i in range(k):
+                        if active_bit[i] and comp_b[i] != uniq_b[u_i, i]:
+                            same_u = False
+                            break
+                    if same_u:
+                        found_b0 = u_i
+                        break
+                if found_b0 < 0:
+                    _local_fields_impl(
+                        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded,
+                        np.bool_(any_guarded), comp_b, base_u, field_u, weights, e_norm,
+                    )
+                    val_comp_b = _log_posterior(base_u, use, prior, comp_b)
+                    if val_comp_b >= value - SITE_BASIN_DROP_NATS:
+                        for i in range(k):
+                            uniq_b[n_uniq, i] = comp_b[i]
+                        uniq_val[n_uniq] = val_comp_b
+                        n_uniq += 1
+            max_v = value
+            if add_comp_b_to_primary and val_comp_b > max_v:
+                max_v = val_comp_b
+            for u_i in range(n_uniq):
+                if uniq_val[u_i] > max_v:
+                    max_v = uniq_val[u_i]
+            w_primary = math.exp(value - max_v)
+            if add_comp_b_to_primary:
+                w_primary += math.exp(val_comp_b - max_v)
+            z_tot = w_primary
+            w_u = np.empty(n_uniq, np.float64)
+            for u_i in range(n_uniq):
+                wu = math.exp(uniq_val[u_i] - max_v)
+                w_u[u_i] = wu
+                z_tot += wu
+            inv_zt = 1.0 / z_tot
+            b_u = np.empty(k, np.int64)
+            single_u = np.empty(k, np.float64)
+            pair_u = np.zeros((k, k), np.float64)
+            saddle_u = np.zeros((k, k), np.float64)
+            q_num = np.zeros(k, np.float64)
+            qu_local = np.empty(k, np.float64)
+            comp_nodes = np.empty(k, np.int64)
+            f_mass_u = np.empty(k, np.float64)
+            exact_bits_u = int(settings[SETTING_EXACT_BITS])
+            for i in range(k):
+                if active_bit[i]:
+                    q_num[i] = w_primary * q[i]
+            for u_i in range(n_uniq):
+                for i in range(k):
+                    b_u[i] = uniq_b[u_i, i]
+                _local_fields_impl(
+                    constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, np.bool_(any_guarded),
+                    b_u, base_u, field_u, weights, e_norm,
+                )
+                _flip_gains_impl(
+                    couplings, c0, u_pos, p_pos, scales, use, sample_guarded, np.bool_(any_guarded),
+                    prior, b_u, base_u, field_u, single_u, pair_u, saddle_u, weights, e_norm,
+                )
+                # Component-local marginal for uncovered basin b_u (F3 / D05-14):
+                # - Partition active bits into interaction components (|J_ij| or saddle_u > 0.05 nats)
+                #   so independent soft components never distort each other's local radius-2 ball.
+                # - Size-1: exact 2-state marginal from single_u; size-2: exact 4-state marginal from
+                #   single_u + pair_u; soft barrier-free components of size 3..exact_bits (e.g.
+                #   frustrated odd cliques): exact 2^|C| cube; all other components: component-local
+                #   radius-2 Boltzmann marginal over {b_u} U 1-flips U 2-flips in O(|C|^2).
+                for i in range(k):
+                    for j in range(i + 1, k):
+                        interaction = abs(pair_u[i, j] - single_u[i] - single_u[j])
+                        saddle_u[i, j] = max(saddle_u[i, j], interaction)
+                group, group_sizes, n_groups = _interaction_components(saddle_u, active_bit, _COMPONENT_INTERACTION_NATS)
+                fixed = np.full((n_samp, n_groups), -1.0) if any_guarded else np.empty((0, 0))
+                for root in range(n_groups):
+                    sz = group_sizes[root]
+                    pos = 0
+                    for i in range(k):
+                        if group[i] == root:
+                            comp_nodes[pos] = i
+                            pos += 1
+                    if sz == 1:
+                        i0 = comp_nodes[0]
+                        pf = _logistic(single_u[i0])
+                        qu_local[i0] = (1.0 - pf) if b_u[i0] else pf
+                    elif sz == 2:
+                        i0 = comp_nodes[0]
+                        i1 = comp_nodes[1]
+                        lo_i, hi_i = (i0, i1) if i0 < i1 else (i1, i0)
+                        s_lo = single_u[lo_i]
+                        s_hi = single_u[hi_i]
+                        p_lh = pair_u[lo_i, hi_i]
+                        mx_c = 0.0
+                        if s_lo > mx_c:
+                            mx_c = s_lo
+                        if s_hi > mx_c:
+                            mx_c = s_hi
+                        if p_lh > mx_c:
+                            mx_c = p_lh
+                        w00 = math.exp(-mx_c)
+                        w10 = math.exp(s_lo - mx_c)
+                        w01 = math.exp(s_hi - mx_c)
+                        w11 = math.exp(p_lh - mx_c)
+                        inv_zc = 1.0 / (w00 + w10 + w01 + w11)
+                        pf_lo = (w10 + w11) * inv_zc
+                        pf_hi = (w01 + w11) * inv_zc
+                        qu_local[lo_i] = (1.0 - pf_lo) if b_u[lo_i] else pf_lo
+                        qu_local[hi_i] = (1.0 - pf_hi) if b_u[hi_i] else pf_hi
+                    else:
+                        use_exact_comp = False
+                        if sz <= exact_bits_u:
+                            all_soft = True
+                            for a in range(sz):
+                                ia = comp_nodes[a]
+                                best_g = single_u[ia]
+                                for bb in range(sz):
+                                    if bb == a:
+                                        continue
+                                    ib = comp_nodes[bb]
+                                    pv = pair_u[ia, ib] if ia < ib else pair_u[ib, ia]
+                                    if pv > best_g:
+                                        best_g = pv
+                                if best_g <= -_SOFT_COMPONENT_GAIN_NATS:
+                                    all_soft = False
+                                    break
+                            use_exact_comp = all_soft
+                        if use_exact_comp:
+                            comp_arr = np.empty(sz, np.int64)
+                            for a in range(sz):
+                                comp_arr[a] = comp_nodes[a]
+                            comp_ll = _component_cube(
+                                base_u, field_u, couplings, use, b_u, comp_arr, group, c0, u_pos, weights, e_norm,
+                                scales, sample_guarded, fixed,
+                            )
+                            n_states = np.int64(1) << sz
+                            mx_c = -np.inf
+                            for code in range(n_states):
+                                lv = comp_ll[code]
+                                for a in range(sz):
+                                    if ((code >> a) & 1) != 0:
+                                        lv += prior[comp_arr[a]]
+                                comp_ll[code] = lv
+                                if lv > mx_c:
+                                    mx_c = lv
+                            zc = 0.0
+                            for a in range(sz):
+                                f_mass_u[a] = 0.0
+                            for code in range(n_states):
+                                wc = math.exp(comp_ll[code] - mx_c)
+                                zc += wc
+                                for a in range(sz):
+                                    if ((code >> a) & 1) != 0:
+                                        f_mass_u[a] += wc
+                            inv_zc = 1.0 / zc
+                            for a in range(sz):
+                                qu_local[comp_arr[a]] = f_mass_u[a] * inv_zc
+                        else:
+                            mx_c = 0.0
+                            for a in range(sz):
+                                ia = comp_nodes[a]
+                                if single_u[ia] > mx_c:
+                                    mx_c = single_u[ia]
+                                for bb in range(a + 1, sz):
+                                    ib = comp_nodes[bb]
+                                    pv = pair_u[ia, ib] if ia < ib else pair_u[ib, ia]
+                                    if pv > mx_c:
+                                        mx_c = pv
+                            zc = math.exp(-mx_c)
+                            for a in range(sz):
+                                f_mass_u[a] = 0.0
+                            for a in range(sz):
+                                ia = comp_nodes[a]
+                                w1 = math.exp(single_u[ia] - mx_c)
+                                zc += w1
+                                f_mass_u[a] += w1
+                            for a in range(sz):
+                                ia = comp_nodes[a]
+                                for bb in range(a + 1, sz):
+                                    ib = comp_nodes[bb]
+                                    pv = pair_u[ia, ib] if ia < ib else pair_u[ib, ia]
+                                    w2 = math.exp(pv - mx_c)
+                                    zc += w2
+                                    f_mass_u[a] += w2
+                                    f_mass_u[bb] += w2
+                            inv_zc = 1.0 / zc
+                            for a in range(sz):
+                                ia = comp_nodes[a]
+                                pf = f_mass_u[a] * inv_zc
+                                qu_local[ia] = (1.0 - pf) if b_u[ia] else pf
+                wu = w_u[u_i]
+                for i in range(k):
+                    if active_bit[i]:
+                        q_num[i] += wu * qu_local[i]
+            for i in range(k):
+                if active_bit[i]:
+                    q[i] = min(1.0, max(0.0, q_num[i] * inv_zt))
+                    shell[i] = shell[i] * w_primary * inv_zt
+
     for i in range(k):
         if not active_bit[i]:
             q[i] = _logistic(prior[i])
-            shell[i] = 0.0
-        elif multimodal_bits[i]:
-            q[i] = 0.5
             shell[i] = 0.0
     return q, count, mass, shell, info, boundary, inside
 

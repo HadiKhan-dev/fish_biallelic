@@ -603,15 +603,68 @@ def gather_likelihoods(source: Any, columns: Any, samples: Any = slice(None)) ->
     return source.gather(samples, columns)
 
 
+class _ForwardedAttribute:
+    """Non-data descriptor delegating a read-only attribute to ``self.source`` unless set on the instance."""
+
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __get__(self, instance: Any, owner: Any = None) -> Any:
+        if instance is None:
+            return self
+        source = getattr(instance, "source", None)
+        return None if source is None else getattr(source, self._name, None)
+
+
 class LikelihoodView:
     """A borrowed view of a contig's genotype likelihoods that a science module transforms on every gather (the
     observation law's allele-loss channel, science.shared.observation.MissedLikelihoods): ``shape`` and
     ``gather(samples, columns)`` as a coded source, accepted wherever a CodedLikelihoods is."""
 
     shape: tuple[int, int, int]
+    contamination_weights = _ForwardedAttribute("contamination_weights")
 
     def gather(self, samples: slice, columns: Any) -> np.ndarray:  # pragma: no cover - interface
         raise NotImplementedError
+
+
+class FounderLikelihoods(LikelihoodView):
+    """Founder-only projection, mixing each normalized triple with an uninformative observation.
+
+    The sample's own likelihoods and its read counts remain available on the source.
+    The same view can wrap corrected likelihoods during founder refit.
+    """
+
+    def __init__(self, source, weights):
+        self.source = source
+        self.weights = weights
+        self.shape = source.shape
+        self.dtype = np.dtype(np.float64)
+
+    def gather(self, samples, columns):
+        values = gather_likelihoods(self.source, columns, samples)
+        selected = _axis_indices(samples, self.shape[0], "sample")
+        w = self.weights[selected]
+        partial = np.flatnonzero((w > 0.0) & (w < 1.0))
+        if len(partial):
+            # Dense slices can alias the evidence. Coded gathers own their buffer.
+            if not isinstance(self.source, CodedLikelihoods):
+                values = values.copy()
+            for i in partial:
+                values[i] *= w[i]
+                values[i] += (1.0 - w[i]) / 3.0
+        return values
+
+
+def founder_likelihoods(source, weights):
+    """Keep the zero-copy path for binary weights. The observation mask excludes zero-weight rows."""
+    if weights is None or isinstance(source, FounderLikelihoods):
+        return source
+    if not np.any((weights > 0.0) & (weights < 1.0)):
+        return source
+    return FounderLikelihoods(source, weights)
 
 
 def _restore_likelihood_slice(compact: CodedLikelihoods) -> LikelihoodSlice:
@@ -650,6 +703,10 @@ class LikelihoodSlice:
     def nbytes(self) -> int:
         return 0  # borrowed source; no interval payload has been materialised
 
+    @property
+    def contamination_weights(self) -> np.ndarray | None:
+        return getattr(self.source, "contamination_weights", None)
+
     def gather(self, samples: Any, columns: Any) -> np.ndarray:
         lo, hi = self._bounds()
         columns = _columns(columns, hi - lo)
@@ -663,6 +720,10 @@ class LikelihoodSlice:
             lo = min(base_hi, base_lo + lo)
             hi = min(base_hi, base_lo + hi)
             source = source.source
+        if isinstance(source, FounderLikelihoods):
+            # Keep transport bounded to the requested discovery block.
+            block = slice_likelihoods(source.source, lo, hi)
+            return (LikelihoodSlice, (FounderLikelihoods(block, source.weights), 0, hi - lo))
         if isinstance(source, CodedLikelihoods) and (lo > 0 or hi < source.sites):
             return (_restore_likelihood_slice, (source._slice_sites_shared(lo, hi, include_likelihoods=True),))
         return (LikelihoodSlice, (source, lo, hi))

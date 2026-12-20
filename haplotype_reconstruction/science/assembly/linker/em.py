@@ -34,6 +34,7 @@ from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.science.shared.emissions import GENOTYPE_CODES, PREDICTIVE_CODES
+from ..prepared import ASSEMBLY_CODES, scoring_alleles
 
 if TYPE_CHECKING:
     from ..parameters import LinkerParameters
@@ -139,7 +140,7 @@ class Transitions:
 
 @dataclass(frozen=True)
 class _BlockData:
-    """One block's linker inputs: log emissions float32[S, E, 3|7] at its E emission sites, pair codes
+    """One block's linker inputs: log emissions float32[S, E, 3|7|52] at its E emission sites, pair codes
     uint8[E, K * K], the sites' positions int64[E], founders K."""
 
     log_emissions: np.ndarray
@@ -156,8 +157,9 @@ def _block_data(
 ) -> _BlockData:
     """Emission data of block ``index``: proxy sites kept and called by some founder (pre-fill calls)."""
     block = inputs.blocks[index]
+    graded = scoring_alleles(block)
     proxy = proxy_indices(
-        block.inference,
+        np.where(graded > 1, graded >= 5, graded).astype(np.int8),
         block.kept,
         config.max_sites,
         positions=block.positions,
@@ -165,14 +167,16 @@ def _block_data(
         endpoint_anchors=config.endpoint_anchors,
         coldspot_cap=config.coldspot_cap,
     )
-    called = block.inference[:, proxy] >= 0
+    called = graded[:, proxy] >= 0
     sites = proxy[block.kept[proxy] & np.any(called, axis=0)]
-    alleles = np.ascontiguousarray(block.inference[:, sites])
+    alleles = np.ascontiguousarray(graded[:, sites])
     # The prepared-panel row each founder copies at each emission site (copies of one row share an allele).
     spans = np.searchsorted(block.atomic_offsets, sites, side="right") - 1
     source_rows = np.ascontiguousarray(block.rows[:, spans])
     codes = pair_codes(alleles, source_rows)
     classes = GENOTYPE_CODES if np.all(alleles >= 0) else PREDICTIVE_CODES
+    if np.any(alleles > 1):
+        classes = ASSEMBLY_CODES
     # the centred view without the read-sharing correction (the linker's model was not tested on the corrected view)
     likelihoods = inputs.linker_gl(index, sites)
     return _BlockData(
@@ -289,6 +293,11 @@ def _largest_change(old, new):
     return change
 
 
+# Tight convergence tolerance ceiling (D05-19): prevents a >= 0.001 finite jump when the
+# undamped EM residual crosses LinkerParameters.min_change, while returning target = M(T) on convergence.
+_SMOOTH_RESIDUAL_TOL = 1e-6
+
+
 def _fit_gap_with_history(scans, founders, gap, config: LinkerParameters, workspace: LinkerWorkspace):
     """Fit one gap and return ``(forward, diagnostic, residual_tail)`` without touching external census sinks."""
     n = len(scans)
@@ -296,6 +305,7 @@ def _fit_gap_with_history(scans, founders, gap, config: LinkerParameters, worksp
         np.full((founders[i], founders[i + gap]), 1.0 / math.sqrt(founders[i] * founders[i + gap]))
         for i in range(n - gap)
     ]
+    eff_tol = min(float(config.min_change), _SMOOTH_RESIDUAL_TOL) if config.min_change > 0.0 else 0.0
     residual_history = []
     last_change = None
     for updates in range(config.max_iterations + 1):
@@ -305,8 +315,12 @@ def _fit_gap_with_history(scans, founders, gap, config: LinkerParameters, worksp
         residuals = [_largest_change((table,), (value,)) for table, value in zip(forward, target, strict=False)]
         residual = max(residuals, default=0.0)
         residual_history.append(residual)
-        converged = residual <= config.min_change
-        if converged or updates == config.max_iterations:
+        converged = residual <= eff_tol
+        if converged:
+            # Return target = M(T) on convergence so crossing eff_tol never jumps backwards to T (D05-19).
+            forward = target
+            break
+        if updates == config.max_iterations:
             break
         learning_rate = max(config.learning_rate_decay**updates, config.minimum_learning_rate)
         new_forward = [
@@ -322,7 +336,7 @@ def _fit_gap_with_history(scans, founders, gap, config: LinkerParameters, worksp
         cap_hit=not converged,
         converged=converged,
         stop_rule="undamped_forward_residual",
-        tolerance=float(config.min_change),
+        tolerance=float(eff_tol),
         last_damped_change=last_change,
         undamped_residual=residual,
         edge_residuals=tuple(residuals),

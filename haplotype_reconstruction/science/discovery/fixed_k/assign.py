@@ -14,7 +14,8 @@ The exact O(B * K^2) forward-backward max-marginal Viterbi DP computes the optim
 and every bin's max-marginal M[b, st] = alpha[b, st] + beta[b, st] (exact for either sign of
 ``unknown_entry``). When ``min_e c1[e] > 0``, the exact non-switching certificate
 ``(sum_b max_st e[b, st] - min_e c1[e]) < V_const - tie`` proves that no switching path can enter
-the tie band, avoiding the forward-backward pass with identical results.
+the tie band. Skipping the forward-backward pass for an assignment also requires
+that a switch cannot improve a category score within the unknown-mass taper.
 
 At each bin b, ``band_meet`` selects the fewest-unknown-copies category inside the tie band
 [V* - tie, V*] and records both its meet pair and (when tied) the full tied state set,
@@ -44,6 +45,9 @@ from ..panel import BinAssignments
 
 if TYPE_CHECKING:
     from .workspace import FixedKWorkspace
+
+# Above this loss in nats a category has exactly zero soft unknown-copy weight.
+_UNKNOWN_TAPER_END = 12.0
 
 _EMPTY_SLOTS = np.zeros((1, 1), dtype=np.int32)
 _EMPTY_TABLE = np.zeros((1, 1), dtype=np.float64)
@@ -318,6 +322,41 @@ def _is_const_certified(n_bins, min_pen, v_const, m_all, tie):
     return switch_upper < (v_const - (tie + 1e-11 * scale))
 
 
+@kernel(overloads="i64, f64*5, f64[1], i64*2", cache=True, inline="always", nogil=True)
+def _certifies_assignment(n_bins, min_pen, v_const, m_all, tie, entry, costs, n_pairs, k):
+    """Certify the hard optimum and every category contributing to unknown mass.
+
+    A path visiting a bin with u unknown copies pays at least the entry
+    price for u, even if it starts in a different category. The initial
+    price plus all increases to that bin is at least the price there,
+    for either sign of the log odds. Subtract that price and the minimum
+    switch cost from the unconstrained emission bound. A switch must
+    either lose to the best constant in that category or fall outside
+    the entire taper. The separate death screen only needs the optimum.
+    """
+    if not _is_const_certified(n_bins, min_pen, v_const, m_all, tie):
+        return False
+    if n_bins == 1:
+        return True
+    switch_bound = m_all - min_pen
+    slack = 1e-11 * max(1.0, abs(v_const), abs(m_all), abs(switch_bound))
+    floor = v_const - _UNKNOWN_TAPER_END
+    if switch_bound < floor - slack:
+        return True
+    for u in range(3):
+        entry_price = entry * u if entry >= 0.0 else -entry * (2 - u)
+        upper = switch_bound - entry_price
+        if upper < floor - slack:
+            continue
+        lo, hi = category_bounds(u, n_pairs, k)
+        best = -np.inf
+        for st in range(lo, hi):
+            best = max(best, -costs[st])
+        if upper >= best - slack:
+            return False
+    return True
+
+
 @kernel(overloads=_OVERLOADS["_write_uninformative"], cache=True, inline="always", nogil=True)
 def _write_uninformative(s, k, st_uu, summary):
     summary.assignments[s, 0] = k
@@ -328,13 +367,129 @@ def _write_uninformative(s, k, st_uu, summary):
     summary.summary_mask[s, st_uu] = 1
 
 
+@kernel(overloads="f64[1], i64*2", cache=True, inline="always", nogil=True)
+def _soft_unknown_copies(costs, n_pairs, k):
+    """Smooth expected unknown copy count in [0, 2] from per-category minima (c0, c1, c2) (D04-36).
+
+    Uses category-level minima so there is zero O(K^2) multiplicity leakage at large K. Follows
+    exact Bayesian Boltzmann weights ``exp(-d)`` on ``d in [0, 6]`` nats, tapering C^1 smoothly to
+    exact 0.0 across ``[6, 12]`` nats so clean high-depth samples keep exact 0.0 unknown mass while
+    uncertain/tied boundaries vary smoothly across category transitions.
+    """
+    c0 = np.inf
+    for st in range(n_pairs):
+        v = costs[st]
+        if v < c0:
+            c0 = v
+    c1 = np.inf
+    for st in range(n_pairs, n_pairs + k):
+        v = costs[st]
+        if v < c1:
+            c1 = v
+    c2 = costs[n_pairs + k]
+    c_min = c0
+    if c1 < c_min:
+        c_min = c1
+    if c2 < c_min:
+        c_min = c2
+    if not math.isfinite(c_min):
+        return 2.0
+    w0 = 0.0
+    if math.isfinite(c0):
+        d0 = c0 - c_min
+        if d0 < _UNKNOWN_TAPER_END:
+            t0 = 1.0
+            if d0 > 6.0:
+                u0 = (d0 - 6.0) / 6.0
+                t0 = 1.0 - u0 * u0 * (3.0 - 2.0 * u0)
+            w0 = math.exp(-d0) * t0
+    w1 = 0.0
+    if math.isfinite(c1):
+        d1 = c1 - c_min
+        if d1 < _UNKNOWN_TAPER_END:
+            t1 = 1.0
+            if d1 > 6.0:
+                u1 = (d1 - 6.0) / 6.0
+                t1 = 1.0 - u1 * u1 * (3.0 - 2.0 * u1)
+            w1 = math.exp(-d1) * t1
+    w2 = 0.0
+    if math.isfinite(c2):
+        d2 = c2 - c_min
+        if d2 < _UNKNOWN_TAPER_END:
+            t2 = 1.0
+            if d2 > 6.0:
+                u2 = (d2 - 6.0) / 6.0
+                t2 = 1.0 - u2 * u2 * (3.0 - 2.0 * u2)
+            w2 = math.exp(-d2) * t2
+    denom = w0 + w1 + w2
+    if denom <= 0.0:
+        return 2.0
+    return (w1 + 2.0 * w2) / denom
+
+
+@kernel(overloads="f64[1], i64[1]:ro*2, i64*2, f64", cache=True, nogil=True)
+def soft_band_responsibilities(state_cost, first, second, n_pairs, k, soft_band):
+    """Smooth C^1-tapered Boltzmann state responsibilities across all 3 categories (D04-36).
+
+    Returns ``(weights float64[S], expected_unknown float64, founder_copies float64[K])`` where
+    ``weights`` sums to 1.0, equals exact uniform weights on exact ties, decays smoothly to 0 at
+    ``delta >= soft_band``, and is strictly invariant to founder permutation and 0/1 swap.
+    """
+    n_states = n_pairs + k + 1
+    weights = np.zeros(n_states, dtype=np.float64)
+    founder_copies = np.zeros(k, dtype=np.float64)
+    c_min = np.inf
+    for st in range(n_states):
+        v = state_cost[st]
+        if v < c_min:
+            c_min = v
+    if not math.isfinite(c_min):
+        weights[n_pairs + k] = 1.0
+        return weights, 2.0, founder_copies
+    band = soft_band if soft_band > 1e-12 else 1e-12
+    half_band = 0.5 * band
+    total = 0.0
+    for st in range(n_states):
+        d = state_cost[st] - c_min
+        if d < band:
+            taper = 1.0
+            if d > half_band:
+                u = (d - half_band) / half_band
+                taper = 1.0 - u * u * (3.0 - 2.0 * u)
+            w = math.exp(-d) * taper
+            weights[st] = w
+            total += w
+    if total <= 0.0:
+        weights[n_pairs + k] = 1.0
+        return weights, 2.0, founder_copies
+    inv_tot = 1.0 / total
+    exp_unk = 0.0
+    for st in range(n_pairs):
+        w = weights[st] * inv_tot
+        weights[st] = w
+        if w > 0.0:
+            founder_copies[first[st]] += w
+            founder_copies[second[st]] += w
+    for r in range(k):
+        st = n_pairs + r
+        w = weights[st] * inv_tot
+        weights[st] = w
+        if w > 0.0:
+            founder_copies[r] += w
+            exp_unk += w
+    w_uu = weights[n_pairs + k] * inv_tot
+    weights[n_pairs + k] = w_uu
+    exp_unk += 2.0 * w_uu
+    return weights, exp_unk, founder_copies
+
+
 @kernel(overloads=_OVERLOADS["_write_certified_summary"], cache=True, inline="always", nogil=True)
 def _write_certified_summary(s, n_pairs, k, thr, v_const, state_cost, first, second, summary):
     a0, a1, cat, tied = band_meet(state_cost, thr, first, second, n_pairs, k)
     summary.assignments[s, 0] = a0
     summary.assignments[s, 1] = a1
     summary.unknown_slots[s] = cat
-    summary.unknown_float[s] = float(cat)
+    summary.unknown_float[s] = _soft_unknown_copies(state_cost, n_pairs, k)
     summary.per_sample_cost[s] = -v_const
     lo, hi = category_bounds(cat, n_pairs, k)
     for st in range(lo, hi):
@@ -448,6 +603,7 @@ def _assign_sample_switching(s, block, panel, scratch, seg_tmp, summary):
     any_tied = False
     obs_tot = 0
     obs_unk = 0.0
+    hard_unk = 0
 
     for b in range(n_bins):
         a_b = alpha[b]
@@ -462,7 +618,8 @@ def _assign_sample_switching(s, block, panel, scratch, seg_tmp, summary):
         a0, a1, cat, tied = band_meet(bin_cost, bin_thr, first, second, n_pairs, k)
         nb_obs = obs_bin_counts[s, b]
         obs_tot += nb_obs
-        obs_unk += float(nb_obs) * float(cat)
+        hard_unk += nb_obs * cat
+        obs_unk += float(nb_obs) * _soft_unknown_copies(bin_cost, n_pairs, k)
 
         if tied > 1:
             lo, hi = category_bounds(cat, n_pairs, k)
@@ -556,7 +713,9 @@ def _assign_sample_switching(s, block, panel, scratch, seg_tmp, summary):
     summary.assignments[s, 1] = best_a1
     u_f = obs_unk / float(obs_tot) if obs_tot > 0 else 0.0
     summary.unknown_float[s] = u_f
-    summary.unknown_slots[s] = int(math.floor(u_f + 0.5))
+    # Reported slots count the selected categories, independently of the
+    # fractional mass used for the contig prior and the certificate path.
+    summary.unknown_slots[s] = int(math.floor(hard_unk / float(obs_tot) + 0.5)) if obs_tot else 0
 
     if out_n_ties[best_seg] == 1:
         summary.summary_mask[s, encode_state(best_a0, best_a1, n_pairs, k)] = 1
@@ -641,10 +800,10 @@ def _assign_sample_rle(s, block, panel, scratch, seg_tmp, summary):
             v_const = tot
 
     tie = block.tie
-    if _is_const_certified(n_bins, block.min_pen, v_const, m_all, tie):
-        state_cost = scratch.state_cost
-        for st in range(n_states):
-            state_cost[st] = -const_tot[st]
+    state_cost = scratch.state_cost
+    for st in range(n_states):
+        state_cost[st] = -const_tot[st]
+    if _certifies_assignment(n_bins, block.min_pen, v_const, m_all, tie, block.unknown_entry, state_cost, n_pairs, k):
         thr = -v_const + tie
         a0, a1, cat, tied, _, _ = _write_certified_summary(
             s, n_pairs, k, thr, v_const, state_cost, first, second, summary
@@ -828,7 +987,9 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
                     if tot > v_const:
                         v_const = tot
 
-                if _is_const_certified(n_bins, block.min_pen, v_const, t_m_all[u], tie):
+                if _certifies_assignment(
+                    n_bins, block.min_pen, v_const, t_m_all[u], tie, block.unknown_entry, sstate_cost, n_pairs, k,
+                ):
                     cert_hits += 1
                     active_cnt += 1
                     thr = -v_const + tie
@@ -1711,7 +1872,13 @@ def _death_drop_costs_worker(
                 if certified[r]:
                     tile_totals[tile, r] -= best
                 else:
-                    tile_totals[tile, r] -= 0.5 * (best + bin_sum[r])
+                    # Continuous across the certification boundary (D04-11): whenever certified[r] holds,
+                    # bin_sum[r] <= m_all < best + min_pen - tie so (bin_sum[r] - min_pen) - best < 0.
+                    excess = (bin_sum[r] - min_pen) - best
+                    if excess > 0.0 and math.isfinite(best) and math.isfinite(min_pen):
+                        tile_totals[tile, r] -= best + 0.5 * excess
+                    else:
+                        tile_totals[tile, r] -= best
 
 
 @kernel(
@@ -1862,6 +2029,7 @@ __all__ = [
     "pair_indices",
     "chunk_patterns",
     "band_meet",
+    "soft_band_responsibilities",
     "meet_pairs",
     "assign_serial",
 ]

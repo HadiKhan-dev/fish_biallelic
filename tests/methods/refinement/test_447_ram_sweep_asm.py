@@ -71,11 +71,26 @@ from tests.methods.refinement import _builders as B
 FLOAT_TOL = dict(rtol=1e-9, atol=1e-10)
 
 
+_COMPILED_BEFORE: dict[tuple[str, str], frozenset] = {}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _signatures_compiled_before_this_module():
+    """Signatures each declared kernel had compiled before this module's first test ran in this process.
+
+    Other test modules call kernels directly with argument types production never passes; without this snapshot
+    the overload checks below depended on which tests had run earlier in the same process (as in test_447_ref_a)."""
+    _COMPILED_BEFORE.clear()
+    _COMPILED_BEFORE.update({(d.module, d.function): frozenset(d.dispatcher.signatures) for d in declarations()})
+    yield
+
+
 def _assert_zero_undeclared(module) -> None:
     for decl in declarations():
         if decl.module != module.__name__ or not decl.overloads:
             continue
-        undeclared = set(decl.dispatcher.overloads) - set(decl.overloads)
+        before = _COMPILED_BEFORE.get((decl.module, decl.function), frozenset())
+        undeclared = set(decl.dispatcher.signatures) - set(decl.overloads) - before
         assert not undeclared, f"{decl.module}.{decl.function} compiled undeclared overloads: {undeclared}"
 
 

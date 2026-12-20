@@ -38,6 +38,8 @@ Hot compiled loops remain whole to preserve the recurrence and its arithmetic up
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from numba import prange
 
@@ -47,6 +49,10 @@ from haplotype_reconstruction.core.numerics import max_range
 from ..pairs import founder_maxima, state_pairs
 from .emissions import as_penalties, pair_index
 from .kernels import overloads_for
+
+# Keep every state of every painted sample. Chunk only along the independent sample axis.
+_POSTERIOR_TILE_BYTES = 32 << 20
+
 
 
 @kernel(overloads=overloads_for(__name__, "pair_lists"), cache=True, inline="always", nogil=True)
@@ -771,36 +777,257 @@ def painting(layout, rows, penalty, tensor_budget_mb, claim, reverse=False) -> n
     return result
 
 
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _posterior_sample_fb(
+    flat, block_start, block_haps, block_bins, rows, first, second, penalties, sample, total, widest, out_sample
+):
+    """Exact O(T * K^2) Boltzmann forward-backward pair marginals for one sample (D06-36).
+
+    Transitions match the join objective's per-copy penalty: staying costs 0 (factor 1), changing one
+    homologue costs penalties[t] (factor w = exp(-p)), changing both costs 2 * penalties[t] (factor w^2),
+    factorising cleanly as (1 - w)^2 alpha(a, b) + w (1 - w) (row[a] + row[b]) + w^2 tot.
+    """
+    k = rows.shape[0]
+    n_states = len(first)
+    inv_k2 = 1.0 / float(k * k)
+    gathered = np.empty((widest, n_states), np.float64)
+    alpha = np.empty((total, n_states), np.float64)
+    row_buf = np.empty(k, np.float64)
+
+    # Forward pass
+    t = 0
+    for block in range(len(block_start)):
+        haps, bins = block_haps[block], block_bins[block]
+        base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
+        _gather_states(flat, base, haps, bins, rows, first, second, block, gathered)
+        for marker in range(bins):
+            emax = -np.inf
+            for z in range(n_states):
+                v = gathered[marker, z]
+                if v > emax:
+                    emax = v
+            finite_em = np.isfinite(emax)
+            if t == 0:
+                tot = 0.0
+                z = 0
+                for a in range(k):
+                    for b in range(a, k):
+                        ev = math.exp(gathered[marker, z] - emax) if finite_em else 1.0
+                        alpha[0, z] = ev
+                        tot += ev if a == b else 2.0 * ev
+                        z += 1
+                if tot > 1e-300:
+                    inv_t = 1.0 / tot
+                    for z in range(n_states):
+                        alpha[0, z] *= inv_t
+                else:
+                    for z in range(n_states):
+                        alpha[0, z] = inv_k2
+            else:
+                for a in range(k):
+                    row_buf[a] = 0.0
+                z = 0
+                for a in range(k):
+                    for b in range(a, k):
+                        v = alpha[t - 1, z]
+                        row_buf[a] += v
+                        if b != a:
+                            row_buf[b] += v
+                        z += 1
+                tot_a = 0.0
+                for a in range(k):
+                    tot_a += row_buf[a]
+                p_edge = penalties[t]
+                w = 0.0 if p_edge >= 700.0 else (1.0 if p_edge <= 0.0 else math.exp(-p_edge))
+                omw = 1.0 - w
+                c0 = omw * omw
+                c1 = w * omw
+                c2 = w * w * tot_a
+                tot = 0.0
+                z = 0
+                for a in range(k):
+                    ra = row_buf[a]
+                    for b in range(a, k):
+                        pred = c0 * alpha[t - 1, z] + c1 * (ra + row_buf[b]) + c2
+                        ev = math.exp(gathered[marker, z] - emax) if finite_em else 1.0
+                        v = pred * ev
+                        alpha[t, z] = v
+                        tot += v if a == b else 2.0 * v
+                        z += 1
+                if tot > 1e-300:
+                    inv_t = 1.0 / tot
+                    for z in range(n_states):
+                        alpha[t, z] *= inv_t
+                else:
+                    for z in range(n_states):
+                        alpha[t, z] = inv_k2
+            t += 1
+
+    # Backward pass + marginal emission
+    beta = np.full(n_states, inv_k2, np.float64)
+    new_b = np.empty(n_states, np.float64)
+    t = total - 1
+    for block in range(len(block_start) - 1, -1, -1):
+        haps, bins = block_haps[block], block_bins[block]
+        base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
+        _gather_states(flat, base, haps, bins, rows, first, second, block, gathered)
+        for marker in range(bins - 1, -1, -1):
+            tot_p = 0.0
+            z = 0
+            for a in range(k):
+                for b in range(a, k):
+                    pv = (1.0 if a == b else 2.0) * alpha[t, z] * beta[z]
+                    new_b[z] = pv
+                    tot_p += pv
+                    z += 1
+            if tot_p > 1e-300:
+                inv_p = 1.0 / tot_p
+                for z in range(n_states):
+                    new_b[z] *= inv_p
+            else:
+                z = 0
+                for a in range(k):
+                    for b in range(a, k):
+                        new_b[z] = inv_k2 if a == b else 2.0 * inv_k2
+                        z += 1
+            for z in range(n_states):
+                out_sample[t, z] = np.float32(new_b[z])
+            if t > 0:
+                emax = -np.inf
+                for z in range(n_states):
+                    v = gathered[marker, z]
+                    if v > emax:
+                        emax = v
+                finite_em = np.isfinite(emax)
+                for a in range(k):
+                    row_buf[a] = 0.0
+                z = 0
+                for a in range(k):
+                    for b in range(a, k):
+                        ev = math.exp(gathered[marker, z] - emax) if finite_em else 1.0
+                        v = beta[z] * ev
+                        new_b[z] = v
+                        row_buf[a] += v
+                        if b != a:
+                            row_buf[b] += v
+                        z += 1
+                tot_b = 0.0
+                for a in range(k):
+                    tot_b += row_buf[a]
+                p_edge = penalties[t]
+                w = 0.0 if p_edge >= 700.0 else (1.0 if p_edge <= 0.0 else math.exp(-p_edge))
+                omw = 1.0 - w
+                c0 = omw * omw
+                c1 = w * omw
+                c2 = w * w * tot_b
+                tot = 0.0
+                z = 0
+                for a in range(k):
+                    ra = row_buf[a]
+                    for b in range(a, k):
+                        v = c0 * new_b[z] + c1 * (ra + row_buf[b]) + c2
+                        beta[z] = v
+                        tot += v if a == b else 2.0 * v
+                        z += 1
+                if tot > 1e-300:
+                    inv_t = 1.0 / tot
+                    for z in range(n_states):
+                        beta[z] *= inv_t
+                else:
+                    for z in range(n_states):
+                        beta[z] = inv_k2
+            t -= 1
+
+
+@kernel(overloads=overloads_for(__name__, "posterior_paint_dense"), cache=True, parallel=True, nogil=True)
+def posterior_paint_dense(flat, block_start, block_haps, block_bins, rows, penalties, start, stop):
+    """Dense float32[stop - start, total_bins, Q] Boltzmann forward-backward pair marginals (D06-36)."""
+    first, second, _, total, widest = _paint_setup(rows, block_bins)
+    n_samples = stop - start
+    n_states = len(first)
+    out = np.zeros((n_samples, total, n_states), dtype=np.float32)
+    if total == 0 or n_samples == 0 or n_states == 0:
+        return out
+    for position in prange(n_samples):
+        _posterior_sample_fb(
+            flat,
+            block_start,
+            block_haps,
+            block_bins,
+            rows,
+            first,
+            second,
+            penalties,
+            np.int64(start + position),
+            total,
+            widest,
+            out[position],
+        )
+    return out
+
+
+def posterior_tiles(layout, rows, penalty, tensor_budget_mb, claim):
+    """Yield a sample slice and all its pair marginals. Memory never selects the scoring rule."""
+    rows, penalties, _, samples, bins, chunk = _paint_chunk_plan(layout, rows, penalty, tensor_budget_mb)
+    states = len(rows) * (len(rows) + 1) // 2
+    # Limit both the float32 result and the per-worker float64 messages
+    # and emission scratch. One sample per active thread is the minimum.
+    tile = min(max(1, chunk // 3), max(1, _POSTERIOR_TILE_BYTES // max(1, 4 * bins * states)))
+    arrays = layout.arrays()
+    for start, stop in _paint_chunks(samples, tile, claim):
+        yield slice(start, stop), posterior_paint_dense(*arrays, rows, penalties, start, stop)
+
+
+def posterior_painting(layout, rows, penalty, tensor_budget_mb, claim) -> np.ndarray:
+    """Materialize the full posterior for direct callers. Join search reduces tiles as they arrive."""
+    states = len(rows) * (len(rows) + 1) // 2
+    result = np.empty((layout.samples, layout.total_bins, states), dtype=np.float32)
+    for selected, post in posterior_tiles(layout, rows, penalty, tensor_budget_mb, claim):
+        result[selected] = post
+    return result
+
+
 def painting_both(layout, rows, penalty, tensor_budget_mb, claim) -> tuple[np.ndarray, np.ndarray, bool]:
-    """Both reverse=False and reverse=True Viterbi paintings of ``rows`` in one forward pass, plus ``differs``."""
-    rows, penalties, relative, samples, bins, chunk = _paint_chunk_plan(layout, rows, penalty, tensor_budget_mb)
-    fwd = np.empty((samples, bins), dtype=np.int32)
-    rev = np.empty((samples, bins), dtype=np.int32)
-    differs = False
-    for start, stop in _paint_chunks(samples, chunk, claim):
-        p_f, p_r, chunk_diff = paint_both(*layout.arrays(), rows, penalties, start, stop, relative)
-        fwd[start:stop] = p_f
-        rev[start:stop] = p_r
-        differs |= bool(chunk_diff)
-    return fwd, rev, differs
+    """Smooth Boltzmann forward-backward posterior marginals for Tier-1 proposal scoring (D06-36).
+
+    Replaces the discontinuous hard Viterbi traceback + 2^-30 tie band: posterior marginals are
+    convention-reversal invariant, so both returned slots share one marginal tensor and ``differs`` is False.
+    """
+    post = posterior_painting(layout, rows, penalty, tensor_budget_mb, claim)
+    return post, post, False
 
 
 @kernel(overloads=overloads_for(__name__, "minimum_switches"), cache=True, parallel=True, nogil=True)
 def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalties, samples):
-    """Exact minimum number of copy changes among score-optimal paths, per sample.
+    """Minimum number of copy changes among score-optimal paths, per sample (D06-11).
 
-    The primary recurrence is the ordinary join score, without a traceback band. Counts
-    break exact score ties only; the stored representative prior never changes its LL.
+    Adds a scale-consistent infinitesimal Lagrangian tie-break ``eps = 2^-38 * max(1, |V_s|)``
+    per copy change (well above float64 ULP noise, far below the join_ll quantum) so +/- 1 ULP
+    rounding drift never flips the reported switch count while genuine score differences always win.
     """
     first, second = pair_lists(np.ones(len(rows), np.bool_))
     n = len(first)
     widest = widest_block(block_bins)
+    total_bins = 0
+    for block in range(len(block_bins)):
+        total_bins += block_bins[block]
     result = np.zeros(samples, np.int64)
+    if total_bins == 0 or n == 0:
+        return result
     for sample in prange(samples):
         best_of, fewest_of = np.empty(len(rows)), np.empty(len(rows), np.int64)
         values = np.zeros(n)
         counts = np.zeros(n, np.int64)
         gathered = np.empty((widest, n))
+        raw_best = score_sample(
+            flat, block_start, block_haps, block_bins, rows, first, second, penalties, sample, gathered
+        )
+        if not np.isfinite(raw_best):
+            result[sample] = 0
+            continue
+        scale = 1.0 if abs(raw_best) < 1.0 else abs(raw_best)
+        # 2^-38 (~3.64e-12): ~16,000 float64 ULPs above rounding noise, far below join_ll quantum.
+        eps = (2.0**-38) * scale
         t = 0
         for block in range(len(block_start)):
             haps, bins = block_haps[block], block_bins[block]
@@ -820,7 +1047,7 @@ def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalties,
                     for state in range(n):
                         values[state] = gathered[marker, state]
                 else:
-                    charge = penalties[t]
+                    charge = penalties[t] + eps
                     best, fewest = values[0], counts[0]
                     best_of[:], fewest_of[:] = -np.inf, np.iinfo(np.int64).max
                     for state in range(n):
@@ -845,9 +1072,10 @@ def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalties,
                         values[state], counts[state] = value + gathered[marker, state], count
                 t += 1
         best = np.max(values)
+        tol = 0.5 * eps
         minimum = np.iinfo(np.int64).max
         for state in range(n):
-            if values[state] == best:
+            if values[state] >= best - tol:
                 minimum = min(minimum, counts[state])
         result[sample] = minimum
     return result
@@ -864,6 +1092,9 @@ __all__ = [
     "scores_and_uses",
     "paint",
     "paint_both",
+    "posterior_paint_dense",
+    "posterior_tiles",
+    "posterior_painting",
     "column_sums",
     "panel_scores",
     "painting",

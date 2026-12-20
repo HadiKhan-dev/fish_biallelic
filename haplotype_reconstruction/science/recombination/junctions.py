@@ -74,6 +74,8 @@ else:
     DISCORDANCE_GRID = np.linspace(*DISCORDANCE_GRID_SPEC)
 
 _LOG2 = math.log(2.0)
+_INV_PHI = 0.5 * (math.sqrt(5.0) - 1.0)
+_GOLDEN_ITERS = 32
 _PAIR_CACHE_MAX_BITS = 11  # <= 2048 direct-mapped (n, m) rows (~8.6 MiB cap independent of d_max).
 # Adversarial worst-case guard: when more than _MAX_PAIRING_LOCI mixed loci produce more than
 # _MAX_PAIRING_LOCI * (_MAX_PAIRING_LOCI - 1) // 2 candidate pairs, keep the top loci by mixing_log_lr
@@ -380,6 +382,112 @@ def _mix_term_scalar(m, n, lp, l1mp):
 
 
 @kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _eval_mix_sum(c_n, c_m, rows, p):
+    lp = math.log(p)
+    l1mp = math.log1p(-p)
+    total = 0.0
+    for idx in range(rows):
+        total += _mix_term_scalar(c_m[idx], c_n[idx], lp, l1mp)
+    return total
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _golden_max_mix(c_n, c_m, rows, lo, hi, val_lo, val_hi):
+    """Maximize the 1D mixture log-likelihood on [lo, hi] via golden-section search (D10-35)."""
+    best_val = val_lo if val_lo >= val_hi else val_hi
+    if hi <= lo:
+        return best_val
+    a = lo
+    b = hi
+    span = b - a
+    c = b - _INV_PHI * span
+    d = a + _INV_PHI * span
+    fc = _eval_mix_sum(c_n, c_m, rows, c)
+    fd = _eval_mix_sum(c_n, c_m, rows, d)
+    for _ in range(_GOLDEN_ITERS):
+        if fc >= fd:
+            b = d
+            d = c
+            fd = fc
+            c = b - _INV_PHI * (b - a)
+            fc = _eval_mix_sum(c_n, c_m, rows, c)
+        else:
+            a = c
+            c = d
+            fc = fd
+            d = a + _INV_PHI * (b - a)
+            fd = _eval_mix_sum(c_n, c_m, rows, d)
+    if fc > best_val:
+        best_val = fc
+    if fd > best_val:
+        best_val = fd
+    fm = _eval_mix_sum(c_n, c_m, rows, 0.5 * (a + b))
+    if fm > best_val:
+        best_val = fm
+    return best_val
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _eval_mix_deriv(c_n, c_m, rows, p):
+    """Exact first derivative d/dp of the 1D flip-mixture log-likelihood at p in (0, 0.5)."""
+    lp = math.log(p)
+    q = 1.0 - p
+    lq = math.log(q)
+    inv_p = 1.0 / p
+    inv_q = 1.0 / q
+    deriv = 0.0
+    for idx in range(rows):
+        n = c_n[idx]
+        m = c_m[idx]
+        nk = n - m
+        if m == nk:
+            deriv += m * (inv_p - inv_q)
+        else:
+            a = m * lp + nk * lq
+            b = nk * lp + m * lq
+            r = math.exp(b - a)
+            w = 1.0 / (1.0 + r)
+            deriv += w * (m * inv_p - nk * inv_q) + (1.0 - w) * (nk * inv_p - m * inv_q)
+    return deriv
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _refine_grid_max(c_n, c_m, rows, sums, log_p):
+    """Continuously refine the global maximum of the 1D mixture log-likelihood over the grid range."""
+    n_g = sums.shape[0]
+    best = sums[0]
+    for g in range(1, n_g):
+        if sums[g] > best:
+            best = sums[g]
+    if n_g <= 1:
+        return best
+    for g in range(n_g):
+        sg = sums[g]
+        if (g > 0 and sg < sums[g - 1]) or (g < n_g - 1 and sg < sums[g + 1]):
+            continue
+        if g == 0:
+            p_lo = math.exp(log_p[0])
+            if _eval_mix_deriv(c_n, c_m, rows, p_lo) <= 0.0:
+                continue
+            val = _golden_max_mix(c_n, c_m, rows, p_lo, math.exp(log_p[1]), sums[0], sums[1])
+        elif g == n_g - 1:
+            p_hi = math.exp(log_p[n_g - 1])
+            p_test = p_hi - 1e-7 if p_hi >= 0.5 - 1e-7 else p_hi
+            if _eval_mix_deriv(c_n, c_m, rows, p_test) >= 0.0:
+                continue
+            val = _golden_max_mix(
+                c_n, c_m, rows, math.exp(log_p[n_g - 2]), p_hi, sums[n_g - 2], sums[n_g - 1]
+            )
+        else:
+            val = _golden_max_mix(
+                c_n, c_m, rows, math.exp(log_p[g - 1]), math.exp(log_p[g + 1]), sums[g - 1], sums[g + 1]
+            )
+        if val > best:
+            best = val
+    return best
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
 def _cache_lookup(keys, table, mask, shift, n, m, log_p, log_1mp):
     key = (np.int64(n) << np.int64(32)) | np.int64(m)
     slot = np.int64((np.uint64(key) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(shift)) & mask
@@ -472,10 +580,7 @@ def _score_pair_bits(
         slot = _cache_lookup(dc_keys, dc_tbl, mask, shift, c_n[idx], c_d[idx], dc_lp, dc_l1mp)
         for g in range(n_disc):
             disc_sums[g] += dc_tbl[slot, g]
-    paired = disc_sums[0]
-    for g in range(1, n_disc):
-        if disc_sums[g] > paired:
-            paired = disc_sums[g]
+    paired = _refine_grid_max(c_n, c_d, rows, disc_sums, dc_lp)
     if positive_only and n_sw > 0:
         # Exact lower-bound check: independent = max(L(here), L(there)) >= L(here, g), L(there, g)
         # summed in identical parent order without populating the full 500-point switch cache row.
@@ -503,10 +608,13 @@ def _score_pair_bits(
         slot = _cache_lookup(sw_keys, sw_tbl, mask, shift, c_n[idx], c_h[idx], sw_lp, sw_l1mp)
         for g in range(n_sw):
             sw_sums[g] += sw_tbl[slot, g]
-    ind_h = sw_sums[0]
+    ind_h_grid = sw_sums[0]
     for g in range(1, n_sw):
-        if sw_sums[g] > ind_h:
-            ind_h = sw_sums[g]
+        if sw_sums[g] > ind_h_grid:
+            ind_h_grid = sw_sums[g]
+    if positive_only and ind_h_grid >= paired:
+        return 0.0
+    ind_h = _refine_grid_max(c_n, c_h, rows, sw_sums, sw_lp)
     if positive_only and ind_h >= paired:
         return 0.0
     for g in range(n_sw):
@@ -515,10 +623,13 @@ def _score_pair_bits(
         slot = _cache_lookup(sw_keys, sw_tbl, mask, shift, c_n[idx], c_t[idx], sw_lp, sw_l1mp)
         for g in range(n_sw):
             sw_sums[g] += sw_tbl[slot, g]
-    ind_t = sw_sums[0]
+    ind_t_grid = sw_sums[0]
     for g in range(1, n_sw):
-        if sw_sums[g] > ind_t:
-            ind_t = sw_sums[g]
+        if sw_sums[g] > ind_t_grid:
+            ind_t_grid = sw_sums[g]
+    if positive_only and ind_t_grid >= paired:
+        return 0.0
+    ind_t = _refine_grid_max(c_n, c_t, rows, sw_sums, sw_lp)
     independent = ind_h if ind_h >= ind_t else ind_t
     return paired - independent
 
@@ -1272,6 +1383,106 @@ def _hotspot_ceiling(left, right, config, chromosome_map):
     return point + background - 2.0 * point * background
 
 
+def _eval_mixture_scalar(m_rows: list[tuple[int, int]], const: float, p: float) -> float:
+    lp = math.log(p)
+    l1mp = math.log1p(-p)
+    total = const
+    for m, nk in m_rows:
+        a = m * lp + nk * l1mp
+        b = nk * lp + m * l1mp
+        if a >= b:
+            total += a + math.log1p(math.exp(b - a)) - _LOG2
+        else:
+            total += b + math.log1p(math.exp(a - b)) - _LOG2
+    return total
+
+
+def _golden_max_scalar(
+    m_rows: list[tuple[int, int]], const: float, lo: float, hi: float, val_lo: float, val_hi: float, reverse: bool
+) -> tuple[float, float]:
+    best_p = lo
+    best_val = val_lo
+    if (val_hi >= best_val) if reverse else (val_hi > best_val):
+        best_p, best_val = hi, val_hi
+    if hi <= lo:
+        return best_p, best_val
+    a, b = lo, hi
+    span = b - a
+    c = b - _INV_PHI * span
+    d = a + _INV_PHI * span
+    fc = _eval_mixture_scalar(m_rows, const, c)
+    fd = _eval_mixture_scalar(m_rows, const, d)
+    for _ in range(_GOLDEN_ITERS):
+        if (fc > fd) if reverse else (fc >= fd):
+            b, d, fd = d, c, fc
+            c = b - _INV_PHI * (b - a)
+            fc = _eval_mixture_scalar(m_rows, const, c)
+        else:
+            a, c, fc = c, d, fd
+            d = a + _INV_PHI * (b - a)
+            fd = _eval_mixture_scalar(m_rows, const, d)
+    for cand_p, cand_val in ((c, fc), (d, fd), (0.5 * (a + b), _eval_mixture_scalar(m_rows, const, 0.5 * (a + b)))):
+        if (cand_val > best_val) or (reverse and cand_val == best_val and cand_p > best_p):
+            best_p, best_val = cand_p, cand_val
+    return best_p, best_val
+
+
+def _continuous_mixture_max(
+    counts: NDArray[np.int64],
+    p_min: float,
+    p_max: float,
+    grid: NDArray[np.float64],
+    grid_vals: NDArray[np.float64],
+    *,
+    reverse: bool = False,
+) -> tuple[float, float]:
+    """Continuously maximize the 1D flip-mixture log-likelihood on [p_min, p_max] (D10-35)."""
+    m_rows: list[tuple[int, int]] = []
+    const = 0.0
+    for row in counts:
+        k, n = int(row[0]), int(row[1])
+        if n >= 2:
+            m = min(k, n - k)
+            m_rows.append((m, n - m))
+        elif n == 1:
+            const -= _LOG2
+    val_lo = _eval_mixture_scalar(m_rows, const, p_min)
+    if p_max <= p_min:
+        return p_min, val_lo
+    val_hi = _eval_mixture_scalar(m_rows, const, p_max)
+    best_p, best_val = p_min, val_lo
+    if (val_hi >= best_val) if reverse else (val_hi > best_val):
+        best_p, best_val = p_max, val_hi
+    in_range = np.flatnonzero((grid >= p_min) & (grid <= p_max))
+    if in_range.size == 0:
+        cand_p, cand_val = _golden_max_scalar(m_rows, const, p_min, p_max, val_lo, val_hi, reverse)
+        if (cand_val > best_val) or (reverse and cand_val == best_val and cand_p > best_p):
+            best_p, best_val = cand_p, cand_val
+        return best_p, best_val
+    g0, g1 = int(in_range[0]), int(in_range[-1])
+    brackets: list[tuple[float, float, float, float]] = []
+    if float(grid[g0]) > p_min:
+        brackets.append((p_min, float(grid[g0]), val_lo, float(grid_vals[g0])))
+    if float(grid[g1]) < p_max:
+        brackets.append((float(grid[g1]), p_max, float(grid_vals[g1]), val_hi))
+    for g in range(g0, g1 + 1):
+        sg = float(grid_vals[g])
+        if (g > g0 and sg < float(grid_vals[g - 1])) or (g < g1 and sg < float(grid_vals[g + 1])):
+            continue
+        if (sg > best_val) or (reverse and sg == best_val and float(grid[g]) > best_p):
+            best_p, best_val = float(grid[g]), sg
+        a = float(grid[g - 1]) if g > g0 else p_min
+        va = float(grid_vals[g - 1]) if g > g0 else val_lo
+        b = float(grid[g + 1]) if g < g1 else p_max
+        vb = float(grid_vals[g + 1]) if g < g1 else val_hi
+        brackets.append((a, b, va, vb))
+    for a, b, va, vb in brackets:
+        cand_p, cand_val = _golden_max_scalar(m_rows, const, a, b, va, vb, reverse)
+        if (cand_val > best_val) or (reverse and cand_val == best_val and cand_p > best_p):
+            best_p, best_val = cand_p, cand_val
+    return best_p, best_val
+
+
 def detect_junctions(
     contig: str,
     names: Sequence[str],
@@ -1389,14 +1600,21 @@ def detect_junctions(
             flip_adjusted = float("nan")
             mixing_log_lr = 0.0
         else:
+            p_min = float(SWITCH_GRID[0])
+            p_max = float(SWITCH_GRID[-1])
             mixture = mixture_terms(counts, SWITCH_GRID).sum(axis=1)
-            below = mixture[SWITCH_GRID < ceiling]
-            boundary = float(mixture_terms(counts, np.array([max(ceiling, float(SWITCH_GRID[0]))])).sum())
-            bounded_max = max(float(below.max()), boundary) if below.size else boundary
-            fraction_index = conv_argmax(mixture, reverse=rev)
+            flip_adjusted, max_ll = _continuous_mixture_max(
+                counts, p_min, p_max, SWITCH_GRID, mixture, reverse=rev
+            )
+            p_cap = min(max(ceiling, p_min), p_max)
+            if flip_adjusted <= p_cap:
+                bounded_max = max_ll
+            else:
+                _, bounded_max = _continuous_mixture_max(
+                    counts, p_min, p_cap, SWITCH_GRID, mixture, reverse=rev
+                )
             switch_fraction = float(odd_total / decidable_total)
-            flip_adjusted = float(SWITCH_GRID[fraction_index])
-            mixing_log_lr = max(float(mixture.max() - bounded_max), 0.0)
+            mixing_log_lr = max(float(max_ll - bounded_max), 0.0)
         nearest, distance = nearest_bp[number]
         rows.append(
             dict(

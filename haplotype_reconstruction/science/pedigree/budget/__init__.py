@@ -8,13 +8,31 @@ from .cluster import NAMES as SIB_NAMES  # noqa: F401
 from .cluster import signatures
 from .directional import NAMES as DIRECTIONAL_NAMES  # noqa: F401
 from .directional import error_rates
-from .graph_release import RELEASE_ERROR, decide, exposure_from_tables, paths
+from .graph_release import (
+    RELEASE_ERROR,
+    _competing_risk,
+    _incompatible_pair_risk,
+    _raw_zero_risks,
+    _risk_to_edge_prob,
+    decide,
+    exposure_from_tables,
+    paths,
+)
 from .nonpair_scoring import COLUMNS as SECONDARY_COLUMNS  # noqa: F401
 from .nonpair_scoring import PREDICTOR_NAMES as TRANSMIT_NAMES  # noqa: F401
 from .pair_scoring import NAMES as PAIR_NAMES  # noqa: F401
-from .parameters import ER_COVERAGE, KIND_UNRESOLVED, TRIO_SCAN_CANDIDATE_CAP, X_SINGLE_DONOR
+from .parameters import (
+    ER_COVERAGE,
+    KIND_PAIR,
+    KIND_PARTIAL,
+    KIND_SINGLE,
+    KIND_UNRESOLVED,
+    TRIO_SCAN_CANDIDATE_CAP,
+    X_SINGLE_DONOR,
+)
 from .parameters import MODEL_SCHEMA_VERSION as MODEL_SCHEMA_VERSION
-from .preprocessing import occupancy, reduced
+from .preprocessing import boundaries, occupancy
+from .preprocessing import reduced as reduced  # re-exported for legacy direct callers
 from .scan import BOUNDS, TYPES, Claims, observed
 from .scan import scan as _scan_panel
 from .second_set import release as release_sets
@@ -62,14 +80,11 @@ def predict(local, raw, sizes, n_contigs, *, curves, model):
         raise ValueError("raw trajectories exceed int16 range")
     local = np.require(local, dtype=np.int16, requirements=("C", "W", "A"))
     raw = np.require(raw, dtype=np.int16, requirements=("C", "W", "A"))
-    hemi = (raw[:, :, 0] < 0) != (raw[:, :, 1] < 0)
-    if np.any(hemi):
-        local = local.copy()
-        raw = raw.copy()
-        local[hemi] = -1
-        raw[hemi] = -1
     sizes_arr = np.ascontiguousarray(sizes_arr[sizes_arr > 0], dtype=np.int64)
-    local, raw, sizes = reduced(local, raw, sizes_arr)
+    # Validate local-is-a-function-of-raw precondition without unweighted column collapse (D09-01),
+    # and preserve single-track hemizygous observations for direct trio scoring (D09-21).
+    boundaries(local, raw, sizes_arr)
+    sizes = sizes_arr
     b = local.shape[1]
     ends = np.cumsum(sizes, dtype=np.int64)
     with bounded_team(max(1, n)):
@@ -88,9 +103,59 @@ def predict(local, raw, sizes, n_contigs, *, curves, model):
     lp = paths(x, stats[0])
     exp = exposure_from_tables(x, stats[0], stats[1], b, lp, er, sig)
     result = decide(
-        x, stats[0], stats[1], n_contigs, b, flat, reuse, co, raw, ends, curves, model, (lp, er, sig, exp)
+        x, stats[0], stats[1], n_contigs, b, flat, reuse, co, raw, ends, curves, model, (lp, er, sig, exp), include_cycles=True
     )
+    res_kind, res_edges, res_scores, res_risk, _res_amb, (pair_broken, single_broken, part_broken) = result
+    p_edge_final = np.zeros((n, n), dtype=np.float64)
+    pair_probs = np.zeros(n, dtype=np.float64)
+    pair_prop = stats[0]
+    _comp_py = _competing_risk.py_func
+    _prob_py = _risk_to_edge_prob.py_func
+    raw_zero = _raw_zero_risks(res_scores, res_risk, curves[6])
+    for j in range(n):
+        kj = int(res_kind[j])
+        r_p = float(res_risk[j, KIND_PAIR])
+        r_z = float(raw_zero[j])
+        r_s = float(res_risk[j, KIND_SINGLE])
+        r_pt = float(res_risk[j, KIND_PARTIAL])
+        sd = int(donor[j])
+        conflict = _incompatible_pair_risk.py_func
+        p0, p1 = int(pair_prop[j, 0]), int(pair_prop[j, 1])
+        if kj == KIND_PAIR:
+            pair_probs[j] = 1.0
+        elif kj == KIND_UNRESOLVED and not pair_broken[j]:
+            r_pair_c = float(_comp_py(r_p, min(r_z, r_s, conflict(sd, p0, p1, r_pt))))
+            if RELEASE_ERROR < r_pair_c < 1.0:
+                pair_probs[j] = float(_prob_py(r_pair_c))
+        if res_edges[j, 0] >= 0:
+            p_edge_final[j, res_edges[j, 0]] = 1.0
+            if res_edges[j, 1] >= 0:
+                p_edge_final[j, res_edges[j, 1]] = 1.0
+        elif kj == KIND_UNRESOLVED:
+            if pair_prop[j, 0] >= 0 and res_scores[j, KIND_PAIR] > 0.0 and pair_probs[j] > 0.0:
+                if res_edges[p0, 0] != j and res_edges[p0, 1] != j:
+                    p_edge_final[j, p0] = pair_probs[j]
+                if p1 >= 0 and res_edges[p1, 0] != j and res_edges[p1, 1] != j:
+                    p_edge_final[j, p1] = pair_probs[j]
+            if sd >= 0 and res_edges[sd, 0] != j and res_edges[sd, 1] != j:
+                r_s_c = float(_comp_py(r_s, min(r_z, r_p)))
+                r_p_c = float(_comp_py(r_pt, min(r_z, conflict(sd, p0, p1, r_p))))
+                ws_s = float(_prob_py(r_s_c)) if not single_broken[j] and r_s_c > RELEASE_ERROR else 0.0
+                ws_p = float(_prob_py(r_p_c)) if not part_broken[j] and r_p_c > RELEASE_ERROR else 0.0
+                ws = ws_s if ws_s > ws_p else ws_p
+                if ws > p_edge_final[j, sd]:
+                    p_edge_final[j, sd] = ws
     second, risk = release_sets(
-        x, stats[0], stats[1], b, raw, ends, result[0], result[1], curves[7], exp
+        x,
+        stats[0],
+        stats[1],
+        b,
+        raw,
+        ends,
+        res_kind,
+        res_edges,
+        curves[7],
+        exp,
+        (p_edge_final, pair_probs),
     )
-    return Claims(*result, second, risk, bins=b, search_counts=counts)
+    return Claims(*result[:5], second, risk, bins=b, search_counts=counts)

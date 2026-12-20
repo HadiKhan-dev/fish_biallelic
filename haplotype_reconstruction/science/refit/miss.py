@@ -1120,21 +1120,23 @@ class CountLaw:
         return obs & ((tile_counts[..., 0] + tile_counts[..., 1]) > 0), tile_counts, laws
 
 
+def _smoothstep(u: np.ndarray) -> np.ndarray:
+    """C^1 cubic Hermite step: 0 for u <= 0, 3u^2 - 2u^3 on (0, 1), 1 for u >= 1."""
+    t = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
 def _start_alleles(released: np.ndarray, laws: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(start int8[K, T], alternate int8[K, T], balanced bool[T]): the founder search's start alleles, the panel's
-    released alleles, an uncalled one (-1) set to the site's majority allele under the latent cohort law ``laws``
-    float64[N, T, 2] (P(0), P(2) per sample): the sign of sum_n (P(2) - P(0)), the signed difference of the two
-    homozygotes (ALT above zero, REF below). At an exactly balanced site with an uncalled allele both complementary
-    starts are searched (``alternate``: the uncalled alleles at ALT) and the better profile kept (_count_profiles). A
-    rule of the data, not of the labels: swapping REF and ALT negates the sum term by term, swaps the start and
-    exchanges the two balanced starts."""
-    q0, q2 = laws[..., 0], laws[..., 1]
-    difference = np.sum(q2 - q0, axis=0)
-    majority = (difference > 0.0).astype(np.int8)
+    """(start int8[K, T], alternate int8[K, T], balanced bool[T]): the founder search's dual complementary starts
+    whenever any founder is uncalled (-1) at a site (D08-30). Released alleles start as released; uncalled alleles
+    start at 0 in ``start`` and at 1 in ``alternate``, and ``balanced`` is True at every site with at least one
+    uncalled founder so ``_count_profiles`` always evaluates both complementary starts and keeps the better profile
+    (eliminating the ``sum(q2 - q0) == 0`` regime switch while preserving exact REF <-> ALT swap equivariance)."""
+    del laws
     uncalled = released < 0
-    start = np.ascontiguousarray(np.where(uncalled, majority[None, :], released), dtype=np.int8)
-    balanced = np.ascontiguousarray((difference == 0.0) & uncalled.any(axis=0))
-    alternate = np.ascontiguousarray(np.where(uncalled & balanced[None, :], 1, start), dtype=np.int8)
+    balanced = np.ascontiguousarray(uncalled.any(axis=0), dtype=np.bool_)
+    start = np.ascontiguousarray(np.where(uncalled, 0, released), dtype=np.int8)
+    alternate = np.ascontiguousarray(np.where(uncalled, 1, released), dtype=np.int8)
     return start, alternate, balanced
 
 
@@ -1201,26 +1203,52 @@ def site_profiles(painting, carriers, evidence, error, heterozygote, inverse, *,
 
 
 def _component_table(profile: SiteProfiles, eligible: np.ndarray, column: int) -> np.ndarray:
-    """float64[S_eligible, C]: the mixture's components' site log likelihoods, in class order (CLASSES): ordinary; ALT
-    loss and REF loss at the loss grid's rate ``column``; every conversion rate REF -> ALT then ALT -> REF; every
-    misfit rate; every balance value as an ALT deficit then as a REF deficit. A further class is one more block here
-    and in _component_groups."""
+    """float64[S_eligible, C]: legacy single-rate-loss mixture table (kept for compatibility with single-column
+    component_shares payloads)."""
     return np.concatenate((profile.ordinary[eligible, None], profile.alt_loss[eligible, column:column + 1],
                            profile.ref_loss[eligible, column:column + 1], profile.ref_to_alt[eligible],
                            profile.alt_to_ref[eligible], profile.misfit[eligible], profile.alt_deficit[eligible],
                            profile.ref_deficit[eligible]), axis=1)
 
 
+def _component_table_joint(profile: SiteProfiles, eligible: np.ndarray) -> np.ndarray:
+    """float64[S_eligible, C_joint]: joint multi-rate site-class table in CLASSES order (D08-08): ordinary;
+    every ALT-loss and REF-loss rate on ``loss_grid``; every conversion rate REF -> ALT then ALT -> REF; every
+    misfit rate; every balance value as an ALT deficit then as a REF deficit."""
+    return np.concatenate((profile.ordinary[eligible, None], profile.alt_loss[eligible], profile.ref_loss[eligible],
+                           profile.ref_to_alt[eligible], profile.alt_to_ref[eligible], profile.misfit[eligible],
+                           profile.alt_deficit[eligible], profile.ref_deficit[eligible]), axis=1)
+
+
 def _component_groups(profile: SiteProfiles) -> tuple[np.ndarray, np.ndarray]:
-    """(int64[C] each component's class (CLASSES index), int64[C] its share group): a component's mirror image under
-    the allele swap shares its group (the two loss directions; each conversion rate's two directions; each balance
-    value's ALT and REF deficits), so the two directions always carry one share between them."""
+    """(int64[C] each component's class (CLASSES index), int64[C] its share group): legacy single-rate-loss groups."""
     g_conv, g_mis, g_bal = len(profile.conversion_grid), len(profile.misfit_grid), len(profile.balance_grid)
     classes = np.repeat(np.arange(len(CLASSES), dtype=np.int64), [1, 2, 2 * g_conv, g_mis, 2 * g_bal])
     conversion = np.tile(np.arange(g_conv), 2)
     balance = np.tile(np.arange(g_bal), 2)
     groups = np.concatenate(([0, 1, 1], 2 + conversion, 2 + g_conv + np.arange(g_mis),
                              2 + g_conv + g_mis + balance)).astype(np.int64)
+    return classes, groups
+
+
+def _component_groups_joint(profile: SiteProfiles) -> tuple[np.ndarray, np.ndarray]:
+    """(int64[C_joint] each component's class, int64[C_joint] its share group): mirror-symmetric share groups across
+    all loss, conversion, misfit and balance grid rates simultaneously (D08-08)."""
+    g_loss = len(profile.loss_grid)
+    g_conv = len(profile.conversion_grid)
+    g_mis = len(profile.misfit_grid)
+    g_bal = len(profile.balance_grid)
+    classes = np.repeat(np.arange(len(CLASSES), dtype=np.int64), [1, 2 * g_loss, 2 * g_conv, g_mis, 2 * g_bal])
+    loss = np.tile(np.arange(g_loss), 2)
+    conversion = np.tile(np.arange(g_conv), 2)
+    balance = np.tile(np.arange(g_bal), 2)
+    groups = np.concatenate((
+        [0],
+        1 + loss,
+        1 + g_loss + conversion,
+        1 + g_loss + g_conv + np.arange(g_mis),
+        1 + g_loss + g_conv + g_mis + balance,
+    )).astype(np.int64)
     return classes, groups
 
 
@@ -1446,79 +1474,102 @@ def class_weights(table: np.ndarray, share: np.ndarray) -> np.ndarray:
     return np.where(denom > 0.0, weights / np.where(denom > 0.0, denom, 1.0), 1.0 / max(1, table.shape[1]))
 
 
+# Lower posterior floor for C^1 smooth activation ramps in site_rates (D08-18) and gated_site_classes (D08-19).
+# Starting at 0.5 guarantees strict pairwise mutual exclusivity among ALT-loss, REF-loss, conversion and misfit
+# (their posteriors sum to <= 1.0) while preserving sparse storage on clean contigs and C^1 continuity everywhere.
+_CLASS_RAMP_FLOOR = 0.5
+
+
 def fit_site_classes(profiles: list[SiteProfiles]) -> tuple[SiteClasses, list[np.ndarray]]:
-    """The run's site mixture over every contig's eligible sites (at least one scored cell) and each contig's
-    normalized loss weights float64[S, 2] (ALT loss, REF loss; 0 at ineligible sites): for every rate m1 of the loss
-    grid the share groups' shares (_shares over _component_table), and the m1 of the largest total log likelihood. A
-    class's weight is the sum of its components'. Deterministic: contigs in the given order."""
+    """The run's joint site mixture over every contig's eligible sites (at least one scored cell) and each contig's
+    normalized loss weights float64[S, 2] (total ALT-loss, total REF-loss; 0 at ineligible sites): all rates of
+    ``loss_grid``, ``conversion_grid``, ``misfit_grid`` and ``balance_grid`` are fitted jointly in one convex
+    ``_shares`` solve with mirror-symmetric share groups (D08-08, eliminating the 5-pt ``loss_grid`` argmax cliff).
+    ``hard_rate`` is the continuous share-weighted mean loss rate on ``loss_grid``. Deterministic: contigs in order."""
     empty = SiteClasses(0.0, (1.0,) + (0.0,) * (len(CLASSES) - 1), 0.0, 0, 0, (0,) * len(CLASSES), 0)
     if not profiles:
         return empty, []
-    loss_grid = profiles[0].loss_grid
+    loss_grid = np.asarray(profiles[0].loss_grid, dtype=np.float64)
+    g_loss = len(loss_grid)
     eligible = [p.cells >= 1 for p in profiles]
     if not any(np.any(e) for e in eligible):
         return empty, [np.zeros((len(p.sites), 2)) for p in profiles]
-    classes, groups = _component_groups(profiles[0])
+    classes, groups = _component_groups_joint(profiles[0])
     starts = np.flatnonzero(np.r_[True, classes[1:] != classes[:-1]])
-    best = None
-    capped = False
-    # Preallocate the site-class table once and update only the 2 loss columns across loss_grid (24/26 cols invariant).
-    table = np.concatenate([_component_table(p, e, 0) for p, e in zip(profiles, eligible, strict=True)])
-    for column in range(len(loss_grid)):
-        if column > 0:
-            offset = 0
-            for p, e in zip(profiles, eligible, strict=True):
-                n_e = int(e.sum())
-                if n_e:
-                    table[offset : offset + n_e, 1] = p.alt_loss[e, column]
-                    table[offset : offset + n_e, 2] = p.ref_loss[e, column]
-                    offset += n_e
-        share, total, iterations, kkt, column_capped = _shares(table, groups)
-        capped |= column_capped
-        if best is None or total > best[0]:
-            best = (total, column, share, iterations, kkt)
-    total, column, share, iterations, kkt = best
+    table = np.concatenate([_component_table_joint(p, e) for p, e in zip(profiles, eligible, strict=True)])
+    share, total, iterations, kkt, capped = _shares(table, groups)
     weights_out = []
     hard = np.zeros(2, dtype=np.int64)
     class_sites = np.zeros(len(CLASSES), dtype=np.int64)
     for p, e in zip(profiles, eligible, strict=True):
         loss = np.zeros((len(p.sites), 2), dtype=np.float64)
         if np.any(e):
-            components = class_weights(_component_table(p, e, column), share)
-            loss[e] = components[:, 1:3]                    # the ALT-loss and REF-loss components
+            components = class_weights(_component_table_joint(p, e), share)
+            if g_loss:
+                loss[e, 0] = components[:, 1 : 1 + g_loss].sum(axis=1)
+                loss[e, 1] = components[:, 1 + g_loss : 1 + 2 * g_loss].sum(axis=1)
             class_sites += (np.add.reduceat(components, starts, axis=1) >= 0.5).sum(axis=0)
         hard += (loss >= RELEASE_POSTERIOR).sum(axis=0)
         weights_out.append(loss)
     class_shares = np.add.reduceat(share, starts)
-    fit = SiteClasses(float(loss_grid[column]), tuple(float(x) for x in class_shares), float(total),
+    if g_loss:
+        loss_pair_shares = share[1 : 1 + g_loss] + share[1 + g_loss : 1 + 2 * g_loss]
+        loss_share_sum = float(loss_pair_shares.sum())
+        hard_rate = (
+            float(np.dot(loss_pair_shares, loss_grid) / loss_share_sum)
+            if loss_share_sum > 0.0
+            else float(np.mean(loss_grid))
+        )
+    else:
+        hard_rate = 0.0
+    fit = SiteClasses(hard_rate, tuple(float(x) for x in class_shares), float(total),
                       int(sum(int(e.sum()) for e in eligible)), int(hard.sum()), tuple(int(x) for x in class_sites),
                       iterations, tuple(float(x) for x in share), (int(hard[0]), int(hard[1])), kkt, bool(capped))
     return fit, weights_out
 
 
-def site_rates(profiles: SiteProfiles, weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """(sites int64[M], signed rates float64[M]) of one contig: the hard sites (a direction's normalized loss weight
-    ``weight`` [S, 2] >= RELEASE_POSTERIOR, at least one scored cell) and their best rates of that direction on the
-    evaluated grid, positive for ALT loss and negative for REF loss; every other site has m = 0."""
+def site_rates(
+    profiles: SiteProfiles, weight: np.ndarray, component_shares: tuple[float, ...],
+) -> tuple[np.ndarray, np.ndarray]:
+    """(sites int64[M], signed rates float64[M]) of one contig (D08-18): C^1 smooth posterior-mean allele-loss
+    rates over ``loss_grid`` ramped smoothly from 0 at weight = 0.5 to full conditional posterior mean at
+    ``RELEASE_POSTERIOR`` (0.999), positive for ALT loss and negative for REF loss; zero below 0.5 (preserving
+    sparsity on clean contigs and exact mutual exclusivity between directions and with conversion/misfit)."""
     scored = profiles.cells >= 1
-    alt = (weight[:, 0] >= RELEASE_POSTERIOR) & scored
-    ref = (weight[:, 1] >= RELEASE_POSTERIOR) & scored
-    hard = alt | ref
-    if not np.any(hard):
+    span = max(1e-12, float(RELEASE_POSTERIOR) - _CLASS_RAMP_FLOOR)
+    g_alt = np.where(scored, _smoothstep((weight[:, 0] - _CLASS_RAMP_FLOOR) / span), 0.0)
+    g_ref = np.where(scored, _smoothstep((weight[:, 1] - _CLASS_RAMP_FLOOR) / span), 0.0)
+    active = (g_alt > 0.0) | (g_ref > 0.0)
+    if not np.any(active):
         return np.zeros(0, np.int64), np.zeros(0, np.float64)
-    grid = profiles.loss_grid
-    rates = np.where(alt, grid[np.argmax(profiles.alt_loss, axis=1)], -grid[np.argmax(profiles.ref_loss, axis=1)])
-    return profiles.sites[hard].astype(np.int64), rates[hard].astype(np.float64)
+    grid = np.asarray(profiles.loss_grid, dtype=np.float64)
+    if not len(grid):
+        return np.zeros(0, np.int64), np.zeros(0, np.float64)
+    idx = np.flatnonzero(active)
+    # Condition the same fitted mixture on each direction. The normaliser
+    # cancels all components outside that direction, preserving the relative
+    # fitted masses of the rates within it.
+    share = np.asarray(component_shares, dtype=np.float64)
+    split = 1 + len(grid)
+    m_alt = class_weights(profiles.alt_loss[idx], share[1:split]) @ grid
+    m_ref = class_weights(profiles.ref_loss[idx], share[split : split + len(grid)]) @ grid
+    rates = g_alt[idx] * m_alt - g_ref[idx] * m_ref
+    keep = rates != 0.0
+    if not np.any(keep):
+        return np.zeros(0, np.int64), np.zeros(0, np.float64)
+    return profiles.sites[idx[keep]].astype(np.int64), np.ascontiguousarray(rates[keep], dtype=np.float64)
 
 
 def gated_site_classes(profile: SiteProfiles, fit: SiteClasses) -> tuple[np.ndarray, np.ndarray]:
-    """(class_sites int64[M], class_weights float64[M, 1 + 2*Gc + Gm]) of one contig: the scored sites whose
-    profile-mixture weight of the conversion class or the misfit class reaches RELEASE_POSTERIOR, and their
-    renormalized component weights over [ordinary, ref_to_alt..., alt_to_ref..., misfit...] (keeping only ordinary
-    plus whichever of conversion/misfit reached RELEASE_POSTERIOR at each site; allele loss is carried by site_rates
-    and balance is excluded). Strictly equivariant under swapping REF and ALT."""
+    """(class_sites int64[M], class_weights float64[M, 1 + 2*Gc + Gm]) of one contig (D08-19): scored sites with
+    conversion or misfit posterior weight above 0.5 receive C^1 smoothly ramped component weights over
+    [ordinary, ref_to_alt..., alt_to_ref..., misfit...], approaching pure ordinary [1, 0, ..., 0] smoothly as the
+    posterior approaches 0.5 and reaching full mixture weight at ``RELEASE_POSTERIOR``. Supports both joint
+    multi-rate ``component_shares`` (D08-08) and legacy single-rate-loss payloads. Strictly REF <-> ALT equivariant."""
+    g_loss = len(profile.loss_grid)
     g_conv = len(profile.conversion_grid)
     g_mis = len(profile.misfit_grid)
+    g_bal = len(profile.balance_grid)
     width = 1 + 2 * g_conv + g_mis
     if not len(profile.sites) or not fit.component_shares:
         return np.zeros(0, dtype=np.int64), np.zeros((0, width), dtype=np.float64)
@@ -1528,37 +1579,94 @@ def gated_site_classes(profile: SiteProfiles, fit: SiteClasses) -> tuple[np.ndar
     loss_grid = np.asarray(profile.loss_grid, dtype=np.float64)
     if not len(loss_grid):
         raise InvariantError(f"fit hard_rate {fit.hard_rate} is not in profile loss_grid")
-    column = int(np.argmin(np.abs(loss_grid - float(fit.hard_rate))))
-    if abs(float(loss_grid[column]) - float(fit.hard_rate)) > 1e-12:
-        raise InvariantError(f"fit hard_rate {fit.hard_rate} is not in profile loss_grid")
     share = np.asarray(fit.component_shares, dtype=np.float64)
+    joint_width = 1 + 2 * g_loss + 2 * g_conv + g_mis + 2 * g_bal
+    legacy_width = 1 + 2 + 2 * g_conv + g_mis + 2 * g_bal
     W = np.zeros((len(profile.sites), len(share)), dtype=np.float64)
     W[:, 0] = 1.0
-    W[eligible] = class_weights(_component_table(profile, eligible, column), share)
-    idx_r2a = 3
-    idx_a2r = 3 + g_conv
-    idx_mis = 3 + 2 * g_conv
+    if len(share) == joint_width:
+        W[eligible] = class_weights(_component_table_joint(profile, eligible), share)
+        idx_r2a = 1 + 2 * g_loss
+    elif len(share) == legacy_width:
+        column = int(np.argmin(np.abs(loss_grid - float(fit.hard_rate))))
+        if abs(float(loss_grid[column]) - float(fit.hard_rate)) > 1e-12:
+            raise InvariantError(f"fit hard_rate {fit.hard_rate} is not in profile loss_grid")
+        W[eligible] = class_weights(_component_table(profile, eligible, column), share)
+        idx_r2a = 3
+    else:
+        raise InvariantError(
+            f"fit component_shares length {len(share)} matches neither joint ({joint_width}) nor legacy ({legacy_width})"
+        )
+    idx_a2r = idx_r2a + g_conv
+    idx_mis = idx_r2a + 2 * g_conv
     w_conv = (W[:, idx_r2a:idx_a2r] + W[:, idx_a2r:idx_mis]).sum(axis=1) if g_conv else np.zeros(len(profile.sites))
     w_mis = W[:, idx_mis : idx_mis + g_mis].sum(axis=1) if g_mis else np.zeros(len(profile.sites))
-    use_conv = (w_conv >= RELEASE_POSTERIOR) & eligible
-    use_mis = (w_mis >= RELEASE_POSTERIOR) & eligible
-    active = use_conv | use_mis
+    span = max(1e-12, float(RELEASE_POSTERIOR) - _CLASS_RAMP_FLOOR)
+    g_c = np.where(eligible, _smoothstep((w_conv - _CLASS_RAMP_FLOOR) / span), 0.0)
+    g_m = np.where(eligible, _smoothstep((w_mis - _CLASS_RAMP_FLOOR) / span), 0.0)
+    active = (g_c > 0.0) | (g_m > 0.0)
     if not np.any(active):
         return np.zeros(0, dtype=np.int64), np.zeros((0, width), dtype=np.float64)
     idx = np.flatnonzero(active)
     out = np.zeros((len(idx), width), dtype=np.float64)
-    out[:, 0] = W[idx, 0]
     if g_conv:
-        conv_rows = use_conv[idx]
-        out[conv_rows, 1 : 1 + 2 * g_conv] = W[idx[conv_rows], idx_r2a:idx_mis]
+        out[:, 1 : 1 + 2 * g_conv] = g_c[idx, None] * W[idx, idx_r2a:idx_mis]
     if g_mis:
-        mis_rows = use_mis[idx]
-        out[mis_rows, 1 + 2 * g_conv :] = W[idx[mis_rows], idx_mis : idx_mis + g_mis]
+        out[:, 1 + 2 * g_conv :] = g_m[idx, None] * W[idx, idx_mis : idx_mis + g_mis]
+    # Symmetric summation order preserves exact REF <-> ALT swap equivariance.
     conv_sum = (out[:, 1 : 1 + g_conv] + out[:, 1 + g_conv : 1 + 2 * g_conv]).sum(axis=1) if g_conv else 0.0
     mis_sum = out[:, 1 + 2 * g_conv :].sum(axis=1) if g_mis else 0.0
-    row_sum = out[:, 0] + conv_sum + mis_sum
-    out /= row_sum[:, None]
+    non_ord = conv_sum + mis_sum
+    out[:, 0] = np.maximum(0.0, 1.0 - non_ord)
+    row_sum = out[:, 0] + non_ord
+    out /= np.where(row_sum > 0.0, row_sum, 1.0)[:, None]
     return profile.sites[idx].astype(np.int64), np.ascontiguousarray(out, dtype=np.float64)
+
+
+@kernel(overloads="i64*2, f64*2", cache=True, inline="always", nogil=True)
+def _opposite_read_ratio(minor, major, error, donor):
+    """Replace one randomly selected own read with the opposite homozygote's read.
+
+    Both probabilities refer to the recipient's non-matching base after
+    the same conversion channel. The count likelihood ratio averages over
+    the replaced read. At a deterministic channel the two laws coincide.
+    """
+    if error <= 0.0 or error >= 1.0:
+        return 1.0
+    return (minor * (donor / error) + major * ((1.0 - donor) / (1.0 - error))) / (minor + major)
+
+
+@kernel(overloads="i64*2, f64, i64, f64*2, f64[1], f64[2], f64[1]:ro", cache=True, nogil=True)
+def _donor_mixture(minor, major, e, genotype, ordinary, redraw, log_wc, lc, grid):
+    """Average the one-read replacement ratio given this genotype and the observed counts.
+
+    Normalise each homozygote separately. Even an ordinary depth can
+    underflow its likelihood relative to the best of all three genotypes.
+    The donor experiences the same site conversion as the replaced base.
+    """
+    peak = max(ordinary, redraw)
+    for j in range(len(log_wc)):
+        if math.isfinite(log_wc[j]):
+            peak = max(peak, log_wc[j] + lc[j, genotype])
+    if not math.isfinite(peak):
+        return 1.0
+    own = math.exp(ordinary - peak)
+    unrelated = math.exp(redraw - peak)
+    numerator = unrelated + own * _opposite_read_ratio(minor, major, e, 1.0 - e)
+    denominator = unrelated + own
+    for j in range(len(log_wc)):
+        if not math.isfinite(log_wc[j]):
+            continue
+        rate = grid[j % len(grid)]
+        # The first group converts REF to ALT, the second ALT to REF.
+        # Work in the recipient's mismatch direction on both strands.
+        increase = (j < len(grid)) == (genotype == 0)
+        p = e + (1.0 - e) * rate if increase else e * (1.0 - rate)
+        q = 1.0 - e * (1.0 - rate) if increase else (1.0 - e) * (1.0 - rate)
+        mass = math.exp(log_wc[j] + lc[j, genotype] - peak)
+        numerator += mass * _opposite_read_ratio(minor, major, p, q)
+        denominator += mass
+    return numerator / denominator
 
 
 @kernel(
@@ -1572,6 +1680,7 @@ def _site_class_likelihoods_site(
     s, counts, laws, weights, excluded, error, het, tables, inverse, conv_grid, mis_grid, out,
 ):
     n_samples = counts.shape[0]
+    donors = out.shape[2] == 5
     g_conv = len(conv_grid)
     g_mis = len(mis_grid)
     idx_r2a = 1
@@ -1602,6 +1711,9 @@ def _site_class_likelihoods_site(
 
     lc = np.empty((2 * g_conv, 3), dtype=np.float64)
     for n in range(n_samples):
+        if donors:
+            out[n, s, 3] = 1.0
+            out[n, s, 4] = 1.0
         if excluded[n]:
             out[n, s, 0] = math.nan
             out[n, s, 1] = math.nan
@@ -1719,6 +1831,17 @@ def _site_class_likelihoods_site(
                     f1 += c1
                     f2 += c2
 
+        if donors:
+            # A cohort redraw is unrelated to either the recipient or donor.
+            redraw = -math.inf
+            if w_draw > 0.0:
+                a = math.log(q0) + l0 if q0 > 0.0 else -math.inf
+                b = math.log(q2) + l2 if q2 > 0.0 else -math.inf
+                c = math.log(q1) + l1 if q1 > 0.0 else -math.inf
+                redraw = log_wd + np.logaddexp(np.logaddexp(a, b), c)
+            out[n, s, 3] = _donor_mixture(alt, ref, e, np.int64(0), log_ws + l0, redraw, log_wc, lc, conv_grid)
+            out[n, s, 4] = _donor_mixture(ref, alt, e, np.int64(2), log_ws + l2, redraw, log_wc, lc, conv_grid)
+
         sf = (f0 + f2) + f1
         if sf > 0.0:
             out[n, s, 0] = f0 / sf
@@ -1787,6 +1910,8 @@ def site_class_likelihoods(
     misfit_grid: np.ndarray,
     excluded_rows=(),
     tables: np.ndarray | None = None,
+    *,
+    donor_ratios: np.ndarray | None = None,
 ) -> np.ndarray:
     """Exact posterior-marginalized likelihoods float64[N, M, 3] for the ``M`` sparse gated conversion/misfit sites.
 
@@ -1796,7 +1921,9 @@ def site_class_likelihoods(
     from the deployed library read model; ``excluded_rows`` sample indices (or bool[N] mask) whose cells are skipped
     and filled with NaN (e.g. QC-A contamination-corrected rows); optional ``tables`` precomputed by
     ``site_class_het_tables`` reused when ``inverse != 0`` and ``tables.shape[3] > depth``. Zero-depth cells receive
-    flat (1/3, 1/3, 1/3)."""
+    flat (1/3, 1/3, 1/3). Optional output donor_ratios[N, M, 2] receives the opposite-donor
+    replacement likelihood ratio for each REF/REF and ALT/ALT recipient, before read loss or misreading.
+    """
     counts = np.ascontiguousarray(counts, dtype=np.int32)
     if counts.ndim != 3 or counts.shape[2] != 2:
         raise ValueError(f"counts must have shape (N, M, 2), got {counts.shape}")
@@ -1847,7 +1974,7 @@ def site_class_likelihoods(
                 het_tables = tables
             else:
                 het_tables = site_class_het_tables(het, conv, float(inverse), depth)
-    out = np.empty((n_samples, n_sites, 3), dtype=np.float64)
+    out = np.empty((n_samples, n_sites, 3 if donor_ratios is None else 5), dtype=np.float64)
     with bounded_team(n_sites):
         _site_class_likelihoods(
             readonly(counts, np.int32),
@@ -1862,4 +1989,7 @@ def site_class_likelihoods(
             readonly(mis, np.float64),
             out,
         )
+    if donor_ratios is not None:
+        donor_ratios[:] = out[:, :, 3:]
+        return np.ascontiguousarray(out[:, :, :3])
     return out

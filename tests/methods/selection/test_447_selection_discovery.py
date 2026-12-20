@@ -300,7 +300,7 @@ def test_act04_batch_add_cap_static_round_backstop_and_block_task_bytes(monkeypa
         TASK_WORKSPACE_BASE_BYTES
         + 232 * samples * sites
         + workspace_bytes(sites, peak, threads=lane_t)
-        + 4 * 8 * RELEASE_SAMPLE_BATCH * (peak + 1) * sites
+        + (4 * RELEASE_SAMPLE_BATCH + 1) * 8 * (peak + 1) * sites
         + search_bytes(samples, sites, peak, threads=lane_t)
     )
     assert rounds.block_task_bytes(task, samples) == expected
@@ -312,7 +312,7 @@ def test_act04_batch_add_cap_static_round_backstop_and_block_task_bytes(monkeypa
         TASK_WORKSPACE_BASE_BYTES
         + 232 * samples * sites
         + workspace_bytes(sites, peak_np, threads=lane_t)
-        + 4 * 8 * RELEASE_SAMPLE_BATCH * (peak_np + 1) * sites
+        + (4 * RELEASE_SAMPLE_BATCH + 1) * 8 * (peak_np + 1) * sites
     )
     assert rounds.block_task_bytes(task_no_prop, samples) == expected_np
 

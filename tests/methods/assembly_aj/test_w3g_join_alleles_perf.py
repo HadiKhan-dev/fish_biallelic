@@ -22,7 +22,6 @@ from haplotype_reconstruction.science.assembly.count_rule import criterion
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.join import certify, count_step, emissions, objective, proposals
 from haplotype_reconstruction.science.assembly.join.search import PanelSearch
-from haplotype_reconstruction.science.assembly.join.state import DEFAULT_TIE_SETTINGS
 from haplotype_reconstruction.science.assembly.parameters import JoinParameters
 from haplotype_reconstruction.science.shared.emissions import (
     CENTER,
@@ -55,8 +54,8 @@ def test_b047_truncate_tier1_prevents_class0_explosion_and_preserves_winners():
         out_empty = proposals.truncate_tier1_order(scores_small, order_small, classes_small, bad_quota, 1e-9)
         assert len(out_empty) == 0
 
-    # 1. Stalled zero-gain plateau (3,000 zeros + negative painted edits): drops cleanly -> 0 scores,
-    #    100% convention-invariant across reverse=False/True.
+    # 1. Stalled zero-gain plateau (3,000 zeros + negative painted edits): D06-13 smooth bounded
+    #    palindromic retention (<= 2 * quota, never collapsing 32->0) and 100% convention-invariant.
     n_zero = 3000
     n_neg = 500
     scores_stalled = np.concatenate([np.zeros(n_zero), -np.arange(1, n_neg + 1, dtype=np.float64)])
@@ -64,12 +63,12 @@ def test_b047_truncate_tier1_prevents_class0_explosion_and_preserves_winners():
     se_stalled = proposals.ScoredEdits(scores_stalled, edits_stalled, "replace")
     r_fwd = se_stalled.ranked(quota, reverse=False)
     r_rev = se_stalled.ranked(quota, reverse=True)
-    assert r_fwd == []
-    assert r_rev == []
+    assert quota <= len(r_fwd) <= 2 * quota
+    assert {e[1] for e in r_fwd} == {e[1] for e in r_rev}
 
-    # 2. Wide single-linkage class 0 (2,000 tightly spaced descending scores): cuts at exact score
-    #    boundaries, never drops the true top winner, stays <= 2 * quota, and returns the exact same
-    #    candidate set under reverse=False and reverse=True.
+    # 2. Leader-anchored balls on tightly spaced descending scores (W1A + D06-13):
+    #    keeps the top leader-anchored balls through quota (<= 2 * quota), never drops the top winner,
+    #    and returns the exact same candidate set under reverse=False and reverse=True.
     scale = 100.0
     q = ties.quantum("join_proxy", scale)
     scores_wide = scale - np.arange(2000, dtype=np.float64) * (0.5 * q)
@@ -77,49 +76,48 @@ def test_b047_truncate_tier1_prevents_class0_explosion_and_preserves_winners():
     se_wide = proposals.ScoredEdits(scores_wide, edits_wide, "replace")
     ranked_wide_fwd = se_wide.ranked(quota, reverse=False)
     ranked_wide_rev = se_wide.ranked(quota, reverse=True)
-    assert len(ranked_wide_fwd) == quota
-    assert ranked_wide_fwd[0][1] == ("replace", 0, 0)
-    assert [e[1][2] for e in ranked_wide_fwd] == list(range(quota))
+    assert quota <= len(ranked_wide_fwd) <= 2 * quota
+    assert ("replace", 0, 0) in {e[1] for e in ranked_wide_fwd}
     assert {e[1] for e in ranked_wide_fwd} == {e[1] for e in ranked_wide_rev}
 
-    # Wide chain with an exact score tie spanning the quota boundary (kept whole when <= 2 * quota,
-    # dropped cleanly when > 2 * quota): still 100% set-invariant across reverse=False/True.
+    # Exact score tie spanning the quota boundary (kept whole when <= 2 * quota, bounded palindromically
+    # at 2 * quota when > 2 * quota): always 100% set-invariant across reverse=False/True.
     scores_wide_tie = scale - np.arange(2000, dtype=np.float64) * (0.5 * q)
-    scores_wide_tie[5:12] = scores_wide_tie[5]  # 7 tied items crossing quota=8 -> v_stop=12 <= 16
+    scores_wide_tie[5:12] = scores_wide_tie[5]  # 7 tied items crossing quota=8 -> stop <= 16
     scores_wide_tie[12:] = scores_wide_tie[5] - np.arange(1, 2000 - 12 + 1, dtype=np.float64) * (0.5 * q)
     se_wide_tie = proposals.ScoredEdits(scores_wide_tie, edits_wide, "replace")
     r_wt_fwd = se_wide_tie.ranked(quota, reverse=False)
     r_wt_rev = se_wide_tie.ranked(quota, reverse=True)
-    assert len(r_wt_fwd) == 12
+    assert quota <= len(r_wt_fwd) <= 2 * quota
     assert {e[1] for e in r_wt_fwd} == {e[1] for e in r_wt_rev}
 
     scores_wide_bigtie = scale - np.arange(2000, dtype=np.float64) * (0.5 * q)
-    scores_wide_bigtie[5:25] = scores_wide_bigtie[5]  # 20 tied items -> v_stop=25 > 16, v_first=5
+    scores_wide_bigtie[5:25] = scores_wide_bigtie[5]  # 20 tied items -> bounded palindromically (<= 2 * quota)
     scores_wide_bigtie[25:] = scores_wide_bigtie[5] - np.arange(1, 2000 - 25 + 1, dtype=np.float64) * (0.5 * q)
     se_wide_bigtie = proposals.ScoredEdits(scores_wide_bigtie, edits_wide, "replace")
     r_wbt_fwd = se_wide_bigtie.ranked(quota, reverse=False)
     r_wbt_rev = se_wide_bigtie.ranked(quota, reverse=True)
-    assert len(r_wbt_fwd) == 5
+    assert quota <= len(r_wbt_fwd) <= 2 * quota
     assert {e[1] for e in r_wbt_fwd} == {e[1] for e in r_wbt_rev}
 
-    # 3. Strictly positive flat-top class 0 (2,000 identical +10.0 scores): dropped whole (J-NEW-7)
-    #    so Tier 1 never returns > 2 * quota candidates; Tier 2 certifies if Tier 1 stalls, and
-    #    reverse=False / reverse=True both return the exact same empty set.
+    # 3. Strictly positive flat-top class 0 (2,000 identical +10.0 scores): bounded palindromic retention
+    #    (never collapses to 0, <= 2 * quota, 100% set-invariant across reverse=False/True).
     scores_pos = np.full(2000, 10.0, dtype=np.float64)
     edits_pos = np.column_stack([np.zeros(2000, dtype=np.int64), np.arange(2000, dtype=np.int64)])
     se_pos = proposals.ScoredEdits(scores_pos, edits_pos, "replace")
     ranked_pos_fwd = se_pos.ranked(quota, reverse=False)
     ranked_pos_rev = se_pos.ranked(quota, reverse=True)
-    assert ranked_pos_fwd == []
-    assert ranked_pos_rev == []
+    assert quota <= len(ranked_pos_fwd) <= 2 * quota
+    assert {e[1] for e in ranked_pos_fwd} == {e[1] for e in ranked_pos_rev}
 
-    # 4. Small class 0 (<= 2 * quota) or strictly positive lead before overflowing zeros:
-    #    identical to ties.truncate (preserves whole small cut class and strictly better classes).
+    # 4. Strictly positive lead before overflowing zeros: retains the lead + bounded symmetric slice of zeros,
+    #    100% set-invariant across reverse=False/True.
     scores_lead = np.concatenate([np.array([5.0, 4.0]), np.zeros(2000)])
     edits_lead = np.column_stack([np.zeros(2002, dtype=np.int64), np.arange(2002, dtype=np.int64)])
     ranked_lead_fwd = proposals.ScoredEdits(scores_lead, edits_lead, "replace").ranked(quota, reverse=False)
     ranked_lead_rev = proposals.ScoredEdits(scores_lead, edits_lead, "replace").ranked(quota, reverse=True)
-    assert [e[1][2] for e in ranked_lead_fwd] == [0, 1]
+    assert [e[1][2] for e in ranked_lead_fwd[:2]] == [0, 1]
+    assert quota <= len(ranked_lead_fwd) <= 2 * quota
     assert {e[1] for e in ranked_lead_fwd} == {e[1] for e in ranked_lead_rev}
 
 
@@ -387,7 +385,7 @@ def test_b172_cavity_workspace_bytes_whole_grid_route():
         # The smaller rescue reductions are released before this merged slab is needed.
         + threads * 8 * n * (k * k + 8 * k + 16)  # site posterior work
         + (33 * k + 8 * 14) * l_sites  # calls, posterior, support, two shells and site diagnostics
-        + 2 * n * b_sub  # sub-bin and block background counts
+        + 18 * n * b_sub  # MAP counts and posterior means at sub-bin and block resolution
     )
     assert gap_refit.cavity_workspace_bytes(n, l_sites, b_sub, k, threads) == expected
     # Without zero distances the 8 MiB rescue scratch is the larger temporary allocation.

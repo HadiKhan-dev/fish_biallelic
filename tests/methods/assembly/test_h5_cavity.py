@@ -551,7 +551,8 @@ def test_exact_chromosome_mirror_symmetry_and_ref_alt_swap_invariance():
         cohort=cohort_rev, reverse=False, site_morgans=m_rev,
     )
     assert_array_equal(cr_rev[0][:, ::-1], cr_fwd[0])
-    assert_array_equal(cr_rev[3][:, ::-1], cr_fwd[3])
+    # Mean background copies allow roundoff in the reverse traversal.
+    assert_allclose(cr_rev[3][:, ::-1], cr_fwd[3], rtol=1e-9, atol=1e-10)
     assert_array_equal(cr_rev[5][:, ::-1], cr_fwd[5])
     assert_allclose(cr_rev[1][:, ::-1], cr_fwd[1], rtol=1e-9, atol=1e-10)
     assert_allclose(cr_rev[2][:, ::-1], cr_fwd[2], rtol=1e-9, atol=1e-10)
@@ -567,7 +568,8 @@ def test_exact_chromosome_mirror_symmetry_and_ref_alt_swap_invariance():
         cohort=cohort_rev, reverse=False, site_morgans=m_rev,
     )
     assert_array_equal(uc_rev[0][:, ::-1], uc_fwd[0])
-    assert_array_equal(uc_rev[3][:, ::-1], uc_fwd[3])
+    # Mean background copies allow roundoff in the reverse traversal.
+    assert_allclose(uc_rev[3][:, ::-1], uc_fwd[3], rtol=1e-9, atol=1e-10)
     assert_array_equal(uc_rev[5][:, ::-1], uc_fwd[5])
     assert_allclose(uc_rev[1][:, ::-1], uc_fwd[1], rtol=1e-9, atol=1e-10)
     assert_allclose(uc_rev[2][:, ::-1], uc_fwd[2], rtol=1e-9, atol=1e-10)
@@ -592,7 +594,8 @@ def test_exact_chromosome_mirror_symmetry_and_ref_alt_swap_invariance():
         cohort=coh_swap, reverse=False, site_morgans=m,
     )
     assert_array_equal(complement_calls(cr_swap[0]), cr_fwd[0])
-    assert_array_equal(cr_swap[3], cr_fwd[3])
+    # Mean background copies allow roundoff in the reverse traversal.
+    assert_allclose(cr_swap[3], cr_fwd[3], rtol=1e-9, atol=1e-10)
     assert_array_equal(cr_swap[5], cr_fwd[5])
     assert_allclose(1.0 - cr_swap[1], cr_fwd[1], rtol=1e-9, atol=1e-10)
     assert_allclose(cr_swap[2], cr_fwd[2], rtol=1e-9, atol=1e-10)

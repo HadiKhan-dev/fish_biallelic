@@ -19,44 +19,54 @@ pytestmark = pytest.mark.method_unit("rl20")
 CONTIGS = ("a", "b", "c")
 
 
-def _fit(passed=True, estimate=2.1404, interval=(1.74, 2.58), families=5):
+def _fit(passed=True, estimate=2.1404, interval=(1.74, 2.58), families=5, sites=9000.0):
     return RateFit(
-        estimate, interval, "family_unit", 22, 9000.0, 0.0, (0.1, 200.0), False, np.full(3, estimate), (), {},
+        estimate, interval, "family_unit", 22, sites, 0.0, (0.1, 200.0), False, np.full(3, estimate), (), {},
         {f: "used" for f in range(families)}, {}, passed, "family x unit interval" if passed else "low material",
+        effective_families=float(families),
     )
 
 
 @pytest.mark.parametrize(
-    "fit,supplied,free,mode,decision,working,warns",
+    "fit,supplied,free,mode,decision,warns",
     [
-        (_fit(passed=False), 5.0, CONTIGS, "adopt", "kept", 5.0, False),  # gate failed
-        (_fit(), 5.0, (), "adopt", "kept", 5.0, False),  # every contig has a map file
-        (_fit(), 2.0, CONTIGS, "adopt", "kept", 2.0, False),  # supplied rate inside the interval
-        (_fit(interval=(2.0, 3.0)), 2.0, CONTIGS, "adopt", "kept", 2.0, False),  # inclusive interval bound
-        (_fit(), 5.0, CONTIGS, "veto", "kept", 5.0, True),
-        (_fit(), 5.0, CONTIGS, "ignore", "kept", 5.0, True),
-        (_fit(), 5.0, ("a",), "adopt", "adopted", 2.14, False),
-        (_fit(families=4), 5.0, CONTIGS, "adopt", "kept", 5.0, True),  # fewer than five families
-        (_fit(families=4), 5.0, CONTIGS, "veto", "kept", 5.0, True),
+        (_fit(passed=False, estimate=float("nan"), interval=(float("nan"), float("nan")), families=0, sites=float("nan")), 5.0, CONTIGS, "adopt", "kept", False),
+        (_fit(), 5.0, (), "adopt", "kept", False),  # every contig has a map file
+        (_fit(families=1), 5.0, CONTIGS, "adopt", "kept", True),  # N_eff=1 -> zero shrinkage weight (0 df)
+        (_fit(), 5.0, CONTIGS, "veto", "kept", True),
+        (_fit(), 5.0, CONTIGS, "ignore", "kept", True),
+        (_fit(), 5.0, ("a",), "adopt", "adopted", False),
+        (_fit(families=4), 5.0, CONTIGS, "adopt", "adopted", True),  # continuous EB shrinkage at N_eff=4
+        (_fit(families=4), 5.0, CONTIGS, "veto", "kept", True),
     ],
 )
-def test_decision_branches(fit, supplied, free, mode, decision, working, warns):
+def test_decision_branches(fit, supplied, free, mode, decision, warns):
     result = decide(fit, CONTIGS, supplied_rate=supplied, map_free_contigs=free, rate_estimate=mode)
     assert result.decision == decision
-    assert result.working_rate_cm_per_mb == working  # the supplied float or the rounded literal: exact
     assert bool(result.warning) == warns
-    if not fit.gate_passed:
+    if decision == "kept":
+        assert result.working_rate_cm_per_mb == supplied  # exact unchanged supplied float
+    else:
+        lo_b, hi_b = min(supplied, fit.estimate), max(supplied, fit.estimate)
+        assert lo_b < result.working_rate_cm_per_mb < hi_b
+    if not fit.gate_passed and decision == "kept":
         assert result.decision_reason.startswith("gate failed")
     if warns and fit.used_families < 5:
-        assert "only with at least 5" in result.warning
+        assert "at least 5" in result.warning
 
 
-@pytest.mark.parametrize("estimate,working", [(2.1404, 2.14), (12.3456, 12.3), (0.987654, 0.988), (7.0, 7.0)])
-def test_adopted_rate_is_rounded_to_working_digits(estimate, working):
-    fit = _fit(estimate=estimate, interval=(0.9 * estimate, 1.1 * estimate))
+@pytest.mark.parametrize("estimate", [2.1404123, 12.3456789, 0.9876543, 7.012345])
+def test_adopted_rate_keeps_full_float64_precision_without_rounding_cliff(estimate):
+    """D03-14 + D03-60: adopt returns full-precision float64 EB-shrunk rate converging to estimate as N_eff grows."""
+    fit = _fit(estimate=estimate, interval=(0.95 * estimate, 1.05 * estimate), families=20, sites=20_000.0)
     result = decide(fit, CONTIGS, supplied_rate=50.0, map_free_contigs=CONTIGS, rate_estimate="adopt")
     assert result.decision == "adopted"
-    assert result.working_rate_cm_per_mb == working  # parsed from 3 significant digits: exact literal
+    # Full float64 EB shrinkage (not coarsely rounded to 3 significant digits) and close to estimate at N_eff=20.
+    lam = rate_module._eb_shrinkage_weight(estimate, fit.interval, 20.0, 20_000.0, RateParameters())
+    expected = float(np.exp((1.0 - lam) * np.log(50.0) + lam * np.log(estimate)))
+    np.testing.assert_allclose(result.working_rate_cm_per_mb, expected, rtol=1e-9, atol=1e-10)
+    assert abs(result.working_rate_cm_per_mb / estimate - 1.0) < 0.02
+    assert result.working_rate_cm_per_mb != float(f"{result.working_rate_cm_per_mb:.3g}")
 
 
 def test_grid_is_log_spaced_and_refinement_finds_a_parabola_vertex():

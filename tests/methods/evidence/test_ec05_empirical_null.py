@@ -58,15 +58,19 @@ def test_window_is_where_the_core_posterior_reaches_the_level(rng):
     core = _peak_core(x, 5)
     level = 0.5
     low, high = _bounds(core, level)
-    centres, width = core["centres"], core["width"]
+    centres = core["centres"]
     posterior = _core_posterior(core, centres, core["smooth"])
     inside = (centres > low) & (centres < high)
     assert np.all(posterior[inside] >= level)
-    # the walk stopped at the first bin below the level on the artefact side
+    # the walk stopped at the first bin below the level on the artefact side and linearly interpolated the crossing (D03-20)
     beyond = np.flatnonzero(centres > high)
     assert len(beyond) and posterior[beyond[0]] < level
-    # Bin edge check: tolerance above float ULP/FMA/SIMD drift, well below bin-width scale.
-    assert_allclose(high, centres[beyond[0]] - width / 2, rtol=1e-9, atol=1e-10)
+    idx = int(beyond[0])
+    assert idx > 0 and posterior[idx - 1] >= level
+    expected_high = centres[idx - 1] + (posterior[idx - 1] - level) / (posterior[idx - 1] - posterior[idx]) * (
+        centres[idx] - centres[idx - 1]
+    )
+    assert_allclose(high, expected_high, rtol=1e-9, atol=1e-10)
     assert 1.5 < high < 5.0 and low < -1.5
 
 

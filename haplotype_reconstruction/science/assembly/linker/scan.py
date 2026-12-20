@@ -711,7 +711,7 @@ def _mutable_c_array(array: np.ndarray, dtype: np.dtype | type) -> np.ndarray:
 class BlockScans:
     """One block's fixed scan data and its cached zero-prior scores, shared by every gap fit of a batch.
 
-    Built once per block from the block's log emissions (float32[S, L, C], C = 3 or 7 classes), the pair
+    Built once per block from the block's log emissions (float32[S, L, C], C = 3, 7 or 52 classes), the pair
     codes (uint8[L, K * K]), the emission sites' positions (int64[L], L >= 1) and either a per-bp rate or the
     intervals' genetic distances. Within-block ancestry transitions follow the exact independent diploid
     Li-Stephens model ``T ⊗ T`` at rate ``copying_rate`` (default ``COPYING_RATE`` per Morgan). The error

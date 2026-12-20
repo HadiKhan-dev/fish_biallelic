@@ -10,6 +10,7 @@ and record reuse follow the decision.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Mapping
 from typing import Any
@@ -72,25 +73,38 @@ def rate_decision(store: Any, manifest: Mapping[str, Any]) -> RecombinationRateE
     return _read_rate_decision(store, manifest)
 
 
+def _resolved_working_rate(decision: RecombinationRateEstimate, configured_rate: float | None = None) -> float | None:
+    """Return the continuous float64 Empirical-Bayes working fallback rate when it differs from the configured rate (D03-14)."""
+    if decision.decision != "adopted":
+        return None
+    rate = float(decision.working_rate_cm_per_mb)
+    if not (math.isfinite(rate) and rate > 0.0):
+        return None
+    if configured_rate is not None and rate == float(configured_rate):
+        return None
+    return rate
+
+
 def working_map(store: Any, manifest: Mapping[str, Any], maps: GeneticMapSet, contig: str) -> ChromosomeGeneticMap:
     """One contig's working map without copying every sibling contig's ``ChromosomeGeneticMap``."""
     base = maps.for_contig(contig)
     if not infers_rate(manifest):
         return base
     decision = rate_decision(store, manifest)
-    if decision.decision != "adopted":
+    rate = _resolved_working_rate(decision, base.default_rate_cm_per_mb)
+    if rate is None:
         return base
-    return base.with_fallback_rate(decision.working_rate_cm_per_mb)
+    return base.with_fallback_rate(rate)
 
 
 def working_maps(store: Any, manifest: Mapping[str, Any], maps: GeneticMapSet) -> GeneticMapSet:
-    """The configured maps, or with an adopted rate the same map files and the estimate as fallback rate."""
+    """The configured maps, or with an adopted rate the same map files and the shrunk rate as fallback rate."""
     if not infers_rate(manifest):
         return maps
     decision = rate_decision(store, manifest)
-    if decision.decision != "adopted":
+    rate = _resolved_working_rate(decision, maps.default_rate_cm_per_mb)
+    if rate is None:
         return maps
-    rate = float(decision.working_rate_cm_per_mb)
     try:
         with _MAPS_LOCK:
             cached = _MAPS_CACHE.get(maps)
@@ -112,7 +126,9 @@ def map_identity(store: Any, manifest: Mapping[str, Any], contig: str) -> str:
     if not infers_rate(manifest):
         return manifest["map_identities"][contig]
     decision = rate_decision(store, manifest)
-    if decision.decision != "adopted":
-        return manifest["map_identities"][contig]
     document = manifest["map_documents"][contig]
-    return json_digest({**document, "default_rate_cm_per_mb": float(decision.working_rate_cm_per_mb)})
+    configured = document.get("default_rate_cm_per_mb")
+    rate = _resolved_working_rate(decision, None if configured is None else float(configured))
+    if rate is None:
+        return manifest["map_identities"][contig]
+    return json_digest({**document, "default_rate_cm_per_mb": rate})

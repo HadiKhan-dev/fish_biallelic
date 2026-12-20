@@ -146,25 +146,26 @@ def test_ties_fast_paths_boundaries_and_public_api():
     with pytest.raises(TypeError, match="floats"):
         ties.tie_classes([10.0, 20.0], 0.5, secondary=[1.0, 2.0])
 
-    # Tied class respects secondary, reverse=True, and wide-class guard (> 4*q).
+    # Tied class respects secondary, reverse=True, fixed-budget truncate, and leader-anchored balls (span <= q).
     tc_fwd = ties.tie_classes([1.0, 1.1, 1.2], 0.5, content=["b", "a", "c"], secondary=[1, 1, 0], reverse=False)
     tc_rev = ties.tie_classes([1.0, 1.1, 1.2], 0.5, content=["b", "a", "c"], secondary=[1, 1, 0], reverse=True)
     assert tc_fwd.order.tolist() == [2, 1, 0]
     assert tc_rev.order.tolist() == [2, 0, 1]
-    assert ties.truncate(["x", "y", "z"], tc_fwd, limit=1, cap=2) == ["z", "y", "x"]  # first class kept whole
+    assert ties.truncate(["x", "y", "z"], tc_fwd, limit=1, cap=2) == ["z"]  # fixed-budget limit retention
 
-    tc_wide = ties.tie_classes([0.0, 0.9, 1.8, 2.7, 3.6, 4.5], 1.0, content=["f", "e", "d", "c", "b", "a"])
-    assert tc_wide.wide_classes == 1
-    assert tc_wide.order.tolist() == [0, 1, 2, 3, 4, 5]
+    tc_balls = ties.tie_classes([0.0, 0.9, 1.8, 2.7, 3.6, 4.5], 1.0, content=["f", "e", "d", "c", "b", "a"])
+    assert tc_balls.wide_classes == 0 and not tc_balls.wide
+    assert tc_balls.classes.tolist() == [0, 0, 1, 1, 2, 2]
+    assert tc_balls.order.tolist() == [1, 0, 3, 2, 5, 4]
 
     # relevant_boundaries out-of-range cut returns 0 before inspecting values.
-    vals = np.array([0.0, 0.99, 2.0, 2.99])
+    vals = np.array([0.0, 0.99, 1.01, 2.0])
     tc = ties.tie_classes(vals, 1.0, motion=0.01)
     assert ties.relevant_boundaries(vals, tc, 1.0, 0.01, descending=False, cut=0) == 0
     assert ties.relevant_boundaries(vals, tc, 1.0, 0.01, descending=False, cut=-3) == 0
     assert ties.relevant_boundaries(vals, tc, 1.0, 0.01, descending=False, cut=len(vals)) == 0
     assert ties.relevant_boundaries(vals, tc, 1.0, 0.01, descending=False, cut=len(vals) + 5) == 0
-    # cut=1 focuses on class 0 ([0.0, 0.99]): both intra-class gap 0.99 and exit gap 2.0-0.99=1.01 lie in [0.90, 1.10].
+    # cut=1 focuses on class 0 ([0.0, 0.99]): both intra-class gap 0.99 and exit leader gap 1.01 lie in [0.90, 1.10].
     assert ties.relevant_boundaries(vals, tc, 1.0, 0.01, descending=False, cut=1) == 2
 
     # Public API symbols remain exported and callable.

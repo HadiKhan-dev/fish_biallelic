@@ -24,7 +24,89 @@ from numba import prange
 from ...core.kernels import bounded_team, kernel
 from ..shared.observation import refined_maximum
 
-__all__ = ["OutlierEstimate", "two_level_rate", "rate_grid", "refined_maximum"]
+__all__ = ["OutlierEstimate", "two_level_rate", "rate_grid", "refined_maximum", "smooth_one_rate"]
+
+
+def _quad_vertex_1d(
+    x_m: float,
+    x_0: float,
+    x_p: float,
+    f_m: float,
+    f_0: float,
+    f_p: float,
+    *,
+    lo_frac: float = 0.5,
+    hi_frac: float = 0.5,
+) -> tuple[float, float]:
+    """Parabolic vertex and peak value through three ascending coordinates ``x_m < x_0 < x_p``,
+    clamped to ``[x_0 - lo_frac * h1, x_0 + hi_frac * h2]`` (falls back to ``(x_0, f_0)`` unless strictly concave)."""
+    h1 = x_0 - x_m
+    h2 = x_p - x_0
+    if not (h1 > 0.0 and h2 > 0.0):
+        return x_0, f_0
+    slope = (h1 * h1 * f_p - h2 * h2 * f_m + (h2 * h2 - h1 * h1) * f_0) / (h1 * h2 * (h1 + h2))
+    curvature = 2.0 * ((f_p - f_0) / h2 - (f_0 - f_m) / h1) / (h1 + h2)
+    if not (curvature < 0.0):
+        return x_0, f_0
+    dx = min(max(-slope / curvature, -lo_frac * h1), hi_frac * h2)
+    return x_0 + dx, f_0 + slope * dx + 0.5 * curvature * dx * dx
+
+
+def smooth_one_rate(grid: np.ndarray, total: np.ndarray) -> tuple[float, float]:
+    """Continuous one-rate maximum over ``grid`` with Boltzmann mode averaging across competing local peaks (D03-59).
+
+    Returns ``(rate, peak_ll)``. Matches ``refined_maximum(grid, total, best)`` on unimodal surfaces, returns
+    ``grid[0]`` on flat surfaces, and transitions smoothly across competing modes when a profile is bimodal.
+    """
+    grid = np.asarray(grid, dtype=np.float64)
+    total = np.asarray(total, dtype=np.float64)
+    g = len(grid)
+    if g == 0:
+        return 0.0, 0.0
+    if g == 1 or float(np.max(total) - np.min(total)) <= 1e-12:
+        return float(grid[0]), float(total[0])
+    modes: list[tuple[float, float]] = []
+    for m in range(g):
+        left_ok = (m == 0) or (total[m] >= total[m - 1])
+        right_ok = (m == g - 1) or (total[m] >= total[m + 1])
+        if not (left_ok and right_ok):
+            continue
+        if 0 < m < g - 1:
+            if grid[m - 1] > 0.0 and grid[m] > 0.0 and grid[m + 1] > 0.0:
+                vx, peak = _quad_vertex_1d(
+                    math.log(grid[m - 1]),
+                    math.log(grid[m]),
+                    math.log(grid[m + 1]),
+                    float(total[m - 1]),
+                    float(total[m]),
+                    float(total[m + 1]),
+                )
+                rate_m = math.exp(vx)
+            else:
+                rate_m, peak = _quad_vertex_1d(
+                    float(grid[m - 1]),
+                    float(grid[m]),
+                    float(grid[m + 1]),
+                    float(total[m - 1]),
+                    float(total[m]),
+                    float(total[m + 1]),
+                )
+        else:
+            rate_m, peak = float(grid[m]), float(total[m])
+        modes.append((rate_m, peak))
+    if not modes:
+        best = int(np.argmax(total))
+        return refined_maximum(grid, total, best), float(total[best])
+    max_peak = max(pk for _, pk in modes)
+    if len(modes) == 1:
+        return modes[0]
+    active = [(r, math.exp(pk - max_peak)) for r, pk in modes if pk >= max_peak - 30.0]
+    w_sum = sum(w for _, w in active)
+    if all(r > 0.0 for r, _ in active):
+        rate = math.exp(sum(w * math.log(r) for r, w in active) / w_sum)
+    else:
+        rate = sum(w * r for r, w in active) / w_sum
+    return float(rate), float(max_peak)
 
 
 def rate_grid(low: float, high: float, points: int) -> np.ndarray:
@@ -185,7 +267,7 @@ class OutlierEstimate:
     outlier_rate: float  # raw fitted eps of explained units
     unexplained_rate: float  # eps_bad
     unexplained_share: float  # pi
-    one_rate: float  # the one-rate maximum on the grid
+    one_rate: float  # the smoothed one-rate estimate
     floor: float  # 0.5 / cells
     cells: int
     units: int
@@ -196,7 +278,7 @@ class OutlierEstimate:
 def two_level_rate(units: np.ndarray, cells: int, grid: np.ndarray, fallback: float) -> OutlierEstimate:
     """The two-level estimate (module docstring) from unit log likelihoods ``units`` float64[M, G] on ``grid``;
     ``cells`` the observed cells of known states they sum over. Without any unit (a run too small or sparse for the
-    pilot) the estimate is ``fallback`` (the production caller supplies the one-rate grid maximum).
+    pilot) the estimate is ``fallback`` (the production caller supplies the smoothed one-rate estimate).
     Report the floor min(0.5 / max(cells, 1), grid[-1]) separately so the rates, share
     and gain describe the same fit. The floor has no role in a zero-unit fallback."""
     units = np.ascontiguousarray(units, dtype=np.float64)
@@ -211,11 +293,13 @@ def two_level_rate(units: np.ndarray, cells: int, grid: np.ndarray, fallback: fl
     floor = min(0.5 / n_cells, float(grid[-1]))
     single = units.sum(axis=0)
     j1 = int(np.argmax(single))  # first maximum: the smaller rate
-    first, second = np.triu_indices(len(grid), k=1)
+    one_rate, _ = smooth_one_rate(grid, single)
+    g_len = len(grid)
+    first, second = np.triu_indices(g_len, k=1)
     first = np.ascontiguousarray(first, dtype=np.int64)
     second = np.ascontiguousarray(second, dtype=np.int64)
     if len(first) == 0:
-        rate, bad, pi, gain = float(grid[j1]), float(grid[j1]), 0.0, 0.0
+        rate, bad, pi, gain = one_rate, one_rate, 0.0, 0.0
     else:
         log_likelihood = np.empty(len(first))
         share = np.empty(len(first))
@@ -226,12 +310,94 @@ def two_level_rate(units: np.ndarray, cells: int, grid: np.ndarray, fallback: fl
         with bounded_team(max(1, len(first))):
             _scan_pairs(frozen, first, second, log_likelihood, share)
         best = int(np.argmax(log_likelihood))  # pairs ascend in (eps, eps_bad): the first maximum has the smaller rates
-        if log_likelihood[best] <= single[j1]:
-            rate, bad, pi, gain = float(grid[j1]), float(grid[j1]), 0.0, 0.0
+        if log_likelihood[best] <= single[j1] + 1e-12:
+            rate, bad, pi, gain = one_rate, one_rate, 0.0, 0.0
         else:
-            rate, bad, pi = float(grid[first[best]]), float(grid[second[best]]), float(share[best])
-            gain = float(log_likelihood[best] - single[j1])
+            # Continuous 2D log-parabolic refinement of (outlier_rate, unexplained_rate, share, gain)
+            # removing discrete grid-quantization cliffs while guaranteeing rate < bad strictly (D03-59).
+            ll_mat = np.full((g_len, g_len), -np.inf, dtype=np.float64)
+            pi_mat = np.zeros((g_len, g_len), dtype=np.float64)
+            ll_mat[first, second] = log_likelihood
+            pi_mat[first, second] = share
+            # Populate exact diagonal ll_mat[k, k] == single[k] so adjacent optima (j0 == i0 + 1) refine
+            # smoothly via 1D boundary parabolic interpolation without snapping back to the grid (m4 / D03-59).
+            for diag_k in range(g_len):
+                ll_mat[diag_k, diag_k] = float(single[diag_k])
+            i0 = int(first[best])
+            j0 = int(second[best])
+            adjacent = j0 == i0 + 1
+            y_center = float(ll_mat[i0, j0])
+            use_log = bool(np.all(grid > 0.0))
+            coords = np.log(grid) if use_log else grid
+            cx_i = float(coords[i0])
+            cx_j = float(coords[j0])
+            di_frac = 0.0
+            dj_frac = 0.0
+            ll_peak = y_center
+            if 0 < i0 < j0:
+                ym, y0, yp = float(ll_mat[i0 - 1, j0]), y_center, float(ll_mat[i0 + 1, j0])
+                vx_i, pk_i = _quad_vertex_1d(
+                    float(coords[i0 - 1]),
+                    cx_i,
+                    float(coords[i0 + 1]),
+                    ym,
+                    y0,
+                    yp,
+                    hi_frac=0.45 if adjacent else 0.5,
+                )
+                if vx_i > cx_i:
+                    di_frac = (vx_i - cx_i) / (float(coords[i0 + 1]) - cx_i)
+                elif vx_i < cx_i:
+                    di_frac = (vx_i - cx_i) / (cx_i - float(coords[i0 - 1]))
+                cx_i = vx_i
+                ll_peak += pk_i - y0
+            if i0 < j0 < g_len - 1:
+                zm, z0, zp = float(ll_mat[i0, j0 - 1]), y_center, float(ll_mat[i0, j0 + 1])
+                vx_j, pk_j = _quad_vertex_1d(
+                    float(coords[j0 - 1]),
+                    cx_j,
+                    float(coords[j0 + 1]),
+                    zm,
+                    z0,
+                    zp,
+                    lo_frac=0.45 if adjacent else 0.5,
+                )
+                if vx_j > cx_j:
+                    dj_frac = (vx_j - cx_j) / (float(coords[j0 + 1]) - cx_j)
+                elif vx_j < cx_j:
+                    dj_frac = (vx_j - cx_j) / (cx_j - float(coords[j0 - 1]))
+                cx_j = vx_j
+                ll_peak += pk_j - z0
+            raw_rate = float(grid[i0]) if di_frac == 0.0 else (math.exp(cx_i) if use_log else cx_i)
+            raw_bad = float(grid[j0]) if dj_frac == 0.0 else (math.exp(cx_j) if use_log else cx_j)
+            pi_val = float(pi_mat[i0, j0])
+            if di_frac > 0.0 and not adjacent:
+                pi_val += di_frac * (float(pi_mat[i0 + 1, j0]) - float(pi_mat[i0, j0]))
+            elif di_frac < 0.0:
+                pi_val += (-di_frac) * (float(pi_mat[i0 - 1, j0]) - float(pi_mat[i0, j0]))
+            if dj_frac > 0.0:
+                pi_val += dj_frac * (float(pi_mat[i0, j0 + 1]) - float(pi_mat[i0, j0]))
+            elif dj_frac < 0.0 and not adjacent:
+                pi_val += (-dj_frac) * (float(pi_mat[i0, j0 - 1]) - float(pi_mat[i0, j0]))
+            pi_val = float(min(max(pi_val, 1e-12), 1.0 - 1e-12))
+            gain = max(0.0, float(ll_peak - float(single[j1])))
+            # Smooth C^1 transition into the degenerate one-rate limit as gain -> 0+ over [0, 0.5] nats.
+            if gain <= 0.0:
+                rate, bad, pi = one_rate, one_rate, 0.0
+            elif gain < 0.5:
+                u_g = gain / 0.5
+                w_g = u_g * u_g * (3.0 - 2.0 * u_g)
+                if use_log and one_rate > 0.0:
+                    c_one = math.log(one_rate)
+                    rate = math.exp((1.0 - w_g) * c_one + w_g * math.log(raw_rate))
+                    bad = math.exp((1.0 - w_g) * c_one + w_g * math.log(raw_bad))
+                else:
+                    rate = (1.0 - w_g) * one_rate + w_g * raw_rate
+                    bad = (1.0 - w_g) * one_rate + w_g * raw_bad
+                pi = w_g * pi_val
+            else:
+                rate, bad, pi = raw_rate, raw_bad, pi_val
     return OutlierEstimate(
-        rate, bad, pi, float(grid[j1]), floor, n_cells, int(units.shape[0]), gain,
+        float(rate), float(bad), float(pi), float(one_rate), floor, n_cells, int(units.shape[0]), float(gain),
         tuple(float(v) for v in single - single[j1]),
     )

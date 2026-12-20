@@ -137,13 +137,19 @@ def _read(store: CheckpointStore, item: EvidenceInput, sample_ids: tuple[str, ..
         raise InputError(f"relatedness needs the read-sharing record of {item.contig}")
     positions = np.asarray(record.payload["positions"])
     loo_view = _WindowLooFrequencies(file, _EVIDENCE_KEY, item.evidence_identity, (len(names), len(positions), 2))
-    # B3's spacing uses the estimated range when it is resolved (none detected: 0; resolved within the measured lags:
-    # r_phi). An unresolved range arrives as 0 so read-sharing spacing is a no-op and the Morgan / map-free symmetric
-    # thinning budget in science.relatedness.run.select_family_sites acts alone; the evidence record carries the status.
+    # B3's spacing uses the estimated range when resolved (none detected: 0; resolved within measured lags: r_phi).
+    # When unresolved with positive measured sharing across the measured horizon, pass the widest measured reach
+    # (consumer_curve()[2]) rather than collapsing discontinuously to 0 bp; truly undetermined contigs with zero
+    # phi_bins stay at 0 so map-free thinning acts alone.
+    reach_bp = int(sharing.consumer_curve()[2])
+    if sharing.resolved():
+        spacing_range = int(sharing.range_bp)
+    else:
+        spacing_range = reach_bp if bool(np.any(sharing.phi_bins > 0.0)) else 0
     return EvidenceArrays(
         names, positions, gl, observed, np.asarray(record.payload["cohort_frequencies"]),
-        loo_view, int(sharing.range_bp) if sharing.resolved() else 0,
-        str(sharing.status), int(sharing.consumer_curve()[2]),
+        loo_view, spacing_range,
+        str(sharing.status), reach_bp,
         bool(record.payload.get("search_alleles_reversed", False)),
     )
 

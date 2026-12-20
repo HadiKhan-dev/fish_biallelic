@@ -594,6 +594,7 @@ def test_b031_context_refit_preserves_two_carrier_low_mass_and_withholds_single_
         carrier_mass=car_mass_2c,
         cavity=cavity_2c,
         slots=np.zeros((n_samples, n_blk), dtype=np.int8),
+        expected_bg_copies=np.zeros((n_samples, n_blk)),
         subbins=None,
         sub_carrier_mass=car_mass_2c,
     )
@@ -682,6 +683,7 @@ def test_b031_context_refit_preserves_two_carrier_low_mass_and_withholds_single_
         carrier_mass=car_mass_1c,
         cavity=cavity_1c,
         slots=np.zeros((n_samples, n_blk), dtype=np.int8),
+        expected_bg_copies=np.zeros((n_samples, n_blk)),
         subbins=None,
         sub_carrier_mass=car_mass_1c,
     )

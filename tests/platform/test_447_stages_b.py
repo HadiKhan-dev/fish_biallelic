@@ -697,6 +697,7 @@ def test_act54_phase_override_mask_unsorted_and_out_of_bounds(monkeypatch: pytes
         counts=np.ones((n_samples, n_sites, 2), dtype=np.int32),
         loo_frequencies=np.full(n_sites, 0.5, dtype=np.float64),
         founder_excluded=np.zeros(n_samples, dtype=np.bool_),
+        founder_weights=np.ones(n_samples),
     )
     painting = SimpleNamespace(components=(SimpleNamespace(states=SimpleNamespace(classes=np.array([0]), n_states=1)),))
     refit = SimpleNamespace(
@@ -883,43 +884,19 @@ def test_join_records_local_scoring_identity_vectorized_parity() -> None:
     rng = np.random.default_rng(99)
     n, length = 6, 5000  # spans > 1 chunk of 4096
     scoring = rng.uniform(0.1, 1.0, size=(n, length, 3)).astype(np.float32)
-    neutral = np.ones((n, length, 3), dtype=np.float32)
-    neutral[0, 123] = [0.8, 0.1, 0.1]
-    neutral[0, 4800] = [0.2, 0.5, 0.3]
-    neutral[1, 4500] = [0.1, 0.1, 0.8]  # only in second chunk
-    neutral[2, 50] = [0.0, 0.0, 0.0]  # sum == 0 -> uninformative
-    neutral[3, :] = 2.0  # all uniform -> uninformative
-    neutral[4, 4095] = [0.9, 0.05, 0.05]  # chunk boundary
-    neutral[4, 4096] = [0.05, 0.05, 0.9]
     obj = np.ones(length, dtype=np.bool_)
-    samples = np.arange(n, dtype=np.int64)
-
-    # Independent reference reproducing the exact pre-4.47 scalar scan.
+    samples = np.array([5, 2, 1, 3], np.int64)
     from haplotype_reconstruction.core.digest import array_digest
 
-    bounds_idx = np.full((n, 2), -1, dtype=np.int64)
-    bounds_val = np.zeros((n, 2, 3), dtype=np.float32)
-    for s in range(n):
-        hits = [
-            j
-            for j in range(10, 4950)
-            if (float(neutral[s, j, 0]) + float(neutral[s, j, 1]) + float(neutral[s, j, 2])) > 0.0
-            and not (float(neutral[s, j, 0]) == float(neutral[s, j, 1]) == float(neutral[s, j, 2]))
-        ]
-        if hits:
-            bounds_idx[s, 0] = hits[0] - 10
-            bounds_idx[s, 1] = hits[-1] - 10
-            bounds_val[s, 0] = scoring[s, hits[0]]
-            bounds_val[s, 1] = scoring[s, hits[-1]]
+    # Independent contiguous gather against the row-streamed production hash.
     want = json_digest(
         dict(
             base="base",
             objective=array_digest(obj[10:4950]),
-            boundary_sites=array_digest(bounds_idx),
-            boundary_values=array_digest(bounds_val),
+            scoring=array_digest(scoring[samples, 10:4950]),
         )
     )
-    got = local_scoring_identity("base", obj, scoring, neutral, samples, 10, 4950)
+    got = local_scoring_identity("base", obj, scoring, samples, 10, 4950)
     assert got == want
 
 

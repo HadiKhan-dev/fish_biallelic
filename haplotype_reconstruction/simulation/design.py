@@ -458,7 +458,7 @@ class SimulationConfig:
                 for i, n in enumerate(self.cohorts, 1)
                 if not observe_set or i in observe_set
             )
-            if int(candidates * self.design.observed_fraction) < 3:
+            if _observed_count(candidates, self.design.observed_fraction) < 3:
                 raise SettingsError("observation selection retains fewer than three individuals")
 
     def contig_length(self, contig):
@@ -569,6 +569,11 @@ def parse_pedigree_table(text: str, *, label: str = "pedigree") -> tuple[Pedigre
     return tuple(rows)
 
 
+def _observed_count(candidates: int, observed_fraction: float) -> int:
+    """Number of observed individuals at ``observed_fraction`` without IEEE-754 decimal truncation."""
+    return min(candidates, max(0, int(math.floor(candidates * observed_fraction + 1e-12))))
+
+
 def observed_indices(cohort_of_rows, design: SimulationDesign, seed: int) -> np.ndarray:
     """Rows (pedigree order) of the sequenced individuals, chosen after the whole pedigree exists."""
     cohort = np.asarray(cohort_of_rows, dtype=np.int64)
@@ -579,7 +584,7 @@ def observed_indices(cohort_of_rows, design: SimulationDesign, seed: int) -> np.
         keep = keep[np.isin(cohort, design.observe_cohorts)]
     if design.observed_fraction < 1:
         rng = stream("simulation.observation", seed=seed)
-        keep = np.sort(rng.choice(keep, size=int(len(keep) * design.observed_fraction), replace=False))
+        keep = np.sort(rng.choice(keep, size=_observed_count(len(keep), design.observed_fraction), replace=False))
     if len(keep) < 3:
         raise SettingsError("observation selection retains fewer than three individuals")
     return keep

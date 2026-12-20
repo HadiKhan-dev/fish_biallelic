@@ -37,13 +37,50 @@ from haplotype_reconstruction.core.kernels import kernel
 
 from ..shared.copying import typical_bin_gap
 from ..shared.copying_model import PreparedBlock, log_likelihood
-from ..shared.misfit import set_code
 from ..shared.parameters import COPYING_RATE
 from .fixed_k.assign import pair_indices
 from .fixed_k.workspace import bin_layout
-from .panel import BinAssignments, FixedKSolution, restricted, solution_tie_mask, unknown_alleles
+from .panel import BinAssignments, FixedKSolution, carrier_observation_weight, restricted, solution_tie_mask
 
-__all__ = ["PanelScore", "ScoreWorkspace", "copy_frequencies", "score_solutions", "uniform_intervals"]
+__all__ = [
+    "PanelScore",
+    "ScoreWorkspace",
+    "copy_frequencies",
+    "score_solutions",
+    "smooth_set_code",
+    "uniform_intervals",
+]
+
+
+def smooth_set_code(
+    rows: np.ndarray,
+    frequency: np.ndarray,
+    obs_weight: np.ndarray | None = None,
+) -> float:
+    """Continuous carrier-support-weighted set code length (nats) of binary rows under cohort ``frequency`` (D04-13).
+
+    Interpolates each cell ``(f, l)`` smoothly via C^1 cubic smoothstep over ``obs_weight[f, l] in [0, 1]``
+    from the cohort major-allele price ``-log max(f_l, 1 - f_l)`` (at ``w == 0``, matching ``undetermined=True``)
+    to the fitted allele price (at ``w >= 1``, matching ``undetermined=False``), minus ``log(K!)``.
+    Strictly 0/1 REF/ALT swap invariant, row-permutation invariant, and chromosome-mirror invariant.
+    """
+    arr = np.asarray(rows)
+    k = int(arr.shape[0])
+    if k == 0:
+        return 0.0
+    freq = np.asarray(frequency, dtype=np.float64)
+    log_alt = np.log(freq)
+    log_ref = np.log1p(-freq)
+    c_fit = -np.where(arr == 1, log_alt[None, :], log_ref[None, :])
+    c_maj = -np.maximum(log_alt, log_ref)[None, :]
+    uncalled = arr < 0
+    if obs_weight is None:
+        cost = np.where(uncalled, c_maj, c_fit)
+    else:
+        u = np.clip(np.asarray(obs_weight, dtype=np.float64), 0.0, 1.0)
+        alpha = u * u * (3.0 - 2.0 * u)
+        cost = np.where(uncalled, c_maj, c_maj + alpha * (c_fit - c_maj))
+    return float(math.fsum(cost.sum(axis=1).tolist()) - math.lgamma(k + 1))
 
 
 def uniform_intervals(sites: int, bin_reset: float, snps_per_bin: int) -> np.ndarray:
@@ -198,7 +235,7 @@ def score_solutions(
         rows = np.ascontiguousarray(solution.haplotypes, dtype=np.int64)
         if tie_masks is None and scored.bin_assignments is not None:
             freqs = copy_frequencies(scored.assignments, k, bin_assignments=scored.bin_assignments)
-            undetermined = unknown_alleles(
+            obs_weight = carrier_observation_weight(
                 scored.assignments, workspace.observed, k, bin_assignments=scored.bin_assignments
             )
         else:
@@ -208,10 +245,10 @@ def score_solutions(
                 mask = tie_masks[index] if samples is None else tie_masks[index][samples]
                 mask = np.ascontiguousarray(mask, dtype=np.uint8)
             freqs = copy_frequencies(scored.assignments, k)
-            undetermined = unknown_alleles(scored.assignments, workspace.observed, k, tie_mask=mask)
+            obs_weight = carrier_observation_weight(scored.assignments, workspace.observed, k, tie_mask=mask)
         likelihood = log_likelihood(rows, freqs, workspace.prepared)
         log_k_prior = -math.log(k) - math.log(k + 1)
-        log_set_code = -set_code(solution.haplotypes, workspace.site_frequency, undetermined)
+        log_set_code = -smooth_set_code(solution.haplotypes, workspace.site_frequency, obs_weight)
         return PanelScore(
             solution=solution,
             log_likelihood=likelihood,

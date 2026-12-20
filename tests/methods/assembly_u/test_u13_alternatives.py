@@ -198,3 +198,29 @@ def test_tie_census_searches_every_branch():
     task, scoring = branch_task((0, 1), (2, 1), census=events.append)
     joined = run_batch(task, scoring, None)
     assert joined.shadow["searches"] == 2 and joined.shadow["branch_search"] == [0, 1]
+
+
+def test_branch_search_uses_called_probabilities_even_when_row_labels_alias():
+    from haplotype_reconstruction.science.assembly.count_rule.geometry import RowGeometry
+    from haplotype_reconstruction.science.assembly.hierarchy.batch import _input_blocks
+
+    task, _ = branch_task((0, 1), (2, 1))
+    middle = task.prepared[1]
+    calls = middle.inference.copy()
+    calls[1] = calls[0]
+    calls[1, 0] = 1
+    calls[3] = calls[0]
+    calls[3, 1] = 0
+    alt = np.where(calls == 1, 0.999, np.where(calls == 0, 0.001, 0.5))
+    alt[0, 0], alt[2, 1] = 0.14, 0.86
+    middle = replace(middle, alt_probability=alt, inference=calls, released=calls)
+    keys = []
+    for row, expected in [(0, (1,)), (2, (2,))]:
+        branch = replace(
+            task, branches=(), prepared=(task.prepared[0], middle, task.prepared[2]),
+            components=(task.components[0], comp(1, 2, [[row], [1], [3]]), task.components[2]),
+        ).stripped_for_transport()
+        geometry = RowGeometry.from_panels(_input_blocks(branch))
+        assert geometry.nearest_options(1, 0, (1, 2)) == expected
+        keys.append(join_view(branch))
+    assert keys[0] != keys[1]

@@ -212,11 +212,10 @@ class GeneticMapSection:
     rate_estimate: str = setting(
         "veto",
         "str",
-        "With veto (default) or ignore, use the configured map throughout. With adopt, the early estimate "
-        "from relatedness can replace the fallback rate when its quality checks pass, the supplied rate lies "
-        "outside the estimated 95 % interval and at least five informative families contributed. This affects "
-        "map-free contigs and stretches beyond file knots. Distances within knots are unchanged. All modes use "
-        "the same pedigree decision on the prepared data.",
+        "With veto (default) or ignore, use the configured map throughout. With adopt, blend the supplied "
+        "fallback rate with the genome-wide estimate on the log scale. The estimate gets less weight with "
+        "few informative families or sites, a wide interval, or proximity to a grid edge. Distances within "
+        "map knots are unchanged. All modes use the same pedigree decision on the prepared data.",
         ("veto", "ignore", "adopt"),
     )
 

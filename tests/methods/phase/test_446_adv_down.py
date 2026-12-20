@@ -71,16 +71,17 @@ def test_adv_down_1_orient_half_mass_no_truncation_and_parity():
     z_gp[0, 1, 0] = 0.5
     sb = np.array([100], dtype=np.int64)
     got = switch_refine.orient_zone_slice_from_posts(z_gp, posts, sb, ())
-    # Exact projection ratios: all resolved mass is on (0, 1) -> (1.0, 0.0).
-    assert_allclose(got[0, 0, 1], 1.0, rtol=RTOL, atol=ATOL)
-    assert_allclose(got[0, 1, 0], 0.0, rtol=RTOL, atol=ATOL)
+    # D10-17 smooth pooling with prior 1e-12: nearest d=1 bin (m=6e-13) gives (6e-13 + 0.5e-12)/(6e-13 + 1e-12) = 11/16.
+    expected_p = (6e-13 + 0.5 * switch_refine._ORIENT_PRIOR_MASS) / (6e-13 + switch_refine._ORIENT_PRIOR_MASS)
+    assert_allclose(got[0, 0, 1], expected_p, rtol=RTOL, atol=ATOL)
+    assert_allclose(got[0, 1, 0], 1.0 - expected_p, rtol=RTOL, atol=ATOL)
 
-    # Mirror: right-sided half-mass run of 65 bins before d=70 match, verifying prev_comp jump.
+    # Mirror: right-sided half-mass run of 65 bins before d=70 match, verifying exact mirror symmetry.
     posts_m = posts[::-1].copy()
     sb_m = np.array([B - 1 - 100], dtype=np.int64)
     got_m = switch_refine.orient_zone_slice_from_posts(z_gp, posts_m, sb_m, ())
-    assert_allclose(got_m[0, 0, 1], 1.0, rtol=RTOL, atol=ATOL)
-    assert_allclose(got_m[0, 1, 0], 0.0, rtol=RTOL, atol=ATOL)
+    assert_allclose(got_m[0, 0, 1], expected_p, rtol=RTOL, atol=ATOL)
+    assert_allclose(got_m[0, 1, 0], 1.0 - expected_p, rtol=RTOL, atol=ATOL)
 
     # Randomized parity vs naive reference across half-mass, exact 5e-13, zero, sub-threshold, strong bins & breaks.
     rng = np.random.default_rng(446101)
@@ -124,7 +125,8 @@ def test_adv_down_1_orient_half_mass_no_truncation_and_parity():
     t0 = time.perf_counter()
     o_big = switch_refine.orient_zone_slice_from_posts(z_big, p_big, sb_big, ())
     assert time.perf_counter() - t0 < 2.0
-    assert_allclose(o_big[:, 0, 1], 0.5, rtol=RTOL, atol=ATOL)
+    # D10-17: segment-bounded log-rescaled pooling propagates smoothly from the nearest populated bin without truncation.
+    assert_allclose(o_big[:, 0, 1], expected_p, rtol=RTOL, atol=ATOL)
 
 
 # --------------------------------------------------------------------------- #2 & #3 model.py
@@ -254,7 +256,8 @@ def test_adv_down_3_conservative_ambiguity_and_tail_handling(monkeypatch):
     in_rec = {j: g for _, j, g in mi.pairings}
     in_amb = {j for _, j in mi.ambiguous_pairings()}
     assert set(in_rec.keys()) == set(in_cands)
-    # Past inbred cap (idx >= 32): het edges (<= 74) are conservatively ambiguous (incl. sentinel-affected 68, 70 and clean 72, 74).
+    # A forced child flip can demonstrate an improvement, but a negative
+    # forced score alone cannot certify a loss when descendants overlap.
     for j in (68, 70, 72, 74):
         assert j in in_amb
     # Trailing homozygous edges (> 75) are recorded instead of silently skipped.

@@ -11,7 +11,7 @@ from ..kernels.budget import OVERLOADS
 from .cluster import _describe_core, signatures
 from .directional import _absence_core, error_rates, predict_one
 from .nonpair_scoring import _nonpair_core, combine, evidence, evidence0, odds, predictors, rank0
-from .pair_scoring import pair_evidence, spread
+from .pair_scoring import _spread_soft, pair_evidence
 from .parameters import (
     CO_CALLABLE,
     CO_RESIDUAL,
@@ -69,7 +69,13 @@ from .parameters import (
 from .parameters import (
     GENERATION_SCALE as GENERATION_SCALE,
 )
-from .preprocessing import account_for_noise
+from .preprocessing import (
+    NAME_CONFLICT_WEIGHT,
+    NOISE_WEIGHT,
+    PANEL_MASS_SCALE,
+    PEER_ERROR_SCALE,
+    SINGLETON_SUPPORT_SCALE,
+)
 from .scan import metrics, whole_score
 
 # Development scales on the number of singleton labels per diploid position,
@@ -88,21 +94,147 @@ EXCLUSION_WEIGHT = 30.0
 COMPLEMENT_WEIGHT = 12.0
 
 
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _risk_to_edge_prob(r):
+    """C1-smooth child-exclusion probability: 1.0 for r <= RELEASE_ERROR, Gaussian tail above (D09-03)."""
+    if r <= RELEASE_ERROR:
+        return 1.0
+    if r >= 1.0:
+        return 0.0
+    u = (r - RELEASE_ERROR) / (3.0 * RELEASE_ERROR)
+    if u >= 8.0:
+        return 0.0
+    return math.exp(-(u * u))
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _break_cycles(edges, edge_risk, removable):
+    """Iteratively break weakest-margin (highest-risk) cycle edges symmetrically until acyclic (D09-04)."""
+    n = len(edges)
+    broken = np.zeros(n, np.bool_)
+    while True:
+        cyc = loops(edges)
+        max_r = -1.0
+        any_rem = False
+        for c in range(n):
+            if cyc[c] and removable[c] and (edges[c, 0] >= 0 or edges[c, 1] >= 0):
+                any_rem = True
+                if edge_risk[c] > max_r:
+                    max_r = edge_risk[c]
+        if not any_rem:
+            break
+        thresh = max_r - 1.0e-12 * max(1.0, abs(max_r))
+        for c in range(n):
+            if cyc[c] and removable[c] and (edges[c, 0] >= 0 or edges[c, 1] >= 0) and edge_risk[c] >= thresh:
+                edges[c, 0] = -1
+                edges[c, 1] = -1
+                broken[c] = True
+    return broken
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _is_descendant(edges, anc, node):
+    """Return True iff ``node`` has a directed path to ``anc`` in ``edges`` (i.e. node is a descendant of anc)."""
+    if node < 0 or anc < 0 or node == anc:
+        return False
+    n = len(edges)
+    visited = np.zeros(n, np.bool_)
+    stack = np.empty(n, np.int32)
+    stack[0] = np.int32(node)
+    visited[node] = True
+    sp = 1
+    while sp > 0:
+        sp -= 1
+        u = stack[sp]
+        for slot in range(2):
+            par = edges[u, slot]
+            if par < 0:
+                continue
+            if par == anc:
+                return True
+            if not visited[par]:
+                visited[par] = True
+                stack[sp] = par
+                sp += 1
+    return False
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _incompatible_pair_risk(donor, first, second, risk):
+    """Only an exact pair omitting the partial's named parent contradicts that assertion.
+
+    Applied in either direction. A singleton always names this same donor, so it
+    too agrees with the partial. Absence contradicts every named parent.
+    """
+    if donor < 0 or donor == first or donor == second:
+        return 1.0
+    return risk
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _competing_risk(r_win, r_alt):
+    """Coherent multi-hypothesis competition error for r_win against mutually exclusive rival r_alt."""
+    if r_win >= 1.0:
+        return 1.0
+    if r_alt >= 1.0:
+        return r_win
+    denom = r_win + r_alt
+    if denom <= 0.0:
+        return 1.0
+    scaled = r_alt / (2.0 * RELEASE_ERROR)
+    s2 = scaled * scaled
+    rival_mass = 1.0 / (1.0 + s2 * s2)
+    return min(1.0, r_win + (r_win / denom) * rival_mass)
+
+
 @kernel(overloads=OVERLOADS["graph_release.estimate"], cache=True, nogil=True)
 def estimate(scores, knots):
-    """Evaluate already fitted monotone risk curves."""
+    """Evaluate already fitted monotone risk curves with smooth extrapolation to 1.0 as z -> 0+."""
     out = np.ones(len(scores))
+    if len(knots) == 0:
+        return out
+    t0 = knots[0, 0]
+    r0 = knots[0, 1]
+    ln2 = math.log(2.0)
     for i, z in enumerate(scores):
         if math.isfinite(z) and z > 0.0:
             t = math.log2(z)
-            l = np.searchsorted(knots[:, 0], t)
-            if l <= 0:
-                out[i] = knots[0, 1]
-            elif l >= len(knots):
-                out[i] = knots[-1, 1]
+            if t <= t0:
+                dt = t - t0
+                ratio = math.exp(dt * ln2) if dt > -1000.0 else 0.0
+                out[i] = 1.0 - (1.0 - r0) * ratio
             else:
-                a = (t - knots[l - 1, 0]) / (knots[l, 0] - knots[l - 1, 0])
-                out[i] = math.exp(a * math.log(knots[l, 1]) + (1 - a) * math.log(knots[l - 1, 1]))
+                l = np.searchsorted(knots[:, 0], t)
+                if l >= len(knots):
+                    out[i] = knots[-1, 1]
+                else:
+                    a = (t - knots[l - 1, 0]) / (knots[l, 0] - knots[l - 1, 0])
+                    y0 = knots[l - 1, 1]
+                    y1 = knots[l, 1]
+                    if y0 > 0.0 and y1 > 0.0:
+                        out[i] = math.exp(a * math.log(y1) + (1.0 - a) * math.log(y0))
+                    else:
+                        out[i] = a * y1 + (1.0 - a) * y0
+    return out
+
+
+@kernel(overloads=OVERLOADS["graph_release._raw_zero_risks"], cache=True, nogil=True)
+def _raw_zero_risks(scores, risk, knots):
+    """Recover the pooled absence risk before competition, for use as a rival.
+
+    _assemble_core reports a risk that already includes competing claims.
+    Using that higher risk against those same claims would discount absence
+    twice. The score stores the best individual odds in units of 1000.
+    """
+    out = estimate(scores[:, KIND_ZERO], knots)
+    for j in range(len(scores)):
+        pooled = scores[j, KIND_ZERO]
+        reported = risk[j, KIND_ZERO]
+        if pooled > 0.0:
+            floor = 1.0 / (1.0 + 1000.0 * pooled)
+            out[j] = min(reported, max(out[j], floor))
+        else:
+            out[j] = reported
     return out
 
 
@@ -288,20 +420,21 @@ def exposure_from_tables(x, p, d, b, path_stats, err_rates, sigs):
     for i in range(n):
         residual += row_sums[i]
     residual /= max(1, n * (n - 1))
-    obs = 0
+    cov_sum = 0.0
     rare_sum = 0.0
     sharing_sum = 0.0
     for i in range(n):
-        if err_rates[i, ER_COVERAGE] > 0.0:
-            obs += 1
-            rare_sum += err_rates[i, ER_PRIVATE]
-            sharing_sum += sigs[i, 3]
-    if obs > 0:
-        rare = rare_sum / obs
-        sharing = sharing_sum / obs
+        wi = err_rates[i, ER_COVERAGE]
+        if wi > 0.0:
+            cov_sum += wi
+            rare_sum += wi * err_rates[i, ER_PRIVATE]
+            sharing_sum += wi * sigs[i, 3]
+    if cov_sum > 0.0:
+        rare = rare_sum / cov_sum
+        sharing = sharing_sum / cov_sum
     else:
-        rare = np.sum(err_rates[:, ER_PRIVATE]) / max(1, n)
-        sharing = np.sum(sigs[:, 3]) / max(1, n)
+        rare = 0.0
+        sharing = 0.0
     return rare, gap * residual, sharing, depth
 
 
@@ -322,9 +455,11 @@ def context(x, p, flat, amb, features, path_stats):
         discount_c = (
             attenuation * math.exp(-2.0 * amb[c, 6] - 35.0 * x[c, X_PAIR_ERROR]) / (1.0 + (distance / 0.45) ** 2)
         )
+        gap_att = -math.expm1(-400.0 * max(0.0, x[c, X_PAIR_GAP]))
         s[c] = (
             5.0
             * math.sqrt(features[c, 1] / 500.0)
+            * gap_att
             * partial
             * opportunity
             * discount_c
@@ -467,8 +602,9 @@ def _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, curve, model, lp):
     for c in range(n):
         g, learned, flat, reuse, _ = features[c]
         exposure = (reuse / REUSE_SCALE) ** 4
+        gap_att = -math.expm1(-400.0 * max(0.0, x[c, X_PAIR_GAP]))
         rank2[c] = (
-            max(g * (1.0 + exposure * (1.0 + FLAT_REUSE_WEIGHT * flat)), math.sqrt(learned / 500.0))
+            max(g * (1.0 + exposure * (1.0 + FLAT_REUSE_WEIGHT * flat)), math.sqrt(learned / 500.0) * gap_att)
             / (1.0 + FLAT_REUSE_WEIGHT * exposure * flat)
             * discount(amb[c])
         )
@@ -500,27 +636,50 @@ def _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, curve, model, lp):
         rank2[c] = max(ordinary, corroborated) * math.exp(-0.75 * amb[c, 0] * math.exp(-0.25 * amb[c, 2]))
     risk = estimate(rank2, curve)
     edges = p.copy()
+    removable_pair = np.zeros(n, np.bool_)
     for c in range(n):
         if risk[c] > RELEASE_ERROR:
             edges[c, :] = -1
-    blocked = loops(edges)
+        elif edges[c, 0] >= 0:
+            removable_pair[c] = True
+    broken_pair = _break_cycles(edges, risk, removable_pair)
     for c in range(n):
-        if blocked[c]:
+        if broken_pair[c]:
             edges[c, :] = -1
-    z = evidence0(x, d, b, h, edges)
-    v, mask = _nonpair_core(x, p, d, h, b, f, r, co, edges, blocked, features[:, 0], z)
+            if _is_descendant(edges, c, p[c, 0]) or _is_descendant(edges, c, p[c, 1]):
+                rank2[c] = 0.0
+    # Build continuous Stage-1 child-exclusion matrix p_edge[j, par] (D09-03).
+    p_edge = np.zeros((n, n), np.float64)
+    for j in range(n):
+        if edges[j, 0] >= 0:
+            p_edge[j, edges[j, 0]] = 1.0
+            if edges[j, 1] >= 0:
+                p_edge[j, edges[j, 1]] = 1.0
+        elif not broken_pair[j] and p[j, 0] >= 0:
+            wj = _risk_to_edge_prob(risk[j])
+            if wj > 0.0:
+                p0 = p[j, 0]
+                p1 = p[j, 1]
+                if edges[p0, 0] != j and edges[p0, 1] != j:
+                    p_edge[j, p0] = wj
+                if p1 >= 0 and edges[p1, 0] != j and edges[p1, 1] != j:
+                    p_edge[j, p1] = wj
+    no_block = np.zeros(n, np.bool_)
+    z = evidence0(x, d, b, h, edges, p_edge)
+    v, mask = _nonpair_core(x, p, d, h, b, f, r, co, edges, no_block, features[:, 0], z, p_edge)
     aux = odds(v, mask, intercept, boost)
     scores = np.zeros((n, 3))
     scores[:, 0] = rank2
     tr = np.zeros((n, 28))
     for c in range(n):
-        if blocked[c] or edges[c, 0] >= 0:
+        if edges[c, 0] >= 0:
             continue
         low, coverage, noise = z[c, :3]
+        cov_gate = -math.expm1(-50.0 * v[c, 62]) if mask[c, 0] else 0.0
         support = math.sqrt(max(0.0, coverage)) * (-math.expm1(-40.0 * low)) * math.exp(-90.0 * noise)
-        scores[c, 1] = max(rank0(z[c]), 0.001 * aux[c, 0] * support)
+        scores[c, 1] = max(rank0(z[c]), 0.001 * aux[c, 0] * support * cov_gate)
         if mask[c, 1]:
-            scores[c, 2] = v[c, 35] * math.sqrt(min(1.0, aux[c, 1] / 100.0))
+            scores[c, 2] = v[c, 35] * math.sqrt(min(1.0, aux[c, 1] / 100.0)) * cov_gate
             if scores[c, 2] > 0:
                 tr[c] = metrics(x, d, raw, ends, c, int(x[c, X_SINGLE_DONOR]))
     return scores, edges, tr, amb, aux
@@ -533,9 +692,11 @@ def evaluate(x, p, d, h, b, f, r, co, raw, ends, curve, model):
 
 
 @kernel(overloads=OVERLOADS["graph_release._descriptors_cached"], cache=True, nogil=True, parallel=True)
-def _descriptors_cached(x, p, d, h, b, f, R, r, ends, co, s, e, path_stats, tr, has_tr, cached_spread):
+def _descriptors_cached(x, p, d, h, b, f, R, r, ends, co, s, e, path_stats, tr, has_tr, cached_spread, p_edge=None):
     """Parallel partial-link feature builder reusing precomputed paths, metrics and spread."""
     n = len(p)
+    p_mat = np.empty((0, 0), np.float64) if p_edge is None else p_edge
+    use_soft = p_mat.shape[0] > 0
     pair, single, depth, off, solo = path_stats
     w = np.zeros((n, 77))
     avail = np.zeros(n, np.bool_)
@@ -545,13 +706,10 @@ def _descriptors_cached(x, p, d, h, b, f, R, r, ends, co, s, e, path_stats, tr, 
     for c in prange(n):
         ci = np.int64(c)
         a = int(x[ci, X_SINGLE_DONOR])
-        if (
-            a < 0
-            or e[ci, 0] >= 0
-            or e[a, 0] == ci
-            or e[a, 1] == ci
-            or not x[ci, X_SINGLE_SCORE] > x[ci, X_SINGLE_RUNNER]
-        ):
+        if a < 0 or e[ci, 0] >= 0 or not x[ci, X_SINGLE_SCORE] > x[ci, X_SINGLE_RUNNER]:
+            continue
+        p_ac = p_mat[a, ci] if use_soft else (1.0 if (e[a, 0] == ci or e[a, 1] == ci) else 0.0)
+        if p_ac >= 1.0 - 1.0e-12:
             continue
         if d[ci, a, D_KNOWN] == 0 or co[ci, CO_CALLABLE] <= 0:
             continue
@@ -621,19 +779,43 @@ def _descriptors_cached(x, p, d, h, b, f, R, r, ends, co, s, e, path_stats, tr, 
         v[72] = s[ci, 0]
         v[73] = s[ci, 1]
         v[74] = s[ci, 2]
-        v[75] = 1.0 if (a == p[ci, 0] or a == p[ci, 1] or x[ci, X_SINGLE_IN_BEST_PAIR] > 0.0) else 0.0
-        sp = cached_spread[ci] if cached_spread[ci] >= 0 else spread(r, ends, ci, a, e)
+        v[75] = 1.0 if (a == p[ci, 0] or a == p[ci, 1]) else x[ci, X_SINGLE_IN_BEST_PAIR]
+        sp = float(cached_spread[ci]) if cached_spread[ci] >= 0 else _spread_soft(r, ends, ci, a, e, p_mat)
         v[76] = sp / denom_b
     return w, avail
 
 
 @kernel(overloads=OVERLOADS["graph_release._linkscore_core"], cache=True, nogil=True)
 def _linkscore_core(
-    x, p, d, h, b, f, r, raw, ends, co, scores, edges, base, trees, path_stats, err_rates, tr, has_tr, cached_spread
+    x,
+    p,
+    d,
+    h,
+    b,
+    f,
+    r,
+    raw,
+    ends,
+    co,
+    scores,
+    edges,
+    base,
+    trees,
+    path_stats,
+    err_rates,
+    tr,
+    has_tr,
+    cached_spread,
+    p_edge=None,
 ):
-    v, available = _descriptors_cached(
-        x, p, d, h, b, f, r, raw, ends, co, scores, edges, path_stats, tr, has_tr, cached_spread
-    )
+    if p_edge is None:
+        v, available = _descriptors_cached(
+            x, p, d, h, b, f, r, raw, ends, co, scores, edges, path_stats, tr, has_tr, cached_spread
+        )
+    else:
+        v, available = _descriptors_cached(
+            x, p, d, h, b, f, r, raw, ends, co, scores, edges, path_stats, tr, has_tr, cached_spread, p_edge
+        )
     # Private labels can mark under-sampling or spurious paintings. Evidence
     # of a recurring donor is worth most in a panel with independent family
     # links, and less if reproductive success is highly concentrated.
@@ -667,7 +849,15 @@ def _linkscore_core(
         mixed = -math.expm1(-((q[69] / 0.17) ** 2))
         usable = math.exp(-60.0 * q[43]) / (1.0 + (q[60] / 0.08) ** 2)
         evidence_v = visibility * (3.0 + 2.0 * recurrence * usable * diffuse * mixed)
-        out[c] = np.exp2(val + obs + opp - 3.0 * q[60] - 120.0 * q[43] + direction - rival + evidence_v - 5.0)
+        sm_gate = -math.expm1(-200.0 * max(0.0, x[c, X_SINGLE_SCORE] - x[c, X_SINGLE_RUNNER]))
+        cal_gate = -math.expm1(-50.0 * max(0.0, co[c, CO_CALLABLE]))
+        w_rev = (1.0 - p_edge[a, c]) if p_edge is not None else 1.0
+        out[c] = (
+            np.exp2(val + obs + opp - 3.0 * q[60] - 120.0 * q[43] + direction - rival + evidence_v - 5.0)
+            * sm_gate
+            * cal_gate
+            * w_rev
+        )
     return out
 
 
@@ -695,69 +885,112 @@ def _assemble_core(
     tr,
     has_tr,
     cached_spread,
+    p_edge=None,
 ):
     b1, t1, b2, t2, b3, t3 = extras
+    n = len(x)
     # First settle the exact directed graph. A marginal never overwrites
-    # a complete call. Reject simultaneous reversals and longer cycles.
-    link = _linkscore_core(
-        x, p, d, h, b, f, r, raw, ends, co, scores, edges, b1, t1, lp, er, tr, has_tr, cached_spread
-    )
+    # a complete call. Iteratively break weakest-margin cycle edges (D09-04).
+    if p_edge is None:
+        link = _linkscore_core(
+            x, p, d, h, b, f, r, raw, ends, co, scores, edges, b1, t1, lp, er, tr, has_tr, cached_spread
+        )
+    else:
+        link = _linkscore_core(
+            x, p, d, h, b, f, r, raw, ends, co, scores, edges, b1, t1, lp, er, tr, has_tr, cached_spread, p_edge
+        )
     risk[:, KIND_PARTIAL] = estimate(link, curves[3])
     scores[:, KIND_PARTIAL] = link
-    for c in range(len(x)):
-        if (
-            kind[c] < 0
-            and risk[c, KIND_PAIR] > RELEASE_ERROR
-            and risk[c, KIND_ZERO] > RELEASE_ERROR
-            and risk[c, KIND_SINGLE] > RELEASE_ERROR
-            and risk[c, KIND_PARTIAL] <= RELEASE_ERROR
-        ):
-            kind[c] = KIND_PARTIAL
-            edges[c, 0] = int(x[c, X_SINGLE_DONOR])
-    cyclic = loops(edges)
-    for c in range(len(x)):
-        if kind[c] == KIND_PARTIAL and cyclic[c]:
+    rem_part = np.zeros(n, np.bool_)
+    blocked = np.zeros(n, np.bool_)
+    for c in range(n):
+        if kind[c] < 0:
+            # A release-eligible exact assertion that is still unresolved was
+            # removed to break a cycle. Preserve that directional abstention.
+            # A singleton rejected by an incompatible *count* is different:
+            # both counts can agree on naming one parent.
+            blocked[c] = risk[c, KIND_PAIR] <= RELEASE_ERROR or _competing_risk(
+                risk[c, KIND_SINGLE], min(risk[c, KIND_ZERO], risk[c, KIND_PAIR])
+            ) <= RELEASE_ERROR
+            if blocked[c]:
+                continue
+            r_part = risk[c, KIND_PARTIAL]
+            r_alt = min(risk[c, KIND_ZERO], _incompatible_pair_risk(
+                int(x[c, X_SINGLE_DONOR]), p[c, 0], p[c, 1], risk[c, KIND_PAIR]
+            ))
+            if _competing_risk(r_part, r_alt) <= RELEASE_ERROR:
+                kind[c] = KIND_PARTIAL
+                edges[c, 0] = int(x[c, X_SINGLE_DONOR])
+                rem_part[c] = True
+    broken_part = _break_cycles(edges, risk[:, KIND_PARTIAL], rem_part)
+    broken_against_desc = np.zeros(n, np.bool_)
+    for c in range(n):
+        if broken_part[c]:
             edges[c, 0] = -1
             kind[c] = KIND_UNRESOLVED
-    # Estimate the empty set against every candidate remaining after
-    # the named graph is fixed. An unsampled direct parent is a positive
-    # hypothesis. A missing comparator cannot be excluded by silence.
-    rank0_dir = _absence_core(d, raw, ends, edges, b2, t2, er)
+            a = int(x[c, X_SINGLE_DONOR])
+            if a >= 0 and _is_descendant(edges, c, a):
+                broken_against_desc[c] = True
+                risk[c, KIND_PARTIAL] = 1.0
+    # Update soft edge matrix with Stage-3 competed KIND_PARTIAL weights (D09-03 + D09-14) before _absence_core.
+    if p_edge is not None:
+        for c in range(n):
+            if kind[c] == KIND_PARTIAL and edges[c, 0] >= 0:
+                p_edge[c, edges[c, 0]] = 1.0
+            elif broken_part[c] or blocked[c]:
+                a = int(x[c, X_SINGLE_DONOR])
+                if a >= 0:
+                    p_edge[c, a] = 0.0
+            elif kind[c] == KIND_UNRESOLVED:
+                a = int(x[c, X_SINGLE_DONOR])
+                if a >= 0 and edges[a, 0] != c and edges[a, 1] != c:
+                    r_p_comp = _competing_risk(
+                        risk[c, KIND_PARTIAL], min(risk[c, KIND_ZERO], _incompatible_pair_risk(
+                            a, p[c, 0], p[c, 1], risk[c, KIND_PAIR]
+                        ))
+                    )
+                    wp = _risk_to_edge_prob(r_p_comp) if r_p_comp > RELEASE_ERROR else 0.0
+                    if wp > p_edge[c, a]:
+                        p_edge[c, a] = wp
+        rank0_dir = _absence_core(d, raw, ends, edges, b2, t2, er, p_edge)
+    else:
+        rank0_dir = _absence_core(d, raw, ends, edges, b2, t2, er)
     v = _describe_core(d, sig, h, raw.shape[1])
-    direct = np.zeros(len(x))
-    sib = np.zeros(len(x))
-    for c in range(len(x)):
+    direct = np.zeros(n)
+    sib = np.zeros(n)
+    dir_floor = math.ldexp(1.0, -103)
+    for c in range(n):
         if edges[c, 0] >= 0:
             continue
         if rank0_dir[c] > -100.0:
-            direct[c] = np.exp2(rank0_dir[c] - 3.0)
-        if v[c, 91] > 0 and v[c, 67] > 0:
+            d_val = np.exp2(rank0_dir[c] - 3.0) - dir_floor
+            if d_val > 0.0:
+                direct[c] = d_val
+        if v[c, 91] > 0.0 and v[c, 67] > 0.0:
             strength = predict_one(v[c, :91], b3, t3)
             evidence_v = -math.expm1(-v[c, 67] / 0.008)
-            sib[c] = np.exp2(strength - 5.0) * evidence_v
+            sib[c] = np.exp2(strength - 5.0) * evidence_v * v[c, 91]
     qd = estimate(direct, curves[4])
     qs = estimate(sib, curves[5])
     # A minimum across different models is only a ranking statistic.
     # Recalibrate the joint selection on the actual remaining population.
     # Use fixed units (inverse error in thousands), independent of the
     # current release allowance. Zero means unavailable for this claim.
-    pooled = np.zeros(len(x))
-    for c in range(len(x)):
+    pooled = np.zeros(n)
+    for c in range(n):
         available = kind[c] == KIND_UNRESOLVED or kind[c] == KIND_ZERO
-        if (
-            available
-            and risk[c, KIND_PAIR] > RELEASE_ERROR
-            and risk[c, KIND_SINGLE] > RELEASE_ERROR
-            and risk[c, KIND_PARTIAL] > RELEASE_ERROR
-        ):
+        if available:
             u = min(risk[c, KIND_ZERO], qd[c], qs[c])
             if 0.0 < u < 1.0:
-                pooled[c] = 1.0 / (1000.0 * u)
+                pooled[c] = (1.0 - u) / (1000.0 * u)
     selected = estimate(pooled, curves[6])
-    for c in range(len(x)):
+    for c in range(n):
         scores[c, KIND_ZERO] = pooled[c]
         if pooled[c] > 0.0:
-            risk[c, KIND_ZERO] = max(selected[c], min(risk[c, KIND_ZERO], qd[c], qs[c]))
+            r_zero_raw = max(selected[c], min(risk[c, KIND_ZERO], qd[c], qs[c]))
+            r_part_eff = 1.0 if broken_against_desc[c] else risk[c, KIND_PARTIAL]
+            r_alt = min(risk[c, KIND_PAIR], risk[c, KIND_SINGLE], r_part_eff)
+            risk[c, KIND_ZERO] = _competing_risk(r_zero_raw, r_alt)
         if kind[c] == KIND_ZERO:
             kind[c] = KIND_UNRESOLVED
         if risk[c, KIND_ZERO] <= RELEASE_ERROR and pooled[c] > 0.0:
@@ -766,15 +999,16 @@ def _assemble_core(
 
 
 @kernel(overloads=OVERLOADS["graph_release._single_scores"], cache=True, nogil=True, parallel=True)
-def _single_scores(a, base, trees, raw, ends, x, h, b, edges):
+def _single_scores(a, base, trees, raw, ends, x, h, b, edges, p_edge=None):
     n = len(x)
+    p_mat = np.empty((0, 0), np.float64) if p_edge is None else p_edge
     out = np.zeros(n)
-    cached_spread = np.full(n, -1, np.int64)
+    cached_spread = np.full(n, -1.0, np.float64)
     for c in prange(n):
         ci = np.int64(c)
         rep, value = evidence(a[ci], h, base, trees)
         if rep > 0.0:
-            rival = spread(raw, ends, ci, int(x[ci, X_SINGLE_DONOR]), edges)
+            rival = _spread_soft(raw, ends, ci, int(x[ci, X_SINGLE_DONOR]), edges, p_mat)
             cached_spread[ci] = rival
             out[ci] = combine(rep, value, rival, b, h, a[ci])
     return out, cached_spread
@@ -783,38 +1017,101 @@ def _single_scores(a, base, trees, raw, ends, x, h, b, edges):
 @kernel(overloads=OVERLOADS["graph_release._assessment_core"], cache=True, nogil=True)
 def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, sig, exp):
     old, base, trees, extras = model
+    n = len(p)
     scores, edges, tr, amb, aux = _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, curves[0], old, lp)
     has_tr = scores[:, 2] > 0.0
+    # Build Stage-1 soft child-exclusion matrix p_edge (D09-03) for _single_scores and downstream stages.
+    risk_pair_s1 = estimate(scores[:, 0], curves[0])
+    pair_broken = np.zeros(n, np.bool_)
+    p_edge = np.zeros((n, n), np.float64)
+    for j in range(n):
+        if edges[j, 0] >= 0:
+            p_edge[j, edges[j, 0]] = 1.0
+            if edges[j, 1] >= 0:
+                p_edge[j, edges[j, 1]] = 1.0
+        elif p[j, 0] >= 0 and scores[j, 0] > 0.0:
+            if risk_pair_s1[j] <= RELEASE_ERROR:
+                pair_broken[j] = True
+            else:
+                wj = _risk_to_edge_prob(risk_pair_s1[j])
+                if wj > 0.0:
+                    p0 = p[j, 0]
+                    p1 = p[j, 1]
+                    if edges[p0, 0] != j and edges[p0, 1] != j:
+                        p_edge[j, p0] = wj
+                    if p1 >= 0 and edges[p1, 0] != j and edges[p1, 1] != j:
+                        p_edge[j, p1] = wj
     a = predictors(x, scores, tr, co, h, aux)
-    single_s, cached_spread = _single_scores(a, base, trees, raw, ends, x, h, b, edges)
+    single_s, cached_spread = _single_scores(a, base, trees, raw, ends, x, h, b, edges, p_edge)
     scores[:, 2] = single_s
-    full = np.zeros((len(p), 4))
+    full = np.zeros((n, 4))
     full[:, :3] = scores
     scores = full
-    kind = np.full(len(p), KIND_UNRESOLVED, np.int32)
+    kind = np.full(n, KIND_UNRESOLVED, np.int32)
     risk = np.ones_like(scores)
     for k in range(3):
         risk[:, k] = estimate(scores[:, k], curves[k])
-    for c in range(len(p)):
+    rem_single = np.zeros(n, np.bool_)
+    for c in range(n):
         if edges[c, 0] >= 0:
             kind[c] = KIND_PAIR
-        elif risk[c, KIND_PAIR] > RELEASE_ERROR:
-            zero = risk[c, KIND_ZERO] <= RELEASE_ERROR
-            one = risk[c, KIND_SINGLE] <= RELEASE_ERROR
-            if zero and not one:
+        else:
+            r_pair = risk[c, KIND_PAIR]
+            r0 = _competing_risk(risk[c, KIND_ZERO], min(risk[c, KIND_SINGLE], r_pair))
+            r1 = _competing_risk(risk[c, KIND_SINGLE], min(risk[c, KIND_ZERO], r_pair))
+            if r0 <= RELEASE_ERROR and r0 < r1:
                 kind[c] = KIND_ZERO
-            if one and not zero:
+            elif r1 <= RELEASE_ERROR and r1 < r0:
                 kind[c] = KIND_SINGLE
                 edges[c, 0] = int(x[c, X_SINGLE_DONOR])
-    bad = loops(edges)
-    for c in range(len(p)):
-        if kind[c] == KIND_SINGLE and bad[c]:
+                rem_single[c] = True
+    broken_single = _break_cycles(edges, risk[:, KIND_SINGLE], rem_single)
+    for c in range(n):
+        if broken_single[c]:
             edges[c, 0] = -1
             kind[c] = KIND_UNRESOLVED
-    for j in range(len(p)):
-        if kind[j] == KIND_SINGLE and edges[j, 0] >= 0:
-            cached_spread[edges[j, 0]] = -1
+            par = int(x[c, X_SINGLE_DONOR])
+            if par >= 0 and _is_descendant(edges, c, par):
+                risk[c, KIND_SINGLE] = 1.0
+    # Update p_edge with Stage-2 competed weights and invalidate affected cached_spread entries.
+    for j in range(n):
+        if kind[j] == KIND_SINGLE or kind[j] == KIND_ZERO:
+            # A resolved single retains exactly its named edge. A resolved
+            # absence retains none. Invalidate every affected rival spread.
+            par = edges[j, 0] if kind[j] == KIND_SINGLE else -1
+            if par >= 0 and p_edge[j, par] < 1.0:
+                p_edge[j, par] = 1.0
+                cached_spread[par] = -1.0
+            for slot in range(2):
+                prior = p[j, slot]
+                if prior >= 0 and prior != par and p_edge[j, prior] > 0.0:
+                    p_edge[j, prior] = 0.0
+                    cached_spread[prior] = -1.0
+        elif kind[j] == KIND_UNRESOLVED:
+            if not pair_broken[j] and p[j, 0] >= 0 and scores[j, 0] > 0.0:
+                r_p_s2 = _competing_risk(risk[j, KIND_PAIR], min(risk[j, KIND_ZERO], risk[j, KIND_SINGLE]))
+                wp_s2 = _risk_to_edge_prob(r_p_s2) if r_p_s2 > RELEASE_ERROR else 0.0
+                for slot in range(2):
+                    parent = p[j, slot]
+                    if parent < 0:
+                        continue
+                    # A new reverse edge at this stage cancels earlier soft support.
+                    reverse = edges[parent, 0] == j or edges[parent, 1] == j
+                    weight = 0.0 if reverse else wp_s2
+                    if weight < p_edge[j, parent]:
+                        p_edge[j, parent] = weight
+                        cached_spread[parent] = -1.0
+            if not broken_single[j]:
+                par = int(x[j, X_SINGLE_DONOR])
+                if par >= 0 and edges[par, 0] != j and edges[par, 1] != j:
+                    r_s_comp = _competing_risk(risk[j, KIND_SINGLE], min(risk[j, KIND_ZERO], risk[j, KIND_PAIR]))
+                    ws = _risk_to_edge_prob(r_s_comp) if r_s_comp > RELEASE_ERROR else 0.0
+                    if ws > p_edge[j, par]:
+                        p_edge[j, par] = ws
+                        cached_spread[par] = -1.0
     original = scores[:, 1].copy()
+    kind_pre_s3 = kind.copy()
+    r_zero_s2 = risk[:, KIND_ZERO].copy()
     details = _assemble_core(
         x,
         p,
@@ -838,72 +1135,357 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
         tr,
         has_tr,
         cached_spread,
+        p_edge,
     )
-    pre_kind = kind.copy()
+    r_zero_raw = _raw_zero_risks(scores, risk, curves[6])
+    part_broken = np.zeros(n, np.bool_)
+    for j in range(n):
+        if kind_pre_s3[j] == KIND_UNRESOLVED and edges[j, 0] < 0 and kind[j] == KIND_UNRESOLVED:
+            r_p_c0 = _competing_risk(
+                risk[j, KIND_PARTIAL], min(r_zero_s2[j], _incompatible_pair_risk(
+                    int(x[j, X_SINGLE_DONOR]), p[j, 0], p[j, 1], risk[j, KIND_PAIR]
+                ))
+            )
+            if pair_broken[j] or broken_single[j] or r_p_c0 <= RELEASE_ERROR:
+                part_broken[j] = True
     pre_edges = edges.copy()
-    account_for_noise(x, scores, kind, edges, risk, RELEASE_ERROR)
-    withhold(x, p, co, kind, edges, risk, RELEASE_ERROR, exp)
-    # A26-06b: if account_for_noise or withhold withdrew any KIND_PAIR/KIND_SINGLE child whose
-    # parent holds KIND_PARTIAL, re-evaluate only those affected KIND_PARTIAL parents under the
-    # updated complement_spread (0 overhead when none are affected) and withdraw only if risk
-    # exceeds RELEASE_ERROR, cascading to any KIND_ZERO parent of a withdrawn KIND_PARTIAL.
-    n = len(p)
-    affected = np.zeros(n, np.bool_)
-    any_affected = False
+    # Direct noise & exposure risk inflation (D09-05): withdraw only assertions whose OWN inflated
+    # risk exceeds RELEASE_ERROR, then re-evaluate affected parents under updated soft weights
+    # instead of unconditional 2-3 generation blanket withdrawal.
+    denom = max(1, n - 1)
+    has_single = False
     for i in range(n):
-        if (pre_kind[i] == KIND_PAIR or pre_kind[i] == KIND_SINGLE) and kind[i] == KIND_UNRESOLVED:
-            for slot in range(2):
-                j = pre_edges[i, slot]
-                if j >= 0 and kind[j] == KIND_PARTIAL:
-                    affected[j] = True
-                    any_affected = True
-    if any_affected:
-        edges_for_ls = edges.copy()
-        for ci in range(n):
-            if kind[ci] == KIND_PARTIAL:
-                edges_for_ls[ci, 0] = -1
-                edges_for_ls[ci, 1] = -1
-        scores_for_ls = scores.copy()
-        scores_for_ls[:, KIND_ZERO] = original
-        # Only affected KIND_PARTIAL parents are read from new_link below; leave unaffected
-        # entries at 0 (and mark has_tr_ls True) so _descriptors_cached skips spread() and
-        # metrics() for them instead of recomputing all N samples.
-        cs_none = np.zeros(n, np.int64)
-        has_tr_ls = has_tr.copy()
-        for ci in range(n):
-            if affected[ci]:
-                cs_none[ci] = -1
-            else:
-                has_tr_ls[ci] = True
-        b1, t1, _b2, _t2, _b3, _t3 = extras
-        new_link = _linkscore_core(
-            x, p, d, h, b, f, r, raw, ends, co, scores_for_ls, edges_for_ls, b1, t1, lp, er, tr, has_tr_ls, cs_none
-        )
-        new_r_part = estimate(new_link, curves[3])
-        private, unexplained, sharing, _depth = exp
-        atypical = (private / PRIVATE_SCALE) ** 4
-        hidden = atypical / (1.0 + atypical)
-        related = (unexplained / GENERATION_SCALE) ** 4
-        same = (sharing / SHARING_SCALE) ** 6
-        link_out = details[2]
+        if kind[i] == KIND_SINGLE:
+            has_single = True
+            break
+    single_extra = np.zeros(n, np.float64)
+    if has_single:
+        total_support = 0.0
         for j in range(n):
-            if not affected[j]:
+            total_support += min(1.0, (scores[j, 2] / SINGLETON_SUPPORT_SCALE) ** 3)
+        finite_total = math.isfinite(total_support)
+        for i in range(n):
+            if kind[i] != KIND_SINGLE:
                 continue
-            r_upd = _inflate_partial_risk(new_r_part[j], co[j, CO_RESIDUAL], hidden, related, same)
-            risk[j, KIND_PARTIAL] = r_upd
-            scores[j, KIND_PARTIAL] = new_link[j]
-            link_out[j] = new_link[j]
-            if r_upd > RELEASE_ERROR:
-                gp = edges[j, 0]
-                edges[j, 0] = -1
-                edges[j, 1] = -1
-                kind[j] = KIND_UNRESOLVED
-                if gp >= 0 and kind[gp] == KIND_ZERO:
-                    kind[gp] = KIND_UNRESOLVED
-    return kind, edges, scores, risk, amb, original, details
+            own = min(1.0, (scores[i, 2] / SINGLETON_SUPPORT_SCALE) ** 3)
+            if finite_total and math.isfinite(own):
+                support_s = (total_support - own) / denom
+            else:
+                support_s = 0.0
+                for j in range(n):
+                    if j != i:
+                        support_s += min(1.0, (scores[j, 2] / SINGLETON_SUPPORT_SCALE) ** 3)
+                support_s /= denom
+            peer = x[i, X_PANEL_ERROR] / PEER_ERROR_SCALE
+            exposure_s = support_s / PANEL_MASS_SCALE
+            extra_s = NOISE_WEIGHT * peer**2 / (1.0 + exposure_s**2) + NAME_CONFLICT_WEIGHT * x[i, X_SINGLE_ERROR]
+            single_extra[i] = extra_s
+            risk[i, KIND_SINGLE] = min(1.0, risk[i, KIND_SINGLE] * math.exp(min(40.0, extra_s)))
+            if risk[i, KIND_SINGLE] > RELEASE_ERROR:
+                edges[i, 0] = -1
+                kind[i] = KIND_UNRESOLVED
+    private, unexplained, sharing, depth = exp
+    atypical = (private / PRIVATE_SCALE) ** 4
+    hidden = atypical / (1.0 + atypical)
+    related = (unexplained / GENERATION_SCALE) ** 4
+    same = (sharing / SHARING_SCALE) ** 6
+    for i in range(n):
+        pa, pb = p[i]
+        if pa >= 0:
+            uneven = -math.expm1(-(((depth[pa] - depth[pb]) / DEPTH_SCALE) ** 2))
+            limited = 1.0 / (1.0 + (x[i, X_OPPORTUNITY] / OPPORTUNITY_SCALE) ** 4)
+            load = (related + PAIR_LOAD * hidden * uneven * limited) * math.exp(-x[i, X_PAIR_REPEAT])
+            risk[i, KIND_PAIR] = min(1.0, risk[i, KIND_PAIR] * math.exp(min(40.0, load)))
+        risk[i, KIND_PARTIAL] = _inflate_partial_risk(
+            risk[i, KIND_PARTIAL], co[i, CO_RESIDUAL], hidden, related, same
+        )
+        if (kind[i] == KIND_PAIR or kind[i] == KIND_PARTIAL) and risk[i, kind[i]] > RELEASE_ERROR:
+            kind[i] = KIND_UNRESOLVED
+            edges[i, 0] = -1
+            edges[i, 1] = -1
+    any_withdrawn = False
+    for i in range(n):
+        if pre_edges[i, 0] >= 0 and edges[i, 0] < 0:
+            any_withdrawn = True
+            break
+    if any_withdrawn:
+        # Rebuild post-withdrawal soft child-exclusion matrix p_edge_upd strictly from competed
+        # risks, skipping confirmed KIND_ZERO founders and cycle-broken edges (D09-03 + D09-14).
+        p_edge_upd = np.zeros((n, n), np.float64)
+        for j in range(n):
+            if edges[j, 0] >= 0:
+                p_edge_upd[j, edges[j, 0]] = 1.0
+                if edges[j, 1] >= 0:
+                    p_edge_upd[j, edges[j, 1]] = 1.0
+            elif kind[j] == KIND_UNRESOLVED:
+                if not pair_broken[j] and p[j, 0] >= 0 and scores[j, 0] > 0.0:
+                    r_p2 = _competing_risk(
+                        risk[j, KIND_PAIR], min(r_zero_raw[j], risk[j, KIND_SINGLE], _incompatible_pair_risk(
+                            int(x[j, X_SINGLE_DONOR]), p[j, 0], p[j, 1], risk[j, KIND_PARTIAL]
+                        ))
+                    )
+                    wp2 = _risk_to_edge_prob(r_p2) if r_p2 > RELEASE_ERROR else 0.0
+                    if wp2 > 0.0:
+                        p0, p1 = p[j, 0], p[j, 1]
+                        if edges[p0, 0] != j and edges[p0, 1] != j:
+                            p_edge_upd[j, p0] = wp2
+                        if p1 >= 0 and edges[p1, 0] != j and edges[p1, 1] != j:
+                            p_edge_upd[j, p1] = wp2
+                sd = int(x[j, X_SINGLE_DONOR])
+                if sd >= 0 and edges[sd, 0] != j and edges[sd, 1] != j:
+                    ws_s = 0.0
+                    if not broken_single[j]:
+                        r_sc = _competing_risk(risk[j, KIND_SINGLE], min(r_zero_raw[j], risk[j, KIND_PAIR]))
+                        if r_sc > RELEASE_ERROR:
+                            ws_s = _risk_to_edge_prob(r_sc)
+                    ws_p = 0.0
+                    if not part_broken[j]:
+                        r_pc = _competing_risk(
+                            risk[j, KIND_PARTIAL], min(r_zero_raw[j], _incompatible_pair_risk(
+                                sd, p[j, 0], p[j, 1], risk[j, KIND_PAIR]
+                            ))
+                        )
+                        if r_pc > RELEASE_ERROR:
+                            ws_p = _risk_to_edge_prob(r_pc)
+                    ws2 = ws_s if ws_s > ws_p else ws_p
+                    if ws2 > p_edge_upd[j, sd]:
+                        p_edge_upd[j, sd] = ws2
+        # 1. Synchronously re-evaluate affected KIND_SINGLE parents in fixed-point waves against
+        # read-only snapshots so cascades across generations are exact and permutation-invariant (D09-05).
+        wave_withdrawn = np.zeros(n, np.bool_)
+        prev_edges_wave = pre_edges.copy()
+        for i in range(n):
+            if pre_edges[i, 0] >= 0 and edges[i, 0] < 0:
+                wave_withdrawn[i] = True
+        tmp_s = np.zeros(1, np.float64)
+        for _wave in range(n):
+            aff_single = np.zeros(n, np.bool_)
+            any_aff_single = False
+            for i in range(n):
+                if wave_withdrawn[i]:
+                    for slot in range(2):
+                        j = prev_edges_wave[i, slot]
+                        if j >= 0 and kind[j] == KIND_SINGLE:
+                            aff_single[j] = True
+                            any_aff_single = True
+            if not any_aff_single:
+                break
+            # The first loop only reads edges and weights. All updates occur
+            # in the second loop, so no dense N by N copy per wave is needed.
+            new_s_arr = np.zeros(n, np.float64)
+            new_r_arr = np.ones(n, np.float64)
+            withdraw_wave = np.zeros(n, np.bool_)
+            for j in range(n):
+                if not aff_single[j]:
+                    continue
+                rep, value = evidence(a[j], h, base, trees)
+                if rep > 0.0:
+                    rival = _spread_soft(raw, ends, j, int(x[j, X_SINGLE_DONOR]), edges, p_edge_upd)
+                    s_new = combine(rep, value, rival, b, h, a[j])
+                else:
+                    s_new = 0.0
+                tmp_s[0] = s_new
+                r_s_new = estimate(tmp_s, curves[2])[0]
+                r_s_new = min(1.0, r_s_new * math.exp(min(40.0, single_extra[j])))
+                new_s_arr[j] = s_new
+                new_r_arr[j] = r_s_new
+                r_s_comp = _competing_risk(r_s_new, min(r_zero_raw[j], risk[j, KIND_PAIR]))
+                if r_s_comp > RELEASE_ERROR:
+                    withdraw_wave[j] = True
+            next_withdrawn = np.zeros(n, np.bool_)
+            any_next = False
+            for j in range(n):
+                if not aff_single[j]:
+                    continue
+                scores[j, KIND_SINGLE] = new_s_arr[j]
+                risk[j, KIND_SINGLE] = new_r_arr[j]
+                if withdraw_wave[j]:
+                    par_j = edges[j, 0]
+                    prev_edges_wave[j, 0] = par_j
+                    prev_edges_wave[j, 1] = edges[j, 1]
+                    edges[j, 0] = -1
+                    edges[j, 1] = -1
+                    kind[j] = KIND_UNRESOLVED
+                    next_withdrawn[j] = True
+                    any_next = True
+                    if par_j >= 0:
+                        r_sc = _competing_risk(new_r_arr[j], min(r_zero_raw[j], risk[j, KIND_PAIR]))
+                        ws_s = _risk_to_edge_prob(r_sc) if r_sc > RELEASE_ERROR else 0.0
+                        ws_p = 0.0
+                        if not part_broken[j]:
+                            r_pc = _competing_risk(
+                                risk[j, KIND_PARTIAL],
+                                min(r_zero_raw[j], _incompatible_pair_risk(
+                                    par_j, p[j, 0], p[j, 1], risk[j, KIND_PAIR]
+                                )),
+                            )
+                            if r_pc > RELEASE_ERROR:
+                                ws_p = _risk_to_edge_prob(r_pc)
+                        ws_new = ws_s if ws_s > ws_p else ws_p
+                        if edges[par_j, 0] == j or edges[par_j, 1] == j:
+                            ws_new = 0.0
+                        p_edge_upd[j, par_j] = ws_new
+            if not any_next:
+                break
+            wave_withdrawn = next_withdrawn
+        # 2. Re-evaluate affected KIND_PARTIAL parents whose child edge was withdrawn (A26-06b + D09-05).
+        part_wave_withdrawn = np.zeros(n, np.bool_)
+        part_prev_edges = pre_edges.copy()
+        for i in range(n):
+            if pre_edges[i, 0] >= 0 and edges[i, 0] < 0:
+                part_wave_withdrawn[i] = True
+        b1, t1, _b2, _t2, _b3, _t3 = extras
+        link_out = details[2]
+        for _pwave in range(n):
+            aff_partial = np.zeros(n, np.bool_)
+            any_aff_partial = False
+            for i in range(n):
+                if part_wave_withdrawn[i]:
+                    for slot in range(2):
+                        j = part_prev_edges[i, slot]
+                        if j >= 0 and kind[j] == KIND_PARTIAL:
+                            aff_partial[j] = True
+                            any_aff_partial = True
+            if not any_aff_partial:
+                break
+            edges_for_ls = edges.copy()
+            for ci in range(n):
+                if kind[ci] == KIND_PARTIAL:
+                    edges_for_ls[ci, 0] = -1
+                    edges_for_ls[ci, 1] = -1
+            scores_for_ls = scores.copy()
+            scores_for_ls[:, KIND_ZERO] = original
+            cs_none = np.zeros(n, np.float64)
+            has_tr_ls = has_tr.copy()
+            for ci in range(n):
+                if aff_partial[ci]:
+                    cs_none[ci] = -1.0
+                else:
+                    has_tr_ls[ci] = True
+            new_link = _linkscore_core(
+                x,
+                p,
+                d,
+                h,
+                b,
+                f,
+                r,
+                raw,
+                ends,
+                co,
+                scores_for_ls,
+                edges_for_ls,
+                b1,
+                t1,
+                lp,
+                er,
+                tr,
+                has_tr_ls,
+                cs_none,
+                p_edge_upd,
+            )
+            new_r_part = estimate(new_link, curves[3])
+            next_p_withdrawn = np.zeros(n, np.bool_)
+            any_p_next = False
+            for j in range(n):
+                if not aff_partial[j]:
+                    continue
+                r_upd = _inflate_partial_risk(new_r_part[j], co[j, CO_RESIDUAL], hidden, related, same)
+                risk[j, KIND_PARTIAL] = r_upd
+                scores[j, KIND_PARTIAL] = new_link[j]
+                link_out[j] = new_link[j]
+                r_p_comp = _competing_risk(
+                    r_upd, min(r_zero_raw[j], _incompatible_pair_risk(
+                        int(x[j, X_SINGLE_DONOR]), p[j, 0], p[j, 1], risk[j, KIND_PAIR]
+                    ))
+                )
+                if r_p_comp > RELEASE_ERROR:
+                    gp = edges[j, 0]
+                    part_prev_edges[j, 0] = gp
+                    part_prev_edges[j, 1] = edges[j, 1]
+                    edges[j, 0] = -1
+                    edges[j, 1] = -1
+                    kind[j] = KIND_UNRESOLVED
+                    next_p_withdrawn[j] = True
+                    any_p_next = True
+                    if gp >= 0:
+                        ws_s = 0.0
+                        if not broken_single[j]:
+                            r_sc = _competing_risk(risk[j, KIND_SINGLE], min(r_zero_raw[j], risk[j, KIND_PAIR]))
+                            if r_sc > RELEASE_ERROR:
+                                ws_s = _risk_to_edge_prob(r_sc)
+                        ws_p = _risk_to_edge_prob(r_p_comp)
+                        ws_new = ws_s if ws_s > ws_p else ws_p
+                        if edges[gp, 0] == j or edges[gp, 1] == j:
+                            ws_new = 0.0
+                        p_edge_upd[j, gp] = ws_new
+            if not any_p_next:
+                break
+            part_wave_withdrawn = next_p_withdrawn
+        # 3. Re-evaluate affected KIND_ZERO parents/grandparents whose child edge was withdrawn (D09-05).
+        aff_zero = np.zeros(n, np.bool_)
+        any_aff_zero = False
+        for i in range(n):
+            if pre_edges[i, 0] >= 0 and edges[i, 0] < 0:
+                for slot in range(2):
+                    j = pre_edges[i, slot]
+                    if j >= 0 and kind[j] == KIND_ZERO:
+                        aff_zero[j] = True
+                        any_aff_zero = True
+        if any_aff_zero:
+            old_base, old_trees, old_intercept, old_boost = old
+            feats_z = pair_evidence(x, p, d, h, b, f, r, old_base, old_trees)
+            z_upd = evidence0(x, d, b, h, edges, p_edge_upd)
+            no_blk = np.zeros(n, np.bool_)
+            v_upd, mask_upd = _nonpair_core(x, p, d, h, b, f, r, co, edges, no_blk, feats_z[:, 0], z_upd, p_edge_upd)
+            aux_upd = odds(v_upd, mask_upd, old_intercept, old_boost)
+            s0_upd = np.zeros(n, np.float64)
+            for j in range(n):
+                if not aff_zero[j]:
+                    continue
+                low_j, cov_j, noise_j = z_upd[j, :3]
+                cov_gate_j = -math.expm1(-50.0 * v_upd[j, 62]) if mask_upd[j, 0] else 0.0
+                sup_j = math.sqrt(max(0.0, cov_j)) * (-math.expm1(-40.0 * low_j)) * math.exp(-90.0 * noise_j)
+                s0_upd[j] = max(rank0(z_upd[j]), 0.001 * aux_upd[j, 0] * sup_j * cov_gate_j)
+            r0_stage2_upd = estimate(s0_upd, curves[1])
+            _b1, _t1, b2, t2, _b3, _t3 = extras
+            rank0_dir_upd = _absence_core(d, raw, ends, edges, b2, t2, er, p_edge_upd)
+            dir_upd = np.zeros(n, np.float64)
+            dir_floor = math.ldexp(1.0, -103)
+            for j in range(n):
+                if aff_zero[j] and rank0_dir_upd[j] > -100.0:
+                    dv = np.exp2(rank0_dir_upd[j] - 3.0) - dir_floor
+                    if dv > 0.0:
+                        dir_upd[j] = dv
+            qd_upd = estimate(dir_upd, curves[4])
+            qs_prev = estimate(details[1], curves[5])
+            pooled_upd = np.zeros(n, np.float64)
+            for j in range(n):
+                if not aff_zero[j]:
+                    continue
+                u_j = min(r0_stage2_upd[j], qd_upd[j], qs_prev[j])
+                if 0.0 < u_j < 1.0:
+                    pooled_upd[j] = (1.0 - u_j) / (1000.0 * u_j)
+            sel_upd = estimate(pooled_upd, curves[6])
+            for j in range(n):
+                if not aff_zero[j]:
+                    continue
+                scores[j, KIND_ZERO] = pooled_upd[j]
+                if pooled_upd[j] > 0.0:
+                    rz_raw = max(sel_upd[j], min(r0_stage2_upd[j], qd_upd[j], qs_prev[j]))
+                    r_alt_j = min(risk[j, KIND_PAIR], risk[j, KIND_SINGLE], risk[j, KIND_PARTIAL])
+                    rz_new = _competing_risk(rz_raw, r_alt_j)
+                else:
+                    rz_new = 1.0
+                risk[j, KIND_ZERO] = rz_new
+                if rz_new > RELEASE_ERROR or pooled_upd[j] <= 0.0:
+                    kind[j] = KIND_UNRESOLVED
+    # Preserve graph exclusions across the second-parent projection. Risks may
+    # have been inflated after cycle breaking, so they cannot recover this mask.
+    return kind, edges, scores, risk, amb, original, details, (pair_broken, broken_single, part_broken)
 
 
-def assessment(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared=None):
+def assessment(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared=None, *, include_cycles=False):
     """Evaluate and assemble calibrated pedigree assertions (Python wrapper delegating to cached 1-overload kernels)."""
     if shared is None:
         lp = paths(x, p)
@@ -914,12 +1496,11 @@ def assessment(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared=None):
         exp = exposure_from_tables(x, p, d, b, lp, er, sig)
     else:
         lp, er, sig, exp = shared
-    return _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, sig, exp)
+    result = _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, sig, exp)
+    return result if include_cycles else result[:7]
 
 
-def decide(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared=None):
+def decide(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared=None, *, include_cycles=False):
     """Single shared risk for the complete sampled-parent statement, calibrated on inheritance simulations."""
-    kind, edges, scores, risk, amb, _original, _details = assessment(
-        x, p, d, h, b, f, r, co, raw, ends, curves, model, shared
-    )
-    return kind, edges, scores, risk, amb
+    result = assessment(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared, include_cycles=include_cycles)
+    return result[:5] + result[7:]

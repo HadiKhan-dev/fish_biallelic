@@ -46,6 +46,7 @@ from haplotype_reconstruction.science.assembly.exchange import (
     site_exchange_pass,
 )
 from haplotype_reconstruction.science.assembly.parameters import EXCHANGE_COMPONENT_MAX_PASSES
+from haplotype_reconstruction.science.assembly.prepared import scoring_alleles
 from haplotype_reconstruction.science.assembly.refinement.component_workspace import (
     ComponentWorkspace,
     coded_leaf,
@@ -303,7 +304,7 @@ def _update_windows(
                 updated.evidence,
                 updated.kept,
                 updated.partial,
-                updated.hazards,
+                updated._cost_map,
                 old_logs,
                 new_plogs,
                 new_pmap,
@@ -792,13 +793,31 @@ def _run_exchange_component(
                 if expected is not None and site_outcome["accepted"][0]["F_before"] < expected - floor:
                     raise InvariantError("an exchange commitment lowered the exact objective")
                 expected = site_outcome["F_committed"]
+            # A proposed exchange edits binary alleles. Its price and the
+            # commitment check both use those alleles. Final polish must
+            # compare the original and edited paths under the graded model
+            # on the same augmented alphabet, including source identities.
+            graded = any(
+                p.reading_level is not None and np.any(scoring_alleles(p) > 1) for p in panels
+            )
+            if graded:
+                structural = panel_objective(np.asarray(build(panels, latent).per_sample(rows, team), np.float64))
+                if structural < float(expected) - floor:
+                    raise InvariantError("an exchange commitment lowered the structural objective")
+
+            def polish_windows(ev, kp, part, haz):
+                if not graded:
+                    return build.windows_for(part)
+                # The structural scorer already owns its resident tables.
+                return Windows(ev, kp, part, haz, resident=False, capacity=window_sites(len(ev)))
+
             engine = SweepEngine(
                 _workspace(
                     panels,
                     latent,
                     evidence,
                     settings,
-                    windows_factory=lambda _ev, _kp, part, _haz: build.windows_for(part),
+                    windows_factory=polish_windows,
                 ),
                 context,
                 settings.config,
@@ -811,8 +830,9 @@ def _run_exchange_component(
                 reverse=settings.reverse,
             )
             before = float(panel_objective(np.asarray(engine.per_sample(rows, team), np.float64)))
-            if before < float(expected) - floor:
+            if not graded and before < float(expected) - floor:
                 raise InvariantError("an exchange commitment lowered the exact objective")
+            original = float(panel_objective(np.asarray(engine.per_sample(start, team), np.float64))) if graded else None
             label = f"exchange.polish{len(report['passes'])}"
             reverted = None
             try:
@@ -839,6 +859,8 @@ def _run_exchange_component(
                 )
                 if not fit.summary.converged:
                     reverted = "fit did not converge"
+                elif original is not None and after < original - floor:
+                    reverted = "lower graded assembly score"
                 elif _family_rows_changed(retained, component, start, polished):
                     reverted = "release family rows changed"
             if reverted is not None:

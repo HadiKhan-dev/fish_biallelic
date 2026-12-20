@@ -220,16 +220,28 @@ class AssemblyParameters:
 # observation pilot and the painting keep PATH_DIVISOR. The refinement's exact objective F never read either
 # constant (its cost is c per homologue).
 ASSEMBLY_PATH_DIVISOR = 1.0
+# Mean contig single-homologue stay probability at which path_strength smoothly reaches ASSEMBLY_PATH_DIVISOR (D05-01).
+# Eliminates the 0-vs-1-changed-cell 4x discontinuity while keeping uncorrected views at PATH_DIVISOR (4.0) and
+# all real corrected short-read/long-read contigs (mean stay >= 0.05) at ASSEMBLY_PATH_DIVISOR (1.0).
+PATH_STRENGTH_STAY_SCALE = 0.05
 
 
-def path_strength(corrected: bool) -> float:
+def stay_correction_weight(mean_stay: float) -> float:
+    """Map contig mean stay mass in [0, 1] continuously onto [0, 1] via C^1 smoothstep (D05-01)."""
+    s = min(max(float(mean_stay) / PATH_STRENGTH_STAY_SCALE, 0.0), 1.0)
+    return s * s * (3.0 - 2.0 * s)
+
+
+def path_strength(corrected: bool | float) -> float:
     """The multiplier of the copying process's cost of a change in assembly's binned objectives (the join's penalties
-    and the refinement proposal surrogate's), decided here for both: ASSEMBLY_PATH_DIVISOR where the evidence they
-    read carries the read-sharing correction (``corrected``: AssemblyEvidence.corrected, the role's scoring view has
-    corrected cells), the shared PATH_DIVISOR where it does not ([assembly] read_classes = 1, or a contig all of
-    whose samples bypass the read state). The cost alone on uncorrected evidence failed on known truth
-    (science/shared/parameters.py PATH_DIVISOR), so the strength follows the view, never the setting alone."""
-    return ASSEMBLY_PATH_DIVISOR if corrected else PATH_DIVISOR
+    and the refinement proposal surrogate's), decided here for both: interpolates continuously from PATH_DIVISOR (4.0)
+    at 0.0 / False to ASSEMBLY_PATH_DIVISOR (1.0) at 1.0 / True using the contig's smooth stay-mass weight
+    (AssemblyEvidence.correction_weight, D05-01). Boolean inputs remain 100% compatible (False -> 4.0, True -> 1.0)."""
+    if isinstance(corrected, bool):
+        weight = 1.0 if corrected else 0.0
+    else:
+        weight = min(max(float(corrected), 0.0), 1.0)
+    return PATH_DIVISOR + (ASSEMBLY_PATH_DIVISOR - PATH_DIVISOR) * weight
 
 # Join search settings (docs/methods/assembly.md#aj12 through #aj29).
 # The exploratory painting runs at this fraction of the join's per-edge base switch penalties (before the

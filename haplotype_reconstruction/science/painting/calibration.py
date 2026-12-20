@@ -7,8 +7,10 @@ copying model's own site likelihood.
 
 from dataclasses import dataclass, replace
 from functools import cached_property
+import math
 from math import fsum
 import numpy as np
+from scipy.special import dawsn, erf, erfcx
 from ...contracts.observations import gather_observed
 from ...core.positions import insertion_indices
 from ..shared.cohort import gather_laws
@@ -508,3 +510,133 @@ def divisor_scores(panels, evidence, config, genetic_map, epsilon, *, batch_samp
         for divisor in grid
         for fold in folds
     )
+
+
+_GL16_NODES, _GL16_WEIGHTS = np.polynomial.legendre.leggauss(16)
+
+
+def _quadratic_boltzmann_mean(a_coef: float, b_coef: float) -> float:
+    """Exact expectation ``E[t]`` for ``p(t) proportional to exp(a_coef * t^2 + b_coef * t)`` on ``[-1, 1]``.
+
+    Globally ``C^infinity`` in ``(a_coef, b_coef)`` without quadrature-node snapping or overflow at arbitrarily
+    large curvatures (D08-05): uses 16-point Gauss-Legendre in the mild interior, Langevin ``coth(b) - 1/b`` in
+    the linear limit, scaled ``erf``/``erfcx`` when concave (``a_coef < 0``), and ``dawsn`` when convex (``a_coef > 0``).
+    """
+    a = float(a_coef)
+    b = float(b_coef)
+    if abs(a) <= 1.0 and abs(b) <= 10.0:
+        q = a * (_GL16_NODES * _GL16_NODES) + b * _GL16_NODES
+        q_max = float(np.max(q))
+        w = _GL16_WEIGHTS * np.exp(q - q_max)
+        return float(np.clip(np.dot(w, _GL16_NODES) / np.sum(w), -1.0, 1.0))
+    if abs(a) <= 1e-7 * max(1.0, abs(b)):
+        # Linear regime exp(b * t): exact mean is coth(b) - 1/b.
+        ab = abs(b)
+        if ab < 1e-4:
+            val = b / 3.0 - (b * b * b) / 45.0
+        elif ab > 40.0:
+            val = math.copysign(1.0 - 1.0 / ab, b)
+        else:
+            val = 1.0 / math.tanh(b) - 1.0 / b
+        return float(np.clip(val, -1.0, 1.0))
+    vertex = -b / (2.0 * a)
+    if a < 0.0:
+        s = math.sqrt(-a)
+        u_lo = s * (-1.0 - vertex)
+        u_hi = s * (1.0 - vertex)
+        # Shift by peak m_max of -(u^2) on [u_lo, u_hi] (0 if vertex in [-1, 1], else max endpoint).
+        if u_lo <= 0.0 <= u_hi:
+            # Peak is at u = 0 inside the interval: integral of exp(-u^2) is sqrt(pi)/2 * (erf(u_hi) - erf(u_lo)).
+            z_scaled = 0.5 * math.sqrt(math.pi) * (float(erf(u_hi)) - float(erf(u_lo))) / s
+            e_hi = math.exp(-u_hi * u_hi) if u_hi * u_hi < 700.0 else 0.0
+            e_lo = math.exp(-u_lo * u_lo) if u_lo * u_lo < 700.0 else 0.0
+        else:
+            # Both endpoints on the same side of 0; mirror so 0 < y_near < y_far and factor out exp(-y_near^2).
+            y_near = min(abs(u_lo), abs(u_hi))
+            y_far = max(abs(u_lo), abs(u_hi))
+            diff = y_far * y_far - y_near * y_near
+            exp_diff = math.exp(-diff) if diff < 700.0 else 0.0
+            # integral_{y_near}^{y_far} exp(y_near^2 - u^2) du = sqrt(pi)/2 * (erfcx(y_near) - exp(-diff)*erfcx(y_far))
+            z_scaled = 0.5 * math.sqrt(math.pi) * (float(erfcx(y_near)) - exp_diff * float(erfcx(y_far))) / s
+            if abs(u_hi) <= abs(u_lo):
+                e_hi, e_lo = 1.0, exp_diff
+            else:
+                e_hi, e_lo = exp_diff, 1.0
+        if not (z_scaled > 0.0 and math.isfinite(z_scaled)):
+            return float(np.clip(vertex, -1.0, 1.0))
+        val = vertex + (e_hi - e_lo) / (2.0 * a * z_scaled)
+        return float(np.clip(val, -1.0, 1.0))
+    # Convex a > 0: integral_{-1}^{1} exp(a*(t - vertex)^2 - m_max) dt via Dawson's integral dawsn(u) = e^{-u^2} int_0^u e^{y^2} dy.
+    s = math.sqrt(a)
+    u_lo = s * (-1.0 - vertex)
+    u_hi = s * (1.0 - vertex)
+    q_lo = u_lo * u_lo
+    q_hi = u_hi * u_hi
+    m_max = max(q_lo, q_hi)
+    e_hi = math.exp(q_hi - m_max) if (m_max - q_hi) < 700.0 else 0.0
+    e_lo = math.exp(q_lo - m_max) if (m_max - q_lo) < 700.0 else 0.0
+    z_scaled = (e_hi * float(dawsn(u_hi)) - e_lo * float(dawsn(u_lo))) / s
+    if not (z_scaled > 0.0 and math.isfinite(z_scaled)):
+        return 1.0 if q_hi >= q_lo else -1.0
+    val = vertex + (e_hi - e_lo) / (2.0 * a * z_scaled)
+    return float(np.clip(val, -1.0, 1.0))
+
+
+def smooth_divisor(grid, scores) -> float:
+    """Continuous log-divisor selector over ``grid`` and pooled log-likelihood ``scores`` (D08-05).
+
+    Eliminates octave-step 2x argmax cliffs on ``divisor_grid`` by weighting each grid point's exact local
+    3-point Lagrange-parabolic Boltzmann expectation in ``log(divisor)`` by its likelihood weight
+    ``softmax(scores)``. Globally ``C^infinity`` in ``scores``, exact at symmetric grid peaks and midpoints of
+    adjacent ties, and immune to distant cliff overshoot because grid weights use observed scores directly.
+    """
+    d_arr = np.asarray(grid, dtype=np.float64)
+    y_arr = np.asarray(scores, dtype=np.float64)
+    if len(d_arr) == 0:
+        return 1.0
+    finite = np.isfinite(d_arr) & (d_arr > 0.0) & np.isfinite(y_arr)
+    if not np.any(finite):
+        return float(d_arr[0])
+    d_arr = d_arr[finite]
+    y_arr = y_arr[finite]
+    order = np.argsort(d_arr)
+    d_arr = d_arr[order]
+    y_arr = y_arr[order]
+    n = len(d_arr)
+    if n == 1:
+        return float(d_arr[0])
+    x = np.log(d_arr)
+    y_max = float(np.max(y_arr))
+    w = np.exp(np.maximum(y_arr - y_max, -700.0))
+    w_sum = float(np.sum(w))
+    if not (w_sum > 0.0 and math.isfinite(w_sum)):
+        return float(d_arr[0])
+    w /= w_sum
+    if n == 2:
+        return float(np.clip(math.exp(float(np.dot(w, x))), d_arr[0], d_arr[-1]))
+    # Cell intervals [lo_k, hi_k] partition [x_0, x_{n-1}] at grid midpoints; local 3-point Lagrange quadratic
+    # q_k(u) on each cell gives an analytic Boltzmann mean in log-divisor space.
+    mean_x = 0.0
+    for k in range(n):
+        wk = float(w[k])
+        if wk <= 0.0:
+            continue
+        lo = float(x[0]) if k == 0 else 0.5 * float(x[k - 1] + x[k])
+        hi = float(x[-1]) if k == n - 1 else 0.5 * float(x[k] + x[k + 1])
+        mid = 0.5 * (lo + hi)
+        half = 0.5 * (hi - lo)
+        if half <= 0.0:
+            mean_x += wk * mid
+            continue
+        i0 = 0 if k == 0 else (n - 3 if k == n - 1 else k - 1)
+        x0, x1, x2 = float(x[i0]), float(x[i0 + 1]), float(x[i0 + 2])
+        y0, y1, y2 = float(y_arr[i0]), float(y_arr[i0 + 1]), float(y_arr[i0 + 2])
+        # Second-order divided differences of Lagrange quadratic through (x0, y0), (x1, y1), (x2, y2).
+        d01 = (y1 - y0) / (x1 - x0)
+        d12 = (y2 - y1) / (x2 - x1)
+        c2 = (d12 - d01) / (x2 - x0)
+        c1 = d01 + c2 * (2.0 * mid - x0 - x1)
+        # Reparameterize u = mid + half * t, t in [-1, 1]: q(u) = const + (c2 * half^2) t^2 + (c1 * half) t.
+        t_mean = _quadratic_boltzmann_mean(c2 * half * half, c1 * half)
+        mean_x += wk * (mid + half * t_mean)
+    return float(np.clip(math.exp(mean_x), d_arr[0], d_arr[-1]))

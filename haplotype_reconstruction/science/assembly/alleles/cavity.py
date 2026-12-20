@@ -45,6 +45,7 @@ __all__ = [
     "_cavity_block_rescue_lanes",
     "_cavity_block_rescue",
     "block_recombination_probability",
+    "expected_background_copies",
 ]
 
 # Numerical floor for zero-span blocks and exact Haldane recombination ceiling (1/2) for the
@@ -944,13 +945,39 @@ def _bg_count_from_post(post, best, count_band, s):
     return count
 
 
+def expected_background_copies(weights: np.ndarray) -> np.ndarray:
+    """Continuous posterior expected background copy count ``E[bg | data] in [0, 2]`` (D05-29).
+
+    Replaces the discrete ``count_band`` tie-step MAP slot count for smooth downstream consumers while
+    leaving the ``int8`` ``slots`` contract unchanged. For any normalized ``(..., S, S)`` state-pair
+    probability tensor whose last index ``S - 1`` is background, returns ``row_sum[-1] + col_sum[-1]``
+    clipped to ``[0.0, 2.0]``, strictly invariant to founder-row permutations, 0/1 swaps, and mirroring.
+    """
+    w = np.asarray(weights, dtype=np.float64)
+    if w.ndim < 2 or w.shape[-1] != w.shape[-2]:
+        raise ValueError(f"weights must have shape (..., S, S), got {w.shape}")
+    if w.shape[-1] == 0:
+        return np.zeros(w.shape[:-2], dtype=np.float64)
+    bg = w[..., -1, :].sum(axis=-1) + w[..., :, -1].sum(axis=-1)
+    return np.ascontiguousarray(np.clip(bg, 0.0, 2.0), dtype=np.float64)
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _background_mean(post, s, normalizer):
+    """Both marginal background masses, including the bin's own emission."""
+    mass = 0.0
+    for i in range(s):
+        mass += post[i, s - 1] + post[s - 1, i]
+    return min(2.0, max(0.0, mass / normalizer))
+
+
 @kernel(
-    overloads="i64*5, f64[4], f64[1]:ro, f64*2, f64[1]*2, f64[2], f64[1], b*2, i8[2], b[1], b",
+    overloads="i64*5, f64[4], f64[1]:ro, f64*2, f64[1]*2, f64[2], f64[1], b*2, i8[2], b[1], b, f64[2]",
     cache=True, nogil=True,
 )
 def _carrier_weights_lane(
     lane, active, n, bins, s, weights, intervals_morgans, rate, count_band,
-    pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi, slots, is_log_out, write_is_log,
+    pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi, slots, is_log_out, write_is_log, expected,
 ):
     """Run one sample lane of ``_carrier_weights_kernel`` (outlined from ``prange``)."""
     predicted = np.empty((bins, s, s), dtype=np.float64)
@@ -1056,6 +1083,8 @@ def _carrier_weights_lane(
                         ok = False
                         break
                 slots[sample, b] = _bg_count_from_post(x_next, best, count_band, s)
+                if expected.size:
+                    expected[sample, b] = _background_mean(x_next, s, tot_p)
                 if b and not _lin_bwd_step(beta, e_all[b], pi, r_arr[b], row, col, sym, x, beta_next):
                     ok = False
                     break
@@ -1096,17 +1125,21 @@ def _carrier_weights_lane(
                             if v > best:
                                 best = v
                     slots[sample, b] = _bg_count_from_post(x_next, best, count_band, s)
+                    if expected.size:
+                        expected[sample, b] = _background_mean(x_next, s, 1.0)
                 else:
                     slots[sample, b] = 0
+                    if expected.size:
+                        expected[sample, b] = 2.0 * pi[s - 1]
                 if b:
                     _log_bwd_step(beta, log_e, log_pi, rate * intervals_morgans[b - 1], log_post)
 
 
 @kernel(
-    overloads="f64[4], f64[1]:ro, f64*3, i64, b[1], b",
+    overloads="f64[4], f64[1]:ro, f64*3, i64, b[1], b, f64[2]",
     cache=True, parallel=True, nogil=True,
 )
-def _carrier_weights_kernel(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out, write_is_log):
+def _carrier_weights_kernel(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out, write_is_log, expected):
     """Overwrite ``weights`` (log emissions on entry) with normalised cavity weights; return MAP background slots."""
     n, bins, s, _ = weights.shape
     if s <= 0:
@@ -1119,18 +1152,19 @@ def _carrier_weights_kernel(weights, intervals_morgans, rate, background_mass, c
             np.int64(lane), np.int64(active), np.int64(n), np.int64(bins), np.int64(s),
             weights, intervals_morgans, rate, count_band,
             pi, log_pi, pi_outer, r_arr, np.bool_(has_tiny_edge), np.bool_(all_pos_pi),
-            slots, is_log_out, np.bool_(write_is_log),
+            slots, is_log_out, np.bool_(write_is_log), expected,
         )
     return slots
 
 
-def _carrier_weights_lanes_py(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out=None):
+def _carrier_weights_lanes_py(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out=None, expected_out=None):
     """Pure-Python entry point mirroring ``_carrier_weights_lanes`` for callers invoking ``.py_func``."""
     n, bins, s, _ = weights.shape
     if s <= 0:
         return np.zeros((n, bins), dtype=np.int8)
     slots = np.empty((n, bins), dtype=np.int8)
     iv_ro = ro_view(intervals_morgans)
+    expected = np.empty((0, 0)) if expected_out is None else expected_out
     write_is_log = is_log_out is not None
     log_buf = is_log_out if write_is_log else np.empty(0, dtype=np.bool_)
     pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi = _prepare_hmm_params.py_func(
@@ -1140,7 +1174,7 @@ def _carrier_weights_lanes_py(weights, intervals_morgans, rate, background_mass,
     for lane in range(active):
         _carrier_weights_lane.py_func(
             lane, active, n, bins, s, weights, iv_ro, float(rate), float(count_band),
-            pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi, slots, log_buf, write_is_log,
+            pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi, slots, log_buf, write_is_log, expected,
         )
     return slots
 
@@ -1277,7 +1311,7 @@ def _expand_zero_runs(weights, run_cavity, run_starts, run_slots, is_log, backgr
                     slots[sample, b] = run_slots[sample, r]
 
 
-def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out=None):
+def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out=None, expected_out=None):
     """Overwrite ``weights`` (log emissions on entry) with normalised cavity weights; return MAP background slots.
 
     Bins joined by zero-distance edges share one hidden state. Such runs are merged (their log emissions summed), the
@@ -1286,6 +1320,7 @@ def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, co
     zero-distance edge otherwise forces on every sample, at the cost of the linear ones. A sample that needs the
     log-space route on the merged chain is redone on the unmerged chain, as is every chain ``_zero_run_plan``
     declines."""
+    expected = np.empty((0, 0)) if expected_out is None else expected_out
     write_is_log = is_log_out is not None
     log_buf = is_log_out if write_is_log else np.empty(0, dtype=np.bool_)
     n, bins, s, _ = weights.shape
@@ -1293,7 +1328,7 @@ def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, co
     plan = _zero_run_plan(intervals_morgans, rate, background_mass, s, bins) if n > 0 else None
     if plan is None:
         return _carrier_weights_kernel(
-            weights, iv_ro, float(rate), float(background_mass), float(count_band), int(lanes), log_buf, write_is_log,
+            weights, iv_ro, float(rate), float(background_mass), float(count_band), int(lanes), log_buf, write_is_log, expected,
         )
     run_starts, run_intervals = plan
     run_starts = ro_view(run_starts)
@@ -1309,11 +1344,17 @@ def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, co
         merged = np.empty((s1 - s0, runs, s, s), dtype=np.float64)
         _collapse_zero_runs(block, run_starts, merged, lanes)
         flags = np.zeros(s1 - s0, dtype=np.bool_)
+        run_mean = np.empty((s1 - s0, runs)) if expected.size else expected
         run_slots = _carrier_weights_kernel(
-            merged, run_intervals, float(rate), float(background_mass), float(count_band), lanes, flags, True,
+            merged, run_intervals, float(rate), float(background_mass), float(count_band), lanes, flags, True, run_mean,
         )
         _expand_zero_runs(block, merged, run_starts, run_slots, flags, float(background_mass), slots[s0:s1], lanes)
-        del merged
+        if expected.size:
+            # The latent state and posterior are common across a zero-distance run.
+            for r, lo in enumerate(run_starts):
+                hi = int(run_starts[r + 1]) if r + 1 < runs else bins
+                expected[s0:s1, lo:hi] = run_mean[:, r:r + 1]
+        del merged, run_mean
         redo = np.flatnonzero(flags)
         if len(redo):
             # A failed sample needs its full unmerged grid. Reuse the slab budget even for very few runs.
@@ -1321,9 +1362,12 @@ def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, co
             for lo in range(0, len(redo), retry_size):
                 rows = redo[lo : lo + retry_size]
                 again = np.ascontiguousarray(block[rows])
+                retry_mean = np.empty((len(rows), bins)) if expected.size else expected
                 slots[s0 + rows] = _carrier_weights_kernel(
-                    again, iv_ro, float(rate), float(background_mass), float(count_band), lanes, unused, False,
+                    again, iv_ro, float(rate), float(background_mass), float(count_band), lanes, unused, False, retry_mean,
                 )
+                if expected.size:
+                    expected[s0 + rows] = retry_mean
                 block[rows] = again
                 del again
         if write_is_log:
@@ -1337,9 +1381,9 @@ _carrier_weights_lanes.signatures = _carrier_weights_kernel.overloads.keys()  # 
 _carrier_weights_lanes.py_func = _carrier_weights_lanes_py  # type: ignore[attr-defined]
 
 
-def _carrier_weights(weights, intervals_morgans, rate, background_mass, count_band, is_log_out=None):
+def _carrier_weights(weights, intervals_morgans, rate, background_mass, count_band, is_log_out=None, expected_out=None):
     lanes = min(int(weights.shape[0]), max(1, int(get_num_threads())))
-    return _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out)
+    return _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out, expected_out)
 
 
 @kernel(
@@ -2370,6 +2414,12 @@ def _wb_rescue_engine_kernel(
                         site_flip_acc[idx_f] += flip_buf[off, idx_f]
 
     if n_flip_sites_total > 0 and not use_ext_flip:
+        # C^1 smooth Huber hinge around site_flip_floor (D05-11): zero below (floor - hw), quadratic
+        # transition across [floor - hw, floor + hw], exact linear (v - floor) above (floor + hw).
+        hw = 0.25 if site_flip_floor >= 1.0 else (0.25 * site_flip_floor if site_flip_floor > 0.0 else 0.0)
+        lo_f = site_flip_floor - hw
+        hi_f = site_flip_floor + hw
+        inv_4hw = (0.25 / hw) if hw > 0.0 else 0.0
         for a_idx in range(n_active):
             if not blk_has_flip[a_idx]:
                 continue
@@ -2382,7 +2432,13 @@ def _wb_rescue_engine_kernel(
                 p_exc = 0.0
                 for off_s in range(blk_len):
                     v = site_flip_acc[off0 + off_s]
-                    if v > site_flip_floor:
+                    if hw > 0.0:
+                        if v >= hi_f:
+                            p_exc += v - site_flip_floor
+                        elif v > lo_f:
+                            d = v - lo_f
+                            p_exc += d * d * inv_4hw
+                    elif v > site_flip_floor:
                         p_exc += v - site_flip_floor
                 out_pos_flip[r, b] = p_exc
     return out_l, out_r, out_c, out_cm, out_do, out_dm, out_pos_flip

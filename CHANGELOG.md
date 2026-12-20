@@ -1,5 +1,64 @@
 # Changelog
 
+## 4.52.0 (20 December 2026)
+
+### Inference
+
+- Group tied scores by distance from the best remaining score and use continuous
+  scale-dependent quanta. A chain of near ties can no longer join distant scores.
+- Use graded sample and site quality evidence, read-sharing estimates and pilot
+  state weights. The early family-based map estimate downweights inconsistent
+  families and uses a two-level sandwich interval. In `adopt` mode the supplied
+  and estimated fallback rates blend on the log scale. The default keeps the
+  configured map.
+- Score shared read-model fits at the combined parameters and restart
+  near-empty genotype classes independently of variance estimates.
+- Revise founder discovery, local selection and context reuse. Retain the
+  multiplicity of locally identical context founders and combine their witnesses.
+- Weight assembly links by shared information. Use the configured allele
+  threshold in both planning and read memory. Preserve allele probabilities in
+  worker tasks and distinguish alternative branches and corrected evidence in
+  join caches.
+- Taper favourable carrier support near the decision boundary. Use the
+  same direct support for a fresh release and a reused witness. Report
+  posterior mean background copies in context refits.
+- Integrate allele uncertainty in linker, join and refinement scores using
+  nine probabilities. Keep the source identity of repeated alleles. Reduce
+  the influence of weak markers on switch prices across the entire gap.
+- Score dense join proposals in bounded sample slices. Check founder
+  evidence on multi-block deletion refits and report incomplete searches.
+  Skip an adjacent refit only when the score and founder evidence bounds
+  prove a clear keep even if the smaller panel rearranges the paths.
+- Integrate competing founder assignments without counting the same states
+  twice. Small independent groups admit exact marginalisation, including a
+  uniform shared background. For weak nonuniform links, bound the possible
+  contribution of the remaining pairs when the majority groups are small.
+  Larger connected supports still use bounded approximations.
+- Use posterior diplotype weights and copying mosaics in the founder gate.
+  Charge its largest segment of shared unknown alleles to the sample batch.
+  Reuse one distinctness calculation across the founders in a deletion probe.
+- Average contamination explanations and propagate partial correction weights
+  through painting, founder refit and family phase. Jointly estimate the allele
+  loss mixture and use its fitted rate shares for each site's signed rate.
+  Painting still pools founders with identical whole-component sequence.
+- Use the same conversion and misfit mixture for foreign-read replacement
+  and genotype likelihoods in repaint and family phase. Keep fractional
+  site weights and active read corrections in phase even in all-deep batches.
+- Revise pedigree candidate screening, competition between parent hypotheses,
+  cycle handling and cascading withdrawals. Holding out the only component
+  leaves no evidence for exact singleton exclusion.
+- Revise phase and recombination evidence, including the weighting of site
+  errors and read yield. Recombination edge arrays now hold per-edge totals
+  independently of memory budget. The map retains the per-bin totals.
+
+### Simulation and reproducibility
+
+- Keep founder tie draws and dropout placement independent of changes to
+  other simulated events. Avoid losing an individual or marker through rounding
+  of a fractional count. The same seed can produce different data from 4.51.
+- Update the methods, generated references and regression tests, including
+  independent small-state posterior sums and checks of REF/ALT exchange.
+
 ## 4.51.0 (18 December 2026)
 
 ### Science, numerics and scaling

@@ -18,6 +18,8 @@ Covers A16-01..16, A17-01..05, A17-09..10, A17-14..15, and A36-09:
 
 from __future__ import annotations
 
+import math
+import itertools
 import pickle
 import time
 from contextlib import nullcontext
@@ -357,7 +359,7 @@ def test_certify_empty_blocks_exact_vs_move_bounds(block_bins, k):
 
 @pytest.mark.method_unit("aj24")
 def test_count_step_birth_width_guard_reach_preserves_winner():
-    """CountStep.birth reach = (WIDE_CLASS_QUANTA + 1)*q + slack avoids flipping 0.9q-chain winner."""
+    """CountStep.birth on a 0.9q chain of gains: the winner comes from the leader's one-quantum tie ball."""
     samples = 4
     base_val = 100.0
     q = ties.quantum("join_ll", samples * base_val)
@@ -399,7 +401,10 @@ def test_count_step_birth_width_guard_reach_preserves_winner():
     )
     pool = [(0, r) for r in (2, 3, 4, 5, 6, 7)]
     rec, _, _, _ = cs.birth(panel, pool, pf, base)
-    assert rec["accepted"] == [0, 7]
+    # 4.52 D02 leader-anchored tie balls: only candidates within one quantum of the leader (7) tie with it, so the
+    # 0.9q chain no longer links 7 down to 2. Candidate 6 (0.9q below) is in the ball and the forward convention takes
+    # the lower key; 5 and below (1.8q+) can never win.
+    assert rec["accepted"] == [0, 6]
     assert rec["exact"] == 6
 
 
@@ -940,27 +945,54 @@ def test_boundary_vote_matrix_guards_and_matches_scalar():
 
 
 @pytest.mark.method_unit("aj04")
-def test_paint_both_matches_dual_paint_and_detects_ties():
-    """paint_both matches paint(..., False) and paint(..., True) bit-for-bit with and without ties."""
+def test_painting_both_posterior_matches_brute_force_path_enumeration():
+    """painting_both (4.52 D06-36) returns the Boltzmann posterior pair marginals: on a tiny layout they equal an
+    explicit enumeration of every ordered diploid path, with and without exact emission ties."""
     rng = np.random.default_rng(44510)
-
-    def claim():
-        return 1
-
+    k, samples, haps, bins = 3, 2, [4, 4], [2, 2]
+    total = sum(bins)
+    pairs = [(a, b) for a in range(k) for b in range(a, k)]
+    ordered = [(a, b) for a in range(k) for b in range(k)]
     for tied in (False, True):
-        lay = emissions.EmissionLayout(12, [6, 6, 6], [8, 8, 8])
+        lay = emissions.EmissionLayout(samples, haps, bins)
         if tied:
             lay.flat[:] = rng.choice([-1.0, 0.0, 1.0], size=lay.flat.shape)
         else:
             lay.flat[:] = rng.normal(-2.0, 3.0, size=lay.flat.shape)
-        rows = np.asarray([np.arange(4, dtype=np.int64) for _ in range(3)], dtype=np.int64).T.copy()
-        pen = emissions.as_penalties(1.0, lay.total_bins)
-        p_fwd, p_rev, differs = objective.painting_both(lay, rows, pen, 64, claim)
-        ref_fwd = objective.painting(lay, rows, pen, 64, claim, reverse=False)
-        ref_rev = objective.painting(lay, rows, pen, 64, claim, reverse=True)
-        assert np.array_equal(p_fwd, ref_fwd)
-        assert np.array_equal(p_rev, ref_rev)
-        assert differs == (not np.array_equal(ref_fwd, ref_rev))
+        rows = np.array([[0, 1], [2, 3], [3, 0]], dtype=np.int64)  # founder x block -> block haplotype
+        pen = emissions.as_penalties(0.7, lay.total_bins)
+        post, post_rev, differs = objective.painting_both(lay, rows, pen, 64, lambda: 1)
+        # One marginal tensor serves both tie conventions: a posterior has no traceback convention.
+        assert post_rev is post and differs is False
+        assert post.shape == (samples, total, len(pairs))
+        for s in range(samples):
+            # em[t, a, b]: emission of founders (a, b) in bin t; weight of a path = exp(sum of emissions) times
+            # exp(-penalty) per homologue change (changing both homologues at one boundary pays twice).
+            em = np.empty((total, k, k))
+            t = 0
+            for block, n_bins in enumerate(bins):
+                for marker in range(n_bins):
+                    for a in range(k):
+                        for b in range(k):
+                            em[t, a, b] = lay.block(block)[s, emissions.pair_index(rows[a, block], rows[b, block]), marker]
+                    t += 1
+            mass = np.zeros((total, k, k))
+            for path in itertools.product(range(len(ordered)), repeat=total):
+                log_w = 0.0
+                for t, state in enumerate(path):
+                    a, b = ordered[state]
+                    log_w += em[t, a, b]
+                    if t:
+                        pa, pb = ordered[path[t - 1]]
+                        log_w -= pen[t] * ((a != pa) + (b != pb))
+                weight = math.exp(log_w)
+                for t, state in enumerate(path):
+                    mass[(t, *ordered[state])] += weight
+            mass /= mass.sum(axis=(1, 2), keepdims=True)
+            want = np.array([[mass[t, a, b] if a == b else mass[t, a, b] + mass[t, b, a] for a, b in pairs] for t in range(total)])
+            # float32 output of a float64 recursion: 1e-5 absolute is far above its rounding, far below any marginal
+            # difference that matters to proposal scoring.
+            assert_allclose(post[s], want, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.method_unit("aj29")

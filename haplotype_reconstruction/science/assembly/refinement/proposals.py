@@ -3295,6 +3295,8 @@ def _focal_stage2_eval(
 ):
     """Convention-dependent canonical fixing and seeded fallback on overflow: ``(status, rows, frontier, fixed, tied)``."""
     fixed = 0
+    have_dp_opt = False
+    dp_best = path
     if s1_code == S1_CANONICAL:
         st, chosen, fixed, reached = _canonical_restricted_ro(
             emissions, cols, cands, offsets, focal, incumbent, first, second, penalty, start_n, start_c, end,
@@ -3308,10 +3310,38 @@ def _focal_stage2_eval(
                 if chosen[u] != incumbent[u]:
                     changed = True
             return (CHANGED if changed else UNCHANGED), chosen, reached_most, fixed, 0
+        # D07-08: stage-2 frontier overflow must not discard the already-certified exact stage-1 DP optimum.
+        # Retain whichever of chosen (partial canonical improvement) or stage-1 path satisfies the optimum band.
+        have_dp_opt = True
+        dp_best = chosen
     s_status, seeded, s_tied = _seeded_fallback(
         emissions, cols, cands, offsets, focal, incumbent, first, second, fz, bg, penalty,
         start_n, start_c, end, upper, incumbent_value, tol, work,
     )
+    if have_dp_opt:
+        val_dp = _path_value_ro(emissions, cols, focal, dp_best, first, second, penalty, start_n, start_c, end)
+        val_path = _path_value_ro(emissions, cols, focal, path, first, second, penalty, start_n, start_c, end)
+        if val_path > val_dp + tol or (val_dp < found - tol and val_path >= val_dp):
+            dp_best = path
+            val_dp = val_path
+        val_seeded = _path_value_ro(emissions, cols, focal, seeded, first, second, penalty, start_n, start_c, end)
+        units = len(emissions)
+        reversed_order = units < 0
+        for u in range(units):
+            if offsets[u + 1] - offsets[u] > 1:
+                reversed_order = cands[offsets[u]] > cands[offsets[u + 1] - 1]
+        use_seeded = (val_seeded > val_dp + tol) or (
+            val_seeded >= val_dp - tol
+            and val_seeded > incumbent_value + tol
+            and seeded_search.before(seeded, dp_best, incumbent, reversed_order)
+        )
+        if not use_seeded and val_dp > incumbent_value + tol:
+            changed = False
+            for u in range(units):
+                if dp_best[u] != incumbent[u]:
+                    changed = True
+            out_tied = s_tied if s_tied >= 2 else np.int64(2)
+            return (CHANGED if changed else UNCHANGED), dp_best, reached_most, fixed, out_tied
     return s_status, seeded, reached_most, fixed, s_tied
 
 

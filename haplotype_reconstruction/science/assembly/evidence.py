@@ -52,6 +52,7 @@ never corrected: level planning and the linker read it. A view with no corrected
 from __future__ import annotations
 
 from ..shared.observation import misread_unordered
+from .parameters import stay_correction_weight
 
 import math
 from collections.abc import Callable
@@ -62,7 +63,7 @@ import numpy as np
 from numba import prange
 from numpy.typing import NDArray
 
-from haplotype_reconstruction.contracts.likelihoods import CodedLikelihoods
+from haplotype_reconstruction.contracts.likelihoods import CodedLikelihoods, LikelihoodView
 from haplotype_reconstruction.contracts.observations import PairArray, dense_observed
 from haplotype_reconstruction.contracts.roles import freeze_record_arrays
 from haplotype_reconstruction.core.immutable import declare_immutable
@@ -75,34 +76,6 @@ def _bind_wrapper(wrapper: Any, dispatcher: Any) -> None:
     wrapper.overloads = dispatcher.overloads
     wrapper.signatures = dispatcher.overloads.keys()
     wrapper.py_func = dispatcher.py_func
-
-
-@kernel(overloads="f32[3]:ro, i64[1]:ro, i64[1]:ro, i64, i64[2]", parallel=True, cache=True, nogil=True)
-def _objective_boundaries(probe, samples, sites, first, bounds):
-    """Find each sample's informative endpoints, probing only as far as necessary."""
-    for i in prange(len(samples)):
-        s = samples[i]
-        for left in range(len(sites)):
-            j = sites[left]
-            a, b, c = np.float64(probe[s, j, 0]), np.float64(probe[s, j, 1]), np.float64(probe[s, j, 2])
-            if (a + b) + c > 0.0 and (a != b or b != c):
-                bounds[i, 0] = j - first
-                bounds[i, 1] = j - first
-                for right in range(len(sites) - 1, left, -1):
-                    j = sites[right]
-                    a, b, c = np.float64(probe[s, j, 0]), np.float64(probe[s, j, 1]), np.float64(probe[s, j, 2])
-                    if (a + b) + c > 0.0 and (a != b or b != c):
-                        bounds[i, 1] = j - first
-                        break
-                break
-
-
-def objective_boundaries(probe, samples, sites, first):
-    """Relative first and last informative objective sites per sample, or -1 if none."""
-    bounds = np.full((len(samples), 2), -1, np.int64)
-    if len(sites) and len(samples):
-        _objective_boundaries(ro_view(probe), ro_view(samples), ro_view(sites), first, bounds)
-    return bounds
 
 
 @kernel(
@@ -130,18 +103,21 @@ def _fill_views_kernel(likelihoods, observed, kept, cohort, epsilon, allele_misr
             l0 = likelihoods[sample, site, 0]
             l1 = likelihoods[sample, site, 1]
             l2 = likelihoods[sample, site, 2]
-            q0, q2 = np.float64(cohort[sample, site, 0]), np.float64(cohort[sample, site, 1])
-            q1 = (1.0 - q0) - q2
-            if q1 < 0.0:
-                q1 = 0.0
-            background = q0 * l0 + q1 * l1 + q2 * l2
-            if not (background > 0.0):
+            l_sum = (l0 + l1) + l2
+            if not (l_sum > 0.0):
                 seen[sample, site] = False
                 for genotype in range(3):
                     scoring[sample, site, genotype] = np.float32(1.0)
                     if write_neutral:
                         neutral[sample, site, genotype] = np.float32(1.0)
                 continue
+            q0, q2 = np.float64(cohort[sample, site, 0]), np.float64(cohort[sample, site, 1])
+            q1 = (1.0 - q0) - q2
+            if q1 < 0.0:
+                q1 = 0.0
+            # Smooth relative background floor (D05-06c): eliminates 0+ blow-up vs ==0 jump while leaving
+            # normal cells (background ~ 0.1 * l_sum) invariant within float32 precision.
+            background = (q0 * l0 + q1 * l1 + q2 * l2) + 1e-12 * l_sum
             retained = misread_unordered(l0, l1, l2, allele_misread)
             for genotype in range(3):
                 value = np.float32(keep * retained[genotype] / background + epsilon)
@@ -153,8 +129,9 @@ def _fill_views_kernel(likelihoods, observed, kept, cohort, epsilon, allele_misr
 def _fill_views(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring, seen):
     """Write float32 centred views and observed & kept via zero-copy read-only views on inputs."""
     write_neutral = not np.shares_memory(neutral, scoring)
+    kept_b = kept if (isinstance(kept, np.ndarray) and kept.dtype == np.bool_ and kept.flags.c_contiguous) else np.ascontiguousarray(kept, dtype=np.bool_)
     return _fill_views_kernel(
-        ro_view(likelihoods), ro_view(observed), ro_view(kept), ro_view(cohort),
+        ro_view(likelihoods), ro_view(observed), ro_view(kept_b), ro_view(cohort),
         epsilon, allele_misread, neutral, scoring, seen, write_neutral,
     )
 
@@ -187,18 +164,19 @@ def _fill_views_borrowed_kernel(likelihoods, observed, kept, cohort, epsilon, al
             l0 = likelihoods[sample, site, 0]
             l1 = likelihoods[sample, site, 1]
             l2 = likelihoods[sample, site, 2]
-            q0, q2 = np.float64(cohort[sample, site, 0]), np.float64(cohort[sample, site, 1])
-            q1 = (1.0 - q0) - q2
-            if q1 < 0.0:
-                q1 = 0.0
-            background = q0 * l0 + q1 * l1 + q2 * l2
-            if not (background > 0.0):
+            l_sum = (l0 + l1) + l2
+            if not (l_sum > 0.0):
                 dropped += 1
                 for genotype in range(3):
                     scoring[sample, site, genotype] = np.float32(1.0)
                     if write_neutral:
                         neutral[sample, site, genotype] = np.float32(1.0)
                 continue
+            q0, q2 = np.float64(cohort[sample, site, 0]), np.float64(cohort[sample, site, 1])
+            q1 = (1.0 - q0) - q2
+            if q1 < 0.0:
+                q1 = 0.0
+            background = (q0 * l0 + q1 * l1 + q2 * l2) + 1e-12 * l_sum
             retained = misread_unordered(l0, l1, l2, allele_misread)
             for genotype in range(3):
                 value = np.float32(keep * retained[genotype] / background + epsilon)
@@ -212,8 +190,9 @@ def _fill_views_borrowed_kernel(likelihoods, observed, kept, cohort, epsilon, al
 def _fill_views_borrowed(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring):
     """Fill float32 views without writing a mask via zero-copy read-only views on inputs."""
     write_neutral = not np.shares_memory(neutral, scoring)
+    kept_b = kept if (isinstance(kept, np.ndarray) and kept.dtype == np.bool_ and kept.flags.c_contiguous) else np.ascontiguousarray(kept, dtype=np.bool_)
     return _fill_views_borrowed_kernel(
-        ro_view(likelihoods), ro_view(observed), ro_view(kept), ro_view(cohort),
+        ro_view(likelihoods), ro_view(observed), ro_view(kept_b), ro_view(cohort),
         epsilon, allele_misread, neutral, scoring, write_neutral,
     )
 
@@ -239,12 +218,7 @@ def _clear_zero_background_kernel(likelihoods, kept, cohort, falsified, seen):
             l0 = likelihoods[sample, site, 0]
             l1 = likelihoods[sample, site, 1]
             l2 = likelihoods[sample, site, 2]
-            q0, q2 = np.float64(cohort[sample, site, 0]), np.float64(cohort[sample, site, 1])
-            q1 = (1.0 - q0) - q2
-            if q1 < 0.0:
-                q1 = 0.0
-            background = q0 * l0 + q1 * l1 + q2 * l2
-            if not (background > 0.0):
+            if not (((l0 + l1) + l2) > 0.0):
                 seen[sample, site] = False
 
 
@@ -263,6 +237,14 @@ READ_CLASSES = 3
 1 and 2 reads of one homologue only."""
 
 
+# Smooth informativity spread scale (D05-06d) and hom-vs-het log-odds temperature (D05-05).
+_INFO_SPREAD_SCALE = 1e-3  # C^1 smoothstep: 0 at spread=0, smooth on (0, 1e-3), exact 1.0 for spread >= 1e-3
+_HOM_LOOK_TAU = 0.10  # nats: 1-read hom (+0.68 nats) -> 0.9989, (2,1) het (-0.71 nats) -> 0.0008, smooth across 0
+_LAW_FLOOR = 1e-12  # smooth denominator floor for Bayes-reversed stay probabilities (D05-06b)
+_BG_FLOOR_REL = 1e-12  # relative smooth floor for background normalization (D05-06c)
+_L1_REG_REL = 1e-20  # relative smooth floor for l1 -> 0 in geometric-mean interpolation (D05-06a, exact at l1 >= 1e-10)
+
+
 @kernel(
     overloads="f32[3]:ro, b[1]:ro*2, f64[4]:ro, f64[3]:ro, f32[2]*2",
     parallel=True,
@@ -270,13 +252,13 @@ READ_CLASSES = 3
     nogil=True,
 )
 def _read_stay_kernel(scoring, objective, uncorrected, operators, laws, phi_left, phi_right):
-    """Fill ``phi_left`` and ``phi_right`` float32[n, L] for a sample batch with forward (left-to-right) and
-    Bayes-reversed (right-to-left) stay probabilities between consecutive ACTIVE sites (objective[site] and the
-    sample's uncorrected centred likelihoods ``scoring`` float32[n, L, 3] informative).
+    """Fill ``phi_left`` and ``phi_right`` float32[n, L] for a sample batch with smooth forward (left-to-right) and
+    Bayes-reversed (right-to-left) stay probabilities between objective sites weighted continuously by each site's
+    informativity spread (D05-06b, D05-06d), preserving exact REF/ALT and chromosome-mirror symmetry.
 
     ``operators`` float64[L, n, 3, 3] is the chain's forward operator entering each site from the site before it;
     ``laws`` float64[L, n, 3] is the site marginal class law (or empty shape ``(0, 0, 0)`` for 2-tuple backward
-    compatibility, in which case ``phi_right`` falls back to ``phi_left`` across the same gap).
+    compatibility, in which case ``phi_right`` uses the forward stay probability across the same gap).
     """
     samples, sites = phi_left.shape
     classes = operators.shape[2]
@@ -287,11 +269,12 @@ def _read_stay_kernel(scoring, objective, uncorrected, operators, laws, phi_left
             phi_right[sample, site] = 0.0
         if uncorrected[sample] or classes != READ_CLASSES:
             continue
-        carry = np.eye(classes)
-        product = np.empty((classes, classes))
-        prev_site = -1
+        # Forward pass (left-to-right) with continuous informativity blending (exact expectation under Bernoulli(w)).
+        carry = np.zeros((classes, classes), dtype=np.float64)
+        product = np.empty((classes, classes), dtype=np.float64)
+        carry_active = False
         for site in range(sites):
-            if prev_site >= 0:
+            if carry_active:
                 for a in range(classes):
                     for b in range(classes):
                         value = 0.0
@@ -303,24 +286,108 @@ def _read_stay_kernel(scoring, objective, uncorrected, operators, laws, phi_left
                         carry[a, b] = product[a, b]
             if not objective[site]:
                 continue
-            v0, v1, v2 = scoring[sample, site]
-            if (v0 == v1 and v1 == v2) or not (v0 + v1 + v2 > 0.0):
+            v0 = np.float64(scoring[sample, site, 0])
+            v1 = np.float64(scoring[sample, site, 1])
+            v2 = np.float64(scoring[sample, site, 2])
+            v_max = v0 if v0 > v1 else v1
+            if v2 > v_max:
+                v_max = v2
+            v_min = v0 if v0 < v1 else v1
+            if v2 < v_min:
+                v_min = v2
+            if not (v_max > 0.0):
                 continue
-            if prev_site >= 0:
-                left_stay = min(max(0.5 * (carry[1, 1] + carry[2, 2]), 0.0), 1.0)
-                phi_left[sample, site] = left_stay
-                if has_laws:
-                    l1_site = laws[site, sample, 1]
-                    l2_site = laws[site, sample, 2]
-                    r1 = (laws[prev_site, sample, 1] * carry[1, 1] / l1_site) if l1_site > 0.0 else 0.0
-                    r2 = (laws[prev_site, sample, 2] * carry[2, 2] / l2_site) if l2_site > 0.0 else 0.0
-                    phi_right[sample, prev_site] = min(max(0.5 * (r1 + r2), 0.0), 1.0)
-                else:
-                    phi_right[sample, prev_site] = left_stay
-            prev_site = site
+            spread = (v_max - v_min) / v_max
+            s_u = spread / _INFO_SPREAD_SCALE
+            if s_u >= 1.0:
+                w = 1.0
+            elif s_u <= 0.0:
+                w = 0.0
+            else:
+                w = s_u * s_u * (3.0 - 2.0 * s_u)
+            if not (w > 0.0):
+                continue
+            if carry_active:
+                left_stay = 0.5 * (carry[1, 1] + carry[2, 2])
+                if left_stay < 0.0:
+                    left_stay = 0.0
+                elif left_stay > 1.0:
+                    left_stay = 1.0
+                phi_left[sample, site] = np.float32(w * left_stay)
+            one_m_w = 1.0 - w
             for a in range(classes):
                 for b in range(classes):
-                    carry[a, b] = 1.0 if a == b else 0.0
+                    carry[a, b] = one_m_w * carry[a, b] + (w if a == b else 0.0)
+            carry_active = True
+
+        # Backward pass (right-to-left) for exact chromosome-mirror-symmetric Bayes-reversed stay (D05-06b, D05-06d).
+        carry_r = np.zeros((classes, classes), dtype=np.float64)
+        carry_r_active = False
+        for site in range(sites - 1, -1, -1):
+            if carry_r_active:
+                for a in range(classes):
+                    for b in range(classes):
+                        value = 0.0
+                        for m in range(classes):
+                            value += operators[site + 1, sample, a, m] * carry_r[m, b]
+                        product[a, b] = value
+                for a in range(classes):
+                    for b in range(classes):
+                        carry_r[a, b] = product[a, b]
+            if not objective[site]:
+                continue
+            v0 = np.float64(scoring[sample, site, 0])
+            v1 = np.float64(scoring[sample, site, 1])
+            v2 = np.float64(scoring[sample, site, 2])
+            v_max = v0 if v0 > v1 else v1
+            if v2 > v_max:
+                v_max = v2
+            v_min = v0 if v0 < v1 else v1
+            if v2 < v_min:
+                v_min = v2
+            if not (v_max > 0.0):
+                continue
+            spread = (v_max - v_min) / v_max
+            s_u = spread / _INFO_SPREAD_SCALE
+            if s_u >= 1.0:
+                w = 1.0
+            elif s_u <= 0.0:
+                w = 0.0
+            else:
+                w = s_u * s_u * (3.0 - 2.0 * s_u)
+            if not (w > 0.0):
+                continue
+            if carry_r_active:
+                if has_laws:
+                    r1 = laws[site, sample, 1] * carry_r[1, 1]
+                    r2 = laws[site, sample, 2] * carry_r[2, 2]
+                    if r1 < 0.0:
+                        r1 = 0.0
+                    elif r1 > 1.0:
+                        r1 = 1.0
+                    if r2 < 0.0:
+                        r2 = 0.0
+                    elif r2 > 1.0:
+                        r2 = 1.0
+                    right_stay = 0.5 * (r1 + r2)
+                else:
+                    right_stay = 0.5 * (carry_r[1, 1] + carry_r[2, 2])
+                    if right_stay < 0.0:
+                        right_stay = 0.0
+                    elif right_stay > 1.0:
+                        right_stay = 1.0
+                phi_right[sample, site] = np.float32(w * right_stay)
+            one_m_w = 1.0 - w
+            for a in range(classes):
+                for b in range(classes):
+                    carry_r[a, b] *= one_m_w
+            if has_laws:
+                carry_r[1, 1] += w / (laws[site, sample, 1] + _LAW_FLOOR)
+                carry_r[2, 2] += w / (laws[site, sample, 2] + _LAW_FLOOR)
+            else:
+                carry_r[1, 1] += w
+                carry_r[2, 2] += w
+            carry_r_active = True
 
 
 def _read_stay(scoring, objective, uncorrected, operators, laws, phi_left, phi_right):
@@ -335,6 +402,160 @@ _bind_wrapper(_read_stay, _read_stay_kernel)
 
 
 @kernel(
+    overloads="f32[3]:ro, f64[1]:ro, b[1]:ro, f64[4]:ro, f64[3]:ro, f32[2]*2",
+    parallel=True,
+    cache=True,
+    nogil=True,
+)
+def _read_stay_weighted_kernel(scoring, objective_weights, uncorrected, operators, laws, phi_left, phi_right):
+    """Continuous-weight variant of ``_read_stay_kernel`` weighting each site by ``objective_weights[site]`` in [0, 1]
+    (D05-07): prevents ±eps crossings of ``release_level`` from discontinuously splicing read-memory chains."""
+    samples, sites = phi_left.shape
+    classes = operators.shape[2]
+    has_laws = laws.shape[0] > 0
+    for sample in prange(samples):
+        for site in range(sites):
+            phi_left[sample, site] = 0.0
+            phi_right[sample, site] = 0.0
+        if uncorrected[sample] or classes != READ_CLASSES:
+            continue
+        carry = np.zeros((classes, classes), dtype=np.float64)
+        product = np.empty((classes, classes), dtype=np.float64)
+        carry_active = False
+        for site in range(sites):
+            if carry_active:
+                for a in range(classes):
+                    for b in range(classes):
+                        value = 0.0
+                        for m in range(classes):
+                            value += carry[a, m] * operators[site, sample, m, b]
+                        product[a, b] = value
+                for a in range(classes):
+                    for b in range(classes):
+                        carry[a, b] = product[a, b]
+            ow = objective_weights[site]
+            if not (ow > 0.0):
+                continue
+            if ow > 1.0:
+                ow = 1.0
+            v0 = np.float64(scoring[sample, site, 0])
+            v1 = np.float64(scoring[sample, site, 1])
+            v2 = np.float64(scoring[sample, site, 2])
+            v_max = v0 if v0 > v1 else v1
+            if v2 > v_max:
+                v_max = v2
+            v_min = v0 if v0 < v1 else v1
+            if v2 < v_min:
+                v_min = v2
+            if not (v_max > 0.0):
+                continue
+            spread = (v_max - v_min) / v_max
+            s_u = spread / _INFO_SPREAD_SCALE
+            if s_u >= 1.0:
+                w = ow
+            elif s_u <= 0.0:
+                w = 0.0
+            else:
+                w = ow * s_u * s_u * (3.0 - 2.0 * s_u)
+            if not (w > 0.0):
+                continue
+            if carry_active:
+                left_stay = 0.5 * (carry[1, 1] + carry[2, 2])
+                if left_stay < 0.0:
+                    left_stay = 0.0
+                elif left_stay > 1.0:
+                    left_stay = 1.0
+                phi_left[sample, site] = np.float32(w * left_stay)
+            one_m_w = 1.0 - w
+            for a in range(classes):
+                for b in range(classes):
+                    carry[a, b] = one_m_w * carry[a, b] + (w if a == b else 0.0)
+            carry_active = True
+
+        carry_r = np.zeros((classes, classes), dtype=np.float64)
+        carry_r_active = False
+        for site in range(sites - 1, -1, -1):
+            if carry_r_active:
+                for a in range(classes):
+                    for b in range(classes):
+                        value = 0.0
+                        for m in range(classes):
+                            value += operators[site + 1, sample, a, m] * carry_r[m, b]
+                        product[a, b] = value
+                for a in range(classes):
+                    for b in range(classes):
+                        carry_r[a, b] = product[a, b]
+            ow = objective_weights[site]
+            if not (ow > 0.0):
+                continue
+            if ow > 1.0:
+                ow = 1.0
+            v0 = np.float64(scoring[sample, site, 0])
+            v1 = np.float64(scoring[sample, site, 1])
+            v2 = np.float64(scoring[sample, site, 2])
+            v_max = v0 if v0 > v1 else v1
+            if v2 > v_max:
+                v_max = v2
+            v_min = v0 if v0 < v1 else v1
+            if v2 < v_min:
+                v_min = v2
+            if not (v_max > 0.0):
+                continue
+            spread = (v_max - v_min) / v_max
+            s_u = spread / _INFO_SPREAD_SCALE
+            if s_u >= 1.0:
+                w = ow
+            elif s_u <= 0.0:
+                w = 0.0
+            else:
+                w = ow * s_u * s_u * (3.0 - 2.0 * s_u)
+            if not (w > 0.0):
+                continue
+            if carry_r_active:
+                if has_laws:
+                    r1 = laws[site, sample, 1] * carry_r[1, 1]
+                    r2 = laws[site, sample, 2] * carry_r[2, 2]
+                    if r1 < 0.0:
+                        r1 = 0.0
+                    elif r1 > 1.0:
+                        r1 = 1.0
+                    if r2 < 0.0:
+                        r2 = 0.0
+                    elif r2 > 1.0:
+                        r2 = 1.0
+                    right_stay = 0.5 * (r1 + r2)
+                else:
+                    right_stay = 0.5 * (carry_r[1, 1] + carry_r[2, 2])
+                    if right_stay < 0.0:
+                        right_stay = 0.0
+                    elif right_stay > 1.0:
+                        right_stay = 1.0
+                phi_right[sample, site] = np.float32(w * right_stay)
+            one_m_w = 1.0 - w
+            for a in range(classes):
+                for b in range(classes):
+                    carry_r[a, b] *= one_m_w
+            if has_laws:
+                carry_r[1, 1] += w / (laws[site, sample, 1] + _LAW_FLOOR)
+                carry_r[2, 2] += w / (laws[site, sample, 2] + _LAW_FLOOR)
+            else:
+                carry_r[1, 1] += w
+                carry_r[2, 2] += w
+            carry_r_active = True
+
+
+def _read_stay_weighted(scoring, objective_weights, uncorrected, operators, laws, phi_left, phi_right):
+    """Fill ``phi_left`` and ``phi_right`` using continuous site weights via zero-copy read-only views."""
+    return _read_stay_weighted_kernel(
+        ro_view(scoring), ro_view(objective_weights), ro_view(uncorrected), ro_view(operators), ro_view(laws),
+        phi_left, phi_right,
+    )
+
+
+_bind_wrapper(_read_stay_weighted, _read_stay_weighted_kernel)
+
+
+@kernel(
     overloads="f64[3]:ro, f32[3]:ro, f32[2]:ro*2, f64*2, f32[3], i64[1], f64[1]",
     parallel=True,
     cache=True,
@@ -344,59 +565,104 @@ def _apply_read_memory_kernel(
     likelihoods, cohort, phi_left, phi_right, epsilon, allele_misread, scoring, corrected, total
 ):
     """Rewrite in place the cells of the float32 centred view ``scoring`` [n, L, 3] that the bidirectional
-    chromosome-mirror-symmetric read-sharing correction changes: at each informative site ``s_k`` that looks
-    homozygous (max(L0, L2) > L1) with L1 > 0, sets ``phi = 0.5 * (p_l + p_r)`` where ``p_l = phi_left[s, s_k]``
-    if ``k > 0`` and ``s_{k-1}`` looks homozygous and ``p_r = phi_right[s, s_k]`` if ``k + 1 < n_active`` and
-    ``s_{k+1}`` looks homozygous, then scales ``l1 *= exp(phi * log(best / l1))``."""
+    chromosome-mirror-symmetric read-sharing correction changes: at each informative site ``j`` with ``best > l1``,
+    uses smooth neighbor hom-look weights ``h_left[j]``, ``h_right[j]`` propagated via continuous informativity
+    weights ``w_info`` (D05-05, D05-06d), sets ``phi = 0.5 * (phi_left * h_left + phi_right * h_right)``, and
+    interpolates ``l1`` smoothly toward ``best`` using a relative floor that is C^infty through ``l1 == 0``
+    (D05-06a)."""
     samples, sites = phi_left.shape
     keep = 1.0 - epsilon
     for sample in prange(samples):
-        active = np.empty(sites, dtype=np.int64)
-        looks = np.empty(sites, dtype=np.bool_)
-        n_active = 0
+        w_info = np.empty(sites, dtype=np.float64)
+        hom_w = np.empty(sites, dtype=np.float64)
+        h_left = np.empty(sites, dtype=np.float64)
+        prev_hom = 0.0
         for site in range(sites):
-            v0, v1, v2 = scoring[sample, site]
-            if (v0 == 1.0 and v1 == 1.0 and v2 == 1.0) or (v0 == v1 and v1 == v2) or not (v0 + v1 + v2 > 0.0):
-                continue
-            l0 = likelihoods[sample, site, 0]
-            l1 = likelihoods[sample, site, 1]
-            l2 = likelihoods[sample, site, 2]
-            best = l0 if l0 > l2 else l2
-            active[n_active] = site
-            looks[n_active] = best > l1
-            n_active += 1
-        cells, mass = 0, 0.0
-        for k in range(n_active):
-            if not looks[k]:
-                continue
-            site = active[k]
-            l0 = likelihoods[sample, site, 0]
-            l1 = likelihoods[sample, site, 1]
-            l2 = likelihoods[sample, site, 2]
-            if not (l1 > 0.0):
-                continue
-            p_l = np.float64(phi_left[sample, site]) if (k > 0 and looks[k - 1]) else 0.0
-            p_r = np.float64(phi_right[sample, site]) if (k + 1 < n_active and looks[k + 1]) else 0.0
-            phi = 0.5 * (p_l + p_r)
-            if phi > 0.0:
+            v0 = np.float64(scoring[sample, site, 0])
+            v1 = np.float64(scoring[sample, site, 1])
+            v2 = np.float64(scoring[sample, site, 2])
+            v_max = v0 if v0 > v1 else v1
+            if v2 > v_max:
+                v_max = v2
+            v_min = v0 if v0 < v1 else v1
+            if v2 < v_min:
+                v_min = v2
+            if v_max > 0.0:
+                spread = (v_max - v_min) / v_max
+                s_u = spread / _INFO_SPREAD_SCALE
+                if s_u >= 1.0:
+                    wi = 1.0
+                elif s_u <= 0.0:
+                    wi = 0.0
+                else:
+                    wi = s_u * s_u * (3.0 - 2.0 * s_u)
+            else:
+                wi = 0.0
+            w_info[site] = wi
+            h_left[site] = prev_hom
+            if wi > 0.0:
+                l0 = likelihoods[sample, site, 0]
+                l1 = likelihoods[sample, site, 1]
+                l2 = likelihoods[sample, site, 2]
                 best = l0 if l0 > l2 else l2
-                l1 = math.exp((1.0 - phi) * math.log(l1) + phi * math.log(best))
-                q0, q2 = np.float64(cohort[sample, site, 0]), np.float64(cohort[sample, site, 1])
-                q1 = (1.0 - q0) - q2
-                if q1 < 0.0:
-                    q1 = 0.0
-                background = q0 * l0 + q1 * l1 + q2 * l2
-                retained = misread_unordered(l0, l1, l2, allele_misread)
-                changed = False
-                for genotype in range(3):
-                    value = np.float32(keep * retained[genotype] / background + epsilon)
-                    if value != scoring[sample, site, genotype]:
-                        changed = True
-                    scoring[sample, site, genotype] = value
-                # a phi too small to move the float32 cell leaves it as it was: such a cell is not a corrected cell
-                if changed:
-                    cells += 1
-                    mass += phi
+                l_max = best if best > l1 else l1
+                if l_max > 0.0:
+                    delta = _L1_REG_REL * l_max
+                    d_hom = math.log((best + delta) / (l1 + delta))
+                    z = d_hom / _HOM_LOOK_TAU
+                    if z > 40.0:
+                        hw = 1.0
+                    elif z < -40.0:
+                        hw = 0.0
+                    else:
+                        hw = 1.0 / (1.0 + math.exp(-z))
+                else:
+                    hw = 0.5
+                hom_w[site] = hw
+                prev_hom = wi * hw + (1.0 - wi) * prev_hom
+            else:
+                hom_w[site] = 0.0
+        cells, mass = 0, 0.0
+        next_hom = 0.0
+        for site in range(sites - 1, -1, -1):
+            wi = w_info[site]
+            hr = next_hom
+            if wi > 0.0:
+                hw = hom_w[site]
+                next_hom = wi * hw + (1.0 - wi) * next_hom
+                l0 = likelihoods[sample, site, 0]
+                l1 = likelihoods[sample, site, 1]
+                l2 = likelihoods[sample, site, 2]
+                best = l0 if l0 > l2 else l2
+                if best > l1 and best > 0.0:
+                    p_l = np.float64(phi_left[sample, site]) * h_left[site]
+                    p_r = np.float64(phi_right[sample, site]) * hr
+                    phi = 0.5 * (p_l + p_r)
+                    if phi > 0.0:
+                        # Smoothly regularized geometric-mean interpolation: exact at phi=0 (l1),
+                        # exact at phi=1 (best), exact at l1=best, and C^infty across l1 == 0 (D05-06a).
+                        delta_l1 = _L1_REG_REL * best
+                        l1_reg = l1 + delta_l1
+                        l1_new = l1 + (
+                            math.exp((1.0 - phi) * math.log(l1_reg) + phi * math.log(best + delta_l1)) - l1_reg
+                        )
+                        q0, q2 = np.float64(cohort[sample, site, 0]), np.float64(cohort[sample, site, 1])
+                        q1 = (1.0 - q0) - q2
+                        if q1 < 0.0:
+                            q1 = 0.0
+                        l_sum = (l0 + l1_new) + l2
+                        background = (q0 * l0 + q1 * l1_new + q2 * l2) + _BG_FLOOR_REL * l_sum
+                        retained = misread_unordered(l0, l1_new, l2, allele_misread)
+                        changed = False
+                        for genotype in range(3):
+                            value = np.float32(keep * retained[genotype] / background + epsilon)
+                            if value != scoring[sample, site, genotype]:
+                                changed = True
+                            scoring[sample, site, genotype] = value
+                        # a phi too small to move the float32 cell leaves it as it was: such a cell is not a corrected cell
+                        if changed:
+                            cells += 1
+                            mass += phi
         corrected[sample] = cells
         total[sample] = mass
 
@@ -431,12 +697,14 @@ class ReadMemory:
     operators: Callable[[int, int], tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]]
     report: Callable[[dict], None] | None = None
     pilot_width: int = 33
+    objective_weights: NDArray[np.float64] | None = None
 
 
 def correct_scoring(likelihoods, loo, scoring, memory: ReadMemory, first: int, epsilon: float, allele_misread: float):
     """Apply the bidirectional read-sharing correction to the rows ``scoring`` float32[n, L, 3] of the samples
     first .. first + n - 1 (their raw triples ``likelihoods`` float64[n, L, 3] and leave-one-out laws ``loo``
-    float32[n, L, 2]); returns (deep samples, eligible cells, corrected cells, sum of phi over them) of the batch."""
+    float32[n, L, 2]); returns (deep samples, eligible cells, corrected cells, sum of phi over them,
+    continuous stay mass over active objective cells, continuous active objective mass) of the batch."""
     rows = scoring.shape[0]
     raw_ops = memory.operators(first, first + rows)
     if len(raw_ops) == 3:
@@ -446,23 +714,58 @@ def correct_scoring(likelihoods, loo, scoring, memory: ReadMemory, first: int, e
         deep, operators = raw_ops
         laws = np.empty((0, 0, 0), dtype=np.float64)
     deep = np.ascontiguousarray(deep, dtype=np.bool_)
+    obj_mask = np.ascontiguousarray(memory.objective, dtype=np.bool_)
     phi_left = np.empty(scoring.shape[:2], dtype=np.float32)
     phi_right = np.empty(scoring.shape[:2], dtype=np.float32)
-    _read_stay(
-        scoring,
-        np.ascontiguousarray(memory.objective, dtype=np.bool_),
-        deep,
-        np.ascontiguousarray(operators, dtype=np.float64),
-        laws,
-        phi_left,
-        phi_right,
-    )
+    if memory.objective_weights is not None:
+        obj_w = np.ascontiguousarray(memory.objective_weights, dtype=np.float64)
+        _read_stay_weighted(
+            scoring,
+            obj_w,
+            deep,
+            np.ascontiguousarray(operators, dtype=np.float64),
+            laws,
+            phi_left,
+            phi_right,
+        )
+    else:
+        obj_w = None
+        _read_stay(
+            scoring,
+            obj_mask,
+            deep,
+            np.ascontiguousarray(operators, dtype=np.float64),
+            laws,
+            phi_left,
+            phi_right,
+        )
     del operators, laws
+    # Continuous stay mass over active objective cells before in-place overwrite of scoring (D05-01, D05-07).
+    if obj_w is not None:
+        sel = obj_w > 0.0
+        obj_scoring = scoring[:, sel]
+        site_w = obj_w[sel][None, :]
+    else:
+        sel = obj_mask
+        obj_scoring = scoring[:, sel]
+        site_w = 1.0
+    if obj_scoring.size:
+        v_max = obj_scoring.max(axis=2).astype(np.float64)
+        v_min = obj_scoring.min(axis=2).astype(np.float64)
+        spread = np.where(v_max > 0.0, (v_max - v_min) / np.maximum(v_max, 1e-300), 0.0)
+        s_u = np.clip(spread / _INFO_SPREAD_SCALE, 0.0, 1.0)
+        w_obj = site_w * (s_u * s_u * (3.0 - 2.0 * s_u))
+        phi_obj = 0.5 * (phi_left[:, sel].astype(np.float64) + phi_right[:, sel].astype(np.float64))
+        stay_mass = float(np.sum(w_obj * phi_obj))
+        active_mass = float(np.sum(w_obj))
+    else:
+        stay_mass = 0.0
+        active_mass = 0.0
     corrected = np.zeros(rows, dtype=np.int64)
     total = np.zeros(rows, dtype=np.float64)
     _apply_read_memory(likelihoods, loo, phi_left, phi_right, epsilon, allele_misread, scoring, corrected, total)
     eligible = int(np.count_nonzero((phi_left > 0.0) | (phi_right > 0.0)))
-    return int(deep.sum()), eligible, int(corrected.sum()), float(total.sum())
+    return int(deep.sum()), eligible, int(corrected.sum()), float(total.sum()), stay_mass, active_mass
 
 
 def _report(memory: ReadMemory, samples: int, parts) -> None:
@@ -591,8 +894,15 @@ class AssemblyEvidence:
     scoring_identity: str | None = field(default=None, repr=False)
     """Optional verified checkpoint-derived identity binding the scoring view's exact upstream inputs,
     allowing join derivations to avoid copying and SHA-256 hashing gigabytes of scoring slices per level."""
+    mean_stay: float = 0.0
+    """Continuous contig mean single-homologue stay probability over active objective cells (D05-01)."""
+    correction_weight: float | None = None
+    """Continuous weight in [0, 1] for path_strength interpolation (stay_correction_weight(mean_stay), D05-01).
+    Defaults to 1.0 when corrected=True and 0.0 when corrected=False for direct callers."""
 
     def __post_init__(self) -> None:
+        if self.correction_weight is None:
+            object.__setattr__(self, "correction_weight", 1.0 if self.corrected else 0.0)
         freeze_record_arrays(self)
 
     @property
@@ -657,7 +967,7 @@ class AssemblyEvidence:
         # flags, borrowed read-only with zero [N, L] bool allocation; if any active cell has
         # background <= 0, an owned copy is materialized lazily so the falsification mask matches identically.
         borrow = isinstance(observed, np.ndarray) and bool(np.all(kept))
-        if isinstance(likelihoods, CodedLikelihoods):
+        if isinstance(likelihoods, (CodedLikelihoods, LikelihoodView)):
             scoring = alloc(likelihoods.shape, np.float32, "scoring")
             neutral = scoring if memory is None else alloc(likelihoods.shape, np.float32, "neutral")
             seen = None if borrow else np.empty(observed.shape, dtype=np.bool_)
@@ -705,6 +1015,10 @@ class AssemblyEvidence:
             if seen is None:
                 seen = _borrowed(observed)
             changed = bool(parts) and sum(part[2] for part in parts) > 0
+            stay_mass = sum(part[4] for part in parts)
+            active_mass = sum(part[5] for part in parts)
+            mean_stay = (stay_mass / active_mass) if active_mass > 0.0 else 0.0
+            weight = stay_correction_weight(mean_stay) if memory is not None else 0.0
             if memory is not None:
                 _report(memory, likelihoods.shape[0], parts)
                 if not changed and allocate is None:
@@ -717,6 +1031,7 @@ class AssemblyEvidence:
             return cls(
                 np.asarray(positions), neutral, scoring, seen, np.asarray(kept), str(identity),
                 corrected=changed, scoring_identity=scoring_identity,
+                mean_stay=mean_stay, correction_weight=weight,
             )
         observed = dense_observed(observed)
         likelihoods = np.ascontiguousarray(likelihoods, dtype=np.float64)
@@ -741,6 +1056,8 @@ class AssemblyEvidence:
             _fill_views(likelihoods, observed, kept, loo, epsilon, allele_misread, neutral, scoring, seen)
             borrowed_seen = False
         changed = False
+        mean_stay = 0.0
+        weight = 0.0
         if memory is not None:
             # batch_rows samples at a time: bounded by live headroom (adaptive_offset_operators scratch).
             parts = [
@@ -752,6 +1069,10 @@ class AssemblyEvidence:
             ]
             _report(memory, likelihoods.shape[0], parts)
             changed = sum(part[2] for part in parts) > 0
+            stay_mass = sum(part[4] for part in parts)
+            active_mass = sum(part[5] for part in parts)
+            mean_stay = (stay_mass / active_mass) if active_mass > 0.0 else 0.0
+            weight = stay_correction_weight(mean_stay)
             if not changed and allocate is None:
                 neutral = scoring
         owned = [scoring] if neutral is scoring else [neutral, scoring]
@@ -762,6 +1083,7 @@ class AssemblyEvidence:
         return cls(
             np.asarray(positions), neutral, scoring, seen, kept, str(identity),
             corrected=changed, scoring_identity=scoring_identity,
+            mean_stay=mean_stay, correction_weight=weight,
         )
 
 

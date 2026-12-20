@@ -237,13 +237,15 @@ def test_a14_b10_terminal_winners_symmetric_members_and_release_founders():
         # Exactly indices 0, 1 (top=100.0) and 2 (100.0 - 0.8*q >= 100.0 - q) sit within q of top; 3..26 excluded!
         assert {int(w.rows[0, 0]) for w in winners} == {0, 1, 2}
 
-    # 2. orders.symmetric_members rejects wide secondary links class and accepts contents=.
+    # 2. orders.symmetric_members on a 0.8q ladder of secondary links, with contents=. 4.52 D02 leader-anchored
+    #    balls: only the member within one quantum of the best link ties with it (the ladder no longer chains into
+    #    one wide class that was rejected whole).
     prim_q = ties.quantum("join_ll", 10.0)
     prim = ties.tie_classes([10.0] * 25, prim_q, descending=True)
     link_q = orders.quantum("beam", 50.0)
     wide_links = [50.0 - i * 0.8 * link_q for i in range(25)]
     contents = [(i,) for i in range(25)]
-    assert orders.symmetric_members(prim, wide_links, "beam", contents=contents) == []
+    assert orders.symmetric_members(prim, wide_links, "beam", contents=contents) == [0, 1]
 
     # Tight secondary tie IS returned cleanly.
     tight_prim = ties.tie_classes([10.0, 10.0, 5.0], prim_q, descending=True)

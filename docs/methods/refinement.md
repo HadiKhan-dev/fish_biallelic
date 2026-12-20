@@ -9,7 +9,7 @@ Every deletion is decided by the ordinary count rule; there is no separate zero-
 <a id="rc01"></a>
 ## rc01 Component workspace: objective site mask, informative samples, coded leaves, map hazards, normalisers
 
-Restrict objective sites to kept sites with at least one called inference row; mark partial sites separately. Code uncalled leaves by row identity, identify informative evidence samples, and construct map hazards and count-dependent normalisers. Restrict only count-rule vectors to informative samples; total F still sums all evidence rows. An uninformative sample contributes an exact zero. A map is required. The assembly evidence view uses the centered likelihood from the [shared observation model](observation.md).
+Use kept sites where at least one [graded reading](assembly.md#prepared-panels) differs from 0.5. Mark sites containing uncertain rows separately. Code uncalled leaves by row identity, identify informative evidence samples, and construct map hazards and count-dependent normalisers. Restrict only count-rule vectors to informative samples; total F still sums all evidence rows. An uninformative sample contributes an exact zero. A map is required. The assembly evidence view uses the centered likelihood from the [shared observation model](observation.md).
 
 Implementation: [science/assembly/refinement/capabilities.py](../../haplotype_reconstruction/science/assembly/refinement/capabilities.py), [science/assembly/refinement/costs.py](../../haplotype_reconstruction/science/assembly/refinement/costs.py), [science/assembly/refinement/component_workspace.py](../../haplotype_reconstruction/science/assembly/refinement/component_workspace.py).
 
@@ -21,6 +21,24 @@ Cost and scope: O(N L). These terms describe the unit’s work/storage dimension
 ## rc02 Site log evidence and map-derived switch costs (float32 costs; reversed-orientation convention; boundary costs)
 
 Form the centered site log evidence and map-derived switch cost in the declared arithmetic order. Store the cost as float32 and promote it inside recurrences. First informative and skipped sites use positive infinity; reversed cost is the forward cost of the next informative site. Sum hazards in forward site order. Sentinel cells and exact fill memoisation must not introduce evidence or alter rounding.
+
+Weak observations enter the path gradually. Relative likelihood spread
+rises from zero to full weight over 0.01 with a cubic smoothstep. Weights
+below $10^{-4}$ are skipped. For switch costs, rescale the remaining
+interval to $[0,1]$. Interpret that value $w$ as the probability that a
+marker anchors the copying path. At each cut consider the nearest retained
+marker on either side, conditional on both sides having an anchor.
+
+A sweep stores the probability $A$ of an anchor and the joint probability
+$R$ of an anchor and a reset since the nearest one. For hazard $h$ into
+the next marker, update $R$ to
+$(1-w)[R+(A-R)(1-\exp(-h))]$ and $A$ to $A+(1-A)w$.
+Combine the two directional no-reset probabilities $1-R/A$ with the
+survival across the intervening gap, then compute the per-copy switch
+log odds. A zero-distance edge stays locked. Certain endpoints give the
+ordinary gap cost. Checkpoints every 64 positions bound local replay
+work without cutting off a stretch of weak evidence.
+
 
 Implementation: [contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py), [science/assembly/refinement/objective.py](../../haplotype_reconstruction/science/assembly/refinement/objective.py), [science/assembly/refinement/window.py](../../haplotype_reconstruction/science/assembly/refinement/window.py).
 
@@ -116,7 +134,7 @@ Cost and scope: O(N L K³) per round for O(K) quadratic candidate fits; at most 
 
 An adjacent-block bound can tighten the total-gain test by allowing at most K − 1 distinct row pairs per boundary. A sequence shadow still contains K paths and can use K pairs. Before skipping a round by this tighter bound, score the unique nearest shadow for each member of the unrefitted death class. Require positive point margins and a positive lower bootstrap endpoint for the replicate-wise minimum of the total bound and these exact sequence margins. Any tied nearest replacement returns to the ordinary count decision. This adds at most K shadow scores and K unrefitted deletion scores, each O(N L K²), without changing the per-round order.
 
-Build blockwise free-panel scores for every deletion option. Test the deletion bound only when all founders have private cells. The deletion test sums its bound over samples at one option per block, because a K − 1 panel lacks the same row at a block for all its samples. For weights w ≥ 0, sum_s w_s F_s(Y) ≤ sum_b max_o sum_s w_s σ_s(b, o) + sum_s w_s n_s for every K − 1 panel and shadow Y. This bounds the point margin (w = 1) and every bootstrap replicate (w = its draw counts from the decision’s own stream). The bound skips a round only when it proves both the point keep and non-ambiguity and every row of the panel clears the founder gate against its siblings ([AJ37](assembly.md#aj37)). A certified skip is a recorded rejection, never unverified evidence for changing the count.
+Build blockwise free-panel scores for every deletion option. Test the deletion bound only when all founders have private cells. The deletion test sums its bound over samples at one option per block, because a K − 1 panel lacks the same row at a block for all its samples. For weights w ≥ 0, sum_s w_s F_s(Y) ≤ sum_b max_o sum_s w_s σ_s(b, o) + sum_s w_s n_s for every K − 1 panel and shadow Y. This bounds the point margin (w = 1) and every bootstrap replicate (w = its draw counts from the decision’s own stream). A skip requires a clear point and bootstrap keep. On a mapped multi-block span it also requires a [founder evidence lower bound](assembly.md#aj37) that clears the uncertainty band for every smaller panel, including rearrangements. A single-block pure subset uses the self-gate. A certified skip is a recorded rejection, never unverified evidence for changing the count.
 
 Implementation: [science/assembly/refinement/count.py](../../haplotype_reconstruction/science/assembly/refinement/count.py).
 
@@ -262,6 +280,13 @@ Cost and scope: Hashing and serialising each window solve (linear in the window 
 ## rs01 Refinement objective F (per-homologue founder-switch max-path score)
 
 Score every evidence sample under a per-homologue founder-switch maximum-path chain, reduced to unordered founder pairs. Promote the stored switch costs for the recurrence, retain the no-transition first informative site, and add the count-dependent normalisers only when scoring a whole panel. Fused and unfused steps preserve the same arithmetic. Missing evidence contributes zero; this objective is not a posterior probability.
+
+The normaliser takes an expectation over informative subsets using the
+site weights after the dust cutoff. The start term is charged with the
+probability that any marker survives. Consecutive retained markers
+contribute their stay terms with the probability of retaining the endpoints
+and omitting all intermediate markers. Grouped moments evaluate this sum
+with bounded storage. For a fixed subset the following terms apply.
 
 The normaliser of an informative sample holds the terms of its path that depend on K alone. At the sample's first informative site it is the start prior, -2 log K: the two chromosome copies start independently, each uniform over the K founders. Between consecutive informative sites it is the stay term 2 log(1 - rho (1 - 1/K)), with rho = 1 - exp(-h) for the summed hazard h of the interval. Because F_s already contains its start prior, the count rule adds no start term when refinement compares K with K - 1 founders: the difference of the two start priors, 2 log(K / (K - 1)) per informative sample, is part of the difference of F. A join's score starts every sample free, with no start term, and the count rule adds the start-prior ratio there explicitly; [AJ30](assembly.md#aj30) gives its value. The two stages thus hold the start prior in different places of one decision rule, and a sample's score from one stage is not comparable with its score from the other without that term.
 

@@ -99,6 +99,7 @@ class YieldData(NamedTuple):
     b_alt: Any
     b_ref: Any
     inv: Any
+    clean_weight: float = 1.0
 
 
 class EmScratch(NamedTuple):
@@ -124,13 +125,14 @@ _PARENT_T = namedtuple_type(ParentZone, "f64[2]*4")
 _EV_T = namedtuple_type(SiteEvidence, "i8[2], f64[2], i64[2], f64[2], f32[2], f64[2], f64[1]")
 _GRID_T = namedtuple_type(GaugeGrid, "i64*2, f64[3]*2, f64[4], i64[1], f64[3]")
 _PARAMS_T = namedtuple_type(GaugeParams, "f64[1]*3, f64*2, f64[1], f64*2")
-_YIELD_T = namedtuple_type(YieldData, "i32[1]:ro, f64[2]:ro, i32[2]:ro, f64*6")
+_YIELD_T = namedtuple_type(YieldData, "i32[1]:ro, f64[2]:ro, i32[2]:ro, f64*7")
 _EM_SCR_T = namedtuple_type(EmScratch, "f64[2], f64[1]*3")
 _WS_T = namedtuple_type(GaugeWorkspace, "f64[2], f64[3], f64[1]*3")
 
 _OVERLOADS = overload_table(
     {
         "_is_flat_gl": "f64*3",
+        "_gl_info_weight": "f64*3",
         "_site_pair_ratio": "i8, i8, f64*14",
         "_alloc_em_scratch": "i64",
         "_alloc_gauge_workspace": "i64*3",
@@ -176,6 +178,30 @@ def _is_flat_gl(g0, g1, g2):
     if g2 < lo:
         lo = g2
     return hi <= 0.0 or (hi - lo) <= 1e-6 * hi
+
+
+@kernel(overloads=_OVERLOADS["_gl_info_weight"], cache=True, inline="always", nogil=True)
+def _gl_info_weight(g0, g1, g2):
+    """C^1 smooth site-information weight in [0, 1] replacing binary _is_flat_gl in read_sharing_temper (D10-16).
+
+    Returns 0.0 for flat/unobserved GLs (relative spread <= 1e-6), 1.0 for informative GLs (relative spread >= 1e-3),
+    and a cubic smoothstep in between; strictly 0/1 REF/ALT swap invariant.
+    """
+    hi = g0 if g0 >= g1 else g1
+    if g2 > hi:
+        hi = g2
+    if not (hi > 0.0):
+        return 0.0
+    lo = g0 if g0 <= g1 else g1
+    if g2 < lo:
+        lo = g2
+    spread = (hi - lo) / hi
+    if spread <= 1e-6:
+        return 0.0
+    if spread >= 1e-3:
+        return 1.0
+    u = (spread - 1e-6) / (1e-3 - 1e-6)
+    return u * u * (3.0 - 2.0 * u)
 
 
 @kernel(overloads=_OVERLOADS["_alloc_em_scratch"], cache=True, inline="always", nogil=True)
@@ -260,21 +286,18 @@ def _site_em_ratios(em_scr, i, ev, a_keep, e_dep, allele_misread, yld):
 
     S = alleles_z.shape[0]
     n_uniq = 0
+    rho_spread = 0.0
     if use_yield:
         uniq_rho = np.empty(S, dtype=np.float64)
         rho_id = np.empty(S, dtype=np.int32)
-        rho_min = 0.0
-        rho_max = 0.0
+        r_min = y_rho[0, slot]
+        r_max = r_min
         for x in range(S):
             rx = y_rho[x, slot]
-            if x == 0:
-                rho_min = rx
-                rho_max = rx
-            else:
-                if rx < rho_min:
-                    rho_min = rx
-                if rx > rho_max:
-                    rho_max = rx
+            if rx < r_min:
+                r_min = rx
+            if rx > r_max:
+                r_max = rx
             found = -1
             for u in range(n_uniq):
                 if uniq_rho[u] == rx:
@@ -285,7 +308,8 @@ def _site_em_ratios(em_scr, i, ev, a_keep, e_dep, allele_misread, yld):
                 uniq_rho[n_uniq] = rx
                 n_uniq += 1
             rho_id[x] = found
-        if n_uniq <= 1 or (rho_max - rho_min) <= YIELD_DIFF_TOLERANCE:
+        rho_spread = r_max - r_min
+        if n_uniq <= 1 or rho_spread <= YIELD_DIFF_TOLERANCE:
             use_yield = False
             if _is_flat_gl(g0, g1, g2):
                 return True, False, 1.0, 1.0, 1.0
@@ -351,13 +375,22 @@ def _site_em_ratios(em_scr, i, ev, a_keep, e_dep, allele_misread, yld):
                 rat_scratch[x, y] = r_xy
                 rat_scratch[y, x] = r_xy
     else:
+        # C^1 smoothstep log-linear transition between normalized VCF GLs (rho_spread <= YIELD_DIFF_TOLERANCE)
+        # and exact ordered Beta-Binomial yield likelihoods (rho_spread >= 10 * YIELD_DIFF_TOLERANCE), matching
+        # science.shared.yield_loss (D10-15) and preserving exact hemizygous continuity at rx = 0, ry > 0.
+        if rho_spread >= 10.0 * YIELD_DIFF_TOLERANCE:
+            w_y = 1.0
+        else:
+            u_y = (rho_spread - YIELD_DIFF_TOLERANCE) / (9.0 * YIELD_DIFF_TOLERANCE)
+            w_y = u_y * u_y * (3.0 - 2.0 * u_y)
+        w_y *= yld.clean_weight
         y_err, y_b_alt, y_b_ref, y_inv = yld.err, yld.b_alt, yld.b_ref, yld.inv
         use_lgamma = y_inv >= _BB_LGAMMA_INV_MIN
         conc = 1.0 / y_inv if use_lgamma else 0.0
-        l00 = alt * yld.log_e + ref * yld.log_1me
-        l11 = ref * yld.log_e + alt * yld.log_1me
         bb_depth = (math.lgamma(conc) - math.lgamma(dp + conc)) if use_lgamma else 0.0
         one_me = 1.0 - y_err
+        l00 = alt * yld.log_e + ref * yld.log_1me
+        l11 = ref * yld.log_e + alt * yld.log_1me
         l_eq = betabinom_log_pq(
             alt, ref, y_b_alt * one_me + y_b_ref * y_err, y_b_ref * one_me + y_b_alt * y_err, y_inv, conc, bb_depth
         )
@@ -372,13 +405,9 @@ def _site_em_ratios(em_scr, i, ev, a_keep, e_dep, allele_misread, yld):
             l10_tab[ux, ux] = l_eq
             for uy in range(ux + 1, n_uniq):
                 ry = uniq_rho[uy]
-                if abs(rx - ry) > YIELD_DIFF_TOLERANCE:
-                    l10_v, l01_v = ordered_yield_het_logs(
-                        alt, ref, y_err, one_me, y_b_alt, y_b_ref, y_inv, conc, bb_depth, rx, ry
-                    )
-                else:
-                    l01_v = l_eq
-                    l10_v = l_eq
+                l10_v, l01_v = ordered_yield_het_logs(
+                    alt, ref, y_err, one_me, y_b_alt, y_b_ref, y_inv, conc, bb_depth, rx, ry
+                )
                 l01_tab[ux, uy] = l01_v
                 l10_tab[ux, uy] = l10_v
                 l01_tab[uy, ux] = l10_v
@@ -387,19 +416,48 @@ def _site_em_ratios(em_scr, i, ev, a_keep, e_dep, allele_misread, yld):
                     l_top = l01_v
                 if l10_v > l_top:
                     l_top = l10_v
-        g00_c = math.exp(l00 - l_top)
-        g11_c = math.exp(l11 - l_top)
-        g_eq_c = math.exp(l_eq - l_top)
+        g01_tab = np.empty((n_uniq, n_uniq), dtype=np.float64)
+        g10_tab = np.empty((n_uniq, n_uniq), dtype=np.float64)
+        if w_y >= 1.0:
+            g00_c = math.exp(l00 - l_top)
+            g11_c = math.exp(l11 - l_top)
+            g_eq_c = math.exp(l_eq - l_top)
+            for ux in range(n_uniq):
+                for uy in range(n_uniq):
+                    g01_tab[ux, uy] = math.exp(l01_tab[ux, uy] - l_top)
+                    g10_tab[ux, uy] = math.exp(l10_tab[ux, uy] - l_top)
+        else:
+            lg0 = math.log(g0s if g0s > 1e-300 else 1e-300)
+            lg1 = math.log(g1s if g1s > 1e-300 else 1e-300)
+            lg2 = math.log(g2s if g2s > 1e-300 else 1e-300)
+            one_mw = 1.0 - w_y
+            m00 = one_mw * lg0 + w_y * (l00 - l_top)
+            m11 = one_mw * lg2 + w_y * (l11 - l_top)
+            m_eq = one_mw * lg1 + w_y * (l_eq - l_top)
+            m_top = m00 if m00 >= m11 else m11
+            if m_eq > m_top:
+                m_top = m_eq
+            for ux in range(n_uniq):
+                for uy in range(n_uniq):
+                    v01 = one_mw * lg1 + w_y * (l01_tab[ux, uy] - l_top)
+                    v10 = one_mw * lg1 + w_y * (l10_tab[ux, uy] - l_top)
+                    l01_tab[ux, uy] = v01
+                    l10_tab[ux, uy] = v10
+                    if v01 > m_top:
+                        m_top = v01
+                    if v10 > m_top:
+                        m_top = v10
+            g00_c = math.exp(m00 - m_top)
+            g11_c = math.exp(m11 - m_top)
+            g_eq_c = math.exp(m_eq - m_top)
+            for ux in range(n_uniq):
+                for uy in range(n_uniq):
+                    g01_tab[ux, uy] = math.exp(l01_tab[ux, uy] - m_top)
+                    g10_tab[ux, uy] = math.exp(l10_tab[ux, uy] - m_top)
         bg_c = (q0 * g00_c + q2 * g11_c) + q1 * g_eq_c
         if bg_c <= 1e-250:
             bg_c = 1e-250
         inv_bg_c = 1.0 / bg_c
-        g01_tab = np.empty((n_uniq, n_uniq), dtype=np.float64)
-        g10_tab = np.empty((n_uniq, n_uniq), dtype=np.float64)
-        for ux in range(n_uniq):
-            for uy in range(n_uniq):
-                g01_tab[ux, uy] = math.exp(l01_tab[ux, uy] - l_top)
-                g10_tab[ux, uy] = math.exp(l10_tab[ux, uy] - l_top)
         aa = a_keep * a_keep
         for x in range(S):
             ax = alleles_z[x, i]

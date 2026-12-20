@@ -20,7 +20,6 @@ from haplotype_reconstruction.core.ties import BlockQuanta, TieCounter, fixed_po
 from haplotype_reconstruction.science.discovery.parameters import DiscoveryParameters
 from haplotype_reconstruction.science.selection import bank, context_refit, fit, objective, rounds, search
 from haplotype_reconstruction.science.selection.parameters import (
-    BANK_COMPLETION_ROW_FACTOR,
     BANK_MAX_ROWS_FACTOR,
     BANK_MAX_ROWS_FLOOR,
     BANK_TIE_SET_CAP,
@@ -28,8 +27,6 @@ from haplotype_reconstruction.science.selection.parameters import (
     DECISION_MOTION,
     SEARCH_MAX_STARTS,
     SNAP_MAX_ITERATIONS,
-    TIED_MOVE_MAX_CANDIDATES,
-    TRAJECTORY_SELECTION_CAP,
     CandidateBankParameters,
     PathReleaseParameters,
     PathSearchParameters,
@@ -88,9 +85,9 @@ def test_usel1_complete_proposals_equidistant_donors_k10_and_k30_ram():
     sources, bank_rows, missing, overflow = bank.complete_proposals(orig, (prop,), variant_cap=8)
     assert missing == k * (length - 1)
     assert overflow == 1
-    assert len(sources) == 2
-    assert len(bank_rows) == k  # NOT 110
-    assert len(bank_rows) <= BANK_COMPLETION_ROW_FACTOR * k
+    # D04-24: retains original + top variant_cap=8 completions instead of stripping to empty.
+    assert len(sources) == 1 + 8
+    assert k <= len(bank_rows) <= max(BANK_MAX_ROWS_FLOOR, BANK_MAX_ROWS_FACTOR * k)  # bounded, NOT 110
 
     # K=30, L=60, P=1 stays O(K) rows and tiny RAM (previously 930 rows -> Q'=432,916 -> ~44 GB OOM downstream).
     k30, l30 = 30, 60
@@ -105,7 +102,8 @@ def test_usel1_complete_proposals_equidistant_donors_k10_and_k30_ram():
         _cur, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert ov30 == 1 and len(src30) == 2 and len(rows30) == k30
+    assert ov30 == 1 and len(src30) == 1 + 8
+    assert k30 <= len(rows30) <= max(BANK_MAX_ROWS_FLOOR, BANK_MAX_ROWS_FACTOR * k30)
     assert peak < 10 * 1024 * 1024
 
 
@@ -125,7 +123,8 @@ def test_usel1_complete_proposals_whole_class_symmetry_and_fixed_bank_cap():
     prop = np.vstack([big_ties, small_tie[None, :]])
 
     _, base_bank, _, ov = bank.complete_proposals(orig, (prop,), variant_cap=1)
-    assert ov == 1 and len(base_bank) == k + 2
+    # D04-24: smoothly fills up to alt_cap (and respects bank_cap) instead of wiping out straddling tiers.
+    assert ov == 1 and k + 2 <= len(base_bank) <= max(BANK_MAX_ROWS_FLOOR, BANK_MAX_ROWS_FACTOR * k)
 
     # Row permutation invariance.
     rng = np.random.default_rng(44611)
@@ -428,7 +427,7 @@ def test_usel3_best_snap_move_matches_bruteforce_and_dedups_proposals(monkeypatc
     assert len(coords) == len(set(coords))
 
 
-def test_usel3_shared_refit_budget_snap_cap_tied_move_cap_and_trajectory_cap(monkeypatch):
+def test_usel3_shared_refit_budget_snap_cap_tied_moves_and_full_trajectory(monkeypatch):
     # 1. Shared refit budget & SNAP_MAX_ITERATIONS
     length = 80
     panel = np.zeros((1, length), dtype=np.int64)
@@ -483,7 +482,7 @@ def test_usel3_shared_refit_budget_snap_cap_tied_move_cap_and_trajectory_cap(mon
     assert len(refit_budgets) >= 3
     assert all(b2 == b1 - 3 for b1, b2 in zip(refit_budgets[:-1], refit_budgets[1:], strict=True))
 
-    # 2. _tied_move cap min(K, TIED_MOVE_MAX_CANDIDATES)
+    # 2. Test all K tied founders, on either side of the former cap.
     rng = np.random.default_rng(44616)
     p12 = B.distinct_rows(rng, 12, 16)
     f12 = np.full(12, 1.0 / 12.0)
@@ -497,14 +496,14 @@ def test_usel3_shared_refit_budget_snap_cap_tied_move_cap_and_trajectory_cap(mon
             calls[0] += 1
             return {"log_likelihood": -10.0}
 
-    moves9 = [(i, np.array([0], dtype=np.intp)) for i in range(TIED_MOVE_MAX_CANDIDATES + 1)]
+    moves9 = [(i, np.array([0], dtype=np.intp)) for i in range(9)]
     assert fit._tied_move(p12, f12, moves9, _CountWS(), -10.0) is None
-    assert calls[0] == 0
-    moves8 = moves9[:TIED_MOVE_MAX_CANDIDATES]
-    fit._tied_move(p12, f12, moves8, _CountWS(), -10.0)
-    assert calls[0] >= TIED_MOVE_MAX_CANDIDATES
+    assert 9 <= calls[0] <= 10
+    calls[0] = 0
+    fit._tied_move(p12, f12, moves9[:8], _CountWS(), -10.0)
+    assert 8 <= calls[0] <= 9
 
-    # 3. TRAJECTORY_SELECTION_CAP caps intermediate selection calls in fit_fixed
+    # 3. Every accepted panel is scored, including changes after number 32.
     gl = np.full((2, 60, 3), 1.0 / 3.0)
     prep = PreparedBlock(gl, np.zeros((2, 60), dtype=bool), np.full(59, 1e-4), 2.0, 0.01)
     big_cfg = PathSearchParameters(update_backstop_base=80, update_backstop_per_founder=0, update_backstop_per_site=0)
@@ -533,8 +532,7 @@ def test_usel3_shared_refit_budget_snap_cap_tied_move_cap_and_trajectory_cap(mon
         return s
 
     fit.fit_fixed(np.zeros((1, 60), dtype=np.int64), None, prep, big_cfg, selection=count_sel, with_posteriors=False)
-    # 1 start + 1 initial freq step (unchanged panel) + TRAJECTORY_SELECTION_CAP panel changes + 1 endpoint.
-    assert sel_calls[0] <= TRAJECTORY_SELECTION_CAP + 4
+    assert 80 <= sel_calls[0] <= 2 * 80 + 2
 
 
 def test_usel3_update_backstop_logarithmic_in_k_and_l():
@@ -745,7 +743,7 @@ def test_lscan_edit_ball_code_parity_cache_and_speed():
 
 
 def test_lscan_pre_guard_moves_and_incremental_collision_and_refit_tasks_searchsorted(monkeypatch):
-    # L-BLK-6: fit_fixed exits before building `moves` when len(cells) > min(K, TIED_MOVE_MAX_CANDIDATES).
+    # L-BLK-6: a large class of tied one-bit gains has bounded likelihood evaluations.
     length = 200
     p = np.vstack([np.zeros(length, dtype=np.int64), np.ones(length, dtype=np.int64)])
     prep = PreparedBlock(np.full((2, length, 3), 1.0 / 3.0), np.zeros((2, length), dtype=bool), np.full(length - 1, 1e-4), 2.0, 0.01)
@@ -761,11 +759,18 @@ def test_lscan_pre_guard_moves_and_incremental_collision_and_refit_tasks_searchs
             "occupancy": np.ones((len(pan) + 1, pan.shape[1])),
         }
 
-    monkeypatch.setattr(fit.PathWorkspace, "state", all_tied_state)
+    state_calls = [0]
+
+    def counting_all_tied_state(_self, pan, _f, _lvl):
+        state_calls[0] += 1
+        return all_tied_state(_self, pan, _f, _lvl)
+
+    monkeypatch.setattr(fit.PathWorkspace, "state", counting_all_tied_state)
     monkeypatch.setattr(fit, "_batch_escape", lambda *_a, **_kw: None)
-    monkeypatch.setattr(fit, "_tied_move", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("_tied_move should not be called")))
     out = fit.fit_fixed(p, None, prep, PathSearchParameters(), with_posteriors=False)
+    # D04-27: oversized tied-cell set tests O(1) simultaneous flip via _tied_move without O(L) enumeration.
     assert out.termination == "tied_exact_flips" and out.converged
+    assert state_calls[0] <= 8
 
     # L-BLK-9: incremental pair_dist/pair_xor blocks Hamming-1 collision created after an earlier single-site snap.
     pan9 = np.array([[0, 0, 0, 0], [0, 0, 1, 1]], dtype=np.int64)

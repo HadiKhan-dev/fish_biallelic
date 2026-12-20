@@ -157,10 +157,19 @@ def test_top_pair_masses_keep_the_largest_unordered_faithful_pairs_in_order(seed
                 pairs = [(i, j, masses[n, i * n_states + j, b] + (masses[n, j * n_states + i, b] if i != j else 0.0))
                          for i in range(n_states) for j in range(i, n_states)]
                 ranked = sorted(pairs, key=lambda p: -p[2])            # stable: equal masses keep (i, j) order
+                m_next = ranked[k][2] if len(ranked) > k else 0.0
                 ranked += [(0, 0, 0.0)] * (k - len(ranked))
                 assert [tuple(map(int, s)) for s in states[n, b]] == [(i, j) for i, j, _ in ranked[:k]]
+                # v4.52.0 D08-13: C^1 smoothstep taper on [m_next, 1.25 * m_next] eliminates the rank-k/k+1 cliff.
+                expected_top = []
+                for _, _, m in ranked[:k]:
+                    if m_next > 0.0 and m < 1.25 * m_next:
+                        u = min(1.0, max(0.0, (m - m_next) / (0.25 * m_next)))
+                        expected_top.append(m * u * u * (3.0 - 2.0 * u))
+                    else:
+                        expected_top.append(m)
                 # float32 storage of probabilities: 1e-7 absolute is float32 rounding at 1
-                np.testing.assert_allclose(top[n, b], [m for _, _, m in ranked[:k]], rtol=0, atol=1e-7)
+                np.testing.assert_allclose(top[n, b], expected_top, rtol=1e-9, atol=1e-7)
     capable = np.array([1, 1, 0, 0])
     raw = rng.normal(0.0, 3.0, size=(2, 16, 6))
     raw = 0.5 * (raw + raw.reshape(2, 4, 4, 6).swapaxes(1, 2).reshape(raw.shape))

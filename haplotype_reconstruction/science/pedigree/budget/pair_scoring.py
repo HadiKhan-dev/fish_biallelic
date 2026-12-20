@@ -166,6 +166,61 @@ def ranks(args):
     return s
 
 
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _spread_soft(raw, ends, c, a, edges, p_edge):
+    """Continuous rival-complement spread with soft child-exclusion weights ``1 - p_edge[j, c]`` (D09-03)."""
+    # Holding out the sole component leaves no evidence of exclusion,
+    # regardless of the probability that a rival is a child.
+    if len(ends) < 2:
+        return 0.0
+    use_soft = p_edge.shape[0] > 0
+    b_tot = float(raw.shape[1])
+    least = b_tot
+    checked = 0
+    for j in range(len(raw)):
+        if j == c or j == a:
+            continue
+        if use_soft:
+            p_jc = p_edge[j, c]
+        else:
+            p_jc = 1.0 if (edges[j, 0] == c or edges[j, 1] == c) else 0.0
+        if p_jc >= 1.0 - 1.0e-12:
+            continue
+        checked += 1
+        total = worst = lo = 0
+        w_rival = 1.0 - p_jc
+        for hi in ends:
+            partial = 0
+            for k in range(lo, hi):
+                p, q = raw[c, k]
+                m, n = raw[a, k]
+                u, v = raw[j, k]
+                if min(p, q, m, n, u, v) < 0:
+                    continue
+                l = p == m or p == n
+                r = q == m or q == n
+                if not (l or r):
+                    continue
+                if l and (q == u or q == v):
+                    continue
+                if r and (p == u or p == v):
+                    continue
+                partial += 1
+            total += partial
+            worst = max(worst, partial)
+            lo = hi
+            if w_rival * float(total - worst) + p_jc * b_tot >= least:
+                break
+        cand = w_rival * float(total - worst) + p_jc * b_tot
+        if cand < least:
+            least = cand
+        if least <= 0.0:
+            break
+    if checked == 0:
+        return 0.0
+    return least
+
+
 @kernel(overloads=OVERLOADS["pair_scoring.spread"], cache=True, nogil=True)
 def spread(raw, ends, c, a, edges):
     # Can we still exclude every possible complement on the remaining

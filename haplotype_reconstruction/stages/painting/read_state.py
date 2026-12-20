@@ -165,42 +165,39 @@ def _library_laws(file: CheckpointFile, evidence_identity: str, settings):
     sharing = evidence_records.load_read_sharing(file, evidence_identity)
     median_gap = reads.median_evidence_gap(positions)
     survival = reads.fit_survival(sharing, settings, z) if sharing is not None else reads.no_survival(settings)
-    library, survivals, splits, strengths = reads.library_groups(
-        depth, positions, str(info["contig"]), settings, read_sharing, z, map_work=threaded_each
-    )
-    laws = [survival if law is None else law for law in survivals]
-    whole = reads.bin_summary(sharing) if sharing is not None else dict(max_z=float("nan"), bin_bp=None, usable=0)
-    strengths = [whole if s is None else s for s in strengths]
-    if sharing is not None:
-        lib_arr = np.asarray(library, dtype=np.intp)
-        if len(laws) > 1 and len(lib_arr):
-            order = np.argsort(lib_arr, kind="stable")
-            counts_by_lib = np.bincount(lib_arr, minlength=len(laws))
-            ends = np.cumsum(counts_by_lib)
-            starts = np.empty_like(ends)
-            starts[0] = 0
-            starts[1:] = ends[:-1]
-            member_groups = [order[starts[i] : ends[i]] for i in range(len(laws))]
-        else:
-            member_groups = [np.flatnonzero(lib_arr == i) for i in range(len(laws))]
-        for index, law in enumerate(laws):
-            members = member_groups[index]
-            selected, check = check_zero_loss(law, depth, members, positions,
-                                              sharing.edges, settings, z, map_work=threaded_each)
-            if selected.carry_bp is not None and check is not None and check.get("status") == "corrected":
-                # The carry was fitted at zero loss: refit it at the corrected loss on the curve the law was
-                # fitted on (the contig's for one library; a split library's own estimate, as reads.library_groups
-                # computed it).
-                own = sharing if len(laws) == 1 else read_sharing(depth[members], positions, str(info["contig"]))
-                selected = replace(selected, carry_bp=reads.refit_carry(own, selected.loss))
-            laws[index] = selected
-            strengths[index] = dict(strengths[index], zero_loss_check=check, applied_loss=selected.loss,
-                                    covariance_loss=law.fitted_loss,
-                                    median_gap_survival=None if median_gap is None else float(selected.survival(median_gap)))
-            if len(laws) == 1:
-                survival = selected
+
+    def correct_loss(law, members, own):
+        selected, check = check_zero_loss(law, depth, members, positions,
+                                          sharing.edges, settings, z, map_work=threaded_each)
+        if selected.carry_bp is not None and check is not None and check.get("status") == "corrected":
+            # Keep detection shrinkage by scaling the original carry by its refit ratio.
+            # Split shrinkage applies to the corrected estimates, including the pooled law.
+            refit_new = reads.refit_carry(own, selected.loss)
+            refit_old = reads.refit_carry(own, law.loss)
+            if refit_old > 0.0:
+                new_carry = float(law.carry_bp) * (float(refit_new) / float(refit_old))
             else:
-                survivals[index] = selected
+                w_corr = float(check.get("correction_weight", 1.0))
+                new_carry = (1.0 - w_corr) * float(law.carry_bp) + w_corr * float(refit_new)
+            selected = replace(selected, carry_bp=new_carry)
+        return selected, check
+
+    library, survivals, splits, strengths = reads.library_groups(
+        depth, positions, str(info["contig"]), settings, read_sharing, z, map_work=threaded_each,
+        pooled=(sharing, survival) if sharing is not None else None,
+        adjust_law=correct_loss if sharing is not None else None,
+    )
+    if len(survivals) == 1:
+        if sharing is None:
+            strengths[0] = dict(max_z=float("nan"), bin_bp=None, usable=0)
+        else:
+            survival, check = correct_loss(survival, np.arange(len(library)), sharing)
+            strengths[0] = dict(reads.bin_summary(sharing), zero_loss_check=check)
+    laws = [survival if law is None else law for law in survivals]
+    if sharing is not None:
+        for index, law in enumerate(laws):
+            strengths[index].update(applied_loss=law.loss, covariance_loss=law.fitted_loss,
+                                    median_gap_survival=None if median_gap is None else float(law.survival(median_gap)))
     return info, counts, positions, depth, survival, library, survivals, splits, laws, strengths
 
 
@@ -369,6 +366,7 @@ def stage_builder(
     label_correlation: float | None = None,
     read_setup=None,
     corrected_rows: tuple[int, ...] = (),
+    contamination_weights: np.ndarray | None = None,
     allele_misread: float = 0.0,
     fixed_error: float | None = None,
     resident: tuple[object, np.ndarray] | None = None,
@@ -457,5 +455,6 @@ def stage_builder(
                                confidence_correlation, library, survivals, map_work=threaded_each,
                                unit_batches=unit_batches, label_correlation=label_correlation,
                                foreign_read_share=operational_share,
-                               corrected_rows=corrected_rows, allele_misread=allele_misread,
+                               corrected_rows=corrected_rows, contamination_weights=contamination_weights,
+                               allele_misread=allele_misread,
                                heterozygote=heterozygote, het_inverse=het_inverse)

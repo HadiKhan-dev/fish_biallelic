@@ -27,13 +27,15 @@ def test_deleting_a_perfect_mosaic_requires_its_own_certificate(k):
     assert ws.n_bins == 2
     got = death_drop_costs(ws, rows)
     no_switch = -200 * np.log(0.99)
-    switch = no_switch + 2 * ws.edge_penalties(k - 1)[0]
+    min_pen = ws.edge_penalties(k - 1)[0]
+    switch = no_switch + 2 * min_pen
     unknown = -200 * np.log(0.25 * 0.99 + 0.75 * 0.005) + 2 * ws.unknown_entry(k - 1)
     # Assignment can switch to the other homozygote, whereas the best constant pair uses two unknowns.
-    # The screen's midpoint involves independent log-sums, so tolerate harmless reassociation in nats.
+    # Continuous screen midpoint across the certification boundary (D04-11): 0.5 * (no_switch + min_pen + unknown).
+    expected_screen = 0.5 * (no_switch + min_pen + unknown)
     np.testing.assert_allclose(assign(ws, rows[1:])[1], switch, rtol=1e-9, atol=1e-10)
-    assert switch < (no_switch + unknown) / 2 < unknown
-    np.testing.assert_allclose(got[0], (no_switch + unknown) / 2, rtol=1e-9, atol=1e-10)
+    assert switch < expected_screen < unknown
+    np.testing.assert_allclose(got[0], expected_screen, rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(got[1:], no_switch, rtol=1e-9, atol=1e-10)
 
 
@@ -191,4 +193,5 @@ def test_display_convention_cannot_choose_another_contig_copy_prior():
             DiscoveryParameters(),
         )
         np.testing.assert_array_equal(block.latent, first.haplotypes)
-        assert block.unknown_copies == 0  # canonical forward panel a has only observed known copies
+        # Smooth mean over the tied winning class (D04-21), invariant to display convention order.
+        np.testing.assert_allclose(block.unknown_copies, 0.5, rtol=1e-9, atol=1e-10)

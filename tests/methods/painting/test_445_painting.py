@@ -1306,7 +1306,7 @@ def test_a23_b6_read_state_stage_builder_handles_none_detection_z_and_zero_sites
         "evidence",
         ev_id,
         {
-            "schema": 5,
+            "schema": 6,
             "gl_encoding": "dense",
             "contig": "c1",
             "counts": np.zeros((2, 0, 2), dtype=np.int32),

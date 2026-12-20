@@ -15,19 +15,17 @@ Covers:
 from __future__ import annotations
 
 import math
-from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from haplotype_reconstruction.contracts.assembly import JoinInputs, JoinSettings, ReleaseFamily
+from haplotype_reconstruction.contracts.assembly import JoinInputs, ReleaseFamily
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
 from haplotype_reconstruction.core.kernels import declarations
 from haplotype_reconstruction.core.ties import TieSettings
-from haplotype_reconstruction.science.assembly import evidence as evidence_mod
 from haplotype_reconstruction.science.assembly import exchange
 from haplotype_reconstruction.science.assembly.count_rule import founder_gate as fg_mod
 from haplotype_reconstruction.science.assembly.count_rule.founder_gate import (
@@ -35,7 +33,6 @@ from haplotype_reconstruction.science.assembly.count_rule.founder_gate import (
     founder_gate,
     mosaic_evidence_components,
 )
-from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.evidence import (
     AssemblyEvidence,
     ReadMemory,
@@ -55,7 +52,7 @@ from haplotype_reconstruction.science.assembly.linker import kernels as linker_k
 from haplotype_reconstruction.science.assembly.linker import proxies as linker_proxies
 from haplotype_reconstruction.science.assembly.linker.em import Transitions, fit_transitions
 from haplotype_reconstruction.science.assembly.linker.kernels import regularised_rows, regularised_symmetric
-from haplotype_reconstruction.science.assembly.parameters import JoinParameters, LinkerParameters
+from haplotype_reconstruction.science.assembly.parameters import LinkerParameters
 from haplotype_reconstruction.science.assembly.refinement.component_workspace import coded_leaf, frozen
 from haplotype_reconstruction.science.shared import symmetry as shared_symmetry
 from tests.methods.assembly_aj.test_aj01_aj04_join_objective import component as make_component_panel
@@ -1078,35 +1075,35 @@ def test_5r4_sf3_and_nit2_founder_gate_leaves_validation_working_bytes_and_reado
     with pytest.raises(ValueError, match="leaves length"):
         founder_gate(panels, MAP, ev, leaves=precomputed[:1])
 
-    # working_bytes accounts for BOTH batch_path and batch_path_rev (2 * batch_cap * n_sites * 2) and stays < 1 GiB.
+    # working_bytes accounts for the checkpointed diploid FB batch buffers (capped by _BATCH_BUF_BUDGET)
+    # and stays well below 2 GiB even at L=1M, K=31, w=76 (D06-02).
     n_sites, k, w = 100_000, 10, 32
-    max_batch = max(fg_mod.SAMPLE_BATCH, fg_mod._BATCH_BUF_BUDGET // (n_sites * 4))
-    batch_cap = min(max(w, fg_mod.SAMPLE_BATCH), max_batch)
-    dual_batch_buf = 2 * batch_cap * n_sites * 2
-    wb_small = fg_mod.working_bytes(n_sites, k, w)
-    # Subtract the other terms to verify batch_buf == 2 * batch_cap * n_sites * 2 exactly.
+    # Bound the live batch directly from the array dimensions, including
+    # one latent slot per row at each segment site in the worst case.
     states = k * (k + 1) // 2
     chk_step = max(fg_mod.CHECKPOINT_STEP, math.isqrt(n_sites))
-    n_chk = max(1, (n_sites + chk_step - 1) // chk_step)
-    # ADV_ASM_JOIN #5 + v4.47: account for int16 seg_back, 14*L site_viterbi scratch, adj_step_cost (8*L),
-    # int64 site_lat_start (+4*L -> 30 + 2k), retained/in-flight RLE budget (2 * _PI_RLE_BUDGET_BYTES),
-    # and bounded FounderGate LRU caches (_step_c_cache + 5 result dicts).
-    per_worker = 8 * n_chk * states + 4 * n_chk + (chk_step + 1) * (2 * states + k + 6) + 14 * n_sites
-    row_bytes_max = max(1, n_sites * (36 + 8 * k))
-    accum_ub = min(k * row_bytes_max, max(row_bytes_max, fg_mod._ACCUM_BUDGET_BYTES))
-    strip_ub = max(1, min(k, fg_mod._ACCUM_BUDGET_BYTES // max(1, n_sites * 28)))
-    z_chk = (16 * n_chk + 2 * (chk_step + 1)) * k
-    z_dp = min(w, strip_ub) * (21 * n_sites + z_chk)
-    other = (
-        max(min(w, batch_cap) * per_worker + 8 * n_sites, z_dp)
-        + accum_ub
-        + 4 * k * n_sites
-        + (30 + 2 * k) * n_sites
-        + 2 * fg_mod._PI_RLE_BUDGET_BYTES
-        + fg_mod._gate_cache_bytes(n_sites, k, None)
-    )
-    assert wb_small - other == dual_batch_buf
-    # ADV_ASM_JOIN #5: ~1.60 GiB at L=1M, K=31, w=76 (preserves batch_cap=41 parallelism).
+    n_chk = (n_sites + chk_step - 1) // chk_step
+    ckpt = 8 * n_chk * (states + 2)
+    strips = 8 * chk_step * k * (5 + k)
+    fb_batch_buf = min(fg_mod._BATCH_BUF_BUDGET, w * (ckpt + 8 * states + strips))
+    wb_small = fg_mod.working_bytes(n_sites, k, w)
+    # At this size the forward sweep holds one int32 and one double per site per worker.
+    other = w * 12 * n_sites + 8 * n_sites + min(
+        k * n_sites * (40 + 8 * k), fg_mod._ACCUM_BUDGET_BYTES,
+    ) + (30 + 6 * k) * n_sites + fg_mod._gate_cache_bytes(n_sites, k, None)
+    # The deletion bound holds three int32 allele counts per site.
+    # With one block per site it also needs a distinctness flag, three
+    # minima, one loss and the retained-site offsets for each block.
+    allele_counts = 3 * n_sites * np.dtype(np.int32).itemsize
+    blocks = n_sites
+    per_block = blocks * (1 + 4 * 8) + (blocks + 1) * 8
+    # Each worker holds one K-1 by K-1 probability and mean table
+    # plus a loss and an emission vector over the remaining rows.
+    remaining = k - 1
+    endpoints = w * 8 * (2 * remaining**2 + 2 * remaining)
+    other += allele_counts + per_block + endpoints
+    assert wb_small >= other + fb_batch_buf
+    assert wb_small < other + fb_batch_buf + (2 << 20)
     assert fg_mod.working_bytes(1_000_000, 31, 76) < (2 << 30)
 
     # Readonly metadata arrays passed directly to mosaic_evidence_components match writable and compile no undeclared overload.

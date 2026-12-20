@@ -88,6 +88,15 @@ class _Partition:
             self.composition = None  # terms without it (a test of the class kernels alone) add nothing
             if composition is not None:
                 self.composition, self.class_type, self.sample_type = composition
+                n_types = int(self.composition.shape[-1])
+                self._class_type_weights = np.zeros((len(self.class_type), n_types), dtype=np.float64)
+                self._class_type_weights[np.arange(len(self.class_type)), self.class_type] = 1.0
+                if self.sample_type.ndim == 2:
+                    self._sample_type_weights: np.ndarray | None = np.ascontiguousarray(
+                        self.sample_type, dtype=np.float64
+                    )
+                else:
+                    self._sample_type_weights = None
             self.span = {(0, C.shape[1]): 0, **{(int(lo), int(hi)): 1 + r for r, (lo, hi) in enumerate(ranges)}}
             self.span[(0, C.shape[1])] = 0  # a single unit that covers the genome is the genome
             if getattr(C, "is_lazy_ancestry", False):
@@ -499,11 +508,26 @@ class _Partition:
 
     def _composition(self, kind, family, other, sign, slots, lo, hi, *, fam_buf: np.ndarray | None = None):
         """float64 [T, K, K]: what the held samples' ancestry along the map says about each class pair of the
-        task's slots (a latent slot: each class's transmitted share; a sequenced slot: its sample's)."""
+        task's slots (a latent slot: each class's transmitted share; a sequenced slot: its sample's continuous
+        interpolated transmitted share)."""
         held = self._held(kind, family, other, sign, self.span[(int(lo), int(hi))], fam_buf=fam_buf)
-        u = np.where(slots[:, 0, None] < 0, self.class_type[None, :], self.sample_type[np.maximum(slots[:, 0], 0)][:, None])
-        v = np.where(slots[:, 1, None] < 0, self.class_type[None, :], self.sample_type[np.maximum(slots[:, 1], 0)][:, None])
-        return held[np.arange(len(family))[:, None, None], u[:, :, None], v[:, None, :]]
+        if bool(np.all(slots[:, 0] < 0)) and bool(np.all(slots[:, 1] < 0)):
+            return held[:, self.class_type[:, None], self.class_type[None, :]]
+        if self._sample_type_weights is None:
+            u = np.where(slots[:, 0, None] < 0, self.class_type[None, :], self.sample_type[np.maximum(slots[:, 0], 0)][:, None])
+            v = np.where(slots[:, 1, None] < 0, self.class_type[None, :], self.sample_type[np.maximum(slots[:, 1], 0)][:, None])
+            return held[np.arange(len(family))[:, None, None], u[:, :, None], v[:, None, :]]
+        wu = np.where(
+            slots[:, 0, None, None] < 0,
+            self._class_type_weights[None, :, :],
+            self._sample_type_weights[np.maximum(slots[:, 0], 0)][:, None, :],
+        )
+        wv = np.where(
+            slots[:, 1, None, None] < 0,
+            self._class_type_weights[None, :, :],
+            self._sample_type_weights[np.maximum(slots[:, 1], 0)][:, None, :],
+        )
+        return np.einsum("bij,bki,blj->bkl", held, wu, wv)
 
     def class_half_sib_gains(self, first, second, *, prepared=None):
         """float64 [T]: the half-sib link gains of latent families first[t], second[t] (one shared latent parent,

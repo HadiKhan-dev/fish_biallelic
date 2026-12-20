@@ -3,7 +3,7 @@
 Covers:
 - B-010: Same-affinity Expansion.subtasks kept resident in _RESIDENT (zero inline pipe pickling),
   _passed_through preservation across multi-level kept continuations (zero /dev/shm re-copies per level),
-  PreparedPanel alt_probability/support stripping (~88% IPC reduction), and SharedEvidence /
+  PreparedPanel support stripping (~44% IPC reduction), and SharedEvidence /
   share_output wiring for assembly scoring and neutral arrays.
 - B-240: WorkerGroup.receive draining ready messages without waking the scheduler on pure
   shared+/shared- announcements, and scheduler skipping redundant ready_tasks sorts on idle ticks.
@@ -316,7 +316,7 @@ def test_b010_passed_through_preserves_shm_segment_across_kept_continuations(tmp
 
 
 def test_b010_strip_prepared_for_join_shrinks_bytes_and_preserves_exact_join_science():
-    """Stripping unused alt_probability/support saves ~87% of PreparedPanel bytes at K=30 and yields
+    """Stripping unused support saves ~44% of PreparedPanel bytes at K=30 and yields
     scientifically identical run_batch results."""
     from haplotype_reconstruction.contracts.assembly import strip_prepared_for_join
     from haplotype_reconstruction.contracts.panels import materialise
@@ -340,16 +340,16 @@ def test_b010_strip_prepared_for_join_shrinks_bytes_and_preserves_exact_join_sci
     stripped_prepared = strip_prepared_for_join(full_prepared)
 
     for full, stripped in zip(full_prepared, stripped_prepared, strict=True):
-        assert stripped.alt_probability.shape == (full.rows, 0)
+        assert_array_equal(stripped.alt_probability, full.alt_probability)  # stored unchanged
         assert stripped.support.shape == (full.rows, 0)
-        assert stripped.alt_probability.nbytes == 0 and stripped.support.nbytes == 0
+        assert stripped.support.nbytes == 0
         assert stripped.digest == full.digest
         assert_array_equal(stripped.positions, full.positions)
         assert_array_equal(stripped.kept, full.kept)
         assert_array_equal(stripped.released, full.released)
         assert_array_equal(stripped.inference, full.inference)
 
-    # Check K=30 byte reduction ratio (87.4% for float64 alt_probability + support).
+    # Check K=30 byte reduction ratio (43.7% for float64 support).
     k30_panel = replace(
         full_prepared[0],
         released=np.zeros((30, 500), dtype=np.int8),
@@ -368,7 +368,7 @@ def test_b010_strip_prepared_for_join_shrinks_bytes_and_preserves_exact_join_sci
         getattr(k30_stripped, f).nbytes
         for f in ("positions", "kept", "released", "inference", "alt_probability", "support")
     )
-    assert stripped_bytes / full_bytes < 0.15  # >85% reduction (~87.4%)
+    assert stripped_bytes / full_bytes < 0.57  # retain the ALT matrix for posterior distances
 
     # Verify materialise() and run_batch() give scientifically identical results.
     components = identity_components(full_prepared)
@@ -421,7 +421,7 @@ def test_b010_shared_evidence_attaches_across_forkserver_workers_and_unlinks(tmp
 
 @pytest.mark.parametrize("corrected", [False, True])
 def test_b010_expand_level_wires_shared_refs_strips_panels_and_matches_direct_run_batch(corrected):
-    """expand_level wires SharedArrayRef for scoring and plain, strips alt_probability/support,
+    """expand_level wires SharedArrayRef for scoring and plain, strips support,
     omits dead cohort, and produces scientifically identical JoinRecords to direct run_batch."""
     from haplotype_reconstruction.science.assembly.evidence import AssemblyEvidence, ReadMemory
     from haplotype_reconstruction.science.assembly.hierarchy.batch import run_batch
@@ -512,7 +512,9 @@ def test_b010_expand_level_wires_shared_refs_strips_panels_and_matches_direct_ru
             assert isinstance(batch_task.kwargs.get("plain"), SharedArrayRef)
         else:
             assert "plain" not in batch_task.kwargs
-        assert all(p.alt_probability.shape[1] == 0 and p.support.shape[1] == 0 for p in batch_item.prepared)
+        for original, sent in zip(prepared, batch_item.prepared, strict=True):
+            assert sent.support.shape[1] == 0
+            assert_array_equal(sent.alt_probability, original.alt_probability)  # stored unchanged
 
         via_shared = batch_task.function(*batch_task.args, **batch_task.kwargs)
         direct_task = replace(batch_item, prepared=prepared)
@@ -872,7 +874,7 @@ def test_b041_evidence_kernels_compile_only_declared_overloads():
 
 def test_b161_join_derivation_scoring_identity_avoids_touching_scoring_array():
     """When scoring_identity is provided, join_derivation never reads/copies/hashes scoring,
-    ignores batch index and unused alt_probability/support, and invalidates on any scientific input change."""
+    ignores batch index and unused support, and invalidates on any scientific input change."""
     from haplotype_reconstruction.stages.assembly import records as assembly_records
     from tests.methods.assembly_u._builders import identity_components, join_task, prepared_chain
 
@@ -900,7 +902,7 @@ def test_b161_join_derivation_scoring_identity_avoids_touching_scoring_array():
         code=code,
     ).identity
 
-    # Same identity with scoring=None, different batch index, or stripped/altered alt_probability & support.
+    # Same identity with scoring=None, different batch index, or stripped support.
     assert (
         assembly_records.join_derivation(
             replace(task, index=9),
@@ -921,6 +923,20 @@ def test_b161_join_derivation_scoring_identity_avoids_touching_scoring_array():
         ).identity
         == base
     )
+
+    # Even with identical hard calls, a changed probability can alter the nearest row.
+    from haplotype_reconstruction.stages.assembly.join_records import prepared_field_digests
+
+    alt = task.prepared[0].alt_probability.copy()
+    alt[0, 0] = 0.95 if alt[0, 0] > 0.5 else 0.05
+    variant = replace(task, prepared=(replace(task.prepared[0], alt_probability=alt), *task.prepared[1:]))
+    for candidate, expected in ((task, True), (variant, False)):
+        for digests in (None, prepared_field_digests(candidate.prepared)):
+            derived = assembly_records.join_derivation(
+                candidate, None, evidence_identity="ev-1", scoring_identity="score-1", code=code,
+                prepared_digests=digests,
+            )
+            assert (derived.identity == base) is expected
 
     # Changes to scoring_identity, evidence_identity, samples, site_span, released, inference, reverse all invalidate.
     assert (

@@ -484,11 +484,13 @@ def _assert_estimate_chain_invariances(
 
     # 2. Chromosome-mirror invariance (b -> B-1-b, e -> B-2-e).
     mirrored = _run_batches(n_samples, reverse_bins=True)
-    assert (mirrored.rate, mirrored.share, mirrored.error_rate, mirrored.mass) == (
-        ref.rate, ref.share, ref.error_rate, ref.mass
+    # v4.52.0 D08-11: continuous clipped float64 MAP-EM outputs compared within iterative tolerance (AGENTS.md §2.6).
+    assert_allclose(
+        [mirrored.rate, mirrored.share, mirrored.error_rate, mirrored.mass],
+        [ref.rate, ref.share, ref.error_rate, ref.mass],
+        rtol=1e-6,
+        atol=1e-8,
     )
-    # Iterative MAP-EM with derivative-free golden-section M-steps under mirror reversal: 1-ULP forward-backward drift
-    # can shift smooth 1-D peaks by ~sqrt(eps_mach) (~1e-8) (AGENTS.md §2.6: rtol=1e-6, atol=1e-8).
     assert_allclose(np.asarray(mirrored.trajectory), np.asarray(ref.trajectory), rtol=1e-6, atol=1e-8)
 
     # 3. Thread-count invariance (1 thread vs 2 threads).
@@ -593,7 +595,8 @@ def test_estimate_chain_edge_cases():
         44446, n_samples=16, n_classes=4, n_bins=1, missing_track_fraction=0.25
     )
     elig_1b = np.ones(raw_1b.shape[0], dtype=np.bool_)
-    expected_init_rate = fidelity._round_log(cfg.initial_switch_rate, cfg.estimate_grid, *RATE_BOUNDS)
+    # v4.52.0 D08-11: continuous clipped initial values without log-grid quantization.
+    expected_init_rate = float(np.clip(cfg.initial_switch_rate, *RATE_BOUNDS))
     rng_1b = np.random.default_rng(44447)
     read_1b = _make_read_batch(raw_1b, len(cap_1b), rng_1b, minor=1, nontrivial_matrices=True)
     for batch_1b in (raw_1b, read_1b):
@@ -621,14 +624,14 @@ def test_estimate_chain_edge_cases():
         )
         assert mod_bg.mass == 1.0  # exact by construction: destination_law(1, mass) == [1.0]
         assert_array_equal(mod_bg.destination, np.array([1.0]))
-        assert mod_bg.share == fidelity._round_log(SHARE_BOUNDS[0], cfg.estimate_grid, *SHARE_BOUNDS)
-        assert mod_bg.error_rate == fidelity._round_log(ERROR_RATE_BOUNDS[1], cfg.estimate_grid, *ERROR_RATE_BOUNDS)
+        assert mod_bg.share == SHARE_BOUNDS[0]
+        assert mod_bg.error_rate == ERROR_RATE_BOUNDS[1]
         assert len(mod_bg.trajectory) == cfg.estimation_iterations
         assert all(math.isfinite(row[3]) for row in mod_bg.trajectory)
 
     # 6. tracks=0 (all samples ineligible, and empty batch iterator): breaks immediately with empty trajectory.
     elig_none = np.zeros(n_samples, dtype=np.bool_)
-    expected_init_mass = fidelity._round_log(0.05, cfg.estimate_grid, *MASS_BOUNDS)
+    expected_init_mass = float(np.clip(0.05, *MASS_BOUNDS))
     for batches_fn in (lambda: iter([(raw, elig_none)]), lambda: iter(())):
         mod_zero = fidelity.estimate_chain(
             batches_fn, capable, morgans, cfg,
@@ -673,10 +676,13 @@ def test_estimate_chain_ref_alt_swap_invariance():
         swapped_panel, swapped_gl, case.observed, case.evidence_sites, cfg, B.genetic_map(),
         robustness_epsilon=0.01, site_correlation=0.05, emission_builder=B.builder(swapped_cohort), copy_mass=0.005,
     )
-    assert (m_swap.rate, m_swap.share, m_swap.error_rate, m_swap.mass) == (
-        m_orig.rate, m_orig.share, m_orig.error_rate, m_orig.mass
+    # v4.52.0 D08-11: continuous float64 MAP-EM estimates compared within iterative tolerance (AGENTS.md §2.6).
+    assert_allclose(
+        [m_swap.rate, m_swap.share, m_swap.error_rate, m_swap.mass],
+        [m_orig.rate, m_orig.share, m_orig.error_rate, m_orig.mass],
+        rtol=1e-6,
+        atol=1e-8,
     )
-    # Iterative MAP-EM trajectory under 1-ULP REF/ALT swap drift: golden-section M-steps resolve peaks to ~sqrt(eps) (~1e-8) (AGENTS.md §2.6).
     assert_allclose(np.asarray(m_swap.trajectory), np.asarray(m_orig.trajectory), rtol=1e-6, atol=1e-8)
 
 

@@ -91,8 +91,8 @@ def test_zero_loss_observed_edges_match_full_offset_chain(minor):
     cache = reads.DepthCache(coverage, params)
     tables = cache.build(gaps, survival, coverage, nmax, minor, params, cache_bytes=64 << 20, map_work=map)
     post, transitions, counts = reads.observed_depth_operators(depth, tables)
-    # Only the transitions at observed depth should have been materialised.
-    assert np.count_nonzero(tables._resident.flags) <= len(coverage) * (len(gaps) - 1)
+    # Only the transitions at observed depth (at most 2 bracketing survival bins per gap, D03-16) should be materialised.
+    assert np.count_nonzero(tables._resident.flags) <= 2 * len(coverage) * (len(gaps) - 1)
     full, reference, depths = reads.offset_operators_fast(depth, coverage, 0., tables)
     assert post.shape == (len(gaps), len(coverage), 1)
     np.testing.assert_array_equal(counts, depths[:, :, :1])

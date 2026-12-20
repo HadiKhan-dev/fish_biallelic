@@ -18,11 +18,20 @@ import numpy as np
 from haplotype_reconstruction.contracts.panels import PreparedPanel
 from haplotype_reconstruction.engine.records import record_diagnostic
 from haplotype_reconstruction.science.assembly.evidence import DEFAULT_PILOT_WIDTH, READ_CLASSES, ReadMemory
+from haplotype_reconstruction.science.assembly.prepared import scoring_alleles, site_informativity
 from haplotype_reconstruction.science.painting.parameters import PaintingParameters
+from haplotype_reconstruction.science.selection.parameters import PathReleaseParameters
 
 from ..record_support import DerivationCache
 
-__all__ = ["ReadMemorySource", "objective_sites", "open_builder", "open_read_memory", "source_identity"]
+__all__ = [
+    "ReadMemorySource",
+    "objective_site_weights",
+    "objective_sites",
+    "open_builder",
+    "open_read_memory",
+    "source_identity",
+]
 
 _READ_SETUP_PREFIX = "assembly/read_setup/"
 _READ_SETUP_SCHEMA = 1
@@ -169,17 +178,41 @@ def open_builder(source: ReadMemorySource, *, evidence=None, reader=None, store=
 
 
 def objective_sites(prepared: Sequence[PreparedPanel], sites: int) -> np.ndarray:
-    """bool[sites]: the contig sites the assembly objectives read, in their own expression: kept sites of a PREPARED
-    panel at which some row's reading is called (``kept & any(inference >= 0)``: the join's usable sites,
-    science.assembly.join.emissions.binned_emissions, and the refinement objective's sites,
-    ComponentWorkspace.kept). It reads the prepared panels' ``inference``, never the released calls, so it stays
-    the objectives' own site set whatever the reading of the prepared panels is."""
+    """Kept sites with a non-uniform graded founder reading in the assembly likelihood."""
     mask = np.zeros(int(sites), dtype=np.bool_)
     for panel in prepared:
         start = int(panel.site_start)
         kept = np.asarray(panel.kept, dtype=np.bool_)
-        mask[start : start + len(kept)] = kept & np.any(np.asarray(panel.inference) >= 0, axis=0)
+        mask[start : start + len(kept)] = kept & np.any(scoring_alleles(panel) >= 0, axis=0)
     return mask
+
+
+def objective_site_weights(
+    prepared: Sequence[PreparedPanel],
+    sites: int,
+    *,
+    release_level: float | None = None,
+) -> np.ndarray:
+    """float64[sites]: continuous site weights in [0, 1] for read-sharing stay chains (D05-07).
+
+    Uses smooth ``site_informativity`` on ``panel.alt_probability`` when present and non-placeholder,
+    floored by called ``inference`` sites so hard-called sites keep weight 1.0 while near-threshold
+    posteriors transition smoothly to 0.0 instead of splicing read-memory chains discontinuously.
+    """
+    level = PathReleaseParameters().min_call_probability if release_level is None else float(release_level)
+    weights = np.zeros(int(sites), dtype=np.float64)
+    for panel in prepared:
+        start = int(panel.site_start)
+        kept = np.asarray(panel.kept, dtype=np.bool_)
+        hard = (kept & np.any(np.asarray(panel.inference) >= 0, axis=0)).astype(np.float64)
+        alt = getattr(panel, "alt_probability", None)
+        if alt is not None:
+            alt_arr = np.asarray(alt, dtype=np.float64)
+            if alt_arr.size and np.any(np.abs(alt_arr - 0.5) > 1e-12):
+                soft = site_informativity(alt_arr, kept, level)
+                hard = np.maximum(hard, soft)
+        weights[start : start + len(kept)] = hard
+    return weights
 
 
 def open_read_memory(
@@ -194,6 +227,7 @@ def open_read_memory(
     reader=None,
     store=None,
     detection=None,
+    release_level: float | None = None,
 ) -> ReadMemory:
     """The role's ReadMemory: the objective sites of its ``prepared`` panels (the panels the role's joins and
     refinement read: science.assembly.prepared.prepare_panels of its selected panels) and the three-class chain's
@@ -205,6 +239,7 @@ def open_read_memory(
     builder = open_builder(source, evidence=evidence, reader=reader, store=store, detection=detection)[0]
     columns = np.arange(int(sites), dtype=np.int64)
     objective = objective_sites(prepared, sites)
+    weights = objective_site_weights(prepared, sites, release_level=release_level)
 
     def operators(first: int, stop: int):
         return builder.site_operators(columns, slice(int(first), int(stop)), laws=True)
@@ -223,4 +258,5 @@ def open_read_memory(
         operators,
         report,
         pilot_width=max(1, int(getattr(builder, "_max_offsets", DEFAULT_PILOT_WIDTH))),
+        objective_weights=weights,
     )

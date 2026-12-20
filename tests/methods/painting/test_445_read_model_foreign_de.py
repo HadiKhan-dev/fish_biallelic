@@ -522,9 +522,12 @@ def test_gamma_weights_skip_corrected_override_resident_and_bypass():
     assert bool(bypass[3]) and not bool(bypass[:3].any())
     weight = builder.gamma_weights(rows, bypass)
     apply_g = weight > 0
-    assert_array_equal(apply_g, [True, False, True, False])
+    # v4.52.0 D08-07: gamma_weights is decoupled from deep-read bypass so sample 3 retains its library weight.
+    assert_array_equal(apply_g, [True, False, True, True])
     # Independent limits, with tolerance for elementary function rounding.
-    assert_allclose(weight, [np.exp(-500 / 30000), 0., np.exp(-500 / 130), 0.], rtol=RTOL, atol=ATOL)
+    assert_allclose(
+        weight, [np.exp(-500 / 30000), 0.0, np.exp(-500 / 130), np.exp(-500 / 30000)], rtol=RTOL, atol=ATOL
+    )
 
     # Override detection on full MissedLikelihoods AND resident_columns slice
     gl_base = rng.dirichlet(np.ones(3), size=(n_samples, n_sites))
@@ -532,7 +535,8 @@ def test_gamma_weights_skip_corrected_override_resident_and_bypass():
     ov_gl = np.full((n_samples, len(ov_sites), 3), 1.0 / 3.0, dtype=np.float64)
     missed_full = MissedLikelihoods(gl_base, None, override_sites=ov_sites, override_gl=ov_gl)
     sel_cols = np.array([1, 2, 5, 7, 10, 13], dtype=np.int64)
-    mask_full = read_inputs._override_site_mask(missed_full, sel_cols)
+    weight_full, _ = read_inputs._gather_overrides(missed_full, sel_cols, slice(None))
+    mask_full = weight_full > 0
     assert_array_equal(mask_full, [False, True, False, True, False, True])
 
     # Resident-copy MissedLikelihoods re-indexes override_sites into local copy columns
@@ -550,7 +554,8 @@ def test_gamma_weights_skip_corrected_override_resident_and_bypass():
     missed_res = MissedLikelihoods(_ResidentWrapper(gl_base), None, override_sites=ov_sites, override_gl=ov_gl)
     res_copy = missed_res.resident_columns(sel_cols)
     local_sites = np.arange(len(sel_cols), dtype=np.int64)
-    mask_res = read_inputs._override_site_mask(res_copy, local_sites)
+    weight_res, _ = read_inputs._gather_overrides(res_copy, local_sites, slice(None))
+    mask_res = weight_res > 0
     assert_array_equal(mask_res, mask_full)
 
     # Confirm gamma is exact 1.0 on override sites & inactive samples, != 1.0 on active non-override sites.
@@ -563,9 +568,11 @@ def test_gamma_weights_skip_corrected_override_resident_and_bypass():
         mask_res,
         gamma_weight=weight,
     )
-    assert_allclose(gamma[[1, 3]], 1.0, rtol=RTOL, atol=ATOL)
+    # v4.52.0 D08-07: corrected row 1 skips gamma (exact 1.0), while deep uncorrected row 3 retains active gamma.
+    assert_allclose(gamma[1], 1.0, rtol=RTOL, atol=ATOL)
     assert_allclose(gamma[:, mask_res], 1.0, rtol=RTOL, atol=ATOL)
     assert np.all(np.abs(gamma[0, ~mask_res] - 1.0) > 0.05)
+    assert np.all(np.abs(gamma[3, ~mask_res] - 1.0) > 0.05)
     # Both eligible rows have identical counts. The change from unit weight scales with survival.
     assert_allclose((gamma[2] - 1.) * weight[0], (gamma[0] - 1.) * weight[2], rtol=RTOL, atol=ATOL)
 
@@ -1142,7 +1149,7 @@ def test_read_emissions_confidence_ratio_build_at_compute_held_and_stage_builder
         "evidence",
         ev_id,
         dict(
-            schema=5,
+            schema=6,
             gl_encoding="dense",
             contig="c1",
             sample_ids=[f"s{i}" for i in range(n_samples)],

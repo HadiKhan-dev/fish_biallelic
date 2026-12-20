@@ -74,10 +74,7 @@ Cost and scope: O(K^2). These terms describe the unit’s work/storage dimension
 Before any move, each contig records the histogram of its start-state single-flip gains by carrier class (one carrier,
 2, 3-4, 5-8, 9-16, 17-32, 33 or more, of the expected carrier counts of [fr02](#fr02); one carrier never departs), each
 gain the refit's own: the posterior carriers' cells mixed by their pair masses ([fr08](#fr08)). The run's histograms are summed (integer counts, any
-order). Zero gains use an exact zero bin, preserving their neutral likelihood contribution. Nonzero gains use the symmetric signed bin midpoints. Classes pool with the next class of more carriers until a pool holds 4,096 cells (the top class pools
-downward), and each pool's discordance coefficient c maximises sum log(1 - c + c exp(G)) over its cells on
-[0.5 / max(cells, 4,096), 1/2]; the class penalty is log((1 - c) / c). c is a working coefficient, not the probability
-that a call is wrong. One coefficient per class and run (4.21 A7: the arm frozen by gate G7', ADVICE2 16.2; per contig
+order). Zero gains use an exact zero bin, preserving their neutral likelihood contribution. Nonzero gains use the symmetric signed bin midpoints. Fit each identifiable carrier class separately, with discounted borrowing from nearby classes and a fixed conservative pseudocount. The mixture score and borrowing ignore neutral gains. The lower bound on the coefficient uses all scored cells across the run and equals 0.5 divided by the larger of 4,096 and the run total. The upper bound is one half. The prior penalty is the log odds of concordance and interpolates between finite class anchors in log carrier count. The coefficient is a working penalty parameter. One coefficient per class and run (4.21 A7: the arm frozen by gate G7', ADVICE2 16.2; per contig
 the estimates were unstable on TroMau's halves). The histograms score cells under the observation law at the run's site
 allele-loss rates ([fr09](#fr09)), so they follow the run's allele-loss fit: the histograms, the priors and every contig's
 moves run in the run-wide pedigree step.
@@ -224,18 +221,17 @@ step to 0.05 on the same intervals) changes 0 decisions on b2_tc2, TroMau, b_bc8
 b_d3p_f0, with no collapse on 2x depth designs, while pushing the largest share fits over 1 minute (67 to 99 s vs 3 to
 21 s at step 0.1).
 
-**The run's mixture.** ALT loss and REF loss at one rate $m_1$ of the loss grid, the two sharing one share; each of the
-conversion, misfit and balance classes a mixture over its own grid, every grid rate a component with its own share
-(each conversion rate's two directions sharing one, each balance value's ALT and REF deficits sharing one), so a
-class's site likelihood is a marginal over its rates. A per-site maximum over the grid would give the graded classes a per-site bonus the one-rate loss
-class lacks: on the replays below it took 12 to 21 % of the sites into the balance class in simulations without any
-site balance shift, and with them many true hard sites. For every $m_1$ the shares are at the maximum of the share log
+**The run's mixture.** Fit all loss, conversion, misfit and balance rates jointly across
+scored sites. Each rate has its own share. Corresponding ALT and REF loss rates share a
+group, as do the two directions of each conversion and balance rate. Each group divides its
+mass equally among its members. The class likelihood therefore averages over rates using
+their fitted masses. The group shares maximise the log
 likelihood $\ell(x) = \sum_s \log \sum_g W_{sg} x_g$ over the simplex of the share groups ($W_{sg}$ the group's mean
 component likelihood at site $s$), a concave maximisation (the mixture-weight maximum likelihood; Koenker and Mizera
 2014). A simplex EM reaches it only slowly where shares are small: on b_bc8 it stopped at its 20,000-update guard in
-every $m_1$ with shares still moving (over an hour at 32 threads). It is solved by a primal log-barrier path:
+each historical single-rate fit with shares still moving (over an hour at 32 threads). It is solved by a primal log-barrier path:
 maximise $\ell(x) + \mu \sum_g \log x_g$ (strictly concave, so each maximiser is unique and independent of the start)
-by Newton steps on the 16 group shares under $\sum_g x_g = 1$, one parallel fixed-chunk pass over the sites per step for
+by Newton steps on the group shares under $\sum_g x_g = 1$, one parallel fixed-chunk pass over the sites per step for
 $\ell$, its gradient and its Hessian, with a backtracking line search inside the simplex (a step whose increase is
 below the objective's floating-point resolution taken in full); each centre exact (the Newton step moves no share in
 floating point), then $\mu / 10$, from $\mu = S / G$ and `MISS_SHARE_START`, until the barrier's duality gap $G\mu$
@@ -247,24 +243,33 @@ reached are recorded. Groups the data cannot tell apart (a flat optimal face) fo
 face's analytic centre (identical groups get equal shares): the tie rule, deterministic. A first version stopped at
 the first centre meeting the EM rule, which can sit far from the maximiser along nearly flat directions (Sol review
 C's fixture, 1,000 sites at relative likelihoods $(1, 1 + 10^{-10})$: $(0.5, 0.5)$ against the maximum $(0, 1)$; the
-barrier now ends at $(9 \times 10^{-7}, 1)$). The line-search constants and the factor 10 shape the path only. The $m_1$ with the largest total log likelihood is kept. A class's weight and share are its components' sums over both directions. A site is hard in a direction when its
-normalized profile-mixture weight of that direction's loss component at $m_1$, against every component, reaches
-`RELEASE_POSTERIOR` (the profiles maximise over the founder alleles with the same reads, so these are empirical
-weights on profile scores, not calibrated posterior probabilities); its deployed $m_j$ is its own best rate of that
-direction on the evaluated grid, signed by the direction (the gate is not recomputed at that rate). The
-conversion and misfit classes also export sparse gated site overrides at the same `RELEASE_POSTERIOR` gate
-(`gated_site_classes`): at each scored site whose summed conversion weight or summed misfit weight reaches
-`RELEASE_POSTERIOR`, the site's normalized weights over `ordinary` plus whichever of conversion or misfit reached the
-gate are stored in `founder_refit/miss_fit` (`class_sites`, `class_weights`), while allele loss stays on the signed
-loss channel, balance stays out (leaving balance-shifted sites untouched), and family phase's `site_error` stays active.
+barrier now ends at $(9 \times 10^{-7}, 1)$). The line-search constants and the factor 10 shape the path only.
+
+The loss weight for one direction sums the site's component weights over all rates in that
+direction. These are empirical weights on profile likelihoods, which use the same reads to
+fit the founder alleles. For the deployed rate, normalise just the components of that direction
+and take their mean rate. Equivalently, a rate contributes in proportion to its fitted share
+times the likelihood of the site's data under that rate. ALT loss has positive sign and REF
+loss has negative sign. The reported run-wide mean uses the fitted shares of both directions.
+
+Scale the site's rate by a smoothstep of the direction weight from zero at 0.5 to one at
+`RELEASE_POSTERIOR`. The high-confidence site counts still use `RELEASE_POSTERIOR`.
+Only one direction or class can have weight above 0.5. For conversion and misfit,
+`gated_site_classes` applies the same ramp to the component weights of the chosen class
+and assigns the remaining mass to ordinary. Balance shifts leave the site untouched.
+The sparse overrides are stored in `founder_refit/miss_fit` (`class_sites`, `class_weights`).
 The refit, reference decode and family phase form sparse likelihoods only at gated sites
 (`site_class_likelihoods`). The misfit redraw uses the fine painting's genotype predictions
 for other samples where available and the evidence fallback elsewhere. Repaint loads those
 predictions even when no donor is named. Conversion alone does not need them. QC-A corrected
 rows keep their replacement likelihoods. All other rows use a shared per-cell log scale
-that respects REF and ALT exchange. Pedigree preparation reuses the selected-marker support
+that respects REF and ALT exchange. The foreign-read model in repaint and family phase
+also needs the probability of replacing one read. Two additional ratios per sample
+and gated site (16 bytes) use separate log scales for the two homozygotes so a
+small likelihood relative to the best genotype cannot erase the ratio.
+Pedigree preparation reuses the selected-marker support
 established during the corrected reference decode. The run's record (`founder_refit/miss_fit`) holds
-$m_1$, the class and component shares, per-class and per-direction site counts and every contig's hard sites with their
+the mean loss rate, the class and component shares, per-class and per-direction site counts and each contig's active sites with their
 signed rates, loss weights and sparse gated class sites/weights; the refit's histogram and moves, and every later stage,
 read it (their identities bind it), and the report writes `founder_refit/site_miss.csv` (with the lost allele) and
 `site_miss_fit.csv`.

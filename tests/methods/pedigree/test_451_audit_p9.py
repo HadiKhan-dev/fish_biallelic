@@ -115,7 +115,7 @@ def test_p9_04_budget_kernels_sparse_clear_and_parallel_parity():
         miss = (raw[:, :, 0] < 0) | (raw[:, :, 1] < 0)
         raw[miss] = -1
 
-        # 1. occupancy vs pure-Python reference
+        # 1. occupancy vs pure-Python reference (D09-08: exact distributional allele-sharing overlap)
         flat, reuse = bud_prep.occupancy(raw, ends)
         used_r = np.zeros(n)
         dev_r = np.zeros(n)
@@ -123,7 +123,7 @@ def test_p9_04_budget_kernels_sparse_clear_and_parallel_parity():
         avail_r = np.zeros((n, n))
         first = 0
         for end in ends.tolist():
-            modes = np.full((n, 2), -1, dtype=np.int64)
+            dists_r: list[dict[tuple[int, int], float]] = []
             for i in range(n):
                 cnt: dict[tuple[int, int], int] = {}
                 tot = 0
@@ -136,25 +136,28 @@ def test_p9_04_budget_kernels_sparse_clear_and_parallel_parity():
                     tot += 1
                 used_r[i] += tot
                 if tot == 0:
-                    modes[i, 0] = -2
+                    dists_r.append({})
                 else:
                     hi = max(cnt.values())
                     dev_r[i] += tot - hi
-                    winners = [k for k, c in cnt.items() if c == hi]
-                    if len(winners) == 1:
-                        modes[i, 0], modes[i, 1] = winners[0]
+                    dists_r.append({k: c / tot for k, c in cnt.items()})
             for i in range(n):
-                a, b0 = int(modes[i, 0]), int(modes[i, 1])
-                if a == -2:
+                if not dists_r[i]:
                     continue
                 for j in range(i + 1):
-                    p, q = int(modes[j, 0]), int(modes[j, 1])
-                    if p == -2:
+                    if not dists_r[j]:
                         continue
                     avail_r[i, j] += end - first
-                    same = (a == b0) if j == i else (a == p or a == q or b0 == p or b0 == q)
-                    if same or a < 0 or p < 0:
-                        together_r[i, j] += end - first
+                    if i == j:
+                        ov = sum(p for (u, v), p in dists_r[i].items() if u == v)
+                    else:
+                        ov = sum(
+                            pi * pj
+                            for (a, b0), pi in dists_r[i].items()
+                            for (p, q), pj in dists_r[j].items()
+                            if a in (p, q) or b0 in (p, q)
+                        )
+                    together_r[i, j] += (end - first) * ov
             first = end
         flat_r = used_r / b * np.exp(-25.0 * dev_r / np.maximum(used_r, 1.0))
         reuse_r = np.zeros(n)

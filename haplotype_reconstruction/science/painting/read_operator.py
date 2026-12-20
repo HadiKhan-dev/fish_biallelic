@@ -184,7 +184,12 @@ def _het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override, out
 
 
 def het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override=None, *, gamma_weight=None) -> np.ndarray:
-    """float64[N, L]: read_model heterozygote anchoring factor gamma(s, t) (exact 1.0 where inactive)."""
+    """float64[N, L]: read_model heterozygote anchoring factor gamma(s, t) (exact 1.0 where inactive).
+
+    ``is_override`` may be a boolean site mask or continuous per-site override weights ``w_override`` in ``[0, 1]``
+    (D08-19); continuous weights smoothly interpolate ``gamma`` toward ``1.0`` via
+    ``eff = gamma_weight * (1 - w_override)``, ``out = eff * gamma + (1 - eff)``.
+    """
     seen_arr = np.require(seen, dtype=np.bool_, requirements=("C", "W"))
     samples, sites = seen_arr.shape
     apply_arr = np.require(apply_gamma, dtype=np.bool_, requirements=("C", "W"))
@@ -200,19 +205,32 @@ def het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override=None,
         if het_q is None
         else np.require(het_q, dtype=np.float64, requirements=("C", "W"))
     )
-    ov_arr = (
-        np.zeros(sites, dtype=np.bool_)
-        if is_override is None
-        else np.require(is_override, dtype=np.bool_, requirements=("C", "W"))
-    )
+    site_keep: np.ndarray | None = None
+    if is_override is None:
+        ov_arr = np.zeros(sites, dtype=np.bool_)
+    else:
+        ov_raw = np.asarray(is_override)
+        if ov_raw.dtype == np.bool_:
+            ov_arr = np.require(ov_raw, dtype=np.bool_, requirements=("C", "W"))
+        else:
+            ov_f = np.clip(np.asarray(ov_raw, dtype=np.float64), 0.0, 1.0)
+            ov_arr = np.require(ov_f >= 1.0, dtype=np.bool_, requirements=("C", "W"))
+            site_keep = 1.0 - ov_f
     out = np.empty((samples, sites), dtype=np.float64)
     with bounded_team(samples):
         _het_gamma_table(counts_arr, seen_arr, q_arr, float(het_inv), apply_arr, ov_arr, out)
-    if gamma_weight is not None:
-        # Linear interpolation of the two fixed-depth count laws in probability space.
-        # Disabled, unobserved and overridden cells have ratio one under either law.
-        out *= gamma_weight[:, None]
-        out += 1.0 - gamma_weight[:, None]
+    if gamma_weight is not None or site_keep is not None:
+        # Linear interpolation of the fixed-depth count laws in probability space across both sample
+        # sharing weights and continuous site-class override weights (D08-19).
+        if gamma_weight is not None and site_keep is not None:
+            eff = np.asarray(gamma_weight, dtype=np.float64)[:, None] * site_keep[None, :]
+        elif gamma_weight is not None:
+            eff = np.asarray(gamma_weight, dtype=np.float64)[:, None]
+        else:
+            assert site_keep is not None
+            eff = site_keep[None, :]
+        out *= eff
+        out += 1.0 - eff
     return out
 
 
@@ -1127,7 +1145,7 @@ def bin_matrices(tape, initial, weight, bins=None, *, shared=None, swap_perm=Non
 
 @kernel(
     overloads=sigs(
-        "f64[4], f64[3], b[2], f64[3], f64[1], f64[2], b[1], f64[3], f64[1], f64*2, f64[2], f64[4], f64[3]*2"
+        "f64[4], f64[3], b[2], f64[3], f64[1], f64[2], b[1], f64[3], f64[1], f64*2, f64[2], f64[4], f64[3]*2, i64[1], f64[3]"
     ),
     cache=True,
     parallel=True,
@@ -1135,7 +1153,7 @@ def bin_matrices(tape, initial, weight, bins=None, *, shared=None, swap_perm=Non
 )
 def _build_site_tables_coherent(
     class_lik, law_own, seen, counts, error, loss_site, bypass, gl, miss, hom_factor, allele_misread,
-    gamma_site, kappa_own, r_ref, r_alt,
+    gamma_site, kappa_own, r_ref, r_alt, donor_slots, donor_ratios,
 ):
     """Precompute per-(sample, site) own count ratios kappa_own[N, L, 4, C] and donor ratios r_ref[N, L, 4],
     r_alt[N, L, 4] using per-site conditional depth-HMM loss loss_site[N, L], optional read_model heterozygote
@@ -1176,6 +1194,19 @@ def _build_site_tables_coherent(
                 exp_p = e if cfg == 0 else (1.0 - e if cfg == 3 else 0.5)
                 r_ref[s, t, cfg] = donor_ratio(np.int64(cfg), np.int64(0), alt_f, dp, e, ls, exp_p, allele_misread)
                 r_alt[s, t, cfg] = donor_ratio(np.int64(cfg), np.int64(1), alt_f, dp, e, ls, exp_p, allele_misread)
+            # At a converted or misfit site the ordinary error rate
+            # alone is no longer the denominator of the count ratio.
+            # Replacing by the same allele leaves every class unchanged.
+            # Mix the opposite-donor ratio over misreading and read loss
+            # before splitting the recipient's missed-allele branches.
+            slot = donor_slots[t] if len(donor_slots) else -1
+            if slot >= 0 and dp > 0.0:
+                ref_delta = (1.0 - ls) * (donor_ratios[s, slot, 0] - 1.0)
+                alt_delta = (1.0 - ls) * (donor_ratios[s, slot, 1] - 1.0)
+                r_ref[s, t, 0] = 1.0 + allele_misread * ref_delta
+                r_alt[s, t, 0] = 1.0 + (1.0 - allele_misread) * ref_delta
+                r_ref[s, t, 3] = 1.0 + (1.0 - allele_misread) * alt_delta
+                r_alt[s, t, 3] = 1.0 + allele_misread * alt_delta
             if has_gamma:
                 gamma = gamma_site[s, t]
                 if gamma != 1.0 and g1 > 0.0:
@@ -1933,7 +1964,7 @@ def coherent_site_tables(
     parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss_site, survival, depth, bypass,
     allele_misread=0.0, miss=None, homozygote_factor=0.0, *,
     het_q=None, het_inv=0.0, apply_gamma=None, is_override=None, gamma_weight=None,
-    background_prior: float = FOREIGN_BACKGROUND_PRIOR,
+    background_prior: float = FOREIGN_BACKGROUND_PRIOR, donor=None,
 ):
     """Build site tables and entry law for the coherent foreign read chain (M-B02 + M-B01 gamma anchoring).
 
@@ -1973,10 +2004,12 @@ def coherent_site_tables(
     else:
         gamma_site = np.empty((0, 0), dtype=np.float64)
 
+    if donor is None:
+        donor = (np.empty(0, np.int64), np.empty((0, 0, 2), np.float64))
     with bounded_team(samples):
         _build_site_tables_coherent(
             class_lik, law_own, observed, counts, error, loss_site, bypass, gl, miss_arr,
-            float(homozygote_factor), float(allele_misread), gamma_site, kappa_own, r_ref, r_alt,
+            float(homozygote_factor), float(allele_misread), gamma_site, kappa_own, r_ref, r_alt, *donor,
         )
 
     if sites > 0:

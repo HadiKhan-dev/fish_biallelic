@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from fractions import Fraction
 from itertools import combinations
 
 import numpy as np
@@ -376,7 +377,9 @@ def test_cr_b1_combinations_capped_and_json_serializable():
         choices, _PASS_L, _PASS_S, _COST, CountRuleParameters(shadow_combinations=2048), ev, reverse=False
     )
     assert time.perf_counter() - t0 < 1.0
-    assert seen == [(1, False)]
+    # 4.52 D06-06: an overflowing family is evaluated on a bounded symmetric subset of shadow_combinations paths
+    # (still count_unverified), no longer on the incumbent alone.
+    assert seen == [(2048, False)]
     assert details["combinations"] == MAX_COMBINATIONS
     assert details["combinations_capped"] is True
     assert details["count_unverified"] is True
@@ -398,7 +401,7 @@ def test_cr_b1_combinations_capped_and_json_serializable():
 
 
 def test_cr2_row_geometry_bounded_cache_and_parity(monkeypatch):
-    """RowGeometry matches brute-force Hamming and strictly bounds both subset and row-distance caches."""
+    """RowGeometry matches a brute-force Laplace mismatch rate and strictly bounds both subset and row-distance caches."""
     rng = np.random.default_rng(44603)
     calls = rng.integers(0, 2, size=(30, 80)).astype(np.int8)
     calls[rng.random(calls.shape) < 0.15] = -1
@@ -407,20 +410,16 @@ def test_cr2_row_geometry_bounded_cache_and_parity(monkeypatch):
     geom_swap = RowGeometry([complement_calls(calls)])
 
     def brute(row, covered):
+        # 4.52 D06-27: nearest rows minimise the Laplace-regularised mismatch rate (mismatches + 1/2) / (overlap + 1)
+        # over jointly called sites; a row with no overlap sits at 1/2. Rates are compared as exact fractions.
         target = calls[row]
-        best = None
-        out = []
+        rates = []
         for c in covered:
             both = (target >= 0) & (calls[c] >= 0)
-            if not np.any(both):
-                continue
-            d = int(np.count_nonzero((target != calls[c]) & both))
-            if best is None or d < best:
-                best = d
-                out = [c]
-            elif d == best:
-                out.append(c)
-        return tuple(covered) if best is None else tuple(out)
+            mismatches = int(np.count_nonzero((target != calls[c]) & both))
+            rates.append(Fraction(2 * mismatches + 1, 2 * (int(np.count_nonzero(both)) + 1)))
+        best = min(rates)
+        return tuple(c for c, rate in zip(covered, rates, strict=True) if rate == best)
 
     # 12,000 distinct 4-subsets of {1..29} (C(29,4) = 23,751) exceed _NEAREST_CACHE_ENTRIES = 4096.
     subsets = [sub for _, sub in zip(range(12_000), combinations(range(1, 30), 4), strict=False)]

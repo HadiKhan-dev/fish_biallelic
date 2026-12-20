@@ -239,7 +239,13 @@ Cost and scope: O(N L). These terms describe the unit’s work/storage dimension
 <a id="ec18"></a>
 ## ec18 Shared-binomial fit: EM starts, stationary polish, endpoint equivalence and representative
 
-Sort sample histograms by content, fit all declared shared-binomial starts, and enforce monotonicity, finiteness and stationarity. Polish and compare endpoints with the declared equivalence/representative rule, then restore the sample axis. Distinct unresolved endpoints cause a recorded fallback. All start and pair indices address the original attempted starts.
+Sort training histograms by content, polish the EM starts and keep one
+representative of each numerically distinct mode. Average symmetric logits
+with weights proportional to the likelihoods of these representatives.
+Score the resulting model on the training histogram. Near an absent class
+or a separation boundary, interpolate toward a nested fit using the
+likelihood gain, with the transition spanning 6 to 14 nats. Record the
+training score at the actual returned parameters.
 
 Pure-heterozygote and pure-homozygote alternatives assign zero probability to the absent genotype class
 in both training and held-out prediction. The error channel remains active. Finite boundary logits
@@ -253,6 +259,10 @@ Cost and scope: O(N C). These terms describe the unit’s work/storage dimension
 
 <a id="ec19"></a>
 ## ec19 Pooled sample binomial (diagonal-Laplace empirical Bayes)
+
+Try a symmetric interior start when a sample's unregularised mixture
+contains a component below 0.001. Require an improved likelihood and
+separated classes. Curvature alone cannot trigger or suppress this check.
 
 Fit sample-local binomial coordinates, estimate diagonal curvature/variance, and fit pooled hyperparameters from finite informative samples. Use the shared value when variance information is insufficient and a point mass when the between-sample variance is at its boundary. Refit with the empirical-Bayes prior; weak curvature is not treated as precise evidence.
 
@@ -347,9 +357,19 @@ Parameters by name: `minimum_total_depth`, `discovery_sites`. Values, units and 
 Cost and scope: O(N L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="ec25"></a>
-## ec25 Founder view (QC-flagged samples as missing for founder construction)
+## ec25 Founder view and sample quality
 
-Expose a founder-construction view in which QC-flagged samples are neutral/missing. Keep the original evidence for downstream sample inference. Exclusion therefore changes who supports founder estimation without deleting an individual from the run.
+The binary contamination flag is a reporting decision. Let $w$ denote the library's clean fraction,
+the complement of the cubic smoothstep across six likelihood-ratio statistic units on either side of
+the reporting threshold. This is a working evidence weight. It has no external probability calibration.
+
+The r5 recount and the empirical site-information calculation weight library contributions by $w$.
+The cohort and leave-one-out fits, observation pilot, discovery, selection, assembly and founder refit
+read normalized founder likelihoods $wL_g+(1-w)/3$. Zero weight masks the observation altogether.
+The checkpoint stores $w$ and the unmodified likelihoods so that painting and the sample's own
+phase use its original evidence. Carrier contributions in phase and their leave-one-out subtractions
+use the same weight. Count-based yield estimation and site-error calibration also account for the
+fraction replaced by the independent downstream contamination correction.
 
 Implementation: [stages/evidence/records.py](../../haplotype_reconstruction/stages/evidence/records.py), [contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 

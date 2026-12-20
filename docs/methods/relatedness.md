@@ -267,42 +267,48 @@ the fitted slots and the both-latent comparison include the pair's composition e
 This conditional procedure does not establish independence from the pair's reads.
 
 With at least one sequenced slot, the chain follows two indicators (I_u, I_v) of whether the pair received the same
-copy of each parent. Each flips at 2c per bp. A site must have a most likely parent genotype pair with at least
-one heterozygote and posterior at least `site_posterior`. The both-latent comparison must also support segregation
-at `segregation_posterior`. With two latent slots only the both-heterozygous sites above the posterior gate enter.
+copy of each parent. Each flips at 2c per bp. Parental genotype and segregation
+support receive full weight at the corresponding posterior thresholds and taper
+below them on the log-odds scale. The comparison with both slots latent limits
+dependence on a sequenced parent.
 The indicator sum S = I_u + I_v distinguishes zero, one and two shared copies, with stationary probabilities
 (1/4, 1/2, 1/4). At distance d each indicator switches with probability (1 − exp(−4cd))/2.
 
 **Emission.** The selection only chooses the sites. At each selected site the pair's likelihood of each chain state is averaged over the leave-pair-out law of the parents' genotype pair (all nine pairs), the exact marginal. Conditioning on the most likely pair instead treats its residual posterior as zero: in a simulated sib-ship whose two parents were sequenced at depth 10.5, the parents' genotype miscalls (which parent is heterozygous, invisible to the unordered segregation check) then read as inheritance changes, +17 % against the realised rate; with the parents' true genotypes the estimate was right. Genotype errors the likelihoods do not represent are a second nuisance: each site's state emissions are mixed with their state mean, e' = (1 − ε) e + ε ē, with ε fitted by maximum likelihood on the `error_rates` grid (simulations select ε of 0–0.001; TroMau selects 0.03, a gain of 712 nats; lab444 A-misc keeps `(0.0, 0.001, 0.003, 0.01, 0.03, 0.1)` declared: identical estimates to 3 decimal places on 5/5 saved runs against finer and extended `0..0.3` grids, and within `-0.4%` of true `5 cM/Mb` up to `6%` unmodelled site error). This nuisance mixes inheritance-state scores, separately from the cohort genotype redraw. Both chains also carry an artefact-stretch process (stretches start at rate rho per bp and last ell bp on average; inside one the emission is the state average). (ε, rho, ell) are nuisances of the data set, fitted with c by maximum likelihood.
 
-**Estimate.** The composite log-likelihood weights each pair 1/(n_f − 1), so a family's about 2 n_f meioses count about once; families below `minimum_information` (members − 2 + 2 × sequenced slots) are not used. The estimate maximises it on a log-spaced grid of `rate_points` rates from `rate_low` to `rate_high` with parabolic refinement on log rate. Families are dropped one at a time while a family's own composite maximum exceeds its value at the leave-one-family-out maximiser by more than `inconsistency_nats` (a family that merged two maternal half-sib groups, or took in a grandchild). The 95 % interval is a two-level percentile bootstrap (`bootstrap_replicates`, fixed `bootstrap_seed`, nuisances refitted): families with replacement, then each drawn family's equal-material units with replacement, when the fit's material holds at least `minimum_interval_units` units; otherwise families only, when there are that many families. These units are built as the support units of [rl16](#rl16) are (a nominal length of one Morgan, equal-length buckets assigned from both ends, empty buckets omitted), on an axis of their own: the included contigs' sites at the estimated rate times their physical position, not on the supplied working map. The calculation averages forward and reverse predictive contributions per site, then sums them per unit. No count of chromosomes decides anything (owner, 13 Nov 2026; until 4.18.2 the units were whole chromosomes and at least five contigs were needed). Meioses cluster in families (shared parents, sex and background), so a bootstrap over units alone conditions on the families and ignores their variation; on 15 simulations and a second cross the two-level family x chromosome interval covered the realised rate in every case, the chromosome bootstrap in 12 of 15. On the 16 simulations with truth the family x unit interval also covered the realised rate in every case, with the same gate decisions and a median half-width of 0.109 (0.105 for family x chromosome); single chromosomes of 5 to 10 Morgans now get an interval, and on the tested ones the determined-sites gate still decides.
+**Estimate.** Combine sibling-pair likelihoods within a family and marginalise
+the nuisance grid. Measure each family's discrepancy as the loss in log likelihood
+at the shared rate relative to its own best rate. For discrepancy d and scale c
+(`inconsistency_nats`), the robust fit weights that family by 1 / (1 + (d/c)²).
+A flat or invalid profile carries no weight. Site support uses the resulting
+information weights, with weighted family size as the fallback.
 
-**Gate.** The estimate is usable only when an informative family remains, the estimate lies inside the grid (`edge_low`, `edge_high`), the meiosis-weighted mean of the families' median informative sites per pair is at least `minimum_determined_sites` (a depth and design guard: 1x runs score 2–200, 5x runs 3,000–20,000), an interval exists and the two-level interval's half-width is at most `maximum_half_width` of the estimate. The estimate needs large full-sib families sequenced at about 5x or more: in the 4.18 rate study all depth-1x runs and small-family designs fell back.
+**Uncertainty.** Estimate the variance of log rate from the family and equal-material
+unit scores with a two-level sandwich calculation. The 95% interval uses a Student
+t quantile with effective degrees of freedom. The diagnostic gate reports estimates
+near the grid boundaries, inadequate site support, unavailable intervals and excessive
+relative interval width.
 
-**Map files.** The estimate stands in only for the fallback rate: contigs without a map file and the stretches beyond a map file's knots. A map file's own distances, with their varying local rate, are never rescaled. In a genome that mixes file and map-free contigs the estimate is fitted on the map-free contigs only, so that file contigs (another, varying rate) cannot contaminate the quantity it may replace; their per-chromosome values are reported as NaN. A genome fully covered by map files is fitted on every contig and the estimate is a diagnostic only (nothing to replace).
-
-**Decision.** One fixed rate for the genome; the per-contig values are reported as diagnostics only and never enter a map. `[genetic_map] rate_estimate` (command line `--rate-estimate`) chooses whether the estimate may update the working map:
-
-- `veto` (default) and `ignore`: this estimate is a diagnostic. When the gate passes and the supplied rate lies outside the interval, a warning is printed once in the run log and recorded in `relatedness/summary.json`.
-- `adopt`: when the gate passes, the supplied rate lies outside the interval and at least `minimum_adoption_families` informative families were used, the estimate, rounded to `working_digits` significant digits, becomes the fallback rate of the working map: every contig without a map file and every stretch beyond a map file's knots. Every later stage reads this map. Pedigree preparation uses paintings obtained on it. The relatedness support units are computed before the decision, on the supplied map.
-- The family rule is structural, not a tuned threshold: the rate can differ between families (sex of the parents, genetic background), and with fewer than five families that variation cannot be measured, whatever the interval says. Such a run keeps its supplied rate and, when that rate lies outside the interval, warns; a real cichlid cross with two informative families is one. It counts families, not chromosomes, and is kept.
-- Always: a map file's own distances never change.
+**Working map.** With `veto` (default) or `ignore`, retain the supplied rate.
+With `adopt` and map-free contigs, blend the supplied and estimated log rates.
+Wide intervals, few effective families, weak site support and proximity to the
+grid limits reduce the estimate's influence. No support or an unusable estimate
+leaves the supplied rate unchanged. The diagnostic gate and interval crossing do
+not by themselves decide adoption. Use the full precision fallback. Distances
+between map-file knots remain unchanged.
 
 **Identity.** The working map is a relatedness product. Unless `rate_estimate = "adopt"` every consumer binds the configured map's identity from the run manifest and no consumer waits for relatedness. With adopt, each consumer's derivation binds the working map's digest (computed from the manifest's map documents and the adopted rate) read from the published relatedness record, and each contig's chain waits for that record, so resume and record reuse follow the decision.
 
 Implementation: [science/relatedness/rate.py](../../haplotype_reconstruction/science/relatedness/rate.py), [stages/relatedness/families_task.py](../../haplotype_reconstruction/stages/relatedness/families_task.py), [stages/relatedness/working_map.py](../../haplotype_reconstruction/stages/relatedness/working_map.py).
 
-Parameters by name: `site_posterior`, `segregation_posterior`, `minimum_information`, `rate_low`, `rate_high`, `rate_points`, `artefacts`, `error_rates`, `inconsistency_nats`, `bootstrap_replicates`, `bootstrap_seed`, `minimum_interval_units`, `minimum_determined_sites`, `maximum_half_width`, `minimum_adoption_families`, `edge_low`, `edge_high`, `working_digits`, `rate_estimate`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+The [parameter reference](../reference/parameters.md) gives the rate grid, nuisance
+grids and weighting scales. Historical bootstrap controls apply only to reference
+calculations. The working interval uses the sandwich estimate.
 
-Cost and scope: O(Σ_f n_f² · M · rate_points · artefacts · error_rates) per pass over selected sites,
-plus bootstrap grid fits. Parallel pair chunks hold one value per pair, nuisance combination, rate and active
-material unit. A contig wider than the available unit window can require multiple passes. No founder count term.
-
-When family-by-unit bootstrap tables exceed the 128 MiB working budget, the stage attempts to reserve
-anonymous scratch space in the temporary directory. The required size in bytes is
-`8 × families × units × grid points`, or 16,128 bytes per family and unit on the default joint grid.
-Ordering unusually large tied summaries can use a further eight bytes per family and unit.
-When reservation fails, bounded windows recompute the same contributions with the same bootstrap draws.
+Per pass the rate calculation scales with the sum of squared family sizes,
+the number of selected sites and the joint grid size. When the family-by-unit
+tables exceed the working budget, the interval calculation streams bounded
+windows of material units.
 
 <a id="rl21"></a>
 ## rl21 Two source populations: local ancestry and ancestry classes of latent parents

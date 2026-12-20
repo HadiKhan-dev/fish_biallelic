@@ -13,7 +13,7 @@ import numpy as np
 __all__ = [
     "COPYING_RATE", "PATH_DIVISOR", "RESET_PROBABILITY_FLOOR", "TRACT_SHARE", "TRACT_LENGTH_BP",
     "FAILURE_RATE", "FAILURE_LENGTH", "UNIFORM_HOMOZYGOTE", "UNKNOWN_ALLELE_PRIOR",
-    "RELEASE_ERROR", "RELEASE_POSTERIOR", "RELEASE_LOG_ODDS",
+    "FOUNDER_CALL_PROBABILITY", "RELEASE_ERROR", "RELEASE_POSTERIOR", "RELEASE_LOG_ODDS",
     "HOMOZYGOTE_MISS_FACTOR", "CALIBRATION_EVIDENCE_EDGES", "CALIBRATION_TERM_EDGES", "CALIBRATION_LOGIT_MAX",
     "CALIBRATION_LIKELIHOOD_FLOOR", "CALIBRATION_FAILURE_START", "CALIBRATION_FAILURE_ITERATIONS",
     "CALIBRATION_FAILURE_TOLERANCE", "CALIBRATION_FAILURE_BOUNDS", "CALIBRATION_PAVA_BISECTION_STEPS",
@@ -22,6 +22,10 @@ __all__ = [
     "CHAIN_LOW", "CHAIN_HIGH", "LOG_RATIO_NEAR", "LANE_WIDTH", "LANE_ALIGN", "LANE_MIN_WIDTH",
     "RELEASE_SAMPLE_BATCH", "COMBINE_TILE",
 ]
+
+# Local selection's posterior threshold, also used by direct assembly
+# callers without a run configuration. See PathReleaseParameters.
+FOUNDER_CALL_PROBABILITY = 0.85
 
 # Resets per Morgan per homologue in the copying process (science/shared/copying.py): at a reset a homologue copies
 # a founder drawn uniformly, so it changes founder at r (1 - 1/K) per Morgan. One declared number for the run. 2 is

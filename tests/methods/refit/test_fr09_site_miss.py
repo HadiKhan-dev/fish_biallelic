@@ -246,9 +246,10 @@ def test_the_mixture_recovers_hard_sites_against_conversion_and_misfit_sites():
     assert np.count_nonzero(called & ~hard) == 0       # no ordinary, conversion or misfit site called hard
     assert not np.any(called & (data["converted"] | data["misfit"]))
     assert np.count_nonzero(called & hard) >= 10       # most hard sites recovered
-    sites, rates = site_rates(profile, weight)
+    sites, rates = site_rates(profile, weight, fit.component_shares)
     assert_array_equal(sites, np.flatnonzero(called))
-    assert np.all((rates >= 0.7) & (rates <= 0.9))    # truth 0.9, ALT loss (positive)
+    # The conditional mean can round one ULP beyond the grid endpoint.
+    assert np.all((rates >= 0.7 - 1e-10) & (rates <= 0.9 + 1e-10))  # truth 0.9, ALT loss
     assert len(fit.shares) == len(CLASSES) and abs(sum(fit.shares) - 1.0) < 1e-9
     assert fit.eligible_sites == len(hard) and fit.direction_sites == (np.count_nonzero(called), 0)
 
@@ -259,7 +260,7 @@ def test_ordinary_sites_stay_at_zero_without_hard_sites():
     profile = _profile(data)
     fit, (weight,) = fit_site_classes([profile])
     assert not np.any(weight >= RELEASE_POSTERIOR)
-    sites, rates = site_rates(profile, weight)
+    sites, rates = site_rates(profile, weight, fit.component_shares)
     assert len(sites) == 0 and len(rates) == 0
     assert SiteMiss(sites, rates).dense(300) is None
 
@@ -294,7 +295,8 @@ def test_graded_classes_are_mixtures_over_their_grids_without_a_per_site_bonus()
         alt_deficit=np.full((sites, len(GRIDS[3])), -20.0), ref_deficit=np.full((sites, len(GRIDS[3])), -20.0),
         **grids)
     fit, (weight,) = fit_site_classes([profile])
-    sizes = [1, 2, 2 * len(GRIDS[1]), len(GRIDS[2]), 2 * len(GRIDS[3])]
+    # v4.52.0 D08-08: loss_grid is fit jointly as 2 * len(GRIDS[0]) mixture components alongside conversion/misfit/balance.
+    sizes = [1, 2 * len(GRIDS[0]), 2 * len(GRIDS[1]), len(GRIDS[2]), 2 * len(GRIDS[3])]
     assert len(fit.component_shares) == sum(sizes)
     edges = np.cumsum([0] + sizes)
     assert_allclose(fit.shares, [sum(fit.component_shares[a:b]) for a, b in zip(edges[:-1], edges[1:])],
@@ -471,14 +473,17 @@ def test_the_estimator_is_equivariant_under_swapping_ref_and_alt():
         assert_allclose(getattr(mirror, name), getattr(profile, image), rtol=1e-9, atol=1e-9)
     fit, (weight,) = fit_site_classes([profile])
     fit_mirror, (weight_mirror,) = fit_site_classes([mirror])
-    assert fit.hard_rate == fit_mirror.hard_rate and fit.hard_sites == fit_mirror.hard_sites > 0
+    # The joint fit sums mirrored columns in a different order.
+    assert_allclose(fit.hard_rate, fit_mirror.hard_rate, rtol=1e-9, atol=1e-10)
+    assert fit.hard_sites == fit_mirror.hard_sites > 0
     assert fit_mirror.direction_sites == fit.direction_sites[::-1]
     assert_allclose(fit_mirror.shares, fit.shares, rtol=1e-9, atol=1e-10)
     assert_allclose(weight_mirror, weight[:, ::-1], rtol=1e-9, atol=1e-10)
-    sites, rates = site_rates(profile, weight)
-    mirror_sites, mirror_rates = site_rates(mirror, weight_mirror)
+    sites, rates = site_rates(profile, weight, fit.component_shares)
+    mirror_sites, mirror_rates = site_rates(mirror, weight_mirror, fit_mirror.component_shares)
     assert_array_equal(mirror_sites, sites)
-    assert_array_equal(mirror_rates, -rates)                     # exact: grid values with the sign reversed
+    # v4.52.0 D08-18: posterior-mean rates are continuous float64; mirror agrees up to ULP drift (AGENTS.md §2.6).
+    assert_allclose(mirror_rates, -rates, rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.method_unit("fr09")
@@ -530,12 +535,14 @@ def test_the_founder_search_start_is_equivariant_under_swapping_ref_and_alt():
     mirrored = np.where(released >= 0, 1 - released, -1).astype(np.int8)
     start_m, alternate_m, balanced_m = _start_alleles(mirrored, laws[..., ::-1])
     assert_array_equal(balanced, balanced_m)
-    assert balanced[4] and balanced.sum() == 1
+    # v4.52.0 D08-30: dual [0, 1] starts run unconditionally at every site with an uncalled founder row,
+    # eliminating the diff == 0 sign-flip discontinuity; mirrored starts exchange cleanly across all dual sites.
+    assert_array_equal(balanced, (released < 0).any(axis=0))
+    assert balanced[4]
     keep = ~balanced
     assert_array_equal(start_m[:, keep], 1 - start[:, keep])
-    # at the balanced site the two searched starts exchange (as a set)
-    assert_array_equal(start_m[:, 4], 1 - alternate[:, 4])
-    assert_array_equal(alternate_m[:, 4], 1 - start[:, 4])
+    assert_array_equal(start_m[:, balanced], 1 - alternate[:, balanced])
+    assert_array_equal(alternate_m[:, balanced], 1 - start[:, balanced])
 
 
 @pytest.mark.method_unit("fr09")

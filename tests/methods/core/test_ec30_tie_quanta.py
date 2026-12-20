@@ -1,8 +1,8 @@
-"""ec30: tie quanta. Named quanta are built from their noise motion, scale and floor as powers of two rounded up;
+"""ec30: tie quanta. Named floors are built from their noise motion as powers of two rounded up, while
+scale-dependent quanta vary continuously as max(floor, factor x |scale|) with zero 2x dyadic jumps;
 the catalogue has six shared kinds (nll, h_step, improvement, sample, cell, probability) and the assembly kinds; a
-block scale is computed once from its evidence; shared and assembly policies use one power-of-two ceiling but handle
-non-finite scales differently; the relative-coefficient multiplier is 1024, separate from the 1000-fold scaling of
-the measured motions."""
+block scale is computed once from its evidence; shared and assembly policies handle non-finite scales differently;
+the relative-coefficient multiplier is 1024, separate from the 1000-fold scaling of the measured motions."""
 
 import math
 
@@ -54,11 +54,12 @@ def test_the_catalogue_has_six_shared_kinds_with_floors_from_their_motions():
 
 @pytest.mark.parametrize("kind", SHARED)
 @pytest.mark.parametrize("scale", [0.0, 1.0, -3.5e3, 1e6, 7.7e9])
-def test_tie_quantum_is_the_power_of_two_ceiling_of_floor_or_relative_scale(kind, scale):
+def test_tie_quantum_is_continuous_max_of_floor_or_relative_scale(kind, scale):
     floor, factor = ties.QUANTUM_KINDS[kind]
     q = ties.tie_quantum(scale, kind)
-    assert q == _ceiling(max(floor, factor * abs(scale)))
-    assert ties.tie_quantum(-scale, kind) == q
+    # Continuous max(floor, factor * |scale|); rtol=1e-9/atol=1e-10 far above float rounding.
+    np.testing.assert_allclose(q, max(floor, factor * abs(scale)), rtol=1e-9, atol=1e-10)
+    assert ties.tie_quantum(-scale, kind) == q  # abs(-scale) == abs(scale) by construction
 
 
 def test_tie_quantum_is_monotone_in_scale_and_refuses_unknown_kinds():
@@ -101,12 +102,12 @@ def test_block_scale_is_the_null_nll_over_observed_cells(rng, fair):
 
 
 @pytest.mark.parametrize("kind", sorted(ties.ASSEMBLY_QUANTA))
-def test_assembly_quanta_share_the_ceiling_and_take_the_floor_at_non_finite_scales(kind):
+def test_assembly_quanta_are_continuous_and_take_the_floor_at_non_finite_scales(kind):
     floor, factor = ties.ASSEMBLY_QUANTA[kind]
     for scale in (0.0, 3.0, -1e5, 1e9):
-        assert ties.quantum(kind, scale) == _ceiling(max(floor, factor * abs(scale)))
+        np.testing.assert_allclose(ties.quantum(kind, scale), max(floor, factor * abs(scale)), rtol=1e-9, atol=1e-10)
     for scale in (np.inf, -np.inf, np.nan):
-        assert ties.quantum(kind, scale) == _ceiling(floor)
+        assert ties.quantum(kind, scale) == floor  # non-finite scale returns floor directly by construction
     absolute, relative = ties.ASSEMBLY_MOTION[kind]
     expected = max(absolute, relative * 1e4) or None
     assert ties.motion(kind, 1e4) == expected

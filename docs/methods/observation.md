@@ -184,18 +184,22 @@ The sections below identify semantic units, not separately configurable pipeline
 <a id="ob01"></a>
 ## ob01 Strict fits and the one-rate estimate
 
-Fit every pilot block with all cells at the strict outlier rate, decode each sample's Viterbi path under discovery's
-decoupled Morgan HMM bin layout (`hmm_bin_layout` at `max_bin_morgans`, charging exact per-edge 1-copy and 2-copy
-[copying process](genetic_map.md#cp01) switch costs `d_edit * edge_penalties / PATH_DIVISOR` in $O(B K^2)$ without the
-fit's path divisor; an unknown copy under [the unexplained copy](#ux01)'s law, two of them the cohort genotype law, and
-its prior odds against a row where it enters), and on the decoded
-known-state cells of each sample block sum log[(1 - e) P + e B] over the rate grid (P the decoded state's likelihood
-against the misread projection of the raw GLs, B the raw cohort likelihood), one unit per sample block. A `(sample,
+Fit each pilot block at the strict outlier rate. In each Morgan bin, compute the
+best path score through each possible unordered state using forward and backward
+maxima. Switching one copy pays the edge's [copying cost](genetic_map.md#cp01) and
+switching two pays twice that cost. Assign weights proportional to the exponential
+of four times the score difference from the best state, ignoring scaled differences
+at or below −40. Unknown states share the normaliser but add no known-state evidence.
+For every candidate outlier rate e, sum the known-state weighted log likelihoods
+`log[(1 − e) P + e B]`, with predictive likelihood P and cohort likelihood B.
+Round the sum of known-state weights over observed cells to the nearest integer
+for the diagnostic count. This gives one unit per sample block. A `(sample,
 block)` unit enters the two-level diagnostic when its observed known-state cell count meets the adaptive per-block
 threshold `unit_cell_threshold(L_b) = min(minimum_unit_cells, max(minimum_unit_cells_floor, L_b // 2))` for a block
 with $L_b$ discovery sites, so sparse information-floored blocks retain unit survival while tiny fragments stay
-excluded. The run's rate is the maximum of the units' sum, refined between the grid maximum's neighbours by the vertex
-in log e of the parabola through the three grid points (clipped to the neighbours' bracket; ties to the smaller rate),
+excluded. Interpolate each local maximum using a parabola between its neighbours
+on the log-rate grid. Combine competing peaks within 30 nats by averaging log rates
+with weights proportional to their likelihoods. The working rate is
 at least 0.5 / cells (a numerical regulariser). A maximum on the grid's lower bound is a legitimate near-zero, published
 `rate_at_floor`; on the upper bound it is censored (the rate is at least that), published `rate_censored`. The raw grid
 maximum is published beside the refined rate, and a two-level fit (a share of units at a second rate) as a diagnostic

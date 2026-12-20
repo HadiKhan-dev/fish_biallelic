@@ -7,8 +7,6 @@ linkage classes order the members of an ordinary likelihood tie before content; 
 canonical founder order is the lexicographic order of row paths.
 """
 
-import math
-
 import numpy as np
 import pytest
 
@@ -33,12 +31,11 @@ KINDS = {  # (floor, relative factor) as declared for the assembly kinds
 
 @pytest.mark.parametrize("kind", sorted(KINDS))
 @pytest.mark.parametrize("scale", [0.0, 1.0, 3.7e3, 2.5e7, -8e9])
-def test_assembly_quanta_are_powers_of_two_above_floor_and_relative_target(kind, scale):
+def test_assembly_quanta_are_continuous_above_floor_and_relative_target(kind, scale):
     floor, factor = KINDS[kind]
     q = ties.quantum(kind, scale)
     target = max(floor, factor * abs(scale))
-    assert q >= target and q < 2 * target
-    assert math.frexp(q)[0] == 0.5  # a power of two
+    np.testing.assert_allclose(q, target, rtol=1e-9, atol=1e-10)
 
 
 def test_unknown_assembly_kind_is_refused():
@@ -105,21 +102,23 @@ def test_reversal_reverses_only_the_content_order_inside_classes(rng):
     assert flipped.tolist() == [0, 2, 1, 4, 3, 5]  # content descending; classes keep their value order
 
 
-def test_wide_class_keeps_value_order():
+def test_leader_anchored_path_balls_prevent_wide_class_collapse():
     q = 1.0
-    values = -np.arange(6) * 0.9  # consecutive gaps 0.9 q: one class spanning 4.5 q > 4 q
-    paths = np.arange(6)[::-1, None]  # content order would invert the value order
-    for reverse in (False, True):
-        order, classes, wide, _ = path_class_order(values, paths, q, descending=True, reverse=reverse)
-        assert set(classes.tolist()) == {0} and wide == 1
-        assert order.tolist() == list(range(6))
+    values = -np.arange(6) * 0.9  # consecutive gaps 0.9 q: leader-anchored balls split at distance > q
+    paths = np.arange(6)[::-1, None]  # descending content: content order flips inside each 2-item ball
+    order, classes, wide, _ = path_class_order(values, paths, q, descending=True, reverse=False)
+    assert classes.tolist() == [0, 0, 1, 1, 2, 2] and wide == 0
+    assert order.tolist() == [1, 0, 3, 2, 5, 4]
+    order_r, classes_r, wide_r, _ = path_class_order(values, paths, q, descending=True, reverse=True)
+    assert classes_r.tolist() == [0, 0, 1, 1, 2, 2] and wide_r == 0
+    assert order_r.tolist() == [0, 1, 2, 3, 4, 5]
 
 
 @pytest.mark.parametrize(
     "limit, cap, expected",
-    [(3, None, [0, 1, 2, 3]), (2, None, [0, 1]), (3, 3, [0, 1]), (1, 1, [0, 1])],
+    [(3, None, [0, 1, 2]), (2, None, [0, 1]), (3, 3, [0, 1, 2]), (1, 1, [0])],
 )
-def test_truncation_keeps_or_drops_the_whole_cut_class(limit, cap, expected):
+def test_truncation_uses_fixed_budget_retention(limit, cap, expected):
     # classes in decision order: {0, 1} then {2, 3} then {4}
     decision = ties.tie_classes([0.0, 0.0, 5.0, 5.0, 9.0], 1.0)
     kept = ties.truncate(list(range(5)), decision, limit, cap)

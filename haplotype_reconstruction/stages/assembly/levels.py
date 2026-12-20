@@ -137,6 +137,7 @@ def expand_level(
     scoring_ref: SharedArrayRef | None = None,
     objective: np.ndarray | None = None,
     prepared_digests: Mapping[int, Mapping[str, object]] | None = None,
+    release_level: float | None = None,
 ) -> T | Expansion:
     """Create one engine task per missing join, preserving input-order gathering."""
     # Clamp min_informative to >= 1 so zero-overlap boundaries become phase breaks instead of allowing
@@ -151,6 +152,7 @@ def expand_level(
             settings,
             batch_size=batch_size,
             min_informative=effective_min,
+            release_level=release_level,
             release_alternatives=release_alternatives,
         )
     if requested_min <= 0 and planned.partition.joint.size and bool(np.any(planned.partition.joint == 0)):
@@ -182,7 +184,6 @@ def expand_level(
                 evidence_identity=evidence.identity,
                 scoring_identity=evidence.scoring_identity,
                 objective=objective,
-                neutral=evidence.neutral if evidence.corrected else None,
                 code=code,
                 settings_identity=settings_id if t.settings is settings else None,
                 objective_digest=objective_digest,
@@ -221,7 +222,7 @@ def expand_level(
         # Batches are independent (each publishes its own join under a claim; the gather places them by index), so
         # they run side by side across the contig's lane. Pinning them to the parent's worker
         # would serialize independent batches on that worker's threads.
-        # Strip unused PreparedPanel alt_probability/support (~88% of panel bytes) from the batch IPC payload.
+        # The count rule uses ALT probabilities. Only support can be omitted from the worker payload.
         pending.append(
             Task(
                 key,

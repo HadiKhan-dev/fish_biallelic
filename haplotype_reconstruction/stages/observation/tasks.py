@@ -23,7 +23,7 @@ from ...contracts.roles import require_schema
 from ...core.errors import InvariantError
 from ...science.discovery.blocks import partition_blocks
 from ...science.discovery.run import BlockEvidence, block_bin_reset, block_intervals
-from ...science.observation.estimate import rate_grid, refined_maximum, two_level_rate
+from ...science.observation.estimate import rate_grid, smooth_one_rate, two_level_rate
 from ...science.observation.pilot import pilot_block_indices
 from ...science.observation.run import pilot_fit
 from ...store import slices as store_slices
@@ -101,8 +101,10 @@ def _pilot_blocks_from_windows(
     search_alleles_reversed: bool,
     block_spans: np.ndarray,
     chosen: np.ndarray,
+    founder_weights: np.ndarray | None = None,
 ) -> list[tuple[int, BlockEvidence]]:
     """Materialise ONLY the chosen pilot block spans via bounded WindowArray gathers (no full-contig decode)."""
+    from ...contracts.likelihoods import founder_likelihoods
     from ..evidence import records as evidence_records
 
     if not len(chosen):
@@ -218,7 +220,7 @@ def _pilot_blocks_from_windows(
                         site_start=start,
                         positions=pos_slice,
                         kept=kept_slice,
-                        likelihoods=slice_likelihoods(block_lh, 0, stop - start),
+                        likelihoods=slice_likelihoods(founder_likelihoods(block_lh, founder_weights), 0, stop - start),
                         observed=block_obs,
                         sample_ids=sample_ids,
                         search_alleles_reversed=search_alleles_reversed,
@@ -474,6 +476,7 @@ def publish_observation(root, *, team: int = 1):
             for p in pilots:
                 total += np.asarray(p["grid_total"])
             best = int(np.argmax(total))
+            refined_one, _ = smooth_one_rate(grid, total)
             units = np.concatenate([np.asarray(p["units"]).reshape(-1, len(grid)) for p in pilots])
             unit_cells = sum(int(p["unit_cells"]) for p in pilots)
             use_threads = max(1, int(team))
@@ -481,13 +484,13 @@ def publish_observation(root, *, team: int = 1):
                 from ...engine.cpu import thread_team
 
                 with thread_team(default=use_threads):
-                    two = two_level_rate(units, unit_cells, grid, fallback=float(grid[best]))
+                    two = two_level_rate(units, unit_cells, grid, fallback=refined_one)
             else:
-                two = two_level_rate(units, unit_cells, grid, fallback=float(grid[best]))
+                two = two_level_rate(units, unit_cells, grid, fallback=refined_one)
             payload.update(
-                outlier_rate_blocks=max(refined_maximum(grid, total, best), min(0.5 / cells, float(grid[-1]))),
+                outlier_rate_blocks=max(refined_one, min(0.5 / cells, float(grid[-1]))),
                 estimated=True,
-                raw_rate=float(grid[best]), rate_at_floor=bool(best == 0),
+                raw_rate=float(refined_one), rate_at_floor=bool(best == 0),
                 rate_censored=bool(best == len(grid) - 1),
                 two_level=dict(
                     rate=two.outlier_rate, unexplained_rate=two.unexplained_rate,
@@ -525,7 +528,7 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
     file = store.contig(contig)
     meta = evidence_records.load_arrays(
         file,
-        ("positions", "discovery_sites", "founder_excluded", "site_information"),
+        ("positions", "discovery_sites", "founder_excluded", "founder_weights", "site_information"),
         expected_identity=ev_request.identity,
     )
     search_alleles_reversed = evidence_records.load_search_alleles_reversed(
@@ -543,7 +546,11 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
         discovery_sites,
         discovery.blocks,
     )
-    chosen = pilot_block_indices(contig, len(block_spans), count)
+    midpoints_bp = np.array(
+        [(int(positions[lo]) + int(positions[hi - 1])) // 2 for lo, hi in block_spans],
+        dtype=np.int64,
+    )
+    chosen = pilot_block_indices(contig, len(block_spans), count, midpoints_bp=midpoints_bp)
     pilot_blocks = _pilot_blocks_from_windows(
         file,
         ev_request.identity,
@@ -554,6 +561,7 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
         search_alleles_reversed,
         block_spans,
         chosen,
+        founder_weights=meta["founder_weights"],
     )
     planned_threads = max(1, int(cores))
     tasks = tuple(

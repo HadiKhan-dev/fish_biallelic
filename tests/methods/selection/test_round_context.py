@@ -41,7 +41,8 @@ def test_selection_schedules_three_rounds_and_passes_only_current_context_witnes
     assert_array_equal(second.founders, [[0, 1], [0, 1]])
     assert_array_equal(second.witness, [[True, False], [True, False]])
     ctx = ContextFounders(second.founders)
-    assert len(ctx) == 1 and ctx.source.tolist() == [0]
+    assert len(ctx) == 2 and ctx.source.tolist() == [0, 1]
+    assert [m.tolist() for m in ctx.members] == [[0, 1], [0, 1]]
     assert_array_equal(third.proposals[-1], [[0, 1]])
 
 
@@ -107,7 +108,10 @@ def test_two_bin_cavity_matches_dense_ordered_pair_messages():
     first = prior * (pair_redraw @ emit[1])
     second = (prior * emit[0]) @ pair_redraw
     cavity = np.stack([first / first.sum(), second / second.sum()])
-    slots = context_refit._carrier_weights(log_emit, np.array([0.2]), 3.0, 0.2, 1e-4)
+    expected = np.empty((1, 2))
+    slots = context_refit._carrier_weights(log_emit, np.array([0.2]), 3.0, 0.2, 1e-4, expected_out=expected)
+    post = (emit * cavity) / (emit * cavity).sum(axis=1, keepdims=True)
+    assert_allclose(expected[0], post @ [0, 1, 1, 2], rtol=1e-9, atol=1e-10)
     assert_allclose(log_emit.reshape(2, 4), cavity, rtol=0, atol=1e-10)
     assert_array_equal(slots[0], np.array([0, 1, 1, 2])[(emit * cavity).argmax(axis=1)])
 
@@ -195,7 +199,7 @@ def test_context_witnessed_unions_duplicate_kept_rows_under_permutation_and_swap
         witness_kept = np.ascontiguousarray(proposal.founder_witness[:, kept], dtype=bool)
         assert founders_kept.shape == (2, 3)
         ctx = ContextFounders(founders_kept)
-        assert len(ctx) == 1 and [m.tolist() for m in ctx.members] == [[0, 1]]
+        assert len(ctx) == 2 and [m.tolist() for m in ctx.members] == [[0, 1], [0, 1]]
         panel_kept = (1 - raw_h[:1, kept]) if swap_alleles else raw_h[:1, kept]
         return context_witnessed(panel_kept.astype(np.int64), ctx, witness_kept)
 

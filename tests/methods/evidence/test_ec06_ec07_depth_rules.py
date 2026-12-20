@@ -28,9 +28,9 @@ def test_r1_is_strictly_outside_the_recorded_window(planted):
     low, high = _r1_window(site)
     r1 = rule(site.rule_bits, "r1")
     np.testing.assert_array_equal(r1, (total < low) | (total > high))
-    # Integer depths and half-integer window edges (integer bins aligned at k + 1/2): no depth sits on a boundary,
-    # so equality retention holds; the depths nearest the edges inside the window are retained.
-    assert (low * 2) % 2 == 1 and (high * 2) % 2 == 1
+    # Window bounds are continuous linearly interpolated crossings (D03-20); equality retention holds and
+    # the depths nearest the edges inside the window are retained.
+    assert np.isfinite(low) and np.isfinite(high) and low < high
     nearest = [total[(total > low) & (total < high)].min(), total[(total > low) & (total < high)].max()]
     assert not r1[np.isin(total, nearest)].any()
 

@@ -50,6 +50,7 @@ from haplotype_reconstruction.core.errors import InputError, InvariantError
 from haplotype_reconstruction.core.kernels import kernel, ro_view, sigs
 from haplotype_reconstruction.core.ties import WIDE_CLASS_QUANTA, policy
 
+from ..prepared import ASSEMBLY_CODES
 from ..orders import _move_cmp
 from .checkpoints import read as read_checkpoint
 from .gains import (
@@ -63,8 +64,9 @@ from .gains import (
 )
 from .guard import (
     _canonical_sites_impl,
+    _guard_smoothstep,
     _path_switch_events_impl,
-    _shared_savings_impl,
+    _shared_savings_smooth_impl,
     removed_events_raw,
 )
 from .messages import advance, advance_lex, backward_chain, backward_chain_lex, forward_boundaries, forward_boundaries_lex
@@ -103,6 +105,7 @@ from .window import (
     LENGTH,
     RESIDENT,
     SITES,
+    _edge_cost,
     _hazard_sum,
     _hazard_sum_direct,
     _resolve_stream_bounds,
@@ -138,6 +141,10 @@ JUNCTION_REACH = 16 + 8  # Streaming window reach, in blocks.
 # guard memoisation. Samples still uncoalesced at this horizon are conservatively charged their saved switch
 # cost (ACT-12 / SEMANTIC-CHANGE); set to 0 to disable the cap and restore unbounded doubling.
 _GUARD_MAX_WIDTH = np.int64(512)
+# Smooth negative-dE ramp width (nats) above GUARD_TOLERANCE for the coarse-move guard (D07-09).
+_GUARD_E_RAMP = 0.05
+# Smooth witness activity ramp width (nats) above AFFECTED_GAIN_TOLERANCE (D07-11).
+_GUARD_WITNESS_SCALE = 1e-3
 # Guard memo bitmask flags and packed-array column indices (persisted across junctions & chunks in accept_pass).
 _GM_VALID = np.uint8(1)
 _GM_DIRTY_F = np.uint8(2)
@@ -430,7 +437,7 @@ def _backward_chain_early_stop_sample(
         return
     R = np.empty(founders)
     Rc = np.empty(founders if use_lex else 0)
-    e = np.empty(7)
+    e = np.empty(ASSEMBLY_CODES)
     row = np.empty(states)
     cnt = np.empty(states if use_lex else 0)
     if synced[s]:
@@ -1990,8 +1997,8 @@ def _advance_lex_subset_stream_sample(
     Rc = np.empty(founders)
     Rn = np.empty(founders)
     Rcn = np.empty(founders)
-    e = np.empty(7)
-    ec = np.empty(7)
+    e = np.empty(ASSEMBLY_CODES)
+    ec = np.empty(ASSEMBLY_CODES)
     row = out[i]
     cnt = out_cnt[i]
     seen = False
@@ -2022,9 +2029,9 @@ def _advance_lex_subset_stream_sample(
                         mass = _hazard_sum(hazards, haz_tree, haz_leaves, last + 1, j + 1)
                     else:
                         mass = _hazard_sum_direct(hazards, last + 1, j + 1)
-                    cj = gap_cost(mass, K_cost)
+                    cj = _edge_cost(win[0], win[1], hazards, s, last, j, mass, K_cost, gap_cost(mass, K_cost))
                 else:
-                    cj = gap_cost(mass, K_cost)
+                    cj = _edge_cost(win[0], win[1], hazards, s, last, j, mass, K_cost, gap_cost(mass, K_cost))
                 seen = True
                 last = j
                 mass = 0.0
@@ -2036,12 +2043,12 @@ def _advance_lex_subset_stream_sample(
                         rmass = _hazard_sum(hazards, haz_tree, haz_leaves, fj + 1, nxt + 1)
                     else:
                         rmass = _hazard_sum_direct(hazards, fj + 1, nxt + 1)
-                    cj = gap_cost(rmass, K_cost)
+                    cj = _edge_cost(win[0], win[1], hazards, s, fj, nxt, rmass, K_cost, gap_cost(rmass, K_cost))
                 else:
                     rmass = 0.0
                     for t in range(fj + 1, nxt + 1):
                         rmass += hazards[t]
-                    cj = gap_cost(rmass, K_cost)
+                    cj = _edge_cost(win[0], win[1], hazards, s, fj, nxt, rmass, K_cost, gap_cost(rmass, K_cost))
                 nxt = fj
             centred(e, ec)
             if cj < np.inf:
@@ -2137,7 +2144,7 @@ def _advance_lex_subset_kernel(haps, win, offsets, start, start_cnt, samples, a,
                 s = samples[i]
                 R = np.empty(founders)
                 Rc = np.empty(founders)
-                e = np.empty(7)
+                e = np.empty(ASSEMBLY_CODES)
                 row = out[i]
                 cnt = out_cnt[i]
                 for b in range(b0, b1):
@@ -2221,7 +2228,7 @@ def _uncredited_switches_impl(
     lo_blk = np.int64(blocks)
     hi_blk = np.int64(0)
     uncoalesced_shared = 0.0
-    missing_witness = False
+    uncoalesced = np.zeros(samples, np.bool_)
     width = np.int64(2)
     while len(affected):
         if max_width > 0 and width > max_width:
@@ -2319,9 +2326,18 @@ def _uncredited_switches_impl(
             coalesced = everything or (
                 (lo == 0 or old[0][i] == new[0][i]) and (hi == blocks or old[1][i] == new[1][i])
             )
-            if coalesced:
+            if coalesced or at_horizon:
                 keep[i] = False
                 s_i = affected[i]
+                if not coalesced:
+                    # D07-10: debit ONLY this uncoalesced sample's own switch savings directly (no global
+                    # missing_witness contagion skipping overlap checks for unrelated coalesced samples).
+                    # Still extract its local traced removed events in [lo, hi) so it remains an accurate
+                    # local witness for coalesced samples that share its junction.
+                    uncoalesced[s_i] = True
+                    sv = switches_s[s_i]
+                    if sv < 0.0:
+                        uncoalesced_shared += -sv
                 o0, o1 = old[4][i], old[4][i + 1]
                 n0, n1 = new[4][i], new[4][i + 1]
                 old_ev = old[5][o0:o1]
@@ -2385,17 +2401,9 @@ def _uncredited_switches_impl(
                         rem_events[rem_len + idx_g, 2] = gone[idx_g, 2]
                         rem_costs[rem_len + idx_g] = gone_costs[idx_g]
                     rem_len += ng
-                    rem_sample[n_rem] = affected[i]
+                    rem_sample[n_rem] = s_i
                     rem_offsets[n_rem + 1] = rem_len
                     n_rem += 1
-            elif at_horizon:
-                # Conservatively treat switch savings of samples still uncoalesced at the horizon as shared (ACT-12).
-                # Their missing events can also witness another sample's removed junction.
-                missing_witness = True
-                keep[i] = False
-                sv = switches_s[affected[i]]
-                if sv < 0.0:
-                    uncoalesced_shared += -sv
         affected = affected[keep]
         width *= 2
     site_lo = offsets[lo_blk]
@@ -2403,15 +2411,20 @@ def _uncredited_switches_impl(
     if n_rem == 0:
         return uncoalesced_shared, chain, old_chain, ahead, lo_blk, hi_blk, site_lo, site_hi, cbuf
     saved = np.zeros(samples)
+    witness_weights = np.zeros(samples)
     for s in range(samples):
-        if switches_s[s] < 0.0:
+        if switches_s[s] < 0.0 and not uncoalesced[s]:
             saved[s] = -switches_s[s]
-    total, iv_lo, iv_hi = _shared_savings_impl(
+        mag_s = max(abs(switches_s[s]), abs(gains_s[s]))
+        if mag_s > AFFECTED_GAIN_TOLERANCE:
+            witness_weights[s] = _guard_smoothstep((mag_s - AFFECTED_GAIN_TOLERANCE) / _GUARD_WITNESS_SCALE)
+    total, iv_lo, iv_hi = _shared_savings_smooth_impl(
         rem_sample[:n_rem],
         rem_offsets[: n_rem + 1],
         rem_events[:rem_len],
         rem_costs[:rem_len],
         saved,
+        witness_weights,
         k,
         first,
         second,
@@ -2420,7 +2433,6 @@ def _uncredited_switches_impl(
         total_sites,
         mat_site,
         suf_perm,
-        missing_witness,
     )
     if iv_lo < site_lo:
         site_lo = iv_lo
@@ -2720,21 +2732,15 @@ def _exchange_winner_impl(gains, pa, pb, X, p, q, floor, reverse, suf_perm, suf_
     order = eligible[np.argsort(values, kind="mergesort")]
     best = gains[order[0]]
     size = np.int64(1)
-    previous = best
     while size < m:
         value = gains[order[size]]
-        if not (previous - value <= q):
+        if value != best and not (best - value <= q):
             break
-        previous = value
         size += 1
-    wide = (best - previous) > WIDE_QUANTA * q
+    wide = False
     winner = order[0]
     for t in range(1, size):
         i = order[t]
-        if wide and gains[i] != gains[winner]:
-            if gains[i] > gains[winner]:
-                winner = i
-            continue
         if (
             _exchange_cmp_impl(
                 X, p, pa[i], pb[i], pa[winner], pb[winner], reverse, suf_perm, suf_active, tree_ready, tree_p, tree
@@ -3552,8 +3558,10 @@ def _pass_chunk_run_kernel(
                         act_switch[i] = lex_switch[0]
                         act_gains_s[i] = lex_gains_s[0]
                         act_switches_s[i] = lex_switches_s[0]
-                    if guarded and it_kind[i] == MOVE_COARSE and (gain + act_switch[i] < -GUARD_TOLERANCE):
-                        # the move lowers the genotype fit E = F + switch cost
+                    e_delta = gain + act_switch[i]
+                    if guarded and it_kind[i] == MOVE_COARSE and (e_delta < -GUARD_TOLERANCE):
+                        # D07-09: smooth C^1 ramp of shared-junction debit across negative genotype fit dE.
+                        guard_w = _guard_smoothstep((-e_delta - GUARD_TOLERANCE) / _GUARD_E_RAMP)
                         acc[_A_GUARD_TESTS] += 1
                         ci_k = it_k[i]
                         ci_p1 = it_p1[i]
@@ -3690,7 +3698,7 @@ def _pass_chunk_run_kernel(
                                 _GUARD_MAX_WIDTH,
                                 np.bool_(False),
                             )
-                        if not gain - shared > TOL:
+                        if not gain - guard_w * shared > TOL:
                             if hit_m < 0 and lo_blk >= 0 and gm_cap > 0:
                                 ms = -1
                                 g_cnt = gm_meta[_GM_COUNT]

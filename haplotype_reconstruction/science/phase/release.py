@@ -62,6 +62,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
+import math
 
 import numpy as np
 
@@ -254,6 +255,9 @@ class ReleaseInputs:
     release_epsilon: float | None = record_field("state", units="probability", dtype="float64 | None", stored=False, default=None)
     # Optional sparse per-component read-yield context (FR10; None: standard unordered observation law everywhere).
     yield_ctx: PhaseYieldContext | None = record_field("state", units="1", dtype="PhaseYieldContext | None", stored=False, default=None)
+    # Optional per-state pooled-class row-mixture flip floor float64[S, m] (D10-06; None when all classes unanimous).
+    mix_flips: np.ndarray | None = record_field("state", units="probability", dtype="float64 | None", stored=False, default=None)
+    founder_weight: float = record_field("state", units="probability", dtype="float64", stored=False, default=1.0)
 
 
 def shared_windows(site_bin: np.ndarray, alleles: np.ndarray, flips: np.ndarray) -> dict:
@@ -368,6 +372,57 @@ def _gauge_messages(alpha, beta, order, labels0, labels1):
     return forward, backward, allowed
 
 
+def _smoothstep_scalar(u: float) -> float:
+    if u <= 0.0:
+        return 0.0
+    if u >= 1.0:
+        return 1.0
+    return u * u * (3.0 - 2.0 * u)
+
+
+def frame_weights(pair_posterior, labels0, labels1, alleles, *, margin: float = 0.05):
+    """Continuous float64 [n0, n1] orientation weights in [0, 1] for a children-framed sample (D10-20).
+
+    Satisfies exact complementarity ``w(x, y) + w(y, x) == 1.0`` for distinct labels and ``w(x, x) == 1.0`` on
+    homozygotes. The dominant unordered pair fixes the piece's allele frame ``g`` (``_allele_rank_mask``) with
+    crisp ``1.0 / 0.0`` weight so the majority/minority gauge decomposition stays unmixed even when child linkage
+    is weak (e.g. across a protected interval). Every secondary pair ``(x, y)`` blends C^1-smoothly between its
+    child orientation ``c = (P(x, y) > P(y, x))`` and the allele frame ``g`` via ``a = smoothstep(|rel| / margin)``,
+    eliminating discrete flips across ``P(x, y) == P(y, x)`` while matching ``frame_mask`` identically whenever
+    ``|rel| == 0`` or ``|rel| >= margin``.
+    """
+    S = pair_posterior.shape[0]
+    forward = pair_posterior[labels0[:, None], labels1[None, :]]
+    backward = pair_posterior[labels1[None, :], labels0[:, None]]
+    homozygous = labels0[:, None] == labels1[None, :]
+    if S < 2:
+        gauge = labels0[:, None] < labels1[None, :]
+        return np.where(gauge | homozygous, 1.0, 0.0)
+    sym = pair_posterior + pair_posterior.T
+    x_dom, y_dom = divmod(int(np.argmax(np.triu(sym, 1))), S)
+    dom_sum = float(pair_posterior[x_dom, y_dom] + pair_posterior[y_dom, x_dom]) if x_dom != y_dom else 0.0
+    dom_asym = (
+        abs(float(pair_posterior[x_dom, y_dom] - pair_posterior[y_dom, x_dom])) / dom_sum if dom_sum > 0.0 else 0.0
+    )
+    if x_dom != y_dom and dom_asym > 0.0:
+        if pair_posterior[x_dom, y_dom] >= pair_posterior[y_dom, x_dom]:
+            gauge = _allele_rank_mask(x_dom, y_dom, S, labels0, labels1, alleles)
+        else:
+            gauge = _allele_rank_mask(y_dom, x_dom, S, labels0, labels1, alleles)
+    else:
+        gauge = anchor_mask(pair_posterior, labels0, labels1, alleles)
+    w_gauge = np.where(gauge, 1.0, 0.0)
+    m_val = max(float(margin), 1e-12)
+    g_dom = _smoothstep_scalar(dom_asym / (0.05 * m_val))
+    denom = forward + backward
+    abs_rel = np.divide(np.abs(forward - backward), denom, out=np.zeros_like(denom), where=denom > 0.0)
+    u = np.clip(abs_rel / m_val, 0.0, 1.0)
+    a_pair = g_dom * (u * u * (3.0 - 2.0 * u))
+    c_child = np.where(forward > backward, 1.0, 0.0)
+    w_pair = a_pair * c_child + (1.0 - a_pair) * w_gauge
+    return np.where(homozygous, 1.0, w_pair)
+
+
 def frame_mask(pair_posterior, labels0, labels1, alleles):
     """The frame mask bool [n0, n1] of a sample anchored by its children, at its anchor bin.
 
@@ -433,7 +488,14 @@ def sample_flips(model, n, ctx):
             bool(ctx.excluded), ctx.allele_evidence[:, left:right], ctx.logit_prior,
             dosage_window(ctx.site_cohort, left, right), ctx.allele_misread,
             yield_ctx=yctx, sample=n, site_slot=None if slot_all is None else slot_all[left:right],
+            founder_weight=ctx.founder_weight,
         )
+    if ctx.mix_flips is not None and len(site_bin) > 0:
+        cols = np.arange(len(site_bin), dtype=np.int64)
+        for t in (0, 1):
+            valid = state[t] >= 0
+            if np.any(valid):
+                flip[t, valid] = np.maximum(flip[t, valid], ctx.mix_flips[state[t, valid], cols[valid]])
     return ctx.flips, state, flip
 
 
@@ -452,6 +514,7 @@ def _piece_orientation(
     yield_ctx: PhaseYieldContext | None = None,
     sample: int = 0,
     site_offsets=None,
+    witness_mass=None,
 ):
     """The set statistic of the bins [lo_bin, hi_bin), float64 [hi_bin - lo_bin], under their label-pair posteriors
     ``lp`` [hi_bin - lo_bin, S, S]: bin_orientation of the release's site posteriors at no departure (epsilon 0, so
@@ -464,7 +527,7 @@ def _piece_orientation(
     orientation = np.full(bins, np.nan)
     if hi <= lo:
         return orientation
-    y_active = yield_ctx is not None and not bool(yield_ctx.corrected[sample])
+    y_active = yield_ctx is not None and yield_ctx.corrected[sample] < 1.0
     if y_active:
         y_slot = yield_ctx.table.site_slot
         y_rho = yield_ctx.table.state_rho
@@ -492,6 +555,7 @@ def _piece_orientation(
                 patch_site_posteriors_yield(
                     label_only, lp, local, window_alleles, window_gl, law, 0.0, window_flips, allele_misread,
                     y_slot[left:right], y_rho, y_counts, y_err, y_het, y_inv,
+                    corrected=float(yield_ctx.corrected[sample]),
                 )
         else:
             # Sub-chunk oversized single bins when contiguous copies are required so per-worker scratch stays bounded.
@@ -508,11 +572,28 @@ def _piece_orientation(
                     patch_site_posteriors_yield(
                         out_s, lp, loc_s, w_al, w_gl, law_s, 0.0, w_fl, allele_misread,
                         y_slot[s_lo:s_hi], y_rho, y_counts, y_err, y_het, y_inv,
+                        corrected=float(yield_ctx.corrected[sample]),
                     )
                 label_only[:, s_lo - left : s_hi - left] = out_s
         first_l, last_l = int(local[0]), int(local[-1]) + 1
-        orientation[first_l:last_l] = bin_orientation(label_only, local - first_l, tau_g, last_l - first_l)
+        bins_local = local - first_l
+        orientation[first_l:last_l] = bin_orientation(label_only, bins_local, tau_g, last_l - first_l)
+        if witness_mass is not None:
+            # Keep the support separate from the neutral continuation value.
+            witness_mass[lo_bin + first_l : lo_bin + last_l] = _orientation_support(
+                label_only, bins_local, tau_g, last_l - first_l
+            )
     return orientation
+
+
+def _anchor_score(het_conf: float, n_het_sites: float, pair_dom: float) -> float:
+    """Continuous float64 composite anchor score replacing 6-decimal rounding cliffs (D10-18).
+
+    Weights preserve the primary/secondary/tertiary ordering (het_conf > n_het_sites > pair_dom) while
+    remaining smooth everywhere: saturated het_conf differences (< 1e-6) yield continuously to site count
+    and pair dominance without discrete ``round(..., 6)`` jumps.
+    """
+    return float(het_conf) + 1e-5 * math.log1p(max(0.0, float(n_het_sites))) + 1e-8 * float(pair_dom)
 
 
 class _AnchorIndex:
@@ -538,7 +619,7 @@ class _AnchorIndex:
         blocks = []
         # Each mask depends on the previous one. Each position enters and leaves each stack once.
         for i, b in enumerate(bins):
-            key = round(float(het_conf[b]), 6), int(n_het_sites[b]), round(float(pair_dom[b]), 6)
+            key = _anchor_score(float(het_conf[b]), float(n_het_sites[b]), float(pair_dom[b]))
             self._keys.append(key)
             bucket = by_key.setdefault(key, [])
             self._occurrences.append((bucket, len(bucket)))
@@ -611,26 +692,92 @@ class _AnchorIndex:
         return after if before + after < mid or (before + after == mid and rev) else before
 
 
-def _bridged_ties(ties, orientation, tau_s):
-    """The painting-tie cuts (bins) that a sample anchored by its children bridges: those where the orientation
-    certainty (``orientation``, the set statistic under its children-anchored posterior) at the nearest bin with a
-    witness site on each side (before the cut's bin, and at or after it) reaches tau_s. A cut without such a bin on one
-    side is kept."""
+_TIE_FLANK_WITNESSES = 4
+
+
+def _orientation_support(ordered, site_bin, tau_g, bins):
+    """Effective witness mass per bin, capped at one as in the orientation quantile."""
+    lo = max(0.5, 1.0 - 10.0 * (1.0 - tau_g))
+    het = ordered[1] + ordered[2]
+    u = np.clip((het - lo) / max(tau_g - lo, 1e-12), 0.0, 1.0)
+    return np.minimum(1.0, np.bincount(site_bin, weights=u * u * (3.0 - 2.0 * u), minlength=bins))
+
+
+def _bridged_ties(ties, orientation, tau_s, witness_mass=None):
+    """The painting-tie cuts (bins) that a sample anchored by its children bridges (D10-21).
+
+    Integrates orientation certainty across a symmetric distance-decayed flank window (up to
+    ``_TIE_FLANK_WITNESSES`` nearest witness bins per side within the inter-tie segment, decaying by ``0.5 ** dist``
+    from the tie cut, falling back to the single nearest witness beyond an empty inter-tie segment). Bridges cut
+    ``c`` iff the smaller of the left and right flank weighted means reaches ``tau_s``. Strictly mirror-symmetric.
+    """
+    n_bins = len(orientation)
     witnesses = ~np.isnan(orientation)
+    if witness_mass is not None:
+        witnesses &= witness_mass > 0.0
     informative = np.flatnonzero(witnesses)
+    if len(informative) == 0:
+        return set()
     prefix = np.r_[0, np.cumsum(witnesses)]
+    sorted_ties = sorted({int(c) for c in ties if 0 <= int(c) <= n_bins})
     out = set()
-    for c in ties:
-        k = prefix[min(len(orientation), max(0, int(c)))]
-        if 0 < k < len(informative):
-            value = min(orientation[informative[k - 1]], orientation[informative[k]])
-            bridged = value >= tau_s
-            if bridged:
+    for ti, c in enumerate(sorted_ties):
+        k = int(prefix[c])
+        if not (0 < k < len(informative)):
+            continue
+        prev_tie = sorted_ties[ti - 1] if ti > 0 else 0
+        next_tie = sorted_ties[ti + 1] if ti + 1 < len(sorted_ties) else n_bins
+        # Left flank: up to _TIE_FLANK_WITNESSES closest witness bins < c (preferring [prev_tie, c))
+        l_num = l_den = l_mass = 0.0
+        l_used = 0
+        idx_l = k - 1
+        d0_l = c - 1 - int(informative[idx_l])
+        while idx_l >= 0 and l_used < _TIE_FLANK_WITNESSES:
+            b = int(informative[idx_l])
+            if b < prev_tie and l_used > 0:
+                break
+            w = 0.5 ** float((c - 1 - b) - d0_l)
+            mass = 1.0 if witness_mass is None else float(witness_mass[b])
+            # The continuation score is 1 - mass * (1 - median). Strip
+            # its neutral component before counting positive bridge support.
+            l_num += w * (mass - (1.0 - float(orientation[b])))
+            l_den += w * mass
+            l_mass += mass
+            l_used += 1
+            if b < prev_tie:
+                break
+            idx_l -= 1
+        # Right flank: exact mirror on >= c (preferring [c, next_tie))
+        r_num = r_den = r_mass = 0.0
+        r_used = 0
+        idx_r = k
+        d0_r = int(informative[idx_r]) - c
+        while idx_r < len(informative) and r_used < _TIE_FLANK_WITNESSES:
+            b = int(informative[idx_r])
+            if b >= next_tie and r_used > 0:
+                break
+            w = 0.5 ** float((b - c) - d0_r)
+            mass = 1.0 if witness_mass is None else float(witness_mass[b])
+            # The continuation score is 1 - mass * (1 - median). Strip
+            # its neutral component before counting positive bridge support.
+            r_num += w * (mass - (1.0 - float(orientation[b])))
+            r_den += w * mass
+            r_mass += mass
+            r_used += 1
+            if b >= next_tie:
+                break
+            idx_r += 1
+        if l_den > 0.0 and r_den > 0.0:
+            # Missing support up to one witness is uninformative about orientation.
+            left = 0.5 + min(1.0, l_mass) * (l_num / l_den - 0.5)
+            right = 0.5 + min(1.0, r_mass) * (r_num / r_den - 0.5)
+            value = min(left, right)
+            if value >= tau_s:
                 out.add(int(c))
     return out
 
 
-def _bridged_framed_ties(framed_pieces, framed_orientation, ties, cut_set, piece_breaks, tau_s):
+def _bridged_framed_ties(framed_pieces, framed_orientation, ties, cut_set, piece_breaks, tau_s, witness_mass=None):
     """Collect bridged painting ties strictly inside disjoint framed pieces in O(B + ties)."""
     bridged: set[int] = set()
     active = np.zeros(len(framed_orientation), dtype=bool)
@@ -642,7 +789,8 @@ def _bridged_framed_ties(framed_pieces, framed_orientation, ties, cut_set, piece
     for p_lo, p_hi in framed_pieces:
         shifted = np.flatnonzero(active[p_lo + 1:p_hi]) + 1
         if shifted.size:
-            for c_rel in _bridged_ties(shifted, framed_orientation[p_lo:p_hi], tau_s):
+            support = None if witness_mass is None else witness_mass[p_lo:p_hi]
+            for c_rel in _bridged_ties(shifted, framed_orientation[p_lo:p_hi], tau_s, support):
                 bridged.add(p_lo + c_rel)
     return bridged
 
@@ -698,10 +846,10 @@ def release_sample_with_refine(
     gl = ctx.site_gl
     cohort = ctx.site_cohort
     flips = sample_flips(model, n, ctx)
-    map0, map1 = model.X[n, 0], model.X[n, 1]
-    het_bins = np.flatnonzero(map0 != map1)
-    partitioned = gauge and len(het_bins) > 0
-    framed = not anchored_by_parent and children > 0 and len(het_bins) > 0
+    # Posterior anchor evidence can disagree with every decoded bin. An
+    # empty anchor set is handled by the ordinary interval search.
+    partitioned = gauge
+    framed = not anchored_by_parent and children > 0
     tables = em = T0 = T1 = TG = labs0 = labs1 = None
     alpha = beta = post = None
     chain_source: _DenseChain | _CheckpointedChain | None = None
@@ -747,7 +895,7 @@ def release_sample_with_refine(
     )
     shared = ctx.shared_windows
     yctx = ctx.yield_ctx
-    y_active = yctx is not None and not bool(yctx.corrected[n])
+    y_active = yctx is not None and yctx.corrected[n] < 1.0
     if y_active:
         y_slot = yctx.table.site_slot
         y_rho = yctx.table.state_rho
@@ -772,6 +920,7 @@ def release_sample_with_refine(
         patch_site_posteriors_yield(
             out, post_arr, loc_bin, al_arr, gl_arr, law_arr, eps_val, fl_tuple, ctx.allele_misread,
             y_slot[lo_s:hi_s], y_rho, y_counts, y_err, y_het, y_inv,
+            corrected=float(yctx.corrected[n]),
         )
 
     def ordered_cuts(cuts):
@@ -785,10 +934,14 @@ def release_sample_with_refine(
     framed_pieces: list[tuple[int, int]] = []
     if partitioned or framed:
         het_conf = 1.0 - np.einsum("bxx->b", gposts)  # P(the label pair is heterozygous)
-        candidates = het_bins[het_conf[het_bins] >= tau_p]  # ascending
+        # Test candidate anchors and continuation bins directly on posterior het_conf rather than discrete MAP (D10-19).
+        candidates = np.flatnonzero(het_conf >= tau_p)  # ascending
+        het_test_bins = np.flatnonzero(het_conf >= tau_g)
         site_offsets = np.r_[0, np.cumsum(np.bincount(site_bin, minlength=B))]
-        het_offsets = np.r_[0, np.cumsum(map0 != map1)]
-        n_het_sites = np.zeros(B, dtype=np.int64)
+        het_offsets = np.r_[0, np.cumsum(het_conf >= tau_g)]
+        n_het_sites = np.zeros(B, dtype=np.float64)
+        tau_lo = max(0.5, 1.0 - 10.0 * (1.0 - float(tau_g)))
+        tau_span = max(float(tau_g) - tau_lo, 1e-12)
         if len(site_bin) > 0 and len(candidates) > 0:
             def _count_het_window(bounds):
                 left, right = bounds
@@ -804,9 +957,14 @@ def release_sample_with_refine(
                 if y_active and bool(np.any(y_slot[left:right] >= 0)):
                     win_al, win_fl = _window_alleles_flips(left, right)
                     _patch_yield(label_only, gposts, bins_w, win_al, gl[left:right], law_0, win_fl, left, right, 0.0)
-                het_w = (label_only[1] + label_only[2]) >= tau_g
-                if het_w.any():
-                    n_het_sites[first_b:last_b] = np.bincount(bins_w[het_w] - first_b, minlength=last_b - first_b)
+                # C^1 smoothstep witness weight over [tau_lo, tau_g] avoids +/-1 integer anchor jumps (D10-18).
+                het_prob = label_only[1] + label_only[2]
+                u = np.clip((het_prob - tau_lo) / tau_span, 0.0, 1.0)
+                het_weight = u * u * (3.0 - 2.0 * u)
+                if np.any(het_weight > 0.0):
+                    n_het_sites[first_b:last_b] = np.bincount(
+                        bins_w - first_b, weights=het_weight, minlength=last_b - first_b
+                    )
 
             if map_work is not None and len(windows) > 1:
                 map_work(_count_het_window, windows)
@@ -877,9 +1035,9 @@ def release_sample_with_refine(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
                         yield_ctx=yctx, sample=n, site_offsets=site_offsets,
                     )
-                    tested = het_bins[het_offsets[cur_lo]:het_offsets[cur_hi]]
+                    tested = het_test_bins[het_offsets[cur_lo]:het_offsets[cur_hi]]
                     failing = next(
-                        (int(b) for b in tested if het_conf[b] >= tau_g and orientation[b - cur_lo] < tau_s), None
+                        (int(b) for b in tested if orientation[b - cur_lo] < tau_s), None
                     )
                     if failing is not None:
                         posts[cur_lo:failing] = lp[: failing - cur_lo]
@@ -901,9 +1059,9 @@ def release_sample_with_refine(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
                         yield_ctx=yctx, sample=n, site_offsets=site_offsets,
                     )
-                    tested = het_bins[het_offsets[cur_lo]:het_offsets[cur_hi]]
+                    tested = het_test_bins[het_offsets[cur_lo]:het_offsets[cur_hi]]
                     failing = next(
-                        (int(b) for b in tested[::-1] if het_conf[b] >= tau_g and orientation[b - cur_lo] < tau_s),
+                        (int(b) for b in tested[::-1] if orientation[b - cur_lo] < tau_s),
                         None,
                     )
                     if failing is not None:
@@ -939,6 +1097,7 @@ def release_sample_with_refine(
         # remainder of the interval (M-B14, A29-B01, A37-03).
         posts = gposts.copy()  # an interval without an anchor keeps the unconditioned posterior
         framed_orientation = np.full(B, np.nan)
+        witness_mass = np.zeros(B) if len(ctx.tie_bins) else None
         tie_cuts = {int(b) for b in ctx.tie_bins}
         non_tie = [c for c in cuts if c not in tie_cuts]
         boundaries = [0, *non_tie, B]
@@ -958,17 +1117,28 @@ def release_sample_with_refine(
                 if anchor < 0:
                     continue
                 first_site, end_site = site_offsets[anchor:anchor + 2]
-                mask = frame_mask(gposts[anchor], labs0[anchor], labs1[anchor], alleles[:, first_site:end_site])
+                w_maj = frame_weights(gposts[anchor], labs0[anchor], labs1[anchor], alleles[:, first_site:end_site])
+                w_min = np.clip(1.0 - w_maj, 0.0, 1.0)
+                mask_maj = np.ascontiguousarray(w_maj > 0.0, dtype=np.bool_)
+                mask_min = np.ascontiguousarray(w_min > 0.0, dtype=np.bool_)
+                with np.errstate(divide="ignore"):
+                    log_w_maj = np.where(mask_maj, np.log(np.maximum(w_maj, 1e-300)), kernels.NEG)
+                    log_w_min = np.where(mask_min, np.log(np.maximum(w_min, 1e-300)), kernels.NEG)
                 anc_alpha = cursor.alpha_at(anchor)
                 anc_beta = cursor.beta_at(anchor)
-                last_maj = kernels.restricted(anc_alpha, mask)
+                last_maj = np.ascontiguousarray(
+                    np.where(mask_maj[:, :, None] & (anc_alpha > -1e290), anc_alpha + log_w_maj[:, :, None], kernels.NEG)
+                )
                 z_maj = float(np.logaddexp.reduce((last_maj + anc_beta).ravel()))
-                minority = np.ascontiguousarray(~mask)
-                has_minor = bool(minority.any())
+                has_minor = bool(mask_min.any())
                 last_min = None
                 weight = 1.0
                 if has_minor:
-                    last_min = kernels.restricted(anc_alpha, minority)
+                    last_min = np.ascontiguousarray(
+                        np.where(
+                            mask_min[:, :, None] & (anc_alpha > -1e290), anc_alpha + log_w_min[:, :, None], kernels.NEG
+                        )
+                    )
                     z_min = float(np.logaddexp.reduce((last_min + anc_beta).ravel()))
                     if not np.isfinite(z_min):
                         has_minor = False
@@ -987,7 +1157,7 @@ def release_sample_with_refine(
                 posts[anchor] = anc_p[0]
                 framed_orientation[anchor : anchor + 1] = _piece_orientation(
                     anc_p, site_bin, alleles, gl, flips, tau_g, anchor, anchor + 1, windowed, ctx.allele_misread,
-                    yield_ctx=yctx, sample=n, site_offsets=site_offsets,
+                    yield_ctx=yctx, sample=n, site_offsets=site_offsets, witness_mass=witness_mass,
                 )
 
                 # Expand RIGHT from anchor + 1 up to hi_iv
@@ -1006,11 +1176,11 @@ def release_sample_with_refine(
                         lp = _mix(lp, anchored(fwd_min, beta_sl, cur_lo, cur_hi))
                     orient_chunk = _piece_orientation(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
-                        yield_ctx=yctx, sample=n, site_offsets=site_offsets,
+                        yield_ctx=yctx, sample=n, site_offsets=site_offsets, witness_mass=witness_mass,
                     )
-                    tested = het_bins[het_offsets[cur_lo]:het_offsets[cur_hi]]
+                    tested = het_test_bins[het_offsets[cur_lo]:het_offsets[cur_hi]]
                     failing = next(
-                        (int(b) for b in tested if het_conf[b] >= tau_g and orient_chunk[b - cur_lo] < tau_s), None
+                        (int(b) for b in tested if orient_chunk[b - cur_lo] < tau_s), None
                     )
                     if failing is not None:
                         posts[cur_lo:failing] = lp[: failing - cur_lo]
@@ -1028,10 +1198,20 @@ def release_sample_with_refine(
                 # Expand LEFT from anchor down to lo_iv
                 left_stop = lo_iv
                 cur_hi = anchor
-                bwd_maj_prev = anc_beta
-                bwd_min_prev = anc_beta
-                cur_mask_maj = mask
-                cur_mask_min = minority
+                bwd_maj_prev = np.ascontiguousarray(
+                    np.where(mask_maj[:, :, None] & (anc_beta > -1e290), anc_beta + log_w_maj[:, :, None], kernels.NEG)
+                )
+                bwd_min_prev = (
+                    np.ascontiguousarray(
+                        np.where(
+                            mask_min[:, :, None] & (anc_beta > -1e290), anc_beta + log_w_min[:, :, None], kernels.NEG
+                        )
+                    )
+                    if has_minor
+                    else anc_beta
+                )
+                cur_mask_maj = mask_maj
+                cur_mask_min = mask_min
                 width = 1
                 while cur_hi > lo_iv:
                     cur_lo = max(lo_iv, cur_hi - width)
@@ -1043,11 +1223,11 @@ def release_sample_with_refine(
                         lp = _mix(lp, anchored(alpha_sl, bwd_min, cur_lo, cur_hi))
                     orient_chunk = _piece_orientation(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
-                        yield_ctx=yctx, sample=n, site_offsets=site_offsets,
+                        yield_ctx=yctx, sample=n, site_offsets=site_offsets, witness_mass=witness_mass,
                     )
-                    tested = het_bins[het_offsets[cur_lo]:het_offsets[cur_hi]]
+                    tested = het_test_bins[het_offsets[cur_lo]:het_offsets[cur_hi]]
                     failing = next(
-                        (int(b) for b in tested[::-1] if het_conf[b] >= tau_g and orient_chunk[b - cur_lo] < tau_s),
+                        (int(b) for b in tested[::-1] if orient_chunk[b - cur_lo] < tau_s),
                         None,
                     )
                     if failing is not None:
@@ -1103,47 +1283,20 @@ def release_sample_with_refine(
     tables = em = T0 = T1 = TG = labs0 = labs1 = alpha = beta = post = chain_source = None
     if not (partitioned or framed) and prop_bin is not gposts and ord_bin is not gposts:
         gposts = None
-        if not (children and not anchored_by_parent and len(ctx.tie_bins)):
-            posts = None
+        posts = None
 
     ties = ctx.tie_bins
     if framed and len(ties):
         assert framed_orientation is not None
         cut_set = set(cuts)
         piece_breaks = set(set_breaks)
-        bridged = _bridged_framed_ties(framed_pieces, framed_orientation, ties, cut_set, piece_breaks, tau_s)
+        bridged = _bridged_framed_ties(
+            framed_pieces, framed_orientation, ties, cut_set, piece_breaks, tau_s, witness_mass
+        )
         unbridged_ties = [int(c) for c in ties if int(c) in cut_set and int(c) not in bridged]
         if unbridged_ties:
             set_breaks = ordered_cuts(piece_breaks | set(unbridged_ties))
             frame_breaks = tuple(set_breaks)
-    elif children and not anchored_by_parent and len(ties):
-        # Compute bin orientation before site release so unbridged painting tie cuts enter set_breaks.
-        orientation = np.full(B, np.nan)
-
-        def orient_window(bounds):
-            left, right = bounds
-            if right <= left:
-                return
-            bins = site_bin[left:right]
-            first, last = int(bins[0]), int(bins[-1]) + 1
-            # Set orientation uses the gauge set statistic: the site model at no departure (no genotype law enters).
-            law_0 = dosage_window(None, left, right)
-            label_only = _site_posteriors(
-                posts, site_bin, alleles, gl, law_0, 0.0, flips, left, right,
-                shared=shared, allele_misread=ctx.allele_misread,
-            )
-            if y_active and bool(np.any(y_slot[left:right] >= 0)):
-                win_al, win_fl = _window_alleles_flips(left, right)
-                _patch_yield(label_only, posts, bins, win_al, gl[left:right], law_0, win_fl, left, right, 0.0)
-            orientation[first:last] = bin_orientation(label_only, bins - first, tau_g, last - first)
-
-        if map_work is not None and len(windows) > 1:
-            map_work(orient_window, windows)
-        else:
-            for bounds in windows:
-                orient_window(bounds)
-        bridged = _bridged_ties(ties, orientation, tau_s)
-        set_breaks = [c for c in cuts if c not in bridged]
 
     calls = np.full((len(site_bin), 2), -1, dtype=np.int8)
     undetermined = np.zeros(len(site_bin), dtype=bool)

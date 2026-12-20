@@ -78,21 +78,60 @@ class CartesianBeamFamily:
         return [(path, self.score) for path in sorted(paths, reverse=self.reverse)]
 
 
+class GapHorizon(int):
+    """Integer active-gap support paired with a continuous decay horizon for C^1-smooth edge weights (D06-10).
+
+    Behaves as a plain ``int`` for linker gap bounds and equality checks, while carrying ``horizon``
+    (in block steps; ``math.inf`` when expected changes vanish) so :func:`_edge_weights` decays
+    smoothly to zero at ``d = horizon + 1`` with zero jump as ``horizon`` crosses integer values.
+    """
+
+    horizon: float
+
+    def __new__(cls, limit: int, horizon: float) -> GapHorizon:
+        obj = super().__new__(cls, int(limit))
+        obj.horizon = float(horizon)
+        return obj
+
+
+def _gap_affinity(distance: int, horizon: float | None) -> float:
+    """Smooth compactly supported C^1 edge affinity ``a(d; h) = max(0, 1 - (d - 1)/h)^2`` (1.0 if unbounded)."""
+    if horizon is None or not math.isfinite(horizon):
+        return 1.0
+    if distance <= 1:
+        return 1.0
+    if horizon <= 1.0:
+        return 0.0
+    ratio = 1.0 - float(distance - 1) / horizon
+    return ratio * ratio if ratio > 0.0 else 0.0
+
+
 def _edge_weights(lookup, gap_limit: int) -> list[list[float]]:
-    """Mirror-symmetric edge weights w(u, v) = 0.5 * (1 / deg_in(v) + 1 / deg_out(u)) for active edges u < v."""
+    """Mirror-symmetric edge weights w(u, v) = 0.5 * (a(u, v) / deg_in(v) + a(u, v) / deg_out(u)) for active u < v.
+
+    When ``gap_limit`` is a :class:`GapHorizon`, ``a(u, v)`` decays C^1-smoothly with ``v - u`` (D06-10) so new
+    diagonals enter at weight 0 with zero derivative; plain ``int`` callers use unit affinities.
+    """
     n = len(lookup)
-    deg_in = [0] * n
-    deg_out = [0] * n
+    horizon = getattr(gap_limit, "horizon", None)
+    deg_in = [0.0] * n
+    deg_out = [0.0] * n
+    aff = [[0.0] * n for _ in range(n)]
+    limit = int(gap_limit)
     for u in range(n):
-        for v in range(u + 1, min(n, u + gap_limit + 1)):
+        for v in range(u + 1, min(n, u + limit + 1)):
             if lookup[u][v] is not None:
-                deg_out[u] += 1
-                deg_in[v] += 1
+                a = _gap_affinity(v - u, horizon)
+                if a > 0.0:
+                    aff[u][v] = a
+                    deg_out[u] += a
+                    deg_in[v] += a
     weights = [[0.0] * n for _ in range(n)]
     for u in range(n):
-        for v in range(u + 1, min(n, u + gap_limit + 1)):
-            if lookup[u][v] is not None:
-                weights[u][v] = 0.5 * (1.0 / deg_in[v] + 1.0 / deg_out[u])
+        for v in range(u + 1, min(n, u + limit + 1)):
+            a = aff[u][v]
+            if a > 0.0:
+                weights[u][v] = 0.5 * (a / deg_in[v] + a / deg_out[u])
     return weights
 
 
@@ -140,30 +179,45 @@ def _constant_family(
     weights=None,
     tie_settings: ties.TieSettings = DEFAULT_TIE_SETTINGS,
 ) -> CartesianBeamFamily | None:
-    """Recognize the complete family when every active transition matrix is constant.
+    """Recognize the complete family when total weighted transition spread stays within one beam tie quantum (D06-09).
 
-    Recognition is O(B G K^2) for B blocks, G active gaps and at most K rows per block;
-    the returned family occupies O(B) storage. Nonconstant matrices are left to the explicit
-    beam, even if their path totals happen to tie. Every retained path has the same step
-    scores, so neither endpoint cuts nor backward refinement can remove any member.
+    Recognition is O(B G K^2) for B blocks, G active gaps and at most K rows per block; the returned family
+    occupies O(B) storage. Using the beam quantum ``ties.quantum("beam", |score|)`` instead of 0-ULP float
+    equality removes the regime switch between exact 0 and 1e-16 rounding noise while staying mirror-symmetric
+    (min, max and mean are transpose-invariant).
     """
     founders = tuple(int(count) for count in transitions.founders)
     if lookup is None:
         lookup = _lookup(transitions)
     if weights is None:
         weights = _edge_weights(lookup, gap_limit)
-    steps = np.zeros(len(founders), dtype=np.float64)
+    limit = int(gap_limit)
+    score_terms: list[float] = []
+    spread_terms: list[float] = []
     for current in range(1, len(founders)):
-        total = 0.0
-        for past in range(max(0, current - gap_limit), current):
+        for past in range(max(0, current - limit), current):
             matrix = lookup[past][current]
-            if matrix is not None:
-                value = float(matrix[0, 0])
-                if not np.all(matrix == value):
+            w = weights[past][current]
+            if matrix is None or w == 0.0 or matrix.size == 0:
+                continue
+            if np.isnan(matrix).any():
+                return None
+            lo = float(np.min(matrix))
+            hi = float(np.max(matrix))
+            if not (math.isfinite(lo) and math.isfinite(hi)):
+                if lo != hi:
                     return None
-                total += weights[past][current] * value
-        steps[current] = total
-    return CartesianBeamFamily(founders, float(steps.sum()), tie_settings.reverse)
+                score_terms.append(w * lo)
+                spread_terms.append(0.0)
+            else:
+                score_terms.append(w * float(np.mean(matrix)))
+                spread_terms.append(w * (hi - lo))
+    total_score = math.fsum(score_terms) if all(math.isfinite(v) for v in score_terms) else sum(score_terms)
+    total_spread = math.fsum(spread_terms)
+    scale = abs(total_score) if math.isfinite(total_score) else 0.0
+    if total_spread > quantum("beam", scale):
+        return None
+    return CartesianBeamFamily(founders, float(total_score), tie_settings.reverse)
 
 
 def _constant_family_cuts(
@@ -335,20 +389,11 @@ def _ranked(paths, scores, *, dedup: bool = True, tie_settings: ties.TieSettings
 
     signed = -values
     order = np.argsort(signed, kind="mergesort")
-    ordered = signed[order]
-    with np.errstate(invalid="ignore"):
-        gaps = np.diff(ordered)
-    new = np.ones(n, dtype=bool)
-    # A new class where the gap exceeds q (equal values, inf - inf included, never split).
-    new[1:] = (ordered[1:] != ordered[:-1]) & ~(gaps <= q)
-    class_sorted = np.cumsum(new) - 1
-    starts = np.flatnonzero(new)
+    class_raw, _, _ = ties._class_membership(values, order, -1.0, q, 0.0, False)
+    class_sorted = class_raw[order]
+    starts = np.flatnonzero(np.r_[True, class_sorted[1:] != class_sorted[:-1]])
     ends = np.r_[starts[1:], n]
-    with np.errstate(invalid="ignore"):
-        spans = ordered[ends - 1] - ordered[starts]
-    spans = np.where(np.isfinite(spans), spans, 0.0)
-    wide = spans > ties.WIDE_CLASS_QUANTA * q
-    wide_count = int(np.count_nonzero(wide))
+    wide_count = 0
 
     # Materialize mirror-symmetric keys and tie-break only for multi-member classes.
     sizes = ends - starts
@@ -357,35 +402,32 @@ def _ranked(paths, scores, *, dedup: bool = True, tie_settings: ties.TieSettings
         m_pos = np.flatnonzero(in_multi)
         m_cls = class_sorted[m_pos]
         m_idx = order[m_pos]
-        m_val = np.where(wide[m_cls], ordered[m_pos], 0.0)
         sym = _mirror_path_keys(paths[representatives[m_idx]])
         m_key = _pack_rows(sym, reverse=tie_settings.reverse)
-        sub_ord = np.lexsort((m_key, m_val, m_cls))
+        sub_ord = np.lexsort((m_key, m_cls))
         order[m_pos] = m_idx[sub_ord]
 
     return representatives[order].astype(np.int64), class_sorted.astype(np.int64), wide_count, q
 
 
 def _cut_boundaries(values, classes, cut_classes, q):
-    """Boundary-guard events of a beam cut: the gaps entering and leaving each class an endpoint quota cuts
-    (values and classes in decision order, classes non-decreasing) that lie within BOUNDARY_GUARD noise
-    motions of q. Only these gaps decide which paths a quota keeps; gaps elsewhere in the candidate list are
-    not exposures of the cut."""
+    """Boundary-guard events of a beam cut: leader-anchored distances entering and leaving each class an endpoint
+    quota cuts (values and classes in decision order, classes non-decreasing) that lie within BOUNDARY_GUARD noise
+    motions of q. Matches W1A core.ties leader-anchored balls."""
     guard_motion = motion("beam")
     if guard_motion is None or not cut_classes or len(values) == 0:
         return ()
     starts = np.flatnonzero(np.r_[True, classes[1:] != classes[:-1]])
     high = np.maximum.reduceat(values, starts)
-    low = np.minimum.reduceat(values, starts)
     guard = ties.BOUNDARY_GUARD * guard_motion
     events: dict[int, float] = {}
     for c in sorted(cut_classes):
         if c > 0:
-            gap = float(low[c - 1] - high[c])
+            gap = float(high[c - 1] - high[c])
             if math.isfinite(gap) and abs(gap - q) <= guard:
                 events[int(c - 1)] = gap
         if c + 1 < len(starts):
-            gap = float(low[c] - high[c + 1])
+            gap = float(high[c] - high[c + 1])
             if math.isfinite(gap) and abs(gap - q) <= guard:
                 events[int(c)] = gap
     return tuple(events[edge] for edge in sorted(events))
@@ -683,7 +725,7 @@ def max_gap(
         raise ValueError(f"reset_rate must be finite and positive, got {reset_rate!r}")
     spans = [block.positions[-1] - block.positions[0] for block in blocks if len(block.positions) > 1]
     if not spans:
-        return 1
+        return GapHorizon(1, 1.0)
     rate = float(reset_rate)
     if genetic_map.has_map:
         morgans = [
@@ -695,11 +737,12 @@ def max_gap(
     else:
         expected_changes = np.mean(spans) * genetic_map.fallback_rate_per_bp * rate
     if expected_changes <= 0.0:
-        return len(blocks)
+        return GapHorizon(len(blocks), math.inf)
     ratio = float(tolerance) / float(expected_changes)
     if not math.isfinite(ratio):
-        return len(blocks)
-    return max(1, 1 + int(math.floor(ratio)))
+        return GapHorizon(len(blocks), math.inf)
+    horizon = max(1.0, ratio)
+    return GapHorizon(max(1, int(math.ceil(horizon))), horizon)
 
 
-__all__ = ["CartesianBeamFamily", "path_linkage", "endpoint_beam", "max_gap"]
+__all__ = ["CartesianBeamFamily", "GapHorizon", "path_linkage", "endpoint_beam", "max_gap"]

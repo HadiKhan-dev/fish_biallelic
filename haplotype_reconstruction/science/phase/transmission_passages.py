@@ -91,11 +91,11 @@ def _bin_evidence(labels, bins, alleles, gl, cohort, eps, flips, own_state, own_
     overloads=(
         (
             "i64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64, i32[1]:ro, "
-            "f64[2]:ro, i32[2]:ro, f64*6"
+            "f64[2]:ro, i32[2]:ro, f64*7"
         ),
         (
             "i64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64, i32[1], f64[2], "
-            "i32[2], f64*6"
+            "i32[2], f64*7"
         ),
     ),
     cache=True, nogil=True,
@@ -120,6 +120,7 @@ def _bin_evidence_yield(
     b_alt_n,
     b_ref_n,
     inverse,
+    clean_weight,
 ):
     """Sum own-site log likelihoods for the four source pairs, applying FR10 ordered yield on active sites."""
     em = np.zeros((len(labels), 4), np.float64)
@@ -148,6 +149,7 @@ def _bin_evidence_yield(
         q0, q1, q2 = cohort[i, 0], cohort[i, 1], cohort[i, 2]
         slot = site_slot[i]
         use_y = False
+        rho_spread = 0.0
         ref = np.int64(0)
         alt = np.int64(0)
         if slot >= 0:
@@ -155,17 +157,37 @@ def _bin_evidence_yield(
             alt = np.int64(counts_active[slot, 1])
             dp = ref + alt
             if dp > 0:
-                for h in range(4):
-                    rx = state_rho[labels[b, 0, h // 2], slot]
-                    ry = state_rho[labels[b, 1, h % 2], slot]
-                    if abs(rx - ry) > YIELD_DIFF_TOLERANCE:
-                        use_y = True
-                        break
+                r00 = state_rho[labels[b, 0, 0], slot]
+                r01 = state_rho[labels[b, 0, 1], slot]
+                r10 = state_rho[labels[b, 1, 0], slot]
+                r11 = state_rho[labels[b, 1, 1], slot]
+                r_min = r00 if r00 <= r01 else r01
+                if r10 < r_min:
+                    r_min = r10
+                if r11 < r_min:
+                    r_min = r11
+                r_max = r00 if r00 >= r01 else r01
+                if r10 > r_max:
+                    r_max = r10
+                if r11 > r_max:
+                    r_max = r11
+                rho_spread = r_max - r_min
+                if rho_spread > YIELD_DIFF_TOLERANCE:
+                    use_y = True
         if use_y:
-            l00 = alt * log_e_n + ref * log_1me_n
-            l11 = ref * log_e_n + alt * log_1me_n
+            # C^1 smoothstep log-linear transition between normalized VCF GLs (rho_spread <= YIELD_DIFF_TOLERANCE)
+            # and exact ordered Beta-Binomial yield likelihoods (rho_spread >= 10 * YIELD_DIFF_TOLERANCE), matching
+            # science.shared.yield_loss (D10-15) and preserving exact hemizygous continuity at rx = 0, ry > 0.
+            if rho_spread >= 10.0 * YIELD_DIFF_TOLERANCE:
+                w_y = 1.0
+            else:
+                u_y = (rho_spread - YIELD_DIFF_TOLERANCE) / (9.0 * YIELD_DIFF_TOLERANCE)
+                w_y = u_y * u_y * (3.0 - 2.0 * u_y)
+            w_y *= clean_weight
             bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if use_lgamma else 0.0
             one_me = 1.0 - err_n
+            l00 = alt * log_e_n + ref * log_1me_n
+            l11 = ref * log_e_n + alt * log_1me_n
             p_eq = b_alt_n * one_me + b_ref_n * err_n
             q_eq = b_ref_n * one_me + b_alt_n * err_n
             l_eq = betabinom_log_pq(alt, ref, p_eq, q_eq, inverse, conc, bb_depth)
@@ -177,7 +199,7 @@ def _bin_evidence_yield(
             for h in range(4):
                 rx = state_rho[labels[b, 0, h // 2], slot]
                 ry = state_rho[labels[b, 1, h % 2], slot]
-                if abs(rx - ry) > YIELD_DIFF_TOLERANCE:
+                if rx != ry:
                     l10_v, l01_v = ordered_yield_het_logs(
                         alt, ref, err_n, one_me, b_alt_n, b_ref_n, inverse, conc, bb_depth, rx, ry
                     )
@@ -190,16 +212,54 @@ def _bin_evidence_yield(
                     l_top = l01_v
                 if l10_v > l_top:
                     l_top = l10_v
-            g00_c = math.exp(l00 - l_top)
-            g11_c = math.exp(l11 - l_top)
-            g_eq_c = math.exp(l_eq - l_top)
+            g01_h = np.empty(4, dtype=np.float64)
+            g10_h = np.empty(4, dtype=np.float64)
+            if w_y >= 1.0:
+                g00_c = math.exp(l00 - l_top)
+                g11_c = math.exp(l11 - l_top)
+                g_eq_c = math.exp(l_eq - l_top)
+                for h in range(4):
+                    g01_h[h] = math.exp(l01_h[h] - l_top)
+                    g10_h[h] = math.exp(l10_h[h] - l_top)
+            else:
+                g_max = g0 if g0 >= g1 else g1
+                if g2 > g_max:
+                    g_max = g2
+                if math.isfinite(g0) and math.isfinite(g1) and math.isfinite(g2) and g_max > 0.0:
+                    inv_gm = 1.0 / g_max
+                    g0s, g1s, g2s = g0 * inv_gm, g1 * inv_gm, g2 * inv_gm
+                else:
+                    g0s = g1s = g2s = 1.0
+                lg0 = math.log(g0s if g0s > 1e-300 else 1e-300)
+                lg1 = math.log(g1s if g1s > 1e-300 else 1e-300)
+                lg2 = math.log(g2s if g2s > 1e-300 else 1e-300)
+                one_mw = 1.0 - w_y
+                m00 = one_mw * lg0 + w_y * (l00 - l_top)
+                m11 = one_mw * lg2 + w_y * (l11 - l_top)
+                m_eq = one_mw * lg1 + w_y * (l_eq - l_top)
+                m_top = m00 if m00 >= m11 else m11
+                if m_eq > m_top:
+                    m_top = m_eq
+                for h in range(4):
+                    v01 = one_mw * lg1 + w_y * (l01_h[h] - l_top)
+                    v10 = one_mw * lg1 + w_y * (l10_h[h] - l_top)
+                    l01_h[h] = v01
+                    l10_h[h] = v10
+                    if v01 > m_top:
+                        m_top = v01
+                    if v10 > m_top:
+                        m_top = v10
+                g00_c = math.exp(m00 - m_top)
+                g11_c = math.exp(m11 - m_top)
+                g_eq_c = math.exp(m_eq - m_top)
+                for h in range(4):
+                    g01_h[h] = math.exp(l01_h[h] - m_top)
+                    g10_h[h] = math.exp(l10_h[h] - m_top)
             bg_c = (q0 * g00_c + q2 * g11_c) + q1 * g_eq_c
             for h in range(4):
                 h0, h1 = h // 2, h % 2
                 u, v = p[0, h0], p[1, h1]
-                g01_c = math.exp(l01_h[h] - l_top)
-                g10_c = math.exp(l10_h[h] - l_top)
-                c00, c01, c10, c11 = misread_ordered(g00_c, g01_c, g10_c, g11_c, allele_misread)
+                c00, c01, c10, c11 = misread_ordered(g00_c, g01_h[h], g10_h[h], g11_c, allele_misread)
                 mass = ((1.0 - u) * (1.0 - v) * c00 + u * v * c11) + (
                     (1.0 - u) * v * c01 + u * (1.0 - v) * c10
                 )
@@ -326,7 +386,7 @@ def transmission_breaks(model, child, ctx, flips):
         switch[slot] = np.where(copied[slot, 1:] & copied[slot, :-1], rate, 0.5)
 
     yctx = ctx.yield_ctx
-    y_active = yctx is not None and not bool(yctx.corrected[child])
+    y_active = yctx is not None and yctx.corrected[child] < 1.0
     if y_active:
         y_slot = yctx.table.site_slot
         y_rho = yctx.table.state_rho
@@ -381,6 +441,7 @@ def transmission_breaks(model, child, ctx, flips):
                     float(b_alt_n),
                     float(b_ref_n),
                     y_inv,
+                    1.0 - float(yctx.corrected[child]),
                 )
             else:
                 chunk_em = _bin_evidence(

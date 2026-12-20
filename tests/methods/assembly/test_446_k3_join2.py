@@ -184,7 +184,9 @@ def test_j_new_4_replay_trie_and_early_overflow():
     res = alternatives.run_bounded_replays(script, max_branches=4)
     elapsed = time.perf_counter() - t0
     assert elapsed < 3.0
-    assert not res.complete and res.attempted == 1 and len(res.branches) == 1
+    # 4.52 D06-04: on budget overflow the max_branches highest-priority continuations still run (no abort to one
+    # branch); the result stays incomplete and every pending choice is recorded unresolved.
+    assert not res.complete and res.attempted == 4 and len(res.branches) == 4
     assert len(res.unresolved_families) == t_ch
     for fam in res.unresolved_families:
         assert fam["status"] == "unresolved_replay_budget"
@@ -217,15 +219,19 @@ def test_j_new_4_replay_trie_and_early_overflow():
 
 
 @pytest.mark.method_unit("aj15")
-def test_j_new_7_truncate_tier1_drops_overflowing_positive_class0():
-    """J-NEW-7: overflowing positive flat class 0 (and leading wide-chain exact tie) is dropped symmetrically."""
+def test_j_new_7_truncate_tier1_keeps_bounded_symmetric_subset_of_overflowing_class0():
+    """J-NEW-7 with 4.52 D06-13: an overflowing positive flat class 0 (and a leading wide-chain exact tie) keeps a
+    bounded subset (at most 2 * quota, never empty) that is the same set under both tie directions."""
     quota = 4
+
+    def kept(se):
+        rf, rr = se.ranked(quota, reverse=False), se.ranked(quota, reverse=True)
+        assert 0 < len(rf) <= 2 * quota and {e[1] for e in rf} == {e[1] for e in rr}
+
     # Flat positive class 0 (> 2 * quota).
     scores = np.full(100, 12.0, dtype=np.float64)
     edits = np.column_stack([np.zeros(100, dtype=np.int64), np.arange(100, dtype=np.int64)])
-    se = proposals.ScoredEdits(scores, edits, "replace")
-    assert se.ranked(quota, reverse=False) == []
-    assert se.ranked(quota, reverse=True) == []
+    kept(proposals.ScoredEdits(scores, edits, "replace"))
 
     # Wide chain whose leading exact-value tie group alone exceeds 2 * quota.
     scale = 100.0
@@ -234,9 +240,7 @@ def test_j_new_7_truncate_tier1_drops_overflowing_positive_class0():
     wide[:20] = scale
     wide[20:] = scale - np.arange(1, 181, dtype=np.float64) * (0.5 * q)
     edits_w = np.column_stack([np.zeros(200, dtype=np.int64), np.arange(200, dtype=np.int64)])
-    se_w = proposals.ScoredEdits(wide, edits_w, "replace")
-    assert se_w.ranked(quota, reverse=False) == []
-    assert se_w.ranked(quota, reverse=True) == []
+    kept(proposals.ScoredEdits(wide, edits_w, "replace"))
 
     # Small positive class 0 (<= 2 * quota) kept whole identically under both conventions.
     small = np.full(2 * quota, 12.0, dtype=np.float64)
@@ -625,7 +629,7 @@ def test_j_new_1_project_cache_and_settle_cap(monkeypatch):
     assert seen_passes[0] == 2
 
     # _run_seed_births restores forwards_kept and drops unneeded/excess forwards_cache before settle (ACT-10/RAM-02);
-    # settle cap picks top c / tie class / palindromic.
+    # settling is bound-driven (no endpoint cap).
     def _run_settle_cap(lls, *, reverse=False, n_seeds=20):
         selected = [(i, 0) for i in range(n_seeds)]
         fake_refits = [
@@ -660,24 +664,27 @@ def test_j_new_1_project_cache_and_settle_cap(monkeypatch):
         assert s.forwards_kept == 3 and len(s.forwards_cache) <= 3
         return set(settled_ids), cache_sizes_in_settle, s.events
 
-    # Case A: 20 strictly distinct LLs -> top 6 settled, rest skipped_settle_cap=True, cache trimmed to <= 3 before settle.
+    # 4.52 D06-18: endpoints settle in descending pre-settle LL (an upper bound on the settled LL) in batches of
+    # forwards_kept, and the rest are pruned only once a surviving settled winner dominates them by more than the
+    # tie band. The fixed cap of six endpoints is gone.
+    # Case A: 20 strictly distinct LLs -> the first batch (3) settles, its winner dominates the other 17.
     distinct_lls = [float(100 - 2 * i) for i in range(20)]
     ids_a, csizes_a, evs_a = _run_settle_cap(distinct_lls)
-    assert ids_a == {0, 1, 2, 3, 4, 5}
+    assert ids_a == {0, 1, 2}
     assert all(sz <= 3 for sz in csizes_a)
-    skipped = [e for e in evs_a if e.get("stage") == "count_seed" and e["settle"].get("skipped_settle_cap")]
-    assert len(skipped) == 14
+    pruned = [e for e in evs_a if e.get("stage") == "count_seed" and e["settle"].get("pruned_by_bound")]
+    assert len(pruned) == 17
 
-    # Case B: tie class of 6 straddling c=6 (indices 4..9, stop=10 <= 12) -> all 10 settled.
-    tie_lls = [100.0, 98.0, 96.0, 94.0] + [90.0] * 6 + [float(50 - i) for i in range(10)]
+    # Case B: five endpoints tied at the top straddle the first batch -> all five settle, the rest are pruned.
+    tie_lls = [100.0] * 5 + [float(50 - i) for i in range(15)]
     ids_b, _, _ = _run_settle_cap(tie_lls)
-    assert ids_b == set(range(10))
+    assert ids_b == set(range(5))
 
-    # Case C: all 20 tied in class 0 (stop=20 > 12) -> exact same palindromic 6 under reverse=False and reverse=True.
+    # Case C: all 20 tied -> none is dominated, all 20 settle, identically under reverse=False and reverse=True.
     all_tie = [50.0] * 20
     ids_cf, _, _ = _run_settle_cap(all_tie, reverse=False)
     ids_ct, _, _ = _run_settle_cap(all_tie, reverse=True)
-    assert len(ids_cf) == count_step._SETTLE_ENDPOINT_CAP and ids_cf == ids_ct
+    assert ids_cf == set(range(20)) and ids_cf == ids_ct
     monkeypatch.undo()
 
 

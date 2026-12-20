@@ -180,15 +180,14 @@ def block_presentation(
     balanced = np.flatnonzero(np.abs(cohort_lean) <= HALF_BAND)
     if len(balanced) and len(lean):
         columns = lean[:, balanced]
-        for band in (HALF_BAND, 0.0):
-            # The first sample in canonical order that leans by more than the band; any lean at all only at the
-            # sites where no sample passed the band.
-            decisive = np.abs(columns) > band
-            first = np.argmax(decisive, axis=0)
-            found = decisive[first, np.arange(columns.shape[1])]
-            exchanged[balanced[found]] = columns[first[found], np.flatnonzero(found)] > 0.0
-            balanced, columns = balanced[~found], columns[:, ~found]
-    # What is left has no lean in any cell: the same evidence in both codings.
+        # The first sample in canonical order that leans by more than HALF_BAND; sites where no sample
+        # clears HALF_BAND remain unoriented (consistent with exchanged's HALF_BAND threshold, D04-57).
+        decisive = np.abs(columns) > HALF_BAND
+        first = np.argmax(decisive, axis=0)
+        found = decisive[first, np.arange(columns.shape[1])]
+        exchanged[balanced[found]] = columns[first[found], np.flatnonzero(found)] > 0.0
+        balanced = balanced[~found]
+    # What is left has no decisive lean above HALF_BAND in any cell: unoriented.
     unoriented = np.zeros(n_sites, dtype=np.bool_)
     unoriented[balanced] = True
     exchanged[balanced] = bool(supplied_exchange)

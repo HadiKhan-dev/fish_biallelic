@@ -22,10 +22,16 @@ def test_unsplit_candidate_boundaries(swapped):
     ends = np.array([2], dtype=np.int64)
     exact = scan.scan(labels, labels, ends, 129)
     capped = scan.scan(labels, labels, ends, 128, counts)
-    assert tuple(counts[0]) == (126, 7875, 1)
+    # D09-02: boundary-tie expansion retains all 129 tied candidates (instead of dropping X, Y, Z),
+    # scores via exact branch-and-bound (<= C(129, 2) = 8256 pairs), and remains permutation-invariant.
+    assert counts[0, 0] == 129
+    assert 7875 < counts[0, 1] <= 8256
+    assert counts[0, 2] == 1
     for stats in [exact, capped]:
         np.testing.assert_array_equal(stats[0][0], [-1, -1])
         assert scan.observed(*stats[:7], 2, 1)[0, X_PAIR_GAP] == 0  # no pair feature populated
+    np.testing.assert_allclose(capped[2][0], exact[2][0], rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(capped[3][0], exact[3][0], rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.parametrize("cap", [4, 128])
@@ -89,4 +95,7 @@ def test_singleton_must_compete_with_the_unscored_boundary_group(reverse):
     donor = int(x[child, X_SINGLE_DONOR])
     assert donor >= 0 and perm[donor] == 0
     assert stats[4][child, donor] > exact[2][child]
-    assert x[child, X_SINGLE_IN_BEST_PAIR] == 0  # binary feature
+    # D09-10: smooth exp(-100 * (containing - best)) decays near zero when a better pair exists outside the singleton.
+    expected = float(np.exp(-100.0 * (stats[4][child, donor] - exact[2][child])))
+    np.testing.assert_allclose(x[child, X_SINGLE_IN_BEST_PAIR], expected, rtol=1e-9, atol=1e-10)
+    assert x[child, X_SINGLE_IN_BEST_PAIR] < 1e-6

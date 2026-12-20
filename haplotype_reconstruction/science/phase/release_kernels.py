@@ -28,6 +28,10 @@ _NEG_GUARD = NEG * 0.5
 _LINEAR_LOG_FLOOR = -250.0  # exp(-250) * exp(-250) = exp(-500) ≈ 7.1e-218 >> float64 subnormal 2.2e-308
 _EMPTY_F64_1 = ro_view(np.empty(0, dtype=np.float64))
 _EMPTY_F32_2 = np.empty((0, 0), dtype=np.float32)
+# Half-width of the symmetric cumulative-weight smoothing window around W/2 in _weighted_median_inplace (D10-19).
+# Equals half a unit-weight witness site (full window = 1.0) so all equal-weight bins match np.median exactly
+# (both odd and even n) while joining the total_w < 1.0 shrinkage smoothly at W = 1.0.
+_QUANTILE_HALF_BAND = 0.5
 
 
 class _StepWorkspace(NamedTuple):
@@ -96,6 +100,7 @@ _OVERLOADS = overload_table(
         "_site_calls_kernel": "f64[2], f64[2], f64, f64, i8[2], b[1], f32[2]|f32[2]:A, b",
         "label_pairs": "f64[3], i64[2], i64[2], i64",
         "_median_inplace": "f64[1], i64",
+        "_weighted_median_inplace": "f64[1], f64[1], i64",
         "orientation": "f64[2], i64[1], f64, i64",
     },
     WS=_WS_T,
@@ -1413,27 +1418,164 @@ def _median_inplace(arr, n):
     return 0.5 * (arr[mid - 1] + arr[mid])
 
 
+@kernel(overloads=_OVERLOADS["_weighted_median_inplace"], cache=True, inline="always", nogil=True)
+def _weighted_median_inplace(vals, wts, n):
+    """O(n log n) C^1-smooth symmetric cumulative-weight quantile median of ``vals[:n]`` with ``wts[:n]`` (D10-19).
+
+    Integrates the exact empirical quantile function ``Q(c)`` against the symmetric C^1 cubic smoothstep CDF
+    ``S(u) = 3u^2 - 2u^3`` over ``c in [W/2 - eta, W/2 + eta]`` with ``eta = min(_QUANTILE_HALF_BAND, W/2)``
+    (merging equal values' weights before accumulating). Guarantees:
+      - Exact ordinary ``np.median(vals)`` parity whenever all weights equal ``1.0`` (both odd and even ``n``)
+        and exact 50% breakdown robustness against isolated outliers.
+      - Strict permutation and chromosome-mirror invariance (zero sorting tie sensitivity even on unequal-weight ties).
+      - 1-Lipschitz continuity in ``vals`` (zero jump across unequal-weight value crossings) and C^1 smoothness in
+        ``wts`` (zero jump across weight crossings or as sites enter/leave ``0+``).
+      - When total weight ``0 < W < 1``, shrinks continuously toward ``1.0`` so a single borderline witness never
+        jumps ``NaN -> 0.5``.
+    """
+    if n <= 0:
+        return np.nan
+    total_w = 0.0
+    lo = 0.0
+    hi = 0.0
+    has_pos = False
+    for i in range(n):
+        v = vals[i]
+        w = wts[i]
+        if math.isnan(v) or math.isnan(w):
+            return np.nan
+        if w > 0.0:
+            if not has_pos:
+                lo = v
+                hi = v
+                has_pos = True
+            else:
+                if v < lo:
+                    lo = v
+                if v > hi:
+                    hi = v
+            total_w += w
+    if not has_pos or total_w <= 0.0:
+        return np.nan
+    if hi - lo <= 1e-15:
+        med = 0.5 * (lo + hi)
+        return total_w * med + (1.0 - total_w) * 1.0 if total_w < 1.0 else med
+
+    # In-place heapsort of (vals[:n], wts[:n]) ascending by vals (strict O(n log n) worst case).
+    # Tied values are merged before quantile integration, so heap tie-ordering has zero effect on the result.
+    for start in range(n // 2 - 1, -1, -1):
+        root = start
+        v_val = vals[root]
+        w_val = wts[root]
+        while True:
+            child = 2 * root + 1
+            if child >= n:
+                break
+            if child + 1 < n and vals[child] < vals[child + 1]:
+                child += 1
+            if v_val < vals[child]:
+                vals[root] = vals[child]
+                wts[root] = wts[child]
+                root = child
+            else:
+                break
+        vals[root] = v_val
+        wts[root] = w_val
+    for end in range(n - 1, 0, -1):
+        v_val = vals[end]
+        w_val = wts[end]
+        vals[end] = vals[0]
+        wts[end] = wts[0]
+        root = 0
+        while True:
+            child = 2 * root + 1
+            if child >= end:
+                break
+            if child + 1 < end and vals[child] < vals[child + 1]:
+                child += 1
+            if v_val < vals[child]:
+                vals[root] = vals[child]
+                wts[root] = wts[child]
+                root = child
+            else:
+                break
+        vals[root] = v_val
+        wts[root] = w_val
+
+    half = 0.5 * total_w
+    eta = _QUANTILE_HALF_BAND if _QUANTILE_HALF_BAND < half else half
+    left = half - eta
+    inv_span = 1.0 / (2.0 * eta)
+    cum = 0.0
+    prev_s = 0.0
+    med = 0.0
+    k = 0
+    while k < n:
+        v = vals[k]
+        w_grp = wts[k] if wts[k] > 0.0 else 0.0
+        k += 1
+        while k < n and vals[k] == v:
+            if wts[k] > 0.0:
+                w_grp += wts[k]
+            k += 1
+        if w_grp <= 0.0:
+            continue
+        cum += w_grp
+        u = (cum - left) * inv_span
+        if u <= 0.0:
+            cur_s = 0.0
+        elif u >= 1.0:
+            cur_s = 1.0
+        else:
+            cur_s = u * u * (3.0 - 2.0 * u)
+        dw = cur_s - prev_s
+        if dw > 0.0:
+            med += dw * v
+            prev_s = cur_s
+        if prev_s >= 1.0:
+            break
+    if prev_s > 0.0 and prev_s < 1.0:
+        med /= prev_s
+    return total_w * med + (1.0 - total_w) * 1.0 if total_w < 1.0 else med
+
+
 @kernel(overloads=_OVERLOADS["orientation"], cache=True, nogil=True)
 def orientation(ordered, site_bin, tau_g, B):
-    """float64 [B]: per bin, the median over its sites (``site_bin``, a bin's sites consecutive) with P(heterozygous)
-    >= tau_g under the ordered allele posteriors ``ordered`` [4, m] of the orientation certainty max(P01, P10) /
-    (P01 + P10); NaN in a bin without such a site."""
+    """float64 [B]: per bin, C^1-smooth cumulative-weight quantile median orientation certainty (D10-19).
+
+    Sites with ``het = P01 + P10`` ramp C^1-smoothly from weight 0 at ``tau_lo = max(0.5, 1 - 10 * (1 - tau_g))``
+    to weight 1 at ``tau_g``, eliminating hard site-inclusion steps while preserving exact ordinary-median parity
+    when all witness sites satisfy ``het >= tau_g``, strict permutation/chromosome-mirror invariance, and returning
+    ``NaN`` where no site exceeds ``tau_lo``.
+    """
     out = np.full(B, np.nan)
-    certainty = np.empty(len(site_bin))
+    n_sites = len(site_bin)
+    certainty = np.empty(n_sites, dtype=np.float64)
+    weights = np.empty(n_sites, dtype=np.float64)
+    tau_lo = 1.0 - 10.0 * (1.0 - tau_g)
+    if tau_lo < 0.5:
+        tau_lo = 0.5
+    inv_span = 1.0 / (tau_g - tau_lo) if tau_g > tau_lo else 0.0
     used = 0
     last = -1
-    for i in range(len(site_bin)):
+    for i in range(n_sites):
         het = ordered[1, i] + ordered[2, i]
-        if het >= tau_g:
+        if het > tau_lo:
+            if het >= tau_g or inv_span == 0.0:
+                w = 1.0
+            else:
+                u = (het - tau_lo) * inv_span
+                w = u * u * (3.0 - 2.0 * u)
             b = site_bin[i]
             if b != last and used:
-                out[last] = _median_inplace(certainty, used)
+                out[last] = _weighted_median_inplace(certainty, weights, used)
                 used = 0
             last = b
             certainty[used] = max(ordered[1, i], ordered[2, i]) / het
+            weights[used] = w
             used += 1
     if used:
-        out[last] = _median_inplace(certainty, used)
+        out[last] = _weighted_median_inplace(certainty, weights, used)
     return out
 
 

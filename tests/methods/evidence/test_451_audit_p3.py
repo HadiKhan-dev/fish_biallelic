@@ -279,8 +279,8 @@ def test_p3_12_fit_sample_saddle_vs_ril_and_fit_shared_swap_symmetry(monkeypatch
     fit_shared tie-break is REF/ALT swap-invariant on exact log-likelihood ties."""
     from haplotype_reconstruction.science.evidence.read_model.parameters import ReadModelParameters
 
-    # 1. Verify _fit_sample triggers ridge escape on a saddle ([inf, inf]) and leaves genuine
-    #    inbred/RIL ([finite, inf]) alone (avoiding spurious het/hom component collapse).
+    # 1. Verify _fit_sample triggers ridge escape on a saddle ([inf, inf]) independently of
+    #    the estimated error variance. The histogram has 40 observations in each class.
     depth = np.array([10, 10, 10, 10], dtype=np.int64)
     alt = np.array([0, 5, 10, 1], dtype=np.int64)
     hist = np.array([40.0, 40.0, 40.0, 2.0], dtype=np.float64)
@@ -323,10 +323,14 @@ def test_p3_12_fit_sample_saddle_vs_ril_and_fit_shared_swap_symmetry(monkeypatch
     assert st_sad["min"] >= 2 and st_sad["prof"] == 2
     assert np.all(np.isfinite(vec_sad)) and np.all(np.isfinite(var_sad))
 
-    # Inbred/RIL returns [finite, inf] -> does NOT trigger spurious het-escape.
-    (_vec_ril, var_ril, _, _), st_ril = _run_case([0.05, np.inf])
-    assert st_ril["min"] == 1 and st_ril["prof"] == 1
-    assert np.isfinite(var_ril[0]) and np.isinf(var_ril[1])
+    # The very same three-class histogram and stationary point used to
+    # lose the better basin on a finite variance report alone. Allow numerical
+    # variation far below the gap between modes.
+    for error_var in (0.05, 999999.0, 1000001.0):
+        (vec, var, _, _), counts = _run_case([error_var, np.inf])
+        assert counts["min"] >= 2
+        assert_allclose(vec, vec_sad, rtol=1e-9, atol=1e-10)
+        assert_allclose(var, var_sad, rtol=1e-9, atol=1e-10)
 
     # 2. Exercise real fit_shared exact-tie selection under REF/ALT swap:
     #    Candidate A has u_skew = +0.5 (|u_skew|=0.5), Candidate B has u_skew = -0.9 (|u_skew|=0.9).

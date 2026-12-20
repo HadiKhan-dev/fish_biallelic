@@ -595,26 +595,26 @@ def test_m_p04_local_scoring_identity_and_trimmed_join_roots():
     sample_idx = np.arange(samples, dtype=np.int64)
 
     # Batch spans sites [20, 30).
-    id_base = join_records.local_scoring_identity("base", objective_mask, scoring, neutral, sample_idx, 20, 30)
+    id_base = join_records.local_scoring_identity("base", objective_mask, scoring, sample_idx, 20, 30)
 
     # Flipping objective mask in a distant block [0, 10) or [40, 50) without altering scoring[20:30] -> BIT-IDENTICAL!
     obj_distant = objective_mask.copy()
     obj_distant[3] = False
     obj_distant[45] = False
-    id_distant = join_records.local_scoring_identity("base", obj_distant, scoring, neutral, sample_idx, 20, 30)
+    id_distant = join_records.local_scoring_identity("base", obj_distant, scoring, sample_idx, 20, 30)
     assert id_distant == id_base
 
     # Flipping objective mask INSIDE [20, 30) -> MUST invalidate!
     obj_inside = objective_mask.copy()
     obj_inside[24] = False
-    id_inside = join_records.local_scoring_identity("base", obj_inside, scoring, neutral, sample_idx, 20, 30)
+    id_inside = join_records.local_scoring_identity("base", obj_inside, scoring, sample_idx, 20, 30)
     assert id_inside != id_base
 
     # Changing a sample's first informative boundary triple inside [20, 30) (simulating distant neighbor effect
     # when the sample was uninformative on [10, 20)) -> MUST invalidate!
     scoring_edge = scoring.copy()
     scoring_edge[2, 20, 0] += np.float32(1e-4)
-    id_edge = join_records.local_scoring_identity("base", objective_mask, scoring_edge, neutral, sample_idx, 20, 30)
+    id_edge = join_records.local_scoring_identity("base", objective_mask, scoring_edge, sample_idx, 20, 30)
     assert id_edge != id_base
 
 
@@ -1011,9 +1011,9 @@ def test_adv2_f6_f8_polish_binding_consistency_and_local_scoring_none_guard():
     nu_b, sc_b = _run_sc(obj_b)
     assert float(np.max(np.abs(sc_a[:, first:stop] - sc_b[:, first:stop]))) > 1e-3
     samples_idx = np.arange(N_s, dtype=np.int64)
-    assert join_records.local_scoring_identity("base", obj_a, None, None, samples_idx, first, stop) != (
-        join_records.local_scoring_identity("base", obj_b, None, None, samples_idx, first, stop)
+    assert join_records.local_scoring_identity("base", obj_a, None, samples_idx, first, stop) != (
+        join_records.local_scoring_identity("base", obj_b, None, samples_idx, first, stop)
     )
-    assert join_records.local_scoring_identity("base", obj_a, sc_a, nu_a, samples_idx, first, stop) != (
-        join_records.local_scoring_identity("base", obj_b, sc_b, nu_b, samples_idx, first, stop)
+    assert join_records.local_scoring_identity("base", obj_a, sc_a, samples_idx, first, stop) != (
+        join_records.local_scoring_identity("base", obj_b, sc_b, samples_idx, first, stop)
     )

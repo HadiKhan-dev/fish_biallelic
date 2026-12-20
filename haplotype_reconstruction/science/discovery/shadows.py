@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import hashlib
+import math
 
 import numpy as np
 
@@ -32,7 +33,6 @@ from haplotype_reconstruction.core.kernels import kernel, ro_view
 from haplotype_reconstruction.core.parameters import require_int
 from haplotype_reconstruction.core.ties import (
     NOISE_MOTION,
-    WIDE_CLASS_QUANTA,
     TieClasses,
     TieCounter,
     fixed_policy,
@@ -52,8 +52,15 @@ from .parameters import (
 )
 
 _LIKELIHOOD_FLOOR = 1e-300
+SHADOW_SOFT_MARGIN = 1.0  # nats of S(r | x) over which dropout-shadow penalty tapers C^1 smoothly from 1 to 0 (D04-05)
 
-__all__ = ["dropout_null_evidence", "shadow_drop_candidates", "merge_dropout_shadows"]
+__all__ = [
+    "SHADOW_SOFT_MARGIN",
+    "dropout_null_evidence",
+    "dropout_shadow_penalty",
+    "shadow_drop_candidates",
+    "merge_dropout_shadows",
+]
 
 
 @kernel(
@@ -261,17 +268,18 @@ def _dropout_null_evidence_indexed_kernel(
     c0 = car_offsets[r]
     c1 = car_offsets[r + 1]
     if c0 == c1:
-        return 0.0, 0
+        return 0.0, 0.0, 0
     any_diff = False
     for l in range(length):
         if haplotypes[r, l] != haplotypes[x, l]:
             any_diff = True
             break
     if not any_diff:
-        return 0.0, 0
+        return 0.0, 0.0, 0
     opp_hom = 0.0
     het_over_hom = 0.0
     hom_pen = 0.0
+    hom_surplus = 0.0
     n_diff_obs = 0
     for idx in range(c0, c1):
         s = int(car_sample[idx])
@@ -298,7 +306,44 @@ def _dropout_null_evidence_indexed_kernel(
                         het_over_hom += delta
                     elif delta < 0.0:
                         hom_pen += delta
-    return (het_over_hom + opp_hom) + hom_pen, n_diff_obs
+                    elif delta > 0.0:
+                        hom_surplus += delta
+    return (het_over_hom + opp_hom) + hom_pen, hom_surplus, n_diff_obs
+
+
+def _dropout_null_evidence_indexed_with_surplus(
+    haplotypes,
+    bin_starts,
+    bin_stops,
+    seg_bstart,
+    seg_bstop,
+    seg_a,
+    seg_b,
+    log_likelihoods,
+    observed,
+    car_offsets,
+    car_sample,
+    car_seg,
+    r,
+    x,
+):
+    """Exact indexed ``(S(r | x), D(r | x), n_diff_obs)`` scanning only founder ``r``'s known-partner segments."""
+    return _dropout_null_evidence_indexed_kernel(
+        ro_view(haplotypes),
+        ro_view(bin_starts),
+        ro_view(bin_stops),
+        ro_view(seg_bstart),
+        ro_view(seg_bstop),
+        ro_view(seg_a),
+        ro_view(seg_b),
+        ro_view(log_likelihoods),
+        ro_view(observed),
+        ro_view(car_offsets),
+        ro_view(car_sample),
+        ro_view(car_seg),
+        r,
+        x,
+    )
 
 
 def _dropout_null_evidence_indexed(
@@ -318,22 +363,23 @@ def _dropout_null_evidence_indexed(
     x,
 ):
     """Exact bit-for-bit indexed S(r | x) scanning only founder r's known-partner segments in (s, seg) order."""
-    return _dropout_null_evidence_indexed_kernel(
-        ro_view(haplotypes),
-        ro_view(bin_starts),
-        ro_view(bin_stops),
-        ro_view(seg_bstart),
-        ro_view(seg_bstop),
-        ro_view(seg_a),
-        ro_view(seg_b),
-        ro_view(log_likelihoods),
-        ro_view(observed),
-        ro_view(car_offsets),
-        ro_view(car_sample),
-        ro_view(car_seg),
+    val, _surplus, n_obs = _dropout_null_evidence_indexed_with_surplus(
+        haplotypes,
+        bin_starts,
+        bin_stops,
+        seg_bstart,
+        seg_bstop,
+        seg_a,
+        seg_b,
+        log_likelihoods,
+        observed,
+        car_offsets,
+        car_sample,
+        car_seg,
         r,
         x,
     )
+    return val, n_obs
 
 
 def _dropout_null_evidence_with_obs(
@@ -412,6 +458,66 @@ def _dropout_null_evidence_with_obs(
     return (het_over_hom + opp_hom) + hom_pen, n_car, n_diff_obs
 
 
+def _dropout_null_evidence_with_surplus(
+    haplotypes: np.ndarray,
+    assignments: np.ndarray,
+    active: np.ndarray,
+    log_likelihoods: np.ndarray,
+    observed: np.ndarray,
+    r: int,
+    x: int,
+    *,
+    carriers: np.ndarray | None = None,
+) -> tuple[float, float, int]:
+    """Return ``(S(r | x), D(r | x), n_diff_obs)`` on whole-block assignments (0/1-swap invariant)."""
+    k = haplotypes.shape[0]
+    a = assignments[:, 0]
+    b = assignments[:, 1]
+    car = np.flatnonzero(active & (b < k) & ((a == r) | (b == r))) if carriers is None else carriers
+    if int(car.size) == 0:
+        return 0.0, 0.0, 0
+    diff_sites = np.flatnonzero(haplotypes[r] != haplotypes[x])
+    if diff_sites.size == 0:
+        return 0.0, 0.0, 0
+    a_c = a[car]
+    b_c = b[car]
+    is_hom_rr = (a_c == r) & (b_c == r)
+    partner = np.where(a_c == r, b_c, a_c)
+    hr = haplotypes[r, diff_sites]
+    hx = haplotypes[x, diff_sites]
+    hp = haplotypes[partner][:, diff_sites]
+    obs_cd = observed[car][:, diff_sites]
+    n_diff_obs = int(np.count_nonzero(obs_cd))
+    if n_diff_obs == 0:
+        return 0.0, 0.0, 0
+    ll_cd = log_likelihoods[car][:, diff_sites, :]
+    m_opp = is_hom_rr[:, None] & obs_cd
+    het_car = (~is_hom_rr)[:, None] & obs_cd
+    m_hom_het = het_car & (hr[None, :] == hp)
+    m_het_hom = het_car & (hr[None, :] != hp)
+    g_r = np.where(is_hom_rr[:, None], 2 * hr[None, :], hr[None, :] + hp)
+    g_x = np.where(is_hom_rr[:, None], 2 * hx[None, :], hx[None, :] + hp)
+    c_idx, d_idx = np.indices(obs_cd.shape)
+    delta = ll_cd[c_idx, d_idx, g_r] - ll_cd[c_idx, d_idx, g_x]
+    opp_hom = float(delta[m_opp].sum()) if m_opp.any() else 0.0
+    het_over_hom = float(delta[m_het_hom].sum()) if m_het_hom.any() else 0.0
+    hom_pen = float(np.minimum(0.0, delta[m_hom_het]).sum()) if m_hom_het.any() else 0.0
+    hom_surplus = float(np.maximum(0.0, delta[m_hom_het]).sum()) if m_hom_het.any() else 0.0
+    return (het_over_hom + opp_hom) + hom_pen, hom_surplus, n_diff_obs
+
+
+def _shadow_weight(s_val: float, tau: float) -> float:
+    """C^1 cubic smoothstep weight in [0, 1]: 1.0 at S <= 0, 0.0 at S >= tau (D04-05)."""
+    if tau <= 0.0:
+        return 1.0 if s_val <= 0.0 else 0.0
+    if s_val <= 0.0:
+        return 1.0
+    if s_val >= tau:
+        return 0.0
+    u = s_val / tau
+    return 1.0 - u * u * (3.0 - 2.0 * u)
+
+
 def dropout_null_evidence(
     haplotypes: np.ndarray,
     assignments: np.ndarray,
@@ -444,7 +550,7 @@ def dropout_null_evidence(
     return val, n_car
 
 
-def shadow_drop_candidates(
+def dropout_shadow_penalty(
     haplotypes: np.ndarray,
     assignments: np.ndarray,
     active: np.ndarray,
@@ -452,11 +558,21 @@ def shadow_drop_candidates(
     observed: np.ndarray,
     *,
     bin_assignments: BinAssignments | None = None,
-) -> tuple[int, ...]:
-    """Row indices proposed for deletion by the symmetric dropout-null screen."""
+    tau: float = SHADOW_SOFT_MARGIN,
+) -> tuple[float, tuple[int, ...]]:
+    """Smooth dropout-shadow penalty (nats) and candidate drop rows for a panel (D04-05).
+
+    For every row ``r`` with active known-partner carriers and nearest Hamming partner(s) ``x``:
+    computes non-dropout evidence ``S(r | x)`` and dropout-explainable surplus ``D(r | x)``
+    (``HOM_over_HET`` positive gain). Applies C^1 smoothstep weight ``w(S)`` on ``[0, tau]``
+    (exact 1.0 at ``S <= 0``, exact 0.0 at ``S >= tau``) so the shadow-adjusted panel score
+    ``log_score - penalty`` varies smoothly across ``S == 0`` with zero discontinuity while
+    stripping pure deletion-shadow surplus cleanly and preserving genuine non-dropout founders.
+    Strictly 0/1 REF/ALT swap invariant and row-permutation invariant.
+    """
     k, length = haplotypes.shape
     if k < 2 or length == 0:
-        return ()
+        return 0.0, ()
     ham = (haplotypes[:, None, :] != haplotypes[None, :, :]).sum(axis=2)
     np.fill_diagonal(ham, length + 1)
 
@@ -469,13 +585,13 @@ def shadow_drop_candidates(
         carrier_counts, car_offsets, car_sample, car_seg = _build_carrier_seg_index(
             k, rle.seg_offsets, rle.seg_a, rle.seg_b, act_arr
         )
-        cache: dict[tuple[int, int], tuple[float, int]] = {}
+        cache: dict[tuple[int, int], tuple[float, float, int]] = {}
 
-        def stat_binned(row_a: int, row_b: int) -> tuple[float, int]:
+        def stat(row_a: int, row_b: int) -> tuple[float, float, int]:
             pair = (row_a, row_b)
             value = cache.get(pair)
             if value is None:
-                val, n_obs = _dropout_null_evidence_indexed(
+                val, surp, n_obs = _dropout_null_evidence_indexed_with_surplus(
                     h_arr,
                     rle.bin_starts,
                     rle.bin_stops,
@@ -491,65 +607,87 @@ def shadow_drop_candidates(
                     row_a,
                     row_b,
                 )
-                value = (float(val), int(n_obs))
+                value = (float(val), float(surp), int(n_obs))
                 cache[pair] = value
             return value
 
-        drops: set[int] = set()
-        for r in range(k):
-            if carrier_counts[r] == 0:
-                continue
-            min_h = int(ham[r].min())
-            if min_h <= 0 or min_h > length:
-                continue
-            for x in np.flatnonzero(ham[r] == min_h):
-                xi = int(x)
-                val_rx, n_obs_rx = stat_binned(r, xi)
-                if n_obs_rx > 0 and val_rx <= 0.0:
-                    val_xr, n_obs_xr = stat_binned(xi, r)
-                    if carrier_counts[xi] > 0 and n_obs_xr > 0 and val_xr > 0.0:
-                        drops.add(r)
-                    else:
-                        drops.add(r)
-                        drops.add(xi)
-        return tuple(sorted(drops))
+        has_car = lambda r_idx: int(carrier_counts[r_idx]) > 0
+    else:
+        a = assignments[:, 0]
+        b = assignments[:, 1]
+        known = active & (b < k)
+        carriers = [np.flatnonzero(known & ((a == r) | (b == r))) for r in range(k)]
+        cache_w: dict[tuple[int, int], tuple[float, float, int]] = {}
 
-    a = assignments[:, 0]
-    b = assignments[:, 1]
-    known = active & (b < k)
-    carriers = [np.flatnonzero(known & ((a == r) | (b == r))) for r in range(k)]
+        def stat(row_a: int, row_b: int) -> tuple[float, float, int]:
+            pair = (row_a, row_b)
+            value = cache_w.get(pair)
+            if value is None:
+                val, surp, n_obs = _dropout_null_evidence_with_surplus(
+                    haplotypes, assignments, active, log_likelihoods, observed, row_a, row_b, carriers=carriers[row_a]
+                )
+                value = (float(val), float(surp), int(n_obs))
+                cache_w[pair] = value
+            return value
 
-    cache_whole: dict[tuple[int, int], tuple[float, int]] = {}
+        has_car = lambda r_idx: int(carriers[r_idx].size) > 0
 
-    def stat(row_a: int, row_b: int) -> tuple[float, int]:
-        pair = (row_a, row_b)
-        value = cache_whole.get(pair)
-        if value is None:
-            val, _, n_obs = _dropout_null_evidence_with_obs(
-                haplotypes, assignments, active, log_likelihoods, observed, row_a, row_b, carriers=carriers[row_a]
-            )
-            value = (val, n_obs)
-            cache_whole[pair] = value
-        return value
-
-    drops = set()
+    drops: set[int] = set()
+    row_penalties: list[float] = []
     for r in range(k):
-        if carriers[r].size == 0:
+        if not has_car(r):
             continue
         min_h = int(ham[r].min())
         if min_h <= 0 or min_h > length:
             continue
+        best_pen = 0.0
         for x in np.flatnonzero(ham[r] == min_h):
             xi = int(x)
-            val_rx, n_obs_rx = stat(r, xi)
-            if n_obs_rx > 0 and val_rx <= 0.0:
-                val_xr, n_obs_xr = stat(xi, r)
-                if carriers[xi].size > 0 and n_obs_xr > 0 and val_xr > 0.0:
+            val_rx, surp_rx, n_obs_rx = stat(r, xi)
+            if n_obs_rx <= 0:
+                continue
+            w_rx = _shadow_weight(val_rx, tau)
+            if w_rx > 0.0:
+                pen = w_rx * (max(0.0, surp_rx) + 1.0)
+                if pen > best_pen:
+                    best_pen = pen
+                val_xr, _surp_xr, n_obs_xr = stat(xi, r)
+                if has_car(xi) and n_obs_xr > 0 and _shadow_weight(val_xr, tau) == 0.0:
                     drops.add(r)
                 else:
                     drops.add(r)
                     drops.add(xi)
-    return tuple(sorted(drops))
+        if best_pen > 0.0:
+            row_penalties.append(best_pen)
+    # Sort terms before fsum for exact row-permutation invariance.
+    total_penalty = float(math.fsum(sorted(row_penalties))) if row_penalties else 0.0
+    return total_penalty, tuple(sorted(drops))
+
+
+def shadow_drop_candidates(
+    haplotypes: np.ndarray,
+    assignments: np.ndarray,
+    active: np.ndarray,
+    log_likelihoods: np.ndarray,
+    observed: np.ndarray,
+    *,
+    bin_assignments: BinAssignments | None = None,
+    tau: float = 0.0,
+) -> tuple[int, ...]:
+    """Row indices proposed for deletion by the symmetric dropout-null screen."""
+    _pen, drops = dropout_shadow_penalty(
+        haplotypes,
+        assignments,
+        active,
+        log_likelihoods,
+        observed,
+        bin_assignments=bin_assignments,
+        tau=float(tau),
+    )
+    return drops
+
+
+_DEFAULT_SHADOW_DROP_CANDIDATES = shadow_drop_candidates
 
 
 def _winning_scores(
@@ -558,10 +696,16 @@ def _winning_scores(
     content: Callable[[FixedKSolution], bytes],
     *,
     reverse: bool,
+    effective_scores: Sequence[float] | None = None,
 ) -> tuple[tuple[PanelScore, ...], TieClasses]:
-    """(winning score class in decision order after the wide-class rule and smaller-K prior, TieClasses)."""
+    """(winning score class in decision order under leader-anchored score bands and smaller-K prior, TieClasses)."""
+    score_vals = (
+        [float(score.log_score) for score in values]
+        if effective_scores is None
+        else [float(v) for v in effective_scores]
+    )
     classes = tie_classes(
-        [score.log_score for score in values],
+        score_vals,
         fixed_policy("discovery.selection", quantum, reverse=reverse).quantum(),
         content=[content(score.solution) for score in values],
         secondary=[(score.k,) for score in values],
@@ -569,12 +713,15 @@ def _winning_scores(
         motion=NOISE_MOTION["nll"],
         reverse=reverse,
     )
-    ordered = [values[int(index)] for index in classes.order if int(classes.classes[int(index)]) == 0]
-    if classes.spans[0] > WIDE_CLASS_QUANTA * quantum:
-        maximum = max(score.log_score for score in ordered)
-        ordered = [score for score in ordered if score.log_score == maximum]
-    best_k = min(score.k for score in ordered)
-    return tuple(score for score in ordered if score.k == best_k), classes
+    ordered_idx = [int(index) for index in classes.order if int(classes.classes[int(index)]) == 0]
+    maximum = max(score_vals[i] for i in ordered_idx)
+    band = float(classes.quantum)
+    if math.isfinite(maximum):
+        ordered_idx = [i for i in ordered_idx if score_vals[i] >= maximum - band]
+    else:
+        ordered_idx = [i for i in ordered_idx if score_vals[i] == maximum]
+    best_k = min(values[i].k for i in ordered_idx)
+    return tuple(values[i] for i in ordered_idx if values[i].k == best_k), classes
 
 
 def _cap_shadow_frontier(
@@ -649,7 +796,9 @@ def merge_dropout_shadows(
 
     ll = workspace.log_probs
     frontier_cap = 2 * int(beam_width)
-    frontier = _cap_shadow_frontier(tuple(winners), frontier_cap, omissions, reverse=reverse)
+    initial_frontier = _cap_shadow_frontier(tuple(winners), frontier_cap, omissions, reverse=reverse)
+    initial_keys = tuple(sc.solution.key for sc in initial_frontier)
+    frontier = initial_frontier
     max_archive_k = max(score.k for score in frontier)
     max_steps = max(0, max_archive_k - 1)
     budget = max(48, 12 * max_archive_k) if exact_budget is None else int(exact_budget)
@@ -658,46 +807,53 @@ def merge_dropout_shadows(
     screen_q = fixed_policy("discovery.start_screen", workspace.quanta.nll, reverse=reverse).quantum()
     exact_added = 0
     hits_added = 0
-    merged_any = False
     if clean_cache is None:
         clean_cache = {}
     if seen_scored_keys is None:
         seen_scored_keys = {_score_key_digest(key) for key in score_cache}
 
-    def _is_shadow_free(sc: PanelScore) -> bool:
+    penalty_cache: dict[bytes, tuple[float, tuple[int, ...]]] = {}
+
+    def _panel_shadow_info(sc: PanelScore) -> tuple[float, tuple[int, ...]]:
         key = sc.solution.key
-        cached = clean_cache.get(key)
+        cached = penalty_cache.get(key)
         if cached is not None:
             return cached
-        is_clean = not shadow_drop_candidates(
-            sc.solution.haplotypes,
-            sc.solution.assignments,
-            active,
-            ll,
-            observed,
-            bin_assignments=sc.solution.bin_assignments,
-        )
-        clean_cache[key] = is_clean
-        return is_clean
-
-    for _ in range(max_steps):
-        clean: list[PanelScore] = []
-        start_by_key: dict[bytes, np.ndarray] = {}
-        dirty_any = False
-        for score in frontier:
-            drops = shadow_drop_candidates(
-                score.solution.haplotypes,
-                score.solution.assignments,
+        if shadow_drop_candidates is _DEFAULT_SHADOW_DROP_CANDIDATES:
+            pen, drops = dropout_shadow_penalty(
+                sc.solution.haplotypes,
+                sc.solution.assignments,
                 active,
                 ll,
                 observed,
-                bin_assignments=score.solution.bin_assignments,
+                bin_assignments=sc.solution.bin_assignments,
+                tau=SHADOW_SOFT_MARGIN,
             )
-            if not drops:
-                clean_cache[score.solution.key] = True
-                clean.append(score)
+        else:
+            drops = tuple(
+                shadow_drop_candidates(
+                    sc.solution.haplotypes,
+                    sc.solution.assignments,
+                    active,
+                    ll,
+                    observed,
+                    bin_assignments=sc.solution.bin_assignments,
+                )
+            )
+            pen = float(len(drops))
+        res = (float(pen), drops)
+        penalty_cache[key] = res
+        clean_cache[key] = pen == 0.0
+        return res
+
+    for _ in range(max_steps):
+        prev_keys = tuple(sc.solution.key for sc in frontier)
+        start_by_key: dict[bytes, np.ndarray] = {}
+        dirty_any = False
+        for score in frontier:
+            pen, drops = _panel_shadow_info(score)
+            if not drops or pen <= 0.0:
                 continue
-            clean_cache[score.solution.key] = False
             dirty_any = True
             if len(drops) > 2 * pre_width and exact_added < budget:
                 drop_costs = death_drop_costs(workspace, score.solution.haplotypes)
@@ -815,7 +971,9 @@ def merge_dropout_shadows(
                 score_cache[scored.solution.key] = scored
                 seen_scored_keys.add(_score_key_digest(scored.solution.key))
             exact_added += unseen_count
-        by_key_sc: dict[bytes, PanelScore] = {sc.solution.key: sc for sc in clean}
+        # Smooth shadow-adjusted competition (D04-05): keep frontier panels in the pool at
+        # ``log_score - dropout_shadow_penalty`` alongside reduced drop refits and archived panels.
+        by_key_sc: dict[bytes, PanelScore] = {sc.solution.key: sc for sc in frontier}
         for sol in candidates:
             by_key_sc[sol.key] = cached_scores[sol.key]
         if archive_scores is not None:
@@ -823,13 +981,15 @@ def merge_dropout_shadows(
                 if k_cand > max_archive_k:
                     continue
                 for archived in archived_group:
-                    if archived.solution.key not in by_key_sc and _is_shadow_free(archived):
-                        by_key_sc[archived.solution.key] = archived
+                    by_key_sc.setdefault(archived.solution.key, archived)
         pool = [by_key_sc[key] for key in sorted(by_key_sc)]
-        frontier, classes = _winning_scores(pool, quantum, content, reverse=reverse)
+        eff_scores = [sc.log_score - _panel_shadow_info(sc)[0] for sc in pool]
+        frontier, classes = _winning_scores(pool, quantum, content, reverse=reverse, effective_scores=eff_scores)
         frontier = _cap_shadow_frontier(frontier, frontier_cap, omissions, reverse=reverse)
-        merged_any = True
         if counter is not None:
             counter.add("discovery.selection", classes)
+        if tuple(sc.solution.key for sc in frontier) == prev_keys:
+            break
 
+    merged_any = tuple(sc.solution.key for sc in frontier) != initial_keys
     return frontier, exact_added, hits_added, merged_any

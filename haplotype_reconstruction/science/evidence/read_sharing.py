@@ -335,14 +335,27 @@ def _geometry(positions, b, edges):
 
 
 def _fits(suu, suy, suv, svv, svy):
-    """(pooled, split, determined): the one-term and two-term weighted least squares per bin from the weighted sums
-    (broadcast). ``determined`` is False where the two regressors are collinear (_RANK_TOLERANCE); the split then
-    returns the pooled value and must not be read as an estimate."""
-    pooled = suy / suu
-    determinant = suu * svv - suv * suv
-    determined = determinant > _RANK_TOLERANCE * np.abs(suu * svv)
-    safe = np.where(determined, determinant, 1.0)
-    return pooled, np.where(determined, (svv * suy - suv * svy) / safe, pooled), determined
+    """(pooled, split, determined, reg_weight): the one-term and smooth ridge-regularized two-term weighted least
+    squares per bin from the weighted sums (broadcast). ``determined`` marks bins whose normal-equation determinant
+    exceeds _RANK_TOLERANCE of its scale; the ridge regularizer keeps ``split`` and ``reg_weight`` continuous across
+    the collinearity boundary so ``split -> pooled`` and ``reg_weight -> 0`` smoothly as det -> 0+."""
+    suu_a = np.asarray(suu, dtype=np.float64)
+    suy_a = np.asarray(suy, dtype=np.float64)
+    pooled = np.divide(suy_a, suu_a, out=np.zeros_like(suy_a), where=suu_a > 0.0)
+    determinant = suu_a * svv - suv * suv
+    scale = _RANK_TOLERANCE * np.abs(suu_a * svv)
+    determined = determinant > scale
+    pos_det = np.maximum(determinant, 0.0)
+    denom = pos_det + scale
+    # Exact orthogonalized form: theta = pooled + suv * (suv * suy - suu * svy) / (suu * pos_det).
+    # Smoothly shrinks the split adjustment by reg_weight = pos_det / (pos_det + scale) so split matches
+    # unregularized (svv*suy - suv*svy)/det to O(_RANK_TOLERANCE) when well-conditioned and converges
+    # continuously and finitely to pooled as pos_det -> 0+ without a hard cliff (D03-44).
+    reg_weight = np.divide(pos_det, denom, out=np.zeros_like(pos_det), where=denom > 0.0)
+    num = reg_weight * suv * (suv * suy_a - suu_a * svy)
+    full_denom = suu_a * denom
+    split = pooled + np.divide(num, full_denom, out=np.zeros_like(pooled), where=full_denom > 0.0)
+    return pooled, split, determined, reg_weight
 
 
 def _jackknife(replicates):
@@ -388,21 +401,25 @@ def _curves(sums, share, w1, w2, centring, inverse) -> _Curves:
     suu = float((wu * f1).sum())
     suy, suv = (wu[:, None] * y).sum(axis=0), (wu[:, None] * x).sum(axis=0)
     svv, svy = (a[:, None] * x * x).sum(axis=0), (a[:, None] * x * y).sum(axis=0)
-    pooled, split, full = _fits(suu, suy, suv, svv, svy)
+    pooled, split, full, r_full = _fits(suu, suy, suv, svv, svy)
     # delete-one-sample replicates of both fits [N', K + 1] (b, w and the factors held fixed)
-    rep1, rep2, each = _fits(
+    rep1, rep2, each, r_each = _fits(
         (suu - wu * f1)[:, None], suy[None, :] - wu[:, None] * y, suv[None, :] - wu[:, None] * x,
         svv[None, :] - a[:, None] * x * x, svy[None, :] - a[:, None] * x * y,
     )
-    # a bin's split counts only when the full fit and every delete-one fit determine it
+    # Diagnostic boolean flag; numerical split, rep2 and weight g vary smoothly via the ridge weight r_eff.
     determined = occupied & full & each.all(axis=0) & (n_used >= 3)
     pooled = np.where(occupied, pooled, 0.0)
     rep1 = np.where(occupied[None, :], rep1, 0.0)
-    split = np.where(determined, split, pooled)
-    rep2 = np.where(determined[None, :], rep2, rep1)
     if n_used >= 3:
+        split = np.where(occupied, split, 0.0)
+        rep2 = np.where(occupied[None, :], rep2, 0.0)
+        r_eff = np.where(occupied, np.minimum(r_full, r_each.min(axis=0)), 0.0)
         variance = _jackknife(rep1 - rep2) ** 2
     else:
+        split = pooled.copy()
+        rep2 = rep1.copy()
+        r_eff = np.zeros(n_bins)
         variance = np.full(n_bins, np.inf)
     ratio = np.zeros(n_bins)
     ratio[occupied] = (w2[occupied] / w1[occupied]) / (w2[0] / w1[0])
@@ -414,7 +431,11 @@ def _curves(sums, share, w1, w2, centring, inverse) -> _Curves:
     bound = max(float(pooled[0]) - lower, 0.0)
     scale = ratio * bound
     total = scale * scale + variance
-    g = np.where(determined & (total > 0), np.divide(scale * scale, total, out=np.zeros(n_bins), where=total > 0), 0.0)
+    g = np.where(
+        occupied & (n_used >= 3) & (total > 0),
+        r_eff * np.divide(scale * scale, total, out=np.zeros(n_bins), where=total > 0),
+        0.0,
+    )
     # the correction never exceeds the bound s_k (valid under F, H, S; module docstring); what it holds back is kept
     weighted = g * (pooled - split)
     correction = np.clip(weighted, -scale, scale)
@@ -447,26 +468,37 @@ def _band(k, lower, upper, occupied):
 
 
 def _range(estimate, replicates, nu, edges, occupied):
-    """(first bin beyond the range, status, (T, se T) of the octave that stopped it or None, replicates of S): the
-    range rule of the module docstring on the lag bins' signed estimates [K] and their jackknife replicates [N', K]."""
+    """(first bin beyond the range, status, (T, se T) of the octave that stopped it or None, replicates of S, taper):
+    the range rule of the module docstring on the lag bins' signed estimates [K] and their jackknife replicates [N', K],
+    with a monotone C^1 taper weight in [0, 1] per bin that smoothly vanishes as an octave approaches the stopping
+    boundary and equals 1.0 well inside the range."""
     n_bins = len(estimate)
     lower, upper = edges[:-1].astype(np.float64), edges[1:].astype(np.float64)
     scale = (replicates.shape[0] - 1) / replicates.shape[0]
     inside = np.zeros(replicates.shape[0])  # replicates of the sum over the bins inside so far
+    taper = np.zeros(n_bins, dtype=np.float64)
+    cum_w = 1.0
     for k in range(n_bins):
         members = _band(k, lower, upper, occupied)
         status = "none_detected" if k == 0 else "resolved_within"
         if not members.any():
-            return k, status, None, inside
+            return k, status, None, inside, taper
         band = float((nu[members] * estimate[members]).sum())
         band_reps = replicates[:, members] @ nu[members]
         centred = band_reps - band_reps.mean()
         variance = scale * float((centred * centred).sum())
         covariance = scale * float(((inside - inside.mean()) * centred).sum())
-        if not (band > 0.0 and band * band > _RISK_VARIANCE_TERMS * variance + 2.0 * covariance):
-            return k, status, (band, math.sqrt(variance)), inside
-        inside = inside + nu[k] * replicates[:, k]
-    return n_bins, "unresolved", None, inside
+        risk = _RISK_VARIANCE_TERMS * variance + 2.0 * covariance
+        if not (band > 0.0 and band * band > risk):
+            return k, status, (band, math.sqrt(variance)), inside, taper
+        r_pos = max(risk, 0.0)
+        denom = max(abs(risk), variance, 1e-30)
+        s = min(max((band * band - r_pos) / denom, 0.0), 1.0)
+        w_k = s * s * (3.0 - 2.0 * s)
+        cum_w = min(cum_w, w_k)
+        taper[k] = cum_w
+        inside = inside + nu[k] * cum_w * replicates[:, k]
+    return n_bins, "unresolved", None, inside, taper
 
 
 @dataclass(frozen=True)
@@ -619,19 +651,20 @@ def _from_sums(sums, share, w1, w2, pairs, centring, edges, n_sites) -> ReadShar
     occupied = w1[1:] > 0
     nu = 2.0 * pairs.astype(np.float64) / n_sites
     if curves.samples >= 3:
-        beyond, status, last, _ = _range(curves.estimate[1:], curves.replicates[:, 1:], nu, edges, occupied)
+        beyond, status, last, _, taper = _range(curves.estimate[1:], curves.replicates[:, 1:], nu, edges, occupied)
     else:
         beyond, status, last = n_bins, "unresolved", None
+        taper = np.ones(n_bins, dtype=np.float64)
     estimate = curves.estimate[1:]
     inside = np.arange(n_bins) < beyond
-    phi_bins = np.where(inside, np.maximum(estimate, 0.0), 0.0)
+    phi_bins = taper * np.maximum(estimate, 0.0)
     omitted = omitted_upper = 0.0
     if status != "unresolved" and last is not None:
         omitted = max(last[0], 0.0)
         omitted_upper = max(last[0] + UPPER_Z * last[1], 0.0)
     neighbour_weight = float((nu * phi_bins).sum())
     if curves.samples >= 3:
-        neighbour_weight_se = float(_jackknife(curves.replicates[:, 1:][:, inside] @ nu[inside]))
+        neighbour_weight_se = float(_jackknife(curves.replicates[:, 1:] @ (nu * taper)))
     else:
         neighbour_weight_se = math.inf
     a = share[share > 0] * n_samples

@@ -58,8 +58,9 @@ def test_deduplication_keeps_exact_keys_once_with_incumbent_retention():
     q = QUANTA.nll
     rows = [[0, 1], [1, 1]]
     first = solution(rows, 10.0)
-    near = solution(rows[::-1], 10.0 - 0.5 * q)  # the same key, better by less than the quantum
-    assert deduplicate([first, near], reverse=False)[0] is first
+    near = solution(rows[::-1], 10.0 - 0.5 * q)  # the same key, strictly lower NLL (order-independent, D04-60)
+    assert deduplicate([first, near], reverse=False)[0] is near
+    assert deduplicate([near, first], reverse=False)[0] is near
     better = solution(rows, 10.0 - 2.0 * q)
     assert deduplicate([first, better], reverse=False)[0] is better
     assert len(deduplicate([first, near, better], reverse=False)) == 1

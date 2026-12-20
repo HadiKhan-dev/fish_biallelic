@@ -33,14 +33,12 @@ from haplotype_reconstruction.science.assembly.alleles.gap_refit import (
 from haplotype_reconstruction.science.assembly.count_rule import founder_gate as fg_mod
 from haplotype_reconstruction.science.assembly.count_rule.founder_gate import (
     FounderGate,
-    _canonical_coded_order,
     mosaic_evidence,
     mosaic_evidence_components,
     working_bytes,
 )
 from haplotype_reconstruction.science.assembly.parameters import GapRefitParameters
 from haplotype_reconstruction.science.shared.alleles import complement_calls
-from haplotype_reconstruction.science.shared.emissions import CENTRED_FLOOR
 from haplotype_reconstruction.science.shared.misfit import cohort_law
 from haplotype_reconstruction.science.shared.parameters import COPYING_RATE
 
@@ -113,332 +111,6 @@ def _block_panel(probs: np.ndarray, *, block: int = 0, start: int = 0, step: int
     return PreparedPanel(
         block, start, positions, np.ones(n_sites, dtype=np.bool_), inference, inference, alt, np.ones(alt.shape)
     )
-
-
-def _dense_e_unk_reference(evidence, kept, partial, hazards, coded, tested, alternative, exclude):
-    """Explicit unfactored reference implementing site_max + uncapped 1-D copying-model Viterbi + dense E_null[x, f]
-    + always-both directions on pi+_s, z_data, and z_seq."""
-
-    def robust(v):
-        return CENTRED_FLOOR if not (v > 0.0) else max(math.log(v), CENTRED_FLOOR)
-
-    def code7(a, b):
-        if a >= 0 and b >= 0:
-            return a + b
-        if a >= 0 or b >= 0:
-            return 3 + (a if a >= 0 else b)
-        return 6 if a == b else 5
-
-    def step_c(mass, k_eff):
-        rho = max(-math.expm1(-mass), FLOOR)
-        return 0.0 if rho >= 1.0 else (math.log1p(-rho * (1.0 - 1.0 / k_eff)) - math.log(rho) + math.log(k_eff))
-
-    def seq_em(ra, xa):
-        if xa == ra:
-            return 0.0
-        if ra < 0 or xa < 0:
-            return -fg_mod._SEQ_UNKNOWN_PENALTY
-        return -fg_mod._SEQ_MISMATCH_PENALTY
-
-    samples = evidence.shape[0]
-    rows, length = coded.shape
-    alts = alternative.shape[0]
-    pairs = [(a, b) for a in range(rows) for b in range(a, rows)]
-    idx_of = {p: q for q, p in enumerate(pairs)}
-    tol = fg_mod._SEQ_TIE_TOL
-
-    # Canonicalise inputs identically to production BEFORE decoding pi+_s so exact ties resolve identically.
-    coded_c = np.ascontiguousarray(coded, dtype=np.int16)
-    alt_c = np.ascontiguousarray(alternative, dtype=np.int16)
-    if rows > 1:
-        order = _canonical_coded_order(coded_c)
-        inv = np.empty(rows, dtype=np.int64)
-        inv[order] = np.arange(rows, dtype=np.int64)
-        coded_c = coded_c[order].copy()
-        tested_c = inv[np.asarray(tested, dtype=np.int64)]
-        alt_c = coded_c if exclude else alt_c[_canonical_coded_order(alt_c)].copy()
-    else:
-        coded_c = coded_c.copy()
-        tested_c = np.asarray(tested, dtype=np.int64)
-        alt_c = coded_c if exclude else alt_c[_canonical_coded_order(alt_c)].copy()
-
-    def run_pi(s, reverse):
-        sites, ems, costs = [], [], []
-        mass, seen = 0.0, False
-        it = range(length - 1, -1, -1) if reverse else range(length)
-        for f in it:
-            if (not reverse) and seen:
-                mass += hazards[f]
-            if not kept[f]:
-                if reverse and seen:
-                    mass += hazards[f]
-                continue
-            r0, r1, r2 = evidence[s, f]
-            p0, p1, p2 = float(r0), float(r1), float(r2)
-            if not (p0 + p1 + p2 > 0.0) or (r0 == r1 and r1 == r2):
-                if reverse and seen:
-                    mass += hazards[f]
-                continue
-            e = [robust(p0), robust(p1), robust(p2), 0.0, 0.0, 0.0, 0.0]
-            if partial[f]:
-                e[3:] = [
-                    robust(0.5 * (p0 + p1)),
-                    robust(0.5 * (p1 + p2)),
-                    robust(0.25 * p0 + 0.5 * p1 + 0.25 * p2),
-                    robust(0.5 * (p0 + p2)),
-                ]
-            if seen:
-                costs.append(step_c(mass, rows))
-            else:
-                costs.append(math.inf)
-                seen = True
-            mass = hazards[f] if reverse else 0.0
-            sites.append(f)
-            ems.append(e)
-        if not sites:
-            return {}
-        score = [ems[0][code7(int(coded_c[a, sites[0]]), int(coded_c[b, sites[0]]))] for a, b in pairs]
-        back = [None]
-        for j in range(1, len(sites)):
-            c, f = costs[j], sites[j]
-            row_best = [-math.inf] * rows
-            overall = -math.inf
-            for q, (a, b) in enumerate(pairs):
-                u = score[q]
-                if u > row_best[a]:
-                    row_best[a] = u
-                if u > row_best[b]:
-                    row_best[b] = u
-                if u > overall:
-                    overall = u
-            partner = [None] * rows
-            ov_pair = None
-            tol_ov = tol * (1.0 + abs(overall))
-            for q, (a, b) in enumerate(pairs):
-                u = score[q]
-                if partner[a] is None and u >= row_best[a] - tol * (1.0 + abs(row_best[a])):
-                    partner[a] = b
-                if partner[b] is None and u >= row_best[b] - tol * (1.0 + abs(row_best[b])):
-                    partner[b] = a
-                if ov_pair is None and u >= overall - tol_ov:
-                    ov_pair = q
-            moves, following = [], []
-            for q, (a, b) in enumerate(pairs):
-                v0 = score[q]
-                v1 = row_best[a] - c
-                v2 = row_best[b] - c
-                v3 = overall - 2.0 * c
-                best = max(v0, v1, v2, v3)
-                tb = tol * (1.0 + abs(best))
-                if v0 >= best - tb:
-                    src = q
-                elif v1 >= best - tb and (b == a or v1 >= v2 - tb):
-                    lo, hi = (a, partner[a]) if a <= partner[a] else (partner[a], a)
-                    src = idx_of[(lo, hi)]
-                elif v2 >= best - tb:
-                    lo, hi = (b, partner[b]) if b <= partner[b] else (partner[b], b)
-                    src = idx_of[(lo, hi)]
-                else:
-                    src = ov_pair
-                moves.append(src)
-                following.append(best + ems[j][code7(int(coded_c[a, f]), int(coded_c[b, f]))])
-            score = following
-            back.append(moves)
-        end_b = max(score)
-        te = tol * (1.0 + abs(end_b))
-        cur = next(q for q, v in enumerate(score) if v >= end_b - te)
-        out = {}
-        for j in range(len(sites) - 1, -1, -1):
-            out[sites[j]] = (pairs[cur], ems[j])
-            if j:
-                cur = back[j][cur]
-        return out
-
-    pi_fwd = [run_pi(s, False) for s in range(samples)]
-    pi_rev = [run_pi(s, True) for s in range(samples)]
-
-    out_g, out_sw = [], []
-    kept_sites = [f for f in range(length) if kept[f]]
-
-    for r in tested_c:
-        r = int(r)
-        others = [x for x in range(alts) if not (exclude and x == r)]
-        ka = len(others)
-        if ka <= 0:
-            out_g.append(math.inf)
-            out_sw.append(0.0)
-            continue
-        n_f = [0] * length
-        e_r = [0.0] * length
-        hom_er = [[0.0] * length for _ in range(alts)]
-        hom_ex = [[0.0] * length for _ in range(alts)]
-        nonhom_ex = [[0.0] * length for _ in range(alts)]
-        for s in range(samples):
-            for pass_map in (pi_fwd[s], pi_rev[s]):
-                for f, ((a, b), em) in pass_map.items():
-                    if a != r and b != r:
-                        continue
-                    dbl = a == b
-                    p = r if dbl else (b if a == r else a)
-                    ra, pa = int(coded_c[r, f]), int(coded_c[p, f])
-                    er = em[code7(ra, pa)]
-                    n_f[f] += 1
-                    e_r[f] += er
-                    for x in others:
-                        xa = int(alt_c[x, f])
-                        ex = em[code7(xa, xa if dbl else pa)]
-                        if (not dbl) and ra >= 0 and pa >= 0 and xa >= 0 and ra != xa and ra == pa:
-                            hom_er[x][f] += er
-                            hom_ex[x][f] += ex
-                        else:
-                            nonhom_ex[x][f] += ex
-        e_null = [[nonhom_ex[x][f] + max(hom_er[x][f], hom_ex[x][f]) for f in range(length)] for x in range(alts)]
-        cov = [f for f in range(length) if n_f[f] > 0]
-        if not cov:
-            out_g.append(0.0)
-            out_sw.append(0.0)
-            continue
-        cov_sc = [0.0] + [step_c(sum(hazards[cov[i - 1] + 1 : cov[i] + 1]), ka) for i in range(1, len(cov))]
-        seq_sc = [0.0] + [
-            step_c(sum(hazards[kept_sites[i - 1] + 1 : kept_sites[i] + 1]), ka) for i in range(1, len(kept_sites))
-        ]
-
-        def run_z_data(reverse):
-            pos0 = len(cov) - 1 if reverse else 0
-            f0 = cov[pos0]
-            dp = [e_null[x][f0] / n_f[f0] for x in others]
-            backs = [None] * len(cov)
-            for step in range(1, len(cov)):
-                pos = len(cov) - 1 - step if reverse else step
-                f = cov[pos]
-                c = cov_sc[pos + 1] if reverse else cov_sc[pos]
-                bp = max(dp)
-                tp = tol * (1.0 + abs(bp)) if math.isfinite(bp) else 0.0
-                bx = next(i for i in range(ka) if dp[i] >= bp - tp) if math.isfinite(bp) else 0
-                sw = (bp - c) if math.isfinite(bp) else -math.inf
-                ndp = [-math.inf] * ka
-                bk = [i for i in range(ka)]
-                for i, x in enumerate(others):
-                    stay = dp[i]
-                    top = max(sw, stay)
-                    if not math.isfinite(top):
-                        continue
-                    tx = tol * (1.0 + abs(top))
-                    if sw > stay + tx:
-                        ndp[i] = top + e_null[x][f] / n_f[f]
-                        bk[i] = bx
-                    else:
-                        ndp[i] = top + e_null[x][f] / n_f[f]
-                        bk[i] = i
-                dp = ndp
-                backs[step] = bk
-            be = max(dp)
-            te = tol * (1.0 + abs(be))
-            ci = next(i for i in range(ka) if dp[i] >= be - te)
-            z = [0] * len(cov)
-            for step in range(len(cov) - 1, -1, -1):
-                pos = len(cov) - 1 - step if reverse else step
-                z[pos] = others[ci]
-                if step:
-                    ci = backs[step][ci]
-            g = 0.5 * sum(e_r[f] - e_null[z[idx]][f] for idx, f in enumerate(cov))
-            sw = sum(cov_sc[idx] for idx in range(1, len(cov)) if z[idx] != z[idx - 1])
-            return g, sw
-
-        def run_z_seq(reverse):
-            pos0 = len(kept_sites) - 1 if reverse else 0
-            f0 = kept_sites[pos0]
-            ra0 = int(coded_c[r, f0])
-            dp_s = [seq_em(ra0, int(alt_c[x, f0])) for x in others]
-            dp_d = [e_null[x][f0] if n_f[f0] > 0 else 0.0 for x in others]
-            backs = [None] * len(kept_sites)
-            for step in range(1, len(kept_sites)):
-                pos = len(kept_sites) - 1 - step if reverse else step
-                f = kept_sites[pos]
-                c = seq_sc[pos + 1] if reverse else seq_sc[pos]
-                ra = int(coded_c[r, f])
-                ms = max(dp_s)
-                if math.isfinite(ms):
-                    tp = tol * (1.0 + abs(ms))
-                    bd = max(dp_d[i] for i in range(ka) if dp_s[i] >= ms - tp)
-                    td = tol * (1.0 + abs(bd)) if math.isfinite(bd) else 0.0
-                    bi = next(i for i in range(ka) if dp_s[i] >= ms - tp and dp_d[i] >= bd - td)
-                    sws = dp_s[bi] - c
-                    swd = dp_d[bi]
-                else:
-                    bi = 0
-                    sws = -math.inf
-                    swd = -math.inf
-                ns = [-math.inf] * ka
-                nd = [-math.inf] * ka
-                bk = [i for i in range(ka)]
-                for i, x in enumerate(others):
-                    ss, sd = dp_s[i], dp_d[i]
-                    top_s = max(sws, ss)
-                    if not math.isfinite(top_s):
-                        continue
-                    ts = tol * (1.0 + abs(top_s))
-                    if math.isfinite(sws) and math.isfinite(ss) and abs(sws - ss) <= ts:
-                        td = tol * (1.0 + abs(max(swd, sd)))
-                        is_sw = swd > sd + td
-                    else:
-                        is_sw = sws > ss + ts
-                    em = seq_em(ra, int(alt_c[x, f]))
-                    ed = e_null[x][f] if n_f[f] > 0 else 0.0
-                    if is_sw:
-                        ns[i] = sws + em
-                        nd[i] = swd + ed
-                        bk[i] = bi
-                    else:
-                        ns[i] = ss + em
-                        nd[i] = sd + ed
-                        bk[i] = i
-                dp_s, dp_d = ns, nd
-                backs[step] = bk
-            me = max(dp_s)
-            te = tol * (1.0 + abs(me))
-            bd = max(dp_d[i] for i in range(ka) if dp_s[i] >= me - te)
-            td = tol * (1.0 + abs(bd)) if math.isfinite(bd) else 0.0
-            ci = next(i for i in range(ka) if dp_s[i] >= me - te and dp_d[i] >= bd - td)
-            z = [0] * len(kept_sites)
-            for step in range(len(kept_sites) - 1, -1, -1):
-                pos = len(kept_sites) - 1 - step if reverse else step
-                z[pos] = others[ci]
-                if step:
-                    ci = backs[step][ci]
-            g = 0.0
-            sw = 0.0
-            c_idx = 0
-            prev_z = -1
-            for idx, f in enumerate(kept_sites):
-                if n_f[f] > 0:
-                    cz = z[idx]
-                    g += e_r[f] - e_null[cz][f]
-                    if c_idx > 0 and cz != prev_z:
-                        sw += cov_sc[c_idx]
-                    prev_z = cz
-                    c_idx += 1
-            return 0.5 * g, sw
-
-        gd_f, swd_f = run_z_data(False)
-        gd_r, swd_r = run_z_data(True)
-        gd, swd = 0.5 * (gd_f + gd_r), 0.5 * (swd_f + swd_r)
-        gs_f, sws_f = run_z_seq(False)
-        gs_r, sws_r = run_z_seq(True)
-        gs, sws = 0.5 * (gs_f + gs_r), 0.5 * (sws_f + sws_r)
-        tc = tol * (1.0 + max(abs(gd), abs(gs)))
-        if gs < gd - tc or (abs(gs - gd) <= tc and sws < swd):
-            out_g.append(gs)
-            out_sw.append(sws)
-        else:
-            out_g.append(gd)
-            out_sw.append(swd)
-    return np.asarray(out_g, dtype=np.float64), np.asarray(out_sw, dtype=np.float64)
-
-
-# ---------------------------------------------------------------------------
-# Part A (M-B06): gap_refit.py — V3b_STRICT_HURT_BH + A15-02 + A15-03 + A15-09
-# ---------------------------------------------------------------------------
 
 
 def test_wide_block_chimeric_relapse_no_subbin_leakage():
@@ -919,8 +591,8 @@ def test_site_max_rejects_scattered_allelic_dropout():
 
 
 def test_uncapped_mosaic_rejects_multi_switch_recombinant_admits_distinct_founder():
-    """Uncapped copying-model Viterbi rejects both 3-switch and 5-switch multi-generation pedigree recombinants
-    (G_free <= 1e-9 on multi-Morgan F2/F3 chimeras) while strongly admitting a distinct K=30 founder carrying
+    """The uncapped copying model rejects both 3-switch and 5-switch multi-generation pedigree recombinants
+    (G_free <= 1e-3 nats on multi-Morgan F2/F3 chimeras) while strongly admitting a distinct K=30 founder carrying
     private sequence novelty (G_free > 100)."""
     rng = np.random.default_rng(44511)
 
@@ -947,7 +619,9 @@ def test_uncapped_mosaic_rejects_multi_switch_recombinant_admits_distinct_founde
                 ev_rec, cols, kept, partial, hazards, coded_rec, np.array([k_rec], np.int64), coded_rec, True, FLOOR, 1
             )[0]
         )
-        assert g_rec <= 1e-9
+        # The forward-backward gate (4.52 D06-02/03) leaves O(1e-5) nats of soft posterior mass on an exact
+        # mosaic where hard Viterbi gave exactly 0; gate thresholds are tens of nats, so 1e-3 nats is "no evidence".
+        assert g_rec <= 1e-3
 
     # (b) Distinct K=30 biological founder (with independent sequence variation, not an exact zero-mutation mosaic) ->
     # MUST be admitted with G_free > 100.0 even under unconstrained switching.
@@ -1083,45 +757,6 @@ def test_founder_gate_four_way_symmetry_a14_b02_b09(exclude: bool):
     assert_allclose(sw_rel, sw_ref, rtol=RTOL, atol=ATOL)
 
 
-def test_optimal_path_had_tie_exact_match_a20_02(monkeypatch):
-    """A20-02: optimal-path-only had_tie produces identical (G_free, sw1) to always-both-directions reference
-    while skipping reversed Viterbi on untied samples."""
-    rng = np.random.default_rng(44513)
-    k, length, n_samples = 7, 120, 16
-    coded = rng.integers(0, 2, size=(k, length), dtype=np.int16)
-    # First 12 samples are strongly untied; last 4 samples carry an exact symmetric ambiguity (identical rows 0/1 on half).
-    coded[1, :60] = coded[0, :60]
-    dosage = np.zeros((n_samples, length), dtype=np.int64)
-    for s in range(12):
-        dosage[s] = coded[2 + (s % 5)] + coded[2 + ((s + 2) % 5)]
-    for s in range(12, 16):
-        dosage[s] = coded[0] + coded[2]
-    ev = _centred_from_reads(rng, dosage, depth=8.0)
-    cols = np.arange(length, dtype=np.int64)
-    kept = np.ones(length, dtype=np.bool_)
-    partial = np.zeros(length, dtype=np.bool_)
-    hazards = np.full(length, 2e-4, dtype=np.float64)
-    hazards[0] = 0.0
-    tested = np.arange(k, dtype=np.int64)
-
-    rev_sample_counts: list[int] = []
-    real_viterbi = fg_mod._pi_plus_viterbi_kernel
-
-    def spy_viterbi(*args):
-        # args[8] = sample_indices, args[12] = reverse
-        if bool(args[12]):
-            rev_sample_counts.append(int(args[8].shape[0]))
-        return real_viterbi(*args)
-
-    monkeypatch.setattr(fg_mod, "_pi_plus_viterbi_kernel", spy_viterbi)
-    got_g, got_sw = mosaic_evidence_components(ev, cols, kept, partial, hazards, coded, tested, coded, True, FLOOR, 1)
-    ref_g, ref_sw = _dense_e_unk_reference(ev, kept, partial, hazards, coded, tested, coded, True)
-    assert_allclose(got_g, ref_g, rtol=RTOL, atol=ATOL)
-    assert_allclose(got_sw, ref_sw, rtol=RTOL, atol=ATOL)
-    # Majority of untied samples must NOT trigger reversed Viterbi (4.44 triggered 16/16 = 100%).
-    assert sum(rev_sample_counts) < n_samples
-
-
 def test_z_seq_prescreen_certificate_lossless_and_speedup(monkeypatch):
     """Exact lossless z_seq pre-screen certificate:
     (a) prunes 1/2/3-switch recombinants (incl. shared negative latent codes) and 3-SNP mutated recombinants,
@@ -1163,13 +798,13 @@ def test_z_seq_prescreen_certificate_lossless_and_speedup(monkeypatch):
     gate = FounderGate([panel], MAP, ev, leaves=[leaf])
     thr = 120.0
     viterbi_calls = [0]
-    real_viterbi = fg_mod._pi_plus_viterbi_kernel
+    real_viterbi = fg_mod._fb_diploid_accum_kernel
 
     def spy_viterbi(*args):
         viterbi_calls[0] += 1
         return real_viterbi(*args)
 
-    monkeypatch.setattr(fg_mod, "_pi_plus_viterbi_kernel", spy_viterbi)
+    monkeypatch.setattr(fg_mod, "_fb_diploid_accum_kernel", spy_viterbi)
 
     # All 4 recombinants (1-sw, 2-sw, 3-sw, 3-SNP mutated) MUST be pruned with ZERO diploid Viterbi calls!
     for offset in range(4):
@@ -1216,42 +851,7 @@ def test_z_seq_prescreen_certificate_lossless_and_speedup(monkeypatch):
 
 
 def test_e_unk_elimination_exact_strip_size_and_working_bytes_a14_p02_b11():
-    """A14-P02 + A14-B11:
-    (a) 50%-partial panel with shared + distinct negative codes matches dense E_unk reference to atol=1e-10,
-    (b) K=30, L=330_000 90%-partial strip_size >= 15 (vs 4.44's 3),
-    (c) working_bytes includes seq_step_c (21 * n_sites + checkpoint scratch), is monotonic in K=1..31, < 1 GiB."""
-    rng = np.random.default_rng(44515)
-    k, length, n_samples = 8, 120, 20
-    coded = rng.integers(0, 2, size=(k, length), dtype=np.int16)
-    # 50% partial sites with both shared (-2) and distinct (-3, -4, -5) negative latent codes.
-    for f in range(0, length, 2):
-        coded[0, f] = -2
-        coded[1, f] = -2
-        coded[2, f] = -3
-        if f % 4 == 0:
-            coded[3, f] = -4
-    alt = coded[:6].copy()
-    alt[5, ::2] = -2  # Shared negative code with coded[0..1]
-    alt[4, ::4] = -5  # Non-shared negative code
-    kept = np.ones(length, dtype=np.bool_)
-    partial = np.any(coded < 0, axis=0) | np.any(alt < 0, axis=0)
-    hazards = np.full(length, 2e-4, dtype=np.float64)
-    hazards[0] = 0.0
-    cols = np.arange(length, dtype=np.int64)
-    ev = rng.uniform(0.05, 1.0, size=(n_samples, length, 3)).astype(np.float32)
-
-    for excl, a_mat, tested in (
-        (True, coded, np.arange(k, dtype=np.int64)),
-        (False, alt, np.array([0, 2, 6, 7], dtype=np.int64)),
-    ):
-        got_g, got_sw = mosaic_evidence_components(
-            ev, cols, kept, partial, hazards, coded, tested, a_mat, excl, FLOOR, 2
-        )
-        ref_g, ref_sw = _dense_e_unk_reference(ev, kept, partial, hazards, coded, tested, a_mat, excl)
-        assert_allclose(got_g, ref_g, rtol=RTOL, atol=ATOL)
-        assert_allclose(got_sw, ref_sw, rtol=RTOL, atol=ATOL)
-
-    # K=30, L=330_000, 90% partial with 2 uncalled rows per partial site -> strip_size >= 15 (4.44 gave 3).
+    """Check strip capacity for float64 FB statistics on 90% partial sites, and monotonic K bounds."""
     l_wgs = 330_000
     probs_wgs = np.full((30, l_wgs), 0.9, dtype=np.float64)
     probs_wgs[:2, : int(0.9 * l_wgs)] = 0.5
@@ -1259,17 +859,15 @@ def test_e_unk_elimination_exact_strip_size_and_working_bytes_a14_p02_b11():
     gate_wgs = FounderGate(
         [panel_wgs], MAP, np.ones((2, 10, 3), dtype=np.float32), columns=np.zeros(l_wgs, dtype=np.int64)
     )
-    assert gate_wgs.strip_size(np.arange(30, dtype=np.int64)[:, None]) >= 15
-
-    # ADV_ASM_JOIN #5: includes site_viterbi per-worker scratch (14*L + int16 seg_back), adj_step_cost,
-    # int64 site_lat_start, and 2 * _PI_RLE_BUDGET_BYTES (~1.60 GiB at L=1M, K=31, w=76; preserves batch_cap=41).
+    row_bytes = l_wgs * 40 + int(0.9 * l_wgs) * 2 * 8
+    assert gate_wgs.strip_size(np.arange(30, dtype=np.int64)[:, None]) == fg_mod._ACCUM_BUDGET_BYTES // row_bytes
     assert working_bytes(1_000_000, 31, 76) < (2 << 30)
     prev_wb = 0
     for kk in range(1, 32):
         cur_wb = working_bytes(100_000, kk, 32)
         assert cur_wb >= prev_wb
         prev_wb = cur_wb
-    # Verify z_dp accounts for seq_step_c (21 * L + z_chk >= 21 * L per worker).
+    # Even the sample-independent span arrays exceed 21 bytes per site.
     wb_100k = working_bytes(100_000, 10, 32)
     assert wb_100k > 21 * 100_000
 

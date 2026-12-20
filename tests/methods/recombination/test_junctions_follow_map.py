@@ -21,7 +21,6 @@ from haplotype_reconstruction.science.recombination.follow import (
     packed,
 )
 from haplotype_reconstruction.science.recombination.junctions import (
-    DISCORDANCE_GRID,
     REVERSED_SEGMENT,
     SWITCH_GRID,
     _hotspot_ceiling,
@@ -133,21 +132,21 @@ def test_b227_map_bins_reversal_symmetry_and_edge_cases():
     # Span smaller than bin_bp -> single bin [lo, hi]
     assert_array_equal(map_bins(np.array([10, 60]), np.array([0, 0], dtype=np.int32), 100), [10.0, 60.0])
 
-    # Non-divisible span (lo=100, hi=350, bin_bp=100 -> n_bins=3 equal bins) is strictly reversal-symmetric!
+    # D10-31: coordinate-anchored fixed-width grid places interior edges at integer multiples of bin_bp
+    # strictly inside (lo, hi), so terminal perturbations never shift interior bin edges.
     pos = np.array([100, 140, 210, 290, 350], dtype=np.int64)
     comp = np.array([0, 0, 0, 1, 1], dtype=np.int32)
     b_fwd = map_bins(pos, comp, 100)
-    assert len(b_fwd) >= 4
-    # Reversed coordinates x' = (lo + hi) - x preserve [lo, hi] and reverse component splits symmetrically
-    pos_rev = (pos[0] + pos[-1]) - pos[::-1]
-    comp_rev = 1 - comp[::-1]
-    b_rev = map_bins(pos_rev, comp_rev, 100)
-    # Tolerance well above float64 linspace roundoff and far below 1 bp.
-    assert_allclose(b_rev, (pos[0] + pos[-1]) - b_fwd[::-1], rtol=1e-9, atol=1e-10)
-    # Interior uniform bins must have equal width (250 / 3) before component split insertion
+    assert_array_equal(b_fwd, [100.0, 200.0, 210.0, 290.0, 300.0, 350.0])
+    # Single-component anchored grid has interior multiples [200, 300] and terminal remainder [300, 350].
     b_single = map_bins(pos, np.zeros_like(comp), 100)
-    widths = np.diff(b_single)
-    assert_allclose(widths, np.full(3, 250.0 / 3.0), rtol=1e-9, atol=1e-10)
+    assert_array_equal(b_single, [100.0, 200.0, 300.0, 350.0])
+    # Reversal symmetry holds exactly whenever lo + hi is a multiple of bin_bp (here lo=100, hi=400).
+    pos_sym = np.array([100, 140, 210, 290, 400], dtype=np.int64)
+    b_sym_fwd = map_bins(pos_sym, comp, 100)
+    pos_sym_rev = (pos_sym[0] + pos_sym[-1]) - pos_sym[::-1]
+    b_sym_rev = map_bins(pos_sym_rev, 1 - comp[::-1], 100)
+    assert_allclose(b_sym_rev, (pos_sym[0] + pos_sym[-1]) - b_sym_fwd[::-1], rtol=1e-9, atol=1e-10)
 
 
 # ---------------------------------------------------------------------------- B-231: zero decidable meioses symmetry

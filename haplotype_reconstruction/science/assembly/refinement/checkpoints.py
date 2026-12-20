@@ -22,6 +22,7 @@ from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel, ro_view
 
+from ..prepared import ASSEMBLY_CODES
 from . import messages as M
 from .objective import (
     backward_sites,
@@ -95,7 +96,7 @@ def _update_stretch_sample(s, s0, b0, b1, lo, founders, forward, lex, dirty, edi
         return
     row = carry[s - s0]
     cnt = carry_cnt[s - s0] if lex else carry_cnt[0]
-    R, Rc, e = np.empty(founders), np.empty(founders if lex else 0), np.empty(7)
+    R, Rc, e = np.empty(founders), np.empty(founders if lex else 0), np.empty(ASSEMBLY_CODES)
     for j in range(b1 - b0):
         b = b0 + j if forward else b1 - 1 - j
         if forward:

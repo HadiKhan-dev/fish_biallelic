@@ -107,7 +107,7 @@ class ProjectedBuilder:
         depth = span * (4 + 5 * offsets + c * c) + offsets * offsets
         # Own and augmented chains, per-site likelihoods, conditional factors and compressed unobserved runs.
         width = c + 1
-        tape = n * (width * width + width + 4 * c + 32)
+        tape = n * (width * width + width + 4 * c + 35)  # includes sparse donor ratios and site slots
         runs = min(n, (n + n_bins) // 2) * (width * width + 3 + 2 * c * c + c) + 2 * (n + n_bins)
         pairs = n_labels * (n_labels + 1) // 2
         history = history_bytes(n_labels, c) // 8
@@ -142,12 +142,12 @@ class ProjectedBuilder:
             raw, flags, informative = base(selection, 0.0)
             design = emissions.window_design(positions, informative, bin_starts, bin_stops, windows, reads._sample_carry_bp(rows))
             if not reads._unit_batch(rows, contig):
-                gl, seen, miss, factor, override, alt = _gather_site_inputs(
+                gl, seen, miss, factor, override, alt, donor = _gather_site_inputs(
                     likelihoods, observed, sites, selection, flags, alt_probability, background_frequency,
                 )
                 tape, initial, _ = reads._build_coherent_tape(
                     rows, contig, gl, seen, alt, robustness_epsilon, bin_starts, bin_stops,
-                    miss=miss, homozygote_factor=factor, is_override=override,
+                    miss=miss, homozygote_factor=factor, is_override=override, donor=donor,
                 )
                 starts_i = np.asarray(bin_starts, dtype=np.int64)
                 stops_i = np.asarray(bin_stops, dtype=np.int64)

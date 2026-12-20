@@ -628,7 +628,8 @@ def _validate_simulation(config: Settings, *, check_files: bool = True) -> None:
         )
         eligible = sum(n for c, n in enumerate(sim.cohorts, 1) if not sim.observe_cohorts or c in sim.observe_cohorts)
         require(
-            int(eligible * sim.observed_fraction) >= 3, "observation selection retains fewer than three individuals"
+            min(eligible, int(math.floor(eligible * sim.observed_fraction + 1e-12))) >= 3,
+            "observation selection retains fewer than three individuals",
         )
 
     require(

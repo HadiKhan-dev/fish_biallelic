@@ -65,7 +65,6 @@ from .parameters import (
     REFIT_TIE_QUANTUM,
     REFIT_TIE_QUANTUM_PER_CARRIER,
     SITE_TILE,
-    WIDE_QUANTA,
 )
 
 # A move gain sums its carriers' log terms. Relative GL noise of 1e-6 moves one carrier's two terms by at most
@@ -113,6 +112,8 @@ _OVERLOADS = overload_table(
             "i8[2]:ro, i16[2], i16[2], f64[2]*3, f64[3]:ro, b[2]:ro, i64[1], f64[1], i64, b, i64, i64, f64[1], b, f64"
         ),
         "_carrier_class": "i64",
+        "_interpolated_threshold": "f64, f64[1]",
+        "_support_ramp": "f64",
         "_passes": "f64, f64, b",
         "_support": "f64[3], f64[3], b[2], A1, i64, i64, b",
         "_start_gains": "i8[2]:ro, i16[2], i16[2], f64[2], f64[2], f64[3]:ro, b[2]:ro, i64[1], f64, f64, i64",
@@ -204,12 +205,12 @@ def _tie_components(values, carriers, n, component):
 @kernel(overloads=_OVERLOADS["_decision_order"], cache=True, nogil=True)
 def _decision_order(values, carriers, n, reverse, classes):
     """Decision order of n candidate moves with gains values[:n] summing carriers[:n] carriers each (candidates
-    listed in content order): exact gain descending; tie classes are the components of _tie_components (two gains
-    within max(REFIT_TIE_QUANTUM, (n_i + n_j) REFIT_TIE_QUANTUM_PER_CARRIER), chained), consecutive in value
-    order; content (list) order inside a class; a class wider than WIDE_QUANTA x its largest pair quantum keeps
-    value order (list order among equal gains). Under the convention reversal (reverse) the list order is
-    reversed; class membership does not depend on it. classes[i] receives the class of candidate i (equal values
-    = same tie class). O(n log n) using stable mergesort and O(n) counting placement."""
+    listed in content order): exact gain descending; tie classes are leader-anchored balls (D08-20, aligned with
+    core.ties: each unassigned leader v_lead captures subsequent candidates within max(REFIT_TIE_QUANTUM,
+    (n_lead + n_j) * REFIT_TIE_QUANTUM_PER_CARRIER), where n_lead is the maximum carrier count among exact ties
+    at v_lead so class membership never depends on ``reverse``, never chains unboundedly, and never triggers a
+    wide-class collapse). Content (list) order inside a class; reversed under ``reverse``. classes[i] receives
+    the class of candidate i. O(n log n) using stable mergesort and O(n) counting placement."""
     keys = np.empty(n, dtype=np.float64)
     for i in range(n):
         keys[i] = -values[n - 1 - i] if reverse else -values[i]
@@ -217,28 +218,31 @@ def _decision_order(values, carriers, n, reverse, classes):
     if reverse:
         for t in range(n):
             order[t] = n - 1 - order[t]
-    component = np.empty(n, dtype=np.int64)
-    _tie_components(values, carriers, n, component)
     segment_start = np.empty(n, dtype=np.int64)
     segment_end = np.empty(n, dtype=np.int64)
     in_content_order = np.zeros(n, dtype=np.bool_)
     start = 0
     while start < n:
-        # A component covers a contiguous range of gains, so its members are consecutive in the order.
-        end = start + 1
-        largest = carriers[order[start]]
-        while end < n and component[order[end]] == component[order[start]]:
-            largest = max(largest, carriers[order[end]])
-            end += 1
-        quantum = max(REFIT_TIE_QUANTUM, 2 * largest * REFIT_TIE_QUANTUM_PER_CARRIER)
-        wide = values[order[start]] - values[order[end - 1]] > WIDE_QUANTA * quantum
+        v_lead = values[order[start]]
+        n_lead = carriers[order[start]]
+        eq_end = start + 1
+        while eq_end < n and values[order[eq_end]] == v_lead:
+            if carriers[order[eq_end]] > n_lead:
+                n_lead = carriers[order[eq_end]]
+            eq_end += 1
+        end = eq_end
+        while end < n:
+            cand = order[end]
+            q_pair = max(REFIT_TIE_QUANTUM, (n_lead + carriers[cand]) * REFIT_TIE_QUANTUM_PER_CARRIER)
+            if v_lead - values[cand] <= q_pair:
+                end += 1
+            else:
+                break
         for t in range(start, end):
-            # a wide class keeps value order: its members are not tied alternatives (own class ids)
-            classes[order[t]] = n + t if wide else start
-        for t in range(start, end):
+            classes[order[t]] = start
             segment_start[t] = start
             segment_end[t] = end
-            in_content_order[t] = end - start > 1 and not wide
+            in_content_order[t] = end - start > 1
         start = end
     # Content (list) order inside each tied class, in one pass over the candidates in list order (a counting
     # placement instead of a sort per class, O(n)).
@@ -727,6 +731,75 @@ def _carrier_class(carriers):
     return index
 
 
+# log2 carrier-count anchors for continuous threshold interpolation across CARRIER_CLASS_EDGES (D08-20).
+_CLASS_LOG2_ANCHORS = (
+    0.0,                 # class 0: 1 carrier
+    1.0,                 # class 1: 2 carriers
+    math.log2(3.5),      # class 2: 3-4 carriers
+    math.log2(6.5),      # class 3: 5-8 carriers
+    math.log2(12.5),     # class 4: 9-16 carriers
+    math.log2(24.5),     # class 5: 17-32 carriers
+    math.log2(48.5),     # class 6: 33+ carriers
+)
+
+
+@kernel(overloads=_OVERLOADS["_interpolated_threshold"], cache=True, inline="always", nogil=True)
+def _interpolated_threshold(carriers, thresholds):
+    """Continuous log2(carriers) prior penalty across carrier classes (D08-20), eliminating step jumps at
+    CARRIER_CLASS_EDGES (2.5, 4.5, 8.5, 16.5, 32.5). Preserves the single-carrier identification floor
+    (carriers < 1.5 -> thresholds[0], which is +inf in production unless single_carrier=True)."""
+    n_thr = len(thresholds)
+    if n_thr == 0 or carriers < 0.5:
+        return np.inf
+    if carriers < 1.5:
+        t0 = thresholds[0]
+        if not np.isfinite(t0) or n_thr == 1 or carriers <= 1.0:
+            return t0
+        t1 = thresholds[1]
+        if not np.isfinite(t1):
+            return t0
+        u = math.log2(carriers)
+        return t0 + u * (t1 - t0)
+    if n_thr == 1:
+        return thresholds[0]
+    if carriers <= 2.0:
+        t0 = thresholds[0]
+        t1 = thresholds[1]
+        if np.isfinite(t0) and np.isfinite(t1):
+            u = math.log2(carriers)
+            return t0 + u * (t1 - t0)
+        return t1
+    x = math.log2(carriers)
+    last = n_thr - 1
+    # Piecewise-linear interpolation across the finite class anchors [1..last] in log2(carriers).
+    a0 = _CLASS_LOG2_ANCHORS[1]
+    t_prev = thresholds[1]
+    for idx in range(2, n_thr):
+        a1 = _CLASS_LOG2_ANCHORS[idx] if idx < 7 else (_CLASS_LOG2_ANCHORS[6] + float(idx - 6))
+        t_cur = thresholds[idx]
+        if x <= a1:
+            if not (np.isfinite(t_prev) and np.isfinite(t_cur)):
+                return t_cur if x > 0.5 * (a0 + a1) else t_prev
+            frac = (x - a0) / (a1 - a0)
+            return t_prev + frac * (t_cur - t_prev)
+        a0 = a1
+        t_prev = t_cur
+    return thresholds[last]
+
+
+@kernel(overloads=_OVERLOADS["_support_ramp"], cache=True, inline="always", nogil=True)
+def _support_ramp(diff):
+    """C^1 smoothstep carrier-support indicator centered at REFIT_TIE_QUANTUM (0 for diff <= 0.5q, 1 for >= 1.5q)."""
+    lo = 0.5 * REFIT_TIE_QUANTUM
+    if diff <= lo:
+        return 0.0
+    hi = 1.5 * REFIT_TIE_QUANTUM
+    if diff >= hi:
+        return 1.0
+    u = (diff - lo) / REFIT_TIE_QUANTUM
+    return u * u * (3.0 - 2.0 * u)
+
+
 @kernel(overloads=_OVERLOADS["_support"], cache=True, nogil=True)
 def _support(favour, favour_high, together, alleles, row, exclude, up):
     """Expected carriers whose own reads favour raising (``up``) or lowering row ``row``'s allele, its partners held at
@@ -892,30 +965,39 @@ def _refit_tile(
             table[a, b, 1] += l1
             table[a, b, 2] += l2
             # Each favouring carrier counts its mass of the row whose cell it supports (a single-row change) or
-            # of the pair (the two-step change of a pair flip, which needs both rows).
+            # of the pair (the two-step change of a pair flip, which needs both rows), weighted continuously
+            # across REFIT_TIE_QUANTUM via _support_ramp (D08-20).
             if a == b:
-                if l2 - l0 > REFIT_TIE_QUANTUM:
-                    favour[a, b, 0] += mass_a
-                elif l0 - l2 > REFIT_TIE_QUANTUM:
-                    favour[a, b, 1] += mass_a
+                w_up = _support_ramp(l2 - l0)
+                if w_up > 0.0:
+                    favour[a, b, 0] += mass_a * w_up
+                w_dn = _support_ramp(l0 - l2)
+                if w_dn > 0.0:
+                    favour[a, b, 1] += mass_a * w_dn
             else:
-                if l1 - l0 > REFIT_TIE_QUANTUM:
-                    favour[a, b, 0] += mass_a
-                    favour_high[a, b, 0] += mass_b
-                elif l0 - l1 > REFIT_TIE_QUANTUM:
-                    favour[a, b, 1] += mass_a
-                    favour_high[a, b, 1] += mass_b
-                if l2 - l1 > REFIT_TIE_QUANTUM:
-                    favour[a, b, 2] += mass_a
-                    favour_high[a, b, 2] += mass_b
-                elif l1 - l2 > REFIT_TIE_QUANTUM:
-                    favour[a, b, 3] += mass_a
-                    favour_high[a, b, 3] += mass_b
+                w10 = _support_ramp(l1 - l0)
+                if w10 > 0.0:
+                    favour[a, b, 0] += mass_a * w10
+                    favour_high[a, b, 0] += mass_b * w10
+                w01 = _support_ramp(l0 - l1)
+                if w01 > 0.0:
+                    favour[a, b, 1] += mass_a * w01
+                    favour_high[a, b, 1] += mass_b * w01
+                w21 = _support_ramp(l2 - l1)
+                if w21 > 0.0:
+                    favour[a, b, 2] += mass_a * w21
+                    favour_high[a, b, 2] += mass_b * w21
+                w12 = _support_ramp(l1 - l2)
+                if w12 > 0.0:
+                    favour[a, b, 3] += mass_a * w12
+                    favour_high[a, b, 3] += mass_b * w12
                 # Two-step changes (a pair flip of two rows painted together): 2 over 0, 0 over 2.
-                if l2 - l0 > REFIT_TIE_QUANTUM:
-                    favour[a, b, 4] += mass_ab
-                elif l0 - l2 > REFIT_TIE_QUANTUM:
-                    favour[a, b, 5] += mass_ab
+                w20 = _support_ramp(l2 - l0)
+                if w20 > 0.0:
+                    favour[a, b, 4] += mass_ab * w20
+                w02 = _support_ramp(l0 - l2)
+                if w02 > 0.0:
+                    favour[a, b, 5] += mass_ab * w02
             together[a, b] = True
             pair_count[a, b] += mass_a
             if a != b:
@@ -927,14 +1009,16 @@ def _refit_tile(
         # even when a swap has finite direct gain because its shared dosage is unchanged.
         # Homozygote dosage 1 (table[a, a, 1]) is never read and does not trigger the non-finite path.
         finite = _table_is_finite(table)
-        # Thresholds of the called cells, fixed at the painted state (ADVICE2 12.3).
+        # Thresholds of the called cells, fixed at the painted state (ADVICE2 12.3), interpolated continuously in
+        # log2(expected carriers) across carrier classes (D08-20).
         for row in range(founders):
             threshold[row] = np.inf
             if refit[row, site] >= 0:
-                index = _carrier_class(_count(_carriers(pair_count, count_high, refit[:, site], row)))
+                w_car = _carriers(pair_count, count_high, refit[:, site], row)
+                index = _carrier_class(_count(w_car))
                 cell_class[row, site] = index
                 if index >= 0:
-                    threshold[row] = thresholds[index]
+                    threshold[row] = _interpolated_threshold(w_car, thresholds)
         last_moved = False
         for _ in range(sweeps):
             moved = False
@@ -1172,10 +1256,11 @@ def _refit_tile(
             index = _carrier_class(_count(carriers))
             if index < 0:
                 continue
+            fill_thr = _interpolated_threshold(carriers, thresholds)
             # Posterior log odds of allele 1 with the cohort's allele frequency as the prior (ADVICE2 12.2).
             rho = min(max(cohort_alt[column], 1e-12), 1.0 - 1e-12)
             posterior = ll1 - ll0 + math.log(rho / (1.0 - rho))
-            if posterior > REFIT_TIE_QUANTUM and posterior >= thresholds[index] and _count(up) >= fill_supporters:
+            if posterior > REFIT_TIE_QUANTUM and posterior >= fill_thr and _count(up) >= fill_supporters:
                 cand_a[n] = row
                 cand_b[n] = 1
                 cand_gain[n] = ll1 - ll0
@@ -1183,7 +1268,7 @@ def _refit_tile(
                 n += 1
             elif (
                 -posterior > REFIT_TIE_QUANTUM
-                and -posterior >= thresholds[index]
+                and -posterior >= fill_thr
                 and _count(down) >= fill_supporters
             ):
                 cand_a[n] = row
@@ -1390,24 +1475,35 @@ def start_gain_histogram(
     return histogram.sum(axis=0)
 
 
-def _prior_score(p: float, gains: np.ndarray, counts: np.ndarray) -> float:
-    """d/dp of sum counts log(1 - p + p exp(G)) (overflow-safe for large G)."""
+# Hierarchical Empirical-Bayes borrowing scale (informative pseudo-cells from neighboring carrier classes)
+# and conservative Beta(1, 1 + beta_prior) pseudo-negative count preventing small-sample collapse without a
+# MINIMUM_CLASS_CELLS = 4096 discontinuity (D08-09).
+_EB_NEIGHBOR_CELLS = float(MINIMUM_CLASS_CELLS) / 8.0   # 512 informative pseudo-cells
+_EB_CONSERVATIVE_NEG = 64.0
+
+
+def _prior_score(p: float, gains: np.ndarray, counts: np.ndarray, beta_neg: float = 0.0) -> float:
+    """d/dp of sum counts log(1 - p + p exp(G)) + beta_neg log(1 - p) (overflow-safe for large G)."""
     large = gains > 30.0
     shrunk = np.exp(-gains[large])
     value = float(np.sum(counts[large] * (1.0 - shrunk) / (p + (1.0 - p) * shrunk)))
     x = np.exp(gains[~large])
-    return value + float(np.sum(counts[~large] * (x - 1.0) / ((1.0 - p) + p * x)))
+    value += float(np.sum(counts[~large] * (x - 1.0) / ((1.0 - p) + p * x)))
+    if beta_neg > 0.0:
+        value -= beta_neg / (1.0 - p)
+    return value
 
 
 @dataclass(frozen=True)
 class AcceptancePriors:
     """The per-contig discordance coefficients and class penalties of the refit (ADVICE2 15.1 items 1 and 2).
 
-    classes: the pooled class of every carrier class (CARRIER_CLASS_EDGES order; class 0, one carrier, never departs:
-    penalty +inf, pooled class -1); cells and positive int64 [7] start-state cells and cells with a positive gain per
-    carrier class; coefficient float64 [7] the pooled class's discordance coefficient c (the maximiser of the start-state
-    mixture likelihood: a working coefficient, not a probability that a call is wrong) and penalty float64 [7]
-    log((1 - c) / c); bound bool [7] the coefficient at the lower bound or at 1/2; floor the lower bound."""
+    classes: the base group index of every carrier class (CARRIER_CLASS_EDGES order; class 0, one carrier, never
+    departs: penalty +inf, group -1 unless single_carrier=True); cells and positive int64 [7] start-state cells and
+    cells with a positive gain per carrier class; coefficient float64 [7] the hierarchical Empirical-Bayes discordance
+    coefficient c (the maximiser of the regularized start-state mixture likelihood: a working coefficient, not a
+    probability that a call is wrong) and penalty float64 [7] log((1 - c) / c); bound bool [7] the coefficient at
+    the lower bound or at 1/2; floor the lower bound."""
 
     classes: tuple[int, ...]
     cells: np.ndarray
@@ -1426,13 +1522,12 @@ class AcceptancePriors:
 def class_priors(
     histogram: np.ndarray, *, base_groups: tuple[tuple[int, ...], ...] | None = None, single_carrier: bool = False
 ) -> AcceptancePriors:
-    """c = argmax sum log(1 - c + c exp(G)) over a pooled class's start-state single-flip gains G (concave in c) on
-    [0.5 / max(scored cells, MINIMUM_CLASS_CELLS), 1/2]. Carrier classes pool with the next class of more carriers
-    until the pool holds MINIMUM_CLASS_CELLS cells; a last pool short of it joins the one before it; a contig where no
-    pool reaches it takes the lower bound for every class (ADVICE2 15.1 item 2 and section 16: the condition on
-    positive-gain cells is withdrawn: it diluted the two-carrier class and did not stabilise the estimates). Penalty log((1 - c) / c). Development arms only (15.1 items 2 and 10): ``base_groups`` pools
-    the carrier classes into these groups before the size conditions (e.g. ((1,), (2, 3), (4, 5, 6)) for 2, 3-8, 9+);
-    ``single_carrier`` gives one-carrier cells (class 0) their own pooled penalty instead of +inf."""
+    """Hierarchical Empirical-Bayes discordance coefficients c on [0.5 / max(scored cells, MINIMUM_CLASS_CELLS), 1/2]
+    maximising the concave mixture log-likelihood sum log(1 - c + c exp(G)) with smooth local neighbor borrowing
+    across carrier classes and a constant conservative pseudo-negative prior (D08-09, eliminating the discrete
+    MINIMUM_CLASS_CELLS = 4096 pooling and ``reached`` collapse cliffs). Neutral cells affect only the
+    run-wide lower bound. Borrowing and the score use informative (G != 0) counts only. Penalty log((1 - c) / c).
+    Development arms only: ``base_groups`` groups carrier classes explicitly; ``single_carrier`` fits class 0."""
     histogram = np.asarray(histogram, dtype=np.int64)
     classes = histogram.shape[0]
     offsets = np.arange(histogram.shape[1]) - 0.5 * (histogram.shape[1] - 1)
@@ -1443,44 +1538,49 @@ def class_priors(
     positive = histogram[:, centres > 0].sum(axis=1)
     floor = 0.5 / max(int(cells.sum()), MINIMUM_CLASS_CELLS)
 
-    def complete(group):
-        return int(cells[group].sum()) >= MINIMUM_CLASS_CELLS
-
-    groups: list[list[int]] = []
-    current: list[int] = []
-    bases = [list(g) for g in base_groups] if base_groups is not None else [[i] for i in range(1, classes)]
+    groups: list[list[int]] = [list(g) for g in base_groups] if base_groups is not None else [[i] for i in range(1, classes)]
     if single_carrier:
-        bases = [[0]] + bases
-    for base in bases:
-        current.extend(base)
-        if complete(current):
-            groups.append(current)
-            current = []
-    if current:
-        if groups:
-            groups[-1].extend(current)
-        else:
-            groups.append(current)
-    reached = any(complete(group) for group in groups)
+        groups = [[0]] + groups
+
+    # Informative-only (G != 0) per-group histograms preserve exact invariance to neutral zero-gain cells.
+    info_mask = centres != 0.0
+    group_info = []
+    for group in groups:
+        h = histogram[group].sum(axis=0).astype(np.float64)
+        h[~info_mask] = 0.0
+        group_info.append(h)
+
     merged = [-1] * classes
     coefficient = np.full(classes, np.nan)
     penalty = np.full(classes, np.inf)
     bound = np.zeros(classes, dtype=bool)
+    n_groups = len(groups)
     for number, group in enumerate(groups):
-        counts = histogram[group].sum(axis=0).astype(np.float64)
-        used = counts > 0
+        own = group_info[number]
+        # Smooth local Empirical-Bayes borrowing from neighboring carrier classes weighted by exp(-|d|).
+        nb = np.zeros_like(own)
+        for other in range(n_groups):
+            if other == number:
+                continue
+            nb += math.exp(-abs(number - other)) * group_info[other]
+        n_nb = float(nb.sum())
+        counts = own + (_EB_NEIGHBOR_CELLS / (_EB_NEIGHBOR_CELLS + n_nb)) * nb if n_nb > 0.0 else own
+        used = counts > 0.0
         c = floor
-        if reached and used.any():
+        if used.any():
             gains, weights = centres[used], counts[used]
-            if _prior_score(floor, gains, weights) <= 0.0:
+            # Constant conservative pseudo-negative count smooths small total-cell runs continuously toward floor
+            # without depending on zero-gain cells or jumping at MINIMUM_CLASS_CELLS.
+            beta_neg = _EB_CONSERVATIVE_NEG
+            if _prior_score(floor, gains, weights, beta_neg) <= 0.0:
                 c = floor
-            elif _prior_score(0.5, gains, weights) >= 0.0:
+            elif _prior_score(0.5, gains, weights, beta_neg) >= 0.0:
                 c = 0.5
             else:
                 low, high = floor, 0.5
                 for _ in range(100):
                     middle = 0.5 * (low + high)
-                    if _prior_score(middle, gains, weights) > 0.0:
+                    if _prior_score(middle, gains, weights, beta_neg) > 0.0:
                         low = middle
                     else:
                         high = middle

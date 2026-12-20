@@ -68,9 +68,9 @@ class PreparedPanel:
         as local selection released them). The stages after assembly read these at the kept sites
         (:func:`materialise_released`).
     inference: int8[R, L] the alleles assembly reads: local selection's posterior at its release level, without
-        the supporter rule (science.assembly.prepared.read_alleles), -1 at not-kept sites. Every likelihood of
-        assembly and founder refinement reads these, and so does the count rule's row geometry (nearest rows,
-        shadows, novelty).
+        the supporter rule (science.assembly.prepared.read_alleles), -1 at not-kept sites. These binary
+        readings determine structural mutation tests and exchange proposals. The likelihoods and geometry
+        use graded readings of the stored posterior when a reading level is supplied.
     alt_probability: float64[R, L] posterior P(ALT) of each founder allele (local selection's one-bit conditional
         posterior at every kept site, released or not; 0.5 at not-kept sites).
     support: float64[R, L] directional site supporters (local selection; carried for reports).
@@ -84,6 +84,7 @@ class PreparedPanel:
     inference: NDArray[np.int8] = record_field("state")
     alt_probability: NDArray[np.float64] = record_field("state", units="probability")
     support: NDArray[np.float64] = record_field("report", units="count")
+    reading_level: float | None = record_field("state", units="probability", default=None)
 
     def __post_init__(self) -> None:
         for name in ("positions", "kept", "released", "inference", "alt_probability", "support"):
@@ -102,9 +103,9 @@ class PreparedPanel:
     @cached_property
     def digest(self) -> str:
         """SHA-256 of everything a join or refinement reads from the panel (site range, positions,
-        kept mask, released and inference calls): the content identity used for join reuse."""
-        digest = hashlib.sha256(f"prepared-panel:{int(self.site_start)}".encode())
-        for array in (self.positions, self.kept, self.released, self.inference):
+        kept mask, calls, stored probabilities and the reading level)."""
+        digest = hashlib.sha256(f"prepared-panel:{int(self.site_start)}:{self.reading_level}".encode())
+        for array in (self.positions, self.kept, self.released, self.inference, self.alt_probability):
             value = np.ascontiguousarray(array)
             digest.update(f"{value.dtype.str}{value.shape}".encode())
             digest.update(value.tobytes())
@@ -229,6 +230,7 @@ class ComponentPanel:
     # painting's BACKGROUND state; science.shared.misfit). Attached by the painting stage (science.painting.states.
     # with_cohort); None = not attached, the painting then falls back to the frequency of the panel's own calls.
     cohort_alt: NDArray[np.float64] | None = record_field("state", units="probability", stored=False, default=None)
+    reading_level: float | None = record_field("state", units="probability", stored=False, default=None)
 
     def __post_init__(self) -> None:
         for name in (
@@ -301,6 +303,7 @@ def materialise_one(index: int, component: FounderComponent, prepared: Sequence[
         inference=gather("inference"),
         kept=np.concatenate([panel.kept for panel in panels]),
         alt_probability=gather("alt_probability"),
+        reading_level=panels[0].reading_level,
         support=gather("support"),
         atomic_offsets=offsets,
         atomic_site_starts=np.fromiter((panel.site_start for panel in panels), dtype=np.int64, count=len(panels)),

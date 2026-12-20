@@ -213,21 +213,26 @@ def test_a26_05_kind_zero_diagnostic_risk_preserved_when_unpooled():
     sig = cluster.signatures(raw)
     lp = graph_release.paths(x, stats[0])
 
-    # Pre-seed kind and risk: sample 0 already KIND_SINGLE (unpooled), sample 1 unresolved with low
-    # risk[1, KIND_SINGLE] (conflict -> unpooled), sample 2 unresolved and eligible for pooling.
+    # Pre-seed kind and risk: sample 0 already KIND_SINGLE (unpooled), sample 3 already KIND_PAIR (unpooled),
+    # sample 1 unresolved with low risk[1, KIND_SINGLE] (D09-14 smooth competing-risk penalty rather than binary
+    # unpooling cliff), sample 2 unresolved and eligible for pooling.
     kind = np.full(n, KIND_UNRESOLVED, dtype=np.int32)
     kind[0] = KIND_SINGLE
+    kind[3] = KIND_PAIR
     edges = np.full((n, 2), -1, dtype=np.int32)
     edges[0, 0] = 3
+    edges[3] = [4, 5]
     scores = np.zeros((n, 4), dtype=np.float64)
     risk = np.full((n, 4), 0.5, dtype=np.float64)
     risk[0, KIND_ZERO] = 0.123456
     risk[0, KIND_SINGLE] = 0.001
     risk[1, KIND_ZERO] = 0.234567
-    risk[1, KIND_SINGLE] = 0.001  # blocks pooling of row 1 (KIND_SINGLE <= RELEASE_ERROR)
+    risk[1, KIND_SINGLE] = 0.001  # strong competing KIND_SINGLE smoothly inflates KIND_ZERO risk (D09-14)
     risk[2, KIND_ZERO] = 0.345678
+    risk[3, KIND_ZERO] = 0.456789
+    risk[3, KIND_PAIR] = 0.0005
     has_tr = np.zeros(n, dtype=np.bool_)
-    cached_spread = np.full(n, -1, dtype=np.int64)
+    cached_spread = np.full(n, -1.0, dtype=np.float64)
 
     graph_release._assemble_core(
         x, stats[0], stats[1], 1, B, flat, reuse, co, raw, ends,
@@ -235,12 +240,18 @@ def test_a26_05_kind_zero_diagnostic_risk_preserved_when_unpooled():
         np.zeros((n, 28), dtype=np.float64), has_tr, cached_spread,
     )
 
-    # Rows 0 and 1 had pooled == 0.0, so their diagnostic KIND_ZERO risk must be preserved verbatim.
+    # Unpooled rows (0: KIND_SINGLE, 3: KIND_PAIR) had pooled == 0.0, so diagnostic KIND_ZERO risk is preserved verbatim.
     assert scores[0, KIND_ZERO] == 0.0
-    assert scores[1, KIND_ZERO] == 0.0
-    assert_allclose(risk[0, KIND_ZERO], 0.123456, rtol=1e-12, atol=1e-12)
-    assert_allclose(risk[1, KIND_ZERO], 0.234567, rtol=1e-12, atol=1e-12)
+    assert scores[3, KIND_ZERO] == 0.0
+    assert_allclose(risk[0, KIND_ZERO], 0.123456, rtol=1e-9, atol=1e-10)
+    assert_allclose(risk[3, KIND_ZERO], 0.456789, rtol=1e-9, atol=1e-10)
     assert kind[0] == KIND_SINGLE
+    assert kind[3] == KIND_PAIR
+    # Row 1 (KIND_UNRESOLVED with strong competing KIND_SINGLE = 0.001) is pooled smoothly (D09-14) and penalized
+    # above RELEASE_ERROR by _competing_risk, staying KIND_UNRESOLVED rather than releasing KIND_ZERO.
+    assert scores[1, KIND_ZERO] > 0.0
+    assert risk[1, KIND_ZERO] > graph_release.RELEASE_ERROR
+    assert kind[1] == KIND_UNRESOLVED
 
 
 def test_a26_06b_exact_kind_partial_reeval_keeps_robust_and_withdraws_fragile(monkeypatch):
@@ -737,7 +748,7 @@ def test_a29_p03_direct_read_state_projection_matches_matrix_reference(foreign_s
     bg_freq = rng.uniform(0.1, 0.9, size=L).astype(np.float64)
     panel_rel = np.where(alt_prob == 0.0, 0, np.where(alt_prob == 1.0, 1, -1)).astype(np.int8)
 
-    # Counts: sample 5 is ultra-deep (bypassed!), sample 0-4 shallow/moderate.
+    # Counts: sample 5 is ultra-deep (no own-read split), sample 0-4 shallow/moderate.
     counts = rng.poisson(2.0, size=(N, L, 2)).astype(np.int32)
     counts[5, :, 0] = 500
     counts[5, :, 1] = 500
@@ -828,13 +839,16 @@ def test_a29_p03_direct_read_state_projection_matches_matrix_reference(foreign_s
     byp = builder._bypassed(np.arange(N), 0, L)
     assert byp[5] and not byp[:5].any()
     rw = phase_tasks._build_read_matrices(builder, evidence, painted, sites, slice(0, N), alt_prob, params, eps)
-    read_emissions.apply_read_matrices(em_ref, rw, byp)
+    # A deep sample still carries its foreign-read chain when enabled.
+    assert bool(rw.bypass[5]) == (not foreign_share)
+    read_emissions.apply_read_matrices(em_ref, rw, rw.bypass)
 
     # New matrix-free direct projection
     phase_tasks._apply_read_state_direct(builder, evidence, painted, sites, alt_prob, eps, 0.0, em_new, lambda: 2)
 
-    # Bypassed sample 5 is untouched verbatim
-    assert_array_equal(em_new[5], em_base[5])
+    if not foreign_share:
+        # A genuine bypass leaves the input storage untouched.
+        assert_array_equal(em_new[5], em_base[5])
     # Active samples (including corrected row 1, w==1 fallback row 2, memoryless rows 3-4) match legacy
     # (legacy reference stores bin matrices in float32, so tolerance reflects float32 quantization).
     tol = 1e-5 if em_dtype == np.float32 else 1e-6

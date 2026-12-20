@@ -948,6 +948,7 @@ def test_linear_ram_refit_run_stream_yield_parity(monkeypatch):
     ev = SimpleNamespace(
         contig="chrT", sample_ids=painting.sample_ids, positions=positions, likelihoods=gl, observed=obs,
         loo_frequencies=laws, founder_excluded=np.zeros(N, dtype=np.bool_), counts=counts, n_sites=L,
+        founder_weights=np.ones(N),
     )
     ev.founder_view = lambda: ev
     rm = SimpleNamespace(

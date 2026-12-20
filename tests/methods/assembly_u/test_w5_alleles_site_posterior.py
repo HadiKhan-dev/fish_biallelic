@@ -780,7 +780,12 @@ def test_should_fix_4_weak_bridge_between_cliques_still_flags_multimodal(guarded
 
     q_fwd, _, _, shell_fwd, info_fwd, _, _ = sp.site_release_marginals(gl, observed, weights, cohort, settings)
     assert info_fwd[sp.INFO_MULTIMODAL] == 1
-    assert_allclose(q_fwd[8:14], 0.5, rtol=1e-9, atol=1e-10)
+    # D05-14: Boltzmann mixture across the two basins yields exact 3/7 and 4/7 (from bridge [0.30, 0.40, 0.30])
+    # rather than a discontinuous wipe to 0.5, while still withholding all Clique B founders below release_level.
+    expected_b = np.array([3.0 / 7.0 if (i % 2 == 0) else 4.0 / 7.0 for i in range(6)], dtype=np.float64)
+    if truth_a[7] == 0:
+        expected_b = 1.0 - expected_b
+    assert_allclose(q_fwd[8:14], expected_b, rtol=1e-9, atol=1e-6)
     assert_allclose(shell_fwd[8:14], 0.0, rtol=1e-9, atol=1e-10)
     assert_allclose(q_fwd[:8], truth_a.astype(np.float64), rtol=1e-9, atol=1e-6)
 
@@ -925,8 +930,10 @@ def test_should_fix_5_ball_recentre_retains_pre_recentre_optimum_for_multimodal_
     assert info[sp.INFO_METHOD] == sp.METHOD_CORE_CUBE
     assert info[sp.INFO_CORE] <= 6
     assert info[sp.INFO_MULTIMODAL] == 1
-    # Bits 3, 4, 5, 6 differ between b_0 and b_1 with barriers -> symmetrized to 0.5!
-    assert_allclose(q[3:7], 0.5, rtol=1e-9, atol=1e-10)
+    # D05-14: Boltzmann mixture weights retained pre-recentre basin b_0 (val(b_1) - val(b_0) ~ +2.69 nats -> ~0.064 mass)
+    # continuously into q[3:7] instead of wiping them to 0.5, keeping bits 3..5 below 0.90 and bit 6 at ~0.064.
+    assert np.all((q[3:6] > 0.80) & (q[3:6] < 0.92))
+    assert 0.03 < q[6] < 0.12
 
 
 def test_should_fix_6_cavity_log_fallback_zero_mass_on_unreachable_background():

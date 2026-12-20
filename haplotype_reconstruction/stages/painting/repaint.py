@@ -72,6 +72,8 @@ def run(
         with stamp_scope():
             _, decision = contamination.decision(store, reader.manifest)
             flagged = np.asarray(decision["flagged"], dtype=np.bool_)
+            if decision.get("flag_weight") is not None:
+                flagged = flagged | (np.asarray(decision["flag_weight"], dtype=np.float64) > 0.0)
             donor = bool(np.any(np.asarray(decision["donor"])[flagged] >= 0))
             # SiteMiss stores ordinary, two conversion directions, then misfit
             # weights. Only the misfit redraw needs the fine dosage distribution
@@ -108,8 +110,10 @@ def run(
             nonlocal fine
             if source.payload_identity != payload_id or source.sample_ids != fine.sample_ids or source.contig != contig:
                 raise InvariantError("refit painting evidence payload or sample axis differs")
+            cw = getattr(source.likelihoods, "contamination_weights", None)
             source = refit_records.missed_evidence(
-                store, reader.manifest, contig, source, corrected_rows=corrected_rows, painting=fine,
+                store, reader.manifest, contig, source,
+                corrected_rows=corrected_rows, contamination_weights=cw, painting=fine,
             )
             fine = None
             cohort = calibration_records.reference_law(store, reader.manifest, contig, source.loo_frequencies)
@@ -117,7 +121,9 @@ def run(
             builder = build_emission_builder(
                 file, evidence_id, cohort, calibration["confidence_correlation"], parameters,
                 batch=batch, allele_misread=calibration["allele_misread"], read_setup=read_setup,
-                corrected_rows=corrected_rows, fixed_error=resolved.parameters.evidence.read_model.fixed_error,
+                corrected_rows=corrected_rows,
+                contamination_weights=getattr(source.likelihoods, "contamination_weights", None),
+                fixed_error=resolved.parameters.evidence.read_model.fixed_error,
                 label_correlation=None, resident=source if isinstance(source, ContigEvidence) else None,
             )
             if isinstance(builder, ReadEmissionBuilder) and builder.adaptive_offsets:

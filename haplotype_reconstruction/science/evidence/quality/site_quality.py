@@ -71,8 +71,6 @@ from .parameters import (
     ERROR_MIXTURE_SHAPE_CEILING,
     ERROR_MIXTURE_SHAPE_FLOOR,
     ERROR_MIXTURE_WEIGHT_FLOOR,
-    HISTOGRAM_MAXIMUM_BINS,
-    HISTOGRAM_MINIMUM_BINS,
     HISTOGRAM_WIDTH_FLOOR,
     POSITIVE_WEIGHT_FLOOR,
     POSTERIOR_LOG_ODDS_BOUND,
@@ -921,6 +919,166 @@ def _boxcar_runs(
     return r_lo, r_hi, r_num
 
 
+def _smoothstep(val: float) -> float:
+    """Monotone C^1 cubic smoothstep clamped to [0, 1]."""
+    s = min(max(float(val), 0.0), 1.0)
+    return s * s * (3.0 - 2.0 * s)
+
+
+def _smoothstep_arr(val: np.ndarray) -> np.ndarray:
+    """Vectorised monotone C^1 cubic smoothstep clamped to [0, 1]."""
+    s = np.clip(val, 0.0, 1.0)
+    return s * s * (3.0 - 2.0 * s)
+
+
+_CONT_PEAK_BINS = 128
+
+
+@kernel(overloads="i32[3]:?|i32[3]:A:?, i64[1], f64[1], f64, f64, i64, b", cache=True, parallel=True, nogil=True)
+def _weighted_r5_expected_carriers_kernel(counts, active, w_act, eps, h, iters, alleles_reversed):
+    """Tiled parallel site EM returning ``covered_w * (1 - F.max(1))`` with O(N * tile) scratch (B1 / D03-01)."""
+    n_act = len(active)
+    n_sites = counts.shape[1]
+    out = np.zeros(n_sites, dtype=np.float64)
+    if n_act == 0 or n_sites == 0:
+        return out
+    ref_idx = 1 if alleles_reversed else 0
+    alt_idx = 0 if alleles_reversed else 1
+    le = math.log(eps)
+    l1e = math.log1p(-eps)
+    lh = math.log(h)
+    l1h = math.log1p(-h)
+    cap = np.int64(64)
+    t_ll0, t_ll1, t_ll2, _ = _build_ll_tables(eps, h, cap)
+    tile_size = np.int64(256)
+    if n_act > 256:
+        tile_size = np.int64(65536 // n_act)
+        if tile_size < 1:
+            tile_size = np.int64(1)
+    n_tiles = (n_sites + tile_size - 1) // tile_size
+    for tile in prange(n_tiles):
+        lo = tile * tile_size
+        hi = n_sites if lo + tile_size > n_sites else lo + tile_size
+        tw = hi - lo
+        tile_r = np.empty((tw, n_act), np.int32)
+        tile_a = np.empty((tw, n_act), np.int32)
+        for k in range(n_act):
+            s = active[k]
+            for j in range(tw):
+                tile_r[j, k] = counts[s, lo + j, ref_idx]
+                tile_a[j, k] = counts[s, lo + j, alt_idx]
+        l0 = np.empty(n_act, np.float64)
+        l1 = np.empty(n_act, np.float64)
+        l2 = np.empty(n_act, np.float64)
+        w_obs = np.empty(n_act, np.float64)
+        for j in range(tw):
+            cov_w = 0.0
+            n_obs = 0
+            for k in range(n_act):
+                rv = tile_r[j, k]
+                av = tile_a[j, k]
+                if np.int64(rv) + np.int64(av) <= 0:
+                    continue
+                wk = w_act[k]
+                cov_w += wk
+                w_obs[n_obs] = wk
+                if 0 <= rv <= cap and 0 <= av <= cap:
+                    l0[n_obs] = t_ll0[rv, av]
+                    l1[n_obs] = t_ll1[rv, av]
+                    l2[n_obs] = t_ll2[rv, av]
+                else:
+                    fr = float(rv)
+                    fa = float(av)
+                    v0 = fa * le + fr * l1e
+                    v1 = fa * lh + fr * l1h
+                    v2 = fa * l1e + fr * le
+                    mx = v0 if v0 >= v1 else v1
+                    if v2 > mx:
+                        mx = v2
+                    l0[n_obs] = math.exp(v0 - mx)
+                    l1[n_obs] = math.exp(v1 - mx)
+                    l2[n_obs] = math.exp(v2 - mx)
+                n_obs += 1
+            if cov_w <= 0.0:
+                out[lo + j] = 0.0
+                continue
+            f0 = 1.0 / 3.0
+            f1 = 1.0 / 3.0
+            f2 = 1.0 / 3.0
+            old = SITE_EM_INITIAL_LOG_LIKELIHOOD
+            for it in range(iters):
+                value = 0.0
+                s0 = 0.0
+                s1 = 0.0
+                s2 = 0.0
+                for u in range(n_obs):
+                    p0 = f0 * l0[u]
+                    p1 = f1 * l1[u]
+                    p2 = f2 * l2[u]
+                    tot = p0 + p1 + p2
+                    if tot < POSITIVE_WEIGHT_FLOOR:
+                        tot = POSITIVE_WEIGHT_FLOOR
+                    wk = w_obs[u]
+                    value += wk * math.log(tot)
+                    inv_t = wk / tot
+                    s0 += p0 * inv_t
+                    s1 += p1 * inv_t
+                    s2 += p2 * inv_t
+                inv_tot = 1.0 / (s0 + s1 + s2)
+                f0 = s0 * inv_tot
+                if f0 < SITE_EM_FREQUENCY_FLOOR:
+                    f0 = SITE_EM_FREQUENCY_FLOOR
+                f1 = s1 * inv_tot
+                if f1 < SITE_EM_FREQUENCY_FLOOR:
+                    f1 = SITE_EM_FREQUENCY_FLOOR
+                f2 = s2 * inv_tot
+                if f2 < SITE_EM_FREQUENCY_FLOOR:
+                    f2 = SITE_EM_FREQUENCY_FLOOR
+                inv_z = 1.0 / (f0 + f1 + f2)
+                f0 *= inv_z
+                f1 *= inv_z
+                f2 *= inv_z
+                if it > 3 and value - old < SITE_EM_LOG_GAIN_TOLERANCE:
+                    break
+                old = value
+            f_max = f0 if f0 >= f1 else f1
+            if f2 > f_max:
+                f_max = f2
+            out[lo + j] = cov_w * (1.0 - f_max)
+    return out
+
+
+def _weighted_r5_expected_carriers(
+    counts: np.ndarray,
+    sample_weights: np.ndarray,
+    eps: float,
+    h: float,
+    iters: int,
+    *,
+    alleles_reversed: bool = False,
+) -> np.ndarray:
+    """Weighted site EM returning continuous expected minor-allele carriers ``covered_w * (1 - F.max(1))`` (D03-01).
+
+    Reduces identically to ``_genotype_expectations_counts`` when ``sample_weights`` is 0/1, and transitions
+    C^1-continuously as any sample's clean weight ``1 - p_contam`` moves across (0, 1). Streams over site tiles
+    in native code so peak working RAM is O(N * tile) with O(L) output only."""
+    w = np.asarray(sample_weights, dtype=np.float64)
+    active = np.ascontiguousarray(np.flatnonzero(w > 0.0), dtype=np.int64)
+    L = counts.shape[1]
+    if len(active) == 0 or L == 0:
+        return np.zeros(L, dtype=np.float64)
+    w_act = np.ascontiguousarray(w[active], dtype=np.float64)
+    counts_arr = (
+        counts if (isinstance(counts, np.ndarray) and counts.dtype == np.int32) else np.ascontiguousarray(counts, dtype=np.int32)
+    )
+    tile_size = 256 if len(active) <= 256 else max(1, 65536 // len(active))
+    n_tiles = max(1, (L + tile_size - 1) // tile_size)
+    with bounded_team(n_tiles):
+        return _weighted_r5_expected_carriers_kernel(
+            counts_arr, active, w_act, float(eps), float(h), np.int64(iters), np.bool_(alleles_reversed)
+        )
+
+
 def _peak_core(x, smooth, integer=False, *, reverse=False):
     """Mode and left/right Gaussian-equivalent sds from the half-maximum crossings of a smoothed histogram over the
     core percentile range; the observed values are kept for the window walk's extension beyond that range."""
@@ -934,12 +1092,15 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
         lo = np.floor(lo) - 0.5
         nb = int(np.ceil((hi - lo) / width))
         hi = lo + nb * width
+        kernel = np.ones(smooth) / smooth
     else:
-        nb = int(np.clip((hi - lo) / max(width, HISTOGRAM_WIDTH_FLOOR), HISTOGRAM_MINIMUM_BINS, HISTOGRAM_MAXIMUM_BINS))
+        # Fixed grid count + linear (CIC) splatting + continuous-bandwidth Gaussian kernel eliminates
+        # Freedman-Diaconis bin-count and discrete-bin-jump discontinuities on continuous metrics (D03-19).
+        nb = _CONT_PEAK_BINS
         if hi <= lo or hi - lo <= nb * np.spacing(max(abs(lo), abs(hi), 1.0)):
             mode = float(0.5 * (lo + hi))
             centres = np.array([mode], dtype=float)
-            counts = np.array([len(x)], dtype=int)
+            counts = np.array([len(x)], dtype=float)
             kernel = np.ones(smooth) / smooth
             return dict(
                 mode=mode,
@@ -957,7 +1118,31 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
                 n=len(x),
                 width=1.0,
             )
-    kernel = np.ones(smooth) / smooth
+        bin_width = float((hi - lo) / nb)
+        centres = lo + (np.arange(nb, dtype=float) + 0.5) * bin_width
+        in_core = x[(x >= lo) & (x <= hi)]
+        counts = np.zeros(nb, dtype=float)
+        if len(in_core):
+            u = (in_core - (lo + 0.5 * bin_width)) / bin_width
+            idx0 = np.floor(u).astype(np.int64)
+            frac = u - idx0
+            c0 = np.clip(idx0, 0, nb - 1)
+            c1 = np.clip(idx0 + 1, 0, nb - 1)
+            np.add.at(counts, c0, 1.0 - frac)
+            np.add.at(counts, c1, frac)
+        if smooth > 1:
+            # Continuous Silverman Gaussian KDE bandwidth scaled by sqrt(smooth / 5) removes Freedman-Diaconis
+            # bin-count jumps while staying well-calibrated from n = 1,000 to n = 200,000+ (D03-19).
+            iqr_sd = max((q75 - q25) / 1.3489795003921634, HISTOGRAM_WIDTH_FLOOR)
+            sigma_x = max(1.35 * iqr_sd * (len(x) ** (-0.2)) * math.sqrt(smooth / 5.0), bin_width)
+            sigma_b = sigma_x / bin_width
+            radius = min(max(int(math.ceil(3.0 * sigma_b)), 1), nb - 1)
+            grid_k = np.arange(-radius, radius + 1, dtype=float)
+            kernel = np.exp(-0.5 * (grid_k / sigma_b) ** 2)
+            kernel /= float(kernel.sum())
+        else:
+            kernel = np.ones(1, dtype=float)
+        smoothed = np.convolve(counts, kernel, mode="same")
     if integer and nb > _WALK_MAXIMUM_BINS and (nb > (1 << 50) or smooth > 1024):
         # Beyond float64 unit-spacing / extreme smoothing kernels, widen integer bins to stay finite in RAM.
         width = max(width, float(np.ceil((hi - lo) / _WALK_MAXIMUM_BINS)))
@@ -992,7 +1177,16 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
             else:
                 p_run = int(max_runs[0])
                 p_bin = int(r_lo[p_run])
+            tied_mode = bool((nb > 1) if max_num == 0 else int((r_hi[max_runs] - r_lo[max_runs]).sum()) > 1)
             mode = float(lo + (p_bin + 0.5) * bin_width)
+            if smooth > 1 and not tied_mode and 0 < p_bin < nb - 1:
+                # Look up immediate neighbour bins across runs (identical to dense/sparse parabolic vertex).
+                y_l = (int(r_num[p_run - 1]) if p_bin == int(r_lo[p_run]) else max_num) / float(smooth)
+                y_r = (int(r_num[p_run + 1]) if p_bin == int(r_hi[p_run]) - 1 else max_num) / float(smooth)
+                denom_p = y_l - 2.0 * top + y_r
+                if denom_p < -1e-12 and top > y_l and top > y_r:
+                    delta_p = min(max(0.5 * (y_l - y_r) / denom_p, -0.5), 0.5)
+                    mode = float(mode + delta_p * bin_width)
             half = top / 2.0
             t = p_run
             while t > 0 and (r_num[t] / float(smooth)) > half:
@@ -1022,8 +1216,7 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
                 right = ci if sj == si else cj + (half - sj) * (ci - cj) / (si - sj)
             f = np.sqrt(2 * np.log(2))
             density = top / (len(x) * bin_width)
-            sd_left, sd_right = ((mode - left) / f, (right - mode) / f)
-            tied_mode = bool((nb > 1) if max_num == 0 else int((r_hi[max_runs] - r_lo[max_runs]).sum()) > 1)
+            sd_left, sd_right = (max(0.0, (mode - left) / f), max(0.0, (right - mode) / f))
             # Retain only the two core-edge strips (<= 2 * smooth bins) required by _walk_beyond.
             e_starts, e_stops = _merge_half_open_intervals(iv_lo[0], iv_hi[0])
             edge_idx = _expand_intervals(e_starts, e_stops, int((e_stops - e_starts).sum()))
@@ -1066,7 +1259,7 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
         else:
             smoothed = np.zeros(len(keep_idx), dtype=float)
         centres = lo + (keep_idx + 0.5) * width
-    else:
+    elif integer:
         counts, edges = np.histogram(x, bins=nb, range=(lo, hi))
         centres = 0.5 * (edges[1:] + edges[:-1])
         if nb >= smooth:
@@ -1076,6 +1269,16 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
         bin_width = float(edges[1] - edges[0])
     p = ties.conv_argmax(smoothed, reverse=reverse)
     top = smoothed[p]
+    tied_mode = bool((nb > 1) if top == 0.0 else (np.count_nonzero(smoothed == top) > 1))
+    mode = float(centres[p])
+    if smooth > 1 and not tied_mode and 0 < p < len(smoothed) - 1:
+        # Sub-bin parabolic vertex refinement eliminates discrete bin-centre mode jumps (D03-19).
+        if (not integer) or (abs((centres[p] - centres[p - 1]) - bin_width) < 1e-6 * bin_width and abs((centres[p + 1] - centres[p]) - bin_width) < 1e-6 * bin_width):
+            y_l, y_c, y_r = float(smoothed[p - 1]), float(top), float(smoothed[p + 1])
+            denom_p = y_l - 2.0 * y_c + y_r
+            if denom_p < -1e-12 and y_c > y_l and y_c > y_r:
+                delta_p = min(max(0.5 * (y_l - y_r) / denom_p, -0.5), 0.5)
+                mode = float(centres[p] + delta_p * bin_width)
 
     def cross(direction):
         i = p
@@ -1089,10 +1292,9 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
     left, right = (cross(-1), cross(+1))
     f = np.sqrt(2 * np.log(2))
     density = top / (len(x) * bin_width)
-    sd_left, sd_right = ((centres[p] - left) / f, (right - centres[p]) / f)
-    tied_mode = bool((nb > 1) if top == 0.0 else (np.count_nonzero(smoothed == top) > 1))
+    sd_left, sd_right = (max(0.0, (mode - left) / f), max(0.0, (right - mode) / f))
     return dict(
-        mode=float(centres[p]),
+        mode=mode,
         sd_left=float(sd_left),
         sd_right=float(sd_right),
         peak_density=float(density),
@@ -1118,10 +1320,19 @@ def _core_posterior(core, c, smooth):
     return np.where(density > 0, np.clip(null / np.maximum(density, POSITIVE_WEIGHT_FLOOR), 0, 1), 1.0)
 
 
-def _walk_beyond(core, level, direction):
+def _interp_crossing(c_in: float, p_in: float, c_out: float, p_out: float, level: float) -> float:
+    """Continuous linearly interpolated level crossing between bracketing bin centres (D03-20)."""
+    denom = p_in - p_out
+    if denom <= 1e-30:
+        return 0.5 * (c_in + c_out)
+    t = min(max((p_in - level) / denom, 0.0), 1.0)
+    return float(c_in + t * (c_out - c_in))
+
+
+def _walk_beyond(core, level, direction, *, edge_centre: float | None = None, edge_post: float | None = None):
     """Continue the window walk past the core histogram's edge on bins of the same width aligned with it, over the
-    observed values beyond the edge (smoothing continues across the edge). Returns the bound, or +-inf when the walk
-    reaches the most extreme observed value (nothing lies beyond the window on that side)."""
+    observed values beyond the edge (smoothing continues across the edge). Returns the linearly interpolated bound,
+    or +-inf when the walk reaches the most extreme observed value (D03-20)."""
     width, centres, x = core["width"], core["centres"], core["values"]
     edge = centres[-1] + 0.5 * width if direction > 0 else centres[0] - 0.5 * width
     tail = x[x > edge] if direction > 0 else x[x < edge]
@@ -1144,17 +1355,22 @@ def _walk_beyond(core, level, direction):
     posterior = _core_posterior(core, outward, smooth)
     below = np.flatnonzero(posterior < level)
     if below.size:
-        return float(edge + direction * below[0] * width)
+        idx = int(below[0])
+        if idx == 0:
+            c_in = float(centres[-1] if direction > 0 else centres[0]) if edge_centre is None else float(edge_centre)
+            p_in = (
+                float(_core_posterior(core, c_in, float(core["smooth"][-1 if direction > 0 else 0])))
+                if edge_post is None
+                else float(edge_post)
+            )
+            return _interp_crossing(c_in, p_in, float(outward[0]), float(posterior[0]), level)
+        return _interp_crossing(float(outward[idx - 1]), float(posterior[idx - 1]), float(outward[idx]), float(posterior[idx]), level)
     return float(edge + direction * n_bins * width) if capped else direction * np.inf
 
 
 def _bounds(core, level):
-    """Window around the mode inside which the core's local posterior is >= level.
-
-    The walk runs on the core histogram; when it reaches an edge of that histogram's percentile range it continues
-    over the observed values beyond the edge (4.22 B4: a tail lighter than the range's 0.5 % lay entirely beyond the
-    core histogram, the walk reached its edge and the rule flagged nothing). Wherever the walk stops inside the core
-    range the bound is unchanged."""
+    """Window around the mode inside which the core's local posterior is >= level, with linearly interpolated
+    level crossings between bracketing bin centres for continuity (D03-20)."""
     if core["sd_left"] == 0.0 and core["sd_right"] == 0.0:
         return (-np.inf, np.inf)
     runs = core.get("_runs")
@@ -1165,6 +1381,10 @@ def _bounds(core, level):
 
         def _post_at(bin_idx: int, s_val: float) -> float:
             return float(_core_posterior(core, lo_edge + (bin_idx + 0.5) * width, s_val))
+
+        def _s_at(bin_idx: int) -> float:
+            r_idx = int(np.searchsorted(r_hi, bin_idx, side="right"))
+            return int(r_num[r_idx]) / smooth_f
 
         left_stop = 0
         reached_left = True
@@ -1206,8 +1426,22 @@ def _bounds(core, level):
             right_stop = a - 1
             reached_right = False
             break
-        lo_out = _walk_beyond(core, level, -1) if reached_left else (lo_edge + (left_stop + 0.5) * width) - 0.5 * width
-        hi_out = _walk_beyond(core, level, +1) if reached_right else (lo_edge + (right_stop + 0.5) * width) + 0.5 * width
+        if reached_left:
+            lo_out = _walk_beyond(
+                core, level, -1, edge_centre=lo_edge + 0.5 * width, edge_post=_post_at(0, _s_at(0))
+            )
+        else:
+            c_in = lo_edge + (left_stop + 0.5) * width
+            c_out = lo_edge + (left_stop - 1 + 0.5) * width
+            lo_out = _interp_crossing(c_in, _post_at(left_stop, _s_at(left_stop)), c_out, _post_at(left_stop - 1, _s_at(left_stop - 1)), level)
+        if reached_right:
+            hi_out = _walk_beyond(
+                core, level, +1, edge_centre=lo_edge + (nb - 1 + 0.5) * width, edge_post=_post_at(nb - 1, _s_at(nb - 1))
+            )
+        else:
+            c_in = lo_edge + (right_stop + 0.5) * width
+            c_out = lo_edge + (right_stop + 1 + 0.5) * width
+            hi_out = _interp_crossing(c_in, _post_at(right_stop, _s_at(right_stop)), c_out, _post_at(right_stop + 1, _s_at(right_stop + 1)), level)
         return (float(lo_out), float(hi_out))
     c = core["centres"]
     posterior = _core_posterior(core, c, core["smooth"])
@@ -1218,8 +1452,14 @@ def _bounds(core, level):
     j = p
     while j < len(c) - 1 and posterior[j + 1] >= level:
         j += 1
-    lo = _walk_beyond(core, level, -1) if i == 0 else c[i] - 0.5 * core["width"]
-    hi = _walk_beyond(core, level, +1) if j == len(c) - 1 else c[j] + 0.5 * core["width"]
+    if i == 0:
+        lo = _walk_beyond(core, level, -1, edge_centre=float(c[0]), edge_post=float(posterior[0]))
+    else:
+        lo = _interp_crossing(float(c[i]), float(posterior[i]), float(c[i - 1]), float(posterior[i - 1]), level)
+    if j == len(c) - 1:
+        hi = _walk_beyond(core, level, +1, edge_centre=float(c[-1]), edge_post=float(posterior[-1]))
+    else:
+        hi = _interp_crossing(float(c[j]), float(posterior[j]), float(c[j + 1]), float(posterior[j + 1]), level)
     return (float(lo), float(hi))
 
 
@@ -1757,23 +1997,24 @@ def _balance_fit(A, H):
                 minimum_curvature=curvature,
             )
         )
+    # Smooth soft-penalty start selection avoids jumping to a worse local optimum across projected_gradient == 1e-8 (D03-05).
+    def _start_key(result):
+        pg = float(result["projected_gradient"])
+        pen = 0.0 if pg <= _BALANCE_GRADIENT else 1e-3 * (math.log10(pg / _BALANCE_GRADIENT) ** 2)
+        return (result["objective"] + pen, tuple(result["parameters"]), tuple(result["start"]))
+
     certified = [result for result in results if result["converged"]]
-    best = min(
-        certified or results,
-        key=lambda result: (result["objective"], tuple(result["parameters"]), tuple(result["start"])),
-    )
+    best = min(results, key=_start_key)
     with bounded_team(max(1, len(a))):
         posterior = _balance_posterior(a, h, *best["parameters"])
     return (best, results, bool(certified), posterior)
 
 
 def _balance_mixture(A, H, separation):
-    """r4's fit and gate on its domain (expected heterozygote ALT reads A and depth H, H >= 1). The clean class is the
-    majority component, with mean h0 (the balance the sample QC uses). The artefact class separates when its latent SD,
-    or its mean offset, is at least ``separation`` times max(clean latent SD, binomial SD at the median H). This
-    contig-level working gate can miss well-resolved high-H sites. Returns the record and P(clean) per site;
-    r4 abstains when no start is certified or the majority mean is farther from 1/2 than the minority mean by
-    at least ``separation`` times that scale. Labels and the h0 supplied to sample QC are unchanged."""
+    """r4's fit and smooth gate on its domain (expected heterozygote ALT reads A and depth H, H >= 1).
+
+    Replaces binary cliffs across separation, unresolved class labelling, certification gradient, and pi == 0.5
+    with smooth C^1 activation weights applied to the returned effective clean posterior (D03-05)."""
     best, starts, certified, clean = _balance_fit(A, H)
     pi, m0, t0, m1, t1 = best["parameters"]
     clean_sd = math.sqrt(m0 * (1 - m0) * t0 / (1 + t0))
@@ -1798,7 +2039,17 @@ def _balance_mixture(A, H, separation):
     for component, inverse in (("clean", t0), ("artefact", t1)):
         record[component + "_binomial"] = inverse == 0.0
         record[component + "_concentration"] = None if inverse == 0.0 else 1.0 / inverse
-    if abs(m0 - 0.5) - abs(m1 - 0.5) >= separation * scale:
+    safe_scale = max(scale, POSITIVE_WEIGHT_FLOOR)
+    z_lab = (abs(m0 - 0.5) - abs(m1 - 0.5)) / safe_scale
+    sep_ratio = max(artefact_sd, abs(m1 - m0)) / safe_scale
+    pg = float(best["projected_gradient"])
+    cert_w = _smoothstep((math.log10(_BALANCE_GRADIENT * 10.0) - math.log10(max(pg, 1e-30))) / 1.0)
+    w_lab_ok = _smoothstep((separation - z_lab) / max(0.25 * separation, 1e-12))
+    w_sep = _smoothstep((sep_ratio - separation) / max(0.25 * separation, 1e-12))
+    w_maj = _smoothstep((pi - 0.5) / 0.05)
+    w_r4 = w_sep * w_lab_ok * w_maj * cert_w
+    eff_clean = 1.0 - w_r4 * (1.0 - clean)
+    if z_lab >= separation:
         record.update(
             applied=False,
             reason=(
@@ -1806,11 +2057,11 @@ def _balance_mixture(A, H, separation):
                 "by at least the minimum artefact separation times the scale"
             ),
         )
-    elif certified:
-        record["applied"] = bool(artefact_sd >= separation * scale or abs(m1 - m0) >= separation * scale)
+    elif cert_w > 0.0:
+        record["applied"] = bool(w_r4 > 0.0)
     else:
         record.update(applied=False, reason="no start of the balance fit reached its stationarity certificate")
-    return (record, clean)
+    return (record, eff_clean)
 
 
 def _tile_sites(n_samples):
@@ -1819,7 +2070,7 @@ def _tile_sites(n_samples):
 
 
 def _quality_flags(
-    n_sites, n_samples, config, *, team, map_work=map, counts=None, reverse=False, alleles_reversed=False
+    n_sites, n_samples, config, *, team, map_work=map, counts=None, reverse=False, alleles_reversed=False, w_cal=1.0
 ):
     """Evaluate site-filter rules with O(sites) summaries and direct int32 count scans."""
     L, S = (n_sites, n_samples)
@@ -1839,9 +2090,10 @@ def _quality_flags(
     )
     parameters = dict(records=int(L), samples=int(S), snp=int(L))
     counter = ties.TieCounter()
+    eff_core_level = float(config.core_posterior_level) * float(w_cal)
     core = _peak_core(D, config.histogram_smoothing_bins, integer=True, reverse=reverse)
     counter.note("ev.depth.mode", inside_tie=core["tied_mode"])
-    lo, hi = _bounds(core, config.core_posterior_level)
+    lo, hi = _bounds(core, eff_core_level)
     r1 = (D < lo) | (D > hi)
     parameters["depth"] = dict(_core_record(core), low=lo, high=hi, poisson_sd=float(np.sqrt(core["mode"])))
     reference = np.require(~r1, dtype=np.bool_, requirements=("C", "W"))
@@ -1859,7 +2111,7 @@ def _quality_flags(
     if dispersed.any():
         core = _peak_core(np.log(X[dispersed]), config.histogram_smoothing_bins, reverse=reverse)
         counter.note("ev.heterogeneity.mode", inside_tie=core["tied_mode"])
-        _, high = _bounds(core, config.core_posterior_level)
+        _, high = _bounds(core, eff_core_level)
         r2 = X > np.exp(high)
         parameters["heterogeneity"] = dict(
             mode=float(np.exp(core["mode"])),
@@ -1878,9 +2130,15 @@ def _quality_flags(
     r4 = np.zeros(L, bool)
     if m3.any():
         error, clean = _error_mixture(W[m3], LK[m3], SL[m3])
+        ratio = error["eps1"] / max(error["eps0"], POSITIVE_WEIGHT_FLOOR)
         error["applied"] = bool(error["eps1"] >= separation * error["eps0"])
-        if error["applied"]:
-            r3[np.where(m3)[0][clean < config.clean_posterior_level]] = True
+        # Smooth separation ramp across [separation, 1.25 * separation] + exposure ramps (D03-04, D03-21).
+        w_sep = _smoothstep((ratio - separation) / max(0.25 * separation, 1e-12))
+        if w_sep > 0.0 and w_cal > 0.0:
+            w_n = _smoothstep_arr(N[m3] - 1.0)
+            w_sl = _smoothstep_arr((SL[m3] / N[m3] - _LEAKAGE_SLOPE_FLOOR) / (9.0 * _LEAKAGE_SLOPE_FLOOR))
+            eff_clean = 1.0 - (float(w_cal) * w_sep * w_n * w_sl) * (1.0 - clean)
+            r3[np.where(m3)[0][eff_clean < config.clean_posterior_level]] = True
     else:
         error = dict(
             applied=False,
@@ -1889,8 +2147,10 @@ def _quality_flags(
     m4 = base & ~r3 & (H >= 1)
     if m4.any():
         balance, clean = _balance_mixture(A[m4], H[m4], separation)
-        if balance["applied"]:
-            r4[np.where(m4)[0][clean < config.clean_posterior_level]] = True
+        if balance["applied"] and w_cal > 0.0:
+            w_h = _smoothstep_arr(H[m4] - 1.0)
+            eff_clean = 1.0 - (float(w_cal) * w_h) * (1.0 - clean)
+            r4[np.where(m4)[0][eff_clean < config.clean_posterior_level]] = True
     else:
         balance = dict(
             applied=False,
@@ -1904,7 +2164,7 @@ def _quality_flags(
         row.kind: dict(decisions=row.decisions, inside_tie=row.inside_tie, wide=row.wide, boundary=row.boundary)
         for row in counter.record().entries
     }
-    r5 = covered * (1 - F.max(1)) < config.minimum_expected_carriers
+    r5 = covered * (1 - F.max(1)) < (float(config.minimum_expected_carriers) * float(w_cal))
     return (dict(r1=r1, r2=r2, r3=r3, r4=r4, r5=r5), parameters)
 
 
@@ -2002,6 +2262,11 @@ def filter_sites(
             kept=np.ones(n_sites, bool),
             reason=f"fewer than {config.minimum_calibration_sites} biallelic SNPs",
         ), None, _sharing(counts, positions, None, contig)
+    # Smooth C^1 calibration ramp across [minimum_calibration_sites, 1.2 * minimum_calibration_sites] eliminates
+    # the all-at-once 999 -> 1000 whole-contig cliff while staying exact 1.0 for >= 1200 SNPs (D03-03).
+    w_cal = _smoothstep(
+        (n_sites - (config.minimum_calibration_sites - 1)) / max(0.2 * config.minimum_calibration_sites, 1.0)
+    )
     # Fit the r3/r4 inputs and sample QC in one coding so the same physical read totals,
     # mixture starts and arithmetic order determine flags, ties and reported carriers after a swap.
     # Keep ``counts`` C-contiguous for the Numba kernels (read index 0 vs 1 via alleles_reversed).
@@ -2016,12 +2281,16 @@ def filter_sites(
         counts=counts,
         reverse=reverse,
         alleles_reversed=search_alleles_reversed,
+        w_cal=w_cal,
     )
     samples = None
     passing = ~np.any([flags[rule] for rule in QUALITY_RULES], axis=0)
     sharing = _sharing(counts, positions, passing, contig)
     if sample_config.enabled:
-        interval, why = sample_quality.balance_support(parameters["balance"])
+        interval, why = sample_quality.balance_support(
+            parameters["balance"],
+            artefact_separation=config.minimum_artefact_separation,
+        )
         qc_counts = counts[..., ::-1] if search_alleles_reversed else counts
         samples = sample_quality.assess_counts(
             qc_counts,
@@ -2036,20 +2305,42 @@ def filter_sites(
             chunk_sites=_tile_sites(counts.shape[0]),
             reverse=reverse,
         )
-        counted = ~samples.flagged
-        if not np.all(counted):
-            F, _, _, _, _, covered, _, _ = _genotype_expectations_counts(
-                counts,
-                np.flatnonzero(counted),
-                config.classification_error,
-                config.classification_heterozygote_alt,
-                _SITE_EM_ITERATIONS,
-                team=team,
-                map_work=map_work,
-                alleles_reversed=search_alleles_reversed,
-                compute_leakage=False,
-            )
-            flags["r5"] = covered * (1 - F.max(1)) < config.minimum_expected_carriers
+        if w_cal < 1.0 and samples.applied and samples.significance_threshold is not None:
+            att_lrt = samples.lrt * float(w_cal)
+            att_flag = np.isfinite(att_lrt) & (att_lrt >= samples.significance_threshold)
+            samples = replace(samples, lrt=att_lrt, flagged=att_flag)
+        # Smooth sample-contamination weighting for r5 recount eliminates the hard cliff at lrt == threshold (D03-01).
+        p_contam = (
+            sample_quality.contamination_posterior(samples.lrt, samples.significance_threshold)
+            if samples.applied and samples.significance_threshold is not None
+            else np.zeros(counts.shape[0], dtype=np.float64)
+        )
+        w_clean = 1.0 - p_contam
+        if np.any(w_clean < 1.0):
+            eff_min_carriers = float(config.minimum_expected_carriers) * float(w_cal)
+            if np.all((w_clean == 0.0) | (w_clean == 1.0)):
+                F, _, _, _, _, covered, _, _ = _genotype_expectations_counts(
+                    counts,
+                    np.flatnonzero(w_clean > 0.0),
+                    config.classification_error,
+                    config.classification_heterozygote_alt,
+                    _SITE_EM_ITERATIONS,
+                    team=team,
+                    map_work=map_work,
+                    alleles_reversed=search_alleles_reversed,
+                    compute_leakage=False,
+                )
+                flags["r5"] = covered * (1 - F.max(1)) < eff_min_carriers
+            else:
+                expected_carriers = _weighted_r5_expected_carriers(
+                    counts,
+                    w_clean,
+                    config.classification_error,
+                    config.classification_heterozygote_alt,
+                    _SITE_EM_ITERATIONS,
+                    alleles_reversed=search_alleles_reversed,
+                )
+                flags["r5"] = expected_carriers < eff_min_carriers
     if search_alleles_reversed and samples is not None:
         samples = sample_quality.reflect_alt_balance(samples)
     applied = RULES if config.drop_uninformative_sites else QUALITY_RULES
@@ -2073,7 +2364,7 @@ def filter_sites(
         flagged={rule: int(flags[rule].sum()) for rule in RULES},
         removed_only_by=only,
         parameters=_fitted_quality(parameters, reflect_balance=search_alleles_reversed),
-        r5_excluded_samples=0 if samples is None else int(np.sum(samples.flagged)),
+        r5_excluded_samples=0 if samples is None else int(np.count_nonzero(w_clean == 0.0)),
     ), samples, sharing
 
 

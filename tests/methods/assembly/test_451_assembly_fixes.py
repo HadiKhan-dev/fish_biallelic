@@ -14,6 +14,8 @@ from haplotype_reconstruction.science.assembly.alleles import gap_refit
 from haplotype_reconstruction.science.assembly.alleles import site_posterior as sp
 from haplotype_reconstruction.science.assembly.join import count_step
 
+from tests.support.site_posterior import symmetric_ball
+
 # Tolerance well above ULP drift and well below scientific scale (AGENTS.md §2.6).
 TOL = dict(rtol=1e-9, atol=1e-10)
 
@@ -55,7 +57,17 @@ def test_bh03_01_symmetric_ball_marginals_matches_ball_and_guards_boundary_found
     gl[39] = [0.08, 0.1, 1.0]
 
     cfg = sp.settings()
-    q, cnt, mass, shell, info, boundary, _ = sp.site_release_marginals(gl, obs, weights, cohort, cfg)
+    # The production dispatcher integrates these disjoint supports exactly. There
+    # is no omitted shell. Exercise the approximation separately on the same inputs.
+    exact, _, _, omitted, _, bound, _ = sp.site_release_marginals(gl, obs, weights, cohort, cfg)
+    assert_allclose(omitted, 0.0, **TOL)
+    assert_allclose(bound, 0.0, **TOL)
+    # Enumerate the coupled pair independently. Rows 36 and 37 share its dosage.
+    pair_mass = gl[36, [[0, 1], [1, 2]]] ** 2 * np.outer(gl[38, ::2], gl[39, ::2])
+    assert_allclose(exact[:2], [pair_mass[1].sum(), pair_mass[:, 1].sum()] / pair_mass.sum(), **TOL)
+    assert_allclose(exact[2:], 5e-4 ** 2 / (1 + 5e-4 ** 2), **TOL)
+
+    q, cnt, mass, shell, info, boundary, _ = symmetric_ball(gl, obs, weights, cohort, cfg)
     assert int(info[sp.INFO_METHOD]) == sp.METHOD_CORE_BALL
     assert 11 <= int(info[sp.INFO_CORE]) <= 60
     assert int(info[sp.INFO_RADIUS]) == 2
@@ -108,10 +120,10 @@ def test_bh03_01_symmetric_ball_marginals_matches_ball_and_guards_boundary_found
     weights_mc[3, 2, 3] = 1.0
     gl_mc[3] = [1e-6, 1.0, 1e-6]
 
-    q_m, _, _, sh_m, inf_m, bnd_m, _ = sp.site_release_marginals(gl_mc, obs, weights_mc, cohort, cfg)
+    q_m, _, _, sh_m, inf_m, bnd_m, _ = symmetric_ball(gl_mc, obs, weights_mc, cohort, cfg)
     assert int(inf_m[sp.INFO_METHOD]) == sp.METHOD_CORE_BALL
 
-    q_sw, _, _, sh_sw, _, bnd_sw, _ = sp.site_release_marginals(
+    q_sw, _, _, sh_sw, _, bnd_sw, _ = symmetric_ball(
         np.ascontiguousarray(gl_mc[:, ::-1]), obs, weights_mc, np.ascontiguousarray(cohort[:, ::-1]), cfg
     )
     assert_allclose(q_sw, 1.0 - q_m, **TOL)
@@ -122,7 +134,7 @@ def test_bh03_01_symmetric_ball_marginals_matches_ball_and_guards_boundary_found
     perm = np.append(rng.permutation(k), k)
     inv = np.argsort(perm[:k])
     w_p = np.ascontiguousarray(weights_mc[:, perm, :][:, :, perm])
-    q_p, _, _, sh_p, _, bnd_p, _ = sp.site_release_marginals(gl_mc, obs, w_p, cohort, cfg)
+    q_p, _, _, sh_p, _, bnd_p, _ = symmetric_ball(gl_mc, obs, w_p, cohort, cfg)
     assert_allclose(q_p[inv], q_m, **TOL)
     assert_allclose(sh_p[inv], sh_m, **TOL)
     assert_allclose(bnd_p, bnd_m, **TOL)

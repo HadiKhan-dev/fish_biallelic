@@ -45,7 +45,6 @@ from haplotype_reconstruction.science.assembly.refinement.objective import unord
 from haplotype_reconstruction.science.assembly.refinement.parameters import (
     DELETION_GALLOP_MAX_REENTRIES,
     GAIN_CARRY_BYTES,
-    INTERMEDIATE_FIXING_PROBE_CAP,
     RefinementParameters,
 )
 from haplotype_reconstruction.science.assembly.refinement.work_limit import WindowWorkLimit, WindowWorkState
@@ -463,9 +462,10 @@ def test_act_05_step2_guard_fix_cap_symmetry_and_post_gallop_reentry_bound(monke
     res_sym = count.count_pass(eng_sym, geom, X8, cost, rule, B.team(1), ("act05-sym", 1), record_hidden_failures=False)
     assert len(res_sym.rows) == 5
     guard_k5 = [cap for lbl, k, cap in conv_caps if k == 5 and ".guard.del" in lbl]
-    exact_k5 = [cap for lbl, k, cap in conv_caps if k == 5 and ".guard." not in lbl]
-    assert guard_k5 and all(c == INTERMEDIATE_FIXING_PROBE_CAP for c in guard_k5)
-    assert exact_k5 and all(c == 0 for c in exact_k5)
+    # D07-02: step >= 2 batch, guard, and exact step=1 probes all align on exact fixing_probe_cap == 0
+    # (so guard_k5's exact fits are reused directly by the binary search without redundant refitting).
+    assert guard_k5 and all(c == 0 for c in guard_k5)
+    assert all(c == 0 for _, _, c in conv_caps)
 
     # (b) Pathological non-monotone trap: every step >= 2 batch probe returns a terrible panel (rejected),
     #     while every step == 1 probe drops cleanly from K=28 toward K=2. Total rounds MUST stop at
@@ -494,9 +494,10 @@ def test_act_05_step2_guard_fix_cap_symmetry_and_post_gallop_reentry_bound(monke
 
     eng_trap.converge = trap_step2
     res_trap = count.count_pass(eng_trap, geom, X28, cost, rule, B.team(1), ("act05-cap", 2), record_hidden_failures=False)
-    # 2 initial step-1 drops + (DELETION_GALLOP_MAX_REENTRIES + 1) * (1 failed step=2 + 1 bs step=1 + 2 tail step=1).
-    expected_rounds = 2 + (DELETION_GALLOP_MAX_REENTRIES + 1) * 4
-    assert len(res_trap.decisions) == expected_rounds
+    # D07-17: after DELETION_GALLOP_MAX_REENTRIES, runs one final O(log K) binary search over [2, len(X)]
+    # plus 1 step-1 confirmation before flagging non-monotone exhaustion (still strictly O(log K) << K).
+    min_rounds = 2 + (DELETION_GALLOP_MAX_REENTRIES + 1) * 4
+    assert min_rounds <= len(res_trap.decisions) <= min_rounds + 8
     assert any(ev.key == "gallop_reentry_cap" and ev.values[0] == float(DELETION_GALLOP_MAX_REENTRIES) for ev in events)
 
     assert any(
@@ -524,7 +525,8 @@ def test_act_05_step2_guard_fix_cap_symmetry_and_post_gallop_reentry_bound(monke
     eng_re.converge = trap_once_at_18
     res_re = count.count_pass(eng_re, geom, X20, cost, rule, B.team(1), ("act05-reenter", 3), record_hidden_failures=False)
     assert len(res_re.rows) == 2
-    assert any(lbl == "exact.k2" and cap == 0 for lbl, _, cap in re_caps)
+    # D07-02: step >= 2 fits already run exact fixing_probe_cap=0 (no extra exact.k2 refit required).
+    assert all(cap == 0 for _, _, cap in re_caps)
     assert len(res_re.decisions) < 14
 
 

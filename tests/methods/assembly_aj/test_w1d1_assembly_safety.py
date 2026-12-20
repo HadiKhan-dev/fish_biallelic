@@ -626,7 +626,10 @@ def test_b167_evidence_borrow_preserves_zero_background_falsification_mask():
     )
     assert_array_equal(view_borrow.observed, view_noborrow.observed[:, :-1])
     assert not view_borrow.observed[1, 3]
-    assert not view_borrow.observed[2, 5]
+    # D05-06c: positive-GL cell with zero cohort frequency uses smooth relative background floor (1e-12 * l_sum)
+    # rather than jumping discontinuously to observed=False / [1, 1, 1], with exact borrow/no-borrow parity.
+    assert view_borrow.observed[2, 5]
+    assert np.all(np.isfinite(view_borrow.scoring[2, 5]))
     assert observed[1, 3] and observed[2, 5]  # caller's array never mutated!
     assert not view_borrow.observed.flags.writeable
 

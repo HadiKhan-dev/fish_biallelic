@@ -50,6 +50,9 @@ from .kernels import overloads_for
 from .objective import column_sums, forward, max_range, pair_lists, score_removals, score_sample, score_samples, scores_and_uses, widest_block
 from .splice import _splice_pair_tables, fill_splice_sample
 
+# Tightened sample-skipping tolerance (D06-44) minimising the clipping seam against full scoring.
+_SPARSE_SCORE_RELATIVE = min(SPARSE_RELATIVE, 1e-12)
+
 # Paths per birth_bounds call (per-sample values of one call are held at once).
 _BIRTH_CHUNK = 4096
 # Bytes of per-sample replacement bounds held at once by pool_bounds.
@@ -1343,6 +1346,48 @@ def screen_births(flat, block_start, block_haps, block_bins, rows, penalties, pa
     return passes, scored
 
 
+@kernel(overloads=overloads_for(__name__, "screen_births_gains"), cache=True, parallel=True, nogil=True)
+def screen_births_gains(
+    flat, block_start, block_haps, block_bins, rows, penalties, paths, base, bounds, tolerance, soft_limit, limit
+):
+    """(gains float64[n], scored int64[n]): continuous exact trap-gain screen over ``[soft_limit, limit]`` (D06-15).
+
+    Scores samples from the loosest bound down; stops early only when the exact gain already proves
+    ``gain > limit`` (full trap activation) OR when ``gain + remaining_upper <= soft_limit`` (provably
+    below the smooth trap-activation band). Inside ``(soft_limit, limit]`` scores until exact gain is
+    resolved so trap activation is continuous across ``limit``.
+    """
+    k, blocks = rows.shape
+    count = len(paths)
+    first, second = pair_lists(np.ones(k + 1, np.bool_))
+    widest = widest_block(block_bins)
+    gains = np.zeros(count, dtype=np.float64)
+    scored = np.zeros(count, dtype=np.int64)
+    for i in prange(count):
+        panel = np.empty((k + 1, blocks), np.int64)
+        panel[:k] = rows
+        panel[k] = paths[i]
+        gathered = np.empty((widest, len(first)))
+        excess = np.empty(len(base))
+        left = 0.0
+        for s in range(len(base)):
+            over = bounds[s, i] - base[s]
+            excess[s] = over if over > tolerance[s] else 0.0
+            left += excess[s]
+        gain = 0.0
+        for s in np.argsort(-excess):
+            if excess[s] == 0.0 or gain > limit or gain + left <= soft_limit:
+                break
+            value = score_sample(
+                flat, block_start, block_haps, block_bins, panel, first, second, penalties, s, gathered
+            )
+            gain += max(value - base[s], 0.0)
+            left -= excess[s]
+            scored[i] += 1
+        gains[i] = gain
+    return gains, scored
+
+
 @kernel(overloads=overloads_for(__name__, "_region_retreat"), cache=True, nogil=True)
 def _region_retreat(gathered, bins, removed, has_region, region, t0, penalties, beta, work):
     """Carry the backward vector of _region_block's DP over one block, last bin first: on entry
@@ -2185,7 +2230,7 @@ class PanelForwards:
         lower = removal[:, founder]
         tolerance = np.full(len(lower), -np.inf)
         finite = np.isfinite(lower)
-        tolerance[finite] = lower[finite] + SPARSE_RELATIVE * (1.0 + np.abs(lower[finite]))
+        tolerance[finite] = lower[finite] + _SPARSE_SCORE_RELATIVE * (1.0 + np.abs(lower[finite]))
         if sample_bounds is None:
             candidates = np.arange(len(lower), dtype=np.int64)
         else:
@@ -2279,6 +2324,7 @@ __all__ = [
     "PanelForwards",
     "birth_bounds",
     "screen_births",
+    "screen_births_gains",
     "column_sums",
     "forward_covers",
     "leading_shared",

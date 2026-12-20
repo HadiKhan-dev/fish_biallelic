@@ -96,6 +96,23 @@ from .parameters import (
 
 # Symmetric bin centres b / (Q_BINS - 1) in [0, 1], with 0.5 at exact centre bin 128 under 0/1 REF/ALT swap.
 Q_CENTRES = np.arange(Q_BINS, dtype=np.float64) / (Q_BINS - 1)
+# Continuous scale floor for robust_z MAD ramp (alpha units, below all real non-zero-MAD cohorts; D08-01).
+_ROBUST_Z_MAD_FLOOR = 1e-4
+# Max donor candidates retained for posterior model averaging per flagged library (D08-03).
+_DONOR_BMA_MAX_CANDIDATES = 4
+_DONOR_BMA_STAT_WINDOW = 30.0
+
+
+def _smoothstep(val: float) -> float:
+    """Monotone C^1 cubic smoothstep clamped to [0, 1]."""
+    s = min(max(float(val), 0.0), 1.0)
+    return s * s * (3.0 - 2.0 * s)
+
+
+def _smoothstep_array(val: np.ndarray) -> np.ndarray:
+    """Vectorized C^1 cubic smoothstep clamped to [0, 1]."""
+    s = np.clip(np.asarray(val, dtype=np.float64), 0.0, 1.0)
+    return s * s * (3.0 - 2.0 * s)
 
 
 def q_bin(q) -> np.ndarray:
@@ -429,29 +446,32 @@ def _solve_cells(alt: np.ndarray, ref: np.ndarray, slope: np.ndarray, base: np.n
     )
     error = own_error(alpha, warm[0])
 
-    # A genotype with no reads contributes no constraint. If the observed heterozygotes are uninformative
-    # and all observed homozygotes have one common foreign mismatch probability q, the fit identifies
-    # only (1 - alpha) e + alpha q. Choose the smallest alpha attaining its optimum, independent of the
-    # optimizer's path along this flat ridge. Mixing can help only when the observed mismatch fraction
-    # lies outside the error bounds, by starting at the nearer bound and moving towards q.
+    # Smooth ridge transition when observed heterozygotes are uninformative and all observed homozygotes have
+    # nearly identical foreign mismatch probability q: continuously blends into the minimum-alpha ridge point
+    # over q_max - q in [0, 1e-10] instead of switching discontinuously at float64 eps (D08-32).
     if homozygous.any():
         occupied = (a_h > 0.0) | (r_h > 0.0)
         mismatch = (f_h - t_h) * s_h
         q = np.min(mismatch, axis=1, where=occupied, initial=1.0)
         q_max = np.max(mismatch, axis=1, where=occupied, initial=0.0)
-        # Allow the rounding of 1 - (1 - donor_error) when the two homozygotes match the donor.
         rounding = np.finfo(np.float64).eps
         het_info = ((s == 0.0) & (np.abs(f - t) > rounding) & ((a > 0.0) | (r > 0.0))).any(axis=1)
-        ridge = (reads > 0.0) & ~het_info & (q_max - q <= rounding)
-        if ridge.any():
-            rate = minor[ridge] / reads[ridge]
-            e = null_error[ridge]
-            shift = q[ridge] - e
-            share = np.divide(rate - e, shift, out=np.zeros_like(e), where=shift != 0.0)
-            alpha[ridge] = np.clip(share, alpha_low, alpha_top)
-            error[ridge] = e
+        ridge_band = 1e-10
+        span = np.maximum(q_max - q, 0.0)
+        w_ridge = np.where((reads > 0.0) & ~het_info, _smoothstep_array((ridge_band - span) / ridge_band), 0.0)
+        active_ridge = w_ridge > 0.0
+        if active_ridge.any():
+            rate = minor[active_ridge] / reads[active_ridge]
+            e_r = null_error[active_ridge]
+            shift = q[active_ridge] - e_r
+            share = np.divide(rate - e_r, shift, out=np.zeros_like(e_r), where=shift != 0.0)
+            a_ridge = np.clip(share, alpha_low, alpha_top)
+            wr = w_ridge[active_ridge]
+            alpha[active_ridge] = (1.0 - wr) * alpha[active_ridge] + wr * a_ridge
+            error[active_ridge] = (1.0 - wr) * error[active_ridge] + wr * e_r
     value = log_likelihood(alpha, error)
-    found = (alpha > _SOLVER_RESOLUTION) & (value > null)
+    # Keep continuous positive alpha down to 0 without the 1e-12 deadzone snap (D08-01, D08-32).
+    found = (alpha > 0.0) & (value > null)
     return (
         np.where(found, alpha, 0.0),
         np.where(found, error, null_error),
@@ -500,14 +520,30 @@ def _marginal_null(alt_cells, ref_cells, heterozygote: float, soft: SoftSites) -
 
     grid = np.linspace(math.log(ERROR_BOUNDS[0]), math.log(ERROR_BOUNDS[1]), _ERROR_SCAN_POINTS)
     values = [value(float(x)) for x in grid]
+    n_grid = len(grid)
+    # Refine top-2 local maxima on the log-error scan (plus overall argmax & bounds) to prevent bimodal
+    # bracket-switch jumps (D08-32).
+    local_max = [
+        i for i in range(n_grid)
+        if (i == 0 or values[i] >= values[i - 1]) and (i == n_grid - 1 or values[i] >= values[i + 1])
+    ]
     best = int(np.argmax(values))  # ties: the first (smallest) error
+    if best not in local_max:
+        local_max.append(best)
+    local_max.sort(key=lambda idx: (-values[idx], idx))
     found, found_value = float(grid[best]), values[best]
-    low, high = float(grid[max(0, best - 1)]), float(grid[min(len(grid) - 1, best + 1)])
-    refined = float(minimize_scalar(lambda x: -value(x), bounds=(low, high), method="bounded",
-                                    options={"xatol": _SOLVER_RESOLUTION}).x)
-    refined_value = value(refined)
-    if refined_value > found_value:
-        found, found_value = refined, refined_value
+    seen_brackets: set[tuple[int, int]] = set()
+    for peak in local_max[:2]:
+        lo_i, hi_i = max(0, peak - 1), min(n_grid - 1, peak + 1)
+        if (lo_i, hi_i) in seen_brackets:
+            continue
+        seen_brackets.add((lo_i, hi_i))
+        low, high = float(grid[lo_i]), float(grid[hi_i])
+        refined = float(minimize_scalar(lambda x: -value(x), bounds=(low, high), method="bounded",
+                                        options={"xatol": _SOLVER_RESOLUTION}).x)
+        refined_value = value(refined)
+        if refined_value > found_value:
+            found, found_value = refined, refined_value
     return float(min(ERROR_BOUNDS[1], max(ERROR_BOUNDS[0], math.exp(found)))), found_value
 
 
@@ -624,40 +660,56 @@ def donor_statistics(alt_cells, ref_cells, heterozygote: float, donor_errors) ->
 
 
 def robust_z(statistics: np.ndarray) -> np.ndarray:
-    """(x - median) / (1.4826 MAD) over the cohort; returns zeros when MAD == 0 so a degenerate cohort spread never
-    fabricates z scores from a minimal positive deviation."""
+    """Smooth cohort robust z score: equals ``(x - median) / (1.4826 * MAD)`` when ``MAD >= _ROBUST_Z_MAD_FLOOR``
+    and tapers C^1-smoothly to 0 as ``MAD -> 0`` so a single library crossing ``alpha = 1e-12`` never explodes
+    ``z`` from ``0`` to ``~1e9`` (D08-01)."""
     x = np.asarray(statistics, dtype=np.float64)
     if x.size == 0:
         return np.zeros_like(x)
-    centre = np.median(x)
+    centre = float(np.median(x))
     deviation = np.abs(x - centre)
-    mad = np.median(deviation)
+    mad = float(np.median(deviation))
     if not mad > 0.0:
         return np.zeros_like(x)
-    return (x - centre) / (_NORMAL_MAD_SCALE * mad)
+    w_mad = _smoothstep(mad / _ROBUST_Z_MAD_FLOOR)
+    return w_mad * (x - centre) / (_NORMAL_MAD_SCALE * mad)
 
 
-def population_flags(population, *, alpha_floor: float, z_floor: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return the fitted shares, cohort robust z scores and flags used for correction."""
+def contamination_weights(
+    population, *, alpha_floor: float, z_floor: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(alpha, z, weight)`` where ``weight`` in ``[0, 1]`` is a C^1-continuous contamination weight
+    without any ``mad == 0`` branch switch (D08-01, D08-02).
+
+    Combines the excess floor and cohort-spread requirement into one continuous effective floor
+    ``eff_floor = max(alpha_floor, z_floor * 1.4826 * mad)`` and ALWAYS enforces ``zero_alpha_support`` alongside
+    the mixture LRT statistic so constant genotype read bias is never flagged regardless of cohort MAD.
+    Ramps smoothly from 0 at each floor to 1 at ``1.125 * floor`` (e.g. ``[16, 18]`` in LRT/support and
+    ``[0.008, 0.009]`` in alpha excess), preserving exact ``0.0`` on clean cohorts and exact ``1.0`` on clearly
+    contaminated libraries (including real-scale low-depth contaminated libraries near the support floor).
+    """
     if not population:
         empty = np.zeros(0, dtype=np.float64)
-        return empty, empty.copy(), np.zeros(0, dtype=bool)
+        return empty, empty.copy(), empty.copy()
     alpha = np.array([fit.alpha for fit in population], dtype=np.float64)
     stat = np.array([fit.statistic for fit in population], dtype=np.float64)
+    supp = np.array([fit.zero_alpha_support for fit in population], dtype=np.float64)
     centre = float(np.median(alpha))
     mad = float(np.median(np.abs(alpha - centre)))
     z = robust_z(alpha)
-    above_floor = alpha - centre >= alpha_floor
-    has_stat = stat >= z_floor**2
-    if not mad > 0.0:
-        # Degenerate cohort spread (MAD == 0: more than half of the cohort at one value). No z score exists, so
-        # the library's own likelihood decides: besides the alpha floor and the mixture's statistic, support over
-        # the zero-alpha reference with a fitted read fraction per genotype (a constant read bias does not flag).
-        supported = np.array([fit.zero_alpha_support >= z_floor**2 for fit in population], dtype=bool)
-        flagged = above_floor & has_stat & supported
-    else:
-        flagged = above_floor & has_stat & (z >= z_floor)
-    return alpha, z, flagged
+    eff_floor = max(float(alpha_floor), float(z_floor) * _NORMAL_MAD_SCALE * mad)
+    stat_floor = float(z_floor) ** 2
+    w_alpha = _smoothstep_array((alpha - centre - eff_floor) / max(0.125 * eff_floor, 1e-9))
+    w_stat = _smoothstep_array((stat - stat_floor) / max(0.125 * stat_floor, 1.0))
+    w_supp = _smoothstep_array((supp - stat_floor) / max(0.125 * stat_floor, 1.0))
+    weight = w_alpha * w_stat * w_supp
+    return alpha, z, weight
+
+
+def population_flags(population, *, alpha_floor: float, z_floor: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the fitted shares, cohort robust z scores and active flags (``weight > 0``) used for correction."""
+    alpha, z, weight = contamination_weights(population, alpha_floor=alpha_floor, z_floor=z_floor)
+    return alpha, z, weight > 0.0
 
 
 def donor_frequency(law_d, donor_error: float, donor_likelihoods, leave_one_out, background, *,
@@ -685,20 +737,91 @@ def donor_frequency(law_d, donor_error: float, donor_likelihoods, leave_one_out,
     return out
 
 
-def corrected_likelihoods(alt_i, depth_i, error: float, heterozygote: float, alpha: float, q) -> np.ndarray:
-    """Normalised raw genotype likelihoods [L, 3] of library i under the contamination model (binomial own reads; the
-    evidence read model's heterozygote overdispersion is not carried, a stated simplification for corrected libraries
-    only); 1/3 each at sites without reads; q missing (no other library observed) = 1/2."""
+def weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    """Continuous weighted median of finite ``values`` under non-negative ``weights`` (D08-02).
+
+    Uses continuous linear interpolation along the cumulative weight CDF so smoothly varying one sample's
+    weight from 1 to 0 shifts the cohort baseline continuously with zero jump.
+    """
+    v = np.asarray(values, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    use = np.isfinite(v) & np.isfinite(w) & (w > 0.0)
+    if not np.any(use):
+        return 0.0
+    v = v[use]
+    w = w[use]
+    order = np.argsort(v, kind="stable")
+    v = v[order]
+    w = w[order]
+    total = float(np.sum(w))
+    if not (total > 0.0):
+        return 0.0
+    if len(v) == 1:
+        return float(v[0])
+    # Midpoint cumulative weights (piecewise-linear CDF passing through exact unweighted median for equal weights).
+    cum = np.cumsum(w) - 0.5 * w
+    half = 0.5 * total
+    if half <= cum[0]:
+        return float(v[0])
+    if half >= cum[-1]:
+        return float(v[-1])
+    hi = int(np.searchsorted(cum, half, side="left"))
+    lo = hi - 1
+    denom = float(cum[hi] - cum[lo])
+    if denom <= 0.0:
+        return 0.5 * float(v[lo] + v[hi])
+    frac = (half - float(cum[lo])) / denom
+    return float(v[lo] + frac * (v[hi] - v[lo]))
+
+
+def corrected_log_likelihoods(alt_i, depth_i, error: float, heterozygote: float, alpha: float, q) -> np.ndarray:
+    """Unnormalized per-site contamination binomial log-likelihoods [L, 3] (omitting common log C(d, k))."""
     k = np.asarray(alt_i, dtype=np.float64)[:, None]
     d = np.asarray(depth_i, dtype=np.float64)[:, None]
     theta = own_probabilities(error, heterozygote)[None, :]
     qq = np.nan_to_num(np.asarray(q, dtype=np.float64), nan=0.5)[:, None]
     p = np.clip((1.0 - alpha) * theta + alpha * qq, _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
     log_value = k * np.log(p) + (d - k) * np.log1p(-p)
-    log_value -= log_value.max(axis=1, keepdims=True)
+    log_value[d[:, 0] == 0] = 0.0
+    return log_value
+
+
+def corrected_likelihoods(alt_i, depth_i, error: float, heterozygote: float, alpha: float, q) -> np.ndarray:
+    """Normalised raw genotype likelihoods [L, 3] of library i under the contamination model (binomial own reads; the
+    evidence read model's heterozygote overdispersion is not carried, a stated simplification for corrected libraries
+    only); 1/3 each at sites without reads; q missing (no other library observed) = 1/2."""
+    d = np.asarray(depth_i, dtype=np.float64)
+    log_value = corrected_log_likelihoods(alt_i, d, error, heterozygote, alpha, q)
+    log_value = log_value - log_value.max(axis=1, keepdims=True)
     value = np.exp(log_value)
     value /= value.sum(axis=1, keepdims=True)
-    value[d[:, 0] == 0] = 1.0 / 3.0
+    value[d == 0] = 1.0 / 3.0
+    return value
+
+
+def bma_corrected_likelihoods(alt_i, depth_i, heterozygote: float, components) -> np.ndarray:
+    """Exact Bayesian model-averaged normalised GLs [L, 3] over ``components = [(weight, alpha, error, q), ...]`` (D08-03).
+
+    Computes ``L_BMA(g) = sum_m w_m * P_m(k | d, g)`` in log-sum-exp space (all models share the same ``log C(d, k)``
+    binomial constant per site) and normalizes per site to sum 1 (1/3 at depth 0).
+    """
+    active = [(float(w), float(a), float(e), q) for w, a, e, q in components if float(w) > 0.0]
+    d = np.asarray(depth_i, dtype=np.float64)
+    if not active:
+        return np.full((len(d), 3), 1.0 / 3.0, dtype=np.float64)
+    if len(active) == 1:
+        _, a, e, q = active[0]
+        return corrected_likelihoods(alt_i, d, e, heterozygote, a, q)
+    w_total = sum(item[0] for item in active)
+    acc = None
+    for w, a, e, q in active:
+        term = math.log(w / w_total) + corrected_log_likelihoods(alt_i, d, e, heterozygote, a, q)
+        acc = term if acc is None else np.logaddexp(acc, term)
+    assert acc is not None
+    acc -= acc.max(axis=1, keepdims=True)
+    value = np.exp(acc)
+    value /= value.sum(axis=1, keepdims=True)
+    value[d == 0] = 1.0 / 3.0
     return value
 
 
@@ -875,12 +998,8 @@ def painted_genotype_laws(
 
 @kernel(overloads="i8[2], i64[1], u8[4], f32[3], i64[1]*2, f32[3]", cache=True, parallel=True, nogil=True)
 def _genotype_law_kernel(state_alleles, site_bin, pair_states, pair_masses, rows, columns, out):
-    """painted_genotype_laws for one component: out[slot, columns[s], g] = the float32 sum, in pair order, of the
-    masses pair_masses[rows[slot], b, p] of the pairs of bin b = site_bin[s] whose two states have alleles called at
-    site s (state_alleles [states, L_s], -1 uncalled or no genotype) summing to g, for every site with columns[s] >= 0.
-    The product resolves the law only to its float32 precision: an entry that leaves the site's named mass W unchanged
-    (W + entry rounds to W, below half a unit in the last place of W, where the top entry is itself rounded) is not
-    resolved against it and names nothing (zero). Parallel over samples; each writes its own rows."""
+    """painted_genotype_laws for one component: accumulates in float64 per dosage and preserves all positive
+    dosage masses in float32 without float32 ULP zeroing (D08-10). Parallel over samples; each writes its own rows."""
     n_states = state_alleles.shape[0]
     n_pairs = pair_masses.shape[2]
     for slot in prange(rows.shape[0]):
@@ -890,9 +1009,9 @@ def _genotype_law_kernel(state_alleles, site_bin, pair_states, pair_masses, rows
             if column < 0:
                 continue
             b = site_bin[s]
-            law0 = np.float32(0.0)
-            law1 = np.float32(0.0)
-            law2 = np.float32(0.0)
+            law0 = 0.0
+            law1 = 0.0
+            law2 = 0.0
             for p in range(n_pairs):
                 first, second = pair_states[row, b, p, 0], pair_states[row, b, p, 1]
                 if first >= n_states or second >= n_states:
@@ -900,17 +1019,17 @@ def _genotype_law_kernel(state_alleles, site_bin, pair_states, pair_masses, rows
                 a, c = state_alleles[first, s], state_alleles[second, s]
                 if a < 0 or c < 0:
                     continue
+                m = np.float64(pair_masses[row, b, p])
                 dosage = a + c
                 if dosage == 0:
-                    law0 += pair_masses[row, b, p]
+                    law0 += m
                 elif dosage == 1:
-                    law1 += pair_masses[row, b, p]
+                    law1 += m
                 else:
-                    law2 += pair_masses[row, b, p]
-            weight = law0 + law1 + law2
-            out[slot, column, 0] = law0 if weight + law0 != weight else np.float32(0.0)
-            out[slot, column, 1] = law1 if weight + law1 != weight else np.float32(0.0)
-            out[slot, column, 2] = law2 if weight + law2 != weight else np.float32(0.0)
+                    law2 += m
+            out[slot, column, 0] = np.float32(law0)
+            out[slot, column, 1] = np.float32(law1)
+            out[slot, column, 2] = np.float32(law2)
 
 
 _TINY = float(np.finfo(np.float64).tiny)
@@ -1119,7 +1238,10 @@ def law_components(laws) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 class LibraryContamination:
     """Run-wide decision for every library (axis N): alpha (population law) and its own error, the robust z of alpha,
     flagged (corrected downstream), donor (sample index, -1 = no sequenced donor named) with its alpha, error and
-    statistic, and the best candidate's same-homozygote residual (nan when not scanned)."""
+    statistic and residual (highest statistic candidate if none named, nan residual if unscanned), contamination weight
+    ``flag_weight`` in ``[0, 1]`` (D08-02), and per-library posterior donor model-averaging weights ``donor_weights``
+    (tuple of ``(donor_idx, weight, donor_alpha, donor_error)`` tuples; remaining ``1 - sum(weight)`` goes to the
+    population plug-in law; D08-03)."""
 
     alpha: np.ndarray
     error: np.ndarray
@@ -1131,45 +1253,113 @@ class LibraryContamination:
     donor_error: np.ndarray
     donor_statistic: np.ndarray
     residual: np.ndarray
+    flag_weight: np.ndarray | None = None
+    donor_weights: tuple[tuple[tuple[int, float, float, float], ...], ...] | None = None
+
+
+    @property
+    def correction_alpha(self) -> np.ndarray:
+        """Mean foreign fraction in the donor and population mixture, before GL attenuation."""
+        mean = self.alpha.copy()
+        for i, row in enumerate(self.donor_weights or ()):
+            if row:
+                mean[i] += math.fsum(w * (a - self.alpha[i]) for _, w, a, _ in row)
+        return mean
+
+
+def _donor_acceptance(fit: AlphaFit, same: float, *, centre: float, alpha_floor: float, z_floor: float,
+                      donor_residual: float, baseline: float) -> tuple[float, float]:
+    """Return ``(residual, acceptance_weight in [0, 1])`` for one candidate donor (C^1 smoothstep; D08-03)."""
+    if not (fit.alpha > 0.0 and np.isfinite(same)):
+        return float("nan"), 0.0
+    res = float((same - baseline) / fit.alpha)
+    w_a = _smoothstep((fit.alpha - centre - alpha_floor) / max(0.5 * alpha_floor, 1e-9))
+    stat_floor = float(z_floor) ** 2
+    w_s = _smoothstep((fit.statistic - stat_floor) / max(0.5 * stat_floor, 1.0))
+    # Smoothly taper acceptance from 1 at 0.75 * donor_residual to 0 at donor_residual (0.030..0.040):
+    # true donors sit <= 0.022 (full weight 1.0) while stand-ins sit >= 0.079 (exact weight 0.0).
+    w_r = _smoothstep((donor_residual - res) / max(0.25 * donor_residual, 1e-6))
+    return res, float(w_a * w_s * w_r)
 
 
 def decide(population, donors, *, alpha_floor: float, z_floor: float, donor_residual: float,
            baseline: float) -> LibraryContamination:
-    """Use the population gate, then name each flagged library's best donor (the largest donor-law
-    likelihood-ratio statistic on their shared sites) when the donor fit itself clears the alpha excess and
-    likelihood-ratio floors (fit.alpha - median(alpha) >= alpha_floor and fit.statistic >= z_floor**2) and the
-    same-homozygote residual (same_homozygote_fraction - baseline) / alpha_D is at most ``donor_residual``: a true
-    donor adds no foreign minor reads where both are the same homozygote, so the residual stays near 0, while a
-    stand-in leaves foreign reads there that grow with alpha. ``baseline``: the unflagged libraries' same-homozygote
-    minor fraction (their own error).
+    """Compute continuous contamination weights and posterior donor model averaging across candidates (D08-01..03).
 
-    population: AlphaFit per library; donors: per library None (not scanned) or (donor index, AlphaFit,
-    same-homozygote fraction)."""
+    ``donors[i]`` may be None, a single ``(donor_idx, AlphaFit, same_hom_fraction)`` tuple, or a sequence of
+    such candidate tuples for posterior donor model averaging.
+    """
     n = len(population)
-    alpha, z, flagged = population_flags(population, alpha_floor=alpha_floor, z_floor=z_floor)
+    alpha, z, flag_weight = contamination_weights(population, alpha_floor=alpha_floor, z_floor=z_floor)
+    flagged = flag_weight > 0.0
     centre = float(np.median(alpha)) if alpha.size else 0.0
     donor = np.full(n, -1, dtype=np.int64)
     donor_alpha = np.zeros(n)
     donor_error = np.zeros(n)
     donor_statistic = np.zeros(n)
     residual = np.full(n, np.nan)
+    donor_weights_list: list[tuple[tuple[int, float, float, float], ...]] = [() for _ in range(n)]
     for i in np.flatnonzero(flagged):
-        if donors[i] is None:
+        entry = donors[i]
+        if entry is None:
             continue
-        j, fit, same = donors[i]
-        donor_statistic[i] = fit.statistic
-        if fit.alpha > 0 and np.isfinite(same):
-            residual[i] = (same - baseline) / fit.alpha
-            if (
-                fit.alpha - centre >= alpha_floor
-                and fit.statistic >= z_floor**2
-                and residual[i] <= donor_residual
-            ):
-                donor[i], donor_alpha[i], donor_error[i] = j, fit.alpha, fit.error
+        # Accept either a single (j, fit, same) triple or a sequence of candidate triples.
+        if (
+            isinstance(entry, tuple)
+            and len(entry) == 3
+            and isinstance(entry[1], AlphaFit)
+        ):
+            candidates = [entry]
+        else:
+            candidates = [c for c in entry if c is not None]
+        if not candidates:
+            continue
+        # If no named donor survives, retain the strongest rejected candidate for diagnostics.
+        lead_j, lead_fit, lead_same = max(candidates, key=lambda item: float(item[1].statistic))
+        donor_statistic[i] = lead_fit.statistic
+        lead_res, _ = _donor_acceptance(
+            lead_fit, lead_same, centre=centre, alpha_floor=alpha_floor, z_floor=z_floor,
+            donor_residual=donor_residual, baseline=baseline,
+        )
+        residual[i] = lead_res
+        # Posterior BMA across validated candidate donors (D08-03 / M4):
+        # num_j = post_u[j] * acc_j; W_donor = sum(num_j * acc_j) / sum(num_j); w_j = W_donor * (num_j / sum(num_j)).
+        # Computed in log-space over accepted (acc_j > 0) candidates so rejected stand-ins (acc == 0) never dilute
+        # a validated donor or clamp its relative log-posterior, while staying continuous everywhere in acc_j.
+        accepted_terms: list[tuple[int, AlphaFit, float, float]] = []
+        for j, fit_j, same_j in candidates:
+            _, acc_j = _donor_acceptance(
+                fit_j, same_j, centre=centre, alpha_floor=alpha_floor, z_floor=z_floor,
+                donor_residual=donor_residual, baseline=baseline,
+            )
+            if acc_j > 0.0 and np.isfinite(float(fit_j.statistic)):
+                accepted_terms.append((int(j), fit_j, float(acc_j), 0.5 * float(fit_j.statistic) + math.log(acc_j)))
+        weighted_cands: list[tuple[int, float, float, float]] = []
+        if accepted_terms:
+            max_log_num = max(item[3] for item in accepted_terms)
+            nums = [math.exp(item[3] - max_log_num) for item in accepted_terms]
+            denom = sum(nums)
+            if denom > 0.0:
+                w_donor = sum(num_k * item[2] for num_k, item in zip(nums, accepted_terms, strict=True)) / denom
+                for num_k, (j, fit_j, _, _) in zip(nums, accepted_terms, strict=True):
+                    w_j = w_donor * (num_k / denom)
+                    if w_j > 0.0:
+                        weighted_cands.append((j, float(w_j), float(fit_j.alpha), float(fit_j.error)))
+        donor_weights_list[i] = tuple(weighted_cands)
+        if weighted_cands:
+            best_j, _, best_a, best_e = max(weighted_cands, key=lambda item: item[1])
+            donor[i], donor_alpha[i], donor_error[i] = best_j, best_a, best_e
+            # A rejected alternative can have a higher likelihood-ratio statistic.
+            # Report the same donor for the name, statistic and residual.
+            if best_j != lead_j:
+                _, selected, same = next(item for item in candidates if item[0] == best_j)
+                donor_statistic[i] = selected.statistic
+                residual[i] = (same - baseline) / best_a
     return LibraryContamination(
         alpha=alpha, error=np.array([f.error for f in population]),
         statistic=np.array([f.statistic for f in population]), z=z, flagged=flagged, donor=donor,
         donor_alpha=donor_alpha, donor_error=donor_error, donor_statistic=donor_statistic, residual=residual,
+        flag_weight=flag_weight, donor_weights=tuple(donor_weights_list),
     )
 
 __all__ = [
@@ -1181,8 +1371,11 @@ __all__ = [
     "Q_BINS",
     "Q_CENTRES",
     "SoftSites",
+    "bma_corrected_likelihoods",
     "cohort_sums",
+    "contamination_weights",
     "corrected_likelihoods",
+    "corrected_log_likelihoods",
     "decide",
     "donor_cell_block",
     "donor_cell_rows",
@@ -1203,4 +1396,5 @@ __all__ = [
     "q_bin",
     "robust_z",
     "same_homozygote_fraction",
+    "weighted_median",
 ]

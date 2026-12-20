@@ -225,10 +225,14 @@ def scalar_log_floored(values, floor):
 @kernel(overloads="f64[1], b[1], f64", cache=True, nogil=True)
 def _logistic_confident_where(total, observed, call_probability):
     """ALT probability 1 / (1 + exp(-total)) where observed (0.5 elsewhere) and 0/1-swap-symmetric
-    confidence indicator ``1 / (1 + exp(-|total|)) >= call_probability`` (C library scalar exp)."""
+    C^1 smoothstep site confidence across ``[max(0.5, call_probability - 0.10), call_probability]`` (D04-47)."""
     n_sites = total.shape[0]
     out = np.full(n_sites, 0.5, dtype=np.float64)
-    confident = 0
+    lo_p = call_probability - 0.10
+    if lo_p < 0.5:
+        lo_p = 0.5
+    span_p = call_probability - lo_p
+    confident = 0.0
     for site in range(n_sites):
         if observed[site]:
             value = total[site]
@@ -240,7 +244,10 @@ def _logistic_confident_where(total, observed, call_probability):
                 exponential = math.exp(value)
                 out[site] = exponential / (1.0 + exponential)
             if p_major >= call_probability:
-                confident += 1
+                confident += 1.0
+            elif span_p > 0.0 and p_major > lo_p:
+                u = (p_major - lo_p) / span_p
+                confident += u * u * (3.0 - 2.0 * u)
     return out, (confident / float(n_sites) if n_sites > 0 else 0.0)
 
 
@@ -756,11 +763,23 @@ def _residual_records(
                 copy_mass[second] += mass
                 partner_mass[first, second] += mass
                 partner_mass[second, first] += mass
+        lo_resp = 0.5 * minimum_responsibility
+        span_resp = minimum_responsibility - lo_resp
         for row in range(n_rows):
             expected = copy_mass[row]
             weight = min(1.0, expected)
-            if weight + mass_band < minimum_responsibility:
+            if weight + mass_band <= lo_resp:
                 continue
+            # Smooth C^1 weight taper across [0.5 * min_resp, min_resp] eliminating the 0.25 cutoff cliff (D04-18).
+            if weight < minimum_responsibility and span_resp > 0.0:
+                u_r = (weight - lo_resp) / span_resp
+                if u_r <= 0.0:
+                    continue
+                if u_r > 1.0:
+                    u_r = 1.0
+                eff_weight = weight * (u_r * u_r * (3.0 - 2.0 * u_r))
+            else:
+                eff_weight = weight
             best = np.max(partner_mass[row])
             band = partner_band * max(1.0, best)
             for other in range(n_rows):
@@ -768,7 +787,7 @@ def _residual_records(
                     partner_membership[count, other] = 1
             sample_indices[count] = sample
             subtracted[count] = row
-            weights[count] = weight
+            weights[count] = eff_weight
             count += 1
     soft_alt = np.full((count, n_sites), 0.5, dtype=np.float64)
     hard_calls = np.full((count, n_sites), _UNCALLED, dtype=np.int8)
@@ -860,11 +879,22 @@ def _residual_records_compact(
                     copy_mass[second] += mass
                     partner_mass[first, second] += mass
                     partner_mass[second, first] += mass
+            lo_resp = 0.5 * minimum_responsibility
+            span_resp = minimum_responsibility - lo_resp
             for row in range(n_rows):
                 expected = copy_mass[row]
                 weight = min(1.0, expected)
-                if weight + mass_band < minimum_responsibility:
+                if weight + mass_band <= lo_resp:
                     continue
+                if weight < minimum_responsibility and span_resp > 0.0:
+                    u_r = (weight - lo_resp) / span_resp
+                    if u_r <= 0.0:
+                        continue
+                    if u_r > 1.0:
+                        u_r = 1.0
+                    eff_weight = weight * (u_r * u_r * (3.0 - 2.0 * u_r))
+                else:
+                    eff_weight = weight
                 best = np.max(partner_mass[row])
                 band = partner_band * max(1.0, best)
                 for other in range(n_rows):
@@ -872,7 +902,7 @@ def _residual_records_compact(
                         partner_membership[count, other] = 1
                 sample_indices[count] = sample
                 subtracted[count] = row
-                weights[count] = weight
+                weights[count] = eff_weight
                 count += 1
     hard_calls = np.full((count, n_sites), _UNCALLED, dtype=np.int8)
     compatible = np.zeros((count, n_sites), dtype=np.bool_)
@@ -950,7 +980,15 @@ def _hamming_distances(hard_calls, minimum_joint):
                 mismatch = (allele_bits[first, word] ^ allele_bits[second, word]) & joint
                 n_joint += _popcount(joint)
                 n_mismatch += _popcount(mismatch)
-            value = 1.0 if n_joint < minimum_joint else n_mismatch / n_joint
+            if n_joint <= 0:
+                value = 1.0
+            elif n_joint < minimum_joint:
+                # Smooth C^1 overlap shrinkage toward 1.0 below minimum_joint (eliminates jump to 1.0, D04-18).
+                u_j = float(n_joint) / float(minimum_joint)
+                blend = u_j * u_j * (3.0 - 2.0 * u_j)
+                value = (1.0 - blend) * 1.0 + blend * (float(n_mismatch) / float(n_joint))
+            else:
+                value = float(n_mismatch) / float(n_joint)
             distance[first, second] = value
             distance[second, first] = value
     return distance
@@ -1289,21 +1327,20 @@ def _hardened_key(candidate, fallback) -> bytes:
 
 
 def _partner_routes(subtracted, membership, *, max_partners: int = MAX_TIED_PARTNER_ROUTES):
-    """Unique original observation indices in each complete winning partner route.
+    """Unique original observation indices in each winning partner route.
 
     Multiple routes are alternative proposal pools, not additional observations or
     copies: the global pool and every within-route consensus keep each weight once.
-    Records with strictly more than ``max_partners`` tied dominant partners skip
-    partner-specific routing (remaining in the global pool) to keep total route
-    membership O(N) independently of K while preserving exact row-permutation,
-    0/1-swap, chromosome-mirror, and sample-order invariance.
+    When a record has more than ``max_partners`` tied dominant partners, retains the first
+    ``max_partners`` partners (in canonical row order) instead of dropping all routes to 0,
+    keeping total route membership O(N) without the 8 -> 0 partner-drop cliff (D04-18).
     """
     routes: dict[tuple[int, int], list[int]] = {}
-    cap = int(max_partners)
+    cap = max(0, int(max_partners))
     for index in range(len(subtracted)):
         partners = np.flatnonzero(membership[index])
         if len(partners) > cap:
-            continue
+            partners = partners[:cap]
         sub = int(subtracted[index])
         for partner in partners:
             routes.setdefault((sub, int(partner)), []).append(index)
@@ -1495,10 +1532,21 @@ def soft_candidates(
     min_kf = float(config.min_candidate_known_fraction)
     known_prob = float(config.candidate_call_probability)
     # Group distinct ordered member sets by distinct-sample support BEFORE materializing float64[L_b]
-    # consensus rows (AUDIT-04:187), dropping below-support groups immediately (still noting half_band
-    # when ``counter`` is supplied).
-    seen_members: dict[tuple[int, ...], tuple[int, list[int] | None]] = {}
-    by_support: dict[int, list[tuple[tuple[int, ...], list[int]]]] = {}
+    # consensus rows (AUDIT-04:187), applying smooth C^1 eligibility ramps across [0.75*min_eff, min_eff]
+    # and [0.75*min_kf, min_kf] so borderline candidates rank continuously by birth_score (D04-47).
+    lo_eff = 0.75 * min_eff
+    lo_kf = 0.75 * min_kf
+
+    def _ramp(val: float, lo: float, hi: float) -> float:
+        if val >= hi:
+            return 1.0
+        if val <= lo or hi <= lo:
+            return 0.0
+        u = (val - lo) / (hi - lo)
+        return u * u * (3.0 - 2.0 * u)
+
+    seen_members: dict[tuple[int, ...], tuple[int, float, list[int] | None]] = {}
+    by_support: dict[int, list[tuple[tuple[int, ...], float, list[int]]]] = {}
     support_totals: dict[int, int] = {}
     for source_index, members in enumerate(sources):
         member_array = np.asarray(members, dtype=np.int64)
@@ -1510,26 +1558,25 @@ def soft_candidates(
             n_samples_i = int(n_samples_u)
             eff_support = math.fsum(support_vec[:n_samples_i].tolist())
             note_band(counter, "discovery.residual.mass_band", [eff_support], min_eff, MASS_BAND)
-            if n_samples_i >= min_unique and eff_support + MASS_BAND >= min_eff:
+            if n_samples_i >= min_unique and eff_support + MASS_BAND > lo_eff:
                 src_list: list[int] | None = [source_index]
-                seen_members[ordered] = (n_samples_i, src_list)
-                by_support.setdefault(n_samples_i, []).append((ordered, src_list))
+                seen_members[ordered] = (n_samples_i, eff_support, src_list)
+                by_support.setdefault(n_samples_i, []).append((ordered, eff_support, src_list))
             else:
-                seen_members[ordered] = (n_samples_i, None)
+                seen_members[ordered] = (n_samples_i, eff_support, None)
                 if counter is not None:
                     cand_tmp, _ = _consensus(ordered_array, sample_indices, weights, compatible, log_odds, known_prob)
                     note_band(counter, "discovery.residual.half_band", cand_tmp, 0.5, HALF_BAND)
             support_totals[n_samples_i] = support_totals.get(n_samples_i, 0) + 1
         else:
-            n_samples_i, src_list = entry
+            n_samples_i, _eff_s, src_list = entry
             support_totals[n_samples_i] += 1
             if src_list is not None:
                 src_list.append(source_index)
     del seen_members, sources, record_rank
-    # Support classes are processed most supported first. A candidate is a near-duplicate only of a panel row
-    # or a MORE supported candidate class; equally supported near-duplicates all remain, and exact duplicates
-    # are one candidate. A straddling class fits through 2*limit; larger classes are omitted whole. Lower
-    # support classes are counted as ranked truncation, separately from tie-class omissions.
+    # Support classes are processed most supported first. Within each class candidates are ranked by
+    # continuous birth_score = eff_support * kf * ramp(eff_support) * ramp(kf) before tie-breaking;
+    # a straddling class fills cleanly up to 2 * limit rather than dropping all members to 0 (D04-47).
     lower_bound = 1.0 - known_prob + RESIDUAL_GEOMETRY_SLACK
     upper_bound = known_prob - RESIDUAL_GEOMETRY_SLACK
     panel_known = np.ones((k, n_sites), dtype=np.bool_)
@@ -1550,12 +1597,12 @@ def soft_candidates(
             if counter is None and omissions is None:
                 break
             eligible_rem = 0
-            for ordered, src_list in groups_in_class:
+            for ordered, _eff_s, src_list in groups_in_class:
                 cand_tmp, kf = _consensus(
                     np.asarray(ordered, dtype=np.int64), sample_indices, weights, compatible, log_odds, known_prob
                 )
                 note_band(counter, "discovery.residual.half_band", cand_tmp, 0.5, HALF_BAND)
-                if kf >= min_kf:
+                if kf > lo_kf:
                     eligible_rem += len(src_list)
             if omissions is not None and eligible_rem > 0:
                 omissions.append(
@@ -1569,23 +1616,27 @@ def soft_candidates(
                 )
             continue
         eligible_groups: list[tuple[tuple[int, ...], np.ndarray | None]] = []
-        class_items: list[tuple[bytes, int, int]] = []
-        for ordered, src_list in groups_in_class:
+        class_items: list[tuple[float, bytes, int, int]] = []
+        for ordered, eff_s, src_list in groups_in_class:
             cand, kf = _consensus(
                 np.asarray(ordered, dtype=np.int64), sample_indices, weights, compatible, log_odds, known_prob
             )
             note_band(counter, "discovery.residual.half_band", cand, 0.5, HALF_BAND)
-            if kf < min_kf:
+            w_kf = _ramp(kf, lo_kf, min_kf)
+            w_sup = _ramp(eff_s + MASS_BAND, lo_eff, min_eff)
+            b_score = eff_s * kf * w_sup * w_kf
+            if b_score <= 0.0:
                 continue
             pkey = _packed_hardened_key(cand, fallback)
             gid = len(eligible_groups)
             eligible_groups.append((ordered, cand if gid < max_cached else None))
             for src_idx in src_list:
-                class_items.append((pkey, src_idx, gid))
+                class_items.append((b_score, pkey, src_idx, gid))
         del groups_in_class
         if not class_items:
             continue
-        class_items.sort(key=lambda item: conv_key((item[0], item[1]), reverse=inputs.reverse))
+        # Rank within support class by continuous birth_score descending (quantized at 1e-12 to keep exact ties stable).
+        class_items.sort(key=lambda item: (-round(item[0], 12), conv_key((item[1], item[2]), reverse=inputs.reverse)))
         if emitted:
             ref_known = np.ascontiguousarray(np.vstack([panel_known, np.stack(emitted_known)]), dtype=np.bool_)
             ref_calls = np.ascontiguousarray(np.vstack([panel_calls, np.stack(emitted_calls)]), dtype=np.int8)
@@ -1604,7 +1655,7 @@ def soft_candidates(
         allow_early = limit is not None and support_totals[support] > max(64, 16 * max(1, int(limit)))
         last_gid = -1
         last_cand: np.ndarray | None = None
-        for pos, (_pkey, _src_idx, gid) in enumerate(class_items):
+        for pos, (_b_score, _pkey, _src_idx, gid) in enumerate(class_items):
             if allow_early and len(emitted) + len(accepted) > 2 * int(limit):  # type: ignore[arg-type]
                 early_broke = True
                 extra_dropped = len(class_items) - pos
@@ -1652,13 +1703,13 @@ def soft_candidates(
         if limit is not None and len(emitted) + len(accepted) > 2 * int(limit):
             overflow = True
             stopped = True
-            if not emitted and int(limit) > 0:
-                cap = 2 * int(limit)
-                admitted = accepted[:cap]
+            room = max(0, 2 * int(limit) - len(emitted))
+            if room > 0:
+                admitted = accepted[:room]
                 emitted.extend(admitted)
-                emitted_known.extend(accepted_known[:cap])
-                emitted_calls.extend(accepted_calls[:cap])
-                emitted_n_known.extend(accepted_n_known[:cap])
+                emitted_known.extend(accepted_known[:room])
+                emitted_calls.extend(accepted_calls[:room])
+                emitted_n_known.extend(accepted_n_known[:room])
                 emitted_bytes.update(_candidate_digest(cand) for cand in admitted)
                 dropped = len(accepted) - len(admitted) + extra_dropped
             else:

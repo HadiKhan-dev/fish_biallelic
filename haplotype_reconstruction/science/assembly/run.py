@@ -92,10 +92,10 @@ def next_context(level: int, refined, joined, previous):
 
 def join_settings(
     parameters: AssemblyParameters, genetic_map: ChromosomeGeneticMap, level: int, ties: TieSettings, *,
-    corrected: bool = False,
+    corrected: bool | float = False,
 ) -> JoinSettings:
-    """Capture the owned parameter records and the batch context. ``corrected``: the role's scoring view carries
-    the read-sharing correction (AssemblyEvidence.corrected)."""
+    """Capture the owned parameter records and the batch context. ``corrected``: boolean flag or continuous
+    stay-mass weight in [0, 1] (AssemblyEvidence.correction_weight, D05-01)."""
 
     return JoinSettings(
         parameters.linker,
@@ -106,7 +106,7 @@ def join_settings(
         genetic_map,
         reverse=ties.reverse,
         tie_keep=ties.keep,
-        corrected=bool(corrected),
+        corrected=corrected if isinstance(corrected, bool) else float(corrected),
         census=ties.census,
     )
 

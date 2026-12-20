@@ -1219,11 +1219,11 @@ def test_direct_coverage_strength_pair_secondary_propose_single_transmission_ris
     assert np.isfinite(comb_pos) and comb_pos > 0.0
     assert comb_zero == 0.0  # remaining == 0 withholds single claim
 
-    # 5. graph_release.estimate & loops (monotone interpolation, clamping, and cycle detection)
+    # 5. graph_release.estimate & loops (monotone interpolation, smooth low-score tail D09-18, and cycle detection)
     knots = np.array([[-2.0, 0.5], [0.0, 0.1], [2.0, 0.01]], dtype=np.float64)
-    # z=0.125 (log2=-3 -> clamp 0.5), z=1.0 (log2=0 -> 0.1), z=2.0 (log2=1 -> geom mean sqrt(0.1*0.01)), z=16 (clamp 0.01)
-    est = graph_release.estimate(np.array([0.125, 1.0, 2.0, 16.0]), knots)
-    assert_allclose(est, [0.5, 0.1, np.sqrt(0.001), 0.01], rtol=1e-9, atol=1e-10)
+    # z=0.125 (log2=-3 < -2 -> smooth tail 1 - 0.5*2^(-1) = 0.75), z=1.0 -> 0.1, z=2.0 -> sqrt(0.001), z=16 -> 0.01
+    est = graph_release.estimate(np.array([0.0, 0.125, 1.0, 2.0, 16.0]), knots)
+    assert_allclose(est, [1.0, 0.75, 0.1, np.sqrt(0.001), 0.01], rtol=1e-9, atol=1e-10)
 
     # 3-cycle (0->1->2->0) plus non-cycle child 3->0 and independent root 4: only {0,1,2} are in a cycle.
     edges_cyc = np.array([[1, -1], [2, -1], [0, -1], [0, -1], [-1, -1]], dtype=np.int32)
@@ -1341,9 +1341,10 @@ def test_b079_cycle_rejected_m1_never_resurrected_as_partial(fitted_assets):
     c_rejected = int(has_d[0])
     c_normal = int(has_d[1])
 
-    # Craft curves where partial risk (curves[3]) is ALWAYS <= RELEASE_ERROR/4 for any positive linkscore,
+    # Craft curves where partial risk (curves[3]) is ALWAYS <= RELEASE_ERROR/4 across the synthetic positive score range,
     # proving c_normal becomes KIND_PARTIAL while cycle-rejected c_rejected is strictly blocked!
     curves_easy_partial = curves.copy()
+    curves_easy_partial[3, 0, 0] = -200.0
     curves_easy_partial[3, :, 1] = graph_release.RELEASE_ERROR / 4.0
 
     kind = np.full(n, parameters.KIND_UNRESOLVED, dtype=np.int32)
@@ -1473,7 +1474,9 @@ def test_b215_account_for_noise_after_assemble_and_cascade_withdraws_m0(fitted_a
     curves_b215[1, :, 1] = 1.0
     curves_b215[2, :, 1] = np.where(curves_b215[2, :, 0] >= -5.0, graph_release.RELEASE_ERROR / 4.0, 1.0)
     curves_b215[3, :, 1] = 1.0
+    curves_b215[4, 0, 0] = -200.0
     curves_b215[4, :, 1] = graph_release.RELEASE_ERROR / 4.0
+    curves_b215[6, 0, 0] = -200.0
     curves_b215[6, :, 1] = graph_release.RELEASE_ERROR / 4.0
 
     x_clean_err = x_p.copy()
@@ -1758,8 +1761,8 @@ def test_4a_postgraph_b215_partial_cycle_and_second_b005_coverage_matched_loco()
     # Sample 0 has conflicting low M0 risk; samples 2 & 3 start with high M0 risk so they enter the 2-cycle at line 240,
     # then loops() resets them and qd/qs offer low M0 risk at line 272. Sample 1 has no partial conflict (positive control).
     risks[0, parameters.KIND_ZERO] = 1e-4
-    # Constant low-risk curve (returns 1e-4 for every score > 0) so linkscore & direct/sib offer 1e-4 risk.
-    low_curve = np.array([[0.0, 1e-4], [1e6, 1e-4]], dtype=np.float64)
+    # Constant low-risk curve across log2-score domain so linkscore & direct/sib offer 1e-4 risk.
+    low_curve = np.array([[-200.0, 1e-4], [1e6, 1e-4]], dtype=np.float64)
     curves = np.stack([low_curve] * 8, axis=0)
     # Single-leaf tree emitting +2.0 so exp2(2.0 - 3.0) > 0 for link/direct/sib.
     leaf = np.array([[[-1.0, 2.0, 0.0, 0.0]]], dtype=np.float64)

@@ -68,6 +68,7 @@ class PhaseObservations:
     observed: np.ndarray | PairArray = record_field("evidence")
     excluded: np.ndarray = record_field("call")
     loo_frequencies: np.ndarray | PhaseCohortSource = record_field("state", units="probability")
+    founder_weights: np.ndarray | None = record_field("state", units="probability", default=None)
 
 
 @dataclass(frozen=True)

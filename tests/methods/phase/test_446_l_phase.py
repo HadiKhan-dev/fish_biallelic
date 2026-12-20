@@ -233,10 +233,15 @@ def test_l1_pairing_pass_homologue_swap_invariance_and_large_b_rejected():
 # L2: orient_zone_slice_from_posts & build_zone_orient_cache
 # ---------------------------------------------------------------------------
 def _naive_orient_zone(z_gp_slice, posts, site_bin_slice, set_breaks):
+    """Direct O(B^2 S^2) reference for segment-bounded exponential-decay orientation pooling (D10-17)."""
+    import math
+
     B, S, _ = posts.shape
     w = z_gp_slice.shape[0]
     if w == 0:
         return np.zeros((0, S, S), dtype=np.float64)
+    log_gamma = switch_refine._ORIENT_LOG_GAMMA
+    prior = switch_refine._ORIENT_PRIOR_MASS
     idx = np.arange(S)
     breaks = tuple(sorted({int(c) for c in set_breaks if 0 < c < B}))
     bounds = (0, *breaks, B)
@@ -250,33 +255,30 @@ def _naive_orient_zone(z_gp_slice, posts, site_bin_slice, set_breaks):
         if posts[b].sum() > 0.0:
             chunk = z_gp_slice[i:j]
             w_sym = chunk + chunk.transpose(0, 2, 1)
-            mat_b = posts[b]
-            denom_b = mat_b + mat_b.T
-            present = denom_b > 1e-12
-            ratio = np.where(present, mat_b / np.maximum(denom_b, 1e-300), 0.5)
-            unresolved = (~present) & (w_sym.max(axis=0) > 0.0)
-            unresolved[idx, idx] = False
-            if unresolved.any():
-                seg_lo, seg_hi = 0, B
-                for lb, rb in zip(bounds[:-1], bounds[1:], strict=True):
-                    if lb <= b < rb:
-                        seg_lo, seg_hi = lb, rb
-                        break
-                for d in range(1, max(b - seg_lo, seg_hi - 1 - b) + 1):
-                    li, ri = b - d, b + d
-                    if li >= seg_lo and ri < seg_hi:
-                        mat_d = posts[li] + posts[ri]
-                    elif li >= seg_lo:
-                        mat_d = posts[li]
-                    else:
-                        mat_d = posts[ri]
-                    denom_d = mat_d + mat_d.T
-                    newly = unresolved & (denom_d > 1e-12)
-                    if newly.any():
-                        ratio[newly] = mat_d[newly] / denom_d[newly]
-                        unresolved[newly] = False
-                        if not unresolved.any():
-                            break
+            seg_lo, seg_hi = 0, B
+            for lb, rb in zip(bounds[:-1], bounds[1:], strict=True):
+                if lb <= b < rb:
+                    seg_lo, seg_hi = lb, rb
+                    break
+            ratio = np.full((S, S), 0.5, dtype=np.float64)
+            for u in range(S):
+                for v in range(u + 1, S):
+                    logs = []
+                    p_uvs = []
+                    for k in range(seg_lo, seg_hi):
+                        m_uv = float(posts[k, u, v])
+                        m_vu = float(posts[k, v, u])
+                        m_s = m_uv + m_vu
+                        if m_s > 0.0:
+                            inv_d = 1.0 / (m_s + prior)
+                            p_uvs.append((m_uv + 0.5 * prior) * inv_d)
+                            logs.append(math.log(m_s) + math.log(m_s * inv_d) + abs(k - b) * log_gamma)
+                    if logs:
+                        m_log = max(logs)
+                        wts = [math.exp(lg - m_log) for lg in logs]
+                        r_uv = sum(wt * pv for wt, pv in zip(wts, p_uvs, strict=True)) / sum(wts)
+                        ratio[u, v] = r_uv
+                        ratio[v, u] = 1.0 - r_uv
             part = w_sym * ratio[None, :, :]
             part[:, idx, idx] = chunk[:, idx, idx]
             out[i:j] = part
@@ -320,21 +322,23 @@ def test_l2_orient_zone_exact_parity_subthreshold_and_mirror():
 
     ref = _naive_orient_zone(z_gp, posts, sb, breaks)
     got = switch_refine.orient_zone_slice_from_posts(z_gp, posts, sb, breaks)
-    # Identical formulas and resolved distances -> bit-exact by construction.
-    assert_array_equal(got, ref)
+    # Log-rescaled two-pass pooling vs direct segment sum; tolerance well above float64 reduction order.
+    assert_allclose(got, ref, rtol=1e-9, atol=1e-10)
 
     # Precomputed cache split across disjoint windows & zones matches identically.
     zones = [(0, 26, z_gp[:26]), (30, 58, z_gp[30:58]), (60, len(sb), z_gp[60:])]
     cache = switch_refine.build_zone_orient_cache(zones, posts, sb, breaks)
     for lo, hi, zg in zones:
         got_c = switch_refine.orient_zone_slice_from_posts(zg, posts, sb[lo:hi], breaks, _cache=cache)
-        assert_array_equal(got_c, ref[lo:hi])
+        assert_allclose(got_c, ref[lo:hi], rtol=1e-9, atol=1e-10)
 
     # Unsorted site_bin_slice in standalone call matches identically.
     perm_s = rng.permutation(len(sb))
-    assert_array_equal(
+    assert_allclose(
         switch_refine.orient_zone_slice_from_posts(z_gp[perm_s], posts, sb[perm_s], breaks),
         _naive_orient_zone(z_gp[perm_s], posts, sb[perm_s], breaks),
+        rtol=1e-9,
+        atol=1e-10,
     )
 
     # Mirror symmetry.
@@ -342,12 +346,12 @@ def test_l2_orient_zone_exact_parity_subthreshold_and_mirror():
     mir_breaks = tuple(B - c for c in reversed(clean_breaks))
     fwd = switch_refine.orient_zone_slice_from_posts(z_gp, posts, sb, clean_breaks)
     rev = switch_refine.orient_zone_slice_from_posts(z_gp[::-1].copy(), posts[::-1].copy(), (B - 1 - sb[::-1]).copy(), mir_breaks)
-    assert_array_equal(rev, fwd[::-1])
+    assert_allclose(rev, fwd[::-1], rtol=1e-9, atol=1e-10)
 
     # Label-permutation (incl. 0/1 swap) invariance.
     lp = np.array([1, 0, 4, 2, 5, 3])
     got_lp = switch_refine.orient_zone_slice_from_posts(z_gp[:, lp][:, :, lp], posts[:, lp][:, :, lp], sb, clean_breaks)
-    assert_array_equal(got_lp, fwd[:, lp][:, :, lp])
+    assert_allclose(got_lp, fwd[:, lp][:, :, lp], rtol=1e-9, atol=1e-10)
 
 
 def test_l2_orient_zone_large_b_linear_smoke():
@@ -371,6 +375,7 @@ def test_l2_orient_zone_large_b_linear_smoke():
 # L6: _AnchorIndex exact parity & large-B smoke
 # ---------------------------------------------------------------------------
 def _naive_best_anchor(cands, het_conf, n_het, pair_dom, lo, hi, rev):
+    """Reference for continuous composite anchor scoring (D10-18)."""
     c_lo = int(np.searchsorted(cands, lo, side="left"))
     c_hi = int(np.searchsorted(cands, hi, side="left"))
     if c_lo >= c_hi:
@@ -379,7 +384,11 @@ def _naive_best_anchor(cands, het_conf, n_het, pair_dom, lo, hi, rev):
     return int(
         max(
             (int(b) for b in cands[c_lo:c_hi]),
-            key=lambda b: (round(float(het_conf[b]), 6), int(n_het[b]), round(float(pair_dom[b]), 6), -abs(2 * b - mid2), b if rev else -b),
+            key=lambda b: (
+                phase_release._anchor_score(float(het_conf[b]), float(n_het[b]), float(pair_dom[b])),
+                -abs(2 * b - mid2),
+                b if rev else -b,
+            ),
         )
     )
 

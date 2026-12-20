@@ -10,10 +10,9 @@ bin t is the sum over the bin's usable sites of the robust, floored centred log 
     e = max(log P~(g | a, c), CENTRED_FLOOR) - CENTER,
 
 where P~(g | a, c) is the sample's centred genotype likelihood (see :mod:`science.shared.emissions`)
-under the pair's predictive genotype distribution: the dosage a + c when both alleles are called;
-when an allele is unknown, the seven predictive pair codes of the linker (an unknown allele is
-Bernoulli(1/2); two founders copying the same prepared row share one latent allele, so a pair of
-copies of one unknown allele is homozygous). Every allele is the block's pre-fill inference call.
+under the graded predictive distribution. A certain pair gives dosage a + c.
+Different source rows draw independent Bernoulli alleles. Copies from the
+same row share one latent allele, so their dosage is always homozygous.
 
 Each non-empty bin carries its endpoint-midpoint cumulative Morgan centre
 ``0.5 * (M[start] + M[stop - 1])``. The copying-model switch penalty across edge ``(t - 1) -> t``
@@ -49,14 +48,13 @@ from haplotype_reconstruction.science.shared.copying import COPYING_RATE, reset_
 from haplotype_reconstruction.science.shared.emissions import (
     CENTER,
     centred_likelihoods,
-    pair_code,
-    predictive_likelihood,
     robust_log_likelihood,
 )
 
 from ...shared.symmetry import ceil_snap as _ceil_snap
 from ..pairs import emission_pair_index as pair_index  # noqa: F401 (re-exported to join/ and tests)
 from ..parameters import JoinParameters, path_strength
+from ..prepared import ASSEMBLY_CODES, assembly_likelihood, assembly_pair_code, scoring_alleles
 
 if TYPE_CHECKING:
     from haplotype_reconstruction.contracts.assembly import JoinInputs
@@ -778,14 +776,19 @@ def _scatter_complete_row(acc, alleles, row_idx, founders, l0, l1, l2):
 
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
 def _scatter_incomplete_row(acc, alleles, src, row_idx, founders, p0, p1, p2, logs):
-    for code in range(7):
-        logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
+    classes = 7
+    for i in range(founders):
+        if alleles[row_idx, i] > 1:
+            classes = ASSEMBLY_CODES
+            break
+    for code in range(classes):
+        logs[code] = robust_log_likelihood(assembly_likelihood(p0, p1, p2, code)) - CENTER
     p = 0
     for second in range(founders):
         a2 = alleles[row_idx, second]
         s2 = src[row_idx, second]
         for first in range(second + 1):
-            acc[p] += logs[pair_code(alleles[row_idx, first], a2, src[row_idx, first] == s2)]
+            acc[p] += logs[assembly_pair_code(alleles[row_idx, first], a2, src[row_idx, first] == s2)]
             p += 1
 
 
@@ -939,7 +942,7 @@ def _binned_emissions_sample_fast(
     base = start + sample * width
     for index in range(width):
         flat[base + index] = 0.0
-    logs = np.empty(7, np.float64)
+    logs = np.empty(ASSEMBLY_CODES, np.float64)
     acc = np.empty(pairs, np.float64)
     pl0 = np.empty(max_pats, np.float64)
     pl1 = np.empty(max_pats, np.float64)
@@ -1055,7 +1058,7 @@ def _binned_emissions_sample_wide(
     base = start + sample * width
     for index in range(width):
         flat[base + index] = 0.0
-    logs = np.empty(7, np.float64)
+    logs = np.empty(ASSEMBLY_CODES, np.float64)
     acc = np.empty(pairs, np.float64)
     for b in range(n_bins):
         lo = bin_starts[b]
@@ -1102,7 +1105,7 @@ def _binned_log_emissions_kernel(
     site_bins: int64[L] bin index in ``0 .. n_bins - 1`` of each site.
 
     At a complete site only the three dosage codes occur, so only their logs are evaluated; the
-    values are the same as with all seven (each code's log is computed alone).
+    values are the same as with all classes (each code's log is computed alone).
     """
     founders, sites = alleles.shape
     pairs = founders * (founders + 1) // 2
@@ -1157,7 +1160,7 @@ def binned_emissions(
 ) -> EmissionLayout:
     """The binned emissions of every block of a join (``inputs``: JoinInputs; ``binning``: JoinBinning).
 
-    Each block reads its pre-fill inference calls, its kept mask and its source rows (founders
+    Each block reads its graded alleles, its kept mask and its source rows (founders
     copying one prepared row share an unknown allele); the evidence is ``inputs.gl``. The Numba
     team is bound by the optional caller callback before each block.
     """
@@ -1169,10 +1172,10 @@ def binned_emissions(
         binning.bin_counts,
     )
     for j, block in enumerate(blocks):
-        alleles = np.ascontiguousarray(block.inference, dtype=np.int8)
+        alleles = scoring_alleles(block)
         called = alleles >= 0
         usable = np.ascontiguousarray(np.asarray(block.kept, dtype=np.bool_) & called.any(axis=0))
-        complete = np.ascontiguousarray(called.all(axis=0))
+        complete = np.ascontiguousarray((called & (alleles <= 1)).all(axis=0))
         site_bins = np.ascontiguousarray(binning.site_bins[j], dtype=np.int64)
         if not site_bins.flags.writeable:
             site_bins = site_bins.copy()

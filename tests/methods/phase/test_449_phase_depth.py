@@ -29,6 +29,7 @@ def test_phase_depth_support_and_bounded_fallback(tmp_path, loss, monkeypatch):
     counts = np.random.default_rng(449).poisson(1., (4, 24, 2)).astype(np.int32)
     ev = SimpleNamespace(
         counts=counts, positions=np.arange(24) * 100, sample_ids=tuple("abcd"),
+        likelihoods=np.full((4, 24, 3), 1 / 3),
         loo_frequencies=np.full((4, 24, 2), .25, dtype=np.float32),
     )
     depth = counts.sum(axis=2)

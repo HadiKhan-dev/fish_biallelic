@@ -699,7 +699,7 @@ def _absence_median_row(i, n, b, d, med, best, second):
 
 @kernel(
     overloads=(
-        "i64*5, f64*2, i64, f64*2, i64[1], f64[1], i32[3], i32[2], i64[1], i32[1]*2, i16[1]*2,"
+        "i64*5, f64*2, i64, f64*2, i64[1], f64[1], i32[3], i32[2], f64[2], i64[1], i32[1]*2, i16[1]*2,"
         " u64[2]*2, f64[2], f64[1]*4, i32[2]*3, f64[2], f64[1]*2"
     ),
     cache=True,
@@ -720,6 +720,7 @@ def _absence_target_row(
     cred,
     d,
     edges,
+    p_edge,
     run_off,
     r_end,
     r_comp,
@@ -742,15 +743,24 @@ def _absence_target_row(
     """Score one active target sample across ordered candidate rivals for ``_absence_core``."""
     ci = active[idx]
     credibility = cred[ci]
+    use_soft = p_edge.shape[0] > 0
     # Score lowest-conflict rivals first so exact GBDT suffix bounds prune later rivals.
     cand = np.empty(n, np.int32)
     cand_key = np.empty(n, np.float64)
+    cand_logw = np.empty(n, np.float64)
     nc = 0
     for j in range(n):
-        if j == ci or edges[j, 0] == ci or edges[j, 1] == ci:
+        if j == ci:
+            continue
+        if use_soft:
+            p_jc = p_edge[j, ci]
+        else:
+            p_jc = 1.0 if (edges[j, 0] == ci or edges[j, 1] == ci) else 0.0
+        if p_jc >= 1.0 - 1.0e-12:
             continue
         cand[nc] = j
-        cand_key[nc] = (d[ci, j, D_INCOMPATIBLE] + 1.0) / (d[ci, j, D_KNOWN] + 1.0)
+        cand_key[nc] = (d[ci, j, D_INCOMPATIBLE] + 1.0) / (d[ci, j, D_KNOWN] + 1.0) + p_jc
+        cand_logw[nc] = math.log(max(1.0e-12, 1.0 - p_jc)) if p_jc > 0.0 else 0.0
         nc += 1
     order = _radix_argsort_f64(cand_key[:nc])
     worst = -100.0
@@ -760,7 +770,9 @@ def _absence_target_row(
     r1_c = rare1[ci]
     r3_c = rare3[ci]
     for oi in range(nc):
-        j = np.int64(cand[order[oi]])
+        orig_pos = order[oi]
+        j = np.int64(cand[orig_pos])
+        log_w_j = cand_logw[orig_pos]
         local_inc = d[ci, j, D_INCOMPATIBLE]
         obs = d[ci, j, D_KNOWN]
         het = obs - d[ci, j, D_DONOR_HOMO]
@@ -934,7 +946,7 @@ def _absence_target_row(
         feat32[44] = np.float32(second[j] if best[j] == rate_jc else best[j])
         feat32[45] = np.float32(f45)
         feat32[46] = np.float32(f46)
-        val_p = base
+        val_p = base + log_w_j
         pruned = False
         for ti in range(n_trees):
             if val_p + suffix_max[ti] + 1.0e-12 <= worst:
@@ -956,11 +968,13 @@ def _absence_target_row(
 
 
 @kernel(overloads=OVERLOADS["directional._absence_core"], cache=True, nogil=True, parallel=True)
-def _absence_core(d, r, ends, edges, base, trees, s):
+def _absence_core(d, r, ends, edges, base, trees, s, p_edge=None):
     n, b, _ = r.shape
     scores = np.full(n, -100.0)
     if b == 0 or n < 4:
         return scores
+    p_mat = np.empty((0, 0), np.float64) if p_edge is None else p_edge
+    use_soft = p_mat.shape[0] > 0
     stats = s.sum(axis=0) / n
     # Sample-mean raw unordered trajectory changes in the reduced panel.
     # A nearly static panel provides little evidence to distinguish a
@@ -981,11 +995,20 @@ def _absence_core(d, r, ends, edges, base, trees, s):
         conflict = 1.0
         options = 0
         for j in range(n):
-            if j == ci or edges[j, 0] == ci or edges[j, 1] == ci:
+            if j == ci:
+                continue
+            if use_soft:
+                p_jc = p_mat[j, ci]
+            else:
+                p_jc = 1.0 if (edges[j, 0] == ci or edges[j, 1] == ci) else 0.0
+            if p_jc >= 1.0 - 1.0e-12:
                 continue
             options += 1
-            visible = min(visible, d[ci, j, D_KNOWN] / b)
-            conflict = min(conflict, d[ci, j, D_INCOMPATIBLE] / b)
+            w_r = 1.0 - p_jc
+            eff_vis = w_r * (d[ci, j, D_KNOWN] / b) + p_jc * 1.0
+            eff_conf = w_r * (d[ci, j, D_INCOMPATIBLE] / b) + p_jc * 1.0
+            visible = min(visible, eff_vis)
+            conflict = min(conflict, eff_conf)
         if not options or min(visible, conflict) <= 0.0:
             continue
         val = -math.expm1(-conflict / 0.035) * s[ci, ER_COVERAGE] * visible
@@ -1119,6 +1142,7 @@ def _absence_core(d, r, ends, edges, base, trees, s):
             cred,
             d,
             edges,
+            p_mat,
             run_off,
             r_end,
             r_comp,

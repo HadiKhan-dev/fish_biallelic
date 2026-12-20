@@ -185,40 +185,50 @@ def ordered_yield_het_logs(alt, ref, e_n, one_me, b_alt, b_ref, inv, conc, bb_de
     dp = alt + ref
     if dp <= 0:
         return 0.0, 0.0
-    # (1, 0): x carries ALT (weight rx * b_alt), y carries REF (weight ry * b_ref)
-    ax10 = rx * b_alt
-    ry10 = ry * b_ref
-    den10 = ax10 + ry10
-    if den10 > _DENOM_FLOOR:
-        w10 = ax10 / den10
-        v10 = ry10 / den10
+    # Normalize (rx, ry) by max(rx, ry) so ratios and h_mix stay scale-invariant and continuous down to 1e-300
+    # with no _DENOM_FLOOR discontinuity at small equal/unequal yields (D03-65).
+    r_max = rx if rx >= ry else ry
+    if r_max > 0.0:
+        sx = rx / r_max
+        sy = ry / r_max
+        ax10 = sx * b_alt
+        ry10 = sy * b_ref
+        den10 = ax10 + ry10
+        if den10 > 0.0:
+            w10 = ax10 / den10
+            v10 = ry10 / den10
+        else:
+            w10 = b_alt
+            v10 = b_ref
+        ay01 = sy * b_alt
+        rx01 = sx * b_ref
+        den01 = ay01 + rx01
+        if den01 > 0.0:
+            w01 = ay01 / den01
+            v01 = rx01 / den01
+        else:
+            w01 = b_alt
+            v01 = b_ref
     else:
+        sx = 1.0
+        sy = 1.0
         w10 = b_alt
         v10 = b_ref
-    p10 = w10 * one_me + v10 * e_n
-    q10 = v10 * one_me + w10 * e_n
-
-    # (0, 1): x carries REF (weight rx * b_ref), y carries ALT (weight ry * b_alt)
-    ay01 = ry * b_alt
-    rx01 = rx * b_ref
-    den01 = ay01 + rx01
-    if den01 > _DENOM_FLOOR:
-        w01 = ay01 / den01
-        v01 = rx01 / den01
-    else:
         w01 = b_alt
         v01 = b_ref
+    p10 = w10 * one_me + v10 * e_n
+    q10 = v10 * one_me + w10 * e_n
     p01 = w01 * one_me + v01 * e_n
     q01 = v01 * one_me + w01 * e_n
 
-    r_sum = rx + ry
     if inv > 0.0:
-        if rx == ry:
+        if sx == sy:
             inv_eff = inv
             conc_eff = conc
             bb_eff = bb_depth
-        elif r_sum > _DENOM_FLOOR:
-            h_mix = (4.0 * rx * ry) / (r_sum * r_sum)
+        else:
+            s_sum = sx + sy
+            h_mix = (4.0 * sx * sy) / (s_sum * s_sum)
             inv_eff = h_mix * inv
             if inv_eff >= _BB_LGAMMA_INV_MIN:
                 conc_eff = 1.0 / inv_eff
@@ -226,10 +236,6 @@ def ordered_yield_het_logs(alt, ref, e_n, one_me, b_alt, b_ref, inv, conc, bb_de
             else:
                 conc_eff = 0.0
                 bb_eff = 0.0
-        else:
-            inv_eff = 0.0
-            conc_eff = 0.0
-            bb_eff = 0.0
     else:
         inv_eff = 0.0
         conc_eff = 0.0
@@ -394,7 +400,7 @@ class PhaseYieldContext:
     error: float64[N] per-sample base error rates from the deployed read model.
     het: float64[N] per-sample heterozygote ALT read means from the deployed read model.
     inverse: float shared Beta-Binomial inverse concentration from the deployed read model.
-    corrected: bool[N] QC-A contamination-corrected sample flags (corrected libraries keep their corrected GLs).
+    corrected: float64[N] QC-A correction mass. Only the remaining fraction uses raw ordered yield.
     """
 
     table: StateYieldTable
@@ -402,14 +408,14 @@ class PhaseYieldContext:
     error: NDArray[np.float64]
     het: NDArray[np.float64]
     inverse: float
-    corrected: NDArray[np.bool_]
+    corrected: NDArray[np.float64]
 
     def __post_init__(self) -> None:
         for name, dtype in (
             ("counts_active", np.int32),
             ("error", np.float64),
             ("het", np.float64),
-            ("corrected", np.bool_),
+            ("corrected", np.float64),
         ):
             arr = np.ascontiguousarray(getattr(self, name), dtype=dtype)
             view = arr.view()
@@ -501,8 +507,8 @@ def sample_read_scalars(error: np.ndarray, het: np.ndarray):
 
 @kernel(
     overloads=(
-        "f64[2], i64[2]:ro, i64[2]:ro, i64[1]:ro, i8[2]:ro, f32[3]:ro|f64[3]:ro, i32[3]:ro, f64[3]:ro, b[1]:ro, "
-        "b[1]:ro, i64[1]:ro, f64[2]:ro, f64[1]:ro*5, f64, f64[1]:ro, f64[1]:ro, f64, f64"
+        "f64[2], i64[2]:ro, i64[2]:ro, i64[1]:ro, i8[2]:ro, f32[3]:ro|f64[3]:ro, i32[3]:ro, f64[3]:ro, f64[1]:ro, "
+        "f64[1]:ro, i64[1]:ro, f64[2]:ro, f64[1]:ro*5, f64, f64[1]:ro, f64[1]:ro, f64, f64"
     ),
     cache=True, parallel=True, nogil=True,
 )
@@ -515,7 +521,7 @@ def _patch_allele_evidence_yield(
     site_gl,
     counts_active,
     cohort_active,
-    excluded,
+    founder_weights,
     corrected,
     active_cols,
     state_rho,
@@ -551,7 +557,7 @@ def _patch_allele_evidence_yield(
         for x in range(n_states):
             evidence[x, s] = 0.0
         for n in range(n_samples):
-            if excluded[n]:
+            if founder_weights[n] <= 0.0:
                 continue
             l0 = X0[n, b]
             l1 = X1[n, b]
@@ -568,7 +574,17 @@ def _patch_allele_evidence_yield(
             q2 = cohort_active[n, idx, 1]
             rx = state_rho[l0, idx]
             ry = state_rho[l1, idx]
-            if (not corrected[n]) and (abs(rx - ry) > YIELD_DIFF_TOLERANCE):
+            diff = abs(rx - ry)
+            need_ord = (corrected[n] < 1.0) and (diff > YIELD_DIFF_TOLERANCE)
+            ord_w = 0.0
+            if need_ord:
+                if diff >= 10.0 * YIELD_DIFF_TOLERANCE:
+                    ord_w = 1.0
+                else:
+                    u_w = (diff - YIELD_DIFF_TOLERANCE) / (9.0 * YIELD_DIFF_TOLERANCE)
+                    ord_w = u_w * u_w * (3.0 - 2.0 * u_w)
+            ord_w *= 1.0 - corrected[n]
+            if ord_w > 0.0:
                 ref = np.int64(counts_active[n, idx, 0])
                 alt = np.int64(counts_active[n, idx, 1])
                 dp = ref + alt
@@ -579,9 +595,12 @@ def _patch_allele_evidence_yield(
                     ref, alt, err[n], b_alt[n], b_ref[n], inverse, conc, l00, l11, bb_depth,
                     rx, ry, m0s, m2s, q0, q2, eps, allele_misread, 1.0,
                 )
-                e0 = (lg11 - lg01) if a1 >= 1 else (lg10 - lg00)
-                e1 = (lg11 - lg10) if a0 >= 1 else (lg01 - lg00)
+                e0_ord = (lg11 - lg01) if a1 >= 1 else (lg10 - lg00)
+                e1_ord = (lg11 - lg10) if a0 >= 1 else (lg01 - lg00)
             else:
+                e0_ord = 0.0
+                e1_ord = 0.0
+            if ord_w < 1.0:
                 g0 = float(site_gl[n, s, 0])
                 g1 = float(site_gl[n, s, 1])
                 g2 = float(site_gl[n, s, 2])
@@ -598,12 +617,21 @@ def _patch_allele_evidence_yield(
                 lg2 = math.log(p2 if p2 > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR)
                 upper = lg2 - lg1
                 lower = lg1 - lg0
-                e0 = (lg2 - lg0) if same else (upper if a1 >= 1 else lower)
-                e1 = upper if a0 >= 1 else lower
+                e0_un = (lg2 - lg0) if same else (upper if a1 >= 1 else lower)
+                e1_un = upper if a0 >= 1 else lower
+                if ord_w > 0.0:
+                    e0 = (1.0 - ord_w) * e0_un + ord_w * e0_ord
+                    e1 = (1.0 - ord_w) * e1_un + ord_w * e1_ord
+                else:
+                    e0 = e0_un
+                    e1 = e1_un
+            else:
+                e0 = e0_ord
+                e1 = e1_ord
             if v0:
-                evidence[l0, s] += e0
+                evidence[l0, s] += founder_weights[n] * e0
             if v1:
-                evidence[l1, s] += e1
+                evidence[l1, s] += founder_weights[n] * e1
 
 
 def _gather_counts_active(counts, active_cols: np.ndarray, m: int, count_columns: np.ndarray | None) -> np.ndarray:
@@ -650,6 +678,7 @@ def patch_allele_evidence_yield(
     site_miss: np.ndarray | None = None,
     count_columns: np.ndarray | None = None,
     cohort_columns: np.ndarray | None = None,
+    founder_weights: np.ndarray | None = None,
 ) -> np.ndarray:
     """Patch carrier evidence ``evidence`` float64[S, m] in place on yield-active sites (for Pass 2 phase).
 
@@ -685,8 +714,8 @@ def patch_allele_evidence_yield(
             _frozen(site_gl, gl_dtype),
             _frozen(counts_active, np.int32),
             _frozen(cohort_active, np.float64),
-            _frozen(excluded, np.bool_),
-            _frozen(corrected, np.bool_),
+            _frozen(np.where(excluded, 0.0, 1.0 if founder_weights is None else founder_weights), np.float64),
+            _frozen(corrected, np.float64),
             _frozen(active_cols, np.int64),
             _frozen(yield_table.state_rho, np.float64),
             err_f,
@@ -705,7 +734,7 @@ def patch_allele_evidence_yield(
 
 @kernel(
     overloads=(
-        "f64[1], f64[1], i64[1]:ro, i64[1]:ro, i8[2]:ro, i32[2]:ro, f64[2]:ro, i32[1]:ro, f64[2]:ro, f64*6, "
+        "f64[1], f64[1], i64[1]:ro, i64[1]:ro, i8[2]:ro, i32[2]:ro, f64[2]:ro, i32[1]:ro, f64[2]:ro, f64*7, "
         "f64[1]:ro, f64[1]:ro, f64, f64"
     ),
     cache=True, nogil=True,
@@ -726,6 +755,7 @@ def _sample_yield_carrier_terms(
     b_alt_n,
     b_ref_n,
     inverse,
+    clean_weight,
     m0_win,
     m2_win,
     eps,
@@ -754,8 +784,15 @@ def _sample_yield_carrier_terms(
             continue
         rx = state_rho[l0, slot]
         ry = state_rho[l1, slot]
-        if abs(rx - ry) <= YIELD_DIFF_TOLERANCE:
+        diff = abs(rx - ry)
+        if diff <= YIELD_DIFF_TOLERANCE:
             continue
+        if diff >= 10.0 * YIELD_DIFF_TOLERANCE:
+            ord_w = 1.0
+        else:
+            u_w = (diff - YIELD_DIFF_TOLERANCE) / (9.0 * YIELD_DIFF_TOLERANCE)
+            ord_w = u_w * u_w * (3.0 - 2.0 * u_w)
+        ord_w *= clean_weight
         a0 = alleles[l0, i]
         a1 = alleles[l1, i]
         same = l0 == l1
@@ -774,8 +811,14 @@ def _sample_yield_carrier_terms(
             rx, ry, m0s, m2s, cohort[i, 0], cohort[i, 2],
             eps, allele_misread, 1.0,
         )
-        e0[i] = (lg11 - lg01) if a1 >= 1 else (lg10 - lg00)
-        e1[i] = (lg11 - lg10) if a0 >= 1 else (lg01 - lg00)
+        e0_ord = (lg11 - lg01) if a1 >= 1 else (lg10 - lg00)
+        e1_ord = (lg11 - lg10) if a0 >= 1 else (lg01 - lg00)
+        if ord_w >= 1.0:
+            e0[i] = e0_ord
+            e1[i] = e1_ord
+        else:
+            e0[i] = (1.0 - ord_w) * e0[i] + ord_w * e0_ord
+            e1[i] = (1.0 - ord_w) * e1[i] + ord_w * e1_ord
 
 
 def _active_miss_vectors(
@@ -824,7 +867,7 @@ def sample_yield_carrier_terms(
     allele_misread: float = 0.0,
     site_miss: np.ndarray | None = None,
     site_miss_active: np.ndarray | None = None,
-    corrected: bool = False,
+    corrected: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Patch one sample's own-term vectors (e0, e1) in place on yield-active sites of a window (own_terms).
 
@@ -832,9 +875,9 @@ def sample_yield_carrier_terms(
     ``counts_active`` [A_m, 2] are unsliced sparse active-site arrays indexed by ``slot = site_slot[i]``;
     ``labels`` [2, w], ``alleles`` [S, w], ``cohort`` [w, 3], and optional ``site_miss`` [w] are window-sliced
     (or pass unsliced ``site_miss_active`` [A_m] instead of ``site_miss``). Returns immediately with zero work
-    when ``corrected`` is True or no site in the window has ``site_slot >= 0``.
+    when ``corrected`` reaches one or no site in the window has ``site_slot >= 0``.
     """
-    if corrected or site_slot is None or state_rho is None or len(e0) == 0:
+    if corrected >= 1.0 or site_slot is None or state_rho is None or len(e0) == 0:
         return e0, e1
     slot_a = np.asarray(site_slot, dtype=np.int32)
     if not np.any(slot_a >= 0):
@@ -864,6 +907,7 @@ def sample_yield_carrier_terms(
         float(b_alt_n),
         float(b_ref_n),
         float(inverse),
+        1.0 - float(corrected),
         m0_act,
         m2_act,
         float(eps),
@@ -875,7 +919,7 @@ def sample_yield_carrier_terms(
 @kernel(
     overloads=(
         "f64[2], f64[3]:ro, i64[1]:ro, i8[2]:ro, f32[2]:ro|f64[2]:ro, f64[2]:ro, f64, f64[2]:ro, i64[2]:ro, "
-        "f64[2]:ro, f64, i32[1]:ro, f64[2]:ro, i32[2]:ro, f64*6, f64[1]:ro, f64[1]:ro"
+        "f64[2]:ro, f64, i32[1]:ro, f64[2]:ro, i32[2]:ro, f64*7, f64[1]:ro, f64[1]:ro"
     ),
     cache=True, nogil=True,
 )
@@ -900,6 +944,7 @@ def _patch_site_posteriors_yield(
     b_alt_n,
     b_ref_n,
     inverse,
+    clean_weight,
     m0_win,
     m2_win,
 ):
@@ -1005,7 +1050,8 @@ def _patch_site_posteriors_yield(
                 h11 = a_stay * f1y + e_hom * pi1
                 uy = rho_id[y]
                 ry = uniq_rho[uy]
-                if ux != uy and abs(rx - ry) > YIELD_DIFF_TOLERANCE:
+                diff = abs(rx - ry)
+                if ux != uy and diff > YIELD_DIFF_TOLERANCE:
                     if cache_stamp[ux, uy] != i:
                         g00, g01, g10, g11 = ordered_yield_gl_hoisted(
                             ref, alt, err_n, b_alt_n, b_ref_n, inverse, conc, l00, l11, bb_depth,
@@ -1026,6 +1072,15 @@ def _patch_site_posteriors_yield(
                         g01 = cache_gl[ux, uy, 1]
                         g10 = cache_gl[ux, uy, 2]
                         g11 = cache_gl[ux, uy, 3]
+                    ord_w = clean_weight
+                    if diff < 10.0 * YIELD_DIFF_TOLERANCE:
+                        u_w = (diff - YIELD_DIFF_TOLERANCE) / (9.0 * YIELD_DIFF_TOLERANCE)
+                        ord_w *= u_w * u_w * (3.0 - 2.0 * u_w)
+                    if ord_w < 1.0:
+                        g00 = (1.0 - ord_w) * g0 + ord_w * g00
+                        g01 = (1.0 - ord_w) * g1 + ord_w * g01
+                        g10 = (1.0 - ord_w) * g1 + ord_w * g10
+                        g11 = (1.0 - ord_w) * g2 + ord_w * g11
                     if d == 0.0:
                         w00 = h00 * h10 * g00
                         w01 = h00 * h11 * g01
@@ -1085,17 +1140,17 @@ def patch_site_posteriors_yield(
     *,
     site_miss: np.ndarray | None = None,
     site_miss_active: np.ndarray | None = None,
-    corrected: bool = False,
+    corrected: float = 0.0,
 ) -> np.ndarray:
     """Patch site posteriors ``out`` float64[4, w] in place on yield-active sites (release & switch zones).
 
     ``site_slot`` is the window slice ``yield_table.site_slot[left:right]``; ``state_rho`` [S, A_m] and
     ``counts_active`` [A_m, 2] are unsliced sparse active-site arrays indexed by ``slot = site_slot[i]``;
     optional ``site_miss`` [w] is window-sliced (or pass unsliced ``site_miss_active`` [A_m] instead of
-    ``site_miss``). Returns ``out`` immediately with zero work when ``corrected`` is True or no site in the
+    ``site_miss``). Returns ``out`` immediately with zero work when ``corrected`` reaches one or no site in the
     window has ``site_slot >= 0``.
     """
-    if corrected or site_slot is None or state_rho is None or len(local_bin) == 0:
+    if corrected >= 1.0 or site_slot is None or state_rho is None or len(local_bin) == 0:
         return out
     slot_a = np.asarray(site_slot, dtype=np.int32)
     if not np.any(slot_a >= 0):
@@ -1131,6 +1186,7 @@ def patch_site_posteriors_yield(
         float(b_alt_n),
         float(b_ref_n),
         float(inverse),
+        1.0 - float(corrected),
         m0_act,
         m2_act,
     )

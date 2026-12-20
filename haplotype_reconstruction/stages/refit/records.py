@@ -605,17 +605,24 @@ def site_class_overrides(
     site,
     *,
     corrected_rows: tuple[int, ...] = (),
+    contamination_weights: np.ndarray | None = None,
     painting=None,
     read_model=None,
     chunk_bytes: int = _OVERRIDE_CHUNK_BYTES,
+    donor_ratios: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Materialize sparse ``(override_sites int64[M], override_gl float64[N, M, 3])`` for the contig's gated
     conversion/misfit sites (science.refit.miss.site_class_likelihoods), or None when the contig has no gated class
-    sites (zero cost and zero extra disk reads on clean contigs)."""
+    sites (zero cost and zero extra disk reads on clean contigs).
+
+    When ``contamination_weights`` float64[N] in [0, 1] is given (D08-02), rows with weight >= 1.0 receive NaN
+    (keeping their contamination-corrected source GLs) and partial rows (0 < w < 1) smoothly log-blend their
+    site-class override GL with their source GL by (1 - w, w)."""
     if site is None or not site.has_classes:
         return None
     from contextlib import nullcontext
 
+    from ...contracts.likelihoods import gather_likelihoods
     from ...science.refit import miss as refit_miss
     from ...science.shared.cohort import gather_laws, painting_cohort
     from ..evidence import records as evidence_records
@@ -659,22 +666,49 @@ def site_class_overrides(
         src = handle if counts_source is not None else handle["counts"]
         src_shape = getattr(src, "shape", None)
         n_samples = int(src_shape[0]) if src_shape is not None else len(evidence.sample_ids)
+        cw_arr = None
+        partial_rows = np.zeros(0, dtype=np.int64)
+        if contamination_weights is not None:
+            cw_arr = np.clip(np.asarray(contamination_weights, dtype=np.float64), 0.0, 1.0)
+            excl_mask = cw_arr >= 1.0
+            partial_rows = np.flatnonzero((cw_arr > 0.0) & (cw_arr < 1.0))
+            effective_excluded = excl_mask
+        else:
+            effective_excluded = corrected_rows
         if read_model is None:
             read_model = deployed_read_model(store, manifest, contig, n_samples)
         error, heterozygote = read_model.error_and_heterozygote()
         inverse = read_model.heterozygote_inverse_concentration
-        # Transient per (sample, site) cell: sub_counts (8 B) + sub_laws (16 B) + chunk_gl (24 B) = 48 B.
+        # Counts, cohort and chunk GL use 48 bytes per cell. For a
+        # foreign-read chain allow a further 40 for the joint scratch
+        # output before splitting the GL and two replacement ratios.
+        cell_bytes = 48 if donor_ratios is None else 88
         # When float(inverse) != 0, one Beta-Binomial prefix table ``tables`` of shape
         # (1 + 2 * len(conversion_grid), n_samples, 3, depth + 1) float64 is also held outside chunk_bytes
         # (depth <= MISS_COUNT_TABLE_DEPTH = 512; ~322.9 MiB at Gc=5, N=2500, depth=512) and reused/grown
         # across chunks instead of being rebuilt per chunk.
-        step = max(1, min(n_sites, max(1, int(chunk_bytes)) // max(1, n_samples * 48))) if n_sites else 0
+        step = max(1, min(n_sites, max(1, int(chunk_bytes)) // max(1, n_samples * cell_bytes))) if n_sites else 0
         is_ndarray = isinstance(src, np.ndarray)
 
         def _gather_counts(cols: np.ndarray) -> np.ndarray:
             if is_ndarray:
                 return np.ascontiguousarray(src[:, cols], dtype=np.int32)
             return np.ascontiguousarray(src.gather(slice(None), cols), dtype=np.int32)
+
+        def _blend_partial(ov_chunk: np.ndarray, cols: np.ndarray) -> None:
+            if not len(partial_rows) or cw_arr is None or getattr(evidence, "likelihoods", None) is None:
+                return
+            for r_p in partial_rows.tolist():
+                w_c = float(cw_arr[r_p])
+                raw_r = np.asarray(
+                    gather_likelihoods(evidence.likelihoods, cols, slice(r_p, r_p + 1))[0], dtype=np.float64
+                )
+                ov_r = ov_chunk[r_p]
+                log_m = (1.0 - w_c) * np.log(np.maximum(ov_r, 1e-300)) + w_c * np.log(np.maximum(raw_r, 1e-300))
+                log_m -= log_m.max(axis=-1, keepdims=True)
+                p_m = np.exp(log_m)
+                p_m /= np.maximum(p_m.sum(axis=-1, keepdims=True), 1e-300)
+                ov_chunk[r_p] = p_m
 
         if step >= n_sites:
             sub_counts = _gather_counts(class_sites)
@@ -688,8 +722,10 @@ def site_class_overrides(
                 inverse,
                 site.conversion_grid,
                 site.misfit_grid,
-                excluded_rows=corrected_rows,
+                excluded_rows=effective_excluded,
+                donor_ratios=donor_ratios,
             )
+            _blend_partial(override_gl, class_sites)
             del sub_counts, sub_laws
             return class_sites, override_gl
 
@@ -711,7 +747,7 @@ def site_class_overrides(
                     )
                     tables = None
                     tables = refit_miss.site_class_het_tables(heterozygote, site.conversion_grid, inv, target)
-            override_gl[:, c0:c1, :] = refit_miss.site_class_likelihoods(
+            chunk_ov = refit_miss.site_class_likelihoods(
                 sub_counts,
                 sub_laws,
                 site.class_weights[c0:c1],
@@ -720,12 +756,120 @@ def site_class_overrides(
                 inverse,
                 site.conversion_grid,
                 site.misfit_grid,
-                excluded_rows=corrected_rows,
+                excluded_rows=effective_excluded,
                 tables=tables,
+                donor_ratios=None if donor_ratios is None else donor_ratios[:, c0:c1],
             )
+            _blend_partial(chunk_ov, cols)
+            override_gl[:, c0:c1, :] = chunk_ov
             del sub_counts, sub_laws
         del tables
     return class_sites, override_gl
+
+
+def _weighted_missed_view(
+    likelihoods,
+    rates: np.ndarray | None,
+    homozygote_factor: float,
+    *,
+    override_sites: np.ndarray | None = None,
+    override_gl: np.ndarray | None = None,
+    override_weights: np.ndarray | None = None,
+    donor_ratios: np.ndarray | None = None,
+):
+    """Wrap ``likelihoods`` in a ``MissedLikelihoods`` view carrying continuous ``override_weights`` in [0, 1]
+    preserved across ``resident_columns`` (D08-19), or return ``likelihoods`` untouched when clean."""
+    from ...science.shared.observation import MissedLikelihoods, _column_indices, _take_override_gl, missed_view
+
+    if override_sites is None or override_weights is None or not len(override_sites):
+        return missed_view(
+            likelihoods,
+            rates,
+            homozygote_factor,
+            override_sites=override_sites,
+            override_gl=override_gl,
+        )
+
+    class _WeightedMissedLikelihoods(MissedLikelihoods):
+        def __init__(self, source, rates_, hom_factor_, *, override_sites_, override_gl_, override_weights_, donor_ratios_):
+            super().__init__(
+                source, rates_, hom_factor_, override_sites=override_sites_, override_gl=override_gl_
+            )
+            self.override_weights = (
+                None
+                if override_weights_ is None or self.override_sites is None
+                else np.ascontiguousarray(override_weights_, dtype=np.float64)
+            )
+
+            self.donor_ratios = donor_ratios_
+
+        @property
+        def nbytes(self) -> int:
+            return super().nbytes + sum(
+                v.nbytes for v in (self.override_weights, self.donor_ratios) if v is not None
+            )
+
+        @property
+        def resident_bytes(self):
+            estimate = super().resident_bytes
+
+            def size(n_columns, samples=slice(None)):
+                n = len(range(*samples.indices(self.shape[0])))
+                m = 0 if self.override_sites is None else min(n_columns, len(self.override_sites))
+                return estimate(n_columns, samples) + m * (8 + (16 * n if self.donor_ratios is not None else 0))
+
+            return size
+
+        @property
+        def contamination_weights(self) -> np.ndarray | None:
+            return getattr(self.source, "contamination_weights", None)
+
+        @property
+        def resident_columns(self):
+            copy = self.source.resident_columns
+
+            def resident(columns, samples=slice(None)):
+                cols = _column_indices(columns, self.shape[1])
+                sub_sites = None
+                sub_gl = None
+                sub_w = None
+                sub_donor = None
+                if self.override_sites is not None and len(cols):
+                    pos = np.searchsorted(self.override_sites, cols)
+                    matched = pos < len(self.override_sites)
+                    matched[matched] = self.override_sites[pos[matched]] == cols[matched]
+                    if np.any(matched):
+                        sub_sites = np.flatnonzero(matched).astype(np.int64)
+                        sub_gl = np.ascontiguousarray(
+                            _take_override_gl(self.override_gl, samples, pos[sub_sites]), dtype=np.float64
+                        )
+                        if self.override_weights is not None:
+                            sub_w = np.ascontiguousarray(self.override_weights[pos[sub_sites]], dtype=np.float64)
+                        if self.donor_ratios is not None:
+                            sub_donor = np.ascontiguousarray(
+                                _take_override_gl(self.donor_ratios, samples, pos[sub_sites]), dtype=np.float64
+                            )
+                return _WeightedMissedLikelihoods(
+                    copy(cols, samples),
+                    self.rates[cols],
+                    self.homozygote_factor,
+                    override_sites_=sub_sites,
+                    override_gl_=sub_gl,
+                    override_weights_=sub_w,
+                    donor_ratios_=sub_donor,
+                )
+
+            return resident
+
+    return _WeightedMissedLikelihoods(
+        likelihoods,
+        rates,
+        homozygote_factor,
+        override_sites_=override_sites,
+        override_gl_=override_gl,
+        override_weights_=override_weights,
+        donor_ratios_=donor_ratios,
+    )
 
 
 def missed_evidence(
@@ -735,32 +879,47 @@ def missed_evidence(
     evidence,
     *,
     corrected_rows: tuple[int, ...] = (),
+    contamination_weights: np.ndarray | None = None,
     painting=None,
     read_model=None,
 ):
     """``evidence`` (a ContigEvidence or the painting's window evidence) with its genotype likelihoods seen through the
-    observation law's allele-loss channel and gated conversion/misfit class overrides
+    observation law's allele-loss channel and continuous conversion/misfit class overrides
     (science.shared.observation.MissedLikelihoods): the input of every stage from the founder refit on. Unchanged
     (the same object) when the contig has neither a nonzero allele-loss rate nor a gated class site."""
-    from ...science.shared.observation import missed_view
-
     site = site_miss(store, manifest, contig)
     if site is None:
         return evidence
     rates = site.dense(evidence.likelihoods.shape[1])
+    if contamination_weights is None and hasattr(evidence.likelihoods, "contamination_weights"):
+        contamination_weights = getattr(evidence.likelihoods, "contamination_weights", None)
+    # Only the foreign-read chain needs a second pair of likelihood
+    # ratios. Keep them on the same sparse site axis as the class GLs.
+    settings = getattr(painting, "parameters", None)
+    donor_ratios = None
+    if site.has_classes and getattr(settings, "foreign_read_share", 0.0) and settings.read_classes > 1:
+        donor_ratios = np.empty((len(evidence.sample_ids), len(site.class_sites), 2), np.float64)
     overrides = site_class_overrides(
         store, manifest, contig, evidence, site,
-        corrected_rows=corrected_rows, painting=painting, read_model=read_model,
+        corrected_rows=corrected_rows, contamination_weights=contamination_weights,
+        painting=painting, read_model=read_model, donor_ratios=donor_ratios,
     )
     override_sites, override_gl = (None, None) if overrides is None else overrides
+    override_weights = (
+        np.clip(1.0 - np.asarray(site.class_weights[:, 0], dtype=np.float64), 0.0, 1.0)
+        if override_sites is not None and site.class_weights is not None and len(site.class_weights) == len(override_sites)
+        else None
+    )
     return replace(
         evidence,
-        likelihoods=missed_view(
+        likelihoods=_weighted_missed_view(
             evidence.likelihoods,
             rates,
             site.homozygote_factor,
             override_sites=override_sites,
             override_gl=override_gl,
+            override_weights=override_weights,
+            donor_ratios=donor_ratios,
         ),
     )
 

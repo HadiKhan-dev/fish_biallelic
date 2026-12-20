@@ -160,7 +160,7 @@ def test_p3_06_rate_factored_emissions_single_unit_reversibility_and_wide_path(x
             xor, base, kids, child, scaled, observed, pos, unit_zero, pairs, rates, rhos, ells, epss, tau, tau_kids, 1
         )
     assert not [w for w in caught if "Cannot cache compiled function" in str(w.message)]
-    assert_array_equal(got_n0, want_n0)
+    assert_allclose(got_n0, want_n0, **_TOL)
     assert_allclose(got_0, want_0, **_TOL)
 
     # 2. span=1 window of a 3-unit contig (middle sites have local unit == 0, flanking sites -1/+1 -> must NOT skip reverse).
@@ -171,7 +171,7 @@ def test_p3_06_rate_factored_emissions_single_unit_reversibility_and_wide_path(x
     got_m, got_nm = rate_reference.production_tables(
         xor, base, kids, child, scaled, observed, pos, unit_3 - 1, pairs, rates, rhos, ells, epss, tau, tau_kids, 1
     )
-    assert_array_equal(got_nm, want_n3)
+    assert_allclose(got_nm, want_n3, **_TOL)
     assert_allclose(got_m, want_3[..., 1:2], **_TOL)
 
     # 3. Large P (> 64 pairs -> non-wide path) matches P <= 64 (wide P*R path) exactly.
@@ -179,5 +179,5 @@ def test_p3_06_rate_factored_emissions_single_unit_reversibility_and_wide_path(x
     got_many, got_nmany = rate_reference.production_tables(
         xor, base, kids, child, scaled, observed, pos, unit_zero, many_pairs, rates, rhos, ells, epss, tau, tau_kids, 1
     )
-    assert_array_equal(got_nmany[:3], got_n0)
+    assert_allclose(got_nmany[:3], got_n0, **_TOL)
     assert_allclose(got_many[:3], got_0, **_TOL)

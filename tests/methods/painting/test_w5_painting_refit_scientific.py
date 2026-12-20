@@ -188,9 +188,10 @@ def test_b065_population_flags_requires_stat_on_all_paths_and_no_zero_mad_bypass
     zf = CONTAMINATION_Z_FLOOR      # 4.0 -> z_floor**2 = 16.0
 
     # 1. MAD > 0: high alpha & high z, but insufficient likelihood-ratio stat (< 16) -> NOT flagged!
-    base = [_make_fit(0.001 + 0.0005 * i, stat=0.5) for i in range(10)]
-    low_stat = _make_fit(0.20, stat=10.0)
-    high_stat = _make_fit(0.20, stat=25.0)
+    # v4.52.0 D08-01: zero_alpha_support is enforced on all paths (MAD > 0 and MAD == 0) with no regime switch.
+    base = [_make_fit(0.001 + 0.0005 * i, stat=0.5, support=0.5) for i in range(10)]
+    low_stat = _make_fit(0.20, stat=10.0, support=25.0)
+    high_stat = _make_fit(0.20, stat=25.0, support=25.0)
     _, z1, f1 = contam.population_flags(base + [low_stat, high_stat], alpha_floor=af, z_floor=zf)
     assert z1[-2] >= zf and z1[-1] >= zf
     assert not f1[-2]
@@ -229,8 +230,8 @@ def test_b196_decide_gates_donor_naming_on_alpha_excess_and_statistic():
     res_cap = CONTAMINATION_DONOR_RESIDUAL  # 0.04
 
     # Cohort with median = 0.005 (MAD > 0) and four flagged libraries at indices 10..13.
-    clean = [_make_fit(0.003 + 0.0005 * i, stat=1.0) for i in range(10)]
-    flagged_pop = [_make_fit(0.20, stat=200.0, error=0.002) for _ in range(4)]
+    clean = [_make_fit(0.003 + 0.0005 * i, stat=1.0, support=1.0) for i in range(10)]
+    flagged_pop = [_make_fit(0.20, stat=200.0, support=200.0, error=0.002) for _ in range(4)]
     pop = clean + flagged_pop
     centre = float(np.median([f.alpha for f in pop]))
 
@@ -662,13 +663,11 @@ def test_b074_all_bipartite_components_size_ge_2_are_masked(name: str, K: int, p
     counts = np.ascontiguousarray(np.stack([dp - alt, alt], axis=-1), dtype=np.int32)
     mu, sdp, den = refit_yl.contig_depth_profile(counts, excluded)
 
-    W_O, W_C = refit_yl._windowed_dp_from_counts(
-        refit_yl._frozen(counts, np.int32),
-        refit_yl._frozen(np.arange(n_sites, dtype=np.int64), np.int64),
-        refit_yl._frozen(sdp, np.int64),
-        float(den),
-        refit_yl._frozen(positions, np.int64),
-        150,
+    site_idx_ro = refit_yl._frozen(np.arange(n_sites, dtype=np.int64), np.int64)
+    pos_ro = refit_yl._frozen(positions, np.int64)
+    W_C, kish, _ = refit_yl._laplace_site_stats(site_idx_ro, refit_yl._frozen(sdp, np.int64), float(den), pos_ro, 150)
+    W_O = refit_yl._laplace_dp_from_counts(
+        refit_yl._frozen(counts, np.int32), site_idx_ro, refit_yl._frozen(kish, np.float64), pos_ro, 150
     )
     _, _, _, _, _, _, iso = refit_yl._founder_yield_em(
         refit_yl._frozen(W_O, np.float64),

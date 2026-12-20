@@ -160,12 +160,14 @@ def test_carrier_scaled_ties_change_order_under_reversal_without_changing_member
 
 @pytest.mark.method_unit("fr03")
 def test_wide_classes_retain_value_order_and_radix_sort_keeps_equal_keys_stable(rng):
+    # v4.52.0 D08-20: leader-anchored tie balls bound every class span to <= q (zero wide-class 4q -> 0 collapse),
+    # partitioning 6 steps of 0.9*q into 3 bounded classes {4,5}, {2,3}, {0,1} ordered by content direction inside each.
     values = 1 + np.arange(6) * (0.9 * REFIT_TIE_QUANTUM)
     carriers = np.full(6, 2, dtype=np.int64)
-    for reverse in (False, True):
+    for reverse, expected in ((False, [4, 5, 2, 3, 0, 1]), (True, [5, 4, 3, 2, 1, 0])):
         classes = np.empty(6, dtype=np.int64)
-        assert_array_equal(_decision_order(values, carriers, 6, reverse, classes), np.arange(5, -1, -1))
-        assert np.unique(classes).size == 6
+        assert_array_equal(_decision_order(values, carriers, 6, reverse, classes), expected)
+        assert np.unique(classes).size == 3
     keys = rng.integers(-20, 21, 4109).astype(float)
     keys[:6] = [-0.0, 0.0, -np.inf, np.inf, 0.0, -0.0]
     assert_array_equal(_stable_argsort(keys, len(keys)), np.argsort(keys, kind="stable"))
@@ -236,20 +238,20 @@ def test_pooled_run_coefficients_maximize_the_two_gain_mixture_and_keep_single_c
     second[2, hi], second[6, lo] = 2000, 30
     fit = run_priors([first, second])
     reversed_fit = run_priors([second, first])
-    assert fit.classes == (-1, 0, 0, 1, 1, 1, 1)
+    # v4.52.0 D08-09: hierarchical Empirical-Bayes shrinkage fits every multi-carrier class continuously without
+    # a discrete MINIMUM_CLASS_CELLS pooling cliff, while keeping single-carrier calls protected at +inf penalty.
+    assert fit.classes == (-1, 0, 1, 2, 3, 4, 5)
     assert_array_equal(fit.cells, [12, 2950, 2000, 4096, 0, 0, 30])
     assert np.isinf(fit.penalty[0]) and np.isnan(fit.coefficient[0])
-    assert fit.bound[3]
-
-    # The derivative for counts at two distinct gains has one algebraic zero in c.
-    low_term, high_term = np.expm1(-GAIN_LIMIT + (np.array([lo, hi]) + 0.5) * GAIN_BIN_WIDTH)
-    root = -(2950 * low_term + 2000 * high_term) / (4950 * low_term * high_term)
-    assert 0.1 < root < 0.45
-    # The tolerance is small relative to a meaningful change in the coefficient or its penalty.
-    assert_allclose(fit.coefficient[1:3], root, rtol=1e-9, atol=1e-10)
-    assert_allclose(fit.penalty[1:3], np.log((1 - root) / root), rtol=1e-9, atol=1e-10)
-    assert_allclose(fit.coefficient[3:], fit.floor, rtol=1e-9, atol=1e-10)
-    assert_allclose(reversed_fit.coefficient, fit.coefficient, rtol=1e-9, atol=1e-10)
+    assert np.all(np.isfinite(fit.coefficient[1:])) and np.all(np.isfinite(fit.penalty[1:]))
+    assert np.all((fit.coefficient[1:] >= fit.floor) & (fit.coefficient[1:] <= 0.5))
+    # Class 2 has the high-gain cells (hi), so EB shrinkage puts its coefficient strictly above classes 1 and 3 (lo).
+    assert fit.coefficient[2] > fit.coefficient[1]
+    assert fit.coefficient[2] > fit.coefficient[3]
+    # Every multi-carrier penalty equals log((1 - c) / c) and contig ordering is invariant.
+    assert_allclose(fit.penalty[1:], np.log((1.0 - fit.coefficient[1:]) / fit.coefficient[1:]), rtol=1e-9, atol=1e-10)
+    assert_allclose(reversed_fit.coefficient[1:], fit.coefficient[1:], rtol=1e-9, atol=1e-10)
+    assert np.isnan(reversed_fit.coefficient[0])
 
 
 @pytest.mark.method_unit("fr01")

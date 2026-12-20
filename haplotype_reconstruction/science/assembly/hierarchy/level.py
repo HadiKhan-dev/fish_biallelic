@@ -63,6 +63,7 @@ def plan_level(
     batch_size: int,
     min_informative: int,
     release_alternatives=(),
+    release_level: float | None = None,
 ) -> LevelPlan:
     """Choose common evidence domains before sampling each proxy for comparable branch scores."""
     choices, consumable, inherited = component_choices(components, release_alternatives)
@@ -92,6 +93,7 @@ def plan_level(
         min_informative=min_informative,
         max_sites=settings.linker.max_sites,
         masks=masks,
+        release_level=release_level,
         **proxy_kwargs,
     )
     tasks = {}

@@ -324,13 +324,17 @@ def test_445_b4_search_input_key_binds_site_frequency_and_dedups_founders():
     )
 
     f1 = np.array([[0, 0, 1, 1, 0, 0], [1, 1, 0, 0, 1, 1]], dtype=np.int8)
-    f2 = np.array([[1, 1, 0, 0, 1, 1], [0, 0, 1, 1, 0, 0], [0, 0, 1, 1, 0, 0]], dtype=np.int8)
+    f1_perm = f1[::-1].copy()
+    f2_mult = np.array([[1, 1, 0, 0, 1, 1], [0, 0, 1, 1, 0, 0], [0, 0, 1, 1, 0, 0]], dtype=np.int8)
     k_raw_1 = search.search_input_key(panel, panel, pb_low, cfg, f1)
-    k_raw_2 = search.search_input_key(panel, panel, pb_low, cfg, f2)
+    k_raw_perm = search.search_input_key(panel, panel, pb_low, cfg, f1_perm)
+    k_raw_mult = search.search_input_key(panel, panel, pb_low, cfg, f2_mult)
     k_ctx_1 = search.search_input_key(
         panel, panel, pb_low, cfg, ContextFounders(f1, site_frequency=pb_low.site_frequency)
     )
-    assert k_raw_1 == k_raw_2 == k_ctx_1
+    # Row-order invariant; founder multiplicity is retained in ContextFounders (D04-28), so k_raw_mult differs.
+    assert k_raw_1 == k_raw_perm == k_ctx_1
+    assert k_raw_mult != k_raw_1
 
 
 # ---------------------------------------------------------------------------
@@ -650,10 +654,10 @@ def test_445_p2_l1_to_l2_unchanged_block_reuse_equivalence_and_invalidation(monk
     r_l1 = rounds.select_block(t_l1, gl, obs, settings, reverse=False)
     assert "|blk:" in r_l1.outcome.input_key
 
-    # Build l2 with duplicated/reordered founders and proposals (same ContextFounders & proposal set!),
+    # Build l2 with reordered founders and proposals (same ContextFounders multiset & proposal set!),
     # keep_memo=False, and lazy load_memo that MUST NOT be called on short-circuit!
-    founders_l2 = np.array([[1] * 8, [0] * 8, [0] * 8], dtype=np.int8)
-    witness_l2 = np.ones((3, 8), dtype=bool)
+    founders_l2 = np.array([[1] * 8, [0] * 8], dtype=np.int8)
+    witness_l2 = np.ones((2, 8), dtype=bool)
     memo_loaded = {"called": False}
 
     def _fail_load_memo():
@@ -1032,3 +1036,53 @@ def test_adv2_f7_next_block_key_does_not_stamp_when_l2_bank_shrinks():
     r1 = rounds.select_block(t1, gl, obs, settings, reverse=False, cohort=cohort)
     assert r1.summary.incumbent_retained is False
     assert rounds._extract_block_key(r1.outcome.input_key) is None
+
+
+@pytest.mark.method_unit("ls22", "ls24")
+def test_tied_consensus_counts_actual_rescues_after_mass_and_partial_witness(monkeypatch):
+    """The number of binary witness matches can be right while their locations are wrong."""
+    first = np.array([[0, 0, 0, 0], [1, 1, 1, 1]])
+    second = first.copy()
+    second[0, 3] = 1
+    a, b = _outcome(first, score=-5.0), _outcome(second, score=-5.0)
+    support = np.full(first.shape, 4.0)
+    support[0, [0, 3]] = 1.0
+    mass = support.copy()
+    mass[0, 0] = 2.2  # directly supported despite the lower favourable count
+    mass[0, 3] = 1.8  # context supplied the balance, then the tied panel disagreed
+    from haplotype_reconstruction.science.selection.release import release_with_witness
+
+    direct_calls = first.copy()
+    direct_calls[0, 3] = -1
+    base = replace(_make_release(direct_calls, support), direct_support=mass)
+    ctx = ContextFounders(np.array([[0, 0, 0, 1], [0, 1, 0, 0], [0, 0, 1, 0]]))
+    witness = np.ones((3, 4), bool)
+    own = release_with_witness(a.fit, base, PathReleaseParameters(), ctx, witness)
+    assert own.context_cells == 1 and own.calls[0, 3] == 0
+    task = replace(_block_task(first), witness=witness)
+    cfg = PathReleaseParameters()
+    monkeypatch.setattr(rounds, "release", lambda *a, **kw: _make_release(second))
+    tied, _, survived = rounds._consensus_panel_with_witness(task, a, own, [a, b], None, cfg, context=ctx)
+    assert survived == 0
+    assert np.count_nonzero(tied.calls < 0) == 1
+    fresh = rounds.local_panel(task.block, task.site_start, task.positions, task.kept, a.fit, own)
+    _, _, survived = rounds._apply_incumbent_tie_mask(fresh, a.fit, own, tied, None, cfg, ctx, witness)
+    assert survived == 0
+
+
+@pytest.mark.method_unit("ls19", "ls20")
+def test_exact_and_near_ties_use_the_class_leader_and_original_founder_labels(monkeypatch):
+    tol = 1e-3
+    winner = _outcome([[0, 0, 0, 0], [1, 1, 1, 1]], score=-0.5 * tol)
+    tied = _outcome([[0, 0, 0, 0], [0, 1, 1, 1]], score=0.0)
+    other = _outcome([[0, 0, 0, 1], [1, 1, 1, 1]], score=-1.5 * tol)
+    task = _block_task(winner.fit.panel)
+    monkeypatch.setattr(rounds, "release", lambda fit, *a, **kw: _make_release(fit.panel))
+    for a, b in ((winner, tied), (tied, winner)):
+        near = rounds._near_outcomes([a, b, other], a, [a, b], tol)
+        panel, _, _ = rounds._consensus_panel_with_witness(
+            task, a, _make_release(a.fit.panel), [a, b], None, PathReleaseParameters(), near=near, tolerance=tol
+        )
+        # The disputed second founder sorts first. Only 0000 should soften at the last site.
+        np.testing.assert_array_equal(panel.calls, [[-1, 1, 1, 1], [0, 0, 0, 0]])
+        np.testing.assert_allclose(panel.alt_probability[:, 3], [0.95, 0.275], rtol=1e-9, atol=1e-10)

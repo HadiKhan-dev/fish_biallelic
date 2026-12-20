@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from haplotype_reconstruction.contracts.evidence import ContigEvidence, EvidenceDecisions
-from haplotype_reconstruction.contracts.likelihoods import CodedLikelihoods
+from haplotype_reconstruction.contracts.likelihoods import CodedLikelihoods, founder_likelihoods
 from haplotype_reconstruction.contracts.observations import PairArray, observation_counts, pair_views
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.contracts.source import ContigReads
@@ -21,6 +21,7 @@ from .compact import build_likelihoods
 from .likelihoods import _observation_mask
 from .likelihoods import likelihoods_by_sample as likelihoods_by_sample
 from .parameters import EvidenceParameters
+from .quality.sample_quality import contamination_posterior
 from .quality.site_quality import filter_sites
 from .read_sharing import ReadSharing
 from .read_model import calibrate as calibration
@@ -85,8 +86,21 @@ def prepare_contig(
         map_work=map_work,
     )
     total_depth = counts.sum(axis=(0, 2), dtype=np.int64)
-    discovery_sites = total_depth >= config.discovery_sites.threshold()
-    founder_excluded = np.zeros(kept.n_samples, bool) if samples is None else np.asarray(samples.flagged, bool)
+    depth_threshold = int(config.discovery_sites.threshold())
+    discovery_sites = total_depth >= depth_threshold
+    # Smooth C^1 depth ramp on site_information across [threshold - 1, 2*threshold - 1] so a +/-1 read crossing
+    # the discovery threshold does not jump site_information discontinuously from 0 to full MI (exact 0 below
+    # threshold, exact 1.0 at >= 2*threshold - 1).
+    if depth_threshold > 1:
+        s_depth = np.clip((total_depth.astype(np.float64) - float(depth_threshold - 1)) / float(depth_threshold), 0.0, 1.0)
+        discovery_weights = s_depth * s_depth * (3.0 - 2.0 * s_depth)
+    else:
+        discovery_weights = None
+    clean = np.ones(kept.n_samples)
+    if samples is not None and samples.applied and samples.significance_threshold is not None:
+        clean -= contamination_posterior(samples.lrt, samples.significance_threshold)
+    founder_excluded = clean <= 0.0
+    founder_gl = founder_likelihoods(likelihoods, clean)
     evidence_counts: np.ndarray | PairArray
     observed: np.ndarray | PairArray
     if isinstance(likelihoods, CodedLikelihoods):
@@ -95,9 +109,9 @@ def prepare_contig(
         with bounded_team(max(1, kept.n_samples)):
             observed = _observation_mask(counts)
         evidence_counts = counts
-    # the cohort of the founder view: QC-flagged libraries do not shape the outlier law
+    # Recount, cohort fit and founder construction share the same clean fractions.
     cohort, loo = leave_one_out_frequencies(
-        likelihoods, observed, kept.n_sites, excluded=founder_excluded,
+        founder_gl, observed, kept.n_sites, excluded=founder_excluded,
         map_work=map_work if map_cohort is None else map_cohort, full_cohort=True,
     )
     active_samples = (observation_counts(observed, axis=1) > 0) & ~founder_excluded
@@ -106,7 +120,9 @@ def prepare_contig(
         observed,
         cohort,
         active_samples=active_samples,
+        sample_weights=clean,
         discovery_sites=discovery_sites,
+        discovery_weights=discovery_weights,
     )
     evidence = ContigEvidence(
         payload_identity="",
@@ -120,6 +136,7 @@ def prepare_contig(
         observed=observed,
         discovery_sites=discovery_sites,
         founder_excluded=founder_excluded,
+        founder_weights=clean,
         site_information=site_info,
         search_alleles_reversed=search_alleles_reversed,
     )

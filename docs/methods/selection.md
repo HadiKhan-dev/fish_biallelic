@@ -75,7 +75,7 @@ Cost and scope: O(N L K^2); O(N L K^2 (K + L)). These terms describe the unit’
 <a id="ls06"></a>
 ## ls06 Trajectory-best selection with frequency-only refit (context rounds)
 
-Track the earliest strictly best selection state from the start through `TRAJECTORY_SELECTION_CAP` (32) accepted panel changes. Frequency updates within that portion compete too. The final endpoint always competes. This limits cubic context matchings and can omit a later intermediate optimum. Adopt it only if it clears the endpoint’s decision tolerance. Refit frequencies with the panel fixed, stopping where one EM step would not rise by more than the tolerance, or at the update cap. The returned model objective and context selection objective remain separate.
+Track the earliest strictly best selection state over the entire bounded GEM trajectory, including frequency changes. Compare distinct panels after refitting the competing frequencies, and replace the endpoint only on a gain above the decision tolerance. The model and context selection objectives remain separate. Each fit takes at most one new cubic matching per accepted update. The logarithmic update and round limits give a worst-case factor of O(log² K) on the cubic matching cost at fixed block length.
 
 The two refits at a fixed panel, this one and the refit after a run of context snaps ([ls07](#ls07)), are accelerated by squared extrapolation (SQUAREM, Varadhan and Roland 2008, steplength S3): an extrapolated step is stabilised by one EM step and kept only when it is at least as good as the plain EM step. The fixed points are EM's; at low depth, where EM converges slowly, one cycle of three likelihood passes replaces many single steps.
 
@@ -259,7 +259,13 @@ Cost and scope: O(K). These terms describe the unit’s work/storage dimensions;
 <a id="ls21"></a>
 ## ls21 Release rule (one-bit probability, favourable carriers, support) and release reuse
 
-Compute exact per-founder/site evidence from the copying posterior. Count favourable observed carriers with the strict gain rule, then apply inclusive probability/support thresholds. Invoke context rescue only afterwards. Reuse an incumbent release only when panel/frequencies and the absence of current/prior context rescue satisfy the complete predicate.
+Compute exact per-founder/site evidence from the copying posterior.
+The integer supporter report counts observed carriers above one half whose
+gain favours the allele by more than the margin. For release, taper count
+credit across one probability quantum above one half and one further gain
+margin. Favourable carrier mass tapers down to zero at neutral evidence.
+Compare the larger of the two totals with the support threshold. An
+incumbent stores this same direct support for witness rescue.
 
 Three quantities describe the confidence in a founder allele, and they are not interchangeable.
 
@@ -344,7 +350,19 @@ Cost and scope: O(N L_c S^2); O(N L_c); O(N B_sub S^2). These terms describe the
 <a id="ls28"></a>
 ## ls28 Context-refit site release, fallback and proposal construction (multiplicity, witness)
 
-Compute site-release marginals per sub-bin; reject multimodal or guard-withheld cells before applying named support and probability gates. For unmasked or intact single-carrier rows in subdivided blocks, `single_carrier_block_calls` consumes the 4D sub-binned cavity slice `(N, M_sub, K+1, K+1)`, evaluates single-carrier dominance per sub-bin, and pools contiguous sub-bin runs sharing the same dominant carrier into `non_dropout_llr` so short sub-bins retain power while mid-block carrier switches cannot contaminate one another. Prefer released refit calls, then retained calls, then eligible template fallback. Deduplicate local rows, combine witness masks and carry multiplicity into context proposals; the context dictionary code ([ls04](#ls04)) collapses identical local rows and called masks into a single claimer.
+Compute site-release marginals per sub-bin. Test each cell's posterior,
+support and residual uncertainty. Multimodality remains a diagnostic.
+For a single carrier, score the competing partners using their posterior
+weights. Taper support as a second sample or an unknown partner approaches
+the strongest one. Within a contiguous run of the same carrier, each
+sub-bin contributes its signed log likelihood ratio multiplied by the
+product of the dominance weights between it and the target, including
+both endpoints. Two directional passes give these totals in linear time.
+A zero weight separates the flanks and a fully supported run pools all
+its evidence. Shrink the posterior toward one half near the non-dropout
+threshold before testing the release level.
+
+Prefer released refit calls, then retained calls, then eligible template fallback. Deduplicate local rows, combine witness masks and carry multiplicity into context proposals; the context dictionary code ([ls04](#ls04)) collapses identical local rows and called masks into a single claimer.
 
 Implementation: [science/selection/context_refit.py](../../haplotype_reconstruction/science/selection/context_refit.py).
 
@@ -357,7 +375,11 @@ Cost and scope: O(N 2^K_c); O(N K^2); O(N (m² + 2^MAX_EXACT_BITS)). These terms
 
 **Accretion:** retained with its declared behaviour; see the [accretion register](../developer/accretions.md).
 
-Record per-bin background counts, combined posterior and support alongside the proposal. Downstream selection consumes the declared calls, founders and witness fields; these additional summaries do not alter admission or release.
+For context refit diagnostics compute the posterior mean number of
+background copies, including each bin's own observations. Average sub-bins
+in proportion to their site counts. Retain separate integer MAP reports
+for the selected local panel. Record the means, combined posterior and
+support alongside the in-memory proposal. Downstream selection consumes the declared calls, founders and witness fields; these additional summaries do not alter admission or release.
 
 Implementation: [science/selection/context_refit.py](../../haplotype_reconstruction/science/selection/context_refit.py).
 

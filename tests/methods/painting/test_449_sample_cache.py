@@ -13,7 +13,7 @@ from tests.methods.painting import _builders as pb
 pytestmark = pytest.mark.method_unit("pr14")
 
 
-def _case(monkeypatch, *, deep=0):
+def _case(monkeypatch, *, deep=0, corrected_rows=()):
     n = 20
     case = pb.simulated_component(449, n_samples=n, n_sites=40, spacing=125)
     dosage = pb.mosaic_dosage(case.haplotypes, case.labels)
@@ -34,7 +34,7 @@ def _case(monkeypatch, *, deep=0):
         reads = ReadEmissionBuilder(
             pb.builder(case.cohort), counts, case.positions, law, np.full(n, .01), depth.mean(axis=1),
             case.cohort, 1, config.read_state, library=np.arange(n) % 2, survivals=libraries,
-            foreign_read_share=.001, unit_batches=True,
+            corrected_rows=corrected_rows, foreign_read_share=.001, unit_batches=True,
         )
         return projected.ProjectedBuilder(reads, pb.genetic_map(), .01, 3 / 99)
 
@@ -136,7 +136,9 @@ def test_cache_admits_only_whole_rows_and_can_grow_after_a_replan(monkeypatch, c
 
 
 def test_mixed_and_all_bypassed_batches_are_interchangeable(monkeypatch):
-    cached, check, _ = _case(monkeypatch, deep=8)
+    # v4.52.0 D08-07: deep rows bypass only when foreign_depth == 0 (e.g. corrected rows); keep foreign_read_share > 0
+    # on uncorrected rows 8..19 so mixed and all-bypassed batches remain exercised.
+    cached, check, _ = _case(monkeypatch, deep=8, corrected_rows=tuple(range(8)))
     check(0, 8, range(8), pilot_rows=0)
     check(0, 16, range(8, 16))
     cached.clear()

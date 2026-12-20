@@ -861,17 +861,18 @@ Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconst
 
 | Field | Type | Role | Units | Stored | Default/schema |
 |---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | 1 | True | `5` |
+| `schema` | `int` | diagnostic | 1 | True | `6` |
 | `payload_identity` | `str` | obs | 1 | True | `required` |
 | `contig` | `str` | obs | 1 | True | `required` |
 | `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
 | `positions` | `NDArray[np.int64]` | obs | bp | True | `required` |
 | `counts` | `NDArray[np.int32] &#124; PairArray &#124; None` | obs | reads | True | `required` |
-| `likelihoods` | `NDArray[np.float64] &#124; CodedLikelihoods` | evidence | probability | True | `required` |
+| `likelihoods` | `NDArray[np.float64] &#124; CodedLikelihoods &#124; LikelihoodView` | evidence | probability | True | `required` |
 | `observed` | `NDArray[np.bool_] &#124; PairArray` | evidence | 1 | True | `required` |
 | `discovery_sites` | `NDArray[np.bool_]` | state | 1 | True | `required` |
 | `founder_excluded` | `NDArray[np.bool_]` | state | 1 | True | `required` |
 | `site_information` | `NDArray[np.float64]` | evidence | nats | True | `required` |
+| `founder_weights` | `NDArray[np.float64] &#124; None` | state | probability | True | `None` |
 | `cohort_frequencies` | `NDArray[np.float64] &#124; None` | state | probability | True | `None` |
 | `loo_frequencies` | `NDArray[np.float32] &#124; None` | state | probability | True | `None` |
 | `search_alleles_reversed` | `bool` | obs | 1 | True | `False` |
@@ -1513,6 +1514,7 @@ Source: [haplotype_reconstruction/contracts/panels.py](../../haplotype_reconstru
 | `inference` | `NDArray[np.int8]` | state | 1 | True | `required` |
 | `alt_probability` | `NDArray[np.float64]` | state | probability | True | `required` |
 | `support` | `NDArray[np.float64]` | report | count | True | `required` |
+| `reading_level` | `float &#124; None` | state | probability | True | `None` |
 
 ## panels.CountStepDecision
 
@@ -1575,6 +1577,7 @@ Source: [haplotype_reconstruction/contracts/panels.py](../../haplotype_reconstru
 | `break_after` | `str &#124; None` | call | 1 | False | `None` |
 | `count_call` | `CountCall &#124; None` | call | 1 | False | `None` |
 | `cohort_alt` | `NDArray[np.float64] &#124; None` | state | probability | False | `None` |
+| `reading_level` | `float &#124; None` | state | probability | False | `None` |
 
 ## panels.LocalPanel
 
@@ -1930,6 +1933,7 @@ Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruc
 | `observed` | `np.ndarray &#124; PairArray` | evidence | 1 | True | `required` |
 | `excluded` | `np.ndarray` | call | 1 | True | `required` |
 | `loo_frequencies` | `np.ndarray &#124; PhaseCohortSource` | state | probability | True | `required` |
+| `founder_weights` | `np.ndarray &#124; None` | state | probability | True | `None` |
 
 ## phase.PhaseStates
 
@@ -2595,6 +2599,7 @@ Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_recons
 | `unknown_mass` | `float` | state | 1 | True | `required` |
 | `favourable_band_cells` | `int` | diagnostic | 1 | True | `0` |
 | `context_cells` | `int` | state | 1 | True | `0` |
+| `direct_support` | `NDArray[np.float64] &#124; None` | state | expected count | True | `None` |
 
 ## selection.BankSummary
 
@@ -2622,7 +2627,7 @@ Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_recons
 | `calls` | `NDArray[np.int8]` | state | 1 | True | `required` |
 | `posterior_alt` | `NDArray[np.float64] &#124; None` | report | probability | True | `None` |
 | `support` | `NDArray[np.float64] &#124; None` | report | expected count | True | `None` |
-| `unknown_slots` | `NDArray[np.int8] &#124; None` | report | copies | True | `None` |
+| `unknown_slots` | `NDArray[np.float64] &#124; None` | report | expected copies | True | `None` |
 | `multiplicity` | `NDArray[np.int64] &#124; None` | state | count | True | `None` |
 | `witnessed` | `NDArray[np.bool_] &#124; None` | state | 1 | True | `None` |
 

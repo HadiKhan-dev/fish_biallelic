@@ -35,10 +35,11 @@ Method: docs/methods/relatedness.md#rl20.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numba
 import numpy as np
+from scipy.stats import t as _student_t
 
 from ...contracts.relatedness import RecombinationRateEstimate
 from ...core.concurrency import ThreadSource, thread_count
@@ -54,8 +55,11 @@ __all__ = ["RateFit", "estimate_rate", "decide", "rate_grid"]
 
 _DEFAULT_RATE = RateParameters()
 _PER_BP = 1e-8  # cM/Mb to Morgans per bp
-_UNIT_MORGANS = 1.0  # 1-Morgan material units for rate bootstrap (matches FamilyParameters.support_unit_morgans)
+_UNIT_MORGANS = 1.0  # 1-Morgan material units for rate uncertainty (matches FamilyParameters.support_unit_morgans)
 _TAIL_MORGANS = 0.5  # Tail-merge threshold (matches FamilyParameters.support_tail_morgans)
+_SITE_GATE_WIDTH_LOGIT = 1.0  # C1 smoothstep ramp width in log-odds [logit(tau) - width, logit(tau)] (D03-30)
+_MAX_INTERVAL_HALF_LOG = 10.0  # Smooth cap on log-rate CI half-width (nats) preventing exp overflow (D03-33)
+_EB_PENALTY_SCALE = 0.15  # Dimensionless Empirical-Bayes reliability penalty scale for working-rate shrinkage (D03-14)
 
 @kernel(
     overloads="f64[3]:?, i64[1], f64[2]",
@@ -111,10 +115,126 @@ def _grid_argmax(rates: np.ndarray, ll: np.ndarray) -> float:
     return refined_maximum(rates, ll, k)
 
 
+def _marginalise_nuisance(table: np.ndarray) -> np.ndarray:
+    """Smooth log-sum-exp marginalisation over the (E, A) nuisance grid: [..., E, A, R] -> [..., R] (D03-31).
+
+    Treats ``-inf`` cells as zero weight (e.g. ``eps == 0`` with a genotyping error) and propagates ``NaN`` only
+    when ``NaN`` is present at that rate index.
+    """
+    arr = np.asarray(table, dtype=np.float64)
+    lead = arr.shape[:-3]
+    ea = arr.shape[-3] * arr.shape[-2]
+    r_len = arr.shape[-1]
+    flat = arr.reshape(lead + (ea, r_len))
+    has_nan = np.any(np.isnan(flat), axis=-2)
+    fin = np.isfinite(flat)
+    safe_vals = np.where(fin, flat, -np.inf)
+    top = np.max(safe_vals, axis=-2, keepdims=True)
+    fin_top = np.isfinite(top)
+    safe_top = np.where(fin_top, top, 0.0)
+    with np.errstate(invalid="ignore", over="ignore"):
+        ex = np.where(fin, np.exp(flat - safe_top), 0.0)
+    total = ex.sum(axis=-2)
+    log_ea = math.log(max(1, ea))
+    return np.where(
+        has_nan,
+        np.nan,
+        np.where(total > 0.0, safe_top[..., 0, :] + np.log(np.maximum(total, 1e-300)) - log_ea, -np.inf),
+    )
+
+
+def _nuisance_posterior(table: np.ndarray, rates: np.ndarray, rate_val: float) -> np.ndarray:
+    """Smooth posterior weights [E, A] over the nuisance grid linearly interpolated at ``log(rate_val)`` (D03-31)."""
+    e_len, a_len, r_len = table.shape
+    if r_len == 0 or not (np.isfinite(rate_val) and rate_val > 0.0):
+        return np.full((e_len, a_len), 1.0 / max(1, e_len * a_len), dtype=np.float64)
+    log_rates = np.log(rates)
+    if r_len == 1:
+        slice_ea = np.asarray(table[:, :, 0], dtype=np.float64)
+    else:
+        h = float(log_rates[1] - log_rates[0])
+        u = min(max((math.log(rate_val) - float(log_rates[0])) / h, 0.0), float(r_len - 1))
+        lo = min(int(math.floor(u)), r_len - 2)
+        t = u - lo
+        s0 = np.asarray(table[:, :, lo], dtype=np.float64)
+        s1 = np.asarray(table[:, :, lo + 1], dtype=np.float64)
+        both_fin = np.isfinite(s0) & np.isfinite(s1)
+        slice_ea = np.where(both_fin, (1.0 - t) * s0 + t * s1, np.where(t < 0.5, s0, s1))
+    fin = np.isfinite(slice_ea)
+    if not np.any(fin):
+        return np.full((e_len, a_len), 1.0 / max(1, e_len * a_len), dtype=np.float64)
+    top = float(np.max(slice_ea[fin]))
+    with np.errstate(invalid="ignore", over="ignore"):
+        w = np.where(fin, np.exp(slice_ea - top), 0.0)
+    tot = float(w.sum())
+    if not (tot > 0.0 and np.isfinite(tot)):
+        return np.full((e_len, a_len), 1.0 / max(1, e_len * a_len), dtype=np.float64)
+    return w / tot
+
+
+def _fit_profile(profile: np.ndarray, rates: np.ndarray) -> tuple[float, int, bool]:
+    """(rate, modal rate index, at_grid_edge) of a 1-D nuisance-marginalised log-likelihood profile [R]."""
+    fin = np.isfinite(profile)
+    if not np.any(fin):
+        return float("nan"), 0, False
+    safe = np.where(fin, profile, -np.inf)
+    r = int(np.argmax(safe))
+    edge = r in (0, len(rates) - 1)
+    if edge or not np.all(np.isfinite(profile[r - 1 : r + 2])):
+        return float(rates[r]), r, edge
+    return float(refined_maximum(rates, profile, r)), r, edge
+
+
 def _fit(table: np.ndarray, rates: np.ndarray) -> tuple[float, int, int, bool]:
-    """(rate, error index, nuisance index, at a grid edge) of a composite table [E, A, R]."""
-    e, a, r = np.unravel_index(int(np.argmax(table)), table.shape)
-    return _grid_argmax(rates, table[e, a]), int(e), int(a), r in (0, len(rates) - 1)
+    """(rate, modal error index, modal nuisance index, at a grid edge) of a composite table [E, A, R].
+
+    Marginalises the ``(E, A)`` nuisance grid via smooth log-sum-exp before continuous log-rate refinement (D03-31).
+    """
+    profile = _marginalise_nuisance(table)
+    est, r, edge = _fit_profile(profile, rates)
+    if not np.isfinite(est):
+        return float("nan"), 0, 0, False
+    sl = np.asarray(table[:, :, r], dtype=np.float64)
+    fin = np.isfinite(sl)
+    if np.any(fin):
+        e, a = np.unravel_index(int(np.argmax(np.where(fin, sl, -np.inf))), sl.shape)
+    else:
+        e, a = 0, 0
+    return est, int(e), int(a), edge
+
+
+def _eval_profile_and_derivs(profile: np.ndarray, log_rates: np.ndarray, theta: float) -> tuple[float, float, float]:
+    """Evaluate smooth C1 cubic-Hermite value, 1st derivative (score), and -2nd derivative (Fisher info) of
+    ``profile`` [R] at log-rate ``theta`` on uniform ``log_rates`` [R]."""
+    r_len = len(log_rates)
+    if r_len == 0 or not np.all(np.isfinite(profile)):
+        return float("nan"), 0.0, 0.0
+    if r_len == 1:
+        return float(profile[0]), 0.0, 0.0
+    h = float(log_rates[1] - log_rates[0])
+    u = min(max((theta - float(log_rates[0])) / h, 0.0), float(r_len - 1))
+    if r_len == 2:
+        slope = float((profile[1] - profile[0]) / h)
+        val = float((1.0 - u) * profile[0] + u * profile[1])
+        return val, slope, 0.0
+    d1 = np.empty(r_len, dtype=np.float64)
+    d2 = np.empty(r_len, dtype=np.float64)
+    d1[1:-1] = (profile[2:] - profile[:-2]) / (2.0 * h)
+    d2[1:-1] = (profile[2:] - 2.0 * profile[1:-1] + profile[:-2]) / (h * h)
+    d1[0] = (-3.0 * profile[0] + 4.0 * profile[1] - profile[2]) / (2.0 * h)
+    d1[-1] = (3.0 * profile[-1] - 4.0 * profile[-2] + profile[-3]) / (2.0 * h)
+    d2[0] = d2[1]
+    d2[-1] = d2[-2]
+    idx = min(int(math.floor(u)), r_len - 2)
+    t = u - idx
+    y0, y1 = float(profile[idx]), float(profile[idx + 1])
+    m0, m1 = float(d1[idx]) * h, float(d1[idx + 1]) * h
+    t2 = t * t
+    t3 = t2 * t
+    val = (2.0 * t3 - 3.0 * t2 + 1.0) * y0 + (t3 - 2.0 * t2 + t) * m0 + (-2.0 * t3 + 3.0 * t2) * y1 + (t3 - t2) * m1
+    slope = ((6.0 * t2 - 6.0 * t) * y0 + (3.0 * t2 - 4.0 * t + 1.0) * m0 + (-6.0 * t2 + 6.0 * t) * y1 + (3.0 * t2 - 2.0 * t) * m1) / h
+    neg_curv = -((1.0 - t) * float(d2[idx]) + t * float(d2[idx + 1]))
+    return val, slope, neg_curv
 
 
 @dataclass(frozen=True)
@@ -124,7 +244,7 @@ class _Family:
     model: str
     pairs: int
     table: np.ndarray | None  # [C, E, A, R], pair-weighted; None when not tabulated
-    sites: float  # median selected sites per pair over the genome
+    sites: float  # median effective selected sites per pair over the genome
     units: np.ndarray | None = None  # [U, E, A, R]: the same split by equal-material unit of the support axis
 
 
@@ -147,10 +267,39 @@ class RateFit:
     inconsistency: dict[int, float]
     gate_passed: bool
     gate_reason: str
+    effective_families: float = float("nan")
+    family_weights: dict[int, float] = field(default_factory=dict)
 
     @property
     def used_families(self) -> int:
         return sum(1 for value in self.status.values() if value == "used")
+
+
+@kernel(overloads="f64*3", cache=True, inline="always", nogil=True)
+def _smooth_prob_gate(p, tau, width_logit):
+    """C1 smoothstep gate ramping from ``0.0`` to ``1.0`` on ``[logit(tau) - width_logit, logit(tau)]`` (D03-30).
+
+    Sites meeting the strict posterior threshold ``p >= tau`` keep exact weight ``1.0`` (zero attenuation or error
+    distortion on clean sites), while borderline sites in ``[logit(tau) - width_logit, logit(tau)]`` taper smoothly
+    to exact ``0.0`` with continuous value and zero derivative at both endpoints.
+    """
+    if tau <= 0.0:
+        return 1.0
+    if tau >= 1.0:
+        return 1.0 if p >= 1.0 else 0.0
+    if p <= 0.0:
+        return 0.0
+    if p >= 1.0:
+        return 1.0
+    l_tau = math.log(tau / (1.0 - tau))
+    l_p = math.log(p / (1.0 - p))
+    if l_p >= l_tau:
+        return 1.0
+    lo = l_tau - width_logit
+    if l_p <= lo:
+        return 0.0
+    t = (l_p - lo) / width_logit
+    return t * t * (3.0 - 2.0 * t)
 
 
 @kernel(
@@ -164,34 +313,34 @@ class RateFit:
 def _site_emissions_window(
     base, base_kids, Ci, Cj, gi, gj, oi, oj, c_off, g_off, o_off, pos, unit, tau, tau_kids, xor, em, x, u
 ):
-    """Fill em[:n], x[:n] and u[:n] (each selected site's material unit, from ``unit``) for the pair's jointly
-    observed selected sites; return (n, summed log row maxima). ``Ci``, ``Cj``, ``gi``, ``gj``, ``oi``, ``oj`` are rows
-    of C-contiguous genome arrays read at the contig's offsets ``c_off``, ``g_off``, ``o_off`` (no contig slice is
+    """Fill em[:n], x[:n] and u[:n] (each active site's material unit, from ``unit``) for the pair's jointly
+    observed sites; return ``(n, effective_sites)``. ``Ci``, ``Cj``, ``gi``, ``gj``, ``oi``, ``oj`` are rows of
+    C-contiguous genome arrays read at the contig's offsets ``c_off``, ``g_off``, ``o_off`` (no contig slice is
     copied); ``base``, ``base_kids``, ``pos`` and ``unit`` are the contig's own.
 
-    Selection, from the leave-pair-out parental law w: xor, the (1, 1) posterior >= tau; else the most likely pair has
-    posterior >= tau and a heterozygous parent and, with tau_kids > 0, the other members (conditional on the prior,
-    both slots latent in base_kids) support that unordered pair with posterior >= tau_kids. Emission: the pair's
-    likelihood of each state (I_u I_v = 00, 01, 10, 11) averaged over w; xor stores (e00, (e01 + e10) / 2, e11) in
-    em[:, 0:3]. Rows are divided by their maxima. The plain form of this arithmetic is the test oracle
-    ``tests/support/rate_reference.py``."""
+    Soft segregation weighting (D03-30): replaces hard leave-pair-out posterior and children-only segregation cutoffs
+    with C1 smoothstep weights ``alpha in [0, 1]`` on ``[logit(tau) - width, logit(tau)]``, combined symmetrically
+    across heterozygous parental pairs. Borderline sites (``0 < alpha < 1``) apply power-tempered emissions
+    ``bar * ((e + b_fl) / (bar + b_fl)) ** alpha`` (with vanishing floor ``b_fl = 1e-4 * (1 - alpha)^2 * bar``),
+    which scales log-likelihood ratios cleanly by ``alpha`` without injecting fake sequencing error, hits exact ``e``
+    at ``alpha == 1``, and approaches flat ``bar`` (identical by Chapman-Kolmogorov to site omission) as ``alpha -> 0``.
+    ``effective_sites`` accumulates ``sum(alpha)``. Plain-Python oracle: ``tests/support/rate_reference.py``."""
     n = 0
-    logm = 0.0
+    eff_sites = 0.0
     M = pos.shape[0]
     w = np.empty(9)
     wk = np.empty(9)
     e = np.empty(4)
+    width_logit = _SITE_GATE_WIDTH_LOGIT
     for site in range(M):
         if not (oi[o_off + site] and oj[o_off + site]):
             continue
         cs = c_off + site
         mx = -1e308
-        km = 0
         for k in range(9):
             w[k] = base[site, k] - Ci[cs, k] - Cj[cs, k]
             if w[k] > mx:
                 mx = w[k]
-                km = k
         tot = 0.0
         for k in range(9):
             w[k] = np.exp(w[k] - mx)
@@ -199,14 +348,16 @@ def _site_emissions_window(
         for k in range(9):
             w[k] /= tot
         if xor:
-            if w[4] < tau:
+            alpha = _smooth_prob_gate(w[4], tau, width_logit)
+            if alpha <= 0.0:
                 continue
         else:
-            if w[km] < tau:
-                continue
-            gu0 = km // 3
-            gv0 = km % 3
-            if gu0 != 1 and gv0 != 1:
+            a1 = _smooth_prob_gate(w[1], tau, width_logit)
+            a3 = _smooth_prob_gate(w[3], tau, width_logit)
+            a4 = _smooth_prob_gate(w[4], tau, width_logit)
+            a5 = _smooth_prob_gate(w[5], tau, width_logit)
+            a7 = _smooth_prob_gate(w[7], tau, width_logit)
+            if a1 <= 0.0 and a3 <= 0.0 and a4 <= 0.0 and a5 <= 0.0 and a7 <= 0.0:
                 continue
             if tau_kids > 0.0:
                 mk = -1e308
@@ -218,9 +369,18 @@ def _site_emissions_window(
                 for k in range(9):
                     wk[k] = np.exp(wk[k] - mk)
                     tk += wk[k]
-                support = wk[km] if gu0 == gv0 else wk[km] + wk[3 * gv0 + gu0]
-                if support / tk < tau_kids:
-                    continue
+                inv_tk = 1.0 / tk
+                g01 = _smooth_prob_gate((wk[1] + wk[3]) * inv_tk, tau_kids, width_logit)
+                g11 = _smooth_prob_gate(wk[4] * inv_tk, tau_kids, width_logit)
+                g12 = _smooth_prob_gate((wk[5] + wk[7]) * inv_tk, tau_kids, width_logit)
+                a1 *= g01
+                a3 *= g01
+                a4 *= g11
+                a5 *= g12
+                a7 *= g12
+            alpha = 1.0 - (1.0 - a1) * (1.0 - a3) * (1.0 - a4) * (1.0 - a5) * (1.0 - a7)
+            if alpha <= 0.0:
+                continue
         gs = g_off + site
         gi0 = np.float64(gi[gs, 0])
         gi1 = np.float64(gi[gs, 1])
@@ -248,14 +408,14 @@ def _site_emissions_window(
         p21 = gi2 * gj1
         p22 = gi2 * gj2
         a0 = 0.5 * (p01 + p10)
-        a1 = 0.5 * (p00 + p11)
+        a1_v = 0.5 * (p00 + p11)
         b0 = 0.5 * (p12 + p21)
         b1 = 0.5 * (p11 + p22)
         c0 = w0 * p00 + (w2 + w6) * p11 + w8 * p22
         u0 = w3 * a0 + w5 * b0
-        u1 = w3 * a1 + w5 * b1
+        u1 = w3 * a1_v + w5 * b1
         v0 = w1 * a0 + w7 * b0
-        v1 = w1 * a1 + w7 * b1
+        v1 = w1 * a1_v + w7 * b1
         h0 = w4 * (0.25 * (p02 + p20) + 0.5 * p11)
         h1 = w4 * (0.5 * (a0 + b0))
         h3 = w4 * (0.25 * (p00 + p22) + 0.5 * p11)
@@ -268,20 +428,48 @@ def _site_emissions_window(
             m = max(e0, max(e1, e2))
             if m <= 0:
                 continue
-            em[n, 0] = e0 / m
-            em[n, 1] = e1 / m
-            em[n, 2] = e2 / m
+            e0 /= m
+            e1 /= m
+            e2 /= m
+            if alpha < 1.0:
+                bar = 0.25 * e0 + 0.5 * e1 + 0.25 * e2
+                om = 1.0 - alpha
+                b_fl = 1e-4 * om * om * bar
+                inv_b = 1.0 / (bar + b_fl)
+                em[n, 0] = bar * ((e0 + b_fl) * inv_b) ** alpha
+                em[n, 1] = bar * ((e1 + b_fl) * inv_b) ** alpha
+                em[n, 2] = bar * ((e2 + b_fl) * inv_b) ** alpha
+            else:
+                em[n, 0] = e0
+                em[n, 1] = e1
+                em[n, 2] = e2
         else:
             m = max(max(e[0], e[1]), max(e[2], e[3]))
             if m <= 0:
                 continue
-            for s in range(4):
-                em[n, s] = e[s] / m
+            e0 = e[0] / m
+            e1 = e[1] / m
+            e2 = e[2] / m
+            e3 = e[3] / m
+            if alpha < 1.0:
+                bar = 0.25 * (e0 + e1 + e2 + e3)
+                om = 1.0 - alpha
+                b_fl = 1e-4 * om * om * bar
+                inv_b = 1.0 / (bar + b_fl)
+                em[n, 0] = bar * ((e0 + b_fl) * inv_b) ** alpha
+                em[n, 1] = bar * ((e1 + b_fl) * inv_b) ** alpha
+                em[n, 2] = bar * ((e2 + b_fl) * inv_b) ** alpha
+                em[n, 3] = bar * ((e3 + b_fl) * inv_b) ** alpha
+            else:
+                em[n, 0] = e0
+                em[n, 1] = e1
+                em[n, 2] = e2
+                em[n, 3] = e3
         x[n] = pos[site]
         u[n] = unit[site]
-        logm += np.log(m)
+        eff_sites += alpha
         n += 1
-    return n, logm
+    return n, eff_sites
 
 
 @kernel(overloads=(), cache=True, nogil=True, inline="always")
@@ -704,11 +892,11 @@ def _pair_tables_window(
             j = pairs[t, 1]
             x = np.empty(M)
             em = np.empty((M, 4))
-            n, _lm = _site_emissions_window(
+            n, eff_s = _site_emissions_window(
                 base, base_kids, C[i], C[j], g[i], g[j], obs[i], obs[j], c_off, g_off, o_off,
                 pos, unit, tau, tau_kids, xor, em, x, u_all[t],
             )
-            nsites[t] = n
+            nsites[t] = eff_s
             n_all[t] = n
             if n == 0:
                 continue
@@ -767,11 +955,11 @@ def _pair_tables_window(
             x = np.empty(M)
             em = np.empty((M, 4))
             u = np.empty(M, np.int64)
-            n, _lm = _site_emissions_window(
+            n, eff_s = _site_emissions_window(
                 base, base_kids, C[i], C[j], g[i], g[j], obs[i], obs[j], c_off, g_off, o_off,
                 pos, unit, tau, tau_kids, xor, em, x, u,
             )
-            nsites[t] = n
+            nsites[t] = eff_s
             if n == 0:
                 continue
             dists = np.empty(n)
@@ -1016,19 +1204,8 @@ def _prepare_family_tables(
         sequenced = (u >= 0) + (v >= 0)
         model = "two_indicator" if sequenced else "xor"
         pairs = np.asarray([(m[a], m[b]) for a in range(n) for b in range(a + 1, n)], dtype=np.int64)
-        insufficient_info = n - 2 + 2 * sequenced < parameters.minimum_information
-        # In 1-source mode, segregation_posterior >= 0.5 requires leave-pair-out children alone (both slots latent)
-        # to support the parental genotype pair: n=2 has 0 other children (0 sites possible) and n=3 has only 1 other
-        # child (passing only 1-3 MAF-edge artifact sites that inflate used_families and blow up bootstrap CIs).
-        insufficient_seg = (
-            not classed
-            and sequenced > 0
-            and parameters.segregation_posterior >= 0.5
-            and n - 2 < parameters.minimum_information
-        )
-        if insufficient_info or insufficient_seg:
-            result[f] = _Family(f, n, model, len(pairs), None, float("nan"))
-            continue
+        # D03-32: tabulate every family with >= 2 siblings (at least one pair) without hard n < 4 or
+        # minimum_information drop; families with little/no signal naturally receive near-zero Fisher information.
         plans.append((f, np.asarray(m, dtype=np.int64), (u, v), model, pairs))
     if classed and plans:
         thread_count(threads)
@@ -1107,6 +1284,37 @@ def _rate_class_site_step(m_sites: int, classes: int, g_len: int, width: int) ->
         return 1
     per_site = max(1, (width + 2 * g_len + classes * g_len) * 8)
     return min(m_sites, max(1, min(16_384, int(_rel_params.ANCESTRY_CHUNK_BYTES) // per_site)))
+
+
+def _composition_slot_table(
+    held: np.ndarray,
+    class_type: np.ndarray,
+    sample_type: np.ndarray,
+    sa: int,
+    sb: int,
+    u: int,
+    v: int,
+) -> np.ndarray:
+    """Evaluate family composition log-likelihood table for slots ``(sa, sb)`` (D03-27).
+
+    Supports both continuous 2-D ``float64 [N, T]`` linear-interpolation weights and legacy 1-D ``int64 [N]`` indices.
+    """
+    if sample_type.ndim == 2 and (sa >= 0 or sb >= 0):
+        t_len = int(held.shape[-1])
+        if sa < 0:
+            wu = np.zeros((len(class_type), t_len), dtype=np.float64)
+            wu[np.arange(len(class_type)), class_type] = 1.0
+        else:
+            wu = np.asarray(sample_type[[u]], dtype=np.float64)
+        if sb < 0:
+            wv = np.zeros((len(class_type), t_len), dtype=np.float64)
+            wv[np.arange(len(class_type)), class_type] = 1.0
+        else:
+            wv = np.asarray(sample_type[[v]], dtype=np.float64)
+        return wu @ held @ wv.T
+    tu = class_type if sa < 0 else sample_type[[u]]
+    tv = class_type if sb < 0 else sample_type[[v]]
+    return held[tu[:, None], tv[None, :]]
 
 
 def _class_weights_chunked(
@@ -1190,9 +1398,7 @@ def _class_weights_chunked(
     def _finish(table: np.ndarray, sa: int, sb: int) -> np.ndarray:
         if held is not None:
             assert class_type is not None and sample_type is not None
-            tu = class_type if sa < 0 else sample_type[[u]]
-            tv = class_type if sb < 0 else sample_type[[v]]
-            table = table + held[tu[:, None], tv[None, :]]
+            table = table + _composition_slot_table(held, class_type, sample_type, sa, sb, u, v)
         out = np.exp(table - table.max())
         return out / out.sum()
 
@@ -1260,9 +1466,7 @@ def _class_weights(
         else:
             class_family_table(member_sum, member_sum, 0.0, a, b, laws, posterior, 0, M, table)
         if held is not None:
-            tu = class_type if a < 0 else sample_type[[su]]
-            tv = class_type if b < 0 else sample_type[[sv]]
-            table += held[tu[:, None], tv[None, :]]
+            table += _composition_slot_table(held, class_type, sample_type, a, b, su, sv)
         table = np.exp(table - table.max())  # the classes' prior weights are equal
         return table / table.sum()
 
@@ -1306,7 +1510,6 @@ def _exclude_inconsistent(
     fin_abs = np.where(np.isfinite(X_full_all), np.abs(X_full_all), 0.0)
     row_max_abs = fin_abs.max(axis=tuple(range(1, fin_abs.ndim)), initial=0.0)
     cur_max_abs = float(row_max_abs.max(initial=0.0))
-    cur_scale = 2.0 ** math.floor(math.log2(cur_max_abs)) if cur_max_abs > 0.0 else 1.0
     alive = list(range(len(keys_all)))
     while len(alive) >= 3:
         X = X_all[alive]
@@ -1353,13 +1556,92 @@ def _exclude_inconsistent(
         del keep[worst]
         if len(alive) >= 3 and float(row_max_abs[popped]) == cur_max_abs:
             new_max = float(row_max_abs[alive].max(initial=0.0))
-            new_scale = 2.0 ** math.floor(math.log2(new_max)) if new_max > 0.0 else 1.0
-            if new_scale != cur_scale:
+            if new_max != cur_max_abs:
                 sub_order = _canonical_family_order(X_full_all[alive])
                 alive = [alive[int(i)] for i in sub_order]
-                cur_scale = new_scale
             cur_max_abs = new_max
     return [keep[k] for k in sorted(keep)], dropped
+
+
+def _robust_family_weights(
+    fam_profiles: np.ndarray,
+    rates: np.ndarray,
+    scale_nats: float,
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Smooth redescending Cauchy-squared IRLS M-estimator over family log-likelihood profiles [F, R] (D03-13).
+
+    Minimises ``sum_f c0 * arctan(d_f(theta) / c0)`` globally on the log-rate grid (50% breakdown point against
+    arbitrarily large outlier families), then refines by fixed-point IRLS weights ``w_f = 1 / (1 + (d_f / c0)^2)``
+    in ``(0, 1]`` where ``d_f = max(0, L_f(theta_f*) - L_f(theta))`` is family ``f``'s continuous rate discrepancy
+    (nats) and ``c0 = scale_nats`` (``inconsistency_nats``). Flat or non-finite family profiles receive ``w_f = 0``.
+
+    Returns ``(estimate, weights [F], discrepancies [F], active [F], at_grid_edge)``.
+    """
+    F, R = fam_profiles.shape
+    if F == 0 or R == 0:
+        return float("nan"), np.zeros(F, dtype=np.float64), np.full(F, np.nan), np.zeros(F, dtype=np.bool_), False
+    c0 = max(1e-6, float(scale_nats))
+    log_rates = np.log(rates)
+    all_fin = np.all(np.isfinite(fam_profiles), axis=1)
+    safe = np.where(np.isfinite(fam_profiles), fam_profiles, -np.inf)
+    own_max = np.max(safe, axis=1)
+    own_min = np.min(np.where(np.isfinite(fam_profiles), fam_profiles, np.inf), axis=1)
+    active = all_fin & np.isfinite(own_max) & np.isfinite(own_min) & ((own_max - own_min) > 1e-12)
+    if not np.any(active):
+        return float("nan"), np.zeros(F, dtype=np.float64), np.full(F, np.nan), active, False
+
+    # Precompute each active family's continuous own-maximum log-likelihood (independent of pooled theta).
+    fam_own_max = np.full(F, np.nan, dtype=np.float64)
+    for f in range(F):
+        if not active[f]:
+            continue
+        f_est, _, _ = _fit_profile(fam_profiles[f], rates)
+        if np.isfinite(f_est) and f_est > 0.0:
+            v_max, _, _ = _eval_profile_and_derivs(fam_profiles[f], log_rates, math.log(f_est))
+            fam_own_max[f] = max(float(own_max[f]), float(v_max)) if np.isfinite(v_max) else float(own_max[f])
+        else:
+            fam_own_max[f] = float(own_max[f])
+
+    # Global bounded robust M-estimator objective on the rate grid: J(r) = -sum_f c0 * arctan(d_f(r) / c0).
+    D = np.where(active[:, None], np.maximum(own_max[:, None] - safe, 0.0), 0.0)
+    J = -np.sum(np.where(active[:, None], c0 * np.arctan(D / c0), 0.0), axis=0)
+    est, _, edge = _fit_profile(J, rates)
+    if not (np.isfinite(est) and est > 0.0):
+        return float("nan"), np.zeros(F, dtype=np.float64), np.full(F, np.nan), active, False
+
+    theta = math.log(est)
+    w = np.zeros(F, dtype=np.float64)
+    discs = np.full(F, np.nan, dtype=np.float64)
+    clean_profs = np.where(active[:, None], fam_profiles, 0.0)
+    for _ in range(10):
+        for f in range(F):
+            if not active[f]:
+                continue
+            vf, _, _ = _eval_profile_and_derivs(fam_profiles[f], log_rates, theta)
+            d = max(0.0, float(fam_own_max[f]) - float(vf))
+            discs[f] = d
+            ratio = d / c0
+            w[f] = 1.0 / (1.0 + ratio * ratio)
+        pooled = (w[:, None] * clean_profs).sum(axis=0)
+        est_new, _, edge = _fit_profile(pooled, rates)
+        if not (np.isfinite(est_new) and est_new > 0.0):
+            break
+        theta_new = math.log(est_new)
+        est = est_new
+        if abs(theta_new - theta) < 1e-10:
+            theta = theta_new
+            break
+        theta = theta_new
+    # Final discrepancy & weight refresh at the converged theta for exact self-consistency.
+    for f in range(F):
+        if not active[f]:
+            continue
+        vf, _, _ = _eval_profile_and_derivs(fam_profiles[f], log_rates, theta)
+        d = max(0.0, float(fam_own_max[f]) - float(vf))
+        discs[f] = d
+        ratio = d / c0
+        w[f] = 1.0 / (1.0 + ratio * ratio)
+    return float(est), w, discs, active, bool(edge)
 
 
 def _canonical_family_order(X: np.ndarray) -> np.ndarray:
@@ -1374,7 +1656,7 @@ def _canonical_family_order(X: np.ndarray) -> np.ndarray:
     finite = np.isfinite(X)
     vals = np.where(finite, X, 0.0)
     max_abs = float(np.max(np.abs(vals))) if vals.size else 0.0
-    scale = 2.0 ** math.floor(math.log2(max_abs)) if max_abs > 0.0 else 1.0
+    scale = max_abs if max_abs > 0.0 else 1.0
     q = np.rint((vals / scale) * 1e8).astype(np.int64)
     q_flat = q.reshape(F, -1)
     q_unit = q.reshape(F, X.shape[1], -1).sum(axis=2)
@@ -1413,7 +1695,7 @@ def _canonical_unit_order(X: np.ndarray) -> np.ndarray:
     finite = np.isfinite(X)
     vals = np.where(finite, X, 0.0)
     max_abs = float(np.max(np.abs(vals))) if vals.size else 0.0
-    scale = 2.0 ** math.floor(math.log2(max_abs)) if max_abs > 0.0 else 1.0
+    scale = max_abs if max_abs > 0.0 else 1.0
     q = np.rint((vals / scale) * 1e8).astype(np.int64)
     q_fu = q.reshape(F, U, -1).sum(axis=2)  # [F, U]
     q_rate = q.sum(axis=(0, 2, 3))  # [U, R]
@@ -1465,29 +1747,31 @@ def _bootstrap(X: np.ndarray, rates: np.ndarray, parameters: RateParameters):
     reps = int(parameters.bootstrap_replicates)
     if reps <= 0:
         return (float("nan"), float("nan")), kind
-    flat = np.ascontiguousarray(by_family.reshape(F * Cn, -1), dtype=np.float64)
-    all_fin = bool(np.isfinite(flat).all())
-    r_step = max(1, max(1, int(_UNIT_TABLE_BUDGET_BYTES)) // max(1, F * Cn * 8))
-    draws = np.empty(reps, dtype=np.float64)
-    for r_lo in range(0, reps, r_step):
-        r_hi = min(reps, r_lo + r_step)
-        r_len = r_hi - r_lo
-        W = np.zeros((r_len, F * Cn), dtype=np.float64)
-        for rep in range(r_len):
-            for f in rng.integers(0, F, F).tolist():
-                if Cn > 1:
-                    np.add.at(W[rep], int(f) * Cn + rng.integers(0, Cn, Cn), 1.0)
-                else:
-                    W[rep, int(f)] += 1.0
-        if all_fin:
-            accs = (W @ flat).reshape((r_len,) + X.shape[2:])
-        else:
-            accs = np.empty((r_len,) + X.shape[2:], dtype=np.float64)
-            for rep in range(r_len):
-                nz = np.flatnonzero(W[rep] > 0.0)
-                accs[rep] = (W[rep, nz] @ flat[nz]).reshape(X.shape[2:]) if len(nz) else 0.0
-        for rep in range(r_len):
-            draws[r_lo + rep] = _fit(accs[rep], rates)[0]
+    grid_shape = X.shape[2:]
+    grid_size = int(np.prod(grid_shape))
+    # D03-60: use the exact same counter-based dyadic Multinomial RNG as _bootstrap_streamed so bootstrap
+    # realizations never switch discontinuously across RAM-budget thresholds.
+    rem_dtype = np.int32 if F * Cn <= 2_147_483_647 else np.int64
+    m_rf = np.zeros((reps, F), dtype=rem_dtype)
+    for rep in range(reps):
+        np.add.at(m_rf[rep], rng.integers(0, F, F), 1)
+    root_rem = m_rf * rem_dtype(Cn)
+    accs = np.zeros((reps, grid_size), dtype=np.float64)
+    nonfin: list[np.ndarray] | None = None
+    targets = np.arange(Cn, dtype=np.int64)
+
+    def _emit_unit(idx: int, w_u: np.ndarray) -> None:
+        nonlocal nonfin
+        b_mat = np.ascontiguousarray(by_family[:, idx].reshape(F, grid_size), dtype=np.float64)
+        nonfin = _accum_weighted_block(accs, nonfin, w_u, b_mat)
+
+    _dyadic_multinomial_weights(root_rem, Cn, targets, parameters.bootstrap_seed, _emit_unit)
+    if nonfin is not None:
+        nan_m, pos_m, neg_m = nonfin
+        bad_nan = nan_m | (pos_m & neg_m)
+        accs = np.where(bad_nan, np.nan, np.where(pos_m, np.inf, np.where(neg_m, -np.inf, accs)))
+    accs_3d = accs.reshape((reps,) + grid_shape)
+    draws = np.asarray([_fit(accs_3d[rep], rates)[0] for rep in range(reps)], dtype=np.float64)
     return (float(np.percentile(draws, 2.5)), float(np.percentile(draws, 97.5))), kind
 
 
@@ -1674,7 +1958,7 @@ def _bootstrap_streamed(
         return (float("nan"), float("nan")), "family_unit", Cn
 
     # Pass 2: streaming canonical unit and family orders matching _canonical_unit_order / _canonical_family_order.
-    scale = 2.0 ** math.floor(math.log2(max_abs)) if max_abs > 0.0 else 1.0
+    scale = max_abs if max_abs > 0.0 else 1.0
     occ_pos = np.full(n_u, -1, dtype=np.int64)
     occ_pos[occupied] = np.arange(Cn, dtype=np.int64)
     finite_u = np.zeros(Cn, dtype=np.int64)
@@ -1928,97 +2212,45 @@ def _bootstrap_streamed(
     raw_f_to_canon = np.empty(F, dtype=np.int64)
     raw_f_to_canon[fam_order] = np.arange(F, dtype=np.int64)
 
-    # Pass 3: accumulate [reps, E * A * R] bootstrap replicates in bounded unit/family chunks.
+    # Pass 3: accumulate [reps, E * A * R] bootstrap replicates in bounded unit/family chunks using the
+    # same counter-based dyadic Multinomial RNG as _bootstrap (D03-60: zero 128 MiB RNG-switch seam).
     accs = np.zeros((reps, grid_size), dtype=np.float64)
     nonfin: list[np.ndarray] | None = None
     rng = np.random.default_rng(parameters.bootstrap_seed)
-    w_cells = reps * F * Cn
-    if w_cells * 2 <= budget:
-        use_i32 = w_cells * 4 <= budget
-        w_dtype = np.int32 if use_i32 else np.uint16
-        W_mat = np.zeros((reps, F * Cn), dtype=w_dtype)
-        overflow: dict[int, list[tuple[int, float]]] = {}
-        row_buf = None if use_i32 or F * Cn <= 65_535 else np.zeros(F * Cn, dtype=np.int64)
-        for rep in range(reps):
-            if row_buf is not None:
-                row_buf.fill(0)
-                for f in rng.integers(0, F, F).tolist():
-                    if Cn > 1:
-                        np.add.at(row_buf, int(f) * Cn + rng.integers(0, Cn, Cn), 1)
-                    else:
-                        row_buf[int(f)] += 1
-                over = np.flatnonzero(row_buf > 65_535)
-                if len(over):
-                    for col in over.tolist():
-                        overflow.setdefault(col, []).append((rep, float(row_buf[col] - 65_535)))
-                    W_mat[rep] = np.minimum(row_buf, 65_535).astype(np.uint16)
-                else:
-                    W_mat[rep] = row_buf.astype(np.uint16)
-            else:
-                for f in rng.integers(0, F, F).tolist():
-                    if Cn > 1:
-                        np.add.at(W_mat[rep], int(f) * Cn + rng.integers(0, Cn, Cn), 1)
-                    else:
-                        W_mat[rep, int(f)] += 1
-        f_col_step = max(1, min(f_step, (64 << 20) // max(1, reps * 8)))
-        for u_lo in range(0, n_u, u_step):
-            u_hi = min(n_u, u_lo + u_step)
-            local_occ = np.flatnonzero(occ_mask[u_lo:u_hi])
-            if not len(local_occ):
-                continue
-            for f_lo in range(0, F, f_step):
-                f_hi = min(F, f_lo + f_step)
-                blk = _tab_block(f_lo, f_hi, u_lo, u_hi)
-                for k_u in local_occ.tolist():
-                    u_c = int(raw_u_to_canon[u_lo + k_u])
-                    for c_lo in range(f_lo, f_hi, f_col_step):
-                        c_hi = min(f_hi, c_lo + f_col_step)
-                        cols = raw_f_to_canon[c_lo:c_hi] * Cn + u_c
-                        w_col = W_mat[:, cols].astype(np.float64)
-                        if overflow:
-                            for j_c, col in enumerate(cols.tolist()):
-                                entries = overflow.get(col)
-                                if entries is not None:
-                                    for r_i, extra in entries:
-                                        w_col[r_i, j_c] += extra
-                        b_mat = blk[c_lo - f_lo : c_hi - f_lo, k_u].reshape(c_hi - c_lo, grid_size)
-                        nonfin = _accum_weighted_block(accs, nonfin, w_col, b_mat)
-                del blk
-    else:
-        rem_dtype = np.int32 if F * Cn <= 2_147_483_647 else np.int64
-        m_rf = np.zeros((reps, F), dtype=rem_dtype)
-        for rep in range(reps):
-            np.add.at(m_rf[rep], rng.integers(0, F, F), 1)
-        root_rem = m_rf * rem_dtype(Cn)
-        del m_rf
-        for u_lo in range(0, n_u, u_step):
-            u_hi = min(n_u, u_lo + u_step)
-            local_occ = np.flatnonzero(occ_mask[u_lo:u_hi])
-            if not len(local_occ):
-                continue
-            targets = raw_u_to_canon[u_lo + local_occ]
-            if f_step == F:
-                blk = _tab_block(0, F, u_lo, u_hi)
+    rem_dtype = np.int32 if F * Cn <= 2_147_483_647 else np.int64
+    m_rf = np.zeros((reps, F), dtype=rem_dtype)
+    for rep in range(reps):
+        np.add.at(m_rf[rep], rng.integers(0, F, F), 1)
+    root_rem = m_rf * rem_dtype(Cn)
+    del m_rf
+    for u_lo in range(0, n_u, u_step):
+        u_hi = min(n_u, u_lo + u_step)
+        local_occ = np.flatnonzero(occ_mask[u_lo:u_hi])
+        if not len(local_occ):
+            continue
+        targets = raw_u_to_canon[u_lo + local_occ]
+        if f_step == F:
+            blk = _tab_block(0, F, u_lo, u_hi)
 
-                def _emit_full(idx: int, w_u: np.ndarray, _blk=blk, _lo=local_occ) -> None:
-                    nonlocal nonfin
-                    k_u = int(_lo[idx])
-                    b_mat = _blk[:, k_u].reshape(F, grid_size)
-                    nonfin = _accum_weighted_block(accs, nonfin, w_u[:, raw_f_to_canon], b_mat)
+            def _emit_full(idx: int, w_u: np.ndarray, _blk=blk, _lo=local_occ) -> None:
+                nonlocal nonfin
+                k_u = int(_lo[idx])
+                b_mat = _blk[:, k_u].reshape(F, grid_size)
+                nonfin = _accum_weighted_block(accs, nonfin, w_u[:, raw_f_to_canon], b_mat)
 
-                _dyadic_multinomial_weights(root_rem, Cn, targets, parameters.bootstrap_seed, _emit_full)
-                del _emit_full, blk
-            else:
+            _dyadic_multinomial_weights(root_rem, Cn, targets, parameters.bootstrap_seed, _emit_full)
+            del _emit_full, blk
+        else:
 
-                def _emit_split(idx: int, w_u: np.ndarray, _ulo=u_lo, _lo=local_occ) -> None:
-                    nonlocal nonfin
-                    raw_u = _ulo + int(_lo[idx])
-                    for f_lo in range(0, F, f_step):
-                        f_hi = min(F, f_lo + f_step)
-                        blk_u = _tab_block(f_lo, f_hi, raw_u, raw_u + 1)[:, 0].reshape(f_hi - f_lo, grid_size)
-                        nonfin = _accum_weighted_block(accs, nonfin, w_u[:, raw_f_to_canon[f_lo:f_hi]], blk_u)
+            def _emit_split(idx: int, w_u: np.ndarray, _ulo=u_lo, _lo=local_occ) -> None:
+                nonlocal nonfin
+                raw_u = _ulo + int(_lo[idx])
+                for f_lo in range(0, F, f_step):
+                    f_hi = min(F, f_lo + f_step)
+                    blk_u = _tab_block(f_lo, f_hi, raw_u, raw_u + 1)[:, 0].reshape(f_hi - f_lo, grid_size)
+                    nonfin = _accum_weighted_block(accs, nonfin, w_u[:, raw_f_to_canon[f_lo:f_hi]], blk_u)
 
-                _dyadic_multinomial_weights(root_rem, Cn, targets, parameters.bootstrap_seed, _emit_split)
+            _dyadic_multinomial_weights(root_rem, Cn, targets, parameters.bootstrap_seed, _emit_split)
 
     if nonfin is not None:
         nan_m, pos_m, neg_m = nonfin
@@ -2027,6 +2259,210 @@ def _bootstrap_streamed(
     accs_3d = accs.reshape((reps,) + grid_shape)
     draws = np.asarray([_fit(accs_3d[rep], rates)[0] for rep in range(reps)], dtype=np.float64)
     return (float(np.percentile(draws, 2.5)), float(np.percentile(draws, 97.5))), "family_unit", Cn
+
+
+def _accum_unit_scores(
+    blk: np.ndarray,
+    f_lo: int,
+    u_lo: int,
+    w_act: np.ndarray,
+    log_nuis: np.ndarray,
+    log_ea: float,
+    log_rates: np.ndarray,
+    theta: float,
+    s_fu: np.ndarray,
+    i_fu: np.ndarray,
+) -> None:
+    """Fill ``s_fu[f_lo:f_hi, u_lo:u_hi]`` (score) and ``i_fu`` (observed Fisher info) from a unit block [f, u, E, A, R]."""
+    f_len, u_len = blk.shape[0], blk.shape[1]
+    shifted = blk + log_nuis[None, None, :, :, None]
+    profs = _marginalise_nuisance(shifted) + log_ea
+    for df in range(f_len):
+        f_idx = f_lo + df
+        if w_act[f_idx] <= 0.0:
+            continue
+        for du in range(u_len):
+            prof = profs[df, du]
+            if not np.all(np.isfinite(prof)):
+                prof = _marginalise_nuisance(blk[df, du])
+                if not np.all(np.isfinite(prof)):
+                    continue
+            if not np.any(prof != prof[0]):
+                continue
+            _, sl, nc = _eval_profile_and_derivs(prof, log_rates, theta)
+            if np.isfinite(sl) and np.isfinite(nc):
+                s_fu[f_idx, u_lo + du] = sl
+                i_fu[f_idx, u_lo + du] = max(0.0, nc)
+
+
+def _sandwich_from_scores(
+    s_fu: np.ndarray,
+    i_fu: np.ndarray,
+    weights: np.ndarray,
+    estimate: float,
+) -> tuple[tuple[float, float], str, float, float, np.ndarray]:
+    """Continuous two-level (family x material-unit) cluster sandwich variance + Student-t 95 % CI (D03-33).
+
+    Returns ``(interval, interval_kind, n_eff, u_eff, i_f)`` where ``i_f`` [F] is each family's observed Fisher
+    information at ``log(estimate)``. Eliminates the count-5 regime switch between ``family_unit``, ``family``, and
+    ``none``; returns ``"none"`` only when total Fisher information is zero.
+    """
+    F = s_fu.shape[0]
+    s_f = s_fu.sum(axis=1)
+    i_f = i_fu.sum(axis=1)
+    h_f = weights * i_f
+    H_tot = float(h_f.sum())
+    if not (H_tot > 1e-12 and np.isfinite(H_tot) and np.isfinite(estimate) and estimate > 0.0):
+        return (float("nan"), float("nan")), "none", 0.0, 0.0, i_f
+
+    h2_sum = float(np.sum(h_f * h_f))
+    n_eff = (H_tot * H_tot) / h2_sum if h2_sum > 0.0 else 0.0
+
+    i_u = (weights[:, None] * i_fu).sum(axis=0)
+    iu_sum = float(i_u.sum())
+    iu2_sum = float(np.sum(i_u * i_u))
+    u_eff = (iu_sum * iu_sum) / iu2_sum if iu2_sum > 0.0 else 1.0
+
+    # 1. Within-family (across equal-material genomic units) score variance with exact Kish leverage correction.
+    num_within = 0.0
+    den_within = 0.0
+    for f in range(F):
+        if weights[f] <= 0.0 or i_f[f] <= 1e-12:
+            continue
+        wf2 = weights[f] * weights[f]
+        frac = i_fu[f] / i_f[f]
+        resid = s_fu[f] - frac * s_f[f]
+        num_within += wf2 * float(np.sum(resid * resid))
+        u_eff_inv = float(np.sum(frac * frac))
+        den_within += wf2 * i_f[f] * max(0.0, 1.0 - u_eff_inv)
+
+    base_score_var = float(np.sum((weights * weights) * i_f))
+    prior_info = 2.0 * base_score_var / max(u_eff, 1.0)
+    phi_raw = (num_within + prior_info) / max(den_within + prior_info, 1e-12)
+    phi_within = 1.0 + 0.5 * ((phi_raw - 1.0) + math.sqrt((phi_raw - 1.0) ** 2 + 0.04))
+
+    v_within_f = (weights * weights) * i_f * phi_within
+    v_within = float(v_within_f.sum()) / (H_tot * H_tot)
+
+    # 2. Between-family heterogeneity (CR2 leverage-adjusted DerSimonian-Laird) smoothly non-negative.
+    u_score = weights * s_f
+    u_centered = u_score - (h_f / H_tot) * float(u_score.sum())
+    q_fam = float(np.sum(u_centered * u_centered))
+    lev_factor = 1.0 - 2.0 * (h_f / H_tot) + (1.0 / max(n_eff, 1.0))
+    e0 = float(np.sum(v_within_f * lev_factor))
+    c_fam = float(np.sum((h_f * h_f) * lev_factor))
+    if c_fam > 1e-12:
+        raw_tau2 = (q_fam - e0) / c_fam
+        eps_s = max(1e-6, 0.1 * v_within * max(n_eff, 1.0))
+        tau2_fam = 0.5 * (raw_tau2 + math.sqrt(raw_tau2 * raw_tau2 + eps_s * eps_s))
+    else:
+        tau2_fam = 0.0
+
+    v_between = tau2_fam / max(n_eff, 1.0)
+    v_total = v_within + v_between
+    se_log = math.sqrt(max(v_total, 1e-18))
+
+    # Satterthwaite smooth effective degrees of freedom blending unit-level and family-level df.
+    df_u = max(1.0, (u_eff - 1.0) * max(1.0, 0.5 * n_eff))
+    df_f = max(1.0, n_eff - 1.0)
+    share_between = v_between / max(v_total, 1e-18)
+    inv_df = ((1.0 - share_between) ** 2) / df_u + (share_between ** 2) / df_f
+    df_cap = max(1.0, (u_eff - 1.0) + (n_eff - 1.0))
+    df_eff = max(1.0, min(df_cap, 1.0 / max(inv_df, 1e-9)))
+
+    t_crit = float(_student_t.ppf(0.975, df_eff))
+    raw_half = t_crit * se_log
+    half_log = _MAX_INTERVAL_HALF_LOG * math.tanh(raw_half / _MAX_INTERVAL_HALF_LOG)
+    lo = float(estimate * math.exp(-half_log))
+    hi = float(estimate * math.exp(+half_log))
+    return (lo, hi), "family_unit", float(n_eff), float(u_eff), i_f
+
+
+def _sandwich_interval(
+    Xu: np.ndarray,
+    weights: np.ndarray,
+    log_nuis: np.ndarray,
+    rates: np.ndarray,
+    estimate: float,
+) -> tuple[tuple[float, float], str, float, float, np.ndarray]:
+    """Compute the continuous two-level sandwich interval from materialized family x unit tables ``Xu`` [F, U, E, A, R]."""
+    F, U = Xu.shape[0], Xu.shape[1]
+    s_fu = np.zeros((F, U), dtype=np.float64)
+    i_fu = np.zeros((F, U), dtype=np.float64)
+    log_rates = np.log(rates)
+    log_ea = math.log(max(1, log_nuis.size))
+    _accum_unit_scores(Xu, 0, 0, weights, log_nuis, log_ea, log_rates, math.log(estimate), s_fu, i_fu)
+    return _sandwich_from_scores(s_fu, i_fu, weights, estimate)
+
+
+def _sandwich_interval_streamed(
+    terms,
+    active_plans,
+    class_weights: dict[int, tuple[np.ndarray, np.ndarray]],
+    unit_of: np.ndarray,
+    n_units: int,
+    weights: np.ndarray,
+    log_nuis: np.ndarray,
+    rates: np.ndarray,
+    estimate: float,
+    parameters: RateParameters,
+    threads: ThreadSource,
+    contig_mask: np.ndarray | None,
+    *,
+    unit_workspace=None,
+) -> tuple[tuple[float, float], str, float, float, np.ndarray]:
+    """Bounded-RAM streaming two-level sandwich interval matching ``_sandwich_interval`` exactly (D03-33)."""
+    F = len(active_plans)
+    E = len(parameters.error_rates)
+    A = len(parameters.artefacts)
+    R = len(rates)
+    grid_shape = (E, A, R)
+    grid_size = E * A * R
+    budget = max(1, int(_UNIT_TABLE_BUDGET_BYTES))
+    f_step = F if F * grid_size * 8 <= budget else max(1, budget // max(1, grid_size * 8))
+    u_step = max(1, budget // max(1, f_step * grid_size * 8))
+    n_u = max(1, int(n_units))
+
+    scratch = None if unit_workspace is None else unit_workspace((F, n_u) + grid_shape)
+    if scratch is not None:
+        _tabulate_plans(
+            terms, active_plans, class_weights, unit_of, n_u, parameters, threads, contig_mask,
+            include_units=True, unit_window=(0, n_u), unit_output=scratch,
+        )
+
+    s_fu = np.zeros((F, n_u), dtype=np.float64)
+    i_fu = np.zeros((F, n_u), dtype=np.float64)
+    log_rates = np.log(rates)
+    log_ea = math.log(max(1, log_nuis.size))
+    theta = math.log(estimate)
+
+    for u_lo in range(0, n_u, u_step):
+        u_hi = min(n_u, u_lo + u_step)
+        for f_lo in range(0, F, f_step):
+            f_hi = min(F, f_lo + f_step)
+            if scratch is not None:
+                blk = scratch[0][f_lo:f_hi, u_lo:u_hi]
+            else:
+                sub_plans = active_plans[f_lo:f_hi]
+                _, ut, _ = _tabulate_plans(
+                    terms, sub_plans, class_weights, unit_of, n_u, parameters, threads, contig_mask,
+                    include_units=True, unit_window=(u_lo, u_hi),
+                )
+                first_arr = ut[sub_plans[0][0]]
+                if (
+                    first_arr is not None
+                    and isinstance(first_arr.base, np.ndarray)
+                    and first_arr.base.shape == (len(sub_plans), u_hi - u_lo) + grid_shape
+                ):
+                    blk = first_arr.base
+                else:
+                    blk = np.stack([ut[p[0]] for p in sub_plans])
+            _accum_unit_scores(blk, f_lo, u_lo, weights, log_nuis, log_ea, log_rates, theta, s_fu, i_fu)
+            if scratch is not None:
+                for strip in blk:
+                    scratch[1](strip)
+            del blk
+    return _sandwich_from_scores(s_fu, i_fu, weights, estimate)
 
 
 def _estimated_units(
@@ -2091,117 +2527,199 @@ def estimate_rate(
     threads: ThreadSource = 1, contig_mask: np.ndarray | None = None, unit_workspace=None,
 ) -> RateFit:
     """Fit the genome-wide rate on ``terms`` (a FamilyTerms with positions, scaled likelihoods and observations)
-    from the relatedness families (``family`` per sample, ``parents`` per family) and apply the gate.
+    from the relatedness families (``family`` per sample, ``parents`` per family) and compute smooth robust family
+    weights, nuisance-marginalised estimates, and continuous two-level sandwich uncertainty.
     ``contig_mask``: the contigs the fit uses (the map-free contigs of a genome that also has map files: the estimate
     stands in for the fallback rate only); None: every contig. Per-chromosome values of the others are NaN.
     ``unit_workspace(shape)`` optionally provides (zeroed float64 array, window-release callback)
-    when the bootstrap tables exceed RAM budget. None selects exact bounded-window recomputation."""
+    when the unit tables exceed RAM budget. None selects exact bounded-window recomputation."""
     rates = rate_grid(parameters)
     contigs = len(terms.chromosome_sites)
     families, plans, class_weights, unit_of_init = _prepare_family_tables(
         terms, family, parents, parameters, threads, contig_mask
     )
-    status = {item.family: "too_little_information" for item in families if item.table is None}
-    min_family_sites = max(2.0, min(50.0, 0.05 * float(parameters.minimum_determined_sites)))
-    informative = [item for item in families if item.table is not None and item.sites >= min_family_sites]
-    status.update(
-        {
-            item.family: "no_informative_sites"
-            for item in families
-            if item.table is not None and not (item.sites >= min_family_sites)
-        }
-    )
-    kept, dropped = _exclude_inconsistent(informative, parameters.inconsistency_nats, parameters.error_rates)
-    status.update({f: "inconsistent" for f in dropped})
-    status.update({item.family: "used" for item in kept})
-    family_estimate = {item.family: _fit(item.table.sum(0), rates)[0] for item in informative}
     nan2 = (float("nan"), float("nan"))
-    if not kept:
+    tabulated = [item for item in families if item.table is not None]
+    status: dict[int, str] = {item.family: "too_little_information" for item in families if item.table is None}
+    if not tabulated:
         return RateFit(
             float("nan"), nan2, "none", 0, float("nan"), float("nan"), nan2, False, np.full(contigs, np.nan),
-            tuple(families), family_estimate, status, dropped, False, "no informative family",
+            tuple(families), {}, status, {}, False, "no informative family", 0.0, {},
         )
-    X = np.stack([item.table for item in kept])  # [F, C, E, A, R]
-    estimate, e, a, edge = _fit(X.sum((0, 1)), rates)
-    start, length = parameters.artefacts[a]
-    used = np.ones(X.shape[1], bool) if contig_mask is None else np.asarray(contig_mask, bool)
-    chromosome_profiles = X[:, :, e, a].sum(axis=0)
-    # A flat profile has no rate estimate. In particular, no qualifying pair sites
-    # gives a zero profile and must not present the first grid point as evidence.
+
+    X_all = np.stack([item.table for item in tabulated])  # [F, C, E, A, R]
+    fam_tables = X_all.sum(axis=1)  # [F, E, A, R]
+    fam_profs = _marginalise_nuisance(fam_tables)  # [F, R] (D03-31)
+    estimate, w_all, discs, active, edge = _robust_family_weights(
+        fam_profs, rates, parameters.inconsistency_nats
+    )  # (D03-13)
+
+    family_estimate: dict[int, float] = {}
+    inconsistency: dict[int, float] = {}
+    family_weights: dict[int, float] = {}
+    for idx, item in enumerate(tabulated):
+        fid = item.family
+        family_weights[fid] = float(w_all[idx])
+        if not active[idx]:
+            seq = (int(parents[fid][0]) >= 0) + (int(parents[fid][1]) >= 0) if fid < len(parents) else 0
+            if item.members - 2 + 2 * seq < parameters.minimum_information:
+                status[fid] = "too_little_information"
+            else:
+                status[fid] = "no_informative_sites"
+            continue
+        f_est, _, _ = _fit_profile(fam_profs[idx], rates)
+        family_estimate[fid] = float(f_est)
+        inconsistency[fid] = float(discs[idx])
+        status[fid] = "inconsistent" if float(w_all[idx]) < 0.5 else "used"
+
+    act_idx = np.flatnonzero(active)
+    if len(act_idx) == 0 or not (np.isfinite(estimate) and estimate > 0.0):
+        return RateFit(
+            float("nan"), nan2, "none", 0, float("nan"), float("nan"), nan2, False, np.full(contigs, np.nan),
+            tuple(families), family_estimate, status, inconsistency, False, "no informative family", 0.0, family_weights,
+        )
+
+    act_fams = [tabulated[int(i)] for i in act_idx]
+    w_act = np.ascontiguousarray(w_all[act_idx], dtype=np.float64)
+    X_act = X_all[act_idx]  # [F_act, C, E, A, R]
+    fam_tables_act = fam_tables[act_idx]  # [F_act, E, A, R]
+
+    # Smooth posterior nuisance expectation (D03-31): no discrete jump across (eps, artefact) cell boundaries.
+    w_table = (w_act[:, None, None, None] * fam_tables_act).sum(axis=0)  # [E, A, R]
+    nuis_p = _nuisance_posterior(w_table, rates, estimate)
+    eps_arr = np.asarray(parameters.error_rates, dtype=np.float64)
+    art_starts = np.asarray([s for s, _ in parameters.artefacts], dtype=np.float64)
+    art_lengths = np.asarray([ln for _, ln in parameters.artefacts], dtype=np.float64)
+    exp_error_rate = float(np.sum(nuis_p * eps_arr[:, None]))
+    exp_artefact = (
+        float(np.sum(nuis_p * art_starts[None, :])),
+        float(np.sum(nuis_p * art_lengths[None, :])),
+    )
+
+    log_nuis = np.where(nuis_p > 0.0, np.log(np.maximum(nuis_p, 1e-300)), -np.inf)
+    log_ea = math.log(max(1, nuis_p.size))
+    used = np.ones(X_act.shape[1], bool) if contig_mask is None else np.asarray(contig_mask, bool)
+    X_chr = (w_act[:, None, None, None, None] * X_act).sum(axis=0)  # [C, E, A, R]
+    chr_profs = _marginalise_nuisance(X_chr + log_nuis[None, :, :, None]) + log_ea
     per_chromosome = np.asarray([
-        _grid_argmax(rates, profile) if included and np.any(profile != profile[0]) else float("nan")
-        for included, profile in zip(used, chromosome_profiles, strict=True)
+        _fit_profile(profile, rates)[0]
+        if included and np.all(np.isfinite(profile)) and np.any(profile != profile[0])
+        else float("nan")
+        for included, profile in zip(used, chr_profs, strict=True)
     ])
-    # Partition bootstrap material units at the estimated rate rather than the supplied fallback map so a 10x-low
-    # fallback does not collapse units and a 10x-high fallback cannot fabricate fake units on < 5 true Morgans.
-    if np.isfinite(estimate) and estimate > 0.0:
-        unit_of_est, n_units_est = _estimated_units(terms, estimate, used)
-    else:
-        unit_of_est, n_units_est = unit_of_init, max(1, len(terms.ranges))
+
+    # Partition equal-material units at the estimated rate rather than the supplied fallback map.
+    unit_of_est, n_units_est = _estimated_units(terms, estimate, used)
     same_units = _same_unit_partition(unit_of_init, unit_of_est, terms, used)
     grid_size = len(parameters.error_rates) * len(parameters.artefacts) * int(parameters.rate_points)
     unit_budget = max(1, int(_UNIT_TABLE_BUDGET_BYTES))
-    if same_units and kept[0].units is not None:
-        Xu = np.stack([item.units for item in kept])  # [F, U, E, A, R]
-        occupied = np.flatnonzero(np.any(Xu != 0, axis=(0, 2, 3, 4)))
-        n_occupied = len(occupied)
-        Xu_occ = Xu if n_occupied == Xu.shape[1] else np.ascontiguousarray(Xu[:, occupied])
-        interval, kind = _bootstrap(Xu_occ, rates, parameters)
-    elif (not same_units) and n_units_est < parameters.minimum_interval_units:
-        # Fewer than minimum_interval_units estimated Morgans: family_unit bootstrap cannot run; family-only
-        # bootstrap (if len(kept) >= minimum_interval_units) needs only family totals already in X.
-        n_occupied = n_units_est
-        interval, kind = _bootstrap(np.ascontiguousarray(X.sum(axis=1, keepdims=True)), rates, parameters)
+    if same_units and act_fams[0].units is not None:
+        Xu = np.stack([item.units for item in act_fams])
+        interval, kind, n_eff, u_eff, i_f = _sandwich_interval(Xu, w_act, log_nuis, rates, estimate)
     else:
         boot_unit_of = unit_of_init if same_units else unit_of_est
-        boot_n_units = max(1, len(terms.ranges)) if same_units else n_units_est
-        if boot_n_units < parameters.minimum_interval_units:
-            n_occupied = boot_n_units
-            interval, kind = _bootstrap(np.ascontiguousarray(X.sum(axis=1, keepdims=True)), rates, parameters)
+        boot_n_units = max(1, len(terms.ranges)) if same_units else max(1, n_units_est)
+        act_ids = {item.family for item in act_fams}
+        act_plans = [plan for plan in plans if plan[0] in act_ids]
+        if len(act_plans) * boot_n_units * grid_size * 8 <= unit_budget:
+            _, est_unit_tables, _ = _tabulate_plans(
+                terms, act_plans, class_weights, boot_unit_of, boot_n_units, parameters, threads, contig_mask,
+                unit_window=(0, boot_n_units),
+            )
+            Xu = np.stack([est_unit_tables[item.family] for item in act_fams])
+            interval, kind, n_eff, u_eff, i_f = _sandwich_interval(Xu, w_act, log_nuis, rates, estimate)
         else:
-            kept_ids = {item.family for item in kept}
-            kept_plans = [plan for plan in plans if plan[0] in kept_ids]
-            if len(kept_plans) * max(1, boot_n_units) * grid_size * 8 <= unit_budget:
-                _, est_unit_tables, _ = _tabulate_plans(
-                    terms, kept_plans, class_weights, boot_unit_of, boot_n_units, parameters, threads, contig_mask,
-                    unit_window=(0, boot_n_units),
-                )
-                Xu = np.stack([est_unit_tables[item.family] for item in kept])
-                occupied = np.flatnonzero(np.any(Xu != 0, axis=(0, 2, 3, 4)))
-                n_occupied = len(occupied)
-                Xu_occ = Xu if n_occupied == Xu.shape[1] else np.ascontiguousarray(Xu[:, occupied])
-                interval, kind = _bootstrap(Xu_occ, rates, parameters)
-            else:
-                interval, kind, n_occupied = _bootstrap_streamed(
-                    terms, kept_plans, class_weights, boot_unit_of, boot_n_units, X, rates, parameters, threads,
-                    contig_mask, unit_workspace=unit_workspace,
-                )
-    weights = np.asarray([2 * item.members for item in kept], dtype=np.float64)
-    sites = float(np.sum(weights * np.asarray([item.sites for item in kept])) / np.sum(weights))
-    meioses = int(weights.sum())
+            interval, kind, n_eff, u_eff, i_f = _sandwich_interval_streamed(
+                terms, act_plans, class_weights, boot_unit_of, boot_n_units, w_act, log_nuis, rates, estimate,
+                parameters, threads, contig_mask, unit_workspace=unit_workspace,
+            )
+
+    # D03-32: weight determined sites naturally by each family's robust Fisher information h_f = w_f * I_f
+    # so tiny low-site families never dilute site support and never require a hard 50-site cutoff.
+    h_f = w_act * i_f
+    h_sum = float(h_f.sum())
+    act_sites = np.asarray([item.sites for item in act_fams], dtype=np.float64)
+    if h_sum > 1e-12:
+        sites = float(np.sum(h_f * act_sites) / h_sum)
+    else:
+        mw = w_act * np.asarray([2.0 * item.members for item in act_fams], dtype=np.float64)
+        sites = float(np.sum(mw * act_sites) / max(float(mw.sum()), 1e-12))
+    meioses = int(round(float(np.sum(w_act * np.asarray([2.0 * item.members for item in act_fams], dtype=np.float64)))))
+
+    # Diagnostic gate summary (under adopt, decide() uses continuous Empirical-Bayes shrinkage rather than this binary flag).
     if edge or estimate <= parameters.edge_low or estimate >= parameters.edge_high:
         passed, reason = False, "estimate at grid edge"
     elif sites < parameters.minimum_determined_sites:
         passed, reason = False, (
             f"weighted determined sites per pair {sites:.0f} < {parameters.minimum_determined_sites:.0f}"
         )
-    elif kind == "none":
-        passed, reason = False, f"{n_occupied} material units and {len(kept)} families: no interval"
+    elif kind == "none" or not (np.isfinite(interval[0]) and np.isfinite(interval[1])):
+        passed, reason = False, f"{u_eff:.1f} effective units and {n_eff:.1f} effective families: no interval"
     else:
-        half = (interval[1] - interval[0]) / 2 / estimate
+        half = (interval[1] - interval[0]) / 2.0 / estimate
         label = kind.replace("_", " x ")
         if half > parameters.maximum_half_width:
             passed, reason = False, f"{label} 95 % half-width {half:.0%} > {parameters.maximum_half_width:.0%}"
         else:
             passed, reason = True, f"{label} interval [{interval[0]:.2f}, {interval[1]:.2f}]"
     return RateFit(
-        estimate, interval, kind, meioses, sites, float(parameters.error_rates[e]), (float(start), float(length)),
-        bool(edge), per_chromosome, tuple(families), family_estimate, status, dropped, passed, reason,
+        estimate, interval, kind, meioses, sites, exp_error_rate, exp_artefact,
+        bool(edge), per_chromosome, tuple(families), family_estimate, status, inconsistency, passed, reason,
+        effective_families=float(n_eff), family_weights=family_weights,
     )
 
 
 def _rate_text(value: float) -> str:
     return f"{value:.3g}"
+
+
+def _eb_shrinkage_weight(
+    estimate: float,
+    interval: tuple[float, float],
+    n_eff: float,
+    sites: float,
+    parameters: RateParameters,
+) -> float:
+    """Continuous Empirical-Bayes shrinkage weight ``lam in [0, 1]`` toward the estimated log-rate (D03-14).
+
+    Replaces the 6-way conjunction of binary gates (grid edge, determined sites, interval existence, half-width,
+    interval inclusion, minimum_adoption_families) with a C-infinity precision-ratio weight combining sampling
+    uncertainty (from the Student-t 95 % log-CI), effective family support ``N_eff``, site depth support, and
+    log-distance from the grid boundaries.
+    """
+    low, high = interval
+    if not (np.isfinite(estimate) and estimate > 0.0 and np.isfinite(low) and np.isfinite(high)):
+        return 0.0
+    if not (low > 0.0 and high > low):
+        return 0.0
+    if not (np.isfinite(n_eff) and n_eff > 1.0):
+        return 0.0
+    if not (np.isfinite(sites) and sites > 0.0):
+        return 0.0
+    d_low = math.log(estimate / parameters.rate_low) if estimate > parameters.rate_low else 0.0
+    d_high = math.log(parameters.rate_high / estimate) if estimate < parameters.rate_high else 0.0
+    if d_low <= 0.0 or d_high <= 0.0:
+        return 0.0
+
+    hw0 = max(1e-6, float(parameters.maximum_half_width))
+    f0 = max(2.0, float(parameters.minimum_adoption_families))
+    s0 = max(1.0, float(parameters.minimum_determined_sites))
+    delta_low = max(1e-6, math.log(parameters.edge_low / parameters.rate_low))
+    delta_high = max(1e-6, math.log(parameters.rate_high / parameters.edge_high))
+
+    r_ci = (0.5 * math.log(high / low)) / hw0
+    r_fam = (f0 - 1.0) / (n_eff - 1.0)
+    r_sites = (0.5 * s0) / sites
+    r_edge_low = delta_low / d_low
+    r_edge_high = delta_high / d_high
+
+    def _p4(x: float) -> float:
+        xc = min(x, 1e4)
+        x2 = xc * xc
+        return x2 * x2
+
+    penalty = _EB_PENALTY_SCALE * (_p4(r_ci) + _p4(r_fam) + _p4(r_sites) + _p4(r_edge_low) + _p4(r_edge_high))
+    return float(1.0 / (1.0 + penalty))
 
 
 def decide(
@@ -2214,40 +2732,52 @@ def decide(
     parameters: RateParameters = _DEFAULT_RATE,
 ) -> RecombinationRateEstimate:
     """The working-map decision. Unless ``rate_estimate`` is adopt the supplied rate is kept (veto and ignore: the
-    early estimate is a diagnostic). With adopt, the estimate replaces the supplied fallback rate (contigs without a
-    map file and the stretches beyond every file's knots) when the gate passes, the supplied rate lies outside the
-    estimate's 95 % interval and at least minimum_adoption_families informative families were used: with fewer,
-    between-family variation in the rate cannot be measured, whatever the interval. A map file's own distances never
-    change. The warning (empty when none) is reported once in the run log and in the report."""
+    early estimate is a diagnostic). With adopt and map-free contigs, the working fallback rate is the continuous
+    Empirical-Bayes shrinkage ``exp((1 - lam) * log(supplied_rate) + lam * log(estimate))`` in full float64 precision
+    (D03-14, D03-60), eliminating binary adoption and 3-significant-digit rounding cliffs. A map file's own distances
+    never change. The warning (empty when none) is reported once in the run log and in the report."""
     infer_rate = rate_estimate == "adopt"
     low, high = fit.interval
+    n_eff = float(fit.effective_families) if np.isfinite(fit.effective_families) else float(fit.used_families)
     outside = fit.gate_passed and not (low <= supplied_rate <= high)
-    enough = fit.used_families >= parameters.minimum_adoption_families
+    enough = n_eff >= parameters.minimum_adoption_families
     kind = fit.interval_kind.replace("_", " x ")
     summary = (
         f"genome-wide recombination rate estimated from relatives {_rate_text(fit.estimate)} cM/Mb, 95 % {kind} "
-        f"interval [{low:.2f}, {high:.2f}] ({fit.meioses} meioses, {fit.used_families} families)"
+        f"interval [{low:.2f}, {high:.2f}] ({fit.meioses} meioses, {n_eff:.1f} effective families)"
     )
     supplied = f"the supplied fallback rate {_rate_text(supplied_rate)} cM/Mb"
     few = (
-        f"the estimate rests on {fit.used_families} informative "
-        f"famil{'y' if fit.used_families == 1 else 'ies'}; --rate-estimate adopt adopts it only with at least "
+        f"the estimate rests on {n_eff:.1f} effective informative "
+        f"famil{'y' if fit.used_families == 1 else 'ies'}; strong adoption requires at least "
         f"{parameters.minimum_adoption_families}"
     )
     decision, working, warning = "kept", float(supplied_rate), ""
-    if not fit.gate_passed:
-        reason = f"gate failed: {fit.gate_reason}"
+    if infer_rate and map_free_contigs:
+        lam = _eb_shrinkage_weight(fit.estimate, fit.interval, n_eff, fit.determined_sites, parameters)
+        if lam > 0.0 and supplied_rate > 0.0:
+            shrunk = float(math.exp((1.0 - lam) * math.log(supplied_rate) + lam * math.log(fit.estimate)))
+            if np.isfinite(shrunk) and shrunk > 0.0 and shrunk != float(supplied_rate):
+                decision = "adopted"
+                working = shrunk
+                reason = (
+                    f"rate_estimate = adopt: Empirical-Bayes shrinkage weight {lam:.3f} "
+                    f"(N_eff={n_eff:.2f}, sites={fit.determined_sites:.0f})"
+                )
+            else:
+                reason = "rate_estimate = adopt: shrunk rate matches supplied rate"
+        elif not fit.gate_passed:
+            reason = f"gate failed: {fit.gate_reason}"
+        else:
+            reason = f"rate_estimate = adopt: zero shrinkage weight (N_eff={n_eff:.2f})"
+        if outside and not enough:
+            warning = f"{summary}; {supplied} lies outside it, and {few}, so the working rate is shrunk toward the supplied rate."
     elif not map_free_contigs:
-        reason = "every contig has a map file"
+        reason = "every contig has a map file" if fit.gate_passed else f"gate failed: {fit.gate_reason}"
+    elif not fit.gate_passed:
+        reason = f"gate failed: {fit.gate_reason}"
     elif not outside:
         reason = "the supplied rate lies inside the interval"
-    elif infer_rate and enough:
-        digits = parameters.working_digits
-        decision, working = "adopted", float(f"{fit.estimate:.{digits}g}")
-        reason = "rate_estimate = adopt: the supplied rate lies outside the interval"
-    elif infer_rate:
-        reason = f"rate_estimate = adopt: fewer than {parameters.minimum_adoption_families} informative families"
-        warning = f"{summary}; {supplied} lies outside it, but {few}, so the supplied rate is kept."
     else:
         reason = f"the supplied rate lies outside the interval (rate_estimate = {rate_estimate})"
         advice = (

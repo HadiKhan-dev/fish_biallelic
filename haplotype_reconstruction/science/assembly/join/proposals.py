@@ -39,7 +39,15 @@ from ..parameters import NOVELTY_TOLERANCE, SWAP_PASSES
 from .certify import _sorted_rows, leading_shared
 from .emissions import as_penalties, pair_index
 from .kernels import overloads_for
-from .objective import max_range
+from .objective import max_range, pair_lists
+
+
+def _bind_wrapper(wrapper, dispatcher):
+    """Expose live Numba dispatcher attributes on a thin Python wrapper (D06-36)."""
+    wrapper.kernel_declaration = dispatcher.kernel_declaration
+    wrapper.overloads = dispatcher.overloads
+    wrapper.signatures = dispatcher.overloads.keys()
+    wrapper.py_func = dispatcher.py_func
 
 
 @kernel(overloads=overloads_for(__name__, "prefix_scores"), cache=True, parallel=True, nogil=True)
@@ -207,8 +215,8 @@ def _cut_boundary_gaps(scores, order, ordered_classes, quota, quantum, motion_va
     """Decision-relevant boundary gaps entering, inside and leaving the cut class at ``quota``.
 
     Matches :func:`haplotype_reconstruction.core.ties.relevant_boundaries` for ``descending=True,
-    cut=quota``: the gaps entering and leaving ``cut_class`` plus the consecutive distinct-value gaps inside it
-    (v4.45.0 I01 fix of ``relevant_boundaries``, which previously omitted the intra-class gaps) decide the truncation.
+    cut=quota`` under leader-anchored tie balls: leader-to-leader gaps entering and leaving
+    ``cut_class``, plus leader-to-member distances inside ``cut_class``.
     """
     if motion_value is None or quota <= 0 or quota >= len(order):
         return ()
@@ -216,43 +224,42 @@ def _cut_boundary_gaps(scores, order, ordered_classes, quota, quantum, motion_va
     first = int(np.searchsorted(ordered_classes, cut_class, side="left"))
     stop = int(np.searchsorted(ordered_classes, cut_class, side="right"))
     guard = ties.BOUNDARY_GUARD * float(motion_value)
-    cut_scores = scores[order[first:stop]]
+    cut_scores = np.asarray(scores[order[first:stop]], dtype=np.float64)
+    cut_leader = float(np.max(cut_scores))
     events = []
     if first > 0:
         prev_start = int(np.searchsorted(ordered_classes, cut_class - 1, side="left"))
-        gap = float(np.min(scores[order[prev_start:first]]) - np.max(cut_scores))
+        prev_leader = float(np.max(scores[order[prev_start:first]]))
+        gap = prev_leader - cut_leader
         if math.isfinite(gap) and abs(gap - quantum) <= guard:
             events.append(gap)
     if stop < len(order):
         next_stop = int(np.searchsorted(ordered_classes, cut_class + 1, side="right"))
-        gap = float(np.min(cut_scores) - np.max(scores[order[stop:next_stop]]))
+        next_leader = float(np.max(scores[order[stop:next_stop]]))
+        gap = cut_leader - next_leader
         if math.isfinite(gap) and abs(gap - quantum) <= guard:
             events.append(gap)
     if len(cut_scores) >= 2:
-        # Ascending in the descending-negated space of relevant_boundaries: -max(cut) ... -min(cut).
-        members = np.sort(-np.asarray(cut_scores, dtype=np.float64))
-        for i in range(1, len(members)):
-            if members[i] != members[i - 1]:
-                gap = float(members[i] - members[i - 1])
+        neg_leader = -cut_leader
+        for value in (-cut_scores).tolist():
+            if value != neg_leader:
+                gap = float(value - neg_leader)
                 if math.isfinite(gap) and abs(gap - quantum) <= guard:
                     events.append(gap)
     return tuple(events)
 
 
 def truncate_tier1_order(scores, order, ordered_classes, quota: int, quantum: float) -> np.ndarray:
-    """Bounded Tier-1 proposal truncation that preserves 100% ``reverse=False``/``reverse=True`` invariance.
+    """Smooth bounded Tier-1 proposal truncation preserving ``reverse=False``/``reverse=True`` set invariance (D06-13).
 
-    For ``quota <= 0``, returns an empty slice. When ``stop <= 2 * quota`` or ``first > 0``, behaves
-    identically to ``ties.truncate`` (keeps the whole cut class if within ``2 * quota``, else drops
-    the cut class). When class 0 itself exceeds ``2 * quota``:
-    - if class 0 is a wide single-linkage chain (finite span > WIDE_CLASS_QUANTA * quantum), members
-      are already ordered by exact descending score, so cut at exact score boundaries within
-      ``2 * quota`` (dropping the leading exact-value tie group if it alone exceeds ``2 * quota``);
-    - if the overflowing flat top (or leading exact-value tie group) exceeds ``2 * quota`` — whether
-      non-positive or strictly positive — drop it entirely (0 wasted Tier-1 Viterbi scores, 100%
-      invariant under ``reverse=False`` and ``reverse=True``; Tier 2 certifies all moves if Tier 1
-      stalls).
+    For ``quota <= 0``, returns an empty slice. When the cut class fits within ``cap = 2 * quota``
+    (``stop <= cap``), retains ``order[:stop]``. When ``stop > cap``, NEVER collapses to 0 or drops the
+    entire cut class: retains ``order[:first]`` plus a palindromic symmetric slice of the cut class up
+    to ``cap`` (even-count mirror-symmetric front/back halves, plus the unique centre when both the
+    remaining budget and cut class size are odd), guaranteeing ``quota <= len <= 2 * quota`` and exact
+    set invariance under convention reversal.
     """
+    del scores, quantum
     if quota <= 0:
         return order[:0]
     if len(order) <= quota:
@@ -263,21 +270,17 @@ def truncate_tier1_order(scores, order, ordered_classes, quota: int, quantum: fl
     stop = int(np.searchsorted(ordered_classes, cut_class, side="right"))
     if stop <= cap:
         return order[:stop]
-    if first > 0:
-        return order[:first]
-    class_scores = scores[order[:stop]]
-    span = float(np.max(class_scores)) - float(np.min(class_scores))
-    if math.isfinite(span) and span > ties.WIDE_CLASS_QUANTA * quantum:
-        cut_val = float(class_scores[quota - 1])
-        neg = -class_scores
-        v_first = int(np.searchsorted(neg, -cut_val, side="left"))
-        v_stop = int(np.searchsorted(neg, -cut_val, side="right"))
-        if v_stop <= cap:
-            return order[:v_stop]
-        if v_first > 0:
-            return order[:v_first]
-        return order[:0]
-    return order[:0]
+    cut = order[first:stop]
+    rem = cap - first
+    half = rem // 2
+    if rem % 2 == 1 and len(cut) % 2 == 1:
+        mid = len(cut) // 2
+        keep_cut = np.concatenate((cut[:half], cut[mid : mid + 1], cut[len(cut) - half :]))
+    else:
+        keep_cut = np.concatenate((cut[:half], cut[len(cut) - half :])) if half > 0 else cut[:0]
+    if first == 0:
+        return keep_cut
+    return np.concatenate((order[:first], keep_cut))
 
 
 class ScoredEdits:
@@ -361,13 +364,8 @@ def boundary_proposals(gains, boundary, quota, kind, *, reverse: bool):
 
 
 @kernel(overloads=overloads_for(__name__, "conditional_fields"), cache=True, parallel=True, nogil=True)
-def conditional_fields(emission, painted, local_paths, panel_size, local_k):
-    """Per-path replacement deltas and pair correction for a suffix exchange.
-
-    Use the same emission values as the float64 full-score tensor. Homozygous
-    painting states replace BOTH copies once, rather than treating them as
-    two independent replacements. Uniform/masked input has zero deltas.
-    """
+def _conditional_fields_viterbi(emission, painted, local_paths, panel_size, local_k):
+    """Per-path replacement deltas and pair correction for a suffix exchange (hard int32 painting)."""
     samples, _, bins = emission.shape
     unary = np.zeros((panel_size, local_k))
     pair = np.zeros((panel_size, panel_size))
@@ -448,9 +446,86 @@ def conditional_fields(emission, painted, local_paths, panel_size, local_k):
     return unary, pair + pair.T
 
 
+@kernel(overloads=overloads_for(__name__, "_conditional_fields_posterior"), cache=True, parallel=True, nogil=True)
+def _conditional_fields_posterior(emission, painted, local_paths, panel_size, local_k):
+    """Per-path replacement deltas and pair correction under Boltzmann posterior marginals (D06-36).
+
+    Reduce dense float32 pair marginals over samples in strictly ascending order so results are thread-count invariant.
+    """
+    samples, _, bins = emission.shape
+    unary = np.zeros((panel_size, local_k))
+    pair = np.zeros((panel_size, panel_size))
+    if samples == 0 or bins == 0 or panel_size == 0:
+        return unary, pair + pair.T
+    first_arr, second_arr = pair_lists(np.ones(panel_size, np.bool_))
+    n_states = len(first_arr)
+    bytes_per_sample = 8 * panel_size * (local_k + panel_size)
+    batch_size = (4 * 1024 * 1024) // bytes_per_sample
+    if batch_size < 1:
+        batch_size = 1
+    if batch_size > samples:
+        batch_size = samples
+    batch_unary = np.empty((batch_size, panel_size, local_k), np.float64)
+    batch_pair = np.empty((batch_size, panel_size, panel_size), np.float64)
+    for b0 in range(0, samples, batch_size):
+        b_len = samples - b0 if samples - b0 < batch_size else batch_size
+        for local_s in prange(b_len):
+            sample = b0 + local_s
+            for f in range(panel_size):
+                for c in range(local_k):
+                    batch_unary[local_s, f, c] = 0.0
+                for g in range(panel_size):
+                    batch_pair[local_s, f, g] = 0.0
+            for t in range(bins):
+                for z in range(n_states):
+                    w = np.float64(painted[sample, t, z])
+                    if w <= 1e-7:
+                        continue
+                    first = first_arr[z]
+                    second = second_arr[z]
+                    a = local_paths[first]
+                    b = local_paths[second]
+                    base_e = np.float64(emission[sample, pair_index(a, b), t])
+                    if first == second:
+                        for candidate in range(local_k):
+                            if candidate != a:
+                                e_cc = np.float64(emission[sample, pair_index(candidate, candidate), t])
+                                batch_unary[local_s, first, candidate] += w * (e_cc - base_e)
+                    else:
+                        for candidate in range(local_k):
+                            if candidate != a:
+                                e_cb = np.float64(emission[sample, pair_index(candidate, b), t])
+                                batch_unary[local_s, first, candidate] += w * (e_cb - base_e)
+                            if candidate != b:
+                                e_ac = np.float64(emission[sample, pair_index(a, candidate), t])
+                                batch_unary[local_s, second, candidate] += w * (e_ac - base_e)
+                        e_aa = np.float64(emission[sample, pair_index(a, a), t])
+                        e_bb = np.float64(emission[sample, pair_index(b, b), t])
+                        batch_pair[local_s, first, second] += w * (2.0 * base_e - e_aa - e_bb)
+        for founder in prange(panel_size):
+            for local_s in range(b_len):
+                for candidate in range(local_k):
+                    unary[founder, candidate] += batch_unary[local_s, founder, candidate]
+                for other in range(panel_size):
+                    pair[founder, other] += batch_pair[local_s, founder, other]
+    return unary, pair + pair.T
+
+
+def conditional_fields(emission, painted, local_paths, panel_size, local_k):
+    """Per-path replacement deltas and pair correction for a suffix exchange (hard int32 or posterior float32)."""
+    if painted.ndim == 2:
+        return _conditional_fields_viterbi(emission, painted, local_paths, panel_size, local_k)
+    return _conditional_fields_posterior(
+        emission, np.ascontiguousarray(painted, dtype=np.float32), local_paths, panel_size, local_k
+    )
+
+
+_bind_wrapper(conditional_fields, _conditional_fields_viterbi)
+
+
 @kernel(overloads=overloads_for(__name__, "fixed_paint_delta"), cache=True, parallel=True, nogil=True)
-def fixed_paint_delta(emission, painted, old_local, new_local, panel_size):
-    """Change of the painted emissions when the panel's local rows change old -> new."""
+def _fixed_paint_delta_viterbi(emission, painted, old_local, new_local, panel_size):
+    """Change of the painted emissions when the panel's local rows change old -> new (hard int32 painting)."""
     n_samples = len(painted)
     n_sites = painted.shape[1]
     if n_samples == 0 or n_sites == 0:
@@ -470,6 +545,47 @@ def fixed_paint_delta(emission, painted, old_local, new_local, panel_size):
     for sample in range(n_samples):
         result += per_sample[sample]
     return result
+
+
+@kernel(overloads=overloads_for(__name__, "_fixed_paint_delta_posterior"), cache=True, parallel=True, nogil=True)
+def _fixed_paint_delta_posterior(emission, painted, old_local, new_local, panel_size):
+    """Expected emission change under Boltzmann posterior marginals when local rows change old -> new (D06-36)."""
+    n_samples = painted.shape[0]
+    n_sites = painted.shape[1]
+    if n_samples == 0 or n_sites == 0 or panel_size == 0:
+        return 0.0
+    first_arr, second_arr = pair_lists(np.ones(panel_size, np.bool_))
+    n_states = len(first_arr)
+    per_sample = np.empty(n_samples, np.float64)
+    for sample in prange(n_samples):
+        acc = 0.0
+        for site in range(n_sites):
+            for z in range(n_states):
+                w = np.float64(painted[sample, site, z])
+                if w <= 1e-7:
+                    continue
+                a, b = first_arr[z], second_arr[z]
+                p_old = pair_index(old_local[a], old_local[b])
+                p_new = pair_index(new_local[a], new_local[b])
+                if p_new != p_old:
+                    acc += w * (np.float64(emission[sample, p_new, site]) - np.float64(emission[sample, p_old, site]))
+        per_sample[sample] = acc
+    result = 0.0
+    for sample in range(n_samples):
+        result += per_sample[sample]
+    return result
+
+
+def fixed_paint_delta(emission, painted, old_local, new_local, panel_size):
+    """Change of the painted emissions when the panel's local rows change old -> new (hard int32 or posterior float32)."""
+    if painted.ndim == 2:
+        return _fixed_paint_delta_viterbi(emission, painted, old_local, new_local, panel_size)
+    return _fixed_paint_delta_posterior(
+        emission, np.ascontiguousarray(painted, dtype=np.float32), old_local, new_local, panel_size
+    )
+
+
+_bind_wrapper(fixed_paint_delta, _fixed_paint_delta_viterbi)
 
 
 @kernel(overloads=overloads_for(__name__, "_exclusion_scores"), cache=True, nogil=True)
@@ -673,9 +789,114 @@ def _improve_permutation(weights, permutation):
     return permutation
 
 
+@kernel(overloads=overloads_for(__name__, "_boundary_vote_matrix_posterior"), cache=True, nogil=True)
+def _boundary_vote_matrix_posterior(sample_paths, boundary_bin, k):
+    """Expected strand vote matrix across ``boundary_bin`` under Boltzmann posterior marginals (B2 / D06-36).
+
+    Uses exact min-stay + independent remainder coupling in O(S * K^3) time: staying mass
+    ``min(p_pre(q), p_post(q))`` votes strictly on the diagonal (zero spurious cross-switches on tied
+    staying samples), while disjoint-support remainders ``d1, d2`` align via the exact O(K^3) closed form
+    ``(0.5 / rem) * (outer(m1, m2) + H1 @ H2 - h1[:, None] * H2 - H1 * h2[None, :] + diag(h1 * h2))``
+    with symmetric ``rem = 0.5 * (sum(d1) + sum(d2))``, preserving exact mirror transpose symmetry.
+    """
+    votes = np.zeros((k, k), dtype=np.float64)
+    samples = sample_paths.shape[0]
+    bins = sample_paths.shape[1]
+    if boundary_bin <= 0 or boundary_bin >= bins or samples == 0 or k == 0:
+        return votes
+    first_arr, second_arr = pair_lists(np.ones(k, np.bool_))
+    n_states = len(first_arr)
+    p_pre = np.empty(n_states, np.float64)
+    p_post = np.empty(n_states, np.float64)
+    m1 = np.empty(k, np.float64)
+    m2 = np.empty(k, np.float64)
+    h1 = np.empty(k, np.float64)
+    h2 = np.empty(k, np.float64)
+    H1 = np.zeros((k, k), np.float64)
+    H2 = np.zeros((k, k), np.float64)
+
+    for s in range(samples):
+        for q in range(n_states):
+            p_pre[q] = 0.0
+            p_post[q] = 0.0
+        for q in range(n_states):
+            p_pre[q] = np.float64(sample_paths[s, boundary_bin - 1, q])
+            p_post[q] = np.float64(sample_paths[s, boundary_bin, q])
+        for x in range(k):
+            m1[x] = 0.0
+            m2[x] = 0.0
+            h1[x] = 0.0
+            h2[x] = 0.0
+        rem1 = 0.0
+        rem2 = 0.0
+        for q in range(n_states):
+            v1 = p_pre[q]
+            v2 = p_post[q]
+            st = v1 if v1 <= v2 else v2
+            a = first_arr[q]
+            b = second_arr[q]
+            if st > 0.0:
+                votes[a, a] += st
+                votes[b, b] += st
+            d1 = v1 - st
+            d2 = v2 - st
+            if d1 > 0.0:
+                rem1 += d1
+                m1[a] += d1
+                m1[b] += d1
+                if a != b:
+                    h1[a] += d1
+                    h1[b] += d1
+            if d2 > 0.0:
+                rem2 += d2
+                m2[a] += d2
+                m2[b] += d2
+                if a != b:
+                    h2[a] += d2
+                    h2[b] += d2
+            if a != b:
+                H1[a, b] = d1
+                H1[b, a] = d1
+                H2[a, b] = d2
+                H2[b, a] = d2
+        if rem1 > 1e-12 and rem2 > 1e-12:
+            half_inv_rem = 0.5 / (0.5 * (rem1 + rem2))
+            for x in range(k):
+                m1x = m1[x]
+                h1x = h1[x]
+                if m1x == 0.0 and h1x == 0.0:
+                    continue
+                for y in range(k):
+                    val = m1x * m2[y] - h1x * H2[x, y] - H1[x, y] * h2[y]
+                    if val != 0.0:
+                        votes[x, y] += half_inv_rem * val
+            for x in range(k):
+                if h1[x] <= 0.0:
+                    continue
+                for c in range(k):
+                    h1_xc = H1[x, c]
+                    if h1_xc == 0.0 or h2[c] <= 0.0:
+                        continue
+                    scale_xc = half_inv_rem * h1_xc
+                    for y in range(k):
+                        h2_cy = H2[c, y]
+                        if h2_cy != 0.0:
+                            votes[x, y] += scale_xc * h2_cy
+            for c in range(k):
+                if h1[c] > 0.0 and h2[c] > 0.0:
+                    votes[c, c] += half_inv_rem * h1[c] * h2[c]
+    for x in range(k):
+        for y in range(k):
+            if votes[x, y] < 0.0:
+                votes[x, y] = 0.0
+    return votes
+
+
 def boundary_vote_matrix(sample_paths, boundary_bin, k):
     """W[i, j]: strand units on path i at bin boundary_bin - 1 and on path j at bin boundary_bin
     (each sample contributes its two strands; unordered painted pairs aligned by maximum shared strands)."""
+    if sample_paths.ndim == 3:
+        return _boundary_vote_matrix_posterior(np.ascontiguousarray(sample_paths, dtype=np.float32), int(boundary_bin), int(k))
     votes = np.zeros((k, k), dtype=np.float64)
     if boundary_bin <= 0 or boundary_bin >= sample_paths.shape[1] or sample_paths.shape[0] == 0:
         return votes

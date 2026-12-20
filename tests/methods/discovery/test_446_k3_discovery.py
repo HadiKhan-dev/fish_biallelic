@@ -284,7 +284,10 @@ def test_u_dis_5_archive_caps_heavily_tied_known_key_calls(monkeypatch):
         for i in range(cap + 40)
     ]
     archive.add(sols)
-    assert calls <= cap
+    # D04-19: bounded archive_unknown_alleles handles heavily-tied panels in O(N B K + N L K) without disabling dedup.
+    assert calls == len(sols)
+    assert archive.heavy_science_skipped is False
+    assert [o for o in archive.omissions if o["cause"] == "archive_tied_science_key_fallback"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -645,11 +648,14 @@ def test_u_dis_4_partner_routes_skips_over_tied_records_symmetrically():
     k = MAX_TIED_PARTNER_ROUTES + 6
     subtracted = np.array([0, 1], dtype=np.int64)
     membership = np.zeros((2, k), dtype=np.uint8)
-    membership[0, :MAX_TIED_PARTNER_ROUTES] = 1  # exactly at cap -> kept
-    membership[1, :] = 1  # strictly over cap -> skipped (stays in global pool)
+    membership[0, :MAX_TIED_PARTNER_ROUTES] = 1  # exactly at cap -> all kept
+    membership[1, :] = 1  # over cap -> smoothly capped at MAX_TIED_PARTNER_ROUTES (no 8->0 drop, D04-18)
     routes = residual_births._partner_routes(subtracted, membership)
-    assert len(routes) == MAX_TIED_PARTNER_ROUTES
-    assert all(r[0] == 0 and idx == (0,) for r, idx in routes.items())
+    assert len(routes) == 2 * MAX_TIED_PARTNER_ROUTES
+    r0 = [r for r, idx in routes.items() if r[0] == 0 and idx == (0,)]
+    r1 = [r for r, idx in routes.items() if r[0] == 1 and idx == (1,)]
+    assert len(r0) == MAX_TIED_PARTNER_ROUTES
+    assert len(r1) == MAX_TIED_PARTNER_ROUTES
 
 
 def test_u_dis_4_soft_candidates_skips_dedup_after_stopped(monkeypatch):

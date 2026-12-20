@@ -226,7 +226,8 @@ def test_context_refit_k30_and_zero_cm_no_nan_or_overflow(flat_zero_cm: bool):
     assert np.all(np.isin(result, (-1, 0, 1)))
     assert np.all(np.isfinite(probabilities)) and np.all((probabilities >= 0.0) & (probabilities <= 1.0))
     assert np.all(np.isfinite(supporters)) and np.all(supporters >= 0.0)
-    assert np.all(np.isin(slots, (0, 1, 2)))
+    # Posterior means are fractional, allowing roundoff at the two-copy limit.
+    assert np.all((slots >= 0) & (slots <= 2 + 1e-10))
     assert released.shape == (k, total_sites) and released.dtype == np.bool_
 
     _, proposals, *_ = context_refit.finish_component(task, outputs, obs)

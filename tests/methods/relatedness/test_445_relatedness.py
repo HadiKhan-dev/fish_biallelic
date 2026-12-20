@@ -302,7 +302,7 @@ def test_rate_bootstrap_units_follow_estimated_rate_not_supplied_fallback():
         np.testing.assert_allclose(rf.estimate, fits_5m[5.0].estimate, rtol=1e-9, atol=1e-10)
         np.testing.assert_allclose(rf.interval, fits_5m[5.0].interval, rtol=1e-9, atol=1e-10)
 
-    # 2) 0.5 true Morgans (1 x 10 Mb at 5 cM/Mb), 4 families: supplied 50.0 (10x high) must NOT fake 5 units.
+    # 2) 0.5 true Morgans (1 x 10 Mb at 5 cM/Mb), 4 families: supplied 50.0 (10x high) must NOT fake-pass.
     sids_s, contigs_s, data_05m, fam_05m, par_05m = _simulate_rate_cohorts(
         np.random.default_rng(44504),
         n_chr=1,
@@ -310,6 +310,7 @@ def test_rate_bootstrap_units_follow_estimated_rate_not_supplied_fallback():
         m_chr=1200,
         fam_sizes=[14, 14, 14, 14],
     )
+    fits_05m = {}
     for supplied in (5.0, 50.0):
         cts = tuple(
             run.ContigTerms(ch, lp, lpo, pos * (supplied * 1e-8), pos, sc, obs)
@@ -317,12 +318,18 @@ def test_rate_bootstrap_units_follow_estimated_rate_not_supplied_fallback():
         )
         ft = run.concatenate_terms(sids_s, contigs_s, cts)
         rf = rate.estimate_rate(ft, fam_05m, par_05m, fast)
-        assert rf.interval_kind == "none", (supplied, rf.interval_kind, rf.gate_reason)
+        fits_05m[supplied] = rf
+        # D03-33: continuous Student-t sandwich CI stays wide (half-width >> 25%) without hard count-5 regime switch.
+        assert rf.interval_kind == "family_unit"
         assert not rf.gate_passed
+        assert (rf.interval[1] - rf.interval[0]) / (2.0 * rf.estimate) > fast.maximum_half_width
+    np.testing.assert_allclose(fits_05m[50.0].estimate, fits_05m[5.0].estimate, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(fits_05m[50.0].interval, fits_05m[5.0].interval, rtol=1e-9, atol=1e-10)
 
 
 def test_rate_excludes_degenerate_n3_families_and_keeps_tight_ci():
-    """A10-B03: 3-sib sequenced families do not inflate used_families or explode bootstrap CI to [4.8, 50]."""
+    """A10-B03 + D03-32/D03-14: 3-sib sequenced families contribute negligible Fisher info (N_eff ~ 2, tight CI,
+    conservative Empirical-Bayes shrinkage) without needing a hard n < 4 family cliff."""
     fast = RateParameters(
         rate_points=24,
         artefacts=((0.0, 20.0),),
@@ -341,13 +348,13 @@ def test_rate_excludes_degenerate_n3_families_and_keeps_tight_ci():
     cts = tuple(run.ContigTerms(ch, lp, lpo, pos * 5e-8, pos, sc, obs) for pos, ch, lp, lpo, sc, obs in data)
     ft = run.concatenate_terms(sids, contigs, cts)
     rf = rate.estimate_rate(ft, fam, par, fast)
-    assert rf.used_families == 2
+    assert rf.effective_families < 2.6, f"degenerate n=3 families inflated N_eff: {rf.effective_families}"
     assert rf.gate_passed, rf.gate_reason
     assert rf.interval[1] < 12.0, f"CI upper bound exploded: {rf.interval}"
     assert rf.interval[0] > 2.0, f"CI lower bound collapsed: {rf.interval}"
-    # Adoption guard sees true 2 used families (< 5) and keeps supplied rate.
+    # Empirical-Bayes adoption sees N_eff ~ 2.4 (<< 5) and shrinks heavily toward supplied rate (1.0 cM/Mb).
     dec = rate.decide(rf, contigs, supplied_rate=1.0, map_free_contigs=contigs, rate_estimate="adopt", parameters=fast)
-    assert dec.decision == "kept"
+    assert dec.working_rate_cm_per_mb < 1.25, f"degenerate n=3 families caused aggressive adoption: {dec.working_rate_cm_per_mb}"
 
 
 # ---------------------------------------------------------------------------
@@ -627,7 +634,7 @@ def test_speedup_kernels_match_reference_mathematics():
             em_b = np.empty((m_r, 4))
             x_b = np.empty(m_r)
             u_b = np.empty(m_r, dtype=np.int64)
-            n_sel, _ = rate_reference.site_emissions(
+            n_sel, eff_sel = rate_reference.site_emissions(
                 base_r,
                 base_r,
                 c_r[pairs_r[t_i, 0]],
@@ -645,7 +652,7 @@ def test_speedup_kernels_match_reference_mathematics():
                 x_b,
                 u_b,
             )
-            assert cnt[t_i] == n_sel
+            np.testing.assert_allclose(cnt[t_i], eff_sel, rtol=1e-9, atol=1e-10)
             for z_i in range(2):
                 for q_i in range(2):
                     for r_i in range(3):
