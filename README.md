@@ -3,7 +3,7 @@
 Haplotype reconstruction infers founder haplotypes, relatedness, pedigree,
 sample phase and recombination maps from low-coverage biallelic read evidence in
 experimental crosses. It reads VCF/BCF allele depths (`FORMAT/AD`) or generates
-observations from explicit simulation templates. Sample names identify rows;
+observations from a coalescent simulation or supplied founder templates. Sample names identify rows;
 no sample metadata, sex labels or known-parent labels enter inference.
 
 The supported mean read depth is 1x per sample or more. Releases are also validated at 0.5x so that data a

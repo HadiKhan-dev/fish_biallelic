@@ -90,3 +90,21 @@ def test_a_degenerate_core_has_no_window():
     core = _peak_core(np.full(500, 7.0), 1, integer=True)
     assert core["sd_left"] == 0.0 and core["sd_right"] == 0.0  # one occupied bin: exact
     assert _bounds(core, 0.5) == (-np.inf, np.inf)
+
+
+@pytest.mark.parametrize("n", [1000, 1500, 2000, 4000, 12000])
+def test_continuous_kernel_stays_on_histogram_grid(n):
+    """Mixtures can need more smoothing taps than bins. Check direct zero-padded sums."""
+    rng = np.random.default_rng(453)
+    x = np.r_[rng.normal(0, .01, n // 2), rng.normal(5, .01, n // 2)]
+    core = _peak_core(x, 5)
+    size = len(core["centres"])
+    kernel = core["kernel"]
+    assert (len(kernel) > size) == (n < 12000)
+    delta = np.subtract.outer(np.arange(size), np.arange(size)) + len(kernel) // 2
+    expected = np.where((delta >= 0) & (delta < len(kernel)), kernel[delta.clip(0, len(kernel) - 1)], 0)
+    # Equivalent sums and reflected bin coordinates differ only by ordinary roundoff.
+    assert_allclose(core["smooth"], expected @ core["counts"], rtol=1e-9, atol=1e-9)
+    assert_allclose(_peak_core(-x, 5)["smooth"][::-1], core["smooth"], rtol=1e-9, atol=1e-9)
+    lo, hi = _bounds(core, 0.05)
+    assert lo <= core["mode"] <= hi

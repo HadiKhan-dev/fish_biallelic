@@ -634,6 +634,22 @@ def _mix_gl_in_place(
             del bg_sub
 
 
+def gap_gather_bytes(samples: int, components: Sequence[FounderComponent], prepared: Sequence[PreparedPanel]) -> int:
+    """Reserve the largest simultaneous private component gather for the final exchange task."""
+    # Exchanges may change multiplicities before the refit. A single row or
+    # block cannot need a gap solve. Active components release gl/obs/law in
+    # sequence. The already resident assembly scoring view is not a new gather.
+    largest = max(
+        (sum(int(panel.sites) for panel in prepared[c.start:c.stop])
+         for c in components if c.blocks >= 2 and c.founders >= 2),
+        default=0,
+    )
+    cells = int(samples) * largest
+    # Three float64 GLs, one observed bool and two float64 cohort entries per
+    # cell. np.take can buffer a cohort projection. Mixing uses separate chunks.
+    return 41 * cells + max(16 * cells, min(32 * cells, _MIX_CHUNK_BYTES))
+
+
 def gap_refit_components(
     components: Sequence[FounderComponent],
     prepared: Sequence[PreparedPanel],

@@ -203,10 +203,12 @@ def _expand_step(
     args: tuple[Any, ...],
     gather_fn: Callable[..., Any],
     gather_args: tuple[Any, ...] = (),
+    *,
+    working_set_bytes: int = 0,
 ) -> Expansion:
     key = replace(session.parent, unit=f"{session.parent.unit}.{suffix}")
     step = Task(
-        key, function, args=args, resources=ResourceRequest(1, session.max_cores),
+        key, function, args=args, resources=ResourceRequest(1, session.max_cores, working_set_bytes=working_set_bytes),
         affinity=session.parent.scope, thread_argument="cores",
     )
     return gather_expansion(
@@ -261,12 +263,17 @@ def finish_level(
         record = replace(record, refinement=refined.summary)
     records = (*state.records, record)
     if record.stop_reason is not None and session.role is Role.FINAL:
+        from .gap_refit import gap_gather_bytes
+
+        gather_bytes = 0
+        if session.gap_refit is not None:
+            gather_bytes = gap_gather_bytes(session.inputs.evidence.samples, components, state.prepared)
         # Diplotype and site exchanges on the refined components of the last level, then publication.
         # An interrupted run resumes here from the level's refined record and runs the step again.
         return _expand_step(
             session, "exchange", run_exchange,
             (session, state.prepared, state.level, state.l1_context, tuple(components), tuple(alternatives)),
-            publish_exchanged, (session, state.prepared, records),
+            publish_exchanged, (session, state.prepared, records), working_set_bytes=gather_bytes,
         )
     if record.stop_reason is not None:
         return AssemblyProduct(tuple(components), records, tuple(alternatives), state.prepared)

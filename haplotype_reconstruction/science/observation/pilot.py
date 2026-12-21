@@ -6,10 +6,12 @@ Its founders (latent alleles, unknown allele -1) plus one unknown copy (allele u
 states of a sample: unordered pairs of rows ordered contiguously by unknown-copy count (0, 1, 2). Under discovery's
 model a state costs, per observed site,
 
-    -log[(1 - eps0) P + eps0 B] + lambda (number of unknown copies),
+    -log[(1 - eps0) P + eps0 B],
 
-P the state's predictive likelihood (science.shared.emissions: an unknown allele is Bernoulli(1/2), two copies of one
-row share it), B the cohort likelihood and lambda discovery's unknown-copy cost. Between adjacent bins, switching one
+where P is the state's predictive likelihood and B is the cohort likelihood. An unknown allele is
+Bernoulli(1/2) and two copies of one row share it. The path charges max(unknown_entry, 0) for each
+unknown copy initially and each increase in unknown count. For negative unknown_entry, its magnitude
+is instead charged for each known copy initially and each decrease in unknown count. Between adjacent bins, switching one
 homologue costs the per-edge copying switch cost ``c1`` (without discovery's path divisor) and switching both
 homologues simultaneously costs ``2 * c1`` (exact O(B K^2) H4 multiset edit-distance Viterbi, exact for any sign of
 ``unknown_entry``). decode_units uses forward and backward maxima

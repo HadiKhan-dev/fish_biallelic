@@ -3041,16 +3041,22 @@ class FounderGate:
         self._ev_max: float | None = None
 
     def _evidence_max(self) -> float:
-        """Lazily cached global maximum of ``self.evidence`` for lossless O(1) tail bounding in FB prescreen."""
-        val = self._ev_max
-        if val is None:
-            if self.evidence.size > 0:
-                m = float(np.nanmax(self.evidence))
-                val = m if math.isfinite(m) and m > 1.0 else 1.0
-            else:
-                val = 1.0
-            self._ev_max = val
-        return val
+        """Maximum over this gate's sites, shared by every prefix of its span.
+
+        A join may borrow a chromosome-wide sample slice. Scanning that array for
+        each gate would cost O(N L B) over B joins. The ordinary case is a single
+        contiguous range. Basic slices keep gapped panels zero-copy too.
+        """
+        if self._ev_max is None:
+            columns = self._ensure_full_span()[0]
+            top = 1.0
+            if self.evidence.size and len(columns):
+                boundaries = np.flatnonzero(np.diff(columns) != 1) + 1
+                for part in np.split(columns, boundaries):
+                    span = self.evidence[:, int(part[0]) : int(part[-1]) + 1]
+                    top = max(top, float(np.nanmax(span, initial=1.0)))
+            self._ev_max = top
+        return self._ev_max
 
     # ---------------------------------------------------------------- the decisions (the rule)
 

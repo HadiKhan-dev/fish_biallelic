@@ -83,6 +83,17 @@ def write_checkpoint_record(path: str, key: str, value: Any) -> str:
     return key
 
 
+def load_cached_concurrently(key: str, marker: str, other: str) -> tuple[int, tuple[int, str]]:
+    """Both lanes must be active to require distinct workers, even on a cold forkserver."""
+    Path(marker + ".ready").touch()
+    deadline = time.monotonic() + 10.0
+    while not Path(other + ".ready").is_file():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"the other contig {other} never started")
+        time.sleep(0.005)
+    return load_cached(key, marker)
+
+
 def load_cached(key: str, marker: str) -> tuple[int, tuple[int, str]]:
     value = workers.resident_or_load(key, lambda: (os.getpid(), marker))
     return (os.getpid(), value)

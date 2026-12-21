@@ -104,10 +104,10 @@ Source: [`CONTINUITY_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pa
 | 4 | `position` | position (bp). |
 | 5 | `row_a` | row a (1). |
 | 6 | `row_b` | row b (1). |
-| 7 | `score_gain_switches` | score gain switches (1). |
-| 8 | `painted_switch_change` | painted switch change (1). |
-| 9 | `winners` | winners (1). |
-| 10 | `losers` | losers (1). |
+| 7 | `score_gain_switches` | net marginal log-likelihood gain (median switch costs). |
+| 8 | `painted_switch_change` | signed change in the number of painted switches (switches). |
+| 9 | `winners` | samples with fewer painted switches (samples). |
+| 10 | `losers` | samples with more painted switches (samples). |
 | 11 | `winners_ato_b` | winners ato b (1). |
 | 12 | `winners_bto_a` | winners bto a (1). |
 | 13 | `identity` | identity (1). |

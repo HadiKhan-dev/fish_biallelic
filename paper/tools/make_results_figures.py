@@ -56,6 +56,13 @@ def table(data, name):
         return list(csv.DictReader(handle))
 
 
+def final_components(data):
+    """Keep a single stage per case and version, including for archived multi-stage tables."""
+    final = {(r['case'], r['version']): r['founder_stage'] for r in table(data, 'simulation_accuracy.csv')}
+    return [r for r in table(data, 'founder_components.csv')
+            if r['stage'] == final[(r['case'], r['version'])]]
+
+
 def number(value):
     return float(value) if value not in ('', None) else math.nan
 
@@ -166,7 +173,7 @@ def figure_accuracy(data, out):
 
 
 def figure_founder_endpoint(data, out):
-    records = [r for r in table(data, 'founder_components.csv')
+    records = [r for r in final_components(data)
                if r['version'] == '4.2' and r['variant'] == 'ref']
     fig, axes = plt.subplots(1, 2, figsize=(7.5, 4.3), layout='constrained', gridspec_kw={'width_ratios': [1.35, 1]})
     ax = axes[0]
@@ -516,7 +523,7 @@ def figure_paired(data, out):
 
 
 def figure_k30(data, out):
-    records = [r for r in table(data, 'founder_components.csv') if r['case'] == 'k30']
+    records = [r for r in final_components(data) if r['case'] == 'k30']
     accuracy = [r for r in table(data, 'simulation_accuracy.csv') if r['case'] == 'k30']
     contigs = list(dict.fromkeys(r['contig'] for r in records))
     fig, axes = plt.subplots(2, 2, figsize=(7.5, 5.9), layout='constrained')

@@ -1888,7 +1888,10 @@ def _death_drop_costs_kernel(
     if n == 0 or n_bins == 0 or k < 2:
         return totals
     n_pairs = len(first)
-    use_tiled = (em_mode >= 2) and (n_bins > 0) and (k > 0)
+    # The deletion pass retains all bin emissions for the witness replay.
+    # Above the assignment tile allowance, fill one sample at a time from
+    # the same chunk tables (modes 2 and 3) within the planned DP scratch.
+    use_tiled = em_mode >= 2 and 8 * n_bins * (n_pairs + k + 1) * _ASSIGN_TILE <= _ASSIGN_KEEP_BYTES
     if use_tiled:
         n_chunks = pair_slots.shape[0]
         max_sl = 0

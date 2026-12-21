@@ -52,13 +52,16 @@ def test_chromosome_lanes_keep_their_own_resident_caches_and_keyed_outputs(tmp_p
         from haplotype_reconstruction.engine.graph import Task, TaskKey, run_graph
         from haplotype_reconstruction.engine.lanes import ChainPlan
         from haplotype_reconstruction.engine.runtime import start
-        from tests.methods.execution._worker_tasks import load_cached
+        from tests.methods.execution._worker_tasks import load_cached, load_cached_concurrently
 
-        start(2)
+        # Exercise normal cache retention with a budget for this small job.
+        # Under host pressure, idle workers may intentionally retire instead.
+        start(2, memory_limit=2 << 30)
         tasks, chains = [], []
         for order, contig in enumerate(("c1", "c2"), start=1):
             first, second = TaskKey("demo", "initial", contig), TaskKey("demo", "next", contig)
-            tasks.extend((Task(first, load_cached, (contig + ":read", contig), affinity=contig),
+            other = "c2" if contig == "c1" else "c1"
+            tasks.extend((Task(first, load_cached_concurrently, (contig + ":read", contig, other), affinity=contig),
                           Task(second, load_cached, (contig + ":read", "would-reload"), affinity=contig,
                                depends_on=(first,))))
             chains.append(ChainPlan(contig, order, (first, second)))

@@ -166,3 +166,15 @@ def test_exact_gain_chain_survives_extreme_products(allele):
     flipped[0, 0] = 1 - allele
     direct = log_likelihood(flipped, np.ones(1), prepared) - log_likelihood(panel, np.ones(1), prepared)
     np.testing.assert_allclose(gains[0, 0], direct, rtol=1e-9)
+
+
+def test_copying_workspace_includes_parallel_lane_statistics_at_k30():
+    from haplotype_reconstruction.science.shared.copying_model import workspace_bytes
+
+    length, k, workers = 1000, 30, 4
+    s = k + 1
+    per_worker = 8 * length * LANE_WIDTH
+    trajectories = per_worker * (s * (s + 1) // 2 + s)
+    wave = per_worker * (2 * k + s)
+    assert trajectories < workspace_bytes(length, k) < trajectories + wave
+    assert workspace_bytes(length, k, workers) > workers * (trajectories + wave)

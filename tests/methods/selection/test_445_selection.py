@@ -1086,3 +1086,67 @@ def test_exact_and_near_ties_use_the_class_leader_and_original_founder_labels(mo
         # The disputed second founder sorts first. Only 0000 should soften at the last site.
         np.testing.assert_array_equal(panel.calls, [[-1, 1, 1, 1], [0, 0, 0, 0]])
         np.testing.assert_allclose(panel.alt_probability[:, 3], [0.95, 0.275], rtol=1e-9, atol=1e-10)
+
+
+@pytest.mark.method_unit("ls15")
+@pytest.mark.parametrize("reverse", [False, True])
+def test_incumbent_keeps_near_taper_after_preemption_and_clears_it_when_proposals_change(monkeypatch, reverse):
+    """Two controlled search endpoints. Repeating a round cannot sharpen identical evidence."""
+    rows = np.array([[0] * 8, [1] * 8], dtype=np.int64)
+    other = rows.copy()
+    other[:, -1] = 1 - other[:, -1]
+    gl = np.repeat(np.array([[0.995, 0.004, 0.001], [0.001, 0.004, 0.995]]), 3, axis=0)
+    gl = np.repeat(gl[:, None, :], rows.shape[1], axis=1)
+    observed = np.ones(gl.shape[:2], dtype=bool)
+    settings = (SelectionParameters(), DiscoveryParameters(), 2.0, 0.01)
+    tol = settings[0].search.decision_tolerance
+    best = _outcome(rows, -5.0)
+    gap = 1.5 * tol
+    task = replace(_block_task(rows), proposals=(other,))
+    from haplotype_reconstruction.science.selection.search import _search_start
+
+    # The initial starts tie. One search improves by 1.5 tolerances. On
+    # repetition LS14 starts both searches at the superior incumbent instead.
+    start_a = rows.copy()
+    start_a[0, 0] = 1
+    monkeypatch.setattr(rounds, "_searched_starts", lambda *a, **kw: [start_a, other])
+    selected = []
+
+    def search(start, *args, incumbent, **kwargs):
+        def fitted(candidate, *unused):
+            if np.array_equal(candidate, best.fit.panel):
+                return best.fit
+            return _outcome(candidate, -5.0 - gap).fit
+
+        origin, fit, _, _, _ = _search_start(
+            start, fitted, lambda value: value.objective, None if incumbent is None else incumbent.fit,
+            tol, False, None, None,
+        )
+        selected.append(origin)
+        if np.array_equal(fit.panel, start_a):
+            return best
+        return replace(best, fit=fit, selection_objective=fit.objective, search_start=origin)
+
+    monkeypatch.setattr(rounds, "search_panel", search)
+
+    def run(prior=None):
+        current = task if prior is None else replace(
+            task, incumbent=prior.outcome, incumbent_release=prior.release, incumbent_panel=prior.panel,
+            incumbent_withheld_by_ties=prior.summary.withheld_by_ties, memo=prior.memo,
+        )
+        current = selection_tasks._trim_block_task(current, keep_witnessed_release=True)
+        return rounds.select_block(current, gl, observed, settings, reverse=reverse)
+
+    first = run()
+    second = run(first)
+    assert second.summary.incumbent_retained
+    assert selected == ["start", "start", "incumbent", "incumbent"]
+    # Tolerance covers floating arithmetic in posterior mixtures, far below the 0.225 taper here.
+    np.testing.assert_allclose(second.panel.alt_probability, first.panel.alt_probability, rtol=1e-9, atol=1e-10)
+    np.testing.assert_array_equal(first.panel.calls, second.panel.calls)
+    again = run(second)
+    np.testing.assert_allclose(again.panel.alt_probability, first.panel.alt_probability, rtol=1e-9, atol=1e-10)
+    task = replace(task, proposals=(rows,))
+    far = run(again)
+    assert np.all(np.abs(far.panel.alt_probability[:, -1] - 0.5) >
+                  np.abs(first.panel.alt_probability[:, -1] - 0.5) + 0.1)

@@ -125,3 +125,20 @@ def test_conventions_page_lists_every_keyed_simulation_stream(tmp_path):
         "missing = [name for name in (*STREAMS, *found) if f'| `{name}` |' not in page]\n"
         "assert not missing, missing\n",
     )
+
+
+def test_parameter_comments_and_provenance_belong_to_their_own_constants():
+    import runpy
+
+    generator = runpy.run_path(str(ROOT / "docs" / "generate_references.py"))
+    rows = {(r["module"], r["owner"], r["name"]): r["provenance"] for r in generator["parameter_catalog"]()}
+    simulation = {k: v for (m, owner, k), v in rows.items() if m == "simulation.parameters" and not owner}
+    assert "trios miss 0.04-0.11%" in simulation["ARTEFACT_HOM_ALT_MISS_FACTOR"]
+    assert "trios miss" not in simulation["BALANCE_WITH_READS"]
+    assert simulation["BALANCE_WITH_READS"].startswith("Reads carry their own allele balance")
+    assert "MAPQ" in simulation["REFERENCE_BIAS"]
+    assert "MAPQ" not in simulation["REFERENCE_BIAS_WINDOW_BP"]
+    assert "half-width" in simulation["REFERENCE_BIAS_WINDOW_BP"]
+    assert "2^-300" in rows["science.selection.parameters", "", "CHAIN_LOW"]
+    assert "128" in rows["science.assembly.refinement.parameters", "", "SEEDED_SEARCH_MAX_SEEDS"]
+    assert not any(key[-1] == "PARAMETER_PROVENANCE" for key in rows)

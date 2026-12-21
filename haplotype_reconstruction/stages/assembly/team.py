@@ -19,7 +19,7 @@ from haplotype_reconstruction.core.kernels import enable_caches
 from haplotype_reconstruction.science.assembly.refinement.capabilities import RefinementExecution
 from haplotype_reconstruction.science.assembly.refinement.work_limit import WindowWorkLimit
 
-from ...engine.cpu import fair_claim
+from ...engine.cpu import fair_claim, thread_team
 
 __all__ = ["RefinementTeam"]
 
@@ -28,45 +28,9 @@ _R = TypeVar("_R")
 
 SHARE_POLL_SECONDS = 0.2
 
-_NUMBA_LOCK = threading.RLock()
-_FANOUT_DEPTH = 0
-_FANOUT_SAVED = 1
-
 
 def _numba_cap() -> int:
     return max(1, int(cast(Any, numba.config).NUMBA_NUM_THREADS))
-
-
-class _FanoutPin:
-    """Ref-counted process-global Numba=1 pin held across worker fanout until every worker exits."""
-
-    __slots__ = ("_refs", "_closed")
-
-    def __init__(self) -> None:
-        global _FANOUT_DEPTH, _FANOUT_SAVED
-        with _NUMBA_LOCK:
-            self._refs = 1
-            self._closed = False
-            if _FANOUT_DEPTH == 0:
-                _FANOUT_SAVED = int(numba.get_num_threads())
-            _FANOUT_DEPTH += 1
-            numba.set_num_threads(1)
-
-    def acquire(self) -> None:
-        with _NUMBA_LOCK:
-            self._refs += 1
-
-    def release(self) -> None:
-        global _FANOUT_DEPTH
-        with _NUMBA_LOCK:
-            if self._closed:
-                return
-            self._refs -= 1
-            if self._refs == 0:
-                self._closed = True
-                _FANOUT_DEPTH -= 1
-                if _FANOUT_DEPTH == 0:
-                    numba.set_num_threads(max(1, min(_FANOUT_SAVED, _numba_cap())))
 
 
 class RefinementTeam:
@@ -106,25 +70,10 @@ class RefinementTeam:
 
     @contextmanager
     def scope(self, cores: int | None = None) -> Iterator[None]:
-        limit = _numba_cap()
-        target = self.cores if cores is None else int(cores)
-        with _NUMBA_LOCK:
-            if _FANOUT_DEPTH > 0:
-                pinned = True
-                previous = 1
-            else:
-                pinned = False
-                previous = int(numba.get_num_threads())
-                numba.set_num_threads(max(1, min(target, limit)))
-        try:
+        """Set the calling worker's thread-local mask inside its current allocation."""
+        available = self.cores
+        with thread_team(available if cores is None else min(available, int(cores))):
             yield
-        finally:
-            if not pinned:
-                live_cap = self.cores if self.live else previous
-                with _NUMBA_LOCK:
-                    if _FANOUT_DEPTH == 0:
-                        restore = min(previous, live_cap) if self.live else previous
-                        numba.set_num_threads(max(1, min(restore, limit)))
 
     def map(self, function: Callable[[_T], _R], items: list[_T]) -> list[_R]:
         """Run independent templates in supplied order and return results in that order."""
@@ -136,32 +85,30 @@ class RefinementTeam:
         failed: dict[int, WindowWorkLimit] = {}
         limit = _numba_cap()
         if len(items) <= 1 or limit <= 1 or self.cores <= 1:
-            pin = _FanoutPin()
-            try:
+            with thread_team(1):
                 for index, item in enumerate(items):
                     try:
                         outcomes[index] = function(item)
                     except WindowWorkLimit as error:
                         failed[index] = error
-            finally:
-                pin.release()
         else:
             pending = list(enumerate(items))
             pending.reverse()
             running: dict[Future[Any], int] = {}
             threads: list[threading.Thread] = []
             fatal: list[BaseException] = []
-            pin = _FanoutPin()
 
             def launch(fut: Future[Any], item: _T) -> None:
                 try:
-                    fut.set_result(function(item))
+                    # New Python threads start at the Numba pool ceiling. A mask
+                    # on the coordinator would leave each template at that ceiling.
+                    with thread_team(1):
+                        result = function(item)
+                    fut.set_result(result)
                 except BaseException as error:
                     if not isinstance(error, WindowWorkLimit):
                         fatal.append(error)
                     fut.set_exception(error)
-                finally:
-                    pin.release()
 
             try:
                 with self._holding(lambda: len(running)):
@@ -171,12 +118,10 @@ class RefinementTeam:
                             index, item = pending.pop()
                             fut: Future[Any] = Future()
                             running[fut] = index
-                            pin.acquire()
                             thread = threading.Thread(target=launch, args=(fut, item), daemon=True)
                             try:
                                 thread.start()
                             except BaseException:
-                                pin.release()
                                 running.pop(fut, None)
                                 raise
                             threads.append(thread)
@@ -193,7 +138,6 @@ class RefinementTeam:
                 if not fatal:
                     for thread in threads:
                         thread.join()
-                pin.release()
         if failed:
             raise failed[min(failed)]
         return outcomes
@@ -229,7 +173,6 @@ class RefinementTeam:
         shares = _Shares(min(self.cores, limit), caps)
         fatal: list[BaseException] = []
         threads: list[threading.Thread] = []
-        pin = _FanoutPin()
 
         def run(index: int, function: Callable[[RefinementExecution], _R], fut: Future[Any]) -> None:
             finished = False
@@ -257,7 +200,6 @@ class RefinementTeam:
             finally:
                 if not finished:
                     shares.finish(index)
-                pin.release()
 
         pending = list(enumerate(functions))
         pending.reverse()
@@ -280,12 +222,10 @@ class RefinementTeam:
                 fut: Future[Any] = Future()
                 futures[index] = fut
                 active.add(fut)
-                pin.acquire()
                 thread = threading.Thread(target=run, args=(index, fn, fut), daemon=True)
                 try:
                     thread.start()
                 except BaseException as error:
-                    pin.release()
                     fatal.append(error)
                     shares.finish(index)
                     futures.pop(index, None)
@@ -328,7 +268,6 @@ class RefinementTeam:
                 if not fatal:
                     for thread in threads:
                         thread.join()
-                pin.release()
                 if fatal:
                     raise fatal[0]
 
@@ -390,10 +329,3 @@ class _ChildTeam(RefinementTeam):
     @property
     def cores(self) -> int:
         return self._shares.allocation(self._index, self.holding())
-
-    @contextmanager
-    def scope(self, cores: int | None = None) -> Iterator[None]:
-        # Concurrent children run under the parent fanout's Numba pin; never mutate
-        # process-global Numba threads from a worker or re-call self.cores on teardown.
-        del cores
-        yield

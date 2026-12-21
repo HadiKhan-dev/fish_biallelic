@@ -115,6 +115,9 @@ length. A short panel may support a precise answer for one sample and leave its 
 See `pedigree/budget_assessment.csv` for the statement selected on each row.
 
 Generating maps in a simulation are separate from the inference map.
+The simulator can also use a different read model from inference. For example, the call-set
+artefact model uses a hom-ALT miss factor of 0.02 relative to heterozygotes. The fitted
+allele-loss model uses a homozygote factor of zero.
 
 ## Resources and stopping
 
@@ -132,8 +135,9 @@ haplotypes run cross.toml --cores 8 --stop-after relatedness
 haplotypes run cross.toml --cores 8 --serial --max-contigs 1
 ```
 
-`--max-contigs` limits newly completed contig work in that invocation and implies
-serial execution. The available clean stop points are relatedness, discovery and
+`--max-contigs` limits the number of unpainted contigs selected for
+painting in that invocation. It implies serial execution and a stop after painting.
+Even a limit of one can require assembly of every analysed contig for calibration. The available clean stop points are relatedness, discovery and
 painting. They are cuts of the same graph, not alternative models. Contig-subset
 commands cannot satisfy a genome-wide prerequisite by omitting its other contigs.
 The painting's outlier rate and evidence strengths are estimated once per run from
@@ -338,7 +342,7 @@ and the resource settings (cores, contig lanes, memory limit, scratch). None of 
 result, and the file is kept exactly as written so that the run stays reproducible. A later
 `haplotypes run RUN/config.toml` therefore applies the same limits again: a run initialised
 with `--stop-after relatedness` stops after relatedness each time, and one initialised with a
-contig limit finishes at most that many more contigs in each invocation. To carry the run to the end, run the original
+contig limit paints at most that many additional contigs per invocation. To carry the run to the end, run the original
 configuration without the limit (`haplotypes run cross.toml --cores 8`), or override the saved
 value on the command line (`--set 'run.stop_after=""'`, `--set 'execution.max_contigs=0'`).
 Workflow

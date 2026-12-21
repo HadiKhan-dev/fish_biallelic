@@ -1254,180 +1254,100 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
                     ws2 = ws_s if ws_s > ws_p else ws_p
                     if ws2 > p_edge_upd[j, sd]:
                         p_edge_upd[j, sd] = ws2
-        # 1. Synchronously re-evaluate affected KIND_SINGLE parents in fixed-point waves against
-        # read-only snapshots so cascades across generations are exact and permutation-invariant (D09-05).
-        wave_withdrawn = np.zeros(n, np.bool_)
-        prev_edges_wave = pre_edges.copy()
+        # A withdrawn partial can expose a rival for a singleton and vice versa.
+        # Both kinds read the same edge weights in each wave. Edges can only be
+        # removed, so pre_edges retains every parent to visit and at most n waves
+        # are needed. Each removed edge triggers at most one O(n * bins) spread.
+        wave = np.zeros(n, np.bool_)
         for i in range(n):
-            if pre_edges[i, 0] >= 0 and edges[i, 0] < 0:
-                wave_withdrawn[i] = True
+            wave[i] = pre_edges[i, 0] >= 0 and edges[i, 0] < 0
         tmp_s = np.zeros(1, np.float64)
         inv_tau = _gbdt_inv_scales(trees)
-        for _wave in range(n):
-            aff_single = np.zeros(n, np.bool_)
-            any_aff_single = False
-            for i in range(n):
-                if wave_withdrawn[i]:
-                    for slot in range(2):
-                        j = prev_edges_wave[i, slot]
-                        if j >= 0 and kind[j] == KIND_SINGLE:
-                            aff_single[j] = True
-                            any_aff_single = True
-            if not any_aff_single:
-                break
-            # The first loop only reads edges and weights. All updates occur
-            # in the second loop, so no dense N by N copy per wave is needed.
-            new_s_arr = np.zeros(n, np.float64)
-            new_r_arr = np.ones(n, np.float64)
-            withdraw_wave = np.zeros(n, np.bool_)
-            for j in range(n):
-                if not aff_single[j]:
-                    continue
-                rep, value = _evidence_scaled(a[j], h, base, trees, inv_tau)
-                if rep > 0.0:
-                    rival = _spread_soft(raw, ends, j, int(x[j, X_SINGLE_DONOR]), edges, p_edge_upd)
-                    s_new = combine(rep, value, rival, b, h, a[j])
-                else:
-                    s_new = 0.0
-                tmp_s[0] = s_new
-                r_s_new = estimate(tmp_s, curves[2])[0]
-                r_s_new = min(1.0, r_s_new * math.exp(min(40.0, single_extra[j])))
-                new_s_arr[j] = s_new
-                new_r_arr[j] = r_s_new
-                r_s_comp = _competing_risk(r_s_new, min(r_zero_raw[j], risk[j, KIND_PAIR]))
-                if r_s_comp > RELEASE_ERROR:
-                    withdraw_wave[j] = True
-            next_withdrawn = np.zeros(n, np.bool_)
-            any_next = False
-            for j in range(n):
-                if not aff_single[j]:
-                    continue
-                scores[j, KIND_SINGLE] = new_s_arr[j]
-                risk[j, KIND_SINGLE] = new_r_arr[j]
-                if withdraw_wave[j]:
-                    par_j = edges[j, 0]
-                    prev_edges_wave[j, 0] = par_j
-                    prev_edges_wave[j, 1] = edges[j, 1]
-                    edges[j, 0] = -1
-                    edges[j, 1] = -1
-                    kind[j] = KIND_UNRESOLVED
-                    next_withdrawn[j] = True
-                    any_next = True
-                    if par_j >= 0:
-                        r_sc = _competing_risk(new_r_arr[j], min(r_zero_raw[j], risk[j, KIND_PAIR]))
-                        ws_s = _risk_to_edge_prob(r_sc) if r_sc > RELEASE_ERROR else 0.0
-                        ws_p = 0.0
-                        if not part_broken[j]:
-                            r_pc = _competing_risk(
-                                risk[j, KIND_PARTIAL],
-                                min(r_zero_raw[j], _incompatible_pair_risk(
-                                    par_j, p[j, 0], p[j, 1], risk[j, KIND_PAIR]
-                                )),
-                            )
-                            if r_pc > RELEASE_ERROR:
-                                ws_p = _risk_to_edge_prob(r_pc)
-                        ws_new = ws_s if ws_s > ws_p else ws_p
-                        if edges[par_j, 0] == j or edges[par_j, 1] == j:
-                            ws_new = 0.0
-                        p_edge_upd[j, par_j] = ws_new
-            if not any_next:
-                break
-            wave_withdrawn = next_withdrawn
-        # 2. Re-evaluate affected KIND_PARTIAL parents whose child edge was withdrawn (A26-06b + D09-05).
-        part_wave_withdrawn = np.zeros(n, np.bool_)
-        part_prev_edges = pre_edges.copy()
-        for i in range(n):
-            if pre_edges[i, 0] >= 0 and edges[i, 0] < 0:
-                part_wave_withdrawn[i] = True
         b1, t1, _b2, _t2, _b3, _t3 = extras
         link_out = details[2]
-        for _pwave in range(n):
-            aff_partial = np.zeros(n, np.bool_)
-            any_aff_partial = False
+        for _wave in range(n):
+            affected = np.zeros(n, np.bool_)
+            has_partial = False
             for i in range(n):
-                if part_wave_withdrawn[i]:
+                if wave[i]:
                     for slot in range(2):
-                        j = part_prev_edges[i, slot]
-                        if j >= 0 and kind[j] == KIND_PARTIAL:
-                            aff_partial[j] = True
-                            any_aff_partial = True
-            if not any_aff_partial:
+                        j = pre_edges[i, slot]
+                        if j >= 0 and (kind[j] == KIND_SINGLE or kind[j] == KIND_PARTIAL):
+                            affected[j] = True
+                            if kind[j] == KIND_PARTIAL:
+                                has_partial = True
+            if not np.any(affected):
                 break
-            edges_for_ls = edges.copy()
-            for ci in range(n):
-                if kind[ci] == KIND_PARTIAL:
-                    edges_for_ls[ci, 0] = -1
-                    edges_for_ls[ci, 1] = -1
-            scores_for_ls = scores.copy()
-            scores_for_ls[:, KIND_ZERO] = original
-            cs_none = np.zeros(n, np.float64)
-            has_tr_ls = has_tr.copy()
-            for ci in range(n):
-                if aff_partial[ci]:
-                    cs_none[ci] = -1.0
-                else:
-                    has_tr_ls[ci] = True
-            new_link = _linkscore_core(
-                x,
-                p,
-                d,
-                h,
-                b,
-                f,
-                r,
-                raw,
-                ends,
-                co,
-                scores_for_ls,
-                edges_for_ls,
-                b1,
-                t1,
-                lp,
-                er,
-                tr,
-                has_tr_ls,
-                cs_none,
-                p_edge_upd,
-            )
-            new_r_part = estimate(new_link, curves[3])
-            next_p_withdrawn = np.zeros(n, np.bool_)
-            any_p_next = False
-            for j in range(n):
-                if not aff_partial[j]:
-                    continue
-                r_upd = _inflate_partial_risk(new_r_part[j], co[j, CO_RESIDUAL], hidden, related, same)
-                risk[j, KIND_PARTIAL] = r_upd
-                scores[j, KIND_PARTIAL] = new_link[j]
-                link_out[j] = new_link[j]
-                r_p_comp = _competing_risk(
-                    r_upd, min(r_zero_raw[j], _incompatible_pair_risk(
-                        int(x[j, X_SINGLE_DONOR]), p[j, 0], p[j, 1], risk[j, KIND_PAIR]
-                    ))
+            if has_partial:
+                # Treat only the affected partials as open for link scoring.
+                # The reverse gate reads p_edge_upd. Skip expensive spread
+                # and transmission recomputation for all other rows.
+                edges_for_ls = edges.copy()
+                scores_for_ls = scores.copy()
+                scores_for_ls[:, KIND_ZERO] = original
+                cs_none = np.zeros(n, np.float64)
+                has_tr_ls = has_tr.copy()
+                for j in range(n):
+                    if affected[j] and kind[j] == KIND_PARTIAL:
+                        edges_for_ls[j, 0] = -1
+                        edges_for_ls[j, 1] = -1
+                        cs_none[j] = -1.0
+                    else:
+                        has_tr_ls[j] = True
+                new_link = _linkscore_core(
+                    x, p, d, h, b, f, r, raw, ends, co, scores_for_ls, edges_for_ls,
+                    b1, t1, lp, er, tr, has_tr_ls, cs_none, p_edge_upd,
                 )
-                if r_p_comp > RELEASE_ERROR:
-                    gp = edges[j, 0]
-                    part_prev_edges[j, 0] = gp
-                    part_prev_edges[j, 1] = edges[j, 1]
+                new_r_part = estimate(new_link, curves[3])
+                for j in range(n):
+                    if affected[j] and kind[j] == KIND_PARTIAL:
+                        risk[j, KIND_PARTIAL] = _inflate_partial_risk(
+                            new_r_part[j], co[j, CO_RESIDUAL], hidden, related, same
+                        )
+                        scores[j, KIND_PARTIAL] = new_link[j]
+                        link_out[j] = new_link[j]
+            # Stage the updated exclusion weights. No scoring below sees a
+            # simultaneous withdrawal until all affected rows have voted.
+            wave.fill(False)
+            weights = np.zeros(n, np.float64)
+            for j in range(n):
+                if not affected[j]:
+                    continue
+                parent = pre_edges[j, 0]
+                if kind[j] == KIND_SINGLE:
+                    rep, value = _evidence_scaled(a[j], h, base, trees, inv_tau)
+                    if rep > 0.0:
+                        rival = _spread_soft(raw, ends, j, int(x[j, X_SINGLE_DONOR]), edges, p_edge_upd)
+                        s_new = combine(rep, value, rival, b, h, a[j])
+                    else:
+                        s_new = 0.0
+                    tmp_s[0] = s_new
+                    scores[j, KIND_SINGLE] = s_new
+                    risk[j, KIND_SINGLE] = min(
+                        1.0, estimate(tmp_s, curves[2])[0] * math.exp(min(40.0, single_extra[j]))
+                    )
+                single_risk = _competing_risk(risk[j, KIND_SINGLE], min(r_zero_raw[j], risk[j, KIND_PAIR]))
+                partial_risk = _competing_risk(
+                    risk[j, KIND_PARTIAL],
+                    min(r_zero_raw[j], _incompatible_pair_risk(parent, p[j, 0], p[j, 1], risk[j, KIND_PAIR])),
+                )
+                active_risk = single_risk if kind[j] == KIND_SINGLE else partial_risk
+                if active_risk > RELEASE_ERROR:
+                    wave[j] = True
+                    if edges[parent, 0] != j and edges[parent, 1] != j:
+                        if not broken_single[j] and single_risk > RELEASE_ERROR:
+                            weights[j] = _risk_to_edge_prob(single_risk)
+                        if not part_broken[j] and partial_risk > RELEASE_ERROR:
+                            weights[j] = max(weights[j], _risk_to_edge_prob(partial_risk))
+            if not np.any(wave):
+                break
+            for j in range(n):
+                if wave[j]:
+                    p_edge_upd[j, pre_edges[j, 0]] = weights[j]
                     edges[j, 0] = -1
                     edges[j, 1] = -1
                     kind[j] = KIND_UNRESOLVED
-                    next_p_withdrawn[j] = True
-                    any_p_next = True
-                    if gp >= 0:
-                        ws_s = 0.0
-                        if not broken_single[j]:
-                            r_sc = _competing_risk(risk[j, KIND_SINGLE], min(r_zero_raw[j], risk[j, KIND_PAIR]))
-                            if r_sc > RELEASE_ERROR:
-                                ws_s = _risk_to_edge_prob(r_sc)
-                        ws_p = _risk_to_edge_prob(r_p_comp)
-                        ws_new = ws_s if ws_s > ws_p else ws_p
-                        if edges[gp, 0] == j or edges[gp, 1] == j:
-                            ws_new = 0.0
-                        p_edge_upd[j, gp] = ws_new
-            if not any_p_next:
-                break
-            part_wave_withdrawn = next_p_withdrawn
-        # 3. Re-evaluate affected KIND_ZERO parents/grandparents whose child edge was withdrawn (D09-05).
+        # Re-evaluate affected KIND_ZERO parents/grandparents whose child edge was withdrawn (D09-05).
         aff_zero = np.zeros(n, np.bool_)
         any_aff_zero = False
         for i in range(n):

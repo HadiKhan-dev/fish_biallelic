@@ -1300,7 +1300,7 @@ def _refit_tile(
         # column, then the failing cells are released unknown together (masking one cell first would drop the
         # reads of carriers whose partner it is from the next row's gain). A called cell without a class prior
         # (one carrier, or no carrier) is not the refit's to decide and keeps its upstream call here; the caller
-        # publishes a scored one (one carrier) unknown and keeps it in the inference panel (withhold_unidentified).
+        # withholds a one-carrier call from publication and inference (withhold_unidentified).
         final_alleles = refit[:, site].copy()
         for row in range(founders):
             allele = final_alleles[row]

@@ -83,7 +83,7 @@ def _run_tasks(tasks, workspace):
 
 @dataclass(frozen=True)
 class LinkerConvergence:
-    """Undamped residual of the returned iterate and exact termination status."""
+    """Undamped residual at the final tested T. Convergence returns M(T), a failed cap returns T."""
 
     gap: int = record_field("state", dtype="int64")
     iterations: int = record_field("state", dtype="int64")
@@ -358,7 +358,7 @@ def fit_transitions(
 
     max_gap=None fits every gap; otherwise fit through min(n-1,max_gap). Blocks
     must have at least one usable emission site. Returned log matrices are float64
-    and diagnostics describe T, the returned iterate, rather than M(T). The stage
+    and diagnostics describe the last tested T, before any final M(T) step. The stage
     supplies optional task hooks; their results must retain submission order.
     """
     workspace = LinkerWorkspace() if workspace is None else workspace
@@ -374,11 +374,11 @@ def fit_transitions(
     fitted = _run_tasks(fits, workspace)
     # Emit gap census records deterministically in ascending gap order after concurrent fits complete.
     if label is not None and workspace.census is not None:
-        for gap, (_, _, tail) in enumerate(fitted, start=1):
+        for gap, (_, diagnostic, tail) in enumerate(fitted, start=1):
             ties.census(
                 "assembly.linker_em_stop",
                 f"{label}/g{gap}",
-                [value - config.min_change for value in tail],
+                [value - diagnostic.tolerance for value in tail],
                 sink=workspace.census,
             )
     return Transitions(

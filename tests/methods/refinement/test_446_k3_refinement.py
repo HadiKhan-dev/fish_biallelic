@@ -213,7 +213,10 @@ def _disable_option_bounds(monkeypatch, samples: int):
 
     monkeypatch.setattr(count, "option_scores", fake_opt)
     monkeypatch.setattr(count, "_coupled_deletion_bound_excludes", lambda *a, **kw: (False, None, None))
+    # _StubEngine supplies an arbitrary scoring law, with no allele
+    # windows. Both grouped Viterbi routes must use its per_sample oracle.
     monkeypatch.setattr(count, "_family_scores", lambda *a, **kw: None)
+    monkeypatch.setattr(count, "_bounded_family_scores", lambda *a, **kw: None)
 
 
 def _swap_synthetic(syn: B.Synthetic) -> B.Synthetic:

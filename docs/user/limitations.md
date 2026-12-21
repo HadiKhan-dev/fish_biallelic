@@ -27,8 +27,11 @@ inferred map feeds back into founder or pedigree inference.
 ## Model and search approximations
 
 Discovery and assembly fit finite candidate panels with the specified search
-orders and budgets. Pedigree compares all eligible donor pairs using the
-prepared paintings. Similar paths in close relatives can be difficult to
+orders and budgets. Every other sample is eligible as a parent. The two-parent search
+screens donors using the prepared paintings and scores pairs with joint observations
+among at most 128 overlapping donors. A tie at the cutoff can reduce this number.
+Check `m2_panel_capped`, `omitted_parent_count` and `scored_m2_pairs` in
+`pedigree/search_diagnostics.csv`. Similar paths in close relatives can be difficult to
 distinguish from an absent parent. The [pedigree error estimates](../methods/pedigree.md#pd18)
 come from simulations. The shared 0.1% target does not guarantee that error
 rate for every family design or for any particular sample.

@@ -12,7 +12,7 @@ initialised run.
 | Observation pilot and relatedness | `haplotypes relatedness cross.toml` | Evidence from every configured contig |
 | Assemble per contig | `haplotypes reconstruct cross.toml --contig chr1` | That contig's evidence and the observation pilot published by `relatedness` |
 | Calibration gather | `haplotypes calibrate cross.toml` | The final assembly of every analysed contig |
-| Paint per contig | `haplotypes reconstruct cross.toml --contig chr1` (again) | The calibration. Publishes the painting and the site allele-loss profile for founder refit. |
+| Paint per contig | `haplotypes reconstruct cross.toml --contig chr1` (again) | The calibration. Publishes the painting, site allele-loss profile and contamination statistics. |
 | Pedigree on one node | `haplotypes pedigree cross.toml` | Relatedness, paintings, site allele-loss profiles and contamination statistics for all analysed contigs |
 | Contamination decision | `haplotypes pedigree cross.toml --stage contamination` | Contamination statistics for every analysed contig |
 | Founder refit priors | `haplotypes pedigree cross.toml --stage refit-priors` | Site allele-loss profiles for every analysed contig (the step fits the run's site allele-loss rates, then creates every contig's refit histogram, then pools the priors) |
@@ -47,7 +47,7 @@ Workflow markers live in **CHECKPOINTS/markers**. With the default checkpoint
 location this is `run/checkpoints/markers`, not `run/markers`. Global steps use
 `init.done`, `relatedness.done`, `calibrate.done` and `pedigree.done`; contig steps use
 `evidence.CONTIG.done`, `assembly.CONTIG.done` (a `reconstruct` before the calibration),
-`reconstruct.CONTIG.done` (painting and site allele-loss profile) and `phase.CONTIG.done`.
+`reconstruct.CONTIG.done` (painting, site allele-loss profile and contamination statistics) and `phase.CONTIG.done`.
 Pedigree scatter steps use `pedigree.STAGE.done` or `pedigree.STAGE.CONTIG.done`. The command
 writes a marker only after validating the relevant products. If it dies between
 publication and the marker, rerunning verifies the products and recreates the

@@ -265,11 +265,21 @@ def test_p9_06_make_results_figures_version_filter_and_endpoint_pairing(tmp_path
     assert all(hi == pytest.approx(21.0, rel=1e-9, abs=1e-10) for _, hi in xlims)
 
     # Verify figure_founder_endpoint runs cleanly with unsorted multi-component design rows.
+    with (data_dir / "simulation_accuracy.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["case", "version", "founder_stage"])
+        for d in mod.DESIGNS:
+            w.writerow([d, "4.2", "founder_refit"])
     with (data_dir / "founder_components.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["case", "design", "variant", "version", "contig", "truth_founders", "founder_rows", "one_to_one_errors_per_million"])
+        w.writerow(["case", "design", "variant", "version", "contig", "truth_founders", "founder_rows",
+                    "one_to_one_errors_per_million", "stage"])
         for d in mod.DESIGNS:
-            w.writerow([d, d, "ref", "4.2", "c1", "8", "8", "120.0"])
-            w.writerow([d, d, "ref", "4.2", "c2", "8", "8", "5.0"])
+            w.writerow([d, d, "ref", "4.2", "c1", "8", "8", "120.0", "founder_refit"])
+            w.writerow([d, d, "ref", "4.2", "c1", "8", "7", "750.0", "assembly"])
+            w.writerow([d, d, "ref", "4.2", "c2", "8", "8", "5.0", "founder_refit"])
+    chosen = mod.final_components(data_dir)
+    assert len(chosen) == 2 * len(mod.DESIGNS)
+    assert {r["stage"] for r in chosen} == {"founder_refit"}
     mod.figure_founder_endpoint(data_dir, out_dir)
     assert (out_dir / "fig4_founder_endpoint.svg").is_file()

@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import gzip
+from pathlib import Path
 from typing import Any
+import zlib
 
 import numpy as np
 
@@ -179,15 +182,57 @@ def output_identity(upstream: Mapping[str, str], settings: ExportConfig, code_id
     )
 
 
-def complete(record: ExportRecord | None, identity: str, destination) -> bool:
-    """Require the matching identity and every file owned by this contig's writer."""
-    from pathlib import Path
+def _existing_contamination_header(path: Path, file_format: str) -> str | None:
+    """Extract existing ##contamination= header lines from a published sample VCF/BCF; None if unreadable."""
+    if not path.is_file():
+        return None
+    try:
+        if file_format == "bcf":
+            from cyvcf2 import VCF
 
-    return (
-        record is not None
-        and record.identity == identity
-        and all((Path(destination) / str(name)).is_file() for name in contig_files(record.entry))
-    )
+            reader = VCF(str(path))
+            try:
+                lines = [
+                    line + "\n"
+                    for line in reader.raw_header.splitlines()
+                    if line.startswith("##contamination=")
+                ]
+                return "".join(lines)
+            finally:
+                reader.close()
+        lines = []
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("##contamination="):
+                    lines.append(line)
+                elif line.startswith("#CHROM\t") and line.endswith("\n"):
+                    # Let gzip check the trailer if this is a header-only file.
+                    handle.read(1)
+                    return "".join(lines)
+                elif not line.startswith("#"):
+                    break
+        return None
+    except (OSError, EOFError, ValueError, zlib.error):
+        return None
+
+
+def complete(
+    record: ExportRecord | None, identity: str, destination, *, sample_header: str | None = None
+) -> bool:
+    """Check receipt, owned files and readable sample headers on both stage and writer resume."""
+    if record is None or record.identity != identity:
+        return False
+    found_samples = False
+    for name in contig_files(record.entry):
+        path = Path(destination) / str(name)
+        if not path.is_file():
+            return False
+        if path.name.endswith((".samples.vcf.gz", ".samples.bcf")):
+            found_samples = True
+            existing = _existing_contamination_header(path, "bcf" if path.suffix == ".bcf" else "vcf")
+            if existing is None or (sample_header is not None and existing != sample_header):
+                return False
+    return found_samples or sample_header is None
 
 
 def contig_files(entry: Mapping[str, Any]) -> set[str]:

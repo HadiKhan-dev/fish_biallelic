@@ -774,7 +774,7 @@ def _toml_value(value) -> str:
     if value is None:
         return '""'
     if isinstance(value, dict):
-        return "{ " + ", ".join(json.dumps(str(k)) + " = " + _toml_value(v) for k, v in value.items()) + " }"
+        return "{ " + ", ".join(_toml_value(str(k)) + " = " + _toml_value(v) for k, v in value.items()) + " }"
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
@@ -783,7 +783,9 @@ def _toml_value(value) -> str:
         text = repr(value)
         return text if any(c in text for c in ".e") else text + ".0"
     if isinstance(value, str):
-        return json.dumps(value)
+        # TOML requires Unicode scalars, whereas ASCII-only JSON encodes
+        # supplementary characters as surrogate pairs. DEL must stay escaped.
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
     raise TypeError(f"no TOML form for {type(value).__name__}")
@@ -816,7 +818,7 @@ def write_settings(config: Settings, path: str | Path) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic_path(path) as temporary:
-        temporary.write_text(settings_text(config))
+        temporary.write_text(settings_text(config), encoding="utf-8")
     return path
 
 

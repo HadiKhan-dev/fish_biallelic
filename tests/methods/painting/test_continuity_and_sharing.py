@@ -305,3 +305,26 @@ def test_painting_and_its_summary_round_trip_through_the_stage_records(tmp_path)
     stale["schema"] = PAINTING_SCHEMA - 1
     with pytest.raises(InputError):
         painting_from_payload(stale)
+
+
+@pytest.mark.method_unit("pr17")
+@pytest.mark.parametrize("reverse", [False, True])
+def test_tied_transpositions_share_one_iteration_budget(reverse):
+    # Two equally supported, independent swaps across the same link.
+    sites = np.arange(256)
+    rows = np.array([sites % 2, 1 - sites % 2, (sites // 2) % 2, 1 - (sites // 2) % 2], np.int8)
+    dosage = 2 * np.repeat(rows, 4, axis=0)
+    gl = np.full((*dosage.shape, 3), 0.001)
+    np.put_along_axis(gl, dosage[..., None], 0.998, axis=2)
+    evidence = pb.evidence(gl, np.ones_like(dosage, bool), pb.flat_cohort(*dosage.shape))
+    swapped = rows.copy()
+    swapped[:, 128:] = rows[[1, 0, 3, 2], 128:]
+    panel = pb.make_panel(swapped, positions=1 + 5000 * sites, offsets=(0, 128))
+    params = pb.config(label_continuity_check_budget=1, label_continuity_max_moves=1)
+    edges = build_bins(panel.positions, pb.genetic_map(), params).n_bins - 1
+    model = pb.chain_model(np.full(edges, 0.01), 0.001, 0.5, 5, rate=4.0)
+    for cache in (0, 1 << 24):
+        kept, outcome = _relabel(panel, evidence, params, model, reverse=reverse, batch=4, cache=cache)
+        assert kept is panel and not outcome.moves and not outcome.accepted
+        assert outcome.candidate_checks == 1 and outcome.check_budget_reached
+        assert any(e.kind == "painting.relabel_class_budget" for e in outcome.tie_events.entries)

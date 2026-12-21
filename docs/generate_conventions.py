@@ -131,7 +131,8 @@ def render() -> str:
         "",
         (
             "Simulation realises an unspecified seed once during initialisation and persists it. Resume "
-            "reuses that realised seed. Founder streams use configured contig order; read seeds are "
+            "reuses that realised seed. Founder streams use configured contig order. The read master uses "
+            "spawn key `(1_000_000, 0)` from 4.54 onward. Read seeds are "
             "consumed for every contig, including already completed ones. Since 4.8 each sample's reads come "
             "from `simulation.sample_reads` (a seed drawn on its contig's read stream, and the sample's index), "
             "so blocks of samples may be simulated anywhere, at any worker count, with the same counts. "

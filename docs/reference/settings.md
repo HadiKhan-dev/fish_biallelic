@@ -10,237 +10,237 @@ Empty strings represent an unset optional value. A default is not necessarily a 
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `version` | int | `4` | — | no | Settings schema version (4). Provenance: Settings schema version (4). |
-| `preset` | str | `""` | tromau, generic | yes | Built-in base configuration: tromau or generic. Provenance: Built-in base configuration: tromau or generic. |
+| `version` | int | `4` | — | no | Settings schema version (4). |
+| `preset` | str | `""` | tromau, generic | yes | Built-in base configuration: tromau or generic. |
 ## run
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `output` | path | `""` | — | no | Run directory (outputs, logs, run records); default work/runs/<preset or input kind>[_seed<seed>]. Provenance: Run directory (outputs, logs, run records); default work/runs/<preset or input kind>[_seed<seed>]. |
-| `checkpoints` | path | `""` | — | no | Checkpoint directory; default OUTPUT/checkpoints. Provenance: Checkpoint directory; default OUTPUT/checkpoints. |
-| `exclude_contigs` | strings | `[]` | — | yes | Configured contigs to omit from pedigree and final downstream analysis. Evidence and relatedness still use every input contig; run skips excluded reconstruction and retains its existing records. Change this set on resume to compute separate final products. Provenance: Configured contigs to omit from pedigree and final downstream analysis. Evidence and relatedness still use every input contig; run skips excluded reconstruction and retains its existing records. Change this set on resume to compute separate final products. |
-| `stop_after` | str | `""` | relatedness, discovery, painting | no | Stop cleanly after this stage: relatedness (every contig's evidence and the genome-wide relatedness product recorded; run it once before shards), discovery, or painting; empty runs everything. A stop after painting also runs every later step whose inputs are complete inside the cut. When every analysed contig is in the run, these are the run-wide contamination decision, the site-miss fit and the refit priors, then each contig's founder refit and repaint; pedigree and family phase do not start. When the run covers only some contigs (for example under max_contigs), the run-wide fits that need every analysed contig do not start either. Provenance: Stop cleanly after this stage: relatedness (every contig's evidence and the genome-wide relatedness product recorded; run it once before shards), discovery, or painting; empty runs everything. A stop after painting also runs every later step whose inputs are complete inside the cut. When every analysed contig is in the run, these are the run-wide contamination decision, the site-miss fit and the refit priors, then each contig's founder refit and repaint; pedigree and family phase do not start. When the run covers only some contigs (for example under max_contigs), the run-wide fits that need every analysed contig do not start either. |
+| `output` | path | `""` | — | no | Run directory (outputs, logs, run records); default work/runs/<preset or input kind>[_seed<seed>]. |
+| `checkpoints` | path | `""` | — | no | Checkpoint directory; default OUTPUT/checkpoints. |
+| `exclude_contigs` | strings | `[]` | — | yes | Configured contigs to omit from pedigree and final downstream analysis. Evidence and relatedness still use every input contig; run skips excluded reconstruction and retains its existing records. Change this set on resume to compute separate final products. |
+| `stop_after` | str | `""` | relatedness, discovery, painting | no | Stop cleanly after this stage: relatedness (every contig's evidence and the genome-wide relatedness product recorded; run it once before shards), discovery, or painting; empty runs everything. A stop after painting also runs every later step whose inputs are complete inside the cut. When every analysed contig is in the run, these are the run-wide contamination decision, the site-miss fit and the refit priors, then each contig's founder refit and repaint; pedigree and family phase do not start. When the run covers only some contigs (for example under max_contigs), the run-wide fits that need every analysed contig do not start either. |
 ## execution
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `cores` | cores | `"auto"` | — | no | Total CPU ceiling (processes x threads). Auto uses CPU affinity limited by the visible Linux cgroup CPU quota rounded up. Explicit ceilings must fit the affinity mask. Provenance: Total CPU ceiling (processes x threads). Auto uses CPU affinity limited by the visible Linux cgroup CPU quota rounded up. Explicit ceilings must fit the affinity mask. |
-| `contig_lanes` | cores | `"auto"` | — | no | Contigs reconstructed concurrently; auto = one lane per 16 cores, paced by measured memory pressure; 1 = one contig at a time with all cores. Provenance: Contigs reconstructed concurrently; auto = one lane per 16 cores, paced by measured memory pressure; 1 = one contig at a time with all cores. |
-| `memory_limit` | memory | `"auto"` | — | no | Capacity for measured job memory pressure: a size such as "200G" (binary units), or auto = job cgroup capacity. SOFT/HARD thresholds and sampling interval are in engine/memory.py; affects scheduling only. Provenance: Capacity for measured job memory pressure: a size such as "200G" (binary units), or auto = job cgroup capacity. SOFT/HARD thresholds and sampling interval are in engine/memory.py; affects scheduling only. |
-| `serial` | bool | `false` | — | no | Discover, assemble and paint one contig at a time, each recorded before the next (short allocations). Provenance: Discover, assemble and paint one contig at a time, each recorded before the next (short allocations). |
-| `reuse_records` | strings | `[]` | — | no | Explicit override: stages whose existing records in this run folder are accepted whatever code wrote them, for use after a source edit judged not to change results. It stays in force for the run folder until set to none; empty keeps the run folder's state. The run is then reproducible only as far as that judgement holds. See the record-reuse section of docs/user/running.md. Provenance: Explicit override: stages whose existing records in this run folder are accepted whatever code wrote them, for use after a source edit judged not to change results. It stays in force for the run folder until set to none; empty keeps the run folder's state. The run is then reproducible only as far as that judgement holds. See the record-reuse section of docs/user/running.md. |
-| `max_contigs` | int | `0` | — | no | Finish at most this many more contigs in this invocation, then stop cleanly (0 = no limit; > 0 implies serial). Provenance: Finish at most this many more contigs in this invocation, then stop cleanly (0 = no limit; > 0 implies serial). |
-| `profile` | bool | `false` | — | no | Print per-phase timings and thread-allocation traces. Provenance: Print per-phase timings and thread-allocation traces. |
-| `progress_minutes` | float | `5.0` | — | no | Minimum minutes between snapshots of a long unit's partial progress (discovery blocks, selection blocks, join batches; refinement records its fits), so that a stopped run resumes inside the unit; 0 = at every boundary. Progress is read only by the same code and inputs and removed when the unit publishes. Provenance: Minimum minutes between snapshots of a long unit's partial progress (discovery blocks, selection blocks, join batches; refinement records its fits), so that a stopped run resumes inside the unit; 0 = at every boundary. Progress is read only by the same code and inputs and removed when the unit publishes. |
-| `scratch` | path | `""` | — | no | Mapped scratch and kernel-cache base; defaults to the checkpoint filesystem. Provenance: Mapped scratch and kernel-cache base; defaults to the checkpoint filesystem. |
+| `cores` | cores | `"auto"` | — | no | Total CPU ceiling (processes x threads). Auto uses CPU affinity limited by the visible Linux cgroup CPU quota rounded up. Explicit ceilings must fit the affinity mask. |
+| `contig_lanes` | cores | `"auto"` | — | no | Contigs reconstructed concurrently; auto = one lane per 16 cores, paced by measured memory pressure; 1 = one contig at a time with all cores. |
+| `memory_limit` | memory | `"auto"` | — | no | Capacity for measured job memory pressure: a size such as "200G" (binary units), or auto = job cgroup capacity. SOFT/HARD thresholds and sampling interval are in engine/memory.py; affects scheduling only. |
+| `serial` | bool | `false` | — | no | Discover, assemble and paint one contig at a time, each recorded before the next (short allocations). |
+| `reuse_records` | strings | `[]` | — | no | Explicit override: stages whose existing records in this run folder are accepted whatever code wrote them, for use after a source edit judged not to change results. It stays in force for the run folder until set to none; empty keeps the run folder's state. The run is then reproducible only as far as that judgement holds. See the record-reuse section of docs/user/running.md. |
+| `max_contigs` | int | `0` | — | no | Finish at most this many more contigs in this invocation, then stop cleanly (0 = no limit; > 0 implies serial). |
+| `profile` | bool | `false` | — | no | Print per-phase timings and thread-allocation traces. |
+| `progress_minutes` | float | `5.0` | — | no | Minimum minutes between snapshots of a long unit's partial progress (discovery blocks, selection blocks, join batches; refinement records its fits), so that a stopped run resumes inside the unit; 0 = at every boundary. Progress is read only by the same code and inputs and removed when the unit publishes. |
+| `scratch` | path | `""` | — | no | Mapped scratch and kernel-cache base; defaults to the checkpoint filesystem. |
 ## input
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `kind` | str | `"vcf"` | vcf, simulation | yes | Observations: an indexed VCF/BCF with FORMAT/AD, or a simulation from a file panel or a coalescent genealogy. Provenance: Observations: an indexed VCF/BCF with FORMAT/AD, or a simulation from a file panel or a coalescent genealogy. |
-| `vcf` | path | `""` | — | yes | Input VCF/BCF (kind = vcf). Provenance: Input VCF/BCF (kind = vcf). |
-| `contigs` | strings | `[]` | — | yes | Contigs to analyse, in order (required unless the preset lists them). Provenance: Contigs to analyse, in order (required unless the preset lists them). |
-| `source_populations` | int | `1` | — | yes | Source populations the cohort descends from: 1 (default) one population; 2 a cross between two diverged populations or species, such as an interspecies F2. With 2 the relatedness families give every unsequenced parent an ancestry class (pure, first-generation hybrid, backcross, later generation) with source-specific allele frequencies, estimated from the genotype likelihoods alone (rl21). Validated at about 5 reads per site for crosses whose parents are pure or first-generation hybrids. At about 1 read it merges sibships whose parents are sibs around an aunt or uncle and is not shown to be better than 1; unsequenced later-generation parents (F3 sibships and later) are not followed along the map. Declare 2 only for a real two-source cross: for a one-population cohort, even one from few founders, it splits sibships. The stage warns in the run log and in relatedness/summary.json at low depth and when the fitted sources hardly differ. Provenance: Source populations the cohort descends from: 1 (default) one population; 2 a cross between two diverged populations or species, such as an interspecies F2. With 2 the relatedness families give every unsequenced parent an ancestry class (pure, first-generation hybrid, backcross, later generation) with source-specific allele frequencies, estimated from the genotype likelihoods alone (rl21). Validated at about 5 reads per site for crosses whose parents are pure or first-generation hybrids. At about 1 read it merges sibships whose parents are sibs around an aunt or uncle and is not shown to be better than 1; unsequenced later-generation parents (F3 sibships and later) are not followed along the map. Declare 2 only for a real two-source cross: for a one-population cohort, even one from few founders, it splits sibships. The stage warns in the run log and in relatedness/summary.json at low depth and when the fitted sources hardly differ. |
+| `kind` | str | `"vcf"` | vcf, simulation | yes | Observations: an indexed VCF/BCF with FORMAT/AD, or a simulation from a file panel or a coalescent genealogy. |
+| `vcf` | path | `""` | — | yes | Input VCF/BCF (kind = vcf). |
+| `contigs` | strings | `[]` | — | yes | Contigs to analyse, in order (required unless the preset lists them). |
+| `source_populations` | int | `1` | — | yes | Source populations the cohort descends from: 1 (default) one population; 2 a cross between two diverged populations or species, such as an interspecies F2. With 2 the relatedness families give every unsequenced parent an ancestry class (pure, first-generation hybrid, backcross, later generation) with source-specific allele frequencies, estimated from the genotype likelihoods alone (rl21). Validated at about 5 reads per site for crosses whose parents are pure or first-generation hybrids. At about 1 read it merges sibships whose parents are sibs around an aunt or uncle and is not shown to be better than 1; unsequenced later-generation parents (F3 sibships and later) are not followed along the map. Declare 2 only for a real two-source cross: for a one-population cohort, even one from few founders, it splits sibships. The stage warns in the run log and in relatedness/summary.json at low depth and when the fitted sources hardly differ. |
 ## quality
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `site_filter` | str | `"auto"` | auto, on, off | yes | Self-calibrated per-contig site filter; auto = on for VCF input, off for simulations. Provenance: Self-calibrated per-contig site filter; auto = on for VCF input, off for simulations. |
-| `sample_filter` | str | `"auto"` | auto, on, off | yes | Per-contig library-contamination QC (flagged samples leave founder construction); auto = on for VCF input, off for simulations; it runs only where the site filter is applied. Provenance: Per-contig library-contamination QC (flagged samples leave founder construction); auto = on for VCF input, off for simulations; it runs only where the site filter is applied. |
-| `read_calibration` | bool | `true` | — | yes | Fit read error, allelic balance and overdispersion from the observed AD; off = fixed binomial model (error 0.02). Provenance: Fit read error, allelic balance and overdispersion from the observed AD; off = fixed binomial model (error 0.02). |
+| `site_filter` | str | `"auto"` | auto, on, off | yes | Self-calibrated per-contig site filter; auto = on for VCF input, off for simulations. |
+| `sample_filter` | str | `"auto"` | auto, on, off | yes | Per-contig library-contamination QC (flagged samples leave founder construction); auto = on for VCF input, off for simulations; it runs only where the site filter is applied. |
+| `read_calibration` | bool | `true` | — | yes | Fit read error, allelic balance and overdispersion from the observed AD; off = fixed binomial model (error 0.02). |
 ## genetic_map
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `rate_cm_per_mb` | float | `5.0` | — | yes | Fallback recombination rate (cM/Mb) without a map or beyond its knots. Provenance: Fallback recombination rate (cM/Mb) without a map or beyond its knots. |
-| `file` | path | `""` | — | yes | Cumulative cM map (PLINK, or chromosome/position_bp/map_cm TSV). Provenance: Cumulative cM map (PLINK, or chromosome/position_bp/map_cm TSV). |
-| `rate_estimate` | str | `"veto"` | veto, ignore, adopt | yes | With veto (default) or ignore, use the configured map throughout. With adopt, blend the supplied fallback rate with the genome-wide estimate on the log scale. The estimate gets less weight with few informative families or sites, a wide interval, or proximity to a grid edge. Distances within map knots are unchanged. All modes use the same pedigree decision on the prepared data. Provenance: With veto (default) or ignore, use the configured map throughout. With adopt, blend the supplied fallback rate with the genome-wide estimate on the log scale. The estimate gets less weight with few informative families or sites, a wide interval, or proximity to a grid edge. Distances within map knots are unchanged. All modes use the same pedigree decision on the prepared data. |
+| `rate_cm_per_mb` | float | `5.0` | — | yes | Fallback recombination rate (cM/Mb) without a map or beyond its knots. |
+| `file` | path | `""` | — | yes | Cumulative cM map (PLINK, or chromosome/position_bp/map_cm TSV). |
+| `rate_estimate` | str | `"veto"` | veto, ignore, adopt | yes | With veto (default) or ignore, use the configured map throughout. With adopt, blend the supplied fallback rate with the genome-wide estimate on the log scale. The estimate gets less weight with few informative families or sites, a wide interval, or proximity to a grid edge. Distances within map knots are unchanged. All modes use the same pedigree decision on the prepared data. |
 ## assembly
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `read_classes` | int | `3` | 1, 3, 5, 7, 9 | yes | Read-state classes per sample for assembly's read-sharing correction (1, 3, 5, 7 or 9, as in the painting). 3 is the default; 1 switches the read-sharing correction off so the scoring view stays the centred view with the shared path divisor. With 3 or more, every assembly role applies the bidirectional three-class read-sharing correction to its scoring view (methods: assembly, read sharing) so the joins and refinement surrogate charge the copying model's own switch cost. Provenance: Read-state classes per sample for assembly's read-sharing correction (1, 3, 5, 7 or 9, as in the painting). 3 is the default; 1 switches the read-sharing correction off so the scoring view stays the centred view with the shared path divisor. With 3 or more, every assembly role applies the bidirectional three-class read-sharing correction to its scoring view (methods: assembly, read sharing) so the joins and refinement surrogate charge the copying model's own switch cost. |
+| `read_classes` | int | `3` | 1, 3, 5, 7, 9 | yes | Read-state classes per sample for assembly's read-sharing correction (1, 3, 5, 7 or 9, as in the painting). 3 is the default; 1 switches the read-sharing correction off so the scoring view stays the centred view with the shared path divisor. With 3 or more, every assembly role applies the bidirectional three-class read-sharing correction to its scoring view (methods: assembly, read sharing) so the joins and refinement surrogate charge the copying model's own switch cost. |
 ## painting
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `read_classes` | int | `5` | 1, 3, 5, 7, 9 | yes | Read-state classes per sample in the painting (1, 3, 5, 7 or 9): the painting carries each sample's sequencing reads across neighbouring sites (shared reads see one homologue; science/shared/reads.py), with 1 + 2 x (1 + minor) classes for minor = 0..3. 1 = off: sites are independent given the founders (the model before release 4.21). More classes describe more read-loss patterns at a cost growing as classes squared; 5 matched 7 and 9 on every simulated design measured (paired-end, long reads, 1x to 10,000x). Provenance: Read-state classes per sample in the painting (1, 3, 5, 7 or 9): the painting carries each sample's sequencing reads across neighbouring sites (shared reads see one homologue; science/shared/reads.py), with 1 + 2 x (1 + minor) classes for minor = 0..3. 1 = off: sites are independent given the founders (the model before release 4.21). More classes describe more read-loss patterns at a cost growing as classes squared; 5 matched 7 and 9 on every simulated design measured (paired-end, long reads, 1x to 10,000x). |
-| `foreign_read_share` | float | `0.001` | — | yes | Fraction of each sample's reads assumed to come from another sample (cross-sample contamination), in [0, 1). It is declared, not estimated: the read model carries one foreign-read class at this share, which protects long-read crosses with up to about 0.25 % foreign reads. 0, or any value below 0.0001, switches the class off. Provenance: Fraction of each sample's reads assumed to come from another sample (cross-sample contamination), in [0, 1). It is declared, not estimated: the read model carries one foreign-read class at this share, which protects long-read crosses with up to about 0.25 % foreign reads. 0, or any value below 0.0001, switches the class off. |
-| `pair_sharing` | bool | `false` | — | no | Write painting/pair_sharing.csv and pair_sharing_chromosomes.csv: per sample pair, the shares of the jointly named painted length (working-map Morgans) sharing 0, 1 or 2 founder rows, with coverage; N(N-1)/2 rows per table and contig, O(N^2) in samples. Provenance: Write painting/pair_sharing.csv and pair_sharing_chromosomes.csv: per sample pair, the shares of the jointly named painted length (working-map Morgans) sharing 0, 1 or 2 founder rows, with coverage; N(N-1)/2 rows per table and contig, O(N^2) in samples. |
+| `read_classes` | int | `5` | 1, 3, 5, 7, 9 | yes | Read-state classes per sample in the painting (1, 3, 5, 7 or 9): the painting carries each sample's sequencing reads across neighbouring sites (shared reads see one homologue; science/shared/reads.py), with 1 + 2 x (1 + minor) classes for minor = 0..3. 1 = off: sites are independent given the founders (the model before release 4.21). More classes describe more read-loss patterns at a cost growing as classes squared; 5 matched 7 and 9 on every simulated design measured (paired-end, long reads, 1x to 10,000x). |
+| `foreign_read_share` | float | `0.001` | — | yes | Fraction of each sample's reads assumed to come from another sample (cross-sample contamination), in [0, 1). It is declared, not estimated: the read model carries one foreign-read class at this share, which protects long-read crosses with up to about 0.25 % foreign reads. 0, or any value below 0.0001, switches the class off. |
+| `pair_sharing` | bool | `false` | — | no | Write painting/pair_sharing.csv and pair_sharing_chromosomes.csv: per sample pair, the shares of the jointly named painted length (working-map Morgans) sharing 0, 1 or 2 founder rows, with coverage; N(N-1)/2 rows per table and contig, O(N^2) in samples. |
 ## family_phase
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `protected_intervals` | path | `""` | — | yes | TSV of intervals (chrom, start, end, reason) across which family phase's meiosis chains reset (reference-order breakpoints; a reversed_segment row resets at both ends). Provenance: TSV of intervals (chrom, start, end, reason) across which family phase's meiosis chains reset (reference-order breakpoints; a reversed_segment row resets at both ends). |
+| `protected_intervals` | path | `""` | — | yes | TSV of intervals (chrom, start, end, reason) across which family phase's meiosis chains reset (reference-order breakpoints; a reversed_segment row resets at both ends). |
 ## recombination
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `order_breakpoints` | path | `""` | — | yes | TSV of reference-order breakpoints (chrom, start, end, reason). Provenance: TSV of reference-order breakpoints (chrom, start, end, reason). |
+| `order_breakpoints` | path | `""` | — | yes | TSV of reference-order breakpoints (chrom, start, end, reason). |
 ## export
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `enabled` | bool | `true` | — | no | Write the final products at the end of a complete run (OUTPUT/export): per contig a founder VCF (haploid GT, one column c<component>_H<row> per founder row) and the phased sample VCF (GT:PS), bgzipped with tabix indexes. Provenance: Write the final products at the end of a complete run (OUTPUT/export): per contig a founder VCF (haploid GT, one column c<component>_H<row> per founder row) and the phased sample VCF (GT:PS), bgzipped with tabix indexes. |
-| `full_length` | bool | `true` | — | no | Write every input biallelic SNP that reached the site filter (FILTER PASS for kept sites, the rule codes r1-r5 for removed ones); false writes only the kept sites. Provenance: Write every input biallelic SNP that reached the site filter (FILTER PASS for kept sites, the rule codes r1-r5 for removed ones); false writes only the kept sites. |
+| `enabled` | bool | `true` | — | no | Write the final products at the end of a complete run (OUTPUT/export): per contig a founder VCF (haploid GT, one column c<component>_H<row> per founder row) and the phased sample VCF (GT:PS), bgzipped with tabix indexes. |
+| `full_length` | bool | `true` | — | no | Write every input biallelic SNP that reached the site filter (FILTER PASS for kept sites, the rule codes r1-r5 for removed ones); false writes only the kept sites. |
 ## simulation
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `seed` | seed | `400` | — | yes | Simulation seed, or "random" (the realised seed is recorded). Provenance: Simulation seed, or "random" (the realised seed is recorded). |
-| `founders` | counts | `[]` | — | yes | Random cross founders by stock: {STOCK = number of individuals}. Provenance: Random cross founders by stock: {STOCK = number of individuals}. |
+| `seed` | seed | `400` | — | yes | Simulation seed, or "random" (the realised seed is recorded). |
+| `founders` | counts | `[]` | — | yes | Random cross founders by stock: {STOCK = number of individuals}. |
 ## simulation.genome
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `contigs` | strings | `[]` | — | yes | Generated contig names; must match input.contigs in order. Provenance: Generated contig names; must match input.contigs in order. |
-| `length_bp` | lengths | `0` | — | yes | Positive integer bp length, or a table keyed by contig. Provenance: Positive integer bp length, or a table keyed by contig. |
+| `contigs` | strings | `[]` | — | yes | Generated contig names; must match input.contigs in order. |
+| `length_bp` | lengths | `0` | — | yes | Positive integer bp length, or a table keyed by contig. |
 ## simulation.sites
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `count` | optional_int | `""` | — | yes | Exact positive number of distinct written sites, including spurious sites. Provenance: Exact positive number of distinct written sites, including spurious sites. |
-| `per_mb` | optional_float | `""` | — | yes | Expected sites per Mb; exclusive with count and positions. Provenance: Expected sites per Mb; exclusive with count and positions. |
-| `positions` | path | `""` | — | yes | Sorted unique integer bp positions file; profile must be none. Provenance: Sorted unique integer bp positions file; profile must be none. |
-| `profile` | str | `"none"` | none, cascade | yes | Spatial intensity profile. Provenance: Spatial intensity profile. |
-| `sigmas` | floats | `[0.9, 0.6, 0.7, 0.6, 0.45]` | — | yes | Log-intensity SDs at 10, 100, 1000, 10000, 100000 bp. Provenance: Log-intensity SDs at 10, 100, 1000, 10000, 100000 bp. |
-| `masked_fraction` | float | `0.1` | — | yes | Stationary masked share of the cascade profile. Provenance: Stationary masked share of the cascade profile. |
-| `masked_mean_bp` | float | `6000.0` | — | yes | Mean exponential masked-stretch length in bp. Provenance: Mean exponential masked-stretch length in bp. |
-| `variant_against` | str | `"cohort"` | cohort, reference | yes | Variant separating set: carried sources, or carried sources plus reference. Provenance: Variant separating set: carried sources, or carried sources plus reference. |
-| `spurious_fraction` | float | `0.0` | — | yes | Fraction of written sites with reference alleles only; count includes these sites. Provenance: Fraction of written sites with reference alleles only; count includes these sites. |
+| `count` | optional_int | `""` | — | yes | Exact positive number of distinct written sites, including spurious sites. |
+| `per_mb` | optional_float | `""` | — | yes | Expected sites per Mb; exclusive with count and positions. |
+| `positions` | path | `""` | — | yes | Sorted unique integer bp positions file; profile must be none. |
+| `profile` | str | `"none"` | none, cascade | yes | Spatial intensity profile. |
+| `sigmas` | floats | `[0.9, 0.6, 0.7, 0.6, 0.45]` | — | yes | Log-intensity SDs at 10, 100, 1000, 10000, 100000 bp. |
+| `masked_fraction` | float | `0.1` | — | yes | Stationary masked share of the cascade profile. |
+| `masked_mean_bp` | float | `6000.0` | — | yes | Mean exponential masked-stretch length in bp. |
+| `variant_against` | str | `"cohort"` | cohort, reference | yes | Variant separating set: carried sources, or carried sources plus reference. |
+| `spurious_fraction` | float | `0.0` | — | yes | Fraction of written sites with reference alleles only; count includes these sites. |
 ## simulation.source
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `kind` | str | `"file"` | file, coalescent | yes | Source genealogy or a fixed file panel. Provenance: Source genealogy or a fixed file panel. |
-| `file` | path | `""` | — | yes | Directory containing one source NPZ per contig. Provenance: Directory containing one source NPZ per contig. |
-| `unknown` | str | `"refuse"` | refuse, draw | yes | Policy for file alleles coded -1. Provenance: Policy for file alleles coded -1. |
-| `reference_population` | str | `""` | — | yes | Population of the reference leaf; empty selects the first population. Provenance: Population of the reference leaf; empty selects the first population. |
+| `kind` | str | `"file"` | file, coalescent | yes | Source genealogy or a fixed file panel. |
+| `file` | path | `""` | — | yes | Directory containing one source NPZ per contig. |
+| `unknown` | str | `"refuse"` | refuse, draw | yes | Policy for file alleles coded -1. |
+| `reference_population` | str | `""` | — | yes | Population of the reference leaf; empty selects the first population. |
 ## simulation.source.populations.NAME
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `size` | float | `0.0` | — | yes | Positive diploid effective population size in individuals. Provenance: Positive diploid effective population size in individuals. |
-| `parent` | str | `""` | — | yes | Parent population; empty identifies the single root. Provenance: Parent population; empty identifies the single root. |
-| `split_generations` | optional_float | `""` | — | yes | Finite nonnegative split time in generations; non-root only. Provenance: Finite nonnegative split time in generations; non-root only. |
+| `size` | float | `0.0` | — | yes | Positive diploid effective population size in individuals. |
+| `parent` | str | `""` | — | yes | Parent population; empty identifies the single root. |
+| `split_generations` | optional_float | `""` | — | yes | Finite nonnegative split time in generations; non-root only. |
 ## simulation.stocks.NAME
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `population` | str | `""` | — | yes | Source population of this stock's generation zero. Provenance: Source population of this stock's generation zero. |
-| `founders` | int | `0` | — | yes | Generation-zero diploid individuals; at least two. Provenance: Generation-zero diploid individuals; at least two. |
-| `size` | int | `0` | — | yes | Diploid individuals in each later generation; at least two. Provenance: Diploid individuals in each later generation; at least two. |
-| `generations` | int | `0` | — | yes | Nonnegative number of random-mating stock generations. Provenance: Nonnegative number of random-mating stock generations. |
+| `population` | str | `""` | — | yes | Source population of this stock's generation zero. |
+| `founders` | int | `0` | — | yes | Generation-zero diploid individuals; at least two. |
+| `size` | int | `0` | — | yes | Diploid individuals in each later generation; at least two. |
+| `generations` | int | `0` | — | yes | Nonnegative number of random-mating stock generations. |
 ## simulation.artefacts
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `preset` | str | `""` | reference_blocks | yes | Named call-set preset; explicit keys override it. Provenance: Named call-set preset; explicit keys override it. |
-| `enabled` | bool | `false` | — | yes | Apply call-set artefacts after read sampling. Provenance: Apply call-set artefacts after read sampling. |
-| `hard_sites` | float | `0.01` | — | yes | Probability of a hard site. Provenance: Probability of a hard site. |
-| `hard_miss` | float | `0.9` | — | yes | Miss probability contributed by a hard site. Provenance: Miss probability contributed by a hard site. |
-| `stretch_cover` | float | `0.03` | — | yes | Long-axis low-sensitivity covered share. Provenance: Long-axis low-sensitivity covered share. |
-| `stretch_sites` | float | `6.0` | — | yes | Mean geometric stretch length in sites. Provenance: Mean geometric stretch length in sites. |
-| `stretch_miss` | float | `0.8` | — | yes | Miss probability inside a low-sensitivity stretch. Provenance: Miss probability inside a low-sensitivity stretch. |
-| `miss` | float | `0.012` | — | yes | Baseline non-reference miss probability. Provenance: Baseline non-reference miss probability. |
-| `miss_sample_cv` | float | `0.5` | — | yes | Sample miss-factor coefficient of variation. Provenance: Sample miss-factor coefficient of variation. |
-| `hom_alt_miss_factor` | float | `0.02` | — | yes | Miss probability of a homozygous-ALT cell relative to a heterozygote (callers rarely miss hom-ALT). Provenance: Miss probability of a homozygous-ALT cell relative to a heterozygote (callers rarely miss hom-ALT). |
-| `block_band` | float | `0.5` | — | yes | Relative logarithmic depth-band width of missed-cell runs. Provenance: Relative logarithmic depth-band width of missed-cell runs. |
-| `balance_dispersion` | float | `0.05` | — | yes | Beta-binomial heterozygote intraclass correlation. Provenance: Beta-binomial heterozygote intraclass correlation. |
-| `systematic_sites` | float | `0.03` | — | yes | Probability of a systematic ALT-error site. Provenance: Probability of a systematic ALT-error site. |
-| `systematic_lo` | float | `0.1` | — | yes | Lower systematic ALT-error probability. Provenance: Lower systematic ALT-error probability. |
-| `systematic_hi` | float | `0.4` | — | yes | Upper systematic ALT-error probability. Provenance: Upper systematic ALT-error probability. |
-| `regions` | regions | `[]` | — | yes | Intervals {contig, start, end, factor}; half-open bp bounds, no overlaps. Provenance: Intervals {contig, start, end, factor}; half-open bp bounds, no overlaps. |
+| `preset` | str | `""` | reference_blocks | yes | Named call-set preset; explicit keys override it. |
+| `enabled` | bool | `false` | — | yes | Apply call-set artefacts after read sampling. |
+| `hard_sites` | float | `0.01` | — | yes | Probability of a hard site. |
+| `hard_miss` | float | `0.9` | — | yes | Miss probability contributed by a hard site. |
+| `stretch_cover` | float | `0.03` | — | yes | Long-axis low-sensitivity covered share. |
+| `stretch_sites` | float | `6.0` | — | yes | Mean geometric stretch length in sites. |
+| `stretch_miss` | float | `0.8` | — | yes | Miss probability inside a low-sensitivity stretch. |
+| `miss` | float | `0.012` | — | yes | Baseline non-reference miss probability. |
+| `miss_sample_cv` | float | `0.5` | — | yes | Sample miss-factor coefficient of variation. |
+| `hom_alt_miss_factor` | float | `0.02` | — | yes | Miss probability of a homozygous-ALT cell relative to a heterozygote (callers rarely miss hom-ALT). |
+| `block_band` | float | `0.5` | — | yes | Relative logarithmic depth-band width of missed-cell runs. |
+| `balance_dispersion` | float | `0.05` | — | yes | Beta-binomial heterozygote intraclass correlation. |
+| `systematic_sites` | float | `0.03` | — | yes | Probability of a systematic ALT-error site. |
+| `systematic_lo` | float | `0.1` | — | yes | Lower systematic ALT-error probability. |
+| `systematic_hi` | float | `0.4` | — | yes | Upper systematic ALT-error probability. |
+| `regions` | regions | `[]` | — | yes | Intervals {contig, start, end, factor}; half-open bp bounds, no overlaps. |
 ## simulation.structure
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `preset` | str | `""` | cichlid | yes | Named structure preset; explicit keys override it. Provenance: Named structure preset; explicit keys override it. |
-| `enabled` | bool | `false` | — | yes | Generate structural variants (inversions, deletions, duplications, misorder). Provenance: Generate structural variants (inversions, deletions, duplications, misorder). |
-| `inversion_rate` | float | `0.22727272727272727` | — | yes | Expected large inversions per contig (Poisson). Provenance: Expected large inversions per contig (Poisson). |
-| `inversion_span_lo` | float | `0.45` | — | yes | Smallest large-inversion span, as a fraction of the contig. Provenance: Smallest large-inversion span, as a fraction of the contig. |
-| `inversion_span_hi` | float | `0.65` | — | yes | Largest large-inversion span, as a fraction of the contig. Provenance: Largest large-inversion span, as a fraction of the contig. |
-| `small_inversion_rate_per_mb` | float | `0.0` | — | yes | Small inversions per Mb. Provenance: Small inversions per Mb. |
-| `small_inversion_mean_bp` | float | `10000.0` | — | yes | Mean exponential small-inversion length in bp. Provenance: Mean exponential small-inversion length in bp. |
-| `deletion_rate_per_mb` | float | `40.0` | — | yes | Deletions (reference sequence a haplotype lacks) per Mb. Provenance: Deletions (reference sequence a haplotype lacks) per Mb. |
-| `deletion_mean_bp` | float | `3000.0` | — | yes | Mean deletion length in bp. Provenance: Mean deletion length in bp. |
-| `duplication_rate_per_mb` | float | `5.0` | — | yes | Duplications (an extra copy absent from the reference) per Mb. Provenance: Duplications (an extra copy absent from the reference) per Mb. |
-| `duplication_mean_bp` | float | `2000.0` | — | yes | Mean duplicated-segment length in bp. Provenance: Mean duplicated-segment length in bp. |
-| `dispersed_fraction` | float | `0.5` | — | yes | Share of duplications whose copy lies elsewhere (else tandem). Provenance: Share of duplications whose copy lies elsewhere (else tandem). |
-| `paralog_divergence` | float | `0.02` | — | yes | Share of a duplicated segment's sites where the copy differs. Provenance: Share of a duplicated segment's sites where the copy differs. |
-| `misorder_rate_per_mb` | float | `0.012` | — | yes | Reference segments in the wrong orientation, place or chromosome (every haplotype), per Mb. Provenance: Reference segments in the wrong orientation, place or chromosome (every haplotype), per Mb. |
-| `misorder_mean_bp` | float | `500000.0` | — | yes | Mean misordered-segment length in bp. Provenance: Mean misordered-segment length in bp. |
-| `carrier_frequency` | float | `0.5` | — | yes | File sources: probability that a source haplotype carries a polymorphic variant (coalescent: genealogy). Provenance: File sources: probability that a source haplotype carries a polymorphic variant (coalescent: genealogy). |
-| `collapsed_fraction` | float | `0.0` | — | yes | Expected share of each contig in collapsed paralogs (duplications the reference assembly collapsed: every copy's reads align to one segment); 0 = off. Provenance: Expected share of each contig in collapsed paralogs (duplications the reference assembly collapsed: every copy's reads align to one segment); 0 = off. |
-| `collapsed_mean_bp` | float | `5000.0` | — | yes | Mean exponential collapsed-segment length in bp. Provenance: Mean exponential collapsed-segment length in bp. |
-| `collapsed_psv_share` | float | `0.02` | — | yes | Share of written sites inside a collapsed segment that are paralogous sequence variants (cohort reference-only, the copy ALT). Provenance: Share of written sites inside a collapsed segment that are paralogous sequence variants (cohort reference-only, the copy ALT). |
-| `collapsed_carrier_frequency` | float | `1.0` | — | yes | Probability that a source haplotype carries a collapsed segment's copy: 1 = fixed in every sample; below 1 a copy-number polymorphism inherited through the pedigree. Provenance: Probability that a source haplotype carries a collapsed segment's copy: 1 = fixed in every sample; below 1 a copy-number polymorphism inherited through the pedigree. |
-| `variants` | variants | `[]` | — | yes | Explicit variants {kind, contig, start, end, target, carriers}; they replace the random ones on their contig. Provenance: Explicit variants {kind, contig, start, end, target, carriers}; they replace the random ones on their contig. |
+| `preset` | str | `""` | cichlid | yes | Named structure preset; explicit keys override it. |
+| `enabled` | bool | `false` | — | yes | Generate structural variants (inversions, deletions, duplications, misorder). |
+| `inversion_rate` | float | `0.22727272727272727` | — | yes | Expected large inversions per contig (Poisson). |
+| `inversion_span_lo` | float | `0.45` | — | yes | Smallest large-inversion span, as a fraction of the contig. |
+| `inversion_span_hi` | float | `0.65` | — | yes | Largest large-inversion span, as a fraction of the contig. |
+| `small_inversion_rate_per_mb` | float | `0.0` | — | yes | Small inversions per Mb. |
+| `small_inversion_mean_bp` | float | `10000.0` | — | yes | Mean exponential small-inversion length in bp. |
+| `deletion_rate_per_mb` | float | `40.0` | — | yes | Deletions (reference sequence a haplotype lacks) per Mb. |
+| `deletion_mean_bp` | float | `3000.0` | — | yes | Mean deletion length in bp. |
+| `duplication_rate_per_mb` | float | `5.0` | — | yes | Duplications (an extra copy absent from the reference) per Mb. |
+| `duplication_mean_bp` | float | `2000.0` | — | yes | Mean duplicated-segment length in bp. |
+| `dispersed_fraction` | float | `0.5` | — | yes | Share of duplications whose copy lies elsewhere (else tandem). |
+| `paralog_divergence` | float | `0.02` | — | yes | Share of a duplicated segment's sites where the copy differs. |
+| `misorder_rate_per_mb` | float | `0.012` | — | yes | Reference segments in the wrong orientation, place or chromosome (every haplotype), per Mb. |
+| `misorder_mean_bp` | float | `500000.0` | — | yes | Mean misordered-segment length in bp. |
+| `carrier_frequency` | float | `0.5` | — | yes | File sources: probability that a source haplotype carries a polymorphic variant (coalescent: genealogy). |
+| `collapsed_fraction` | float | `0.0` | — | yes | Expected share of each contig in collapsed paralogs (duplications the reference assembly collapsed: every copy's reads align to one segment); 0 = off. |
+| `collapsed_mean_bp` | float | `5000.0` | — | yes | Mean exponential collapsed-segment length in bp. |
+| `collapsed_psv_share` | float | `0.02` | — | yes | Share of written sites inside a collapsed segment that are paralogous sequence variants (cohort reference-only, the copy ALT). |
+| `collapsed_carrier_frequency` | float | `1.0` | — | yes | Probability that a source haplotype carries a collapsed segment's copy: 1 = fixed in every sample; below 1 a copy-number polymorphism inherited through the pedigree. |
+| `variants` | variants | `[]` | — | yes | Explicit variants {kind, contig, start, end, target, carriers}; they replace the random ones on their contig. |
 ## simulation
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `cohorts` | ints | `[20, 100, 200]` | — | yes | Individuals in successive cohorts. Provenance: Individuals in successive cohorts. |
-| `depth` | float | `5.0` | — | yes | Unimpaired site depth; mean is depth * (1 - site_loss_fraction / 2) * (1 - site_loss_fine_fraction / 2). Provenance: Unimpaired site depth; mean is depth * (1 - site_loss_fraction / 2) * (1 - site_loss_fine_fraction / 2). |
-| `generating_rate_cm_per_mb` | float | `5.0` | — | yes | Generating fallback recombination rate. Provenance: Generating fallback recombination rate. |
-| `generating_map` | path | `""` | — | yes | Generating genetic map (independent of inference). Provenance: Generating genetic map (independent of inference). |
-| `backcross_fraction` | float | `0.0` | — | yes | Fraction of later matings with an actual parent. Provenance: Fraction of later matings with an actual parent. |
-| `backcross_start_cohort` | int | `3` | — | yes | First cohort with backcrosses. Provenance: First cohort with backcrosses. |
-| `observe_cohorts` | ints | `[]` | — | yes | Only sequence these cohorts (empty: all). Provenance: Only sequence these cohorts (empty: all). |
-| `observed_fraction` | float | `1.0` | — | yes | Random fraction of eligible individuals sequenced. Provenance: Random fraction of eligible individuals sequenced. |
-| `pedigree` | path | `""` | — | yes | Explicit pedigree table (TSV: sample, parent1, parent2, sex, generation, observed, stock); replaces cohorts and the random matings. Provenance: Explicit pedigree table (TSV: sample, parent1, parent2, sex, generation, observed, stock); replaces cohorts and the random matings. |
+| `cohorts` | ints | `[20, 100, 200]` | — | yes | Individuals in successive cohorts. |
+| `depth` | float | `5.0` | — | yes | Unimpaired site depth; mean is depth * (1 - site_loss_fraction / 2) * (1 - site_loss_fine_fraction / 2). |
+| `generating_rate_cm_per_mb` | float | `5.0` | — | yes | Generating fallback recombination rate. |
+| `generating_map` | path | `""` | — | yes | Generating genetic map (independent of inference). |
+| `backcross_fraction` | float | `0.0` | — | yes | Fraction of later matings with an actual parent. |
+| `backcross_start_cohort` | int | `3` | — | yes | First cohort with backcrosses. |
+| `observe_cohorts` | ints | `[]` | — | yes | Only sequence these cohorts (empty: all). |
+| `observed_fraction` | float | `1.0` | — | yes | Random fraction of eligible individuals sequenced. |
+| `pedigree` | path | `""` | — | yes | Explicit pedigree table (TSV: sample, parent1, parent2, sex, generation, observed, stock); replaces cohorts and the random matings. |
 ## simulation.reads
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
-| `preset` | str | `""` | realistic, realistic_long_reads, short_read_cohort, long_read_cohort | yes | Generating read preset; explicit read keys override its values. Provenance: Generating read preset; explicit read keys override its values. |
-| `error_rate` | float | `0.02` | — | yes | Generating sequencing error rate. Provenance: Generating sequencing error rate. |
-| `uncalled_base_probability` | float | `0.0` | — | yes | Probability per covered base (0 to 1) of dropping from REF/ALT counts in either short-read sampler. Depth is before this loss. Zero preserves the fully called model. Provenance: Probability per covered base (0 to 1) of dropping from REF/ALT counts in either short-read sampler. Depth is before this loss. Zero preserves the fully called model. |
-| `depth_cv` | float | `0.0` | — | yes | Between-sample depth coefficient of variation. Provenance: Between-sample depth coefficient of variation. |
-| `heterozygote_alt_probability` | float | `0.5` | — | yes | Alternate-read probability in heterozygotes, independent-site sampler only (0.5 with reads; their imbalance is reference_bias). Provenance: Alternate-read probability in heterozygotes, independent-site sampler only (0.5 with reads; their imbalance is reference_bias). |
-| `dropout_fraction` | float | `0.0` | — | yes | Contiguous missing-marker fraction per sample. Provenance: Contiguous missing-marker fraction per sample. |
-| `read_length_bp` | int | `0` | — | yes | Read length; > 0 samples paired-end fragments shared by neighbouring sites. Provenance: Read length; > 0 samples paired-end fragments shared by neighbouring sites. |
-| `fragment_mean_bp` | float | `375.0` | — | yes | Mean fragment length (read_length_bp > 0). Provenance: Mean fragment length (read_length_bp > 0). |
-| `fragment_sd_bp` | float | `150.0` | — | yes | Fragment length standard deviation. Provenance: Fragment length standard deviation. |
-| `site_depth_cv` | float | `0.0` | — | yes | Shared site-depth lognormal CV (population mean one); 0 = off. Provenance: Shared site-depth lognormal CV (population mean one); 0 = off. |
-| `site_depth_window_bp` | int | `0` | — | yes | Share site factors within physical windows of this width; 0 = independent sites. Provenance: Share site factors within physical windows of this width; 0 = independent sites. |
-| `count_dispersion` | float | `0.0` | — | yes | Gamma-Poisson cell dispersion alpha: variance = mean + alpha * mean squared; 0 = Poisson. Provenance: Gamma-Poisson cell dispersion alpha: variance = mean + alpha * mean squared; 0 = Poisson. |
-| `site_loss_fraction` | float | `0.0` | — | yes | Impaired share of site-depth windows; uniform retained share, not renormalised. Depth is unimpaired depth. Provenance: Impaired share of site-depth windows; uniform retained share, not renormalised. Depth is unimpaired depth. |
-| `region_depth_cv` | float | `0.0` | — | yes | Mean-one lognormal depth CV per sample and physical window; 0 = off. Provenance: Mean-one lognormal depth CV per sample and physical window; 0 = off. |
-| `region_depth_window_bp` | int | `0` | — | yes | Regional depth window width in bp; positive when regional CV is nonzero. Provenance: Regional depth window width in bp; positive when regional CV is nonzero. |
-| `site_loss_fine_fraction` | float | `0.0` | — | yes | Impaired share of independent fine windows; uniform retained share, multiplied without renormalisation; 0 = off. Provenance: Impaired share of independent fine windows; uniform retained share, multiplied without renormalisation; 0 = off. |
-| `site_loss_fine_window_bp` | int | `0` | — | yes | Fine-loss window width in bp; positive when fine loss is nonzero. Provenance: Fine-loss window width in bp; positive when fine loss is nonzero. |
-| `long_read_mean_bp` | float | `0.0` | — | yes | Mean long-read length in bp; > 0 samples single long reads (lognormal lengths) with per-read errors; 0 = off. Provenance: Mean long-read length in bp; > 0 samples single long reads (lognormal lengths) with per-read errors; 0 = off. |
-| `long_read_length_sigma` | float | `0.9` | — | yes | Log-scale SD of the lognormal long-read length law. Provenance: Log-scale SD of the lognormal long-read length law. |
-| `read_quality_mean` | float | `20.0` | — | yes | Mean per-read Phred accuracy (long reads; error 10^(-Q/10) per base). Provenance: Mean per-read Phred accuracy (long reads; error 10^(-Q/10) per base). |
-| `read_quality_sd` | float | `4.0` | — | yes | SD of per-read Phred accuracy across reads. Provenance: SD of per-read Phred accuracy across reads. |
-| `substitution_share` | float | `0.35` | — | yes | Share of long-read errors that are substitutions (rest: indels). Provenance: Share of long-read errors that are substitutions (rest: indels). |
-| `context_sites` | float | `0.0` | — | yes | Share of sites where one allele extends a homopolymer (long reads). Provenance: Share of sites where one allele extends a homopolymer (long reads). |
-| `context_factor` | float | `10.0` | — | yes | Indel-rate multiplier on the run-extending allele at a context site. Provenance: Indel-rate multiplier on the run-extending allele at a context site. |
-| `context_convert` | float | `0.5` | — | yes | Share of context indel errors read as the other allele (rest: no base). Provenance: Share of context indel errors read as the other allele (rest: no base). |
-| `reference_bias` | float | `0.0` | — | yes | Reference mapping-bias hazard scale: a paired-end mate (all its bases), or a long read's base, is lost with probability 1 - exp(-bias x k^power), k = ALT alleles of its homologue under the mate (paired-end) or within the window (long reads). Provenance: Reference mapping-bias hazard scale: a paired-end mate (all its bases), or a long read's base, is lost with probability 1 - exp(-bias x k^power), k = ALT alleles of its homologue under the mate (paired-end) or within the window (long reads). |
-| `reference_bias_window_bp` | int | `0` | — | yes | Half-width in bp of the long-read reference-bias ALT-count window (long reads only; 0 with paired-end). Provenance: Half-width in bp of the long-read reference-bias ALT-count window (long reads only; 0 with paired-end). |
-| `reference_bias_power` | float | `1.0` | — | yes | Exponent of the ALT count in the reference-bias loss hazard. Provenance: Exponent of the ALT count in the reference-bias loss hazard. |
-| `reference_pull` | float | `0.0` | — | yes | Mean probability that a long read's ALT base is reported as REF. Provenance: Mean probability that a long read's ALT base is reported as REF. |
-| `exogenous_read_share` | float | `0.0` | — | yes | Other-species contamination: mean target share of a contaminated sample's read-site observations that are exogenous (each contaminated sample draws this x Exponential(1)); 0 = off. Any sampler. The share sets the expected exogenous depth at the sites of conserved windows; it is not a count of molecules, and the realised share varies with sampling. Provenance: Other-species contamination: mean target share of a contaminated sample's read-site observations that are exogenous (each contaminated sample draws this x Exponential(1)); 0 = off. Any sampler. The share sets the expected exogenous depth at the sites of conserved windows; it is not a count of molecules, and the realised share varies with sampling. |
-| `exogenous_sample_fraction` | float | `1.0` | — | yes | Probability that a sample is contaminated (genome-wide). Provenance: Probability that a sample is contaminated (genome-wide). |
-| `exogenous_window_fraction` | float | `0.03` | — | yes | Share of windows conserved enough for exogenous reads to map (they map nowhere else). Provenance: Share of windows conserved enough for exogenous reads to map (they map nowhere else). |
-| `exogenous_window_bp` | int | `500` | — | yes | Conserved-window width in bp. Provenance: Conserved-window width in bp. |
-| `exogenous_alt_probability` | float | `0.2` | — | yes | Probability that the other species' base at a site is ALT (fixed per site, shared by all its reads). Provenance: Probability that the other species' base at a site is ALT (fixed per site, shared by all its reads). |
-| `foreign_read_share` | float | `0.0` | — | yes | Share of every sample's reads (long reads or paired-end fragments) from a uniform other sequenced sample, drawn per read (barcode misassignment, low-level bleed). Provenance: Share of every sample's reads (long reads or paired-end fragments) from a uniform other sequenced sample, drawn per read (barcode misassignment, low-level bleed). |
-| `contamination_share` | float | `0.0` | — | yes | Cross-sample contamination law: mean share of a contaminated library's reads from its one donor (each draws this x Exponential(1), clipped at 1); 0 = off. Paired-end, long-read and independent-site samplers. Provenance: Cross-sample contamination law: mean share of a contaminated library's reads from its one donor (each draws this x Exponential(1), clipped at 1); 0 = off. Paired-end, long-read and independent-site samplers. |
-| `contamination_sample_fraction` | float | `1.0` | — | yes | Probability that a library is contaminated (genome-wide). Provenance: Probability that a library is contaminated (genome-wide). |
-| `contamination_samples` | strings | `[]` | — | yes | Explicit contaminated libraries (sample names); replaces the law. Provenance: Explicit contaminated libraries (sample names); replaces the law. |
-| `contamination_shares` | floats | `[]` | — | yes | Share of each listed library's reads from its donor, in (0, 1] (1 = a sample mix-up). Provenance: Share of each listed library's reads from its donor, in (0, 1] (1 = a sample mix-up). |
-| `contamination_donors` | strings | `[]` | — | yes | Donor of each listed library (sample names); empty = a uniform other sequenced sample each. Provenance: Donor of each listed library (sample names); empty = a uniform other sequenced sample each. |
-| `duplicate_rate` | float | `0.0` | — | yes | PCR duplicates (paired-end): mean share of a library's reads that are duplicates, left in (each library draws this x Exponential(1)); 0 = off. Provenance: PCR duplicates (paired-end): mean share of a library's reads that are duplicates, left in (each library draws this x Exponential(1)); 0 = off. |
-| `library_error_sigma` | float | `0.0` | — | yes | Library-to-library error spread: each library's error factor is lognormal (mean one, this log-scale sd) and multiplies its error_rate and the call-set layer's systematic rates; 0 = every library alike. Provenance: Library-to-library error spread: each library's error factor is lognormal (mean one, this log-scale sd) and multiplies its error_rate and the call-set layer's systematic rates; 0 = every library alike. |
-| `chimera_share` | float | `0.0` | — | yes | Share of long reads that are chimeric; 0 = off. Provenance: Share of long reads that are chimeric; 0 = off. |
-| `chimera_min_segment_bp` | int | `500` | — | yes | A chimera's shorter segment below this length (bp) does not align. Provenance: A chimera's shorter segment below this length (bp) does not align. |
-| `chimera_mismap_share` | float | `0.0` | — | yes | Share of those short segments aligned at the partner's locus instead, with unrelated alleles. Provenance: Share of those short segments aligned at the partner's locus instead, with unrelated alleles. |
-| `injected_outlier_rate` | float | `0.0` | — | yes | Validation only: rate at which a sample's ordered genotype at a site is replaced by a draw from the cohort's ordered genotype law before reads are drawn (injected outliers; truth keeps the original and the replaced alleles). Provenance: Validation only: rate at which a sample's ordered genotype at a site is replaced by a draw from the cohort's ordered genotype law before reads are drawn (injected outliers; truth keeps the original and the replaced alleles). |
-| `injected_outlier_pattern` | str | `"uniform"` | uniform, heterogeneous, clustered, misspecified, stretch | yes | Pattern of the injected outliers: uniform; heterogeneous (each sample heavy with probability about one in ten, at ten times the others' rate r / 1.9; the cohort mean is the rate only when a tenth is heavy; rate at most 0.19); clustered (runs of five consecutive sites); misspecified (half forced heterozygous); stretch (unexplained stretches of one homologue: geometric runs of 200 sites on average whose alleles are drawn from the cohort's allele frequencies; the rate is the probability that a cell has a stretch on either of its two homologues, so each homologue is inside one with probability 1 - sqrt(1 - rate), about half the rate). Provenance: Pattern of the injected outliers: uniform; heterogeneous (each sample heavy with probability about one in ten, at ten times the others' rate r / 1.9; the cohort mean is the rate only when a tenth is heavy; rate at most 0.19); clustered (runs of five consecutive sites); misspecified (half forced heterozygous); stretch (unexplained stretches of one homologue: geometric runs of 200 sites on average whose alleles are drawn from the cohort's allele frequencies; the rate is the probability that a cell has a stretch on either of its two homologues, so each homologue is inside one with probability 1 - sqrt(1 - rate), about half the rate). |
-| `allele_misread` | float | `0.0` | — | yes | Validation only: probability that each of the two alleles generating a sample's reads at a site is flipped before the reads are drawn, independently per allele (the observation model's allele misread); truth keeps the original alleles. Provenance: Validation only: probability that each of the two alleles generating a sample's reads at a site is flipped before the reads are drawn, independently per allele (the observation model's allele misread); truth keeps the original alleles. |
+| `preset` | str | `""` | realistic, realistic_long_reads, short_read_cohort, long_read_cohort | yes | Generating read preset; explicit read keys override its values. |
+| `error_rate` | float | `0.02` | — | yes | Generating sequencing error rate. |
+| `uncalled_base_probability` | float | `0.0` | — | yes | Probability per covered base (0 to 1) of dropping from REF/ALT counts in either short-read sampler. Depth is before this loss. Zero preserves the fully called model. |
+| `depth_cv` | float | `0.0` | — | yes | Between-sample depth coefficient of variation. |
+| `heterozygote_alt_probability` | float | `0.5` | — | yes | Alternate-read probability in heterozygotes, independent-site sampler only (0.5 with reads; their imbalance is reference_bias). |
+| `dropout_fraction` | float | `0.0` | — | yes | Contiguous missing-marker fraction per sample. |
+| `read_length_bp` | int | `0` | — | yes | Read length; > 0 samples paired-end fragments shared by neighbouring sites. |
+| `fragment_mean_bp` | float | `375.0` | — | yes | Mean fragment length (read_length_bp > 0). |
+| `fragment_sd_bp` | float | `150.0` | — | yes | Fragment length standard deviation. |
+| `site_depth_cv` | float | `0.0` | — | yes | Shared site-depth lognormal CV (population mean one); 0 = off. |
+| `site_depth_window_bp` | int | `0` | — | yes | Share site factors within physical windows of this width; 0 = independent sites. |
+| `count_dispersion` | float | `0.0` | — | yes | Gamma-Poisson cell dispersion alpha: variance = mean + alpha * mean squared; 0 = Poisson. |
+| `site_loss_fraction` | float | `0.0` | — | yes | Impaired share of site-depth windows; uniform retained share, not renormalised. Depth is unimpaired depth. |
+| `region_depth_cv` | float | `0.0` | — | yes | Mean-one lognormal depth CV per sample and physical window; 0 = off. |
+| `region_depth_window_bp` | int | `0` | — | yes | Regional depth window width in bp; positive when regional CV is nonzero. |
+| `site_loss_fine_fraction` | float | `0.0` | — | yes | Impaired share of independent fine windows; uniform retained share, multiplied without renormalisation; 0 = off. |
+| `site_loss_fine_window_bp` | int | `0` | — | yes | Fine-loss window width in bp; positive when fine loss is nonzero. |
+| `long_read_mean_bp` | float | `0.0` | — | yes | Mean long-read length in bp; > 0 samples single long reads (lognormal lengths) with per-read errors; 0 = off. |
+| `long_read_length_sigma` | float | `0.9` | — | yes | Log-scale SD of the lognormal long-read length law. |
+| `read_quality_mean` | float | `20.0` | — | yes | Mean per-read Phred accuracy (long reads; error 10^(-Q/10) per base). |
+| `read_quality_sd` | float | `4.0` | — | yes | SD of per-read Phred accuracy across reads. |
+| `substitution_share` | float | `0.35` | — | yes | Share of long-read errors that are substitutions (rest: indels). |
+| `context_sites` | float | `0.0` | — | yes | Share of sites where one allele extends a homopolymer (long reads). |
+| `context_factor` | float | `10.0` | — | yes | Indel-rate multiplier on the run-extending allele at a context site. |
+| `context_convert` | float | `0.5` | — | yes | Share of context indel errors read as the other allele (rest: no base). |
+| `reference_bias` | float | `0.0` | — | yes | Reference mapping-bias hazard scale: a paired-end mate (all its bases), or a long read's base, is lost with probability 1 - exp(-bias x k^power), k = ALT alleles of its homologue under the mate (paired-end) or within the window (long reads). |
+| `reference_bias_window_bp` | int | `0` | — | yes | Half-width in bp of the long-read reference-bias ALT-count window (long reads only; 0 with paired-end). |
+| `reference_bias_power` | float | `1.0` | — | yes | Exponent of the ALT count in the reference-bias loss hazard. |
+| `reference_pull` | float | `0.0` | — | yes | Mean probability that a long read's ALT base is reported as REF. |
+| `exogenous_read_share` | float | `0.0` | — | yes | Other-species contamination: mean target share of a contaminated sample's read-site observations that are exogenous (each contaminated sample draws this x Exponential(1)); 0 = off. Any sampler. The share sets the expected exogenous depth at the sites of conserved windows; it is not a count of molecules, and the realised share varies with sampling. |
+| `exogenous_sample_fraction` | float | `1.0` | — | yes | Probability that a sample is contaminated (genome-wide). |
+| `exogenous_window_fraction` | float | `0.03` | — | yes | Share of windows conserved enough for exogenous reads to map (they map nowhere else). |
+| `exogenous_window_bp` | int | `500` | — | yes | Conserved-window width in bp. |
+| `exogenous_alt_probability` | float | `0.2` | — | yes | Probability that the other species' base at a site is ALT (fixed per site, shared by all its reads). |
+| `foreign_read_share` | float | `0.0` | — | yes | Share of every sample's reads (long reads or paired-end fragments) from a uniform other sequenced sample, drawn per read (barcode misassignment, low-level bleed). |
+| `contamination_share` | float | `0.0` | — | yes | Cross-sample contamination law: mean share of a contaminated library's reads from its one donor (each draws this x Exponential(1), clipped at 1); 0 = off. Paired-end, long-read and independent-site samplers. |
+| `contamination_sample_fraction` | float | `1.0` | — | yes | Probability that a library is contaminated (genome-wide). |
+| `contamination_samples` | strings | `[]` | — | yes | Explicit contaminated libraries (sample names); replaces the law. |
+| `contamination_shares` | floats | `[]` | — | yes | Share of each listed library's reads from its donor, in (0, 1] (1 = a sample mix-up). |
+| `contamination_donors` | strings | `[]` | — | yes | Donor of each listed library (sample names); empty = a uniform other sequenced sample each. |
+| `duplicate_rate` | float | `0.0` | — | yes | PCR duplicates (paired-end): mean share of a library's reads that are duplicates, left in (each library draws this x Exponential(1)); 0 = off. |
+| `library_error_sigma` | float | `0.0` | — | yes | Library-to-library error spread: each library's error factor is lognormal (mean one, this log-scale sd) and multiplies its error_rate and the call-set layer's systematic rates; 0 = every library alike. |
+| `chimera_share` | float | `0.0` | — | yes | Share of long reads that are chimeric; 0 = off. |
+| `chimera_min_segment_bp` | int | `500` | — | yes | A chimera's shorter segment below this length (bp) does not align. |
+| `chimera_mismap_share` | float | `0.0` | — | yes | Share of those short segments aligned at the partner's locus instead, with unrelated alleles. |
+| `injected_outlier_rate` | float | `0.0` | — | yes | Validation only: rate at which a sample's ordered genotype at a site is replaced by a draw from the cohort's ordered genotype law before reads are drawn (injected outliers; truth keeps the original and the replaced alleles). |
+| `injected_outlier_pattern` | str | `"uniform"` | uniform, heterogeneous, clustered, misspecified, stretch | yes | Pattern of the injected outliers: uniform; heterogeneous (each sample heavy with probability about one in ten, at ten times the others' rate r / 1.9; the cohort mean is the rate only when a tenth is heavy; rate at most 0.19); clustered (runs of five consecutive sites); misspecified (half forced heterozygous); stretch (unexplained stretches of one homologue: geometric runs of 200 sites on average whose alleles are drawn from the cohort's allele frequencies; the rate is the probability that a cell has a stretch on either of its two homologues, so each homologue is inside one with probability 1 - sqrt(1 - rate), about half the rate). |
+| `allele_misread` | float | `0.0` | — | yes | Validation only: probability that each of the two alleles generating a sample's reads at a site is flipped before the reads are drawn, independently per allele (the observation model's allele misread); truth keeps the original alleles. |
 
 ## Presets
 

@@ -24,15 +24,15 @@ class CountRuleParameters:
         contains zero in its interior. The point decision stands either way.
     shadow_combinations: evaluate a complete nearest-row sequence-shadow family up to this
         many configurations when the total test passes. Larger families with a passing
-        total retain the conventional incumbent and record count_unverified; this is separate
-        from the shared sixteen-leaf higher-level continuation allowance.
+        total evaluate a bounded subset including the incumbent and record count_unverified.
+        The higher-level continuation allowance is separate.
     """
 
     bootstrap_level: float = field(default=0.95, metadata={**_SF, "units": "probability",
         "provenance": "Central probability of the joint count-margin interval before the carrier-omission guard."})
     shadow_combinations: int = field(default=2048, metadata={**_SI, "units": "configurations", "provenance": (
-        "For a passing total test, evaluate complete nearest-row shadow families through 2048 configurations; larger "
-        "families retain the conventional incumbent and are flagged.")})
+        "A passing total uses every nearest-row shadow up to the configured budget. Larger families "
+        "use a bounded subset including the incumbent and are flagged as unverified.")})
 
 
 # Diagnostic sample ranks of a count test.

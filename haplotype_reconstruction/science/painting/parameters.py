@@ -399,11 +399,11 @@ class PaintingParameters:
     The joint calibration fits the redraw rate of each sample and a shared allele-misread probability using
         predictive genotype laws at held-out sites. The reported common redraw rate maximises the pooled likelihood
         at the fitted allele-misread rate.
-    max_bin_morgans: maximum genetic width (Morgans) of a fine painting bin inside its parent reference window
+    max_bin_morgans: initial Morgan width before optional sparse merging inside the reference window
         (0.025 cM: diploid within-bin switch probability 2 r l = 0.001 = RELEASE_ERROR).
     max_bin_sites: execution site cap per fine painting bin (64 sites: bounds per-bin work, OpenMP stragglers,
         and K = 30 coldspot scratch RAM while resolving 20 kb panel-error tracts inside Delta M = 0 coldspots).
-    min_bin_sites: minimum sites per fine painting bin when coalescing sparse bins symmetrically inside a parent
+    min_bin_sites: site count below which a fine bin is eligible for symmetric coalescing inside a parent
         reference window (5 sites; guarded by fine_bin_merge_max_morgans and exact no-op on dense WGS).
     fine_bin_merge_max_morgans: genetic-span ceiling (Morgans) guarding mirror-symmetric coalescing of sparse
         fine painting bins inside a parent reference window (0.50 cM).
@@ -431,10 +431,10 @@ class PaintingParameters:
         readers read the label-pair posterior, 4.36); the published calls
         (ComponentPainting.published_status, published_view) apply the same rule at the shared release posterior
         1 - RELEASE_ERROR.
-    label_continuity_minimum_switch_gain: a row-suffix relabelling must lower
-        the painted switch total by at least this many switches.
-    label_continuity_maximum_loser_ratio: samples whose painted switches rise
-        may be at most this fraction of the samples whose switches fall.
+    label_continuity_minimum_switch_gain: minimum net marginal log-likelihood gain in units of the
+        median cost of a track switch. The scalar screen admits candidates from half this level.
+    label_continuity_maximum_loser_ratio: maximum ratio of summed likelihood losses to summed gains
+        across samples, both measured on the log scale.
     label_continuity_check_budget: maximum charged candidate checks per search iteration, including tie peers.
         An undecided class withholds its repair and flags LabelContinuity.check_budget_reached.
     label_continuity_direction_morgans: genetic flank width (Morgans) inspected on each side of a link point when
@@ -518,7 +518,7 @@ class PaintingParameters:
         "rate; A11 pedigree exclusion is retired and zero downstream scientific stages read this flag, audited in 4.44 "
         "A-misc).")})
     max_bin_morgans: float = field(default=0.00025, metadata={**_SF, "units": "Morgans", "provenance": (
-        "Maximum genetic width of a fine painting bin (0.025 cM): holds within-bin diploid switch probability 2 r l = "
+        "Initial fine-bin width before sparse merging (0.025 cM). This targets diploid switch probability 2 r l = "
         "0.001 = RELEASE_ERROR at COPYING_RATE = 2/M (Wave 0C H11).")})
     max_bin_sites: int = field(default=64, metadata={**_SI, "units": "sites", "provenance": (
         "Execution site cap per fine painting bin (Wave 0C H11): bounds per-bin work and OpenMP stragglers on "
@@ -577,16 +577,13 @@ class PaintingParameters:
         "RELEASE_POSTERIOR (docs/methods/release.md). Moving the 4.35 readers to the budget instead made the "
         "contamination screen flag a clean parent on one design (correct parent edges 33 to 28) and raised phase sets "
         "8-45 % on known truth (4.36).")})
-    label_continuity_minimum_switch_gain: float = field(default=2.0, metadata={**_SF, "units": "count", "provenance": (
-        "Minimum reduction in painted switches for a suffix relabelling (switches); also sets the score-screen "
-        "admission level in switch units. Audited in 4.44 across 17 saved runs, TroMau, and synthetic truth stress "
-        "tests: 0 false moves across min_gain in [1, 4] on 6 clean/stress simulations, while 2.0 retains the "
-        "zero-loser TroMau chr7 repair (gain = 2.26, lost at 3.0).")})
+    label_continuity_minimum_switch_gain: float = field(default=2.0, metadata={
+        **_SF, "units": "switch cost", "provenance": (
+            "A repair must improve full-model marginal log likelihood by at least two median switch "
+            "costs at the default. The preliminary max-product screen uses half this threshold.")})
     label_continuity_maximum_loser_ratio: float = field(default=0.1, metadata={**_SF, "units": "share", "provenance": (
-        "Maximum switch-loser to switch-winner sample ratio (dimensionless); protects shared recombinant lineages "
-        "during row relabelling. Audited in 4.44: 0% false positives on 15-65% shared recombinant lineages and 0 false "
-        "moves across [0.05, 0.30] on 6 clean/stress simulations, while 0.1 tolerates 1/20 real crossovers at a "
-        "planted exchange (which 0.05 misses).")})
+        "Limit the sum of sample log-likelihood losses to one tenth of the summed positive gains "
+        "by default, to protect recombinant lineages when relabelling.")})
     label_continuity_check_budget: int = field(default=64, metadata={**_SI, "units": "count", "provenance": (
         "Maximum charged candidate checks per search iteration, including tie peers (candidates). An unresolved class "
         "withholds its repair and ends the search with check_budget_reached; capability rejections need no decode or "

@@ -93,6 +93,7 @@ _SIGNATURES = overload_table(
             "f32[3]:ro, i64[1]:ro, list(i16[2]), list(b[1]), b[1], list(i64[1]), list(f64[3])"
         ),
         "refinement.count._family_forward": "i16[2], TUP5, i64, i64, i64[1]*3, i16[3], f64[2]",
+        "refinement.count._subset_scores": "i8[2], TUP5, i64*3, i64[2]*4, f64[2]",
         "refinement.count.option_scores": "list(i16[2]), i64[1]:ro, TUP5, i64",
         "refinement.gains._eval_gain_segment": (
             "i16[2], list(i16[2]), WIN, i64[1]:ro, i8[2], i64, f64[3]*2, i64[1], f64[3]*2, i64[1],"

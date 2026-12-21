@@ -1292,8 +1292,9 @@ def tempered_emissions(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Resident-array emissions, observed and informative masks for a contiguous sample batch.
 
-    ``cohort`` float64[L, 3] the contig's cohort genotype frequencies (bind it, e.g. with functools.partial, to make
-    an EmissionBuilder); the gathered window is mixed at ``robustness_epsilon`` (mix_window). Parts use their whole
+    ``cohort`` supplies leave-one-out homozygote probabilities (array [N, L, 2] or a gatherable source).
+    Bind it with functools.partial to make
+    an EmissionBuilder. The gathered window is mixed at ``robustness_epsilon`` (mix_window). Parts use their whole
     reference window's design effect. No storage or live resource access; a stage can provide an equivalent
     EmissionBuilder over physical windows. ``columns`` (contig_columns): when ``likelihoods`` and ``observed`` are a
     resident copy of some contig columns, the contig column of each of the copy's columns; None when ``sites`` are

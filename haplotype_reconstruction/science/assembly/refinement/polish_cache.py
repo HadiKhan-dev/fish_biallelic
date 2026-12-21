@@ -22,10 +22,6 @@ from .objective import pair_founders
 from .parameters import LONG_CORRECTION_MIN, LONG_WINDOW_MAX
 
 
-# Canonical exact float64 representation (+0.0 normalized) for effective flank keys (D07-19):
-# avoids lossy 1e-11 grid quantization aliasing and magnitude-cutoff regime switches across calls.
-_FLANK_SNAP = 1e11
-_FLANK_MAX = 4.0e7
 # Byte bound on cached (active_samples, c_first) beam-window metadata across K / state counts
 # (evicted LRU; pure derived function of WindowBeam so misses recompute identically).
 _BEAM_WINDOW_META_MAX_BYTES = 256 << 20
@@ -639,7 +635,7 @@ class GainBook:
         """Plain bridge key; index-dependent precursor/pair choices cannot map.
 
         Uses exact T_{entering[a]} clamping on fwd[a] (which commutes with founder
-        transpositions and is self-adjoint against T-closed bwd[a]) and ULP snapping
+        transpositions and is self-adjoint against T-closed bwd[a]) and exact normalised flanks
         while retaining all samples (exchange_gains reads every sample's flank).
         """
         left = self.fwd[a]

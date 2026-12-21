@@ -65,7 +65,7 @@ from ...science.selection.parameters import (
     TASK_WORKSPACE_BASE_BYTES,
     SelectionParameters,
 )
-from ...science.selection.rounds import BlockSelection, BlockTask, block_task_bytes, select_task
+from ...science.selection.rounds import BlockSelection, BlockTask, block_task_bytes, near_taper_key, select_task
 from ...science.selection.run import initial_tasks, round_names, round_tasks
 from ...science.shared.observation import background_likelihoods, mix_likelihoods
 from ...store.mapped import scratch_arrays
@@ -148,7 +148,10 @@ def _trim_block_task(block: BlockTask, *, keep_witnessed_release: bool = False) 
         getattr(block.incumbent_release, "context_cells", 0) != 0
         or (not keep_witnessed_release and block.witness is not None)
     )
-    drop_panel = block.incumbent_panel is not None and not block.incumbent_withheld_by_ties
+    drop_panel = (
+        block.incumbent_panel is not None and not block.incumbent_withheld_by_ties
+        and near_taper_key(block.incumbent) is None
+    )
     if not drop_release and not drop_panel:
         return block
     return replace(

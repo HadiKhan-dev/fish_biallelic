@@ -1063,21 +1063,22 @@ def test_review_w2_platform_regressions():
     import numba
     from haplotype_reconstruction.stages.assembly import team as team_mod
 
-    # 1. Overlapping non-LIFO _FanoutPin lifetimes must restore initial Numba thread count, not 1.
+    # 1. A recoverable nested scope and a failing map must restore the caller's real mask.
     cap = team_mod._numba_cap()
-    if cap >= 2:
-        saved_before = int(numba.get_num_threads())
-        try:
-            numba.set_num_threads(2)
-            pin1 = team_mod._FanoutPin()
-            pin2 = team_mod._FanoutPin()
-            assert int(numba.get_num_threads()) == 1
-            pin1.release()
-            assert int(numba.get_num_threads()) == 1
-            pin2.release()
-            assert int(numba.get_num_threads()) == 2
-        finally:
-            numba.set_num_threads(saved_before)
+    saved_before = int(numba.get_num_threads())
+    team = team_mod.RefinementTeam(min(2, cap))
+    with team.scope():
+        before = numba.get_num_threads()
+        with team.scope(1):
+            assert numba.get_num_threads() == 1
+        assert numba.get_num_threads() == before
+        def fail(_):
+            assert numba.get_num_threads() == 1
+            raise ValueError("worker failed")
+        with pytest.raises(ValueError, match="worker failed"):
+            team.map(fail, [0, 1])
+        assert numba.get_num_threads() == before
+    assert numba.get_num_threads() == saved_before
 
     # 2. ParentEligibility summary respects restricted children on unrestricted parents and replace(..., parents=None).
     samples = ("a", "b", "c", "d")

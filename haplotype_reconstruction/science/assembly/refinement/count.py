@@ -26,11 +26,10 @@ reference disagreement takes the smaller K with ambiguity; opposed shadows
 withhold the larger K without forcing bootstrap ambiguity. A
 founder without a private cell (every cell another founder uses at that block) owns no sequence:
 q = 0 exactly when X+ holds one. Otherwise q is the exact shadow difference; equally near
-replacements form a complete factored family. Families within the separate shadow budget
-are evaluated completely only when the total test passes; otherwise one conventional
-incumbent is evaluated. Only opposing evaluated verdicts invoke the smaller-K prior.
-Overflow with a passing total preserves the incumbent verdict and records count_unverified without
-creating biological alternatives or withholding calls. As in the join, there is no near-identity
+replacements form a factored family. A rejected total needs only the incumbent. A passing total
+uses the complete family if it fits. On overflow it uses a bounded subset that includes the
+incumbent and records count_unverified. A rejecting evaluated member withholds the larger count.
+An unevaluated configuration does not create biological ambiguity. As in the join, there is no near-identity
 shortcut: a near-identical founder that owns a private cell pays C_K from its differing sites.
 Switch savings alone never justify a founder.
 
@@ -142,6 +141,7 @@ if TYPE_CHECKING:
 
 from .objective import (
     SCORE_DOSAGE_BYTES,
+    backward_sites,
     centred,
     forward_sites,
     forward_sites_direct,
@@ -1349,14 +1349,178 @@ def _family_scores(engine, choices, shape, budget, *, score_cache: _RoundScoreCa
     return result
 
 
-# ------------------------------------------------------------------ helpers
+# ------------------------------------------------------------------ selected shadow families
+def _prefix_order(codes):
+    """Lexicographic traversal and depths shared with the preceding path, including duplicates."""
+    order = np.lexsort(codes[:, ::-1].T)
+    ordered = codes[order]
+    changed = ordered[1:] != ordered[:-1]
+    shared = np.zeros(len(order), np.int64)
+    shared[1:] = np.where(changed.any(axis=1), changed.argmax(axis=1), codes.shape[1])
+    counts = np.empty(codes.shape[1] + 1, np.int64)
+    counts[0] = 1
+    counts[1:] = 1 + np.cumsum(np.bincount(shared[1:], minlength=len(counts))[:-1])
+    return order, shared, counts
+
+
+def _side_plan(codes, order, shared, depth):
+    """Unique paths up to depth, their restart depths and original member-to-leaf map."""
+    keep = shared < depth
+    keep[0] = True
+    paths = np.empty((np.count_nonzero(keep), depth + 1), np.int64)
+    paths[:, 0] = shared[keep]
+    paths[:, 1:] = codes[order[keep], :depth]
+    which = np.empty(len(order), np.int64)
+    which[order] = np.cumsum(keep) - 1
+    return paths, which
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _subset_sample(dos, win, s, founders, sites, spans, left, right, members, scores):
+    """Meet exactly at a site boundary. The right half owns the transition entering its first site."""
+    states = dos.shape[1]
+    R = np.empty(founders)
+    e = np.empty(ASSEMBLY_CODES)
+    split = left.shape[1] - 1
+    units = len(spans)
+    stack = np.zeros((max(split, units - split) + 1, states))
+    lhs = np.empty((len(left), states))
+    rhs = np.empty((len(right), states))
+    row = np.zeros(states)
+    forward_sites(row, dos, 0, win, s, 0, spans[0, 0], R, e)
+    stack[0] = row
+    for i in range(len(left)):
+        for u in range(left[i, 0], split):
+            row[:] = stack[u]
+            start, stop = spans[u, 0], spans[u, 1]
+            forward_sites(row, dos, start - left[i, u + 1], win, s, start, stop, R, e)
+            until = spans[u + 1, 0] if u + 1 < units else stop
+            forward_sites(row, dos, 0, win, s, stop, until, R, e)
+            stack[u + 1] = row
+        lhs[i] = stack[split]
+
+    row.fill(0.0)
+    backward_sites(row, dos, 0, win, s, spans[units - 1, 1], sites, R, e)
+    stack[0] = row
+    for i in range(len(right)):
+        for d in range(right[i, 0], units - split):
+            u = units - 1 - d
+            row[:] = stack[d]
+            start, stop = spans[u, 0], spans[u, 1]
+            backward_sites(row, dos, start - right[i, d + 1], win, s, start, stop, R, e)
+            if u > split:
+                backward_sites(row, dos, 0, win, s, spans[u - 1, 1], start, R, e)
+            stack[d + 1] = row
+        rhs[i] = stack[units - split]
+    for m in range(len(members)):
+        i, j = members[m, 0], members[m, 1]
+        value = -np.inf
+        for q in range(states):
+            value = max(value, lhs[i, q] + rhs[j, q])
+        scores[m] = value
+
+
+@kernel(overloads=overloads_for(__name__, "_subset_scores"), cache=True, parallel=True, nogil=True)
+def _subset_scores(dos, win, s0, founders, sites, spans, left, right, members, out):
+    cover(win, np.int64(0), sites, s0, s0 + len(out), np.bool_(False))
+    for r in prange(len(out)):
+        _subset_sample(dos, win, s0 + np.int64(r), founders, sites, spans, left, right, members, out[r])
+
+
+def _bounded_family_scores(engine, choices, paths, shape, budget, score_cache=None):
+    """Score just the admitted subset with shared forward and backward Viterbi messages.
+
+    A Cartesian family can be enormous. Each varying block contributes only the distinct row
+    configurations actually selected. Split where the sum of distinct prefix and suffix counts
+    is smallest. The two halves meet on the same unordered pair at the split. Combining only
+    requested pairs of leaves preserves path order and never scores a spurious Cartesian product.
+    For M admitted members this costs at most O(M N L K²) time, with M bounded by the configured
+    budget. Use the direct scorer if the extra tables would exceed the family scratch allowance.
+    """
+    founders, blocks = shape
+    size = len(paths)
+    by_block = {}
+    for i, opts in enumerate(choices):
+        if len(opts) > 1:
+            by_block.setdefault(i % blocks, []).append(i)
+    if not by_block or size < 2:
+        return None
+    ws = engine.workspace
+    sites = int(ws.offsets[-1])
+    states = founders * (founders + 1) // 2
+    # Include the two sorts, prefix indices, transient block rows and raw and normalized scores.
+    units = len(by_block)
+    plan_bytes = 8 * size * (8 * units + 5 * founders + 2 * ws.samples + 16)
+    if plan_bytes + sites * (states + 4 * founders) > FAMILY_BYTES:
+        return None
+    base = np.asarray(paths[0], dtype=np.int64).reshape(shape)
+    codes = np.empty((size, units), np.int64)
+    spans = np.empty((units, 2), np.int64)
+    patches = []
+    total = sites
+    for u, b in enumerate(sorted(by_block)):
+        cells = by_block[b]
+        selected = np.asarray([[p[i] for i in cells] for p in paths], dtype=np.int64)
+        picks, index = np.unique(selected, axis=0, return_inverse=True)
+        lo, hi = int(ws.offsets[b]), int(ws.offsets[b + 1])
+        spans[u] = lo, hi
+        codes[:, u] = total + index.reshape(-1) * (hi - lo)
+        patches.append((b, np.asarray(cells) // blocks, picks, total))
+        total += len(picks) * (hi - lo)
+    rev = codes[:, ::-1]
+    f_order, f_shared, f_count = _prefix_order(codes)
+    r_order, r_shared, r_count = _prefix_order(rev)
+    split = int(np.argmin(f_count + r_count[::-1]))
+    left, l_idx = _side_plan(codes, f_order, f_shared, split)
+    right, r_idx = _side_plan(rev, r_order, r_shared, units - split)
+    members = np.column_stack((l_idx, r_idx))
+    # Share a digest only for this exact ordered subset, including the unchanged rows.
+    if score_cache is not None:
+        h = hashlib.blake2b(digest_size=32)
+        h.update(_family_choices_digest(shape, choices))
+        h.update(memoryview(codes))
+        for _, _, picks, _ in patches:
+            h.update(memoryview(picks))
+        key = b"subset:" + h.digest()
+        saved = score_cache.get(key)
+        if saved is not None:
+            return saved.T
+    scratch = 8 * ws.samples * ((len(left) + len(right) + units + 4) * states + founders + ASSEMBLY_CODES)
+    if plan_bytes + scratch + total * (states + 4 * founders) > FAMILY_BYTES:
+        return None
+    haps = np.empty((founders, total), np.int16)
+    with budget.scope(sample_threads(ws.samples, budget)):
+        haps[:, :sites] = selected_alleles(ws.leaves, ws.offsets, base)
+        for b, rows, picks, offset in patches:
+            leaf = ws.leaves[b]
+            width = leaf.shape[1]
+            panel = base[:, b].copy()
+            for pick in picks:
+                panel[rows] = pick
+                haps[:, offset:offset + width] = leaf[panel]
+                offset += width
+        first, second = unordered_pairs(founders)
+        dos = pair_dosages(haps, first, second, 0, total)
+    del haps
+    raw = np.empty((ws.samples, size))
+    for s0, s1, _ in sample_ranges(ws.samples, budget):
+        for c0, c1 in ws.windows.sample_slices(s0, s1):
+            with budget.scope(sample_threads(c1 - c0, budget)):
+                win = _ro_win(ws.windows.samples_view(founders, c0, c1))
+                _subset_scores(dos, win, c0, founders, sites, spans, left, right, members, raw[c0:c1])
+    raw += engine.normalisers(founders, budget)[:, None]
+    if score_cache is not None:
+        score_cache.put(key, raw, raw.nbytes + 128)
+    return raw.T
+
+
 def _decision_gate(engine):
     """The component's count-decision gate (fit.SweepEngine.decision_lock, shared by its branch engines).
 
     Concurrent count histories of one component take turns through their count decisions (death classes,
     shadow families, scoring fan-outs, terminal families), so the decisions' scratch stays within one
     COUNT_FANOUT_BYTES allowance and the shared decision caches have one writer. Decisions are pure
-    functions of their inputs and cost well under 1 % of a count pass; the order of turns changes nothing."""
+    functions of their inputs. Large shadow families can dominate this serialized region."""
     lock = getattr(engine, "decision_lock", None)
     return nullcontext() if lock is None else lock
 
@@ -1559,13 +1723,10 @@ def _shadow_decision(
     allow_private_shortcut: bool = True,
     score_cache: _RoundScoreCache | None = None,
 ):
-    """Complete the nearest-shadow family, or preserve the incumbent's own verdict.
+    """Reduce the admitted shadows using one informative mask and the larger panel's path code.
 
-    ``code``: the component's founder path code (count_criterion.FounderCode); the decision reads its terms at
-    K = the larger panel's size. The separate computational budget never supplies count evidence: overflow
-    evaluates no other shadow and leaves the evaluated decision unchanged. Only
-    actual opposed verdicts invoke smaller K. All scores use one informative mask;
-    existing no-private-cell q=0 and optimistic round bounds remain exact shortcuts.
+    A passing total with an incomplete family is marked unverified. The evaluated subset
+    can still reject the larger count, even if its conventional member would have passed.
     """
     cost = code.at(len(larger), include_start=False)
     without = tuple(int(f) for f in np.flatnonzero(~_own_sequence(larger)))
@@ -1605,6 +1766,8 @@ def _shadow_decision(
         member_scores = (
             _family_scores(engine, choices, larger.shape, budget, **cache_kw) if multiple else None
         )
+        if not multiple and isinstance(paths, list) and len(paths) > 1:
+            member_scores = _bounded_family_scores(engine, choices, paths, larger.shape, budget, **cache_kw)
         decisions = []
         for m, cells in enumerate(paths):
             rows = np.asarray(cells, np.int64).reshape(larger.shape)

@@ -153,10 +153,13 @@ depth and sharing of unordered genotypes. Evidence of transmission and independe
 same pair mitigate the adjustment. The scales describe graded penalties and do not classify the panel
 or choose a different estimator.
 
-When this adjustment withdraws a pair, it can also invalidate the inferred direction behind a singleton.
-Any withdrawn name can remove a reverse-direction exclusion supporting a zero. Such dependent answers
-become unresolved even if their own candidate allowance remains small. The competition adjustment can only withhold
-answers. It never substitutes a different name or count.
+Losing a child link can expose an excluded rival. Recheck the affected
+single-parent and partial-parent assertions together. In each round, score against the same
+remaining edges and exclusion weights, then apply all withdrawals together. Each withdrawal
+triggers checks of the newly affected parents, even if the kind of assertion changes between
+generations. Stop when no further link has to be withdrawn. Recheck affected zero-parent
+assertions against the resulting graph. This adjustment only withholds an assertion and never
+substitutes a different name or count.
 
 A calibrated set is considered only for a released individual parent. For every alternative, the panel
 compares the child's remaining trajectory against that donor on bins where the anchor explains one copy

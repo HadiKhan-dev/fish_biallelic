@@ -134,8 +134,9 @@ How a copy comes to be unexplained is a separate process in each of three forms 
   the family phase reads the same label process (the pedigree reads the released classes of its reference decode
   and prices a change of class with the working map's recombination fraction, not with this process). In
   discovery's fit and the pilot decode a state pays the copy's prior odds against one of the K rows,
-  $\log[(1-w)/(Kw)]$, for each unknown copy it holds at the first bin and for each one it adds at a change (a path
-  penalty derived from $w$, not the exact per-copy process: [di04](discovery.md#di04));
+  $\log[(1-w)/(Kw)]$. For positive log odds the charge applies to each unknown copy at the first bin and
+  every increase in unknown count. For negative log odds the magnitude applies to each known copy initially
+  and every decrease in unknown count ([di04](discovery.md#di04)).
 - a tract, a stretch over which a row is locally wrong for a copy while its label continues, with share `TRACT_SHARE`
   of a copy's length and mean length `TRACT_LENGTH_BP`: read by the assembly linker, and the starting point of the
   painting's panel-error chain, the same two-state process in base pairs whose share and rate each component

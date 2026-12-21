@@ -3,6 +3,7 @@
 import csv
 import gzip
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -15,6 +16,7 @@ from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.core.release import writer_release
 from haplotype_reconstruction.outputs.export import founders, samples, vcf
 from haplotype_reconstruction.outputs.export import run as export_run
+from haplotype_reconstruction.outputs.export import task as export_task
 from haplotype_reconstruction.outputs.export.records import (
     FOUNDER_IDENTITY_FILE,
     ExportConfig,
@@ -25,7 +27,7 @@ from haplotype_reconstruction.outputs.export.records import (
 )
 from haplotype_reconstruction.outputs.reports.tables import frame_in_input_order
 from haplotype_reconstruction.science.assembly.release import identity_flags
-from tests.methods.export._builders import make_release_segment, read_vcf_text
+from tests.methods.export._builders import make_phased_samples, make_release_segment, make_released_sites, read_vcf_text
 
 
 def _sites():
@@ -152,6 +154,32 @@ def test_export_completion_checks_options_and_requires_each_file_owned_by_the_co
     assert vcf.index_kind("vcf", 2**29 - 1) == "tbi"
     assert vcf.index_kind("vcf", 2**29) == "csi"
     assert vcf.index_kind("bcf", 1) == "csi"
+
+
+@pytest.mark.method_unit("ou08")
+@pytest.mark.parametrize("damage", ["truncated", "empty", "missing_columns"])
+def test_sample_vcf_resume_recovers_interrupted_header(tmp_path, damage):
+    reader = SimpleNamespace(
+        sites=lambda _: make_released_sites(), phase=lambda _: make_phased_samples(),
+        input_sample_ids=("a", "b"), manifest={"source": {"kind": "simulation"}},
+    )
+    args = reader, tmp_path, "chr1", ExportConfig(products=("samples",)), "current"
+    entry = export_task.write(*args)
+    path = tmp_path / "chr1.samples.vcf.gz"
+    original = read_vcf_text(path)
+    assert complete(entry, "current", tmp_path)
+    assert export_task.write(*args, previous=entry) is entry
+    if damage == "truncated":
+        path.write_bytes(path.read_bytes()[:48])
+    elif damage == "empty":
+        path.write_bytes(b"")
+    else:
+        path.write_bytes(gzip.compress(b"##fileformat=VCFv4.2\n"))
+    assert not complete(entry, "current", tmp_path)
+    regenerated = export_task.write(*args, previous=entry)
+    assert regenerated is not entry
+    assert complete(regenerated, "current", tmp_path)
+    assert read_vcf_text(path) == original
 
 
 @pytest.mark.method_unit("ou09")

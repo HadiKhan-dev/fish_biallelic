@@ -1502,10 +1502,19 @@ class WorkspaceBuffers:
 
 
 def workspace_bytes(sites: int, founders: int, threads: int = 1) -> int:
-    """Bytes of the trajectory scratch of one evaluation: priors and row marginals (float64) of
-    one 64-sample lane block per thread."""
-    s = int(founders) + 1
-    return 8 * max(1, int(threads)) * LANE_WIDTH * int(sites) * (s * (s + 1) // 2 + s)
+    """Plan the full-statistics evaluation at the largest lane width."""
+    k, length, workers = int(founders), int(sites), max(1, int(threads))
+    s = k + 1
+    pairs = s * (s + 1) // 2
+    trajectories = length * (pairs + s)
+    # Single-worker evaluations add directly to totals. Parallel slots
+    # retain their two gain arrays and occupancies until the ordered sum.
+    wave = length * (2 * k + s) if workers > 1 else 0
+    # Filter, five backward triangles, row scratch, lane totals, scales,
+    # likelihoods and live mask, rounded up to float64 slots.
+    scratch = 6 * pairs + 12 * s + 12
+    totals = (3 * k + s) * length + 2 * s
+    return 8 * (workers * LANE_WIDTH * (trajectories + wave + scratch) + totals)
 
 
 class PathWorkspace:

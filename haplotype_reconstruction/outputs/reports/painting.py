@@ -684,10 +684,10 @@ CONTINUITY_COLUMNS = (
     Position: position (bp).
     RowA: row a (1).
     RowB: row b (1).
-    ScoreGainSwitches: score gain switches (1).
-    PaintedSwitchChange: painted switch change (1).
-    Winners: winners (1).
-    Losers: losers (1).
+    ScoreGainSwitches: net marginal log-likelihood gain (median switch costs).
+    PaintedSwitchChange: signed change in the number of painted switches (switches).
+    Winners: samples with fewer painted switches (samples).
+    Losers: samples with more painted switches (samples).
     WinnersAtoB: winners ato b (1).
     WinnersBtoA: winners bto a (1).
     Identity: identity (1).

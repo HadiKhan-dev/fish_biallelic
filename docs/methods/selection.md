@@ -196,7 +196,13 @@ Cost and scope: One fit per start and one search per distinct retained best-clas
 <a id="ls15"></a>
 ## ls15 Keep-incumbent hysteresis between rounds
 
-Rescore the incumbent in the new context and retain it unless the attempted outcome clears the improvement tolerance. Retention discards the attempted tied alternatives unless the retained panel is one of them: then the tied-alternative consensus release applies, and a reused incumbent release keeps the consensus withholding of its own round. Pass this retained outcome to the next round; release reuse has its own stricter conditions.
+Rescore the incumbent in the new context and retain it unless the attempted outcome clears the improvement tolerance. Retention discards the attempted tied alternatives unless the retained panel is one of them: then the tied-alternative consensus release applies, and a reused incumbent release keeps the consensus withholding of its own round. When the retained panel belongs to the current winning class, the same near-tie taper
+applies to its allele probabilities as for a new winner. The taper uses gaps between one and two decision tolerances
+from the class leader. If the search starts from the incumbent in place of a weaker start, an unchanged
+block can retain the last single winner’s conservative probabilities. Changing context or proposals
+invalidates that reuse. Each new blend starts with the fresh fit before any incumbent mask. A block with such competitors repeats
+the search on the next round because the whole-block shortcut stores no runner-up. The retained fit
+still passes to the next round.
 
 Implementation: [science/selection/rounds.py](../../haplotype_reconstruction/science/selection/rounds.py).
 

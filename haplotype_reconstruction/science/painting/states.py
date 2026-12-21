@@ -610,9 +610,9 @@ def build_bins(
     ``reference_only`` is True (or ``parameters.reference_grid`` is True when ``reference_only``
     is None), each reference window is emitted directly as one bin (``B == W``,
     ``window_index = 0..W-1``). Otherwise every reference window is subdivided symmetrically into
-    fine bins satisfying ``Delta M <= max_bin_morgans`` and ``sites <= max_bin_sites`` (omitting
+    initial fine bins satisfying ``Delta M <= max_bin_morgans`` and ``sites <= max_bin_sites`` (omitting
     empty intervals and mirror-symmetrically coalescing sparse bins with fewer than
-    ``min_bin_sites`` sites up to ``fine_bin_merge_max_morgans``, a no-op on dense WGS), with
+    ``min_bin_sites`` sites up to ``fine_bin_merge_max_morgans``, which can exceed the initial width), with
     ``window_index[b]`` recording each fine bin's parent reference window.
     """
     cfg = PaintingParameters() if parameters is None else parameters

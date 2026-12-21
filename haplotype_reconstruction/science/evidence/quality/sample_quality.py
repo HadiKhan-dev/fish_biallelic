@@ -67,7 +67,7 @@ error, own-heterozygote and artefact mixture. It excludes the library from found
 it is not a contamination diagnosis. Elevated own error, biased private alleles and tens of dispersed,
 variable-fraction artefacts can also trigger exclusion. Physical tract length alone gives no safety boundary.
 Foreign DNA shared with analysed libraries can evade private-allele QC; donors concentrated in few regions can
-be absorbed by artefact shares. The reported foreign_share is c from the alternative, whereas reported artefact
+be absorbed by artefact shares. The reported foreign_share interpolates c locally around an interior maximum. Reported artefact
 shares describe the null; they are not parts of one fitted decomposition. Fitted fractions are not calibrated
 contamination estimates. No labels, pedigree, benchmark or cohort-relative scale enter; the decision is per contig.
 
@@ -863,11 +863,12 @@ class _Collector:
                 self.open = [rest] if len(rest[0]) else []
                 self.open_cells = len(rest[0])
                 self._ready_chunk = self._ready_pos = self._ready_cells = 0
-            minor_elig_site = (soft_elig_main & (minor > 0)).any(axis=1)
-        else:
-            minor_elig_site = (soft_elig_main & (minor > 0)).any(axis=1)
-            if w_eq_tot is not None:
-                minor_elig_site = minor_elig_site | (((w_eq_alt > 0.0) & (alt > 0)) | ((w_eq_ref > 0.0) & (ref > 0))).any(axis=1)
+
+        # Both collection modes count an exact split if either orientation
+        # contributed a positive-weight minor read.
+        minor_elig_site = (soft_elig_main & (minor > 0)).any(axis=1)
+        if w_eq_tot is not None:
+            minor_elig_site |= (((w_eq_alt > 0.0) & (alt > 0)) | ((w_eq_ref > 0.0) & (ref > 0))).any(axis=1)
 
         # Near-private carriers (at most two per site) for the inherited-segment report.
         near = np.flatnonzero((carriers >= 1) & (carriers <= 2))
@@ -2200,19 +2201,19 @@ def _assess(
             peak_ll = float(profile[best])
             sh_val = float(alternative_share[s, best]) if peak_ll > null[s] else 0.0
             frac_val = float(fractions[best])
-            # Deterministic 3-point log-parabolic peak refinement eliminates discrete 24-point grid snaps (D03-54).
+            # Interpolate the reported amplitude and share only. The working
+            # threshold and null polish refer to the G actual fits (EC14).
+            lrt[s] = w_att * 2.0 * (peak_ll - null[s])
             if sh_val > 0.0 and 0 < best < len(fractions) - 1 and log_step > 0.0:
                 y0, y1, y2 = float(profile[best - 1]), peak_ll, float(profile[best + 1])
                 denom = y0 - 2.0 * y1 + y2
                 if denom < -1e-12 and y1 >= y0 and y1 >= y2:
                     delta = min(max(0.5 * (y0 - y2) / denom, -0.5), 0.5)
-                    peak_ll = max(y1, y1 - 0.25 * (y0 - y2) * delta)
                     frac_val = float(fractions[best] * math.exp(delta * log_step))
                     if delta >= 0.0:
                         sh_val = float((1.0 - delta) * alternative_share[s, best] + delta * alternative_share[s, best + 1])
                     else:
                         sh_val = float((1.0 + delta) * alternative_share[s, best] - delta * alternative_share[s, best - 1])
-            lrt[s] = w_att * 2.0 * (peak_ll - null[s])
             share[s] = sh_val
             # A zero-weight component has no identifiable amplitude. A flat
             # profile can select different grid cells under REF/ALT roundoff.

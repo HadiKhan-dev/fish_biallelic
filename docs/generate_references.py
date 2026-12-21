@@ -35,18 +35,42 @@ def literal(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _parameter_comments(source: str) -> tuple[dict[int, str], dict[int, str]]:
+    """Keep aligned continuations with the inline comment they extend."""
+    inline, leading = {}, {}
+    previous = column = last = 0
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type != tokenize.COMMENT:
+            continue
+        line, start = token.start
+        text = token.string.lstrip("#").strip()
+        text_column = start + len(token.string) - len(token.string.lstrip("# "))
+        if token.line[:start].strip():
+            inline[line] = text
+            previous = line
+            column = text_column
+            last = line
+        elif previous and line == last + 1 and text_column >= column and text:
+            inline[previous] += " " + text
+            last = line
+        else:
+            leading[line] = text
+            previous = 0
+    return inline, leading
+
+
 def parameter_catalog() -> list[dict]:
     """All declared parameter fields and public constants, in source order."""
     rows = []
     for path in sorted([*PACKAGE.rglob("*parameters.py"), PACKAGE / "core/ties.py"]):
         source = path.read_text()
-        lines = source.splitlines()
-        inline_comments = {
-            token.start[0]: token.string.lstrip("#").strip()
-            for token in tokenize.generate_tokens(io.StringIO(source).readline)
-            if token.type == tokenize.COMMENT
-        }
+        inline_comments, leading_comments = _parameter_comments(source)
         tree = ast.parse(source)
+        provenance_by_name = {}
+        for node in tree.body:
+            if (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id == "PARAMETER_PROVENANCE"):
+                provenance_by_name = ast.literal_eval(node.value)
         module = ".".join(path.relative_to(PACKAGE).with_suffix("").parts)
         module_doc = ast.get_docstring(tree) or ""
 
@@ -54,7 +78,8 @@ def parameter_catalog() -> list[dict]:
             body,
             owner="",
             description="",
-            lines=lines,
+            leading_comments=leading_comments,
+            provenance_by_name=provenance_by_name,
             inline_comments=inline_comments,
             module=module,
             module_doc=module_doc,
@@ -71,10 +96,10 @@ def parameter_catalog() -> list[dict]:
                 if not isinstance(target, ast.Name) or target.id.startswith("_"):
                     continue
                 name = target.id
-                if not owner and not name.isupper():
+                if not owner and (not name.isupper() or name == "PARAMETER_PROVENANCE"):
                     continue
                 value = node.value
-                provenance = ""
+                provenance = "" if owner else provenance_by_name.get(name, "")
                 units = ""
                 if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "field":
                     keywords = {part.arg: part.value for part in value.keywords}
@@ -97,9 +122,9 @@ def parameter_catalog() -> list[dict]:
                                 else:
                                     units = str(text)
                 comments = []
-                before = node.lineno - 2
-                while before >= 0 and lines[before].lstrip().startswith("#"):
-                    comments.insert(0, lines[before].lstrip().lstrip("#").strip())
+                before = node.lineno - 1
+                while before in leading_comments:
+                    comments.insert(0, leading_comments[before])
                     before -= 1
                 inline = inline_comments.get(node.end_lineno, "") if node.end_lineno is not None else ""
                 explanation = " ".join([*comments, inline]).strip()
@@ -164,7 +189,8 @@ def render_settings() -> str:
                     f"`{literal(row['default'])}`",
                     cell(", ".join(map(str, row["choices"])) or "—"),
                     "yes" if row["affects_results"] else "no",
-                    cell(row["doc"] + " Provenance: " + str(row["provenance"])),
+                    cell(row["doc"] if row["doc"] == row["provenance"]
+                         else row["doc"] + " Provenance: " + str(row["provenance"])),
                 )
             )
             + " |"

@@ -1079,6 +1079,12 @@ def _weighted_r5_expected_carriers(
         )
 
 
+def _smooth_histogram(counts, kernel):
+    """Zero-padded convolution at the input bin centres, even when the kernel spans more bins."""
+    start = (len(kernel) - 1) // 2
+    return np.convolve(counts, kernel, mode="full")[start : start + len(counts)]
+
+
 def _peak_core(x, smooth, integer=False, *, reverse=False):
     """Mode and left/right Gaussian-equivalent sds from the half-maximum crossings of a smoothed histogram over the
     core percentile range; the observed values are kept for the window walk's extension beyond that range."""
@@ -1142,7 +1148,7 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
             kernel /= float(kernel.sum())
         else:
             kernel = np.ones(1, dtype=float)
-        smoothed = np.convolve(counts, kernel, mode="same")
+        smoothed = _smooth_histogram(counts, kernel)
     if integer and nb > _WALK_MAXIMUM_BINS and (nb > (1 << 50) or smooth > 1024):
         # Beyond float64 unit-spacing / extreme smoothing kernels, widen integer bins to stay finite in RAM.
         width = max(width, float(np.ceil((hi - lo) / _WALK_MAXIMUM_BINS)))
@@ -1262,10 +1268,7 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
     elif integer:
         counts, edges = np.histogram(x, bins=nb, range=(lo, hi))
         centres = 0.5 * (edges[1:] + edges[:-1])
-        if nb >= smooth:
-            smoothed = np.convolve(counts, kernel, mode="same")
-        else:
-            smoothed = np.convolve(counts, kernel, mode="full")[(smooth - 1) // 2 : (smooth - 1) // 2 + nb]
+        smoothed = _smooth_histogram(counts, kernel)
         bin_width = float(edges[1] - edges[0])
     p = ties.conv_argmax(smoothed, reverse=reverse)
     top = smoothed[p]
@@ -1349,8 +1352,7 @@ def _walk_beyond(core, level, direction, *, edge_centre: float | None = None, ed
     kernel = core["kernel"]
     inner = core["counts"][-len(kernel) :] if direction > 0 else core["counts"][: len(kernel)][::-1]
     joined = np.concatenate([inner, counts]).astype(float)
-    start = (len(kernel) - 1) // 2  # the core's smoothing ("same" alignment) continued across the edge
-    smooth = np.convolve(joined, kernel, mode="full")[start : start + len(joined)][len(inner) :]
+    smooth = _smooth_histogram(joined, kernel)[len(inner) :]
     outward = edge + direction * (np.arange(n_bins) + 0.5) * width
     posterior = _core_posterior(core, outward, smooth)
     below = np.flatnonzero(posterior < level)

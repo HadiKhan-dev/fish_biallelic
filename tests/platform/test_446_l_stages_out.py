@@ -380,6 +380,30 @@ def test_final_run_exchange_no_session_tail_error() -> None:
     assert alts == ()
 
 
+def test_final_exchange_reserves_peak_gap_gather_across_components():
+    from dataclasses import replace
+
+    panels = tuple(_make_panel(i, 10 * i, 2, 10, seed=i) for i in range(5))
+    comps = (
+        FounderComponent(0, 2, np.array([[0, 1], [1, 1]], np.int32)),
+        FounderComponent(2, 5, np.array([[0, 1, 0], [1, 1, 1]], np.int32)),
+    )
+    inputs = AssemblyInputs(
+        panels=(), evidence=SimpleNamespace(samples=116), genetic_map=ChromosomeGeneticMap("c1"), release_level=0.95,
+    )
+    session = stage_final.AssemblySession(
+        inputs, AssemblyParameters(), Role.FINAL, None, None, TieSettings(), TaskKey("assembly", "contig", "c1"),
+        2, gap_refit=gap_refit.GapRefitSource("run", "c1", 0.01),
+    )
+    state = stage_final.HierarchyState(panels, comps)
+    joined = SimpleNamespace(record=SimpleNamespace(stop_reason="final"), components=comps, release_alternatives=())
+    step, = stage_final.finish_level(session, state, joined, None).subtasks
+    assert step.resources.working_set_bytes == 116 * 30 * (41 + 32)
+    no_gap, = stage_final.finish_level(replace(session, gap_refit=None), state, joined, None).subtasks
+    assert no_gap.resources.working_set_bytes == 0
+    assert gap_refit.gap_gather_bytes(116, (), panels) == 0
+
+
 def test_exchange_apply_latent_and_helpers_parity() -> None:
     p0 = _make_panel(0, 0, 3, 12, seed=10)
     p1 = _make_panel(1, 12, 2, 8, seed=11)

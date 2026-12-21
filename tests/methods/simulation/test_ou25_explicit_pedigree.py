@@ -5,6 +5,9 @@ ancestry depth with table order inside a depth and no structure-seed draw, gamet
 observation from the table flag, and sex/generation as descriptions that change no draw.
 """
 
+from collections import Counter
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -13,7 +16,7 @@ from haplotype_reconstruction.simulation.design import parse_pedigree_table
 from haplotype_reconstruction.simulation.haplotypes import founder_mosaic
 from haplotype_reconstruction.simulation.parameters import MUTATION_RATE_PER_BP
 from haplotype_reconstruction.simulation.pedigree import gamete, pair_founders
-from tests.methods.simulation._builders import plan
+from tests.methods.simulation._builders import plan, template
 
 pytestmark = pytest.mark.method_unit("ou25")
 
@@ -133,3 +136,21 @@ def test_pedigree_identity_binds_content_not_path(tmp_path):
     first = identity("one.tsv", TABLE)
     assert identity("elsewhere.tsv", TABLE) == first
     assert identity("changed.tsv", TABLE.replace("Z\tC\tA", "Z\tA\tC")) != first
+
+def test_tromau_like_example_has_ten_distinct_half_sib_pairs():
+    path = Path(__file__).resolve().parents[3] / "configs" / "tromau_like.tsv"
+    rows, simulation = _explicit_plan(path.read_text(), templates=[template(2, haplotypes=8)])
+    by_name = {row.sample: row for row in rows}
+    observed = simulation.observed
+    assert Counter(observed.cohorts) == {0: 4, 1: 12, 2: 100}
+    pairs = Counter(
+        (p, q) for level, p, q in zip(observed.cohorts, observed.parent1, observed.parent2, strict=True) if level == 2
+    )
+    assert sorted(pairs.values()) == [10] * 10
+    assert sum(n for (p, q), n in pairs.items() if not by_name[p].observed and not by_name[q].observed) == 50
+    for first, second in pairs:
+        mother, father = by_name[first], by_name[second]
+        assert mother.observed == father.observed
+        assert (mother.sex, father.sex) == ("F", "M")
+        assert mother.parent1 != father.parent1
+        assert mother.parent2 == father.parent2 == "T1"

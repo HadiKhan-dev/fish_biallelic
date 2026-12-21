@@ -187,6 +187,10 @@ Cost and scope: O(N · segments). These terms describe the unit’s work/storage
 <a id="ou30"></a>
 ## ou30 Simulation source: streams, identity, resume, scheduling and memory
 
+The read master uses NumPy `SeedSequence` with the realised seed and spawn key `(1_000_000, 0)`.
+This separates it from the raw pedigree seed even for runs one million seeds apart. Inherited mosaics use
+the pedigree master independently of the read stream.
+
 Bind the realised seed once and preserve named founder, pedigree, observation, gamete and read stream constructors and draw order. Materialise the whole configured contig set, reusing only compatible completed source products. Publish truth before its read-completion product. Keep generated and analysed sample axes distinct and reject partial products without their manifest. Task order may change execution, never per-contig seeds or data. Each contig's reads are simulated as
 blocks of samples on all CPUs from shared read-only inputs, and the contig's records are written by a gather on
 its own worker; meiosis tasks carry only the parents their children use.
@@ -740,7 +744,12 @@ QC-kept sites and reports `site_qc_removed_sites` ([evaluation](evaluation.md)).
 `configs/simulation_tromau_like.toml` (pedigree `configs/tromau_like.tsv`) simulates a hybrid cross shaped like TroMau:
 three founders drawn from the reference genome's own population and one male from a lineage that split from it 30,000
 generations ago (both populations of effective size 10,000), crossed as F1 = each female x the male and F2 = F1 x F1
-half-sib families. 116 samples are sequenced; the 50 F2 of five families have unsequenced parents. The coalescent source
+half-sib families. Ten distinct pairs each have ten F2 offspring. Of 116 sequenced samples, 50 are F2 with both
+parents unsequenced. Each simulated pair shares the same father and has different mothers. These pairings describe
+the simulation only. The 4.52 and 4.53 benchmarks used an earlier table with eight distinct pairs, two with 20
+offspring and six with ten. The older measurements below predate this correction.
+
+The coalescent source
 gives the male's haplotypes ALT alleles at 53% of sites against 19% for a reference-population haplotype, and
 mismatch-dense stretches (three or more ALT alleles in 150 bp) nearly four times as often (6.0% against 1.6% of
 150 bp windows).

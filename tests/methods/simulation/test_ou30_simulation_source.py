@@ -18,7 +18,7 @@ import pytest
 
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.core.errors import InputError, InvariantError, SettingsError
-from haplotype_reconstruction.core.random import read_seeds, realise_seed, stream
+from haplotype_reconstruction.core.random import child_seeds, read_seeds, realise_seed, stream
 from haplotype_reconstruction.engine.graph import RecordKey
 from haplotype_reconstruction.simulation.design import ReadModel, SimulationConfig, SimulationDesign, SourceSpec
 from haplotype_reconstruction.simulation.parameters import (
@@ -124,6 +124,17 @@ def test_realise_seed_and_named_stream_draw_order():
         stream("simulation.master")
     with pytest.raises(ValueError):
         stream("simulation.structure", seed=1)
+
+
+@pytest.mark.parametrize("seed", [0, 5, 101, 2**64 - 1, 2**160 + 7])
+def test_read_master_is_distinct_from_explicit_pedigree_seed_blocks(seed):
+    reads = read_seeds(seed, 4)
+    assert reads == read_seeds(seed, 8)[:4]
+    # The additive offset used to alias the first child block. A single-word
+    # spawn key can also be reproduced in the high words of a wide integer.
+    for offset in (0, 1_000_000, 1_000_000 << 128):
+        master = stream("simulation.master", seed=seed + offset)
+        assert tuple(child_seeds(master, 4, 1).ravel()) != reads
 
 
 def test_task_order_and_cores_do_not_change_seeds_or_data():

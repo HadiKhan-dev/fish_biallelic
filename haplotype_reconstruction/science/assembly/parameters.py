@@ -44,8 +44,9 @@ class LinkerParameters:
     min_log_probability, pseudo_count, uniform_mix: M-step regularisation (log floor of a
         transition before renormalising, pseudocount added to every edge count, robust uniform
         mixture of each fitted row).
-    min_change: stop when max(abs(M(T) - T)) is at most this value at the returned transitions,
-        where M is the undamped regularised forward M-step. A capped fit may remain unconverged.
+    min_change: convergence requires max(abs(M(T) - T)) <= min(min_change, 1e-6).
+        M is the undamped regularised forward M-step. Return M(T) on convergence
+        and T if the cap is reached without convergence. Both residuals refer to T.
     learning_rate_decay, minimum_learning_rate: damping of the M-step towards the previous
         transitions, rate = max(decay^iteration, minimum). The default decay of 1 takes full
         M-steps; smaller values retain damped iteration for numerical comparisons.
@@ -73,7 +74,7 @@ class LinkerParameters:
     uniform_mix: float = field(default=0.01, metadata={**_SF, "units": "probability",
         "provenance": "Mix each fitted transition row with uniform weight 0.01 to retain robust support."})
     min_change: float = field(default=0.001, metadata={**_SF, "units": "absolute probability",
-        "provenance": "Stop when the maximum undamped M-step residual is at most 0.001."})
+        "provenance": "Upper limit on the maximum undamped M-step residual. The effective tolerance is capped at 1e-6."})
     learning_rate_decay: float = field(default=1.0, metadata={**_SF, "units": "dimensionless",
         "provenance": "Per-update damping decay 1 takes full M-steps at the default."})
     minimum_learning_rate: float = field(default=0.1, metadata={**_SF, "units": "dimensionless",
@@ -165,7 +166,7 @@ class AssemblyParameters:
     read_classes: read-state classes per sample for assembly's read-sharing correction (3, the default, 5, 7, 9 =
         2 minor + 3 as in the painting; 1 = assembly reads no read state). With more than one class every role's
         scoring view takes the bidirectional read-sharing correction (science.assembly.evidence) from the
-        three-class chain, and the join and the refinement surrogate charge the copying cost alone (path_strength).
+        three-class chain. Mean stay probability sets the switch-cost multiplier between 4 and 1 (path_strength).
         With 1 the scoring view is the centred view itself and both keep the shared path divisor.
     """
 
@@ -204,7 +205,7 @@ class AssemblyParameters:
         require_choice(self.read_classes, "read_classes", (1, 3, 5, 7, 9))
 
 
-# The path strength of assembly's binned objectives where their evidence carries the read-sharing correction
+# The endpoint of the binned switch-cost multiplier at full read-sharing correction
 # (release 4.35): the multiplier of the copying process's cost of a change in the join's per-edge penalties
 # (join/emissions.py base_switch_penalties) and in the refinement proposal surrogate's
 # (refinement/component_workspace.py). Until 4.34 both read the shared PATH_DIVISOR (4), which stands for the

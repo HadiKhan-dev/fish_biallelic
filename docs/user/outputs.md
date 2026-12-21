@@ -1015,5 +1015,5 @@ header only. A single-value grid also skips fitting. The values in use always ap
 and `painting_model.csv`.
 `painting/calibration.json` records the run's effective `foreign_read_share`: the declared value, or zero when it
 is below 0.0001.
-`painting_model.csv` also includes `EmissionDivisor` and `PathDivisor`, the run's confidence and path
+`painting_model.csv` also includes `emission_divisor` and `path_divisor`, the run's confidence and path
 divisors per full reference window.

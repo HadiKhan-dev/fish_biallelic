@@ -24,7 +24,7 @@ therefore tested against known truth where it acts (simulated designs). The tabl
 | Family phase: genotype; ordered heterozygote and meiosis chain; phase-set continuation; junction pin | 0.9; 0.99; 0.999; 10 nats | `RELEASE_POSTERIOR` for the genotype and the ordered heterozygote; the same level for the set continuation and `RELEASE_LOG_ODDS` for the pin, which are decision statistics (a median of site orientation certainties; a profiled read contrast), not calibrated probabilities that a whole set or a pin is right |
 | Relatedness family filter | 10 nats | `RELEASE_LOG_ODDS` on the composite contrast. |
 | Pedigree assertions | Fixed material bands and resampling fractions | [Statement-specific estimated error](pedigree.md#pd18) at most `RELEASE_ERROR`. This empirical calibration depends on the simulated populations. |
-| Founder refit: an allele it decides (a called cell with a class prior, or a fill) | released as decided | released when its posterior log odds (the class prior, or flat for a fill, plus the carriers' reads) reach `RELEASE_LOG_ODDS`, decided on the final column, else unknown (counted with the ambiguous alleles). A call with one scoring carrier is published unknown: the refit cannot identify it, and its upstream call was released at local selection's search level (0.85, 2 supporters), not at the budget; the inference panel keeps it (the repaint and the family phase read it). A call with no scoring carrier keeps its upstream call, and the export withholds it unless a painted carrier observes it |
+| Founder refit: an allele it decides (a called cell with a class prior, or a fill) | released as decided | released when its posterior log odds (the class prior, or flat for a fill, plus the carriers' reads) reach `RELEASE_LOG_ODDS`, decided on the final column, else unknown (counted with the ambiguous alleles). A call with one scoring carrier is published unknown: the refit cannot identify it, and its upstream call was released at local selection's search level (0.85, 2 supporters), not at the budget; the inference panel also marks it unknown for repaint and family phase. A call with no scoring carrier keeps its upstream call, and the export withholds it unless a painted carrier observes it |
 | Founder site posterior: multimodal abstention | second optimum within 20 nats | within `RELEASE_LOG_ODDS` |
 | Assembly completion fills (cavity fill 0.99 with 2 supporters, occupancy gate, boundary links) | released | removed: the fill posterior was not calibrated ([u03](assembly.md#u03)) |
 | Read-model choice | 2 standard errors of the held-out gain | the larger held-out log likelihood (not a release: [ec21](evidence.md#ec21)) |
@@ -99,8 +99,8 @@ posteriors (model audit, section B).
 
 **Founder refit.** The refit still decides each allele as the posterior mode under its estimated class prior. It then
 releases an allele it decides (two or more scoring carriers, or a fill) only when that allele's posterior reaches the
-budget, and otherwise releases it unknown. A call with one scoring carrier is published unknown and kept in the
-inference panel; a call with none keeps its upstream call, which the export withholds unless a painted carrier
+budget, and otherwise releases it unknown. A call with one scoring carrier is withheld from both publication and the
+inference panel. A call with no scoring carriers keeps its upstream call, which the export withholds unless a painted carrier
 observes it. A one-carrier call is local selection's, released at 0.85 with two supporters. On known truth (4.36)
 these calls were 0.36 to 5.6 % wrong locally on the ten benchmark designs and 0 to 0.18 % on the suite's four
 simulated designs. Publishing them unknown cut the exported founder allele errors by 3.6 % (389,235 to 375,109 over
@@ -109,7 +109,7 @@ designs) and withheld 0.002 to 2.2 % of the exported calls. Withholding the call
 more errors on the benchmark designs but dropped calls the export keeps through pooled painted carriers (1 to 4 % of
 the calls on three suite designs, all of them right on two). Dropping such calls from the inference panel too (tested
 with every call the refit cannot re-test) cost the family phase released genotypes that were mostly right (0.08 to
-1.1 % wrong), so the repaint and the family phase still read them.
+1.1 % wrong). Repaint and family phase retain the upstream calls with zero scoring carriers at kept sites.
 Requiring the budget of a change instead kept the painted allele whenever a change was refused, and that allele was
 often the wrong one (founder allele errors rose 13 % on a clean short-read control). Before the release rule, the
 refit's changes were wrong 7 to 49 % of the time on known truth:

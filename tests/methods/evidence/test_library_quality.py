@@ -146,3 +146,52 @@ def test_alternative_fit_reaches_the_fraction_maximum_whatever_the_sample_order(
     # Palindromic _region_bounds (A37-09) gives mirror-invariant maximum 1007.987 (vs 1008.247/1007.966 pre-fix
     # forward/reverse); still >3 nats above the C02 trapped all-foreign vertex (~1004.8).
     assert fits[0][0] > 1007.5
+
+
+@pytest.mark.method_unit("ec12")
+@pytest.mark.parametrize("reflected", [False, True])
+def test_soft_carrier_split_contributes_to_tie_count_in_both_collection_modes(monkeypatch, reflected):
+    # Nine reads of each allele. Both orientations have >2 threshold carriers,
+    # but the three depth-five samples are soft ALT carriers, leaving a split cell.
+    counts = np.zeros((20, 2, 2), dtype=np.int32)
+    counts[:3, 0] = [3, 2]
+    counts[3, 0] = [0, 3]
+    counts[:, 1, 0] = 10
+    if reflected:
+        counts = counts[..., ::-1].copy()
+    outputs = []
+    for limit in (1000, 0):
+        monkeypatch.setattr(quality, "_SAMPLE_STRIP_TRIGGER", limit)
+        outputs.append(quality.assess_counts(
+            counts, np.array([1, 10]), np.ones(2, bool), 0.5, 0.01, SampleQualityParameters(),
+            read_sharing=_curve(np.array([0, 500]), np.array([0.1])), balance_interval=(0.45, 0.54),
+        ))
+    assert outputs[0].tie_events == outputs[1].tie_events
+    assert outputs[0].tie_events.entries[0].inside_tie == 1
+    assert_array_equal(outputs[0].flagged, outputs[1].flagged)
+
+
+@pytest.mark.method_unit("ec14")
+def test_foreign_fraction_refinement_does_not_add_an_untested_likelihood(planted_quality, monkeypatch):
+    counts, positions, params = planted_quality
+    # Put the planted amplitude in the interior of the grid.
+    rng = np.random.default_rng(45414)
+    alt = rng.binomial(50, np.where(rng.random(len(positions)) < 0.45, 0.074, 0.01))
+    counts[0] = np.stack((50 - alt, alt), axis=1)
+    fits = {}
+    original = quality._fit
+
+    def capture(*args, **kwargs):
+        result = original(*args, **kwargs)
+        fits["null"], fits["alt"] = result[:2]
+        fits["grid"] = args[4]
+        return result
+
+    monkeypatch.setattr(quality, "_fit", capture)
+    result = _assess(counts, positions, params)
+    assert np.min(np.abs(fits["grid"] - result.foreign_fraction[0])) > 1e-6
+    # The sample and separation weights are both one for this design. The
+    # tolerance covers reductions in nats, far below one unit of the statistic.
+    expected = 2.0 * np.maximum(0.0, fits["alt"].max(axis=1) - fits["null"])
+    assert_allclose(result.lrt, expected, rtol=1e-9, atol=1e-9)
+    assert_array_equal(result.flagged, expected >= result.significance_threshold)

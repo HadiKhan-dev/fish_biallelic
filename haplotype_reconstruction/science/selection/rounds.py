@@ -547,6 +547,14 @@ def _searched_starts(starts, prepared, config, memo, context, ties, reverse, cen
 
 
 _BLOCK_KEY_SEP = "|blk:"
+_NEAR_KEY_SEP = "|near:"
+
+
+def near_taper_key(outcome: SearchOutcome | None) -> str | None:
+    """Inputs that justify carrying the preceding panel's near-tie probabilities."""
+    if outcome is None:
+        return None
+    return outcome.input_key.partition(_NEAR_KEY_SEP)[2] or None
 
 
 def _extract_block_key(input_key: str) -> str | None:
@@ -699,6 +707,8 @@ def select_block(
         and incumbent is not None
         and _extract_block_key(incumbent.input_key) == block_key
     )
+    near = ()
+    carry_near = False
     if reuse_block:
         assert incumbent is not None
         ties = TieCounter()
@@ -826,9 +836,35 @@ def select_block(
                 )
         outcome = incumbent if retained else attempted
         assert outcome is not None
-        # Stamp the exact context-round input key onto `outcome` so an unchanged subsequent round (l2)
-        # can short-circuit both candidate_bank and search_panel with mathematically identical results.
-        if is_context_round and not alternatives:
+        # Near ties belong to this search. Retention must not sharpen the same
+        # winning fit, or carry a runner-up across a change of context.
+        if len(outcomes) > 1 and (
+            not retained or np.array_equal(outcome.fit.panel, attempted.fit.panel)
+            or any(np.array_equal(outcome.fit.panel, alt.fit.panel) for alt in alternatives)
+        ):
+            near = _near_outcomes(outcomes, outcome, alternatives, tolerance)
+        # LS14 can pre-empt an inferior start with the incumbent. Losing
+        # that runner-up is not new evidence for a sharper probability.
+        # Only a single-winner panel has the same row frame as its fit.
+        carry_near = (
+            retained and not alternatives and not task.incumbent_withheld_by_ties
+            and task.incumbent_panel is not None and block_key is not None
+            and near_taper_key(incumbent) == block_key
+            and any(o.search_start == "incumbent" for o in outcomes)
+        )
+        if near_taper_key(outcome) is not None:
+            outcome = replace(outcome, input_key=outcome.input_key.partition(_NEAR_KEY_SEP)[0])
+        if near or carry_near:
+            # A taper key authorises probability reuse only. Re-run the
+            # search so a genuinely changed set of alternatives can win.
+            base = outcome.input_key.partition("|")[0]
+            if is_context_round and not alternatives and not (retained and task.incumbent_withheld_by_ties):
+                key = block_key if retained else _block_round_input_key(
+                    task, prepared, settings, context, outcome.fit, cohort, reverse
+                )
+                base = f"{base}{_NEAR_KEY_SEP}{key}"
+            outcome = replace(outcome, input_key=base)
+        elif is_context_round and not alternatives:
             bank_budget_bound = (bank_summary is not None and bank_summary.budget_bound) or any(
                 entry.inside_tie > 0
                 and entry.kind.endswith(".overflow")
@@ -905,18 +941,25 @@ def select_block(
     panel = local_panel(task.block, task.site_start, task.positions, task.kept, outcome.fit, path_release)
     withheld_by_ties = 0
     context_witnessed_count = int(path_release.context_cells)
-    near = ()
-    if not reuse_block and not retained and len(outcomes) > 1:
-        near = _near_outcomes(outcomes, outcome, alternatives, tolerance)
-    if alternatives and (not retained or any(np.array_equal(outcome.fit.panel, alt.fit.panel) for alt in alternatives)):
+    consensus = bool(alternatives) and (
+        not retained or any(np.array_equal(outcome.fit.panel, alt.fit.panel) for alt in alternatives)
+    )
+    # Taper a fresh posterior exactly once. The incumbent mask below may
+    # further limit confidence, but must not be a new input to the blend.
+    if near and not consensus:
+        panel = _blend_near_alternatives_probability(panel, outcome, near, tolerance)
+    if carry_near:
+        assert task.incumbent_panel is not None
+        panel = replace(panel, alt_probability=_least_confident(
+            (panel.alt_probability, task.incumbent_panel.alt_probability)
+        ))
+    if consensus:
         panel, withheld_by_ties, context_witnessed_count = _consensus_panel_with_witness(
             task, outcome, path_release, alternatives, prepared, config.release, context,
             census_sink=census_sink, reverse=reverse, near=near, tolerance=tolerance,
         )
-    elif near:
-        panel = _blend_near_alternatives_probability(panel, outcome, near, tolerance)
     elif retained and task.incumbent_panel is not None and task.incumbent_withheld_by_ties:
-        if reuse and task.witness is None:
+        if reuse and task.witness is None and not near:
             panel = task.incumbent_panel
             withheld_by_ties = int(task.incumbent_withheld_by_ties)
         else:
@@ -993,7 +1036,7 @@ def _founders(task: BlockTask) -> int:
 
 def block_task_bytes(task: BlockTask, samples: int, *, threads: int | None = None) -> int:
     """Planned peak additional bytes of one block's selection in a pool worker: the block's GL
-    slice, emission tables and lane layouts, the trajectory scratch for the largest panel the
+    slice, emission tables and lane layouts, trajectories and lane statistics for the largest panel the
     search may reach (one lane block per thread; planned for a thread per lane block, the most a
     task can claim), the release E-step's batch rows, the candidate bank's discovery workspace
     (context rounds) and the incoming likelihood memo (and its growth). Private worker residence is

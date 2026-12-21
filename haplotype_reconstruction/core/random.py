@@ -110,7 +110,10 @@ def stream(name: str, *, seed: int | None = None, key: Any = _UNSET, index: int 
     if seed is None:
         raise ValueError(f"{name}: a realised seed is required")
     if name == "simulation.reads":
-        return np.random.default_rng(seed + 1_000_000)
+        # A fixed additive offset reused the pedigree stream of another run.
+        # Terminate the read-domain key with zero so even a wide integer seed
+        # cannot supply the same word sequence as the spawned read stream.
+        return np.random.default_rng(np.random.SeedSequence(int(seed), spawn_key=(1_000_000, 0)))
     if name in _INDEXED_SALTS:
         return np.random.default_rng(np.random.SeedSequence([int(seed), _INDEXED_SALTS[name], int(index)]))
     if name == "simulation.read_batch":

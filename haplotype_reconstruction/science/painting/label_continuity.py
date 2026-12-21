@@ -35,47 +35,29 @@ relabelled panel under that process: paths re-optimise on both sides, and a
 switch that sat anywhere inside a stretch of identical rows vanishes when the
 relabelling makes the haplotype continuous. Gains are measured in units u of
 one track change (the median log-probability cost of a change against staying,
-PaintingTransitions.switch_unit), so a gain approximates a fall in painted
-switches; the screen only ranks and admits candidates, and every decision is made on the painted switches of the full
-model.
+PaintingTransitions.switch_unit). The scalar screen ranks candidates above
+half the minimum gain. Equivalent link placements use one canonical key.
 
-Acceptance uses no pedigree, generation label or truth. Candidates are ranked
-by their summed score gain and considered only when that gain is at least
-``label_continuity_minimum_switch_gain`` units u. A candidate is
-then decided on painted switches exactly as painting reports them: every
-sample is re-decoded under the candidate labels, rebuilding all affected conditional read histories
-when painting accounts for shared reads. In both cases
-its minimum-unordered switch count is compared with the current one. The
-candidate is accepted when the total falls by at least the minimum gain and the
-samples whose count rises (losers) are at most
-``label_continuity_maximum_loser_ratio`` times the samples whose count falls
-(winners). Under a label exchange the only losers are carriers with a real
-change of haplotype inside the link interval. Under a real founder-to-child
-crossover inherited by one lineage, every other carrier of the two haplotypes
-loses a whole switch, so the ratio rule keeps such a crossover in the rows even
-when the recombinant lineage is the majority (one unsequenced F1 can parent
-half of an F2 cohort). Score changes are not used to classify samples. The
-first acceptable candidate is applied, every message is recomputed, and the
-search repeats until no candidate is acceptable or
-``label_continuity_max_moves`` (default 256) moves have been accepted; each
-accepted move lowers the painted switch total, so the search terminates. At
-the move cap, one screen pass checks whether any candidate still reaches the
-label-level screen threshold and, if so, records
-``painting.relabel_move_budget`` without setting ``check_budget_reached`` (a
-screen-level check, distinct from full-model acceptance). When another acceptable candidate
-of the same tie class would relabel differently (a competing repair the gains
-cannot order), neither is applied and the search goes on with the next class. Only singleton, anchored
-trajectory classes move; pooled duplicate rows and BACKGROUND keep their
-labels, and a candidate that would change which of the two classes is called
-anywhere (their panel-error states) is not accepted. The
-relabelled component is kept only when repainting it with the painting
-functions also lowers the total and leaves those states unchanged.
+The full copying HMM supplies a marginal log-likelihood change per sample,
+rebuilding conditional histories for shared reads. Divide by u, sum positive
+gains P and absolute losses D and require both P - D at least the minimum gain
+and D <= label_continuity_maximum_loser_ratio * P. Sample switch counts
+describe the chosen path. They need not decrease for a likelihood improvement.
+No pedigree, sample labels or truth enter the decision.
+
+Every new eligible check, including a tied peer, uses the iteration's budget.
+A class that cannot be resolved within it ends the search without that repair.
+Use the best acceptable full likelihood gain in the first qualifying screen
+class. If its best gains also tie, skip that class. Repeat until no repair
+qualifies or the move cap is reached. Only singleton anchored classes move.
+Pool membership, BACKGROUND, error capability and the fitted model are fixed
+during the search. The final relabelling must improve the total likelihood.
 
 Cost. A transposition of rows a and b fixes states involving neither. At each link, compare the best
 unaffected identity term (from one sorted list per sample) with the 4S - 4 affected states: O(links N S^3) per
 iteration, with the maxima of a full S^2 scan. Every candidate check re-decodes all eligible samples under the
 full chain, O(N S'^2 B) for scalar emissions plus O(N L S^3) for projected read histories. An unaffected optimal score alone cannot certify its traceback switch count when
-paths tie. Equivalent placements of a transposition are checked once and retain per-sample count changes. The
+paths tie. Equivalent placements are checked once and retain per-sample likelihood changes. The
 workspace can reach tens of GB at K = 30, N = 290-320, so contiguous sample batches bound memory. Quantities
 are per sample except summed gains, accumulated in sample order; batching preserves their arithmetic. Uncached
 batches rebuild their part emissions in each pass.
@@ -779,7 +761,7 @@ def relabel_component(
     emission_cache_bytes: int = 0,
     read_batch_size: Callable[[], int] | None = None,
 ) -> tuple[ComponentPanel, LabelContinuity]:
-    """Return (painted panel, outcome): the relabelled panel when that lowers painted switches.
+    """Return (painted panel, outcome): the relabelled panel after a verified likelihood gain.
 
     ``reverse``: the caller's required TieSettings reversal; determines ranking inside tie classes.
 
@@ -1563,6 +1545,10 @@ def _relabel_linked(
                     rejected_cap[link, pair] = True
                     counter.note("painting.relabel_capability_change", inside_tie=False)
                     return cap_reject_sentinel
+                # Only a new eligible check consumes budget. A peer in
+                # the same screen class is subject to exactly the same rule.
+                if checked - checked_before >= budget:
+                    return None
                 if key in ahead:
                     delta_ll = ahead.pop(key)
                 else:
@@ -1607,10 +1593,11 @@ def _relabel_linked(
         checked_before = checked
         while index < len(candidates):
             key = canonical(index)
-            if key not in results and not rejected_cap[key[1], key[0]] and checked - checked_before >= budget:
+            verdict = evaluate(key)
+            if verdict is None:
                 budget_reached = True
                 break
-            if not evaluate(key)[0]:
+            if not verdict[0]:
                 index += 1
                 continue
             members = class_members[candidate_class[index]]
@@ -1625,9 +1612,15 @@ def _relabel_linked(
                     distinct_peers.append(peer)
             acceptable_peers: list[tuple[tuple[int, int], float]] = [(key, results[key][1])]
             for peer in distinct_peers[1:]:
-                ok_p, gain_p, _ = evaluate(peer)
-                if ok_p:
-                    acceptable_peers.append((peer, gain_p))
+                verdict = evaluate(peer)
+                if verdict is None:
+                    budget_reached = True
+                    counter.note("painting.relabel_class_budget", inside_tie=True)
+                    break
+                if verdict[0]:
+                    acceptable_peers.append((peer, verdict[1]))
+            if budget_reached:
+                break
             if len(acceptable_peers) == 1:
                 accepted = acceptable_peers[0][0]
                 break

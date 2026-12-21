@@ -112,7 +112,10 @@ _HEADER_SLOTS = 40
     _ACTIVE_RUN_QUEUED,
     _W_HEAD_SLOT,
     _RES_HEAD,
-) = range(25, 34)
+    _SAMPLER_PID,
+    _SAMPLER_STARTED,
+    _SAMPLER_NS,
+) = range(25, 37)
 _FREE_MARK = -1
 _LAYOUT_SLOTS = [_TOKEN_CAPACITY, _WAITER_CAPACITY, _LABEL_CAPACITY, _TOKEN_OFFSET, _WAITER_OFFSET, _LABEL_OFFSET]
 _TOKEN = np.dtype(
@@ -784,6 +787,7 @@ class MemoryGovernor:
         self._last_slot: tuple[int, int] = (0, -1)
         self._purged_at = 0.0
         self._logged: dict[str, float] = {}
+        self._sample_lock = threading.Lock()
         self._sample_stop = threading.Event()
         self._sampler: threading.Thread | None = None
         self._watchdog: LedgerWatchdog | None = None
@@ -871,7 +875,9 @@ class MemoryGovernor:
                     os.unlink(path)
                 except OSError:
                     pass
-        self._ledger.close()
+        # Finish publishing or releasing a scan claimed through this mapping before detaching.
+        with self._sample_lock:
+            self._ledger.close()
 
     @property
     def limit(self) -> int:
@@ -967,33 +973,52 @@ class MemoryGovernor:
     def _sample_pressure(self) -> None:
         """One shared working-set sample at most every 0.5 s; observations are not task progress."""
         ledger = self._ledger
-        values = _read_header(ledger, _SAMPLE_NS)
-        if values is None:
-            return
+        values = _read_header(ledger, _SAMPLE_NS, _SAMPLER_NS)
         now = time.monotonic_ns()
-        if now - values[0] < _SAMPLE_NS_INTERVAL:
+        if values is None or now - max(values) < _SAMPLE_NS_INTERVAL:
+            return
+        if not self._sample_lock.acquire(blocking=False):
             return
         try:
+            # Claim once across processes. Admissions keep using the last completed
+            # sample and soft reservations during the potentially slow PSS walk.
             with ledger.locked() as h:
                 if now - int(h[_SAMPLE_NS]) < _SAMPLE_NS_INTERVAL:
                     return
-                sample = memory_pressure()
-                if sample is None:
+                pid = int(h[_SAMPLER_PID])
+                if pid and process_alive(pid, int(h[_SAMPLER_STARTED])):
                     return
-                used, _, available = sample
-                limit = int(h[_LIMIT])
-                used = max(used, limit - available)
-                h[_LIVE_BYTES] = used
-                h[_PEAK_USED] = max(int(h[_PEAK_USED]), used)
-                hi = min(len(ledger.t_id), int(h[_T_HIGH]))
-                if hi > 0:
-                    for label in np.unique(ledger.t_label[:hi][ledger.t_id[:hi] != 0]):
-                        ledger.l["live_peak"][label] = max(int(ledger.l["live_peak"][label]), used)
-                h[_SAMPLE_NS] = time.monotonic_ns()
+                h[_SAMPLER_PID], h[_SAMPLER_STARTED] = _identity()
+                h[_SAMPLER_NS] = now
+            sample = None
+            try:
+                sample = memory_pressure()
+            finally:
+                with ledger.locked() as h:
+                    if int(h[_SAMPLER_NS]) == now:
+                        h[_SAMPLER_PID] = h[_SAMPLER_NS] = 0
+                        if sample is not None:
+                            self._publish_pressure(h, sample)
         except RuntimeError:
             if ledger._closed:
                 return
             raise
+        finally:
+            self._sample_lock.release()
+
+    def _publish_pressure(self, h: np.ndarray, sample: tuple[int, int, int]) -> None:
+        """Publish one completed sample with the admission ledger locked."""
+        ledger = self._ledger
+        used, _, available = sample
+        limit = int(h[_LIMIT])
+        used = max(used, limit - available)
+        h[_LIVE_BYTES] = used
+        h[_PEAK_USED] = max(int(h[_PEAK_USED]), used)
+        hi = min(len(ledger.t_id), int(h[_T_HIGH]))
+        if hi > 0:
+            for label in np.unique(ledger.t_label[:hi][ledger.t_id[:hi] != 0]):
+                ledger.l["live_peak"][label] = max(int(ledger.l["live_peak"][label]), used)
+        h[_SAMPLE_NS] = time.monotonic_ns()
 
     def _label_index(self, label: str) -> int:
         index = self._labels.get(label)

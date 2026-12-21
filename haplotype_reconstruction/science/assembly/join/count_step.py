@@ -9,10 +9,9 @@ rows, the set and K-prior terms; t_K: the start-prior ratio) passes on
 
 * the total per-sample gain d_s = V_s(X+) - V_s(X-), and
 * its sequence part q_s = V_s(X+) - V_s(X+^sigma): X+^sigma replaces every cell (block, row) of
-  f that no path of X- uses by the nearest row X- uses at that block (Hamming distance over sites
-  called in both rows; all equally nearest choices are evaluated when their full Cartesian
-  family fits the shadow budget and the total test passes; otherwise the conventional
-  incumbent is evaluated, with count_unverified only for a passing total and budget overflow).
+  f that no path of X- uses by a nearest covered row at that block. A failing total evaluates
+  only the conventional incumbent. A passing total tests all equally nearest choices if they fit,
+  or a bounded subset including the incumbent and marks count_unverified on overflow.
 
 Every distance of this step (nearest rows) is measured on the blocks' pre-fill inference calls,
 the calls the join's likelihood reads (:mod:`assembly.count_rule.geometry`).

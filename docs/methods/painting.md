@@ -26,7 +26,7 @@ First partition selected sites into `W` mirror-symmetric reference windows (`bui
 
 3. **Mirror-symmetric coalescing:** merge windows below `reference_window_min_sites` (`25` sites) or `reference_window_min_bp` (`25_000` bp = `25` kb) in symmetric local-best rounds while keeping combined genetic span at most `reference_window_merge_max_morgans` (`0.02` M = `2.0` cM), site count at most `reference_window_max_sites`, and (for bp-only merges) physical span at most `reference_window_max_bp`.
 
-When `reference_grid` is `True` (used for `painting/refit_reference` and calibration), each reference window is emitted directly as one bin (`B = W`, `window_index = 0..W-1`). Otherwise (`reference_grid = False`), each reference window is subdivided symmetrically into fine bins satisfying $\Delta M \le$ `max_bin_morgans` (`0.00025` M = `0.025` cM, holding within-bin diploid switch probability $2 r \ell = 0.001 =$ `RELEASE_ERROR` at `COPYING_RATE = 2/M`) and site count $\le$ `max_bin_sites` (`64` sites, palindromic split), omitting empty intervals. Inside each parent reference window holding multiple fine bins, a mirror-symmetric sparse fine-bin coalescing pass (`_symmetric_coalesce_spans`) merges adjacent fine bins whenever either holds fewer than `min(min_bin_sites, max_bin_sites)` sites (`min_bin_sites = 5`) while keeping combined site count at most `max_bin_sites` and combined genetic span at most `fine_bin_merge_max_morgans` (`0.005` M = `0.50` cM, with no physical bp bounds); this prevents 1-SNP bin proliferation on sparse arrays while remaining an exact no-op on dense WGS and never crossing reference-window boundaries. Every fine bin lies strictly inside one reference window and stores its parent index in `PaintingBins.window_index: int64[B]` (non-decreasing contiguous `0..W-1`), so consecutive fine-bin groups nest exactly inside the reference decode. Compute centres (exact integer site-position sums divided by bin site count) and half-open bp edges from the declared coordinates. Binning is deterministic, chromosome-mirror symmetric, and independent of task windows or sample batches.
+When `reference_grid` is `True` (used for `painting/refit_reference` and calibration), each reference window is emitted directly as one bin (`B = W`, `window_index = 0..W-1`). Otherwise (`reference_grid = False`), each reference window is subdivided symmetrically into initial fine bins satisfying $\Delta M \le$ `max_bin_morgans` (`0.00025` M = `0.025` cM, holding within-bin diploid switch probability $2 r \ell = 0.001 =$ `RELEASE_ERROR` at `COPYING_RATE = 2/M`) and site count $\le$ `max_bin_sites` (`64` sites, palindromic split), omitting empty intervals. Inside each parent reference window holding multiple fine bins, a mirror-symmetric sparse fine-bin coalescing pass (`_symmetric_coalesce_spans`) merges adjacent fine bins whenever either holds fewer than `min(min_bin_sites, max_bin_sites)` sites (`min_bin_sites = 5`) while keeping combined site count at most `max_bin_sites` and combined genetic span at most `fine_bin_merge_max_morgans` (`0.005` M = `0.50` cM, with no physical bp bounds); a merged bin can therefore exceed the initial `max_bin_morgans` target. Merging leaves already dense groups unchanged and stays within the reference window. Every fine bin lies strictly inside one reference window and stores its parent index in `PaintingBins.window_index: int64[B]` (non-decreasing contiguous `0..W-1`), so consecutive fine-bin groups nest exactly inside the reference decode. Compute centres (exact integer site-position sums divided by bin site count) and half-open bp edges from the declared coordinates. Binning is deterministic, chromosome-mirror symmetric, and independent of task windows or sample batches.
 
 Implementation: [science/painting/states.py](../../haplotype_reconstruction/science/painting/states.py), [contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
 
@@ -224,13 +224,10 @@ Cost and scope: Per-sample label-continuity memory is O(S²(B + links)) plus swi
 
 Use left/right max-product messages to score exact label transpositions at each link. Separate unaffected states from affected rows/columns, then sum per-sample gains in canonical order. The screen ranks repair candidates but makes no released ancestry call.
 
-With the read state enabled, the screen and provisional switch counts use scalar bin-part emissions. The
-final verification decodes the proposed row order with the full read-state builder and compares its switches
-with the scalar baseline count. The candidate check budget below bounds the search. In paired replays across
-famhs, longbc, seed, bc8, std and TroMau (57 contigs), screening with path-strength read matrices and checking
-both panels with the read-state decoder produced identical ordered row maps, genotype calls and painting
-switch counts. The read-aware arm's selected held-out log score on TroMau was 526 nats lower at the same
-divisor.
+The screen uses scalar bin-part emissions. The full-model checks use the current copying fit
+and rebuild any conditional read histories affected by the proposed labelling. A sample’s
+change in marginal log likelihood contributes to the acceptance decision. A change in its
+decoded switch count contributes to the diagnostics.
 
 Implementation: [science/painting/label_continuity.py](../../haplotype_reconstruction/science/painting/label_continuity.py).
 
@@ -239,9 +236,23 @@ Parameters: supplied typed inputs and the stage’s [parameter record](../refere
 Cost and scope: O(N B S^2); O(links N (S^2 log S + C^2 S)); O(links N S^3). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="pr17"></a>
-## pr17 Label continuity decision: ranking in tie classes, leftmost placement, painted-switch acceptance, competing repairs, iteration
+## pr17 Label continuity decision, competing repairs and iteration
 
-Admit candidates meeting the named switch-gain gate, rank gain tie classes, and move equivalent repairs to their leftmost placement. The score screen uses scalar part emissions. Test actual painted switch gains and the loser/winner criterion before acceptance. For a read-state fit, rebuild the candidate's conditional read scores over the whole component and decode both traceback conventions at the original copying fit. Read-state trial checks are lazy. If no trial needs checking, there is no measured before/after switch count. Refit the copying model after accepting the final repaired panel. Group the ranked tie peers once per iteration without changing their order or ambiguity rule. Ranked candidates and tie peers share `label_continuity_check_budget` charged checks per iteration. Capability-changing peers are rejected without a decode or charge, even when that budget is spent; cached verdicts also need no charge. An acceptable peer makes its class ambiguous. If a distinct, unchecked, capability-preserving peer remains when the budget is spent, withhold the undecidable repair, end the search, flag `check_budget_reached` (ContinuityBudgetReached in the painting model table), and record `painting.relabel_class_budget`. This conservative outcome can withhold a correct repair whose class needs more checks than the budget. Recompute scores and candidate checks after each accepted repair until none qualifies or `label_continuity_max_moves` (default 256) repairs have been accepted. At the move cap, one screen pass checks whether any candidate still reaches the label-level screen threshold (`label_continuity_minimum_switch_gain` units); if so, the search records `painting.relabel_move_budget` without setting `check_budget_reached` (this is the screen-level check rather than full-model acceptance, so remaining screened candidates can still fail capability or loser-ratio checks) and stops. The 4.44 `N-paint` audit across 17 saved runs, TroMau, and synthetic truth stress tests confirmed zero budget hits (`max_checks = 11 << 64`), 3/3 planted exchanges recovered in 3 checks at `K = 30`, zero false positives on 15–65% shared recombinant lineages, retention of the TroMau `chr7` repair (`gain = 2.26`), and 1/20 crossover tolerance at `label_continuity_maximum_loser_ratio = 0.1`.
+Rank screen gains and move equivalent proposals to the leftmost placement. The scalar screen
+admits candidates with at least half the minimum required gain. For each sample, divide the
+change in full-model marginal log likelihood by the median switch cost. Let P be the sum of
+positive changes and D the sum of absolute losses. Acceptance requires both
+`P - D >= label_continuity_minimum_switch_gain` and
+`D <= label_continuity_maximum_loser_ratio * P`. Painted switches can rise or fall.
+
+Resolve a tied screen class by full-model gains. If the best acceptable gains also tie,
+skip that class. Each new eligible candidate, including a tie peer, uses one of
+`label_continuity_check_budget` checks per iteration. Cached decisions and changes that
+would alter error capability require no extra check. If an eligible peer remains unchecked
+when the budget runs out, withhold the repair, record `painting.relabel_class_budget` and
+end the search with `check_budget_reached`. A prior resolved repair still undergoes final
+verification. Recompute the screen after each accepted move. At the move limit, record
+`painting.relabel_move_budget` if the screen still reaches the full minimum gain.
 
 For multiple supported moves, combine their smooth activation weights as one minus the product
 of their complements. A weak extra move cannot suppress a strong correction. The likelihood
@@ -251,12 +262,12 @@ Implementation: [science/painting/label_continuity.py](../../haplotype_reconstru
 
 Parameters by name: `label_continuity_minimum_switch_gain`, `label_continuity_maximum_loser_ratio`, `label_continuity_check_budget`, `label_continuity_max_moves`, `WIDE_CLASS_QUANTA`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: With J links, Q <= J K(K-1)/2 candidates per iteration. Tie-peer lookup is O(Q) after ranking. For a check budget b, charged checks are at most b, including peers. Decoded look-ahead results count as checks only when consumed; reserving their allowance bounds waiting trials at b - 1. Physical trial decodes are therefore at most 2b - 1 for b >= 1 and zero for b = 0. This excludes the baseline decode, winner-direction diagnostics and final verification. Each trial costs O(N (B + J) K^2), so trial work per iteration is O(b N (B + J) K^2), in addition to the cubic gain screen and ranking. Accepted repairs strictly decrease the integer switch total and are capped at `label_continuity_max_moves` (default 256).
+Cost and scope: With J links, Q <= J K(K-1)/2 candidates per iteration. Tie-peer lookup is O(Q) after ranking. For a check budget b, charged checks are at most b, including peers. Decoded look-ahead results count as checks only when consumed; reserving their allowance bounds waiting trials at b - 1. Physical trial decodes are therefore at most 2b - 1 for b >= 1 and zero for b = 0. This excludes the baseline decode, winner-direction diagnostics and final verification. Each trial costs O(N (B + J) K^2), so trial work per iteration is O(b N (B + J) K^2), in addition to the cubic gain screen and ranking. The number of accepted repairs is capped at `label_continuity_max_moves` (default 256).
 
 <a id="pr18"></a>
 ## pr18 Label continuity verification, row maps, outcome record, winner directions
 
-Verify the accepted row maps preserve class/capability structure and strictly improve the required painted-switch total. Record winner directions and identity status; winner switch directions (`direction_flank_bins`) inspect flanks bracketing each link point of at least 2 bins on each side, expanded to cover at least `label_continuity_direction_morgans` (`0.0005` M = `0.05` cM) and capped by `reference_window_max_bp` (`200` kb) so $\Delta M = 0$ coldspots stay local. A repair whose verification fails cannot be accepted solely because its screen looked favourable.
+Verify the accepted row maps preserve class/capability structure and strictly increase the total marginal log likelihood. Record winner directions and identity status; winner switch directions (`direction_flank_bins`) inspect flanks bracketing each link point of at least 2 bins on each side, expanded to cover at least `label_continuity_direction_morgans` (`0.0005` M = `0.05` cM) and capped by `reference_window_max_bp` (`200` kb) so $\Delta M = 0$ coldspots stay local. A repair whose verification fails cannot be accepted solely because its screen looked favourable.
 
 Implementation: [science/painting/label_continuity.py](../../haplotype_reconstruction/science/painting/label_continuity.py), [contracts/panels.py](../../haplotype_reconstruction/contracts/panels.py).
 
@@ -508,9 +519,13 @@ bc8, std and TroMau. The six paired reset replays agreed with their controls on 
 switches.
 
 Every library with measured read sharing uses one survival law between sites, the memoryless carry
-$\phi(d)=\exp(-d/\lambda)$. The carry $\lambda$ in base pairs minimizes the inverse-variance weighted residuals of
-the bin-averaged exponential against the library's read-sharing curve, keeping the zero-lag loss of the
-length-mixture fit. The read chain is first-order, and the memoryless law is the only one whose survival composes
+$\phi(d)=\exp(-d/\lambda)$. The initial carry length minimises the inverse-variance weighted residuals of
+the bin-averaged exponential at the length mixture's clipped zero-lag loss. For usable bins let
+$m$ be the maximum excess divided by its own standard error and $z$ the detection threshold.
+Above detection, a smoothstep of $(m-z)/\max(0.5z,1)$, clipped to the unit interval, scales the
+carry, loss and mixture weights. The reported `fitted_loss` uses the original unclipped level.
+The common weight cancels in the diagnostic overlap because that curve is normalised at zero.
+The read chain is first-order, and the memoryless law is the only one whose survival composes
 over the evidence grid and any selected-site subset to the same value: the sharing it implies over a distance does
 not depend on how many sites lie in between. No threshold on the site spacing chooses a form. The law is an
 approximation of the measured curve for every library: on paired-end libraries (carry about 125 bp) it reproduces

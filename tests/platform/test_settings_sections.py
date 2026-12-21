@@ -5,7 +5,7 @@ import tomllib
 import pytest
 
 from haplotype_reconstruction.core.errors import SettingsError
-from haplotype_reconstruction.interface.settings.load import load_settings, write_settings
+from haplotype_reconstruction.interface.settings.load import _toml_value, load_settings, write_settings
 
 
 @pytest.fixture
@@ -106,3 +106,19 @@ def test_simulation_controls_require_simulated_inputs(config, tmp_path):
     defaults = load_settings(config, cwd=tmp_path, overrides=["simulation.seed=400"])
     assert defaults.simulation.seed == 400
     assert defaults.input.kind == "vcf"
+
+
+def test_supplementary_characters_survive_resolved_and_frozen_paths(config, tmp_path):
+    from haplotype_reconstruction.interface.observations import inference_configuration
+
+    output = tmp_path / "cohort-α-🐟"
+    value = load_settings(config, cwd=tmp_path, options={"run": {"output": str(output)}})
+    resolved = write_settings(value, tmp_path / "resolved.toml")
+    assert load_settings(resolved, cwd=tmp_path).run.output == output
+    frozen, _ = inference_configuration(value, output)
+    assert tomllib.loads(frozen)["input"]["vcf"] == str(output / "observations.bcf")
+
+
+def test_inline_table_keys_and_values_use_toml_string_escapes():
+    original = {"𐐀.🐟": ['α"\\', "\x7f\x1f\n\t", "\\u007f"], "a\x7fb": "🌊"}
+    assert tomllib.loads("test = " + _toml_value(original))["test"] == original

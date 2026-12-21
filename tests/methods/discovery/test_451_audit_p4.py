@@ -106,6 +106,24 @@ def test_p4_03_death_drop_costs_tiled_parallel_matches_single_worker_and_exact_r
     assert_allclose(death_drop_costs(ws_bin4, h), death_drop_costs(ws_bin1, h), **TOL)
 
 
+def test_death_costs_over_tile_allowance_match_full_assignment_at_k30():
+    from haplotype_reconstruction.science.discovery.fixed_k.assign import (
+        _ASSIGN_KEEP_BYTES, _ASSIGN_TILE, _emission_mode,
+    )
+
+    k = 30
+    h, gl, obs, cohort = _synthetic_block(45406, n=35, length=320, k=k)
+    ws = FixedKWorkspace(
+        gl, obs, FixedKModelParameters(), bin_reset=0.01, cohort=cohort, unknown_copy_mass=0.05, threads=2
+    )
+    assert _emission_mode(ws) >= 2
+    assert 8 * ws.n_bins * ((k + 1) * (k + 2) // 2) * _ASSIGN_TILE > _ASSIGN_KEEP_BYTES
+    costs = death_drop_costs(ws, h)
+    for row in (0, 13, k - 1):
+        _, expected, _ = assign(ws, np.delete(h, row, axis=0))
+        assert_allclose(costs[row], expected.sum(), **TOL)
+
+
 def test_p4_06_discovery_degenerate_empty_inputs_do_not_crash():
     """P4-06: residual_births and release handle N == 0, L == 0, and K == 0 cleanly without crashing."""
     empty_gl = np.empty((0, 6, 3), dtype=np.float64)

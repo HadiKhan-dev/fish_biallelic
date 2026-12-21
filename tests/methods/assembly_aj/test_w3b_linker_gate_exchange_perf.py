@@ -106,6 +106,22 @@ def _linker_fixture(seed: int = 3011, blocks: int = 6, sites: int = 24, samples:
     return inputs, gm
 
 
+@pytest.mark.parametrize(("requested", "effective"), [(1e-3, 1e-6), (1e-7, 1e-7), (0.0, 0.0)])
+def test_linker_census_uses_effective_tolerance(requested, effective):
+    inputs, gm = _linker_fixture(blocks=3)
+    observations = []
+    results = fit_transitions(
+        inputs, gm, max_gap=None, config=LinkerParameters(max_sites=24, min_change=requested),
+        workspace=LinkerWorkspace(census=observations.append), label="stop",
+    )
+    assert len(observations) == 2
+    for event, fit in zip(observations, results.diagnostics, strict=True):
+        assert event.key == f"stop/g{fit.gap}"
+        assert_allclose(fit.tolerance, effective, rtol=RTOL, atol=ATOL)
+        assert_allclose(event.values[-1], fit.undamped_residual - effective, rtol=RTOL, atol=ATOL)
+        assert (event.values[-1] <= 0) == fit.converged
+
+
 def test_b011_parallel_linker_em_matches_serial_and_wires_run_tasks():
     """Parallel Linker EM via JoinTeam.run_tasks matches serial execution across multi-gap and single-gap
     fits, invokes run_tasks for scans/gaps/chains/edges, and emits census records in exact gap order."""
@@ -356,6 +372,7 @@ def test_b039_founder_gate_zero_copy_on_strided_join_slice():
     pad_left, pad_right = 15, 25
     full_scoring = np.ones((30, pad_left + span + pad_right, 3), dtype=np.float32)
     full_scoring[3:27, pad_left : pad_left + span] = sub_ev
+    full_scoring[:, 0, 1] = 100.0  # sentinel outside this join
     shifted_prepared = tuple(
         dataclasses.replace(p, site_start=int(p.site_start) + pad_left) for p in task.prepared
     )
@@ -383,6 +400,15 @@ def test_b039_founder_gate_zero_copy_on_strided_join_slice():
         np.arange(inputs.gl.shape[1], dtype=np.int64),
     )
     rows = np.column_stack([np.arange(4, dtype=np.int64)] * 4)
+    # A gapped view has the same sites in a strided set of physical columns.
+    gapped = np.full((24, 2 * span, 3), 200.0, dtype=np.float32)
+    gapped[:, ::2] = sub_ev
+    gate_gapped = FounderGate(shifted_prepared, shifted_task.settings.genetic_map, gapped, np.arange(0, 2 * span, 2))
+    for gate in (gate_zero_copy, gate_gapped):
+        # Both select the same stored fp32 maximum. Padding cannot change the bound.
+        assert gate._evidence_max() == gate_copied._evidence_max()
+        assert gate._evidence_max() < 100.0
+        assert set(gate.prescreen_panel(rows, 7.0)) == set(gate_copied.prescreen_panel(rows, 7.0))
     # Exact same evidence values read via zero-copy columns vs copied slice.
     assert_allclose(gate_zero_copy.panel_evidence(rows), gate_copied.panel_evidence(rows), rtol=RTOL, atol=ATOL)
 

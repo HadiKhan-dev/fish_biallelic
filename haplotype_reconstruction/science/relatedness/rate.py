@@ -2547,8 +2547,9 @@ def estimate_rate(
             tuple(families), {}, status, {}, False, "no informative family", 0.0, {},
         )
 
-    X_all = np.stack([item.table for item in tabulated])  # [F, C, E, A, R]
-    fam_tables = X_all.sum(axis=1)  # [F, E, A, R]
+    # Each family already owns its contig table. Sum the contig axis
+    # before stacking, keeping only [F, E, A, R] additional values.
+    fam_tables = np.stack([item.table.sum(axis=0) for item in tabulated])
     fam_profs = _marginalise_nuisance(fam_tables)  # [F, R] (D03-31)
     estimate, w_all, discs, active, edge = _robust_family_weights(
         fam_profs, rates, parameters.inconsistency_nats
@@ -2581,7 +2582,6 @@ def estimate_rate(
 
     act_fams = [tabulated[int(i)] for i in act_idx]
     w_act = np.ascontiguousarray(w_all[act_idx], dtype=np.float64)
-    X_act = X_all[act_idx]  # [F_act, C, E, A, R]
     fam_tables_act = fam_tables[act_idx]  # [F_act, E, A, R]
 
     # Smooth posterior nuisance expectation (D03-31): no discrete jump across (eps, artefact) cell boundaries.
@@ -2598,8 +2598,15 @@ def estimate_rate(
 
     log_nuis = np.where(nuis_p > 0.0, np.log(np.maximum(nuis_p, 1e-300)), -np.inf)
     log_ea = math.log(max(1, nuis_p.size))
-    used = np.ones(X_act.shape[1], bool) if contig_mask is None else np.asarray(contig_mask, bool)
-    X_chr = (w_act[:, None, None, None, None] * X_act).sum(axis=0)  # [C, E, A, R]
+    # Fold the family axis in the original order. Vectorise over all
+    # chromosomes and grid cells with one reusable weighted-family buffer.
+    X_chr = np.zeros_like(act_fams[0].table, dtype=np.float64)
+    weighted = np.empty_like(X_chr)
+    for item, weight in zip(act_fams, w_act, strict=True):
+        np.multiply(item.table, weight, out=weighted)
+        np.add(X_chr, weighted, out=X_chr)
+    del weighted
+    used = np.ones(X_chr.shape[0], bool) if contig_mask is None else np.asarray(contig_mask, bool)
     chr_profs = _marginalise_nuisance(X_chr + log_nuis[None, :, :, None]) + log_ea
     per_chromosome = np.asarray([
         _fit_profile(profile, rates)[0]

@@ -1630,7 +1630,7 @@ def test_rev452_f09_synchronous_post_withdrawal_permutation_invariance_and_casca
     c_mod[5, :, 1] = 1.0
     c_mod[6, :, 1] = 1.0
 
-    def _run_perm(perm: np.ndarray, *, withdraw_ch: bool):
+    def _run_perm(perm: np.ndarray, *, withdraw_ch: bool, partial_middle=False):
         raw_p = np.ascontiguousarray(raw_base[perm])
         inv = np.empty(n, dtype=np.int64)
         inv[perm] = np.arange(n)
@@ -1658,10 +1658,11 @@ def test_rev452_f09_synchronous_post_withdrawal_permutation_invariance_and_casca
             risk_[:] = 1.0
             for child_c, par_c in ((1, 0), (2, 1), (3, 2)):
                 ci, pi = int(inv[child_c]), int(inv[par_c])
-                kind_[ci] = parameters.KIND_SINGLE
+                state = parameters.KIND_PARTIAL if partial_middle and child_c == 2 else parameters.KIND_SINGLE
+                kind_[ci] = state
                 edges_[ci, 0] = pi
-                risk_[ci, parameters.KIND_SINGLE] = graph_release.RELEASE_ERROR / 4.0
-                scores_[ci, parameters.KIND_SINGLE] = 1.0
+                risk_[ci, state] = graph_release.RELEASE_ERROR / 4.0
+                scores_[ci, state] = 1.0
             return np.zeros(n), np.zeros(n), np.zeros(n)
 
         monkeypatch.setattr(graph_release, "_assemble_core", _fake_assemble)
@@ -1695,6 +1696,35 @@ def test_rev452_f09_synchronous_post_withdrawal_permutation_invariance_and_casca
         assert_array_equal(ep, e_id)
         assert_allclose(sp, s_id, rtol=RTOL, atol=ATOL)
         assert_allclose(rp, r_id, rtol=RTOL, atol=ATOL)
+
+    # A partial middle link can be lost only after a newly exposed rival.
+    # Hold its calibration separate from the singleton curve. Use the real
+    # leave-component-out spread as the decisive feature of this test model.
+    with monkeypatch.context() as scoped:
+        def link_from_spread(*args):
+            x_in, raw_in, ends_in, edges_in, weight = args[0], args[7], args[8], args[11], args[-1]
+            output = np.zeros(n)
+            for c in range(n):
+                named = int(x_in[c, parameters.X_SINGLE_DONOR])
+                if named >= 0:
+                    output[c] = pair_scoring._spread_soft(raw_in, ends_in, c, named, edges_in, weight)
+            return output
+
+        scoped.setattr(graph_release, "_linkscore_core", link_from_spread)
+        scoped.setattr(graph_release, "_inflate_partial_risk", lambda risk, *args: risk)
+        c_mod[3] = c_mod[2]
+        try:
+            for perm in (id_perm, rev_perm, shuf_perm):
+                clean, before, *_ = _run_perm(perm, withdraw_ch=False, partial_middle=True)
+                assert clean[2] == parameters.KIND_PARTIAL
+                assert_array_equal(before[1:4, 0], [0, 1, 2])
+                after, edges, _, risks = _run_perm(perm, withdraw_ch=True, partial_middle=True)
+                assert_array_equal(after[1:4], np.full(3, parameters.KIND_UNRESOLVED))
+                assert_array_equal(edges[1:4], np.full((3, 2), -1))
+                assert risks[1, parameters.KIND_SINGLE] > graph_release.RELEASE_ERROR
+        finally:
+            c_mod[3] = curves[3]
+            c_mod[3, :, 1] = 1.0
 
     # 4. Competing risk check on re-evaluated r_s_new: withdraw ch(3) while ch does NOT rival par(2)
     #    (so par's re-evaluated spread stays > 0 and raw r_s_new <= RELEASE_ERROR), and verify a strong

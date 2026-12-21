@@ -544,10 +544,11 @@ class RelabelMove:
 
     atomic_span: index of the atomic span from which rows exchange labels;
     position: bp position of its first site; rows: the two founder rows;
-    score_gain_switches: summed Viterbi score gain in units of one track change;
-    painted_switch_change: change of the painted switch total (negative);
+    score_gain_switches: summed marginal log-likelihood gain in median switch-cost units;
+    painted_switch_change: signed change of the painted switch total (diagnostic);
     winners, losers: samples whose painted switches fall / rise;
-    winners_forward, winners_reverse: winners whose decoded path, under the labels before the move,
+    winners_forward, winners_reverse: directions among switch winners or, when none exist, among
+        samples with positive likelihood gain. The decoded path under the labels before the move
         switches from rows[0] to rows[1] at the link, or from rows[1] to rows[0]. A label exchange of two founders'
         rows makes carriers of either founder switch, so both directions are expected; one shared recombinant
         lineage switches one way only, and the panel's founder identity across the link is then not identified
@@ -582,13 +583,13 @@ class LabelContinuity:
     switch_unit_nats: median cost of one track change over the bin edges;
     switches_before / switches_after: painted switch totals of the eligible
         samples before and after (after = before unless accepted, absent for a read-state search without trials);
-    candidate_checks: candidates re-decoded during the search;
+    candidate_checks: charged full-model checks used during the search, including distinct tie peers;
     moves: accepted moves in search order (also when the final check rejects them);
     row_maps: int64[A, K] applied relabelling (span a, new row k carries old
         row row_maps[a, k]), None unless accepted.
     tie_events: candidate rankings decided inside a tie class (``core.ties.TieCounter`` record).
-    check_budget_reached: an iteration re-decoded label_continuity_check_budget candidates without an acceptable
-        one and ended the search: candidates ranked below the budget were not checked.
+    check_budget_reached: another charged candidate or tie peer would exceed this iteration's budget.
+        An undecided class ends the search without applying that repair.
     """
 
     accepted: bool = record_field("call")

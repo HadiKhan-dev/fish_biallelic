@@ -1,5 +1,39 @@
 # Changelog
 
+## 4.54.0 (21 December 2026)
+
+### Inference and execution
+
+- Score the same bounded founder-count alternatives using shared forward and
+  backward paths. Restore the executing worker's Numba thread limit after
+  nested assembly work. Limit the founder gate's scan to the joined sites.
+- Recompute affected singleton and partial pedigree calls together after a
+  child assignment is withdrawn. Retain the near-tie adjustment in selection
+  when an unchanged search starts at its incumbent instead of a weaker fit.
+- Keep site-quality smoothing on its histogram grid even at large bandwidth.
+  Use the fitted grid likelihood for the sample-quality test and reserve
+  interpolation for its reported amplitude and share. Count split sites
+  consistently across memory layouts.
+- Enforce the painting check budget across all tied candidates. Withhold a
+  repair when its full tie class cannot be assessed.
+- Collect memory pressure outside the shared admission lock. Allow for
+  private exchange gathers and parallel copying statistics, bound tiled
+  deletion scratch and avoid duplicate stacks of family rate tables.
+
+### Simulation, outputs and methods
+
+- Separate the read and pedigree master streams. Fixed simulation seeds
+  produce new reads. The TroMau-like simulation now uses ten distinct
+  half-sib pairs of ten F2 offspring, retaining the 50 offspring whose
+  parents are unobserved. Results from older simulations are not paired
+  inference comparisons on these changed inputs.
+- Record linker stopping margins with the tolerance used in fitting.
+  Regenerate exports with incomplete compressed sample headers. Preserve
+  supplementary Unicode characters in saved TOML keys and values.
+- Compare manuscript identifiers and counts exactly and keep component
+  figures on the same founder stage as the summary. Correct parameter
+  attribution and the methods for release, refinement and painting.
+
 ## 4.53.0 (20 December 2026)
 
 ### Inference

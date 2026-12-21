@@ -21,7 +21,7 @@ current tables when paired with their corresponding receipt prefixes.
 
 VCF agreement uses streaming SHA-256 of the #CHROM header and all records, excluding
 only ## metadata; it includes missingness, founder labels, GT phase and PS. Other
-agreement checks use named released tables, relative tolerance 1e-9 plus absolute tolerance 1e-8 for numeric
+agreement checks use named released tables, relative tolerance 1e-9 plus absolute tolerance 1e-8 for continuous
 cells, exact discrete/string cells, and omit elapsed_seconds. Align rows and sample
 columns; canonicalize family IDs, unordered parents and painting-track exchange. No checkpoints read.
 """
@@ -120,6 +120,8 @@ def evaluation(run, version, spec):
               'segment_allele_errors', 'chimeric_segment_charges', 'split_charged_segment_cost']
     compact = []
     for r in components:
+        if r['stage'] != final:
+            continue
         c = dict(case=spec['case'], design=spec['design'], variant=spec['variant'], version=version)
         c.update({k: r[k] for k in fields})
         c['one_to_one_errors_per_million'] = ratio(1e6 * int(r['one_to_one_called_allele_errors']), int(r['called_alleles']))
@@ -190,9 +192,29 @@ def matrix_times(specs, matrices, node_logs, processors):
     return result
 
 
-def equal_cell(a, b):
+# Continuous fields of the 4.1–4.4 tables and retained scalar scores. Match
+# CamelCase and snake_case spellings. Unknown fields, calls, counts and IDs
+# must compare exactly even if their text happens to parse as a number.
+_CONTINUOUS = {name.replace('_', '').lower() for name in (
+    'family_support', 'parent1_support', 'parent2_support', 'gain',
+    'ibd0', 'ibd1', 'ibd2', 'ibd0_evidence', 'ibd2_evidence',
+    'left_origin_probability', 'right_origin_probability', 'joint_endpoint_probability_lower_bound',
+    'switch_fraction', 'flip_adjusted_switch_fraction', 'hotspot_ceiling',
+    'mixing_log_lr', 'pairing_log_lr', 'junction_log_lr', 'exposure_meiosis_bp',
+    'called_exposure_meiosis_bp', 'expected_crossovers', 'called_rate_cM_per_Mb',
+    'rate_cM_per_Mb', 'effective_meioses', 'cM_on_covered_bp', 'cumulative_observed_cM',
+    'cumulative_observed_cM_at_right', 'founder_errors_per_million', 'genotype_error_rate',
+    'called_share', 'switches_per_phased_heterozygote', 'phased_share', 'called_fraction',
+    'one_to_one_errors_per_million', 'called_errors_per_million',
+)}
+
+
+def equal_cell(a, b, column=''):
     if a == b:
         return True
+    if column.replace('_', '').lower() not in _CONTINUOUS:
+        # Matrix scores are JSON numbers, while their CSV counterparts are text.
+        return str(a) == str(b)
     try:
         x, y = float(a), float(b)
     except (ValueError, TypeError):
@@ -247,7 +269,7 @@ def table_equal(a, b, columns=None):
         return False
     if not aa:
         return a.read_text().splitlines()[0] == b.read_text().splitlines()[0]
-    return all(x.keys() == y.keys() and all(equal_cell(x[k], y[k]) for k in x)
+    return all(x.keys() == y.keys() and all(equal_cell(x[k], y[k], k) for k in x)
                for x, y in zip(aa, bb))
 
 
@@ -579,7 +601,7 @@ def robustness44(matrix, out):
                     else:
                         x, y = canonical_table44(a, columns), canonical_table44(b, columns)
                         same = len(x) == len(y) and all(
-                            u.keys() == v.keys() and all(equal_cell(u[k], v[k]) for k in u)
+                            u.keys() == v.keys() and all(equal_cell(u[k], v[k], k) for k in u)
                             for u, v in zip(x, y))
                         if not x and not y:
                             same = a.read_text().splitlines()[0] == b.read_text().splitlines()[0]
@@ -669,9 +691,11 @@ def evaluation_comparison(a, b):
             same = x == y
         else:
             x, y = rows(aa[name]), rows(bb[name])
-            def exact(u, v):
+            def exact(u, v, column):
                 if u == v:
                     return True
+                if column.replace('_', '').lower() not in _CONTINUOUS:
+                    return False
                 try:
                     from decimal import Decimal
                     a, b = Decimal(u), Decimal(v)
@@ -679,11 +703,11 @@ def evaluation_comparison(a, b):
                 except (ValueError, ArithmeticError):
                     return False
             same = len(x) == len(y) and all(
-                u.keys() == v.keys() and all(exact(u[k], v[k]) for k in u) for u, v in zip(x, y))
+                u.keys() == v.keys() and all(exact(u[k], v[k], k) for k in u) for u, v in zip(x, y))
         if not same:
             differences.append(name)
     return dict(files=len(aa), equal=not differences, differing_files=differences,
-                scope='All evaluation CSV/JSON values and order; checkpoint_root excluded; numeric CSV spelling equivalent; no tolerance')
+                scope='All evaluation CSV/JSON values and order; checkpoint_root excluded; continuous CSV spelling equivalent; no tolerance')
 
 
 def depth_data(args, metadata):
@@ -802,7 +826,7 @@ def matrix44_provenance(root, out, metadata):
             if reference[key] != baseline[key]:
                 raise ValueError('Tracked scalar summary differs from archived baseline')
             for c in r['comparisons']:
-                if not equal_cell(reference[key][c['metric']], c['actual']):
+                if not equal_cell(reference[key][c['metric']], c['actual'], c['metric']):
                     raise ValueError('Matrix score differs from tracked scalar summary')
         elif r['status'] != 'NO_TRUTH':
             raise ValueError('Unexpected matrix status')
@@ -926,7 +950,7 @@ def main():
                     timing_scope='run command only, excluding separate init and evaluate; no repeated-run error bars',
                     peak_rss_scope='GNU time maximum resident set size; not a sum of worker RSS',
                     mosaic_chromosome=args.mosaic_chromosome,
-                    limitations=['Only founder_refit truth scores are present; no stage-by-stage trajectory.',
+                    limitations=['Component figures use the same final founder stage as the scalar scores.',
                                  'Perturbations are repeated analyses of the same data, not independent simulations.',
                                  'TroMau and actm3 have no individual-level ground truth.',
                                  'Stress changes several conditions simultaneously; no depth-only sensitivity curve.'])

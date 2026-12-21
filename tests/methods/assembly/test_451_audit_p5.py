@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import itertools
 import threading
-import time
 from concurrent.futures import Future
 from pathlib import Path
 
@@ -35,57 +34,23 @@ from tests.support.site_posterior import symmetric_ball
 TOL = dict(rtol=1e-9, atol=1e-10)
 
 
-def test_p5_01_and_p5_06_refinement_team_serialized_numba_authority_and_finish_ordering(monkeypatch):
-    """P5-01 & P5-06:
-    - RefinementTeam.map() and concurrent() pin Numba threads once outside worker fanout, never call
-      numba.set_num_threads from inside worker threads, and restore original threads after all workers join.
-    - _ChildTeam.scope() never re-calls _ChildTeam.cores / shares.allocation on teardown.
-    - In concurrent(), shares.finish(index) always completes strictly BEFORE fut.set_result / set_exception."""
-    lock = threading.Lock()
-    state = {"threads": 4}
-    set_log: list[tuple[int, int]] = []
-    main_ident = threading.get_ident()
+def test_p5_01_and_p5_06_refinement_worker_masks_and_finish_ordering(monkeypatch):
+    """New OpenMP workers start with the pool mask. Check restoration and result order."""
+    state = threading.local()
 
     def fake_get() -> int:
-        with lock:
-            return state["threads"]
+        return getattr(state, "threads", 4)
 
     def fake_set(val: int) -> None:
-        with lock:
-            state["threads"] = int(val)
-            set_log.append((threading.get_ident(), int(val)))
+        state.threads = int(val)
 
     monkeypatch.setattr(asm_team, "_numba_cap", lambda: 4)
+    monkeypatch.setattr(numba.config, "NUMBA_NUM_THREADS", 4)
     monkeypatch.setattr(numba, "get_num_threads", fake_get)
     monkeypatch.setattr(numba, "set_num_threads", fake_set)
-
-    # 1. RefinementTeam.map: 8 parallel items on 4 cores.
     t = asm_team.RefinementTeam(4)
-    seen_in_map: list[int] = []
-
-    def map_fn(x: int) -> int:
-        seen_in_map.append(fake_get())
-        time.sleep(0.005)
-        return x * 3
-
-    out = t.map(map_fn, list(range(8)))
-    assert out == [x * 3 for x in range(8)]
-    assert seen_in_map == [1] * 8
+    assert t.map(lambda x: (x * 3, fake_get()), list(range(8))) == [(x * 3, 1) for x in range(8)]
     assert fake_get() == 4
-    # Every set_num_threads call occurred on the coordinating thread (never from worker threads).
-    assert all(tid == main_ident for tid, _ in set_log)
-
-    # 2. RefinementTeam.concurrent: verify serialized Numba pin, _ChildTeam.scope() teardown does not call
-    #    shares.allocation, and shares.finish(index) runs strictly BEFORE fut.set_result!
-    set_log.clear()
-    alloc_calls = [0]
-    orig_alloc = asm_team._Shares.allocation
-
-    def spy_alloc(self, index: int, hold: int = 0) -> int:
-        alloc_calls[0] += 1
-        return orig_alloc(self, index, hold)
-
-    monkeypatch.setattr(asm_team._Shares, "allocation", spy_alloc)
 
     finish_before_set_result: list[bool] = []
     active_shares_ref: list[asm_team._Shares] = []
@@ -109,26 +74,29 @@ def test_p5_01_and_p5_06_refinement_team_serialized_numba_authority_and_finish_o
 
     monkeypatch.setattr(Future, "set_result", spy_set_result)
 
-    seen_in_conc: list[int] = []
-
     def make_child(i: int):
         def fn(child):
-            seen_in_conc.append(fake_get())
-            with child.scope(2):
-                time.sleep(0.004)
+            assert fake_get() == 1
+            with child.scope(4):
+                assert fake_get() == 1
             return i + 10
-
         return fn
 
-    res = list(t.concurrent([make_child(i) for i in range(6)]))
+    res = list(t.concurrent([make_child(i) for i in range(6)], caps=[1] * 6))
     assert res == [(i, i + 10) for i in range(6)]
-    assert seen_in_conc == [1] * 6
     assert fake_get() == 4
-    assert all(tid == main_ident for tid, _ in set_log)
-    # _ChildTeam.scope() did not invoke shares.allocation at all (neither on entry nor teardown).
-    assert alloc_calls[0] == 0
     # Every child freed its share BEFORE completing its Future (P5-06).
     assert finish_before_set_result == [True] * 6
+
+    # A nested map must leave the outer worker free to use its full share again.
+    def nested(child):
+        assert fake_get() == 2
+        assert child.map(lambda _: fake_get(), [0, 1]) == [1, 1]
+        with child.scope(2):
+            return fake_get()
+    assert list(t.concurrent([nested, nested], caps=[2, 2])) == [(0, 2), (1, 2)]
+    assert fake_get() == 4
+
 
 
 def test_p5_02_previous_selection_round_handles_arbitrary_context_levels():

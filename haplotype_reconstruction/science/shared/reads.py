@@ -238,11 +238,11 @@ def fit_survival(sharing, parameters: ReadStateParameters, z: float) -> ReadSurv
     """Fit the read-length law to a ReadSharing record (science.evidence.read_sharing): every measured lag bin's signed
     estimate (``excess``) weighted by its delete-one-sample jackknife standard error, each bin's model value the
     average of (l - d)+ over its lags, non-negative least squares on the length grid. Bins beyond the published reach
-    are measured too and enter as measured (the reach is a reporting limit, not zero overlap). The loss is 1 - the
-    fitted curve at d = 0, clipped to [0, maximum_loss]; the unclipped value is kept as ``fitted_loss``. Sharing is
-    detected when some usable bin's excess exceeds ``z`` standard errors (the run's family-wise z*, family_z); else the
-    library shows none (no_survival). The memoryless carry is then fitted on the same curve at that loss
-    (refit_carry)."""
+    are measured too and enter as measured (the reach is a reporting limit, not zero overlap). The diagnostic fitted_loss is
+    one minus the unscaled curve at zero. Fit the carry at the clipped loss, then scale the loss, carry and
+    mixture weights by the smooth detection weight. The normalised overlap cancels the common weight.
+    A library below detection has no survival.
+    """
     edges = np.asarray(sharing.edges, dtype=np.float64)
     excess = np.asarray(sharing.excess, dtype=np.float64)
     error = np.asarray(sharing.standard_error, dtype=np.float64)

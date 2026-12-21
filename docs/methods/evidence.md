@@ -173,7 +173,10 @@ Cost and scope: O(G I (B Q^2 + (J Q)^3 + R_B S_b)). These terms describe the uni
 <a id="ec14"></a>
 ## ec14 Sample QC: statistic, working threshold, applicability guards and flags
 
-Check minimum sample/cell and fraction-separation applicability first. Profile finite alternatives against the null, take the fixed first maximum, and form the nonnegative likelihood-ratio statistic. Flag a library inclusively at the working threshold. Record inapplicability; flagged libraries affect r5 and founder construction, not their own later phasing. Leave the reported foreign amplitude empty when its fitted mixture share is zero.
+Check minimum sample/cell and fraction-separation applicability first. Profile finite alternatives against the null, use the largest fitted grid likelihood for the nonnegative likelihood-ratio statistic, and apply the
+sample-count and amplitude-range weights. An interior winner can refine the reported fraction by parabolic
+interpolation on log amplitude, with a linear interpolation of its mixture share. The flag uses the fitted
+grid statistic throughout. Flag a library inclusively at the working threshold. Record inapplicability; flagged libraries affect r5 and founder construction, not their own later phasing. Leave the reported foreign amplitude empty when its fitted mixture share is zero.
 
 For each library with an eligible cell, the report gives two working 80% power limits. At amplitude
 $a$ and foreign share $c$, let $q_b(k)$ be the fitted ordinary null law for the cell's orientation and
