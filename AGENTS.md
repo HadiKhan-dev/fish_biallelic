@@ -7,6 +7,9 @@ repository and its allocations. An explicit instruction from the owner in the cu
 A date tag such as [15 Nov] marks an owner ruling of 2026: its words and the incident behind it are in
 `AGENTS_HISTORY.md`, read when a rule's reason matters.
 
+**CSD3 startup.** Prefer the configured `csd3-workspace` permission profile. Check `hostname` and `pwd -P` once.
+If Bubblewrap cannot create a namespace (`ENOSPC`), use §7.4 and continue the task.
+
 ## The cardinal rule: one front at a time [16 Nov]
 
 Work on one item until it is resolved: done with its check passed, or blocked with the reason and what unblocks it
@@ -819,13 +822,32 @@ coincided with an I/O error burst in a live campaign on 27 Nov).
 
 ### 7.4 Sandbox on CSD3
 
-- `bwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)` is a
-  namespace failure, not a full disk: the agent already runs inside a user namespace. Run ordinary commands through the
-  orchestrator's normal workspace sandbox (in Codex, possibly `csd3-workspace`), never requesting full access or
-  escalation to avoid it. Edit with a reviewed unified diff and system `patch` unless a higher-priority instruction
-  requires a patch helper; inspect the result and stay inside approved roots. If a required helper fails once with this
-  error, use the permitted fallback rather than retrying. Validate as usual, `git diff --check` included. If ordinary
-  commands fail the same way, stop and report; never bypass access controls (this file cannot disable an outer sandbox).
+- Prefer the existing `csd3-workspace` permission profile for CSD3 sessions where permitted. It retains workspace
+  write limits and uses the host's configured network policy. Check the active profile if available. A chat can
+  start under `:workspace` even when `default_permissions` names `csd3-workspace`. Use ordinary `exec_command`
+  with the project `workdir` and no permission override when it works.
+  For a new saved CLI chat, the verified launch from the project directory is
+  `codex exec -C "$(pwd -P)" -c 'default_permissions="csd3-workspace"' --thread-source cli "TASK"`.
+  Supply the actual task and keep the normal approval policy. A fresh chat with this setting ran
+  `hostname && pwd -P` without escalation. Do not start a second copy of ongoing work.
+- `bwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)`
+  occurs before the command runs. CSD3 can set `max_net_namespaces` to zero. On the same node, `pwd -P` failed
+  under `:workspace` and passed under `csd3-workspace`. Use the first working route below for the session.
+  1. If only the patch helper fails, keep ordinary shell execution. Send a reviewed unified diff to `patch -p0`
+     on stdin, unless higher-priority instructions require a different helper.
+     If RDS group mapping prevents patch from setting the owner, use `patch -s -p0 -o -`, check the complete
+     output and write it back through the existing file to preserve ownership and mode.
+  2. If ordinary commands fail, prefer the named profile through the orchestrator when offered and authorized.
+     For a session pinned to `:workspace`, use the outer tool's approval process to run the scoped command
+     `codex sandbox -P csd3-workspace --include-managed-config -C "$root" -- pwd -P` with the authorized project
+     directory as `root`. Verify the path, then replace `pwd -P` with the intended command. This selects the
+     profile for that invocation only. It cannot change the parent chat's permissions.
+  3. When outer approval is required, use `sandbox_permissions: "require_escalated"` with a short, specific
+     `justification`. Group related checks, reuse results and avoid repeated failed probes. For work outside the
+     named profile's reach, request review only for the specific authorized operation. Never bypass a denial,
+     grant blanket access, change namespace limits or restart a runner. Report any remaining blocker.
+- Stay within approved paths. Check job state before retrying an uncertain submission. Inspect edits and run
+  `git diff --check` on the affected paths.
 - The Codex runner's `TMPDIR` is persistent private storage, set host-side in `/home/ahk39/.codex/.env` as
   `TMPDIR=/rds/project/rds-8b3VcZwY7rY/projects/claude_lab/codex-runner-tmp` [2 Nov]. Preserve the setting and the
   directory during cleanup; it is runner scratch, not a place for results. After a runner restart or host change, check
