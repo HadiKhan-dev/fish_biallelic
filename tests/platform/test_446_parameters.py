@@ -6,9 +6,9 @@ Covers:
 - Exact contracts of ``state_meta``, ``state_float``, ``state_int``, ``state_bool``, ``is_finite_real``,
   ``is_int_value``, ``require_positive``, ``require_nonneg``, ``require_bounds``, ``require_int``, and
   ``require_choice`` across Python scalars, NumPy scalars, booleans, ``np.bool_``, NaN, Inf, and huge ints.
-- Runtime structural parity across all 19 ``science/**/*parameters*.py`` modules (37 dataclasses, 359 fields,
+- Runtime structural parity across all 19 ``science/**/*parameters*.py`` modules (37 dataclasses, 360 fields,
   zero missing ``provenance`` or ``units``, exact ``state_meta`` fields, plain Python/NumPy scalar types on
-  module-level ``UPPER_CASE`` globals for Numba, ``MODEL_SCHEMA_VERSION == 3``, payload roundtrips, and
+  module-level ``UPPER_CASE`` globals for Numba, ``MODEL_SCHEMA_VERSION == 4``, payload roundtrips, and
   ``SitePosteriorParameters.vector``).
 - ``__post_init__`` validation across all 15 validating parameter dataclasses (exact exception types
   ``SettingsError`` vs ``ValueError``, boundary acceptance, and rejection of invalid/NaN/bool inputs).
@@ -65,7 +65,7 @@ EXPECTED_COUNTS: dict[str, tuple[int, int, int, int, int]] = {
     "science.evidence.read_model.parameters": (1, 9, 9, 0, 0),
     "science.observation.parameters": (1, 11, 11, 11, 0),
     "science.painting.parameters": (2, 66, 66, 66, 66),
-    "science.pedigree.budget.parameters": (1, 14, 14, 14, 0),
+    "science.pedigree.budget.parameters": (1, 15, 15, 15, 0),
     "science.pedigree.material_parameters": (1, 3, 3, 3, 0),
     "science.pedigree.parameters": (2, 4, 4, 0, 0),
     "science.phase.parameters": (1, 19, 19, 19, 0),
@@ -253,9 +253,9 @@ def test_all_19_science_parameter_modules_metadata_types_and_roundtrips():
         assert (got_f, got_prov, got_units, got_role) == (want_f, want_prov, want_units, want_role), short_name
         total_fields += got_f
 
-    assert (total_dc, total_fields) == (37, 359)
-    # Preserve W1-STORE-PED schema bump and exact int type.
-    assert budget_parameters.MODEL_SCHEMA_VERSION == 3
+    assert (total_dc, total_fields) == (37, 360)
+    # The compact pedigree predictors use the schema-4 asset layout.
+    assert budget_parameters.MODEL_SCHEMA_VERSION == 4
     assert type(budget_parameters.MODEL_SCHEMA_VERSION) is int
     # Exact Python scalar types for Numba-mirrored budget constants.
     assert type(budget_parameters.H_SCALE) is float and budget_parameters.H_SCALE == 10.0  # exact: stored constant

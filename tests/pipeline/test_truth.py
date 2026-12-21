@@ -9,9 +9,9 @@ import pytest
 # release completeness, genotype errors, founder accuracy/completeness, phasing, pedigree recovery or crossovers.
 # 4.45 baselines by design (seeds refreshed 404/401/402/405 -> 604/501/502/905 after A34-P02 replaced the per-bp
 # draw_sites RNG stream with exact piecewise-constant run sampling; 4.44.0 scored the old draws identically and 4.45
-# recovers 46/46 exact K across the 7 non-sparse release-benchmark arms + 122/122 across probed seeds; all accuracy
-# floors below are unchanged, and structure's edge_floor scales proportionally from 36/54 (66.7%) to 28/40 (70.0%) for
-# seed 905's 40-edge pedigree, which also exercises a calibrated second-parent set): called fraction, genotype error,
+# recovers 46/46 exact K across the 7 non-sparse release-benchmark arms + 122/122 across probed seeds).
+# Structure's edge_floor scales from 36/54 (66.7%) to 28/40 (70.0%) for seed 905's 40-edge pedigree.
+# The historical columns give called fraction, genotype error,
 # founder called error / (errors + missing), phased share, correct edges / true edges (exact configs / correct parent
 # states), crossover called/exposed, crossover hit rate:
 # core      (s604) .9800 / .000062 / .000000 (.00000) / .9924 / 120/120 (79/79) / .9353 / 1.0000;
@@ -56,10 +56,19 @@ def check_truth_summary(
     assert pedigree["extra_edges"] == 0
     assert pedigree["correct_edges"] >= edge_floor
     assert pedigree["correct_edges"] + pedigree["missing_edges"] == pedigree["true_edges"]
+    # 4.55 can retain a correct named parent while withholding the count. Previously structure
+    # needed 28 resolved counts. Across all four fixtures require a useful answer for at least
+    # two thirds of samples and no errors in any issued statement. The three answer kinds
+    # are disjoint. Only exact configurations and joint sets resolve the count.
+    samples = sum(pedigree["expected_states"].values())
+    answered = samples - pedigree["unresolved"]
+    resolved = pedigree["exact_configurations"] + pedigree["correct_set_answers"]
+    assert 3 * answered >= 2 * samples
+    assert resolved + pedigree["correct_partial_answers"] == answered
+    assert pedigree["correct_parent_states"] == resolved
     if design == "structure":
         assert pedigree["expected_states"]["one_observed_parent"] == 12
         assert pedigree["true_edges"] == 40
-        assert pedigree["correct_parent_states"] >= 28
         assert pedigree["exact_configurations"] >= 26
 
     # 4.43 baseline interval hit rates are 99.1–100%, with 90.0–96.5% as many called intervals

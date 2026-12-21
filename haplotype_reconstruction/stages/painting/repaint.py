@@ -22,6 +22,7 @@ from ...core.errors import InvariantError
 from ...core.ties import TieSettings
 from ...engine.cpu import thread_team
 from ...science.painting.read_inputs import ReadEmissionBuilder
+from ...science.pedigree.prepare import ReferenceSupport
 from ...science.pedigree.reference import for_pedigree
 from ...store.protocol import bound_payload_identity, claim, mark_complete, publish
 from ..framework import RecordKey, ResourceRequest, Task, has_matching_record, record_keys
@@ -118,10 +119,12 @@ def run(
             fine = None
             cohort = calibration_records.reference_law(store, reader.manifest, contig, source.loo_frequencies)
             batch = max(1, team)
+            preparation = resolved.parameters.pedigree.preparation
+            support = ReferenceSupport(preparation.markers_per_bin)
             builder = build_emission_builder(
                 file, evidence_id, cohort, calibration["confidence_correlation"], parameters,
                 batch=batch, allele_misread=calibration["allele_misread"], read_setup=read_setup,
-                corrected_rows=corrected_rows,
+                corrected_rows=corrected_rows, observe_reference=support.observe,
                 contamination_weights=getattr(source.likelihoods, "contamination_weights", None),
                 fixed_error=resolved.parameters.evidence.read_model.fixed_error,
                 label_correlation=None, resident=source if isinstance(source, ContigEvidence) else None,
@@ -137,7 +140,7 @@ def run(
                 site_correlation=calibration["path_correlation"],
                 confidence_correlation=calibration["confidence_correlation"], copy_mass=copy_mass,
             )
-            return for_pedigree(painted, source, genetic_map, resolved.parameters.pedigree.preparation)
+            return for_pedigree(painted, source, genetic_map, preparation, support=support)
 
         if np.any(flagged):
             source, corrected_rows = contamination.corrected_evidence_with_rows(

@@ -105,3 +105,81 @@ def test_block_chunking_does_not_change_the_bound(seed, monkeypatch):
     if whole[1] is not None:
         # Same terms summed block chunk by block chunk: 1e-12 relative covers the reassociation.
         np.testing.assert_allclose(chunked[1], whole[1], rtol=1e-9)
+
+
+def test_shared_omission_proves_the_joint_margin_across_disjoint_carriers(monkeypatch):
+    # Every sample can individually choose a zero-loss omission, but no block
+    # can omit a row for all samples without losing half of them.
+    n = 16
+    carrier = np.arange(n) % 2
+    sigma = np.stack((-carrier, carrier - 1, -carrier, carrier - 1)).astype(float)
+    starts = np.array([0, 2])
+    score = np.zeros(n)
+    norm = np.zeros(n)
+    ref = criterion.deletion_bound_excludes(
+        score, sigma, starts, norm, COST, tolerance=1e-7, config=CONFIG, seed_key=0
+    )
+    assert ref[0] and ref[1] > 0.1
+    monkeypatch.setattr(criterion, "_CHUNK_ENTRIES", 1)
+    perm = np.arange(n)[::-1]
+    sub = np.column_stack((np.zeros_like(sigma), sigma))
+    again = criterion.deletion_bound_excludes(
+        score, sub, starts, norm, COST, tolerance=1e-7, config=CONFIG, seed_key=0, sample_indices=n + perm
+    )
+    assert again[0]
+    # Allow for reduction order across blocks and samples, far below the margin.
+    np.testing.assert_allclose(again[1], ref[1], rtol=1e-8, atol=1e-8)
+    candidates = list(worst_case_scores(sigma, starts, norm, (2, 2)))
+    for smaller, shadow in itertools.product(candidates, repeat=2):
+        test = criterion.decide(score, smaller, shadow, COST, kind="deletion", config=CONFIG, seed_key=[0])
+        assert test.accept_larger and not test.ambiguous
+        assert test.band[0] >= ref[1] - 1e-7
+
+
+def test_few_carriers_still_require_full_refitting():
+    carrier = np.arange(16) < 2
+    sigma = np.stack((-20.0 * carrier, -20.0 * ~carrier))
+    zeros = np.zeros(len(carrier))
+    # A strong point margin can rest on two carriers that the ordinary
+    # resampling guard omits together. The lower endpoint must be checked.
+    excluded, _ = criterion.deletion_bound_excludes(
+        zeros, sigma, np.array([0]), zeros, COST, tolerance=1e-7, config=CONFIG, seed_key=0
+    )
+    assert not excluded
+
+
+def test_omission_guard_uses_one_sample_subset_for_the_whole_chromosome(monkeypatch):
+    # At each block two different sets of three carriers support the two
+    # rows. The sets also differ across blocks. Resampling can miss all
+    # carriers at a particular block, but cannot do so at every block.
+    blocks = 6
+    n = 6 * blocks
+    starts = np.arange(0, 2 * blocks, 2)
+    sigma = -np.eye(2 * blocks).repeat(3, axis=1)
+    score = np.full(n, -0.05)
+    cost = criterion.CountCost(3, 0.5, 0.0)
+    args = (score, sigma, starts, np.zeros(n), cost)
+    kw = dict(tolerance=1e-7, config=CONFIG, seed_key=0)
+    proved, bound = criterion.deletion_bound_excludes(*args, **kw)
+    assert proved and bound > 0.5
+    # Validate the claimed tail for every individual option vector. The
+    # union bound covers every pairing of these vectors as total and shadow.
+    from haplotype_reconstruction.science.assembly.count_rule.interval import (
+        analytic_dirichlet_quantile,
+        omission_ceiling,
+    )
+    for candidate in worst_case_scores(sigma, starts, np.zeros(n), (2,) * blocks):
+        gain = score - candidate
+        level = CONFIG.bootstrap_level
+        tail = analytic_dirichlet_quantile(gain, (1 - level) / 4, offset=cost.threshold)
+        cap = omission_ceiling(gain, cost.threshold, level)
+        assert min(tail, cap) >= bound - 1e-7
+    monkeypatch.setattr(criterion, "_CHUNK_ENTRIES", 1)
+    single, value = criterion.deletion_bound_excludes(*args, **kw)
+    assert single
+    # Reassociating block reductions should only cause negligible differences.
+    np.testing.assert_allclose(value, bound, rtol=1e-8, atol=1e-8)
+    # Concentrate all support on the same carriers instead. This is a real
+    # weak count, even though the point margin and per-block spectra match.
+    same = np.tile(sigma[:2], (blocks, 1))
+    assert not criterion.deletion_bound_excludes(score, same, starts, np.zeros(n), cost, **kw)[0]

@@ -10,20 +10,23 @@ Method: docs/methods/pedigree.md#preparation-markers-and-source-factors
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Protocol
 
 import numpy as np
+from numba import get_num_threads, prange
 
 from ...contracts.evidence import ContigEvidence
 from ...contracts.genetic_map import ChromosomeGeneticMap
-from ...contracts.likelihoods import gather_likelihoods
-from ...contracts.observations import gather_observed
+from ...contracts.likelihoods import CodedLikelihoods, coded_arguments, gather_likelihoods, readonly
+from ...contracts.observations import PairArray, gather_observed
 from ...contracts.painting import ComponentPainting, Painting, TrackStatus
 from ...contracts.pedigree import PreparedChromosome, PreparedComponent, ReferenceComponent, ReferenceProjection
 from ...core.errors import InputError
+from ...core.kernels import bounded_team, kernel, ro_view
 from ...core.positions import insertion_indices
 from ..painting.parameters import INFORMATIVE_SPREAD
-from ..shared.observation import mix_likelihoods
+from ..shared.observation import misread_unordered
 from ..shared.recombination import haldane_fraction
 from .parameters import PreparationParameters
 
@@ -33,6 +36,8 @@ _UNANCHORED_STATUS = TrackStatus.UNANCHORED_TRAJECTORY
 _LOCAL_ALLELE_EQUIVALENCE_STATUS = TrackStatus.LOCAL_ALLELE_EQUIVALENCE
 SELECTOR_SWITCH_FLOOR = 1e-15
 _EVIDENCE_CHECK_CHUNK = 256
+# At most 1.5 MiB of gathered float64 GL triples. Read long columns for sample-major window sources.
+_EVIDENCE_TILE_CELLS = 1 << 16
 OMITTED = "no_observed_nonuniform_component_evidence"
 
 
@@ -45,10 +50,13 @@ def selected_markers(
     endpoint-anchored, mirror-symmetric stride across ``[first, last - 1]`` (and the
     midpoint ``first + (count - 1) // 2`` when ``markers_per_bin == 1``).
     """
-    n_bins = len(bin_edges) - 1
+    return _select_offsets(insertion_indices(positions, bin_edges), markers_per_bin)
+
+
+def _select_offsets(bin_offsets: np.ndarray, markers_per_bin: int) -> tuple[np.ndarray, np.ndarray]:
+    n_bins = len(bin_offsets) - 1
     chosen = []
     counts = np.zeros(n_bins, dtype=np.int64)
-    bin_offsets = insertion_indices(positions, bin_edges)
     for block in range(n_bins):
         if markers_per_bin < 1:
             continue
@@ -106,6 +114,172 @@ class ReferenceEvidence(Protocol):
     search_alleles_reversed: bool
 
 
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _informative(a, b, c, keep, misread):
+    # Preserve the order of the original spread comparison on either side of misread == 0.
+    if misread == 0.0:
+        return keep * (max(a, b, c) - min(a, b, c)) > INFORMATIVE_SPREAD
+    a, b, c = misread_unordered(a, b, c, misread)
+    a, b, c = keep * a, keep * b, keep * c
+    return max(a, b, c) - min(a, b, c) > INFORMATIVE_SPREAD
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _dense_row(gl, observed, columns, row, keep, misread):
+    for col in columns:
+        if observed[row, col] and _informative(
+            gl[row, col, 0], gl[row, col, 1], gl[row, col, 2], keep, misread
+        ):
+            return True
+    return False
+
+
+@kernel(overloads="f64[3]:ro, b[2]:ro, i64[1]:ro, f64*2, i64", cache=True, parallel=True, nogil=True)
+def _has_support(gl, observed, columns, keep, misread, workers):
+    """Test observed selected cells in sample-major order, without a dense gather or spread tensor."""
+    hits = 0
+    for lane in prange(workers):
+        found = False
+        for row in range(lane * len(gl) // workers, (lane + 1) * len(gl) // workers):
+            if _dense_row(gl, observed, columns, row, keep, misread):
+                found = True
+                break
+        hits += int(found)
+    return hits > 0
+
+
+@kernel(
+    overloads=(
+        "u8[1]:ro, i64[1]:ro*2, f64[2]:ro, u8[2]:ro, u16[2]:ro, u32[2]:ro, i32[2]:ro, "
+        "f64[3]:ro, b[2]:ro, i64[1]:ro, f64*2, i64"
+    ),
+    cache=True, parallel=True, nogil=True,
+)
+def _coded_support(
+    widths, rows, offsets, values, c8, c16, c32, pairs, dense, observed, columns, keep, misread, workers,
+):
+    """Evaluate each sampled code against its exact count pair and GL without expanding a row."""
+    hits = 0
+    for lane in prange(workers):
+        supported = False
+        for sample in range(lane * len(widths) // workers, (lane + 1) * len(widths) // workers):
+            row = rows[sample]
+            width = widths[sample]
+            if width == 0:
+                supported = _dense_row(dense, observed, columns, row, keep, misread)
+            else:
+                supported = False
+                previous = -1
+                for col in columns:
+                    if width == 1:
+                        code = np.int64(c8[row, col])
+                    elif width == 2:
+                        code = np.int64(c16[row, col])
+                    else:
+                        code = np.int64(c32[row, col])
+                    if code == previous:
+                        continue
+                    previous = code
+                    j = offsets[sample] + code
+                    if (pairs[j, 0] != 0 or pairs[j, 1] != 0) and _informative(
+                        values[j, 0], values[j, 1], values[j, 2], keep, misread
+                    ):
+                        supported = True
+                        break
+            if supported:
+                break
+        hits += int(supported)
+    return hits > 0
+
+
+def _observed_spread(gl, observed, columns, keep, misread):
+    with bounded_team(gl.shape[0]):
+        return _has_support(ro_view(gl), ro_view(observed), ro_view(columns), keep, misread, get_num_threads())
+
+
+@dataclass
+class _Selection:
+    chosen: np.ndarray
+    sizes: np.ndarray
+    offsets: np.ndarray
+    prefix: np.ndarray
+    supported: bool = False
+
+
+class ReferenceSupport:
+    """One corrected reference decode's selection and evidence witnesses, never checkpointed.
+
+    The refitted reference grid is fixed for the fit and decode of each disjoint component.
+    All batches see the same selected sites in that component. One informative cell suffices.
+    In its absence a negative result requires every sample in every bin. Restored batches
+    may leave gaps, in which case preparation reads the evidence directly.
+    """
+
+    def __init__(self, markers_per_bin: int):
+        self.markers_per_bin = markers_per_bin
+        self.components: dict[tuple[int, int, int], _Selection] = {}
+
+    def observe(self, gl, seen, sites, starts, stops, lo, hi, first_sample, epsilon, misread):
+        # sites is in contig coordinates even when the emission builder holds a resident copy.
+        key = (int(sites[0]), int(sites[-1]), len(sites))
+        part = self.components.get(key)
+        if part is None:
+            chosen, sizes = _select_offsets(np.r_[starts, stops[-1]], self.markers_per_bin)
+            part = _Selection(chosen, sizes, np.r_[0, np.cumsum(sizes)], np.zeros_like(sizes))
+            self.components[key] = part
+        if part.supported:
+            return
+        prefix = part.prefix[lo:hi]
+        stop = first_sample + len(gl)
+        if np.all(prefix >= stop):
+            return
+        columns = part.chosen[part.offsets[lo]:part.offsets[hi]] - starts[lo]
+        part.supported = _observed_spread(gl, seen, columns, 1.0 - epsilon, misread)
+        if not part.supported:
+            # A later range cannot fill a missing earlier batch. Never count a repeated fit twice.
+            np.maximum(prefix, stop, out=prefix, where=prefix >= first_sample)
+
+
+def _read_support(evidence, columns, keep, misread):
+    """Fallback for direct callers and interrupted reference decodes."""
+    gl, seen = evidence.likelihoods, evidence.observed
+    if (isinstance(gl, np.ndarray) and isinstance(seen, np.ndarray)
+            and gl.flags.c_contiguous and seen.flags.c_contiguous
+            and gl.dtype == np.float64 and seen.dtype == np.bool_):
+        # Keep the cheap first-chunk witness. A sparse remainder walks each row once.
+        if _observed_spread(gl, seen, columns[:_EVIDENCE_CHECK_CHUNK], keep, misread):
+            return True
+        return len(columns) > _EVIDENCE_CHECK_CHUNK and _observed_spread(
+            gl, seen, columns[_EVIDENCE_CHECK_CHUNK:], keep, misread
+        )
+    # Only the matching unmasked count dictionary supplies exact observation flags.
+    # Corrected views and windows must perform their own gather below.
+    if (isinstance(gl, CodedLikelihoods) and isinstance(seen, PairArray)
+            and seen.source is gl and seen.kind == "observed" and seen.excluded is None
+            and seen.start == 0 and seen.shape == gl.shape[:2]):
+        args = (*coded_arguments(gl, "values"), readonly(gl.pairs, np.int32),
+                readonly(gl.dense, np.float64), readonly(seen.dense, np.bool_))
+        with bounded_team(gl.shape[0]):
+            if _coded_support(*args, ro_view(columns[:_EVIDENCE_CHECK_CHUNK]), keep, misread, get_num_threads()):
+                return True
+            return len(columns) > _EVIDENCE_CHECK_CHUNK and _coded_support(
+                *args, ro_view(columns[_EVIDENCE_CHECK_CHUNK:]), keep, misread, get_num_threads()
+            )
+    # A short-circuit between bounded tiles also avoids cycling a window reader through
+    # all sample rows once per 256 sites. Skip GL decoding on entirely unobserved tiles.
+    rows = max(1, _EVIDENCE_TILE_CELLS // max(1, len(columns)))
+    for first in range(0, gl.shape[0], rows):
+        samples = slice(first, min(first + rows, gl.shape[0]))
+        for left in range(0, len(columns), _EVIDENCE_TILE_CELLS):
+            sub = columns[left:left + _EVIDENCE_TILE_CELLS]
+            observed = gather_observed(seen, sub, samples)
+            if np.any(observed):
+                values = gather_likelihoods(gl, sub, samples)
+                if _observed_spread(values, observed, np.arange(len(sub), dtype=np.int64), keep, misread):
+                    return True
+    return False
+
+
 def _supported_markers(
     painted: ComponentPainting,
     evidence: ReferenceEvidence,
@@ -114,6 +288,7 @@ def _supported_markers(
     allele_misread: float,
     cohort=None,
     contig: str = "unknown",
+    support: ReferenceSupport | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Keep the complete selection iff any selected, observed cell has nonuniform evidence.
 
@@ -127,30 +302,31 @@ def _supported_markers(
     misread = float(allele_misread)
     states = painted.states
     sites = _evidence_sites(evidence.positions, states.positions, contig=contig)
-    chosen, sizes = selected_markers(states.positions, painted.bins.edges, config.markers_per_bin)
-    keep = 1.0 - eps
-    for lo in range(0, len(chosen), _EVIDENCE_CHECK_CHUNK):
-        sub = sites[chosen[lo : lo + _EVIDENCE_CHECK_CHUNK]]
-        raw_gl = gather_likelihoods(evidence.likelihoods, sub)
-        if misread == 0.0:
-            spread = keep * np.ptp(raw_gl, axis=-1)
-        else:
-            gl = mix_likelihoods(raw_gl, np.zeros(raw_gl.shape[:2], dtype=np.float64), eps, misread)
-            spread = np.ptp(gl, axis=-1)
-        seen = gather_observed(evidence.observed, sub)
-        if np.any(seen & (spread > INFORMATIVE_SPREAD)):
+    part = None
+    if support is not None and len(sites):
+        part = support.components.get((int(sites[0]), int(sites[-1]), len(sites)))
+    if part is not None:
+        chosen, sizes = part.chosen, part.sizes
+        if part.supported:
             return chosen, sizes
+        if np.all(part.prefix == evidence.likelihoods.shape[0]):
+            return np.empty(0, dtype=np.int64), np.zeros_like(sizes)
+    else:
+        chosen, sizes = selected_markers(states.positions, painted.bins.edges, config.markers_per_bin)
+    if len(chosen) and _read_support(evidence, sites[chosen], 1.0 - eps, misread):
+        return chosen, sizes
     return np.empty(0, dtype=np.int64), np.zeros_like(sizes)
 
 
 def selected_component(
     painted: ComponentPainting, evidence: ReferenceEvidence, config: PreparationParameters,
     robustness_epsilon: float, allele_misread: float, cohort=None, contig: str = "unknown",
+    support: ReferenceSupport | None = None,
 ) -> ReferenceComponent:
     """Project once onto the selected markers, preserving reference centers and class order."""
     if len(painted.bins.centers):
         chosen, sizes = _supported_markers(
-            painted, evidence, config, robustness_epsilon, allele_misread, cohort, contig,
+            painted, evidence, config, robustness_epsilon, allele_misread, cohort, contig, support,
         )
     else:
         chosen = sizes = np.empty(0, dtype=np.int64)

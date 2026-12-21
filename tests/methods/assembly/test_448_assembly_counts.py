@@ -214,7 +214,7 @@ def test_tied_batch_guard_compares_each_target_before_continuation(monkeypatch):
         engine = _StubEngine(score, samples=n, blocks=2, rows_per_block=8, gallop_start=2)
         result = count.count_pass(
             engine, geom, start, code, CountRuleParameters(shadow_combinations=8),
-            B.team(), ["veto"], gate=Gate(), record_hidden_failures=False,
+            B.team(), ["veto"], gate=Gate(),
         )
         step = next(d for d in result.decisions if d.founders == 6 and d.shadow_alternatives)
         comparisons = [item for item in step.shadow_alternatives if item.get("guard_shadow")]

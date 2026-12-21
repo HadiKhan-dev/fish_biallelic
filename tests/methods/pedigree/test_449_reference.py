@@ -321,3 +321,83 @@ def test_refit_decode_uses_corrected_grid_and_resumes_compact_record(tmp_path, m
     expected = for_pedigree(decoded[0], phase, cmap, PreparationParameters())
     assert_array_equal(product.components[0].state_classes, expected.components[0].state_classes)
     assert_array_equal(product.components[0].named_alleles, expected.components[0].named_alleles)
+
+
+@pytest.mark.parametrize("coverage", ["late", "unobserved", "resume"])
+def test_reference_support_reuses_corrected_windows_and_rechecks_missing_batches(coverage, tmp_path):
+    from haplotype_reconstruction.science.pedigree.prepare import ReferenceSupport
+    from haplotype_reconstruction.science.shared.observation import MissedLikelihoods
+    from haplotype_reconstruction.stages.painting.evidence_windows import windowed_emissions
+    from haplotype_reconstruction.store.container import CheckpointFile
+    from haplotype_reconstruction.store.protocol import open_windows, publish
+
+    painting, evidence, cmap = _synthetic_painting_and_evidence(uniform_gl=True)
+    painting = replace(painting, allele_misread=0.01)
+    comp, = painting.components
+    bins = comp.bins
+    config = PreparationParameters(markers_per_bin=2)
+    sites = comp.states.site_indices
+    gl = evidence.likelihoods.copy()
+    seen = evidence.observed.copy()
+    gl[0, 4] = [0.9, 0.05, 0.05]  # Unselected midpoint cannot make the component informative.
+    gl[-1, -1] = [0.9, 0.05, 0.05]
+    seen[-1, -1] = coverage != "unobserved"
+    file = CheckpointFile(tmp_path / "ev.ckpt", name="chr1", kind="contig")
+    publish(file, "dense", "id", {"gl": gl, "observed": seen})
+    with open_windows(file, "dense", "id", ("gl", "observed")) as arrays:
+        source = MissedLikelihoods(arrays["gl"], np.full(len(sites), 0.02))
+        observed = arrays["observed"]
+        support = ReferenceSupport(config.markers_per_bin)
+        # Multiple sample batches and site windows. Resume has restored the final batch
+        # without rereading its observations. Other cases have complete coverage.
+        samples = slice(0, 4 if coverage == "resume" else 5)
+        windowed_emissions(
+            source, observed, sites, samples, comp.states.alt_probability(),
+            comp.states.background_frequency, bins.starts, bins.stops, painting.parameters,
+            cohort=evidence.loo_frequencies, robustness_epsilon=painting.robustness_epsilon,
+            site_correlation=0.0, allele_misread=painting.allele_misread,
+            sample_tile=2, window_bytes=500, observe_reference=support.observe,
+        )
+        calls = []
+        gather = source.gather
+
+        def count_gathers(rows, columns):
+            calls.append(len(columns))
+            return gather(rows, columns)
+
+        source.gather = count_gathers
+        window = SimpleNamespace(positions=evidence.positions, likelihoods=source, observed=observed,
+                                 loo_frequencies=evidence.loo_frequencies, search_alleles_reversed=False)
+        actual, = for_pedigree(painting, window, cmap, config, support=support).components
+        assert bool(calls) == (coverage == "resume")
+        expected, = for_pedigree(painting, window, cmap, config).components
+    assert actual.named_alleles.shape[1] == (0 if coverage == "unobserved" else 6)
+    assert_array_equal(actual.named_alleles, expected.named_alleles)
+    assert_array_equal(actual.bin_sizes, expected.bin_sizes)
+
+
+def test_selected_support_uses_each_samples_exact_dictionary_and_dense_mask():
+    from haplotype_reconstruction.contracts.observations import pair_views
+    from haplotype_reconstruction.science.evidence.compact import build_likelihoods
+    from haplotype_reconstruction.science.pedigree.prepare import _read_support
+
+    # Distinct counts force 8-bit, 16-bit and dense samples in a single component.
+    n = 512
+    counts = np.zeros((3, n, 2), dtype=np.int32)
+    counts[0, -1, 0] = 1
+    counts[1, 2:302, 1] = np.arange(1, 301)
+    counts[2, 1:, 0] = np.arange(1, n)
+    coded = build_likelihoods(counts, np.full(3, 0.02), np.full(3, 0.5), 0.04, 64)
+    assert_array_equal(coded.widths, [1, 2, 0])
+    _, mask = pair_views(coded, counts)
+    for excluded, columns, expected in (
+        (None, [0], False), (None, [0, 1], True), (None, [0, 511], True),
+        ([False, False, True], [0, 1], False), ([False, False, True], [0, 2], True),
+        ([False, False, True], [0, 511], True),
+    ):
+        seen = mask if excluded is None else replace(mask, excluded=np.array(excluded))
+        col = np.array(columns, dtype=np.int64)
+        view = SimpleNamespace(likelihoods=coded, observed=seen)
+        dense = SimpleNamespace(likelihoods=coded.materialise(), observed=seen.materialise())
+        assert _read_support(view, col, 0.97, 0.01) == expected
+        assert _read_support(dense, col, 0.97, 0.01) == expected

@@ -251,7 +251,7 @@ def expected(
     numerical_policy: NumericalPolicy | None = None,
     code: CodeIdentity | None = None,
 ) -> str:
-    """The writer and independent readers derive the same schema-16 product without refitting."""
+    """The writer and independent readers derive the same schema-17 product without refitting."""
     upstream = {
         "eligibility": inputs.eligibility,
         "fitted_assets": inputs.fitted_assets,

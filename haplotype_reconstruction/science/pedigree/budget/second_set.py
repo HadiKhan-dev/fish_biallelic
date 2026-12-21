@@ -11,6 +11,7 @@ from numba import prange
 
 from ....core.kernels import kernel
 from ..kernels.budget import OVERLOADS
+from . import parameters as param
 from .cluster import signatures
 from .directional import error_rates
 from .graph_release import RELEASE_ERROR, estimate, exposure_from_tables, paths
@@ -24,219 +25,50 @@ from .parameters import (
 from .parameters import (
     SET_UNEXPLAINED_WEIGHT as SET_UNEXPLAINED_WEIGHT,
 )
+from .preprocessing import _gbdt_eval
+from .similarity import complement_table
 
 
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _build_raw_rle(raw, ends):
-    """Per-sample canonicalized raw RLE within component boundaries."""
-    n = len(raw)
-    run_off = np.zeros(n + 1, np.int64)
-    for i in range(n):
-        cnt = np.int64(0)
-        lo = 0
-        for hi in ends:
-            if hi <= lo:
-                lo = hi
+@kernel(overloads="i16[3], i64[1], f64[3], i64", cache=True, nogil=True)
+def _donor_profile(raw, ends, costs, j):
+    """Integrate each assignment at the same threshold before dropping any component."""
+    total = miss = worst = worst_cov = 0.0
+    lo = 0
+    for hi in ends:
+        count = cov = 0.0
+        for k in range(lo, hi):
+            u, v = raw[j, k, 0], raw[j, k, 1]
+            if min(u, v) < 0:
                 continue
-            pa = np.int16(-2)
-            pb = np.int16(-2)
-            for k in range(lo, hi):
-                a = raw[i, k, 0]
-                c0 = raw[i, k, 1]
-                if a < 0 or c0 < 0:
-                    sa = np.int16(-1)
-                    sb = np.int16(-1)
-                elif a <= c0:
-                    sa = a
-                    sb = c0
-                else:
-                    sa = c0
-                    sb = a
-                if k == lo or sa != pa or sb != pb:
-                    cnt += 1
-                    pa = sa
-                    pb = sb
-            lo = hi
-        run_off[i + 1] = run_off[i] + cnt
-    tot = run_off[n]
-    r_end = np.empty(tot, np.int32)
-    r_comp = np.empty(tot, np.int32)
-    r_a = np.empty(tot, np.int16)
-    r_b = np.empty(tot, np.int16)
-    for i in range(n):
-        pos = run_off[i] - 1
-        lo = 0
-        for cid in range(len(ends)):
-            hi = ends[cid]
-            if hi <= lo:
-                lo = hi
-                continue
-            pa = np.int16(-2)
-            pb = np.int16(-2)
-            for k in range(lo, hi):
-                a = raw[i, k, 0]
-                c0 = raw[i, k, 1]
-                if a < 0 or c0 < 0:
-                    sa = np.int16(-1)
-                    sb = np.int16(-1)
-                elif a <= c0:
-                    sa = a
-                    sb = c0
-                else:
-                    sa = c0
-                    sb = a
-                if k == lo or sa != pa or sb != pb:
-                    pos += 1
-                    r_comp[pos] = cid
-                    r_a[pos] = sa
-                    r_b[pos] = sb
-                    pa = sa
-                    pb = sb
-                r_end[pos] = k + 1
-            lo = hi
-    return run_off, r_end, r_comp, r_a, r_b
-
-
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _merge_child_anchor(run_off, r_end, r_comp, r_a, r_b, child, anchor, b):
-    """Pre-merge (child, anchor) RLE streams into compatible segments with required complement allele(s)."""
-    n = len(run_off) - 1
-    if child < 0 or anchor < 0 or child >= n or anchor >= n:
-        return (
-            np.empty(0, np.int32),
-            np.empty(0, np.int32),
-            np.empty(0, np.int32),
-            np.empty(0, np.int16),
-            np.empty(0, np.int16),
-            0,
-        )
-    ic = run_off[child]
-    c_hi = run_off[child + 1]
-    ia = run_off[anchor]
-    a_hi = run_off[anchor + 1]
-    cap = (c_hi - ic) + (a_hi - ia)
-    if cap > b:
-        cap = b
-    if cap < 0:
-        cap = 0
-    ca_s = np.empty(cap, np.int32)
-    ca_e = np.empty(cap, np.int32)
-    ca_comp = np.empty(cap, np.int32)
-    ca_need1 = np.empty(cap, np.int16)
-    ca_need2 = np.empty(cap, np.int16)
-    seg_s = 0
-    n_ca = 0
-    while ic < c_hi and ia < a_hi:
-        ec = r_end[ic]
-        ea = r_end[ia]
-        seg_e = ec if ec < ea else ea
-        x = r_a[ic]
-        aa = r_a[ia]
-        if x >= 0 and aa >= 0:
-            y = r_b[ic]
-            ab = r_b[ia]
-            left = x == aa or x == ab
-            right = y == aa or y == ab
-            if left or right:
-                ca_s[n_ca] = seg_s
-                ca_e[n_ca] = seg_e
-                ca_comp[n_ca] = r_comp[ic]
-                if left and right:
-                    ca_need1[n_ca] = x
-                    ca_need2[n_ca] = y
-                elif left:
-                    ca_need1[n_ca] = y
-                    ca_need2[n_ca] = -1
-                else:
-                    ca_need1[n_ca] = x
-                    ca_need2[n_ca] = -1
-                n_ca += 1
-        seg_s = seg_e
-        if ec == seg_e:
-            ic += 1
-        if ea == seg_e:
-            ia += 1
-    return ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca
-
-
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _score_donor_rle(ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca, r_end, r_a, r_b, j_lo, j_hi):
-    """Merge-walk pre-merged (child, anchor) segments against one candidate donor's RLE stream."""
-    cov_j = 0
-    conf_j = 0
-    worst_j = 0
-    wcov_j = 0
-    cur_comp = -1
-    comp_cov = 0
-    count = 0
-    ij = j_lo
-    for k in range(n_ca):
-        ks = ca_s[k]
-        ke = ca_e[k]
-        cid = ca_comp[k]
-        if cid != cur_comp:
-            if cur_comp >= 0:
-                cov_j += comp_cov
-                conf_j += count
-                if count > worst_j or (count == worst_j and count > 0 and comp_cov > wcov_j):
-                    worst_j = count
-                    wcov_j = comp_cov
-            cur_comp = cid
-            comp_cov = 0
-            count = 0
-        n1 = ca_need1[k]
-        n2 = ca_need2[k]
-        while ij < j_hi and r_end[ij] <= ks:
-            ij += 1
-        pos = ks
-        while ij < j_hi and pos < ke:
-            je = r_end[ij]
-            ov_e = ke if ke < je else je
-            u = r_a[ij]
-            if u >= 0:
-                v = r_b[ij]
-                seg_len = ov_e - pos
-                comp_cov += seg_len
-                ok = (n1 == u or n1 == v) or (n2 >= 0 and (n2 == u or n2 == v))
-                if not ok:
-                    count += seg_len
-            pos = ov_e
-            if je == ov_e:
-                ij += 1
-    if cur_comp >= 0:
-        cov_j += comp_cov
-        conf_j += count
-        if count > worst_j or (count == worst_j and count > 0 and comp_cov > wcov_j):
-            worst_j = count
-            wcov_j = comp_cov
-    return cov_j, conf_j, worst_j, wcov_j
+            failed = min(costs[k, u, 1], costs[k, v, 1])
+            cov += max(costs[k, u, 0], costs[k, v, 0]) + failed
+            count += failed
+        total += cov
+        miss += count
+        if count > worst or (count == worst and count > 0.0 and cov > worst_cov):
+            worst = count
+            worst_cov = cov
+        lo = hi
+    return total, miss, worst, worst_cov
 
 
 def _make_profile(name: str, *, parallel: bool, doc: str):
-    """Build the serial and parallel donor-profile kernels from one body (prange lowers to range when serial)."""
+    """Build the serial and parallel kernels from one donor loop."""
 
-    def _impl(raw, ends, child, anchor, runs=None):
-        n, b, _ = raw.shape
-        coverage = np.zeros(n, np.int64)
-        conflicts = np.zeros(n, np.int64)
-        worst = np.zeros(n, np.int64)
-        worst_cov = np.zeros(n, np.int64)
-        if n == 0 or b == 0:
+    def _impl(raw, ends, evidence, child, anchor):
+        n = len(raw)
+        coverage = np.zeros(n)
+        conflicts = np.zeros(n)
+        worst = np.zeros(n)
+        worst_cov = np.zeros(n)
+        if child < 0 or anchor < 0 or child >= n or anchor >= n:
             return coverage, conflicts, worst, worst_cov
-        run_off, r_end, r_comp, r_a, r_b = _build_raw_rle(raw, ends) if runs is None else runs
-        ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca = _merge_child_anchor(
-            run_off, r_end, r_comp, r_a, r_b, child, anchor, b
-        )
+        costs = complement_table(raw, evidence, child, anchor)
         for j in prange(n):
-            if j == child or j == anchor:
-                continue
-            cov_j, conf_j, worst_j, wcov_j = _score_donor_rle(
-                ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca, r_end, r_a, r_b, run_off[j], run_off[j + 1]
-            )
-            coverage[j] = cov_j
-            conflicts[j] = conf_j
-            worst[j] = worst_j
-            worst_cov[j] = wcov_j
+            if j != child and j != anchor:
+                coverage[j], conflicts[j], worst[j], worst_cov[j] = _donor_profile(
+                    raw, ends, costs, np.int64(j)
+                )
         return coverage, conflicts, worst, worst_cov
 
     _impl.__name__ = name
@@ -247,11 +79,95 @@ def _make_profile(name: str, *, parallel: bool, doc: str):
 
 
 profile = _make_profile(
-    "profile", parallel=False, doc="Residual raw-copy mismatches given a compatible anchor, per donor."
+    "profile", parallel=False, doc="Residual transmission conflicts given a compatible anchor, per donor."
 )
 _profile_par = _make_profile(
     "_profile_par", parallel=True, doc="Parallel per-donor variant of profile() for small kind==3 target counts."
 )
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _bucket(key):
+    """Bit length of a nonnegative 64-bit integer, 0 for an exact key match."""
+    result = 0
+    for shift in (32, 16, 8, 4, 2, 1):
+        above = key >> np.uint64(shift)
+        if above:
+            result += shift
+            key = above
+    return result + int(key > 0)
+
+
+@kernel(overloads="i64, i32[1]*2, f64[1]", cache=True, nogil=True)
+def _descendants(c, child_off, child_idx, child_w):
+    """Exact max-product Dijkstra on nonnegative binary64 keys in a monotone radix heap.
+
+    Each improving key is <= the last extracted probability (edge weights <= 1).
+    Partition pending entries by the highest bit in which they differ from it.
+    Bucket 0 holds all equal keys, including confirmed descendants. Rebuilding
+    any other bucket moves its members into strictly lower buckets. Improvements
+    never increase a bucket index. At most 64 moves per node, O(N + M) overall.
+    """
+    n = len(child_off) - 1
+    desc = np.zeros(n)
+    desc[c] = 1.0
+    key = desc.view(np.uint64)
+    last = key[c]
+    head = np.full(65, -1, np.int32)
+    head[0] = c
+    nxt = np.empty(n, np.int32)
+    prev = np.empty(n, np.int32)
+    nxt[c] = -1
+    while True:
+        if head[0] < 0:
+            bucket = 1
+            while bucket < 65 and head[bucket] < 0:
+                bucket += 1
+            if bucket == 65:
+                break
+            i = head[bucket]
+            last = key[i]
+            while i >= 0:
+                last = max(last, key[i])
+                i = nxt[i]
+            i = head[bucket]
+            head[bucket] = -1
+            while i >= 0:
+                following = nxt[i]
+                other = _bucket(last ^ key[i])
+                j = head[other]
+                nxt[i] = j
+                prev[i] = -1
+                if j >= 0:
+                    prev[j] = i
+                head[other] = i
+                i = following
+        u = head[0]
+        head[0] = nxt[u]
+        du = desc[u]
+        for pos in range(child_off[u], child_off[u + 1]):
+            child = child_idx[pos]
+            proposal = du * child_w[pos]
+            if proposal <= desc[child]:
+                continue
+            if desc[child] > 0.0:
+                prev_key = _bucket(last ^ key[child])
+                j, i = prev[child], nxt[child]
+                if j >= 0:
+                    nxt[j] = i
+                else:
+                    head[prev_key] = i
+                if i >= 0:
+                    prev[i] = j
+            desc[child] = proposal
+            bucket = _bucket(last ^ key[child])
+            i = head[bucket]
+            nxt[child] = i
+            prev[child] = -1
+            if i >= 0:
+                prev[i] = child
+            head[bucket] = child
+    return desc
 
 
 @kernel(overloads=OVERLOADS["second_set._score_target"], cache=True, nogil=True)
@@ -279,64 +195,11 @@ def _score_target(
     child_w,
 ):
     n = len(scale)
-    use_soft = len(child_w) > 0
-    desc_prob = np.zeros(n, np.float64)
-    desc_prob[c] = 1.0
-    if use_soft:
-        # Exact max-product descendant propagation (D09-03) via sparse-CSR indexed binary
-        # max-heap Dijkstra on w in (0, 1]: O((N + M) log N) per target instead of dense O(N^3).
-        heap_v = np.empty(n, np.int32)
-        heap_pos = np.full(n, -1, np.int32)
-        heap_v[0] = np.int32(c)
-        heap_pos[c] = 0
-        h_sz = 1
-        while h_sz > 0:
-            u = heap_v[0]
-            heap_pos[u] = -1
-            h_sz -= 1
-            if h_sz > 0:
-                last_v = heap_v[h_sz]
-                last_p = desc_prob[last_v]
-                pos_h = 0
-                while True:
-                    left = (pos_h << 1) + 1
-                    if left >= h_sz:
-                        break
-                    right = left + 1
-                    best_c = left
-                    if right < h_sz and desc_prob[heap_v[right]] > desc_prob[heap_v[left]]:
-                        best_c = right
-                    cv = heap_v[best_c]
-                    if desc_prob[cv] > last_p:
-                        heap_v[pos_h] = cv
-                        heap_pos[cv] = pos_h
-                        pos_h = best_c
-                    else:
-                        break
-                heap_v[pos_h] = last_v
-                heap_pos[last_v] = pos_h
-            du = desc_prob[u]
-            for epos in range(child_off[u], child_off[u + 1]):
-                ch = child_idx[epos]
-                cand_d = du * child_w[epos]
-                if cand_d > desc_prob[ch]:
-                    desc_prob[ch] = cand_d
-                    idx = heap_pos[ch]
-                    if idx < 0:
-                        idx = h_sz
-                        h_sz += 1
-                    while idx > 0:
-                        par = (idx - 1) >> 1
-                        pv = heap_v[par]
-                        if cand_d > desc_prob[pv]:
-                            heap_v[idx] = pv
-                            heap_pos[pv] = idx
-                            idx = par
-                        else:
-                            break
-                    heap_v[idx] = ch
-                    heap_pos[ch] = idx
+    if len(child_w):
+        desc_prob = _descendants(c, child_off, child_idx, child_w)
     else:
+        desc_prob = np.zeros(n, np.float64)
+        desc_prob[c] = 1.0
         queue = np.empty(n, np.int32)
         queue[0] = c
         qstart = 0
@@ -495,6 +358,7 @@ def _propose_batch_par(
     b,
     raw,
     ends,
+    evidence,
     edges,
     children,
     child_off,
@@ -509,29 +373,11 @@ def _propose_batch_par(
     scale,
     child_w,
 ):
-    n = len(raw)
     n_comp = len(ends)
-    run_off, r_end, r_comp, r_a, r_b = _build_raw_rle(raw, ends)
     for idx in prange(len(targets)):
         c = targets[idx]
         a = edges[c, 0]
-        cov = np.zeros(n, np.int64)
-        miss = np.zeros(n, np.int64)
-        off = np.zeros(n, np.int64)
-        worst_cov = np.zeros(n, np.int64)
-        ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca = _merge_child_anchor(
-            run_off, r_end, r_comp, r_a, r_b, c, a, b
-        )
-        for j in range(n):
-            if j == c or j == a:
-                continue
-            cov_j, conf_j, worst_j, wcov_j = _score_donor_rle(
-                ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca, r_end, r_a, r_b, run_off[j], run_off[j + 1]
-            )
-            cov[j] = cov_j
-            miss[j] = conf_j
-            off[j] = worst_j
-            worst_cov[j] = wcov_j
+        cov, miss, off, worst_cov = profile(raw, ends, evidence, c, a)
         _score_target(
             c,
             a,
@@ -558,7 +404,7 @@ def _propose_batch_par(
 
 
 @kernel(overloads=OVERLOADS["second_set._propose_core"], cache=True, nogil=True)
-def _propose_core(d, b, raw, ends, kind, edges, exposures, soft=None):
+def _propose_core(d, b, raw, ends, evidence, kind, edges, exposures, soft=None):
     n = len(kind)
     members = np.zeros((n, n), np.bool_)
     scale = np.zeros(n)
@@ -650,6 +496,7 @@ def _propose_core(d, b, raw, ends, kind, edges, exposures, soft=None):
             b,
             raw,
             ends,
+            evidence,
             edges,
             children,
             child_off,
@@ -665,12 +512,10 @@ def _propose_core(d, b, raw, ends, kind, edges, exposures, soft=None):
             child_w,
         )
     else:
-        # Same raw panel for each anchor. Keep donor parallelism and share its read-only runs.
-        runs = _build_raw_rle(raw, ends)
         for idx in range(m_targets):
             c = targets[idx]
             a = edges[c, 0]
-            cov, miss, off, worst_cov = _profile_par(raw, ends, c, a, runs)
+            cov, miss, off, worst_cov = _profile_par(raw, ends, evidence, c, a)
             _score_target(
                 c,
                 a,
@@ -698,30 +543,167 @@ def _propose_core(d, b, raw, ends, kind, edges, exposures, soft=None):
 
 
 @kernel(overloads=OVERLOADS["second_set.propose"], cache=True, nogil=True)
-def propose(x, p, d, b, raw, ends, kind, edges, exposures=None, soft=None):
+def propose(x, p, d, b, raw, ends, evidence, kind, edges, exposures=None, soft=None):
     n = len(kind)
     if n < 5 or not np.any(kind == 3):
         return np.zeros((n, n), np.bool_), np.zeros(n)
     if exposures is None:
         lp = paths(x, p)
-        er = error_rates(raw, ends)
-        sig = signatures(raw)
+        er = error_rates(raw, ends, evidence)
+        sig = signatures(raw, evidence)
         exp = exposure_from_tables(x, p, d, b, lp, er, sig)
     else:
         exp = exposures
     if soft is None:
-        return _propose_core(d, b, raw, ends, kind, edges, exp)
-    return _propose_core(d, b, raw, ends, kind, edges, exp, soft)
+        return _propose_core(d, b, raw, ends, evidence, kind, edges, exp)
+    return _propose_core(d, b, raw, ends, evidence, kind, edges, exp, soft)
+
+
+# The graph has already been solved. These predictors rank the complete
+# disjunction, including the possibility that the second parent is absent.
+JOINT_NAMES = (
+    "log_complement_evidence",
+    "child_pair_score",
+    "child_single_score",
+    "child_partial_score",
+    "pair_mass",
+    "anchor_depth",
+    "child_depth",
+    "other_children_of_anchor",
+    "panel_sharing",
+    "panel_private",
+    "unexplained_mass",
+    "anchor_opportunity",
+    "coparent_conflict",
+    "coparent_vote",
+    "opportunity",
+    "pair_coverage",
+    "pair_error",
+    "pair_exchange_diff",
+    "pair_family_votes",
+    "pair_gap",
+    "pair_longest_tract",
+    "pair_min_novelty",
+    "pair_novelty",
+    "pair_repeat",
+    "pair_reverse",
+    "panel_error",
+    "panel_het",
+    "panel_mass",
+    "panel_mean_novelty",
+    "panel_unexplained",
+    "single_changes",
+    "single_change_diff",
+    "single_change_ratio",
+    "single_coverage",
+    "single_error",
+    "single_exchanges",
+    "single_exchange_diff",
+    "single_exposed",
+    "single_family_votes",
+    "single_identical",
+    "single_reverse_score",
+    "single_rev_exchanges",
+    "single_runner",
+    "single_score",
+    "single_tract",
+)
+_JOINT_COLUMNS = (
+    param.X_COPARENT_CONFLICT,
+    param.X_COPARENT_VOTE,
+    param.X_OPPORTUNITY,
+    param.X_PAIR_COVERAGE,
+    param.X_PAIR_ERROR,
+    param.X_PAIR_EXCHANGE_DIFF,
+    param.X_PAIR_FAMILY_VOTES,
+    param.X_PAIR_GAP,
+    param.X_PAIR_LONGEST_TRACT,
+    param.X_PAIR_MIN_NOVELTY,
+    param.X_PAIR_NOVELTY,
+    param.X_PAIR_REPEAT,
+    param.X_PAIR_REVERSE,
+    param.X_PANEL_ERROR,
+    param.X_PANEL_HET,
+    param.X_PANEL_MASS,
+    param.X_PANEL_MEAN_NOVELTY,
+    param.X_PANEL_UNEXPLAINED,
+    param.X_SINGLE_CHANGES,
+    param.X_SINGLE_CHANGE_DIFF,
+    param.X_SINGLE_CHANGE_RATIO,
+    param.X_SINGLE_COVERAGE,
+    param.X_SINGLE_ERROR,
+    param.X_SINGLE_EXCHANGES,
+    param.X_SINGLE_EXCHANGE_DIFF,
+    param.X_SINGLE_EXPOSED,
+    param.X_SINGLE_FAMILY_VOTES,
+    param.X_SINGLE_IDENTICAL,
+    param.X_SINGLE_REVERSE_SCORE,
+    param.X_SINGLE_REV_EXCHANGES,
+    param.X_SINGLE_RUNNER,
+    param.X_SINGLE_SCORE,
+    param.X_SINGLE_TRACT,
+)
+assert len(JOINT_NAMES) == 12 + len(_JOINT_COLUMNS)
 
 
 @kernel(overloads=OVERLOADS["second_set.release"], cache=True, nogil=True)
-def release(x, p, d, b, raw, ends, kind, edges, curve, exposures=None, soft=None):
-    if soft is None:
-        members, score = propose(x, p, d, b, raw, ends, kind, edges, exposures)
-    else:
-        members, score = propose(x, p, d, b, raw, ends, kind, edges, exposures, soft)
-    risk = estimate(score, curve)
-    for i in range(len(kind)):
+def release(x, p, d, b, raw, ends, evidence, kind, edges, curve, scores, risks, base, trees, exposures, soft):
+    """Rank the joint claim after withdrawals. No individual edge is added by this step."""
+    members, support = propose(x, p, d, b, raw, ends, evidence, kind, edges, exposures, soft)
+    private, unexplained, sharing, depth = exposures
+    links, pairs = soft
+    n = len(kind)
+    if n == 0:
+        return members, support
+    pair_mass = np.sum(pairs) / n
+    features = np.empty(len(JOINT_NAMES))
+    tiny = np.finfo(np.float64).tiny
+    for c in range(n):
+        raw_score = support[c]
+        if raw_score <= 0.0:
+            continue
+        anchor = edges[c, 0]
+        features[0] = math.log(max(raw_score, tiny))
+        features[1] = scores[c, param.KIND_PAIR]
+        features[2] = scores[c, param.KIND_SINGLE]
+        features[3] = scores[c, param.KIND_PARTIAL]
+        features[4] = pair_mass
+        features[5] = depth[anchor]
+        features[6] = depth[c]
+        # The named edge contributes one unit to the anchor's total.
+        features[7] = np.sum(links[:, anchor]) - 1.0
+        features[8] = sharing
+        features[9] = private
+        features[10] = unexplained
+        features[11] = x[anchor, param.X_OPPORTUNITY]
+        for j, col in enumerate(_JOINT_COLUMNS):
+            features[12 + j] = x[c, col]
+        # Average fitted probabilities across independently subsampled forests. Compute
+        # both tails directly so a near-certain prediction does not lose its complement.
+        success = 0.0
+        failure = 0.0
+        for j in range(trees.shape[0]):
+            log_odds = _gbdt_eval(features, base, trees[j])
+            tail = math.exp(-abs(log_odds))
+            small = tail / (1.0 + tail)
+            large = 1.0 / (1.0 + tail)
+            if log_odds >= 0.0:
+                success += large
+                failure += small
+            else:
+                success += small
+                failure += large
+        # Odds of 1 / RELEASE_ERROR have unit rank on the empirical table.
+        z = RELEASE_ERROR * success / max(failure, tiny)
+        if raw_score < tiny:
+            # Preserve zero as no support at the lower limit of the log predictor.
+            t = raw_score / tiny
+            z *= t * t * (3.0 - 2.0 * t)
+        support[c] = z
+    risk = estimate(support, curve)
+    for i in range(n):
+        # A joint statement cannot be reported as safer than its named anchor.
+        risk[i] = max(risk[i], risks[i, param.KIND_PARTIAL])
         if risk[i] > RELEASE_ERROR:
             members[i, :] = False
     return members, risk

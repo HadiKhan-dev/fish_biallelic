@@ -1,7 +1,7 @@
 """Publish complete pedigree records as plain stored-field dictionaries and lists.
 
 The record codec owns recursive field/schema/type validation. This pedigree adapter owns only
-whole-product completeness of schema-16 products: composed reports and views, a search row for
+whole-product completeness of schema-17 products: composed reports and views, a search row for
 every sample and a summary for every configured chromosome. A cold reader never repairs reports
 or reruns science.
 """
@@ -38,10 +38,10 @@ _ASSERTION_BOUNDS: dict[str, tuple[int, int, int]] = {
 
 
 class PedigreeAdapter:
-    """Lossless schema-16 fields (observed-parent budget assessment), decoded
+    """Lossless schema-17 fields (observed-parent budget assessment), decoded
     to read-only arrays by the shared record codec."""
 
-    schema = 16
+    schema = 17
 
     def encode(self, product: records.Pedigree) -> Mapping[str, Any]:
         require_schema({"schema": product.schema}, self.schema)
@@ -127,6 +127,16 @@ def _complete(product: records.Pedigree) -> None:
     set_rows = tuple(r.sample for r in rows.budget_assessment if r.assertion == "second_set")
     if set_rows != tuple(s.sample for s in product.second_parent_sets):
         raise InputError("pedigree set assertions lack their candidate rows")
+    previous = (-1, -1)
+    for pair in product.undirected_pairs:
+        a, b = pair.sample_a, pair.sample_b
+        # At least one end has no incoming edge. Both must have room for an
+        # additional parent, so reports cannot indirectly settle the direction.
+        if not (0 <= a < b < n and previous < (a, b)):
+            raise InputError("undirected parent-child pairs require unique canonical sample indices")
+        if lo[a] + lo[b] > 1 or hi[a] != 2 or hi[b] != 2 or edge_parents[a, 0] == b or edge_parents[b, 0] == a:
+            raise InputError("undirected parent-child pair conflicts with a released count or edge")
+        previous = (a, b)
     has_set = np.zeros(n, dtype=bool)
     descendants_cache: dict[int, int] = {}
 

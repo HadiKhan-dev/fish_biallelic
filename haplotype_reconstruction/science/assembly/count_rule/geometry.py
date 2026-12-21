@@ -213,8 +213,8 @@ class RowGeometry:
 
     ``calls``: per block, int8[K_b, L_b] alleles of its rows (-1 = no call).
     ``alt_probabilities``: optional per-block float64[K_b, L_b] posterior P(ALT) on called sites.
-    nearest(b, r, covered): sigma_b(r), the covered row nearest to r by Laplace-regularised
-    expected allele distance over jointly called sites (ties to the lowest row, or highest under reversal).
+    nearest_options(b, r, covered) returns every covered row tied for minimum Laplace-regularised
+    expected allele distance over jointly called sites.
     """
 
     def __init__(
@@ -270,10 +270,6 @@ class RowGeometry:
             reverse=reverse,
             log=log,
         )
-
-    def nearest(self, block: int, row: int, covered: tuple[int, ...]) -> int:
-        options = self.nearest_options(block, row, covered)
-        return options[-1] if self.reverse else options[0]
 
     def nearest_options(self, block, row, covered):
         """All equally nearest rows (within float tie tolerance), cached in a bounded thread-safe LRU."""
@@ -355,20 +351,6 @@ def private_mask(rows) -> np.ndarray:
     return (rows[:, None, :] == rows[None, :, :]).sum(axis=1) == 1
 
 
-def shadow_path(path, smaller_cover, geometry: RowGeometry):
-    """f^sigma: f's cells not used by the smaller panel replaced by its nearest rows there.
-
-    Returns (shadow path as a tuple, number of replaced cells).
-    """
-    result = list(path)
-    lost = 0
-    for b, row in enumerate(path):
-        if row not in smaller_cover[b]:
-            result[b] = geometry.nearest(b, int(row), smaller_cover[b])
-            lost += 1
-    return tuple(result), lost
-
-
 def novel_paths(panel) -> np.ndarray:
     """novel[i]: path i owns sequence the other paths lack (a private cell). A path without one is a pure
     mosaic of the others (q = 0): never added, deleted first, never the result of a same-count move."""
@@ -406,7 +388,6 @@ __all__ = [
     "RowGeometry",
     "covered_rows",
     "private_mask",
-    "shadow_path",
     "novel_paths",
     "has_novelty",
     "shadow_choices",

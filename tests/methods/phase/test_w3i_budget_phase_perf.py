@@ -8,6 +8,7 @@ All items are strictly behaviour-preserving (AGENTS.md §2.3). Continuous tolera
 
 from __future__ import annotations
 
+from tests.support.pedigree import identical_evidence
 import math
 import tracemalloc
 from types import SimpleNamespace
@@ -579,7 +580,7 @@ def test_b080_directional_absence_and_observe_exact_equivalence():
     local, raw, sizes = _synthetic_budget_panel(seed=101, n_f2=16, n_orphans=6, b=90)
     local_r, raw_r, sizes_r = preprocessing.reduced(local, raw, sizes)
     ends = np.cumsum(sizes_r, dtype=np.int64)
-    stats = scan.scan(local_r, raw_r, ends)
+    stats = scan.scan(identical_evidence(raw_r, local_r), raw_r, ends)
     d = stats[1]
     edges = np.full((len(raw_r), 2), -1, dtype=np.int32)
     edges[4:8, 0] = 0
@@ -590,10 +591,10 @@ def test_b080_directional_absence_and_observe_exact_equivalence():
     prev_threads = numba.get_num_threads()
     try:
         numba.set_num_threads(1)
-        er = directional.error_rates(raw_r, ends)
-        s1 = directional._absence_core(d, raw_r, ends, edges, b2, t2, er)
+        er = directional.error_rates(raw_r, ends, identical_evidence(raw_r))
+        s1 = directional._absence_core(d, raw_r, ends, identical_evidence(raw_r), edges, b2, t2, er)
         numba.set_num_threads(min(2, numba.config.NUMBA_NUM_THREADS))
-        s2 = directional._absence_core(d, raw_r, ends, edges, b2, t2, er)
+        s2 = directional._absence_core(d, raw_r, ends, identical_evidence(raw_r), edges, b2, t2, er)
     finally:
         numba.set_num_threads(prev_threads)
 
@@ -602,9 +603,9 @@ def test_b080_directional_absence_and_observe_exact_equivalence():
     # Direct observe() matches _observe_into() exactly.
     counts = directional.observations(raw_r)
     gstats = er.sum(axis=0) / len(raw_r)
-    obs_direct = directional.observe(d, raw_r, ends, er, counts, gstats, 0, 1)
-    obs_buf = np.full(47, -99.0)
-    directional._observe_into(d, raw_r, ends, er, counts, gstats, 0, 1, obs_buf)
+    obs_direct = directional.observe(d, raw_r, ends, identical_evidence(raw_r), er, counts, gstats, 0, 1)
+    obs_buf = np.full(len(directional.NAMES), -99.0)
+    directional._observe_into(d, raw_r, ends, identical_evidence(raw_r), er, counts, gstats, 0, 1, obs_buf)
     assert_allclose(obs_direct, obs_buf, rtol=1e-9, atol=1e-10)
 
 
@@ -613,12 +614,12 @@ def test_b080_cluster_describe_streaming_exact_equivalence_and_low_memory():
     local, raw, sizes = _synthetic_budget_panel(seed=102, n_f2=14, n_orphans=6, b=75)
     local_r, raw_r, sizes_r = preprocessing.reduced(local, raw, sizes)
     ends = np.cumsum(sizes_r, dtype=np.int64)
-    d = scan.scan(local_r, raw_r, ends)[1]
+    d = scan.scan(identical_evidence(raw_r, local_r), raw_r, ends)[1]
     n, b, _ = raw_r.shape
     h = 3
 
     # Independent dense (n, n, 13) reference matching pre-B-080 cluster._describe_core.
-    m = cluster.signatures(raw_r)
+    m = cluster.signatures(raw_r, identical_evidence(raw_r))
     x_ref = np.zeros((n, 12))
     y_ref = np.zeros((n, n, 13))
     for i in range(n):
@@ -661,9 +662,9 @@ def test_b080_cluster_describe_streaming_exact_equivalence_and_low_memory():
     z_ref = np.zeros((n, 99))
     allmean = m.sum(axis=0) / n
     for i in range(n):
-        z_ref[i, 0:18] = m[i]
+        z_ref[i, 0:18] = m[i, :18]  # recurrence and opportunity are separate guard inputs
         z_ref[i, 18:30] = x_ref[i]
-        z_ref[i, 30:48] = allmean
+        z_ref[i, 30:48] = allmean[:18]
         for k in range(12):
             z_ref[i, 48 + k] = np.max(x_ref[:, k])
         z_ref[i, 60] = h / (h + H_SCALE)
@@ -710,13 +711,13 @@ def test_b080_cluster_describe_streaming_exact_equivalence_and_low_memory():
         z_ref[i, 98] = gate if top >= 0 else 0.0
 
     z_act = cluster._describe_core(d, m, h, b)
-    # Streaming rows eliminate (N,N,13) allocation; 7 zero-split sib.npz cols pruned in schema v3 (A26-13).
-    kept_cols = [c for c in range(99) if c not in {0, 24, 68, 75, 78, 91, 95}]
+    # The sibling model drops eleven unused predictors, including the top peer closeness mean at 87.
+    kept_cols = [c for c in range(99) if c not in {0, 21, 24, 68, 75, 78, 81, 84, 87, 91, 95}]
     assert_allclose(z_act, z_ref[:, kept_cols], rtol=1e-9, atol=1e-10)
 
     # Verify memory on N=250: old (250, 250, 13) float64 array alone would be 6.5 MB; streaming uses < 1 MB!
     n_big = 250
-    d_big = np.ones((n_big, n_big, 8), dtype=np.int32)
+    d_big = np.ones((n_big, n_big, 9), dtype=np.float64)
     m_big = np.zeros((n_big, 18), dtype=np.float64)
     cluster._describe_core(d_big, m_big, 3, 20)  # warmup
     tracemalloc.start()
@@ -732,7 +733,7 @@ def test_b080_second_propose_csr_and_parallel_exact_equivalence():
     local_r, raw_r, sizes_r = preprocessing.reduced(local, raw, sizes)
     b_r = local_r.shape[1]
     ends = np.cumsum(sizes_r, dtype=np.int64)
-    stats = scan.scan(local_r, raw_r, ends)
+    stats = scan.scan(identical_evidence(raw_r, local_r), raw_r, ends)
     x = scan.observed(*stats[:7], b_r, 3)
     n = len(raw_r)
 
@@ -743,8 +744,8 @@ def test_b080_second_propose_csr_and_parallel_exact_equivalence():
     edges[10:28, 1] = 7
 
     # Exercise both m_targets < 16 (_profile_par) and m_targets >= 16 (_propose_batch_par) with & without cached exp.
-    er = directional.error_rates(raw_r, ends)
-    sig = cluster.signatures(raw_r)
+    er = directional.error_rates(raw_r, ends, identical_evidence(raw_r))
+    sig = cluster.signatures(raw_r, identical_evidence(raw_r))
     lp = graph_release.paths(x, stats[0])
     exp = graph_release.exposure_from_tables(x, stats[0], stats[1], b_r, lp, er, sig)
     for target_slice in (slice(10, 14), slice(10, 28)):
@@ -753,8 +754,12 @@ def test_b080_second_propose_csr_and_parallel_exact_equivalence():
         kind[target_slice] = 3
         e_test = edges.copy()
         e_test[target_slice, 1] = -1
-        m_unc, s_unc = second_set.propose(x, stats[0], stats[1], b_r, raw_r, ends, kind, e_test)
-        m_cac, s_cac = second_set.propose(x, stats[0], stats[1], b_r, raw_r, ends, kind, e_test, exp)
+        m_unc, s_unc = second_set.propose(
+            x, stats[0], stats[1], b_r, raw_r, ends, identical_evidence(raw_r), kind, e_test,
+        )
+        m_cac, s_cac = second_set.propose(
+            x, stats[0], stats[1], b_r, raw_r, ends, identical_evidence(raw_r), kind, e_test, exp,
+        )
         assert_array_equal(m_unc, m_cac)
         # Scores are smooth exponentials of shared exposure terms; 1e-9/1e-10 accommodates reduction-order ULP drift.
         assert_allclose(s_unc, s_cac, rtol=1e-9, atol=1e-10)
@@ -779,9 +784,18 @@ def test_b080_exposure_descriptors_and_predict_dedup_exact_equivalence(monkeypat
         counts["sig"] += 1
         return orig_sig(*a, **k)
 
+    # Hold the post-withdrawal graph fixed while independently recomputing exposures.
+    # The competing risks and cycle masks are tested in test_452_disc_pedigree.
+    soft_graph = []
+
+    def observe_release(*args):
+        soft_graph.append(tuple(v.copy() for v in args[-1]))
+        return second_set.release(*args)
+
+    monkeypatch.setattr(budget, "release_sets", observe_release)
     monkeypatch.setattr(budget, "error_rates", count_er)
     monkeypatch.setattr(budget, "signatures", count_sig)
-    claims = budget.predict(local, raw, sizes, 3, curves=curves, model=model)
+    claims = budget.predict(raw, sizes, 3, identical_evidence(raw, local), curves=curves, model=model)
     assert counts["er"] == 1
     assert counts["sig"] == 1
 
@@ -792,9 +806,9 @@ def test_b080_exposure_descriptors_and_predict_dedup_exact_equivalence(monkeypat
     preprocessing.boundaries(local_c, raw_c, sizes_c)
     b_c = local_c.shape[1]
     ends = np.cumsum(sizes_c, dtype=np.int64)
-    flat, reuse = preprocessing.occupancy(raw_c, ends)
-    stats = scan.scan(local_c, raw_c, ends)
-    er = orig_er(raw_c, ends)
+    flat, reuse = preprocessing.occupancy(raw_c, ends, identical_evidence(raw_c))
+    stats = scan.scan(identical_evidence(raw_c, local_c), raw_c, ends)
+    er = orig_er(raw_c, ends, identical_evidence(raw_c))
     x = scan.observed(*stats[:7], b_c, 3, np.ascontiguousarray(er[:, ER_COVERAGE]))
     n = len(raw_c)
     row = np.arange(n)
@@ -802,48 +816,17 @@ def test_b080_exposure_descriptors_and_predict_dedup_exact_equivalence(monkeypat
     co = np.column_stack([a[row, donor] for a in stats[7:]]) / b_c
     co[donor < 0] = 0.0
 
-    res_unc = graph_release.decide(x, stats[0], stats[1], 3, b_c, flat, reuse, co, raw_c, ends, curves, model)
+    res_unc = graph_release.decide(
+        x, stats[0], stats[1], 3, b_c, flat, reuse, co, raw_c, ends, identical_evidence(raw_c), curves, model,
+    )
     res_kind, res_edges, res_scores, res_risk, _ = res_unc
-    p_edge_final = np.zeros((n, n), dtype=np.float64)
-    pair_probs = np.zeros(n, dtype=np.float64)
-    pair_prop = stats[0]
-    rel_err = graph_release.RELEASE_ERROR
-    for j in range(n):
-        if res_kind[j] == 0:
-            pair_probs[j] = 1.0
-        else:
-            rj = float(res_risk[j, 0])
-            if rj <= rel_err:
-                pair_probs[j] = 1.0
-            elif rj < 1.0:
-                u = (rj - rel_err) / (3.0 * rel_err)
-                if u < 8.0:
-                    pair_probs[j] = float(np.exp(-(u * u)))
-        if res_edges[j, 0] >= 0:
-            p_edge_final[j, res_edges[j, 0]] = 1.0
-            if res_edges[j, 1] >= 0:
-                p_edge_final[j, res_edges[j, 1]] = 1.0
-        else:
-            if pair_prop[j, 0] >= 0 and res_scores[j, 0] > 0.0 and pair_probs[j] > 0.0:
-                p0, p1 = int(pair_prop[j, 0]), int(pair_prop[j, 1])
-                if res_edges[p0, 0] != j and res_edges[p0, 1] != j:
-                    p_edge_final[j, p0] = pair_probs[j]
-                if p1 >= 0 and res_edges[p1, 0] != j and res_edges[p1, 1] != j:
-                    p_edge_final[j, p1] = pair_probs[j]
-            sd = int(donor[j])
-            if sd >= 0 and res_edges[sd, 0] != j and res_edges[sd, 1] != j:
-                rs_min = min(float(res_risk[j, 2]), float(res_risk[j, 3]))
-                if rs_min <= rel_err:
-                    ws = 1.0
-                elif rs_min < 1.0:
-                    u = (rs_min - rel_err) / (3.0 * rel_err)
-                    ws = float(np.exp(-(u * u))) if u < 8.0 else 0.0
-                else:
-                    ws = 0.0
-                if ws > p_edge_final[j, sd]:
-                    p_edge_final[j, sd] = ws
+    assert len(soft_graph) == 1
+    exp = graph_release.exposure_from_tables(
+        x, stats[0], stats[1], b_c, graph_release.paths(x, stats[0]), er, orig_sig(raw_c, identical_evidence(raw_c))
+    )
     ss_unc, sr_unc = second_set.release(
-        x, stats[0], stats[1], b_c, raw_c, ends, res_kind, res_edges, curves[7], None, (p_edge_final, pair_probs)
+        x, stats[0], stats[1], b_c, raw_c, ends, identical_evidence(raw_c), res_kind, res_edges, curves[7],
+        res_scores, res_risk, model[3][6], model[3][7], exp, soft_graph[0],
     )
     assert_array_equal(claims.kind, res_unc[0])
     assert_array_equal(claims.edges, res_unc[1])
@@ -857,7 +840,7 @@ def test_b080_budget_overloads_zero_duplicates_and_undeclared():
     """All budget/ @kernels compile strictly within declared overloads with zero duplicates."""
     install_signature_guard()
     local, raw, sizes = _synthetic_budget_panel(seed=105, n_f2=12, n_orphans=4, b=60)
-    budget.predict(local, raw, sizes, 3, curves=model_data.tables(), model=model_data.models())
+    budget.predict(raw, sizes, 3, identical_evidence(raw, local), curves=model_data.tables(), model=model_data.models())
 
     dups = []
     undeclared = []

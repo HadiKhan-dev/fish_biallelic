@@ -428,7 +428,7 @@ def test_r_new_1_intermediate_fixing_probe_cap_and_store_isolation(monkeypatch):
     geom = RowGeometry([inf, inf])
     count.count_pass(
         stub, geom, X12, founder_code([K0, K0]), CountRuleParameters(),
-        team, ("fix-cap-check", 1), record_hidden_failures=False,
+        team, ("fix-cap-check", 1),
     )
     step1_or_start = [
         cap for lbl, cap, _ in recorded if lbl == "start" or (".guard." not in lbl and "_" not in lbl.split(".del")[-1])
@@ -678,7 +678,6 @@ def test_r_new_2_tie_outcomes_dedup_round_cache_and_pair_dosages(monkeypatch):
     res = count.count_pass(
         eng, RowGeometry([inf, inf]), X, founder_code([4, 4]),
         CountRuleParameters(), B.team(1), ("dedup", 1),
-        record_hidden_failures=False,
     )
     assert res.decisions
     assert sym_calls[0] == 2
@@ -784,7 +783,7 @@ def test_incoming_overflow_p_fam_cap_and_release_roundtrip(monkeypatch):
     res = count.count_pass(
         eng, RowGeometry([inf, inf]), np.asarray(rows, np.int64), founder_code([3, 3]),
         CountRuleParameters(), B.team(1), ("pfam-cap", 1),
-        alternative_starts=alts, record_hidden_failures=False,
+        alternative_starts=alts,
     )
     assert res.branch_status == "unresolved_budget"
     (fam,) = [f for f in res.unresolved_alternatives if f.get("source_decision") == "incoming_panel"]

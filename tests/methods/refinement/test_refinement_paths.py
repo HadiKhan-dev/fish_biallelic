@@ -114,7 +114,7 @@ def test_typed_component_roundtrip_and_derivation_depend_on_ordered_macro_alphab
     assert restored.reason == result.reason
     assert restored.window_stop.domain == result.window_stop.domain
     assert restored.work_counters == result.work_counters
-    # A stored refinement with count decisions decodes at the record's current schema (4.36: schema 3).
+    # A stored refinement with count decisions decodes at the current decision schema.
     decision = CountDecisionRecord("deletion", "r1", 2, False, True, False, margin=1.5, band=(0.0, 1.0))
     with_decision = replace(result, decisions=(decision,))
     assert records.decode_refinement(records.encode_refinement(with_decision)).decisions == (decision,)

@@ -73,7 +73,7 @@ import numpy as np
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.core.random import bootstrap_seed
 
-from .interval import chernoff_polytope_lower_bound, count_band
+from .interval import _chernoff_bound, _retained_samples, chernoff_polytope_lower_bound, count_band
 from .parameters import TOP_SAMPLES, CountRuleParameters
 
 CRITERION = "path_code+sequence"
@@ -372,6 +372,177 @@ def _block_chunks(option_starts, options, width):
 _CHUNK_ENTRIES = 1 << 21
 
 
+def _shared_option_bound(low, sigma, starts, sample_indices, *, offset, level):
+    """Lower endpoint in nats using the same missing row for all samples of a block.
+
+    Write the optimistic sample margins as low + sum_b loss[b,o_b], with
+    loss the nonnegative drop from each sample's best block score. For
+    *any* subset of j samples its sum is at least the j smallest entries
+    of low plus, per block, the minimum over options of that option's j
+    smallest losses. The minimising samples need not agree across blocks.
+
+    Let R[j] be these bounds and z their successive differences. Even if z
+    is unsorted, its j smallest entries sum to at most R[j]. Thus every
+    feasible vector weakly supermajorizes z. Increasing concave functions
+    (in particular the log factors in the exponential Chernoff bound)
+    sum to at least their value on z. R[k]/k also lower-bounds the k-th
+    order statistic used by the ordinary resampling omission guard.
+
+    One sort per option, O(N log N) for N samples. Only one chunk of
+    losses is live. Different options may win at different ranks.
+    """
+    n = len(low)
+    prefix = np.cumsum(np.sort(low))
+    for b0, b1, o0, o1 in _block_chunks(starts, len(sigma), n):
+        rel = starts[b0:b1] - o0
+        slab = sigma[o0:o1] if sample_indices is None else sigma[o0:o1][:, sample_indices]
+        maxima = np.maximum.reduceat(slab, rel, axis=0)
+        loss = np.repeat(maxima, np.diff(np.append(rel, len(slab))), axis=0)
+        loss -= slab
+        loss.sort(axis=1)
+        np.cumsum(loss, axis=1, out=loss)
+        prefix += np.minimum.reduceat(loss, rel, axis=0).sum(axis=0)
+        del slab, loss, maxima
+    k = _retained_samples(n, level)
+    omission = n * prefix[k - 1] / k - offset
+    if omission <= 0.0 or not np.all(np.isfinite(prefix)):
+        return -math.inf
+    z = np.diff(prefix, prepend=0.0)
+    # Half the joint lower tail for each marginal. The ordinary
+    # resampling guard above uses the original joint interval level.
+    log_tail = math.log(0.25 * (1.0 - level)) - 1e-10
+    quantile = n * _chernoff_bound(z, z, float(prefix[-1]), log_tail) - offset
+    return min(omission, quantile)
+
+
+def _loss_chunks(sigma, starts, columns, n):
+    """Bound the simultaneous loss and log-factor slabs. One full block must fit."""
+    # Allow for sort, clipping and update arrays live across chunk boundaries.
+    for b0, b1, o0, o1 in _block_chunks(starts, len(sigma), 16 * n):
+        rel = starts[b0:b1] - o0
+        slab = sigma[o0:o1] if columns is None else sigma[o0:o1][:, columns]
+        width = np.diff(np.append(rel, len(slab)))
+        loss = np.repeat(np.maximum.reduceat(slab, rel, axis=0), width, axis=0)
+        loss -= slab
+        total = loss.sum(axis=1)
+        forced = np.minimum.reduceat(total, rel)
+        active = forced > 0.0
+        if not np.any(active):
+            continue
+        use = np.repeat(active, width)
+        sizes = width[active]
+        active_loss = loss[use]
+        del loss, slab
+        yield active_loss, sizes, np.cumsum(sizes) - sizes, total[use], forced[active]
+
+
+def _coherent_omission(low, sigma, starts, columns, offset, k):
+    """Lower bound for the k-th order statistic when the *same* samples are removed at every block.
+
+    In block b each option loses at least M_b in aggregate. Clip each
+    option to its most uniform subvector with sum M_b, using the maximum
+    over j of (M_b - sum of n-j smallest values)/j as the common cap.
+    The loss in the omitted samples is at most the sum of their individual
+    maxima *after* clipping. Accumulate these maxima before removing n-k.
+    """
+    n = len(low)
+    upper = low.copy()
+    whole = float(low.sum())
+    mass = 0.0
+    for loss, sizes, rel, _, forced in _loss_chunks(sigma, starts, columns, n):
+        ordered = np.sort(loss, axis=1)
+        before = np.cumsum(ordered, axis=1) - ordered
+        needed = np.repeat(forced, sizes)[:, None] - before
+        cap = np.max(needed / np.arange(n, 0, -1), axis=1)
+        clipped = np.minimum(loss, cap[:, None])
+        # Use the mass actually achieved, allowing for rounding of the cap.
+        mass += float(np.minimum.reduceat(clipped.sum(axis=1), rel).sum())
+        upper += np.maximum.reduceat(clipped, rel, axis=0).sum(axis=0)
+    retained = whole + mass - float(np.partition(upper, k - 1)[k:].sum())
+    # Round outwards for the difference of potentially large, near-equal sums.
+    size = float(np.abs(low).sum() + mass + np.abs(upper).sum())
+    allowance = 8 * (n + len(starts) + 1) * np.finfo(float).eps * size
+    return n * (retained - allowance) / k - offset, mass
+
+
+def _allocation(loss, sizes, rel, total, forced):
+    # Start by giving a block more of a sample's log term where even
+    # an inexpensive omission can make that sample carry a large loss.
+    relative = np.repeat(forced, sizes) / total
+    start = np.maximum.reduceat(loss * relative[:, None], rel, axis=0)
+    return start + np.finfo(float).eps * forced[:, None]
+
+
+def _common_sample_bound(low, sigma, starts, columns, *, offset, level):
+    """Chernoff bound with common sample identities and common block options.
+
+    For each sample divide unit mass across blocks, independently of the
+    chosen omissions. Jensen gives log(1 + sum x_b) >= sum p_b log(1 + x_b/p_b).
+    Now take the least sum over samples for each block, choosing one option
+    for all samples. Every allocation proves a bound. The updates improve
+    power only, and exhaustion falls back to the full count comparison.
+    """
+    n = len(low)
+    k = _retained_samples(n, level)
+    omission, mass = _coherent_omission(low, sigma, starts, columns, offset, k)
+    if not (omission > 0.0 and mass > 0.0):
+        return -math.inf
+    a = low - offset / n
+    # Scale the tilt by the larger of mean forced loss and maximum deficit.
+    # Leave at least 3/4 of every logarithm's positive argument at zero loss.
+    tilt = 0.25 / max(mass / n, -float(a.min()))
+    origin = 1.0 + tilt * a
+    common = float(np.log(origin).sum()) + math.log(0.25 * (1.0 - level)) - 1e-10
+    first = np.zeros(n)
+    for part in _loss_chunks(sigma, starts, columns, n):
+        first += _allocation(*part).sum(axis=0)
+    if not (np.all(first > 0.0) and np.all(np.isfinite(first))):
+        return -math.inf
+    # Jensen permits unused mass (an extra zero-loss term). Round each
+    # normaliser upwards so chunked summation cannot give a sample more
+    # than unit mass. The score comparison also has its own outward tolerance.
+    padding = 1.0 + 8 * (len(starts) + 8) * np.finfo(float).eps
+    first *= padding
+    # Store just the sample normalisers. Rebuild block allocations per chunk.
+    scales = []
+    # A short series of trial allocations. Neither the iteration count
+    # nor the tilt, damping or relative weights enter a count decision.
+    # Reaching the end without a proof leaves all candidates eligible.
+    for attempt in range(5):
+        scale = np.zeros(n)
+        margin = common
+        for part in _loss_chunks(sigma, starts, columns, n):
+            loss, sizes, rel, _, _ = part
+            p = _allocation(*part) / first
+            for j in range(attempt + 1):
+                weights_by_option = np.repeat(p, sizes, axis=0)
+                ratio = loss * (tilt / origin) / weights_by_option
+                logs = np.log1p(ratio)
+                terms = np.add.reduce(logs * weights_by_option, axis=1)
+                least = np.minimum.reduceat(terms, rel)
+                # Weight options near the least supported one, then take a
+                # damped multiplicative step on the perspective derivative.
+                relative = terms / np.repeat(np.maximum(least, np.finfo(float).tiny), sizes)
+                weights = np.exp(-4.0 * np.maximum(0.0, relative - 1.0))
+                weights /= np.repeat(np.add.reduceat(weights, rel), sizes)
+                slope = logs - ratio / (1.0 + ratio)
+                grad = np.add.reduceat(slope * weights[:, None], rel, axis=0)
+                update = p * np.sqrt(np.maximum(grad, np.finfo(float).eps))
+                if j < attempt:
+                    p = 0.5 * (p + update / scales[j])
+            scale += update.sum(axis=0)
+            margin += float(least.sum())
+        if not (math.isfinite(margin) and np.all(scale > 0.0)):
+            return -math.inf
+        if margin > 0.0:
+            # Subtracting x/n from each sample can reduce the log sum by
+            # at most -n log(1 - tilt*x/(n*min(origin))). Invert for x.
+            value = n * float(origin.min()) * (-math.expm1(-margin / n)) / tilt
+            return min(omission, value)
+        scales.append(scale * padding)
+    return -math.inf
+
+
 def deletion_bound_excludes(
     per_sample_score, option_scores, option_starts, normalisers, cost: CountCost,
     *, tolerance, config: CountRuleParameters, seed_key, sample_indices=None
@@ -453,6 +624,20 @@ def deletion_bound_excludes(
         level=0.5 * (1.0 + float(config.bootstrap_level)),
         tolerance=float(tolerance),
     )
+    if band_bound is None or band_bound <= tolerance:
+        # The independent coordinate envelope may give each sample a
+        # different omission. Try a shared-option proof before refitting.
+        ranked = _shared_option_bound(
+            low, sigma, starts, base_cols, offset=offset, level=float(config.bootstrap_level),
+        )
+        if ranked <= 0.0:
+            # If the worst samples differ across blocks, the rank proof
+            # can still be too loose. Keep their identities in the log sum.
+            ranked = _common_sample_bound(
+                low, sigma, starts, base_cols, offset=offset, level=float(config.bootstrap_level),
+            )
+        if math.isfinite(ranked) and (band_bound is None or ranked > band_bound):
+            band_bound = ranked
     if band_bound is None:
         return False, None
     return bool(band_bound > tolerance), float(band_bound)

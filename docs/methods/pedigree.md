@@ -1,6 +1,6 @@
 # Pedigree scoring and release
 
-The decision sees prepared local founder classes and the corresponding painted paths for every sample.
+The decision compares the founder alleles underlying the painted paths of every sample.
 Every other sequenced sample is an eligible parent. A name supplies an identifier and breaks exact ties in
 slot order. No cohort or sex label supplies evidence.
 
@@ -15,10 +15,37 @@ The sections below identify semantic units, not separately configurable pipeline
 <a id="material-units"></a>
 ## Material summary
 
-Bin-local alleles determine which trajectories can share a label. Require the same compatibility
-neighbourhood for all members of a class. Different observation masks need at least two agreeing
-overlapping markers and no conflicting calls. Identical nonempty masks with identical alleles
-still pool. Fully unobserved trajectories remain distinct.
+Within each bin the painted class identifies a row of the refitted founder panel.
+For each pair of rows, take the selected sites where both rows have a call and the
+panel has both alleles. Let $s$ count these sites and $d$ count their differences.
+The working evidence model retains each site independently with probability one half.
+The chance of retaining a difference is $U=1-2^{-d}$. The chance of retaining at
+least one comparison is $Q=1-2^{-s}$. Thus conflict has weight $U$, agreement has
+weight $Q-U$, and $1-Q$ is uninformative. Even two references to the same founder
+supply no agreement when no usable site is shared.
+
+For example, at eight shared sites, one difference gives 0.50 conflict and about
+0.496 agreement. Five differences give about 0.969 conflict and 0.027 agreement.
+This working scale describes how much allele evidence separates paths. It gives
+neither a sequencing error rate nor a posterior probability of relatedness. Linked
+sites can repeat the same biological evidence.
+
+A compound comparison uses one common resolution $z$ between zero and one.
+A trajectory conflicts below $U$ and agrees at or above $1-(Q-U)$. The gap
+contributes no evidence. Two required matches overlap for the smaller of their
+agreement weights. Alternative explanations cover the larger weight. This
+convention preserves each comparison's marginal weights without assuming that
+similarity is transitive. It makes a specific approximation to joint evidence
+when several comparisons use overlapping SNPs.
+
+The same pairwise tables supply unordered genotype overlap, sibling and private
+copy evidence, candidate donors, joint transmissions and competing complements.
+A putative complementary parent gets credit only where one assignment supports
+both transmissions. Both assignments must fail to charge a conflict, and then
+only at resolutions where the named anchor has support. A forced transmission
+updates just the resolutions on which it is identified. An ambiguous intermediate
+bin can therefore preserve a previous assignment elsewhere on the resolution
+scale. This is evidence of continuity and does not call a meiotic crossover.
 
 The reference-window painting on refitted founders supplies the ordered components. The stage records
 the working map length U over their informative spans. A selector switch probability theta contributes
@@ -27,12 +54,13 @@ Nominal units follow `unit_morgans` and `tail_morgans` for descriptive reporting
 of nominal units is an input to the trained classifier or a release threshold. Information can still change
 with the number and extent of observations. Short panels may leave many questions unresolved.
 
-A prepared component needs an observed selected marker whose mixed likelihood spread exceeds the painting precision floor. Each component restarts its trajectories. Within a bin, paths with identical selected-marker alleles are
-pooled into a local class, and unknown painted labels stay unknown. The classifier receives these local
-classes and the corresponding trajectory labels, the component sizes and the number of contributing contigs.
-It can exploit path continuity without treating a pair of identical within-bin haplotypes as distinguishable
-ancestors. See [the prepared adapter](../../haplotype_reconstruction/stages/pedigree/prepare.py),
-[local class pooling](../../haplotype_reconstruction/science/pedigree/junctions.py) and
+A prepared component needs an observed selected marker whose mixed likelihood
+spread exceeds the painting precision floor. Trajectories restart at component
+boundaries. The classifier receives component sizes, the number of contributing
+contigs, trajectory indices and the corresponding bin-specific support and
+conflict weights. An unknown index supplies neither weight.
+See [the prepared adapter](../../haplotype_reconstruction/stages/pedigree/prepare.py),
+[local founder comparisons](../../haplotype_reconstruction/science/pedigree/junctions.py) and
 [the view construction](../../haplotype_reconstruction/science/pedigree/budget_release.py).
 
 <a id="reference-projection"></a>
@@ -90,18 +118,27 @@ Cost and scope: O(B) over the prepared layouts.
 <a id="pd18"></a>
 ## pd18 State and exact-configuration release
 
-The six packaged tree models retain their trained features, thresholds, leaf values and calibration
-tables. Scores use a continuous extension. Each split passes mass down its two branches with a
-cubic smoothstep. Its normal half-width is one quarter of the nearest distinct threshold gap for
-that feature, limited by distance to zero and one. An isolated split uses a relative scale of 0.001.
-At exactly zero or one, keep the trained left branch at equality and finish the transition within
-one unit of float32 precision at one. This preserves discrete indicators while leaving the score
-continuous. Missing values take the trained right branch. Evaluate only branches with nonzero
-weight. The tree score is a weighted sum of leaves, bounded by the largest leaf.
+The seven model files contain eight boosted scores, including separate heads for the
+zero and singleton hypotheses. Training starts at the weighted log odds on simulated
+pedigrees. Each split stores a feature and two fitted endpoints. Between them the
+right-branch weight is $u^2(3-2u)$, where $u$ is the fractional position in the interval.
+It is zero below the interval and one above it. The left branch gets the remaining
+weight. Missing values go right. Only branches with nonzero weight need evaluation.
+Every tree prediction is a convex combination of leaf contributions, so the largest
+leaf bounds it.
 
-Smoothing can change candidate order and release support. The packaged calibration reflects its
-training distribution. Simulated edge or configuration counts alone cannot validate very small
-reported risks, and the model supplies no ground truth about a real cross.
+Candidate intervals come from feature quantiles with extra resolution in the tails.
+Training keeps common feature values as endpoints and separates endpoints by at
+least about one millionth of a typical feature unit. This avoids fitting a step to
+roundoff near zero. The split search uses the fractional path weights in the gradient
+and their products in the curvature, including overlap between children. After a tree
+grows, all its leaves are fitted jointly. Fitting and prediction use the same intervals,
+including for indicators with observations only at the endpoints.
+
+Training, calibration and evaluation use separate simulated pedigrees. Score curves
+map evidence to estimated error for each type of statement. They apply to the
+simulated inheritance and observation laws. A small error estimate alone cannot
+establish accuracy for an individual real cross.
 
 Each sample can receive one statement. An exact pair names both observed parents. A singleton names one and
 asserts the other is absent. A zero asserts that neither parent is present. A partial names a parent but
@@ -113,20 +150,34 @@ the anchor is one of them, and the other belongs to the reported set. The joint 
 statement. It gives no candidate an individual release probability. When no set can be released, the
 ordinary partial may still name one parent with a count range of one to two.
 
-Every eligible donor enters the dyad scan. Pair scoring uses bit sets over the jointly observed bins.
-Above 128 overlapping donors, the oriented screen takes up to 64. If its cutoff splits a tie, the entire
-group goes to the second screen, which fills the remaining places by unoriented rate. If the final cutoff
-would split a group, omit that whole group. A pair involving an omitted tied donor cannot explain more
-than that donor's compatible bins. Withhold the proposed pair if its smoothed error fails to beat the
-optimistic bound 0.5 / (1 + compatible bins). A singleton receives credit for belonging to a best
-pair only if its best containing pair also scores at or below this bound. This can reduce recall.
-The resulting panel is approximate,
-and the reported gap is against other scored pairs. The model retains
-their best residuals, closest competition and evidence by donor. Dyad summaries track missingness,
-contradictions, sharing and switches along candidate paths. Fitted coefficients convert these and ancestry
-features into scores. Further checks compare a proposed individual to competing relatives and test evidence
-for absence among remaining candidates. Directed cycles prevent implicated proposals from being used as
-parents. Absence requires positive evidence and cannot be inferred simply because all names were withheld.
+Every eligible donor enters the dyad scan. The pair score uses the supported and
+conflicting masses of both assignments of the child's copies. With at most 128
+other samples it compares all candidate pairs with usable overlap. In larger
+panels the initial screen selects up to 128 donors by oriented and unoriented
+evidence. It can then consider up to 256 additional donors whose optimistic
+error rates can still improve the ranking. A donor with conflict mass $e$ can
+hide at most $r$ of it behind $r$ bins missing in its partner. Paired agreement
+cannot exceed either donor's supported mass plus possible partial observations.
+
+Tied bounds receive the same cutoff. When the expansion budget leaves an
+unexamined competitor, its optimistic error bounds the runner-up and can
+withhold a winner. The scan separately checks every rival for each needed
+anchor's best containing pair, residual conflict and callable mass. This
+restriction of the pair search can reduce recall. The model uses the resulting
+competitors, coverage and dyad summaries to rank parent statements. It checks
+competing relatives, excludes directed cycles and requires positive evidence
+of absence before reporting zero observed parents.
+
+In a backcross the two parents may themselves have a parent–child relationship.
+The pair rank normally penalizes unexplained differences in the parents' estimated
+generations. To account for backcrosses, take the excess of the stronger nomination
+between them over the weaker reverse nomination. Each nomination loses weight as
+its mismatch rises or its lead over the next pair shrinks. Give no credit if the
+stronger nomination includes the focal child. Scale the excess by the child's own
+pair margin. This reduces the two depth penalties in the ordinary score in
+proportion to the support for the link. The separate competing-ancestor penalty,
+mismatch costs and final cycle checks still apply. The nomination alone establishes
+neither a parent nor a direction.
 
 An exact singleton (`single`, `M1`) excludes every eligible rival complement after setting aside each rival's most
 discordant linkage component ([complement exclusion](../../haplotype_reconstruction/science/pedigree/budget/pair_scoring.py),
@@ -135,6 +186,11 @@ linkage components (`len(ends) >= 2`); on a single component `spread == 0` and s
 naming one parent may still be released). Known released children of the target (`edges[j, 0] == c` or
 `edges[j, 1] == c`) are excluded as rival complements, and singleton exclusion abstains (`spread == 0`) when no
 eligible rival remains.
+
+Panel error enters the transmission forest and discounts the singleton rank by
+$\exp(-25 e)$, where $e$ is the panel error feature. The fitted curve already
+incorporates this discount. The subsequent risk adjustment uses the mismatch
+rate of the named donor. Rescoring after a withdrawal uses the same rule.
 
 Only incompatible assertions compete. A partial names the same donor as the singleton and is also
 consistent with any proposed pair containing that donor. Neither possibility counts against naming
@@ -158,7 +214,9 @@ single-parent and partial-parent assertions together. In each round, score again
 remaining edges and exclusion weights, then apply all withdrawals together. Each withdrawal
 triggers checks of the newly affected parents, even if the kind of assertion changes between
 generations. Stop when no further link has to be withdrawn. Recheck affected zero-parent
-assertions against the resulting graph. This adjustment only withholds an assertion and never
+assertions against the resulting graph. Only those rows need new absence
+scores. All samples still enter panel summaries and all eligible rivals still
+compete. This adjustment only withholds an assertion and never
 substitutes a different name or count.
 
 A calibrated set is considered only for a released individual parent. For every alternative, the panel
@@ -179,20 +237,34 @@ See [set proposal and release](../../haplotype_reconstruction/science/pedigree/b
 
 ### Sensitivity to cryptic relatives
 
-Related candidates can jointly fit a child whose second parent is absent. Before reading the empirical
-curve, the score is multiplied by the exponential of a nonpositive penalty. The penalty grows with
-differences in estimated generational depth where unordered genotypes recur and with evidence of private
-labels, unexplained paths and many singleton assignments. The score is an empirical ranking.
-Its scale has no direct kinship interpretation.
+Relatives can mimic a missing parent. The complement evidence discounts different estimated
+generational depths when unordered genotypes recur. It also discounts private labels,
+unexplained paths and a high fraction of singleton assignments. Evidence for other children
+of the leading candidates can soften this penalty if the conflict is concentrated in one
+component. Children may share relatives and observations.
 
-If every leading candidate through the second rank, including ties, already has a named child in the
-released graph, a conflict concentrated in one component can soften the penalty. Children can share
-relatives and observations. This corroboration makes no independence assumption. The multiplier stays
-at or below one. With the non-increasing error curve, this adjustment can only withhold sets. It cannot
-introduce another candidate or change the named edges. The set curve was fitted before this additional penalty. Its development target required both
-the correct named anchor and a true second parent within the first two ranks including ties.
-The actual release can include additional candidates when the discordance is localized.
-The final joint decision was then tested on independent simulated pedigrees.
+For a proposed set, the last boosted model estimates support for **one joint statement**.
+Both direct parents must have been sampled, the named anchor must be one of them and the
+other parent must belong to the reported set. Training treats a missing second parent as an
+error even when the anchor is correct and all the alternatives look plausible.
+
+The predictors include log complement evidence, scores for the competing parent statements,
+estimated ancestry depths of child and anchor, evidence for other children of the anchor,
+panel sharing and the child's compatibility with potential parents. The model can learn that
+a small complement score matters differently in different family structures. A zero proposal
+score always withholds the set. For positive scores below the smallest normal double, the
+log predictor stays at that boundary and a cubic weight brings the rank continuously to zero.
+
+The joint score averages the probabilities from five boosted forests. Each forest
+starts at the same log odds and fits 180 trees with a different sequence of sampled
+pedigrees. Computing the average probability of success and the average probability
+of failure separately preserves precision near the endpoints. The ratio of those
+averages gives the odds. This limits the influence of one highly confident fit.
+
+The empirical error curve takes these odds multiplied by the release allowance, putting
+odds of 1,000 at unit rank. The reported joint risk is at least the named anchor's estimated
+risk. The set decision follows graph withdrawals and cannot add an individual parent edge.
+The order of candidates, set membership and the final release decision remain discrete.
 
 For each possible statement the fitted risk curves supply an estimated allowance for error, on the scale
 of a fraction. A release must satisfy `RELEASE_ERROR` and the graph and competing-claim checks. The target is
@@ -200,41 +272,155 @@ of a fraction. A release must satisfy `RELEASE_ERROR` and the graph and competin
 in populations with different missingness, family structure or errors. The candidate allowances do not form a
 posterior distribution. With no observed bins the method abstains throughout.
 
+### When a parent and child cannot be oriented
+
+A marginal statement names one parent but leaves the other parent’s presence
+open. A parent and child can share an allele at every informative bin in either
+direction. One additional question is whether the same inherited copy can account
+for that sharing along each component. The two observed copies at any bin are
+unordered. No copy number, input order or generation label establishes a role.
+
+For a proposed child, follow both possible homologues under every least-change
+alignment. At resolution $z$, a continuation has a change cost of one if the
+two identities conflict at either endpoint. Compare adjacent observations with
+all four copies present, bridging intervening missing bins. Carry the mismatch
+counts forward according to the cheaper of the direct and crossed alignments.
+At an equal cost, both assignments inherit the better preceding history. Charge
+a mismatch only when one copy conflicts with both donor copies while the other
+has affirmative support. Keep the smaller count at each component end and
+restart at the next component. Gaps or shared stretches can conceal switches.
+
+Repeat with roles exchanged at the same resolution. The reverse must have
+strictly fewer mismatching bins and strictly fewer affected components.
+Integrate this decision over the resolution intervals where it is constant.
+Challenge the direction only if the qualifying intervals together span more
+than half the unit interval. This is a conservative withdrawal rule. The
+fraction of qualifying resolutions supplies no posterior confidence level.
+
+Apply the check to a standalone marginal claim, without a joint set, when the
+other person is unresolved, has a standalone marginal claim or has a zero-parent
+claim. A positive exact assignment or joint set supplies additional evidence
+about the sampled count. A zero-parent decision may depend on having excluded
+a candidate as a child. Withdraw this dependent zero when the direction is lost.
+
+This publication step runs after the fitted graph and set scores are complete.
+It can weaken a statement and cannot add or reverse a directed edge. All
+comparisons use the same fitted graph. The relationship is reported separately
+without an orientation, sampled-parent count or independently calibrated subgroup
+risk. Only the remaining directed edges can condition phase or recombination.
+The scan costs O(B R) time and constant scratch per tested pair. R counts distinct
+resolution intervals. The retention scale and floating-point precision bound R
+independently of chromosome length.
+
 ### How the error target was checked
 
-The six fitted coefficient files and eight empirical curves are versioned with the package. The curves
-order the estimates by evidence using monotone regression. The independent check scored final statements
-against simulated direct parents after selection and graph withdrawals. It used one independent panel
-per observation for each question. Related children are never counted as independent evidence.
+The package ships seven model files in schema 4 and eight error curves.
+Every model stores its predictor names in evaluation order. The two
+observed-parent count scores share one file. The five joint fits produce
+a single score.
 
-On 1,500,000 panels with one target balanced across the three true parental counts, complete answers
-were issued for 88,372 targets. Ten were incorrect. Among 35,728 declared zeros, one was incorrect.
-Among 14,180 exact singletons, none was incorrect. There were 9 errors among 38,464 pairs and 6 among
-19,366 individually named partials, including those subsequently eligible for a set.
+| Model file | Predictors | Trees per fit | Fits |
+| --- | ---: | ---: | ---: |
+| `j_pair.npz` | 37 | 320 | 1 |
+| `h_models.npz` | 66 | 180 | 2 |
+| `transmit.npz` | 24 | 220 | 1 |
+| `directional.npz` | 45 | 300 | 1 |
+| `sib.npz` | 87 | 220 | 1 |
+| `edge.npz` | 74 | 220 | 1 |
+| `joint.npz` | 45 | 180 | 5 |
 
-The set check counted an entire issuing family as wrong if any set failed. Both experiments removed
-a direct parent of a designated last-brood child and omitted earlier sources. Other relatives in the
-same family could still have both parents present. One experiment used a broad range of designs.
-The other concentrated on 8–10 short chromosomes with low label error to generate more ambiguity.
+The pair fit used 91,648 simulated panels, including backcrosses. Its
+calibration used 364,000 families. The joint training design comprised
+4,700,000 families. It included 60,556 additional training examples made
+by hiding the other parent on selected pedigrees. We compared three
+designs on 1,880,000 development families and 235,000 further families
+with structured omissions. The selected design retained the omission
+examples and used the compact predictor set. Joint calibration used
+9,400,000 separate families.
 
-| Simulated panels | Families with sets | Families with any wrong set | Correct sets / issued | Correct sets / true pairs with a base partial |
-| --- | ---: | ---: | ---: | ---: |
-| 425,000 broad omissions | 1,174 | 1 | 2,125 / 2,126 | 1.81% |
-| 201,278 enriched omissions | 12,000 | 1 | 28,494 / 28,495 | 18.64% |
+A monotone
+regression maps scores to empirical error estimates. For each occupied half-octave of log
+evidence, calibration adds half an error and half a success. Resampling holds each simulated
+pedigree together. The curve takes the larger of the point estimate and the 95th percentile
+of 250 whole-pedigree resamples. A resample cannot invent an unobserved mistake, so this
+calibration alone gives no exact upper confidence limit.
 
-The enriched experiment stopped at the 12,000th issuing family independently of the errors. The
-combined upper bound was 0.0817% for the realized mix of issuing families, using a one-sided
-exponential moment bound for independent indicators with different risks. The nine base questions
-used exact binomial limits. Each check spent 0.05/11, reserving one share for an earlier failed
-set design. The broad experiment alone has an adjusted exact upper bound of 0.641%, so it cannot
-establish 0.1% independently. This study used inherited label tracks, missing observations, label
-merging and noise. It cannot quantify error on a particular real cross or every upstream failure mode.
+The training simulations generate founder alleles, incomplete observations and
+short stretches of label confusion between similar founders. The joint learner
+scores proposals on pedigrees disjoint from calibration. The separate calibration
+design mixes ordinary inheritance, correlated errors, a hidden parent and a
+hidden parent in a later brood in proportions 24, 10, 3 and 10 out of 47. The
+last design also omits early ancestors. Validation compares the resulting
+statements with the independently simulated direct parents.
+
+Several children in a pedigree can receive second-parent sets. Calibration therefore also
+measures how often a pedigree with any released set contains at least one wrong set.
+Each pedigree contributes at most one failure at any given rank threshold. Starting at
+rank 4 and proceeding toward weaker evidence in half-octaves, we count all proposals
+at or above each threshold. A mistake among the highest scores consequently affects
+all lower thresholds. The family allowance uses the largest one-sided 95% binomial
+upper estimate over the thresholds visited so far. Above rank 4 the family allowance
+is constant. Between grid points, interpolation starts on the stronger side of each
+boundary. The table retains the larger of this family allowance and the local estimate
+for a single statement. The calibration sample has a fixed mix of designs and informed
+the method, so the resulting curve is an empirical estimate.
+
+The independent family check uses new pedigrees in seed order from the same mixture,
+with each design drawn independently. The stopping rule depends on the number of
+pedigrees receiving a set, never on their errors. The test applies to the combined
+population of issuing pedigrees. A design with few qualifying families may still
+have appreciable uncertainty even if none of its issued sets is wrong.
+
+In the independent 4.55 check, the first 20,000 issuing pedigrees appeared
+within 1,659,439 draws. We fixed that sample before checking truth and
+included all 26,021 joint statements. Five pedigrees each contained one
+wrong statement. The one-sided 95% Clopper–Pearson upper limit on the
+family error probability was 0.0526%, below the 0.1% target. All five
+errors came from the later-brood omission design, which contributed
+16,820 issuing pedigrees. The other three designs contributed 1,482, 651
+and 1,047 respectively. Those smaller samples cannot establish a separate
+0.1% bound for each design.
+
+### Directed parent recovery on common simulated observations
+
+A separate diagnostic compared versions 4.54 and 4.55 on 560,000 simulated
+pedigrees. A correct edge names a true sampled parent in the right direction.
+A set of alternatives contributes no additional directed edge. The same
+observation panels were used for both versions.
+
+| Simulation | True edges | Correct in 4.54 | Correct in 4.55 | Extra in 4.54 | Extra in 4.55 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Primary | 3,420,532 | 90,650 | 251,840 | 8 | 8 |
+| Transfer | 3,475,340 | 164,559 | 454,592 | 1 | 9 |
+| Later-brood omission | 22,421,229 | 3,518,080 | 8,283,137 | 117 | 348 |
+
+These comparisons informed the singleton adjustment. The omission design
+accounts for most edges, so the pooled gain depends on the simulated mix.
+For deliberately masked children, errors across issued statements rose from
+25 in 24,228 to 94 in 54,266 (0.173%). This subgroup exceeded the nominal
+target. It includes several statement types and differs from the issuing
+pedigrees in the independent check of joint sets.
+
+A separate comparison on 682,880 fresh pedigrees isolated the singleton
+adjustment. Correct exact singletons increased from 43,017 to 135,865.
+Of 92,866 newly issued singletons, 18 were wrong. They occurred in 18 of
+43,941 pedigrees with a newly issued singleton. These experiments measure
+pedigree decisions on simulated observations. Performance also depends on
+the quality of the upstream founder reconstruction and painting.
 
 Implementation: [science/pedigree/budget/scan.py](../../haplotype_reconstruction/science/pedigree/budget/scan.py),
 [decision and graph conditioning](../../haplotype_reconstruction/science/pedigree/budget/graph_release.py).
 
-Cost and scope: the panel scan requires O(N² B) for pairwise masks and O(N³ ceil(B/64)) for donor-pair
-comparisons. It keeps dyad tables and a per-worker bit mask rather than an N³ count cube.
+With K founder rows, local evidence takes O(M K²) time and O(B K²) space.
+The donor scan takes O(N² B + N P² B) time, where P is at most the smaller
+of N and 384 for the default screens. Its working space is O(N B + N²)
+plus O(P B) per worker. Packed comparisons, exact fixed-point arithmetic on
+representable weights and floating-point comparisons implement the same
+model. Component genotype overlap can use up to O(N² B K²) time. A component
+with b bins has at most min(b, K²) different unordered genotypes per person.
+Second-parent exclusion uses at most three outgoing parent proposals per
+sample and a fixed-width priority queue for strongest descendant paths.
+Together these checks take O(N² + N B (K+N)) time.
 
 <a id="pd19"></a>
 ## pd19 Complete view
@@ -277,7 +463,10 @@ estimated error for that statement, blank for a withheld row, and the candidate-
 `relationships.csv` contains exact answers and `partial_relationships.csv` also contains the individual
 edges reaching phase. `second_parent_sets.csv` lists one row per alternative with the common joint risk.
 The typed `Pedigree.second_parent_sets` exposes the sample index, anchor, candidate indices and risk for
-subsequent analysis, all on the stored sample axis. The [output dictionary](../user/outputs.md#pedigree-tables-and-json) gives the row
+subsequent analysis, all on the stored sample axis. Each entry in
+`Pedigree.undirected_pairs` identifies two samples in canonical order. The
+`undirected_pairs.csv` table uses input order and makes no assignment of roles.
+The [output dictionary](../user/outputs.md#pedigree-tables-and-json) gives the row
 meanings and the handling of unused diagnostic tables.
 
 Implementation: [outputs/reports/pedigree.py](../../haplotype_reconstruction/outputs/reports/pedigree.py)
@@ -290,7 +479,7 @@ Cost and scope: O(N + C + L) report rows, where L counts second-parent membershi
 One gather serves the normal and scattered paths. The reader checks the prepared and observed sample axes
 and their dependent paintings, observation records and working maps. The genome decision uses separate
 contig readers and then one parallel panel scan. Marker counts and identifiers only assign canonical slots
-after all assertions have been fixed. The release is published as one schema-16 product.
+after all assertions have been fixed. The release is published as one schema-17 product.
 
 The derivation includes Python source dependencies, fitted coefficient and curve contents, the budget,
 the tie direction, ordered samples and contigs, the numerical policy, and the preparation and evidence identities.

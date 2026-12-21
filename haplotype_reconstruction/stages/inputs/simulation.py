@@ -135,7 +135,9 @@ def _read_template(config: SimulationConfig, contig: str) -> FounderTemplate:
 
 
 _CACHE_LIMIT = 512
-_RACY_STAT_NS = 10_000_000  # 10 ms guard against same-tick equal-length edits on coarse filesystems
+# Shared filesystems can round timestamps down to seconds. Allow a second tick
+# for observed clock skew before reusing a digest or template summary.
+_RACY_STAT_NS = 2_000_000_000
 _CACHE_LOCK = threading.Lock()
 _FILE_SHA256_CACHE: OrderedDict[tuple[str, int, int, int, int, int], str] = OrderedDict()
 _TEMPLATE_SUMMARY_CACHE: OrderedDict[tuple[Any, ...], tuple[int, tuple[int, ...], tuple[str, ...]]] = OrderedDict()

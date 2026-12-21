@@ -505,8 +505,10 @@ def _synthetic_truth_summary(
     extra_edges: int = 0,
     one_observed_parent: int = 0,
     founder_called_error: float | None = None,
-    correct_parent_states: int = 40,
-    exact_configurations: int = 40,
+    correct_parent_states: int = 70,
+    exact_configurations: int = 70,
+    samples: int = 80,
+    partial_answers: int = 0,
     called_crossovers: int = 90,
     hit_crossovers: int = 88,
     exposed_crossovers: int = 100,
@@ -517,6 +519,7 @@ def _synthetic_truth_summary(
     genotype_errors = int(round(called_genotypes * genotype_error))
     truth_alleles = 10_000
     called_err_rate = founder_error if founder_called_error is None else founder_called_error
+    two_observed = (true_edges - one_observed_parent) // 2
     return {
         "totals": {
             "total_alleles": total_alleles,
@@ -542,7 +545,14 @@ def _synthetic_truth_summary(
             "true_edges": true_edges,
             "correct_parent_states": correct_parent_states,
             "exact_configurations": exact_configurations,
-            "expected_states": {"one_observed_parent": one_observed_parent},
+            "correct_set_answers": correct_parent_states - exact_configurations,
+            "correct_partial_answers": partial_answers,
+            "unresolved": samples - correct_parent_states - partial_answers,
+            "expected_states": {
+                "zero_observed_parents": samples - one_observed_parent - two_observed,
+                "one_observed_parent": one_observed_parent,
+                "two_observed_parents": two_observed,
+            },
         },
         "chromosomes": [
             {
@@ -565,12 +575,39 @@ def test_truth_summary_helper_accepts_perfect_structure_and_rejects_regressions(
         phased_share=0.94,
         correct_edges=40,
         true_edges=40,
+        samples=52,
         extra_edges=0,
         one_observed_parent=12,
-        correct_parent_states=34,
-        exact_configurations=33,
+        correct_parent_states=36,
+        exact_configurations=36,
     )
     test_truth.check_truth_summary(perfect_structure, "structure", *floors["structure"])
+
+    # Correct partial anchors contribute to coverage without resolving the sampled count.
+    mixed = _synthetic_truth_summary(
+        called_fraction=0.97,
+        genotype_error=0.00003,
+        founder_error=0.0005,
+        phased_share=0.94,
+        correct_edges=32,
+        true_edges=40,
+        samples=52,
+        one_observed_parent=12,
+        correct_parent_states=28,
+        exact_configurations=26,
+        partial_answers=8,
+    )
+    test_truth.check_truth_summary(mixed, "structure", *floors["structure"])
+    for change in (
+        {"correct_set_answers": 1},
+        {"correct_partial_answers": 7},
+        {"correct_parent_states": 29},
+        {"unresolved": 18, "correct_partial_answers": 6},
+        {"exact_configurations": 25, "correct_set_answers": 3},
+    ):
+        weaker = {**mixed, "pedigree": {**mixed["pedigree"], **change}}
+        with pytest.raises(AssertionError):
+            test_truth.check_truth_summary(weaker, "structure", *floors["structure"])
 
     # Structure state/configuration collapse fails even when edge count clears its floor.
     weak_structure_states = _synthetic_truth_summary(
@@ -580,6 +617,7 @@ def test_truth_summary_helper_accepts_perfect_structure_and_rejects_regressions(
         phased_share=0.94,
         correct_edges=32,
         true_edges=40,
+        samples=52,
         extra_edges=0,
         one_observed_parent=12,
         correct_parent_states=20,
@@ -596,6 +634,7 @@ def test_truth_summary_helper_accepts_perfect_structure_and_rejects_regressions(
         phased_share=0.94,
         correct_edges=40,
         true_edges=40,
+        samples=52,
         extra_edges=1,
         one_observed_parent=12,
         correct_parent_states=34,

@@ -609,14 +609,29 @@ def test_p2_03_validate_structure_tandem_dup_touching_deletion_and_omitted_targe
 # ---------------------------------------------------------------------------
 
 
+def test_simulation_input_same_tick_edit(tmp_path, monkeypatch):
+    # Model a shared filesystem that reports a single timestamp for both writes.
+    blob = tmp_path / "input.bin"
+    blob.write_bytes(b"first")
+    stamp = blob.stat()
+    with monkeypatch.context() as patch:
+        real_stat = Path.stat
+        patch.setattr(Path, "stat", lambda self, **kw: stamp if self == blob else real_stat(self, **kw))
+        patch.setattr(sim_inputs_mod.time, "time_ns", lambda: stamp.st_mtime_ns + 500_000_000)
+        before = sim_inputs_mod._file_sha256(blob)
+        blob.write_bytes(b"other")
+        after = sim_inputs_mod._file_sha256(blob)
+    assert before != after
+
+
 def test_p2_05_file_sha256_and_template_preflight_caching(tmp_path, monkeypatch):
     sim_inputs_mod._FILE_SHA256_CACHE.clear()
     sim_inputs_mod._TEMPLATE_SUMMARY_CACHE.clear()
 
-    # 1. _file_sha256 caches by stat (once past the 10 ms racy-mtime window) and invalidates when file changes.
+    # 1. _file_sha256 caches by stat (once past the two-second racy-mtime window) and invalidates when file changes.
     sample_file = tmp_path / "blob.bin"
     sample_file.write_bytes(b"first-payload")
-    old_ns = time.time_ns() - 1_000_000_000
+    old_ns = time.time_ns() - 3_000_000_000
     os.utime(sample_file, ns=(old_ns, old_ns))
     hash_calls = 0
     real_digest = sim_inputs_mod.hashlib.file_digest

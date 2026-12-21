@@ -194,7 +194,7 @@ def test_p1_2_and_p1_3_overshoot_guard_dilution_reuse_unmixed_record_and_flags(m
         return np.full(samples, (base - dilution) / samples)
 
     eng = _StubEngine(diluted_score, samples=samples, blocks=2, rows_per_block=k0, screen_cap=6, gallop_start=2)
-    res = count.count_pass(eng, geom, X, cost, rule, B.team(1), ("dilution-guard", 1), record_hidden_failures=False)
+    res = count.count_pass(eng, geom, X, cost, rule, B.team(1), ("dilution-guard", 1))
     assert len(res.rows) == 5
     assert {tie_rules.path_key(r) for r in res.rows} == true5
 
@@ -239,7 +239,7 @@ def test_p1_2_and_p1_3_overshoot_guard_dilution_reuse_unmixed_record_and_flags(m
 
     monkeypatch.setattr(count, "_shadow_flags", inject_shadow_flag)
     eng2 = _StubEngine(diluted_score, samples=samples, blocks=2, rows_per_block=k0, screen_cap=6, gallop_start=2)
-    res2 = count.count_pass(eng2, geom, X, cost, rule, B.team(1), ("dilution-flags", 2), record_hidden_failures=False)
+    res2 = count.count_pass(eng2, geom, X, cost, rule, B.team(1), ("dilution-flags", 2))
     gd2 = next(d for d in res2.decisions if any(sa.get("overshoot_guarded") for sa in (d.shadow_alternatives or ())))
     assert gd2.ambiguous_k is False
     assert gd2.ambiguous is False
@@ -260,7 +260,7 @@ def test_p1_2_and_p1_3_overshoot_guard_dilution_reuse_unmixed_record_and_flags(m
         return np.full(samples, (base - dilution) / samples)
 
     eng3 = _StubEngine(tie_score, samples=samples, blocks=2, rows_per_block=k0, screen_cap=6, gallop_start=2)
-    res3 = count.count_pass(eng3, geom, X, cost, rule, B.team(1), ("dilution-ties", 3), record_hidden_failures=False)
+    res3 = count.count_pass(eng3, geom, X, cost, rule, B.team(1), ("dilution-ties", 3))
     gd3 = next(d for d in res3.decisions if any(sa.get("overshoot_guarded") for sa in (d.shadow_alternatives or ())))
     assert gd3.tie_decisions is not None and len(gd3.tie_decisions) >= 2
     sel_tie = next(t for t in gd3.tie_decisions if t["candidate"] == gd3.selected)
@@ -302,7 +302,7 @@ def test_p1_4_r3b_exit_refits_capped_final_and_probes_direct_step1(monkeypatch):
         return orig_conv(start_arr, label, bud, ordinal=ordinal)
 
     eng_a.converge = rec_conv
-    res_a = count.count_pass(eng_a, geom, X10, cost, rule, team, ("p1-4a", 1), record_hidden_failures=False)
+    res_a = count.count_pass(eng_a, geom, X10, cost, rule, team, ("p1-4a", 1))
     assert len(res_a.rows) == 4
     # D07-02: step >= 2 gallop probes already run with exact fixing_probe_cap=0, so no degraded
     # capped fit is produced and no trailing exact.k4 cleanup refit is needed.
@@ -345,7 +345,7 @@ def test_p1_4_r3b_exit_refits_capped_final_and_probes_direct_step1(monkeypatch):
         return orig_conv_b(start_arr, label, bud, ordinal=ordinal)
 
     eng_b.converge = trap_batch_6
-    res_b = count.count_pass(eng_b, geom, X10, cost, rule, team, ("p1-4b", 2), record_hidden_failures=False)
+    res_b = count.count_pass(eng_b, geom, X10, cost, rule, team, ("p1-4b", 2))
     assert len(res_b.rows) == 6
     assert {tie_rules.path_key(r) for r in res_b.rows} == true6
     # Confirm 8 -> 6 was rejected, 8 -> 7 accepted, then direct 7 -> 6 accepted.
@@ -787,6 +787,6 @@ def test_p2_16_17_and_combinations_capped(monkeypatch):
     inf = np.array([[0, 0, 0, 1, 1, 1], [1, 1, 0, 0, 1, 0], [0, 1, 1, 0, 0, 1], [1, 0, 1, 1, 0, 0]], np.int8)
     count.count_pass(
         eng, RowGeometry([inf, inf]), X, founder_code([4, 4]),
-        CountRuleParameters(), B.team(1), ("pop-fit-scores", 1), record_hidden_failures=False,
+        CountRuleParameters(), B.team(1), ("pop-fit-scores", 1),
     )
     assert not eng.ledger.fit_scores

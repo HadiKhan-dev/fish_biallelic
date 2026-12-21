@@ -473,6 +473,9 @@ class SweepEngine:
         self._ordinal_lock = threading.Lock()
         # Serialises count-decision fan-outs of concurrent count histories (count._decision_gate).
         self.decision_lock = threading.RLock()
+        # One successful summed deletion proof shared by this workspace's histories
+        # under decision_lock. No panels, selections or carrier verdicts are stored.
+        self.summed_proof: dict[tuple, tuple[float, float, float]] = {}
         # Fallback lock/cache for workspace boundary_costs when a test workspace stub has no dict.
         self._boundary_costs_lock = threading.Lock()
         self._boundary_costs_cache: dict[int, np.ndarray] = {}

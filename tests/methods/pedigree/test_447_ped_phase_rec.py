@@ -21,6 +21,7 @@ Covers:
 
 from __future__ import annotations
 
+from tests.support.pedigree import identical_evidence
 import ast
 from dataclasses import replace
 import math
@@ -74,15 +75,6 @@ def _wrap_median_introselect(arr):
 def _wrap_bfprt_select(arr, lo, hi, k):
     directional._bfprt_select_inplace(arr, lo, hi, k)
     return arr[k]
-
-
-@njit
-def _wrap_radix_sort_u32(keys):
-    n = keys.shape[0]
-    scratch = np.empty(n, np.int64)
-    counts = np.empty(256, np.int64)
-    preprocessing._radix_sort_u32_inplace(keys, scratch, counts, n)
-    return keys
 
 
 def _musser_killer(n: int) -> np.ndarray:
@@ -221,18 +213,18 @@ def test_act28_absence_core_smoke():
     n, b = 12, 30
     raw = rng.integers(0, 4, size=(n, b, 2), dtype=np.int16)
     ends = np.array([15, b], dtype=np.int64)
-    d = np.zeros((n, n, 8), dtype=np.int32)
+    d = np.zeros((n, n, 9), dtype=np.float64)
     for i in range(n):
         for j in range(n):
             if i != j:
                 d[i, j, ped_params.D_KNOWN] = b
                 d[i, j, ped_params.D_INCOMPATIBLE] = int(rng.integers(1, 8))
     edges = np.full((n, 2), -1, dtype=np.int32)
-    trees = np.zeros((2, 3, 4), dtype=np.float64)
+    trees = np.zeros((2, 3, 5), dtype=np.float64)
     trees[:, :, 0] = -1.0  # leaf nodes returning 0.0
     trees[:, 0, 1] = 0.1
-    er = directional.error_rates(raw, ends)
-    out = directional._absence_core(d, raw, ends, edges, 0.0, trees, er)
+    er = directional.error_rates(raw, ends, identical_evidence(raw))
+    out = directional._absence_core(d, raw, ends, identical_evidence(raw), edges, 0.0, trees, er)
     assert out.shape == (n,)
     assert np.all(np.isfinite(out))
 
@@ -240,31 +232,20 @@ def test_act28_absence_core_smoke():
 # --------------------------------------------------------------------------- ACT-54 (B-L2) & §3.2 sparse sorts
 
 
-def test_act54_b_l2_sparse_radix_sort_and_mergesort_paths():
+def test_act54_b_l2_occupancy_permuted_mosaic_and_tied_modes():
     rng = np.random.default_rng(44704)
-    for n in (0, 1, 2, 17, 255, 256, 257, 1500):
-        arr = rng.integers(0, 0x80000000, size=n, dtype=np.int64)
-        if n >= 4:
-            arr[0] = 0
-            arr[1] = 0x7FFF7FFF
-            arr[2] = 0xFFFFFFFF
-            arr[3] = 0x7FFF7FFF
-        assert_array_equal(_wrap_radix_sort_u32(arr.copy()), np.sort(arr))
-        eq = np.full(n, (300 << 16) | 400, dtype=np.int64)
-        assert_array_equal(_wrap_radix_sort_u32(eq.copy()), eq)
-
-    # Sparse occupancy (width > 256, B_c = 400 > _RADIX_SORT_THRESHOLD = 256) incl. int16 max, ties, and -1.
+    # A fully occupied founder axis, reversed copies, ties and missing samples.
     n_s, b_c = 5, 400
-    raw = rng.integers(250, 320, size=(n_s, b_c, 2), dtype=np.int16)
-    raw[0, :350, 0] = 32767
-    raw[0, :350, 1] = 299
-    raw[1, :350, 0] = 299
-    raw[1, :350, 1] = 32767
+    raw = rng.integers(0, 30, size=(n_s, b_c, 2), dtype=np.int16)
+    raw[0, :350, 0] = 29
+    raw[0, :350, 1] = 27
+    raw[1, :350, 0] = 27
+    raw[1, :350, 1] = 29
     raw[2, :, :] = -1
-    raw[3, :200] = (300, 301)
-    raw[3, 200:] = (302, 303)  # exact mode tie
+    raw[3, :200] = (20, 21)
+    raw[3, 200:] = (22, 23)  # exact mode tie
     ends = np.array([b_c], dtype=np.int64)
-    flat_got, reuse_got = preprocessing.occupancy(raw, ends)
+    flat_got, reuse_got = preprocessing.occupancy(raw, ends, identical_evidence(raw))
 
     # Pure-Python reference (D09-08: exact distributional allele-sharing overlap)
     used = np.zeros(n_s)
@@ -318,7 +299,7 @@ def test_act54_b_l2_sparse_radix_sort_and_mergesort_paths():
     assert_allclose(flat_got, flat_ref, rtol=RTOL, atol=ATOL)
     assert_allclose(reuse_got, reuse_ref, rtol=RTOL, atol=ATOL)
 
-    # Sparse boundaries & cluster.signatures (width > 256)
+    # Boundary consistency and donor summaries on a full founder axis.
     z_sp = np.where(raw < 0, np.int16(-1), (raw % 7).astype(np.int16))
     z_sp[:, 1] = (raw[:, 1] % 7).astype(np.int16)
     keep, lens = preprocessing.boundaries(z_sp[:, :10].copy(), raw[:, :10].copy(), np.array([10], dtype=np.int64))
@@ -332,7 +313,7 @@ def test_act54_b_l2_sparse_radix_sort_and_mergesort_paths():
     with pytest.raises(ValueError, match="per-bin function"):
         preprocessing.boundaries(bad_z, bad_r, np.array([4], dtype=np.int64))
 
-    sigs_out = cluster.signatures(raw[:, :20].copy())
+    sigs_out = cluster.signatures(raw[:, :20].copy(), identical_evidence(raw[:, :20].copy()))
     assert sigs_out.shape[0] == n_s and np.all(np.isfinite(sigs_out))
 
     # Zero bare .sort() or argsort() without kind= across cluster/preprocessing/directional.
@@ -352,10 +333,10 @@ def test_act54_b_l2_sparse_radix_sort_and_mergesort_paths():
 # --------------------------------------------------------------------------- T2-37: scan.py
 
 
-def test_t2_37_scan_single_in_best_pair_and_int64_lb_res():
+def test_t2_37_scan_single_in_best_pair_and_large_tracts():
     n, b = 6, 20
     pair = np.full((n, 2), -1, dtype=np.int32)
-    d = np.zeros((n, n, 8), dtype=np.int32)
+    d = np.zeros((n, n, 9), dtype=np.float64)
     # Disjoint (child, donor) pairs so each child c has a single positive-score candidate j.
     for c, j in ((0, 1), (2, 3), (4, 5)):
         d[c, j, ped_params.D_KNOWN] = 20
@@ -381,14 +362,15 @@ def test_t2_37_scan_single_in_best_pair_and_int64_lb_res():
     # D09-10: smooth exponential decay exp(-100 * (containing - best)) across the best-pair tie boundary.
     assert_allclose(x[4, ped_params.X_SINGLE_IN_BEST_PAIR], math.exp(-100.0 * (0.5 - 0.4)), rtol=RTOL, atol=ATOL)
 
-    # Confirm lb_res subtraction at scan.py widens all three operands to np.int64 (no int32 wrap at > 2^30).
-    scan_src = (REPO_ROOT / "haplotype_reconstruction/science/pedigree/budget/scan.py").read_text(encoding="utf-8")
-    assert "lb_res = np.int64(lb_m) - np.int64(a_tr[t]) - np.int64(lq_tr)" in scan_src
-    lb_m = np.int32(0)
-    a_tr = np.int32(1_500_000_000)
-    lq_tr = np.int32(1_500_000_000)
-    widened = np.int64(lb_m) - np.int64(a_tr) - np.int64(lq_tr)
-    assert widened == np.int64(-3_000_000_000) and widened < 0
+    # Fractional tract lengths no longer narrow through int32. Even two
+    # tracts totalling >2**31 must leave zero residual after clipping.
+    d[0, 1:3, ped_params.D_LONGEST_TRACT] = 1_500_000_000.25
+    tables = (
+        pair, np.full(n, 2.0), np.full(n, 2.0), np.full((n, n), 2.0),
+        np.zeros(n), np.zeros(n), np.ones((n, n)), np.zeros((n, n)),
+    )
+    scan._record.py_func(0, 1, 2, 2_000_000_000.5, 4_000_000_000.0, 4_000_000_000, d, tables)
+    assert_allclose(tables[6][0, 1:3], 0.0, rtol=RTOL, atol=ATOL)
 
 
 # --------------------------------------------------------------------------- ACT-37: model.py deep DAG
@@ -962,7 +944,7 @@ def test_linear_ram_refine_and_release_chunked_parity(monkeypatch):
 
 
 def test_447_overloads_and_repo_invariants():
-    assert len(ped_budget_kernels.OVERLOADS) == 57
+    assert len(ped_budget_kernels.OVERLOADS) == 58
     checked_mods = {
         directional.__name__,
         preprocessing.__name__,

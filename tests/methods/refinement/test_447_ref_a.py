@@ -170,8 +170,8 @@ def test_t2_57_shared_gate_history_purity_and_no_cached_sniffing(monkeypatch):
     # Confirm cold and warm produce identical rows, decisions, and converge call sequences.
     eng_cold = _StubEngine(score_fn, samples=10, blocks=2, rows_per_block=8, screen_cap=3, gallop_start=2)
     eng_warm = _StubEngine(score_fn, samples=10, blocks=2, rows_per_block=8, screen_cap=3, gallop_start=2)
-    res_cold = count.count_pass(eng_cold, geom, X, cost, rule, B.team(1), ("purity", 1), gate=gate_cold, record_hidden_failures=False)
-    res_warm = count.count_pass(eng_warm, geom, X, cost, rule, B.team(1), ("purity", 1), gate=gate_warm, record_hidden_failures=False)
+    res_cold = count.count_pass(eng_cold, geom, X, cost, rule, B.team(1), ("purity", 1), gate=gate_cold)
+    res_warm = count.count_pass(eng_warm, geom, X, cost, rule, B.team(1), ("purity", 1), gate=gate_warm)
     assert_array_equal(res_cold.rows, res_warm.rows)
     assert eng_cold.converge_calls == eng_warm.converge_calls
     assert res_cold.decisions == res_warm.decisions
@@ -201,8 +201,8 @@ def test_t2_57_shared_gate_history_purity_and_no_cached_sniffing(monkeypatch):
 
     e1 = _StubEngine(score_fn, samples=10, blocks=2, rows_per_block=8, screen_cap=2, gallop_start=2)
     e2 = _StubEngine(score_fn, samples=10, blocks=2, rows_per_block=8, screen_cap=2, gallop_start=2)
-    r1 = count.count_pass(e1, geom, X_dup, cost, rule, B.team(1), ("dup", 1), gate=g_dup_cold, record_hidden_failures=False)
-    r2 = count.count_pass(e2, geom, X_dup, cost, rule, B.team(1), ("dup", 1), gate=g_dup_warm, record_hidden_failures=False)
+    r1 = count.count_pass(e1, geom, X_dup, cost, rule, B.team(1), ("dup", 1), gate=g_dup_cold)
+    r2 = count.count_pass(e2, geom, X_dup, cost, rule, B.team(1), ("dup", 1), gate=g_dup_warm)
     assert_array_equal(r1.rows, r2.rows)
     assert e1.converge_calls == e2.converge_calls
 
@@ -252,7 +252,7 @@ def test_t2_58_overshoot_guard_resets_flags_clears_unverified_and_keeps_scales_s
     monkeypatch.setattr(count, "_count_refit_endpoints", spy_expand)
 
     eng = _StubEngine(tie_score, samples=samples, blocks=2, rows_per_block=k0, screen_cap=6, gallop_start=2)
-    res = count.count_pass(eng, geom, X, cost, rule, B.team(1), ("t2-58", 1), record_hidden_failures=False)
+    res = count.count_pass(eng, geom, X, cost, rule, B.team(1), ("t2-58", 1))
     assert len(res.rows) == 5
     gd = next(d for d in res.decisions if any(sa.get("overshoot_guarded") for sa in (d.shadow_alternatives or ())))
     assert gd.accept_larger is True
@@ -459,7 +459,7 @@ def test_act_05_step2_guard_fix_cap_symmetry_and_post_gallop_reentry_bound(monke
         return orig_conv(start_arr, label, bud, ordinal=ordinal)
 
     eng_sym.converge = rec_conv
-    res_sym = count.count_pass(eng_sym, geom, X8, cost, rule, B.team(1), ("act05-sym", 1), record_hidden_failures=False)
+    res_sym = count.count_pass(eng_sym, geom, X8, cost, rule, B.team(1), ("act05-sym", 1))
     assert len(res_sym.rows) == 5
     guard_k5 = [cap for lbl, k, cap in conv_caps if k == 5 and ".guard.del" in lbl]
     # D07-02: step >= 2 batch, guard, and exact step=1 probes all align on exact fixing_probe_cap == 0
@@ -493,7 +493,7 @@ def test_act_05_step2_guard_fix_cap_symmetry_and_post_gallop_reentry_bound(monke
         return orig_trap(start_arr, label, bud, ordinal=ordinal)
 
     eng_trap.converge = trap_step2
-    res_trap = count.count_pass(eng_trap, geom, X28, cost, rule, B.team(1), ("act05-cap", 2), record_hidden_failures=False)
+    res_trap = count.count_pass(eng_trap, geom, X28, cost, rule, B.team(1), ("act05-cap", 2))
     # D07-17: after DELETION_GALLOP_MAX_REENTRIES, runs one final O(log K) binary search over [2, len(X)]
     # plus 1 step-1 confirmation before flagging non-monotone exhaustion (still strictly O(log K) << K).
     min_rounds = 2 + (DELETION_GALLOP_MAX_REENTRIES + 1) * 4
@@ -523,7 +523,7 @@ def test_act_05_step2_guard_fix_cap_symmetry_and_post_gallop_reentry_bound(monke
         return orig_re(start_arr, label, bud, ordinal=ordinal)
 
     eng_re.converge = trap_once_at_18
-    res_re = count.count_pass(eng_re, geom, X20, cost, rule, B.team(1), ("act05-reenter", 3), record_hidden_failures=False)
+    res_re = count.count_pass(eng_re, geom, X20, cost, rule, B.team(1), ("act05-reenter", 3))
     assert len(res_re.rows) == 2
     # D07-02: step >= 2 fits already run exact fixing_probe_cap=0 (no extra exact.k2 refit required).
     assert all(cap == 0 for _, _, cap in re_caps)
@@ -842,7 +842,7 @@ def test_t2_66_digest_dict_eq_fromkeys_and_probe_cache_partial_reuse(monkeypatch
     monkeypatch.setattr(gate, "admits", lambda rows, f, dec, thr, alt=None: len(rows) <= 5)
 
     eng = _StubEngine(diluted_score, samples=samples, blocks=2, rows_per_block=8, screen_cap=2, gallop_start=2)
-    count.count_pass(eng, geom, X8, cost, rule, B.team(1), ("t2-66-pc", 1), gate=gate, record_hidden_failures=False)
+    count.count_pass(eng, geom, X8, cost, rule, B.team(1), ("t2-66-pc", 1), gate=gate)
     k5_calls = [(lbl, pk) for lbl, pk in eng.converge_calls if len(pk) == 5]
     k5_guard_pks = {pk for lbl, pk in k5_calls if ".guard.del" in lbl}
     k5_step1_pks = {pk for lbl, pk in k5_calls if ".guard." not in lbl}

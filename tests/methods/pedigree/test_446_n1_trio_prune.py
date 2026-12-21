@@ -2,18 +2,18 @@
 
 Covers:
 - Parameter & Numba overload hygiene: ``TRIO_SCAN_CANDIDATE_CAP == 128`` (plain ``int``,
-  ``BudgetConstants`` field count unchanged at 14), ``len(OVERLOADS) == 57``, ``scan.scan``
+  ``BudgetConstants`` field count unchanged at 14), ``scan.scan``
   declares ``omit(128)|i64`` with zero duplicates or undeclared compiles under
   ``install_signature_guard()``, and all ``overloads=()`` inline helpers emit zero standalone signatures.
-- Bit-identical parity with exact brute-force scanning whenever ``N - 1 <= candidate_cap``
+- Parity with exhaustive scanning whenever ``N - 1 <= candidate_cap``
   (including ``N = 0, 1, 2, 129`` at default 128) and when ``<= candidate_cap`` peers have ``d_known > 0``.
 - Edge cases: ``candidate_cap in (-5, 0, 1, 2, 3)``, ``bins == 0``, word boundaries
   ``bins in (1, 63, 64, 65, 130)``, empty component spans, exact ``best == second`` ties,
   canonical ``pair[c, 0] > pair[c, 1]`` ordering, and A26-04 silent-sample preservation.
 - ``_select_candidates`` dual-list heap parity against a pure-Python reference (including exact ties,
   ``d_known == 0``, extreme orientation scores where ``exp`` overflows/underflows, and intact cutoff groups).
-- Exact Phase-3 tiled anchor refinement (with ``obs_mask`` and ``dyad`` lower-bound skipping):
-  bit-identical ``containing``, ``residual``, and ``callable_bins`` on all ``<= 2 N`` reverse-pair
+- Exact Phase-3 tiled anchor refinement (using the shared profile):
+  equivalent ``containing``, ``residual``, and ``callable_bins`` on all ``<= 2 N`` reverse-pair
   entries ``(p, c), (q, c)`` and all ``<= N`` unique single-donor entries ``(c, donor[c])``,
   multi-tile focal (``deg > _ANCHOR_TILE = 64``), adversarial low-coverage & 0-overlap comparators
   outside ``cand[c]``, reverse/single-donor deduplication, and full ``budget.predict`` parity.
@@ -51,6 +51,7 @@ from haplotype_reconstruction.science.pedigree.budget.parameters import (
 from haplotype_reconstruction.science.pedigree.budget.preprocessing import reduced
 from haplotype_reconstruction.science.pedigree.kernels import budget as ped_budget_kernels
 from haplotype_reconstruction.stages.pedigree import model_data
+from tests.support.pedigree import identical_evidence
 
 install_signature_guard()
 
@@ -93,7 +94,7 @@ def _ref_select_candidates(dyad: np.ndarray, c: int, bins: int, cap: int) -> np.
 def _assert_anchors_exact(st_pr, st_ex, bins: int, n_contigs: int = 1) -> None:
     pair_pr, dyad_pr, best_pr, second_pr, con_pr, mis_pr, ov_pr, res_pr, cal_pr = st_pr
     _, dyad_ex, _, _, con_ex, _, _, res_ex, cal_ex = st_ex
-    assert_array_equal(dyad_pr, dyad_ex)  # exact: integer dyad counts
+    assert_allclose(dyad_pr, dyad_ex, rtol=RTOL, atol=ATOL)
     x_pr = scan.observed(pair_pr, dyad_pr, best_pr, second_pr, con_pr, mis_pr, ov_pr, bins, n_contigs)
     x_ref = scan.observed(pair_pr, dyad_pr, best_pr, second_pr, con_ex, mis_pr, ov_pr, bins, n_contigs)
     n = pair_pr.shape[0]
@@ -102,16 +103,16 @@ def _assert_anchors_exact(st_pr, st_ex, bins: int, n_contigs: int = 1) -> None:
         if p >= 0:
             assert p > q >= 0 and p != c and q != c
             for par in (p, q):
-                assert con_pr[par, c] == con_ex[par, c]  # exact: same discrete popcount min
-                assert int(res_pr[par, c]) == int(res_ex[par, c])
-                assert int(cal_pr[par, c]) == int(cal_ex[par, c])
+                assert_allclose(con_pr[par, c], con_ex[par, c], rtol=RTOL, atol=ATOL)
+                assert_allclose(res_pr[par, c], res_ex[par, c], rtol=RTOL, atol=ATOL)
+                assert_allclose(cal_pr[par, c], cal_ex[par, c], rtol=RTOL, atol=ATOL)
         d = int(x_pr[c, X_SINGLE_DONOR])
         if d >= 0:
-            assert con_pr[c, d] == con_ex[c, d]  # exact: same discrete popcount min
-            assert int(res_pr[c, d]) == int(res_ex[c, d])
-            assert int(cal_pr[c, d]) == int(cal_ex[c, d])
+            assert_allclose(con_pr[c, d], con_ex[c, d], rtol=RTOL, atol=ATOL)
+            assert_allclose(res_pr[c, d], res_ex[c, d], rtol=RTOL, atol=ATOL)
+            assert_allclose(cal_pr[c, d], cal_ex[c, d], rtol=RTOL, atol=ATOL)
     assert_allclose(x_pr[:, X_PAIR_REVERSE], x_ref[:, X_PAIR_REVERSE], rtol=RTOL, atol=ATOL)
-    assert_array_equal(x_pr[:, X_SINGLE_IN_BEST_PAIR], x_ref[:, X_SINGLE_IN_BEST_PAIR])  # exact: 0/1 indicator
+    assert_allclose(x_pr[:, X_SINGLE_IN_BEST_PAIR], x_ref[:, X_SINGLE_IN_BEST_PAIR], rtol=RTOL, atol=ATOL)
 
 
 def _meiosis(rng: np.random.Generator, raw: np.ndarray, parent: int, ends: np.ndarray, rate: float = 2.0) -> np.ndarray:
@@ -136,12 +137,15 @@ def _meiosis(rng: np.random.Generator, raw: np.ndarray, parent: int, ends: np.nd
 def test_parameter_and_overload_hygiene():
     assert TRIO_SCAN_CANDIDATE_CAP == 128
     assert type(TRIO_SCAN_CANDIDATE_CAP) is int
-    assert len(dataclasses.fields(parameters.BudgetConstants)) == 14
-    assert len(ped_budget_kernels.OVERLOADS) == 57
+    assert len(dataclasses.fields(parameters.BudgetConstants)) == 15
+    assert {k for k in ped_budget_kernels.OVERLOADS if k.startswith("scan.")} == {
+        "scan.direction_conflicts", "scan.metrics", "scan.observed", "scan.popcount", "scan.scan", "scan.whole_score",
+    }
 
     scan_sigs = set(ped_budget_kernels.OVERLOADS["scan.scan"])
     assert len(scan_sigs) == len(ped_budget_kernels.OVERLOADS["scan.scan"])
-    assert set(sigs(f"i16[3]*2, i64[1], omit({TRIO_SCAN_CANDIDATE_CAP})|i64, omit(None)|i64[2]")) <= scan_sigs
+    schema = f"(i64[1]*2, f64[1]*2), i16[3], i64[1], omit({TRIO_SCAN_CANDIDATE_CAP})|i64, omit(None)|i64[2]"
+    assert set(sigs(schema)) <= scan_sigs
 
     for rel in (
         "haplotype_reconstruction/science/pedigree/budget/scan.py",
@@ -155,9 +159,9 @@ def test_parameter_and_overload_hygiene():
     rng = np.random.default_rng(44610)
     arr = rng.integers(-1, 5, size=(12, 20, 2), dtype=np.int16)
     ends = np.array([20], dtype=np.int64)
-    scan.scan(arr, arr, ends)
-    scan.scan(arr, arr, ends, 12)
-    scan.scan(arr, arr, ends, 4)
+    scan.scan(identical_evidence(arr), arr, ends)
+    scan.scan(identical_evidence(arr), arr, ends, 12)
+    scan.scan(identical_evidence(arr), arr, ends, 4)
 
     for decl in declarations():
         if decl.module != scan.__name__:
@@ -175,12 +179,14 @@ def test_exact_bit_identity_when_n_minus_1_le_cap(n: int):
     local = rng.integers(-1, 6, size=(n, b, 2), dtype=np.int16)
     raw = np.where(local < 0, np.int16(-1), (local * 2 + rng.integers(0, 2, size=local.shape)).astype(np.int16))
     ends = np.array([b // 2, b], dtype=np.int64) if b >= 2 else np.array([b], dtype=np.int64)
-    ref = scan.scan(local, raw, ends, max(n + 5, TRIO_SCAN_CANDIDATE_CAP + 10))
-    got_def = scan.scan(local, raw, ends)
-    got_edge = scan.scan(local, raw, ends, max(0, n - 1))
-    for a, b_, c_ in zip(ref, got_def, got_edge, strict=True):
-        assert_array_equal(b_, a)  # exact: single-pass fused path when N - 1 <= cap
-        assert_array_equal(c_, a)
+    ref = scan.scan(identical_evidence(raw, local), raw, ends, max(n + 5, TRIO_SCAN_CANDIDATE_CAP + 10))
+    got_def = scan.scan(identical_evidence(raw, local), raw, ends)
+    got_edge = scan.scan(identical_evidence(raw, local), raw, ends, max(0, n - 1))
+    assert_array_equal(ref[0], got_def[0])
+    assert_array_equal(ref[0], got_edge[0])
+    for a, b_, c_ in zip(ref[1:], got_def[1:], got_edge[1:], strict=True):
+        assert_allclose(b_, a, rtol=RTOL, atol=ATOL)
+        assert_allclose(c_, a, rtol=RTOL, atol=ATOL)
 
 
 def test_exact_when_observed_peers_within_cap_and_edge_cases():
@@ -189,17 +195,18 @@ def test_exact_when_observed_peers_within_cap_and_edge_cases():
     raw = np.full((30, 80, 2), -1, dtype=np.int16)
     raw[:10] = rng.integers(-1, 6, size=(10, 80, 2), dtype=np.int16)
     ends = np.array([0, 40, 40, 80], dtype=np.int64)  # includes empty component spans
-    ref = scan.scan(raw, raw, ends, 30)
-    got = scan.scan(raw, raw, ends, 10)
-    for a, b_ in zip(ref, got, strict=True):
-        assert_array_equal(b_, a)  # exact: all observed peers fit inside cap
+    ref = scan.scan(identical_evidence(raw), raw, ends, 30)
+    got = scan.scan(identical_evidence(raw), raw, ends, 10)
+    assert_array_equal(ref[0], got[0])
+    for a, b_ in zip(ref[1:], got[1:], strict=True):
+        assert_allclose(b_, a, rtol=RTOL, atol=ATOL)  # all observed peers fit inside cap
 
     # 2. Small / non-positive candidate_cap values.
     small = rng.integers(0, 6, size=(12, 40, 2), dtype=np.int16)
     ends_s = np.array([40], dtype=np.int64)
-    ref_s = scan.scan(small, small, ends_s, 12)
+    ref_s = scan.scan(identical_evidence(small), small, ends_s, 12)
     for cap in (-5, 0, 1, 2, 3):
-        st = scan.scan(small, small, ends_s, cap)
+        st = scan.scan(identical_evidence(small), small, ends_s, cap)
         _assert_anchors_exact(st, ref_s, 40)
         if cap <= 2:
             assert np.all(st[0] == -1)
@@ -207,10 +214,11 @@ def test_exact_when_observed_peers_within_cap_and_edge_cases():
     # 3. bins == 0 under pruned branch.
     empty = np.empty((10, 0, 2), dtype=np.int16)
     empty_ends = np.empty(0, dtype=np.int64)
-    ref_e = scan.scan(empty, empty, empty_ends, 10)
-    got_e = scan.scan(empty, empty, empty_ends, 3)
-    for a, b_ in zip(ref_e, got_e, strict=True):
-        assert_array_equal(b_, a)  # exact: zero-bin inputs
+    ref_e = scan.scan(identical_evidence(empty), empty, empty_ends, 10)
+    got_e = scan.scan(identical_evidence(empty), empty, empty_ends, 3)
+    assert_array_equal(ref_e[0], got_e[0])
+    for a, b_ in zip(ref_e[1:], got_e[1:], strict=True):
+        assert_allclose(b_, a, rtol=RTOL, atol=ATOL)  # zero-bin inputs
 
     # 4. Word boundaries (1, 63, 64, 65, 130) with missingness + A26-04 silent sample.
     for b in (1, 63, 64, 65, 130):
@@ -218,8 +226,8 @@ def test_exact_when_observed_peers_within_cap_and_edge_cases():
         loc[17] = -1  # all-missing sample must not zero callable_bins/residual
         raw_b = loc.copy()
         en = np.array([b], dtype=np.int64)
-        ref_b = scan.scan(loc, raw_b, en, 18)
-        got_b = scan.scan(loc, raw_b, en, 6)
+        ref_b = scan.scan(identical_evidence(raw_b, loc), raw_b, en, 18)
+        got_b = scan.scan(identical_evidence(raw_b, loc), raw_b, en, 6)
         _assert_anchors_exact(got_b, ref_b, b)
         assert np.all(got_b[7][17] == 0) and np.all(got_b[8][17] == 0)
 
@@ -231,7 +239,7 @@ def test_exact_when_observed_peers_within_cap_and_edge_cases():
         tied[j, :, 0] = 0
         tied[j, :, 1] = 1
     tied[5:] = rng.integers(2, 9, size=(9, 64, 2), dtype=np.int16)
-    st_t = scan.scan(tied, tied, np.array([64], dtype=np.int64), 6)
+    st_t = scan.scan(identical_evidence(tied), tied, np.array([64], dtype=np.int64), 6)
     assert st_t[0][0].tolist() == [-1, -1]
     assert st_t[5][0] == 0.0 and st_t[6][0] == 0.0  # exact: tie reset
 
@@ -301,9 +309,9 @@ def test_phase3_anchor_refinement_adversarial_lowcov_and_multitile():
             raw[c, :, 0] = raw[p, :, 0]
             raw[c, :, 1] = raw[q, :, 1]
         ends = np.array([50, 100, 150], dtype=np.int64)
-        ref = scan.scan(raw, raw, ends, n)
+        ref = scan.scan(identical_evidence(raw), raw, ends, n)
         for cap in (4, 6, 10, 16):
-            st = scan.scan(raw, raw, ends, cap)
+            st = scan.scan(identical_evidence(raw), raw, ends, cap)
             _assert_anchors_exact(st, ref, b, 3)
 
     # 2. Adversarial low-coverage comparator q_low outside cand[0] + silent q_zero + disjoint q_disj.
@@ -331,8 +339,8 @@ def test_phase3_anchor_refinement_adversarial_lowcov_and_multitile():
         raw[j, :100, :] = 0
         raw[j, :40, :] = 14
     ends = np.array([b], dtype=np.int64)
-    ref = scan.scan(raw, raw, ends, n)
-    st = scan.scan(raw, raw, ends, 6)
+    ref = scan.scan(identical_evidence(raw), raw, ends, n)
+    st = scan.scan(identical_evidence(raw), raw, ends, 6)
     _assert_anchors_exact(st, ref, b)
     x_st = scan.observed(*st[:7], b, 1)
     d0 = int(x_st[0, X_SINGLE_DONOR])
@@ -354,8 +362,8 @@ def test_phase3_anchor_refinement_adversarial_lowcov_and_multitile():
         raw_mt[i, :, 0] = 30 + i
         raw_mt[i, :, 1] = 31 + i
     raw_mt[rng.random((n_mt, b_mt)) < 0.05] = -1
-    ref_mt = scan.scan(raw_mt, raw_mt, ends_mt, n_mt)
-    st_mt = scan.scan(raw_mt, raw_mt, ends_mt, 8)
+    ref_mt = scan.scan(identical_evidence(raw_mt), raw_mt, ends_mt, n_mt)
+    st_mt = scan.scan(identical_evidence(raw_mt), raw_mt, ends_mt, 8)
     # Confirm parent 0 actually exceeds _ANCHOR_TILE reverse-pair anchors.
     deg0 = int(np.sum((st_mt[0][:, 0] == 0) | (st_mt[0][:, 1] == 0)))
     assert deg0 > scan._ANCHOR_TILE
@@ -388,9 +396,9 @@ def test_prolific_f1_trap_and_low_coverage_parent(monkeypatch):
     raw[rng.random((n_total, b)) < 0.05] = -1
     local = raw.copy()
 
-    st_ex = scan.scan(local, raw, ends, n_total)
+    st_ex = scan.scan(identical_evidence(raw, local), raw, ends, n_total)
     for cap in (32, TRIO_SCAN_CANDIDATE_CAP):
-        st_pr = scan.scan(local, raw, ends, cap)
+        st_pr = scan.scan(identical_evidence(raw, local), raw, ends, cap)
         assert st_pr[0][2].tolist() == [1, 0]
         assert st_pr[0][5].tolist() == [4, 3]
         assert_array_equal(st_pr[0][6 : 6 + n_f2], st_ex[0][6 : 6 + n_f2])
@@ -399,33 +407,35 @@ def test_prolific_f1_trap_and_low_coverage_parent(monkeypatch):
     # Full budget.predict parity with exact vs default cap=128 (N=200 > 129, pruned path exercised end-to-end).
     curves = model_data.tables()
     model = model_data.models()
-    cl_pr = budget.predict(local, raw, sizes, 4, curves=curves, model=model)
+    cl_pr = budget.predict(raw, sizes, 4, identical_evidence(raw), curves=curves, model=model)
     order = rng.permutation(n_total)
-    cl_perm = budget.predict(local[order], raw[order], sizes, 4, curves=curves, model=model)
+    cl_perm = budget.predict(raw[order], sizes, 4, identical_evidence(raw[order]), curves=curves, model=model)
     assert_array_equal(cl_perm.kind, cl_pr.kind[order])
     remapped = np.where(cl_perm.edges < 0, -1, order[cl_perm.edges])
     assert_array_equal(np.sort(remapped, axis=1), np.sort(cl_pr.edges[order], axis=1))
     assert_array_equal(cl_perm.search_counts, cl_pr.search_counts[order])
     assert_allclose(cl_perm.risks, cl_pr.risks[order], rtol=RTOL, atol=ATOL)
-    monkeypatch.setattr(budget, "_scan_panel", lambda lo, ra, en, cap, counts: scan.scan(lo, ra, en, lo.shape[0], counts))
-    cl_ex = budget.predict(local, raw, sizes, 4, curves=curves, model=model)
+    monkeypatch.setattr(
+        budget, "_scan_panel", lambda ev, ra, en, cap, counts: scan.scan(ev, ra, en, ra.shape[0], counts)
+    )
+    cl_ex = budget.predict(raw, sizes, 4, identical_evidence(raw), curves=curves, model=model)
     assert_array_equal(cl_pr.kind, cl_ex.kind)
     assert_array_equal(cl_pr.edges, cl_ex.edges)
     assert_array_equal(cl_pr.second_set, cl_ex.second_set)
     # Also confirm reduced() + forced cap=4 matches exact on a smaller panel's anchor entries.
     loc_r, raw_r, sz_r = reduced(local[:30], raw[:30], sizes)
     en_r = np.cumsum(sz_r, dtype=np.int64)
-    _assert_anchors_exact(scan.scan(loc_r, raw_r, en_r, 4), scan.scan(loc_r, raw_r, en_r, 30), loc_r.shape[1], 4)
+    evidence = identical_evidence(raw_r, loc_r)
+    _assert_anchors_exact(scan.scan(evidence, raw_r, en_r, 4), scan.scan(evidence, raw_r, en_r, 30), loc_r.shape[1], 4)
 
 
 def test_subcubic_scaling_and_structural_bounds():
-    # Structural check: no scan.scan branch iterates over range(n) x range(n) x range(n) when N - 1 > cap,
-    # and run_off allocation remains int64 (single Name target).
+    # Guard parallel decomposition. The timing below separately probes panel scaling.
     src = (REPO_ROOT / "haplotype_reconstruction/science/pedigree/budget/scan.py").read_text(encoding="utf-8")
     tree = ast.parse(src, filename="scan.py")
     assert "if n - 1 <= cap:" in src
     scan_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "scan")
-    # Count prange loops: 1 in exact branch + 5 in pruned branch (Phase 1, Phase 2, donor, obs_mask, tiles).
+    # Four parallel loops over ordered dyads, pair proposals, single donors and anchor tiles.
     pranges = [
         node
         for node in ast.walk(scan_fn)
@@ -434,7 +444,7 @@ def test_subcubic_scaling_and_structural_bounds():
         and isinstance(node.iter.func, ast.Name)
         and node.iter.func.id == "prange"
     ]
-    assert len(pranges) == 6
+    assert len(pranges) == 4
 
     # Empirical scaling on N=250 vs N=500 with cap=64, B=512 (ratio ~3-4x, well below O(N^3)'s 8x).
     rng = np.random.default_rng(44670)
@@ -444,11 +454,12 @@ def test_subcubic_scaling_and_structural_bounds():
     for n in (250, 500):
         arr = np.repeat(rng.integers(0, 12, size=(n, 16, 2), dtype=np.int16), b // 16, axis=1)
         arr = np.ascontiguousarray(arr)
-        scan.scan(arr, arr, ends, 64)  # warm
+        evidence = identical_evidence(arr)
+        scan.scan(evidence, arr, ends, 64)  # warm
         samples = []
         for _ in range(3):
             t0 = time.perf_counter()
-            scan.scan(arr, arr, ends, 64)
+            scan.scan(evidence, arr, ends, 64)
             samples.append(time.perf_counter() - t0)
         times[n] = float(np.median(samples))
     assert times[500] / max(times[250], 1e-6) < 6.5, f"unexpected super-quadratic scaling: {times}"

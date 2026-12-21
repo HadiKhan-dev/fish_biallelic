@@ -85,14 +85,14 @@ _DEFAULT_OBSERVED_COUNTS = _observed_counts
 
 
 def _predict(readers: CheckpointStore, bound: BoundInputs, workers: int) -> tuple[budget.Claims, int]:
-    """Discard each chromosome's emission arrays immediately after extracting the label tracks."""
+    """Discard each chromosome's emission arrays immediately after extracting tracks and pairwise support."""
     references = [
         prepare.PreparedReference(c, identity, summary.omitted_reason)
         for (c, identity), summary in zip(bound.dependencies.prepared, bound.summary, strict=True)
         if summary.omitted_reason is None
     ]
 
-    def extract(reference: prepare.PreparedReference) -> list[tuple[np.ndarray, np.ndarray]]:
+    def extract(reference: prepare.PreparedReference) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
         return budget_release.class_data(prepare._required_prepared(readers, reference))
 
     with thread_team(default=workers):

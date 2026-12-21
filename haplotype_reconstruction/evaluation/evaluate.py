@@ -31,7 +31,7 @@ from typing import Any
 
 import numpy as np
 
-from ..contracts.pedigree import ParentEdges, PedigreeCalls, SecondParentSet
+from ..contracts.pedigree import ParentEdges, PedigreeCalls, SecondParentSet, UndirectedParentChild
 from ..contracts.recombination import Recombination
 from ..core.errors import InputError
 from ..core.files import atomic_path
@@ -100,6 +100,7 @@ SEGMENT_INTERPRETATION = (
 def pedigree_counts(
     sample_ids: Sequence[str], calls: PedigreeCalls, truth: PedigreeTable, names: Sequence[str], *,
     edges: ParentEdges, second_parent_sets: Sequence[SecondParentSet] = (),
+    undirected_pairs: Sequence[UndirectedParentChild] = (),
 ) -> MetricRow:
     """Released pedigree calls vs the true pedigree of the analysed samples.
 
@@ -130,6 +131,11 @@ def pedigree_counts(
         if not (0 <= parent_idx < n_samples and 0 <= child_idx < n_samples):
             raise InputError(f"pedigree edge index out of range: parent={parent_idx}, child={child_idx}")
         parent_sets[child_idx].add(sample_ids[parent_idx])
+    # Unoriented relationships earn no credit for direction or sampled count.
+    correct_undirected = 0
+    for pair in undirected_pairs:
+        a, b = sample_ids[pair.sample_a], sample_ids[pair.sample_b]
+        correct_undirected += int(a in true_parents[b] or b in true_parents[a])
     issued = dict.fromkeys(PARENT_STATES, 0)
     correct = dict.fromkeys(PARENT_STATES, 0)
     partial = correct_partial = unresolved = 0
@@ -196,6 +202,8 @@ def pedigree_counts(
         inferred_edges += len(actual)
         shared_edges += len(expected & actual)
     result: MetricRow = dict(
+        undirected_pairs=len(undirected_pairs),
+        correct_undirected_pairs=correct_undirected,
         issued_configurations=issued,
         exact_by_state=correct,
         second_set_answers=len(groups),
@@ -768,6 +776,7 @@ def plan_evaluation(
             report["pedigree"] = pedigree_counts(
                 pedigree.sample_ids, pedigree.calls, manifest.observed, names,
                 edges=pedigree.edges, second_parent_sets=pedigree.second_parent_sets,
+                undirected_pairs=pedigree.undirected_pairs,
             )
         elif not automatic:
             raise InputError("no completed genome-wide pedigree")

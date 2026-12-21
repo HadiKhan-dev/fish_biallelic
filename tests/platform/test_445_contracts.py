@@ -678,7 +678,7 @@ def test_dead_pre442_pedigree_classes_removed_and_schema15_roundtrips():
     for name in removed:
         assert not hasattr(pedigree, name), f"dead pre-4.42 class {name} still present"
 
-    # Schema-16 Pedigree roundtrips cleanly without dead pre-4.42 / map_scale fields.
+    # Schema-17 Pedigree roundtrips cleanly without dead pre-4.42 / map_scale fields.
     ids = ("s0", "s1", "s2")
     calls = pedigree.PedigreeCalls(
         state=np.array([-1, -1, -1], dtype=np.int8),
@@ -719,7 +719,7 @@ def test_dead_pre442_pedigree_classes_removed_and_schema15_roundtrips():
     )
     encoded = payload.to_payload(record)
     decoded = payload.from_payload(pedigree.Pedigree, encoded)
-    assert decoded.schema == 16
+    assert decoded.schema == 17
     assert decoded.sample_ids == ids
     for dead_attr in ("support", "sibling_guard", "retained", "map_scale", "material", "exclusion", "birth_order"):
         assert not hasattr(decoded, dead_attr)

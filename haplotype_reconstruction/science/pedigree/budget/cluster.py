@@ -6,7 +6,7 @@ import numpy as np
 from numba import prange
 
 from ....core.kernels import kernel
-from ..kernels.budget import OVERLOADS
+from ..kernels.budget import EVIDENCE, OVERLOADS
 from .parameters import (
     D_DONOR_CHANGES,
     D_DONOR_HOMO,
@@ -16,8 +16,10 @@ from .parameters import (
     D_KNOWN,
     D_LONGEST_TRACT,
     H_SCALE,
+    RECURRENCE_DRAWS,
 )
 from .scan import EXTRA
+from .similarity import conflict, match
 
 _SIGNATURE_NAMES: tuple[str, ...] = (
     "obs_fraction",
@@ -53,16 +55,17 @@ _PEER_NAMES: tuple[str, ...] = (
     "peer_exchanges_mean",
     "max_reverse_changes_per_contig",
 )
-# Authoritative feature names for columns 0..90 of `_describe_core` entering `sib.npz` (col 91 is gate only).
-# 7 zero-split features pruned in schema v3 (A26-13): obs_fraction, peer_coverage_mean, eligible_peer_close_mean,
-# top_coverage, top_exposed, top_peer_coverage_mean, top_peer_exchanges_mean.
+# The first 87 columns enter the sibling model. The final column is the gate.
+# Features without a fitted split (A26-13).
 _SIB_PRUNED = frozenset(
     {
         "obs_fraction",
+        "peer_conflict_sq_mean",
         "peer_coverage_mean",
         "eligible_peer_close_mean",
         "top_coverage",
         "top_exposed",
+        "top_peer_close_mean",
         "top_peer_coverage_mean",
         "top_peer_exchanges_mean",
     }
@@ -93,20 +96,17 @@ NAMES: tuple[str, ...] = tuple(
             "top_donor_homo",
             "top_donor_changes",
             "top_change_diff",
-            "top_exchanges",
             "top_reverse_exchanges",
             "top_exchange_diff",
-            "top_close",
         )
         + tuple(f"top_{name}" for name in _PEER_NAMES)
         + ("panel_max_low_freq_genotype_weight",)
     )
     if name not in _SIB_PRUNED
 )
-assert len(NAMES) == 91 and len(set(NAMES)) == 91
+assert len(NAMES) == 87 and len(set(NAMES)) == 87
 
-# Authoritative feature names for the 77-column partial-link descriptor entering `edge.npz`.
-# 4 zero-split features pruned in schema v3 (A26-13): free_reverse, pair_coverage, single_coverage, single_changes.
+# Authoritative feature names for the 74-column partial-link descriptor entering `edge.npz`.
 EDGE_NAMES: tuple[str, ...] = tuple(name for name in EXTRA if name != "free_reverse") + (
     "pair_error",
     "pair_gap",
@@ -124,9 +124,6 @@ EDGE_NAMES: tuple[str, ...] = tuple(name for name in EXTRA if name != "free_reve
     "pair_family_votes",
     "pair_min_novelty",
     "panel_mean_novelty",
-    "single_error",
-    "single_tract",
-    "single_identical",
     "single_exposed",
     "single_exchanges",
     "single_rev_exchanges",
@@ -159,207 +156,165 @@ EDGE_NAMES: tuple[str, ...] = tuple(name for name in EXTRA if name != "free_reve
     "donor_in_best_pair",
     "complement_spread",
 )
-assert len(EDGE_NAMES) == 77 and len(set(EDGE_NAMES)) == 77
+assert len(EDGE_NAMES) == 74 and len(set(EDGE_NAMES)) == 74
 
 
-_DENSE_SIGNATURE_LIMIT = 256
+# The fitted sibling model still consumes the original 18 statistics.
+RECURRENCE_COLUMN = 18
+OPPORTUNITY_COLUMN = RECURRENCE_COLUMN + 1
+_MOMENTS = OPPORTUNITY_COLUMN + 1
 
 
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _accum_signature_moments(m0, x, y, copies, cx, cy, m, norm, diversity, concentration):
-    freq = copies * norm
-    saturation = (cx - 1 - int(x == y)) * norm * 0.5
-    low = (cy - 1 - int(x == y)) * norm * 0.5
-    rarity = min(saturation, low)
-    m0[0] += 1
-    m0[1] += int(copies == 0)
-    m0[2] += math.exp(-20.0 * freq)
-    m0[3] += freq
-    m0[4] += freq * freq
-    m0[5] += math.exp(-20.0 * rarity)
-    m0[6] += int(rarity <= 0)
-    m0[7] += rarity
-    m0[8] += max(saturation, low)
-    m0[9] += int(x == y)
-    m0[10] += diversity
-    m0[11] += concentration
-    expected = saturation * low * (1.0 if x == y else 2.0)
-    deficit = max(0.0, expected - freq)
-    m0[12] += deficit
-    m0[13] += deficit**2
-    m0[14] += int(copies == 0) * rarity
-    m0[15] += (1 + copies) / (1.0 + m)
-    m0[16] += math.log((1.0 + copies) / (1.0 + (m - 1) * expected))
-    m0[17] += int(x != y) * freq
+@kernel(overloads=f"i16[3], {EVIDENCE}, i64*3, f64[2]", cache=True, nogil=True)
+def _signatures_range(r, evidence, b_lo, b_hi, width, out):
+    """Expected copy counts and uniqueness excluding the focal sample.
 
-
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _search_sorted(arr, length, target):
-    lo = 0
-    hi = length - 1
-    while lo <= hi:
-        mid = (lo + hi) >> 1
-        v = arr[mid]
-        if v == target:
-            return mid
-        if v < target:
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    return -1
-
-
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _signatures_range(r, b_lo, b_hi, k, out):
-    """Accumulate signature moments over bin slice ``[b_lo, b_hi)`` using sparse touched-pair clearing."""
+    For a shared threshold, no permissive peer requires *every* peer to
+    conflict. Estimate copies by summing affirmative matches instead.
+    Raw genotype keys group repeated lookups only.
+    """
     n = r.shape[0]
-    if k <= _DENSE_SIGNATURE_LIMIT:
-        pairs = np.zeros((k, k), np.int32)
-        count = np.zeros(k, np.int32)
-        touched_lo = np.empty(n, np.int16)
-        touched_hi = np.empty(n, np.int16)
-        # For a simple sibship, apparent donor genotypes may be depleted or
-        # over-represented relative to the otherwise common segregating products.
-        for j in range(b_lo, b_hi):
-            count.fill(0)
-            m = 0
-            n_tp = 0
-            for i in range(n):
-                x = r[i, j, 0]
-                y = r[i, j, 1]
-                if x < 0 or y < 0:
-                    continue
-                lo_v = x if x <= y else y
-                hi_v = y if x <= y else x
-                m += 1
-                prev = pairs[lo_v, hi_v]
-                if prev == 0:
-                    touched_lo[n_tp] = lo_v
-                    touched_hi[n_tp] = hi_v
-                    n_tp += 1
-                pairs[lo_v, hi_v] = prev + 1
-                count[x] += 1
-                count[y] += 1
-            if m >= 3:
-                norm = 1.0 / (m - 1.0)
-                diversity = 0.0
-                concentration = 0.0
-                inv_2m = 1.0 / (2.0 * m)
-                for q in range(k):
-                    cq = count[q]
-                    if cq > 0:
-                        p = cq * inv_2m
-                        diversity -= p * math.log(p)
-                        concentration += p * p
-                for i in range(n):
-                    x = r[i, j, 0]
-                    y = r[i, j, 1]
-                    if x < 0 or y < 0:
-                        continue
-                    lo_v = x if x <= y else y
-                    hi_v = y if x <= y else x
-                    copies = pairs[lo_v, hi_v] - 1
-                    _accum_signature_moments(
-                        out[i], x, y, copies, count[x], count[y], m, norm, diversity, concentration
-                    )
-            for t in range(n_tp):
-                pairs[touched_lo[t], touched_hi[t]] = 0
-    else:
-        # Sort-based sparse fallback when raw-label width exceeds _DENSE_SIGNATURE_LIMIT (O(N) RAM, O(B N log N) time).
-        alleles = np.empty(2 * n, np.int32)
-        u_allele = np.empty(2 * n, np.int32)
-        u_acnt = np.empty(2 * n, np.int32)
-        pair_keys = np.empty(n, np.int64)
-        u_pkey = np.empty(n, np.int64)
-        u_pcnt = np.empty(n, np.int32)
-        for j in range(b_lo, b_hi):
-            m = 0
-            for i in range(n):
-                x = r[i, j, 0]
-                y = r[i, j, 1]
-                if x < 0 or y < 0:
-                    continue
-                lo_lbl = x if x <= y else y
-                hi_lbl = y if x <= y else x
-                pair_keys[m] = (np.int64(lo_lbl) << 16) | np.int64(hi_lbl)
-                alleles[2 * m] = x
-                alleles[2 * m + 1] = y
-                m += 1
-            if m < 3:
+    offsets, widths, u, q = evidence
+    count = np.zeros(width, np.int32)
+    index = np.full((width, width), -1, np.int32)
+    first = np.empty(n, np.int16)
+    second = np.empty(n, np.int16)
+    mult = np.empty(n, np.int32)
+    moment = np.empty((n, _MOMENTS))
+    for k in range(b_lo, b_hi):
+        offset, size = offsets[k], widths[k]
+        count.fill(0)
+        m = groups = 0
+        for i in range(n):
+            a, b = r[i, k, 0], r[i, k, 1]
+            if min(a, b) < 0 or min(match(evidence, k, a, a), match(evidence, k, b, b)) <= 0.0:
                 continue
-            m2 = 2 * m
-            alleles[:m2].sort(kind="mergesort")
-            na = 0
-            idx = 0
-            while idx < m2:
-                val = alleles[idx]
-                nxt = idx + 1
-                while nxt < m2 and alleles[nxt] == val:
-                    nxt += 1
-                u_allele[na] = val
-                u_acnt[na] = nxt - idx
-                na += 1
-                idx = nxt
-            pair_keys[:m].sort(kind="mergesort")
-            np_u = 0
-            idx = 0
-            while idx < m:
-                pk = pair_keys[idx]
-                nxt = idx + 1
-                while nxt < m and pair_keys[nxt] == pk:
-                    nxt += 1
-                u_pkey[np_u] = pk
-                u_pcnt[np_u] = nxt - idx
-                np_u += 1
-                idx = nxt
+            x, y = min(a, b), max(a, b)
+            pos = index[x, y]
+            if pos < 0:
+                index[x, y] = groups
+                pos = groups
+                first[pos], second[pos] = x, y
+                mult[pos] = 0
+                groups += 1
+            mult[pos] += 1
+            count[x] += 1
+            count[y] += 1
+            m += 1
+        if m >= 3:
             norm = 1.0 / (m - 1.0)
-            diversity = 0.0
-            concentration = 0.0
-            inv_2m = 1.0 / (2.0 * m)
-            for q in range(na):
-                p = u_acnt[q] * inv_2m
-                diversity -= p * math.log(p)
-                concentration += p * p
-            for i in range(n):
-                x = r[i, j, 0]
-                y = r[i, j, 1]
-                if x < 0 or y < 0:
+            inv = 1.0 / (2.0 * m)
+            diversity = concentration = 0.0
+            for x in range(evidence[1][k]):
+                if not count[x]:
                     continue
-                lo_lbl = x if x <= y else y
-                hi_lbl = y if x <= y else x
-                pk = (np.int64(lo_lbl) << 16) | np.int64(hi_lbl)
-                copies = u_pcnt[_search_sorted(u_pkey, np_u, pk)] - 1
-                cx = u_acnt[_search_sorted(u_allele, na, x)]
-                cy = u_acnt[_search_sorted(u_allele, na, y)]
-                _accum_signature_moments(
-                    out[i], x, y, copies, cx, cy, m, norm, diversity, concentration
-                )
+                similarity = 0.0
+                for y in range(evidence[1][k]):
+                    if count[y]:
+                        similarity += count[y] * match(evidence, k, x, y)
+                # Conditional on observing this allele. A self comparison
+                # contains every callable site shared with any other allele.
+                probability = similarity * inv / match(evidence, k, x, x)
+                diversity -= count[x] * inv * math.log(probability)
+                concentration += count[x] * inv * probability
+            for g in range(groups):
+                x, y = first[g], second[g]
+                cx = cy = copies = recurrent = opportunity = 0.0
+                x0, y0 = offset + x * size, offset + y * size
+                px = q[x0 + x] - u[x0 + x]
+                py = q[y0 + y] - u[y0 + y]
+                unique = min(px, py)
+                for h in range(groups):
+                    # Index equality only removes the one focal observation.
+                    other = mult[h] - int(g == h)
+                    if not other:
+                        continue
+                    a, b = first[h], second[h]
+                    dx, ex = u[x0 + a], u[x0 + b]
+                    dy, ey = u[y0 + a], u[y0 + b]
+                    xa, xb = q[x0 + a] - dx, q[x0 + b] - ex
+                    ya, yb = q[y0 + a] - dy, q[y0 + b] - ey
+                    cx += other * (xa + xb)
+                    cy += other * (ya + yb)
+                    agreement = max(min(xa, yb), min(xb, ya))
+                    copies += other * agreement
+                    # Apply repeated support to each unordered genotype match first.
+                    # Weak agreements with different peers cannot reinforce one another.
+                    recurrent += other * agreement ** RECURRENCE_DRAWS
+                    # Use the same unordered comparison for callability. Partial
+                    # overlap supplies less evidence even for an identical pair.
+                    callable_mass = max(
+                        min(q[x0 + a], q[y0 + b]), min(q[x0 + b], q[y0 + a])
+                    )
+                    opportunity += other * callable_mass ** RECURRENCE_DRAWS
+                    unique = min(unique, max(dx, ey), max(ex, dy))
+                    px = min(px, dx, ex)
+                    py = min(py, dy, ey)
+                freq = copies * norm
+                left = cx * norm * 0.5
+                right = cy * norm * 0.5
+                rarity = min(left, right)
+                homo = match(evidence, k, x, y)
+                het = conflict(evidence, k, x, y)
+                expected = left * right * (homo + 2.0 * het)
+                deficit = max(0.0, expected - freq)
+                v = moment[g]
+                v[0] = 1.0
+                v[1] = unique
+                v[2] = math.exp(-20.0 * freq)
+                v[3] = freq
+                v[4] = freq * freq
+                v[5] = math.exp(-20.0 * rarity)
+                v[6] = max(px, py)
+                v[7] = rarity
+                v[8] = max(left, right)
+                v[9] = homo
+                v[10] = diversity
+                v[11] = concentration
+                v[12] = deficit
+                v[13] = deficit**2
+                v[14] = unique * rarity
+                v[15] = (1 + copies) / (1.0 + m)
+                v[16] = math.log((1.0 + copies) / (1.0 + (m - 1) * expected))
+                v[17] = het * freq
+                v[RECURRENCE_COLUMN] = recurrent * norm
+                v[OPPORTUNITY_COLUMN] = opportunity * norm
+            for i in range(n):
+                a, b = r[i, k, 0], r[i, k, 1]
+                if min(a, b) >= 0:
+                    pos = index[min(a, b), max(a, b)]
+                    if pos >= 0:
+                        for col in range(_MOMENTS):
+                            out[i, col] += moment[pos, col]
+        for g in range(groups):
+            index[first[g], second[g]] = -1
 
 
 @kernel(overloads=OVERLOADS["cluster.signatures"], cache=True, nogil=True, parallel=True)
-def signatures(r):
+def signatures(r, evidence):
+    """Sibling inputs followed by whole-genotype recurrence and its opportunity."""
     n, b, _ = r.shape
-    moments = np.zeros((n, 18))
+    moments = np.zeros((n, _MOMENTS))
     if b == 0 or n == 0:
         return moments
-    k = max(1, int(np.max(r)) + 1)
-    max_chunks = max(1, (16 * 1024 * 1024) // max(1, n * 18 * 8))
+    k = max(1, int(np.max(evidence[1])))
+    max_chunks = max(1, (16 * 1024 * 1024) // max(1, n * _MOMENTS * 8))
     n_chunks = 1 if b < 64 else min(16, min(max_chunks, b // 16))
     if n_chunks <= 1:
-        _signatures_range(r, 0, b, k, moments)
+        _signatures_range(r, evidence, np.int64(0), b, k, moments)
     else:
-        part = np.zeros((n_chunks, n, 18), dtype=np.float64)
+        part = np.zeros((n_chunks, n, _MOMENTS), dtype=np.float64)
         for ch in prange(n_chunks):
             b_lo = (ch * b) // n_chunks
             b_hi = ((ch + 1) * b) // n_chunks
-            _signatures_range(r, b_lo, b_hi, k, part[ch])
+            _signatures_range(r, evidence, np.int64(b_lo), np.int64(b_hi), k, part[ch])
         for i in prange(n):
             for ch in range(n_chunks):
-                for m_col in range(18):
+                for m_col in range(_MOMENTS):
                     moments[i, m_col] += part[ch, i, m_col]
     for i in prange(n):
         denom = moments[i, 0] if moments[i, 0] > 1.0 else 1.0
-        for m_col in range(1, 18):
+        for m_col in range(1, _MOMENTS):
             moments[i, m_col] /= denom
         moments[i, 0] /= b
     return moments
@@ -368,7 +323,7 @@ def signatures(r):
 @kernel(overloads=OVERLOADS["cluster._describe_core"], cache=True, nogil=True, parallel=True)
 def _describe_core(d, m, h, b):
     n = len(m)
-    z = np.zeros((n, 92))
+    z = np.zeros((n, 88))
     if b == 0 or n == 0 or h <= 0:
         return z
     x = np.zeros((n, 12))
@@ -428,19 +383,19 @@ def _describe_core(d, m, h, b):
     for i in prange(n):
         for k in range(1, 18):
             z[i, k - 1] = m[i, k]
-        for k in range(6):
-            z[i, 17 + k] = x[i, k]
+        for col, k in enumerate((0, 1, 2, 4, 5)):
+            z[i, 17 + col] = x[i, k]
         for k in range(7, 12):
-            z[i, 16 + k] = x[i, k]
+            z[i, 15 + k] = x[i, k]
         for k in range(18):
-            z[i, 28 + k] = allmean[k]
+            z[i, 27 + k] = allmean[k]
         for k in range(12):
-            z[i, 46 + k] = xmax[k]
-        z[i, 58] = h / (h + H_SCALE)
-        z[i, 59] = xmean11
-        z[i, 60] = xmean0
-        z[i, 61] = xmean1
-        z[i, 62] = xmean2
+            z[i, 45 + k] = xmax[k]
+        z[i, 57] = h / (h + H_SCALE)
+        z[i, 58] = xmean11
+        z[i, 59] = xmean0
+        z[i, 60] = xmean1
+        z[i, 61] = xmean2
         best = 2.0
         second = 2.0
         top = -1
@@ -473,16 +428,16 @@ def _describe_core(d, m, h, b):
             weak = max(weak, q12 * xj2)
             near += q12
             support += q12 * xj2
-        z[i, 63] = best
-        z[i, 64] = second
-        z[i, 65] = weak
-        z[i, 66] = support / max(0.01, near)
-        z[i, 67] = least
-        z[i, 68] = xmean9_clamped
+        z[i, 62] = best
+        z[i, 63] = second
+        z[i, 64] = weak
+        z[i, 65] = support / max(0.01, near)
+        z[i, 66] = least
+        z[i, 67] = xmean9_clamped
         if top >= 0:
             # Tie-invariant Boltzmann/softmax average over peers (D09-11):
             # matches top peer when well-separated while remaining smooth and permutation-invariant
-            # across exact ties and peer swaps instead of zeroing 21 features at best == second.
+            # across exact ties and peer swaps instead of zeroing 18 features at best == second.
             w_tot = 0.0
             for j in range(n):
                 if i == j:
@@ -495,30 +450,24 @@ def _describe_core(d, m, h, b):
                 wj = math.exp(-500.0 * diff_v)
                 w_tot += wj
                 mv = max(1, v)
-                coverage = v / b
                 conflict = d[i, j, D_INCOMPATIBLE] / mv
                 q9 = d[i, j, D_FORCED_EXCHANGES] / h
                 q10 = d[j, i, D_FORCED_EXCHANGES] / h
-                z[i, 69] += wj * conflict
-                z[i, 70] += wj * ((d[i, j, D_INCOMPATIBLE] - d[i, j, D_LONGEST_TRACT]) / b)
-                z[i, 71] += wj * (d[i, j, D_LONGEST_TRACT] / mv)
-                z[i, 72] += wj * (d[i, j, D_IDENTICAL] / mv)
-                z[i, 73] += wj * (d[i, j, D_DONOR_HOMO] / mv)
-                z[i, 74] += wj * (d[i, j, D_DONOR_CHANGES] / h)
-                z[i, 75] += wj * ((d[j, i, D_DONOR_CHANGES] - d[i, j, D_DONOR_CHANGES]) / h)
-                z[i, 76] += wj * q9
-                z[i, 77] += wj * q10
-                z[i, 78] += wj * (q9 - q10)
-                z[i, 79] += wj * (math.exp(-40.0 * conflict) * coverage)
-                for k in range(6):
-                    z[i, 80 + k] += wj * x[j, k]
-                for k in range(7, 10):
-                    z[i, 79 + k] += wj * x[j, k]
-                z[i, 89] += wj * x[j, 11]
+                z[i, 68] += wj * conflict
+                z[i, 69] += wj * ((d[i, j, D_INCOMPATIBLE] - d[i, j, D_LONGEST_TRACT]) / b)
+                z[i, 70] += wj * (d[i, j, D_LONGEST_TRACT] / mv)
+                z[i, 71] += wj * (d[i, j, D_IDENTICAL] / mv)
+                z[i, 72] += wj * (d[i, j, D_DONOR_HOMO] / mv)
+                z[i, 73] += wj * (d[i, j, D_DONOR_CHANGES] / h)
+                z[i, 74] += wj * ((d[j, i, D_DONOR_CHANGES] - d[i, j, D_DONOR_CHANGES]) / h)
+                z[i, 75] += wj * q10
+                z[i, 76] += wj * (q9 - q10)
+                for col, k in enumerate((0, 1, 3, 4, 5, 7, 8, 9, 11)):
+                    z[i, 77 + col] += wj * x[j, k]
             if w_tot > 0.0:
                 inv_w = 1.0 / w_tot
-                for col in range(69, 90):
+                for col in range(68, 86):
                     z[i, col] *= inv_w
-        z[i, 90] = max_m2
-        z[i, 91] = gate if top >= 0 else 0.0
+        z[i, 86] = max_m2
+        z[i, 87] = gate if top >= 0 else 0.0
     return z

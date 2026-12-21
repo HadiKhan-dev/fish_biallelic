@@ -28,6 +28,9 @@ class BudgetConstants:
         "provenance": "PD18; N-invariant unexplained-exposure scale for second-parent-set risk inflation."})
     set_unexplained_weight: float = field(default=3.0 * 19.0, metadata={"units": "dimensionless", "provenance": (
         "PD18; N-invariant exponential decay rate for unexplained exposure in second-parent-set scoring.")})
+    recurrence_draws: int = field(default=3, metadata={"units": "draws", "provenance": (
+        "PD18; independent shared-resolution comparisons required for whole-genotype recurrence. "
+        "Three retain the allele gradient while approximating inherited genotype frequency on simulated panels.")})
     reuse_scale: float = field(default=0.45, metadata={"units": "dimensionless",
         "provenance": "PD18; per-donor intact-copy reuse penalty scale."})
     flat_reuse_weight: float = field(default=11.0, metadata={"units": "dimensionless",
@@ -38,8 +41,8 @@ class BudgetConstants:
         "provenance": "PD18; reference cohort size mapping mean donor flatness to N-invariant effective flat mass."})
     diffuse_scale: float = field(default=0.25, metadata={"units": "dimensionless",
         "provenance": "PD18; Herfindahl dominance concentration scale in postgraph link scoring."})
-    panel_mass_scale: float = field(default=2.0 / 19.0, metadata={"units": "dimensionless",
-        "provenance": "PD18; normalized cohort support scale in uncertainty.account_for_noise."})
+    name_conflict_weight: float = field(default=300.0, metadata={"units": "per unit of single-donor conflict",
+        "provenance": "PD18. Inflate the calibrated singleton risk for observed conflict with the named donor."})
 
 
 BUDGET_CONSTANTS = BudgetConstants()
@@ -53,22 +56,24 @@ EXPOSURE_REFERENCE_PEERS: float = BUDGET_CONSTANTS.exposure_reference_peers  # N
 GENERATION_SCALE: float = BUDGET_CONSTANTS.generation_scale  # N-invariant generation-gap scale
 SET_UNEXPLAINED_SCALE: float = BUDGET_CONSTANTS.set_unexplained_scale  # N-invariant set unexplained scale
 SET_UNEXPLAINED_WEIGHT: float = BUDGET_CONSTANTS.set_unexplained_weight  # N-invariant set unexplained decay
+RECURRENCE_DRAWS: int = BUDGET_CONSTANTS.recurrence_draws
 REUSE_SCALE: float = BUDGET_CONSTANTS.reuse_scale  # per-donor reuse scale
 FLAT_REUSE_WEIGHT: float = BUDGET_CONSTANTS.flat_reuse_weight  # flat-donor reuse interaction weight
 OVERLAP_WEIGHT: float = BUDGET_CONSTANTS.overlap_weight  # normalized sibling-overlap weight in single.evidence
 FLAT_REFERENCE_SAMPLES: float = BUDGET_CONSTANTS.flat_reference_samples  # reference cohort scale for mean flatness
 DIFFUSE_SCALE: float = BUDGET_CONSTANTS.diffuse_scale  # Herfindahl concentration scale in postgraph
-PANEL_MASS_SCALE: float = BUDGET_CONSTANTS.panel_mass_scale  # normalized support scale in uncertainty
+NAME_CONFLICT_WEIGHT: float = BUDGET_CONSTANTS.name_conflict_weight
 
 # Dyad summary table column indices (`dyad[c, j, col]`).
-D_KNOWN: int = 0  # jointly observed bins between c and j
-D_INCOMPATIBLE: int = 1  # bins where c and j share no allele
+D_KNOWN: int = 0  # effective mass with affirmative or conflicting transmission evidence
+D_INCOMPATIBLE: int = 1  # conflict mass for sharing at least one copy
 D_IDENTICAL: int = 2  # bins where c and j carry identical unordered genotypes
-D_DONOR_HOMO: int = 3  # jointly observed bins where donor j is homozygous
+D_DONOR_HOMO: int = 3  # supported homozygous donor mass
 D_EXPOSED: int = 4  # bins where c carries an allele not carried by j (exposed)
 D_DONOR_CHANGES: int = 5  # donor state transitions along components
 D_FORCED_EXCHANGES: int = 6  # forced transmission-track switches along components
-D_LONGEST_TRACT: int = 7  # longest contiguous incompatible tract length
+D_LONGEST_TRACT: int = 7  # longest incompatible tract length
+D_DONOR_HET: int = 8  # supported heterozygous donor mass, excluding unknown comparisons
 
 # Observed panel feature table column indices (`x[c, col]`, width 118).
 X_PAIR_ERROR: int = 0  # best candidate pair mismatch rate
@@ -85,8 +90,9 @@ X_PAIR_NOVELTY: int = 42  # best pair novelty score
 X_PAIR_EXCHANGE_DIFF: int = 45  # best pair forced-exchange difference
 X_OPPORTUNITY: int = 50  # coverage-weighted segregation opportunity in nats
 X_COPARENT_CONFLICT: int = 68  # co-parent conflict rate
-X_COPARENT_VOTE: int = 69  # co-parent reciprocal vote count
+X_COPARENT_VOTE: int = 69  # strongest nomination linking the two proposed parents
 X_PAIR_FAMILY_VOTES: int = 70  # family corroboration vote count for best pair
+X_COPARENT_LINK: int = 71  # excess direct support for a generation gap between the proposed parents
 X_PAIR_MIN_NOVELTY: int = 74  # minimum novelty across the two best-pair parents
 X_PANEL_MEAN_NOVELTY: int = 75  # cohort mean novelty
 X_SINGLE_DONOR: int = 78  # unique best single-donor index (-1 when absent or tied)
@@ -126,10 +132,10 @@ KIND_ZERO: int = 1  # zero sequenced parents (M0)
 KIND_SINGLE: int = 2  # exactly one sequenced parent named (M1)
 KIND_PARTIAL: int = 3  # one sequenced parent named, second parent left open
 
-# Packaged fitted-model `.npz` schema version (v3 prunes globally zero-split features; embeds schema_version, n_features, feature_names).
-MODEL_SCHEMA_VERSION: int = 3
+# Packaged fitted-model `.npz` schema version (v4 stores fitted lower and upper split endpoints).
+MODEL_SCHEMA_VERSION: int = 4
 
 # Maximum candidate parents per focal sample scored in the phase-2 trio scan of ``budget.scan.scan``
 # (top half by oriented compatibility, remaining slots up to the cap by unoriented single-parent rate).
-# Exact whenever ``N - 1 <= TRIO_SCAN_CANDIDATE_CAP``; bounds trio scoring to ``O(N * M^2 * ceil(B_red / 64))``.
+# Exact whenever ``N - 1 <= TRIO_SCAN_CANDIDATE_CAP``; scores at most O(N * (M + max(M, 256))² * B) trio work.
 TRIO_SCAN_CANDIDATE_CAP: int = 128

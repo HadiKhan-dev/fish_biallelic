@@ -32,15 +32,14 @@ def test_overflow_records_seeded_solve_even_when_verdict_is_ordinary():
         assert d["fallback"] == (d["frontier"] > HYBRID_FRONTIER)
 
 
-@pytest.mark.parametrize(("failures", "count"), [(None, None), ((), 0), ((1, 2), 2)])
-def test_hidden_failures_report_preserves_unevaluated_through_level_payload(failures, count):
-    decision = CountDecisionRecord("deletion", "d", 3, False, True, False, hidden_sequence_failures=failures)
-    item = SimpleNamespace(
-        fits=(), weak_label_junctions=(), decisions=(decision,), work_counters={},
-    )
-    census = LevelSummary(**to_payload(summarise(1, 1, [item], 0.)))
-    assert census.hidden_sequence_failures == count
-    assert census.line().endswith("not evaluated" if count is None else str(count))
+@pytest.mark.parametrize("sequence_passes", [False, True])
+def test_level_census_preserves_decisive_sequence_test_through_payload(sequence_passes):
+    criterion = {"accept_larger": False, "total": {"passes": True}, "sequence": {"passes": sequence_passes}}
+    decision = CountDecisionRecord("deletion", "d", 3, False, False, False, criterion=criterion)
+    item = SimpleNamespace(fits=(), weak_label_junctions=(), decisions=(decision,), work_counters={})
+    census = LevelSummary(**to_payload(summarise(1, 1, [item], 0.0)))
+    assert census.decided_by_sequence_part == int(not sequence_passes)
+    assert census.line().endswith(f"sequence part {int(not sequence_passes)}")
 
 
 def test_seeded_background_once_per_chunk_when_reserved(monkeypatch):

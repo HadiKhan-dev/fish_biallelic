@@ -392,6 +392,15 @@ class Results(ProductInputs):
 
         return self._read(records, "pedigree")
 
+    def _pedigree_report_inputs(self, pedigree: str, contamination: str) -> tuple[Pedigree, dict[str, Any]]:
+        """Decode both inputs with the identities provided by the two prerequisite tasks."""
+        from ..stages.painting import contamination_records as qc
+        from ..stages.pedigree import records
+
+        product = self.require(records.Reader(pedigree))
+        decision = self.require(qc.Reader(contamination, "contamination", qc.CONTAMINATION))
+        return product, decision
+
     def phase(self, contig: str) -> PhasedSamples | None:
         """Read PhasedSamples on its recorded site and sample axes."""
         if not self._has(contig, "phase"):

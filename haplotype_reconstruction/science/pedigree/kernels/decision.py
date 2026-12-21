@@ -1,10 +1,5 @@
-"""Kernel declarations for pedigree local class pooling."""
+"""Kernel declarations for pedigree founder comparisons."""
 
 from ....core.kernels import overload_table
 
-OVERLOADS = overload_table(
-    {
-        "junctions._local_classes": "i8[2]:?, i64[1]*2",
-        "junctions._pooled_labels": "i16[3]:?, i16[2]",
-    }
-)
+OVERLOADS = overload_table({"junctions._local_evidence": "i8[2]:?, i64[1]"})

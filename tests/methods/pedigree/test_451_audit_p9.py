@@ -21,6 +21,7 @@ from haplotype_reconstruction.science.pedigree.prepare import prepare_chromosome
 from haplotype_reconstruction.science.shared.cohort import gather_laws, painting_cohort
 from haplotype_reconstruction.science.shared.observation import background_likelihoods, mix_likelihoods
 from tests.methods.pedigree_pd.test_w2b_lean_prepare import _synthetic_painting_and_evidence
+from tests.support.pedigree import identical_evidence
 
 pytestmark = pytest.mark.method_unit("pd24")
 
@@ -90,7 +91,7 @@ def test_p9_02_dropped_boundary_tie_group_clamps_second_and_gap():
     # -> Rate slots (3 left) see 4 tied copies {4, 5, 6, 7} at rate 4/20 = 0.20 -> ALL 4 dropped with bound = 0.20!
     # -> So best[0] = 0.0 < bound = 0.20 < second[0]_unclamped = 0.50 < 2.0!
     pair, dyad, best, second, containing, mismatch, overlap, residual, callable_bins = bud_scan.scan(
-        local, raw, ends, 6
+        identical_evidence(raw, local), raw, ends, 6
     )
     assert sorted(pair[0].tolist()) == [1, 2]
     # Laplace-smoothed pair error (known - correct + 0.5) / (known + 1): best = 0.5/21, bound = 4.5/21, pair(2,3) = 10.5/21.
@@ -109,14 +110,14 @@ def test_p9_04_budget_kernels_sparse_clear_and_parallel_parity():
     n, b = 20, 96
     ends = np.array([32, 64, 96], dtype=np.int64)
 
-    for width in (12, 220, 300):  # small dense, high dense (<=256), and sparse (>256)
+    for width in (4, 12, 30):  # small, intermediate and full supported founder axes
         raw = rng.integers(-1, width, size=(n, b, 2), dtype=np.int16)
         # Keep missingness symmetric across both tracks.
         miss = (raw[:, :, 0] < 0) | (raw[:, :, 1] < 0)
         raw[miss] = -1
 
         # 1. occupancy vs pure-Python reference (D09-08: exact distributional allele-sharing overlap)
-        flat, reuse = bud_prep.occupancy(raw, ends)
+        flat, reuse = bud_prep.occupancy(raw, ends, identical_evidence(raw))
         used_r = np.zeros(n)
         dev_r = np.zeros(n)
         together_r = np.zeros((n, n))
@@ -172,15 +173,17 @@ def test_p9_04_budget_kernels_sparse_clear_and_parallel_parity():
         assert_allclose(reuse, reuse_r, **_TOL)
 
         # 2. signatures (exercises multi-chunk parallel + sparse-clear dense + sparse >256)
-        sig = bud_cluster.signatures(raw)
-        assert sig.shape == (n, 18)
+        sig = bud_cluster.signatures(raw, identical_evidence(raw))
+        assert sig.shape == (n, 20)
         assert np.all(np.isfinite(sig))
         # Verify single-chunk vs multi-chunk parity on a 20-bin slice vs full.
-        sig_sub = bud_cluster.signatures(np.ascontiguousarray(raw[:, :20, :]))
-        assert sig_sub.shape == (n, 18) and np.all(np.isfinite(sig_sub))
+        sig_sub = bud_cluster.signatures(
+            np.ascontiguousarray(raw[:, :20, :]), identical_evidence(np.ascontiguousarray(raw[:, :20, :])),
+        )
+        assert sig_sub.shape == (n, 20) and np.all(np.isfinite(sig_sub))
 
         # 3. error_rates
-        er = bud_dir.error_rates(raw, ends)
+        er = bud_dir.error_rates(raw, ends, identical_evidence(raw))
         assert er.shape == (n, 5)
         assert np.all(np.isfinite(er))
         # Check coverage column matches observed fraction exactly.
@@ -190,8 +193,8 @@ def test_p9_04_budget_kernels_sparse_clear_and_parallel_parity():
     # 4. scan.observed parity against exact serial definition
     raw_s = rng.integers(0, 6, size=(12, 40, 2), dtype=np.int16)
     ends_s = np.array([20, 40], dtype=np.int64)
-    stats = bud_scan.scan(raw_s, raw_s, ends_s)
-    er_s = bud_dir.error_rates(raw_s, ends_s)
+    stats = bud_scan.scan(identical_evidence(raw_s), raw_s, ends_s)
+    er_s = bud_dir.error_rates(raw_s, ends_s, identical_evidence(raw_s))
     x_par = bud_scan.observed(*stats[:7], 40, 2, np.ascontiguousarray(er_s[:, 0]))
     assert x_par.shape[0] == 12 and np.all(np.isfinite(x_par))
 

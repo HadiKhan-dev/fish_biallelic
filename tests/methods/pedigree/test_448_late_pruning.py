@@ -5,6 +5,7 @@ import pytest
 
 from haplotype_reconstruction.science.pedigree.budget import scan
 from haplotype_reconstruction.science.pedigree.budget.parameters import X_PAIR_GAP
+from tests.support.pedigree import identical_evidence
 
 pytestmark = pytest.mark.method_unit("pd18")
 
@@ -20,8 +21,8 @@ def test_unsplit_candidate_boundaries(swapped):
         labels[[127, 129]] = labels[[129, 127]]
     counts = np.zeros((130, 3), np.int64)
     ends = np.array([2], dtype=np.int64)
-    exact = scan.scan(labels, labels, ends, 129)
-    capped = scan.scan(labels, labels, ends, 128, counts)
+    exact = scan.scan(identical_evidence(labels), labels, ends, 129)
+    capped = scan.scan(identical_evidence(labels), labels, ends, 128, counts)
     # D09-02: boundary-tie expansion retains all 129 tied candidates (instead of dropping X, Y, Z),
     # scores via exact branch-and-bound (<= C(129, 2) = 8256 pairs), and remains permutation-invariant.
     assert counts[0, 0] == 129
@@ -41,7 +42,7 @@ def test_pair_counts_exclude_silent_and_disjoint_candidates(cap):
     labels[2, 1] = -1
     labels[-1] = -1
     counts = np.zeros((6, 3), np.int64)
-    scan.scan(labels, labels, np.array([2]), cap, counts)
+    scan.scan(identical_evidence(labels), labels, np.array([2]), cap, counts)
     assert tuple(counts[0]) == (4, 5, 0)
     assert tuple(counts[-1]) == (0, 0, 0)
 
@@ -89,8 +90,8 @@ def test_singleton_must_compete_with_the_unscored_boundary_group(reverse):
     perm = np.arange(8)[::-1] if reverse else np.arange(8)
     labels = labels[perm]
     child = int(np.flatnonzero(perm == 2)[0])
-    stats = scan.scan(labels, labels, np.array([4]), 4)
-    exact = scan.scan(labels, labels, np.array([4]), 8)
+    stats = scan.scan(identical_evidence(labels), labels, np.array([4]), 4)
+    exact = scan.scan(identical_evidence(labels), labels, np.array([4]), 8)
     x = scan.observed(*stats[:7], 4, 1)
     donor = int(x[child, X_SINGLE_DONOR])
     assert donor >= 0 and perm[donor] == 0

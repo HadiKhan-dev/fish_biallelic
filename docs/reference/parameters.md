@@ -816,12 +816,13 @@ Source: [haplotype_reconstruction/science/pedigree/budget/parameters.py](../../h
 | `generation_scale` | `0.3 / 19.0` | dimensionless | PD18; N-invariant generation-gap withholding scale in competition.withhold. |
 | `set_unexplained_scale` | `0.16 / 19.0` | dimensionless | PD18; N-invariant unexplained-exposure scale for second-parent-set risk inflation. |
 | `set_unexplained_weight` | `3.0 * 19.0` | dimensionless | PD18; N-invariant exponential decay rate for unexplained exposure in second-parent-set scoring. |
+| `recurrence_draws` | `3` | draws | PD18; independent shared-resolution comparisons required for whole-genotype recurrence. Three retain the allele gradient while approximating inherited genotype frequency on simulated panels. |
 | `reuse_scale` | `0.45` | dimensionless | PD18; per-donor intact-copy reuse penalty scale. |
 | `flat_reuse_weight` | `11.0` | dimensionless | PD18; flat-donor interaction weight for per-donor reuse downweighting. |
 | `overlap_weight` | `18.0` | dimensionless | PD18; normalized sibling-overlap weight in single.evidence. |
 | `flat_reference_samples` | `16.0` | samples | PD18; reference cohort size mapping mean donor flatness to N-invariant effective flat mass. |
 | `diffuse_scale` | `0.25` | dimensionless | PD18; Herfindahl dominance concentration scale in postgraph link scoring. |
-| `panel_mass_scale` | `2.0 / 19.0` | dimensionless | PD18; normalized cohort support scale in uncertainty.account_for_noise. |
+| `name_conflict_weight` | `300.0` | per unit of single-donor conflict | PD18. Inflate the calibrated singleton risk for observed conflict with the named donor. |
 ## science.pedigree.budget.parameters
 
 Source: [haplotype_reconstruction/science/pedigree/budget/parameters.py](../../haplotype_reconstruction/science/pedigree/budget/parameters.py).
@@ -837,20 +838,22 @@ Source: [haplotype_reconstruction/science/pedigree/budget/parameters.py](../../h
 | `GENERATION_SCALE` | `BUDGET_CONSTANTS.generation_scale` | See model | N-invariant generation-gap scale |
 | `SET_UNEXPLAINED_SCALE` | `BUDGET_CONSTANTS.set_unexplained_scale` | See model | N-invariant set unexplained scale |
 | `SET_UNEXPLAINED_WEIGHT` | `BUDGET_CONSTANTS.set_unexplained_weight` | See model | N-invariant set unexplained decay |
+| `RECURRENCE_DRAWS` | `BUDGET_CONSTANTS.recurrence_draws` | See model | Named column indices and frozen numerical constants for the budget pedigree subsystem. |
 | `REUSE_SCALE` | `BUDGET_CONSTANTS.reuse_scale` | See model | per-donor reuse scale |
 | `FLAT_REUSE_WEIGHT` | `BUDGET_CONSTANTS.flat_reuse_weight` | See model | flat-donor reuse interaction weight |
 | `OVERLAP_WEIGHT` | `BUDGET_CONSTANTS.overlap_weight` | See model | normalized sibling-overlap weight in single.evidence |
 | `FLAT_REFERENCE_SAMPLES` | `BUDGET_CONSTANTS.flat_reference_samples` | See model | reference cohort scale for mean flatness |
 | `DIFFUSE_SCALE` | `BUDGET_CONSTANTS.diffuse_scale` | See model | Herfindahl concentration scale in postgraph |
-| `PANEL_MASS_SCALE` | `BUDGET_CONSTANTS.panel_mass_scale` | See model | normalized support scale in uncertainty |
-| `D_KNOWN` | `0` | See model | Dyad summary table column indices (`dyad[c, j, col]`). jointly observed bins between c and j |
-| `D_INCOMPATIBLE` | `1` | See model | bins where c and j share no allele |
+| `NAME_CONFLICT_WEIGHT` | `BUDGET_CONSTANTS.name_conflict_weight` | See model | Named column indices and frozen numerical constants for the budget pedigree subsystem. |
+| `D_KNOWN` | `0` | See model | Dyad summary table column indices (`dyad[c, j, col]`). effective mass with affirmative or conflicting transmission evidence |
+| `D_INCOMPATIBLE` | `1` | See model | conflict mass for sharing at least one copy |
 | `D_IDENTICAL` | `2` | See model | bins where c and j carry identical unordered genotypes |
-| `D_DONOR_HOMO` | `3` | See model | jointly observed bins where donor j is homozygous |
+| `D_DONOR_HOMO` | `3` | See model | supported homozygous donor mass |
 | `D_EXPOSED` | `4` | See model | bins where c carries an allele not carried by j (exposed) |
 | `D_DONOR_CHANGES` | `5` | See model | donor state transitions along components |
 | `D_FORCED_EXCHANGES` | `6` | See model | forced transmission-track switches along components |
-| `D_LONGEST_TRACT` | `7` | See model | longest contiguous incompatible tract length |
+| `D_LONGEST_TRACT` | `7` | See model | longest incompatible tract length |
+| `D_DONOR_HET` | `8` | See model | supported heterozygous donor mass, excluding unknown comparisons |
 | `X_PAIR_ERROR` | `0` | See model | Observed panel feature table column indices (`x[c, col]`, width 118). best candidate pair mismatch rate |
 | `X_PAIR_GAP` | `1` | See model | gap between second-best and best pair mismatch rate |
 | `X_PAIR_REVERSE` | `2` | See model | reverse-pair incompatibility rate |
@@ -865,8 +868,9 @@ Source: [haplotype_reconstruction/science/pedigree/budget/parameters.py](../../h
 | `X_PAIR_EXCHANGE_DIFF` | `45` | See model | best pair forced-exchange difference |
 | `X_OPPORTUNITY` | `50` | See model | coverage-weighted segregation opportunity in nats |
 | `X_COPARENT_CONFLICT` | `68` | See model | co-parent conflict rate |
-| `X_COPARENT_VOTE` | `69` | See model | co-parent reciprocal vote count |
+| `X_COPARENT_VOTE` | `69` | See model | strongest nomination linking the two proposed parents |
 | `X_PAIR_FAMILY_VOTES` | `70` | See model | family corroboration vote count for best pair |
+| `X_COPARENT_LINK` | `71` | See model | excess direct support for a generation gap between the proposed parents |
 | `X_PAIR_MIN_NOVELTY` | `74` | See model | minimum novelty across the two best-pair parents |
 | `X_PANEL_MEAN_NOVELTY` | `75` | See model | cohort mean novelty |
 | `X_SINGLE_DONOR` | `78` | See model | unique best single-donor index (-1 when absent or tied) |
@@ -899,8 +903,8 @@ Source: [haplotype_reconstruction/science/pedigree/budget/parameters.py](../../h
 | `KIND_ZERO` | `1` | See model | zero sequenced parents (M0) |
 | `KIND_SINGLE` | `2` | See model | exactly one sequenced parent named (M1) |
 | `KIND_PARTIAL` | `3` | See model | one sequenced parent named, second parent left open |
-| `MODEL_SCHEMA_VERSION` | `3` | See model | Packaged fitted-model `.npz` schema version (v3 prunes globally zero-split features; embeds schema_version, n_features, feature_names). |
-| `TRIO_SCAN_CANDIDATE_CAP` | `128` | See model | Maximum candidate parents per focal sample scored in the phase-2 trio scan of ``budget.scan.scan`` (top half by oriented compatibility, remaining slots up to the cap by unoriented single-parent rate). Exact whenever ``N - 1 <= TRIO_SCAN_CANDIDATE_CAP``; bounds trio scoring to ``O(N * M^2 * ceil(B_red / 64))``. |
+| `MODEL_SCHEMA_VERSION` | `4` | See model | Packaged fitted-model `.npz` schema version (v4 stores fitted lower and upper split endpoints). |
+| `TRIO_SCAN_CANDIDATE_CAP` | `128` | See model | Maximum candidate parents per focal sample scored in the phase-2 trio scan of ``budget.scan.scan`` (top half by oriented compatibility, remaining slots up to the cap by unoriented single-parent rate). Exact whenever ``N - 1 <= TRIO_SCAN_CANDIDATE_CAP``; scores at most O(N * (M + max(M, 256))² * B) trio work. |
 ## science.pedigree.material_parameters — MaterialParameters
 
 Source: [haplotype_reconstruction/science/pedigree/material_parameters.py](../../haplotype_reconstruction/science/pedigree/material_parameters.py).
@@ -910,6 +914,13 @@ Source: [haplotype_reconstruction/science/pedigree/material_parameters.py](../..
 | `unit_morgans` | `1.0` | Morgan | DESIGN_417 D1; one unit per working Morgan, about one meiosis's correlation length (Haldane exp(-2d) = 0.14 at 1 M); adjacent 1-M units correlate 0.12-0.22 for relatives on one chromosome, lag 2 at most 0.04 (CALIB2 section 5). |
 | `tail_morgans` | `0.5` | Morgan | DESIGN_4154 A2 / DESIGN_417 D1; a final piece shorter than half a unit joins the unit before it. |
 | `switch_clip` | `0.499999` | probability | DESIGN_4154 A2; switch probabilities are clipped below 1/2 before the Haldane distance. |
+## science.pedigree.parameters
+
+Source: [haplotype_reconstruction/science/pedigree/parameters.py](../../haplotype_reconstruction/science/pedigree/parameters.py).
+
+| Name | Default expression | Units | Provenance |
+|---|---|---|---|
+| `SNP_RETENTION` | `0.5` | See model | PD17. Probability of retaining each jointly called polymorphic SNP in a local comparison. Half weights a single difference less than repeated differences. This is a fixed evidence scale, independent of read depth or sequencing error. |
 ## science.pedigree.parameters — PreparationParameters
 
 Source: [haplotype_reconstruction/science/pedigree/parameters.py](../../haplotype_reconstruction/science/pedigree/parameters.py).

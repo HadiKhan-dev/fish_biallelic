@@ -3039,6 +3039,9 @@ class FounderGate:
         self._row_pruned_upper = _BoundedLRU(_ROW_CACHE_MAX_ENTRIES, _ROW_UPPER_MAX_BYTES, _row_entry_size)
         self._panel_prescreen = _BoundedLRU(_PANEL_CACHE_MAX_ENTRIES, _PANEL_CACHE_MAX_BYTES, _panel_pre_size)
         self._ev_max: float | None = None
+        # One numerical floor for this gate. All histories share the panel
+        # evidence and span. The key below also binds latent sharing.
+        self._deletion_floor: tuple[tuple, float] | None = None
 
     def _evidence_max(self) -> float:
         """Maximum over this gate's sites, shared by every prefix of its span.
@@ -3362,6 +3365,13 @@ class FounderGate:
             return -math.inf
         canon = np.ascontiguousarray(coded[orders[0]])
         starts, sizes, total, _ = _canonicalize_latents_kernel(canon, canon, kept, True)
+        # Every remaining calculation depends only on these canonical calls
+        # and the blocks that force a local omission. Raw row names may differ.
+        key = (k, blocks, hashlib.blake2b(canon, digest_size=32).digest(), distinct.tobytes())
+        with self._lock:
+            cached = self._deletion_floor
+        if cached is not None and cached[0] == key:
+            return cached[1]
         idx = np.ascontiguousarray(np.flatnonzero(kept), dtype=np.int32)
         costs = _precompute_step_c_kernel(idx, hazards, self.map_probability_floor, k - 1)
         # Each normalised backward probability is at least q / k, with
@@ -3389,7 +3399,10 @@ class FounderGate:
             )
             del nf, er, slot, latent
         value = baseline + float(np.minimum(bonus[0] + bonus[1], bonus[2]).sum())
-        return value if math.isfinite(value) else -math.inf
+        lower = value if math.isfinite(value) else -math.inf
+        with self._lock:
+            self._deletion_floor = (key, lower)
+        return lower
 
     def bound_skips(self, rows, threshold) -> bool:
         """Whether the refinement's deletion bound may prove the keep of panel ``rows`` (int K1 x B) without a count

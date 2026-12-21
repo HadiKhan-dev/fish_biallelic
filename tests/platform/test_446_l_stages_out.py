@@ -706,8 +706,10 @@ def test_pedigree_codec_n04_and_vcf_n05(monkeypatch: pytest.MonkeyPatch) -> None
                 parent_state_calls=stub_rows,
                 search_diagnostics=stub_rows,
                 budget_assessment=tuple(budg_rows),
+                undirected_pairs=(),
                 second_parent_sets=(SimpleNamespace(sample=si, anchor=anchor, candidates=cands, set_risk=0.05),),
             ),
+            undirected_pairs=(),
             second_parent_sets=(SimpleNamespace(sample=si, anchor=anchor, candidates=cands, set_risk=0.05),),
             reports_complete=True,
         )

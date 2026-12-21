@@ -2,7 +2,7 @@
 
 Covers:
 - A25-01: LOCAL_ALLELE_EQUIVALENCE masked out of released_state_classes (no phantom donor switches).
-- A25-04 & A25-09: junctions._local_classes keeps all-uncalled founders distinct, handles empty bins,
+- A25-04 & A25-09: junctions._local_evidence treats uncalled founders and empty bins as uninformative,
   uses zero-copy readonly overload; PreparationParameters validates markers_per_bin >= 1.
 - A25-08: budget_release._calls validates per-kind edge counts, self-edges, duplicates, bounds, and risks shape.
 - A25-10: prepare._prepare_component chunked short-circuit has_evidence parity and bounded peak RAM.
@@ -65,6 +65,7 @@ from haplotype_reconstruction.science.pedigree import (
 from haplotype_reconstruction.science.pedigree.budget import directional, preprocessing, scan, second_set
 from haplotype_reconstruction.science.pedigree.budget.parameters import (
     D_DONOR_CHANGES,
+    D_DONOR_HET,
     D_DONOR_HOMO,
     D_EXPOSED,
     D_FORCED_EXCHANGES,
@@ -88,6 +89,7 @@ from haplotype_reconstruction.store import identity as source_identity
 from haplotype_reconstruction.store.container import CheckpointFile
 from haplotype_reconstruction.store.protocol import NumericalPolicy, publish
 from haplotype_reconstruction.store.store import CheckpointStore
+from tests.support.pedigree import identical_evidence
 
 pytestmark = pytest.mark.method_unit("pd18", "pd24", "pd27")
 
@@ -147,20 +149,19 @@ def test_a25_01_local_allele_equivalence_masked_from_raw_trajectories():
         selector_fallback_bp=np.full(n_bins - 1, 1000.0),
     )
     prep_chr = PreparedChromosome("chr1", 1, (comp,), None, 0.05)
-    local, raw, sizes, _ = budget_release.collect([budget_release.class_data(prep_chr)], n_samples)
+    raw, sizes, _, evidence = budget_release.collect([budget_release.class_data(prep_chr)], n_samples)
+    assert_array_equal(raw, state_classes)
     ends = np.cumsum(sizes, dtype=np.int64)
-    _, dyad, *_ = scan.scan(local, raw, ends)
-    assert int(dyad[1, 0, D_DONOR_CHANGES]) == 0
-    assert int(dyad[0, 1, D_DONOR_CHANGES]) == 0
-    assert int(dyad[1, 0, D_FORCED_EXCHANGES]) == 0
+    _, dyad, *_ = scan.scan(evidence, raw, ends)
+    # Transition support is fractional. Check it directly without truncating small positive values to zero.
+    assert_allclose([dyad[1, 0, D_DONOR_CHANGES], dyad[0, 1, D_DONOR_CHANGES],
+                     dyad[1, 0, D_FORCED_EXCHANGES]], 0.0, atol=ATOL, rtol=RTOL)
 
 
 # --------------------------------------------------------------------------- A25-04 & A25-09: junctions + params
 
 
-def test_a25_04_junctions_keeps_uncalled_founders_distinct_and_handles_empty_bins():
-    # Bin 0: all called & distinct; Bin 1: classes 0 & 1 both all -1 (uncalled);
-    # Bin 2: classes 0 & 1 partially uncalled with identical called allele (should pool).
+def test_a25_04_junctions_give_no_credit_for_uncalled_or_empty_bins():
     na = np.array(
         [
             [0, 0, 0, -1, -1, -1, -1, 0, 1],
@@ -170,37 +171,23 @@ def test_a25_04_junctions_keeps_uncalled_founders_distinct_and_handles_empty_bin
         dtype=np.int8,
     )
     na.setflags(write=False)
-    bs = np.array([0, 3, 6], dtype=np.int64)
-    be = np.array([3, 6, 9], dtype=np.int64)
-
-    j_map = junctions.local_classes(na, bs, be)
+    u, q = junctions.local_evidence(na, np.array([3, 0, 3, 3]))
+    # Three polymorphisms, then an empty bin, uncalled rows, and no jointly informative variation.
+    assert_allclose(q[0], 0.875, rtol=RTOL, atol=ATOL)
+    assert_allclose(u[0, 0], [0, 0.875, 0.5], rtol=RTOL, atol=ATOL)
+    assert_allclose(q[1:], 0.0, rtol=RTOL, atol=ATOL)
+    assert_allclose(u[1:], 0.0, rtol=RTOL, atol=ATOL)
+    # Painting still keeps distinct raw paths for all-unknown rows.
     bins = PaintingBins(
         edges=np.array([1, 4, 7, 10], dtype=np.int64),
         centers=np.array([2.0, 5.0, 8.0]),
-        starts=bs,
-        stops=be,
+        starts=np.array([0, 3, 6], dtype=np.int64),
+        stops=np.array([3, 6, 9], dtype=np.int64),
         window_index=np.array([0, 1, 2], dtype=np.int64),
     )
-    p_keys = local_allele_keys(na, bins)[:, :3]
-
-    # Bin 0: all called & distinct; Bin 1: all-uncalled classes stay distinct (A25-04);
-    # Bin 2: uncalled -1 acts as wildcard when sharing called alleles with zero opposing calls (D09-20).
-    assert_array_equal(j_map[0], [0, 1, 2])
-    assert_array_equal(j_map[1], [0, 1, 2])
-    assert_array_equal(p_keys[1], [0, 1, 2])
-    assert j_map[2, 0] == j_map[2, 1] and j_map[2, 2] == j_map[2, 0]
-    # An opposing called allele (0 vs 1) still splits classes even with uncalled -1 wildcards.
-    na_opp = np.array([[-1, 0, 1], [-1, 0, 1], [1, 1, 1]], dtype=np.int8)
-    j_opp = junctions.local_classes(na_opp, np.array([0], dtype=np.int64), np.array([3], dtype=np.int64))
-    assert j_opp[0, 0] == j_opp[0, 1] and j_opp[0, 2] != j_opp[0, 0]
-
-    # Empty bin must keep all classes distinct rather than collapsing to [0, 0, 0].
-    j_empty = junctions.local_classes(na, np.array([0, 3, 3], dtype=np.int64), np.array([3, 3, 6], dtype=np.int64))
-    assert_array_equal(j_empty[1], [0, 1, 2])
-
-    # Read-only named_alleles hits the declared readonly=True overload with zero undeclared signatures.
-    decl = junctions._local_classes.kernel_declaration
-    assert {tuple(sig) for sig in junctions._local_classes.signatures}.issubset(set(decl.overloads))
+    assert_array_equal(local_allele_keys(na, bins)[1, :3], [0, 1, 2])
+    decl = junctions._local_evidence.kernel_declaration
+    assert {tuple(sig) for sig in junctions._local_evidence.signatures}.issubset(set(decl.overloads))
 
 
 def test_a25_09_preparation_parameters_rejects_nonpositive_markers_per_bin():
@@ -236,6 +223,7 @@ def test_a25_08_budget_release_rejects_malformed_edges_and_risks():
             edges=edges_arr,
             risks=np.full((n, 4), 1e-4),
             second_set=np.zeros((n, n), dtype=bool),
+            undirected_pairs=(),
             set_risk=np.ones(n),
             bins=10,
         )
@@ -248,6 +236,7 @@ def test_a25_08_budget_release_rejects_malformed_edges_and_risks():
         edges=np.full((n, 2), -1),
         risks=np.full((n, 3), 1e-4),
         second_set=np.zeros((n, n), dtype=bool),
+        undirected_pairs=(),
         set_risk=np.ones(n),
         bins=10,
     )
@@ -387,8 +376,8 @@ def test_a26_01_hemizygous_tracks_masked_across_resolution_directional_and_predi
     assert int(lens_hemi[0]) == 1
 
     # 2. directional.error_rates & observations must NOT count hemizygous alleles.
-    er_clean = directional.error_rates(raw_clean, ends)
-    er_hemi = directional.error_rates(raw_hemi, ends)
+    er_clean = directional.error_rates(raw_clean, ends, identical_evidence(raw_clean))
+    er_hemi = directional.error_rates(raw_hemi, ends, identical_evidence(raw_hemi))
     assert_allclose(er_hemi, er_clean, rtol=RTOL, atol=ATOL)
     assert er_hemi[1, ER_PRIVATE] == er_clean[1, ER_PRIVATE]
     obs_clean = directional.observations(raw_clean)
@@ -399,8 +388,8 @@ def test_a26_01_hemizygous_tracks_masked_across_resolution_directional_and_predi
     # 3. panel.predict matches masked reference identically and does not mutate caller inputs.
     raw_hemi_snap = raw_hemi.copy()
     curves, models = model_data.tables(), model_data.models()
-    claims_clean = budget.predict(raw_clean, raw_clean, sizes, 1, curves=curves, model=models)
-    claims_hemi = budget.predict(raw_hemi, raw_hemi, sizes, 1, curves=curves, model=models)
+    claims_clean = budget.predict(raw_clean, sizes, 1, identical_evidence(raw_clean), curves=curves, model=models)
+    claims_hemi = budget.predict(raw_hemi, sizes, 1, identical_evidence(raw_hemi), curves=curves, model=models)
     assert_array_equal(raw_hemi, raw_hemi_snap)
     assert claims_hemi.bins == claims_clean.bins
     assert_array_equal(claims_hemi.kind, claims_clean.kind)
@@ -422,7 +411,7 @@ def _ref_scan_scalar(local: np.ndarray, raw: np.ndarray, ends: np.ndarray):
     callable_bins = np.full((n, n), bins, np.int32)
     overlap = np.zeros(n)
     mismatch = np.zeros(n)
-    dyad = np.zeros((n, n, 8), np.int32)
+    dyad = np.zeros((n, n, 9), np.float64)
     for c in range(n):
         m0 = np.zeros((n, bins), dtype=np.bool_)
         m1 = np.zeros((n, bins), dtype=np.bool_)
@@ -449,6 +438,7 @@ def _ref_scan_scalar(local: np.ndarray, raw: np.ndarray, ends: np.ndarray):
                     dyad[c, p, D_KNOWN] += 1
                     dyad[c, p, D_IDENTICAL] += int((x == a and y == d0) or (y == a and x == d0))
                     dyad[c, p, D_DONOR_HOMO] += int(a == d0)
+                    dyad[c, p, D_DONOR_HET] += int(a != d0)
                     dyad[c, p, D_EXPOSED] += int(l != r)
                     if l or r:
                         run = max(0, run - 4)
@@ -559,14 +549,14 @@ def test_a26_02_03_07_rle_kernels_match_scalar_reference_bit_for_bit():
                 val[:] = -1
             raw[i, pos : min(b, pos + run_len)] = val
             pos += run_len
-    local = np.where(raw >= 0, raw % 5, -1).astype(np.int16)
+    local = raw.copy()  # Fully resolved SNPs for the integer reference.
     sizes = np.array([40, 35, 60], dtype=np.int64)
     local_r, raw_r, sizes_r = preprocessing.reduced(local, raw, sizes)
     ends = np.cumsum(sizes_r, dtype=np.int64)
     b_r = raw_r.shape[1]
 
     # 1. scan.scan RLE vs scalar reference.
-    got_scan = scan.scan(local_r, raw_r, ends)
+    got_scan = scan.scan(identical_evidence(raw_r, local_r), raw_r, ends)
     ref_scan = _ref_scan_scalar(local_r, raw_r, ends)
     for idx, (got, ref) in enumerate(zip(got_scan, ref_scan, strict=True)):
         if got.dtype.kind in "iu":
@@ -576,14 +566,14 @@ def test_a26_02_03_07_rle_kernels_match_scalar_reference_bit_for_bit():
 
     # 2. directional._absence_core RLE + bitset + suffix_max early-exit vs direct _observe_into + predict_one loop.
     d = got_scan[1]
-    er = directional.error_rates(raw_r, ends)
+    er = directional.error_rates(raw_r, ends, identical_evidence(raw_r))
     counts = directional.observations(raw_r)
     stats = er.sum(axis=0) / n
     edges = np.full((n, 2), -1, dtype=np.int32)
     edges[10:, 0] = 0
     edges[10:, 1] = 1
     b2, t2 = model_data.models()[3][2], model_data.models()[3][3]
-    got_abs = directional._absence_core(d, raw_r, ends, edges, b2, t2, er)
+    got_abs = directional._absence_core(d, raw_r, ends, identical_evidence(raw_r), edges, b2, t2, er)
 
     # Independent reference using _observe_into + predict_one.
     rates_mat = np.full((n, n), 2.0)
@@ -596,7 +586,7 @@ def test_a26_02_03_07_rle_kernels_match_scalar_reference_bit_for_bit():
     best_r, second_r = s_rates[:, 0], s_rates[:, 1]
     uncertainty = 100.0 * stats[1] + 40.0 * stats[3] + 3.0 * np.exp(-stats[2] * b_r / 8.0)
     ref_abs = np.full(n, -100.0)
-    buf = np.empty(47)
+    buf = np.empty(len(directional.NAMES))
     for ci in range(n):
         if edges[ci, 0] >= 0:
             continue
@@ -612,19 +602,19 @@ def test_a26_02_03_07_rle_kernels_match_scalar_reference_bit_for_bit():
             continue
         worst = -100.0
         for j in cands:
-            directional._observe_into(d, raw_r, ends, er, counts, stats, ci, j, buf)
-            buf[41] = med[ci]
-            buf[42] = med[j]
-            buf[43] = second_r[ci] if best_r[ci] == rates_mat[ci, j] else best_r[ci]
-            buf[44] = second_r[j] if best_r[j] == rates_mat[j, ci] else best_r[j]
+            directional._observe_into(d, raw_r, ends, identical_evidence(raw_r), er, counts, stats, ci, j, buf)
+            buf[39] = med[ci]
+            buf[40] = med[j]
+            buf[41] = second_r[ci] if best_r[ci] == rates_mat[ci, j] else best_r[ci]
+            buf[42] = second_r[j] if best_r[j] == rates_mat[j, ci] else best_r[j]
             worst = max(worst, float(directional.predict_one(buf, b2, t2)))
         ref_abs[ci] = max(-100.0, -worst - uncertainty + np.log(cred))
     assert_allclose(got_abs, ref_abs, rtol=RTOL, atol=ATOL)
 
     # 3. second_set.profile & _profile_par RLE vs scalar reference, plus batch >=16 path parity.
     for child, anchor in ((0, 1), (5, 2), (18, 3)):
-        p_ser = second_set.profile(raw_r, ends, child, np.int32(anchor))
-        p_par = second_set._profile_par(raw_r, ends, child, np.int32(anchor))
+        p_ser = second_set.profile(raw_r, ends, identical_evidence(raw_r), child, np.int32(anchor))
+        p_par = second_set._profile_par(raw_r, ends, identical_evidence(raw_r), child, np.int32(anchor))
         p_ref = _ref_second_profile_scalar(raw_r, ends, child, anchor)
         for arr_s, arr_p, arr_r in zip(p_ser, p_par, p_ref, strict=True):
             assert_array_equal(arr_s, arr_r)
@@ -641,12 +631,16 @@ def test_a26_02_03_07_rle_kernels_match_scalar_reference_bit_for_bit():
         edges_17[i, 0] = 20
         edges_17[i, 1] = 21
     exp_zero = (0.0, 0.0, 0.0, np.zeros(n))
-    mem_batch, sc_batch = second_set._propose_core(d, b_r, raw_r, ends, kind_17, edges_17, exp_zero)
+    mem_batch, sc_batch = second_set._propose_core(
+        d, b_r, raw_r, ends, identical_evidence(raw_r), kind_17, edges_17, exp_zero,
+    )
     for target in (0, 7, 16):
         kind_one = kind_17.copy()
         kind_one[:17] = -1
         kind_one[target] = 3
-        mem_one, sc_one = second_set._propose_core(d, b_r, raw_r, ends, kind_one, edges_17, exp_zero)
+        mem_one, sc_one = second_set._propose_core(
+            d, b_r, raw_r, ends, identical_evidence(raw_r), kind_one, edges_17, exp_zero,
+        )
         assert_array_equal(mem_batch[target], mem_one[target])
         assert_allclose(sc_batch[target], sc_one[target], rtol=RTOL, atol=ATOL)
 
@@ -720,9 +714,8 @@ def test_a27_03_derived_cache_respects_editable_sources_and_contig_inode_replace
     id_v1 = b1.identity
     empty_claims = budget.predict(
         np.empty((4, 0, 2), np.int16),
-        np.empty((4, 0, 2), np.int16),
         np.empty(0, np.int64),
-        0,
+        0, identical_evidence(np.empty((4, 0, 2), np.int16)),
         curves=model_data.tables(),
         model=model_data.models(),
     )
@@ -903,7 +896,7 @@ def test_a27_09_and_a27_10_codec_narrow_int_overflow_and_descendant_second_set()
     ss[4, [0, 2]] = True
     sr = np.ones(5)
     sr[4] = budget.RELEASE_ERROR / 2
-    claims = SimpleNamespace(kind=kinds, edges=edges_arr, risks=risk, second_set=ss, set_risk=sr)
+    claims = SimpleNamespace(kind=kinds, edges=edges_arr, risks=risk, second_set=ss, set_risk=sr, undirected_pairs=())
     summary = (ChromosomeSummaryView("one", 1, 1, 6, None, 1.0),)
     axis = regimes.MaterialAxis(("one",), (0.0,), (1.0,), 1.0, 1)
     obs_counts = np.array([[12, 15, 13, 10, 11]])
@@ -925,6 +918,7 @@ def test_a27_09_and_a27_10_codec_narrow_int_overflow_and_descendant_second_set()
         edges=big_edges_arr,
         risks=big_risks,
         second_set=np.zeros((n_big, n_big), dtype=np.bool_),
+        undirected_pairs=(),
         set_risk=np.ones(n_big),
     )
     big_prod = budget_release.assemble(big_ids, summary, axis, PedigreeParameters(), big_claims, ())
@@ -945,13 +939,13 @@ def test_a27_09_and_a27_10_codec_narrow_int_overflow_and_descendant_second_set()
     e_cyc = np.array([[-1, -1], [-1, -1], [0, 1], [4, -1], [1, -1]], dtype=np.int32)
     ss_cyc = np.zeros((5, 5), dtype=np.bool_)
     ss_cyc[4, [0, 3]] = True
-    c_cyc = SimpleNamespace(kind=k_cyc, edges=e_cyc, risks=risk, second_set=ss_cyc, set_risk=sr)
+    c_cyc = SimpleNamespace(kind=k_cyc, edges=e_cyc, risks=risk, second_set=ss_cyc, set_risk=sr, undirected_pairs=())
     p_cyc = budget_release.assemble(ids, summary, axis, PedigreeParameters(), c_cyc, obs_counts)
     with pytest.raises(InputError, match="descendant"):
         codec.PedigreeAdapter().encode(p_cyc)
 
     # Original valid product encodes cleanly.
-    assert codec.PedigreeAdapter().encode(product)["schema"] == 16
+    assert codec.PedigreeAdapter().encode(product)["schema"] == 17
 
 
 def test_a27_11_model_data_rejects_cyclic_trees_and_float_schema_metadata():
@@ -964,23 +958,29 @@ def test_a27_11_model_data_rejects_cyclic_trees_and_float_schema_metadata():
     }
 
     # 2-cycle: node 0 -> (1, 1), node 1 -> (0, 0).
-    cyclic = np.array([[[0.0, 0.5, 1.0, 1.0], [0.0, 0.2, 0.0, 0.0]]], dtype=np.float64)
+    cyclic = np.array([[[0.0, 0.5, 1.0, 1.0, 1.0], [0.0, 0.2, 0.0, 0.0, 1.0]]], dtype=np.float64)
     with pytest.raises(InputError, match="cycle"):
         model_data._validate_npz("j_pair.npz", {**valid_meta, tree_key: cyclic}, strict_schema=True)
 
     # Self-loop: node 0 -> (0, 1).
-    self_loop = np.array([[[0.0, 0.5, 0.0, 1.0], [-1.0, 0.1, -1.0, -1.0]]], dtype=np.float64)
+    self_loop = np.array([[[0.0, 0.5, 0.0, 1.0, 1.0], [-1.0, 0.1, -1.0, -1.0, 0.0]]], dtype=np.float64)
     with pytest.raises(InputError, match="cycle"):
         model_data._validate_npz("j_pair.npz", {**valid_meta, tree_key: self_loop}, strict_schema=True)
 
     # Valid non-topological acyclic tree (node 0 -> (2, 1), node 2 -> (1, 1), node 1 leaf) is accepted.
     acyclic_non_topo = np.array(
-        [[[0.0, 0.5, 2.0, 1.0], [-1.0, 0.1, -1.0, -1.0], [1.0, 0.3, 1.0, 1.0]]], dtype=np.float64
+        [[[0.0, 0.5, 2.0, 1.0, 1.0], [-1.0, 0.1, -1.0, -1.0, 0.0], [1.0, 0.3, 1.0, 1.0, 1.0]]], dtype=np.float64
     )
     model_data._validate_npz("j_pair.npz", {**valid_meta, tree_key: acyclic_non_topo}, strict_schema=True)
 
+    for end in (0.25, 0.5):
+        bad = acyclic_non_topo.copy()
+        bad[0, 0, 4] = end
+        with pytest.raises(InputError, match="interval width"):
+            model_data._validate_npz("j_pair.npz", {**valid_meta, tree_key: bad})
+
     # Float schema_version / n_features must be rejected instead of silently truncated.
-    leaf = np.array([[[-1.0, 0.0, -1.0, -1.0]]], dtype=np.float64)
+    leaf = np.array([[[-1.0, 0.0, -1.0, -1.0, 0.0]]], dtype=np.float64)
     with pytest.raises(InputError, match="integer"):
         model_data._validate_npz(
             "j_pair.npz", {**valid_meta, tree_key: leaf, "schema_version": np.float64(2.9)}, strict_schema=True
@@ -1118,73 +1118,45 @@ def test_adv3_03_pedigree_derived_cache_keys_causes_location_and_inplace_writes(
         records._DERIVED.clear()
 
 
-def test_a26_13_packaged_gbdt_zero_unused_features_and_v445_bit_identity():
-    """A26-13: all 6 packaged schema-v3 GBDT `.npz` models have 0 globally zero-split features (across both heads
-    for `h_models.npz`) and produce exact bit-identical predictions to the unpruned v4.45.0 schema-v2 models."""
-    import hashlib
+def test_a26_13_packaged_gbdt_uses_fitted_intervals_and_matches_dense_evaluation():
+    """Independently propagate fractional mass through each actual model, including both H heads."""
+    from haplotype_reconstruction.science.pedigree.budget import preprocessing as prep
 
-    assert MODEL_SCHEMA_VERSION == 3
-    # Expected (n_features, sha256 of little-endian float64 outputs on 256 deterministic stress rows) from v4.45.0.
-    # Exact by construction: pruning zero-split columns leaves every split threshold and sequential leaf sum unchanged.
-    expected = {
-        "directional.npz": (47, "5320d92cd59ce23f7ea95fa080a7051222b51280053f7bd9e822e22e193c3ae7"),
-        "edge.npz": (77, "2df0728808f31eaee323f5c66f3f8ae59234f240e327e8b8d08e89c9bed4c78c"),
-        "h_models.npz": (66, "327921e4e84d1d1a316252a214600f5ee769e72cdf8906310c37f568f199bb43"),
-        "j_pair.npz": (37, "bb6ea10df661fd553e4ff45b891a3022eacd468ffed15dfaaa32d0f621d71bf8"),
-        "sib.npz": (91, "632cf3ff7edf2afdbb51de0bd2df82b00ccca069dd342834ed6cfa5682f6cd65"),
-        "transmit.npz": (24, "4a8317b81024c39b6b53d636f8c0d08fd6fb671a1bb696c1cfd2740aa7b84da5"),
-    }
-    assert set(expected) == set(model_data._MODEL_SCHEMAS)
-
-    def _eval(x: np.ndarray, base: float, trees: np.ndarray) -> np.ndarray:
-        out = np.full(x.shape[0], np.float64(base), dtype=np.float64)
-        xf = x.astype(np.float32)
-        rows = np.arange(x.shape[0])
-        for j in range(trees.shape[0]):
-            nodes = trees[j]
-            t = np.zeros(x.shape[0], dtype=np.int64)
-            while True:
-                feat = nodes[t, 0]
-                act = feat >= 0.0
-                if not np.any(act):
-                    break
-                ar, at = rows[act], t[act]
-                fi = feat[act].astype(np.int64)
-                t[act] = np.where(xf[ar, fi] <= nodes[at, 1], nodes[at, 2].astype(np.int64), nodes[at, 3].astype(np.int64))
-            out += nodes[t, 1]
-        return out
-
-    for name, (exp_n, exp_sha) in expected.items():
+    assert MODEL_SCHEMA_VERSION == 4
+    assert len(model_data._MODEL_SCHEMAS) == 7
+    for name, (tree_key, exp_n, _) in model_data._MODEL_SCHEMAS.items():
         with np.load(model_data.DIRECTORY / name, allow_pickle=False) as fp:
             model_data._validate_npz(name, fp, strict_schema=True)
-            assert int(fp["schema_version"]) == 3
-            assert int(fp["n_features"]) == exp_n
-            tree_key, schema_n, _ = model_data._MODEL_SCHEMAS[name]
-            assert schema_n == exp_n
             base_key = "intercept" if name in ("h_models.npz", "transmit.npz") else "base"
             trees = np.asarray(fp[tree_key], dtype=np.float64)
             base = np.asarray(fp[base_key], dtype=np.float64)
         used = {int(v) for v in trees[..., 0][trees[..., 0] >= 0.0]}
         assert used == set(range(exp_n)), f"{name}: unused features {sorted(set(range(exp_n)) - used)}"
-
-        x = np.random.Generator(np.random.PCG64(44601)).normal(0.5, 1.5, size=(256, exp_n))
-        x[:64] = np.random.Generator(np.random.PCG64(44602)).random((64, exp_n))
-        x[-16:, 0] = np.nan
-        y = (
-            np.stack([_eval(x, float(base[h]), trees[h]) for h in range(2)])
-            if trees.ndim == 4
-            else _eval(x, float(base.item()), trees)
-        )
-        assert hashlib.sha256(np.ascontiguousarray(y, dtype="<f8").tobytes()).hexdigest() == exp_sha
-        # The digest pins the trained artifact. Check the live continuous
-        # evaluator separately, including missing features and discrete atoms.
-        from haplotype_reconstruction.science.pedigree.budget import preprocessing as prep
+        x = np.random.default_rng(455).normal(0.5, 1.5, size=(24, exp_n))
+        x[-3:] = np.array([0., 1., np.nan])[:, None]
+        # The joint forests share the same training intercept. The two H heads have separate intercepts.
+        if name == "joint.npz":
+            assert trees.ndim == 4 and len(trees) == 5
+            base = np.repeat(base, len(trees))
         for table, intercept in zip(trees.reshape(-1, *trees.shape[-3:]), base.reshape(-1), strict=True):
-            table = np.ascontiguousarray(table)
-            scales = prep._gbdt_inv_scales(table)
-            used = table[:, :, 0] >= 0
-            assert np.all(scales[used] > 0)
-            for row in x[::8]:
-                score = prep._gbdt_eval_scaled(row, float(intercept), table, scales)
-                assert np.isfinite(score)
-                np.testing.assert_allclose(score, prep._gbdt_eval(row, float(intercept), table), atol=1e-10, rtol=1e-9)
+            # The training writer stores children after parents. Exercise root interiors explicitly.
+            for row, node in zip(x[:12], table[:12, 0], strict=True):
+                if node[0] >= 0:
+                    row[int(node[0])] = (node[1] + node[4]) / 2.
+            expected = np.full(len(x), float(intercept))
+            for tree in table:
+                mass = np.zeros((len(tree), len(x)))
+                mass[0] = 1.
+                for i, (feature, lo, left, right, hi) in enumerate(tree):
+                    if feature < 0:
+                        expected += lo * mass[i]
+                        continue
+                    assert i < left and i < right
+                    u = np.clip((x[:, int(feature)] - lo) / (hi - lo), 0., 1.)
+                    u[np.isnan(u)] = 1.
+                    p = (3. - 2. * u) * u**2
+                    mass[int(left)] += (1. - p) * mass[i]
+                    mass[int(right)] += p * mass[i]
+            actual = [prep._gbdt_eval(v, float(intercept), table) for v in x]
+            # Different summation orders across many trees, well below meaningful log-odds changes.
+            np.testing.assert_allclose(actual, expected, rtol=1e-8, atol=1e-8)

@@ -576,7 +576,6 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `shadow_cells` | `int` | state | 1 | True | `0` |
 | `shadow_alternatives` | `tuple` | state | 1 | True | `()` |
 | `count_unverified` | `tuple` | diagnostic | 1 | True | `()` |
-| `hidden_sequence_failures` | `tuple &#124; None` | state | 1 | True | `None` |
 | `larger_fit` | `str &#124; None` | state | 1 | True | `None` |
 | `smaller_fit` | `str &#124; None` | state | 1 | True | `None` |
 | `tied_candidates` | `tuple` | state | 1 | True | `()` |
@@ -591,7 +590,7 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `prior` | `str &#124; None` | call | 1 | True | `None` |
 | `continuation_key` | `str &#124; None` | state | 1 | True | `None` |
 | `continuation_replayed` | `bool` | state | 1 | True | `False` |
-| `schema` | `int` | diagnostic | 1 | True | `3` |
+| `schema` | `int` | diagnostic | 1 | True | `4` |
 
 ## assembly.CountPass
 
@@ -680,7 +679,6 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `weak_label_junctions` | `int` | state | 1 | True | `required` |
 | `deletions_without_sequence` | `int` | state | 1 | True | `required` |
 | `decided_by_sequence_part` | `int` | state | 1 | True | `required` |
-| `hidden_sequence_failures` | `int &#124; None` | state | 1 | True | `required` |
 | `ambiguous_count_calls` | `tuple[Mapping[str, Any], ...]` | state | 1 | True | `required` |
 | `work_counters` | `dict[str, Any]` | state | 1 | True | `dict()` |
 
@@ -1669,7 +1667,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `views` | `PedigreeViews` | report | 1 | True | `required` |
 | `reports_complete` | `bool` | diagnostic | 1 | True | `required` |
 | `regime` | `str` | state | 1 | True | `'standard'` |
-| `schema` | `int` | diagnostic | 1 | True | `16` |
+| `schema` | `int` | diagnostic | 1 | True | `17` |
 
 ## pedigree.ParentEligibility
 
@@ -1819,6 +1817,15 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `omitted_reason` | `str &#124; None` | report | 1 | True | `required` |
 | `configured_morgans` | `float` | report | Morgans | True | `float('nan')` |
 
+## pedigree.UndirectedParentChild
+
+Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
+
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample_a` | `int` | call | 1 | True | `required` |
+| `sample_b` | `int` | call | 1 | True | `required` |
+
 ## pedigree.SecondParentSet
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
@@ -1861,6 +1868,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `search_diagnostics` | `tuple[SearchDiagnosticView, ...]` | report | 1 | True | `required` |
 | `chromosome_summary` | `tuple[ChromosomeSummaryView, ...]` | report | 1 | True | `required` |
 | `regime` | `str` | report | 1 | True | `'standard'` |
+| `undirected_pairs` | `tuple[UndirectedParentChild, ...]` | call | 1 | True | `()` |
 | `second_parent_sets` | `tuple[SecondParentSet, ...]` | call | 1 | True | `()` |
 | `budget_assessment` | `tuple[BudgetAssessment, ...]` | report | 1 | True | `()` |
 

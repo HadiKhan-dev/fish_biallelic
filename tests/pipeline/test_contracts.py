@@ -106,15 +106,18 @@ def test_genome_wide_records_share_the_observed_axes(results):
 
 
 @pytest.mark.output_product("d6")
-def test_structure_second_parent_sets_confirm_two_but_name_only_the_anchor(results, run_path):
-    """The simulated structure panel exercises a real joint set across the checkpoint and report."""
+def test_second_parent_sets_confirm_two_but_name_only_the_anchor(results, run_path):
+    """Check every group in both ambiguity controls. The calibrated model may abstain in one."""
+    counts = [_check_second_sets(results(design), run_path(design)) for design in ("structure", "lowdepth")]
+    assert sum(counts) > 0, "the validation designs should exercise a calibrated second-parent set"
+
+
+def _check_second_sets(reader, path):
     import csv
 
-    reader = results("structure")
     pedigree = reader.pedigree()
     ids = pedigree.sample_ids
     groups = pedigree.second_parent_sets
-    assert groups, "the structure simulation should exercise a calibrated second-parent set"
     truth = reader.simulation_manifest().observed
     observed = set(ids)
     parents = {
@@ -142,6 +145,7 @@ def test_structure_second_parent_sets_confirm_two_but_name_only_the_anchor(resul
         assert named == [anchor] and alternatives.isdisjoint(named)
         expected_rows.extend((sample, anchor, other) for other in alternatives)
 
-    with (run_path("structure") / "run" / "pedigree" / "second_parent_sets.csv").open(newline="") as handle:
+    with (path / "run" / "pedigree" / "second_parent_sets.csv").open(newline="") as handle:
         actual_rows = [(r["sample"], r["anchor"], r["candidate"]) for r in csv.DictReader(handle)]
     assert sorted(actual_rows) == sorted(expected_rows)
+    return len(groups)

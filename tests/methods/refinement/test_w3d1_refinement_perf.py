@@ -9,16 +9,14 @@ Covers:
 - B-182: fit.bridge_search local window haps_y slice & local message kernels
 - B-183: fit._shared_sweep0 focal-chunked stage1 parity & WORK_LIMIT fallback
 - B-184: count.option_scores shared per-block dosage table & flattened (option, sample) parallelism
-- B-185: count.hidden_failures released decision gate & parallel scoring
 - B-186: guard.path_switch_events streaming non-thrashing scan & shared_savings mergesort tie order
 - B-187: checkpoints.BoundaryMessages.source(private_view=True) on checkpointed forward passes
-- B-285: count._death_class sequence_founder propagation & hoisted pair_code7 in _family_forward / score_switches_direct
+- B-285: hoisted pair_code7 in _family_forward / score_switches_direct
 - Numba overload & cache=True audit for all new/modified W3D1 kernels.
 """
 
 from __future__ import annotations
 
-import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -27,7 +25,6 @@ from numpy.testing import assert_allclose, assert_array_equal
 
 from haplotype_reconstruction.core import kernels as core_kernels
 from haplotype_reconstruction.science.assembly import orders as tie_rules
-from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.refinement import (
     acceptance,
     cache,
@@ -704,9 +701,8 @@ def test_b184_option_scores_shared_dosage_table_parity():
 # ------------------------------------------------------------------ B-185 & B-285
 
 
-def test_b185_b285_family_forward_switches_direct_and_unlocked_hidden_failures(monkeypatch):
-    """_family_forward & score_switches_direct match references; hidden_failures scores in parallel
-    without holding _decision_gate and propagates sequence_founder."""
+def test_b285_family_forward_switches_direct():
+    """_family_forward and score_switches_direct match their dosage references."""
     syn = B.make_component(1850, founders=5, blocks=6, sites=6, samples=14, missing=0.1, uncalled=0.1, extra_rows=1)
     ws = B.workspace(syn)
     budget = B.team(2)
@@ -753,99 +749,6 @@ def test_b185_b285_family_forward_switches_direct_and_unlocked_hidden_failures(m
             dm = objective.pair_dosages(hm, first, second, 0, int(ws.offsets[-1]))
             ref_m = score_dosages(dm, win, 0, ws.samples)
             assert_allclose(out[:, c0 * 2 + c1], ref_m, rtol=1e-9, atol=1e-10)
-
-    # B-185: Verify hidden_failures actually runs on a kept deletion round and never holds the REAL
-    # decision_lock during any per_sample call it triggers!
-    from tests.methods.refinement.test_count_replays import code, count_fixture, count_inputs
-
-    c_fix = count_fixture(copies=3)
-    c_eng, geom, larger, _ = count_inputs(c_fix)
-    team = B.team(2)
-    real_lock = c_eng.decision_lock
-    assert real_lock is not None
-
-    class _TrackingRLock:
-        def __init__(self, inner):
-            self._inner = inner
-            self._meta = threading.Lock()
-            self.depth = 0
-            self.entries = 0
-
-        def __enter__(self):
-            self._inner.acquire()
-            with self._meta:
-                self.depth += 1
-                self.entries += 1
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            with self._meta:
-                self.depth -= 1
-            self._inner.release()
-            return False
-
-        def acquire(self, *args, **kwargs):
-            ok = self._inner.acquire(*args, **kwargs)
-            if ok:
-                with self._meta:
-                    self.depth += 1
-                    self.entries += 1
-            return ok
-
-        def release(self):
-            with self._meta:
-                self.depth -= 1
-            self._inner.release()
-
-    tracking_lock = _TrackingRLock(real_lock)
-    c_eng.decision_lock = tracking_lock
-
-    hidden_active = threading.local()
-    hidden_concurrent_hits: list[int] = []
-    hidden_depths: list[int] = []
-    orig_concurrent = team.concurrent
-    orig_ps = c_eng.per_sample
-
-    def spy_concurrent(tasks, *args, **kwargs):
-        if kwargs.get("label") == "founder_refinement hidden failures":
-            hidden_concurrent_hits.append(len(tasks))
-
-            def _wrap(fn):
-                def _run(child):
-                    hidden_active.flag = True
-                    try:
-                        return fn(child)
-                    finally:
-                        hidden_active.flag = False
-
-                return _run
-
-            tasks = [_wrap(fn) for fn in tasks]
-        return orig_concurrent(tasks, *args, **kwargs)
-
-    def spy_ps(panel, b):
-        if getattr(hidden_active, "flag", False):
-            hidden_depths.append(tracking_lock.depth)
-        return orig_ps(panel, b)
-
-    monkeypatch.setattr(team, "concurrent", spy_concurrent)
-    monkeypatch.setattr(c_eng, "per_sample", spy_ps)
-    res = count.count_pass(
-        c_eng, geom, larger, code(c_fix), CountRuleParameters(), team, ("b185-lock", 1)
-    )
-    assert tracking_lock.entries > 0, "Expected count_pass to enter the wrapped decision_lock"
-    assert tracking_lock.depth == 0, f"decision_lock leaked depth={tracking_lock.depth}"
-    kept_rounds = [
-        d
-        for d in res.decisions
-        if d.kind == "deletion" and d.accept_larger and not d.skipped_by_bound and d.hidden_sequence_failures is not None
-    ]
-    assert kept_rounds, "Expected a non-skipped kept deletion round executing hidden_failures"
-    assert hidden_concurrent_hits and sum(hidden_concurrent_hits) >= 2
-    assert len(hidden_depths) == sum(hidden_concurrent_hits)
-    assert all(depth == 0 for depth in hidden_depths), f"decision_lock held during hidden_failures per_sample: {hidden_depths}"
-    assert len(res.rows) == 3
-
 
 # ------------------------------------------------------------------ B-186
 

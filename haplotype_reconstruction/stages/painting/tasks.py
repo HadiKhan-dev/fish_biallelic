@@ -104,11 +104,13 @@ def build_emission_builder(
     fixed_error: float | None = None,
     label_correlation: float | None = None,
     resident: ContigEvidence | None = None,
+    observe_reference: Callable | None = None,
 ) -> Callable[..., Any]:
     """Build read inputs for either painting grid. The component supplies its pilot map and initial copying mass."""
     base = partial(
         _at_batch_boundary,
-        partial(windowed_emissions, sample_tile=batch, cohort=cohort, allele_misread=allele_misread),
+        partial(windowed_emissions, sample_tile=batch, cohort=cohort, allele_misread=allele_misread,
+                observe_reference=observe_reference),
         batch,
     )
     return stage_builder(

@@ -108,6 +108,7 @@ def windowed_emissions(
     window_bytes: int = WINDOW_BYTES,
     columns: np.ndarray | None = None,
     window_index: np.ndarray | None = None,
+    observe_reference: Callable | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Gather bounded whole-reference windows and use the one scientific emission formula. ``cohort`` float64[L, 3]
     the contig's cohort genotype frequencies: each gathered window is mixed at ``robustness_epsilon`` (mix_window).
@@ -182,6 +183,11 @@ def windowed_emissions(
                 seen = np.ascontiguousarray(flags[first_sample:last_sample, left:right])
             else:
                 values, seen = gather_sites(likelihoods, observed, sites[left:right], selection)
+            if observe_reference is not None and parts is None:
+                # The corrected, unmixed observations are already resident. Let the reference
+                # projection check selected markers before adding a genotype-independent redraw.
+                observe_reference(values, seen, cohort_sites, bin_starts, bin_stops,
+                                  first_bin, last_bin, selection.start, robustness_epsilon, allele_misread)
             background = background_likelihoods(values, gather_laws(cohort, cohort_sites[left:right], selection))
             values = mix_window(values, background, robustness_epsilon, allele_misread)
             # One kernel tempers the window into the batch's arrays: informative sites, the design

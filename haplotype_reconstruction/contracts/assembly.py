@@ -1378,7 +1378,6 @@ class CountDecisionRecord:
     shadow_cells: int = record_field("state", default=0)
     shadow_alternatives: tuple = record_field("state", default=())
     count_unverified: tuple = record_field("diagnostic", default=())
-    hidden_sequence_failures: tuple | None = record_field("state", default=None)
     larger_fit: str | None = record_field("state", default=None)
     smaller_fit: str | None = record_field("state", default=None)
     tied_candidates: tuple = record_field("state", default=())
@@ -1393,7 +1392,7 @@ class CountDecisionRecord:
     prior: str | None = record_field("call", default=None)
     continuation_key: str | None = record_field("state", default=None)
     continuation_replayed: bool = record_field("state", default=False)
-    schema: int = schema_field(3)
+    schema: int = schema_field(4)
 
 
 @dataclass(frozen=True)
@@ -1483,13 +1482,11 @@ class LevelSummary:
     weak_label_junctions: int = record_field("state")
     deletions_without_sequence: int = record_field("state")
     decided_by_sequence_part: int = record_field("state")
-    hidden_sequence_failures: int | None = record_field("state")
     ambiguous_count_calls: tuple[Mapping[str, Any], ...] = record_field("state")
     work_counters: dict[str, Any] = record_field("state", default_factory=dict)
 
     def line(self) -> str:
         """The level's census log line (backstops, cycles and ambiguity are never silent)."""
-        hidden = self.hidden_sequence_failures
         return (
             f"  [founder refinement L{self.level}] converged search: {self.fits} fits, "
             f"{self.nonconverged_fits} at the sweep limit, max sweeps {self.max_sweeps}, "
@@ -1497,8 +1494,7 @@ class LevelSummary:
             f"fallbacks), ambiguous count "
             f"calls {len(self.ambiguous_count_calls)}, weak label junctions {self.weak_label_junctions}, "
             f"deletions without sequence {self.deletions_without_sequence}, decided by the "
-            f"sequence part {self.decided_by_sequence_part}, kept founders failing the "
-            f"sequence test {hidden if hidden is not None else 'not evaluated'}"
+            f"sequence part {self.decided_by_sequence_part}"
         )
 
 

@@ -6,10 +6,10 @@ import numpy as np
 from numba import prange
 
 from ....core.kernels import kernel
-from ..kernels.budget import OVERLOADS
+from ..kernels.budget import EVIDENCE, OVERLOADS
 from .parameters import (
     B_SCALE,
-    D_DONOR_HOMO,
+    D_DONOR_HET,
     D_INCOMPATIBLE,
     D_KNOWN,
     ER_ABA,
@@ -20,10 +20,10 @@ from .parameters import (
     H_SCALE,
     VOLATILITY_RUN_SCALE,
 )
-from .preprocessing import _DENSE_WIDTH_LIMIT, _gbdt_eval, _gbdt_inv_scales, _tree_prediction
+from .preprocessing import _gbdt_eval, _tree_prediction
+from .similarity import match
+from .transmission import genotype_change, genotype_match, trajectory
 
-# Block width for dense K <= _DENSE_WIDTH_LIMIT per-bin allele counting (<= 256 KiB scratch).
-_COUNT_BLOCK_BINS = 256
 # Below this length, stable insertion sort avoids 8-pass 256-bucket LSD radix counting overhead (still O(1)).
 _RADIX_ARGSORT_THRESHOLD = 32
 
@@ -272,7 +272,7 @@ def _median_introselect_inplace(arr):
     return (lo_mid + hi_mid) * 0.5
 
 NAMES = (
-    "obs local raw raw_dispersed components long local_het raw_het same exposure exposure_reverse "
+    "obs local raw_dispersed components long local_het same exposure exposure_reverse "
     "donor_switch offspring_switch shared loss donor_forced recipient_forced overlap outside rare "
     "rare_excess switch_per_component share_fraction unexplained noncoin rare_homo "
 ).split()
@@ -281,227 +281,12 @@ NAMES += (
     "global_strength other_ABA other_unique other_changes other_volatility other_strength "
 ).split()
 NAMES += "median_conf median_opposite min_candidate min_other ncomp bins".split()
-assert len(NAMES) == 47
-
-
-@kernel(overloads=OVERLOADS["directional.error_rates"], cache=True, nogil=True, parallel=True)
-def error_rates(r, ends):
-    n, b, _ = r.shape
-    stats = np.zeros((n, 5))
-    if b == 0 or n == 0:
-        return stats
-    K = max(1, int(r.max()) + 1)
-    if K <= _DENSE_WIDTH_LIMIT:
-        block = _COUNT_BLOCK_BINS if b > _COUNT_BLOCK_BINS else b
-        count = np.zeros((block, K), np.int32)
-        lo = 0
-        for hi in ends:
-            if hi <= lo:
-                lo = hi
-                continue
-            for b0 in range(lo, hi, block):
-                b1 = b0 + block if b0 + block < hi else hi
-                width_b = b1 - b0
-                for jj in range(width_b):
-                    for a0 in range(K):
-                        count[jj, a0] = 0
-                for i in range(n):
-                    for j in range(b0, b1):
-                        a = r[i, j, 0]
-                        c = r[i, j, 1]
-                        if a >= 0 and c >= 0:
-                            jj = j - b0
-                            count[jj, a] += 1
-                            count[jj, c] += 1
-                for i in prange(n):
-                    priv = 0
-                    for j in range(b0, b1):
-                        a = r[i, j, 0]
-                        c = r[i, j, 1]
-                        if a >= 0 and c >= 0:
-                            jj = j - b0
-                            if a == c:
-                                if count[jj, a] <= 2:
-                                    priv += 2
-                            else:
-                                if count[jj, a] <= 1:
-                                    priv += 1
-                                if count[jj, c] <= 1:
-                                    priv += 1
-                    stats[i, ER_PRIVATE] += priv
-            lo = hi
-    else:
-        # Sort-based sparse fallback (O(N) RAM, O(B N log N) time) avoiding O(B K) allocation.
-        buf = np.empty(2 * n, np.int64)
-        lo = 0
-        for hi in ends:
-            if hi <= lo:
-                lo = hi
-                continue
-            for j in range(lo, hi):
-                m = 0
-                for i in range(n):
-                    a = r[i, j, 0]
-                    c = r[i, j, 1]
-                    if a >= 0 and c >= 0:
-                        ii = np.int64(i)
-                        buf[m] = (np.int64(a) << np.int64(32)) | ii
-                        buf[m + 1] = (np.int64(c) << np.int64(32)) | ii
-                        m += 2
-                if m == 0:
-                    continue
-                order = np.argsort(buf[:m], kind="mergesort")
-                s_idx = 0
-                while s_idx < m:
-                    first_key = buf[order[s_idx]]
-                    allele = first_key >> np.int64(32)
-                    e_idx = s_idx + 1
-                    while e_idx < m and (buf[order[e_idx]] >> np.int64(32)) == allele:
-                        e_idx += 1
-                    if first_key == buf[order[e_idx - 1]]:
-                        stats[first_key & np.int64(0xFFFFFFFF), ER_PRIVATE] += e_idx - s_idx
-                    s_idx = e_idx
-            lo = hi
-    for i in prange(n):
-        lo = 0
-        cov_i = 0.0
-        chg_i = 0.0
-        vol_i = 0.0
-        aba_i = 0.0
-        for hi in ends:
-            x = y = v = w = -1
-            run = 0
-            n_trans = 0
-            for j in range(lo, hi):
-                a = r[i, j, 0]
-                c = r[i, j, 1]
-                if a < 0 or c < 0:
-                    continue
-                if a > c:
-                    a, c = c, a
-                cov_i += 1.0
-                if x == a and y == c:
-                    run += 1
-                else:
-                    if x >= 0:
-                        chg_i += 1.0
-                        wt = 0.5 if n_trans == 0 else 1.0
-                        vol_i += wt * math.exp(-run / VOLATILITY_RUN_SCALE)
-                        n_trans += 1
-                        if v == a and w == c:
-                            aba_i += 1.0
-                    v, w = x, y
-                    x, y = a, c
-                    run = 1
-            if n_trans > 0:
-                vol_i += 0.5 * math.exp(-run / VOLATILITY_RUN_SCALE)
-            lo = hi
-        stats[i, ER_COVERAGE] = cov_i
-        stats[i, ER_CHANGES] = chg_i
-        stats[i, ER_VOLATILITY] = vol_i
-        stats[i, ER_ABA] = aba_i
-        for col in range(5):
-            stats[i, col] /= b
-    return stats
-
-
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _fill_rarity_bits(r, ends, rare1, rare3):
-    """Populate per-sample rarity bitsets (rm <= 1, rm < 3) in O(min(B, 256) * K) or O(N) RAM."""
-    n, b, _ = r.shape
-    if n == 0 or b == 0:
-        return
-    K = max(1, int(r.max()) + 1)
-    if K <= _DENSE_WIDTH_LIMIT:
-        block = _COUNT_BLOCK_BINS if b > _COUNT_BLOCK_BINS else b
-        counts = np.zeros((block, K), np.int32)
-        lo = 0
-        for hi in ends:
-            if hi <= lo:
-                lo = hi
-                continue
-            for b0 in range(lo, hi, block):
-                b1 = b0 + block if b0 + block < hi else hi
-                width_b = b1 - b0
-                for kk in range(width_b):
-                    for a0 in range(K):
-                        counts[kk, a0] = 0
-                for i in range(n):
-                    for k in range(b0, b1):
-                        a = r[i, k, 0]
-                        c0 = r[i, k, 1]
-                        if a >= 0 and c0 >= 0:
-                            kk = k - b0
-                            counts[kk, a] += 1
-                            counts[kk, c0] += 1
-                for i in range(n):
-                    for k in range(b0, b1):
-                        a = r[i, k, 0]
-                        c0 = r[i, k, 1]
-                        if a < 0 or c0 < 0:
-                            continue
-                        kk = k - b0
-                        if a == c0:
-                            rm = counts[kk, a] - 1
-                        else:
-                            ca = counts[kk, a]
-                            cb = counts[kk, c0]
-                            rm = ca if ca < cb else cb
-                        if rm <= 1:
-                            rare1[i, k >> 6] |= np.uint64(1) << np.uint64(k & 63)
-                        if rm < 3:
-                            rare3[i, k >> 6] |= np.uint64(1) << np.uint64(k & 63)
-            lo = hi
-        return
-    buf = np.empty(2 * n, np.int64)
-    lo = 0
-    for hi in ends:
-        if hi <= lo:
-            lo = hi
-            continue
-        for k in range(lo, hi):
-            m = 0
-            for i in range(n):
-                a = r[i, k, 0]
-                c0 = r[i, k, 1]
-                if a >= 0 and c0 >= 0:
-                    ii = np.int64(i)
-                    buf[m] = (np.int64(a) << np.int64(32)) | ii
-                    buf[m + 1] = (np.int64(c0) << np.int64(32)) | ii
-                    m += 2
-            if m == 0:
-                continue
-            order = np.argsort(buf[:m], kind="mergesort")
-            k_word = k >> 6
-            k_bit = np.uint64(1) << np.uint64(k & 63)
-            s_idx = 0
-            while s_idx < m:
-                allele = buf[order[s_idx]] >> np.int64(32)
-                e_idx = s_idx + 1
-                while e_idx < m and (buf[order[e_idx]] >> np.int64(32)) == allele:
-                    e_idx += 1
-                run_len = e_idx - s_idx
-                if run_len <= 3:
-                    t = s_idx
-                    while t < e_idx:
-                        key_t = buf[order[t]]
-                        samp = key_t & np.int64(0xFFFFFFFF)
-                        t2 = t + 1
-                        while t2 < e_idx and buf[order[t2]] == key_t:
-                            t2 += 1
-                        rm = run_len - 1 if (t2 - t) >= 2 else run_len
-                        if rm <= 1:
-                            rare1[samp, k_word] |= k_bit
-                        if rm < 3:
-                            rare3[samp, k_word] |= k_bit
-                        t = t2
-                s_idx = e_idx
-        lo = hi
+assert len(NAMES) == 45
 
 
 @kernel(overloads=OVERLOADS["directional.observations"], cache=True, nogil=True)
 def observations(r):
-    """Dense per-bin allele count table int32[B, K] (for direct observe() callers; _absence_core uses _fill_rarity_bits)."""
+    """Multiplicity by raw lookup key before graded external-copy comparisons."""
     n, b, _ = r.shape
     if b == 0 or n == 0:
         return np.zeros((b, 1), np.int32)
@@ -516,129 +301,179 @@ def observations(r):
     return counts
 
 
-@kernel(overloads=OVERLOADS["directional._observe_into"], cache=True, nogil=True)
-def _observe_into(dyads, r, ends, s, counts, stats, c, j, out):
-    n, b, _ = r.shape
-    local = dyads[c, j, D_INCOMPATIBLE]
-    obs = dyads[c, j, D_KNOWN]
-    raw = worst = longest = components = 0
-    donor = child = inherit = other = donated = loss = hand = rare = rare_excess = homo = het = exposure = outside = 0
-    sym = hetero = reverse = 0
-    het = obs - dyads[c, j, D_DONOR_HOMO]
-    lo = 0
-    for hi in ends:
-        x = y = u = v = trans = yres = -1
-        run = conf = 0
-        for k in range(lo, hi):
-            a, d = r[c, k]
-            m, n0 = r[j, k]
-            if min(a, d, m, n0) < 0:
-                continue
-            a, d = np.int64(min(a, d)), np.int64(max(a, d))
-            m, n0 = np.int64(min(m, n0)), np.int64(max(m, n0))
-            if x >= 0:
-                cchange = a != x or d != y
-                dchange = m != u or n0 != v
-                donor += int(dchange)
-                child += int(cchange)
-                if cchange and dchange:
-                    good = True
-                    for label in (x, y, u, v, a, d, m, n0):
-                        if int(a == label) + int(d == label) - int(x == label) - int(y == label) != int(
-                            m == label
-                        ) + int(n0 == label) - int(u == label) - int(v == label):
-                            good = False
-                            break
-                    inherit += int(good)
-            x, y, u, v = a, d, m, n0
-            l0 = a == m or a == n0
-            l1 = d == m or d == n0
-            m0 = m == a or m == d
-            m1 = n0 == a or n0 == d
-            sym += int(a == m and d == n0)
-            hetero += int(m != n0)
-            if not (l0 or l1):
-                raw += 1
-                conf += 1
-                run += 1
-                longest = max(longest, run)
-                outside += int(m != n0)
-                rmin = min(
-                    counts[k, a] - int(a == d),
-                    counts[k, d] - int(a == d),
-                    counts[k, m] - int(m == n0),
-                    counts[k, n0] - int(m == n0),
-                )
-                rare += int(rmin <= 1)
-                rare_excess += int(rmin < 3)
-                homo += int(a == d or m == n0)
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _external(evidence, counts, k, x, y):
+    """Smallest two conflict thresholds to copies outside this sample.
+
+    Under the shared threshold these are the respective masses for no or
+    at most one permissive external copy. Exclude both focal tracks.
+    """
+    offsets, widths, u, q = evidence
+    base = offsets[k] + x * widths[k]
+    first = second = q[base + x] - u[base + x]
+    for key in range(counts.shape[1]):
+        remaining = counts[k, key] - int(key == x) - int(key == y)
+        if remaining <= 0:
+            continue
+        cost = u[base + key]
+        if cost < second:
+            if cost < first:
+                second = first
+                first = cost
             else:
-                run = 0
-                exposure += int(l0 != l1)
-                reverse += int(m0 != m1)
-                if l0 != l1 or a == d:
-                    given = a if l0 else d
-                    remainder = d if l0 else a
-                    if trans >= 0:
-                        s1 = given != trans
-                        s2 = remainder != yres
-                        if s1 and s2:
-                            loss += 1
-                            hand += int(given == yres or trans == remainder)
-                        elif s1:
-                            donated += 1
-                        elif s2:
-                            other += 1
-                    trans = given
-                    yres = remainder
-        worst = max(worst, conf)
-        components += int(conf > 0)
-        lo = hi
-    w = max(1, obs)
+                second = cost
+            if remaining > 1:
+                second = cost
+    return first, second
+
+
+@kernel(overloads=OVERLOADS["directional.error_rates"], cache=True, nogil=True, parallel=True)
+def error_rates(r, ends, evidence):
+    """Integrate changes, recurrences and run penalties over one threshold per path."""
+    n, b, _ = r.shape
+    stats = np.zeros((n, 5))
+    if b == 0 or n == 0:
+        return stats
+    counts = observations(r)
+    for i in prange(n):
+        # Disjoint threshold intervals, ordered from highest to lowest.
+        # A transition at cost c replaces all previous run starts below c.
+        # Each stack entry is pushed and popped at most once.
+        level = np.empty(b)
+        when = np.empty(b, np.int64)
+        before = np.empty(b, np.int64)
+        lo = 0
+        for hi in ends:
+            prev = -1
+            size = length = 0
+            for k in range(lo, hi):
+                x, y = r[i, k, 0], r[i, k, 1]
+                if min(x, y) < 0:
+                    continue
+                seen = min(match(evidence, k, x, x), match(evidence, k, y, y))
+                if seen <= 0.0:
+                    continue
+                stats[i, ER_COVERAGE] += seen
+                stats[i, ER_PRIVATE] += _external(evidence, counts, k, x, y)[0]
+                stats[i, ER_PRIVATE] += _external(evidence, counts, k, y, x)[0]
+                if prev >= 0:
+                    change = genotype_change(evidence, prev, k, r[i, prev, 0], r[i, prev, 1], x, y)
+                    stats[i, ER_CHANGES] += change
+                    if change > 0.0:
+                        lower = 0.0
+                        while size > 0 and lower < change:
+                            j = size - 1
+                            upper = min(change, level[j])
+                            v = before[j]
+                            back = genotype_match(
+                                evidence, v, k, np.int64(r[i, v, 0]), np.int64(r[i, v, 1]),
+                                np.int64(x), np.int64(y),
+                            )
+                            stats[i, ER_ABA] += max(0.0, upper - max(lower, 1.0 - back))
+                            decay = math.exp(-(length - when[j]) / VOLATILITY_RUN_SCALE)
+                            stats[i, ER_VOLATILITY] += (upper - lower) * decay
+                            lower = upper
+                            if level[j] <= change:
+                                size -= 1
+                        if change > lower:
+                            stats[i, ER_VOLATILITY] += 0.5 * (change - lower) * math.exp(-length / VOLATILITY_RUN_SCALE)
+                        level[size] = change
+                        when[size] = length
+                        before[size] = prev
+                        size += 1
+                prev = k
+                length += 1
+            lower = 0.0
+            for j in range(size - 1, -1, -1):
+                decay = math.exp(-(length - when[j]) / VOLATILITY_RUN_SCALE)
+                stats[i, ER_VOLATILITY] += 0.5 * (level[j] - lower) * decay
+                lower = level[j]
+            lo = hi
+        for col in range(5):
+            stats[i, col] /= b
+    return stats
+
+
+@kernel(overloads=f"i16[3], {EVIDENCE}, i32[2], i64, f64[2]", cache=True, nogil=True)
+def _rarity_row(r, evidence, counts, i, rarity):
+    for k in range(r.shape[1]):
+        x, y = r[i, k, 0], r[i, k, 1]
+        if min(x, y) >= 0:
+            l1, l2 = _external(evidence, counts, k, x, y)
+            r1, r2 = _external(evidence, counts, k, y, x)
+            rarity[k, 0] = max(l1, r1)
+            rarity[k, 1] = max(l2, r2)
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _tract_space(ends):
+    """Reusable tract and hit rows sized to the longest component."""
+    start = largest = 0
+    for end in ends:
+        largest = max(largest, end - start)
+        start = end
+    # Each forced bin can add two unique-order endpoints and one for
+    # possible homozygosity. No history is carried between components.
+    return np.empty((largest, 3)), np.empty((3 * largest + 1, 3))
+
+
+@kernel(overloads=f"f64[3], i16[3], i64[1], {EVIDENCE}, f64[2]*5, f64[1], i64*2, f64[1]", cache=True, nogil=True)
+def _features(dyads, r, ends, evidence, s, rare_c, rare_j, runs, hits, stats, c, j, out):
+    b = r.shape[1]
+    v = trajectory(r, ends, evidence, c, j, rare_c, rare_j, runs, hits)
+    obs = dyads[c, j, D_KNOWN]
+    w = max(1.0, obs)
     b_safe = max(1, b)
     n_comp = len(ends)
     out[0] = obs / b_safe
-    out[1] = local / b_safe
-    out[2] = raw / b_safe
-    out[3] = (raw - worst) / b_safe
-    out[4] = components / max(1, n_comp)
-    out[5] = longest / b_safe
-    out[6] = het / w
-    out[7] = hetero / w
-    out[8] = sym / w
-    out[9] = exposure / w
-    out[10] = reverse / w
-    out[11] = donor / w
-    out[12] = child / w
-    out[13] = inherit / w
-    out[14] = loss / w
-    out[15] = donated / w
-    out[16] = other / w
-    out[17] = hand / w
-    out[18] = outside / b_safe
-    out[19] = rare / b_safe
-    out[20] = (raw - rare_excess) / b_safe
-    out[21] = donor / max(1, n_comp)
-    out[22] = inherit / (1.0 + donor)
-    out[23] = (donor + 1.0) / (child + 1.0)
-    out[24] = (raw - longest) / b_safe
-    out[25] = homo / b_safe
+    out[1] = dyads[c, j, D_INCOMPATIBLE] / b_safe
+    out[2] = (v[1] - v[28]) / b_safe
+    out[3] = v[29] / max(1, n_comp)
+    out[4] = v[30] / b_safe
+    out[5] = dyads[c, j, D_DONOR_HET] / w
+    out[6] = v[2] / w
+    out[7] = v[31] / w
+    out[8] = v[32] / w
+    out[9] = v[10] / w
+    out[10] = v[11] / w
+    out[11] = v[6] / w
+    out[12] = v[13] / w
+    out[13] = v[14] / w
+    out[14] = v[15] / w
+    out[15] = v[16] / w
+    out[16] = v[33] / b_safe
+    out[17] = v[34] / b_safe
+    out[18] = (v[1] - v[35]) / b_safe
+    out[19] = v[10] / max(1, n_comp)
+    out[20] = v[6] / (1.0 + v[10])
+    out[21] = (v[10] + 1.0) / (v[11] + 1.0)
+    out[22] = (v[1] - v[30]) / b_safe
+    out[23] = v[36] / b_safe
     for l in range(5):
-        out[26 + l] = s[c, l]
-        out[31 + l] = stats[l]
-        out[36 + l] = s[j, l]
-    out[41] = 0.0
-    out[42] = 0.0
-    out[43] = 0.0
-    out[44] = 0.0
-    out[45] = n_comp / (n_comp + H_SCALE)
-    out[46] = b / (b + B_SCALE)
+        out[24 + l] = s[c, l]
+        out[29 + l] = stats[l]
+        out[34 + l] = s[j, l]
+    for k in range(39, 43):
+        out[k] = 0.0
+    out[43] = n_comp / (n_comp + H_SCALE)
+    out[44] = b / (b + B_SCALE)
+
+
+@kernel(overloads=OVERLOADS["directional._observe_into"], cache=True, nogil=True)
+def _observe_into(dyads, r, ends, evidence, s, counts, stats, c, j, out):
+    # A direct training call needs only its two rows. The full graph below
+    # amortizes all rows over many dyads, using the same feature function.
+    rarity = np.empty((2, r.shape[1], 2))
+    _rarity_row(r, evidence, counts, c, rarity[0])
+    _rarity_row(r, evidence, counts, j, rarity[1])
+    runs, hits = _tract_space(ends)
+    _features(dyads, r, ends, evidence, s, rarity[0], rarity[1], runs, hits, stats, c, j, out)
 
 
 @kernel(overloads=OVERLOADS["directional.observe"], cache=True, nogil=True)
-def observe(dyads, r, ends, s, counts, stats, c, j):
-    out = np.zeros(47)
-    _observe_into(dyads, r, ends, s, counts, stats, c, j, out)
+def observe(dyads, r, ends, evidence, s, counts, stats, c, j):
+    out = np.zeros(45)
+    _observe_into(dyads, r, ends, evidence, s, counts, stats, c, j, out)
     return out
 
 
@@ -647,34 +482,7 @@ def predict_one(a, base, trees):
     return _gbdt_eval(a, base, trees)
 
 
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _pop64(v):
-    v -= (v >> np.uint64(1)) & np.uint64(0x5555555555555555)
-    v = (v & np.uint64(0x3333333333333333)) + ((v >> np.uint64(2)) & np.uint64(0x3333333333333333))
-    v = (v + (v >> np.uint64(4))) & np.uint64(0x0F0F0F0F0F0F0F0F)
-    return (v * np.uint64(0x0101010101010101)) >> np.uint64(56)
-
-
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _popcount_or_range(a, b, s, e):
-    """Popcount of (a | b) on bit range [s, e) (s < e)."""
-    ws = s >> 6
-    we = (e - 1) >> 6
-    bs = np.uint64(s & 63)
-    be = np.uint64((e - 1) & 63)
-    all1 = np.uint64(0xFFFFFFFFFFFFFFFF)
-    lo_mask = all1 << bs
-    hi_mask = all1 >> (np.uint64(63) - be)
-    if ws == we:
-        return np.int64(_pop64((a[ws] | b[ws]) & (lo_mask & hi_mask)))
-    acc = np.int64(_pop64((a[ws] | b[ws]) & lo_mask))
-    for w in range(ws + 1, we):
-        acc += np.int64(_pop64(a[w] | b[w]))
-    acc += np.int64(_pop64((a[we] | b[we]) & hi_mask))
-    return acc
-
-
-@kernel(overloads="i64*3, i32[3], f64[1]*3", cache=True, nogil=True)
+@kernel(overloads="i64*3, f64[3], f64[1]*3", cache=True, nogil=True)
 def _absence_median_row(i, n, b, d, med, best, second):
     """Per-sample median, best, and second-best smoothed incompatibility rate for ``_absence_core``."""
     b_val = 2.0
@@ -699,48 +507,19 @@ def _absence_median_row(i, n, b, d, med, best, second):
 
 @kernel(
     overloads=(
-        "i64*5, f64*2, i64, f64*2, i64[1], f64[1], i32[3], i32[2], f64[2], i64[1], i32[1]*2, i16[1]*2,"
-        " u64[2]*2, f64[2], f64[1]*4, f64[3], f64[2], f64[1]*2"
+        f"i64, f64[3], i32[2], f64[2], i16[3], i64[1], {EVIDENCE}, "
+        "f64[3], f64[2], f64[1]*4, f64, f64[3], f64[1], f64*2, f64[1]"
     ),
     cache=True,
     nogil=True,
 )
 def _absence_target_row(
-    idx,
-    n,
-    b,
-    n_comp_safe,
-    b_safe,
-    f45,
-    f46,
-    n_trees,
-    base,
-    uncertainty,
-    active,
-    cred,
-    d,
-    edges,
-    p_edge,
-    run_off,
-    r_end,
-    r_comp,
-    r_a,
-    r_b,
-    rare1,
-    rare3,
-    s,
-    stats,
-    med,
-    best,
-    second,
-    trees,
-    t_inv_tau,
-    suffix_max,
-    scores,
+    ci, d, edges, p_edge, r, ends, evidence, rarity, s, stats, med, best, second,
+    base, trees, suffix_max, uncertainty, credibility, scores,
 ):
-    """Score one active target sample across ordered candidate rivals for ``_absence_core``."""
-    ci = active[idx]
-    credibility = cred[ci]
+    """Score one active target sample against its ordered candidate rivals."""
+    n, b, _ = r.shape
+    n_trees = trees.shape[0]
     use_soft = p_edge.shape[0] > 0
     # Score lowest-conflict rivals first so exact GBDT suffix bounds prune later rivals.
     cand = np.empty(n, np.int32)
@@ -762,204 +541,36 @@ def _absence_target_row(
         nc += 1
     order = _radix_argsort_f64(cand_key[:nc])
     worst = -100.0
-    feat64 = np.empty(47, np.float64)
+    feat64 = np.empty(45, np.float64)
     stack = np.empty(trees.shape[1], np.int32)
     mass = np.empty(trees.shape[1], np.float64)
-    c_lo = run_off[ci]
-    c_hi = run_off[ci + 1]
-    r1_c = rare1[ci]
-    r3_c = rare3[ci]
+    runs, hits = _tract_space(ends)
     for oi in range(nc):
         orig_pos = order[oi]
         j = np.int64(cand[orig_pos])
         log_w_j = cand_logw[orig_pos]
-        local_inc = d[ci, j, D_INCOMPATIBLE]
-        obs = d[ci, j, D_KNOWN]
-        het = obs - d[ci, j, D_DONOR_HOMO]
-        raw_cnt = 0
-        worst_c = 0
-        longest = 0
-        components = 0
-        donor = 0
-        child = 0
-        inherit = 0
-        other = 0
-        donated = 0
-        loss = 0
-        hand = 0
-        rare = 0
-        rare_excess = 0
-        homo = 0
-        exposure = 0
-        outside = 0
-        sym = 0
-        hetero = 0
-        reverse = 0
-        r1_j = rare1[j]
-        r3_j = rare3[j]
-        ic = c_lo
-        ij = run_off[j]
-        j_hi = run_off[j + 1]
-        cur_comp = -1
-        x = -1
-        y = -1
-        u = -1
-        v = -1
-        trans = -1
-        yres = -1
-        run = 0
-        conf = 0
-        seg_s = 0
-        while ic < c_hi and ij < j_hi:
-            ec = r_end[ic]
-            ej = r_end[ij]
-            seg_e = ec if ec < ej else ej
-            cid = r_comp[ic]
-            if cid != cur_comp:
-                if cur_comp >= 0:
-                    if conf > worst_c:
-                        worst_c = conf
-                    if conf > 0:
-                        components += 1
-                cur_comp = cid
-                x = -1
-                y = -1
-                u = -1
-                v = -1
-                trans = -1
-                yres = -1
-                run = 0
-                conf = 0
-            a = np.int64(r_a[ic])
-            m = np.int64(r_a[ij])
-            if a >= 0 and m >= 0:
-                d0 = np.int64(r_b[ic])
-                n0 = np.int64(r_b[ij])
-                seg_len = seg_e - seg_s
-                if x >= 0:
-                    cchange = a != x or d0 != y
-                    dchange = m != u or n0 != v
-                    if dchange:
-                        donor += 1
-                    if cchange:
-                        child += 1
-                        if dchange:
-                            p0, p1 = (a, u) if a <= u else (u, a)
-                            p2, p3 = (d0, v) if d0 <= v else (v, d0)
-                            if p1 > p2:
-                                p1, p2 = p2, p1
-                            q0, q1 = (x, m) if x <= m else (m, x)
-                            q2, q3 = (y, n0) if y <= n0 else (n0, y)
-                            if q1 > q2:
-                                q1, q2 = q2, q1
-                            if p0 == q0 and p1 == q1 and p2 == q2 and p3 == q3:
-                                inherit += 1
-                x, y, u, v = a, d0, m, n0
-                l0 = a == m or a == n0
-                l1 = d0 == m or d0 == n0
-                if a == m and d0 == n0:
-                    sym += seg_len
-                if m != n0:
-                    hetero += seg_len
-                if not (l0 or l1):
-                    raw_cnt += seg_len
-                    conf += seg_len
-                    run += seg_len
-                    if run > longest:
-                        longest = run
-                    if m != n0:
-                        outside += seg_len
-                    rare += _popcount_or_range(r1_c, r1_j, seg_s, seg_e)
-                    rare_excess += _popcount_or_range(r3_c, r3_j, seg_s, seg_e)
-                    if a == d0 or m == n0:
-                        homo += seg_len
-                else:
-                    run = 0
-                    if l0 != l1:
-                        exposure += seg_len
-                    m0 = m == a or m == d0
-                    m1 = n0 == a or n0 == d0
-                    if m0 != m1:
-                        reverse += seg_len
-                    if l0 != l1 or a == d0:
-                        given = a if l0 else d0
-                        remainder = d0 if l0 else a
-                        if trans >= 0:
-                            s1 = given != trans
-                            s2 = remainder != yres
-                            if s1 and s2:
-                                loss += 1
-                                if given == yres or trans == remainder:
-                                    hand += 1
-                            elif s1:
-                                donated += 1
-                            elif s2:
-                                other += 1
-                        trans = given
-                        yres = remainder
-            seg_s = seg_e
-            if ec == seg_e:
-                ic += 1
-            if ej == seg_e:
-                ij += 1
-        if cur_comp >= 0:
-            if conf > worst_c:
-                worst_c = conf
-            if conf > 0:
-                components += 1
-        w = max(1, obs)
+        _features(d, r, ends, evidence, s, rarity[ci], rarity[j], runs, hits, stats, ci, j, feat64)
         rate_cj = (d[ci, j, D_INCOMPATIBLE] / b + 1.0 / b) / (d[ci, j, D_KNOWN] / b + 1.0 / b)
         rate_jc = (d[j, ci, D_INCOMPATIBLE] / b + 1.0 / b) / (d[j, ci, D_KNOWN] / b + 1.0 / b)
-        feat64[0] = obs / b_safe
-        feat64[1] = local_inc / b_safe
-        feat64[2] = raw_cnt / b_safe
-        feat64[3] = (raw_cnt - worst_c) / b_safe
-        feat64[4] = components / n_comp_safe
-        feat64[5] = longest / b_safe
-        feat64[6] = het / w
-        feat64[7] = hetero / w
-        feat64[8] = sym / w
-        feat64[9] = exposure / w
-        feat64[10] = reverse / w
-        feat64[11] = donor / w
-        feat64[12] = child / w
-        feat64[13] = inherit / w
-        feat64[14] = loss / w
-        feat64[15] = donated / w
-        feat64[16] = other / w
-        feat64[17] = hand / w
-        feat64[18] = outside / b_safe
-        feat64[19] = rare / b_safe
-        feat64[20] = (raw_cnt - rare_excess) / b_safe
-        feat64[21] = donor / n_comp_safe
-        feat64[22] = inherit / (1.0 + donor)
-        feat64[23] = (donor + 1.0) / (child + 1.0)
-        feat64[24] = (raw_cnt - longest) / b_safe
-        feat64[25] = homo / b_safe
-        for l in range(5):
-            feat64[26 + l] = s[ci, l]
-            feat64[31 + l] = stats[l]
-            feat64[36 + l] = s[j, l]
-        feat64[41] = med[ci]
-        feat64[42] = med[j]
-        feat64[43] = second[ci] if best[ci] == rate_cj else best[ci]
-        feat64[44] = second[j] if best[j] == rate_jc else best[j]
-        feat64[45] = f45
-        feat64[46] = f46
+        feat64[39] = med[ci]
+        feat64[40] = med[j]
+        feat64[41] = second[ci] if best[ci] == rate_cj else best[ci]
+        feat64[42] = second[j] if best[j] == rate_jc else best[j]
         val_p = base + log_w_j
         pruned = False
         for ti in range(n_trees):
             if val_p + suffix_max[ti] + 1.0e-12 <= worst:
                 pruned = True
                 break
-            val_p += _tree_prediction(feat64, trees, t_inv_tau, ti, stack, mass)
+            val_p += _tree_prediction(feat64, trees, ti, stack, mass)
         if not pruned and val_p > worst:
             worst = val_p
     scores[ci] = max(-100.0, -worst - uncertainty + math.log(credibility))
 
 
 @kernel(overloads=OVERLOADS["directional._absence_core"], cache=True, nogil=True, parallel=True)
-def _absence_core(d, r, ends, edges, base, trees, s, p_edge=None):
+def _absence_core(d, r, ends, evidence, edges, base, trees, s, p_edge=None, targets=None):
+    """Restrict output rows on a withdrawal while keeping all rivals and panel summaries."""
     n, b, _ = r.shape
     scores = np.full(n, -100.0)
     if b == 0 or n < 4:
@@ -975,12 +586,12 @@ def _absence_core(d, r, ends, edges, base, trees, s, p_edge=None):
         + 40.0 * stats[ER_VOLATILITY]
         + 3.0 * math.exp(-stats[ER_CHANGES] * b / 8.0)
     )
-    # Pre-filter active targets before building rarity bitsets and RLE so inactive
+    # Pre-filter active targets before building the graded rarity summaries so inactive
     # cohorts return immediately and prange(n_active) load-balances evenly.
     cred = np.zeros(n)
     for c in prange(n):
         ci = np.int64(c)
-        if edges[ci, 0] >= 0:
+        if edges[ci, 0] >= 0 or (targets is not None and not targets[ci]):
             continue
         visible = 1.0
         conflict = 1.0
@@ -1018,74 +629,10 @@ def _absence_core(d, r, ends, edges, base, trees, s, p_edge=None):
     second = np.full(n, 2.0)
     for i in prange(n):
         _absence_median_row(np.int64(i), n, b, d, med, best, second)
-    n_words = (b + 63) // 64
-    rare1 = np.zeros((n, n_words), np.uint64)
-    rare3 = np.zeros((n, n_words), np.uint64)
-    _fill_rarity_bits(r, ends, rare1, rare3)
-    run_off = np.zeros(n + 1, np.int64)
-    for i in range(n):
-        cnt = np.int64(0)
-        lo = 0
-        for hi in ends:
-            if hi <= lo:
-                lo = hi
-                continue
-            pa = np.int16(-2)
-            pb = np.int16(-2)
-            for k in range(lo, hi):
-                a = r[i, k, 0]
-                c0 = r[i, k, 1]
-                if a < 0 or c0 < 0:
-                    sa = np.int16(-1)
-                    sb = np.int16(-1)
-                elif a <= c0:
-                    sa = a
-                    sb = c0
-                else:
-                    sa = c0
-                    sb = a
-                if k == lo or sa != pa or sb != pb:
-                    cnt += 1
-                    pa = sa
-                    pb = sb
-            lo = hi
-        run_off[i + 1] = run_off[i] + cnt
-    tot = run_off[n]
-    r_end = np.empty(tot, np.int32)
-    r_comp = np.empty(tot, np.int32)
-    r_a = np.empty(tot, np.int16)
-    r_b = np.empty(tot, np.int16)
-    for i in range(n):
-        pos = run_off[i] - 1
-        lo = 0
-        for cid in range(len(ends)):
-            hi = ends[cid]
-            if hi <= lo:
-                lo = hi
-                continue
-            pa = np.int16(-2)
-            pb = np.int16(-2)
-            for k in range(lo, hi):
-                a = r[i, k, 0]
-                c0 = r[i, k, 1]
-                if a < 0 or c0 < 0:
-                    sa = np.int16(-1)
-                    sb = np.int16(-1)
-                elif a <= c0:
-                    sa = a
-                    sb = c0
-                else:
-                    sa = c0
-                    sb = a
-                if k == lo or sa != pa or sb != pb:
-                    pos += 1
-                    r_comp[pos] = cid
-                    r_a[pos] = sa
-                    r_b[pos] = sb
-                    pa = sa
-                    pb = sb
-                r_end[pos] = k + 1
-            lo = hi
+    counts = observations(r)
+    rarity = np.zeros(r.shape)
+    for i in prange(n):
+        _rarity_row(r, evidence, counts, np.int64(i), rarity[i])
     n_trees = trees.shape[0]
     n_nodes = trees.shape[1]
     suffix_max = np.zeros(n_trees + 1, np.float64)
@@ -1095,44 +642,10 @@ def _absence_core(d, r, ends, edges, base, trees, s, p_edge=None):
             if trees[ti, ni, 0] < 0.0:
                 tmax = max(tmax, trees[ti, ni, 1])
         suffix_max[ti] = suffix_max[ti + 1] + tmax
-    t_inv_tau = _gbdt_inv_scales(trees)
-    n_comp = len(ends)
-    n_comp_safe = max(1, n_comp)
-    b_safe = max(1, b)
-    f45 = n_comp / (n_comp + H_SCALE)
-    f46 = b / (b + B_SCALE)
     for idx in prange(n_active):
+        ci = active[idx]
         _absence_target_row(
-            np.int64(idx),
-            n,
-            b,
-            n_comp_safe,
-            b_safe,
-            f45,
-            f46,
-            n_trees,
-            base,
-            uncertainty,
-            active,
-            cred,
-            d,
-            edges,
-            p_mat,
-            run_off,
-            r_end,
-            r_comp,
-            r_a,
-            r_b,
-            rare1,
-            rare3,
-            s,
-            stats,
-            med,
-            best,
-            second,
-            trees,
-            t_inv_tau,
-            suffix_max,
-            scores,
+            ci, d, edges, p_mat, r, ends, evidence, rarity, s, stats, med, best, second,
+            base, trees, suffix_max, uncertainty, cred[ci], scores,
         )
     return scores

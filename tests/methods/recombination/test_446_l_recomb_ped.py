@@ -17,11 +17,9 @@ Covers:
 
 from __future__ import annotations
 
-import ast
 import inspect
 import math
 import tracemalloc
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -46,12 +44,12 @@ from haplotype_reconstruction.science.pedigree.kernels import budget as ped_budg
 from haplotype_reconstruction.science.recombination import junctions
 from haplotype_reconstruction.science.recombination.parameters import JunctionParameters
 from haplotype_reconstruction.stages.pedigree import model_data
+from tests.support.pedigree import identical_evidence
 
 install_signature_guard()
 
 # Tolerances well above float64 summation/logaddexp ULP drift (~1e-15) and far below any decision threshold (1e-12).
 RTOL, ATOL = 1e-9, 1e-10
-REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _ref_continuous_mix_max(counts, grid):
@@ -495,59 +493,39 @@ def test_l18_breakpoints_reversed_decidable_nearest_parity():
     assert peak < 16 * 1024 * 1024
 
 
-def test_n5_run_off_int64_and_directional_sparse_cap():
-    """N5: int64 run_off in scan/directional/second_set and _DENSE_WIDTH_LIMIT=256 sparse fallback in directional."""
+def test_n5_component_allele_relabeling_and_absence_memory():
+    """Evidence offsets are int64. Only component-local founder indices enter scoring."""
     rng = np.random.default_rng(44604)
-    r_small = rng.integers(-1, 5, size=(6, 20, 2), dtype=np.int16)
-    ends_s = np.array([10, 20], dtype=np.int64)
-    run_off = second_set._build_raw_rle(r_small, ends_s)[0]
-    assert run_off.dtype == np.int64
-
-    # Verify every run_off = np.zeros(...) in scan/directional/second_set uses np.int64 (none int32).
-    for rel in (
-        "haplotype_reconstruction/science/pedigree/budget/scan.py",
-        "haplotype_reconstruction/science/pedigree/budget/directional.py",
-        "haplotype_reconstruction/science/pedigree/budget/second_set.py",
-    ):
-        tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"), filename=rel)
-        found = 0
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                if node.targets[0].id == "run_off" and isinstance(node.value, ast.Call):
-                    found += 1
-                    assert len(node.value.args) >= 2 and isinstance(node.value.args[1], ast.Attribute)
-                    assert node.value.args[1].attr == "int64", f"{rel} still uses {node.value.args[1].attr}"
-        assert found == 1, f"{rel} expected 1 run_off allocation, found {found}"
-
-    # directional.error_rates & _absence_core relabel invariance across K <= 256 and K > 256 (up to 32767).
     n, b = 10, 300
     r_base = rng.integers(-1, 5, size=(n, b, 2), dtype=np.int16)
     ends = np.array([120, 300], dtype=np.int64)
-    st0 = scan.scan(r_base, r_base, ends)
-    er0 = directional.error_rates(r_base, ends)
+    st0 = scan.scan(identical_evidence(r_base), r_base, ends)
+    er0 = directional.error_rates(r_base, ends, identical_evidence(r_base))
     edges = np.full((n, 2), -1, dtype=np.int32)
     b2, t2 = model_data.models()[3][2], model_data.models()[3][3]
-    abs0 = directional._absence_core(st0[1], r_base, ends, edges, b2, t2, er0)
+    abs0 = directional._absence_core(st0[1], r_base, ends, identical_evidence(r_base), edges, b2, t2, er0)
     for lmap in (
-        np.array([0, 1, 2, 100, 255], dtype=np.int16),
-        np.array([0, 1, 2, 100, 256], dtype=np.int16),
-        np.array([0, 7, 257, 15000, 32767], dtype=np.int16),
+        np.array([0, 1, 2, 15, 29], dtype=np.int16),
+        np.array([0, 1, 2, 28, 4], dtype=np.int16),
+        np.array([29, 7, 21, 14, 5], dtype=np.int16),
     ):
         r_hi = np.where(r_base >= 0, lmap[np.maximum(r_base, 0)], np.int16(-1))
-        st1 = scan.scan(r_hi, r_hi, ends)
-        er1 = directional.error_rates(r_hi, ends)
-        abs1 = directional._absence_core(st1[1], r_hi, ends, edges, b2, t2, er1)
+        st1 = scan.scan(identical_evidence(r_hi), r_hi, ends)
+        er1 = directional.error_rates(r_hi, ends, identical_evidence(r_hi))
+        abs1 = directional._absence_core(st1[1], r_hi, ends, identical_evidence(r_hi), edges, b2, t2, er1)
         assert_allclose(er1, er0, rtol=RTOL, atol=ATOL)
         assert_allclose(abs1, abs0, rtol=RTOL, atol=ATOL)
 
-    # Large B=4000, K=32768 must NOT allocate 4 * B * K = 512 MiB in error_rates.
+    # Measure scoring scratch separately from the already assembled SNP tables.
     r_wide = np.full((6, 4000, 2), -1, dtype=np.int16)
     r_wide[0, :, 0] = 0
-    r_wide[0, :, 1] = 32767
-    r_wide[1, ::2, :] = 32767
+    r_wide[0, :, 1] = 29
+    r_wide[1, ::2, :] = 29
     ends_w = np.array([4000], dtype=np.int64)
+    ev_wide = identical_evidence(r_wide)
+    assert ev_wide[0].dtype == np.int64
     tracemalloc.start()
-    er_w = directional.error_rates(r_wide, ends_w)
+    er_w = directional.error_rates(r_wide, ends_w, ev_wide)
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     assert er_w.shape == (6, 5)
@@ -561,7 +539,9 @@ def test_n5_graph_release_selective_cs_none_reset(monkeypatch):
     assert "np.full(n, -1" not in src
 
     curves = model_data.tables()
-    model = model_data.models()
+    # _assessment_core ends at the graph. The final set learner is evaluated after this kernel.
+    pair, base, trees, extra = model_data.models()
+    model = pair, base, trees, extra[:6]
     rng = np.random.default_rng(44605)
     n, b = 12, 30
     raw = rng.integers(0, 6, size=(n, b, 2), dtype=np.int16)
@@ -571,14 +551,14 @@ def test_n5_graph_release_selective_cs_none_reset(monkeypatch):
     raw[2, :, 1] = raw[3, :, 0]
     raw[5, :, 0] = raw[4, :, 0]
     ends = np.array([b], dtype=np.int64)
-    flat, reuse = preprocessing.occupancy(raw, ends)
-    st = scan.scan(raw, raw, ends)
-    er = directional.error_rates(raw, ends)
+    flat, reuse = preprocessing.occupancy(raw, ends, identical_evidence(raw))
+    st = scan.scan(identical_evidence(raw), raw, ends)
+    er = directional.error_rates(raw, ends, identical_evidence(raw))
     x = scan.observed(*st[:7], b, 1, np.ascontiguousarray(er[:, parameters.ER_COVERAGE]))
     donor = x[:, parameters.X_SINGLE_DONOR].astype(int)
     co = np.column_stack([a[np.arange(n), donor] for a in st[7:]]) / b
     co[donor < 0] = 0.0
-    sig = cluster.signatures(raw)
+    sig = cluster.signatures(raw, identical_evidence(raw))
     lp = graph_release.paths(x, st[0])
     # Force sample 1 and sample 5 to be KIND_PARTIAL (with different children) and sample 2 to be KIND_PAIR -> (1, 3)
     # that withhold withdraws via high unexplained exposure; sample 5 is unaffected.
@@ -608,7 +588,7 @@ def test_n5_graph_release_selective_cs_none_reset(monkeypatch):
         seen_args.append(args)
         return orig_ls(*args)
 
-    def _fake_assemble(x_, p_, d_, h_, b_, f_, r_, co_, raw_, ends_, kind_, edges_, scores_, risk_, *rest):
+    def _fake_assemble(x_, p_, d_, h_, b_, f_, r_, co_, raw_, ends_, evidence_, kind_, edges_, scores_, risk_, *rest):
         kind_[:] = parameters.KIND_UNRESOLVED
         edges_[:] = -1
         risk_[:] = 1.0
@@ -626,7 +606,8 @@ def test_n5_graph_release_selective_cs_none_reset(monkeypatch):
     monkeypatch.setattr(graph_release, "_linkscore_core", _spy_ls)
     monkeypatch.setattr(graph_release, "_assemble_core", _fake_assemble)
     res = graph_release._assessment_core.py_func(
-        x_mod, p_arr, st[1], 1, b, flat, reuse, co_mod, raw, ends, curves, model, lp, er, sig, exp_high
+        x_mod, p_arr, st[1], 1, b, flat, reuse, co_mod, raw, ends,
+        identical_evidence(raw), curves, model, lp, er, sig, exp_high
     )
     assert len(seen_cs) == 1
     cs_used = seen_cs[0]
@@ -651,9 +632,6 @@ def test_n14_pedigree_linear_and_nlogn_fixes():
     for trial in range(20):
         nn = int(rng.integers(1, 50))
         x = rng.uniform(0, 0.01, size=(nn, parameters.X_WIDTH))
-        scores = rng.uniform(0, 1.0, size=(nn, 4))
-        if trial == 0:
-            scores[0, 2] = -1e200
         kind = rng.integers(-1, 4, size=nn, dtype=np.int32)
         if trial == 1:
             kind[:] = parameters.KIND_UNRESOLVED
@@ -663,28 +641,16 @@ def test_n14_pedigree_linear_and_nlogn_fixes():
             edges[kind == parameters.KIND_SINGLE, 0] = rng.integers(-1, nn, size=n_sing, dtype=np.int32)
         risks = rng.uniform(0, 0.05, size=(nn, 4))
         kg, eg, rg = kind.copy(), edges.copy(), risks.copy()
-        preprocessing.account_for_noise(x, scores, kg, eg, rg, 0.005)
+        preprocessing.account_for_noise(x, kg, eg, rg, 0.005)
         kr, er, rr = kind.copy(), edges.copy(), risks.copy()
-        denom = max(1, nn - 1)
         for i in range(nn):
             if kr[i] != parameters.KIND_SINGLE:
                 continue
-            sup = 0.0
-            for j in range(nn):
-                if j != i:
-                    v = (float(scores[j, 2]) / preprocessing.SINGLETON_SUPPORT_SCALE) ** 3 if scores[j, 2] > -1e100 else float("-inf")
-                    sup += min(1.0, v)
-            sup /= denom
-            peer = float(x[i, parameters.X_PANEL_ERROR]) / preprocessing.PEER_ERROR_SCALE
-            exp_v = sup / parameters.PANEL_MASS_SCALE
-            extra = preprocessing.NOISE_WEIGHT * peer**2 / (1.0 + exp_v**2) + preprocessing.NAME_CONFLICT_WEIGHT * float(x[i, parameters.X_SINGLE_ERROR])
+            extra = parameters.NAME_CONFLICT_WEIGHT * float(x[i, parameters.X_SINGLE_ERROR])
             rr[i, parameters.KIND_SINGLE] = min(1.0, float(rr[i, parameters.KIND_SINGLE]) * math.exp(min(40.0, extra)))
             if rr[i, parameters.KIND_SINGLE] > 0.005:
-                p0 = int(er[i, 0])
                 er[i, 0] = -1
                 kr[i] = parameters.KIND_UNRESOLVED
-                if p0 >= 0 and kr[p0] == parameters.KIND_ZERO:
-                    kr[p0] = parameters.KIND_UNRESOLVED
         assert_array_equal(kg, kr)
         assert_array_equal(eg, er)
         assert_allclose(rg, rr, rtol=RTOL, atol=ATOL)
@@ -734,7 +700,7 @@ def test_n14_pedigree_linear_and_nlogn_fixes():
 
     # 4. second_set._score_target O(N) top-3 scan (incl. ties and miss > cov)
     nn = 12
-    d = np.full((nn, nn, 8), 0, dtype=np.int32)
+    d = np.full((nn, nn, 9), 0, dtype=np.float64)
     d[:, :, parameters.D_KNOWN] = 100
     d[:, :, parameters.D_INCOMPATIBLE] = 1
     children = np.ones(nn, dtype=np.float64)
@@ -743,12 +709,12 @@ def test_n14_pedigree_linear_and_nlogn_fixes():
     depth = np.zeros(nn, dtype=np.float64)
     child_w_empty = np.empty(0, dtype=np.float64)
     for miss_vals in (
-        np.array([0, 0, 1, 1, 1, 5, 5, 9, 12, 20, 30, 40], dtype=np.int64),
-        np.array([0, 0, 500, 400, 300, 600, 700, 800, 900, 1000, 1100, 1200], dtype=np.int64),
+        np.array([0, 0, 1, 1, 1, 5, 5, 9, 12, 20, 30, 40], dtype=np.float64),
+        np.array([0, 0, 500, 400, 300, 600, 700, 800, 900, 1000, 1100, 1200], dtype=np.float64),
     ):
-        cov = np.full(nn, 100, dtype=np.int64)
-        off = np.zeros(nn, dtype=np.int64)
-        wcov = np.full(nn, 10, dtype=np.int64)
+        cov = np.full(nn, 100, dtype=np.float64)
+        off = np.zeros(nn, dtype=np.float64)
+        wcov = np.full(nn, 10, dtype=np.float64)
         members = np.zeros((nn, nn), dtype=np.bool_)
         scale = np.zeros(nn, dtype=np.float64)
         second_set._score_target(
@@ -771,7 +737,7 @@ def test_n14_pedigree_linear_and_nlogn_fixes():
         pair = rng.integers(-1, min(nn, 5), size=(nn, 2), dtype=np.int32)
         pair[pair[:, 0] < 0, 1] = -1
         pair[pair[:, 1] < 0, 0] = -1
-        d_mat = rng.integers(0, bb, size=(nn, nn, 8), dtype=np.int32)
+        d_mat = rng.integers(0, bb, size=(nn, nn, 9), dtype=np.int32).astype(np.float64)
         best = rng.uniform(0, 0.2, size=nn)
         second = best + rng.uniform(0, 0.2, size=nn)
         containing = rng.uniform(0, 0.5, size=(nn, nn))
@@ -802,4 +768,4 @@ def test_overloads_clean_for_recombination_and_pedigree():
         if decl.module == "haplotype_reconstruction.science.recombination.junctions" and decl.overloads
     }
     assert set(junctions._OVERLOADS.keys()) == j_funcs
-    assert len(ped_budget_kernels.OVERLOADS) == 57
+    assert len(ped_budget_kernels.OVERLOADS) == 58

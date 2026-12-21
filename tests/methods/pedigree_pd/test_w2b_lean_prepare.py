@@ -173,7 +173,6 @@ def test_b083_prepared_component_is_lean_schema10_and_bit_identical_to_schema9_b
         ],
         dtype=np.int16,
     )
-    expected_pooled = expected_state_classes.copy()
     expected_theta = np.array([0.00019996000533280004, 0.00019996000533280004], dtype=np.float64)
     expected_fallback = np.array([10000.0, 10000.0], dtype=np.float64)
 
@@ -205,8 +204,11 @@ def test_b083_prepared_component_is_lean_schema10_and_bit_identical_to_schema9_b
 
         cd = budget_release.class_data(prepared)
         assert len(cd) == 1
-        assert_array_equal(cd[0][0], expected_pooled)
-        assert_array_equal(cd[0][1], expected_state_classes)
+        raw, u, q = cd[0]
+        assert_array_equal(raw, expected_state_classes)
+        # Bin 0 has three polymorphisms, one separating classes 0 and 1 and three separating 0 and 2.
+        assert_allclose(u[0, 0], [0.0, 0.5, 0.875], rtol=1e-9, atol=1e-10)
+        assert_allclose(q[0, 0], 0.875, rtol=1e-9, atol=1e-10)
 
     # Uniform GL component is omitted identically to schema 9.
     painting_u, evidence_u, cmap_u = _synthetic_painting_and_evidence(uniform_gl=True)

@@ -419,7 +419,6 @@ def _attempt(engine, geometry, start_rows, cost, settings, budget, seed_key, cou
             seed_key,
             counter=counter,
             alternative_starts=alternative_starts,
-            record_hidden_failures=False,
             **options,
         )
     except WindowWorkLimit:
@@ -721,8 +720,6 @@ def summarise(level, min_sites_per_bin, refinements, elapsed_seconds) -> LevelSu
     clear_macro_context_cache()
     fits = nonconverged = 0
     without_sequence = sequence_rejected = weak = fallbacks = 0
-    hidden: int | None = None
-    unevaluated = False
     sweeps, frontiers, ambiguous = [], [], []
     for item in refinements:
         for fit in item.fits:
@@ -740,10 +737,6 @@ def summarise(level, min_sites_per_bin, refinements, elapsed_seconds) -> LevelSu
                 and criterion.get("total", {}).get("passes", False)
                 and not criterion.get("sequence", {}).get("passes", True)
             )
-            if decision.hidden_sequence_failures is not None:
-                hidden = (hidden or 0) + len(decision.hidden_sequence_failures)
-            elif decision.kind == "deletion" and decision.accept_larger and not decision.skipped_by_bound:
-                unevaluated = True
             if decision.ambiguous:
                 ambiguous.append(
                     dict(
@@ -768,7 +761,6 @@ def summarise(level, min_sites_per_bin, refinements, elapsed_seconds) -> LevelSu
         weak_label_junctions=weak,
         deletions_without_sequence=without_sequence,
         decided_by_sequence_part=sequence_rejected,
-        hidden_sequence_failures=None if unevaluated else hidden,
         ambiguous_count_calls=tuple(ambiguous),
         work_counters={
             name: sum(item.work_counters.get(name, 0) for item in refinements)

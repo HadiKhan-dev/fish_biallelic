@@ -28,7 +28,8 @@ from .report_tasks import (
     _RECORD_FILE_CACHE as _RECORD_FILE_CACHE,  # re-exported: callers and tests clear the record-file cache here
 )
 from .report_tasks import (
-    _map_output,
+    _map_output as _map_output,
+    _pedigree_report,
     _phase_report,
     _recombination_contig,
     _recombination_report,
@@ -782,7 +783,7 @@ def _output_actions(
     When ``selected`` is supplied, materialize ``Task`` objects only for keys in ``selected``.
     """
 
-    from ..engine.graph import ResourceRequest, TaskKey
+    from ..engine.graph import ResourceRequest, ResultRef, TaskKey
     from ..stages.graph import Node
 
     def key(stage: str, c: str = "run") -> TaskKey:
@@ -938,7 +939,13 @@ def _output_actions(
             task = replace(task, function=_phase_report, kwargs={})
         if task.key.round == "pedigree":
             task = replace(
-                task, resources=ResourceRequest(1, prepared.cores), kwargs={**task.kwargs, "map_work": _map_output}
+                task,
+                function=_pedigree_report,
+                resources=ResourceRequest(1, prepared.cores),
+                kwargs={
+                    "pedigree": ResultRef(key("pedigree")),
+                    "contamination": ResultRef(key("contamination")),
+                },
             )
         actions[task.key] = task
     return actions

@@ -69,11 +69,21 @@ def _publish(cached, path, code, options, inputs, function, args, kwargs):
         return list(cached)
 
     from ..outputs.reports.tables import write_json
+    from .report_tasks import _pedigree_report
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with placement_lock(path):
         output = path.parent.parent.resolve()
-        previous = _receipt_files(path)
+        previous_identity, previous = _saved_receipt(path)
+        identity = _identity(code, options, inputs)
+        if previous and identity is not None and previous_identity == identity and function is _pedigree_report:
+            # Reuse only siblings from the same inputs, code and options under the publication lock.
+            directory = output / "pedigree"
+            reuse = frozenset(
+                file.name for name in previous
+                if (file := (output / name).resolve()).parent == directory and file.is_file()
+            )
+            kwargs = {**kwargs, "reuse": reuse}
         # A failed multi-file write must leave no receipt certifying the previous family.
         path.unlink(missing_ok=True)
         value = function(*args, **kwargs)
@@ -85,22 +95,20 @@ def _publish(cached, path, code, options, inputs, function, args, kwargs):
             target = (output / stale).resolve()
             if target.is_relative_to(output) and target.is_file():
                 target.unlink()
-        identity = _identity(code, options, inputs)
         if identity is not None:
             write_json(path, dict(identity=identity, files=files))
     return value
 
 
-def _receipt_files(path: Path) -> list[str]:
-    """The relative files a report family's existing receipt lists (none without a readable receipt)."""
+def _saved_receipt(path: Path) -> tuple[str | None, list[str]]:
+    """The identity and relative files in one receipt, or an empty family on read failure."""
     try:
         saved = json.loads(path.read_text())
     except (OSError, ValueError):
-        return []
-    files = saved.get("files", []) if isinstance(saved, dict) else []
-    if not isinstance(files, list):
-        return []
-    return [f for f in files if isinstance(f, str)]
+        return None, []
+    if not isinstance(saved, dict) or not isinstance(saved.get("files"), list):
+        return None, []
+    return saved.get("identity"), [name for name in saved["files"] if isinstance(name, str)]
 
 
 def bind_report_tasks(tasks: tuple[Task, ...]) -> tuple[Task, ...]:

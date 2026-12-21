@@ -1,5 +1,61 @@
 # Changelog
 
+## 4.55.0 (21 December 2026)
+
+### Founder refinement
+
+- Remove the unused diagnostic scan of other retained founders, its empty
+  count and the corresponding log text. The ordinary sequence test still
+  contributes to founder decisions. Count-decision records now use schema 4.
+
+- Bound the support for every one-founder deletion using a shared choice
+  within each block and a common set of samples across blocks. Reuse proven
+  margins on matching histories. When both the score and carrier conditions
+  hold, refinement can skip the deletion fits. Otherwise the comparison runs
+  as before. A proof over all alternatives can clear a previously unverified
+  count even when an exhaustive search would exceed its budget.
+
+### Pedigree
+
+- Use shared polymorphic SNPs to compare painted founders throughout the
+  pedigree calculation. A discordance between similar founders can now
+  carry less weight than a discordance with many distinguishing sites.
+  Missing comparisons give no affirmative support. The same rule informs
+  donor ranking, relationship direction and complementary parent sets.
+- Reuse local comparison tables, bound expensive donor searches and
+  share work across candidates. When a publication receipt still matches,
+  rebuild only missing pedigree tables. Stream wide candidate collections
+  without dropping members.
+- Fit continuous split intervals and leaf values jointly during boosting on
+  new simulated pedigrees. Refit the six models used to build the graph and
+  add a seventh model for the joint claim that the named parent is correct
+  and the other sampled parent belongs to a proposed set. Average five
+  fitted probabilities for this joint decision and account for multiple
+  statements in the same pedigree. Calibrate all eight error curves on
+  separate families. The error allowance
+  stays at 0.001 per issued statement. Candidate ranking, named parents,
+  reported support, partial relationships and downstream phase can change.
+- Report a supported parent-child relationship in `pedigree/undirected_pairs.csv`
+  when transmission continuity challenges a marginal direction. The pair
+  carries no assigned roles and supplies no phase or recombination edge.
+  A dependent no-parent call is withdrawn. Evaluation counts these pairs
+  separately. The pedigree checkpoint now uses schema 17.
+- Keep the panel error term in the singleton score. After calibration,
+  apply the direct mismatch penalty to the named donor. When a child
+  link is withdrawn, rescore only affected zero-parent assertions while
+  keeping all eligible rivals.
+- In an independent simulation, five of the first 20,000 pedigrees
+  receiving second-parent sets contained a wrong set. The one-sided
+  95% upper confidence limit was 0.0526%. See the
+  [pedigree validation](docs/methods/pedigree.md#pd18) for the target
+  population and the higher error rate for deliberately masked children.
+
+### Simulation inputs
+
+- Recheck freshly written simulation files before reusing cached digests
+  or template summaries. Shared filesystems with whole-second timestamps
+  could otherwise miss a change that preserved file size.
+
 ## 4.54.0 (21 December 2026)
 
 ### Inference and execution

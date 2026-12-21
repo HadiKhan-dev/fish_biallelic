@@ -13,6 +13,7 @@ from ..inputs.protocol import analysis_contigs
 from ...contracts.genetic_map import GeneticMapSet
 from ...core.concurrency import threaded_each
 from ...core.digest import json_digest
+from ...science.pedigree.budget.parameters import TRIO_SCAN_CANDIDATE_CAP
 from ...core.errors import InputError, SettingsError
 from ...store.protocol import NumericalPolicy
 from ...store.store import CheckpointStore
@@ -85,14 +86,22 @@ def decision_working_set_bytes(
         if prepared_bytes > 0
         else max(2048, max(1, len(contigs)) * 1024)
     )
-    # Local/raw int16 tracks + reduced copies, O(N^2) dyad/score tables, and per-thread uint64 bitmasks in scan.
-    panel_bytes = 8 * n_samples * est_bins
-    dyad_bytes = 96 * n_samples * n_samples
-    # Pruned scan (N - 1 > TRIO_SCAN_CANDIDATE_CAP = 128) keeps at most 128 mask rows/thread plus shared obs_mask.
+    # Each bin owns a pair of float64 matrices. Use the design width of 30
+    # founders for admission only. The scoring code uses each actual width.
+    # While joining contigs, the source matrices and flat tables coexist.
+    evidence_bytes = 16 * (30**2 + 1) * est_bins
+    panel_bytes = 8 * n_samples * est_bins  # raw int16 pairs plus int32 run ends
+    # Nine dyad fields, overlap counts, containing and residual tables, and
+    # the graph's membership and competing probability matrices.
+    dyad_bytes = 144 * n_samples * n_samples
+    cap = TRIO_SCAN_CANDIDATE_CAP
+    rows = min(n_samples, cap + max(cap, 256))
     words = (est_bins + 63) // 64
-    scan_masks = (active_threads * 3 * min(n_samples, 128) + (n_samples if n_samples > 129 else 0)) * words * 8
+    # Four comparison masses, plus five packed masks per worker. Reserve
+    # float64 space even if the selected panel fits exact 16-bit units.
+    scan_bytes = active_threads * rows * (4 * 8 * est_bins + 5 * words * 8)
     base = 128 << 20
-    return base + prepared_bytes + panel_bytes + dyad_bytes + scan_masks
+    return base + prepared_bytes + panel_bytes + evidence_bytes + max(evidence_bytes, dyad_bytes + scan_bytes)
 
 
 def _probe_prepare_working_set_bytes(root: str | StoreLocation, manifest: Mapping[str, Any], contig: str) -> int:

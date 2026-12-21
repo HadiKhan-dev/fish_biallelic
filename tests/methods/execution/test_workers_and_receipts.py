@@ -54,9 +54,10 @@ def test_chromosome_lanes_keep_their_own_resident_caches_and_keyed_outputs(tmp_p
         from haplotype_reconstruction.engine.runtime import start
         from tests.methods.execution._worker_tasks import load_cached, load_cached_concurrently
 
-        # Exercise normal cache retention with a budget for this small job.
-        # Under host pressure, idle workers may intentionally retire instead.
-        start(2, memory_limit=2 << 30)
+        # This tests cache retention with two simultaneous workers. The memory
+        # governor counts the entire Slurm job, including other pytest workers.
+        # Use the actual allocation here. A separate test covers memory pressure.
+        start(2)
         tasks, chains = [], []
         for order, contig in enumerate(("c1", "c2"), start=1):
             first, second = TaskKey("demo", "initial", contig), TaskKey("demo", "next", contig)

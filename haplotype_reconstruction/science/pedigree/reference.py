@@ -6,11 +6,12 @@ from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.painting import Painting
 from ...contracts.pedigree import ReferenceProjection
 from .parameters import PreparationParameters
-from .prepare import ReferenceEvidence, configured_morgans, selected_component
+from .prepare import ReferenceEvidence, ReferenceSupport, configured_morgans, selected_component
 
 
 def for_pedigree(
     painting: Painting, evidence: ReferenceEvidence, chromosome_map: ChromosomeGeneticMap, config: PreparationParameters,
+    *, support: ReferenceSupport | None = None,
 ) -> ReferenceProjection:
     """Record supported marker alleles and evidence-level whole-trajectory classes.
 
@@ -21,7 +22,7 @@ def for_pedigree(
     components = tuple(
         selected_component(
             comp, evidence, config, painting.robustness_epsilon, painting.allele_misread,
-            evidence.loo_frequencies, painting.contig,
+            evidence.loo_frequencies, painting.contig, support,
         )
         for comp in painting.components
     )

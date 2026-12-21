@@ -162,7 +162,7 @@ def test_a06_14_report_resume_handles_malformed_receipt_json(tmp_path, monkeypat
     receipt.parent.mkdir(parents=True)
     receipt.write_text(payload)
     assert report_resume._check(receipt, (), {}, ()) is None
-    assert report_resume._receipt_files(receipt) == []
+    assert report_resume._saved_receipt(receipt)[1] == []
 
 
 # ----------------------------------------------------------------------------------------------------------------------

@@ -15,6 +15,11 @@ from dataclasses import dataclass, field
 from ...core.parameters import require_int
 from .material_parameters import MaterialParameters
 
+# PD17. Probability of retaining each jointly called polymorphic SNP in a local
+# comparison. Half weights a single difference less than repeated differences.
+# This is a fixed evidence scale, independent of read depth or sequencing error.
+SNP_RETENTION = 0.5
+
 
 @dataclass(frozen=True)
 class PreparationParameters:

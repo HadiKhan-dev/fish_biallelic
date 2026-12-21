@@ -16,7 +16,7 @@ from ...contracts import pedigree as records
 from ...core.errors import InputError
 from ..shared.parameters import RELEASE_ERROR
 from . import slots
-from .junctions import _pooled_labels, local_classes
+from .junctions import local_evidence
 
 # Model columns, followed by abstention (-1).
 _ASSERTIONS = ("pair", "zero", "single", "partial", "unresolved")
@@ -45,42 +45,39 @@ def released_order(
 
 
 def class_data(prepared):
-    """Local IBS class and whole-path labels by component. Unknown paint remains missing."""
+    """Keep component-local trajectory indices alongside graded evidence on those same rows."""
     pieces = []
     for component in prepared.components:
         raw = np.ascontiguousarray(component.state_classes, dtype=np.int16)
-        end = np.cumsum(component.bin_sizes, dtype=np.int64)
-        if not len(end):
+        bins = len(component.bin_sizes)
+        if not bins:
             continue
-        mapping = local_classes(component.named_alleles, end - component.bin_sizes, end)
-        if raw.ndim != 3 or raw.shape[1] != mapping.shape[0] or raw.shape[2] != 2:
+        if raw.ndim != 3 or raw.shape[1:] != (bins, 2):
             raise InputError("prepared state_classes shape does not match component bins and diploid tracks")
-        if mapping.shape[1]:
-            if raw.size and int(raw.max()) >= mapping.shape[1]:
-                raise InputError("prepared state_classes contains a class label outside named_alleles")
-            pooled = _pooled_labels(raw, mapping)
-        else:
-            if raw.size and int(raw.max()) >= 0:
-                raise InputError("prepared state_classes contains a class label with empty named_alleles")
-            pooled = np.full(raw.shape, -1, np.int16)
-        pieces.append((pooled, raw.copy()))
+        if raw.size and (raw.min() < -1 or raw.max() >= component.named_alleles.shape[0]):
+            raise InputError("prepared state_classes contains a class label outside named_alleles")
+        conflict, support = local_evidence(component.named_alleles, component.bin_sizes)
+        pieces.append((raw, conflict, support))
     return pieces
 
 
 def collect(prepared, n):
-    """Lay out component chunks on the bound sample axis. Every component restarts its paths."""
+    """Flatten per-bin tables without padding smaller components to the largest founder count."""
     flat = [piece for contig in prepared for piece in contig]
     if not flat:
-        empty = np.empty((n, 0, 2), np.int16)
-        return empty, empty, np.empty(0, np.int64), 0
-    if any(p.shape[0] != n for p, _ in flat):
+        evidence = (np.zeros(1, np.int64), np.empty(0, np.int64), np.empty(0), np.empty(0))
+        return np.empty((n, 0, 2), np.int16), np.empty(0, np.int64), 0, evidence
+    if any(raw.shape[0] != n for raw, _, _ in flat):
         raise InputError("prepared label sample axis differs from the pedigree")
-    return (
-        np.concatenate([p for p, _ in flat], axis=1),
-        np.concatenate([r for _, r in flat], axis=1),
-        np.array([p.shape[1] for p, _ in flat], dtype=np.int64),
-        sum(bool(v) for v in prepared),
-    )
+    raw = np.concatenate([r for r, _, _ in flat], axis=1)
+    sizes = np.array([r.shape[1] for r, _, _ in flat], dtype=np.int64)
+    widths = np.repeat(np.array([u.shape[1] for _, u, _ in flat], dtype=np.int64), sizes)
+    offsets = np.empty(len(widths) + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(widths * widths, out=offsets[1:])
+    conflict = np.concatenate([u.ravel() for _, u, _ in flat])
+    support = np.concatenate([q.ravel() for _, _, q in flat])
+    return raw, sizes, sum(bool(v) for v in prepared), (offsets, widths, conflict, support)
 
 
 def _calls(ids, observed_counts, claims, reverse):
@@ -137,9 +134,13 @@ def _calls(ids, observed_counts, claims, reverse):
         expected_count = 2 if k == 0 else (1 if k in (2, 3) else 0)
         if named_count != expected_count or (named_count == 2 and p0 == p1):
             raise InputError("pedigree assertion edges disagree with assertion kind")
-    status = tuple("unresolved" if s < 0 else f"released_{records.STATE_NAMES[s]}" for s in state)
+    status = ["unresolved" if s < 0 else f"released_{records.STATE_NAMES[s]}" for s in state]
+    for pair in claims.undirected_pairs:
+        for member in pair:
+            if kind[member] < 0:
+                status[member] = "parent_child_direction_unresolved"
     exact = np.where(state[:, None] >= 0, parents, records.NO_PARENT)
-    calls = records.PedigreeCalls(state, exact, status)
+    calls = records.PedigreeCalls(state, exact, tuple(status))
     children, slots = np.nonzero(parents >= 0)
     edges = records.ParentEdges(
         ids,
@@ -270,6 +271,7 @@ def _views(summary, claims, calls, edges, parents, bases, searched):
         tuple(summary),
         regime="budget",
         budget_assessment=tuple(assessments),
+        undirected_pairs=tuple(records.UndirectedParentChild(*pair) for pair in claims.undirected_pairs),
         second_parent_sets=tuple(second_sets),
     )
 

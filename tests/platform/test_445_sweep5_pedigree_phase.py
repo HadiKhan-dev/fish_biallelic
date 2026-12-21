@@ -52,6 +52,7 @@ from haplotype_reconstruction.stages.pedigree import records as pedigree_records
 from haplotype_reconstruction.stages.pedigree import tasks as pedigree_tasks
 from haplotype_reconstruction.stages.phase import records as phase_records
 from haplotype_reconstruction.stages.phase import tasks as phase_tasks
+from tests.support.pedigree import identical_evidence
 
 
 # ---------------------------------------------------------------------------
@@ -179,8 +180,8 @@ def test_a26_04_zero_bin_sample_preserves_callable_bins_for_kind_partial():
     raw[4, :, :] = -1
     ends = np.array([B], dtype=np.int64)
 
-    res_with_zero = scan.scan(raw, raw, ends)
-    res_without_zero = scan.scan(raw[:4], raw[:4], ends)
+    res_with_zero = scan.scan(identical_evidence(raw), raw, ends)
+    res_without_zero = scan.scan(identical_evidence(raw[:4]), raw[:4], ends)
     # Index 7 = residual, index 8 = callable_bins in scan.scan return tuple.
     residual_with, callable_with = res_with_zero[7], res_with_zero[8]
     residual_without, callable_without = res_without_zero[7], res_without_zero[8]
@@ -197,20 +198,20 @@ def test_a26_05_kind_zero_diagnostic_risk_preserved_when_unpooled():
     """A26-05: _assemble_core must not clobber diagnostic risk[c, KIND_ZERO] when pooled[c] == 0.0."""
     curves = model_data.tables()
     model = model_data.models()
-    extras = model[3]
+    extras = model[3][:6]  # The graph precedes second-parent set scoring.
 
     n, B = 6, 30
     rng = np.random.default_rng(105)
     raw, local = _make_pedigree_panel(n, B, rng, max_id=6)
     ends = np.array([B], dtype=np.int64)
-    flat, reuse = preprocessing.occupancy(raw, ends)
-    stats = scan.scan(local, raw, ends)
-    er = budget.error_rates(raw, ends)
+    flat, reuse = preprocessing.occupancy(raw, ends, identical_evidence(raw))
+    stats = scan.scan(identical_evidence(raw, local), raw, ends)
+    er = budget.error_rates(raw, ends, identical_evidence(raw))
     x = scan.observed(*stats[:7], B, 1, np.ascontiguousarray(er[:, 0]))
     donor = x[:, X_SINGLE_DONOR].astype(int)
     co = np.column_stack([a[np.arange(n), donor] for a in stats[7:]]) / B
     co[donor < 0] = 0.0
-    sig = cluster.signatures(raw)
+    sig = cluster.signatures(raw, identical_evidence(raw))
     lp = graph_release.paths(x, stats[0])
 
     # Pre-seed kind and risk: sample 0 already KIND_SINGLE (unpooled), sample 3 already KIND_PAIR (unpooled),
@@ -235,7 +236,7 @@ def test_a26_05_kind_zero_diagnostic_risk_preserved_when_unpooled():
     cached_spread = np.full(n, -1.0, dtype=np.float64)
 
     graph_release._assemble_core(
-        x, stats[0], stats[1], 1, B, flat, reuse, co, raw, ends,
+        x, stats[0], stats[1], 1, B, flat, reuse, co, raw, ends, identical_evidence(raw),
         kind, edges, scores, risk, curves, extras, lp, er, sig,
         np.zeros((n, 28), dtype=np.float64), has_tr, cached_spread,
     )
@@ -264,14 +265,14 @@ def test_a26_06b_exact_kind_partial_reeval_keeps_robust_and_withdraws_fragile(mo
     rng = np.random.default_rng(106)
     raw, local = _make_pedigree_panel(n, B, rng, max_id=6)
     ends = np.array([B], dtype=np.int64)
-    flat, reuse = preprocessing.occupancy(raw, ends)
-    stats = scan.scan(local, raw, ends)
-    er = budget.error_rates(raw, ends)
+    flat, reuse = preprocessing.occupancy(raw, ends, identical_evidence(raw))
+    stats = scan.scan(identical_evidence(raw, local), raw, ends)
+    er = budget.error_rates(raw, ends, identical_evidence(raw))
     x = scan.observed(*stats[:7], B, 1, np.ascontiguousarray(er[:, 0]))
     donor = x[:, X_SINGLE_DONOR].astype(int)
     co = np.column_stack([a[np.arange(n), donor] for a in stats[7:]]) / B
     co[donor < 0] = 0.0
-    sig = cluster.signatures(raw)
+    sig = cluster.signatures(raw, identical_evidence(raw))
     lp = graph_release.paths(x, stats[0])
     exp_base = graph_release.exposure_from_tables(x, stats[0], stats[1], B, lp, er, sig)
 
@@ -352,7 +353,7 @@ def test_a26_06b_exact_kind_partial_reeval_keeps_robust_and_withdraws_fragile(mo
         b1, t1 = model[3][0], model[3][1]
         cs_none = np.full(n, -1, dtype=np.int64)
         link_upd = graph_release._linkscore_core(
-            x, stats[0], stats[1], 1, B, flat, reuse, raw, ends, co_mod, scores,
+            x, stats[0], stats[1], 1, B, flat, reuse, raw, ends, identical_evidence(raw), co_mod, scores,
             edges_no_partial, b1, t1, lp, er, np.zeros((n, 28)), np.zeros(n, dtype=np.bool_), cs_none,
         )
         # Force positive score on sample 1 so curve[3] controls its exact post-withdrawal base risk.
@@ -384,8 +385,10 @@ def test_a26_06b_exact_kind_partial_reeval_keeps_robust_and_withdraws_fragile(mo
     assert r_frag[1, KIND_PARTIAL] > graph_release.RELEASE_ERROR
 
     # Also smoke-test full _assessment_core end-to-end (ensuring zero crashes & 0 undeclared overloads).
+    graph_model = (*model[:3], model[3][:6])
     out_full = graph_release._assessment_core(
-        x, stats[0], stats[1], 1, B, flat, reuse, co, raw, ends, curves, model, lp, er, sig, exp_base,
+        x, stats[0], stats[1], 1, B, flat, reuse, co, raw, ends,
+        identical_evidence(raw), curves, graph_model, lp, er, sig, exp_base,
     )
     assert out_full[0].shape == (n,)
 
@@ -420,15 +423,16 @@ def test_a26_10_sparse_fallback_width_10000_matches_dense():
     assert_array_equal(b_sparse[0], b_dense[0])
     assert_array_equal(b_sparse[1], b_dense[1])
 
-    # 2. occupancy
-    flat_d, reuse_d = preprocessing.occupancy(raw_dense, ends)
-    flat_s, reuse_s = preprocessing.occupancy(raw_sparse, ends)
+    # 2. SNP comparisons index component-local rows, so remap to a permuted panel with 30 rows.
+    raw_sparse = np.where(raw_dense < 0, -1, 29 - raw_dense).astype(np.int16)
+    flat_d, reuse_d = preprocessing.occupancy(raw_dense, ends, identical_evidence(raw_dense))
+    flat_s, reuse_s = preprocessing.occupancy(raw_sparse, ends, identical_evidence(raw_sparse))
     assert_allclose(flat_s, flat_d, rtol=1e-9, atol=1e-10)
     assert_allclose(reuse_s, reuse_d, rtol=1e-9, atol=1e-10)
 
     # 3. signatures
-    sig_d = cluster.signatures(raw_dense)
-    sig_s = cluster.signatures(raw_sparse)
+    sig_d = cluster.signatures(raw_dense, identical_evidence(raw_dense))
+    sig_s = cluster.signatures(raw_sparse, identical_evidence(raw_sparse))
     assert_allclose(sig_s, sig_d, rtol=1e-9, atol=1e-10)
 
 
@@ -456,9 +460,14 @@ def test_a26_11_boundaries_and_predict_reject_non_functional_local():
     with pytest.raises(ValueError, match="per-bin function"):
         preprocessing.boundaries(local_bad_s, raw_s, sizes)
 
-    # Direct budget.predict call must also propagate ValueError cleanly!
-    with pytest.raises(ValueError, match="per-bin function"):
-        budget.predict(local_bad, raw_d, sizes, 1, curves=model_data.tables(), model=model_data.models())
+    # Direct prediction now takes an explicit table. Every bin must have the same
+    # raw founder axis within a component, even when a founder is never painted.
+    offsets, widths, u, q = identical_evidence(raw_d)
+    widths[-1] += 1
+    offsets[-1] += 7
+    evidence = offsets, widths, np.pad(u, (0, 7)), np.pad(q, (0, 7))
+    with pytest.raises(ValueError, match="within a component"):
+        budget.predict(raw_d, sizes, 1, evidence, curves=model_data.tables(), model=model_data.models())
 
 
 def test_a27_04_contig_causes_linear_expected_calls(monkeypatch):

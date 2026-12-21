@@ -13,6 +13,7 @@ from ...core.errors import InputError
 from ...science.pedigree.budget import (
     DIRECTIONAL_NAMES,
     EDGE_NAMES,
+    JOINT_NAMES,
     MODEL_SCHEMA_VERSION,
     PAIR_NAMES,
     SECONDARY_COLUMNS,
@@ -29,6 +30,7 @@ CURVE_NAMES: tuple[str, ...] = ("npair", "nnone", "nsingle", "partial", "other",
 REQUIRED_ASSETS: tuple[str, ...] = PACKAGED_ASSET_NAMES
 
 _MODEL_SCHEMAS: dict[str, tuple[str, int, tuple[str, ...]]] = {
+    "joint.npz": ("nodes", len(JOINT_NAMES), tuple(JOINT_NAMES)),
     "j_pair.npz": ("trees", len(PAIR_NAMES), tuple(PAIR_NAMES)),
     "h_models.npz": ("nodes", len(SECONDARY_COLUMNS), tuple(SECONDARY_COLUMNS)),
     "transmit.npz": ("nodes", len(TRANSMIT_NAMES), tuple(TRANSMIT_NAMES)),
@@ -41,7 +43,7 @@ _MODEL_SCHEMAS: dict[str, tuple[str, int, tuple[str, ...]]] = {
 def _check_trees_acyclic(name: str, tree_arr: np.ndarray) -> None:
     """Reject cyclic decision trees that would hang inside @njit evaluators."""
     n_nodes = tree_arr.shape[-2]
-    flat = tree_arr.reshape(-1, n_nodes, 4)
+    flat = tree_arr.reshape(-1, n_nodes, 5)
     feat = flat[..., 0]
     internal = feat >= 0.0
     if not np.any(internal):
@@ -87,7 +89,7 @@ def _require_int_scalar(name: str, key: str, raw: Any) -> int:
 
 
 def _validate_npz(name: str, fp: Any, *, strict_schema: bool = True) -> None:
-    """Validate structure, finiteness, tree indices, acyclicity, and (when present or strict) v3 feature schema."""
+    """Validate structure, finiteness, tree indices, acyclicity, and (when present or strict) v4 feature schema."""
     if name not in _MODEL_SCHEMAS:
         raise InputError(f"unknown fitted pedigree model asset: {name}")
     tree_key, expected_n, expected_names = _MODEL_SCHEMAS[name]
@@ -111,19 +113,25 @@ def _validate_npz(name: str, fp: Any, *, strict_schema: bool = True) -> None:
             or tree_arr.shape[0] != 2
             or tree_arr.shape[1] < 1
             or tree_arr.shape[2] < 1
-            or tree_arr.shape[3] != 4
+            or tree_arr.shape[3] != 5
         ):
-            raise InputError(f"{name}: '{tree_key}' must have shape (2, T, N, 4), got {tree_arr.shape}")
+            raise InputError(f"{name}: '{tree_key}' must have shape (2, T, N, 5), got {tree_arr.shape}")
+    elif name == "joint.npz":
+        # All replicates use the same training prevalence and hence the same intercept.
+        if base_arr.size != 1 or base_arr.ndim > 1:
+            raise InputError(f"{name}: 'base' must be scalar or length-1, got {base_arr.shape}")
+        if tree_arr.ndim != 4 or min(tree_arr.shape[:3]) < 1 or tree_arr.shape[-1] != 5:
+            raise InputError(f"{name}: '{tree_key}' must have shape (replicates, T, N, 5), got {tree_arr.shape}")
     elif name == "transmit.npz":
         if base_arr.size != 1 or base_arr.ndim > 1:
             raise InputError(f"{name}: 'intercept' must be scalar or length-1, got {base_arr.shape}")
-        if tree_arr.ndim != 3 or tree_arr.shape[0] < 1 or tree_arr.shape[1] < 1 or tree_arr.shape[2] != 4:
-            raise InputError(f"{name}: '{tree_key}' must have shape (T, N, 4), got {tree_arr.shape}")
+        if tree_arr.ndim != 3 or tree_arr.shape[0] < 1 or tree_arr.shape[1] < 1 or tree_arr.shape[2] != 5:
+            raise InputError(f"{name}: '{tree_key}' must have shape (T, N, 5), got {tree_arr.shape}")
     else:
         if base_arr.size != 1 or base_arr.ndim > 1:
             raise InputError(f"{name}: 'base' must be scalar or length-1, got {base_arr.shape}")
-        if tree_arr.ndim != 3 or tree_arr.shape[0] < 1 or tree_arr.shape[1] < 1 or tree_arr.shape[2] != 4:
-            raise InputError(f"{name}: '{tree_key}' must have shape (T, N, 4), got {tree_arr.shape}")
+        if tree_arr.ndim != 3 or tree_arr.shape[0] < 1 or tree_arr.shape[1] < 1 or tree_arr.shape[2] != 5:
+            raise InputError(f"{name}: '{tree_key}' must have shape (T, N, 5), got {tree_arr.shape}")
     if not np.all(np.isfinite(tree_arr)):
         raise InputError(f"{name}: '{tree_key}' contains non-finite values")
     feat = tree_arr[..., 0]
@@ -132,6 +140,10 @@ def _validate_npz(name: str, fp: Any, *, strict_schema: bool = True) -> None:
         f_int = feat[internal]
         if not np.all(f_int == np.floor(f_int)) or not np.all((f_int >= 0.0) & (f_int < expected_n)):
             raise InputError(f"{name}: split feature indices must be integers in [0, {expected_n - 1}]")
+        lower = tree_arr[..., 1][internal]
+        upper = tree_arr[..., 4][internal]
+        if not np.all(lower < upper) or not np.all(np.isfinite(upper - lower)):
+            raise InputError(f"{name}: each fitted split must have a finite, positive interval width")
         n_nodes = tree_arr.shape[-2]
         left = tree_arr[..., 2][internal]
         right = tree_arr[..., 3][internal]
@@ -205,7 +217,7 @@ def _asset_root(folder: Path | None = None) -> Any:
 
 
 def read_asset_bytes(folder: Path | None = None) -> dict[str, bytes]:
-    """Read the exact 14 required pedigree model assets, raising InputError if the directory or any asset is missing."""
+    """Read the required pedigree model assets, raising InputError if the directory or any asset is missing."""
     root = _asset_root(folder)
     missing = [name for name in REQUIRED_ASSETS if not root.joinpath(name).is_file()]
     if missing:
@@ -237,10 +249,10 @@ def _load_models(
     tuple[float, np.ndarray, np.ndarray, np.ndarray],
     float,
     np.ndarray,
-    tuple[float, np.ndarray, float, np.ndarray, float, np.ndarray],
+    tuple[float, np.ndarray, float, np.ndarray, float, np.ndarray, float, np.ndarray],
 ]:
     extras: list[Any] = []
-    for name in ("edge.npz", "directional.npz", "sib.npz"):
+    for name in ("edge.npz", "directional.npz", "sib.npz", "joint.npz"):
         asset = root.joinpath(name)
         if not asset.is_file():
             raise InputError(f"missing fitted pedigree model data: {name}")
@@ -257,13 +269,15 @@ def _load_models(
         nodes = _frozen_f64(fp["nodes"])
     pair_base, pair_trees = _load_pair_table(root)
     forest_intercept, forest_nodes = _load_forests(root)
-    additional: tuple[float, np.ndarray, float, np.ndarray, float, np.ndarray] = (
+    additional: tuple[float, np.ndarray, float, np.ndarray, float, np.ndarray, float, np.ndarray] = (
         extras[0],
         extras[1],
         extras[2],
         extras[3],
         extras[4],
         extras[5],
+        extras[6],
+        extras[7],
     )
     return (pair_base, pair_trees, forest_intercept, forest_nodes), intercept, nodes, additional
 
@@ -294,7 +308,7 @@ def _cached_models() -> tuple[
     tuple[float, np.ndarray, np.ndarray, np.ndarray],
     float,
     np.ndarray,
-    tuple[float, np.ndarray, float, np.ndarray, float, np.ndarray],
+    tuple[float, np.ndarray, float, np.ndarray, float, np.ndarray, float, np.ndarray],
 ]:
     return _load_models(_asset_root())
 
@@ -310,7 +324,7 @@ def models(
     tuple[float, np.ndarray, np.ndarray, np.ndarray],
     float,
     np.ndarray,
-    tuple[float, np.ndarray, float, np.ndarray, float, np.ndarray],
+    tuple[float, np.ndarray, float, np.ndarray, float, np.ndarray, float, np.ndarray],
 ]:
     up, intercept, nodes, additional = _cached_models() if _use_packaged(folder) else _load_models(_asset_root(folder))
     up_copy = (up[0], _writable_f64(up[1]), _writable_f64(up[2]), _writable_f64(up[3]))
@@ -321,6 +335,8 @@ def models(
         _writable_f64(additional[3]),
         additional[4],
         _writable_f64(additional[5]),
+        additional[6],
+        _writable_f64(additional[7]),
     )
     return up_copy, intercept, _writable_f64(nodes), add_copy
 

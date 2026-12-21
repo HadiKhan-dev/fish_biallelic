@@ -188,3 +188,18 @@ def _phase_report(output: Path, reader: Results) -> Path:
     from ..outputs.reports.tables import write_family_phase
 
     return write_family_phase(output, reader.phase_summaries(elapsed_seconds=_task_seconds(reader, "phase")))
+
+
+def _pedigree_report(output: Path, reader: Results, *, pedigree, contamination, reuse=frozenset()) -> list[Path]:
+    """Use the graph's checked upstream identities to avoid deriving every contig a second time."""
+    from ..outputs.reports.pedigree import write_pedigree
+    from ..outputs.reports.quality import contamination_tiers
+
+    # A live gather returns its one product receipt. Resumed prerequisites use the identity itself.
+    if not isinstance(pedigree, str):
+        (pedigree,) = pedigree.values()
+    product, decision = reader._pedigree_report_inputs(pedigree, contamination)
+    return write_pedigree(
+        output, product, reader.input_sample_ids, contamination=contamination_tiers(decision),
+        map_work=_map_output, reuse=reuse,
+    )

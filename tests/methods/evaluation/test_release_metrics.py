@@ -87,6 +87,7 @@ def test_pedigree_metrics_match_names_ignore_slot_order_and_keep_unresolved_dist
     assert pedigree_counts(order, calls, truth, names, edges=edges) == dict(
         issued_configurations=dict(zero_observed_parents=2, one_observed_parent=1, two_observed_parents=1),
         exact_by_state=dict(zero_observed_parents=2, one_observed_parent=0, two_observed_parents=1),
+        undirected_pairs=0, correct_undirected_pairs=0,
         second_set_answers=0, correct_set_counts=0, correct_set_anchors=0, set_complement_trials=0,
         correct_set_answers=0, set_candidates=0,
         partial_answers=0, correct_partial_answers=0, unresolved=1,

@@ -1,4 +1,4 @@
-"""Calibrated pedigree release from bin-local classes and component trajectories."""
+"""Calibrated pedigree release from allele support along painted founder trajectories."""
 
 import numpy as np
 
@@ -27,42 +27,72 @@ from .parameters import (
     KIND_PARTIAL,
     KIND_SINGLE,
     KIND_UNRESOLVED,
+    KIND_ZERO,
     TRIO_SCAN_CANDIDATE_CAP,
     X_SINGLE_DONOR,
 )
 from .parameters import MODEL_SCHEMA_VERSION as MODEL_SCHEMA_VERSION
-from .preprocessing import boundaries, occupancy
+from .preprocessing import occupancy
 from .preprocessing import reduced as reduced  # re-exported for legacy direct callers
-from .scan import BOUNDS, TYPES, Claims, observed
+from .scan import BOUNDS, TYPES, Claims, direction_conflicts, observed
 from .scan import scan as _scan_panel
+from .second_set import JOINT_NAMES as JOINT_NAMES
 from .second_set import release as release_sets
+from .similarity import validate_evidence
 
 __all__ = ["BOUNDS", "TYPES", "Claims", "predict", "RELEASE_ERROR"]
 
 
-def predict(local, raw, sizes, n_contigs, *, curves, model):
-    """Calibrated pedigree assertion release from bin-local classes and component trajectories.
+def _resolve_directions(raw, ends, evidence, kind, edges, second):
+    """Weaken conflicting marginal claims only after scoring the entire graph.
 
-    Precondition: ``local`` must be a per-bin function (coarsening) of ``raw`` — at any bin,
-    identical observed ``raw`` labels must map to the same ``local`` label (guaranteed by
-    ``budget_release.class_data``; direct callers violating this receive ``ValueError``).
-    A nonempty ``second_set`` on a partial confirms two parents; its risk covers the whole assertion.
+    A positive exact configuration or a joint set supplies additional count evidence.
+    A zero call can depend on excluding the very reverse edge being challenged.
+    Evaluate all conflicts on the same fitted graph before changing any output.
     """
-    local = np.asarray(local)
+    partial = np.flatnonzero(kind == KIND_PARTIAL)
+    if not len(partial):
+        return ()
+    has_set = np.any(second, axis=1)
+    open_count = (kind == KIND_PARTIAL) & ~has_set
+    eligible = open_count | (kind == KIND_UNRESOLVED) | (kind == KIND_ZERO)
+    children = partial[open_count[partial] & eligible[edges[partial, 0]]]
+    if not len(children):
+        return ()
+    donors = edges[children, 0].astype(np.int64)
+    with bounded_team(len(children)):
+        conflict = direction_conflicts(raw, ends, evidence, children, donors)
+    withheld = children[conflict]
+    partners = donors[conflict]
+    kind[withheld] = KIND_UNRESOLVED
+    edges[withheld] = -1
+    kind[partners[kind[partners] == KIND_ZERO]] = KIND_UNRESOLVED
+    # Canonical indices carry no role. An affected child now has no incoming link.
+    return tuple(sorted((min(c, p), max(c, p)) for c, p in zip(withheld.tolist(), partners.tolist(), strict=True)))
+
+
+def predict(raw, sizes, n_contigs, evidence, *, curves, model):
+    """Release calibrated assertions from unphased copy tracks and pairwise SNP evidence.
+
+    A label indexes its component's founder sequences. Conflict and support are local to each bin.
+    A nonempty second-parent set on a partial confirms two parents and covers the whole assertion.
+    """
     raw = np.asarray(raw)
-    if local.ndim != 3 or raw.ndim != 3 or local.shape != raw.shape or local.shape[-1] != 2:
-        raise ValueError("local labels and raw trajectories must be matching [N, B, 2] arrays")
-    if local.dtype.kind not in "iu" or raw.dtype.kind not in "iu":
-        raise ValueError("local labels and raw trajectories must be integer arrays")
-    n, b, _ = local.shape
+    if raw.ndim != 3 or raw.shape[-1] != 2:
+        raise ValueError("raw trajectories must have shape [N, B, 2]")
+    if raw.dtype.kind not in "iu":
+        raise ValueError("raw trajectories must be an integer array")
+    n, b, _ = raw.shape
     n_contigs = int(n_contigs)
     if n_contigs < 0:
         raise ValueError("n_contigs must be non-negative")
     sizes_arr = np.asarray(sizes, dtype=np.int64)
     if sizes_arr.ndim != 1 or int(sizes_arr.sum()) != b or (len(sizes_arr) and int(sizes_arr.min()) < 0):
-        raise ValueError("local labels, raw trajectories and component partition must agree")
-    if not np.array_equal(local < 0, raw < 0):
-        raise ValueError("local labels and raw trajectories must have matching missingness")
+        raise ValueError("raw trajectories and component partition must agree")
+    if raw.size and (int(raw.min()) < -1 or int(raw.max()) > 32767):
+        raise ValueError("raw trajectories require -1 for missing or nonnegative int16 labels")
+    raw = np.require(raw, dtype=np.int16, requirements=("C", "W", "A"))
+    validate_evidence(raw, evidence)
     if b == 0 or n < 4 or n_contigs == 0:
         return Claims(
             np.full(n, KIND_UNRESOLVED, np.int32),
@@ -74,36 +104,30 @@ def predict(local, raw, sizes, n_contigs, *, curves, model):
             np.ones(n),
             bins=b,
         )
-    if local.dtype != np.int16 and (int(local.min()) < -32768 or int(local.max()) > 32767):
-        raise ValueError("local labels exceed int16 range")
-    if raw.dtype != np.int16 and (int(raw.min()) < -32768 or int(raw.max()) > 32767):
-        raise ValueError("raw trajectories exceed int16 range")
-    local = np.require(local, dtype=np.int16, requirements=("C", "W", "A"))
-    raw = np.require(raw, dtype=np.int16, requirements=("C", "W", "A"))
-    sizes_arr = np.ascontiguousarray(sizes_arr[sizes_arr > 0], dtype=np.int64)
-    # Validate local-is-a-function-of-raw precondition without unweighted column collapse (D09-01),
-    # and preserve single-track hemizygous observations for direct trio scoring (D09-21).
-    boundaries(local, raw, sizes_arr)
-    sizes = sizes_arr
-    b = local.shape[1]
+    sizes = np.ascontiguousarray(sizes_arr[sizes_arr > 0], dtype=np.int64)
     ends = np.cumsum(sizes, dtype=np.int64)
+    # Comparing a pair across adjacent bins uses both component-local founder axes.
+    changes = np.flatnonzero(np.diff(evidence[1])) + 1
+    if len(changes) and np.any(ends[np.searchsorted(ends, changes)] != changes):
+        raise ValueError("founder evidence width changed within a component")
     with bounded_team(max(1, n)):
-        flat, reuse = occupancy(raw, ends)
+        flat, reuse = occupancy(raw, ends, evidence)
     counts = np.zeros((n, 3), dtype=np.int64)
-    stats = _scan_panel(local, raw, ends, TRIO_SCAN_CANDIDATE_CAP, counts)
+    stats = _scan_panel(evidence, raw, ends, TRIO_SCAN_CANDIDATE_CAP, counts)
     with bounded_team(max(1, n)):
-        er = error_rates(raw, ends)
+        er = error_rates(raw, ends, evidence)
         x = observed(*stats[:7], b, n_contigs, np.ascontiguousarray(er[:, ER_COVERAGE]))
     row = np.arange(n)
     donor = x[:, X_SINGLE_DONOR].astype(int)
     co = np.column_stack([a[row, donor] for a in stats[7:]]) / b
     co[donor < 0] = 0.0
     with bounded_team(max(1, min(16, max(1, b // 16)))):
-        sig = signatures(raw)
+        sig = signatures(raw, evidence)
     lp = paths(x, stats[0])
     exp = exposure_from_tables(x, stats[0], stats[1], b, lp, er, sig)
     result = decide(
-        x, stats[0], stats[1], n_contigs, b, flat, reuse, co, raw, ends, curves, model, (lp, er, sig, exp), include_cycles=True
+        x, stats[0], stats[1], n_contigs, b, flat, reuse, co, raw, ends, evidence, curves, model,
+        (lp, er, sig, exp), include_cycles=True,
     )
     res_kind, res_edges, res_scores, res_risk, _res_amb, (pair_broken, single_broken, part_broken) = result
     p_edge_final = np.zeros((n, n), dtype=np.float64)
@@ -152,10 +176,16 @@ def predict(local, raw, sizes, n_contigs, *, curves, model):
         b,
         raw,
         ends,
+        evidence,
         res_kind,
         res_edges,
         curves[7],
+        res_scores,
+        res_risk,
+        model[3][6],
+        model[3][7],
         exp,
         (p_edge_final, pair_probs),
     )
-    return Claims(*result[:5], second, risk, bins=b, search_counts=counts)
+    pairs = _resolve_directions(raw, ends, evidence, res_kind, res_edges, second)
+    return Claims(*result[:5], second, risk, bins=b, search_counts=counts, undirected_pairs=pairs)

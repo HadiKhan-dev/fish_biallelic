@@ -57,8 +57,6 @@ def test_nearest_options_are_all_equally_nearest_called_site_rows(seed):
         expected = tuple(r for r in covered if d[r] <= best + 1e-12)
         assert forward.nearest_options(block, row, covered) == expected
         assert backward.nearest_options(block, row, covered) == expected  # the domain ignores the convention
-        assert forward.nearest(block, row, covered) == expected[0]  # lowest row normally
-        assert backward.nearest(block, row, covered) == expected[-1]  # highest under reversal
 
 
 def test_uncalled_sites_never_separate_rows_and_cache_is_keyed_by_cover():
@@ -93,13 +91,11 @@ def test_shadow_replaces_only_uncovered_cells_by_nearest_rows(seed):
         smaller = rng.integers(0, 6, size=(3, 4))
         cover = geometry.covered_rows(smaller)
         path = tuple(rng.integers(0, 6, 4).tolist())
-        shadow, lost = geometry.shadow_path(path, cover, g)
-        choices, lost_too = geometry.shadow_choices(path, cover, g)
-        assert lost == lost_too == sum(path[b] not in cover[b] for b in range(4))
+        choices, lost = geometry.shadow_choices(path, cover, g)
+        assert lost == sum(path[b] not in cover[b] for b in range(4))
         for b in range(4):
             if path[b] in cover[b]:
-                assert shadow[b] == path[b] and choices[b] == (path[b],)
+                assert choices[b] == (path[b],)
             else:
                 assert choices[b] == g.nearest_options(b, path[b], cover[b])
-                assert shadow[b] == (choices[b][-1] if reverse else choices[b][0])
                 assert set(choices[b]) <= set(cover[b])

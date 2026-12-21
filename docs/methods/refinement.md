@@ -4,7 +4,7 @@ Refinement optimises a maximum-path copying objective at fixed founder count, th
 
 The sections below identify semantic units, not separately configurable pipeline steps. [Outputs](../user/outputs.md), [record contracts](../reference/records.md) and [costs](../developer/costs.md) describe their public boundaries.
 
-Every deletion is decided by the ordinary count rule; there is no separate zero-gain cleanup. Count-rule settings and count-decision records are schema 3 (margins and bands in nats, the path-code rule).
+Every deletion is decided by the ordinary count rule; there is no separate zero-gain cleanup. Count-rule settings use schema 3. Count decisions use schema 4 and record margins and bands in nats.
 
 <a id="rc01"></a>
 ## rc01 Component workspace: objective site mask, informative samples, coded leaves, map hazards, normalisers
@@ -146,7 +146,47 @@ Compute optimistic scores for a free panel at each block. Every sample sees the 
 at that block. The point bound sums the best available score by block. To certify the lower endpoint,
 bound each of the total and shadow margins at half the tail probability. Apply the exponential
 tilt to the worst feasible combination of sample contributions and check the ordinary-resampling
-omission cap too. A nonpositive or unavailable bound leaves the deletion comparison active.
+omission cap too.
+
+If the coordinate bounds do not decide the round, use the fact that one omitted row
+must serve every sample in its block. Start with each sample's margin against its
+own best option in each block. For any subset of j samples the total margin is at
+least the sum of the j smallest such margins, plus one correction per block. For each
+option, sum its j smallest losses from those best scores. The smallest of these sums
+over options is a valid correction even if different subsets minimise it in different
+blocks.
+
+Call these lower bounds R(j), with R(0) = 0. The successive differences of R have
+sums of their j smallest entries no larger than R(j). The actual margins therefore
+weakly supermajorize this vector. Each increasing concave log factor in the
+exponential bound has a sum at least as large on the actual margins. The k-th
+smallest margin is at least R(k)/k, giving the ordinary omission check. Sorting
+costs O(N log N) per option for N samples, using bounded chunks of whole blocks.
+
+When the weakest subset differs between blocks, a further proof keeps the sample
+identities. In each block, clip every option's sample losses to a common total,
+the minimum total loss of any option there. For each sample, add its largest
+clipped loss across options in that block to its running upper bound. Removing
+the largest of these accumulated contributions bounds the loss from omitting
+one common subset of samples across the whole span.
+
+For the exponential bound, each sample's log term has a baseline and positive
+increments from the blocks. With $p_b$ positive shares summing to one for that
+sample, concavity gives
+$\log(1+\sum_b x_b) \ge \sum_b p_b \log(1+x_b/p_b)$.
+Sum the right side over samples, then take each block's least favourable option.
+Each trial allocation yields a valid lower bound. Only the power of the proof
+depends on which allocations we try. Recomputing allocations from sample
+normalisers limits temporary storage to consecutive chunks of whole blocks.
+
+This proves a one-row keep only if the independent carrier test also certifies
+admission outside its uncertainty band. The proof then covers every sequence
+shadow, including families larger than the enumeration limit. The record marks a
+proved skip. If the proof is inconclusive, the existing adjacent-block bound and
+full comparison remain available. Histories in the same workspace can share a
+summed proof for an identical score vector. The carrier floor separately requires
+the same canonical allele and missing-owner patterns and the same blocks with
+all distinct rows. No terminal decision is copied between histories.
 
 Implementation: [science/assembly/refinement/count.py](../../haplotype_reconstruction/science/assembly/refinement/count.py).
 
@@ -365,8 +405,7 @@ Cost and scope: The exact attempt has a fixed frontier. Seeded background prepar
 
 Level summaries count one fallback per logical focal solve that reaches path 65, including overflows in canonical
 fixing programmes and reused results. Seeded proposals can change the incumbent. An abandoned work-limited template
-has its own stop record. The optional scan of other kept founders for sequence failures is off during production
-refinement. Its count is null and its log entry reads “not evaluated” when no scan ran.
+has its own stop record. The level summary counts decisions where the sequence test rejected a founder despite a passing total margin.
 
 **Accretion:** Shared max-plus messages reuse unchanged path segments, and storage admission follows the actual problem dimensions and fixed frontier.
 

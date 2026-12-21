@@ -92,7 +92,7 @@ class MaterialReach:
 
 @dataclass(frozen=True)
 class Pedigree:
-    """Atomic schema-16 pedigree. Calls resolve entire configurations. Edges include confirmed individuals
+    """Atomic schema-17 pedigree. Calls resolve entire configurations. Edges include confirmed individuals
     and the bounds on the observed count. Set assertions are accessible as ``second_parent_sets``."""
 
     sample_ids: tuple[str, ...] = record_field("obs")
@@ -107,7 +107,12 @@ class Pedigree:
     views: PedigreeViews = record_field("report", kw_only=True)
     reports_complete: bool = record_field("diagnostic", kw_only=True)
     regime: str = record_field("state", default="standard", kw_only=True)
-    schema: int = schema_field(16)
+    schema: int = schema_field(17)
+
+    @property
+    def undirected_pairs(self) -> tuple[UndirectedParentChild, ...]:
+        """Supported parent-child relationships with neither direction established."""
+        return self.views.undirected_pairs
 
     @property
     def second_parent_sets(self) -> tuple[SecondParentSet, ...]:
@@ -467,6 +472,14 @@ class ChromosomeSummaryView:
 
 
 @dataclass(frozen=True)
+class UndirectedParentChild:
+    """A direct parent-child pair. Canonical sample order conveys no direction."""
+
+    sample_a: int = record_field("call")
+    sample_b: int = record_field("call")
+
+
+@dataclass(frozen=True)
 class SecondParentSet:
     """Two parents are sampled. One is anchor and the other belongs to candidates, in canonical sample order.
 
@@ -510,6 +523,7 @@ class PedigreeViews:
     search_diagnostics: tuple[SearchDiagnosticView, ...] = record_field("report")
     chromosome_summary: tuple[ChromosomeSummaryView, ...] = record_field("report")
     regime: str = record_field("report", default="standard")
+    undirected_pairs: tuple[UndirectedParentChild, ...] = record_field("call", default=(), kw_only=True)
     second_parent_sets: tuple[SecondParentSet, ...] = record_field("call", default=(), kw_only=True)
     budget_assessment: tuple[BudgetAssessment, ...] = record_field("report", default=(), kw_only=True)
 

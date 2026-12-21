@@ -11,6 +11,7 @@ from haplotype_reconstruction.outputs.reports.pedigree import render
 from haplotype_reconstruction.science.pedigree import budget, budget_release
 from haplotype_reconstruction.stages.pedigree import records
 from haplotype_reconstruction.stages.phase.boundaries import validate_parent_edges
+from tests.support.pedigree import identical_evidence
 
 
 @pytest.mark.method_unit("pd24", "pd25", "pd27")
@@ -159,7 +160,7 @@ def test_second_parent_candidates_must_be_individually_graph_compatible():
     raw[4, :] = [2, 5]  # valid candidate 1
     raw[5, :] = [2, 6]  # valid candidate 2
     raw[6, :] = [0, 7]  # corroborated pair child of (0, 5) so pairs > 0
-    d = np.zeros((n, n, 8), dtype=np.int32)
+    d = np.zeros((n, n, 9), dtype=np.float64)
     d[:, :, parameters.D_KNOWN] = b
     np.fill_diagonal(d[:, :, parameters.D_KNOWN], 0)
     x = np.zeros((n, parameters.X_WIDTH))
@@ -168,6 +169,8 @@ def test_second_parent_candidates_must_be_individually_graph_compatible():
     p_prop[6] = [0, 5]
     kind = np.array([1, 3, 3, 3, -1, -1, 0], dtype=np.int32)
     edges = np.array([[-1, -1], [0, -1], [1, -1], [2, -1], [-1, -1], [-1, -1], [0, 5]], dtype=np.int32)
-    members, _ = second_set.propose(x, p_prop, d, b, raw, ends, kind, edges, (0.0, 0.0, 0.0, np.zeros(n)))
+    members, _ = second_set.propose(
+        x, p_prop, d, b, raw, ends, identical_evidence(raw), kind, edges, (0.0, 0.0, 0.0, np.zeros(n)),
+    )
     assert not members[1, 1] and not members[1, 2] and not members[1, 3]
     assert members[1, 4] and members[1, 5]

@@ -35,6 +35,7 @@ from haplotype_reconstruction.science.pedigree.regimes import MaterialAxis
 from haplotype_reconstruction.stages.pedigree import decision, model_data, records
 from haplotype_reconstruction.stages.pedigree.codec import PedigreeAdapter
 from haplotype_reconstruction.store import identity
+from tests.support.pedigree import identical_evidence
 
 pytestmark = pytest.mark.method_unit("pd24", "pd27")
 
@@ -60,7 +61,7 @@ def _synthetic_panel(seed=7, n=6, bins=16):
 
 
 def test_b081_required_assets_loading_is_cached_writable_f64_and_isolated():
-    assert len(model_data.REQUIRED_ASSETS) == 14
+    assert len(model_data.REQUIRED_ASSETS) == 15
     assert model_data.REQUIRED_ASSETS == identity.PACKAGED_ASSET_NAMES
 
     first_models = model_data.models()
@@ -95,7 +96,7 @@ def test_b081_required_assets_loading_is_cached_writable_f64_and_isolated():
         assert_array_equal(a, b)  # exact: unchanged cached copy
 
 
-def test_b081_fitted_assets_validates_all_14_files_ignores_strays_and_memoizes_when_fixed(tmp_path, monkeypatch):
+def test_b081_fitted_assets_validates_all_15_files_ignores_strays_and_memoizes_when_fixed(tmp_path, monkeypatch):
     baseline = records.fitted_assets()
 
     # Missing directory -> InputError.
@@ -103,7 +104,7 @@ def test_b081_fitted_assets_validates_all_14_files_ignores_strays_and_memoizes_w
     with pytest.raises(InputError, match="missing fitted pedigree model data"):
         records.fitted_assets(missing_dir)
 
-    # All 14 files copied -> identical digest; stray files ignored.
+    # All 15 files copied -> identical digest; stray files ignored.
     asset_dir = _copy_assets(tmp_path / "assets")
     assert records.fitted_assets(asset_dir) == baseline
     (asset_dir / "stray.csv").write_text("x,y\n1,2\n")
@@ -111,7 +112,7 @@ def test_b081_fitted_assets_validates_all_14_files_ignores_strays_and_memoizes_w
     (asset_dir / "notes.txt").write_text("unrelated")
     assert records.fitted_assets(asset_dir) == baseline
 
-    # Partial asset set (missing 1 of 14) -> InputError naming missing asset.
+    # Partial asset set (missing 1 of 15) -> InputError naming missing asset.
     (asset_dir / "npair.csv").unlink()
     with pytest.raises(InputError, match="npair.csv"):
         records.fitted_assets(asset_dir)
@@ -167,7 +168,7 @@ def test_b081_source_digest_and_reuse_pin_packaged_assets(tmp_path, monkeypatch)
     assert digest_after != digest_before
     assert assets_after != assets_before
 
-    # Activating --reuse-records pedigree pins both Python code and all 14 assets cleanly.
+    # Activating --reuse-records pedigree pins both Python code and all 15 assets cleanly.
     pinned = reuse.install(checkpoints, reuse.requested(("pedigree",)), "run")
     assert pinned == {"pedigree": digest_before}
     assert records.fitted_assets() == assets_before
@@ -181,7 +182,7 @@ def test_b081_source_digest_and_reuse_pin_packaged_assets(tmp_path, monkeypatch)
     assert reuse.install(checkpoints, reuse.requested(("all",)), "run") == {"pedigree": digest_before}
     assert records.fitted_assets() == assets_before
 
-    # Corrupt archive missing 1 of 14 assets is refused with SettingsError.
+    # Corrupt archive missing 1 of 15 assets is refused with SettingsError.
     archive = checkpoints / reuse.DIRECTORY / f"{digest_before}.zip"
     corrupt = tmp_path / "corrupt.zip"
     with zipfile.ZipFile(archive, "r") as zin, zipfile.ZipFile(corrupt, "w") as zout:
@@ -374,22 +375,21 @@ def test_b210_b289_panel_predict_validation_coercion_zero_sizes_and_types():
     models = model_data.models()
     local, raw = _synthetic_panel(seed=11, n=6, bins=16)
 
-    with pytest.raises(ValueError, match="matching \\[N, B, 2\\]"):
-        budget.predict(local[:, :, 0], raw[:, :, 0], [16], 1, curves=curves, model=models)
+    channel = identical_evidence(raw, local)
+    with pytest.raises(ValueError, match="shape"):
+        budget.predict(raw[:, :, 0], [16], 1, channel, curves=curves, model=models)
 
     with pytest.raises(ValueError, match="n_contigs"):
-        budget.predict(local, raw, [16], -1, curves=curves, model=models)
+        budget.predict(raw, [16], -1, channel, curves=curves, model=models)
 
     bad_raw = raw.copy()
-    bad_raw[0, 0, 0] = -1
-    bad_local = local.copy()
-    bad_local[0, 0, 0] = 0
-    with pytest.raises(ValueError, match="missingness"):
-        budget.predict(bad_local, bad_raw, [16], 1, curves=curves, model=models)
+    bad_raw[0, 0, 0] = channel[1][0]
+    with pytest.raises(ValueError, match="outside"):
+        budget.predict(bad_raw, [16], 1, channel, curves=curves, model=models)
 
     # 0-length entries in sizes are stripped and match the clean partition identically.
-    clean = budget.predict(local, raw, [8, 8], 1, curves=curves, model=models)
-    with_zeros = budget.predict(local, raw, [0, 8, 0, 8, 0], 1, curves=curves, model=models)
+    clean = budget.predict(raw, [8, 8], 1, identical_evidence(raw, local), curves=curves, model=models)
+    with_zeros = budget.predict(raw, [0, 8, 0, 8, 0], 1, identical_evidence(raw, local), curves=curves, model=models)
     assert_array_equal(clean.kind, with_zeros.kind)
     assert_array_equal(clean.edges, with_zeros.edges)
     # Tolerances well above float ULP drift and well below any decision scale (AGENTS.md §2.6).
@@ -401,7 +401,7 @@ def test_b210_b289_panel_predict_validation_coercion_zero_sizes_and_types():
     raw_i64 = np.asfortranarray(raw.astype(np.int64))
     local_i64.setflags(write=False)
     raw_i64.setflags(write=False)
-    coerced = budget.predict(local_i64, raw_i64, [8, 8], 1, curves=curves, model=models)
+    coerced = budget.predict(raw_i64, [8, 8], 1, identical_evidence(raw_i64, local_i64), curves=curves, model=models)
     assert_array_equal(clean.kind, coerced.kind)
     assert_array_equal(clean.edges, coerced.edges)
     assert_allclose(clean.scores, coerced.scores, rtol=1e-9, atol=1e-10)
@@ -411,7 +411,7 @@ def test_b212_observed_skips_tied_top_single_donor():
     # Construct symmetric dyads for child 0 with donors 1 and 2 so sg[0, 1] == sg[0, 2] > 0.
     n = 4
     pair = np.full((n, 2), -1, dtype=np.int32)
-    d = np.zeros((n, n, 8), dtype=np.int32)
+    d = np.zeros((n, n, 9), dtype=np.float64)
     for donor in (1, 2):
         d[0, donor, 0] = 20
         d[0, donor, 1] = 0
@@ -448,24 +448,24 @@ def test_b211_b216_degenerate_zero_empty_nan_and_inf_guards():
     ends_5 = np.array([5], dtype=np.int64)
 
     # occupancy
-    flat, reuse_risk = preprocessing.occupancy(empty_b, empty_ends)
+    flat, reuse_risk = preprocessing.occupancy(empty_b, empty_ends, identical_evidence(empty_b))
     assert_array_equal(flat, np.zeros(4))
     assert_array_equal(reuse_risk, np.zeros(4))
-    flat0, reuse_risk0 = preprocessing.occupancy(empty_n, ends_5)
+    flat0, reuse_risk0 = preprocessing.occupancy(empty_n, ends_5, identical_evidence(empty_n))
     assert flat0.shape == (0,) and reuse_risk0.shape == (0,)
 
     # cluster.signatures & cluster._describe_core
-    sig_b = cluster.signatures(empty_b)
-    assert_array_equal(sig_b, np.zeros((4, 18)))
-    sig_n = cluster.signatures(empty_n)
-    assert sig_n.shape == (0, 18)
-    d4 = np.zeros((4, 4, 8), dtype=np.int32)
-    assert_array_equal(cluster._describe_core(d4, sig_b, 1, 0), np.zeros((4, 92)))
-    assert cluster._describe_core(np.zeros((0, 0, 8), np.int32), sig_n, 1, 5).shape == (0, 92)
+    sig_b = cluster.signatures(empty_b, identical_evidence(empty_b))
+    assert_array_equal(sig_b, np.zeros((4, 20)))
+    sig_n = cluster.signatures(empty_n, identical_evidence(empty_n))
+    assert sig_n.shape == (0, 20)
+    d4 = np.zeros((4, 4, 9), dtype=np.float64)
+    assert_array_equal(cluster._describe_core(d4, sig_b, 1, 0), np.zeros((4, 88)))
+    assert cluster._describe_core(np.zeros((0, 0, 9), np.float64), sig_n, 1, 5).shape == (0, 88)
 
     # directional.error_rates & observations
-    assert_array_equal(directional.error_rates(empty_b, empty_ends), np.zeros((4, 5)))
-    assert directional.error_rates(empty_n, ends_5).shape == (0, 5)
+    assert_array_equal(directional.error_rates(empty_b, empty_ends, identical_evidence(empty_b)), np.zeros((4, 5)))
+    assert directional.error_rates(empty_n, ends_5, identical_evidence(empty_n)).shape == (0, 5)
     assert directional.observations(empty_b).shape == (0, 1)
     assert directional.observations(empty_n).shape == (5, 1)
 
@@ -508,13 +508,13 @@ def test_b211_b216_degenerate_zero_empty_nan_and_inf_guards():
     ends_s = np.array([8], dtype=np.int64)
     x_s = np.zeros((5, 118))
     p_s = np.array([[1, 2], [-1, -1], [-1, -1], [-1, -1], [-1, -1]], dtype=np.int32)
-    d_zero = np.zeros((5, 5, 8), dtype=np.int32)
-    d_obs = np.zeros((5, 5, 8), dtype=np.int32)
+    d_zero = np.zeros((5, 5, 9), dtype=np.float64)
+    d_obs = np.zeros((5, 5, 9), dtype=np.float64)
     d_obs[:, :, 0] = 8
     kind_s = np.array([0, -1, -1, 3, -1], dtype=np.int32)
     edges_s = np.array([[1, 2], [-1, -1], [-1, -1], [0, -1], [-1, -1]], dtype=np.int32)
-    _, scale_zero = second_set.propose(x_s, p_s, d_zero, 8, raw_s, ends_s, kind_s, edges_s)
-    _, scale_obs = second_set.propose(x_s, p_s, d_obs, 8, raw_s, ends_s, kind_s, edges_s)
+    _, scale_zero = second_set.propose(x_s, p_s, d_zero, 8, raw_s, ends_s, identical_evidence(raw_s), kind_s, edges_s)
+    _, scale_obs = second_set.propose(x_s, p_s, d_obs, 8, raw_s, ends_s, identical_evidence(raw_s), kind_s, edges_s)
     assert np.isfinite(scale_zero[3]) and scale_zero[3] <= scale_obs[3]
 
     # nonpair_scoring.combine with h == 0 -> finite, no ZeroDivisionError.
@@ -525,13 +525,13 @@ def test_b211_b216_degenerate_zero_empty_nan_and_inf_guards():
     assert np.isfinite(nonpair_scoring.combine(1.0, 0.0, 5, 10, 0, a_zero_h))
 
     # scan.metrics with b == 0 -> all zeros, no ZeroDivisionError.
-    assert_array_equal(scan.metrics(x, d4, empty_b, empty_ends, 0, 1), np.zeros(28))
+    assert_array_equal(scan.metrics(x, d4, empty_b, empty_ends, identical_evidence(empty_b), 0, 1), np.zeros(28))
 
     # graph_release._assemble_core with u == 0.0 does not divide by zero or produce inf/NaN.
     curves_zero = model_data.tables().copy()
     curves_zero[4, :, 1] = 0.0  # force qd == 0.0 so u == 0.0
     raw5 = np.zeros((5, 8, 2), dtype=np.int16)
-    d5 = np.zeros((5, 5, 8), dtype=np.int32)
+    d5 = np.zeros((5, 5, 9), dtype=np.float64)
     kind5 = np.full(5, -1, dtype=np.int32)
     edges5 = np.full((5, 2), -1, dtype=np.int32)
     scores5 = np.zeros((5, 4))
@@ -540,8 +540,8 @@ def test_b211_b216_degenerate_zero_empty_nan_and_inf_guards():
     x5 = np.zeros((5, 118))
     p5 = np.full((5, 2), -1, dtype=np.int32)
     lp5 = graph_release.paths(x5, p5)
-    er5 = directional.error_rates(raw5, ends_s)
-    sig5 = cluster.signatures(raw5)
+    er5 = directional.error_rates(raw5, ends_s, identical_evidence(raw5))
+    sig5 = cluster.signatures(raw5, identical_evidence(raw5))
     graph_release._assemble_core(
         x5,
         p5,
@@ -552,13 +552,13 @@ def test_b211_b216_degenerate_zero_empty_nan_and_inf_guards():
         np.zeros(5),
         np.zeros((5, 2)),
         raw5,
-        ends_s,
+        ends_s, identical_evidence(raw5),
         kind5,
         edges5,
         scores5,
         risk5,
         curves_zero,
-        model_data.models()[3],
+        model_data.models()[3][:6],
         lp5,
         er5,
         sig5,
@@ -585,6 +585,7 @@ def test_b214_budget_release_rejects_bad_kinds_and_sets_normalizes_ids_and_empty
             edges=np.array([[-1, -1], [-1, -1], [0, 1], [0, -1], [1, -1]], dtype=np.int32),
             risks=np.full((5, 4), budget.RELEASE_ERROR / 4),
             second_set=np.zeros((5, 5), dtype=np.bool_),
+            undirected_pairs=(),
             set_risk=np.ones(5),
         )
         base.update(overrides)
@@ -628,7 +629,9 @@ def test_b214_budget_release_rejects_bad_kinds_and_sets_normalizes_ids_and_empty
     assert all(row.m2_panel_parents == 0 for row in empty_product.views.search_diagnostics)
 
 
-def test_b217_class_data_is_bit_identical_to_numpy_where_reference():
+def test_b217_component_offsets_and_calls_match_independent_snp_counts():
+    from haplotype_reconstruction.science.pedigree.budget.similarity import validate_evidence
+
     rng = np.random.default_rng(123)
     components = []
     for n_states, n_bins in ((6, 20), (4, 15), (0, 5), (3, 0)):
@@ -644,27 +647,33 @@ def test_b217_class_data_is_bit_identical_to_numpy_where_reference():
     prepared = SimpleNamespace(components=tuple(components))
     actual = budget_release.class_data(prepared)
 
-    # Reference implementation (exact pre-4.43 np.where formula).
-    expected = []
-    for comp in prepared.components:
-        end = np.cumsum(comp.bin_sizes, dtype=np.int64)
-        if not len(end):
-            continue
-        mapping = budget_release.local_classes(comp.named_alleles, end - comp.bin_sizes, end)
-        raw = comp.state_classes
-        if mapping.shape[1]:
-            pooled = np.where(raw >= 0, mapping[np.arange(len(end))[None, :, None], np.maximum(raw, 0)], -1).astype(
-                np.int16
-            )
-        else:
-            pooled = np.full(raw.shape, -1, np.int16)
-        expected.append((pooled, raw.copy()))
-
-    assert len(actual) == len(expected) == 3
-    for (p_act, r_act), (p_exp, r_exp) in zip(actual, expected, strict=True):
-        assert p_act.dtype == np.int16 and r_act.dtype == np.int16
-        assert_array_equal(p_act, p_exp)  # exact: integer labels are bit-identical
-        assert_array_equal(r_act, r_exp)
+    assert len(actual) == 3
+    raw, sizes, contigs, evidence = budget_release.collect([actual[:1], [], actual[1:]], 8)
+    validate_evidence(raw, evidence)
+    offsets, widths, u, q = evidence
+    assert contigs == 2
+    assert raw.dtype == np.int16 and raw.flags.writeable
+    assert_array_equal(raw, np.concatenate([c.state_classes for c in components], axis=1))
+    assert_array_equal(sizes, [20, 15, 5])
+    assert_array_equal(widths, [6] * 20 + [4] * 15 + [0] * 5)
+    assert_array_equal(offsets, np.r_[0, np.cumsum(widths**2)])
+    for k, c in enumerate(components[:2]):
+        a = c.named_alleles.reshape(len(c.named_alleles), -1, 3).transpose(1, 0, 2)
+        different = np.sum(a[:, :, None] != a[:, None, :], axis=-1)
+        varying = np.sum(np.ptp(a, axis=1) > 0, axis=-1)
+        lo, hi = sizes[:k].sum(), sizes[:k + 1].sum()
+        index = slice(offsets[lo], offsets[hi])
+        # The tolerance is far below the evidence of one additional distinguishing marker.
+        assert_allclose(u[index], (1 - np.exp2(-different)).ravel(), rtol=1e-9, atol=1e-10)
+        assert_allclose(q[index].reshape(different.shape),
+                        np.broadcast_to((1 - np.exp2(-varying))[:, None, None], different.shape),
+                        rtol=1e-9, atol=1e-10)
+    bad = raw.copy()
+    bad[0, 20, 0] = 4  # Valid in the first component, absent from the second.
+    with pytest.raises(ValueError, match="trajectory"):
+        validate_evidence(bad, evidence)
+    with pytest.raises(ValueError, match="offsets"):
+        validate_evidence(raw, (offsets, widths, u[:-1], q[:-1]))
 
 
 # ------------------------------------------------------------------------- B-291: decision._observed_counts thread_team
@@ -694,6 +703,7 @@ def test_b291_observed_counts_runs_inside_thread_team(tmp_path, monkeypatch):
         edges=np.array([[-1, -1], [-1, -1], [0, 1], [0, -1], [1, -1]], dtype=np.int32),
         risks=np.full((5, 4), budget.RELEASE_ERROR / 4),
         second_set=np.zeros((5, 5), dtype=np.bool_),
+        undirected_pairs=(),
         set_risk=np.ones(5),
         bins=16,
     )

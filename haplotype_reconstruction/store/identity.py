@@ -58,6 +58,7 @@ PACKAGED_ASSET_NAMES: tuple[str, ...] = (
     "edge.npz",
     "h_models.npz",
     "j_pair.npz",
+    "joint.npz",
     "nnone.csv",
     "npair.csv",
     "nsingle.csv",

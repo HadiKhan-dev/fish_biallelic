@@ -1582,13 +1582,6 @@ def _shadow_options(geometry, larger, reference):
     return tuple(choices), replaced
 
 
-def _shadow(geometry, larger, reference):
-    """The incumbent's conventional shadow, retained when its family cannot be completed."""
-    cover = count_geometry.covered_rows(np.asarray(reference, np.int64))
-    paths = [count_geometry.shadow_path(path, cover, geometry) for path in larger]
-    return np.asarray([path for path, _ in paths], np.int64), sum(lost for _, lost in paths)
-
-
 def _unique_death_shadows(engine, geometry, rows, budget):
     """At most K exact scores for the coupled shortcut, or no proof for a multi-shadow family."""
     panels = []
@@ -3264,7 +3257,6 @@ def _count_pass_point(
     gate=None,
     *,
     preserve_self_gate: bool = False,
-    record_hidden_failures: bool = True,
 ):
     """Converged fixed-K fit and converged count decisions for one component (module docstring).
 
@@ -3472,7 +3464,21 @@ def _count_pass_point(
                     thr = float(terms.threshold)
                     g_self = None if gate_evidence is None else gate_evidence[0]
                     gate_open = g_self is not None and float(np.min(g_self)) > thr + _gate_uncertainty_band(thr)
-                if can_skip_bound and gate_open:
+                # The summed relaxation contains no panel indices. The immutable
+                # workspace fixes every option, normaliser and informative sample.
+                # A different linkage with the same scores may reuse this proof,
+                # but still needs its own carrier bound below.
+                proof = getattr(engine, "summed_proof", None) if universal and can_skip_bound else None
+                cached = None
+                if proof is not None:
+                    score_key = hashlib.blake2b(np.ascontiguousarray(scores, np.float64), digest_size=32).digest()
+                    proof_key = (K, terms.threshold, terms.start, rule.bootstrap_level, score_key)
+                    cached = proof.get(proof_key)
+                if cached is not None:
+                    optimistic, band_bound, tolerance = cached
+                    bound_kind = "deletion_summed"
+                    excluded = True
+                elif can_skip_bound and gate_open:
                     # Bound total and shadow scores before the more costly carrier calculation.
                     with _window_lease(ws, K - 1):
                         with budget.scope(sample_threads(ws.samples, budget)):
@@ -3497,6 +3503,9 @@ def _count_pass_point(
                             view(scores), sigma, starts, view(normalisers), terms, **bound_kwargs
                         )
                         bound_kind = "deletion_summed"
+                        if excluded and proof is not None:
+                            proof.clear()
+                            proof[proof_key] = (optimistic, band_bound, tolerance)
                         if not excluded and ws.blocks >= 2:
                             # Coupled 2-block Lagrangian dual + R_b > K pigeonhole bound (A20-03): tightens
                             # IBD / R_b != K blocks where single-block option_scores suffers boundary slack.
@@ -3674,8 +3683,6 @@ def _count_pass_point(
             decision = selected_decision
             smaller_scores = engine.fit_scores(smaller.summary.label, smaller.rows, budget)
             shadow_cells = shadow_cells_map[pick]
-        seq_founder = int(shadow_details[pick]["sequence_founder"])
-        hidden = hidden_failures(X, scores, seq_founder) if (record_hidden_failures and decision.accept_larger) else None
         entry = _decision(
             "deletion",
             label,
@@ -3716,7 +3723,6 @@ def _count_pass_point(
                 else ()
             ),
             selected_refit_panel=(tie_rules.panel_key(refits[pick].rows) if endpoint_family else ()),
-            hidden_sequence_failures=hidden,
             tied_candidates=tied,
             tie_decisions=tie_records,
             tie_decisions_agree=agree,
@@ -4000,7 +4006,6 @@ def _count_pass_point(
                 else ()
             ),
             selected_refit_panel=(tie_rules.panel_key(refits[pick].rows) if endpoint_family else ()),
-            hidden_sequence_failures=None,
             tied_candidates=tied,
             tie_decisions=tie_records,
             tie_decisions_agree=agree,
@@ -4009,56 +4014,6 @@ def _count_pass_point(
         remember(smaller.rows, smaller, smaller_scores)
         dropped = tuple(int(d) for d in batch_starts[chosen[pick]])
         return entry, smaller, smaller_scores, (X, smaller.rows), dropped
-
-    def hidden_failures(X, scores, decided):
-        """Diagnostics only: founders other than the decided sequence_founder whose sequence part fails
-        the code test (m <= 0 on q; the leave-one-sample-out m' is reported) at a kept deletion round.
-        Scores distinct shadow panels in parallel without holding _decision_gate."""
-        terms = cost.at(len(X), include_start=False)
-        owns = _own_sequence(X)
-        candidates = [f for f in range(len(X)) if f != decided]
-        if not candidates:
-            return ()
-        if not owns.all():
-            shadow_by_founder = {f: scores for f in candidates}
-        else:
-            unique_keys: list[Any] = []
-            unique_panels: list[np.ndarray] = []
-            key_to_idx: dict[Any, int] = {}
-            founder_ref: dict[int, int | None] = {}
-            for f in candidates:
-                shadow, replaced = _shadow(geometry, X, np.delete(X, f, axis=0))
-                if not replaced:
-                    founder_ref[f] = None
-                else:
-                    pkey = tie_rules.panel_key(shadow)
-                    idx = key_to_idx.get(pkey)
-                    if idx is None:
-                        idx = len(unique_panels)
-                        key_to_idx[pkey] = idx
-                        unique_keys.append(pkey)
-                        unique_panels.append(shadow)
-                    founder_ref[f] = idx
-            scored: list[Any] = [None] * len(unique_panels)
-            if len(unique_panels) == 1:
-                scored[0] = engine.per_sample(unique_panels[0], budget)
-            elif len(unique_panels) > 1:
-                sizes = [_score_bytes(engine, len(panel)) for panel in unique_panels]
-                for wave in _waves(sizes):
-                    for offset, vec in budget.concurrent(
-                        [lambda child, panel=unique_panels[i]: engine.per_sample(panel, child) for i in wave],
-                        label="founder_refinement hidden failures",
-                    ):
-                        scored[wave[offset]] = vec
-            shadow_by_founder = {
-                f: (scores if founder_ref[f] is None else scored[cast(int, founder_ref[f])]) for f in candidates
-            }
-        failing = []
-        for f in candidates:
-            value, loso = _point_margins(view(scores), view(shadow_by_founder[f]), terms)
-            if not value > 0.0:
-                failing.append((int(f), float(value), float(loso)))
-        return tuple(failing)
 
     final = fit
     consecutive_drops = 0
@@ -4274,7 +4229,6 @@ def count_pass(
     concurrent: bool = True,
     gate=None,
     preserve_self_gate: bool = False,
-    record_hidden_failures: bool = True,
 ) -> CountPass:
     """Joint input/fit-direction/count-choice continuations within the configured leaf budget.
 
@@ -4306,7 +4260,6 @@ def count_pass(
             path=path,
             gate=gate,
             preserve_self_gate=preserve_self_gate,
-            record_hidden_failures=record_hidden_failures,
         )
 
     def branch_worker(fit_choices, count_choices, input_key):

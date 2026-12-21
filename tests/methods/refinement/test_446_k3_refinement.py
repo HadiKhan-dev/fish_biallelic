@@ -504,7 +504,7 @@ def test_r3b_gallop_and_binary_search_30_to_15_and_serialization(monkeypatch):
     eng = _StubEngine(score_fn, samples=samples, blocks=2, rows_per_block=15, screen_cap=4, gallop_start=2)
     cost = founder_code([15, 15])
     rule = CountRuleParameters(shadow_combinations=8)
-    res = count.count_pass(eng, geom, X, cost, rule, B.team(1), ("r3b-30-15", 1), record_hidden_failures=False)
+    res = count.count_pass(eng, geom, X, cost, rule, B.team(1), ("r3b-30-15", 1))
 
     assert len(res.rows) == 15
     assert {tie_rules.path_key(r) for r in res.rows} == set(true_paths)
@@ -514,7 +514,7 @@ def test_r3b_gallop_and_binary_search_30_to_15_and_serialization(monkeypatch):
         d for d in res.decisions if any("dropped_founders" in sa for sa in (d.shadow_alternatives or ()))
     ]
     assert batch_decs, "Expected at least one batch-drop decision during galloping/binary search"
-    assert all(d.schema == 3 for d in res.decisions)
+    assert all(d.schema == 4 for d in res.decisions)
 
     # Round-trip through contracts/stages encode_refinement / decode_refinement.
     ref_rec = ComponentRefinement(
@@ -541,7 +541,7 @@ def test_r3b_gallop_and_binary_search_30_to_15_and_serialization(monkeypatch):
     )
     decoded = decode_refinement(encode_refinement(ref_rec))
     assert len(decoded.decisions) == len(res.decisions)
-    assert decoded.decisions[0].schema == 3
+    assert decoded.decisions[0].schema == 4
     for orig_d, dec_d in zip(res.decisions, decoded.decisions, strict=True):
         assert dec_d.smaller_fit == orig_d.smaller_fit
         assert dec_d.refitted == orig_d.refitted
@@ -579,7 +579,7 @@ def test_r3b_twin_proof_25_to_15(monkeypatch):
     eng = _StubEngine(score_fn, samples=samples, blocks=2, rows_per_block=15, screen_cap=6, gallop_start=2)
     cost = founder_code([15, 15])
     rule = CountRuleParameters(shadow_combinations=8)
-    res = count.count_pass(eng, geom, X, cost, rule, B.team(1), ("r3b-25-15", 2), record_hidden_failures=False)
+    res = count.count_pass(eng, geom, X, cost, rule, B.team(1), ("r3b-25-15", 2))
     assert len(res.rows) == 15
     assert {tie_rules.path_key(r) for r in res.rows} == all_true
     assert len(res.decisions) <= 8
@@ -619,7 +619,7 @@ def test_r3b_relinking_and_overshoot_guard(monkeypatch):
     eng_rel = _StubEngine(
         relink_score, samples=samples, blocks=2, rows_per_block=12, converge_fn=relink_converge, gallop_start=2
     )
-    res_rel = count.count_pass(eng_rel, geom, X_relink, cost, rule, team, ("r3b-relink", 3), record_hidden_failures=False)
+    res_rel = count.count_pass(eng_rel, geom, X_relink, cost, rule, team, ("r3b-relink", 3))
     assert len(res_rel.rows) == 4
     assert {tie_rules.path_key(r) for r in res_rel.rows} == true4
 
@@ -642,7 +642,7 @@ def test_r3b_relinking_and_overshoot_guard(monkeypatch):
         return np.full(samples, total / samples)
 
     eng_ov = _StubEngine(ov_score, samples=samples, blocks=2, rows_per_block=12, gallop_start=2)
-    res_ov = count.count_pass(eng_ov, geom, X_ov, cost, rule, team, ("r3b-overshoot", 4), record_hidden_failures=False)
+    res_ov = count.count_pass(eng_ov, geom, X_ov, cost, rule, team, ("r3b-overshoot", 4))
     assert len(res_ov.rows) == 5
     assert {tie_rules.path_key(r) for r in res_ov.rows} == set(strong) | {weak}
     assert any(
@@ -740,7 +740,6 @@ def test_r3b_symmetry_fast_path_and_stepped_replay():
             CountRuleParameters(),
             team,
             ("real-6-3", 1),
-            record_hidden_failures=False,
         )
         return {tie_rules.path_key(r) for r in res.rows}, res.decisions
 

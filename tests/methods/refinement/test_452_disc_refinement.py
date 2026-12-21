@@ -129,7 +129,7 @@ def test_452_d07_02_step1_and_step2_fixing_precision_aligned(monkeypatch):
         return orig(start_arr, label, bud, ordinal=ordinal)
 
     eng.converge = spy_converge
-    res = count.count_pass(eng, geom, X10, cost, rule, B.team(1), ("d07-02", 1), record_hidden_failures=False)
+    res = count.count_pass(eng, geom, X10, cost, rule, B.team(1), ("d07-02", 1))
     assert len(res.rows) == 4
     # Must have exercised step>=2 gallop probes AND kept fixing_probe_cap == 0 everywhere.
     assert any("_" in lbl.split(".del")[-1] for lbl, _ in seen_caps if ".del" in lbl)
@@ -158,7 +158,6 @@ def test_452_d07_03_incoming_overflow_prioritizes_budget_instead_of_zero(monkeyp
         B.team(1),
         ("d07-03", 1),
         alternative_starts=alts,
-        record_hidden_failures=False,
     )
     assert res.branch_status == "unresolved_budget"
     (fam,) = [f for f in res.unresolved_alternatives if f.get("source_decision") == "incoming_panel"]
@@ -487,7 +486,7 @@ def test_452_d07_17_gallop_reentry_finishes_via_final_binary_search(monkeypatch)
         return orig(start_arr, label, bud, ordinal=ordinal)
 
     eng.converge = trap_early_step2
-    res = count.count_pass(eng, geom, X24, cost, rule, B.team(1), ("d07-17", 1), record_hidden_failures=False)
+    res = count.count_pass(eng, geom, X24, cost, rule, B.team(1), ("d07-17", 1))
     # Without D07-17 this would strand at K ~ 14; with final binary search over [2, K] it reaches K = 2!
     assert len(res.rows) == 2
     assert not any(getattr(u, "cause", None) == "gallop_reentry_cap" for u in res.count_unverified)

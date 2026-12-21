@@ -114,6 +114,7 @@ def test_act29_pedigree_codec_descendant_bytes_boundaries() -> None:
             sample_ids=sample_ids,
             edges=edge_obj,
             views=views,
+            undirected_pairs=(),
             second_parent_sets=sps,
             calls=calls,
             complete=calls,

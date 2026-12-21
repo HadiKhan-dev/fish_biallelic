@@ -282,6 +282,7 @@ class StubPedigree:
     calls: PedigreeCalls
     edges: ParentEdges
     second_parent_sets: tuple[SecondParentSet, ...] = ()
+    undirected_pairs: tuple = ()
 
 
 @dataclass

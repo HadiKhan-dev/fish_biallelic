@@ -8,11 +8,11 @@ from numba import prange
 from ....core.kernels import bounded_team, kernel
 from ...shared.parameters import RELEASE_ERROR as RELEASE_ERROR
 from ..kernels.budget import OVERLOADS
-from .cluster import _describe_core, signatures
+from .cluster import OPPORTUNITY_COLUMN, RECURRENCE_COLUMN, _describe_core, signatures
 from .directional import _absence_core, error_rates
-from .nonpair_scoring import _evidence_scaled, _nonpair_core, combine, evidence0, odds, predictors, rank0
-from .pair_scoring import _spread_soft, pair_evidence
-from .preprocessing import _gbdt_eval_scaled, _gbdt_inv_scales
+from .nonpair_scoring import _nonpair_core, combine, evidence0, odds, predictors, rank0
+from .nonpair_scoring import evidence as single_evidence
+from .pair_scoring import _spread_soft, components, pair_evidence, ranks
 from .parameters import (
     CO_CALLABLE,
     CO_RESIDUAL,
@@ -33,6 +33,7 @@ from .parameters import (
     KIND_ZERO,
     REUSE_SCALE,
     X_COPARENT_CONFLICT,
+    X_COPARENT_LINK,
     X_COPARENT_VOTE,
     X_OPPORTUNITY,
     X_PAIR_COVERAGE,
@@ -59,24 +60,16 @@ from .parameters import (
     X_SINGLE_EXCHANGES,
     X_SINGLE_EXPOSED,
     X_SINGLE_FAMILY_VOTES,
-    X_SINGLE_IDENTICAL,
     X_SINGLE_IN_BEST_PAIR,
     X_SINGLE_REV_EXCHANGES,
     X_SINGLE_REVERSE_SCORE,
     X_SINGLE_RUNNER,
     X_SINGLE_SCORE,
-    X_SINGLE_TRACT,
 )
 from .parameters import (
     GENERATION_SCALE as GENERATION_SCALE,
 )
-from .preprocessing import (
-    NAME_CONFLICT_WEIGHT,
-    NOISE_WEIGHT,
-    PANEL_MASS_SCALE,
-    PEER_ERROR_SCALE,
-    SINGLETON_SUPPORT_SCALE,
-)
+from .preprocessing import _gbdt_eval, account_for_noise, singleton_risk
 from .scan import metrics, whole_score
 
 # Development scales on the number of singleton labels per diploid position,
@@ -423,19 +416,26 @@ def exposure_from_tables(x, p, d, b, path_stats, err_rates, sigs):
     residual /= max(1, n * (n - 1))
     cov_sum = 0.0
     rare_sum = 0.0
-    sharing_sum = 0.0
+    sharing_sum = opportunity_sum = 0.0
     for i in range(n):
         wi = err_rates[i, ER_COVERAGE]
         if wi > 0.0:
             cov_sum += wi
             rare_sum += wi * err_rates[i, ER_PRIVATE]
-            sharing_sum += wi * sigs[i, 3]
+        # Each eligible focal bin contributes its leave-one-out peer mean.
+        # Weight by the number of those bins, irrespective of cohort size.
+        eligible = b * sigs[i, 0]
+        sharing_sum += eligible * sigs[i, RECURRENCE_COLUMN]
+        opportunity_sum += eligible * sigs[i, OPPORTUNITY_COLUMN]
     if cov_sum > 0.0:
         rare = rare_sum / cov_sum
-        sharing = sharing_sum / cov_sum
     else:
         rare = 0.0
-        sharing = 0.0
+    # Condition after pooling, so sparse bins have proportionally less weight.
+    # A bin with no jointly observed genotype supports neither conclusion.
+    # One prior bin at the guard scale avoids interpreting a lack of
+    # comparison opportunities as evidence for an unrelated panel.
+    sharing = (sharing_sum + SHARING_SCALE) / (opportunity_sum + 1.0)
     return rare, gap * residual, sharing, depth
 
 
@@ -526,7 +526,7 @@ def threat(x, p, d, f, b):
 
 
 @kernel(overloads=OVERLOADS["graph_release.discount"], cache=True, nogil=True)
-def discount(v):
+def discount(v, linked):
     view, g, rep, static, opp, depth, peer, exchanges = v
     ancestor = view * (0.4 - math.expm1(-3.0 * g))
     # Adjacent generations may masquerade as a pair, especially when
@@ -535,7 +535,7 @@ def discount(v):
     gap = 2.6 * g**4 / (0.48**4 + g**4) / (1.0 + (opp / 11.0) ** 4)
     short = 1.0 / (1.0 + (opp / 3.6) ** 4)
     other = -1.5 * math.expm1(-3.0 * peer**2)
-    loss = max(ancestor, missing * gap) + missing * (short + other)
+    loss = max(ancestor, missing * gap * (1.0 - linked)) + missing * (short + other)
     evidence_v = 1.0 - 0.4 * math.expm1(-2.0 * depth) * math.exp(-g)
     return evidence_v * math.exp(-loss * math.exp(-0.8 * rep) - 210.0 * static - 0.5 * view * math.exp(-exchanges))
 
@@ -594,7 +594,7 @@ def withhold(x, p, co, kind, edges, risk, budget, exposures):
 
 
 @kernel(overloads=OVERLOADS["graph_release._evaluate_core"], cache=True, nogil=True)
-def _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, curve, model, lp):
+def _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curve, model, lp):
     base, trees, intercept, boost = model
     n = len(p)
     features = pair_evidence(x, p, d, h, b, f, r, base, trees)
@@ -607,7 +607,7 @@ def _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, curve, model, lp):
         rank2[c] = (
             max(g * (1.0 + exposure * (1.0 + FLAT_REUSE_WEIGHT * flat)), math.sqrt(learned / 500.0) * gap_att)
             / (1.0 + FLAT_REUSE_WEIGHT * exposure * flat)
-            * discount(amb[c])
+            * discount(amb[c], x[c, X_COPARENT_LINK])
         )
     # Two hypotheses for observing a candidate pair, with and without
     # visible earlier sources. Calibrate only the final competing score.
@@ -624,7 +624,7 @@ def _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, curve, model, lp):
         short = 1.0 / (1.0 + (x[c, X_OPPORTUNITY] / 8.0) ** 6)
         loss = (
             short
-            * (18.0 * x[c, X_PAIR_ERROR] + 2.0 * discrepancy + 0.65 * total)
+            * (18.0 * x[c, X_PAIR_ERROR] + 2.0 * discrepancy * (1.0 - x[c, X_COPARENT_LINK]) + 0.65 * total)
             * math.exp(-0.5 * x[c, X_PAIR_REPEAT])
             / (1.0 + total**2)
         )
@@ -682,24 +682,26 @@ def _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, curve, model, lp):
         if mask[c, 1]:
             scores[c, 2] = v[c, 35] * math.sqrt(min(1.0, aux[c, 1] / 100.0)) * cov_gate
             if scores[c, 2] > 0:
-                tr[c] = metrics(x, d, raw, ends, c, int(x[c, X_SINGLE_DONOR]))
+                tr[c] = metrics(x, d, raw, ends, evidence, c, int(x[c, X_SINGLE_DONOR]))
     return scores, edges, tr, amb, aux
 
 
 @kernel(overloads=OVERLOADS["graph_release.evaluate"], cache=True, nogil=True)
-def evaluate(x, p, d, h, b, f, r, co, raw, ends, curve, model):
+def evaluate(x, p, d, h, b, f, r, co, raw, ends, evidence, curve, model):
     """Skip-generation competition plus inherited-switch support for a named single."""
-    return _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, curve, model, paths(x, p))
+    return _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curve, model, paths(x, p))
 
 
 @kernel(overloads=OVERLOADS["graph_release._descriptors_cached"], cache=True, nogil=True, parallel=True)
-def _descriptors_cached(x, p, d, h, b, f, R, r, ends, co, s, e, path_stats, tr, has_tr, cached_spread, p_edge=None):
+def _descriptors_cached(
+    x, p, d, h, b, f, R, r, ends, evidence, co, s, e, path_stats, tr, has_tr, cached_spread, p_edge=None
+):
     """Parallel partial-link feature builder reusing precomputed paths, metrics and spread."""
     n = len(p)
     p_mat = np.empty((0, 0), np.float64) if p_edge is None else p_edge
     use_soft = p_mat.shape[0] > 0
     pair, single, depth, off, solo = path_stats
-    w = np.zeros((n, 77))
+    w = np.zeros((n, 74))
     avail = np.zeros(n, np.bool_)
     avg = np.mean((1.0 - pair) * single) if n > 0 else 0.0
     maxf = np.max(f) if len(f) > 0 else 0.0
@@ -716,14 +718,14 @@ def _descriptors_cached(x, p, d, h, b, f, R, r, ends, co, s, e, path_stats, tr, 
             continue
         avail[ci] = True
         v = w[ci]
-        # free_reverse (tr[9]), pair_coverage, single_coverage, single_changes are zero-split in edge.npz (A26-13).
+        # The partial-link forest omits free_reverse (tr[9]).
         if has_tr[ci]:
             for k in range(9):
                 v[k] = tr[ci, k]
             for k in range(10, 28):
                 v[k - 1] = tr[ci, k]
         else:
-            m = metrics(x, d, r, ends, ci, a)
+            m = metrics(x, d, r, ends, evidence, ci, a)
             for k in range(9):
                 v[k] = m[k]
             for k in range(10, 28):
@@ -745,44 +747,41 @@ def _descriptors_cached(x, p, d, h, b, f, R, r, ends, co, s, e, path_stats, tr, 
         v[40] = c40 / (c40 + CORROB_SCALE)
         v[41] = x[ci, X_PAIR_MIN_NOVELTY]
         v[42] = x[ci, X_PANEL_MEAN_NOVELTY]
-        v[43] = x[ci, X_SINGLE_ERROR]
-        v[44] = x[ci, X_SINGLE_TRACT]
-        v[45] = x[ci, X_SINGLE_IDENTICAL]
-        v[46] = x[ci, X_SINGLE_EXPOSED]
-        v[47] = x[ci, X_SINGLE_EXCHANGES]
-        v[48] = x[ci, X_SINGLE_REV_EXCHANGES]
-        v[49] = x[ci, X_SINGLE_CHANGE_DIFF]
-        v[50] = x[ci, X_SINGLE_CHANGE_RATIO]
+        v[43] = x[ci, X_SINGLE_EXPOSED]
+        v[44] = x[ci, X_SINGLE_EXCHANGES]
+        v[45] = x[ci, X_SINGLE_REV_EXCHANGES]
+        v[46] = x[ci, X_SINGLE_CHANGE_DIFF]
+        v[47] = x[ci, X_SINGLE_CHANGE_RATIO]
         c51 = max(0.0, x[ci, X_SINGLE_FAMILY_VOTES])
-        v[51] = c51 / (c51 + CORROB_SCALE)
-        v[52] = x[ci, X_SINGLE_SCORE]
-        v[53] = x[ci, X_SINGLE_RUNNER]
-        v[54] = x[ci, X_SINGLE_REVERSE_SCORE]
-        v[55] = x[ci, X_SINGLE_EXCHANGE_DIFF]
-        v[56] = h / (h + H_SCALE)
-        v[57] = f[ci]
-        v[58] = f[a]
-        v[59] = R[a]
-        v[60] = maxf
-        v[61] = pair[a]
-        v[62] = single[a]
-        v[63] = pair[ci]
-        v[64] = single[ci]
-        v[65] = depth[a]
-        v[66] = depth[ci]
+        v[48] = c51 / (c51 + CORROB_SCALE)
+        v[49] = x[ci, X_SINGLE_SCORE]
+        v[50] = x[ci, X_SINGLE_RUNNER]
+        v[51] = x[ci, X_SINGLE_REVERSE_SCORE]
+        v[52] = x[ci, X_SINGLE_EXCHANGE_DIFF]
+        v[53] = h / (h + H_SCALE)
+        v[54] = f[ci]
+        v[55] = f[a]
+        v[56] = R[a]
+        v[57] = maxf
+        v[58] = pair[a]
+        v[59] = single[a]
+        v[60] = pair[ci]
+        v[61] = single[ci]
+        v[62] = depth[a]
+        v[63] = depth[ci]
         c67 = max(0.0, off[a])
-        v[67] = c67 / (c67 + CORROB_SCALE)
+        v[64] = c67 / (c67 + CORROB_SCALE)
         c68 = max(0.0, solo[a])
-        v[68] = c68 / (c68 + CORROB_SCALE)
-        v[69] = avg
-        v[70] = co[ci, CO_RESIDUAL]
-        v[71] = co[ci, CO_CALLABLE]
-        v[72] = s[ci, 0]
-        v[73] = s[ci, 1]
-        v[74] = s[ci, 2]
-        v[75] = 1.0 if (a == p[ci, 0] or a == p[ci, 1]) else x[ci, X_SINGLE_IN_BEST_PAIR]
-        sp = float(cached_spread[ci]) if cached_spread[ci] >= 0 else _spread_soft(r, ends, ci, a, e, p_mat)
-        v[76] = sp / denom_b
+        v[65] = c68 / (c68 + CORROB_SCALE)
+        v[66] = avg
+        v[67] = co[ci, CO_RESIDUAL]
+        v[68] = co[ci, CO_CALLABLE]
+        v[69] = s[ci, 0]
+        v[70] = s[ci, 1]
+        v[71] = s[ci, 2]
+        v[72] = 1.0 if (a == p[ci, 0] or a == p[ci, 1]) else x[ci, X_SINGLE_IN_BEST_PAIR]
+        sp = float(cached_spread[ci]) if cached_spread[ci] >= 0 else _spread_soft(r, ends, evidence, ci, a, e, p_mat)
+        v[73] = sp / denom_b
     return w, avail
 
 
@@ -797,6 +796,7 @@ def _linkscore_core(
     r,
     raw,
     ends,
+    evidence,
     co,
     scores,
     edges,
@@ -811,11 +811,11 @@ def _linkscore_core(
 ):
     if p_edge is None:
         v, available = _descriptors_cached(
-            x, p, d, h, b, f, r, raw, ends, co, scores, edges, path_stats, tr, has_tr, cached_spread
+            x, p, d, h, b, f, r, raw, ends, evidence, co, scores, edges, path_stats, tr, has_tr, cached_spread
         )
     else:
         v, available = _descriptors_cached(
-            x, p, d, h, b, f, r, raw, ends, co, scores, edges, path_stats, tr, has_tr, cached_spread, p_edge
+            x, p, d, h, b, f, r, raw, ends, evidence, co, scores, edges, path_stats, tr, has_tr, cached_spread, p_edge
         )
     # Private labels can mark under-sampling or spurious paintings. Evidence
     # of a recurring donor is worth most in a panel with independent family
@@ -830,7 +830,6 @@ def _linkscore_core(
     visibility = math.exp(-private / 0.001) * (-math.expm1(-((mean_mass / 0.25) ** 2)))
     diffuse = math.exp(-((concentration / DIFFUSE_SCALE) ** 2))
     out = np.zeros(len(x))
-    inv_tau = _gbdt_inv_scales(trees)
     for c in range(len(x)):
         if not available[c]:
             continue
@@ -838,24 +837,24 @@ def _linkscore_core(
         a = int(x[c, X_SINGLE_DONOR])
         # Empirical direct identity odds after discounting limited exposure,
         # flat donor candidates and incompatible observations.
-        val = _gbdt_eval_scaled(q, base, trees, inv_tau)
+        val = _gbdt_eval(q, base, trees)
         obs = 2.0 * math.log(0.02 - math.expm1(-(q[0] * b) / 230.0))
         opp = 2.0 * math.log(0.02 - math.expm1(-q[37] / 4.0))
         # A plausible exact singleton helps orient the dyad even
         # when exclusion of the second donor is still uncertain.
-        direction = -2.0 * math.expm1(-q[74] / 0.05)
+        direction = -2.0 * math.expm1(-q[71] / 0.05)
         # A compatible second candidate can be the real parent of a
         # child whose apparent donor is a more distant ancestor.
-        rival = math.exp(-3.0 * q[65] - q[70] / 0.025)
+        rival = math.exp(-3.0 * q[62] - q[67] / 0.025)
         recurrence = -math.expm1(-(((children[a] + solo[a]) / 2.0) ** 2))
-        mixed = -math.expm1(-((q[69] / 0.17) ** 2))
-        usable = math.exp(-60.0 * q[43]) / (1.0 + (q[60] / 0.08) ** 2)
+        mixed = -math.expm1(-((q[66] / 0.17) ** 2))
+        usable = math.exp(-60.0 * x[c, X_SINGLE_ERROR]) / (1.0 + (q[57] / 0.08) ** 2)
         evidence_v = visibility * (3.0 + 2.0 * recurrence * usable * diffuse * mixed)
         sm_gate = -math.expm1(-200.0 * max(0.0, x[c, X_SINGLE_SCORE] - x[c, X_SINGLE_RUNNER]))
         cal_gate = -math.expm1(-50.0 * max(0.0, co[c, CO_CALLABLE]))
         w_rev = (1.0 - p_edge[a, c]) if p_edge is not None else 1.0
         out[c] = (
-            np.exp2(val + obs + opp - 3.0 * q[60] - 120.0 * q[43] + direction - rival + evidence_v - 5.0)
+            np.exp2(val + obs + opp - 3.0 * q[57] - 120.0 * x[c, X_SINGLE_ERROR] + direction - rival + evidence_v - 5.0)
             * sm_gate
             * cal_gate
             * w_rev
@@ -875,6 +874,7 @@ def _assemble_core(
     co,
     raw,
     ends,
+    evidence,
     kind,
     edges,
     scores,
@@ -895,11 +895,12 @@ def _assemble_core(
     # a complete call. Iteratively break weakest-margin cycle edges (D09-04).
     if p_edge is None:
         link = _linkscore_core(
-            x, p, d, h, b, f, r, raw, ends, co, scores, edges, b1, t1, lp, er, tr, has_tr, cached_spread
+            x, p, d, h, b, f, r, raw, ends, evidence, co, scores, edges, b1, t1, lp, er, tr, has_tr, cached_spread
         )
     else:
         link = _linkscore_core(
-            x, p, d, h, b, f, r, raw, ends, co, scores, edges, b1, t1, lp, er, tr, has_tr, cached_spread, p_edge
+            x, p, d, h, b, f, r, raw, ends, evidence, co, scores, edges, b1, t1, lp, er,
+            tr, has_tr, cached_spread, p_edge
         )
     risk[:, KIND_PARTIAL] = estimate(link, curves[3])
     scores[:, KIND_PARTIAL] = link
@@ -954,14 +955,13 @@ def _assemble_core(
                     wp = _risk_to_edge_prob(r_p_comp) if r_p_comp > RELEASE_ERROR else 0.0
                     if wp > p_edge[c, a]:
                         p_edge[c, a] = wp
-        rank0_dir = _absence_core(d, raw, ends, edges, b2, t2, er, p_edge)
+        rank0_dir = _absence_core(d, raw, ends, evidence, edges, b2, t2, er, p_edge)
     else:
-        rank0_dir = _absence_core(d, raw, ends, edges, b2, t2, er)
+        rank0_dir = _absence_core(d, raw, ends, evidence, edges, b2, t2, er)
     v = _describe_core(d, sig, h, raw.shape[1])
     direct = np.zeros(n)
     sib = np.zeros(n)
     dir_floor = math.ldexp(1.0, -103)
-    inv_tau_sib = _gbdt_inv_scales(t3)
     for c in range(n):
         if edges[c, 0] >= 0:
             continue
@@ -969,10 +969,10 @@ def _assemble_core(
             d_val = np.exp2(rank0_dir[c] - 3.0) - dir_floor
             if d_val > 0.0:
                 direct[c] = d_val
-        if v[c, 91] > 0.0 and v[c, 67] > 0.0:
-            strength = _gbdt_eval_scaled(v[c, :91], b3, t3, inv_tau_sib)
-            evidence_v = -math.expm1(-v[c, 67] / 0.008)
-            sib[c] = np.exp2(strength - 5.0) * evidence_v * v[c, 91]
+        if v[c, 87] > 0.0 and v[c, 66] > 0.0:
+            strength = _gbdt_eval(v[c, :87], b3, t3)
+            evidence_v = -math.expm1(-v[c, 66] / 0.008)
+            sib[c] = np.exp2(strength - 5.0) * evidence_v * v[c, 87]
     qd = estimate(direct, curves[4])
     qs = estimate(sib, curves[5])
     # A minimum across different models is only a ranking statistic.
@@ -1002,27 +1002,26 @@ def _assemble_core(
 
 
 @kernel(overloads=OVERLOADS["graph_release._single_scores"], cache=True, nogil=True, parallel=True)
-def _single_scores(a, base, trees, raw, ends, x, h, b, edges, p_edge=None):
+def _single_scores(a, base, trees, raw, ends, evidence, x, h, b, edges, p_edge=None):
     n = len(x)
     p_mat = np.empty((0, 0), np.float64) if p_edge is None else p_edge
     out = np.zeros(n)
     cached_spread = np.full(n, -1.0, np.float64)
-    inv_tau = _gbdt_inv_scales(trees)
     for c in prange(n):
         ci = np.int64(c)
-        rep, value = _evidence_scaled(a[ci], h, base, trees, inv_tau)
+        rep, value = single_evidence(a[ci], h, base, trees)
         if rep > 0.0:
-            rival = _spread_soft(raw, ends, ci, int(x[ci, X_SINGLE_DONOR]), edges, p_mat)
+            rival = _spread_soft(raw, ends, evidence, ci, int(x[ci, X_SINGLE_DONOR]), edges, p_mat)
             cached_spread[ci] = rival
             out[ci] = combine(rep, value, rival, b, h, a[ci])
     return out, cached_spread
 
 
 @kernel(overloads=OVERLOADS["graph_release._assessment_core"], cache=True, nogil=True)
-def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, sig, exp):
+def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, lp, er, sig, exp):
     old, base, trees, extras = model
     n = len(p)
-    scores, edges, tr, amb, aux = _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, curves[0], old, lp)
+    scores, edges, tr, amb, aux = _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves[0], old, lp)
     has_tr = scores[:, 2] > 0.0
     # Build Stage-1 soft child-exclusion matrix p_edge (D09-03) for _single_scores and downstream stages.
     risk_pair_s1 = estimate(scores[:, 0], curves[0])
@@ -1046,7 +1045,7 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
                     if p1 >= 0 and edges[p1, 0] != j and edges[p1, 1] != j:
                         p_edge[j, p1] = wj
     a = predictors(x, scores, tr, co, h, aux)
-    single_s, cached_spread = _single_scores(a, base, trees, raw, ends, x, h, b, edges, p_edge)
+    single_s, cached_spread = _single_scores(a, base, trees, raw, ends, evidence, x, h, b, edges, p_edge)
     scores[:, 2] = single_s
     full = np.zeros((n, 4))
     full[:, :3] = scores
@@ -1127,6 +1126,7 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
         co,
         raw,
         ends,
+        evidence,
         kind,
         edges,
         scores,
@@ -1156,38 +1156,7 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
     # Direct noise & exposure risk inflation (D09-05): withdraw only assertions whose OWN inflated
     # risk exceeds RELEASE_ERROR, then re-evaluate affected parents under updated soft weights
     # instead of unconditional 2-3 generation blanket withdrawal.
-    denom = max(1, n - 1)
-    has_single = False
-    for i in range(n):
-        if kind[i] == KIND_SINGLE:
-            has_single = True
-            break
-    single_extra = np.zeros(n, np.float64)
-    if has_single:
-        total_support = 0.0
-        for j in range(n):
-            total_support += min(1.0, (scores[j, 2] / SINGLETON_SUPPORT_SCALE) ** 3)
-        finite_total = math.isfinite(total_support)
-        for i in range(n):
-            if kind[i] != KIND_SINGLE:
-                continue
-            own = min(1.0, (scores[i, 2] / SINGLETON_SUPPORT_SCALE) ** 3)
-            if finite_total and math.isfinite(own):
-                support_s = (total_support - own) / denom
-            else:
-                support_s = 0.0
-                for j in range(n):
-                    if j != i:
-                        support_s += min(1.0, (scores[j, 2] / SINGLETON_SUPPORT_SCALE) ** 3)
-                support_s /= denom
-            peer = x[i, X_PANEL_ERROR] / PEER_ERROR_SCALE
-            exposure_s = support_s / PANEL_MASS_SCALE
-            extra_s = NOISE_WEIGHT * peer**2 / (1.0 + exposure_s**2) + NAME_CONFLICT_WEIGHT * x[i, X_SINGLE_ERROR]
-            single_extra[i] = extra_s
-            risk[i, KIND_SINGLE] = min(1.0, risk[i, KIND_SINGLE] * math.exp(min(40.0, extra_s)))
-            if risk[i, KIND_SINGLE] > RELEASE_ERROR:
-                edges[i, 0] = -1
-                kind[i] = KIND_UNRESOLVED
+    account_for_noise(x, kind, edges, risk, RELEASE_ERROR)
     private, unexplained, sharing, depth = exp
     atypical = (private / PRIVATE_SCALE) ** 4
     hidden = atypical / (1.0 + atypical)
@@ -1262,7 +1231,6 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
         for i in range(n):
             wave[i] = pre_edges[i, 0] >= 0 and edges[i, 0] < 0
         tmp_s = np.zeros(1, np.float64)
-        inv_tau = _gbdt_inv_scales(trees)
         b1, t1, _b2, _t2, _b3, _t3 = extras
         link_out = details[2]
         for _wave in range(n):
@@ -1295,7 +1263,7 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
                     else:
                         has_tr_ls[j] = True
                 new_link = _linkscore_core(
-                    x, p, d, h, b, f, r, raw, ends, co, scores_for_ls, edges_for_ls,
+                    x, p, d, h, b, f, r, raw, ends, evidence, co, scores_for_ls, edges_for_ls,
                     b1, t1, lp, er, tr, has_tr_ls, cs_none, p_edge_upd,
                 )
                 new_r_part = estimate(new_link, curves[3])
@@ -1315,17 +1283,15 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
                     continue
                 parent = pre_edges[j, 0]
                 if kind[j] == KIND_SINGLE:
-                    rep, value = _evidence_scaled(a[j], h, base, trees, inv_tau)
+                    rep, value = single_evidence(a[j], h, base, trees)
                     if rep > 0.0:
-                        rival = _spread_soft(raw, ends, j, int(x[j, X_SINGLE_DONOR]), edges, p_edge_upd)
+                        rival = _spread_soft(raw, ends, evidence, j, int(x[j, X_SINGLE_DONOR]), edges, p_edge_upd)
                         s_new = combine(rep, value, rival, b, h, a[j])
                     else:
                         s_new = 0.0
                     tmp_s[0] = s_new
                     scores[j, KIND_SINGLE] = s_new
-                    risk[j, KIND_SINGLE] = min(
-                        1.0, estimate(tmp_s, curves[2])[0] * math.exp(min(40.0, single_extra[j]))
-                    )
+                    risk[j, KIND_SINGLE] = singleton_risk(estimate(tmp_s, curves[2])[0], x[j, X_SINGLE_ERROR])
                 single_risk = _competing_risk(risk[j, KIND_SINGLE], min(r_zero_raw[j], risk[j, KIND_PAIR]))
                 partial_risk = _competing_risk(
                     risk[j, KIND_PARTIAL],
@@ -1358,11 +1324,16 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
                         aff_zero[j] = True
                         any_aff_zero = True
         if any_aff_zero:
-            old_base, old_trees, old_intercept, old_boost = old
-            feats_z = pair_evidence(x, p, d, h, b, f, r, old_base, old_trees)
+            _, _, old_intercept, old_boost = old
+            # Only the unboosted pair rank enters the absence features.
+            # Missing pair proposals have zero components and hence zero rank.
+            pair_rank = ranks(components(x, p, f, r))
             z_upd = evidence0(x, d, b, h, edges, p_edge_upd)
-            no_blk = np.zeros(n, np.bool_)
-            v_upd, mask_upd = _nonpair_core(x, p, d, h, b, f, r, co, edges, no_blk, feats_z[:, 0], z_upd, p_edge_upd)
+            v_upd, mask_upd = _nonpair_core(
+                x, p, d, h, b, f, r, co, edges, ~aff_zero, pair_rank, z_upd, p_edge_upd
+            )
+            # Compute shared features before skipping the unused singleton forest.
+            mask_upd[:, 1] = False
             aux_upd = odds(v_upd, mask_upd, old_intercept, old_boost)
             s0_upd = np.zeros(n, np.float64)
             for j in range(n):
@@ -1374,7 +1345,7 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
                 s0_upd[j] = max(rank0(z_upd[j]), 0.001 * aux_upd[j, 0] * sup_j * cov_gate_j)
             r0_stage2_upd = estimate(s0_upd, curves[1])
             _b1, _t1, b2, t2, _b3, _t3 = extras
-            rank0_dir_upd = _absence_core(d, raw, ends, edges, b2, t2, er, p_edge_upd)
+            rank0_dir_upd = _absence_core(d, raw, ends, evidence, edges, b2, t2, er, p_edge_upd, aff_zero)
             dir_upd = np.zeros(n, np.float64)
             dir_floor = math.ldexp(1.0, -103)
             for j in range(n):
@@ -1410,22 +1381,26 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
     return kind, edges, scores, risk, amb, original, details, (pair_broken, broken_single, part_broken)
 
 
-def assessment(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared=None, *, include_cycles=False):
+def assessment(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, shared=None, *, include_cycles=False):
     """Evaluate and assemble calibrated pedigree assertions (Python wrapper delegating to cached 1-overload kernels)."""
     if shared is None:
         lp = paths(x, p)
         with bounded_team(max(1, len(x))):
-            er = error_rates(raw, ends)
+            er = error_rates(raw, ends, evidence)
         with bounded_team(max(1, min(16, max(1, int(b) // 16)))):
-            sig = signatures(raw)
+            sig = signatures(raw, evidence)
         exp = exposure_from_tables(x, p, d, b, lp, er, sig)
     else:
         lp, er, sig, exp = shared
-    result = _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, sig, exp)
+    # Joint set scoring occurs only after the final graph withdrawals.
+    graph_model = (model[0], model[1], model[2], model[3][:6])
+    result = _assessment_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, graph_model, lp, er, sig, exp)
     return result if include_cycles else result[:7]
 
 
-def decide(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared=None, *, include_cycles=False):
+def decide(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, shared=None, *, include_cycles=False):
     """Single shared risk for the complete sampled-parent statement, calibrated on inheritance simulations."""
-    result = assessment(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared, include_cycles=include_cycles)
+    result = assessment(
+        x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, shared, include_cycles=include_cycles,
+    )
     return result[:5] + result[7:]

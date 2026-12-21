@@ -270,7 +270,6 @@ def test_d07_18_replayed_non_merged_root_validates_count_optimality(monkeypatch)
         B.team(),
         ["d07_18"],
         alternative_starts=(panel_b,),
-        record_hidden_failures=False,
     )
     # Validating panel_b's replayed terminal discovers the count-optimal K=2 panel instead of leaving panel_b at K=3!
     assert len(res.rows) == 2

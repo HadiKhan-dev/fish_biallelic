@@ -34,7 +34,11 @@ Check `m2_panel_capped`, `omitted_parent_count` and `scored_m2_pairs` in
 `pedigree/search_diagnostics.csv`. Similar paths in close relatives can be difficult to
 distinguish from an absent parent. The [pedigree error estimates](../methods/pedigree.md#pd18)
 come from simulations. The shared 0.1% target does not guarantee that error
-rate for every family design or for any particular sample.
+rate for every family design or for any particular sample. In a diagnostic
+simulation with parents deliberately hidden, 94 of 54,266 statements about
+the affected children were wrong (0.173%). The independent check on joint
+sets measured a different outcome, the fraction of issuing pedigrees with
+any wrong set.
 
 A count can be known even when only one parent can be named. Look for the
 other candidates in `pedigree/second_parent_sets.csv`. Only individually
@@ -42,6 +46,12 @@ supported identities are used for family phase. Alternatives have no ranking
 or individual probability. Choosing an alternative independently for each
 child could create an inconsistent pedigree. Family phase releases conditional
 calls and can leave phase ambiguous even after a converged fit.
+
+A reported parent-child relationship can have unresolved direction. The
+`pedigree/undirected_pairs.csv` table is symmetric in the two roles. No
+individual error estimate is available for this rare group. Missing observations
+and uncertainty about which copy was transmitted can make direction ambiguous.
+Only directed edges reach phase correction and recombination.
 
 Two hard structural boundaries apply in addition to the search budgets:
 

@@ -493,6 +493,15 @@ keeps its name here while the exact tables remain unresolved. Parent order is ca
 no sex interpretation. `pedigree/candidate_sets.csv` lists the released configuration if resolved.
 A resolved zero has one empty configuration. A withheld row has no configuration entry.
 
+If a parent and child are supported but the direction conflicts with chromosome
+continuity, see `pedigree/undirected_pairs.csv`. A row with `relationship` equal to
+`parent_child` and `direction` equal to `unresolved` identifies the two samples
+in input order. Either could be the parent. A per-sample status of
+`parent_child_direction_unresolved` points to this table. The relationship
+adds no named parent, no count and no phase or recombination edge. A separate
+supported relationship for either sample can still appear in its own row.
+An empty table has the header only.
+
 For example, suppose a child has the supported parent A and the second parent is either B or C.
 The partial table shows A in `parent1`, a blank `parent2`, and count bounds of two and two.
 The complete table remains unresolved. The count view states two observed parents. The candidate
@@ -620,6 +629,7 @@ own sections.
 | `painting/pair_sharing.csv` | `sample_a`, `sample_b`, `ibd0`, `ibd1`, `ibd2`, `named_morgans`, `coverage`, `candidates`, `unidentified`, `abstained` |
 | `painting/pair_sharing_chromosomes.csv` | `contig`, `sample_a`, `sample_b`, `ibd0`, `ibd1`, `ibd2`, `named_morgans`, `coverage`, `candidates`, `unidentified`, `abstained` |
 | `pedigree/budget_assessment.csv` | `sample`, `assertion`, `release_error_budget`, `estimated_error`, `pair_risk`, `zero_risk`, `single_risk`, `partial_risk`, `set_size`, `set_risk` |
+| `pedigree/undirected_pairs.csv` | `sample_a`, `sample_b`, `relationship`, `direction` |
 | `pedigree/second_parent_sets.csv` | `sample`, `anchor`, `candidate`, `set_size`, `set_risk` |
 | `pedigree/relationships.csv` | `sample`, `parent1`, `parent2`, `parent_state`, `observed_parent_count`, `inference_status`, `release_evidence`, `relationship_basis`, `contamination_tier` |
 | `pedigree/partial_relationships.csv` | `sample`, `parent1`, `parent2`, `parent_state`, `observed_parent_count`, `inference_status`, `parent1_supported`, `parent2_supported`, `exact_configuration_resolved`, `observed_parent_count_minimum`, `observed_parent_count_maximum`, `release_evidence`, `relationship_basis`, `contamination_tier` |
@@ -711,6 +721,8 @@ toward the edge totals and the phase parent groups.
 | `issued_configurations` | Number of complete answers by issued state, including zero |
 | `exact_by_state` | Number of complete answers with the right count and names by issued state |
 | `second_set_answers` | Number of joint assertions with one named anchor and a second-parent set |
+| `undirected_pairs` | Parent-child relationships with no assigned direction |
+| `correct_undirected_pairs` | Such pairs with a direct relationship in either direction in the simulation truth |
 | `correct_set_counts` | Joint assertions on targets with exactly two observed parents |
 | `correct_set_anchors` | Joint assertions with a correctly named anchor, irrespective of the count |
 | `set_complement_trials` | Joint assertions with both the observed count and anchor correct |

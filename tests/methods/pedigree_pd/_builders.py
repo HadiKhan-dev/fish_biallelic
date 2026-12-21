@@ -32,7 +32,9 @@ def published_budget(morgans: float = 0.8, reverse: bool = False, second: tuple[
     set_risk = np.ones(5)
     if second:
         set_risk[4] = budget.RELEASE_ERROR / 2
-    claims = SimpleNamespace(kind=kinds, edges=parents, risks=risk, second_set=second_set, set_risk=set_risk)
+    claims = SimpleNamespace(
+        kind=kinds, edges=parents, risks=risk, second_set=second_set, set_risk=set_risk, undirected_pairs=(),
+    )
     summary = (ChromosomeSummaryView("one", 1, 1, 6, None, morgans),)
     axis = MaterialAxis(("one",), (0.0,), (morgans,), morgans, round(morgans))
     params = replace(fast_parameters(), reverse_conventions=reverse)
