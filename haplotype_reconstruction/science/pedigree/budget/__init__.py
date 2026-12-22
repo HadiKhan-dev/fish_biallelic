@@ -19,11 +19,11 @@ from .graph_release import (
     paths,
 )
 from .lineage import refine
+from .mapped import ranks
 from .nonpair_scoring import COLUMNS as SECONDARY_COLUMNS  # noqa: F401
 from .nonpair_scoring import PREDICTOR_NAMES as TRANSMIT_NAMES  # noqa: F401
 from .pair_scoring import NAMES as PAIR_NAMES  # noqa: F401
 from .parameters import (
-    BUDGET_CONSTANTS,
     ER_COVERAGE,
     KIND_PAIR,
     KIND_PARTIAL,
@@ -73,7 +73,7 @@ def _resolve_directions(raw, ends, evidence, kind, edges, second):
     return tuple(sorted((min(c, p), max(c, p)) for c, p in zip(withheld.tolist(), partners.tolist(), strict=True)))
 
 
-def predict(raw, sizes, n_contigs, evidence, *, curves, model):
+def predict(raw, sizes, n_contigs, evidence, *, curves, model, interval_morgans=None, chromosome_ends=None):
     """Release calibrated assertions from unphased copy tracks and pairwise SNP evidence.
 
     A label indexes its component's founder sequences. Conflict and support are local to each bin.
@@ -127,9 +127,32 @@ def predict(raw, sizes, n_contigs, evidence, *, curves, model):
         sig = signatures(raw, evidence)
     lp = paths(x, stats[0])
     exp = exposure_from_tables(x, stats[0], stats[1], b, lp, er, sig)
+    # No map or incomplete rival search leaves the fitted decisions alone.
+    transmission = np.empty((0, 0), dtype=np.float64)
+    if interval_morgans is not None and n - 1 <= TRIO_SCAN_CANDIDATE_CAP:
+        intervals = np.ascontiguousarray(interval_morgans, dtype=np.float64)
+        if intervals.shape != (b,) or not np.isfinite(intervals).all() or np.any(intervals < 0):
+            raise ValueError("expected a nonnegative finite Morgan span following each bin")
+        if np.any(intervals[ends - 1] != 0.0):
+            raise ValueError("genetic distance cannot span separate painting components")
+        if np.any(intervals > 0):
+            if chromosome_ends is None:
+                chromosome_ends = ends
+            chromosome_ends = np.ascontiguousarray(chromosome_ends, dtype=np.int64)
+            if (chromosome_ends.shape != (n_contigs,) or chromosome_ends[-1] != b
+                    or not np.all(np.diff(chromosome_ends) > 0)
+                    or not np.isin(chromosome_ends, ends).all()):
+                raise ValueError("chromosomes must partition the complete painting components")
+            # The ordinary scan already restarts at each component boundary.
+            # Recheck switches only if there are extra zero-distance intervals.
+            cuts = np.flatnonzero(intervals == 0.0) + 1
+            if len(cuts) == len(ends):
+                cuts = np.empty(0, dtype=np.int64)
+            with bounded_team(max(1, n)):
+                transmission = ranks(raw, intervals, x, *stats[:7], evidence, cuts, chromosome_ends)
     result = decide(
         x, stats[0], stats[1], n_contigs, b, flat, reuse, co, raw, ends, evidence, curves, model,
-        (lp, er, sig, exp), include_cycles=True,
+        (lp, er, sig, exp), transmission=transmission, include_cycles=True,
     )
     res_kind, res_edges, res_scores, res_risk, _res_amb, (pair_broken, single_broken, part_broken) = result
     p_edge_final = np.zeros((n, n), dtype=np.float64)
@@ -191,8 +214,7 @@ def predict(raw, sizes, n_contigs, evidence, *, curves, model):
     )
     pairs = _resolve_directions(raw, ends, evidence, res_kind, res_edges, second)
     refine(
-        x, stats[0], stats[1], n_contigs, b, (pair_broken, single_broken, part_broken),
+        x, stats[0], transmission, (pair_broken, single_broken, part_broken),
         res_kind, res_edges, res_risk, second, pairs,
-        BUDGET_CONSTANTS.qualified_pair_risk, BUDGET_CONSTANTS.qualified_partial_risk,
     )
     return Claims(*result[:5], second, risk, bins=b, search_counts=counts, undirected_pairs=pairs)

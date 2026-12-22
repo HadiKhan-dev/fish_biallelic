@@ -1,5 +1,20 @@
 # Changelog
 
+## 4.58.0 (22 December 2026)
+
+### Pedigree
+
+- Use the genetic distance observable for each transmission in place of
+  minimum chromosome and bin counts. Preserve the underlying forest
+  decisions when the map has no measurable span or the search is capped.
+- Fit the pair, one-parent and withdrawal scores on simulated pedigrees.
+  Require an advantage on shared observations before naming a parent.
+  Screen for inheritance through an unsampled generation using the
+  genetic map and independent assortment across chromosomes.
+- Preserve cycle exclusions through later withdrawals. Qualify pairs
+  that depend on a newly established parent count separately. The
+  statement error target remains 0.1%.
+
 ## 4.57.0 (22 December 2026)
 
 ### Pedigree

@@ -1544,7 +1544,7 @@ def test_rev452_f08_symmetric_pair_2cycle_no_resurrection(fitted_assets):
     for ci in range(8):
         c_sym[ci, 0, 0] = -200.0
         c_sym[ci, :, 1] = 1e-4
-    sc_s, ed_s, _, _, _ = graph_release._evaluate_core(
+    sc_s, ed_s, _, _, _, _ = graph_release._evaluate_core(
         x, p_sym, dyad, 2, b, flat, reuse, co, raw, ends, identical_evidence(raw), c_sym[0], old_model, lp,
     )
     assert ed_s[0, 0] == -1 and ed_s[1, 0] == -1
@@ -1562,14 +1562,14 @@ def test_rev452_f08_symmetric_pair_2cycle_no_resurrection(fitted_assets):
     x_asym = x.copy()
     x_asym[1, parameters.X_PAIR_ERROR] = 0.08  # lowers rank2[1] strictly below rank2[0]
     # Curve mapping high score -> 1e-5, lower positive score -> 8e-4 (both <= RELEASE_ERROR = 1e-3).
-    sc_raw0, _, _, _, _ = graph_release._evaluate_core(
+    sc_raw0, _, _, _, _, _ = graph_release._evaluate_core(
         x_asym, p_sym, dyad, 2, b, flat, reuse, co, raw, ends, identical_evidence(raw),
         np.array([[-200.0, 1.0], [1e6, 1.0]], dtype=np.float64), old_model, lp,
     )
     assert sc_raw0[0, 0] > sc_raw0[1, 0] > 0.0
     mid_t = 0.5 * (math.log2(sc_raw0[0, 0]) + math.log2(sc_raw0[1, 0]))
     c_asym = np.array([[-200.0, 8e-4], [mid_t - 1e-4, 8e-4], [mid_t + 1e-4, 1e-5], [1e6, 1e-5]], dtype=np.float64)
-    sc_a, ed_a, _, _, _ = graph_release._evaluate_core(
+    sc_a, ed_a, _, _, _, _ = graph_release._evaluate_core(
         x_asym, p_sym, dyad, 2, b, flat, reuse, co, raw, ends, identical_evidence(raw), c_asym, old_model, lp,
     )
     assert list(ed_a[0]) == [1, 2]
@@ -1700,12 +1700,12 @@ def test_rev452_f09_synchronous_post_withdrawal_permutation_invariance_and_casca
                 edges_[ci, 0] = pi
                 risk_[ci, state] = graph_release.RELEASE_ERROR / 4.0
                 scores_[ci, state] = 1.0
-            return np.zeros(n), np.zeros(n), np.zeros(n)
+            return (np.zeros(n), np.zeros(n), np.zeros(n)), np.zeros(n, bool)
 
         monkeypatch.setattr(graph_release, "_assemble_core", _fake_assemble)
         k_out, e_out, s_out, r_out, *_ = graph_release._assessment_core.py_func(
             x, pair, dyad, 3, b, flat, reuse, co, raw_p, ends, identical_evidence(raw_p), c_mod,
-            (*models[:3], models[3][:6]), lp, er, sig, exp
+            (*models[:3], models[3][:6]), lp, er, sig, exp, np.empty((0, 0)),
         )
         k_can = k_out[inv]
         e_can = np.where(e_out[inv] < 0, -1, perm[np.maximum(e_out[inv], 0)])
@@ -1803,12 +1803,12 @@ def test_rev452_f09_synchronous_post_withdrawal_permutation_invariance_and_casca
                     scores_[ci, parameters.KIND_SINGLE] = 1.0
                 if zero_rival_on_par:
                     risk_[2, parameters.KIND_ZERO] = graph_release.RELEASE_ERROR / 4.0
-                return np.zeros(n), np.zeros(n), np.zeros(n)
+                return (np.zeros(n), np.zeros(n), np.zeros(n)), np.zeros(n, bool)
 
             monkeypatch.setattr(graph_release, "_assemble_core", _fake_assemble2)
             k_out, *_ = graph_release._assessment_core.py_func(
                 x, pair, dyad, 3, b, flat, reuse, co, raw_base, ends, identical_evidence(raw_base), c_mod,
-                (*models[:3], models[3][:6]), lp, er, sig, exp
+                (*models[:3], models[3][:6]), lp, er, sig, exp, np.empty((0, 0)),
             )
             return k_out
 
@@ -1968,7 +1968,7 @@ def test_stage_two_replaces_both_tentative_parent_weights(monkeypatch, single):
     curves[0, :, 1] = 0.0015
     curves[2, :, 1] = 1e-8
     edges = np.full_like(pairs, -1)
-    monkeypatch.setattr(graph_release, "_evaluate_core", lambda *a: (scores, edges, None, None, None))
+    monkeypatch.setattr(graph_release, "_evaluate_core", lambda *a: (scores, edges, None, None, None, np.zeros(n, bool)))
     monkeypatch.setattr(graph_release, "predictors", lambda *a: None)
 
     def singles(*args):
@@ -1992,5 +1992,5 @@ def test_stage_two_replaces_both_tentative_parent_weights(monkeypatch, single):
     monkeypatch.setattr(graph_release, "_assemble_core", check)
     with pytest.raises(CheckedStageTwo):
         graph_release._assessment_core.py_func(
-            x, pairs, None, 2, 12, None, None, None, None, None, None, curves, (None,) * 4, None, None, None, None,
+            x, pairs, None, 2, 12, None, None, None, None, None, None, curves, (None,) * 4, None, None, None, None, np.empty((0, 0)),
         )

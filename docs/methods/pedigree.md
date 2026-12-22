@@ -50,9 +50,11 @@ scale. This is evidence of continuity and does not call a meiotic crossover.
 The reference-window painting on refitted founders supplies the ordered components. The stage records
 the working map length U over their informative spans. A selector switch probability theta contributes
 `-0.5 * log(1 - 2 * min(theta, 0.499999))` Morgans per boundary. Gaps between components contribute zero.
-Nominal units follow `unit_morgans` and `tail_morgans` for descriptive reporting. Neither U nor the number
-of nominal units is an input to the trained classifier or a release threshold. Information can still change
-with the number and extent of observations. Short panels may leave many questions unresolved.
+The report converts U into nominal units using `unit_morgans` and `tail_morgans`.
+The transmission decision uses the callable distance for each proposed relationship.
+A panel-wide length cannot say which transmissions were observable. The original
+forests still use their fitted contig and bin features. A chromosome count alone
+does not enable any additional transmission decision.
 
 A prepared component needs an observed selected marker whose mixed likelihood
 spread exceeds the painting precision floor. Trajectories restart at component
@@ -312,63 +314,138 @@ The scan costs O(B R) time and constant scratch per tested pair. R counts distin
 resolution intervals. The retention scale and floating-point precision bound R
 independently of chromosome length.
 
-### Transmission evidence on long panels
+### Transmission evidence on a genetic map
 
-The fitted scores can withhold a joint inheritance pattern even when the next best
-pair fits much worse. The estimated risk of naming a single donor is especially
-sensitive to population-wide sharing. Conversely, when an entire generation is
-unobserved, the best available pair can contain grandparents who conflict with
-the child over substantial stretches of the genome. Comparing only the two best
-ranks misses this distinction.
+The score for a pair asks whether both copies of the child could have come
+from those parents. The score for one name asks whether a donor is identifiable
+when the other parent may be missing. An additional check can withdraw a pair
+if other proposals in the same panel show much less conflict.
 
-Use the following additional evidence only in the calibrated range of at
-least 12 contigs and 512 bins with exhaustive pair search. Step 1 acts
-before reconsidering dependent claims. Steps 2 through 5 follow the
-orientation check.
-Here contigs count input chromosomes with usable data. Splitting a chromosome
-into more assembly components cannot by itself increase this count. A bin's
-contribution depends on how well its observed alleles distinguish the possible
-transmissions. The fractions below use that graded evidence.
+Use this evidence only with an exhaustive donor search. For up to 129 samples
+there are at most 128 potential donors per child. The bounded search on larger
+panels does not provide the same comparison with all alternatives. In that case
+or on a map with no measurable span, keep the underlying fitted graph.
 
-1. First check whether two other called trios have at most 0.1% mismatch
-   each on the scan's gap-weighted scale. A low value provides a check
-   on background error in this panel. Without two such observations,
-   skip this withdrawal check. For an existing
-   pair with at least 1% conflict to one donor, require the
-   pair's lead over the runner-up to be at least three times the larger dyad
-   conflict rate. Otherwise withdraw the pair and exclude it from further
-   proposals. Reconsider dependent singletons, open counts and zero counts
-   in the normal withdrawal wave before scoring sets of possible second
-   parents. Leave the child of a withdrawn pair unresolved in this pass.
-2. A strong trio requires at least half-panel coverage, at most 0.1% mismatch
-   for the trio and for each dyad, a two-percentage-point gap to competing pairs
-   and at least 2% incompatibility in the reverse comparison. The donors must
-   themselves differ, show distinguishable copies and contribute observable
-   transmission switches. These mismatch fractions measure inheritance
-   compatibility. The error probability of a released statement is calibrated
-   separately.
-3. A new pair requires a strong trio and established sampled-parent counts
-   for both donors. Counts of zero, one and two all qualify. Thus two parents
-   with sampled parents of their own can support a child in a later generation.
-4. An open-count statement requires at least 20 contigs, a unique compatible
-   donor with a strong trio of its own and clear conflict with both of that
-   donor's parents. Require evidence for both donor homologues and more
-   genotype changes in the child. Withhold when another well-observed
-   individual shares the child's diplotype over at least half the evidence
-   but contradicts the proposed donor. Require provisional transmissions
-   through at least two other donors sharing a sampled parent with the
-   proposed donor. These related observations are dependent. Qualification
-   measures errors across complete simulated pedigrees.
+**Exposure.** Reconstruct each interval on the same Haldane working map as the
+material summary. A numerical floor used by the selector contributes zero.
+The map may include fallback distances from a configured or estimated rate.
+Count an interval only within one component, with diploid calls and local SNP
+support at both ends for the comparison. Sum those distances in Morgans.
+A trio and a one-donor proposal for the same child can have different sums.
+
+The fit models informative distance as this callable span times the graded
+support fraction across bins. For a trio take the smallest of the two dyad
+fractions and the joint fraction. This approximation assumes support is
+distributed like the callable map. It can be less accurate where marker
+density or missing data vary systematically with map position. Splitting a
+component loses the boundary interval. It cannot create genetic distance.
+
+**Rival identities.** A smoothed score can favour the more complete of two
+otherwise indistinguishable proposals. For each rival, count evidence that
+supports the proposed transmission and contradicts the rival at the same
+bin. With affirmative mass $s$ and rival conflict mass $d$, the overlap is
+at least $\max(0,s+d-1)$. Sum this lower bound and require it to exceed
+the proposal's entire conflict mass, including sites the rival lacks. This
+is deliberately conservative. A missing observation supplies no evidence
+against either candidate. A competitor with no common evidence can therefore
+prevent an addition.
+
+**Skipping a generation.** A sampled grandparent can look like a parent when
+the intervening parent is absent. A crossover in the grandparent's gamete
+can pass through the missing parent. Seeing that crossover in the child
+does not establish the number of generations.
+
+Consider a putative parent in a trio. As a screen, ask how easily one
+unobserved intermediate could pass DNA of that grandparent's origin at
+all supported bins. At the first supported bin on a chromosome, the
+probability is $1/2$. Between adjacent supported bins at distance $d$
+Morgans, the Haldane switch probability is $r=(1-\exp(-2d))/2$. Multiply
+the chance of keeping that origin by $q=1-r$. This includes even numbers
+of crossovers between endpoints. Start again on another chromosome.
+A component break, plateau or missing endpoint contributes no transition
+information. Splitting a chromosome into components cannot add independent
+segregations.
+
+For an open count, two unobserved siblings might both pass on material
+from the same grandparent. The contributing sibling can change along the
+chromosome. Under independent meioses, the initial probabilities that one
+or both transmissions carry that origin are $1/2$ and $1/4$. Propagate
+those two masses with the transition matrix below, in that order, dropping
+paths with neither contribution at a supported bin.
+
+$$
+\begin{pmatrix}
+q^2+r^2 & rq \\
+2rq & q^2
+\end{pmatrix}
+$$
+
+In both cases use the negative log of the surviving mass. For each of
+$N-1$ possible grandparent identities, require at least
+$\log((N-1)/\epsilon)$ units of evidence in natural logs, where
+$\epsilon$ is the statement error budget. In a trio either proposed donor
+could be the substituted grandparent. We count identities because a single
+grandparent can occur in many candidate pairs. The screen precedes the
+graph decisions below.
+
+The probability calculation describes fixed observation points under a
+simple inheritance model. Here, a bin enters the calculation when the
+candidate has positive transmission support there, so the endpoints
+themselves depend on the data. Partial allele matches, shared ancestry,
+map error and other routes through unsampled relatives can mimic this
+signal. Only whole-pedigree simulation can assess the error rate of the
+resulting decisions under the simulated sampling law.
+
+**Order of decisions.** The coefficients and selection boundaries in
+[parameters.py](../../haplotype_reconstruction/science/pedigree/budget/parameters.py)
+come from simulated pedigrees. The three scores use separate logistic fits.
+The fit centers each predictor and divides by its standard deviation.
+It adds half the sum of squared slopes to the negative log likelihood,
+leaving the intercept unpenalized. Terms with a specified direction
+use nonnegative slopes after orienting the predictor. The stored
+coefficients include the change back to the original predictor scales.
+Their values rank evidence. They do not estimate the probability that a
+particular fish has the named parents.
+
+1. Before reconsidering dependent assertions, score each proposed pair
+   relative to the other pairs with callable span. The fit includes donor
+   conflict, separation, changes of the transmitted copy, repeated support,
+   panel error and the lead over the runner-up. Relative contrasts use
+   the square root of the raw callable span. The individual terms use
+   informative distance. Compute all contrasts before making withdrawals.
+   At equal cost for losing a correct pair and retaining an incorrect one,
+   withdraw at nonpositive fitted log odds. Reconsider affected counts and
+   marginal names before scoring any sets of second parents.
+2. After orientation and set decisions, rank trios by inheritance conflict,
+   the lead over the runner-up, reverse compatibility, donor separation,
+   graded support and genetic distance. A qualifying pair must be
+   distinguishable on common observations. Both reverse comparisons must
+   be observed and the two donors must distinguish their copies.
+3. Add a pair only when both donors have supported counts. Counts of zero,
+   one and two all qualify. A parent with sequenced parents of its own can
+   therefore support children in later generations.
+4. For a child without a qualifying trio, consider one name with the other
+   parent's sampling status left open. The donor must have a strong trio
+   of its own and be uniquely favoured over the alternatives. The
+   one-donor score uses conflict, exposed inheritance, directional changes,
+   alternative donors, distance and family support. Require evidence for a
+   switch of the transmitted donor copy within a component. When a map
+   plateau occurs, check the exchange again with tracks split at each
+   zero-distance interval. Independent
+   assortment alone can make a grandparent look like a parent if two
+   unsampled siblings both transmit that grandparent's material.
 5. Exclude previous cycle withdrawals, ambiguous orientations and members of
    second-parent sets from new assignments. In the joint graph include all
    proposed and existing edges, every possible second parent and both
    orientations of ambiguous dyads. If an added edge lies in a strongly
    connected component with its endpoints mutually reachable, reject its
    entire proposed statement. Remove marginal proposals that lose their donor's
-   trio before counting supporting relatives.
+   trio in the same pass.
 6. A pair can give its child an exact parent count during this pass. For
    strong trios still waiting on those counts, propagate support from the
    established counts until no further trio has both donors resolved.
+   A higher fitted boundary applies to these dependent additions because
+   an error in a newly established count could propagate down the graph.
    A closed loop cannot establish its own support. Check all these proposals
    together for cycles against the earlier graph, then propagate again
    without the rejected proposals. This second propagation prevents a
@@ -384,8 +461,14 @@ Sparse or isolated pedigrees may lack the evidence required for an additional
 call. In particular, related unsampled parents can transmit the same
 grandparent's material through both sides of a pedigree.
 
-The withdrawal is in [graph_release.py](../../haplotype_reconstruction/science/pedigree/budget/graph_release.py)
-and the transmission checks are in [lineage.py](../../haplotype_reconstruction/science/pedigree/budget/lineage.py).
+[Mapped transmission](../../haplotype_reconstruction/science/pedigree/budget/mapped.py)
+uses one temporary vector of B entries per worker. A strong proposal can
+require testing every rival on B bins, with early termination once a lead
+is established. The extra work is bounded by $O(N B P^2)$ for the fixed
+scan cap $P=128$ and is skipped above that cap. It uses constant-time
+lookups on the existing founder tables. See also
+[withdrawal](../../haplotype_reconstruction/science/pedigree/budget/graph_release.py)
+and [graph propagation](../../haplotype_reconstruction/science/pedigree/budget/lineage.py).
 
 ### How the error target was checked
 
@@ -456,107 +539,117 @@ errors came from the later-brood omission design, which contributed
 and 1,047 respectively. Those smaller samples cannot establish a separate
 0.1% bound for each design.
 
-### Long-panel qualification
+### Mapped transmission qualification
 
-Calibration of the first pass used 638,976 independent simulated pedigrees. Three quarters
-came from crosses enriched for differentiated founder populations, including
-contemporaneous sampling of two offspring generations. The other quarter
-included related founders, missing generations, short maps, backcrosses
-and broad variation in parental visibility. The simulator transmitted
-both copies through the complete pedigree before masking samples. A
-grandparent never replaced a missing parent in the truth. Sample order was
-randomized and some contigs were split into multiple components.
+In simulated crosses the full pedigree generates transmissions before any
+parents are hidden. A missing parent's parent stays a grandparent in the
+truth. Three quarters of the draws use crosses enriched for differentiated
+founders and overlapping generations. The rest cover broader structures,
+including related founders, backcrosses and missing generations. A quarter
+of draws vary chromosome count from 2 to 32, mean genetic length from
+0.035 to 3.5 Morgans and marker density. Some panels have unequal lengths
+and some components are split. Sample order is randomized.
 
-Each pedigree contributes once to each class it receives. A single wrong
-statement in the class makes that pedigree a failure. For an open count the
-parent must be correct, regardless of whether another parent was sampled.
-For a pair both parents must be correct. One-sided 95% Clopper–Pearson
-upper limits on these conditional error frequencies give empirical group
-allowances, rounded upward to one significant digit. They describe the
-simulation mixture. They are not individual posterior probabilities.
+Fitting used 73,728 simulated pedigrees. We compared ranking variants and
+selected the first pair and open-count boundaries on a different 49,152
+pedigrees. We maximized retained proposals at the most conservative
+development target tested, an empirical error rate of 0.02% among pedigrees
+receiving those proposals. The retention fit also used 24,576 additional
+simulations with severe observation error or blocks of missing calls. A
+criterion based only on the proposed pair had removed too many correct
+pairs in that experiment.
 
-| Class | Issuing pedigrees | With errors | Upper limit |
+A further development sample of 393,216 pedigrees exposed errors in pairs
+supported by counts established in the same pass. We used the interval
+between adjacent scores that retained the most such pairs subject to an
+upper error estimate of 0.1%. The screening calculation used a one-sided
+99% binomial upper limit to allow for five groups. These samples influenced
+the decision and provide no independent accuracy estimate.
+
+In a second development sample of 393,216 pedigrees, two of the 4,983
+pedigrees receiving dependent additions had a wrong pair. The one-sided
+95% upper bound was 0.126%, above the budget. In both cases a grandparent
+substituted for a missing parent. Both proposed donors showed crossover
+evidence. Removing the strongest chromosome's contribution prevented
+only one error. These observations motivated the grandparent screen.
+
+On 98,304 additional short panels with overlapping generations and two to
+eight chromosomes, an early candidate made 64 errors in new statements.
+The grandparent screen reduced this to one error among 7,781 additions.
+It also withheld many correct calls. A replay on saved TroMau paintings
+recovered 63 of the 72 manually reviewed directions. The nine omissions
+prompted us to revisit the open-count boundary, which we had selected
+before adding the screen. This use of TroMau makes agreement with the
+reviewed set a consistency check. We selected the new boundary using
+only the first 393,216 simulated development pedigrees, with the same 99%
+screen as for dependent pairs. Among eligible nonnegative scores, the
+selected boundary retained 412,517 names. Of 56,507 issuing pedigrees,
+39 had an error. Selection used simulation truth only. On the short panels
+the final graph made 5 errors among 9,427 new statements. Four of
+2,715 open-count additions were wrong (0.147%), above the aggregate target
+in this short-panel subgroup. These are development results.
+
+**Independent checks.** For each group, count a pedigree once if it issued
+at least one statement in that group, and once as a failure if any of those
+statements was wrong. The table shows failures divided by issuing pedigrees
+and the one-sided 95% Clopper–Pearson upper limit. Calibration and verification
+each used 1,179,648 new pedigrees. A further 393,216 independent pedigrees
+supplied the same observations to both releases. Group limits are individual.
+They do not describe a single pedigree's risk or give simultaneous coverage
+for every cross design.
+
+| Group | Calibration | Verification | Paired check |
 | --- | ---: | ---: | ---: |
-| Additional pairs | 53,302 | 0 | 0.00562% |
-| Existing pairs meeting the same criteria | 196,179 | 0 | 0.00153% |
-| Both classes of qualifying pairs | 204,778 | 0 | 0.00146% |
-| Additional open-count names | 17,754 | 2 | 0.03546% |
+| New pair, prior counts | 5 / 170,360 (0.0062%) | 3 / 170,938 (0.0045%) | 1 / 56,923 (0.0083%) |
+| New pair, dependent | 1 / 14,605 (0.0325%) | 3 / 14,478 (0.0535%) | 0 / 4,820 (0.0621%) |
+| One name, open count | 131 / 169,625 (0.0893%) | 131 / 169,710 (0.0892%) | 45 / 56,501 (0.1021%) |
+| Existing pair, prior counts | 1 / 370,867 (0.0013%) | 3 / 370,962 (0.0021%) | 0 / 123,516 (0.0024%) |
+| Existing pair, dependent | 0 / 71,605 (0.0042%) | 1 / 71,352 (0.0066%) | 0 / 23,778 (0.0126%) |
 
-The larger pair allowance replaces the fitted error estimate for existing
-pairs meeting these conditions and also applies to newly named
-pairs. Both groups use the same evidence criteria. New open-count statements
-receive their own group allowance. Individual fitted scores and the scoring
-curves for the other statements are unchanged. A complete
-pedigree can contain multiple sibships and many related children.
-Counting those children as independent trials would overstate precision.
+The paired check missed one prespecified limit. For open counts the
+observed rate was 0.0796%, but its upper limit was 0.1021%, above 0.1%.
+The separate verification rate was 0.0772%. At that rate, 56,501 issuing
+pedigrees would give 43.6 failures on average with a standard deviation
+of 6.6. We attribute the difference in the bounds to sampling variation
+and the smaller size of the paired sample. The paired sample alone does
+not establish the target for this group. We kept the samples separate
+and did not adjust the model or extend the test after seeing this result.
 
-On a separate fixed sample of 638,976 simulated pedigrees, 4.55 made
-2,940 erroneous statements out of 14,328,990 and the first pass made
-1,999 out of 14,689,999. Correct named links increased from 18,699,967
-to 19,272,514 out of 39,103,649 possible directed links to sampled
-parents. Wrong named links fell from 5,656 to 3,791. This comparison
-includes 118 correct links lost and 572,665 gained.
+The reported group allowances round the calibration limits up to the next
+0.01 percentage point, using the larger of the first-pass limits for new
+and existing pairs. The allowances do not enter the ranking. Over all
+reported statements, verification found 1,018 of 25,581,310 (0.0040%) wrong.
+Separate simulation designs can have higher error rates. Unobserved
+relatives, particularly grandparents, remain a source of mistaken names.
+In verification, all 132 wrong open-count names in this group were
+grandparents of third-generation offspring with no sampled parents.
 
-| Confirmation class | Issuing pedigrees | With errors | Upper limit |
-| --- | ---: | ---: | ---: |
-| Additional pairs | 53,229 | 0 | 0.00563% |
-| Existing qualifying pairs | 195,713 | 0 | 0.00153% |
-| Additional open-count names | 17,317 | 1 | 0.02739% |
+For F3 offspring, 136 of 482,013 additional statements were wrong
+(0.0282%). Counting each pedigree once, 135 of the 89,471 pedigrees
+with F3 additions had at least one wrong F3 addition (0.151%).
+This excess recurred in calibration (132 of 89,320) and in the paired
+comparison (45 of 29,652). Across generations, all 138 additions for
+offspring with neither parent sampled were wrong. In this setting, any
+newly named parent is necessarily incorrect.
 
-All 16,381 new pairs where both donors had two called parents were
-correct in this sample. The open-count error named a grandparent when
-both parents were unsampled. Only 603 pedigrees received added
-open-count names in the third offspring generation. The upper limit
-for that subgroup was 0.78%. The pooled estimate cannot establish
-the error target separately for that generation or for any real cross.
-Both unsampled parents in that error were full siblings. They could
-each transmit part of the same grandparent's genome. The child could
-then share an allele with that grandparent across nearly the entire
-panel, even though the shared copy came through different parents.
+Risk also varied with the genetic length of the panel. Among pedigrees
+receiving additions in verification, 98 of 80,772 had a wrong addition
+on maps from 5 to under 20 Morgans (0.121%). On maps of at least
+20 Morgans, 38 of 187,872 did (0.020%). These comparisons describe the
+simulated mixtures within each group. They do not isolate the effect of
+map length.
 
-### Pairs supported by newly established parent counts
-
-For the next step we used a fresh calibration sample of 1,179,648
-pedigrees from the same mixture. We separated new pairs from pairs
-that already had both names but gained support when the donors' own
-counts became clear. We counted failures by issuing pedigree for each
-group and rounded the one-sided 95% upper limit up to the next
-0.01 percentage point. The allowances affect reported risk only.
-
-| Calibration group | Issuing pedigrees | With errors | Upper limit | Allowance |
-| --- | ---: | ---: | ---: | ---: |
-| Newly named pairs | 6,752 | 0 | 0.04436% | 0.05% |
-| Existing pairs with new support | 31,147 | 0 | 0.00962% | 0.01% |
-
-We fixed both allowances before testing another 1,179,648 simulated
-pedigrees. The additional step named 12,256 pairs and reassessed
-136,740 existing pairs. Neither group contained a wrong pair. The
-one-sided 95% upper limits were 0.04428% across 6,764 pedigrees
-receiving new pairs and 0.00959% across 31,239 pedigrees receiving
-reassessed pairs. These limits apply separately to the two groups.
-Only 538 pedigrees received new pairs in the third offspring generation.
-All 800 such pairs were correct, but the upper limit for that subgroup
-was 0.55528%. The broader designs supplied only 51 pedigrees with new
-pairs, too few for a separate 0.1% bound.
-
-On this confirmation sample we compared the complete 4.57 decision
-with 4.55 on the same simulated observations. The input contained
-72,184,179 directed links to sampled parents. The statement error rate
-counts every incorrect issued assertion, including incorrect parent
-counts and second-parent sets.
-
-| Release | Correct links | Wrong links | Issued statements | Wrong statements | Statement error rate |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 4.55 | 34,582,790 | 10,138 | 26,493,477 | 5,310 | 0.02004% |
-| 4.57 | 35,668,447 | 7,077 | 27,176,121 | 3,771 | 0.01388% |
-
-The relative gain in correct links was 3.139%. Correct links for
-third-generation offspring increased by 22,329 overall. Within the
-294,222 pedigrees designed to sample two offspring generations together,
-the third generation lost 22 correct links while wrong links fell
-from 4,528 to 1,909. These designs include unsampled parents with
-sampled full siblings. The direction of the overall change need
-not hold in each family structure.
+In the paired comparison, correct named links changed from
+10,509,153 to 11,198,578, a change of +6.56% (95% interval +6.50% to +6.62%).
+Wrong names changed from 2,319 to 537. Wrong statements fell from
+1,230 of 8,017,679 to 352 of 8,528,601. Correct statements
+across all assertion types changed from
+8,016,449 to 8,528,249, a change of +6.38% (95% interval +6.32% to +6.44%).
+Relative differences use the ratio of totals, with uncertainty from the
+paired differences at pedigree level. Counts include only sampled
+individuals. Every simulation retains the ancestry through unsampled individuals
+when scoring the claims. The results describe the specified simulation
+mixture. There is no independent truth for the real cross.
 
 ### Directed parent recovery on common simulated observations
 

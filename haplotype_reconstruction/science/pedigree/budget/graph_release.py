@@ -14,7 +14,6 @@ from .nonpair_scoring import _nonpair_core, combine, evidence0, odds, predictors
 from .nonpair_scoring import evidence as single_evidence
 from .pair_scoring import _spread_soft, components, pair_evidence, ranks
 from .parameters import (
-    BUDGET_CONSTANTS,
     CO_CALLABLE,
     CO_RESIDUAL,
     CORROB_SCALE,
@@ -33,7 +32,6 @@ from .parameters import (
     KIND_UNRESOLVED,
     KIND_ZERO,
     REUSE_SCALE,
-    TRIO_SCAN_CANDIDATE_CAP,
     X_COPARENT_CONFLICT,
     X_COPARENT_LINK,
     X_COPARENT_VOTE,
@@ -73,6 +71,7 @@ from .parameters import (
 )
 from .preprocessing import _gbdt_eval, account_for_noise, singleton_risk
 from .scan import metrics, whole_score
+from .mapped import withdraw
 
 # Development scales on the number of singleton labels per diploid position,
 # the joint mass of unexplained dyads and ancestry gaps, and the probability
@@ -86,12 +85,6 @@ DEPTH_SCALE = 0.05
 OPPORTUNITY_SCALE = 7.0
 PAIR_LOAD = 2.5
 
-_TRIO_CONTIGS = BUDGET_CONSTANTS.trio_contigs
-_TRANSMISSION_BINS = BUDGET_CONSTANTS.transmission_bins
-_SUBSTANTIAL_CONFLICT = BUDGET_CONSTANTS.substantial_conflict
-_CLEAN_PEER_TRIOS = BUDGET_CONSTANTS.clean_peer_trios
-_TRANSMISSION_CONFLICT = BUDGET_CONSTANTS.transmission_conflict
-_CONFLICT_MULTIPLE = BUDGET_CONSTANTS.conflict_multiple
 MARGINAL_LOAD = 0.5
 EXCLUSION_WEIGHT = 30.0
 COMPLEMENT_WEIGHT = 12.0
@@ -692,13 +685,13 @@ def _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curve, model, l
             scores[c, 2] = v[c, 35] * math.sqrt(min(1.0, aux[c, 1] / 100.0)) * cov_gate
             if scores[c, 2] > 0:
                 tr[c] = metrics(x, d, raw, ends, evidence, c, int(x[c, X_SINGLE_DONOR]))
-    return scores, edges, tr, amb, aux
+    return scores, edges, tr, amb, aux, broken_pair
 
 
 @kernel(overloads=OVERLOADS["graph_release.evaluate"], cache=True, nogil=True)
 def evaluate(x, p, d, h, b, f, r, co, raw, ends, evidence, curve, model):
     """Skip-generation competition plus inherited-switch support for a named single."""
-    return _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curve, model, paths(x, p))
+    return _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curve, model, paths(x, p))[:5]
 
 
 @kernel(overloads=OVERLOADS["graph_release._descriptors_cached"], cache=True, nogil=True, parallel=True)
@@ -1007,7 +1000,7 @@ def _assemble_core(
             kind[c] = KIND_UNRESOLVED
         if risk[c, KIND_ZERO] <= RELEASE_ERROR and pooled[c] > 0.0:
             kind[c] = KIND_ZERO
-    return direct, sib, link
+    return (direct, sib, link), broken_part
 
 
 @kernel(overloads=OVERLOADS["graph_release._single_scores"], cache=True, nogil=True, parallel=True)
@@ -1026,62 +1019,31 @@ def _single_scores(a, base, trees, raw, ends, evidence, x, h, b, edges, p_edge=N
     return out, cached_spread
 
 
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _exclude_weak_pairs(x, p, d, h, b, kind, edges, pair_broken):
-    """A weak pair can represent grandparents when the intervening generation is absent."""
-    if h < _TRIO_CONTIGS or b < _TRANSMISSION_BINS or len(kind) - 1 > TRIO_SCAN_CANDIDATE_CAP:
-        return
-    # Measure the background once, before simultaneous exclusions. Siblings
-    # can replicate low noise but need not be statistically independent.
-    clean = 0
-    for j in range(len(kind)):
-        if kind[j] == KIND_PAIR and x[j, X_PAIR_ERROR] <= _TRANSMISSION_CONFLICT:
-            clean += 1
-    for child in range(len(kind)):
-        if kind[child] != KIND_PAIR:
-            continue
-        if clean - int(x[child, X_PAIR_ERROR] <= _TRANSMISSION_CONFLICT) < _CLEAN_PEER_TRIOS:
-            continue
-        worst = 0.0
-        for side in range(2):
-            parent = p[child, side]
-            mass = d[child, parent, D_KNOWN]
-            if mass > 0.0:
-                worst = max(worst, d[child, parent, D_INCOMPATIBLE] / mass)
-        if worst >= _SUBSTANTIAL_CONFLICT and x[child, X_PAIR_GAP] < _CONFLICT_MULTIPLE * worst:
-            kind[child] = KIND_UNRESOLVED
-            edges[child, 0] = -1
-            edges[child, 1] = -1
-            pair_broken[child] = True
-
-
 @kernel(overloads=OVERLOADS["graph_release._assessment_core"], cache=True, nogil=True)
-def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, lp, er, sig, exp):
+def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, lp, er, sig, exp, transmission):
     old, base, trees, extras = model
     n = len(p)
-    scores, edges, tr, amb, aux = _evaluate_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves[0], old, lp)
+    scores, edges, tr, amb, aux, pair_broken = _evaluate_core(
+        x, p, d, h, b, f, r, co, raw, ends, evidence, curves[0], old, lp
+    )
     has_tr = scores[:, 2] > 0.0
     # Build Stage-1 soft child-exclusion matrix p_edge (D09-03) for _single_scores and downstream stages.
     risk_pair_s1 = estimate(scores[:, 0], curves[0])
-    pair_broken = np.zeros(n, np.bool_)
     p_edge = np.zeros((n, n), np.float64)
     for j in range(n):
         if edges[j, 0] >= 0:
             p_edge[j, edges[j, 0]] = 1.0
             if edges[j, 1] >= 0:
                 p_edge[j, edges[j, 1]] = 1.0
-        elif p[j, 0] >= 0 and scores[j, 0] > 0.0:
-            if risk_pair_s1[j] <= RELEASE_ERROR:
-                pair_broken[j] = True
-            else:
-                wj = _risk_to_edge_prob(risk_pair_s1[j])
-                if wj > 0.0:
-                    p0 = p[j, 0]
-                    p1 = p[j, 1]
-                    if edges[p0, 0] != j and edges[p0, 1] != j:
-                        p_edge[j, p0] = wj
-                    if p1 >= 0 and edges[p1, 0] != j and edges[p1, 1] != j:
-                        p_edge[j, p1] = wj
+        elif not pair_broken[j] and p[j, 0] >= 0 and scores[j, 0] > 0.0:
+            wj = _risk_to_edge_prob(risk_pair_s1[j])
+            if wj > 0.0:
+                p0 = p[j, 0]
+                p1 = p[j, 1]
+                if edges[p0, 0] != j and edges[p0, 1] != j:
+                    p_edge[j, p0] = wj
+                if p1 >= 0 and edges[p1, 0] != j and edges[p1, 1] != j:
+                    p_edge[j, p1] = wj
     a = predictors(x, scores, tr, co, h, aux)
     single_s, cached_spread = _single_scores(a, base, trees, raw, ends, evidence, x, h, b, edges, p_edge)
     scores[:, 2] = single_s
@@ -1153,7 +1115,7 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model
     original = scores[:, 1].copy()
     kind_pre_s3 = kind.copy()
     r_zero_s2 = risk[:, KIND_ZERO].copy()
-    details = _assemble_core(
+    details, part_broken = _assemble_core(
         x,
         p,
         d,
@@ -1180,7 +1142,7 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model
         p_edge,
     )
     r_zero_raw = _raw_zero_risks(scores, risk, curves[6])
-    part_broken = np.zeros(n, np.bool_)
+    # Retain the original cycle exclusion even if a later risk or edge changes.
     for j in range(n):
         if kind_pre_s3[j] == KIND_UNRESOLVED and edges[j, 0] < 0 and kind[j] == KIND_UNRESOLVED:
             r_p_c0 = _competing_risk(
@@ -1216,7 +1178,7 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model
             edges[i, 1] = -1
     # Keep pre_edges intact. The ordinary wave revisits dependent singles,
     # partials and zeros before scoring any sets of possible second parents.
-    _exclude_weak_pairs(x, p, d, h, b, kind, edges, pair_broken)
+    withdraw(transmission, kind, edges, pair_broken)
     any_withdrawn = False
     for i in range(n):
         if pre_edges[i, 0] >= 0 and edges[i, 0] < 0:
@@ -1422,7 +1384,7 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model
     return kind, edges, scores, risk, amb, original, details, (pair_broken, broken_single, part_broken)
 
 
-def assessment(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, shared=None, *, include_cycles=False):
+def assessment(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, shared=None, *, transmission=None, include_cycles=False):
     """Evaluate and assemble calibrated pedigree assertions (Python wrapper delegating to cached 1-overload kernels)."""
     if shared is None:
         lp = paths(x, p)
@@ -1434,14 +1396,17 @@ def assessment(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, shar
     else:
         lp, er, sig, exp = shared
     # Joint set scoring occurs only after the final graph withdrawals.
+    if transmission is None:
+        transmission = np.empty((0, 0), dtype=np.float64)
     graph_model = (model[0], model[1], model[2], model[3][:6])
-    result = _assessment_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, graph_model, lp, er, sig, exp)
+    result = _assessment_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, graph_model, lp, er, sig, exp, transmission)
     return result if include_cycles else result[:7]
 
 
-def decide(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, shared=None, *, include_cycles=False):
+def decide(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, shared=None, *, transmission=None, include_cycles=False):
     """Single shared risk for the complete sampled-parent statement, calibrated on inheritance simulations."""
     result = assessment(
-        x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, shared, include_cycles=include_cycles,
+        x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, shared,
+        transmission=transmission, include_cycles=include_cycles,
     )
     return result[:5] + result[7:]

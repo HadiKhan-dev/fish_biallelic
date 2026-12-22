@@ -137,8 +137,8 @@ def _meiosis(rng: np.random.Generator, raw: np.ndarray, parent: int, ends: np.nd
 def test_parameter_and_overload_hygiene():
     assert TRIO_SCAN_CANDIDATE_CAP == 128
     assert type(TRIO_SCAN_CANDIDATE_CAP) is int
-    # The exhaustive scan cap is independent of the 22 transmission checks and risk settings.
-    assert len(dataclasses.fields(parameters.BudgetConstants)) == 37
+    # The exhaustive scan cap is independent of mapped ranks and calibrated risks.
+    assert len(dataclasses.fields(parameters.BudgetConstants)) == 22
     assert {k for k in ped_budget_kernels.OVERLOADS if k.startswith("scan.")} == {
         "scan.direction_conflicts", "scan.metrics", "scan.observed", "scan.popcount", "scan.scan", "scan.whole_score",
     }

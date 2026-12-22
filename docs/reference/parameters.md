@@ -823,27 +823,12 @@ Source: [haplotype_reconstruction/science/pedigree/budget/parameters.py](../../h
 | `flat_reference_samples` | `16.0` | samples | PD18; reference cohort size mapping mean donor flatness to N-invariant effective flat mass. |
 | `diffuse_scale` | `0.25` | dimensionless | PD18; Herfindahl dominance concentration scale in postgraph link scoring. |
 | `name_conflict_weight` | `300.0` | per unit of single-donor conflict | PD18. Inflate the calibrated singleton risk for observed conflict with the named donor. |
-| `trio_contigs` | `12` | contigs | PD18. Lower boundary of the long-panel trio qualification experiments. |
-| `transmission_bins` | `512` | bins | PD18. Require a substantial marker panel as well as multiple contigs. |
-| `partial_contigs` | `20` | contigs | PD18. Require more segregation evidence for an open count than for a joint trio. |
-| `transmission_coverage` | `0.5` | fraction of bins | PD18. Require callable evidence across at least half the panel for each comparison used as an anchor. |
-| `transmission_conflict` | `0.001` | fraction of callable evidence | PD18. Upper mismatch rate in a near-complete transmission. Distinct from the error budget. |
-| `trio_separation` | `0.02` | fraction of callable evidence | PD18. Minimum trio advantage, reverse incompatibility and separation of its two donors. |
-| `donor_exchanges` | `0.05` | forced switches per contig | PD18. Require evidence of transmission from both homologues of each named donor. |
-| `exposed_copy` | `0.05` | fraction of evidence | PD18. Require child material outside the nominated donor, relative to bins for trios and callable mass for open counts. |
-| `trio_heterozygosity` | `0.25` | fraction of bins | PD18. Each donor must carry distinguishable copies on a substantial part of the panel. |
-| `partial_heterozygosity` | `0.5` | fraction of callable evidence | PD18. Distinguishable donor copies when a second parent is unavailable. |
-| `partial_novelty` | `0.1` | changes per contig | PD18. Minimum excess of child over donor genotype changes, separately from forced switches. |
-| `alternate_conflict` | `0.005` | fraction of callable evidence | PD18. Minimum conflict needed to distinguish another donor from a near-complete transmission. |
-| `ancestor_conflict` | `0.05` | fraction of callable evidence | PD18. Each of the proposed donor's two parents must be inconsistent as a direct parent. |
-| `relative_identity` | `0.5` | fraction of callable evidence | PD18. Withhold when a close match over at least half the evidence contradicts the donor. |
-| `additional_donors` | `2` | other candidate donors | PD18. Require transmissions through multiple distinct relatives of a marginal donor. |
-| `substantial_conflict` | `0.01` | fraction of callable evidence | PD18. Check for a skipped generation when one donor has substantial dyad conflict. |
-| `clean_peer_trios` | `2` | other children | PD18. Require replicated low trio mismatch elsewhere before interpreting a local conflict. This protects panels where painting error raises conflict throughout. |
-| `conflict_multiple` | `3.0` | dimensionless | PD18. Required pair advantage relative to its less compatible donor in that check. |
-| `qualified_pair_risk` | `6e-05` | probability | PD18. Rounded upper family error estimate among qualifying trios, covering both established and added pairs. |
-| `qualified_partial_risk` | `0.0004` | probability | PD18. Rounded upper family error estimate among added open-count donor statements. |
-| `later_pair_risk` | `0.0005` | probability | PD18. Family error allowance for newly named pairs that depend on earlier pair additions. |
+| `trio_boundary` | `5.889688173858577` | rank | PD18. Simulated whole-pedigree selection boundary for pair evidence with established counts. |
+| `open_boundary` | `7.246658364625054` | rank | PD18. Simulated whole-pedigree selection boundary for one name with the parent count left open. |
+| `later_boundary` | `7.121747120804896` | rank | PD18. Simulated boundary for additional pairs supported by counts first established in this pass. |
+| `qualified_pair_risk` | `0.0001` | probability | PD18. Rounded upper family error estimate among qualifying trios, covering both established and added pairs. |
+| `qualified_partial_risk` | `0.0009` | probability | PD18. Rounded upper family error estimate among added open-count donor statements. |
+| `later_pair_risk` | `0.0004` | probability | PD18. Family error allowance for newly named pairs that depend on earlier pair additions. |
 | `regraded_pair_risk` | `0.0001` | probability | PD18. Separate family error allowance for existing pairs supported by earlier additions. |
 ## science.pedigree.budget.parameters
 
@@ -851,7 +836,13 @@ Source: [haplotype_reconstruction/science/pedigree/budget/parameters.py](../../h
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
+| `TRIO_BETA` | `(37.012277994527594, 16.022656052614895, 12.677658718347775, 25.441168740812643, 1.7711212834225292, 0.3163718958070467, 0.5447871078802045, 6.332055253400062, 1.6578387819085296, 0.8120388242458647)` | See model | Logistic rankings fitted to simulated transmissions. Fixed slopes act on the terms in mapped.py, followed by the intercept. Scores are not posterior risks. |
+| `OPEN_BETA` | `(65.8002902697378, 9.539911197116899, 0.5131776239967115, 0.915090235855682, 16.470155030970115, 1.1753320839986756, 6.286825970179871, 0.41518797648755656, 0.29407356946380747, -2.7812462863167333)` | See model | Named column indices and frozen numerical constants for the budget pedigree subsystem. |
+| `RETENTION_BETA` | `(31.801276437768912, 70.77832259297442, 14.757223584430351, 3.5367154915524455, 0.2676067669614117, 0.18584246265537574, 6.585049995706838, 3.8919385923698018, -2.563026991170898, 0.46471739078325086, 0.07257865643275815, 18.98646430325889, 61.95830073882943, -63.09167298440539, -19.312458668083096, -0.2685556550962144, -0.08183403535577473, 1.750287075581503, 1.3823105080124218, -3.2721387165970297, 0.21461626808515025, -6.99471846555061, 4.0409621477562645)` | See model | Named column indices and frozen numerical constants for the budget pedigree subsystem. |
 | `BUDGET_CONSTANTS` | `BudgetConstants()` | See model | Named column indices and frozen numerical constants for the budget pedigree subsystem. |
+| `TRIO_BOUNDARY` | `BUDGET_CONSTANTS.trio_boundary` | See model | Named column indices and frozen numerical constants for the budget pedigree subsystem. |
+| `OPEN_BOUNDARY` | `BUDGET_CONSTANTS.open_boundary` | See model | Named column indices and frozen numerical constants for the budget pedigree subsystem. |
+| `LATER_BOUNDARY` | `BUDGET_CONSTANTS.later_boundary` | See model | Named column indices and frozen numerical constants for the budget pedigree subsystem. |
 | `H_SCALE` | `BUDGET_CONSTANTS.h_scale` | See model | Module-level scalar bindings for Numba @njit kernels (exact mirrors of BUDGET_CONSTANTS). contig/component count rational scale |
 | `B_SCALE` | `BUDGET_CONSTANTS.b_scale` | See model | bin count rational scale |
 | `CORROB_SCALE` | `BUDGET_CONSTANTS.corrob_scale` | See model | local family corroboration rational scale |

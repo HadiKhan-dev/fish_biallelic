@@ -388,7 +388,7 @@ def test_a26_06b_exact_kind_partial_reeval_keeps_robust_and_withdraws_fragile(mo
     graph_model = (*model[:3], model[3][:6])
     out_full = graph_release._assessment_core(
         x, stats[0], stats[1], 1, B, flat, reuse, co, raw, ends,
-        identical_evidence(raw), curves, graph_model, lp, er, sig, exp_base,
+        identical_evidence(raw), curves, graph_model, lp, er, sig, exp_base, np.empty((0, 0)),
     )
     assert out_full[0].shape == (n,)
 

@@ -601,13 +601,14 @@ def test_n5_graph_release_selective_cs_none_reset(monkeypatch):
         kind_[2] = parameters.KIND_PAIR
         edges_[2] = [1, 3]
         risk_[2, parameters.KIND_PAIR] = 5e-4
-        return np.zeros(n), np.zeros(n), np.zeros(n)
+        return (np.zeros(n), np.zeros(n), np.zeros(n)), np.zeros(n, dtype=np.bool_)
 
     monkeypatch.setattr(graph_release, "_linkscore_core", _spy_ls)
     monkeypatch.setattr(graph_release, "_assemble_core", _fake_assemble)
+    # Isolate withdrawal by exposure. This fixture has no genetic map.
     res = graph_release._assessment_core.py_func(
         x_mod, p_arr, st[1], 1, b, flat, reuse, co_mod, raw, ends,
-        identical_evidence(raw), curves, model, lp, er, sig, exp_high
+        identical_evidence(raw), curves, model, lp, er, sig, exp_high, np.empty((0, 0)),
     )
     assert len(seen_cs) == 1
     cs_used = seen_cs[0]

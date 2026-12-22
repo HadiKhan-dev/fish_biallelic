@@ -14,9 +14,11 @@ import numpy as np
 
 from ...contracts import pedigree as records
 from ...core.errors import InputError
+from ..shared.material import haldane_coordinates
 from ..shared.parameters import RELEASE_ERROR
 from . import slots
 from .junctions import local_evidence
+from .prepare import SELECTOR_SWITCH_FLOOR
 
 # Model columns, followed by abstention (-1).
 _ASSERTIONS = ("pair", "zero", "single", "partial", "unresolved")
@@ -42,6 +44,19 @@ def released_order(
         else np.arange(len(sample_ids), dtype=np.int64)
     )
     return slots.ParentOrientation(ranks, reverse=reverse)
+
+
+def interval_lengths(prepared, material):
+    """Working distance to the next bin, zero at each component boundary."""
+    spans = []
+    for component in prepared.components:
+        if len(component.bin_sizes):
+            switch = component.selector_switch_probability
+            # The selector's numerical floor supplies no genetic information.
+            observed = np.where(switch > SELECTOR_SWITCH_FLOOR, switch, 0.0)
+            positions = haldane_coordinates(observed, material.switch_clip)
+            spans.append(np.append(np.diff(positions), 0.0))
+    return spans
 
 
 def class_data(prepared):
@@ -303,7 +318,7 @@ def _unrestricted_eligibility_summary(sample_ids: Sequence[str]) -> records.Elig
 
 
 def assemble(ids, summary, axis, parameters, claims, observed_counts, *, bins=None):
-    """Assemble the released graph. Map length is reported, never passed to the predictor."""
+    """Assemble the released graph. Transmission support uses within-component genetic distance."""
     ids = tuple(ids)
     calls, edges, parents, bases = _calls(ids, observed_counts, claims, parameters.reverse_conventions)
     informative = tuple(row.contig for row in summary if row.omitted_reason is None)
@@ -328,7 +343,7 @@ def assemble(ids, summary, axis, parameters, claims, observed_counts, *, bins=No
         None,
         None,
         f"Pedigree release uses estimated error ≤ {RELEASE_ERROR:g} per statement. "
-        f"Informative length {axis.morgans:.3g} M is descriptive.",
+        f"Informative length {axis.morgans:.3g} M. Transmission rankings use callable intervals.",
     )
     return records.Pedigree(
         ids,

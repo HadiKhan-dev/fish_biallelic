@@ -43,55 +43,48 @@ class BudgetConstants:
         "provenance": "PD18; Herfindahl dominance concentration scale in postgraph link scoring."})
     name_conflict_weight: float = field(default=300.0, metadata={"units": "per unit of single-donor conflict",
         "provenance": "PD18. Inflate the calibrated singleton risk for observed conflict with the named donor."})
-    trio_contigs: int = field(default=12, metadata={"units": "contigs", "provenance": (
-        "PD18. Lower boundary of the long-panel trio qualification experiments.")})
-    transmission_bins: int = field(default=512, metadata={"units": "bins", "provenance": (
-        "PD18. Require a substantial marker panel as well as multiple contigs.")})
-    partial_contigs: int = field(default=20, metadata={"units": "contigs", "provenance": (
-        "PD18. Require more segregation evidence for an open count than for a joint trio.")})
-    transmission_coverage: float = field(default=0.5, metadata={"units": "fraction of bins", "provenance": (
-        "PD18. Require callable evidence across at least half the panel for each comparison used as an anchor.")})
-    transmission_conflict: float = field(default=0.001, metadata={"units": "fraction of callable evidence",
-        "provenance": "PD18. Upper mismatch rate in a near-complete transmission. Distinct from the error budget."})
-    trio_separation: float = field(default=0.02, metadata={"units": "fraction of callable evidence",
-        "provenance": "PD18. Minimum trio advantage, reverse incompatibility and separation of its two donors."})
-    donor_exchanges: float = field(default=0.05, metadata={"units": "forced switches per contig",
-        "provenance": "PD18. Require evidence of transmission from both homologues of each named donor."})
-    exposed_copy: float = field(default=0.05, metadata={"units": "fraction of evidence",
-        "provenance": "PD18. Require child material outside the nominated donor, relative to bins for trios and "
-        "callable mass for open counts."})
-    trio_heterozygosity: float = field(default=0.25, metadata={"units": "fraction of bins",
-        "provenance": "PD18. Each donor must carry distinguishable copies on a substantial part of the panel."})
-    partial_heterozygosity: float = field(default=0.5, metadata={"units": "fraction of callable evidence",
-        "provenance": "PD18. Distinguishable donor copies when a second parent is unavailable."})
-    partial_novelty: float = field(default=0.1, metadata={"units": "changes per contig",
-        "provenance": "PD18. Minimum excess of child over donor genotype changes, separately from forced switches."})
-    alternate_conflict: float = field(default=0.005, metadata={"units": "fraction of callable evidence",
-        "provenance": "PD18. Minimum conflict needed to distinguish another donor from a near-complete transmission."})
-    ancestor_conflict: float = field(default=0.05, metadata={"units": "fraction of callable evidence",
-        "provenance": "PD18. Each of the proposed donor's two parents must be inconsistent as a direct parent."})
-    relative_identity: float = field(default=0.5, metadata={"units": "fraction of callable evidence",
-        "provenance": "PD18. Withhold when a close match over at least half the evidence contradicts the donor."})
-    additional_donors: int = field(default=2, metadata={"units": "other candidate donors",
-        "provenance": "PD18. Require transmissions through multiple distinct relatives of a marginal donor."})
-    substantial_conflict: float = field(default=0.01, metadata={"units": "fraction of callable evidence",
-        "provenance": "PD18. Check for a skipped generation when one donor has substantial dyad conflict."})
-    clean_peer_trios: int = field(default=2, metadata={"units": "other children", "provenance": (
-        "PD18. Require replicated low trio mismatch elsewhere before interpreting a local conflict. "
-        "This protects panels where painting error raises conflict throughout.")})
-    conflict_multiple: float = field(default=3.0, metadata={"units": "dimensionless",
-        "provenance": "PD18. Required pair advantage relative to its less compatible donor in that check."})
-    qualified_pair_risk: float = field(default=6e-05, metadata={"units": "probability", "provenance": (
+    trio_boundary: float = field(default=5.889688173858577, metadata={"units": "rank", "provenance": (
+        "PD18. Simulated whole-pedigree selection boundary for pair evidence with established counts.")})
+    open_boundary: float = field(default=7.246658364625054, metadata={"units": "rank", "provenance": (
+        "PD18. Simulated whole-pedigree selection boundary for one name with the parent count left open.")})
+    later_boundary: float = field(default=7.121747120804896, metadata={"units": "rank", "provenance": (
+        "PD18. Simulated boundary for additional pairs supported by counts first established in this pass.")})
+    qualified_pair_risk: float = field(default=0.0001, metadata={"units": "probability", "provenance": (
         "PD18. Rounded upper family error estimate among qualifying trios, covering both established and added pairs.")})
-    qualified_partial_risk: float = field(default=0.0004, metadata={"units": "probability", "provenance": (
+    qualified_partial_risk: float = field(default=0.0009, metadata={"units": "probability", "provenance": (
         "PD18. Rounded upper family error estimate among added open-count donor statements.")})
-    later_pair_risk: float = field(default=0.0005, metadata={"units": "probability", "provenance": (
+    later_pair_risk: float = field(default=0.0004, metadata={"units": "probability", "provenance": (
         "PD18. Family error allowance for newly named pairs that depend on earlier pair additions.")})
     regraded_pair_risk: float = field(default=0.0001, metadata={"units": "probability", "provenance": (
         "PD18. Separate family error allowance for existing pairs supported by earlier additions.")})
 
 
+# Logistic rankings fitted to simulated transmissions. Fixed slopes act on the
+# terms in mapped.py, followed by the intercept. Scores are not posterior risks.
+TRIO_BETA = (
+    37.012277994527594, 16.022656052614895, 12.677658718347775, 25.441168740812643,
+    1.7711212834225292, 0.3163718958070467, 0.5447871078802045, 6.332055253400062,
+    1.6578387819085296, 0.8120388242458647,
+)
+OPEN_BETA = (
+    65.8002902697378, 9.539911197116899, 0.5131776239967115, 0.915090235855682,
+    16.470155030970115, 1.1753320839986756, 6.286825970179871, 0.41518797648755656,
+    0.29407356946380747, -2.7812462863167333,
+)
+RETENTION_BETA = (
+    31.801276437768912, 70.77832259297442, 14.757223584430351, 3.5367154915524455,
+    0.2676067669614117, 0.18584246265537574, 6.585049995706838, 3.8919385923698018,
+    -2.563026991170898, 0.46471739078325086, 0.07257865643275815, 18.98646430325889,
+    61.95830073882943, -63.09167298440539, -19.312458668083096, -0.2685556550962144,
+    -0.08183403535577473, 1.750287075581503, 1.3823105080124218, -3.2721387165970297,
+    0.21461626808515025, -6.99471846555061, 4.0409621477562645,
+)
+
+
 BUDGET_CONSTANTS = BudgetConstants()
+TRIO_BOUNDARY = BUDGET_CONSTANTS.trio_boundary
+OPEN_BOUNDARY = BUDGET_CONSTANTS.open_boundary
+LATER_BOUNDARY = BUDGET_CONSTANTS.later_boundary
 
 # Module-level scalar bindings for Numba @njit kernels (exact mirrors of BUDGET_CONSTANTS).
 H_SCALE: float = BUDGET_CONSTANTS.h_scale  # contig/component count rational scale

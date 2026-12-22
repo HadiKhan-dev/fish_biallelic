@@ -23,7 +23,7 @@ OVERLOADS = overload_table(
         ),
         "graph_release._assessment_core": (
             "f64[2], i32[2], f64[3], i64*2, f64[1]*2, f64[2], i16[3], i64[1], EVIDENCE, "
-            "f64[3], MODEL, PATHS, f64[2]*2, EXPOSURE"
+            "f64[3], MODEL, PATHS, f64[2]*2, EXPOSURE, f64[2]"
         ),
         "graph_release._descriptors_cached": (
             "f64[2], i32[2], f64[3], i64*2, f64[1]*2, i16[3], i64[1], EVIDENCE, "

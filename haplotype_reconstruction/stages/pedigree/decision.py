@@ -92,17 +92,26 @@ def _predict(readers: CheckpointStore, bound: BoundInputs, workers: int) -> tupl
         if summary.omitted_reason is None
     ]
 
-    def extract(reference: prepare.PreparedReference) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        return budget_release.class_data(prepare._required_prepared(readers, reference))
+    def extract(reference: prepare.PreparedReference):
+        prepared = prepare._required_prepared(readers, reference)
+        return budget_release.class_data(prepared), budget_release.interval_lengths(prepared, bound.parameters.material)
 
     with thread_team(default=workers):
         pieces = threaded_each(extract, references)
-    arrays = budget_release.collect(pieces, len(bound.sample_ids))
-    del pieces
+    arrays = budget_release.collect([data for data, _ in pieces], len(bound.sample_ids))
+    spans = [span for _, segments in pieces for span in segments]
+    intervals = np.concatenate(spans) if spans else np.empty(0)
+    chromosome_ends = np.cumsum(
+        [sum(map(len, segments)) for _, segments in pieces if segments], dtype=np.int64,
+    )
+    del pieces, spans
     bins = int(arrays[0].shape[1])
     # No nested teams: the contig map is complete before the shared scan starts.
     with thread_team(default=workers):
-        return budget.predict(*arrays, curves=model_data.tables(), model=model_data.models()), bins
+        return budget.predict(
+            *arrays, curves=model_data.tables(), model=model_data.models(), interval_morgans=intervals,
+            chromosome_ends=chromosome_ends,
+        ), bins
 
 
 def _validate_gather_inputs(
@@ -120,7 +129,7 @@ def run_stored(
     workers: int = 1,
     prepared: tuple[prepare.PreparedReference, ...] | None = None,
 ) -> dict[RecordKey, str]:
-    """Use a single calibrated decision at every material length, with no map-based veto or rescue."""
+    """Use one calibrated decision with the working map from the prepared components."""
     store = CheckpointStore(root, nthreads=workers)
     store.check_layout()
     manifest = store.manifest("run") if manifest is None else manifest

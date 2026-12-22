@@ -1,3 +1,3 @@
 """Release label, loaded lazily and outside scientific dependency closures."""
 
-__version__ = "4.57.0"
+__version__ = "4.58.0"
