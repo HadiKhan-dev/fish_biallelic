@@ -33,6 +33,8 @@ from .report_tasks import (
     _phase_report,
     _recombination_contig,
     _recombination_report,
+    _refit_report,
+    _relatedness_report,
     _task_seconds as _task_seconds,  # re-exported: callers and tests inspect timing lookup here
 )
 from .settings.load import default_output
@@ -847,6 +849,8 @@ def _output_actions(
             after = tuple(dependencies[name])
             if name == "pedigree":
                 after += tuple(dependencies.get("contamination", ()))
+            elif name == "refit":
+                after += (key("miss_fit"),)
             if name == "complete":
                 sources = tuple(dependencies.get("painting", ())) or dependencies.get("science", after)
                 run_sources: list[TaskKey] = []
@@ -931,13 +935,46 @@ def _output_actions(
                 task = replace(
                     task,
                     function=_recombination_contig,
+                    args=(*task.args, ResultRef(key("recombination", task.key.scope))),
                     kwargs={"elapsed_seconds": None, "lookup_elapsed": False},
                 )
             else:
                 task = replace(task, function=_recombination_report, kwargs={**task.kwargs, "reader": reader})
+        elif task.key.round == "painting" and task.key.unit == "contig":
+            task = replace(
+                task,
+                kwargs={**task.kwargs, "painting_identity": ResultRef(key("painting", task.key.scope))},
+            )
+        elif task.key.round == "ties":
+            if task.key.unit == "contig":
+                task = replace(
+                    task,
+                    kwargs={**task.kwargs, "painting_identity": ResultRef(key("painting", task.key.scope))},
+                )
+            else:
+                task = replace(
+                    task,
+                    kwargs={**task.kwargs, "pedigree_identity": ResultRef(key("pedigree"))},
+                )
         elif task.key.round == "phase":
             task = replace(task, function=_phase_report, kwargs={})
-        if task.key.round == "pedigree":
+        elif task.key.round == "refit":
+            task = replace(
+                task,
+                function=_refit_report,
+                depends_on=tuple(dict.fromkeys((*task.depends_on, key("miss_fit")))),
+                kwargs={
+                    "refits": {c: ResultRef(key("refit", c)) for c in included},
+                    "miss_fit": ResultRef(key("miss_fit")),
+                },
+            )
+        elif task.key.round == "relatedness":
+            task = replace(
+                task,
+                function=_relatedness_report,
+                kwargs={"relatedness": ResultRef(key("relatedness"))},
+            )
+        elif task.key.round == "pedigree":
             task = replace(
                 task,
                 function=_pedigree_report,
@@ -980,6 +1017,8 @@ def _attach_reports(graph: RunGraph, cut: Cut) -> Cut:
 
 def _prerequisites(prepared, resolved, cut):
     """Resolve the cut's prerequisites through stage-owned requests and one receipt check."""
+    from concurrent.futures import ThreadPoolExecutor
+
     from ..outputs.export.records import SCHEMA, ExportConfig, ExportRecord
     from ..outputs.export.records import complete as export_complete
     from ..results.reader import Results
@@ -992,38 +1031,53 @@ def _prerequisites(prepared, resolved, cut):
     allow_partial = cut.step == "report"
     selected = _analysis_reader(prepared, resolved.analysis)
     upstream = Results(prepared.paths.output, checkpoints=prepared.paths.checkpoints, exclude_contigs=())
-    values = {}
-    for key in cut.prerequisites:
+    export_dir = output_directory(prepared.paths.output, resolved.analysis) / "export"
+
+    def _resolve_one(key):
         results = selected if key.stage in ANALYSIS_STAGES else upstream
         contig = None if key.scope == "run" else key.scope
         if key.stage == "init":
-            values[key] = check(str(prepared.paths.checkpoints), init_records.expected(results.manifest, resolved))
-            continue
+            return key, check(str(prepared.paths.checkpoints), init_records.expected(results.manifest, resolved))
         if key.stage == "export":
             if allow_partial and not CheckpointStore(results.checkpoint_location).contig(contig).has(export_records.KEY):
-                continue
+                return key, None
             identity = export_records.expected(
                 results, contig, ExportConfig(full_length=prepared.settings.export.full_length)
             )
             saved = results.output_receipt("outputs/export", identity, SCHEMA, contig)
             if saved is None:
                 if allow_partial:
-                    continue
+                    return key, None
                 raise SettingsError(f"{contig}: current export is not published")
-            if cut.step == "report" and not export_complete(
-                ExportRecord(**saved.payload),
-                identity,
-                output_directory(prepared.paths.output, resolved.analysis) / "export",
-            ):
-                continue
-            values[key] = identity
-            continue
+            if cut.step == "report" and not export_complete(ExportRecord(**saved.payload), identity, export_dir):
+                return key, None
+            return key, identity
         request = results.stage_request(key.stage, contig, round_name=key.round)
         if results.receipt(request, contig) is None:
             if allow_partial:
-                continue
+                return key, None
             raise SettingsError(f"workflow prerequisite {key.stage} for {key.scope} is not published")
-        values[key] = request.identity
+        return key, request.identity
+
+    values = {}
+    prereqs = tuple(cut.prerequisites)
+    workers = min(max(1, int(prepared.cores)), len(prereqs), 16)
+    if len(prereqs) >= 4 and workers > 1:
+        # Check init first if present, then verify independent contig prerequisites concurrently (F259),
+        # surfacing any error in deterministic cut.prerequisites order.
+        ordered_results: list[tuple[Any, Any]] = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_resolve_one, key) for key in prereqs]
+            for fut in futures:
+                ordered_results.append(fut.result())
+        for key, val in ordered_results:
+            if val is not None:
+                values[key] = val
+    else:
+        for key in prereqs:
+            _, val = _resolve_one(key)
+            if val is not None:
+                values[key] = val
     return values
 
 
@@ -1167,7 +1221,7 @@ def execute(
     scheduling: dict[str, Any] = {}
     if command != "init":
         assert resolved is not None
-        from ..engine.graph import TaskKey, run_graph
+        from ..engine.graph import ResultRef, TaskKey, run_graph
         from ..stages.graph import (
             Node,
             bind_tasks,
@@ -1253,6 +1307,7 @@ def execute(
             actions[painting_report_key] = replace(
                 actions[painting_report_key],
                 depends_on=(*actions[painting_report_key].depends_on, contamination_key),
+                kwargs={**actions[painting_report_key].kwargs, "contamination": ResultRef(contamination_key)},
             )
         bound = bind_tasks(graph, cut, actions, completed=completed)
         tasks = bind_report_tasks(bound)

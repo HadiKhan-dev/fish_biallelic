@@ -295,6 +295,12 @@ def _exact_feedback(gl, observed, weights, cohort, half_band):
     support = np.zeros(k)
     carried_mass = np.zeros(k)
     e = np.empty(3)
+    u_r = np.empty((k, 2))
+    p_r = np.zeros((k, k, 3))
+    pos_vals = np.empty(count)
+    half = max(1, count >> 1)
+    d0 = np.empty(half)
+    d1 = np.empty(half)
     inside = 0
     for sample in range(n):
         if not observed[sample]:
@@ -313,22 +319,36 @@ def _exact_feedback(gl, observed, weights, cohort, half_band):
         for i in range(s):
             for j in range(s):
                 w_sum += w[i, j]
-        scale = max(e[0], e[1], e[2]) * w_sum
+        guard = POLYNOMIAL_CANCELLATION * max(e[0], e[1], e[2]) * w_sum
+        need_pos = False
         for code in range(count):
-            value = values[code]
-            if value < POLYNOMIAL_CANCELLATION * scale:
-                q1 = max(0.0, 1.0 - q0 - q2)
-                q_bg = q2 + 0.5 * q1
-                value = w[k, k] * (q0 * e[0] + q1 * e[1] + q2 * e[2])
-                for i in range(k):
-                    bi = (code >> i) & 1
-                    mass = w[i, k] + w[k, i]
-                    value += mass * ((1.0 - q_bg) * e[bi] + q_bg * e[bi + 1])
-                    for j in range(i, k):
-                        bj = (code >> j) & 1
-                        mass = w[i, j] if i == j else w[i, j] + w[j, i]
-                        value += mass * e[bi + bj]
-            log_joint[code] += np.log(max(value, _TINY))
+            if values[code] < guard:
+                need_pos = True
+                break
+        if need_pos:
+            q1 = max(0.0, 1.0 - q0 - q2)
+            q_bg = q2 + 0.5 * q1
+            f0 = (1.0 - q_bg) * e[0] + q_bg * e[1]
+            f1 = (1.0 - q_bg) * e[1] + q_bg * e[2]
+            c0_s = w[k, k] * (q0 * e[0] + q1 * e[1] + q2 * e[2])
+            for i in range(k):
+                bg_m = w[i, k] + w[k, i]
+                u_r[i, 0] = bg_m * f0 + w[i, i] * e[0]
+                u_r[i, 1] = bg_m * f1 + w[i, i] * e[2]
+                for j in range(i + 1, k):
+                    pm = w[i, j] + w[j, i]
+                    p_r[i, j, 0] = pm * e[0]
+                    p_r[i, j, 1] = pm * e[1]
+                    p_r[i, j, 2] = pm * e[2]
+            _positive_quadratic_values(c0_s, u_r, p_r, pos_vals, d0, d1)
+            for code in range(count):
+                value = values[code]
+                if value < guard:
+                    value = pos_vals[code]
+                log_joint[code] += np.log(max(value, _TINY))
+        else:
+            for code in range(count):
+                log_joint[code] += np.log(max(values[code], _TINY))
     probabilities = np.exp(log_joint - log_joint.max())
     probabilities /= probabilities.sum()
     q = np.zeros(k)
@@ -705,22 +725,61 @@ def _positive_quadratic_values(c0_r, u_r, p_r, result, d0, d1):
 
 @kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, f64[1], f64[1], {_FAC}", cache=True, nogil=True)
 def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, settings, weights, e_norm):
-    """Unified damped loopy BP with exact O(N m^2) 2D prefix/suffix LSE guarded fallback (A15-13, A15-15).
-
-    Stores sparse pair indices only up to ``m`` per sample (``nz_pa/nz_pb`` are only read when ``n_sp <= m``,
-    ``int32``) and reuses single-sample ``(m, m, 3)`` ``p_tmp`` and ``log_p_pair`` scratch (avoiding
-    ``O(N * m^2)`` ``all_log_p`` and ``nz_pa/nz_pb`` per-thread buffers).
+    """Unified damped loopy BP with per-sample active-founder sparsity, sparse guarded positive/LSE fallback,
+    and symmetric oscillation damping + limit-cycle early stop (A15-13, A15-15, F081/F083).
     """
     n, m = unaries.shape
     damping = settings[SETTING_BP_DAMPING]
     tolerance = settings[SETTING_BP_TOLERANCE]
     message = np.zeros((n, m))
     total = prior.copy()
-    belief = np.empty(m)
-    incoming = np.empty(m)
+    belief = np.full(m, 0.5)
+    incoming = np.zeros(m)
     field = np.empty(m)
     max_pairs = m * (m - 1) // 2
     use_fac = p_pos.shape[0] == 0 and e_norm.shape[0] > 0
+
+    # Precompute per-sample active founders once (O(N m^2) upfront vs O(iters * N m^2) dense loops).
+    act_idx = np.empty((n, max(1, m)), np.int32)
+    act_len = np.zeros(n, np.int64)
+    for sample in range(n):
+        if not use[sample]:
+            continue
+        use_g = guarded and sample_guarded[sample]
+        cnt = 0
+        for j in range(m):
+            active = unaries[sample, j] != 0.0
+            if not active and use_g:
+                if u_pos[sample, j, 0] > 0.0 or u_pos[sample, j, 1] > 0.0:
+                    active = True
+            if not active:
+                for other in range(m):
+                    if other != j and couplings[sample, j, other] != 0.0:
+                        active = True
+                        break
+            if not active and use_g:
+                if use_fac:
+                    w = weights[sample]
+                    for other in range(m):
+                        if other != j and (w[j, other] + w[other, j]) > 0.0:
+                            active = True
+                            break
+                else:
+                    for other in range(m):
+                        if other == j:
+                            continue
+                        lo_p, hi_p = (j, other) if j < other else (other, j)
+                        if (
+                            p_pos[sample, lo_p, hi_p, 0] > 0.0
+                            or p_pos[sample, lo_p, hi_p, 1] > 0.0
+                            or p_pos[sample, lo_p, hi_p, 2] > 0.0
+                        ):
+                            active = True
+                            break
+            if active:
+                act_idx[sample, cnt] = j
+                cnt += 1
+        act_len[sample] = cnt
 
     # Lazily populated per-sample metadata and single-sample log scratch (allocated only on first < guard hit).
     meta_ready = False
@@ -757,26 +816,36 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
 
     converged = False
     iterations = 0
-    for iteration in range(int(settings[SETTING_BP_ITERATIONS])):
+    max_iters = int(settings[SETTING_BP_ITERATIONS])
+    cur_damping = damping
+    best_raw = np.inf
+    prev_raw = np.inf
+    stale = 0
+    escalated = False
+    for iteration in range(max_iters):
         iterations = iteration + 1
-        largest = 0.0
+        raw_largest = 0.0
         updated = prior.copy()
         for sample in range(n):
-            if not use[sample]:
+            al = act_len[sample]
+            if al == 0:
                 continue
-            # Freeze all incoming odds before overwriting any outgoing message.
-            # The first cancellation can occur after an earlier bit was updated.
-            for j in range(m):
+            # Freeze all incoming odds for active founders before overwriting any outgoing message.
+            for aj in range(al):
+                j = np.int64(act_idx[sample, aj])
                 incoming[j] = total[j] - message[sample, j]
                 belief[j] = _logistic(incoming[j])
             linear = 0.0
-            for j in range(m):
+            for aj in range(al):
+                j = np.int64(act_idx[sample, aj])
                 linear += unaries[sample, j] * belief[j]
             pairwise = 0.0
-            for j in range(m):
+            for aj in range(al):
+                j = np.int64(act_idx[sample, aj])
                 acc = 0.0
-                for other in range(m):
-                    if other != j:
+                for ak in range(al):
+                    if ak != aj:
+                        other = np.int64(act_idx[sample, ak])
                         acc += couplings[sample, j, other] * belief[other]
                 field[j] = acc
                 pairwise += 0.5 * acc * belief[j]
@@ -788,7 +857,8 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
             use_sparse = False
             n_sp = 0
             log_c0 = -np.inf
-            for i in range(m):
+            for ai in range(al):
+                i = np.int64(act_idx[sample, ai])
                 absent = constants[sample] + linear - unaries[sample, i] * belief[i] + (pairwise - belief[i] * field[i])
                 present = absent + unaries[sample, i] + field[i]
                 if use_g and (absent < guard or present < guard):
@@ -808,27 +878,31 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                         tri_right_l = np.empty(m + 1)
                         row_suff_l = np.empty((m, m + 1))
                         meta_ready = True
-                    if use_fac and not have_p_s:
-                        _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
-                        have_p_s = True
-                    p_s = p_tmp if use_fac else p_pos[sample]
                     if not sample_meta_ready[sample]:
                         min_pos = np.inf
                         c0_s = c0[sample]
                         if c0_s > 0.0 and c0_s < min_pos:
                             min_pos = c0_s
                         cnt_p = 0
-                        for j in range(m):
+                        for aj in range(al):
+                            j = np.int64(act_idx[sample, aj])
                             u0 = u_pos[sample, j, 0]
                             u1 = u_pos[sample, j, 1]
                             if u0 > 0.0 and u0 < min_pos:
                                 min_pos = u0
                             if u1 > 0.0 and u1 < min_pos:
                                 min_pos = u1
-                            for k in range(j + 1, m):
-                                p0 = p_s[j, k, 0]
-                                p1 = p_s[j, k, 1]
-                                p2 = p_s[j, k, 2]
+                            for ak in range(aj + 1, al):
+                                k_idx = np.int64(act_idx[sample, ak])
+                                if use_fac:
+                                    pm = weights[sample, j, k_idx] + weights[sample, k_idx, j]
+                                    p0 = pm * e_norm[sample, 0]
+                                    p1 = pm * e_norm[sample, 1]
+                                    p2 = pm * e_norm[sample, 2]
+                                else:
+                                    p0 = p_pos[sample, j, k_idx, 0]
+                                    p1 = p_pos[sample, j, k_idx, 1]
+                                    p2 = p_pos[sample, j, k_idx, 2]
                                 if p0 > 0.0 or p1 > 0.0 or p2 > 0.0:
                                     if p0 > 0.0 and p0 < min_pos:
                                         min_pos = p0
@@ -838,73 +912,93 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                                         min_pos = p2
                                     if cnt_p < m:
                                         nz_pa[sample, cnt_p] = j
-                                        nz_pb[sample, cnt_p] = k
+                                        nz_pb[sample, cnt_p] = k_idx
                                     cnt_p += 1
                         nz_p_len[sample] = cnt_p
                         sample_lin_ok[sample] = (min_pos >= 1e-50) and (scales[sample] <= 1e100)
                         sample_meta_ready[sample] = True
+                    n_sp = nz_p_len[sample]
+                    use_sparse = n_sp <= m
+                    if use_fac and not use_sparse and not have_p_s:
+                        _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
+                        have_p_s = True
+                    p_s = p_tmp if use_fac else p_pos[sample]
                     if not have_iter_pos:
-                        n_sp = nz_p_len[sample]
-                        use_sparse = n_sp <= m
                         max_abs_x = 0.0
-                        for j in range(m):
+                        for aj in range(al):
+                            j = np.int64(act_idx[sample, aj])
                             ax = abs(incoming[j])
                             if ax > max_abs_x:
                                 max_abs_x = ax
                         use_lin_pos = sample_lin_ok[sample] and (max_abs_x <= 250.0)
                         if use_lin_pos:
-                            # Exact non-negative linear O(m^2) path: zero subtraction, zero exp/log, proven no underflow.
-                            pref_ul[0] = 0.0
-                            for j in range(m):
-                                qj = _logistic(-incoming[j])
-                                q_bel[j] = qj
-                                eu = qj * u_pos[sample, j, 0] + belief[j] * u_pos[sample, j, 1]
-                                eu_lin[j] = eu
-                                pref_ul[j + 1] = pref_ul[j] + eu
-                            suff_ul[m] = 0.0
-                            for j in range(m - 1, -1, -1):
-                                suff_ul[j] = suff_ul[j + 1] + eu_lin[j]
                             if use_sparse:
-                                for e in range(n_sp):
-                                    ja = np.int64(nz_pa[sample, e])
-                                    kb = np.int64(nz_pb[sample, e])
+                                pref_ul[0] = 0.0
+                                for aj in range(al):
+                                    j = np.int64(act_idx[sample, aj])
+                                    qj = _logistic(-incoming[j])
+                                    q_bel[j] = qj
+                                    eu = qj * u_pos[sample, j, 0] + belief[j] * u_pos[sample, j, 1]
+                                    eu_lin[aj] = eu
+                                    pref_ul[aj + 1] = pref_ul[aj] + eu
+                                suff_ul[al] = 0.0
+                                for aj in range(al - 1, -1, -1):
+                                    suff_ul[aj] = suff_ul[aj + 1] + eu_lin[aj]
+                                e0 = e_norm[sample, 0] if use_fac else 0.0
+                                e1 = e_norm[sample, 1] if use_fac else 0.0
+                                e2 = e_norm[sample, 2] if use_fac else 0.0
+                                for e_i in range(n_sp):
+                                    ja = np.int64(nz_pa[sample, e_i])
+                                    kb = np.int64(nz_pb[sample, e_i])
                                     pj, qj = belief[ja], q_bel[ja]
                                     pk, qk = belief[kb], q_bel[kb]
-                                    ep_sp[e] = (
-                                        (qj * qk) * p_s[ja, kb, 0]
-                                        + (qj * pk + pj * qk) * p_s[ja, kb, 1]
-                                        + (pj * pk) * p_s[ja, kb, 2]
-                                    )
+                                    if use_fac:
+                                        pm = weights[sample, ja, kb] + weights[sample, kb, ja]
+                                        p0, p1, p2 = pm * e0, pm * e1, pm * e2
+                                    else:
+                                        p0 = p_s[ja, kb, 0]
+                                        p1 = p_s[ja, kb, 1]
+                                        p2 = p_s[ja, kb, 2]
+                                    ep_sp[e_i] = (qj * qk) * p0 + (qj * pk + pj * qk) * p1 + (pj * pk) * p2
                             else:
+                                pref_ul[0] = 0.0
+                                for j in range(m):
+                                    qj = _logistic(-incoming[j])
+                                    q_bel[j] = qj
+                                    eu = qj * u_pos[sample, j, 0] + belief[j] * u_pos[sample, j, 1]
+                                    eu_lin[j] = eu
+                                    pref_ul[j + 1] = pref_ul[j] + eu
+                                suff_ul[m] = 0.0
+                                for j in range(m - 1, -1, -1):
+                                    suff_ul[j] = suff_ul[j + 1] + eu_lin[j]
                                 for j in range(m):
                                     pj, qj = belief[j], q_bel[j]
-                                    for k in range(j + 1, m):
-                                        pk, qk = belief[k], q_bel[k]
-                                        ep_lin[j, k] = (
-                                            (qj * qk) * p_s[j, k, 0]
-                                            + (qj * pk + pj * qk) * p_s[j, k, 1]
-                                            + (pj * pk) * p_s[j, k, 2]
+                                    for k_idx in range(j + 1, m):
+                                        pk, qk = belief[k_idx], q_bel[k_idx]
+                                        ep_lin[j, k_idx] = (
+                                            (qj * qk) * p_s[j, k_idx, 0]
+                                            + (qj * pk + pj * qk) * p_s[j, k_idx, 1]
+                                            + (pj * pk) * p_s[j, k_idx, 2]
                                         )
                                 tri_left_l[0] = 0.0
                                 if m > 0:
                                     tri_left_l[1] = 0.0
-                                for k in range(1, m):
+                                for k_idx in range(1, m):
                                     col_s = 0.0
-                                    for j in range(k):
-                                        col_s += ep_lin[j, k]
-                                    tri_left_l[k + 1] = tri_left_l[k] + col_s
+                                    for j in range(k_idx):
+                                        col_s += ep_lin[j, k_idx]
+                                    tri_left_l[k_idx + 1] = tri_left_l[k_idx] + col_s
                                 tri_right_l[m] = 0.0
                                 if m > 0:
                                     tri_right_l[m - 1] = 0.0
                                 for j in range(m - 2, -1, -1):
                                     r_acc = 0.0
                                     row_suff_l[j, m] = 0.0
-                                    for k in range(m - 1, j, -1):
-                                        r_acc += ep_lin[j, k]
-                                        row_suff_l[j, k] = r_acc
+                                    for k_idx in range(m - 1, j, -1):
+                                        r_acc += ep_lin[j, k_idx]
+                                        row_suff_l[j, k_idx] = r_acc
                                     tri_right_l[j] = tri_right_l[j + 1] + r_acc
                         else:
-                            # Exact log-space O(m^2) fallback for extreme |x| > 250 or tiny terms < 1e-50.
                             if not log_caches_ready:
                                 log_u0 = np.empty(m)
                                 log_u1 = np.empty(m)
@@ -922,89 +1016,127 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                                 log_caches_ready = True
                             c0_s = c0[sample]
                             log_c0 = math.log(c0_s) if c0_s > 0.0 else -np.inf
-                            pref_u[0] = -np.inf
-                            for j in range(m):
-                                u0 = u_pos[sample, j, 0]
-                                u1 = u_pos[sample, j, 1]
-                                lu0 = math.log(u0) if u0 > 0.0 else -np.inf
-                                lu1 = math.log(u1) if u1 > 0.0 else -np.inf
-                                log_u0[j] = lu0
-                                log_u1[j] = lu1
-                                xj = incoming[j]
-                                lpj = _log_sigmoid(xj)
-                                lqj = _log_sigmoid(-xj)
-                                log_p[j] = lpj
-                                log_q[j] = lqj
-                                eu = _lse2(lqj + lu0, lpj + lu1)
-                                log_eu[j] = eu
-                                pref_u[j + 1] = _lse2(pref_u[j], eu)
-                            suff_u[m] = -np.inf
-                            for j in range(m - 1, -1, -1):
-                                suff_u[j] = _lse2(suff_u[j + 1], log_eu[j])
                             if use_sparse:
-                                for e in range(n_sp):
-                                    ja = np.int64(nz_pa[sample, e])
-                                    kb = np.int64(nz_pb[sample, e])
-                                    p0 = p_s[ja, kb, 0]
-                                    p1 = p_s[ja, kb, 1]
-                                    p2 = p_s[ja, kb, 2]
+                                pref_u[0] = -np.inf
+                                for aj in range(al):
+                                    j = np.int64(act_idx[sample, aj])
+                                    u0 = u_pos[sample, j, 0]
+                                    u1 = u_pos[sample, j, 1]
+                                    lu0 = math.log(u0) if u0 > 0.0 else -np.inf
+                                    lu1 = math.log(u1) if u1 > 0.0 else -np.inf
+                                    log_u0[j] = lu0
+                                    log_u1[j] = lu1
+                                    xj = incoming[j]
+                                    lpj = _log_sigmoid(xj)
+                                    lqj = _log_sigmoid(-xj)
+                                    log_p[j] = lpj
+                                    log_q[j] = lqj
+                                    eu = _lse2(lqj + lu0, lpj + lu1)
+                                    log_eu[aj] = eu
+                                    pref_u[aj + 1] = _lse2(pref_u[aj], eu)
+                                suff_u[al] = -np.inf
+                                for aj in range(al - 1, -1, -1):
+                                    suff_u[aj] = _lse2(suff_u[aj + 1], log_eu[aj])
+                                e0 = e_norm[sample, 0] if use_fac else 0.0
+                                e1 = e_norm[sample, 1] if use_fac else 0.0
+                                e2 = e_norm[sample, 2] if use_fac else 0.0
+                                for e_i in range(n_sp):
+                                    ja = np.int64(nz_pa[sample, e_i])
+                                    kb = np.int64(nz_pb[sample, e_i])
+                                    if use_fac:
+                                        pm = weights[sample, ja, kb] + weights[sample, kb, ja]
+                                        p0, p1, p2 = pm * e0, pm * e1, pm * e2
+                                    else:
+                                        p0 = p_s[ja, kb, 0]
+                                        p1 = p_s[ja, kb, 1]
+                                        p2 = p_s[ja, kb, 2]
                                     lp0 = math.log(p0) if p0 > 0.0 else -np.inf
                                     lp1 = math.log(p1) if p1 > 0.0 else -np.inf
                                     lp2 = math.log(p2) if p2 > 0.0 else -np.inf
                                     log_p_pair[ja, kb, 0] = lp0
                                     log_p_pair[ja, kb, 1] = lp1
                                     log_p_pair[ja, kb, 2] = lp2
-                                    log_ep_sp[e] = _log_pair_ev(log_p[ja], log_q[ja], log_p[kb], log_q[kb], lp0, lp1, lp2)
+                                    log_ep_sp[e_i] = _log_pair_ev(log_p[ja], log_q[ja], log_p[kb], log_q[kb], lp0, lp1, lp2)
                             else:
+                                pref_u[0] = -np.inf
+                                for j in range(m):
+                                    u0 = u_pos[sample, j, 0]
+                                    u1 = u_pos[sample, j, 1]
+                                    lu0 = math.log(u0) if u0 > 0.0 else -np.inf
+                                    lu1 = math.log(u1) if u1 > 0.0 else -np.inf
+                                    log_u0[j] = lu0
+                                    log_u1[j] = lu1
+                                    xj = incoming[j]
+                                    lpj = _log_sigmoid(xj)
+                                    lqj = _log_sigmoid(-xj)
+                                    log_p[j] = lpj
+                                    log_q[j] = lqj
+                                    eu = _lse2(lqj + lu0, lpj + lu1)
+                                    log_eu[j] = eu
+                                    pref_u[j + 1] = _lse2(pref_u[j], eu)
+                                suff_u[m] = -np.inf
+                                for j in range(m - 1, -1, -1):
+                                    suff_u[j] = _lse2(suff_u[j + 1], log_eu[j])
                                 for j in range(m):
                                     lpj, lqj = log_p[j], log_q[j]
-                                    for k in range(j + 1, m):
-                                        p0 = p_s[j, k, 0]
-                                        p1 = p_s[j, k, 1]
-                                        p2 = p_s[j, k, 2]
+                                    for k_idx in range(j + 1, m):
+                                        p0 = p_s[j, k_idx, 0]
+                                        p1 = p_s[j, k_idx, 1]
+                                        p2 = p_s[j, k_idx, 2]
                                         lp0 = math.log(p0) if p0 > 0.0 else -np.inf
                                         lp1 = math.log(p1) if p1 > 0.0 else -np.inf
                                         lp2 = math.log(p2) if p2 > 0.0 else -np.inf
-                                        log_p_pair[j, k, 0] = lp0
-                                        log_p_pair[j, k, 1] = lp1
-                                        log_p_pair[j, k, 2] = lp2
-                                        log_ep[j, k] = _log_pair_ev(lpj, lqj, log_p[k], log_q[k], lp0, lp1, lp2)
+                                        log_p_pair[j, k_idx, 0] = lp0
+                                        log_p_pair[j, k_idx, 1] = lp1
+                                        log_p_pair[j, k_idx, 2] = lp2
+                                        log_ep[j, k_idx] = _log_pair_ev(lpj, lqj, log_p[k_idx], log_q[k_idx], lp0, lp1, lp2)
                                 tri_left[0] = -np.inf
                                 if m > 0:
                                     tri_left[1] = -np.inf
-                                for k in range(1, m):
+                                for k_idx in range(1, m):
                                     col_lse = -np.inf
-                                    for j in range(k):
-                                        col_lse = _lse2(col_lse, log_ep[j, k])
-                                    tri_left[k + 1] = _lse2(tri_left[k], col_lse)
+                                    for j in range(k_idx):
+                                        col_lse = _lse2(col_lse, log_ep[j, k_idx])
+                                    tri_left[k_idx + 1] = _lse2(tri_left[k_idx], col_lse)
                                 tri_right[m] = -np.inf
                                 if m > 0:
                                     tri_right[m - 1] = -np.inf
                                 for j in range(m - 2, -1, -1):
                                     r_acc = -np.inf
                                     row_suff[j, m] = -np.inf
-                                    for k in range(m - 1, j, -1):
-                                        r_acc = _lse2(r_acc, log_ep[j, k])
-                                        row_suff[j, k] = r_acc
+                                    for k_idx in range(m - 1, j, -1):
+                                        r_acc = _lse2(r_acc, log_ep[j, k_idx])
+                                        row_suff[j, k_idx] = r_acc
                                     tri_right[j] = _lse2(tri_right[j + 1], r_acc)
                         have_iter_pos = True
 
                     if use_lin_pos:
-                        base_i = c0[sample] + pref_ul[i] + suff_ul[i + 1]
                         if use_sparse:
+                            base_i = c0[sample] + pref_ul[ai] + suff_ul[ai + 1]
                             v0 = base_i + u_pos[sample, i, 0]
                             v1 = base_i + u_pos[sample, i, 1]
-                            for e in range(n_sp):
-                                ja = np.int64(nz_pa[sample, e])
-                                kb = np.int64(nz_pb[sample, e])
+                            e0 = e_norm[sample, 0] if use_fac else 0.0
+                            e1 = e_norm[sample, 1] if use_fac else 0.0
+                            e2 = e_norm[sample, 2] if use_fac else 0.0
+                            for e_i in range(n_sp):
+                                ja = np.int64(nz_pa[sample, e_i])
+                                kb = np.int64(nz_pb[sample, e_i])
                                 if ja != i and kb != i:
-                                    v0 += ep_sp[e]
-                                    v1 += ep_sp[e]
+                                    v0 += ep_sp[e_i]
+                                    v1 += ep_sp[e_i]
                                 else:
                                     other = kb if ja == i else ja
-                                    v0 += q_bel[other] * p_s[ja, kb, 0] + belief[other] * p_s[ja, kb, 1]
-                                    v1 += q_bel[other] * p_s[ja, kb, 1] + belief[other] * p_s[ja, kb, 2]
+                                    if use_fac:
+                                        pm = weights[sample, ja, kb] + weights[sample, kb, ja]
+                                        p0, p1, p2 = pm * e0, pm * e1, pm * e2
+                                    else:
+                                        p0 = p_s[ja, kb, 0]
+                                        p1 = p_s[ja, kb, 1]
+                                        p2 = p_s[ja, kb, 2]
+                                    v0 += q_bel[other] * p0 + belief[other] * p1
+                                    v1 += q_bel[other] * p1 + belief[other] * p2
                         else:
+                            base_i = c0[sample] + pref_ul[i] + suff_ul[i + 1]
                             rect_i = 0.0
                             if i + 1 < m:
                                 for j in range(i):
@@ -1015,13 +1147,15 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                             for j in range(m):
                                 if j == i:
                                     continue
-                                lo, hi = (i, j) if i < j else (j, i)
-                                v0 += q_bel[j] * p_s[lo, hi, 0] + belief[j] * p_s[lo, hi, 1]
-                                v1 += q_bel[j] * p_s[lo, hi, 1] + belief[j] * p_s[lo, hi, 2]
+                                lo_p, hi_p = (i, j) if i < j else (j, i)
+                                v0 += q_bel[j] * p_s[lo_p, hi_p, 0] + belief[j] * p_s[lo_p, hi_p, 1]
+                                v1 += q_bel[j] * p_s[lo_p, hi_p, 1] + belief[j] * p_s[lo_p, hi_p, 2]
                         value = math.log(max(v1, _TINY)) - math.log(max(v0, _TINY))
                     else:
-                        base_i = _lse2(log_c0, _lse2(pref_u[i], suff_u[i + 1]))
-                        if not use_sparse:
+                        if use_sparse:
+                            base_i = _lse2(log_c0, _lse2(pref_u[ai], suff_u[ai + 1]))
+                        else:
+                            base_i = _lse2(log_c0, _lse2(pref_u[i], suff_u[i + 1]))
                             rect_i = -np.inf
                             if i + 1 < m:
                                 for j in range(i):
@@ -1036,11 +1170,11 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                         if lu1_i > -np.inf:
                             m1, s1 = _lse_acc(m1, s1, lu1_i)
                         if use_sparse:
-                            for e in range(n_sp):
-                                ja = np.int64(nz_pa[sample, e])
-                                kb = np.int64(nz_pb[sample, e])
+                            for e_i in range(n_sp):
+                                ja = np.int64(nz_pa[sample, e_i])
+                                kb = np.int64(nz_pb[sample, e_i])
                                 if ja != i and kb != i:
-                                    tep = log_ep_sp[e]
+                                    tep = log_ep_sp[e_i]
                                     if tep > -np.inf:
                                         m0, s0 = _lse_acc(m0, s0, tep)
                                         m1, s1 = _lse_acc(m1, s1, tep)
@@ -1054,10 +1188,10 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                             for j in range(m):
                                 if j == i:
                                     continue
-                                lo, hi = (i, j) if i < j else (j, i)
+                                lo_p, hi_p = (i, j) if i < j else (j, i)
                                 m0, s0, m1, s1 = _accum_log_pair_msg(
-                                    log_p_pair[lo, hi, 0], log_p_pair[lo, hi, 1],
-                                    log_p_pair[lo, hi, 2], log_p[j], log_q[j], m0, s0, m1, s1,
+                                    log_p_pair[lo_p, hi_p, 0], log_p_pair[lo_p, hi_p, 1],
+                                    log_p_pair[lo_p, hi_p, 2], log_p[j], log_q[j], m0, s0, m1, s1,
                                 )
                         v0 = m0 + math.log(s0) if s0 > 0.0 else _LOG_TINY
                         v1 = m1 + math.log(s1) if s1 > 0.0 else _LOG_TINY
@@ -1066,16 +1200,31 @@ def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                         value = log_pres - log_abs
                 else:
                     value = math.log(max(present, _TINY)) - math.log(max(absent, _TINY))
-                value = damping * message[sample, i] + (1.0 - damping) * value
-                change = abs(value - message[sample, i])
-                if change > largest:
-                    largest = change
+                old_msg = message[sample, i]
+                raw_change = abs(value - old_msg)
+                if raw_change > raw_largest:
+                    raw_largest = raw_change
+                value = cur_damping * old_msg + (1.0 - cur_damping) * value
                 message[sample, i] = value
                 updated[i] += value
         total = updated
-        if largest < tolerance:
+        if (1.0 - damping) * raw_largest < tolerance:
             converged = True
             break
+        if iteration >= 40:
+            if raw_largest < 0.95 * best_raw:
+                best_raw = raw_largest
+                stale = 0
+            elif raw_largest >= prev_raw * (1.0 - 1e-4):
+                stale += 1
+                if not escalated and stale >= 12:
+                    cur_damping = 0.5 * (1.0 + cur_damping)
+                    escalated = True
+                    stale = 0
+                    best_raw = raw_largest
+                elif escalated and stale >= 20:
+                    break
+        prev_raw = raw_largest
     return total, converged, iterations
 
 
@@ -1103,12 +1252,50 @@ def _loopy_bp_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, u
     )
 
 
+@kernel(overloads="f64[2], f64[2], f64[1], i64[1], i64[1], i64[1]", cache=True, inline="always", nogil=True)
+def _collect_pos_sparse_fac(u_s, w_s, e_s, nz_u, nz_a, nz_b):
+    """Collect nonzero unary and pair terms directly from ``(u_s, w_s, e_s)`` without building dense ``p_tmp``."""
+    m = u_s.shape[0]
+    nu = 0
+    for i in range(m):
+        if u_s[i, 0] > 0.0 or u_s[i, 1] > 0.0:
+            if nu >= _SPARSE_POS_LIMIT:
+                return -1, -1
+            nz_u[nu] = i
+            nu += 1
+    np_cnt = 0
+    e_any = e_s[0] > 0.0 or e_s[1] > 0.0 or e_s[2] > 0.0
+    if e_any:
+        for i in range(m):
+            for j in range(i + 1, m):
+                if (w_s[i, j] + w_s[j, i]) > 0.0:
+                    if np_cnt >= _SPARSE_POS_LIMIT:
+                        return -1, -1
+                    nz_a[np_cnt] = i
+                    nz_b[np_cnt] = j
+                    np_cnt += 1
+    return nu, np_cnt
+
+
+@kernel(overloads="f64, f64[2], f64[2], f64[1], i64[1], i64, i64[1], i64[1], i64, i64[1]", cache=True, inline="always", nogil=True)
+def _eval_positive_sparse_fac(c0_s, u_s, w_s, e_s, nz_u, nu, nz_a, nz_b, np_cnt, b):
+    """Exact sparse non-negative evaluation reading ``w_s`` and ``e_s`` directly (zero ``p_tmp`` fill)."""
+    total = c0_s
+    for t in range(nu):
+        i = nz_u[t]
+        total += u_s[i, b[i]]
+    for t in range(np_cnt):
+        i = nz_a[t]
+        j = nz_b[t]
+        total += (w_s[i, j] + w_s[j, i]) * e_s[b[i] + b[j]]
+    return total
+
+
 @kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, i64[1], f64[1], f64[2], {_FAC}", cache=True, nogil=True)
 def _local_fields_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, base, field, weights, e_norm):
     """Unified exact local fields and optionally cancellation-guarded base[n] = Q_n(b)."""
     n, m = unaries.shape
     use_fac = p_pos.shape[0] == 0 and e_norm.shape[0] > 0
-    p_tmp = np.zeros((m, m, 3)) if (guarded and use_fac) else np.empty((0, 0, 0))
     for sample in range(n):
         if not use[sample]:
             continue
@@ -1126,11 +1313,19 @@ def _local_fields_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, 
                         value += couplings[sample, i, j]
         if guarded and sample_guarded[sample] and value < POLYNOMIAL_CANCELLATION * scales[sample]:
             if use_fac:
-                _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
-                p_s = p_tmp
+                w_s = weights[sample]
+                e_s = e_norm[sample]
+                val_pos = c0[sample]
+                for i in range(m):
+                    val_pos += u_pos[sample, i, b[i]]
+                    bi = b[i]
+                    for j in range(i + 1, m):
+                        pm = w_s[i, j] + w_s[j, i]
+                        if pm > 0.0:
+                            val_pos += pm * e_s[bi + b[j]]
+                value = val_pos
             else:
-                p_s = p_pos[sample]
-            value = _eval_positive(c0[sample], u_pos[sample], p_s, b)
+                value = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b)
         base[sample] = value
 
 
@@ -1155,7 +1350,7 @@ def _local_fields_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scale
     cache=True, nogil=True,
 )
 def _flip_gains_impl(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle, weights, e_norm):
-    """Single- and pair-flip log-posterior gains plus saddle matrix in O(N m^2) (unguarded and guarded)."""
+    """Single- and pair-flip log-posterior gains plus saddle matrix in O(N m^2) (sparse-active + guarded fast path)."""
     n, m = field.shape
     for i in range(m):
         sign = 1.0 - 2.0 * b[i]
@@ -1164,12 +1359,13 @@ def _flip_gains_impl(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, g
             pair[i, j] = sign * prior[i] + (1.0 - 2.0 * b[j]) * prior[j]
             saddle[i, j] = 0.0
     log_single = np.empty(m)
+    act_s = np.empty(m, np.int64)
+    is_act = np.empty(m, np.bool_)
     use_fac = p_pos.shape[0] == 0 and e_norm.shape[0] > 0
     p_tmp = np.zeros((m, m, 3)) if (guarded and use_fac) else np.empty((0, 0, 0))
     nz_u = np.empty(_SPARSE_POS_LIMIT, np.int64) if guarded else np.empty(0, np.int64)
     nz_a = np.empty(_SPARSE_POS_LIMIT, np.int64) if guarded else np.empty(0, np.int64)
     nz_b = np.empty(_SPARSE_POS_LIMIT, np.int64) if guarded else np.empty(0, np.int64)
-    # Allocate outside the loops so Numba never emits per-iteration NRT refcount traffic on rebound arrays.
     q_single = np.empty(m) if guarded else np.empty(0)
     q_pair = np.empty((m, m)) if guarded else np.empty((0, 0))
     m_mat = np.empty((m, m)) if guarded else np.empty((0, 0))
@@ -1178,16 +1374,33 @@ def _flip_gains_impl(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, g
     for sample in range(n):
         if not use[sample]:
             continue
+        # Only founders with nonzero field or nonzero coupling can change Q_sample(b) under 1- or 2-bit flips.
+        n_act = 0
+        for i in range(m):
+            act = field[sample, i] != 0.0
+            if not act:
+                for j in range(m):
+                    if j != i and couplings[sample, i, j] != 0.0:
+                        act = True
+                        break
+            is_act[i] = act
+            if act:
+                act_s[n_act] = i
+                n_act += 1
+        if n_act == 0:
+            continue
         reference = base[sample]
         log_ref = math.log(max(reference, _TINY))
         use_g = guarded and sample_guarded[sample]
         guard = POLYNOMIAL_CANCELLATION * scales[sample] if use_g else -1.0
         # 0 = unchecked, 1 = sparse (<= _SPARSE_POS_LIMIT nonzeros), 2 = dense probe, 3 = 6-region table built.
         pos_mode = 0
+        have_p_tmp = False
         dense_hits = 0
         nu = 0
         np_cnt = 0
-        for i in range(m):
+        for ai in range(n_act):
+            i = act_s[ai]
             sign = 1.0 - 2.0 * b[i]
             raw_flipped = reference + sign * field[sample, i]
             if use_g and raw_flipped < guard:
@@ -1196,35 +1409,61 @@ def _flip_gains_impl(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, g
                 else:
                     if pos_mode == 0:
                         if use_fac:
-                            _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
-                        p_s = p_tmp if use_fac else p_pos[sample]
-                        nu, np_cnt = _collect_pos_sparse(u_pos[sample], p_s, nz_u, nz_a, nz_b)
+                            nu, np_cnt = _collect_pos_sparse_fac(
+                                u_pos[sample], weights[sample], e_norm[sample], nz_u, nz_a, nz_b
+                            )
+                        else:
+                            nu, np_cnt = _collect_pos_sparse(u_pos[sample], p_pos[sample], nz_u, nz_a, nz_b)
                         pos_mode = 1 if nu >= 0 else 2
-                    else:
-                        p_s = p_tmp if use_fac else p_pos[sample]
                     if pos_mode == 1:
                         b[i] = 1 - b[i]
-                        flipped = _eval_positive_sparse(c0[sample], u_pos[sample], p_s, nz_u, nu, nz_a, nz_b, np_cnt, b)
-                        b[i] = 1 - b[i]
-                    elif dense_hits + 1 < _DENSE_TABLE_HITS:
-                        dense_hits += 1
-                        b[i] = 1 - b[i]
-                        flipped = _eval_positive(c0[sample], u_pos[sample], p_s, b)
+                        if use_fac:
+                            flipped = _eval_positive_sparse_fac(
+                                c0[sample], u_pos[sample], weights[sample], e_norm[sample], nz_u, nu, nz_a, nz_b, np_cnt, b
+                            )
+                        else:
+                            flipped = _eval_positive_sparse(
+                                c0[sample], u_pos[sample], p_pos[sample], nz_u, nu, nz_a, nz_b, np_cnt, b
+                            )
                         b[i] = 1 - b[i]
                     else:
-                        _build_pos_flip_tables(c0[sample], u_pos[sample], p_s, b, q_single, q_pair, m_mat, tmp, w1)
-                        pos_mode = 3
-                        flipped = q_single[i]
+                        if use_fac and not have_p_tmp:
+                            _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
+                            have_p_tmp = True
+                        p_s = p_tmp if use_fac else p_pos[sample]
+                        if dense_hits + 1 < _DENSE_TABLE_HITS:
+                            dense_hits += 1
+                            b[i] = 1 - b[i]
+                            flipped = _eval_positive(c0[sample], u_pos[sample], p_s, b)
+                            b[i] = 1 - b[i]
+                        else:
+                            _build_pos_flip_tables(c0[sample], u_pos[sample], p_s, b, q_single, q_pair, m_mat, tmp, w1)
+                            pos_mode = 3
+                            flipped = q_single[i]
             else:
                 flipped = raw_flipped
             ls_i = math.log(max(flipped, _TINY))
             log_single[i] = ls_i
             single[i] += ls_i - log_ref
-        for i in range(m):
+        # Pairs with one active founder i and one inactive founder j have l11 == ls_i -> delta = ls_i - log_ref, saddle = 0!
+        for ai in range(n_act):
+            i = act_s[ai]
+            di = log_single[i] - log_ref
+            if di != 0.0:
+                for j in range(i):
+                    if not is_act[j]:
+                        pair[j, i] += di
+                for j in range(i + 1, m):
+                    if not is_act[j]:
+                        pair[i, j] += di
+        # Pairs where BOTH founders are active.
+        for ai in range(n_act):
+            i = act_s[ai]
             sign = 1.0 - 2.0 * b[i]
             raw_flipped = reference + sign * field[sample, i]
             ls_i = log_single[i]
-            for j in range(i + 1, m):
+            for aj in range(ai + 1, n_act):
+                j = act_s[aj]
                 other = 1.0 - 2.0 * b[j]
                 value = raw_flipped + other * field[sample, j] + sign * other * couplings[sample, i, j]
                 if use_g and value < guard:
@@ -1233,29 +1472,41 @@ def _flip_gains_impl(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, g
                     else:
                         if pos_mode == 0:
                             if use_fac:
-                                _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
-                            p_s = p_tmp if use_fac else p_pos[sample]
-                            nu, np_cnt = _collect_pos_sparse(u_pos[sample], p_s, nz_u, nz_a, nz_b)
+                                nu, np_cnt = _collect_pos_sparse_fac(
+                                    u_pos[sample], weights[sample], e_norm[sample], nz_u, nz_a, nz_b
+                                )
+                            else:
+                                nu, np_cnt = _collect_pos_sparse(u_pos[sample], p_pos[sample], nz_u, nz_a, nz_b)
                             pos_mode = 1 if nu >= 0 else 2
-                        else:
-                            p_s = p_tmp if use_fac else p_pos[sample]
                         if pos_mode == 1:
                             b[i] = 1 - b[i]
                             b[j] = 1 - b[j]
-                            value = _eval_positive_sparse(c0[sample], u_pos[sample], p_s, nz_u, nu, nz_a, nz_b, np_cnt, b)
-                            b[j] = 1 - b[j]
-                            b[i] = 1 - b[i]
-                        elif dense_hits + 1 < _DENSE_TABLE_HITS:
-                            dense_hits += 1
-                            b[i] = 1 - b[i]
-                            b[j] = 1 - b[j]
-                            value = _eval_positive(c0[sample], u_pos[sample], p_s, b)
+                            if use_fac:
+                                value = _eval_positive_sparse_fac(
+                                    c0[sample], u_pos[sample], weights[sample], e_norm[sample], nz_u, nu, nz_a, nz_b, np_cnt, b
+                                )
+                            else:
+                                value = _eval_positive_sparse(
+                                    c0[sample], u_pos[sample], p_pos[sample], nz_u, nu, nz_a, nz_b, np_cnt, b
+                                )
                             b[j] = 1 - b[j]
                             b[i] = 1 - b[i]
                         else:
-                            _build_pos_flip_tables(c0[sample], u_pos[sample], p_s, b, q_single, q_pair, m_mat, tmp, w1)
-                            pos_mode = 3
-                            value = q_pair[i, j]
+                            if use_fac and not have_p_tmp:
+                                _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
+                                have_p_tmp = True
+                            p_s = p_tmp if use_fac else p_pos[sample]
+                            if dense_hits + 1 < _DENSE_TABLE_HITS:
+                                dense_hits += 1
+                                b[i] = 1 - b[i]
+                                b[j] = 1 - b[j]
+                                value = _eval_positive(c0[sample], u_pos[sample], p_s, b)
+                                b[j] = 1 - b[j]
+                                b[i] = 1 - b[i]
+                            else:
+                                _build_pos_flip_tables(c0[sample], u_pos[sample], p_s, b, q_single, q_pair, m_mat, tmp, w1)
+                                pos_mode = 3
+                                value = q_pair[i, j]
                 l11 = math.log(max(value, _TINY))
                 pair[i, j] += l11 - log_ref
                 saddle[i, j] += _saddle_weight(log_ref, ls_i, log_single[j], l11)
@@ -3021,6 +3272,576 @@ def _factor_marginals(gl, observed, weights, cohort, use, exact_bits):
     return np.minimum(1.0, np.exp(log_alt - log_total))
 
 
+@kernel(overloads=_fb("b[1], f64[2], f64[3], f64[1], f64[1]"), cache=True, nogil=True)
+def _factor_marginals_with_info(gl, observed, weights, cohort, use, unaries, couplings, carrier_mass, settings):
+    """Exact factorized marginals plus exact support diagnostics (``info``) without running BP or ascent (F080)."""
+    k = weights.shape[1] - 1
+    n = len(use)
+    exact_bits = int(settings[SETTING_EXACT_BITS])
+    info = np.zeros(INFO_FIELDS, np.int64)
+    if exact_bits < 1:
+        return np.empty(0), info
+    links = np.zeros((k, k))
+    anchor = np.full(n, -1, np.int64)
+    pair_floor = np.zeros(n)
+    bg_floor = np.zeros(n)
+    by_count = False
+    for s in range(n):
+        if not use[s]:
+            continue
+        w = weights[s]
+        floor = w[0, 0]
+        bg = w[0, k] + w[k, 0]
+        for i in range(k):
+            bg = min(bg, w[i, k] + w[k, i])
+            for j in range(k):
+                floor = min(floor, w[i, j])
+        pair_floor[s] = floor
+        bg_floor[s] = bg
+        by_count = by_count or floor > 0.0 or bg > 0.0
+        touched = 0
+        for i in range(k):
+            involved = w[i, k] + w[k, i] > bg
+            if not involved:
+                for j in range(k):
+                    if w[i, j] > floor or w[j, i] > floor:
+                        involved = True
+                        break
+            if involved:
+                touched += 1
+                if touched > exact_bits:
+                    return np.empty(0), info
+                if anchor[s] < 0:
+                    anchor[s] = i
+                else:
+                    links[anchor[s], i] = 1.0
+    group, sizes, groups = _interaction_components(links, np.ones(k, np.bool_), 0.0)
+    width = sizes.max()
+    if width > exact_bits:
+        return np.empty(0), info
+
+    nodes = np.empty((groups, width), np.int64)
+    for g in range(groups):
+        nodes[g, :sizes[g]] = np.flatnonzero(group == g)
+    limit = k if by_count else 0
+    max_states = 1 << width
+    population = np.zeros(max_states, np.int64)
+    if by_count:
+        for code in range(1, max_states):
+            population[code] = population[code >> 1] + (code & 1)
+    local = np.empty((groups, max_states))
+    g_off = np.empty(groups + 1, np.int64)
+    g_off[0] = 0
+    for g in range(groups):
+        g_off[g + 1] = g_off[g] + (np.int64(1) << sizes[g])
+    total_states = g_off[groups]
+    local_all = np.empty((limit + 1, total_states), np.float64) if by_count else np.empty((0, 0), np.float64)
+    mprefix = np.empty((groups + 1, limit + 1), np.float64) if by_count else np.empty((0, 0), np.float64)
+    mchoice = np.empty((groups, limit + 1), np.int64) if by_count else np.empty((0, 0), np.int64)
+    mode_peaks = np.full(limit + 1, -np.inf, np.float64) if by_count else np.empty(0, np.float64)
+    mode_codes = np.zeros((limit + 1, groups), np.int64) if by_count else np.empty((0, 0), np.int64)
+    prefix = np.empty((groups + 1, limit + 1))
+    after = np.empty(limit + 1)
+    before = np.empty(limit + 1)
+    log_alt = np.full(k, -np.inf)
+    log_total = -np.inf
+    e = np.empty(3)
+    ur = np.empty((width, 2))
+    pr = np.empty((width, width, 3))
+    vals = np.empty(max_states)
+    d0 = np.empty(max_states // 2)
+    d1 = np.empty(max_states // 2)
+    for total in range(limit + 1):
+        local.fill(0.0)
+        for s in range(n):
+            if not use[s]:
+                continue
+            w = weights[s]
+            e[:] = gl[s] / gl[s].sum()
+            q0, q2 = cohort[s, 0], cohort[s, 1]
+            q1 = max(0.0, 1.0 - q0 - q2)
+            p = q2 + 0.5 * q1
+            f0 = (1.0 - p) * e[0] + p * e[1]
+            f1 = (1.0 - p) * e[1] + p * e[2]
+            ref = k - total
+            floor = pair_floor[s]
+            constant = w[k, k] * (q0 * e[0] + q1 * e[1] + q2 * e[2])
+            constant += bg_floor[s] * (ref * f0 + total * f1)
+            constant += floor * (ref * ref * e[0] + 2 * ref * total * e[1] + total * total * e[2])
+            g = group[anchor[s]] if anchor[s] >= 0 else 0
+            c = sizes[g]
+            for a in range(c):
+                i = nodes[g, a]
+                bg = w[i, k] + w[k, i] - bg_floor[s]
+                ur[a, 0] = bg * f0 + (w[i, i] - floor) * e[0]
+                ur[a, 1] = bg * f1 + (w[i, i] - floor) * e[2]
+                for d in range(a):
+                    j = nodes[g, d]
+                    mass = (w[i, j] - floor) + (w[j, i] - floor)
+                    for z in range(3):
+                        pr[d, a, z] = mass * e[z]
+            _positive_quadratic_values(constant, ur[:c], pr, vals, d0, d1)
+            for code in range(1 << c):
+                local[g, code] += math.log(max(vals[code], _TINY))
+
+        if by_count:
+            for g in range(groups):
+                off_g = g_off[g]
+                n_st = np.int64(1) << sizes[g]
+                for code in range(n_st):
+                    local_all[total, off_g + code] = local[g, code]
+            mprefix.fill(-np.inf)
+            mprefix[0, 0] = 0.0
+        prefix.fill(-np.inf)
+        prefix[0, 0] = 0.0
+        for g in range(groups):
+            for code in range(1 << sizes[g]):
+                m = population[code]
+                lv = local[g, code]
+                for prev in range(total + 1 - m):
+                    prefix[g + 1, prev + m] = _lse2(prefix[g + 1, prev + m], prefix[g, prev] + lv)
+                    if by_count:
+                        cand_m = mprefix[g, prev] + lv
+                        if cand_m > mprefix[g + 1, prev + m]:
+                            mprefix[g + 1, prev + m] = cand_m
+                            mchoice[g, prev + m] = code
+        log_total = _lse2(log_total, prefix[groups, total])
+        if by_count:
+            mode_peaks[total] = mprefix[groups, total]
+            rem = np.int64(total)
+            for g in range(groups - 1, -1, -1):
+                c_g = mchoice[g, rem]
+                mode_codes[total, g] = c_g
+                rem -= population[c_g]
+        after.fill(-np.inf)
+        after[total] = 0.0
+        for g in range(groups - 1, -1, -1):
+            before.fill(-np.inf)
+            for code in range(1 << sizes[g]):
+                m = population[code]
+                log_mass = -np.inf
+                for prev in range(total + 1 - m):
+                    suffix = local[g, code] + after[prev + m]
+                    before[prev] = _lse2(before[prev], suffix)
+                    log_mass = _lse2(log_mass, prefix[g, prev] + suffix)
+                for a in range(sizes[g]):
+                    if (code >> a) & 1:
+                        i = nodes[g, a]
+                        log_alt[i] = _lse2(log_alt[i], log_mass)
+            before, after = after, before
+    q_out = np.minimum(1.0, np.exp(log_alt - log_total))
+
+    # Populate exact diagnostics directly from the factor tables without running BP/ascent.
+    prior_z = np.zeros(k)
+    active_bit, n_active = _active_bits(unaries, couplings, use, prior_z)
+    cost = settings[SETTING_CERTAIN_NATS]
+    improvement = settings[SETTING_IMPROVEMENT]
+    mm_nats = settings[SETTING_MULTIMODAL_NATS]
+    if not by_count:
+        best_code = np.zeros(groups, np.int64)
+        peak_g = np.empty(groups, np.float64)
+        single = np.full(k, -np.inf, np.float64)
+        uncertain = np.zeros(k, np.bool_)
+        for g in range(groups):
+            sz = sizes[g]
+            n_st = np.int64(1) << sz
+            bc = np.int64(0)
+            pk = local[g, 0]
+            for code in range(1, n_st):
+                if local[g, code] > pk:
+                    pk = local[g, code]
+                    bc = code
+            best_code[g] = bc
+            peak_g[g] = pk
+            for a in range(sz):
+                ia = nodes[g, a]
+                s_a = local[g, bc ^ (np.int64(1) << a)] - pk
+                single[ia] = s_a
+                if not (s_a < -cost):
+                    uncertain[ia] = True
+            for a in range(sz):
+                ia = nodes[g, a]
+                for b_i in range(a + 1, sz):
+                    ib = nodes[g, b_i]
+                    p_ab = local[g, bc ^ (np.int64(1) << a) ^ (np.int64(1) << b_i)] - pk
+                    if not (p_ab < -cost):
+                        uncertain[ia] = True
+                        uncertain[ib] = True
+        core_size = np.int64(0)
+        in_core = np.zeros(k, np.bool_)
+        for i in range(k):
+            if uncertain[i] and active_bit[i]:
+                in_core[i] = True
+                core_size += 1
+        info[INFO_CORE] = core_size
+        if core_size <= exact_bits:
+            info[INFO_METHOD] = METHOD_CORE_CUBE
+            info[INFO_RADIUS] = 0
+        else:
+            info[INFO_METHOD] = METHOD_CORE_BALL
+            info[INFO_RADIUS] = ball_radius(core_size, settings)
+        # Complement mode & carried barrier-trapped multimodality (matches _detect_multimodal).
+        comp_drop = 0.0
+        comp_carried_bar = np.int64(0)
+        comp_d_req = np.int64(0)
+        comp_req_out = False
+        for g in range(groups):
+            sz = sizes[g]
+            bc = best_code[g]
+            cc = bc
+            for a in range(sz):
+                if active_bit[nodes[g, a]]:
+                    cc ^= np.int64(1) << a
+            cv = local[g, cc]
+            comp_drop += cv - peak_g[g]
+            for a in range(sz):
+                ia = nodes[g, a]
+                if active_bit[ia]:
+                    bar_b = single[ia] < -improvement
+                    bar_c = (local[g, cc ^ (np.int64(1) << a)] - cv) < -improvement
+                    if bar_b and bar_c and carrier_mass[ia] >= _MIN_MULTIMODAL_MASS:
+                        comp_carried_bar += 1
+                    if bar_b or bar_c:
+                        comp_d_req += 1
+                        if not in_core[ia]:
+                            comp_req_out = True
+        if n_active > 0 and comp_drop >= -mm_nats:
+            info[INFO_COMPLEMENT_MODE] = 1
+            if comp_carried_bar > 0 and (
+                comp_req_out or (info[INFO_METHOD] == METHOD_CORE_BALL and comp_d_req > info[INFO_RADIUS])
+            ):
+                info[INFO_MULTIMODAL] = 1
+        if info[INFO_MULTIMODAL] == 0:
+            # Check per-group alternate local optima (and combined zero-drop / small-drop alternates).
+            comb_drop = 0.0
+            comb_d_req = np.int64(0)
+            comb_carried = np.int64(0)
+            comb_out = False
+            for g in range(groups):
+                sz = sizes[g]
+                n_st = np.int64(1) << sz
+                bc = best_code[g]
+                pk = peak_g[g]
+                best_alt_drop = -np.inf
+                best_alt_d = np.int64(0)
+                best_alt_car = np.int64(0)
+                best_alt_out = False
+                for code in range(n_st):
+                    if code == bc:
+                        continue
+                    v_c = local[g, code]
+                    if v_c < pk - mm_nats:
+                        continue
+                    is_loc_opt = True
+                    for a in range(sz):
+                        if local[g, code ^ (np.int64(1) << a)] > v_c + improvement:
+                            is_loc_opt = False
+                            break
+                    if not is_loc_opt:
+                        continue
+                    n_cb = np.int64(0)
+                    d_r = np.int64(0)
+                    r_out = False
+                    for a in range(sz):
+                        ia = nodes[g, a]
+                        if active_bit[ia] and (((code ^ bc) >> a) & 1) != 0:
+                            bar_b = single[ia] < -improvement
+                            bar_c = (local[g, code ^ (np.int64(1) << a)] - v_c) < -improvement
+                            if bar_b and bar_c and carrier_mass[ia] >= _MIN_MULTIMODAL_MASS:
+                                n_cb += 1
+                            if bar_b or bar_c:
+                                d_r += 1
+                                if not in_core[ia]:
+                                    r_out = True
+                    if n_cb > 0 and (r_out or (info[INFO_METHOD] == METHOD_CORE_BALL and d_r > info[INFO_RADIUS])):
+                        info[INFO_MULTIMODAL] = 1
+                        break
+                    if n_cb > 0 and (v_c - pk) > best_alt_drop:
+                        best_alt_drop = v_c - pk
+                        best_alt_d = d_r
+                        best_alt_car = n_cb
+                        best_alt_out = r_out
+                if info[INFO_MULTIMODAL] != 0:
+                    break
+                if best_alt_car > 0 and comb_drop + best_alt_drop >= -mm_nats:
+                    comb_drop += best_alt_drop
+                    comb_d_req += best_alt_d
+                    comb_carried += best_alt_car
+                    comb_out = comb_out or best_alt_out
+            if comb_carried > 0 and (
+                comb_out or (info[INFO_METHOD] == METHOD_CORE_BALL and comb_d_req > info[INFO_RADIUS])
+            ):
+                info[INFO_MULTIMODAL] = 1
+    else:
+        best_total = np.int64(0)
+        best_peak = mode_peaks[0]
+        for t in range(1, limit + 1):
+            if mode_peaks[t] > best_peak:
+                best_peak = mode_peaks[t]
+                best_total = np.int64(t)
+        best_code = mode_codes[best_total]
+        base_at = np.zeros(limit + 1, np.float64)
+        for t in range(limit + 1):
+            acc_t = 0.0
+            for g in range(groups):
+                acc_t += local_all[t, g_off[g] + best_code[g]]
+            base_at[t] = acc_t
+        single = np.full(k, -np.inf, np.float64)
+        uncertain = np.zeros(k, np.bool_)
+        bit_of = np.empty(k, np.int64)
+        grp_of = np.empty(k, np.int64)
+        pos_of = np.empty(k, np.int64)
+        for g in range(groups):
+            sz = sizes[g]
+            bc = best_code[g]
+            off_g = g_off[g]
+            for a in range(sz):
+                ia = nodes[g, a]
+                ba = (bc >> a) & 1
+                bit_of[ia] = ba
+                grp_of[ia] = g
+                pos_of[ia] = a
+                t1 = best_total - 1 if ba else best_total + 1
+                s_a = (
+                    base_at[t1]
+                    - local_all[t1, off_g + bc]
+                    + local_all[t1, off_g + (bc ^ (np.int64(1) << a))]
+                    - best_peak
+                )
+                single[ia] = s_a
+                if not (s_a < -cost):
+                    uncertain[ia] = True
+        for ia in range(k):
+            g1 = grp_of[ia]
+            a1 = pos_of[ia]
+            b1 = bit_of[ia]
+            bc1 = best_code[g1]
+            off1 = g_off[g1]
+            for ib in range(ia + 1, k):
+                g2 = grp_of[ib]
+                a2 = pos_of[ib]
+                b2 = bit_of[ib]
+                t2 = best_total + (1 - 2 * b1) + (1 - 2 * b2)
+                if g1 == g2:
+                    p_ab = (
+                        base_at[t2]
+                        - local_all[t2, off1 + bc1]
+                        + local_all[t2, off1 + (bc1 ^ (np.int64(1) << a1) ^ (np.int64(1) << a2))]
+                        - best_peak
+                    )
+                else:
+                    bc2 = best_code[g2]
+                    off2 = g_off[g2]
+                    p_ab = (
+                        base_at[t2]
+                        - local_all[t2, off1 + bc1]
+                        + local_all[t2, off1 + (bc1 ^ (np.int64(1) << a1))]
+                        - local_all[t2, off2 + bc2]
+                        + local_all[t2, off2 + (bc2 ^ (np.int64(1) << a2))]
+                        - best_peak
+                    )
+                if not (p_ab < -cost):
+                    uncertain[ia] = True
+                    uncertain[ib] = True
+        core_size = np.int64(0)
+        in_core = np.zeros(k, np.bool_)
+        for i in range(k):
+            if uncertain[i] and active_bit[i]:
+                in_core[i] = True
+                core_size += 1
+        info[INFO_CORE] = core_size
+        if core_size <= exact_bits:
+            info[INFO_METHOD] = METHOD_CORE_CUBE
+            info[INFO_RADIUS] = 0
+        else:
+            info[INFO_METHOD] = METHOD_CORE_BALL
+            info[INFO_RADIUS] = ball_radius(core_size, settings)
+        # Complement mode & carried barrier-trapped multimodality (matches _detect_multimodal).
+        comp_code = np.empty(groups, np.int64)
+        comp_total = np.int64(0)
+        for g in range(groups):
+            sz = sizes[g]
+            cc = best_code[g]
+            for a in range(sz):
+                if active_bit[nodes[g, a]]:
+                    cc ^= np.int64(1) << a
+            comp_code[g] = cc
+            comp_total += population[cc]
+        comp_val = 0.0
+        comp_bm1 = 0.0
+        comp_bp1 = 0.0
+        for g in range(groups):
+            idx_c = g_off[g] + comp_code[g]
+            comp_val += local_all[comp_total, idx_c]
+            if comp_total > 0:
+                comp_bm1 += local_all[comp_total - 1, idx_c]
+            if comp_total < k:
+                comp_bp1 += local_all[comp_total + 1, idx_c]
+        comp_drop = comp_val - best_peak
+        if n_active > 0 and comp_drop >= -mm_nats:
+            info[INFO_COMPLEMENT_MODE] = 1
+            comp_carried_bar = np.int64(0)
+            comp_d_req = np.int64(0)
+            comp_req_out = False
+            for g in range(groups):
+                sz = sizes[g]
+                cc = comp_code[g]
+                off_g = g_off[g]
+                for a in range(sz):
+                    ia = nodes[g, a]
+                    if active_bit[ia]:
+                        bc_a = (cc >> a) & 1
+                        tc1 = comp_total - 1 if bc_a else comp_total + 1
+                        base_tc = comp_bm1 if bc_a else comp_bp1
+                        s_c = (
+                            base_tc
+                            - local_all[tc1, off_g + cc]
+                            + local_all[tc1, off_g + (cc ^ (np.int64(1) << a))]
+                            - comp_val
+                        )
+                        bar_b = single[ia] < -improvement
+                        bar_c = s_c < -improvement
+                        if bar_b and bar_c and carrier_mass[ia] >= _MIN_MULTIMODAL_MASS:
+                            comp_carried_bar += 1
+                        if bar_b or bar_c:
+                            comp_d_req += 1
+                            if not in_core[ia]:
+                                comp_req_out = True
+            if comp_carried_bar > 0 and (
+                comp_req_out or (info[INFO_METHOD] == METHOD_CORE_BALL and comp_d_req > info[INFO_RADIUS])
+            ):
+                info[INFO_MULTIMODAL] = 1
+        if info[INFO_MULTIMODAL] == 0:
+            for t in range(limit + 1):
+                if t == best_total or mode_peaks[t] < best_peak - mm_nats:
+                    continue
+                v_t = mode_peaks[t]
+                t_bm1 = 0.0
+                t_bp1 = 0.0
+                for g in range(groups):
+                    idx_t = g_off[g] + mode_codes[t, g]
+                    if t > 0:
+                        t_bm1 += local_all[t - 1, idx_t]
+                    if t < k:
+                        t_bp1 += local_all[t + 1, idx_t]
+                is_loc_opt = True
+                n_cb = np.int64(0)
+                d_r = np.int64(0)
+                r_out = False
+                for g in range(groups):
+                    sz = sizes[g]
+                    mc = mode_codes[t, g]
+                    bc = best_code[g]
+                    off_g = g_off[g]
+                    for a in range(sz):
+                        ia = nodes[g, a]
+                        ba = (mc >> a) & 1
+                        t1 = t - 1 if ba else t + 1
+                        base_t1 = t_bm1 if ba else t_bp1
+                        s_c = (
+                            base_t1
+                            - local_all[t1, off_g + mc]
+                            + local_all[t1, off_g + (mc ^ (np.int64(1) << a))]
+                            - v_t
+                        )
+                        if s_c > improvement:
+                            is_loc_opt = False
+                            break
+                        if active_bit[ia] and (((mc ^ bc) >> a) & 1) != 0:
+                            bar_b = single[ia] < -improvement
+                            bar_c = s_c < -improvement
+                            if bar_b and bar_c and carrier_mass[ia] >= _MIN_MULTIMODAL_MASS:
+                                n_cb += 1
+                            if bar_b or bar_c:
+                                d_r += 1
+                                if not in_core[ia]:
+                                    r_out = True
+                    if not is_loc_opt:
+                        break
+                if is_loc_opt and n_cb > 0 and (
+                    r_out or (info[INFO_METHOD] == METHOD_CORE_BALL and d_r > info[INFO_RADIUS])
+                ):
+                    info[INFO_MULTIMODAL] = 1
+                    break
+        if info[INFO_MULTIMODAL] == 0:
+            comb_drop = 0.0
+            comb_d_req = np.int64(0)
+            comb_carried = np.int64(0)
+            comb_out = False
+            for g in range(groups):
+                sz = sizes[g]
+                n_st = np.int64(1) << sz
+                bc = best_code[g]
+                pop_bc = population[bc]
+                off_g = g_off[g]
+                best_alt_drop = -np.inf
+                best_alt_d = np.int64(0)
+                best_alt_car = np.int64(0)
+                best_alt_out = False
+                for code in range(n_st):
+                    if code == bc:
+                        continue
+                    t_c = best_total - pop_bc + population[code]
+                    v_c = base_at[t_c] - local_all[t_c, off_g + bc] + local_all[t_c, off_g + code]
+                    if v_c < best_peak - mm_nats:
+                        continue
+                    is_loc_opt = True
+                    for a in range(sz):
+                        ba = (code >> a) & 1
+                        t1 = t_c - 1 if ba else t_c + 1
+                        v_nbr = (
+                            base_at[t1]
+                            - local_all[t1, off_g + bc]
+                            + local_all[t1, off_g + (code ^ (np.int64(1) << a))]
+                        )
+                        if v_nbr > v_c + improvement:
+                            is_loc_opt = False
+                            break
+                    if not is_loc_opt:
+                        continue
+                    n_cb = np.int64(0)
+                    d_r = np.int64(0)
+                    r_out = False
+                    for a in range(sz):
+                        ia = nodes[g, a]
+                        if active_bit[ia] and (((code ^ bc) >> a) & 1) != 0:
+                            ba = (code >> a) & 1
+                            t1 = t_c - 1 if ba else t_c + 1
+                            v_nbr = (
+                                base_at[t1]
+                                - local_all[t1, off_g + bc]
+                                + local_all[t1, off_g + (code ^ (np.int64(1) << a))]
+                            )
+                            bar_b = single[ia] < -improvement
+                            bar_c = (v_nbr - v_c) < -improvement
+                            if bar_b and bar_c and carrier_mass[ia] >= _MIN_MULTIMODAL_MASS:
+                                n_cb += 1
+                            if bar_b or bar_c:
+                                d_r += 1
+                                if not in_core[ia]:
+                                    r_out = True
+                    if n_cb > 0 and (r_out or (info[INFO_METHOD] == METHOD_CORE_BALL and d_r > info[INFO_RADIUS])):
+                        info[INFO_MULTIMODAL] = 1
+                        break
+                    if population[code] == pop_bc and n_cb > 0 and (v_c - best_peak) > best_alt_drop:
+                        best_alt_drop = v_c - best_peak
+                        best_alt_d = d_r
+                        best_alt_car = n_cb
+                        best_alt_out = r_out
+                if info[INFO_MULTIMODAL] != 0:
+                    break
+                if best_alt_car > 0 and comb_drop + best_alt_drop >= -mm_nats:
+                    comb_drop += best_alt_drop
+                    comb_d_req += best_alt_d
+                    comb_carried += best_alt_car
+                    comb_out = comb_out or best_alt_out
+            if comb_carried > 0 and (
+                comb_out or (info[INFO_METHOD] == METHOD_CORE_BALL and comb_d_req > info[INFO_RADIUS])
+            ):
+                info[INFO_MULTIMODAL] = 1
+    return q_out, info
+
+
 @kernel(
     overloads=f"f64[1], f64[2], f64[3], {_CORE}, {_FAC}, i64[1], i64[1], i8[2], f64[1], b[1], f64, i64[2], f64[1], i64",
     cache=True, nogil=True,
@@ -3205,6 +4026,12 @@ def site_release_marginals(gl, observed, weights, cohort, settings):
     constants, unaries, couplings, use, sample_guarded, any_guarded, count, mass, inside = _feedback_quadratics_and_guard(
         gl, observed, weights, cohort, half_band
     )
+    # Try exact factorization FIRST (O(sum 2^|g|) + exact diagnostics, zero BP/ascent) before support search (F080).
+    independent, info_fac = _factor_marginals_with_info(
+        gl, observed, weights, cohort, use, unaries, couplings, mass, settings
+    )
+    if len(independent):
+        return independent, count, mass, np.zeros(k), info_fac, 0.0, inside
     prior = np.zeros(k)
     if any_guarded:
         c0, u_pos, e_norm, scales = _feedback_positive_terms_factorized(gl, observed, weights, cohort, sample_guarded)
@@ -3219,11 +4046,6 @@ def site_release_marginals(gl, observed, weights, cohort, settings):
         constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, np.bool_(any_guarded),
         prior, mass, settings, np.bool_(True), weights, e_norm,
     )
-    # Keep search diagnostics, including multimodality, even when independent
-    # likelihood factors allow exact integration with no omitted shell.
-    independent = _factor_marginals(gl, observed, weights, cohort, use, int(settings[SETTING_EXACT_BITS]))
-    if len(independent):
-        return independent, count, mass, np.zeros(k), info, 0.0, inside
     bounded, radius = _bounded_pair_marginals(gl, observed, weights, cohort, use, int(settings[SETTING_EXACT_BITS]))
     if len(bounded):
         return bounded, count, mass, radius, info, radius.max(), inside

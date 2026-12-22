@@ -85,144 +85,7 @@ from .switch_refine import (
 from .transmission_passages import _contiguous_slice, transmission_breaks
 from .window import site_windows
 
-# Checkpoint alpha/beta and stream block emissions when B exceeds this threshold in unrefined release.
-_CHAIN_CHECKPOINT_MIN_B = 64
 _PAIR_DOM_CHUNK = 256
-
-
-class _DenseChainCursor:
-    """Zero-copy cursor over materialized ``(alpha, beta)`` arrays."""
-
-    __slots__ = ("_alpha", "_beta")
-
-    def __init__(self, alpha: np.ndarray, beta: np.ndarray):
-        self._alpha = alpha
-        self._beta = beta
-
-    def alpha_at(self, b: int) -> np.ndarray:
-        return self._alpha[b]
-
-    def beta_at(self, b: int) -> np.ndarray:
-        return self._beta[b]
-
-    def alpha_slice(self, lo: int, hi: int) -> np.ndarray:
-        return self._alpha[lo:hi]
-
-    def beta_slice(self, lo: int, hi: int) -> np.ndarray:
-        return self._beta[lo:hi]
-
-
-class _DenseChain:
-    __slots__ = ("_cursor",)
-
-    def __init__(self, alpha: np.ndarray, beta: np.ndarray):
-        self._cursor = _DenseChainCursor(alpha, beta)
-
-    def cursor(self) -> _DenseChainCursor:
-        return self._cursor
-
-
-class _CheckpointedChainCursor:
-    """Per-worker cached slice reader reconstructing ``alpha`` / ``beta`` from ``O(sqrt(B))`` checkpoints."""
-
-    __slots__ = ("_chain", "_fci", "_fseg", "_bci", "_bseg")
-
-    def __init__(self, chain: _CheckpointedChain):
-        self._chain = chain
-        self._fci = -1
-        self._fseg: np.ndarray | None = None
-        self._bci = -1
-        self._bseg: np.ndarray | None = None
-
-    def _fwd_seg(self, ci: int) -> np.ndarray:
-        if self._fci == ci and self._fseg is not None:
-            return self._fseg
-        ch = self._chain
-        seg_lo = ci * ch.stride
-        seg_hi = min(ch.B, seg_lo + ch.stride)
-        seg = np.empty((seg_hi - seg_lo, ch.n0, ch.n1, ch.G), dtype=np.float64)
-        seg[0] = ch.chk_alpha[ci]
-        if seg_hi - seg_lo > 1:
-            seg[1:] = kernels.forward_from(seg[0], ch.em, ch.T0, ch.T1, ch.TG, seg_lo + 1, seg_hi)
-        self._fci = ci
-        self._fseg = seg
-        return seg
-
-    def _bwd_seg(self, ci: int) -> np.ndarray:
-        if self._bci == ci and self._bseg is not None:
-            return self._bseg
-        ch = self._chain
-        seg_lo = ci * ch.stride
-        seg_hi = min(ch.B, seg_lo + ch.stride)
-        seg = np.empty((seg_hi - seg_lo, ch.n0, ch.n1, ch.G), dtype=np.float64)
-        seg[-1] = ch.chk_beta[ci]
-        if seg_hi - seg_lo > 1:
-            seg[:-1] = kernels.backward_to(seg[-1], ch.em, ch.T0, ch.T1, ch.TG, seg_lo, seg_hi - 1, ch.all_true)
-        self._bci = ci
-        self._bseg = seg
-        return seg
-
-    def alpha_at(self, b: int) -> np.ndarray:
-        st = self._chain.stride
-        return self._fwd_seg(b // st)[b % st]
-
-    def beta_at(self, b: int) -> np.ndarray:
-        st = self._chain.stride
-        return self._bwd_seg(b // st)[b % st]
-
-    def alpha_slice(self, lo: int, hi: int) -> np.ndarray:
-        ch = self._chain
-        if lo >= hi:
-            return np.empty((0, ch.n0, ch.n1, ch.G), dtype=np.float64)
-        st = ch.stride
-        ci0, ci1 = lo // st, (hi - 1) // st
-        if ci0 == ci1:
-            base = ci0 * st
-            return self._fwd_seg(ci0)[lo - base : hi - base]
-        out = np.empty((hi - lo, ch.n0, ch.n1, ch.G), dtype=np.float64)
-        pos = 0
-        for ci in range(ci0, ci1 + 1):
-            base = ci * st
-            s_lo, s_hi = max(lo, base) - base, min(hi, base + st) - base
-            w = s_hi - s_lo
-            out[pos : pos + w] = self._fwd_seg(ci)[s_lo:s_hi]
-            pos += w
-        return out
-
-    def beta_slice(self, lo: int, hi: int) -> np.ndarray:
-        ch = self._chain
-        if lo >= hi:
-            return np.empty((0, ch.n0, ch.n1, ch.G), dtype=np.float64)
-        st = ch.stride
-        ci0, ci1 = lo // st, (hi - 1) // st
-        if ci0 == ci1:
-            base = ci0 * st
-            return self._bwd_seg(ci0)[lo - base : hi - base]
-        out = np.empty((hi - lo, ch.n0, ch.n1, ch.G), dtype=np.float64)
-        for ci in range(ci1, ci0 - 1, -1):
-            base = ci * st
-            s_lo, s_hi = max(lo, base) - base, min(hi, base + st) - base
-            dst_lo = base + s_lo - lo
-            out[dst_lo : dst_lo + (s_hi - s_lo)] = self._bwd_seg(ci)[s_lo:s_hi]
-        return out
-
-
-class _CheckpointedChain:
-    __slots__ = ("chk_alpha", "chk_beta", "stride", "em", "T0", "T1", "TG", "B", "n0", "n1", "G", "all_true")
-
-    def __init__(self, chk_alpha, chk_beta, stride: int, em, T0, T1, TG):
-        self.chk_alpha = chk_alpha
-        self.chk_beta = chk_beta
-        self.stride = int(stride)
-        self.em = em
-        self.T0 = T0
-        self.T1 = T1
-        self.TG = TG
-        self.B, self.n0, self.n1, self.G = (int(d) for d in em.shape)
-        self.all_true = np.ones((self.n0, self.n1), dtype=np.bool_)
-
-    def cursor(self) -> _CheckpointedChainCursor:
-        return _CheckpointedChainCursor(self)
 
 
 @dataclass(frozen=True)
@@ -850,43 +713,26 @@ def release_sample_with_refine(
     # empty anchor set is handled by the ordinary interval search.
     partitioned = gauge
     framed = not anchored_by_parent and children > 0
-    tables = em = T0 = T1 = TG = labs0 = labs1 = None
-    alpha = beta = post = None
-    chain_source: _DenseChain | _CheckpointedChain | None = None
-    chain: np.ndarray | None = None
-    if not (partitioned or framed) and refine is None and B > _CHAIN_CHECKPOINT_MIN_B:
-        gposts, raw_chain = kernels.forward_backward_stream(
-            n, kinds, model.parents(n), model.E, model.X, model.V, model.par,
-            model.release_desc[n], model.child_tracks[n], np.full_like(model.mark, -1),
-            S, model.lstay, model.lmove, model.mstay, model.mmove,
-            model.ain, model.astay, model.bout, model.init_copy, model.init_bottom, model.ldest,
-            bool(ctx.chain), model.bstay,
-        )
-        chain = raw_chain if ctx.chain else None
+    tables = release_tables(model, n)
+    em, T0, T1, TG = tables.emissions, tables.transition0, tables.transition1, tables.gauge_transition
+    labs0, labs1 = tables.labels0, tables.labels1
+    alpha = beta = None
+    if partitioned or framed or refine is not None:
+        # The anchored posteriors and switch-zone refinement below reuse the unanchored chain's messages.
+        alpha, beta = kernels.chain_messages(em, T0, T1, TG)
+        post = kernels.posterior_bins(alpha, beta)
     else:
-        tables = release_tables(model, n)
-        em, T0, T1, TG = tables.emissions, tables.transition0, tables.transition1, tables.gauge_transition
-        labs0, labs1 = tables.labels0, tables.labels1
-        if (partitioned or framed) and refine is None and B > _CHAIN_CHECKPOINT_MIN_B:
-            chk_a, chk_b, post, stride = kernels.chain_checkpoints(em, T0, T1, TG)
-            chain_source = _CheckpointedChain(chk_a, chk_b, int(stride), em, T0, T1, TG)
-        elif partitioned or framed or refine is not None:
-            # The anchored posteriors and switch-zone refinement below reuse the unanchored chain's messages.
-            alpha, beta = kernels.chain_messages(em, T0, T1, TG)
-            post = kernels.posterior_bins(alpha, beta)
-            if partitioned or framed:
-                chain_source = _DenseChain(alpha, beta)
-        else:
-            post = kernels.forward_backward(em, T0, T1, TG, -1, np.ones((1, 1), dtype=np.bool_))
-        # Free-free slots (not anchored_by_parent) satisfy slot_label == s; reuse post directly (unmutated below).
-        gposts = post if not anchored_by_parent else label_pair_posterior(post, labs0, labs1, S)
-        if ctx.chain:
-            chain = np.full((2, 2, B), np.nan, dtype=np.float64)
-            for k in (0, 1):
-                if kinds[k] == 1:
-                    source = post.sum(axis=2 - k)  # [B, n_k]: homologue k's state marginal
-                    chain[k, 0] = source[:, 0]
-                    chain[k, 1] = source[:, 1]
+        post = kernels.forward_backward(em, T0, T1, TG, -1, np.ones((1, 1), dtype=np.bool_))
+    # Free-free slots (not anchored_by_parent) satisfy slot_label == s; reuse post directly (unmutated below).
+    gposts = post if not anchored_by_parent else label_pair_posterior(post, labs0, labs1, S)
+    chain: np.ndarray | None = None
+    if ctx.chain:
+        chain = np.full((2, 2, B), np.nan, dtype=np.float64)
+        for k in (0, 1):
+            if kinds[k] == 1:
+                source = post.sum(axis=2 - k)  # [B, n_k]: homologue k's state marginal
+                chain[k, 0] = source[:, 0]
+                chain[k, 1] = source[:, 1]
     # Windows contain complete bins, so every output slice and median is independent.
     windows = (
         tuple(site_windows(site_bin, window=RELEASE_WINDOW))
@@ -1003,8 +849,7 @@ def release_sample_with_refine(
             # (backward_to) until the continuation test fails on either side, pushing remaining sub-intervals
             # onto a stack (B-224).
             start0, hard0 = bounds
-            assert chain_source is not None
-            cursor = chain_source.cursor()
+            assert alpha is not None and beta is not None
             breaks = [start0] if start0 > 0 else []
             stack = [(start0, hard0)]
             while stack:
@@ -1016,9 +861,9 @@ def release_sample_with_refine(
                     continue
                 first_site, end_site = site_offsets[anchor:anchor + 2]
                 mask = anchor_mask(gposts[anchor], labs0[anchor], labs1[anchor], alleles[:, first_site:end_site])
-                anc_beta = cursor.beta_at(anchor)
+                anc_beta = beta[anchor]
                 last_r, last_bwd, cur_mask = _gauge_messages(
-                    cursor.alpha_at(anchor), anc_beta, mask, labs0[anchor], labs1[anchor]
+                    alpha[anchor], anc_beta, mask, labs0[anchor], labs1[anchor]
                 )
                 posts[anchor] = anchored(last_r[None], anc_beta[None], anchor, anchor + 1)[0]
 
@@ -1030,7 +875,7 @@ def release_sample_with_refine(
                 while cur_lo < hi_iv:
                     cur_hi = min(hi_iv, cur_lo + width)
                     forward = kernels.forward_from(last_fwd, em, T0, T1, TG, cur_lo, cur_hi)
-                    lp = anchored(forward, cursor.beta_slice(cur_lo, cur_hi), cur_lo, cur_hi)
+                    lp = anchored(forward, beta[cur_lo:cur_hi], cur_lo, cur_hi)
                     orientation = _piece_orientation(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
                         yield_ctx=yctx, sample=n, site_offsets=site_offsets,
@@ -1054,7 +899,7 @@ def release_sample_with_refine(
                 while cur_hi > lo_iv:
                     cur_lo = max(lo_iv, cur_hi - width)
                     backward = kernels.backward_to(last_bwd, em, T0, T1, TG, cur_lo, cur_hi, cur_mask)
-                    lp = anchored(cursor.alpha_slice(cur_lo, cur_hi), backward, cur_lo, cur_hi)
+                    lp = anchored(alpha[cur_lo:cur_hi], backward, cur_lo, cur_hi)
                     orientation = _piece_orientation(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
                         yield_ctx=yctx, sample=n, site_offsets=site_offsets,
@@ -1104,8 +949,7 @@ def release_sample_with_refine(
 
         def framed_interval(bounds):
             start0, hard0 = bounds
-            assert chain_source is not None
-            cursor = chain_source.cursor()
+            assert alpha is not None and beta is not None
             breaks = [start0] if start0 > 0 else []
             pieces: list[tuple[int, int]] = []
             stack = [(start0, hard0)]
@@ -1124,8 +968,8 @@ def release_sample_with_refine(
                 with np.errstate(divide="ignore"):
                     log_w_maj = np.where(mask_maj, np.log(np.maximum(w_maj, 1e-300)), kernels.NEG)
                     log_w_min = np.where(mask_min, np.log(np.maximum(w_min, 1e-300)), kernels.NEG)
-                anc_alpha = cursor.alpha_at(anchor)
-                anc_beta = cursor.beta_at(anchor)
+                anc_alpha = alpha[anchor]
+                anc_beta = beta[anchor]
                 last_maj = np.ascontiguousarray(
                     np.where(mask_maj[:, :, None] & (anc_alpha > -1e290), anc_alpha + log_w_maj[:, :, None], kernels.NEG)
                 )
@@ -1169,7 +1013,7 @@ def release_sample_with_refine(
                 while cur_lo < hi_iv:
                     cur_hi = min(hi_iv, cur_lo + width)
                     fwd_maj = kernels.forward_from(fwd_maj_prev, em, T0, T1, TG, cur_lo, cur_hi)
-                    beta_sl = cursor.beta_slice(cur_lo, cur_hi)
+                    beta_sl = beta[cur_lo:cur_hi]
                     lp = anchored(fwd_maj, beta_sl, cur_lo, cur_hi)
                     if has_minor:
                         fwd_min = kernels.forward_from(fwd_min_prev, em, T0, T1, TG, cur_lo, cur_hi)
@@ -1216,7 +1060,7 @@ def release_sample_with_refine(
                 while cur_hi > lo_iv:
                     cur_lo = max(lo_iv, cur_hi - width)
                     bwd_maj = kernels.backward_to(bwd_maj_prev, em, T0, T1, TG, cur_lo, cur_hi, cur_mask_maj)
-                    alpha_sl = cursor.alpha_slice(cur_lo, cur_hi)
+                    alpha_sl = alpha[cur_lo:cur_hi]
                     lp = anchored(alpha_sl, bwd_maj, cur_lo, cur_hi)
                     if has_minor:
                         bwd_min = kernels.backward_to(bwd_min_prev, em, T0, T1, TG, cur_lo, cur_hi, cur_mask_min)
@@ -1280,7 +1124,7 @@ def release_sample_with_refine(
         prop_bin = gposts
         ord_bin = posts
     # Release block-factor tables, chain messages and state posteriors before site release & transmission_breaks.
-    tables = em = T0 = T1 = TG = labs0 = labs1 = alpha = beta = post = chain_source = None
+    tables = em = T0 = T1 = TG = labs0 = labs1 = alpha = beta = post = None
     if not (partitioned or framed) and prop_bin is not gposts and ord_bin is not gposts:
         gposts = None
         posts = None

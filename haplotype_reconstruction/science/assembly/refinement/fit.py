@@ -36,9 +36,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import threading
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
+from typing import Any
 
 import numpy as np
 
@@ -78,6 +80,7 @@ from .ledger import FitLedger, panel_digest
 from .objective import score_panel, score_switches_direct, selected_alleles
 from .parameters import (
     BRIDGE_BATCH_BYTES,
+    COUNT_FANOUT_BYTES,
     EXACT_GAIN_ABSOLUTE,
     EXACT_GAIN_RELATIVE,
     GAIN_CARRY_BYTES,
@@ -94,6 +97,104 @@ from .workspace import sample_ranges, sample_threads
 
 # The unpatched candidate-gain kernel: fits take the fused fast path only while tests have not monkeypatched it.
 _DEFAULT_CANDIDATE_GAINS = gains_kernels.candidate_gains
+
+
+class _DecisionGate:
+    """Byte-budgeted reentrant concurrency gate for count-decision fan-outs (F007).
+
+    Allows concurrent count histories to execute decisions in parallel while keeping aggregate
+    scratch within ``capacity`` (``COUNT_FANOUT_BYTES``), always admitting at least one holder
+    and staying reentrant per thread.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = max(1, int(capacity))
+        self._cond = threading.Condition(threading.Lock())
+        self._used = 0
+        self._active = 0
+        self._local = threading.local()
+
+    def _acquire(self, nbytes: int) -> int:
+        depth = getattr(self._local, "depth", 0)
+        if depth > 0:
+            self._local.depth = depth + 1
+            return 0
+        need = max(1, min(self.capacity, int(nbytes))) if nbytes > 0 else max(1, self.capacity // 4)
+        with self._cond:
+            while self._active > 0 and self._used + need > self.capacity:
+                self._cond.wait()
+            self._used += need
+            self._active += 1
+        self._local.depth = 1
+        return need
+
+    def _release(self, held: int) -> None:
+        depth = getattr(self._local, "depth", 0) - 1
+        self._local.depth = max(0, depth)
+        if held > 0:
+            with self._cond:
+                self._used = max(0, self._used - held)
+                self._active = max(0, self._active - 1)
+                self._cond.notify_all()
+
+    @contextmanager
+    def reserve(self, nbytes: int = 0):
+        held = self._acquire(nbytes)
+        try:
+            yield
+        finally:
+            self._release(held)
+
+    def __enter__(self):
+        held = self._acquire(0)
+        stack = getattr(self._local, "held_stack", None)
+        if stack is None:
+            stack = []
+            self._local.held_stack = stack
+        stack.append(held)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        stack = getattr(self._local, "held_stack", None)
+        held = stack.pop() if stack else 0
+        self._release(held)
+        return False
+
+
+class _BoundedProofCache:
+    """Thread-safe bounded LRU cache of summed deletion proofs shared across count histories (F001/F004)."""
+
+    def __init__(self, max_entries: int = 64) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple, tuple[float, float, float]] = OrderedDict()
+
+    def get(self, key: tuple, default=None):
+        with self._lock:
+            val = self._entries.get(key)
+            if val is not None:
+                self._entries.move_to_end(key)
+                return val
+            return default
+
+    def __setitem__(self, key: tuple, value: tuple[float, float, float]) -> None:
+        with self._lock:
+            self._entries[key] = value
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def __contains__(self, key: object) -> bool:
+        with self._lock:
+            return key in self._entries
 
 
 def _template_splits(sizes, caps, threads):
@@ -471,11 +572,10 @@ class SweepEngine:
         self._work_counters: dict[str, int] = {}
         self._fit_order = [0]
         self._ordinal_lock = threading.Lock()
-        # Serialises count-decision fan-outs of concurrent count histories (count._decision_gate).
-        self.decision_lock = threading.RLock()
-        # One successful summed deletion proof shared by this workspace's histories
-        # under decision_lock. No panels, selections or carrier verdicts are stored.
-        self.summed_proof: dict[tuple, tuple[float, float, float]] = {}
+        # Byte-budgeted concurrency gate for count-decision fan-outs across concurrent histories (F007).
+        self.decision_lock = _DecisionGate(COUNT_FANOUT_BYTES)
+        # Thread-safe bounded LRU of successful summed deletion proofs shared across histories (F001/F004).
+        self.summed_proof: Any = _BoundedProofCache(64)
         # Fallback lock/cache for workspace boundary_costs when a test workspace stub has no dict.
         self._boundary_costs_lock = threading.Lock()
         self._boundary_costs_cache: dict[int, np.ndarray] = {}
@@ -676,15 +776,7 @@ class SweepEngine:
                 self._block_informative_cache = computed
             return computed
 
-    def per_sample(self, panel, budget):
-        """Per-sample exact scores F_s of the panel, over consecutive sample ranges at the budget's
-        live share re-read before each range."""
-        # The immutable component fixes scores of a canonical panel, including
-        # founder multiplicity. Fits and previous misses share this exact vector.
-        key = panel_digest(np.asarray(panel, np.int64))
-        cached = self.ledger.get_score(key)
-        if cached is not None:
-            return cached
+    def _compute_per_sample(self, panel, budget):
         ws = self.workspace
         founders = len(panel)
         arr = np.ascontiguousarray(panel, np.int64)
@@ -696,9 +788,44 @@ class SweepEngine:
                 score_panel(alleles, window, sample_ranges(ws.samples, budget), PAIR_TABLE_BYTES, budget)
             )
         # The panel-independent terms of K (start and stay): scores of different K compare.
-        scores = scores + self.normalisers(founders, budget)
-        self.ledger.remember_score(key, scores)
-        return scores
+        return scores + self.normalisers(founders, budget)
+
+    def per_sample(self, panel, budget):
+        """Per-sample exact scores F_s of the panel, over consecutive sample ranges at the budget's
+        live share re-read before each range (with inflight deduplication across concurrent histories)."""
+        # The immutable component fixes scores of a canonical panel, including
+        # founder multiplicity. Fits and previous misses share this exact vector.
+        key = panel_digest(np.asarray(panel, np.int64))
+        inflight = getattr(self.ledger, "_score_inflight", None)
+        admission = getattr(self.ledger, "_score_admission", None)
+        if inflight is None or admission is None:
+            cached = self.ledger.get_score(key)
+            if cached is not None:
+                return cached
+            scores = self._compute_per_sample(panel, budget)
+            self.ledger.remember_score(key, scores)
+            return scores
+        while True:
+            with admission.lock:
+                cached = dict.get(self.ledger.scores, key)
+                if cached is not None:
+                    if key in admission.optional:
+                        admission.optional.move_to_end(key)
+                    return cached
+                event = inflight.get(key)
+                if event is None:
+                    event = threading.Event()
+                    inflight[key] = event
+                    break
+            event.wait()
+        try:
+            scores = self._compute_per_sample(panel, budget)
+            self.ledger.remember_score(key, scores)
+            return scores
+        finally:
+            with admission.lock:
+                inflight.pop(key, None)
+            event.set()
 
     def minimum_switches(self, panel, budget):
         """Fewest exact-optimal diplotype switches, summed over the common evidence."""
@@ -964,12 +1091,17 @@ class SweepEngine:
         # so intermediate R-3b probes stay schedule-independent and cannot poison exact fits.
         use_stage2_store = store is not None and fix_cap == 0
 
-        def claim_or_none(index, key, order, position, team, split):
+        def claim_or_none(index, key, s1_key, order, position, team, split):
             payload = store.claim(key, tag)
             if payload is None:
                 return None
             result, flagged = unframe_window_result(payload, order, position)
             if flagged:
+                s1 = None
+                if s1_key is not None and store.stage1_limit > 0 and not self.verify_reuse:
+                    s1 = self._get_stage1(
+                        store, index, s1_key, order, position, X, fwd, bwd, claim=False
+                    )
                 fresh = self.windows.solve(
                     index,
                     X,
@@ -978,6 +1110,7 @@ class SweepEngine:
                     convention,
                     ordinal=ordinals[index],
                     team=team,
+                    stage1=s1,
                     focals=flagged,
                     completion=True,
                     split=split,
@@ -1042,7 +1175,7 @@ class SweepEngine:
                     split=split,
                     **fix_kw,
                 )
-            cached = claim_or_none(index, key, order, position, team, split)
+            cached = claim_or_none(index, key, s1_key, order, position, team, split)
             if cached is not None:
                 return cached
             try:
@@ -1104,13 +1237,25 @@ class SweepEngine:
                     store.store(key, frame_window_result(results[index], order), tag)
 
         def complete(index, team=None, split=1):
-            key = order = None
+            key = s1_key = order = position = None
             if use_stage2_store:
-                key, order, position = store.framed_key(index, *spans[index], X, fwd, bwd, convention)
-                stored = claim_or_none(index, key, order, position, team, split)
+                key, s1_key, order, position = store.framed_key_with_stage1(
+                    index, *spans[index], X, fwd, bwd, convention
+                )
+                stored = claim_or_none(index, key, s1_key, order, position, team, split)
                 if stored is not None:
                     return stored
             try:
+                s1 = None
+                if (
+                    use_stage2_store
+                    and s1_key is not None
+                    and store.stage1_limit > 0
+                    and not self.verify_reuse
+                ):
+                    s1 = self._get_stage1(
+                        store, index, s1_key, order, position, X, fwd, bwd, claim=False
+                    )
                 fresh = self.windows.solve(
                     index,
                     X,
@@ -1119,6 +1264,7 @@ class SweepEngine:
                     convention,
                     ordinal=ordinals[index],
                     team=team,
+                    stage1=s1,
                     focals=completing[index],
                     completion=True,
                     split=split,
@@ -2367,19 +2513,19 @@ class SweepEngine:
                 with budget.scope(sample_threads(self.workspace.samples, budget)):
                     if reverse:
                         # The reversed pass stores the clamped forward messages; their per-block
-                        # normalisers are the forward ones in reversed block order.
+                        # normalisers are the forward ones in reversed block order. Retain bwd/bcnt/bscale
+                        # for incremental early-stop on the next sweep (F013); when eager dense clamping
+                        # plus retained bwd would exceed MESSAGE_BYTES, clamp lazily per boundary.
                         orientation = self._reversed
                         entering = self.boundary_costs(founders, budget)
-                        stored = fwd.reversed(entering)
+                        half_bytes = fwd.nbytes + (fcnt.nbytes if fcnt is not None else 0)
+                        lazy_rev = fwd.dense and (3 * half_bytes > checkpoints.MESSAGE_BYTES)
+                        stored = fwd.reversed(entering, lazy=lazy_rev)
                         stored_cnt = stored.counts
                         stored_scale = np.ascontiguousarray(fscale[::-1])
                         Xo = np.ascontiguousarray(X[:, ::-1])
                         start_fwd = start_fcnt = None
-                        kept = (fwd, None, fcnt, None, fscale, None)
-                        # A reversed pass reads the clamped forward messages, and its backward half is not
-                        # kept for the next sweep: drop this search's references now, so it does not hold
-                        # both message sets during the pass (memory only).
-                        bwd = bcnt = bscale = None
+                        kept = (fwd, bwd, fcnt, bcnt, fscale, bscale)
                     else:
                         orientation, stored, stored_cnt, stored_scale = self.forward, bwd, bcnt, bscale
                         Xo = X.copy()

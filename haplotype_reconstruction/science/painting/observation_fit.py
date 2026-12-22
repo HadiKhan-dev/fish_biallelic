@@ -357,6 +357,191 @@ def _relative_loss(coefficients, offsets, before, after):
     return change
 
 
+@kernel(overloads="f64[2], i64[1], f64[1]*2", parallel=True, nogil=True, cache=True)
+def _relative_loss_and_derivatives(coefficients, offsets, before, after):
+    """Fused NLL change plus NLL, gradient, and arrowhead Hessian at ``after`` in one pass (F210)."""
+    n_samples = len(offsets) - 1
+    change = np.empty(n_samples, dtype=np.float64)
+    rows = np.empty((n_samples, 6), dtype=np.float64)
+    old_d, new_d = before[-1], after[-1]
+    dd = new_d - old_d
+    sum_d = new_d + old_d
+    for n in prange(n_samples):
+        old_e, new_e = before[n], after[n]
+        de = new_e - old_e
+        keep_old = 1.0 - old_e
+        keep_new = 1.0 - new_e
+        total = 0.0
+        loss, ge, gd, hee, hed, hdd = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        for i in range(offsets[n], offsets[n + 1]):
+            a0, a1, a2, background = coefficients[i]
+            a_old = a0 + old_d * (a1 + old_d * a2)
+            base = keep_old * a_old + old_e * background
+            a_new = a0 + new_d * (a1 + new_d * a2)
+            q = keep_new * a_new + new_e * background
+            delta_a = dd * (a1 + sum_d * a2)
+            delta = (keep_new * delta_a + de * (background - a_old)) / base
+            if delta < -0.5:
+                total += np.log(base) - np.log(q)
+            else:
+                total -= np.log1p(delta)
+            loss -= np.log(q)
+            inv = 1.0 / q
+            derivative = a1 + 2.0 * new_d * a2
+            u = (background - a_new) * inv
+            v = keep_new * derivative * inv
+            ge -= u
+            gd -= v
+            hee += u * u
+            hed += derivative * inv + u * v
+            hdd += v * v - 2.0 * keep_new * a2 * inv
+        change[n] = total
+        rows[n, 0], rows[n, 1], rows[n, 2] = loss, ge, gd
+        rows[n, 3], rows[n, 4], rows[n, 5] = hee, hed, hdd
+    return change, rows
+
+
+@kernel(overloads="f64[2], i64[1], f64[1], f64, f64[1], f64", parallel=True, nogil=True, cache=True)
+def _sum_derivatives_pair(coefficients, offsets, eps0, d0, eps1, d1):
+    """Evaluate two starts' derivatives in one streamed shard pass (F210)."""
+    n_samples = len(eps0)
+    r0 = np.empty((n_samples, 6), dtype=np.float64)
+    r1 = np.empty((n_samples, 6), dtype=np.float64)
+    for n in prange(n_samples):
+        e0, e1 = eps0[n], eps1[n]
+        k0, k1 = 1.0 - e0, 1.0 - e1
+        l0 = ge0 = gd0 = hee0 = hed0 = hdd0 = 0.0
+        l1 = ge1 = gd1 = hee1 = hed1 = hdd1 = 0.0
+        for i in range(offsets[n], offsets[n + 1]):
+            a0, a1, a2, background = coefficients[i]
+            a_0 = a0 + d0 * (a1 + d0 * a2)
+            der0 = a1 + 2.0 * d0 * a2
+            q0 = k0 * a_0 + e0 * background
+            l0 -= np.log(q0)
+            inv0 = 1.0 / q0
+            u0 = (background - a_0) * inv0
+            v0 = k0 * der0 * inv0
+            ge0 -= u0
+            gd0 -= v0
+            hee0 += u0 * u0
+            hed0 += der0 * inv0 + u0 * v0
+            hdd0 += v0 * v0 - 2.0 * k0 * a2 * inv0
+
+            a_1 = a0 + d1 * (a1 + d1 * a2)
+            der1 = a1 + 2.0 * d1 * a2
+            q1 = k1 * a_1 + e1 * background
+            l1 -= np.log(q1)
+            inv1 = 1.0 / q1
+            u1 = (background - a_1) * inv1
+            v1 = k1 * der1 * inv1
+            ge1 -= u1
+            gd1 -= v1
+            hee1 += u1 * u1
+            hed1 += der1 * inv1 + u1 * v1
+            hdd1 += v1 * v1 - 2.0 * k1 * a2 * inv1
+        r0[n, 0], r0[n, 1], r0[n, 2] = l0, ge0, gd0
+        r0[n, 3], r0[n, 4], r0[n, 5] = hee0, hed0, hdd0
+        r1[n, 0], r1[n, 1], r1[n, 2] = l1, ge1, gd1
+        r1[n, 3], r1[n, 4], r1[n, 5] = hee1, hed1, hdd1
+    return r0, r1
+
+
+@kernel(overloads="f64[2], i64[1], f64[1]*2, b, f64[1]*2, b", parallel=True, nogil=True, cache=True)
+def _relative_loss_and_derivatives_pair(coefficients, offsets, bef0, aft0, do0, bef1, aft1, do1):
+    """Evaluate two active starts' trial NLL changes and next derivatives in one streamed shard pass (F210)."""
+    n_samples = len(offsets) - 1
+    ch0 = np.zeros(n_samples, dtype=np.float64)
+    ch1 = np.zeros(n_samples, dtype=np.float64)
+    r0 = np.zeros((n_samples, 6), dtype=np.float64)
+    r1 = np.zeros((n_samples, 6), dtype=np.float64)
+    od0, nd0 = bef0[-1], aft0[-1]
+    dd0, sd0 = nd0 - od0, nd0 + od0
+    od1, nd1 = bef1[-1], aft1[-1]
+    dd1, sd1 = nd1 - od1, nd1 + od1
+    for n in prange(n_samples):
+        oe0, ne0 = bef0[n], aft0[n]
+        de0, ko0, kn0 = ne0 - oe0, 1.0 - oe0, 1.0 - ne0
+        oe1, ne1 = bef1[n], aft1[n]
+        de1, ko1, kn1 = ne1 - oe1, 1.0 - oe1, 1.0 - ne1
+        tot0 = l0 = ge0 = gd0 = hee0 = hed0 = hdd0 = 0.0
+        tot1 = l1 = ge1 = gd1 = hee1 = hed1 = hdd1 = 0.0
+        for i in range(offsets[n], offsets[n + 1]):
+            a0, a1, a2, background = coefficients[i]
+            if do0:
+                ao0 = a0 + od0 * (a1 + od0 * a2)
+                base0 = ko0 * ao0 + oe0 * background
+                an0 = a0 + nd0 * (a1 + nd0 * a2)
+                q0 = kn0 * an0 + ne0 * background
+                del0 = (kn0 * (dd0 * (a1 + sd0 * a2)) + de0 * (background - ao0)) / base0
+                if del0 < -0.5:
+                    tot0 += np.log(base0) - np.log(q0)
+                else:
+                    tot0 -= np.log1p(del0)
+                l0 -= np.log(q0)
+                inv0 = 1.0 / q0
+                der0 = a1 + 2.0 * nd0 * a2
+                u0 = (background - an0) * inv0
+                v0 = kn0 * der0 * inv0
+                ge0 -= u0
+                gd0 -= v0
+                hee0 += u0 * u0
+                hed0 += der0 * inv0 + u0 * v0
+                hdd0 += v0 * v0 - 2.0 * kn0 * a2 * inv0
+            if do1:
+                ao1 = a0 + od1 * (a1 + od1 * a2)
+                base1 = ko1 * ao1 + oe1 * background
+                an1 = a0 + nd1 * (a1 + nd1 * a2)
+                q1 = kn1 * an1 + ne1 * background
+                del1 = (kn1 * (dd1 * (a1 + sd1 * a2)) + de1 * (background - ao1)) / base1
+                if del1 < -0.5:
+                    tot1 += np.log(base1) - np.log(q1)
+                else:
+                    tot1 -= np.log1p(del1)
+                l1 -= np.log(q1)
+                inv1 = 1.0 / q1
+                der1 = a1 + 2.0 * nd1 * a2
+                u1 = (background - an1) * inv1
+                v1 = kn1 * der1 * inv1
+                ge1 -= u1
+                gd1 -= v1
+                hee1 += u1 * u1
+                hed1 += der1 * inv1 + u1 * v1
+                hdd1 += v1 * v1 - 2.0 * kn1 * a2 * inv1
+        if do0:
+            ch0[n] = tot0
+            r0[n, 0], r0[n, 1], r0[n, 2] = l0, ge0, gd0
+            r0[n, 3], r0[n, 4], r0[n, 5] = hee0, hed0, hdd0
+        if do1:
+            ch1[n] = tot1
+            r1[n, 0], r1[n, 1], r1[n, 2] = l1, ge1, gd1
+            r1[n, 3], r1[n, 4], r1[n, 5] = hee1, hed1, hdd1
+    return ch0, r0, ch1, r1
+
+
+def _loss_change_and_derivatives(cells, before, after):
+    """Fused NLL change + derivatives at ``after`` (saves 1 full shard pass per accepted step on StreamedCells)."""
+    before_c = np.ascontiguousarray(before, dtype=np.float64)
+    after_c = np.ascontiguousarray(after, dtype=np.float64)
+    if isinstance(cells, StreamedCells):
+        change = np.zeros(cells.samples, dtype=np.float64)
+        rows = np.zeros((cells.samples, 6), dtype=np.float64)
+        with bounded_team(cells.samples):
+            for coeffs, local_offsets in cells.iter_shards():
+                ch_p, r_p = _relative_loss_and_derivatives(
+                    np.ascontiguousarray(coeffs, dtype=np.float64),
+                    np.ascontiguousarray(local_offsets, dtype=np.int64),
+                    before_c,
+                    after_c,
+                )
+                change += ch_p
+                rows += r_p
+    else:
+        with bounded_team(cells.samples):
+            change, rows = _relative_loss_and_derivatives(cells.coefficients, cells.offsets, before_c, after_c)
+    gradient = np.concatenate((rows[:, 1], [rows[:, 2].sum()]))
+    return float(change.sum()), (float(rows[:, 0].sum()), gradient, (rows[:, 3], rows[:, 4], float(rows[:, 5].sum())))
+
+
 def _loss_change(cells, before, after):
     if isinstance(cells, StreamedCells):
         change = np.zeros(cells.samples, dtype=np.float64)
@@ -433,22 +618,55 @@ def _rate_score(cells, theta, gradient):
     return float(np.max(np.abs(_projected_gradient(theta, gradient)) / scales))
 
 
-def _polish(cells, theta):
+def _solve_arrowhead_damped(diagonal, cross, last, rhs, free, damping: float):
+    """Strictly positive-definite Levenberg-Marquardt damped arrowhead solve in O(N) (F105)."""
+    result = np.zeros_like(rhs)
+    keep = free[:-1]
+    d_eff = np.maximum(diagonal[keep], 0.0) + damping
+    sample = rhs[:-1][keep] / d_eff
+    if free[-1]:
+        adjust = cross[keep] / d_eff
+        schur = last - float(np.dot(cross[keep], adjust))
+        floor_s = max(damping, abs(float(last)) * 1e-4, 1e-12)
+        if not math.isfinite(schur) or schur < floor_s:
+            schur = floor_s
+        result[-1] = (rhs[-1] - float(np.dot(cross[keep], sample))) / schur
+        sample -= adjust * result[-1]
+    result[:-1][keep] = sample
+    return result
+
+
+def _newton_step(theta, gradient, hessian):
+    """Compute an exact arrowhead Newton direction with LM-damped arrowhead fallback before diagonal scaling."""
+    diagonal, cross, last = hessian
+    projected = _projected_gradient(theta, gradient)
+    free = (projected != 0) | (gradient == 0)
+    free[:-1] &= diagonal > 0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        update = solve_arrowhead(diagonal, cross, last, -gradient, free)
+    if np.isfinite(update).all() and np.dot(update, gradient) < 0.0:
+        return update
+    free_lm = projected != 0
+    scale = max(float(np.max(np.abs(diagonal), initial=0.0)), abs(float(last)), 1.0)
+    for factor in (1e-6, 1e-4, 1e-2, 1.0):
+        update = _solve_arrowhead_damped(diagonal, cross, last, -gradient, free_lm, factor * scale)
+        if np.isfinite(update).all() and np.dot(update, gradient) < 0.0:
+            return update
+    update = np.zeros_like(theta)
+    curvature = np.concatenate((diagonal, [abs(last)]))
+    update[free_lm] = -gradient[free_lm] / np.maximum(curvature[free_lm], 1e-300)
+    return update
+
+
+def _polish(cells, theta, *, max_steps: int = 100):
     theta = np.clip(theta, RATE_FLOOR, RATE_LIMIT)
     value, gradient, hessian = derivatives(cells, theta)
-    for steps in range(100):
-        diagonal, cross, last = hessian
-        projected = _projected_gradient(theta, gradient)
-        free = (projected != 0) | (gradient == 0)
-        free[:-1] &= diagonal > 0
+    streamed = isinstance(cells, StreamedCells)
+    steps = 0
+    for steps in range(max_steps):
         if _rate_score(cells, theta, gradient) < 1e-10:
             break
-        with np.errstate(divide="ignore", invalid="ignore"):
-            update = solve_arrowhead(diagonal, cross, last, -gradient, free)
-        if not np.isfinite(update).all() or np.dot(update, gradient) >= 0.0:
-            update = np.zeros_like(theta)
-            curvature = np.concatenate((diagonal, [abs(last)]))
-            update[free] = -gradient[free] / np.maximum(curvature[free], 1e-300)
+        update = _newton_step(theta, gradient, hessian)
         step = 1.0
         accepted = False
         hit_bound = False
@@ -464,7 +682,15 @@ def _polish(cells, theta):
             )
             if moved < RATE_FLOOR and not hit_bound:
                 break
-            if _loss_change(cells, theta, trial) <= 0.0:
+            if streamed:
+                # Fused pass computes both exact NLL change and next derivatives in one shard sweep (F210).
+                delta, next_eval = _loss_change_and_derivatives(cells, theta, trial)
+                if delta <= 0.0:
+                    theta = trial
+                    value, gradient, hessian = next_eval
+                    accepted = True
+                    break
+            elif _loss_change(cells, theta, trial) <= 0.0:
                 theta = trial
                 value, gradient, hessian = derivatives(cells, theta)
                 accepted = True
@@ -475,42 +701,53 @@ def _polish(cells, theta):
     return theta, (value, gradient, hessian), steps + 1
 
 
-def _fit_start(cells, d_start, observed):
-    # Return the projected Newton result when fit would call it converged and the curvature checks pass.
-    # Use the logit search for flat, singular or unconverged starts.
-    initial = np.full(cells.samples, MISREAD_STARTS[0])
-    conditional = _profile_rates(cells, initial, d_start)
-    theta, evaluated, steps = _polish(cells, np.r_[conditional, d_start])
-    value, gradient, (diagonal, cross, last) = evaluated
+def _start_converged(cells, theta, evaluated, observed) -> bool:
+    _, gradient, (diagonal, cross, last) = evaluated
     free = observed & ~_at_bound(theta[:-1])
-    if _rate_score(cells, theta, gradient) <= RATE_SCORE_TOLERANCE and np.all(diagonal[observed] > 0):
-        schur = last - np.sum(cross[free]**2 / diagonal[free])
-        d = theta[-1]
-        strict_bound = _at_bound(d) and gradient[-1] != 0 and _projected_gradient(d, gradient[-1]) == 0
-        if strict_bound or (last > 0 and schur > 1e-10 * last):
-            theta[:-1][~observed] = RATE_FLOOR
-            return theta, dict(
-                d_initial=d_start, loss=value, lbfgs_iterations=0, evaluations=0,
-                lbfgs_message="Projected Newton converged", newton_steps=steps,
-            )
+    if _rate_score(cells, theta, gradient) > RATE_SCORE_TOLERANCE or not np.all(diagonal[observed] > 0):
+        return False
+    schur = last - np.sum(cross[free] ** 2 / diagonal[free])
+    d = theta[-1]
+    strict_bound = _at_bound(d) and gradient[-1] != 0 and _projected_gradient(d, gradient[-1]) == 0
+    return bool(strict_bound or (last > 0 and schur > 1e-10 * last))
 
-    theta = np.empty(cells.samples + 1, dtype=np.float64)
-    theta[:-1] = np.clip(conditional, 1e-8, 0.49)
-    theta[-1] = min(0.49, max(1e-8, float(d_start)))
-    start = np.log(theta / (RATE_LIMIT - theta))
+
+def _lbfgs_fallback(cells, theta_init, observed, d_start):
+    theta0 = np.empty(cells.samples + 1, dtype=np.float64)
+    theta0[:-1] = np.clip(theta_init[:-1], 1e-8, 0.49)
+    theta0[-1] = min(0.49, max(1e-8, float(theta_init[-1])))
+    start = np.log(theta0 / (RATE_LIMIT - theta0))
     logit_low = math.log(RATE_FLOOR / (RATE_LIMIT - RATE_FLOOR))
     bounds = [(logit_low, 36.0)] * len(start)
     optimized = minimize(
         _logit_objective, start, args=(cells,), method="L-BFGS-B", jac=True, bounds=bounds,
         options=dict(maxiter=5000, maxfun=10000, ftol=1e-15, gtol=1e-9, maxcor=30),
     )
-    theta, (value, _, _), steps = _polish(cells, RATE_LIMIT * expit(optimized.x))
+    theta, evaluated, steps = _polish(cells, RATE_LIMIT * expit(optimized.x))
     theta[:-1][~observed] = RATE_FLOOR
     return theta, dict(
-        d_initial=d_start, loss=value,
+        d_initial=d_start, loss=evaluated[0],
         lbfgs_iterations=int(optimized.nit), evaluations=int(optimized.nfev),
         lbfgs_message=str(optimized.message), newton_steps=steps,
-    )
+    ), evaluated
+
+
+def _fit_start(cells, d_start, observed, *, return_evaluated: bool = False):
+    # Return the projected/LM-damped Newton result when fit would call it converged and the curvature checks pass.
+    # Use the logit L-BFGS-B search only for flat, singular or unconverged starts, warm-started from the polished point.
+    initial = np.full(cells.samples, MISREAD_STARTS[0])
+    conditional = _profile_rates(cells, initial, d_start)
+    theta, evaluated, steps = _polish(cells, np.r_[conditional, d_start])
+    if _start_converged(cells, theta, evaluated, observed):
+        theta[:-1][~observed] = RATE_FLOOR
+        row = dict(
+            d_initial=d_start, loss=evaluated[0], lbfgs_iterations=0, evaluations=0,
+            lbfgs_message="Projected Newton converged", newton_steps=steps,
+        )
+        return (theta, row, evaluated) if return_evaluated else (theta, row)
+
+    theta_fb, row_fb, eval_fb = _lbfgs_fallback(cells, theta, observed, d_start)
+    return (theta_fb, row_fb, eval_fb) if return_evaluated else (theta_fb, row_fb)
 
 
 @kernel(overloads="f64[2], i64[1], f64*2", parallel=True, nogil=True, cache=True)
@@ -552,16 +789,147 @@ def _common_information(cells, d, eps):
     return tuple(float(column.sum()) for column in rows.T)
 
 
+def _common_epsilon_and_info(cells, d, *, initial_eps: float | None = None) -> tuple[float, float, float]:
+    """Maximize the concave common-rate likelihood via bracketed Newton using already-returned curvature (F210).
+
+    Returns ``(eps, information, common_cross)`` so ``sampling_uncertainty`` reuses the final evaluation without an
+    extra shard pass.
+    """
+    lo, hi = float(RATE_FLOOR), float(RATE_LIMIT)
+    if initial_eps is not None and lo < initial_eps < hi:
+        eps = float(initial_eps)
+        lo_checked = False
+        hi_checked = False
+    else:
+        s_lo, d_lo, c_lo = _common_information(cells, d, lo)
+        if s_lo >= 0.0:
+            return lo, d_lo, c_lo
+        s_hi, d_hi, c_hi = _common_information(cells, d, hi)
+        if s_hi <= 0.0:
+            return hi, d_hi, c_hi
+        if d_lo > 0.0:
+            step_lo = float(lo - s_lo / d_lo)
+            if step_lo <= 10.0 * RATE_FLOOR:
+                eps = math.sqrt(lo * hi)
+            elif step_lo >= hi:
+                eps = 0.5 * (lo + hi)
+            else:
+                eps = step_lo
+        else:
+            eps = math.sqrt(lo * hi)
+        lo_checked = True
+        hi_checked = True
+    last_diag = 0.0
+    last_cross = 0.0
+    left_streak = 0
+    for _ in range(40):
+        score, diag, cross = _common_information(cells, d, eps)
+        last_diag, last_cross = diag, cross
+        if score == 0.0:
+            return eps, diag, cross
+        if score < 0.0:
+            lo = eps
+            lo_checked = True
+            left_streak += 1
+        else:
+            hi = eps
+            hi_checked = True
+            left_streak = 0
+        step_tol = max(4.0 * float(np.spacing(eps)), min(RATE_FLOOR, 1e-10 * eps))
+        if lo_checked and hi_checked and (hi - lo) <= 2.0 * step_tol:
+            return eps, diag, cross
+        if diag > 0.0 and math.isfinite(diag) and math.isfinite(score):
+            trial = eps - score / diag
+        else:
+            trial = math.sqrt(lo * hi) if hi > 4.0 * lo else 0.5 * (lo + hi)
+        boundary_checked = False
+        if trial <= 2.0 * RATE_FLOOR and not lo_checked:
+            s_lo, d_lo, c_lo = _common_information(cells, d, RATE_FLOOR)
+            if s_lo >= 0.0:
+                return float(RATE_FLOOR), d_lo, c_lo
+            lo_checked = True
+            boundary_checked = True
+            if d_lo > 0.0:
+                trial = float(RATE_FLOOR - s_lo / d_lo)
+                if trial <= 10.0 * RATE_FLOOR and hi > 100.0 * RATE_FLOOR:
+                    trial = math.sqrt(lo * hi)
+            else:
+                trial = math.sqrt(lo * hi) if hi > 4.0 * lo else 0.5 * (lo + hi)
+        elif trial >= RATE_LIMIT - RATE_FLOOR and not hi_checked:
+            s_hi, d_hi, c_hi = _common_information(cells, d, RATE_LIMIT)
+            if s_hi <= 0.0:
+                return float(RATE_LIMIT), d_hi, c_hi
+            hi_checked = True
+            boundary_checked = True
+            trial = float(RATE_LIMIT - s_hi / d_hi) if d_hi > 0.0 else 0.5 * (lo + hi)
+        trial = float(min(RATE_LIMIT, max(RATE_FLOOR, trial)))
+        if not boundary_checked and abs(trial - eps) <= step_tol:
+            if lo_checked and hi_checked and (hi - lo) <= 2.0 * step_tol:
+                if trial != eps and lo <= trial <= hi:
+                    _, last_diag, last_cross = _common_information(cells, d, trial)
+                    return trial, last_diag, last_cross
+                return eps, last_diag, last_cross
+            probe_step = max(
+                4.0 * float(np.spacing(max(trial, RATE_FLOOR))),
+                1e-12 * max(trial, RATE_FLOOR),
+            )
+            if score < 0.0:
+                eps_probe = min(hi, trial + probe_step)
+                if eps_probe <= eps:
+                    return eps, last_diag, last_cross
+                s_pr, d_pr, c_pr = _common_information(cells, d, eps_probe)
+                if eps_probe == RATE_LIMIT and s_pr <= 0.0:
+                    return float(RATE_LIMIT), d_pr, c_pr
+                if s_pr >= 0.0:
+                    return eps_probe, d_pr, c_pr
+                lo = eps_probe
+                lo_checked = True
+            else:
+                eps_probe = max(lo, trial - probe_step)
+                if eps_probe >= eps:
+                    return eps, last_diag, last_cross
+                s_pr, d_pr, c_pr = _common_information(cells, d, eps_probe)
+                if eps_probe == RATE_FLOOR and s_pr >= 0.0:
+                    return float(RATE_FLOOR), d_pr, c_pr
+                if s_pr <= 0.0:
+                    return eps_probe, d_pr, c_pr
+                hi = eps_probe
+                hi_checked = True
+            eps = math.sqrt(lo * hi) if hi > 4.0 * lo else 0.5 * (lo + hi)
+            left_streak = 0
+            continue
+        if not boundary_checked and score < 0.0:
+            if hi > 1e4 * eps and trial <= 4.0 * eps and (trial >= 1.25 * eps or left_streak >= 2):
+                trial = math.sqrt(lo * hi)
+                left_streak = 0
+            elif left_streak >= 4 and hi > 16.0 * eps and trial >= 1.05 * eps:
+                trial = math.sqrt(lo * hi)
+                left_streak = 0
+        if lo < trial < hi:
+            eps = trial
+        else:
+            eps = math.sqrt(lo * hi) if hi > 4.0 * lo else 0.5 * (lo + hi)
+            left_streak = 0
+    if not lo_checked:
+        s_lo, d_lo, c_lo = _common_information(cells, d, lo)
+        if s_lo >= 0.0:
+            return lo, d_lo, c_lo
+    if not hi_checked:
+        s_hi, d_hi, c_hi = _common_information(cells, d, hi)
+        if s_hi <= 0.0:
+            return hi, d_hi, c_hi
+    if lo < hi:
+        xtol = max(4.0 * float(np.spacing(lo)), min(RATE_FLOOR, 1e-12 * lo))
+        eps = float(brentq(lambda x: _common_information(cells, d, x)[0], lo, hi, xtol=xtol))
+    else:
+        eps = lo
+    _, last_diag, last_cross = _common_information(cells, d, eps)
+    return eps, last_diag, last_cross
+
+
 def common_epsilon(cells, d):
     """Maximize the concave common-rate likelihood conditional on fitted d."""
-    def slope(eps):
-        return _common_information(cells, d, eps)[0]
-
-    if slope(RATE_FLOOR) >= 0.0:
-        return RATE_FLOOR
-    if slope(RATE_LIMIT) <= 0.0:
-        return RATE_LIMIT
-    return float(brentq(slope, RATE_FLOOR, RATE_LIMIT, xtol=RATE_FLOOR))
+    return _common_epsilon_and_info(cells, d)[0]
 
 
 _MARKER_FINE_WIDTH = 50
@@ -651,7 +1019,7 @@ def _interval(rate, se):
     return max(0.0, rate - 1.96 * se), min(RATE_LIMIT, rate + 1.96 * se)
 
 
-def sampling_uncertainty(cells, theta, common, observed, *, hessian=None):
+def sampling_uncertainty(cells, theta, common, observed, *, hessian=None, common_info=None):
     """Physical-bp block sandwich conditional on the reference paintings and the active bounds.
 
     The common-score influence also follows the joint estimate of d. The
@@ -677,7 +1045,10 @@ def sampling_uncertainty(cells, theta, common, observed, *, hessian=None):
         d_influence = solve_arrowhead(diagonal, cross, last, unit_d, active)
     if not np.isfinite(d_influence).all() or d_influence[-1] < 0.0:
         return correlation, {}
-    _, information, common_cross = _common_information(cells, d, common)
+    if common_info is None:
+        _, information, common_cross = _common_information(cells, d, common)
+    else:
+        information, common_cross = common_info
     if _at_bound(common) or information <= 0.0:
         information = np.inf
     windows = {}
@@ -868,6 +1239,210 @@ def _profile_sample_step(coefficients, offsets, rates, active, d):
     return score, curvature
 
 
+@kernel(overloads="f64[2], i64[1], f64[1], b[1], f64, f64[1], b[1], f64", parallel=True, nogil=True, cache=True)
+def _profile_sample_step_pair(coefficients, offsets, r0, act0, d0, r1, act1, d1):
+    """One streamed Newton score/curvature evaluation for two starts in lockstep (F210)."""
+    n_samples = len(r0)
+    sc0 = np.zeros(n_samples, dtype=np.float64)
+    cv0 = np.zeros(n_samples, dtype=np.float64)
+    sc1 = np.zeros(n_samples, dtype=np.float64)
+    cv1 = np.zeros(n_samples, dtype=np.float64)
+    for n in prange(n_samples):
+        a0_ok = act0[n]
+        a1_ok = act1[n]
+        if not (a0_ok or a1_ok):
+            continue
+        e0, e1 = r0[n], r1[n]
+        s0 = c0 = s1 = c1 = 0.0
+        for i in range(offsets[n], offsets[n + 1]):
+            a0, a1, a2, background = coefficients[i]
+            if a0_ok:
+                aa0 = a0 + d0 * (a1 + d0 * a2)
+                u0 = (background - aa0) / ((1.0 - e0) * aa0 + e0 * background)
+                s0 += u0
+                c0 += u0 * u0
+            if a1_ok:
+                aa1 = a0 + d1 * (a1 + d1 * a2)
+                u1 = (background - aa1) / ((1.0 - e1) * aa1 + e1 * background)
+                s1 += u1
+                c1 += u1 * u1
+        sc0[n], cv0[n] = s0, c0
+        sc1[n], cv1[n] = s1, c1
+    return sc0, cv0, sc1, cv1
+
+
+def _profile_rates_pair(cells: StreamedCells, initial, d0: float, d1: float):
+    """Solve two fixed-d conditional sample-rate profiles in lockstep over one shard stream (F210)."""
+    n = cells.samples
+    rates = [np.array(initial, dtype=np.float64, copy=True) for _ in range(2)]
+    lo = [np.full(n, RATE_FLOOR, dtype=np.float64) for _ in range(2)]
+    hi = [np.full(n, RATE_LIMIT, dtype=np.float64) for _ in range(2)]
+    active = [np.ones(n, dtype=np.bool_) for _ in range(2)]
+    ds = (float(d0), float(d1))
+    for _ in range(60):
+        if not (active[0].any() or active[1].any()):
+            break
+        sc = [np.zeros(n, dtype=np.float64), np.zeros(n, dtype=np.float64)]
+        cv = [np.zeros(n, dtype=np.float64), np.zeros(n, dtype=np.float64)]
+        with bounded_team(n):
+            for coeffs, local_offsets in cells.iter_shards():
+                s0, c0, s1, c1 = _profile_sample_step_pair(
+                    np.ascontiguousarray(coeffs, dtype=np.float64),
+                    np.ascontiguousarray(local_offsets, dtype=np.int64),
+                    rates[0], active[0], ds[0], rates[1], active[1], ds[1],
+                )
+                sc[0] += s0
+                cv[0] += c0
+                sc[1] += s1
+                cv[1] += c1
+        for k in range(2):
+            for idx in np.flatnonzero(active[k]):
+                s_val = float(sc[k][idx])
+                c_val = float(cv[k][idx])
+                if s_val == 0.0:
+                    active[k][idx] = False
+                    continue
+                eps = float(rates[k][idx])
+                if s_val > 0.0:
+                    lo[k][idx] = eps
+                else:
+                    hi[k][idx] = eps
+                trial = min(RATE_LIMIT, max(RATE_FLOOR, eps + s_val / c_val))
+                if abs(trial - eps) <= RATE_FLOOR:
+                    rates[k][idx] = trial
+                    active[k][idx] = False
+                    continue
+                rates[k][idx] = trial if lo[k][idx] < trial < hi[k][idx] else (lo[k][idx] + hi[k][idx]) / 2.0
+    return rates[0], rates[1]
+
+
+def _fit_starts_streamed(cells: StreamedCells, starts, observed):
+    """Run two StreamedCells starts in lockstep through profiling and projected Newton polish (F210)."""
+    assert len(starts) == 2
+    initial = np.full(cells.samples, MISREAD_STARTS[0])
+    cond0, cond1 = _profile_rates_pair(cells, initial, starts[0], starts[1])
+    thetas = [np.clip(np.r_[cond0, starts[0]], RATE_FLOOR, RATE_LIMIT),
+              np.clip(np.r_[cond1, starts[1]], RATE_FLOOR, RATE_LIMIT)]
+    rows0 = np.zeros((cells.samples, 6), dtype=np.float64)
+    rows1 = np.zeros((cells.samples, 6), dtype=np.float64)
+    with bounded_team(cells.samples):
+        for coeffs, local_offsets in cells.iter_shards():
+            p0, p1 = _sum_derivatives_pair(
+                np.ascontiguousarray(coeffs, dtype=np.float64),
+                np.ascontiguousarray(local_offsets, dtype=np.int64),
+                np.ascontiguousarray(thetas[0][:-1], dtype=np.float64), float(thetas[0][-1]),
+                np.ascontiguousarray(thetas[1][:-1], dtype=np.float64), float(thetas[1][-1]),
+            )
+            rows0 += p0
+            rows1 += p1
+
+    def _unpack(rows_arr):
+        grad = np.concatenate((rows_arr[:, 1], [rows_arr[:, 2].sum()]))
+        return float(rows_arr[:, 0].sum()), grad, (rows_arr[:, 3], rows_arr[:, 4], float(rows_arr[:, 5].sum()))
+
+    evals = [_unpack(rows0), _unpack(rows1)]
+    steps = [0, 0]
+    done = [False, False]
+    updates = [None, None]
+    step_sz = [1.0, 1.0]
+    for _ in range(100):
+        for k in range(2):
+            if done[k]:
+                continue
+            if _rate_score(cells, thetas[k], evals[k][1]) < 1e-10:
+                done[k] = True
+                continue
+            updates[k] = _newton_step(thetas[k], evals[k][1], evals[k][2])
+            step_sz[k] = 1.0
+        if done[0] and done[1]:
+            break
+        searching = [not done[0], not done[1]]
+        accepted = [False, False]
+        stop_after = [False, False]
+        while searching[0] or searching[1]:
+            trials = [thetas[0], thetas[1]]
+            do_eval = [False, False]
+            for k in range(2):
+                if not searching[k]:
+                    continue
+                if step_sz[k] <= 1e-12:
+                    searching[k] = False
+                    stop_after[k] = True
+                    continue
+                tr = np.clip(thetas[k] + step_sz[k] * updates[k], RATE_FLOOR, RATE_LIMIT)
+                moved = float(np.max(np.abs(tr - thetas[k])))
+                if moved == 0.0:
+                    searching[k] = False
+                    stop_after[k] = True
+                    continue
+                hit_b = bool(
+                    np.any((tr == RATE_FLOOR) & (thetas[k] > RATE_FLOOR))
+                    or np.any((tr == RATE_LIMIT) & (thetas[k] < RATE_LIMIT))
+                )
+                if moved < RATE_FLOOR and not hit_b:
+                    searching[k] = False
+                    stop_after[k] = True
+                    continue
+                trials[k] = tr
+                do_eval[k] = True
+                # Only stop after an interior micro-step; boundary-clipping steps (hit_b) continue polishing.
+                if moved < RATE_FLOOR and not hit_b:
+                    stop_after[k] = True
+            if not (do_eval[0] or do_eval[1]):
+                break
+            ch0 = np.zeros(cells.samples, dtype=np.float64)
+            ch1 = np.zeros(cells.samples, dtype=np.float64)
+            r0 = np.zeros((cells.samples, 6), dtype=np.float64)
+            r1 = np.zeros((cells.samples, 6), dtype=np.float64)
+            with bounded_team(cells.samples):
+                for coeffs, local_offsets in cells.iter_shards():
+                    c0_p, r0_p, c1_p, r1_p = _relative_loss_and_derivatives_pair(
+                        np.ascontiguousarray(coeffs, dtype=np.float64),
+                        np.ascontiguousarray(local_offsets, dtype=np.int64),
+                        np.ascontiguousarray(thetas[0], dtype=np.float64),
+                        np.ascontiguousarray(trials[0], dtype=np.float64),
+                        bool(do_eval[0]),
+                        np.ascontiguousarray(thetas[1], dtype=np.float64),
+                        np.ascontiguousarray(trials[1], dtype=np.float64),
+                        bool(do_eval[1]),
+                    )
+                    if do_eval[0]:
+                        ch0 += c0_p
+                        r0 += r0_p
+                    if do_eval[1]:
+                        ch1 += c1_p
+                        r1 += r1_p
+            chs = (float(ch0.sum()), float(ch1.sum()))
+            rs = (r0, r1)
+            for k in range(2):
+                if not do_eval[k]:
+                    continue
+                if chs[k] <= 0.0:
+                    thetas[k] = trials[k]
+                    evals[k] = _unpack(rs[k])
+                    accepted[k] = True
+                    searching[k] = False
+                else:
+                    step_sz[k] *= 0.5
+        for k in range(2):
+            if not done[k]:
+                steps[k] += 1
+                if not accepted[k] or stop_after[k]:
+                    done[k] = True
+    results = []
+    for k, d_start in enumerate(starts):
+        if _start_converged(cells, thetas[k], evals[k], observed):
+            thetas[k][:-1][~observed] = RATE_FLOOR
+            row = dict(
+                d_initial=d_start, loss=evals[k][0], lbfgs_iterations=0, evaluations=0,
+                lbfgs_message="Projected Newton converged", newton_steps=steps[k] + 1,
+            )
+            results.append((thetas[k], row, evals[k]))
+        else:
+            results.append(_lbfgs_fallback(cells, thetas[k], observed, d_start))
+    return results
+
+
 def _profile_rates(cells, initial, d):
     if not isinstance(cells, StreamedCells):
         with bounded_team(cells.samples):
@@ -1020,7 +1595,9 @@ def _sample_profile_rise_batch(coefficients, offsets, fitted, trial, active, d):
     return rise, slope
 
 
-def sample_profile_ranges(cells: Cells | StreamedCells, rates: np.ndarray, d: float) -> tuple[tuple[float, float], ...]:
+def sample_profile_ranges(
+    cells: Cells | StreamedCells, rates: np.ndarray, d: float, *, diagonal: np.ndarray | None = None
+) -> tuple[tuple[float, float], ...]:
     """Library redraw ranges at fitted d and other rates, with 2 ΔNLL ≤ 2.70554."""
     if isinstance(cells, StreamedCells):
         rates_c = np.ascontiguousarray(rates, dtype=np.float64)
@@ -1032,7 +1609,8 @@ def sample_profile_ranges(cells: Cells | StreamedCells, rates: np.ndarray, d: fl
         trial = outside.copy()
         active = np.ones((n, 2), dtype=np.bool_)
         d_val = float(d)
-        for _ in range(60):
+        diag_arr = None if diagonal is None else np.asarray(diagonal, dtype=np.float64)
+        for it in range(60):
             if not active.any():
                 break
             rise_sum = np.zeros((n, 2), dtype=np.float64)
@@ -1070,8 +1648,17 @@ def sample_profile_ranges(cells: Cells | StreamedCells, rates: np.ndarray, d: fl
                     if abs(outs - ins) <= RATE_FLOOR:
                         active[idx, side] = False
                         continue
-                    next_trial = tr - (rise - PROFILE_NLL_RISE) / slope if slope != 0.0 else tr
                     lo, hi = min(ins, outs), max(ins, outs)
+                    # On pass 0 after certifying box boundaries exceed PROFILE_NLL_RISE, seed with the exact
+                    # local quadratic step from the fitted Hessian diagonal to cut streamed passes ~3x (F210).
+                    next_trial = tr
+                    if it == 0 and diag_arr is not None and diag_arr[idx] > 0.0:
+                        q_step = math.sqrt(2.0 * PROFILE_NLL_RISE / float(diag_arr[idx]))
+                        cand = float(rates_c[idx]) + (q_step if side == 1 else -q_step)
+                        if lo < cand < hi:
+                            next_trial = cand
+                    if next_trial == tr:
+                        next_trial = tr - (rise - PROFILE_NLL_RISE) / slope if slope != 0.0 else tr
                     if not lo < next_trial < hi or abs(next_trial - tr) <= RATE_FLOOR:
                         next_trial = (ins + outs) / 2.0
                     trial[idx, side] = next_trial
@@ -1092,15 +1679,25 @@ def fit(cells: Cells | StreamedCells, pilot_epsilon: float, *, start_fit=None) -
             sample_rate_profile=tuple((0.0, RATE_LIMIT) for _ in observed),
             allele_misread_at_bound=None, epsilon_at_bound=None, boundary_profile={},
         )
-    solve = _fit_start if start_fit is None else start_fit
     fits = []
-    for start in MISREAD_STARTS:
-        theta, row = solve(cells, start, observed)
-        value, gradient, hessian = derivatives(cells, theta)
-        score = _rate_score(cells, theta, gradient)
-        row.update(loss=value, projected_gradient_norm=float(np.linalg.norm(_projected_gradient(theta, gradient))),
-                   projected_score_per_cell=score, rate_converged=score <= RATE_SCORE_TOLERANCE)
-        fits.append((theta, row, gradient[-1], hessian))
+    if start_fit is None:
+        if isinstance(cells, StreamedCells) and len(MISREAD_STARTS) == 2:
+            raw_fits = _fit_starts_streamed(cells, MISREAD_STARTS, observed)
+        else:
+            raw_fits = [_fit_start(cells, start, observed, return_evaluated=True) for start in MISREAD_STARTS]
+        for theta, row, (value, gradient, hessian) in raw_fits:
+            score = _rate_score(cells, theta, gradient)
+            row.update(loss=value, projected_gradient_norm=float(np.linalg.norm(_projected_gradient(theta, gradient))),
+                       projected_score_per_cell=score, rate_converged=score <= RATE_SCORE_TOLERANCE)
+            fits.append((theta, row, gradient[-1], hessian))
+    else:
+        for start in MISREAD_STARTS:
+            theta, row = start_fit(cells, start, observed)
+            value, gradient, hessian = derivatives(cells, theta)
+            score = _rate_score(cells, theta, gradient)
+            row.update(loss=value, projected_gradient_norm=float(np.linalg.norm(_projected_gradient(theta, gradient))),
+                       projected_score_per_cell=score, rate_converged=score <= RATE_SCORE_TOLERANCE)
+            fits.append((theta, row, gradient[-1], hessian))
     delta = _loss_change(cells, fits[0][0], fits[1][0])
     fits[1][1]["loss"] = fits[0][1]["loss"] + delta
     theta, best, d_gradient, (diagonal, cross, last) = fits[int(delta < 0)]
@@ -1122,9 +1719,11 @@ def fit(cells: Cells | StreamedCells, pilot_epsilon: float, *, start_fit=None) -
     unresolved_samples = ~informative | unresolved_d
     unresolved_samples |= indistinguishable & (sample_difference >= MATERIAL_RATE_DIFFERENCE)
     unresolved = bool(np.any(unresolved_samples & observed) or unresolved_d)
-    common = common_epsilon(cells, theta[-1])
+    init_eps = float(np.median(theta[:-1][observed])) if np.any(observed) else None
+    common, common_diag, common_cross = _common_epsilon_and_info(cells, theta[-1], initial_eps=init_eps)
     correlation, sandwich = (None, {}) if unresolved_d else sampling_uncertainty(
         cells, theta, common, observed, hessian=(diagonal, cross, last),
+        common_info=(common_diag, common_cross),
     )
     profiles = {} if unresolved_d else _boundary_profiles(cells, theta, common)
     return dict(
@@ -1133,7 +1732,7 @@ def fit(cells: Cells | StreamedCells, pilot_epsilon: float, *, start_fit=None) -
         eps_d_correlation=correlation, sandwich=sandwich, starts=tuple(row for _, row, _, _ in fits),
         starts_agreement=agreement, observed_cells=int(cells.offsets[-1]), unresolved=unresolved,
         sample_rate_unresolved=tuple(bool(v) for v in unresolved_samples),
-        sample_rate_profile=sample_profile_ranges(cells, theta[:-1], theta[-1]),
+        sample_rate_profile=sample_profile_ranges(cells, theta[:-1], theta[-1], diagonal=diagonal),
         allele_misread_at_bound=bool(_at_bound(theta[-1])), epsilon_at_bound=bool(_at_bound(common)),
         boundary_profile=profiles,
     )

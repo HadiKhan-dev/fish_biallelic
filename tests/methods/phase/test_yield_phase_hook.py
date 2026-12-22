@@ -42,6 +42,7 @@ from haplotype_reconstruction.core.kernels import bounded_team, install_signatur
 from haplotype_reconstruction.engine.graph import TaskKey
 from haplotype_reconstruction.science.evidence.likelihoods import likelihoods_by_sample
 from haplotype_reconstruction.science.evidence.read_model.fit import fixed_model
+from haplotype_reconstruction.science.phase import allele_evidence as allele_ev
 from haplotype_reconstruction.science.phase import release as release_mod
 from haplotype_reconstruction.science.phase import release_kernels as rkernels
 from haplotype_reconstruction.science.phase import switch_refine as sr_mod
@@ -54,7 +55,6 @@ from haplotype_reconstruction.science.phase.allele_evidence import (
 from haplotype_reconstruction.science.phase.component import PhaseWorkspace, phase_component
 from haplotype_reconstruction.science.phase.parameters import PhaseParameters
 from haplotype_reconstruction.science.phase.release import ReleaseInputs, release_sample_with_refine
-from haplotype_reconstruction.science.shared import yield_loss as shared_yl
 from haplotype_reconstruction.science.shared.cohort import CohortColumns, dosage_frequencies
 from haplotype_reconstruction.science.shared.observation import MissedLikelihoods
 from haplotype_reconstruction.science.shared.yield_loss import PhaseYieldContext, build_state_yield_table
@@ -519,8 +519,6 @@ def test_execute_contig_sparse_pair_array_site_error_and_miss_exclusions(tmp_pat
     yield_rho = fix["yield_rho"]
     obs = inputs.observations
     N, L = obs.observed.shape
-    K = inputs.refit.inference.shape[0]
-    B = len(inputs.painting.bins.starts)
     sample_ids = obs.sample_ids
 
     # Pick 3 active sites to test all 3 defensive exclusions:
@@ -852,9 +850,8 @@ def test_phase_code_identity_catalog_and_declared_overloads():
     phase_component(inputs, PhaseParameters(), ws)
 
     for kern in (
-        shared_yl._patch_allele_evidence_yield,
-        shared_yl._sample_yield_carrier_terms,
-        shared_yl._patch_site_posteriors_yield,
+        allele_ev._allele_evidence_yield_tiled,
+        allele_ev._own_terms_yield_fast,
         rkernels.site_posteriors,
         sr_mod._contract_sparse_core,
     ):

@@ -109,6 +109,368 @@ def _int_array_digest(array: NDArray[np.int64]) -> bytes:
     return blake2b(buf.view(np.uint8), digest_size=32, person=b"sel_i64").digest()
 
 
+@kernel(overloads="f64[2], i64, f64", cache=True, nogil=True)
+def _partial_sinkhorn_newton_kernel(a_mat, max_iterations, tol):
+    """Compiled reduced damped Newton solver for strictly convex partial-Sinkhorn dual (R >= C)."""
+    r_dim, k_dim = a_mat.shape
+    v = np.empty(k_dim, dtype=np.float64)
+    v_lo = np.empty(k_dim, dtype=np.float64)
+    for j in range(k_dim):
+        col_max = 0.0
+        for i in range(r_dim):
+            val = a_mat[i, j]
+            if np.isfinite(val) and val > col_max:
+                col_max = val
+        v[j] = -0.5 * col_max
+        # Exact lower bound v_min[j] = -log(1 + sum_i exp(A_ij)) <= v_j* <= 0 (with tiny cushion for interiority).
+        s_exp = math.exp(-col_max) if col_max < 60.0 else 0.0
+        for i in range(r_dim):
+            val = a_mat[i, j]
+            if np.isfinite(val):
+                diff = val - col_max
+                if diff > -60.0:
+                    s_exp += math.exp(diff)
+        v_lo[j] = -(col_max + math.log(s_exp)) - 1e-6
+
+    lse = np.empty(r_dim, dtype=np.float64)
+    p_mat = np.empty((r_dim, k_dim), dtype=np.float64)
+    p0 = np.empty(r_dim, dtype=np.float64)
+    t_vec = np.empty(k_dim, dtype=np.float64)
+
+    lse_new = np.empty(r_dim, dtype=np.float64)
+    p_new = np.empty((r_dim, k_dim), dtype=np.float64)
+    p0_new = np.empty(r_dim, dtype=np.float64)
+    t_new = np.empty(k_dim, dtype=np.float64)
+
+    c_vec = np.empty(k_dim, dtype=np.float64)
+    grad = np.empty(k_dim, dtype=np.float64)
+    hess = np.empty((k_dim, k_dim), dtype=np.float64)
+    chol = np.empty((k_dim, k_dim), dtype=np.float64)
+    step = np.empty(k_dim, dtype=np.float64)
+    d_vec = np.empty(k_dim, dtype=np.float64)
+    v_new = np.empty(k_dim, dtype=np.float64)
+    expm1_d = np.empty(k_dim, dtype=np.float64)
+    nz_cols = np.empty(k_dim, dtype=np.int64)
+
+    # Initial evaluation at v.
+    for j in range(k_dim):
+        vj = v[j]
+        t_vec[j] = math.exp(vj) if vj > -60.0 else 0.0
+    for i in range(r_dim):
+        rm = 0.0
+        for j in range(k_dim):
+            val = a_mat[i, j]
+            if np.isfinite(val):
+                m = val + v[j]
+                if m > rm:
+                    rm = m
+        e0 = math.exp(-rm) if rm < 60.0 else 0.0
+        denom = e0
+        for j in range(k_dim):
+            val = a_mat[i, j]
+            if np.isfinite(val):
+                diff = val + v[j] - rm
+                if diff > -60.0:
+                    em = math.exp(diff)
+                    p_mat[i, j] = em
+                    denom += em
+                else:
+                    p_mat[i, j] = 0.0
+            else:
+                p_mat[i, j] = 0.0
+        inv_d = 1.0 / denom
+        lse[i] = rm + math.log(denom)
+        p0[i] = e0 * inv_d
+        for j in range(k_dim):
+            if p_mat[i, j] > 0.0:
+                p_mat[i, j] *= inv_d
+
+    n_iters = max_iterations if max_iterations > 1 else 1
+    for _ in range(n_iters):
+        for j in range(k_dim):
+            c_vec[j] = 0.0
+        for i in range(r_dim):
+            for j in range(k_dim):
+                pij = p_mat[i, j]
+                if pij > 0.0:
+                    c_vec[j] += pij
+        max_g = 0.0
+        for j in range(k_dim):
+            g = c_vec[j] + t_vec[j] - 1.0
+            grad[j] = g
+            ag = abs(g)
+            if ag > max_g:
+                max_g = ag
+        if max_g < tol:
+            break
+
+        # Row-oriented sparse-nz cancellation-free SPD Hessian (skips all zeros & subnormals).
+        for j in range(k_dim):
+            for k in range(k_dim):
+                hess[j, k] = 0.0
+            hess[j, j] = t_vec[j]
+        has_offdiag = False
+        for i in range(r_dim):
+            nnz = 0
+            p0i = p0[i]
+            for j in range(k_dim):
+                pij = p_mat[i, j]
+                if pij > 1e-16:
+                    nz_cols[nnz] = j
+                    nnz += 1
+                    if p0i > 0.0:
+                        hess[j, j] += pij * p0i
+            if nnz > 1:
+                has_offdiag = True
+            for a_idx in range(nnz):
+                ja = nz_cols[a_idx]
+                pa = p_mat[i, ja]
+                for b_idx in range(a_idx + 1, nnz):
+                    jb = nz_cols[b_idx]
+                    prod = pa * p_mat[i, jb]
+                    hess[ja, jb] -= prod
+                    hess[jb, ja] -= prod
+                    hess[ja, ja] += prod
+                    hess[jb, jb] += prod
+
+        # Exact diagonal fast-path or Cholesky factorization with escalating Levenberg ridge (no heap allocations).
+        solved = False
+        if not has_offdiag:
+            ok = True
+            for j in range(k_dim):
+                hjj = hess[j, j] + 1e-12
+                if not (hjj > 0.0) or not np.isfinite(hjj):
+                    ok = False
+                    break
+                step[j] = -grad[j] / hjj
+            solved = ok
+        if not solved:
+            ridge = 1e-12
+            for _attempt in range(10):
+                ok = True
+                for j in range(k_dim):
+                    for k in range(j):
+                        s = hess[j, k]
+                        for m in range(k):
+                            cjm = chol[j, m]
+                            if cjm != 0.0:
+                                s -= cjm * chol[k, m]
+                        chol[j, k] = s / chol[k, k] if s != 0.0 else 0.0
+                    s = hess[j, j] + ridge
+                    for m in range(j):
+                        cjm = chol[j, m]
+                        if cjm != 0.0:
+                            s -= cjm * cjm
+                    if not (s > 0.0) or not np.isfinite(s):
+                        ok = False
+                        break
+                    chol[j, j] = math.sqrt(s)
+                if ok:
+                    for j in range(k_dim):
+                        s = -grad[j]
+                        for m in range(j):
+                            cjm = chol[j, m]
+                            if cjm != 0.0:
+                                s -= cjm * step[m]
+                        step[j] = s / chol[j, j]
+                    for j in range(k_dim - 1, -1, -1):
+                        s = step[j]
+                        for m in range(j + 1, k_dim):
+                            cmj = chol[m, j]
+                            if cmj != 0.0:
+                                s -= cmj * step[m]
+                        step[j] = s / chol[j, j]
+                    solved = True
+                    break
+                ridge *= 100.0
+
+        if not solved:
+            for j in range(k_dim):
+                step[j] = -grad[j]
+
+        # Project Newton target onto exact box [v_lo, 0.0] so singular flat directions jump directly to 0.
+        slope = 0.0
+        for j in range(k_dim):
+            target = v[j] + step[j]
+            if target > 0.0:
+                target = 0.0
+            elif target < v_lo[j]:
+                target = v_lo[j]
+            dj = target - v[j]
+            d_vec[j] = dj
+            slope += grad[j] * dj
+
+        if not (slope < 0.0) or not np.isfinite(slope):
+            raw_slope = 0.0
+            for j in range(k_dim):
+                raw_slope += grad[j] * step[j]
+            if raw_slope < 0.0 and np.isfinite(raw_slope):
+                s_max = 1.0
+                for j in range(k_dim):
+                    sj = step[j]
+                    if sj > 0.0 and v[j] + s_max * sj > 0.0:
+                        cand = -v[j] / sj
+                        if cand < s_max:
+                            s_max = cand
+                    elif sj < 0.0 and v[j] + s_max * sj < v_lo[j]:
+                        cand = (v_lo[j] - v[j]) / sj
+                        if cand < s_max:
+                            s_max = cand
+                if s_max > 1e-8:
+                    slope = 0.0
+                    for j in range(k_dim):
+                        dj = s_max * step[j]
+                        d_vec[j] = dj
+                        slope += grad[j] * dj
+                else:
+                    slope = 0.0
+                    for j in range(k_dim):
+                        target = v[j] - grad[j]
+                        if target > 0.0:
+                            target = 0.0
+                        elif target < v_lo[j]:
+                            target = v_lo[j]
+                        dj = target - v[j]
+                        d_vec[j] = dj
+                        slope += grad[j] * dj
+            else:
+                slope = 0.0
+                for j in range(k_dim):
+                    target = v[j] - grad[j]
+                    if target > 0.0:
+                        target = 0.0
+                    elif target < v_lo[j]:
+                        target = v_lo[j]
+                    dj = target - v[j]
+                    d_vec[j] = dj
+                    slope += grad[j] * dj
+        if not (slope < 0.0):
+            break
+
+        max_d = 0.0
+        sum_d = 0.0
+        for j in range(k_dim):
+            sum_d += d_vec[j]
+            ad = abs(d_vec[j])
+            if ad > max_d:
+                max_d = ad
+
+        alpha = 1.0
+        accepted = False
+        for _bt in range(40):
+            for j in range(k_dim):
+                v_new[j] = v[j] + alpha * d_vec[j]
+            if alpha * max_d <= 0.5:
+                # Cancellation-free Bregman form: df = g^T delta + sum_i (log1p(x_i) - x_i) + sum_j (c_j + t_j)(expm1(dj) - dj).
+                df = alpha * slope
+                for j in range(k_dim):
+                    dj = alpha * d_vec[j]
+                    ed = math.expm1(dj)
+                    expm1_d[j] = ed
+                    if abs(dj) < 1e-4:
+                        quad = 0.5 * dj * dj * (1.0 + dj / 3.0 + dj * dj / 12.0)
+                    else:
+                        quad = ed - dj
+                    df += (c_vec[j] + t_vec[j]) * quad
+                for i in range(r_dim):
+                    xi = 0.0
+                    for j in range(k_dim):
+                        pij = p_mat[i, j]
+                        if pij > 0.0:
+                            xi += pij * expm1_d[j]
+                    if abs(xi) < 1e-4:
+                        df += -0.5 * xi * xi * (1.0 - (2.0 / 3.0) * xi + 0.5 * xi * xi)
+                    else:
+                        df += math.log1p(xi) - xi
+                if np.isfinite(df) and df <= 1e-4 * alpha * slope:
+                    for j in range(k_dim):
+                        vn = v_new[j]
+                        v[j] = vn
+                        t_vec[j] = math.exp(vn) if vn > -60.0 else 0.0
+                    for i in range(r_dim):
+                        rm = 0.0
+                        for j in range(k_dim):
+                            val = a_mat[i, j]
+                            if np.isfinite(val):
+                                m = val + v[j]
+                                if m > rm:
+                                    rm = m
+                        e0 = math.exp(-rm) if rm < 60.0 else 0.0
+                        denom = e0
+                        for j in range(k_dim):
+                            val = a_mat[i, j]
+                            if np.isfinite(val):
+                                diff = val + v[j] - rm
+                                if diff > -60.0:
+                                    em = math.exp(diff)
+                                    p_mat[i, j] = em
+                                    denom += em
+                                else:
+                                    p_mat[i, j] = 0.0
+                            else:
+                                p_mat[i, j] = 0.0
+                        inv_d = 1.0 / denom
+                        lse[i] = rm + math.log(denom)
+                        p0[i] = e0 * inv_d
+                        for j in range(k_dim):
+                            if p_mat[i, j] > 0.0:
+                                p_mat[i, j] *= inv_d
+                    accepted = True
+                    break
+            else:
+                df = -alpha * sum_d
+                for j in range(k_dim):
+                    vn = v_new[j]
+                    tn = math.exp(vn) if vn > -60.0 else 0.0
+                    t_new[j] = tn
+                    df += tn - t_vec[j]
+                for i in range(r_dim):
+                    rm = 0.0
+                    for j in range(k_dim):
+                        val = a_mat[i, j]
+                        if np.isfinite(val):
+                            m = val + v_new[j]
+                            if m > rm:
+                                rm = m
+                    e0 = math.exp(-rm) if rm < 60.0 else 0.0
+                    denom = e0
+                    for j in range(k_dim):
+                        val = a_mat[i, j]
+                        if np.isfinite(val):
+                            diff = val + v_new[j] - rm
+                            if diff > -60.0:
+                                em = math.exp(diff)
+                                p_new[i, j] = em
+                                denom += em
+                            else:
+                                p_new[i, j] = 0.0
+                        else:
+                            p_new[i, j] = 0.0
+                    inv_d = 1.0 / denom
+                    ln = rm + math.log(denom)
+                    lse_new[i] = ln
+                    p0_new[i] = e0 * inv_d
+                    df += ln - lse[i]
+                    for j in range(k_dim):
+                        if p_new[i, j] > 0.0:
+                            p_new[i, j] *= inv_d
+                if np.isfinite(df) and df <= 1e-4 * alpha * slope:
+                    for j in range(k_dim):
+                        v[j] = v_new[j]
+                        t_vec[j] = t_new[j]
+                    for i in range(r_dim):
+                        lse[i] = lse_new[i]
+                        p0[i] = p0_new[i]
+                        for j in range(k_dim):
+                            p_mat[i, j] = p_new[i, j]
+                    accepted = True
+                    break
+            alpha *= 0.5
+        if not accepted:
+            break
+    return p_mat
+
+
 def _partial_sinkhorn_newton(
     log_k: NDArray[np.float64],
     *,
@@ -120,8 +482,8 @@ def _partial_sinkhorn_newton(
     Eliminates the larger side analytically via ``u_i*(v) = -log(1 + sum_j exp(A_ij + v_j))`` so row
     residuals vanish identically at every step and the Schur-complement Hessian
     ``H(v) = diag(c + exp(v)) - P.T @ P`` is SPD of size ``min(F, K) x min(F, K)`` (<= 30 x 30).
-    Uses overflow-safe logsumexp evaluation, small Levenberg ridge (``1e-12 * I``), and exact
-    cancellation-free Armijo backtracking so ``L = 100..800+`` blocks converge cleanly without stalling.
+    Uses overflow-safe logsumexp evaluation, box projection onto ``[v_min, 0]``, cancellation-free
+    diagonal Hessian and Bregman Armijo backtracking so ``L = 100..2000+`` blocks converge cleanly.
     """
     log_k = np.asarray(log_k, dtype=np.float64)
     f_count, k_count = log_k.shape
@@ -130,70 +492,8 @@ def _partial_sinkhorn_newton(
     if not np.any(np.isfinite(log_k)):
         return np.zeros((f_count, k_count), dtype=np.float64)
     transposed = f_count < k_count
-    a_mat = log_k.T if transposed else log_k
-    k_dim = int(a_mat.shape[1])
-    fin = np.isfinite(a_mat)
-    safe_a = np.where(fin, a_mat, -np.inf)
-
-    # Symmetric overflow-safe initialization: v_j = -0.5 * max(0, max_i A_ij) <= 0.
-    v = -0.5 * np.maximum(0.0, np.max(safe_a, axis=0))
-    eye_k = np.eye(k_dim, dtype=np.float64)
-
-    def _eval_reduced(vv: NDArray[np.float64]):
-        if np.any(vv > 500.0):
-            return None, None, None
-        m = safe_a + vv[None, :]
-        row_max = np.maximum(0.0, np.max(m, axis=1))
-        exp_m = np.where(fin, np.exp(np.where(fin, m - row_max[:, None], -np.inf)), 0.0)
-        denom = np.exp(-row_max) + np.sum(exp_m, axis=1)
-        lse = row_max + np.log(denom)
-        p_mat = exp_m / denom[:, None]
-        t_vec = np.exp(vv)
-        return lse, p_mat, t_vec
-
-    lse, p_mat, t_vec = _eval_reduced(v)
-    for _ in range(max(int(max_iterations), 1)):
-        c_vec = p_mat.sum(axis=0)
-        grad = c_vec + t_vec - 1.0
-        if float(np.max(np.abs(grad))) < tol:
-            break
-        hess = np.diag(c_vec + t_vec) - p_mat.T @ p_mat
-        ridge = 1e-12
-        step = None
-        for _ in range(10):
-            try:
-                chol = np.linalg.cholesky(hess + ridge * eye_k)
-                step = np.linalg.solve(chol.T, np.linalg.solve(chol, -grad))
-                break
-            except np.linalg.LinAlgError:
-                ridge *= 100.0
-        if step is None:
-            step = -grad
-        slope = float(np.dot(grad, step))
-        if slope >= 0.0:
-            step = -grad
-            slope = float(np.dot(grad, step))
-        # Keep exp(v + alpha * step) well within float64 range (lse is already overflow-free).
-        alpha = 1.0
-        pos_step = step > 1e-12
-        if np.any(pos_step):
-            alpha = min(alpha, float(np.min(np.maximum(20.0 - v[pos_step], 0.0) / step[pos_step])))
-        if alpha <= 0.0:
-            alpha = 1.0
-        sum_step = float(np.sum(step))
-        accepted = False
-        for _ in range(40):
-            v_new = v + alpha * step
-            lse_new, p_new, t_new = _eval_reduced(v_new)
-            if lse_new is not None:
-                df = float(np.sum(lse_new - lse) + np.sum(t_new - t_vec)) - alpha * sum_step
-                if math.isfinite(df) and df <= 1e-4 * alpha * slope:
-                    v, lse, p_mat, t_vec = v_new, lse_new, p_new, t_new
-                    accepted = True
-                    break
-            alpha *= 0.5
-        if not accepted:
-            break
+    a_mat = np.ascontiguousarray(log_k.T if transposed else log_k, dtype=np.float64)
+    p_mat = _partial_sinkhorn_newton_kernel(a_mat, int(max_iterations), float(tol))
     out = p_mat.T if transposed else p_mat
     return np.ascontiguousarray(out, dtype=np.float64)
 
@@ -1119,35 +1419,188 @@ def _build_rstar_dominators(edges, match_row, match_f, f_ptr, f_rows, r_star):
 @kernel(overloads="f64[2]*2, i64[1]*3, f64[1]*2", cache=True, nogil=True)
 def _merge_codes_exact(cost, row_cost, first, second, which, dictionary, code_sums):
     """Exact (free rows, edit code) of the merge panels ``which`` (rows first[m], second[m] of the incumbent's cost
-    matrix ``cost`` [F, K] replaced by one row with founder codes row_cost[m]), each by one all-cardinality matching
-    (_matching_costs) and the description rule of ContextFounders._description (``dictionary[n]`` = the dictionary
-    term of n free rows, 0 for n = 0; ``code_sums[m]`` the merged panel's rows' own codes, so that the tie band is
-    scaled on the whole description, as in _shortest_description). Compiled batch of exact merge descriptions."""
+    matrix ``cost`` [F, K] replaced by one row with founder codes row_cost[m]), using a zero-allocation contracted
+    bipartite successive-shortest-augmenting-path solver on the ``K - 1`` columns with exact convexity early stopping
+    under the description rule of ContextFounders._description."""
     f_count, k = cost.shape
     rows = k - 1
-    free = np.zeros(len(which), dtype=np.int64)
-    code = np.zeros(len(which))
-    panel = np.empty((f_count, rows))
-    for t in range(len(which)):
-        m = which[t]
-        column = 0
+    n_which = len(which)
+    free = np.zeros(n_which, dtype=np.int64)
+    code = np.zeros(n_which, dtype=np.float64)
+    if n_which == 0:
+        return free, code
+    steps = f_count if f_count < rows else rows
+    if steps == 0:
+        for t in range(n_which):
+            free[t] = rows
+            code[t] = 0.0
+        return free, code
+
+    # Validate non-negativity once across cost and queried row_cost (matches _matching_costs).
+    cost_scale = 1.0
+    for f in range(f_count):
         for r in range(k):
-            if r != first[m] and r != second[m]:
-                for f in range(f_count):
-                    panel[f, column] = cost[f, r]
-                column += 1
+            c = cost[f, r]
+            if np.isfinite(c) and abs(c) > cost_scale:
+                cost_scale = abs(c)
+    for t in range(n_which):
+        m = which[t]
         for f in range(f_count):
-            panel[f, column] = row_cost[m, f]
-        totals, _ = _matching_costs(panel)
+            c = row_cost[m, f]
+            if np.isfinite(c) and abs(c) > cost_scale:
+                cost_scale = abs(c)
+    neg_tol = -1e-9 * cost_scale
+    for f in range(f_count):
+        for r in range(k):
+            c = cost[f, r]
+            if np.isfinite(c) and c < neg_tol:
+                raise ValueError("matching costs must be non-negative")
+    for t in range(n_which):
+        m = which[t]
+        for f in range(f_count):
+            c = row_cost[m, f]
+            if np.isfinite(c) and c < neg_tol:
+                raise ValueError("matching costs must be non-negative")
+
+    # Reusable scratch buffers (zero heap allocations inside the merge / augmentation loops).
+    panel = np.empty((f_count, rows), dtype=np.float64)
+    totals = np.empty(steps + 1, dtype=np.float64)
+    match_f = np.empty(f_count, dtype=np.int64)
+    match_r = np.empty(rows, dtype=np.int64)
+    h_f = np.empty(f_count, dtype=np.float64)
+    h_r = np.empty(rows, dtype=np.float64)
+    dist_r = np.empty(rows, dtype=np.float64)
+    from_f = np.empty(rows, dtype=np.int64)
+    settled_r = np.empty(rows, dtype=np.bool_)
+
+    for t in range(n_which):
+        m = which[t]
+        fi = first[m]
+        sj = second[m]
+        col = 0
+        for r in range(k):
+            if r != fi and r != sj:
+                for f in range(f_count):
+                    panel[f, col] = cost[f, r]
+                col += 1
+        for f in range(f_count):
+            panel[f, col] = row_cost[m, f]
+
+        for f in range(f_count):
+            match_f[f] = -1
+            h_f[f] = 0.0
+        for r in range(rows):
+            match_r[r] = -1
+            h_r[r] = 0.0
+
         offset = code_sums[m]
-        best = np.inf
-        for size in range(len(totals)):
-            value = totals[size] + dictionary[rows - size] + offset
-            if value < best:
-                best = value
-        band = best + DESCRIPTION_TIE * max(1.0, abs(best))
+        totals[0] = 0.0
+        best = dictionary[rows] + offset
+        filled = 0
+
+        for step in range(steps):
+            for r in range(rows):
+                dist_r[r] = np.inf
+                from_f[r] = -1
+                settled_r[r] = False
+
+            # Relax all columns from all unmatched founders (each has potential h_f[f] == 0 and dist 0).
+            for f in range(f_count):
+                if match_f[f] < 0:
+                    for r in range(rows):
+                        c = panel[f, r]
+                        if not np.isfinite(c):
+                            continue
+                        red = c - h_r[r]
+                        if red < 0.0:
+                            red = 0.0
+                        if red < dist_r[r]:
+                            dist_r[r] = red
+                            from_f[r] = f
+
+            # Contracted column-only Dijkstra: stop on the first settled unmatched column.
+            end_r = -1
+            d_sink = np.inf
+            while True:
+                u_r = -1
+                d_u = np.inf
+                for r in range(rows):
+                    if not settled_r[r] and dist_r[r] < d_u:
+                        d_u = dist_r[r]
+                        u_r = r
+                if u_r < 0:
+                    break
+                f_u = match_r[u_r]
+                if f_u < 0:
+                    end_r = u_r
+                    d_sink = d_u
+                    break
+                settled_r[u_r] = True
+                hf = h_f[f_u]
+                for r in range(rows):
+                    if not settled_r[r]:
+                        c = panel[f_u, r]
+                        if not np.isfinite(c):
+                            continue
+                        red = c + hf - h_r[r]
+                        if red < 0.0:
+                            red = 0.0
+                        val = d_u + red
+                        if val < dist_r[r]:
+                            dist_r[r] = val
+                            from_f[r] = f_u
+
+            if end_r < 0:
+                break
+
+            # Update Johnson potentials using pre-augmentation matching (preserves h_f[unmatched]=0, h_r[unmatched]=h_sink).
+            for r in range(rows):
+                delta = dist_r[r] if settled_r[r] else d_sink
+                h_r[r] += delta
+                f_m = match_r[r]
+                if f_m >= 0:
+                    h_f[f_m] += delta
+
+            # Augment matching back from end_r to an unmatched founder.
+            cur_r = end_r
+            while cur_r >= 0:
+                f_prev = from_f[cur_r]
+                next_r = match_f[f_prev]
+                match_f[f_prev] = cur_r
+                match_r[cur_r] = f_prev
+                cur_r = next_r
+
+            total = 0.0
+            for f in range(f_count):
+                mr = match_f[f]
+                if mr >= 0:
+                    total += panel[f, mr]
+            filled = step + 1
+            totals[filled] = total
+            val_s = total + dictionary[rows - filled] + offset
+            if val_s < best:
+                best = val_s
+
+            # Exact convexity early stopping: marginal augmentation cost is non-decreasing.
+            if filled < steps:
+                inc = total - totals[filled - 1]
+                margin = 1e-9 * (1.0 + abs(total))
+                inc_lb = inc - margin
+                if inc_lb < 0.0:
+                    inc_lb = 0.0
+                band_cur = best + DESCRIPTION_TIE * (1.0 if abs(best) < 1.0 else abs(best))
+                can_reach = False
+                for sz in range(filled + 1, steps + 1):
+                    lb_sz = total + float(sz - filled) * inc_lb + dictionary[rows - sz] + offset
+                    if lb_sz <= band_cur:
+                        can_reach = True
+                        break
+                if not can_reach:
+                    break
+
+        band = best + DESCRIPTION_TIE * (1.0 if abs(best) < 1.0 else abs(best))
         chosen = 0
-        for size in range(len(totals)):
+        for size in range(filled + 1):
             if totals[size] + dictionary[rows - size] + offset <= band:
                 chosen = size
         free[t] = rows - chosen

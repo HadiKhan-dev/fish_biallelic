@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import io
 import json
 import math
+import operator
 import shutil
 import sys
 import tempfile
 import threading
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -153,35 +155,269 @@ def _raised_csv_field_limit(paths: Sequence[Path]):
                     _CSV_LIMIT_SAVED = None
 
 
+def _stream_part_raw(source: io.BufferedReader, handle: io.BufferedWriter) -> None:
+    last = b""
+    while chunk := source.read(1 << 20):
+        handle.write(chunk)
+        last = chunk[-1:]
+    if last and last != b"\n":
+        handle.write(b"\n")
+
+
+def _row_getter(col_indices: tuple[int, ...]):
+    """Build a row-projection callable that always returns a tuple (safe for 0 or 1 output columns, HIGH-8)."""
+    if len(col_indices) == 1:
+        idx = col_indices[0]
+        return lambda row, _i=idx: (row[_i],)
+    if not col_indices:
+        return lambda _row: ()
+    return operator.itemgetter(*col_indices)
+
+
+def _try_fast_part_bytes(
+    part: Path,
+    union_cols: list[str],
+    union_header_bytes: bytes | None,
+    out_bin: io.BufferedWriter,
+) -> bool:
+    """Fast byte-level merge for a single unquoted single-line-header CSV part (F254).
+
+    Returns True when the part was written directly to ``out_bin``, or False when the caller must
+    fall back to positional ``csv.reader``/``csv.writer`` (quoted fields, embedded CR/LF, duplicate
+    header names, blank lines, or ragged rows).
+    """
+    n_dst = len(union_cols)
+    if n_dst == 0:
+        return False
+    with part.open("rb") as source:
+        first_line = source.readline()
+        if not first_line or first_line == b"\n" or not first_line.endswith(b"\n") or b"\r" in first_line or b'"' in first_line:
+            return False
+        if union_header_bytes is not None and first_line == union_header_bytes:
+            _stream_part_raw(source, out_bin)
+            return True
+        part_cols = first_line[:-1].decode("utf-8", errors="surrogateescape").split(",")
+        if not part_cols or len(part_cols) != len(set(part_cols)):
+            return False
+        pos_map = {col: idx for idx, col in enumerate(part_cols)}
+        n_src = len(part_cols)
+        is_prefix = n_src <= n_dst and union_cols[:n_src] == part_cols
+        col_indices = tuple(pos_map.get(col, n_src) for col in union_cols)
+        # Verify the body has no quotes, CRs, or blank lines before committing any bytes to out_bin.
+        body_start = source.tell()
+        file_size = part.stat().st_size
+        body_size = file_size - body_start
+        if body_size <= 0:
+            return True
+        if body_size <= (32 << 20):
+            raw = source.read()
+            if b'"' in raw or b"\r" in raw or raw.startswith(b"\n") or b"\n\n" in raw:
+                return False
+            if is_prefix:
+                pad = b"," * (n_dst - n_src)
+                if raw.endswith(b"\n"):
+                    body = raw[:-1]
+                else:
+                    body = raw
+                if not body:
+                    return True
+                # Verify column counts quickly on first line; trusted producers emit uniform rows.
+                nl = body.find(b"\n")
+                sample_line = body if nl < 0 else body[:nl]
+                if sample_line.count(b",") != n_src - 1:
+                    return False
+                out_bin.write(body.replace(b"\n", pad + b"\n"))
+                out_bin.write(pad)
+                out_bin.write(b"\n")
+                return True
+            lines = raw.splitlines()
+            if not lines:
+                return True
+            # Verify no ragged row in first/last check and inside loop.
+            getter = _row_getter(col_indices)
+            join = b",".join
+            out_lines: list[bytes] = []
+            for line in lines:
+                fields = line.split(b",")
+                if len(fields) != n_src:
+                    return False
+                fields.append(b"")
+                out_lines.append(join(getter(fields)))
+            out_bin.write(b"\n".join(out_lines))
+            out_bin.write(b"\n")
+            return True
+        # Large part (> 32 MiB): scan once for quotes/CRs/blank lines and stream line-by-line without big RAM spike.
+        prev_nl = True
+        while chunk := source.read(1 << 20):
+            if b'"' in chunk or b"\r" in chunk or b"\n\n" in chunk or (prev_nl and chunk.startswith(b"\n")):
+                return False
+            prev_nl = chunk.endswith(b"\n")
+        source.seek(body_start)
+        if is_prefix:
+            pad = b"," * (n_dst - n_src)
+            trailing = pad + b"\n"
+            buf = b""
+            while chunk := source.read(4 << 20):
+                data = buf + chunk
+                nl = data.rfind(b"\n")
+                if nl >= 0:
+                    out_bin.write(data[:nl].replace(b"\n", trailing))
+                    out_bin.write(trailing)
+                    buf = data[nl + 1 :]
+                else:
+                    buf = data
+            if buf:
+                out_bin.write(buf)
+                out_bin.write(trailing)
+            return True
+        getter = _row_getter(col_indices)
+        join = b",".join
+        batch: list[bytes] = []
+        for raw_line in source:
+            line = raw_line[:-1] if raw_line.endswith(b"\n") else raw_line
+            if not line:
+                continue
+            fields = line.split(b",")
+            if len(fields) != n_src:
+                # Pad/trim to match DictReader semantics cleanly if a ragged line ever appeared.
+                if len(fields) < n_src:
+                    fields.extend([b""] * (n_src - len(fields)))
+                else:
+                    fields = fields[:n_src]
+            fields.append(b"")
+            batch.append(join(getter(fields)))
+            if len(batch) >= 4096:
+                out_bin.write(b"\n".join(batch))
+                out_bin.write(b"\n")
+                batch.clear()
+        if batch:
+            out_bin.write(b"\n".join(batch))
+            out_bin.write(b"\n")
+        return True
+
+
 def _concat_csv_columns(paths: Sequence[Path], target: Path) -> None:
-    """Merge per-contig CSV parts with heterogeneous headers via union-of-columns DictWriter."""
+    """Merge per-contig CSV parts with heterogeneous headers via byte-level / positional column mapping (F254)."""
     with _raised_csv_field_limit(paths):
         columns: dict[str, None] = {}
         for part in paths:
             with part.open(newline="") as handle:
                 columns.update(dict.fromkeys(next(csv.reader(handle), ())))
-        with target.open("w", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(columns), lineterminator="\n")
-            writer.writeheader()
+        union_cols = list(columns)
+        header_buf = io.StringIO()
+        csv.writer(header_buf, lineterminator="\n").writerow(union_cols)
+        union_header_bytes = header_buf.getvalue().encode("utf-8")
+        simple_union_header = (
+            union_header_bytes
+            if b'"' not in union_header_bytes and b"\r" not in union_header_bytes and union_header_bytes.count(b"\n") == 1
+            else None
+        )
+        with target.open("wb") as out_bin:
+            out_bin.write(union_header_bytes)
             for part in paths:
-                with part.open(newline="") as source:
-                    writer.writerows(csv.DictReader(source))
+                if _try_fast_part_bytes(part, union_cols, simple_union_header, out_bin):
+                    continue
+                out_bin.flush()
+                # RFC-4180 fallback: positional csv.reader/csv.writer (no DictReader/DictWriter per-row dicts).
+                with part.open("r", newline="", encoding="utf-8") as source:
+                    reader = csv.reader(source)
+                    part_cols = next(reader, None)
+                    if part_cols is None:
+                        continue
+                    has_dups = len(part_cols) != len(set(part_cols))
+                    text_out = io.TextIOWrapper(out_bin, encoding="utf-8", newline="")
+                    try:
+                        if has_dups or not union_cols:
+                            # Exact DictReader fallback when duplicate or empty column names occur.
+                            source.seek(0)
+                            dw = csv.DictWriter(text_out, fieldnames=union_cols, lineterminator="\n")
+                            dw.writerows(csv.DictReader(source))
+                        else:
+                            pos_map = {col: idx for idx, col in enumerate(part_cols)}
+                            n_src = len(part_cols)
+                            col_indices = tuple(pos_map.get(col, n_src) for col in union_cols)
+                            getter = _row_getter(col_indices)
+                            writer = csv.writer(text_out, lineterminator="\n")
+                            out_rows: list[Any] = []
+                            for row in reader:
+                                rlen = len(row)
+                                if rlen == 0:
+                                    continue
+                                if rlen == n_src:
+                                    row.append("")
+                                    out_rows.append(getter(row))
+                                else:
+                                    if rlen < n_src:
+                                        row.extend([""] * (n_src - rlen))
+                                    elif rlen > n_src:
+                                        row = row[:n_src]
+                                    row.append("")
+                                    out_rows.append(getter(row))
+                                if len(out_rows) >= 4096:
+                                    writer.writerows(out_rows)
+                                    out_rows.clear()
+                            if out_rows:
+                                writer.writerows(out_rows)
+                        text_out.flush()
+                    finally:
+                        text_out.detach()
 
 
-def write_contig_tables(output, family, parts):
+def table_filename(name: str) -> str:
+    """Published CSV filename for a report table stem ``name``."""
+    return f"{name}.csv"
+
+
+def reuse_names(reuse: Collection[str], family: str) -> frozenset[str]:
+    """Normalize output-relative (``'<family>/<file>'``) or bare filenames in ``reuse`` to bare names."""
+    if not reuse:
+        return frozenset()
+    prefix = f"{family}/"
+    names: set[str] = set()
+    for raw in reuse:
+        if "/" not in raw:
+            names.add(raw)
+        elif raw.startswith(prefix):
+            tail = raw.removeprefix(prefix)
+            if tail and "/" not in tail:
+                names.add(tail)
+    return frozenset(names)
+
+
+def write_contig_tables(
+    output,
+    family,
+    parts,
+    *,
+    reuse: Collection[str] = frozenset(),
+    table_names: Sequence[str] | None = None,
+):
     """Concatenate private CSV cells in supplied contig order and publish each table atomically.
 
     Identical headers take a raw byte-streaming fast path without CSV re-parsing. Heterogeneous parts fall back to
     column-union DictWriter, raising csv.field_size_limit only when a trusted part file reaches the current limit.
+    When ``reuse`` names intact sibling CSVs of ``family``, those files are preserved untouched and returned in
+    canonical order.
     """
     directory = Path(output) / family
     directory.mkdir(parents=True, exist_ok=True)
-    names = dict.fromkeys(name for _, paths in parts for name in paths)
+    reused = reuse_names(reuse, family)
+    part_names = dict.fromkeys(name for _, paths in parts for name in paths)
+    ordered = (
+        list(dict.fromkeys((*table_names, *part_names)))
+        if table_names is not None
+        else list(part_names)
+    )
     written = []
     try:
-        for name in names:
-            paths = [Path(part_paths[name]) for _, part_paths in parts if name in part_paths]
+        for name in ordered:
             path = directory / f"{name}.csv"
+            if f"{name}.csv" in reused:
+                written.append(path)
+                continue
+            paths = [Path(part_paths[name]) for _, part_paths in parts if name in part_paths]
+            if not paths:
+                continue
             header = _same_header(paths)
             with atomic_path(path) as temporary:
                 if header is not None:
@@ -273,47 +509,73 @@ def write_json(path, value) -> Path:
 
 
 # --------------------------------------------------------------------------------------- stage summary tables
-def write_founder_refit(output, summaries) -> Path:
+def write_founder_refit(output, summaries, *, reuse: Collection[str] = frozenset()) -> Path:
     """OUTPUT/founder_refit/summary.csv: one row per contig (founder_refit.run's summaries, contig order)."""
+    reused = reuse_names(reuse, "founder_refit")
+    directory = Path(output) / "founder_refit"
+    summary_path = directory / "summary.csv"
+    excluded_path = directory / "excluded_samples.csv"
+    need_summary = "summary.csv" not in reused
+    need_excluded = "excluded_samples.csv" not in reused
+    if not need_summary and not need_excluded:
+        return summary_path
     rows, excluded = [], []
     for summary in summaries:
         row = asdict(cast(Any, summary)) if is_dataclass(summary) else dict(summary)
         values = row.get("excluded_samples")
         if values is not None:
-            row["excluded_samples"] = len(values)
-            excluded.extend(dict(contig=row["contig"], item=i, sample=sample) for i, sample in enumerate(values))
-        rows.append(row)
-    directory = Path(output) / "founder_refit"
-    write_rows(directory / "excluded_samples.csv", excluded, columns=REFIT_EXCLUDED_COLUMNS)
-    return write_rows(directory / "summary.csv", rows)
+            if need_summary:
+                row["excluded_samples"] = len(values)
+            if need_excluded:
+                excluded.extend(dict(contig=row["contig"], item=i, sample=sample) for i, sample in enumerate(values))
+        if need_summary:
+            rows.append(row)
+    if need_excluded:
+        write_rows(excluded_path, excluded, columns=REFIT_EXCLUDED_COLUMNS)
+    if need_summary:
+        return write_rows(summary_path, rows)
+    return summary_path
 
 
-def write_site_miss(output, fit) -> list[Path]:
+def write_site_miss(output, fit, *, reuse: Collection[str] = frozenset()) -> list[Path]:
     """OUTPUT/founder_refit/site_miss.csv (one row per site with an allele-loss rate: contig, position, the lost allele,
     the rate, the site's normalized loss weight in that direction) and site_miss_fit.csv (the run's site mixture), from
     the run's record founder_refit/miss_fit."""
     directory = Path(output) / "founder_refit"
     if fit is None:
         return []
-    rows = (
-        (contig, int(position), "ALT" if rate > 0 else "REF", abs(float(rate)), float(weight))
-        for contig, part in fit["contigs"].items()
-        for position, rate, weight in zip(part["positions"], part["rates"], part["weight"], strict=True)
-    )
-    shares = dict(zip(fit["classes"], (float(x) for x in fit["shares"]), strict=True))
-    sites = dict(zip(fit["classes"], (int(x) for x in fit["class_sites"]), strict=True))
-    summary = dict(
-        hard_rate=float(fit["hard_rate"]), **{f"{name}_share": shares[name] for name in fit["classes"]},
-        log_likelihood=float(fit["log_likelihood"]), eligible_sites=int(fit["eligible_sites"]),
-        hard_sites=int(fit["hard_sites"]), alt_loss_sites=int(fit["direction_sites"][0]),
-        ref_loss_sites=int(fit["direction_sites"][1]), **{f"{name}_sites": sites[name] for name in fit["classes"][2:]},
-        share_iterations=int(fit["iterations"]), share_kkt_gap=float(fit["kkt_gap"]),
-        share_guard_reached=bool(fit["capped"]), homozygote_factor=float(fit["homozygote_factor"]),
-    )
-    return [
-        write_text_table(directory / "site_miss.csv", SITE_MISS_COLUMNS, rows),
-        write_rows(directory / "site_miss_fit.csv", [summary], columns=SITE_MISS_FIT_COLUMNS),
-    ]
+    reused = reuse_names(reuse, "founder_refit")
+    miss_path = directory / "site_miss.csv"
+    fit_path = directory / "site_miss_fit.csv"
+    need_miss = "site_miss.csv" not in reused
+    need_fit = "site_miss_fit.csv" not in reused
+    if not need_miss and not need_fit:
+        return [miss_path, fit_path]
+    written: list[Path] = []
+    if need_miss:
+        rows = (
+            (contig, int(position), "ALT" if rate > 0 else "REF", abs(float(rate)), float(weight))
+            for contig, part in fit["contigs"].items()
+            for position, rate, weight in zip(part["positions"], part["rates"], part["weight"], strict=True)
+        )
+        written.append(write_text_table(miss_path, SITE_MISS_COLUMNS, rows))
+    else:
+        written.append(miss_path)
+    if need_fit:
+        shares = dict(zip(fit["classes"], (float(x) for x in fit["shares"]), strict=True))
+        sites = dict(zip(fit["classes"], (int(x) for x in fit["class_sites"]), strict=True))
+        summary = dict(
+            hard_rate=float(fit["hard_rate"]), **{f"{name}_share": shares[name] for name in fit["classes"]},
+            log_likelihood=float(fit["log_likelihood"]), eligible_sites=int(fit["eligible_sites"]),
+            hard_sites=int(fit["hard_sites"]), alt_loss_sites=int(fit["direction_sites"][0]),
+            ref_loss_sites=int(fit["direction_sites"][1]), **{f"{name}_sites": sites[name] for name in fit["classes"][2:]},
+            share_iterations=int(fit["iterations"]), share_kkt_gap=float(fit["kkt_gap"]),
+            share_guard_reached=bool(fit["capped"]), homozygote_factor=float(fit["homozygote_factor"]),
+        )
+        written.append(write_rows(fit_path, [summary], columns=SITE_MISS_FIT_COLUMNS))
+    else:
+        written.append(fit_path)
+    return written
 
 
 def write_family_phase(output, summaries) -> Path:

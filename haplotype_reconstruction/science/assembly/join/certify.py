@@ -35,6 +35,7 @@ Hot compiled loops remain whole to preserve the recurrence and its arithmetic up
 
 from __future__ import annotations
 
+import math
 import threading
 from typing import Any
 
@@ -47,7 +48,19 @@ from haplotype_reconstruction.core.kernels import bounded_team, kernel
 from ..parameters import SPARSE_ABSOLUTE, SPARSE_RELATIVE
 from .emissions import as_penalties, pair_index
 from .kernels import overloads_for
-from .objective import column_sums, forward, max_range, pair_lists, score_removals, score_sample, score_samples, scores_and_uses, widest_block
+from .objective import (
+    column_sums,
+    copy_backward_tables,
+    copy_forward_tables,
+    forward,
+    max_range,
+    pair_lists,
+    score_removals,
+    score_sample,
+    score_samples,
+    scores_and_uses,
+    widest_block,
+)
 from .splice import _splice_pair_tables, fill_splice_sample
 
 # Tightened sample-skipping tolerance (D06-44) minimising the clipping seam against full scoring.
@@ -66,6 +79,8 @@ _KEPT_BOUNDS_BYTES = 1 << 26
 # Tile width (bins) for block-level emission scratch (E_blk, E_sym, loc_em) in structural_bounds:
 # caps per-thread emission buffers to ~0.7 MiB at K = 30 regardless of widest block bin count.
 _EMISSION_TILE = 64
+# Byte cap on exact per-copy forward tables (copy_V, copy_R) retained on PanelForwards when Potts G > V.
+_COPY_VR_MAX_BYTES = 32 << 20
 
 
 def _replace_sample_chunk(
@@ -1710,11 +1725,489 @@ def replace_bounds(
     return out
 
 
+@kernel(
+    overloads="f64[1], i64[1]*3, i64[2], f64[1], f64[2], f64[3], i64[2], i64[1]*2, i64*3",
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def copy_birth_bounds(
+    flat, block_start, block_haps, block_bins, rows, penalties, copy_v, copy_r, paths, common, offsets, start, stop, parts
+):
+    """Exact per-copy two-region birth upper bounds ``U_copy(s, P, q) >= V_s(P U {q})`` with prefix sharing.
+
+    Uses the exact per-copy forward maxima ``copy_v[s, t]`` and founder maxima ``copy_r[s, t, x]`` of ``P``,
+    eliminating Potts 2-copy switch slack (gives exact 0 slack on non-improving paths and exact twins)."""
+    samples = copy_v.shape[0]
+    k, blocks = rows.shape
+    count = stop - start
+    out = np.empty((samples, count), dtype=np.float64)
+    if samples == 0 or count == 0:
+        return out
+    total_bins = copy_v.shape[1]
+    if total_bins == 0:
+        out[:, :] = -np.inf
+        return out
+    if parts < 1:
+        parts = 1
+    if parts > count:
+        parts = count
+    step = (count + parts - 1) // parts
+    for task in prange(samples * parts):
+        sample = task // parts
+        part = task % parts
+        lo = start + part * step
+        hi = lo + step
+        if hi > stop:
+            hi = stop
+        if lo >= hi:
+            continue
+        dp_a = np.empty(blocks + 1, dtype=np.float64)
+        dp_pure = np.ones(blocks + 1, dtype=np.bool_)
+        dp_n = np.empty((blocks + 1, k + 1), dtype=np.float64)
+        n_vec = np.empty(k + 1, dtype=np.float64)
+        offs = np.empty(k + 1, dtype=np.int64)
+        for idx in range(lo, hi):
+            b0 = 0 if idx == lo else common[idx]
+            if b0 == 0:
+                a = -np.inf
+                pure_a = True
+            else:
+                a = dp_a[b0]
+                pure_a = dp_pure[b0]
+                for x in range(k + 1):
+                    n_vec[x] = dp_n[b0, x]
+            for b in range(b0, blocks):
+                haps = block_haps[b]
+                bins = block_bins[b]
+                if bins > 0:
+                    base = block_start[b] + sample * (haps * (haps + 1) // 2) * bins
+                    qr = paths[idx, b]
+                    for x in range(k):
+                        offs[x] = base + pair_index(qr, rows[x, b]) * bins
+                    offs[k] = base + pair_index(qr, qr) * bins
+                    t0 = offsets[b]
+                    for m in range(bins):
+                        t = t0 + m
+                        if t == 0:
+                            a = copy_v[sample, 0]
+                            pure_a = True
+                            for x in range(k + 1):
+                                n_vec[x] = flat[offs[x] + m]
+                        else:
+                            p = penalties[t]
+                            best_n = max_range(n_vec, 0, k + 1, -np.inf)
+                            vprev = copy_v[sample, t - 1]
+                            vt = copy_v[sample, t]
+                            a_prev = a
+                            if math.isfinite(vprev) and math.isfinite(p):
+                                a_entry = n_vec[k]
+                                for x in range(k):
+                                    rx = copy_r[sample, t - 1, x]
+                                    gap = vprev - rx
+                                    cand = vprev + (n_vec[x] - rx) if (math.isfinite(gap) and gap <= p) else n_vec[x] + p
+                                    if cand > a_entry:
+                                        a_entry = cand
+                                if pure_a:
+                                    if a_entry > vprev:
+                                        pure_a = False
+                                        a = a_entry + (vt - vprev)
+                                    else:
+                                        a = vt
+                                else:
+                                    a_base = a_entry if a_entry > a_prev else a_prev
+                                    a = a_base + (vt - vprev)
+                            else:
+                                a_base = -np.inf if pure_a else a_prev
+                                if math.isfinite(p):
+                                    for x in range(k):
+                                        cand = n_vec[x] - p
+                                        if cand > a_base:
+                                            a_base = cand
+                                    cand_k = n_vec[k] - 2.0 * p
+                                    if cand_k > a_base:
+                                        a_base = cand_k
+                                if a_base > -np.inf:
+                                    pure_a = False
+                                    if math.isfinite(vprev):
+                                        a = a_base + (vt - vprev)
+                                    else:
+                                        e_max_p = -np.inf
+                                        for x in range(k):
+                                            rx_h = rows[x, b]
+                                            for y in range(x, k):
+                                                ev = flat[base + pair_index(rx_h, rows[y, b]) * bins + m]
+                                                if ev > e_max_p:
+                                                    e_max_p = ev
+                                        a = a_base + e_max_p
+                                else:
+                                    a = vt
+                            sw_n = best_n - p if math.isfinite(p) else -np.inf
+                            if pure_a:
+                                sw_2 = vprev - 2.0 * p if math.isfinite(p) else -np.inf
+                                if sw_n > sw_2:
+                                    sw_2 = sw_n
+                                for x in range(k):
+                                    ea = copy_r[sample, t - 1, x] - p if math.isfinite(p) else -np.inf
+                                    sw_x = ea if ea > sw_2 else sw_2
+                                    v = n_vec[x]
+                                    n_vec[x] = (v if v > sw_x else sw_x) + flat[offs[x] + m]
+                                v = n_vec[k]
+                                n_vec[k] = (v if v > sw_2 else sw_2) + flat[offs[k] + m]
+                            else:
+                                sw_het = ((a_prev if a_prev > best_n else best_n) - p) if math.isfinite(p) else -np.inf
+                                sw_hom = (a_prev - 2.0 * p) if math.isfinite(p) else -np.inf
+                                if sw_n > sw_hom:
+                                    sw_hom = sw_n
+                                for x in range(k):
+                                    v = n_vec[x]
+                                    n_vec[x] = (v if v > sw_het else sw_het) + flat[offs[x] + m]
+                                v = n_vec[k]
+                                n_vec[k] = (v if v > sw_hom else sw_hom) + flat[offs[k] + m]
+                dp_a[b + 1] = a
+                dp_pure[b + 1] = pure_a
+                for x in range(k + 1):
+                    dp_n[b + 1, x] = n_vec[x]
+            out[sample, idx - start] = max_range(n_vec, 0, k + 1, a)
+    return out
+
+
+@kernel(overloads="f64[2], f64[3]*2, i64[1]*6", cache=True, parallel=True, nogil=True)
+def copy_onesided_bounds(copy_v, copy_r, bwd_r, offsets, block_bins, orig_map, move_f, move_g, move_b):
+    """Exact O(1)-per-move per-copy upper bounds for ONESIDED(f, g, b): ``max(V_s(P), copy_R[t_cut, f] + bwd_R[t_cut+1, g])``."""
+    samples = copy_v.shape[0]
+    total_bins = copy_v.shape[1]
+    n_moves = len(move_f)
+    out = np.empty((samples, n_moves), dtype=np.float64)
+    if samples == 0 or n_moves == 0:
+        return out
+    if total_bins == 0:
+        out[:, :] = -np.inf
+        return out
+    last_t = total_bins - 1
+    for sample in prange(samples):
+        vp = copy_v[sample, last_t]
+        for idx in range(n_moves):
+            b = move_b[idx]
+            t_cut = offsets[b] - 1
+            if t_cut < 0 or t_cut + 1 >= total_bins:
+                out[sample, idx] = vp
+            else:
+                cf = orig_map[move_f[idx]]
+                cg = orig_map[move_g[idx]]
+                cand = copy_r[sample, t_cut, cf] + bwd_r[sample, t_cut + 1, cg]
+                out[sample, idx] = cand if cand > vp else vp
+    return out
+
+
+@kernel(
+    overloads="f64[1], i64[1]*3, i64[2], f64[1], f64[2], f64[3], f64[2], f64[3], i64[1]*5, i64",
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def copy_local_bounds(
+    flat, block_start, block_haps, block_bins, c_rows, penalties, copy_v, copy_r, bwd_v, bwd_r,
+    offsets, orig_map, move_f, move_b, move_r, parts,
+):
+    """Exact 1-block per-copy upper bounds for LOCAL(f, b, r) moves (runs DP over block b's bins only)."""
+    samples = copy_v.shape[0]
+    total_bins = copy_v.shape[1]
+    k = c_rows.shape[0]
+    n_moves = len(move_f)
+    out = np.empty((samples, n_moves), dtype=np.float64)
+    if samples == 0 or n_moves == 0:
+        return out
+    if total_bins == 0:
+        out[:, :] = -np.inf
+        return out
+    if parts < 1:
+        parts = 1
+    if parts > n_moves:
+        parts = n_moves
+    step = (n_moves + parts - 1) // parts
+    last_t = total_bins - 1
+    for task in prange(samples * parts):
+        sample = task // parts
+        part = task % parts
+        lo = part * step
+        hi = lo + step
+        if hi > n_moves:
+            hi = n_moves
+        if lo >= hi:
+            continue
+        n_vec = np.empty(k + 1, dtype=np.float64)
+        offs_q = np.empty(k + 1, dtype=np.int64)
+        vp = copy_v[sample, last_t]
+        for idx in range(lo, hi):
+            b = move_b[idx]
+            bins = block_bins[b]
+            if bins <= 0:
+                out[sample, idx] = vp
+                continue
+            cf = orig_map[move_f[idx]]
+            qr = move_r[idx]
+            haps = block_haps[b]
+            base = block_start[b] + sample * (haps * (haps + 1) // 2) * bins
+            for x in range(k):
+                offs_q[x] = base + pair_index(qr, c_rows[x, b]) * bins
+            offs_q[k] = base + pair_index(qr, qr) * bins
+            t_lo = offsets[b]
+            t_hi = t_lo + bins
+            if t_lo == 0:
+                a = copy_v[sample, 0]
+                pure_a = True
+            else:
+                a = copy_v[sample, t_lo - 1]
+                pure_a = True
+                rf_prev = copy_r[sample, t_lo - 1, cf]
+                for x in range(k):
+                    rx = copy_r[sample, t_lo - 1, x]
+                    n_vec[x] = rf_prev if rf_prev < rx else rx
+                n_vec[k] = rf_prev
+            best_exit = vp
+            for m in range(bins):
+                t = t_lo + m
+                if t == 0:
+                    a = copy_v[sample, 0]
+                    pure_a = True
+                    for x in range(k + 1):
+                        n_vec[x] = flat[offs_q[x] + m]
+                else:
+                    p = penalties[t]
+                    if m > 0:
+                        bv_t = bwd_v[sample, t]
+                        bv_2p = bv_t - 2.0 * p
+                        for x in range(k):
+                            ex_x = bwd_r[sample, t, x] - p
+                            if bv_2p > ex_x:
+                                ex_x = bv_2p
+                            cand_e = n_vec[x] + ex_x
+                            if cand_e > best_exit:
+                                best_exit = cand_e
+                        cand_ek = n_vec[k] + bv_2p
+                        if cand_ek > best_exit:
+                            best_exit = cand_ek
+                    best_n = max_range(n_vec, 0, k + 1, -np.inf)
+                    vprev = copy_v[sample, t - 1]
+                    vt = copy_v[sample, t]
+                    a_prev = a
+                    if m == 0:
+                        a = vt
+                        pure_a = True
+                    elif math.isfinite(vprev) and math.isfinite(p):
+                        a_entry = n_vec[k]
+                        for x in range(k):
+                            rx = copy_r[sample, t - 1, x]
+                            gap = vprev - rx
+                            cand = vprev + (n_vec[x] - rx) if (math.isfinite(gap) and gap <= p) else n_vec[x] + p
+                            if cand > a_entry:
+                                a_entry = cand
+                        if pure_a:
+                            if a_entry > vprev:
+                                pure_a = False
+                                a = a_entry + (vt - vprev)
+                            else:
+                                a = vt
+                        else:
+                            a_base = a_entry if a_entry > a_prev else a_prev
+                            a = a_base + (vt - vprev)
+                    else:
+                        a_base = -np.inf if pure_a else a_prev
+                        if math.isfinite(p):
+                            for x in range(k):
+                                cand = n_vec[x] - p
+                                if cand > a_base:
+                                    a_base = cand
+                            cand_k = n_vec[k] - 2.0 * p
+                            if cand_k > a_base:
+                                a_base = cand_k
+                        if a_base > -np.inf:
+                            pure_a = False
+                            if math.isfinite(vprev):
+                                a = a_base + (vt - vprev)
+                            else:
+                                e_max_p = -np.inf
+                                for x in range(k):
+                                    rx_h = c_rows[x, b]
+                                    for y in range(x, k):
+                                        ev = flat[base + pair_index(rx_h, c_rows[y, b]) * bins + m]
+                                        if ev > e_max_p:
+                                            e_max_p = ev
+                                a = a_base + e_max_p
+                        else:
+                            a = vt
+                    sw_n = best_n - p if math.isfinite(p) else -np.inf
+                    if pure_a:
+                        sw_2 = vprev - 2.0 * p if math.isfinite(p) else -np.inf
+                        if sw_n > sw_2:
+                            sw_2 = sw_n
+                        for x in range(k):
+                            ea = copy_r[sample, t - 1, x] - p if math.isfinite(p) else -np.inf
+                            sw_x = ea if ea > sw_2 else sw_2
+                            v = n_vec[x]
+                            n_vec[x] = (v if v > sw_x else sw_x) + flat[offs_q[x] + m]
+                        v = n_vec[k]
+                        n_vec[k] = (v if v > sw_2 else sw_2) + flat[offs_q[k] + m]
+                    else:
+                        sw_het = ((a_prev if a_prev > best_n else best_n) - p) if math.isfinite(p) else -np.inf
+                        sw_hom = (a_prev - 2.0 * p) if math.isfinite(p) else -np.inf
+                        if sw_n > sw_hom:
+                            sw_hom = sw_n
+                        for x in range(k):
+                            v = n_vec[x]
+                            n_vec[x] = (v if v > sw_het else sw_het) + flat[offs_q[x] + m]
+                        v = n_vec[k]
+                        n_vec[k] = (v if v > sw_hom else sw_hom) + flat[offs_q[k] + m]
+            ans = best_exit
+            if t_hi == total_bins:
+                end_m = max_range(n_vec, 0, k + 1, ans)
+                if end_m > ans:
+                    ans = end_m
+            else:
+                p_out = penalties[t_hi]
+                bv_out = bwd_v[sample, t_hi]
+                bv_2p = bv_out - 2.0 * p_out
+                br_f = bwd_r[sample, t_hi, cf]
+                for x in range(k):
+                    br_x = bwd_r[sample, t_hi, x]
+                    lo_r = br_f if br_f < br_x else br_x
+                    hi_r = br_f if br_f > br_x else br_x
+                    suf_x = hi_r - p_out
+                    if lo_r > suf_x:
+                        suf_x = lo_r
+                    if bv_2p > suf_x:
+                        suf_x = bv_2p
+                    cand_s = n_vec[x] + suf_x
+                    if cand_s > ans:
+                        ans = cand_s
+                suf_k = br_f if br_f > bv_2p else bv_2p
+                cand_sk = n_vec[k] + suf_k
+                if cand_sk > ans:
+                    ans = cand_sk
+            out[sample, idx] = ans
+    return out
+
+
+@kernel(
+    overloads="f64[1], i64[1]*3, i64[2], f64[1], f64[2], f64[3], i64[1]*2",
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def copy_birth_bounds_samples(
+    flat, block_start, block_haps, block_bins, rows, penalties, copy_v, copy_r, q_row, sample_ids
+):
+    """Exact per-copy two-region birth upper bound ``U_copy(s, P, q_row)`` for ``sample_ids``."""
+    m = len(sample_ids)
+    k, blocks = rows.shape
+    out = np.full(m, -np.inf, dtype=np.float64)
+    total_bins = copy_v.shape[1]
+    if m == 0 or total_bins == 0:
+        return out
+    for pos in prange(m):
+        sample = sample_ids[pos]
+        n_vec = np.empty(k + 1, dtype=np.float64)
+        offs = np.empty(k + 1, dtype=np.int64)
+        a = -np.inf
+        pure_a = True
+        t = 0
+        for b in range(blocks):
+            haps = block_haps[b]
+            bins = block_bins[b]
+            if bins == 0:
+                continue
+            base = block_start[b] + sample * (haps * (haps + 1) // 2) * bins
+            qr = q_row[b]
+            for x in range(k):
+                offs[x] = base + pair_index(qr, rows[x, b]) * bins
+            offs[k] = base + pair_index(qr, qr) * bins
+            for mk in range(bins):
+                if t == 0:
+                    a = copy_v[sample, 0]
+                    pure_a = True
+                    for x in range(k + 1):
+                        n_vec[x] = flat[offs[x] + mk]
+                else:
+                    p = penalties[t]
+                    best_n = max_range(n_vec, 0, k + 1, -np.inf)
+                    vprev = copy_v[sample, t - 1]
+                    vt = copy_v[sample, t]
+                    a_prev = a
+                    if math.isfinite(vprev) and math.isfinite(p):
+                        a_entry = n_vec[k]
+                        for x in range(k):
+                            rx = copy_r[sample, t - 1, x]
+                            gap = vprev - rx
+                            cand = vprev + (n_vec[x] - rx) if (math.isfinite(gap) and gap <= p) else n_vec[x] + p
+                            if cand > a_entry:
+                                a_entry = cand
+                        if pure_a:
+                            if a_entry > vprev:
+                                pure_a = False
+                                a = a_entry + (vt - vprev)
+                            else:
+                                a = vt
+                        else:
+                            a_base = a_entry if a_entry > a_prev else a_prev
+                            a = a_base + (vt - vprev)
+                    else:
+                        a_base = -np.inf if pure_a else a_prev
+                        if math.isfinite(p):
+                            for x in range(k):
+                                cand = n_vec[x] - p
+                                if cand > a_base:
+                                    a_base = cand
+                            cand_k = n_vec[k] - 2.0 * p
+                            if cand_k > a_base:
+                                a_base = cand_k
+                        if a_base > -np.inf:
+                            pure_a = False
+                            if math.isfinite(vprev):
+                                a = a_base + (vt - vprev)
+                            else:
+                                e_max_p = -np.inf
+                                for x in range(k):
+                                    rx_h = rows[x, b]
+                                    for y in range(x, k):
+                                        ev = flat[base + pair_index(rx_h, rows[y, b]) * bins + mk]
+                                        if ev > e_max_p:
+                                            e_max_p = ev
+                                a = a_base + e_max_p
+                        else:
+                            a = vt
+                    sw_n = best_n - p if math.isfinite(p) else -np.inf
+                    if pure_a:
+                        sw_2 = vprev - 2.0 * p if math.isfinite(p) else -np.inf
+                        if sw_n > sw_2:
+                            sw_2 = sw_n
+                        for x in range(k):
+                            ea = copy_r[sample, t - 1, x] - p if math.isfinite(p) else -np.inf
+                            sw_x = ea if ea > sw_2 else sw_2
+                            v = n_vec[x]
+                            n_vec[x] = (v if v > sw_x else sw_x) + flat[offs[x] + mk]
+                        v = n_vec[k]
+                        n_vec[k] = (v if v > sw_2 else sw_2) + flat[offs[k] + mk]
+                    else:
+                        sw_het = ((a_prev if a_prev > best_n else best_n) - p) if math.isfinite(p) else -np.inf
+                        sw_hom = (a_prev - 2.0 * p) if math.isfinite(p) else -np.inf
+                        if sw_n > sw_hom:
+                            sw_hom = sw_n
+                        for x in range(k):
+                            v = n_vec[x]
+                            n_vec[x] = (v if v > sw_het else sw_het) + flat[offs[x] + mk]
+                        v = n_vec[k]
+                        n_vec[k] = (v if v > sw_hom else sw_hom) + flat[offs[k] + mk]
+                t += 1
+        out[pos] = max_range(n_vec, 0, k + 1, a)
+    return out
+
+
 @kernel(overloads=overloads_for(__name__, "pool_sums"), cache=True, parallel=True, nogil=True)
 def pool_sums(out, births, index):
     """Summed bounds [birth(c), replace(0, c) .. replace(k-1, c)] per path, summed over samples
-    in sample order (one thread per path): replace(f, c) takes birth(c)'s value where f has no
-    single cover (G^{-f} = G; valid since (P \\ f) + c is a subset of P + c)."""
+    in sample order (one thread per path): replace(f, c) takes min(out, birth(c)) where f has a
+    single cover and birth(c) elsewhere (valid since (P \\ f) + c is a subset of P + c)."""
     samples, count, _ = out.shape
     k = index.shape[1]
     result = np.empty((count, k + 1))
@@ -1726,7 +2219,8 @@ def pool_sums(out, births, index):
             rg = 0
             for founder in range(k):
                 if index[sample, founder] >= 0:
-                    totals[1 + founder] += out[sample, i, rg]
+                    val = out[sample, i, rg]
+                    totals[1 + founder] += birth if birth < val else val
                     rg += 1
                 else:
                     totals[1 + founder] += birth
@@ -1820,6 +2314,7 @@ class PanelForwards:
                 self.scores,
                 self.uses,
                 self._removal_source,
+                self._copy_vr,
             ) = _precomputed
             self._removal = None
             self._removal_lock = threading.Lock()
@@ -1853,6 +2348,22 @@ class PanelForwards:
         self.births = {}
         self._births_lock = threading.Lock()
         self.scores, self.uses = scores_and_uses(*layout.arrays(), self.rows, self.penalty, layout.samples)
+        has_potts_slack = (
+            self.total_bins > 0
+            and k > 0
+            and layout.samples > 0
+            and bool(np.all(np.isfinite(layout.arrays()[0])))
+            and bool(np.all(np.isfinite(self.penalty)))
+            and bool(np.any(self.forward[:, -1] > self.scores + 1e-9))
+            and bool(np.all(self.penalty >= 0.0))
+            and 16 * layout.samples * self.total_bins * (k + 1) <= _COPY_VR_MAX_BYTES
+        )
+        if has_potts_slack:
+            copy_v, copy_r = copy_forward_tables(*layout.arrays(), self.rows, self.penalty, layout.samples)
+            bwd_v, bwd_r = copy_backward_tables(*layout.arrays(), self.rows, self.penalty, layout.samples)
+            self._copy_vr = (self.rows, copy_v, copy_r, bwd_v, bwd_r)
+        else:
+            self._copy_vr = None
         self._removal = None  # removal_scores(), filled by column when first read
         self._removal_lock = threading.Lock()
         self._removal_source = None  # (canonical forwards, slot -> its row, slot is its only copy) after project()
@@ -1914,6 +2425,7 @@ class PanelForwards:
                 self.scores,
                 self.uses,
                 self._removal_source,
+                self._copy_vr,
             ),
         )
 
@@ -1986,6 +2498,7 @@ class PanelForwards:
                 self.scores,
                 uses_t,
                 (self, np.asarray(orig, dtype=np.int64), unique_t),
+                self._copy_vr,
             ),
         )
 
@@ -2077,18 +2590,34 @@ class PanelForwards:
             for start in range(0, count, chunk):
                 stop = min(count, start + chunk)
                 parts = max(1, min(stop - start, -(-2 * threads // samples)))
-                values = birth_bounds(
-                    *self.layout.arrays(),
-                    self.rows,
-                    self.penalty,
-                    self.forward,
-                    ordered,
-                    common,
-                    offsets,
-                    start,
-                    stop,
-                    parts,
-                )
+                if self._copy_vr is not None:
+                    c_rows, copy_v, copy_r, _, _ = self._copy_vr
+                    values = copy_birth_bounds(
+                        *self.layout.arrays(),
+                        c_rows,
+                        self.penalty,
+                        copy_v,
+                        copy_r,
+                        ordered,
+                        common,
+                        offsets,
+                        start,
+                        stop,
+                        parts,
+                    )
+                else:
+                    values = birth_bounds(
+                        *self.layout.arrays(),
+                        self.rows,
+                        self.penalty,
+                        self.forward,
+                        ordered,
+                        common,
+                        offsets,
+                        start,
+                        stop,
+                        parts,
+                    )
                 chunk_order = order[start:stop]
                 out[:, missing_idx[chunk_order]] = values
                 if cache and max_entries > 0:
@@ -2152,6 +2681,24 @@ class PanelForwards:
             return result, kept
         offsets = np.ascontiguousarray(offsets, dtype=np.int64)
         singles = self.index >= 0
+        if not bool(np.any(singles[:, wanted])):
+            # No wanted founder has any single exclusion (e.g., pass-0 duplicate-seed refits):
+            # every wanted replacement bound equals birth_values(path) identically; skip replace_bounds.
+            part = np.ascontiguousarray(
+                self.birth_values(paths, offsets)
+                if max_birth_bytes is None
+                else self.birth_values(paths, offsets, max_cache_bytes=max_birth_bytes),
+                dtype=np.float64,
+            )
+            b_sums = column_sums(part)
+            result[:, :] = b_sums[:, None]
+            if not np.all(wanted):
+                result[:, 1:][:, ~wanted & np.any(singles, axis=0)] = -np.inf
+            for path, column in zip(*np.nonzero(keep(result)), strict=False):
+                if column and wanted[column - 1] and kept_bytes + vec_bytes <= kept_limit:
+                    kept[(int(path), int(column))] = part[:, path].copy()
+                    kept_bytes += vec_bytes
+            return result, kept
         width = max(1, int(singles.sum(axis=1).max()))
         slot = np.where(singles, np.cumsum(singles, axis=1) - 1, -1)
         rows_of = np.arange(samples)
@@ -2208,7 +2755,7 @@ class PanelForwards:
                     founder = column - 1
                     vector = part[:, path].copy()
                     single = slot[:, founder] >= 0
-                    vector[single] = out[rows_of[single], path, slot[single, founder]]
+                    vector[single] = np.minimum(vector[single], out[rows_of[single], path, slot[single, founder]])
                     kept[(start + int(path), int(column))] = vector
                     kept_bytes += vec_bytes
         return result, kept
@@ -2256,12 +2803,119 @@ class PanelForwards:
                 candidates,
             )
         need = candidates[upper > tolerance[candidates]]
+        if len(need) and self._copy_vr is not None:
+            c_rows, copy_v, copy_r, _, _ = self._copy_vr
+            with bounded_team(len(need)):
+                c_upper = copy_birth_bounds_samples(
+                    *self.layout.arrays(),
+                    c_rows,
+                    self.penalty,
+                    copy_v,
+                    copy_r,
+                    np.ascontiguousarray(new_row, dtype=np.int64),
+                    need,
+                )
+            need = need[c_upper > tolerance[need]]
         if len(need):
             with bounded_team(len(need)):
                 values[need] = score_samples(
                     *self.layout.arrays(), np.ascontiguousarray(trial_rows, dtype=np.int64), self.penalty, need
                 )
         return values, len(need)
+
+    def tighten_structural_bounds(self, moves, pool, local_new, offsets, totals, sample_bounds, keep):
+        """Tighten surviving LOCAL/ONESIDED structural bounds using O(1) ONESIDED and 1-block LOCAL copy bounds."""
+        if self._copy_vr is None or moves.kernel_moves <= pool:
+            return
+        c_rows, copy_v, copy_r, bwd_v, bwd_r = self._copy_vr
+        samples = copy_v.shape[0]
+        if samples == 0:
+            return
+        orig_map = (
+            np.ascontiguousarray(self._removal_source[1], dtype=np.int64)
+            if self._removal_source is not None
+            else np.arange(self.rows.shape[0], dtype=np.int64)
+        )
+        offsets = np.ascontiguousarray(offsets, dtype=np.int64)
+        lo_slice = slice(pool, moves.kernel_moves)
+        surv_mask = keep(totals[lo_slice])
+        kinds = moves.kind[lo_slice]
+        # Kind codes from moves.py: LOCAL == 1, ONESIDED == 2
+        os_rel = np.flatnonzero(surv_mask & (kinds == 2))
+        loc_rel = np.flatnonzero(surv_mask & (kinds == 1))
+        chunk = max(64, _REPLACE_CHUNK_BYTES // (8 * max(1, samples)))
+        if len(os_rel):
+            os_abs = pool + os_rel
+            f_arr = np.ascontiguousarray(moves.first_removed[os_abs], dtype=np.int64)
+            g_arr = np.ascontiguousarray(moves.canonical[os_abs, 2], dtype=np.int64)
+            b_arr = np.ascontiguousarray(moves.canonical[os_abs, 3], dtype=np.int64)
+            for s0 in range(0, len(os_abs), chunk):
+                s1 = min(len(os_abs), s0 + chunk)
+                vals = copy_onesided_bounds(
+                    copy_v,
+                    copy_r,
+                    bwd_r,
+                    offsets,
+                    self.layout.bins,
+                    orig_map,
+                    f_arr[s0:s1],
+                    g_arr[s0:s1],
+                    b_arr[s0:s1],
+                )
+                for i_loc, m_abs in enumerate(os_abs[s0:s1].tolist()):
+                    cvec = vals[:, i_loc]
+                    prev_vec = sample_bounds.get(m_abs)
+                    if prev_vec is not None:
+                        tight = np.minimum(prev_vec, cvec)
+                        new_sum = float(tight.sum())
+                        totals[m_abs] = new_sum
+                        if keep(new_sum):
+                            sample_bounds[m_abs] = tight
+                        else:
+                            sample_bounds.pop(m_abs, None)
+                    else:
+                        c_sum = float(cvec.sum())
+                        if c_sum < totals[m_abs]:
+                            totals[m_abs] = c_sum
+        if len(loc_rel):
+            loc_abs = pool + loc_rel
+            f_arr = np.ascontiguousarray(moves.first_removed[loc_abs], dtype=np.int64)
+            b_arr = np.ascontiguousarray(moves.canonical[loc_abs, 3], dtype=np.int64)
+            r_arr = np.ascontiguousarray(local_new[moves.first_new[loc_abs], b_arr], dtype=np.int64)
+            threads = max(1, numba.get_num_threads())
+            for s0 in range(0, len(loc_abs), chunk):
+                s1 = min(len(loc_abs), s0 + chunk)
+                parts = max(1, min(s1 - s0, -(-2 * threads // samples)))
+                vals = copy_local_bounds(
+                    *self.layout.arrays(),
+                    c_rows,
+                    self.penalty,
+                    copy_v,
+                    copy_r,
+                    bwd_v,
+                    bwd_r,
+                    offsets,
+                    orig_map,
+                    f_arr[s0:s1],
+                    b_arr[s0:s1],
+                    r_arr[s0:s1],
+                    parts,
+                )
+                for i_loc, m_abs in enumerate(loc_abs[s0:s1].tolist()):
+                    cvec = vals[:, i_loc]
+                    prev_vec = sample_bounds.get(m_abs)
+                    if prev_vec is not None:
+                        tight = np.minimum(prev_vec, cvec)
+                        new_sum = float(tight.sum())
+                        totals[m_abs] = new_sum
+                        if keep(new_sum):
+                            sample_bounds[m_abs] = tight
+                        else:
+                            sample_bounds.pop(m_abs, None)
+                    else:
+                        c_sum = float(cvec.sum())
+                        if c_sum < totals[m_abs]:
+                            totals[m_abs] = c_sum
 
 
 def forwards_entry_bytes(entry: Any) -> int:
@@ -2274,6 +2928,9 @@ def forwards_entry_bytes(entry: Any) -> int:
         arr = getattr(entry, name, None)
         if isinstance(arr, np.ndarray):
             total += int(arr.nbytes)
+    copy_vr = getattr(entry, "_copy_vr", None)
+    if copy_vr is not None and getattr(entry, "_removal_source", None) is None:
+        total += int(copy_vr[1].nbytes) + int(copy_vr[2].nbytes) + int(copy_vr[3].nbytes) + int(copy_vr[4].nbytes)
     return total
 
 

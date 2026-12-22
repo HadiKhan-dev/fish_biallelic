@@ -64,6 +64,8 @@ def _arr_bytes(obj) -> int:
 def _bin_rle_bytes(rle) -> int:
     if rle is None:
         return 0
+    if not hasattr(rle, "bin_starts"):
+        return _arr_bytes(rle)
     return (
         _arr_bytes(rle.bin_starts)
         + _arr_bytes(rle.bin_stops)
@@ -101,27 +103,21 @@ def _record_bytes(record) -> int:
 
 def _schedules_bytes(key, schedules) -> int:
     total = _key_bytes(key) + 128
-    seen_asg: set[int] = set()
     for item in schedules:
         if item is None:
             continue
-        asg, next_key = item[0], item[1]
+        next_key = item[0]
         total += _key_bytes(next_key) + 64
-        aid = id(asg)
-        if aid not in seen_asg:
-            seen_asg.add(aid)
-            total += _record_bytes(asg)
     return total
 
 
-def _fit_entry_bytes(key, entry) -> int:
-    packed, rest, _ = entry
-    total = _key_bytes(key) + _key_bytes(packed) + 256
-    for idx in (0, 1, 2, 5, 6):
-        if len(rest) > idx:
-            total += _arr_bytes(rest[idx])
-    if len(rest) > 7:
-        total += _bin_rle_bytes(rest[7])
+def _endpoint_payload_bytes(packed, payload) -> int:
+    total = _key_bytes(packed) + 256
+    for idx in (0, 1, 2, 4, 5):
+        if len(payload) > idx:
+            total += _arr_bytes(payload[idx])
+    if len(payload) > 6:
+        total += _bin_rle_bytes(payload[6])
     return total
 
 
@@ -162,6 +158,64 @@ class _TrackedOrderedDict(OrderedDict):
         super().clear()
         self._sizes.clear()
         self.nbytes = 0
+
+
+class _FitsCache(_TrackedOrderedDict):
+    """Fit memo deduplicating shared endpoint payloads across converging starts."""
+
+    __slots__ = ("_endpoints",)
+
+    def __init__(self, *args, **kwargs):
+        self._endpoints: dict[tuple, list] = {}
+        super().__init__(*args, **kwargs)
+
+    def _release_endpoint(self, packed) -> None:
+        ep = self._endpoints.get(packed)
+        if ep is None:
+            return
+        ep[2] -= 1
+        if ep[2] <= 0:
+            self._endpoints.pop(packed, None)
+            self.nbytes -= ep[1]
+
+    def put_fit(self, key, packed, payload, iterations: int, usage_tie: bool, key_size: int, payload_size: int) -> None:
+        old_entry = super().get(key)
+        if old_entry is not None:
+            self._release_endpoint(old_entry[0])
+        ep = self._endpoints.get(packed)
+        if ep is None:
+            self._endpoints[packed] = [payload, payload_size, 1]
+            self.nbytes += payload_size
+        else:
+            ep[2] += 1
+        super().put(key, (packed, int(iterations), bool(usage_tie)), key_size)
+
+    def endpoint_payload(self, packed):
+        ep = self._endpoints.get(packed)
+        return None if ep is None else ep[0]
+
+    def __delitem__(self, key) -> None:
+        entry = super().get(key)
+        if entry is not None:
+            self._release_endpoint(entry[0])
+        super().__delitem__(key)
+
+    def pop(self, key, *args):
+        existed = key in self
+        val = super().pop(key, *args)
+        if existed and val is not None:
+            self._release_endpoint(val[0])
+        return val
+
+    def popitem(self, last: bool = True):
+        key, val = super().popitem(last=last)
+        if val is not None:
+            self._release_endpoint(val[0])
+        return key, val
+
+    def clear(self) -> None:
+        self._endpoints.clear()
+        super().clear()
 
 
 def _ro_view(array: np.ndarray, dtype) -> np.ndarray:
@@ -796,7 +850,7 @@ class FixedKWorkspace:
         ):
             value.flags.writeable = False
 
-        self.fits: _TrackedOrderedDict = _TrackedOrderedDict()
+        self.fits: _FitsCache = _FitsCache()
         self.assignments: _TrackedOrderedDict = _TrackedOrderedDict()
         self.transitions: _TrackedOrderedDict = _TrackedOrderedDict()
         self.fixed_point_keys: OrderedDict = OrderedDict()
@@ -843,12 +897,13 @@ class FixedKWorkspace:
 
     def _evict_cache_bytes(self, primary: _TrackedOrderedDict) -> None:
         budget = max(0, int(WORKSPACE_CACHE_BYTES))
-        while len(primary) > 1 and self.cache_bytes > budget:
-            primary.popitem(last=False)
-        for cache in (self.fits, self.transitions, self.assignments):
-            if cache is primary:
-                continue
-            while cache and self.cache_bytes > budget:
+        if self.cache_bytes <= budget:
+            return
+        # Evict transient per-step assignment payloads first, then transitions, preserving compact
+        # endpoint-deduplicated fits as long as possible.
+        for cache in (self.assignments, self.transitions, self.fits):
+            min_keep = 1 if cache is primary else 0
+            while len(cache) > min_keep and self.cache_bytes > budget:
                 cache.popitem(last=False)
         while primary and self.cache_bytes > budget:
             primary.popitem(last=False)
@@ -875,20 +930,29 @@ class FixedKWorkspace:
         schedules = self.transitions.get(key)
         if schedules is None:
             return None
+        item = schedules[int(bool(schedule_reverse))]
+        if item is None:
+            return None
+        assignment = self.assignments.get(key)
+        if assignment is None:
+            return None
         self.transitions.move_to_end(key)
-        return schedules[int(bool(schedule_reverse))]
+        self.assignments.move_to_end(key)
+        next_key, changes, effective_tie = item
+        return (assignment, next_key, changes, effective_tie)
 
     def remember_transition(
         self, key, assignment, next_key, changes, schedule_reverse=False, usage_tie=False, commuting=False
     ):
         effective_tie = bool(usage_tie and not commuting)
         transition = (assignment, next_key, int(changes), effective_tie)
+        compact = (next_key, int(changes), effective_tie)
         self.remember_assignment(key, assignment)
         existing = self.transitions.get(key)
         schedules = [None, None] if existing is None else list(existing)
-        schedules[int(bool(schedule_reverse))] = transition
+        schedules[int(bool(schedule_reverse))] = compact
         if not effective_tie or changes == 0:
-            schedules[:] = (transition, transition)
+            schedules[:] = (compact, compact)
         size = _schedules_bytes(key, schedules)
         budget = max(0, int(WORKSPACE_CACHE_BYTES))
         if size > budget or TRANSITION_CACHE_ENTRIES <= 0:
@@ -915,18 +979,41 @@ class FixedKWorkspace:
         return (limit, bool(schedule_reverse)) + state_key
 
     def cached_fit(self, key):
-        """A remembered fit tuple, with its panel stored bit-packed."""
+        """A remembered fit tuple, with its panel stored bit-packed and endpoint arrays deduplicated."""
         stored = self.fits.get(key)
-        if stored is None:
-            return None
-        self.fits.move_to_end(key)
-        packed, rest, _usage_tie = stored
-        haplotypes = self.state_from_key(packed)
-        haplotypes.setflags(write=False)
-        return (haplotypes, *rest)
+        if stored is not None:
+            self.fits.move_to_end(key)
+            packed, iterations, _usage_tie = stored
+            payload = self.fits.endpoint_payload(packed)
+            if payload is None:
+                return None
+            haplotypes = self.state_from_key(packed)
+            haplotypes.setflags(write=False)
+            if iterations < 0:
+                return (haplotypes, *payload)
+            return (
+                haplotypes,
+                payload[0],
+                payload[1],
+                payload[2],
+                iterations,
+                payload[3],
+                payload[4],
+                payload[5],
+                payload[6],
+            )
+        if key and key[0] <= 0:
+            s_key = key[1:]
+            rec = self.cached_assignment(s_key)
+            if rec is not None:
+                haplotypes = self.state_from_key(s_key)
+                haplotypes.setflags(write=False)
+                return (haplotypes, rec[0], rec[1], rec[2], 0, rec[3], rec[4], rec[5], rec[6])
+        return None
 
     def fit_encountered_usage_tie(self, key):
-        return bool(self.fits[key][2])
+        stored = self.fits.get(key)
+        return False if stored is None else bool(stored[2])
 
     def _canonical_packed(self, haplotypes, packed=None) -> tuple:
         rows = np.ascontiguousarray(haplotypes, dtype=np.int64)
@@ -965,13 +1052,26 @@ class FixedKWorkspace:
     def remember_fit(self, key, result, *, fixed_point, schedule_reverse=False, usage_tie=False, packed=None):
         if packed is None:
             packed = self.state_key(result[0])
-        entry = (packed, tuple(result[1:]), bool(usage_tie))
-        size = _fit_entry_bytes(key, entry)
+        if key and key[0] <= 0 and len(result) == 9:
+            # max_iterations <= 0 is A(start); cached_fit serves it directly from self.assignments without duplicating.
+            if packed not in self.assignments:
+                rec = (result[1], result[2], result[3], result[5], result[6], result[7], result[8])
+                self.remember_assignment(packed, rec)
+            return
+        if len(result) == 9:
+            payload = (result[1], result[2], result[3], result[5], result[6], result[7], result[8])
+            iterations = int(result[4])
+        else:
+            payload = tuple(result[1:])
+            iterations = -1
+        key_size = _key_bytes(key) + 128
+        payload_size = _endpoint_payload_bytes(packed, payload)
+        need_size = key_size + (0 if packed in self.fits._endpoints else payload_size)
         budget = max(0, int(WORKSPACE_CACHE_BYTES))
-        if size > budget or FIT_CACHE_ENTRIES <= 0:
+        if need_size > budget or FIT_CACHE_ENTRIES <= 0:
             self.fits.pop(key, None)
         else:
-            self.fits.put(key, entry, size)
+            self.fits.put_fit(key, packed, payload, iterations, bool(usage_tie), key_size, payload_size)
             while len(self.fits) > FIT_CACHE_ENTRIES:
                 self.fits.popitem(last=False)
             self._evict_cache_bytes(self.fits)

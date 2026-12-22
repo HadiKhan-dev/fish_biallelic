@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping
 from os import PathLike
 from pathlib import Path
@@ -21,6 +22,9 @@ ANALYSIS_STAGES = FINAL_STAGES | {
     "painting", "contamination_cells", "contamination",
     "miss_profile", "miss_fit", "refit_histogram", "refit_priors", "refit", "repaint", "release",
 }
+# Unified namespace prefix and shared-vs-scoped boundary shared by analysis routing (F258) and run copying (F225).
+NAMESPACE_PREFIX = "analysis/"
+SHARED_STAGES = frozenset({"init", "evidence", "sites"})
 # The observation pilot's rate and derivation feed relatedness and reconstruction.
 # Their keys include variable block, context, and fit suffixes.
 # The painting prefix also covers contamination cells and the run decision they determine.
@@ -34,6 +38,20 @@ _SCOPED_COMPLETIONS = ("complete/discovery", "complete/painting", "complete/repa
 DEFINITION = "configuration/analysis/"
 
 
+def split_physical_key(key: str) -> tuple[str, str]:
+    """Split a physical container key into ``(analysis_namespace_or_empty, logical_key)``."""
+    if key.startswith(NAMESPACE_PREFIX):
+        namespace, _, logical = key.removeprefix(NAMESPACE_PREFIX).partition("/")
+        return namespace, logical
+    return "", key
+
+
+def is_shared_stage(stage: str | None) -> bool:
+    """Whether ``stage`` is independent of ``exclude_contigs`` and therefore shared across analysis namespaces."""
+    return stage in SHARED_STAGES
+
+
+@functools.lru_cache(maxsize=1)
 def scoped_keys() -> tuple[str, ...]:
     """Aggregate each final stage's declared selection-dependent publications."""
     from ..export import records as export
@@ -42,6 +60,11 @@ def scoped_keys() -> tuple[str, ...]:
     from ..recombination import records as recombination
 
     return tuple(key for owner in (pedigree, phase, recombination, export) for key in owner.ANALYSIS_KEYS)
+
+
+@functools.lru_cache(maxsize=1)
+def _all_scoped_keys() -> tuple[str, ...]:
+    return (*scoped_keys(), *_SCOPED_COMPLETIONS)
 
 
 def declare(store: CheckpointStore, selection: AnalysisContigs) -> None:
@@ -56,7 +79,7 @@ def location(root: str | PathLike, selection: AnalysisContigs) -> str | StoreLoc
     return StoreLocation(
         str(root),
         selection.namespace,
-        (*scoped_keys(), *_SCOPED_COMPLETIONS),
+        _all_scoped_keys(),
         dict(analysis=selection.document()),
         _SCOPED_PREFIXES,
     )

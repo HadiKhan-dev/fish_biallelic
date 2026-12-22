@@ -114,8 +114,21 @@ def rate_grid(low: float, high: float, points: int) -> np.ndarray:
     return np.exp(np.linspace(math.log(low), math.log(high), int(points)))
 
 
-# Cap per-thread (p0, diff) float64 cache at 32,768 units (512 KiB/thread, ~38 MiB at T=76; AUDIT-05:157).
-_UNIT_CACHE_LIMIT = 32_768
+# Cap per-thread active-unit float64 c_u cache at 65,536 units (512 KiB/thread, ~38 MiB at T=76; AUDIT-05:157).
+_UNIT_CACHE_LIMIT = 65_536
+
+_PROBE_PI = np.array(
+    [1e-9, 1e-7, 1e-5, 1e-4, 1e-3, 5e-3, 0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.7, 0.85, 0.95, 0.995],
+    dtype=np.float64,
+)
+
+
+@kernel(overloads="f64*2", cache=True, inline="always", nogil=True)
+def _pos_unit_log_term(ca, pi):
+    """Exact log((1 - pi) * a0 + pi) for c_u = a0 / (1 - a0) > 0 without cancellation near pi -> 0, ca -> 0."""
+    if ca < 1.0 and pi < 0.5:
+        return math.log(pi + ca) - math.log1p(ca)
+    return math.log1p(-(1.0 - pi) / (1.0 + ca))
 
 
 @kernel(
@@ -127,13 +140,15 @@ _UNIT_CACHE_LIMIT = 32_768
 def _scan_pairs(units, first, second, log_likelihood, share):
     """For each grid pair (first[k] < second[k]): the maximised two-level log likelihood and its share pi.
 
-    When ``n_units <= _UNIT_CACHE_LIMIT``, caches ``p0[u] = exp(-max(t, 0))`` and
-    ``diff[u] = exp(min(t, 0)) - p0[u]`` (omitting ``m_base``, recomputed inline in the final sum).
-    Above the limit, streams directly from ``units`` in O(1) per-thread scratch with identical arithmetic
-    and summation order (overflow-safe and cancellation-free via ``expm1``).
+    Uses the single-scalar ratio representation ``c_u = 1 / expm1(t)`` so ``q_u(pi) = 1 / (pi + c_u)`` with
+    O(1) folding of saturated units (``t > 70`` or ``t < -40``, where ``c_u`` is 0 or -1 to full float64 precision
+    over ``pi in [1e-12, 1 - 1e-12]``). Active units up to ``_UNIT_CACHE_LIMIT`` (512 KiB/thread) are cached in
+    ``c_buf``; any overflow prefix remains cached while Pass 1 evaluates a 16-point bracket + derivative grid so
+    spilled streaming converges in a few passes with identical exact concave maximisers.
     """
     n_units = units.shape[0]
-    cache_ratios = n_units <= _UNIT_CACHE_LIMIT
+    buf_cap = n_units if n_units <= _UNIT_CACHE_LIMIT else _UNIT_CACHE_LIMIT
+    n_probes = _PROBE_PI.shape[0]
     for k in prange(first.shape[0]):
         i = first[k]
         j = second[k]
@@ -141,94 +156,213 @@ def _scan_pairs(units, first, second, log_likelihood, share):
         high = 1.0 - 1e-12
         d_low = 0.0
         d_high = 0.0
-        if cache_ratios:
-            p0 = np.empty(n_units, dtype=np.float64)
-            diff = np.empty(n_units, dtype=np.float64)
-            for u in range(n_units):
-                t = units[u, j] - units[u, i]
-                if t > 0.0:
-                    a0 = math.exp(-t)
+        m_sum = 0.0
+        n_pos = np.int64(0)
+        n_neg = np.int64(0)
+        n_act = np.int64(0)
+        spilled = False
+        spill_u = n_units
+        c_buf = np.empty(buf_cap, dtype=np.float64)
+        g_grid = np.zeros(n_probes, dtype=np.float64)
+        h_grid = np.zeros(n_probes, dtype=np.float64)
+        for u in range(n_units):
+            ui = units[u, i]
+            uj = units[u, j]
+            t = uj - ui
+            if t > 0.0:
+                m_sum += uj
+                if t > 70.0:
+                    n_pos += 1
+                    continue
+                if t <= 1e-200:
+                    continue
+                if t <= 1.0:
                     df = -math.expm1(-t)
+                    c_u = (1.0 - df) / df
                 else:
-                    a0 = 1.0
-                    df = math.expm1(t)
-                p0[u] = a0
-                diff[u] = df
-                d_low += df / (a0 + low * df)
-                d_high += df / (a0 + high * df)
-            if d_low <= 0.0:
-                pi = low
-            elif d_high >= 0.0:
-                pi = high
+                    a0 = math.exp(-t)
+                    c_u = a0 / (1.0 - a0)
             else:
+                m_sum += ui
+                if t < -40.0:
+                    n_neg += 1
+                    continue
+                if t >= -1e-200:
+                    continue
+                if t >= -1.0:
+                    c_u = 1.0 / math.expm1(t)
+                else:
+                    c_u = 1.0 / (math.exp(t) - 1.0)
+            d_low += 1.0 / (low + c_u)
+            d_high += 1.0 / (high + c_u)
+            if not spilled:
+                if n_act < buf_cap:
+                    c_buf[n_act] = c_u
+                    n_act += 1
+                else:
+                    spilled = True
+                    spill_u = u
+                    for m in range(n_probes):
+                        q = 1.0 / (_PROBE_PI[m] + c_u)
+                        g_grid[m] += q
+                        h_grid[m] -= q * q
+            else:
+                for m in range(n_probes):
+                    q = 1.0 / (_PROBE_PI[m] + c_u)
+                    g_grid[m] += q
+                    h_grid[m] -= q * q
+
+        d_low += float(n_pos) / low - float(n_neg) / (1.0 - low)
+        d_high += float(n_pos) / high - float(n_neg) / (1.0 - high)
+        if d_low <= 0.0:
+            pi = low
+        elif d_high >= 0.0:
+            pi = high
+        elif not spilled:
+            pi = 0.5 * (low + high)
+            for _ in range(60):
+                inv_p = 1.0 / pi
+                inv_1mp = 1.0 / (1.0 - pi)
+                g = float(n_pos) * inv_p - float(n_neg) * inv_1mp
+                h = -float(n_pos) * (inv_p * inv_p) - float(n_neg) * (inv_1mp * inv_1mp)
+                for a in range(n_act):
+                    q = 1.0 / (pi + c_buf[a])
+                    g += q
+                    h -= q * q
+                if g > 0.0:
+                    low = pi
+                elif g < 0.0:
+                    high = pi
+                else:
+                    break
+                if high - low <= 1e-15:
+                    pi = 0.5 * (low + high)
+                    break
+                if h < 0.0:
+                    cand = pi - g / h
+                    if cand > low and cand < high:
+                        if abs(cand - pi) <= 1e-15:
+                            pi = cand
+                            break
+                        pi = cand
+                        continue
                 pi = 0.5 * (low + high)
+        else:
+            # Complete the 16-point bracket from the cached prefix + saturated counts (zero exp).
+            for a in range(n_act):
+                ca = c_buf[a]
+                for m in range(n_probes):
+                    q = 1.0 / (_PROBE_PI[m] + ca)
+                    g_grid[m] += q
+                    h_grid[m] -= q * q
+            g_lo = d_low
+            g_hi = d_high
+            h_lo = 0.0
+            h_hi = 0.0
+            has_h_lo = False
+            has_h_hi = False
+            exact_hit = False
+            pi = 0.5 * (low + high)
+            for m in range(n_probes):
+                pm = _PROBE_PI[m]
+                inv_p = 1.0 / pm
+                inv_1mp = 1.0 / (1.0 - pm)
+                gm = g_grid[m] + float(n_pos) * inv_p - float(n_neg) * inv_1mp
+                hm = h_grid[m] - float(n_pos) * (inv_p * inv_p) - float(n_neg) * (inv_1mp * inv_1mp)
+                if gm > 0.0:
+                    low = pm
+                    g_lo = gm
+                    h_lo = hm
+                    has_h_lo = True
+                elif gm < 0.0:
+                    high = pm
+                    g_hi = gm
+                    h_hi = hm
+                    has_h_hi = True
+                    break
+                else:
+                    pi = pm
+                    exact_hit = True
+                    break
+            if not exact_hit:
+                # Start from safeguarded Newton at the tighter bracket endpoint (or secant/midpoint).
+                pi = 0.5 * (low + high)
+                if has_h_lo and has_h_hi:
+                    if abs(g_lo) <= abs(g_hi) and h_lo < 0.0:
+                        cand = low - g_lo / h_lo
+                        if cand > low and cand < high:
+                            pi = cand
+                    elif h_hi < 0.0:
+                        cand = high - g_hi / h_hi
+                        if cand > low and cand < high:
+                            pi = cand
+                elif has_h_lo and h_lo < 0.0:
+                    cand = low - g_lo / h_lo
+                    if cand > low and cand < high:
+                        pi = cand
+                elif has_h_hi and h_hi < 0.0:
+                    cand = high - g_hi / h_hi
+                    if cand > low and cand < high:
+                        pi = cand
                 for _ in range(60):
-                    g = 0.0
-                    h = 0.0
-                    for u in range(n_units):
-                        q = diff[u] / (p0[u] + pi * diff[u])
+                    p_lo = 0.5 * (low + pi)
+                    p_hi = 0.5 * (pi + high)
+                    inv_p = 1.0 / pi
+                    inv_1mp = 1.0 / (1.0 - pi)
+                    g = float(n_pos) * inv_p - float(n_neg) * inv_1mp
+                    h = -float(n_pos) * (inv_p * inv_p) - float(n_neg) * (inv_1mp * inv_1mp)
+                    g_l = float(n_pos) / p_lo - float(n_neg) / (1.0 - p_lo)
+                    g_r = float(n_pos) / p_hi - float(n_neg) / (1.0 - p_hi)
+                    for a in range(n_act):
+                        ca = c_buf[a]
+                        q = 1.0 / (pi + ca)
                         g += q
                         h -= q * q
-                    if g > 0.0:
-                        low = pi
-                    elif g < 0.0:
-                        high = pi
-                    else:
-                        break
-                    if high - low <= 1e-15:
-                        pi = 0.5 * (low + high)
-                        break
-                    if h < 0.0:
-                        cand = pi - g / h
-                        if cand > low and cand < high:
-                            if abs(cand - pi) <= 1e-15:
-                                pi = cand
-                                break
-                            pi = cand
-                            continue
-                    pi = 0.5 * (low + high)
-            total = 0.0
-            for u in range(n_units):
-                ui = units[u, i]
-                uj = units[u, j]
-                m_u = uj if uj > ui else ui
-                total += m_u + math.log(p0[u] + pi * diff[u])
-        else:
-            for u in range(n_units):
-                t = units[u, j] - units[u, i]
-                if t > 0.0:
-                    a0 = math.exp(-t)
-                    df = -math.expm1(-t)
-                else:
-                    a0 = 1.0
-                    df = math.expm1(t)
-                d_low += df / (a0 + low * df)
-                d_high += df / (a0 + high * df)
-            if d_low <= 0.0:
-                pi = low
-            elif d_high >= 0.0:
-                pi = high
-            else:
-                pi = 0.5 * (low + high)
-                for _ in range(60):
-                    g = 0.0
-                    h = 0.0
-                    for u in range(n_units):
+                        g_l += 1.0 / (p_lo + ca)
+                        g_r += 1.0 / (p_hi + ca)
+                    for u in range(spill_u, n_units):
                         t = units[u, j] - units[u, i]
                         if t > 0.0:
-                            a0 = math.exp(-t)
-                            df = -math.expm1(-t)
+                            if t > 70.0 or t <= 1e-200:
+                                continue
+                            if t <= 1.0:
+                                df = -math.expm1(-t)
+                                c_u = (1.0 - df) / df
+                            else:
+                                a0 = math.exp(-t)
+                                c_u = a0 / (1.0 - a0)
                         else:
-                            a0 = 1.0
-                            df = math.expm1(t)
-                        q = df / (a0 + pi * df)
+                            if t < -40.0 or t >= -1e-200:
+                                continue
+                            if t >= -1.0:
+                                c_u = 1.0 / math.expm1(t)
+                            else:
+                                c_u = 1.0 / (math.exp(t) - 1.0)
+                        q = 1.0 / (pi + c_u)
                         g += q
                         h -= q * q
-                    if g > 0.0:
+                        g_l += 1.0 / (p_lo + c_u)
+                        g_r += 1.0 / (p_hi + c_u)
+                    # Tighten bracket using all 3 evaluated points (p_lo < pi < p_hi).
+                    if g_l > 0.0 and p_lo > low:
+                        low = p_lo
+                    elif g_l < 0.0 and p_lo < high:
+                        high = p_lo
+                    elif g_l == 0.0:
+                        pi = p_lo
+                        break
+                    if g > 0.0 and pi > low:
                         low = pi
-                    elif g < 0.0:
+                    elif g < 0.0 and pi < high:
                         high = pi
-                    else:
+                    elif g == 0.0:
+                        break
+                    if g_r > 0.0 and p_hi > low:
+                        low = p_hi
+                    elif g_r < 0.0 and p_hi < high:
+                        high = p_hi
+                    elif g_r == 0.0:
+                        pi = p_hi
                         break
                     if high - low <= 1e-15:
                         pi = 0.5 * (low + high)
@@ -242,20 +376,39 @@ def _scan_pairs(units, first, second, log_likelihood, share):
                             pi = cand
                             continue
                     pi = 0.5 * (low + high)
-            total = 0.0
-            for u in range(n_units):
-                ui = units[u, i]
-                uj = units[u, j]
-                t = uj - ui
+
+        total = m_sum
+        if n_pos > 0:
+            total += float(n_pos) * math.log(pi)
+        if n_neg > 0:
+            total += float(n_neg) * math.log1p(-pi)
+        for a in range(n_act):
+            ca = c_buf[a]
+            if ca > 0.0:
+                total += _pos_unit_log_term(ca, pi)
+            else:
+                total += math.log1p(pi / ca)
+        if spilled:
+            for u in range(spill_u, n_units):
+                t = units[u, j] - units[u, i]
                 if t > 0.0:
-                    a0 = math.exp(-t)
-                    df = -math.expm1(-t)
-                    m_u = uj
+                    if t > 70.0 or t <= 1e-200:
+                        continue
+                    if t <= 1.0:
+                        df = -math.expm1(-t)
+                        c_u = (1.0 - df) / df
+                    else:
+                        a0 = math.exp(-t)
+                        c_u = a0 / (1.0 - a0)
+                    total += _pos_unit_log_term(c_u, pi)
                 else:
-                    a0 = 1.0
-                    df = math.expm1(t)
-                    m_u = ui
-                total += m_u + math.log(a0 + pi * df)
+                    if t < -40.0 or t >= -1e-200:
+                        continue
+                    if t >= -1.0:
+                        c_u = 1.0 / math.expm1(t)
+                    else:
+                        c_u = 1.0 / (math.exp(t) - 1.0)
+                    total += math.log1p(pi / c_u)
         log_likelihood[k] = total
         share[k] = pi
 

@@ -61,8 +61,10 @@ def _beta_binomial_log_prefix(mean, inverse_concentration, maximum_depth):
     return out
 
 
-# Cap the per-thread Beta-Binomial prefix table to match science.shared.yield_loss.betabinom_log_pq (O(1) RAM).
+# Cap the per-thread Beta-Binomial prefix table to match science.shared.yield_loss.betabinom_log_pq (O(1) RAM),
+# widening dynamically up to _HET_GAMMA_DYNAMIC_MAX_DEPTH (~384 KB/thread) when many cells exceed 2048 (F110).
 HET_GAMMA_TABLE_DEPTH = 2048
+_HET_GAMMA_DYNAMIC_MAX_DEPTH = 16384
 # P8-01: keep scaled heterozygous read factors finite and well below float64 overflow in _untempered_ratios / _walk.
 _MAX_GAMMA_KAPPA = 1e290
 _MAX_SITE_FACTOR_HET = 1e190
@@ -120,6 +122,7 @@ def _het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override, out
                 out[s, t] = math.exp(log_g)
             continue
         deepest = np.int64(0)
+        deep_count = np.int64(0)
         for t in range(sites):
             if seen[s, t] and not is_override[t]:
                 ref_i = np.int64(counts[s, t, 0])
@@ -128,7 +131,16 @@ def _het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override, out
                     dp_i = ref_i + alt_i
                     if dp_i > deepest:
                         deepest = dp_i
-        table_depth = deepest if deepest <= HET_GAMMA_TABLE_DEPTH else np.int64(HET_GAMMA_TABLE_DEPTH)
+                    if dp_i > HET_GAMMA_TABLE_DEPTH:
+                        deep_count += 1
+        if deepest <= HET_GAMMA_TABLE_DEPTH:
+            table_depth = deepest
+        else:
+            dyn_cap = deepest if deepest <= _HET_GAMMA_DYNAMIC_MAX_DEPTH else np.int64(_HET_GAMMA_DYNAMIC_MAX_DEPTH)
+            if deep_count * 3 > dyn_cap - HET_GAMMA_TABLE_DEPTH:
+                table_depth = dyn_cap
+            else:
+                table_depth = np.int64(HET_GAMMA_TABLE_DEPTH)
         pref = _beta_binomial_log_prefix(q, inv_c, table_depth)
         use_lgamma = deepest > table_depth and inv_c >= _BB_LGAMMA_INV_MIN
         conc = 0.0
@@ -316,18 +328,19 @@ def _site_factors(class_lik, law, seen, alt, gl, cohort, epsilon, codes, first, 
 _BIN_TEMPER_MAX_SITES = 1024
 
 
-@kernel(overloads="f64[4]*2, i64*3, i64[1], f64[3], f64[2]", cache=True, inline="always", nogil=True)
-def _precompose_bin_runs(transition, factors, s, b0, b1, obs_sites, t_comp, t_buf):
-    """Pre-compose runs of unit-factor (unobserved) site transitions for one (sample, bin) once across all pairs.
+@kernel(overloads="f64[4]*2, i64*4, i64[1], f64[3], f64[2]", cache=True, inline="always", nogil=True)
+def _precompose_bin_runs_seg(transition, factors, s, b0, b1, max_steps, obs_sites, t_comp, t_buf):
+    """Pre-compose up to ``max_steps`` observed-site steps from ``[b0, b1)``, returning ``(n_steps, next_t)``.
 
-    Returns ``n_steps``: for each ``k < n_steps``, ``t_comp[k]`` holds the composed transition matrix and
-    ``obs_sites[k]`` holds the non-unit site index ``t >= 0`` (or ``-1`` for a trailing unit-only run).
+    Compresses arbitrary-length runs of unit-factor (unobserved) sites in bounded O(max_steps) thread-local memory
+    so bins longer than ``_BIN_TEMPER_MAX_SITES`` never fall back to per-pair site-by-site walks (F109).
     """
     n_rows = factors.shape[2]
     width = factors.shape[3]
     n_steps = np.int64(0)
     has_acc = False
-    for t in range(b0, b1):
+    t = b0
+    while t < b1:
         is_unit = True
         for r_i in range(n_rows):
             for c_i in range(width):
@@ -351,13 +364,29 @@ def _precompose_bin_runs(transition, factors, s, b0, b1, obs_sites, t_comp, t_bu
             for i in range(width):
                 for j in range(width):
                     t_comp[n_steps, i, j] = t_buf[i, j]
+        t += 1
         if not is_unit:
-            obs_sites[n_steps] = t
+            obs_sites[n_steps] = t - 1
             n_steps += 1
             has_acc = False
+            if n_steps >= max_steps:
+                break
     if has_acc:
         obs_sites[n_steps] = -1
         n_steps += 1
+    return n_steps, t
+
+
+@kernel(overloads="f64[4]*2, i64*3, i64[1], f64[3], f64[2]", cache=True, inline="always", nogil=True)
+def _precompose_bin_runs(transition, factors, s, b0, b1, obs_sites, t_comp, t_buf):
+    """Pre-compose runs of unit-factor (unobserved) site transitions for one (sample, bin) once across all pairs.
+
+    Returns ``n_steps``: for each ``k < n_steps``, ``t_comp[k]`` holds the composed transition matrix and
+    ``obs_sites[k]`` holds the non-unit site index ``t >= 0`` (or ``-1`` for a trailing unit-only run).
+    """
+    n_steps, _ = _precompose_bin_runs_seg(
+        transition, factors, s, b0, b1, np.int64(len(obs_sites) - 1), obs_sites, t_comp, t_buf
+    )
     return n_steps
 
 
@@ -472,84 +501,181 @@ def _untempered_rows(tape, representative, swapped, swap_perm, rows, logs):
         if not bypass[s]:
             for b in range(b_start, b_stop):
                 blen = stops[b] - starts[b]
-                if blen <= _BIN_TEMPER_MAX_SITES and blen > max_len:
+                if blen > max_len:
                     max_len = blen
-        obs_sites = np.empty(max_len + 1, dtype=np.int64) if max_len > 0 else np.empty(0, dtype=np.int64)
-        t_comp = np.empty((max_len + 1, width, width)) if max_len > 0 else np.empty((0, 0, 0))
+        seg_cap = max_len if max_len <= _BIN_TEMPER_MAX_SITES else np.int64(_BIN_TEMPER_MAX_SITES)
+        obs_sites = np.empty(seg_cap + 1, dtype=np.int64) if seg_cap > 0 else np.empty(0, dtype=np.int64)
+        t_comp = np.empty((seg_cap + 1, width, width)) if seg_cap > 0 else np.empty((0, 0, 0))
         t_buf = np.empty((width, width))
-        boundary = np.ones(width)
         work = np.empty((3, width))
         for b in range(b_start, b_stop):
             b0 = starts[b]
             b1 = stops[b]
             blen = b1 - b0
-            use_pre = (not bypass[s]) and 0 < blen <= _BIN_TEMPER_MAX_SITES
-            n_steps = np.int64(0)
-            if use_pre:
-                n_steps = _precompose_bin_runs(transition, factors, s, b0, b1, obs_sites, t_comp, t_buf)
-            for p in range(pairs):
-                if bypass[s]:
-                    rows[s, p, b] = 0.0
-                    rows[s, p, b, 0] = 1.0
-                    logs[s, p, b] = 0.0
-                    continue
-                r = representative[p, b] if representative.size else p
-                if r != p:
-                    if swapped[p, b]:
-                        for c in range(width):
-                            rows[s, p, b, c] = rows[s, r, b, swap_perm[c]]
+            if bypass[s] or blen <= 0:
+                for p in range(pairs):
+                    if bypass[s]:
+                        rows[s, p, b] = 0.0
+                        rows[s, p, b, 0] = 1.0
+                        logs[s, p, b] = 0.0
                     else:
-                        rows[s, p, b] = rows[s, r, b]
-                    logs[s, p, b] = logs[s, r, b]
-                    continue
-                if not use_pre:
-                    logs[s, p, b] = _walk(tape, s, p, b, boundary, rows[s, p, b], work)
-                    continue
-                x, y = first[p], second[p]
-                repeated_named = x == y and x < len(alt) - 1
-                current, moved, weighted = work[0], work[1], work[2]
-                for c in range(width):
-                    current[c] = 1.0
-                lg = 0.0
-                zeroed = False
-                for step_off in range(n_steps):
-                    k = n_steps - 1 - step_off
-                    t = obs_sites[k]
-                    if t >= 0:
-                        table = np.int64(p)
-                        if codes.size:
-                            fc = codes[t, x]
-                            table = ALLELE_FACTOR_ROWS - 1 if repeated_named and fc == 2 else 4 * fc + codes[t, y]
-                        for j in range(width):
-                            weighted[j] = factors[s, t, table, j] * current[j]
-                    else:
-                        for j in range(width):
-                            weighted[j] = current[j]
-                    for i in range(width):
-                        val = 0.0
-                        for j in range(width):
-                            val += t_comp[k, i, j] * weighted[j]
-                        moved[i] = val
-                    top = 0.0
-                    for j in range(width):
-                        if moved[j] > top:
-                            top = moved[j]
-                    if top == 0.0:
-                        for c in range(width):
-                            rows[s, p, b, c] = 0.0
-                        logs[s, p, b] = lg
-                        zeroed = True
-                        break
-                    if top < 1e-100 or top > 1e100 or k == 0:
-                        lg += math.log(top)
-                        inv_top = 1.0 / top
-                        for j in range(width):
-                            moved[j] *= inv_top
-                    current, moved = moved, current
-                if not zeroed:
+                        rows[s, p, b] = 1.0
+                        logs[s, p, b] = 0.0
+                continue
+            n_steps, next_t = _precompose_bin_runs_seg(
+                transition, factors, s, b0, b1, seg_cap, obs_sites, t_comp, t_buf
+            )
+            if next_t >= b1:
+                for p in range(pairs):
+                    r = representative[p, b] if representative.size else p
+                    if r != p:
+                        if swapped[p, b]:
+                            for c in range(width):
+                                rows[s, p, b, c] = rows[s, r, b, swap_perm[c]]
+                        else:
+                            rows[s, p, b] = rows[s, r, b]
+                        logs[s, p, b] = logs[s, r, b]
+                        continue
+                    x, y = first[p], second[p]
+                    repeated_named = x == y and x < len(alt) - 1
+                    current, moved, weighted = work[0], work[1], work[2]
                     for c in range(width):
-                        rows[s, p, b, c] = current[c]
-                    logs[s, p, b] = lg
+                        current[c] = 1.0
+                    lg = 0.0
+                    zeroed = False
+                    for step_off in range(n_steps):
+                        k = n_steps - 1 - step_off
+                        t = obs_sites[k]
+                        if t >= 0:
+                            table = np.int64(p)
+                            if codes.size:
+                                fc = codes[t, x]
+                                table = ALLELE_FACTOR_ROWS - 1 if repeated_named and fc == 2 else 4 * fc + codes[t, y]
+                            for j in range(width):
+                                weighted[j] = factors[s, t, table, j] * current[j]
+                        else:
+                            for j in range(width):
+                                weighted[j] = current[j]
+                        for i in range(width):
+                            val = 0.0
+                            for j in range(width):
+                                val += t_comp[k, i, j] * weighted[j]
+                            moved[i] = val
+                        top = 0.0
+                        for j in range(width):
+                            if moved[j] > top:
+                                top = moved[j]
+                        if top == 0.0:
+                            for c in range(width):
+                                rows[s, p, b, c] = 0.0
+                            logs[s, p, b] = lg
+                            zeroed = True
+                            break
+                        if top < 1e-100 or top > 1e100 or k == 0:
+                            lg += math.log(top)
+                            inv_top = 1.0 / top
+                            for j in range(width):
+                                moved[j] *= inv_top
+                        current, moved = moved, current
+                    if not zeroed:
+                        for c in range(width):
+                            rows[s, p, b, c] = current[c]
+                        logs[s, p, b] = lg
+            else:
+                # Multi-segment bin (> _BIN_TEMPER_MAX_SITES observed sites): record segment boundaries,
+                # then walk segments in reverse order carrying each representative pair's state.
+                max_segs = (blen + seg_cap - 1) // seg_cap + 2
+                seg_bounds = np.empty(max_segs, dtype=np.int64)
+                seg_bounds[0] = b0
+                seg_bounds[1] = next_t
+                n_segs = np.int64(1)
+                cur_t = next_t
+                while cur_t < b1:
+                    _, cur_t = _precompose_bin_runs_seg(
+                        transition, factors, s, cur_t, b1, seg_cap, obs_sites, t_comp, t_buf
+                    )
+                    n_segs += 1
+                    seg_bounds[n_segs] = cur_t
+                rep_pairs = np.empty(pairs, dtype=np.int64)
+                n_rep = np.int64(0)
+                for p in range(pairs):
+                    r = representative[p, b] if representative.size else p
+                    if r == p:
+                        rep_pairs[n_rep] = p
+                        n_rep += 1
+                cur_all = np.ones((n_rep, width), dtype=np.float64)
+                lg_all = np.zeros(n_rep, dtype=np.float64)
+                zero_all = np.zeros(n_rep, dtype=np.bool_)
+                for s_off in range(n_segs):
+                    seg_i = n_segs - 1 - s_off
+                    ns_seg, _ = _precompose_bin_runs_seg(
+                        transition, factors, s, seg_bounds[seg_i], seg_bounds[seg_i + 1],
+                        seg_cap, obs_sites, t_comp, t_buf
+                    )
+                    is_last = seg_i == 0
+                    for ri in range(n_rep):
+                        if zero_all[ri]:
+                            continue
+                        p = rep_pairs[ri]
+                        x, y = first[p], second[p]
+                        repeated_named = x == y and x < len(alt) - 1
+                        current, moved, weighted = work[0], work[1], work[2]
+                        for c in range(width):
+                            current[c] = cur_all[ri, c]
+                        lg = lg_all[ri]
+                        for step_off in range(ns_seg):
+                            k = ns_seg - 1 - step_off
+                            t = obs_sites[k]
+                            if t >= 0:
+                                table = np.int64(p)
+                                if codes.size:
+                                    fc = codes[t, x]
+                                    table = ALLELE_FACTOR_ROWS - 1 if repeated_named and fc == 2 else 4 * fc + codes[t, y]
+                                for j in range(width):
+                                    weighted[j] = factors[s, t, table, j] * current[j]
+                            else:
+                                for j in range(width):
+                                    weighted[j] = current[j]
+                            for i in range(width):
+                                val = 0.0
+                                for j in range(width):
+                                    val += t_comp[k, i, j] * weighted[j]
+                                moved[i] = val
+                            top = 0.0
+                            for j in range(width):
+                                if moved[j] > top:
+                                    top = moved[j]
+                            if top == 0.0:
+                                for c in range(width):
+                                    cur_all[ri, c] = 0.0
+                                lg_all[ri] = lg
+                                zero_all[ri] = True
+                                break
+                            if top < 1e-100 or top > 1e100 or (is_last and k == 0):
+                                lg += math.log(top)
+                                inv_top = 1.0 / top
+                                for j in range(width):
+                                    moved[j] *= inv_top
+                            current, moved = moved, current
+                        if not zero_all[ri]:
+                            for c in range(width):
+                                cur_all[ri, c] = current[c]
+                            lg_all[ri] = lg
+                ri = np.int64(0)
+                for p in range(pairs):
+                    r = representative[p, b] if representative.size else p
+                    if r == p:
+                        for c in range(width):
+                            rows[s, p, b, c] = cur_all[ri, c]
+                        logs[s, p, b] = lg_all[ri]
+                        ri += 1
+                    else:
+                        if swapped[p, b]:
+                            for c in range(width):
+                                rows[s, p, b, c] = rows[s, r, b, swap_perm[c]]
+                        else:
+                            rows[s, p, b] = rows[s, r, b]
+                        logs[s, p, b] = logs[s, r, b]
 
 
 @kernel(
@@ -569,76 +695,161 @@ def _untempered_cols(tape, law_entry, representative, swapped, swap_perm, cols, 
         if not bypass[s]:
             for b in range(b_start, b_stop):
                 blen = stops[b] - starts[b]
-                if blen <= _BIN_TEMPER_MAX_SITES and blen > max_len:
+                if blen > max_len:
                     max_len = blen
-        obs_sites = np.empty(max_len + 1, dtype=np.int64) if max_len > 0 else np.empty(0, dtype=np.int64)
-        t_comp = np.empty((max_len + 1, width, width)) if max_len > 0 else np.empty((0, 0, 0))
+        seg_cap = max_len if max_len <= _BIN_TEMPER_MAX_SITES else np.int64(_BIN_TEMPER_MAX_SITES)
+        obs_sites = np.empty(seg_cap + 1, dtype=np.int64) if seg_cap > 0 else np.empty(0, dtype=np.int64)
+        t_comp = np.empty((seg_cap + 1, width, width)) if seg_cap > 0 else np.empty((0, 0, 0))
         t_buf = np.empty((width, width))
         work = np.empty((3, width))
         for b in range(b_start, b_stop):
             b0 = starts[b]
             b1 = stops[b]
             blen = b1 - b0
-            use_pre = (not bypass[s]) and 0 < blen <= _BIN_TEMPER_MAX_SITES
-            n_steps = np.int64(0)
-            if use_pre:
-                n_steps = _precompose_bin_runs(transition, factors, s, b0, b1, obs_sites, t_comp, t_buf)
-            for p in range(pairs):
-                if bypass[s]:
-                    cols[s, p, b] = 0.0
-                    cols[s, p, b, 0] = 1.0
-                    col_logs[s, p, b] = 0.0
-                    continue
-                r = representative[p, b] if representative.size else p
-                if r != p:
-                    if swapped[p, b]:
-                        for c in range(width):
-                            cols[s, p, b, c] = cols[s, r, b, swap_perm[c]]
+            if bypass[s] or blen <= 0:
+                for p in range(pairs):
+                    if bypass[s]:
+                        cols[s, p, b] = 0.0
+                        cols[s, p, b, 0] = 1.0
+                        col_logs[s, p, b] = 0.0
                     else:
-                        cols[s, p, b] = cols[s, r, b]
-                    col_logs[s, p, b] = col_logs[s, r, b]
-                    continue
-                if not use_pre:
-                    col_logs[s, p, b] = _walk_forward(tape, s, p, b, law_entry[s, b], cols[s, p, b], work)
-                    continue
-                x, y = first[p], second[p]
-                repeated_named = x == y and x < len(alt) - 1
-                current, moved = work[0], work[1]
-                for c in range(width):
-                    current[c] = law_entry[s, b, c]
-                lg = 0.0
-                zeroed = False
-                for k in range(n_steps):
-                    t = obs_sites[k]
-                    table = np.int64(p)
-                    if t >= 0 and codes.size:
-                        fc = codes[t, x]
-                        table = ALLELE_FACTOR_ROWS - 1 if repeated_named and fc == 2 else 4 * fc + codes[t, y]
-                    for j in range(width):
-                        val = 0.0
-                        for i in range(width):
-                            val += current[i] * t_comp[k, i, j]
-                        moved[j] = val * factors[s, t, table, j] if t >= 0 else val
-                    top = 0.0
-                    for j in range(width):
-                        if moved[j] > top:
-                            top = moved[j]
-                    if top == 0.0:
                         for c in range(width):
-                            cols[s, p, b, c] = 0.0
-                        col_logs[s, p, b] = lg
-                        zeroed = True
-                        break
-                    if top < 1e-100 or top > 1e100 or k + 1 == n_steps:
-                        lg += math.log(top)
-                        inv_top = 1.0 / top
-                        for j in range(width):
-                            moved[j] *= inv_top
-                    current, moved = moved, current
-                if not zeroed:
+                            cols[s, p, b, c] = law_entry[s, b, c]
+                        col_logs[s, p, b] = 0.0
+                continue
+            n_steps, next_t = _precompose_bin_runs_seg(
+                transition, factors, s, b0, b1, seg_cap, obs_sites, t_comp, t_buf
+            )
+            if next_t >= b1:
+                for p in range(pairs):
+                    r = representative[p, b] if representative.size else p
+                    if r != p:
+                        if swapped[p, b]:
+                            for c in range(width):
+                                cols[s, p, b, c] = cols[s, r, b, swap_perm[c]]
+                        else:
+                            cols[s, p, b] = cols[s, r, b]
+                        col_logs[s, p, b] = col_logs[s, r, b]
+                        continue
+                    x, y = first[p], second[p]
+                    repeated_named = x == y and x < len(alt) - 1
+                    current, moved = work[0], work[1]
                     for c in range(width):
-                        cols[s, p, b, c] = current[c]
-                    col_logs[s, p, b] = lg
+                        current[c] = law_entry[s, b, c]
+                    lg = 0.0
+                    zeroed = False
+                    for k in range(n_steps):
+                        t = obs_sites[k]
+                        table = np.int64(p)
+                        if t >= 0 and codes.size:
+                            fc = codes[t, x]
+                            table = ALLELE_FACTOR_ROWS - 1 if repeated_named and fc == 2 else 4 * fc + codes[t, y]
+                        for j in range(width):
+                            val = 0.0
+                            for i in range(width):
+                                val += current[i] * t_comp[k, i, j]
+                            moved[j] = val * factors[s, t, table, j] if t >= 0 else val
+                        top = 0.0
+                        for j in range(width):
+                            if moved[j] > top:
+                                top = moved[j]
+                        if top == 0.0:
+                            for c in range(width):
+                                cols[s, p, b, c] = 0.0
+                            col_logs[s, p, b] = lg
+                            zeroed = True
+                            break
+                        if top < 1e-100 or top > 1e100 or k + 1 == n_steps:
+                            lg += math.log(top)
+                            inv_top = 1.0 / top
+                            for j in range(width):
+                                moved[j] *= inv_top
+                        current, moved = moved, current
+                    if not zeroed:
+                        for c in range(width):
+                            cols[s, p, b, c] = current[c]
+                        col_logs[s, p, b] = lg
+            else:
+                rep_pairs = np.empty(pairs, dtype=np.int64)
+                n_rep = np.int64(0)
+                for p in range(pairs):
+                    r = representative[p, b] if representative.size else p
+                    if r == p:
+                        rep_pairs[n_rep] = p
+                        n_rep += 1
+                cur_all = np.empty((n_rep, width), dtype=np.float64)
+                for ri in range(n_rep):
+                    for c in range(width):
+                        cur_all[ri, c] = law_entry[s, b, c]
+                lg_all = np.zeros(n_rep, dtype=np.float64)
+                zero_all = np.zeros(n_rep, dtype=np.bool_)
+                cur_t = b0
+                seg_n = n_steps
+                seg_next = next_t
+                while True:
+                    is_last = seg_next >= b1
+                    for ri in range(n_rep):
+                        if zero_all[ri]:
+                            continue
+                        p = rep_pairs[ri]
+                        x, y = first[p], second[p]
+                        repeated_named = x == y and x < len(alt) - 1
+                        current, moved = work[0], work[1]
+                        for c in range(width):
+                            current[c] = cur_all[ri, c]
+                        lg = lg_all[ri]
+                        for k in range(seg_n):
+                            t = obs_sites[k]
+                            table = np.int64(p)
+                            if t >= 0 and codes.size:
+                                fc = codes[t, x]
+                                table = ALLELE_FACTOR_ROWS - 1 if repeated_named and fc == 2 else 4 * fc + codes[t, y]
+                            for j in range(width):
+                                val = 0.0
+                                for i in range(width):
+                                    val += current[i] * t_comp[k, i, j]
+                                moved[j] = val * factors[s, t, table, j] if t >= 0 else val
+                            top = 0.0
+                            for j in range(width):
+                                if moved[j] > top:
+                                    top = moved[j]
+                            if top == 0.0:
+                                for c in range(width):
+                                    cur_all[ri, c] = 0.0
+                                lg_all[ri] = lg
+                                zero_all[ri] = True
+                                break
+                            if top < 1e-100 or top > 1e100 or (is_last and k + 1 == seg_n):
+                                lg += math.log(top)
+                                inv_top = 1.0 / top
+                                for j in range(width):
+                                    moved[j] *= inv_top
+                            current, moved = moved, current
+                        if not zero_all[ri]:
+                            for c in range(width):
+                                cur_all[ri, c] = current[c]
+                            lg_all[ri] = lg
+                    if is_last:
+                        break
+                    cur_t = seg_next
+                    seg_n, seg_next = _precompose_bin_runs_seg(
+                        transition, factors, s, cur_t, b1, seg_cap, obs_sites, t_comp, t_buf
+                    )
+                ri = np.int64(0)
+                for p in range(pairs):
+                    r = representative[p, b] if representative.size else p
+                    if r == p:
+                        for c in range(width):
+                            cols[s, p, b, c] = cur_all[ri, c]
+                        col_logs[s, p, b] = lg_all[ri]
+                        ri += 1
+                    else:
+                        if swapped[p, b]:
+                            for c in range(width):
+                                cols[s, p, b, c] = cols[s, r, b, swap_perm[c]]
+                        else:
+                            cols[s, p, b] = cols[s, r, b]
+                        col_logs[s, p, b] = col_logs[s, r, b]
 
 
 @kernel(overloads="f32[5], f64[2]*2, f64[4], f64[3], f64[4], f64[3], f64[3]*2, f64[3]", cache=True, parallel=True, nogil=True)
@@ -697,6 +908,301 @@ def carry_correction(matrix, weight, initial, rows, logs, cols, col_logs, law_en
 
 
 @kernel(
+    overloads=(
+        "i64, i64[1], f64[3], f64[4], i64, f64[3], b, f64, i64[2], i64[1]*2, i64, i64[1], i64, i64, f64[3], f64[2], b, b"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _apply_segment_trie(
+    n_steps, obs_sites, t_comp, factors, s, bin_factors, use_cache, w_bin,
+    codes, first, second, named, rep_pairs, n_rep, width, cur_all, gauge_all, is_first_seg, is_last_seg,
+):
+    """Exact adaptive micro-block prefix trie (Four-Russians) over representative pairs for one segment (F108).
+
+    Factors repeated multi-site allele-code combinations across up to O(K^2) representative pairs into shared
+    exact matrix products in L2-resident float64 scratch, keeping per-row gauges overflow/underflow-safe.
+    """
+    cap_nodes = n_rep // 3
+    if cap_nodes > 160:
+        cap_nodes = np.int64(160)
+    if cap_nodes < 18:
+        cap_nodes = np.int64(18)
+    m_cur = np.empty((cap_nodes, width, width), dtype=np.float64)
+    m_nxt = np.empty((cap_nodes, width, width), dtype=np.float64)
+    g_cur = np.empty((cap_nodes, width), dtype=np.float64)
+    g_nxt = np.empty((cap_nodes, width), dtype=np.float64)
+    node = np.empty(n_rep, dtype=np.int64)
+    next_node = np.empty(n_rep, dtype=np.int64)
+    parent_of = np.empty(cap_nodes, dtype=np.int64)
+    row_of = np.empty(cap_nodes, dtype=np.int64)
+    seen_gen = np.zeros(cap_nodes * 18, dtype=np.int64)
+    seen_id = np.empty(cap_nodes * 18, dtype=np.int64)
+    step_row = np.empty(n_rep, dtype=np.int64)
+    step_w = np.empty((18, width), dtype=np.float64)
+    row_used = np.zeros(18, dtype=np.int64)
+    g_max_node = np.empty(cap_nodes, dtype=np.float64)
+    node_uniform = np.zeros(cap_nodes, dtype=np.bool_)
+    moved = np.empty((width, width), dtype=np.float64)
+    row_max = np.empty(width, dtype=np.float64)
+    scaled_col = np.empty(width, dtype=np.float64)
+    gen = np.int64(0)
+    k = np.int64(0)
+    first_chunk = is_first_seg
+    while k < n_steps:
+        k0 = k
+        n_nodes = np.int64(1)
+        for ri in range(n_rep):
+            node[ri] = 0
+        while k < n_steps:
+            t = obs_sites[k]
+            has_em = t >= 0
+            gen += 1
+            n_next = np.int64(0)
+            overflow = False
+            for ri in range(n_rep):
+                if has_em:
+                    p = rep_pairs[ri]
+                    x = first[p]
+                    y = second[p]
+                    fc = codes[t, x]
+                    rw = np.int64(ALLELE_FACTOR_ROWS - 1) if (x == y and x < named and fc == 2) else 4 * fc + codes[t, y]
+                else:
+                    rw = np.int64(17)
+                step_row[ri] = rw
+                key = node[ri] * 18 + rw
+                if seen_gen[key] != gen:
+                    if n_next >= cap_nodes:
+                        overflow = True
+                        break
+                    seen_gen[key] = gen
+                    seen_id[key] = n_next
+                    parent_of[n_next] = node[ri]
+                    row_of[n_next] = rw
+                    n_next += 1
+                next_node[ri] = seen_id[key]
+            if overflow:
+                break
+            if has_em:
+                for v in range(n_next):
+                    rw = row_of[v]
+                    if row_used[rw] != gen:
+                        row_used[rw] = gen
+                        if use_cache:
+                            for j in range(width):
+                                step_w[rw, j] = bin_factors[k, rw, j]
+                        elif w_bin == 1.0:
+                            for j in range(width):
+                                step_w[rw, j] = factors[s, t, rw, j]
+                        else:
+                            for j in range(width):
+                                step_w[rw, j] = factors[s, t, rw, j] ** w_bin
+            if k == k0:
+                for v in range(n_next):
+                    rw = row_of[v]
+                    for i in range(width):
+                        rm = 0.0
+                        if has_em:
+                            for j in range(width):
+                                val = t_comp[k, i, j] * step_w[rw, j]
+                                m_nxt[v, j, i] = val
+                                if val > rm:
+                                    rm = val
+                        else:
+                            for j in range(width):
+                                val = t_comp[k, i, j]
+                                m_nxt[v, j, i] = val
+                                if val > rm:
+                                    rm = val
+                        if rm == 0.0:
+                            g_nxt[v, i] = -np.inf
+                        elif rm < 1e-100 or rm > 1e100 or k + 1 == n_steps:
+                            g_nxt[v, i] = math.log(rm)
+                            inv_rm = 1.0 / rm
+                            for j in range(width):
+                                m_nxt[v, j, i] *= inv_rm
+                        else:
+                            g_nxt[v, i] = 0.0
+            else:
+                for v in range(n_next):
+                    u = parent_of[v]
+                    rw = row_of[v]
+                    for r_idx in range(width):
+                        row_max[r_idx] = 0.0
+                    for j in range(width):
+                        for r_idx in range(width):
+                            m_nxt[v, j, r_idx] = 0.0
+                        for i in range(width):
+                            coeff = t_comp[k, i, j]
+                            for r_idx in range(width):
+                                m_nxt[v, j, r_idx] += m_cur[u, i, r_idx] * coeff
+                        if has_em:
+                            wj = step_w[rw, j]
+                            for r_idx in range(width):
+                                val = m_nxt[v, j, r_idx] * wj
+                                m_nxt[v, j, r_idx] = val
+                                if val > row_max[r_idx]:
+                                    row_max[r_idx] = val
+                        else:
+                            for r_idx in range(width):
+                                val = m_nxt[v, j, r_idx]
+                                if val > row_max[r_idx]:
+                                    row_max[r_idx] = val
+                    for i in range(width):
+                        top = row_max[i]
+                        if top == 0.0:
+                            g_nxt[v, i] = -np.inf
+                        elif top < 1e-100 or top > 1e100 or k + 1 == n_steps:
+                            g_nxt[v, i] = g_cur[u, i] + math.log(top)
+                            inv_top = 1.0 / top
+                            for j in range(width):
+                                m_nxt[v, j, i] *= inv_top
+                        else:
+                            g_nxt[v, i] = g_cur[u, i]
+            m_cur, m_nxt = m_nxt, m_cur
+            g_cur, g_nxt = g_nxt, g_cur
+            node, next_node = next_node, node
+            n_nodes = n_next
+            k += 1
+        if k < n_steps:
+            # Normalize every nonzero column of m_cur on trie overflow so chunk-exit entries have
+            # max == 1.0 before scaling by exp(gm - g_hi) or combining into cur_all.
+            for u in range(n_nodes):
+                for i in range(width):
+                    if not math.isfinite(g_cur[u, i]):
+                        continue
+                    top = 0.0
+                    for j in range(width):
+                        val = m_cur[u, j, i]
+                        if val > top:
+                            top = val
+                    if top == 0.0:
+                        g_cur[u, i] = -np.inf
+                    elif top != 1.0:
+                        g_cur[u, i] += math.log(top)
+                        inv_top = 1.0 / top
+                        for j in range(width):
+                            m_cur[u, j, i] *= inv_top
+        final_step = is_last_seg and (k == n_steps)
+        if first_chunk:
+            for ri in range(n_rep):
+                u = node[ri]
+                for j in range(width):
+                    for i in range(width):
+                        cur_all[ri, j, i] = m_cur[u, j, i]
+                for i in range(width):
+                    gauge_all[ri, i] = g_cur[u, i]
+            first_chunk = False
+        else:
+            for u in range(n_nodes):
+                g_hi = -np.inf
+                g_lo = np.inf
+                for m_i in range(width):
+                    gm = g_cur[u, m_i]
+                    if math.isfinite(gm):
+                        if gm > g_hi:
+                            g_hi = gm
+                        if gm < g_lo:
+                            g_lo = gm
+                if not math.isfinite(g_hi):
+                    g_max_node[u] = -np.inf
+                    node_uniform[u] = True
+                    for j in range(width):
+                        for m_i in range(width):
+                            m_cur[u, j, m_i] = 0.0
+                elif g_hi - g_lo <= 200.0:
+                    g_max_node[u] = g_hi
+                    node_uniform[u] = True
+                    for m_i in range(width):
+                        gm = g_cur[u, m_i]
+                        sc = math.exp(gm - g_hi) if math.isfinite(gm) else 0.0
+                        for j in range(width):
+                            m_cur[u, j, m_i] *= sc
+                else:
+                    g_max_node[u] = g_hi
+                    node_uniform[u] = False
+            for ri in range(n_rep):
+                u = node[ri]
+                if node_uniform[u]:
+                    g_add = g_max_node[u]
+                    if not math.isfinite(g_add):
+                        for j in range(width):
+                            for i in range(width):
+                                cur_all[ri, j, i] = 0.0
+                        for i in range(width):
+                            gauge_all[ri, i] = -np.inf
+                        continue
+                    for r_idx in range(width):
+                        row_max[r_idx] = 0.0
+                    for j in range(width):
+                        for r_idx in range(width):
+                            moved[j, r_idx] = 0.0
+                        for m_i in range(width):
+                            coeff = m_cur[u, j, m_i]
+                            for r_idx in range(width):
+                                moved[j, r_idx] += cur_all[ri, m_i, r_idx] * coeff
+                        for r_idx in range(width):
+                            val = moved[j, r_idx]
+                            if val > row_max[r_idx]:
+                                row_max[r_idx] = val
+                    for r_idx in range(width):
+                        top = row_max[r_idx]
+                        if top == 0.0 or not math.isfinite(gauge_all[ri, r_idx]):
+                            gauge_all[ri, r_idx] = -np.inf
+                            for j in range(width):
+                                cur_all[ri, j, r_idx] = 0.0
+                        elif top < 1e-100 or top > 1e100 or final_step:
+                            gauge_all[ri, r_idx] += g_add + math.log(top)
+                            inv_top = 1.0 / top
+                            for j in range(width):
+                                cur_all[ri, j, r_idx] = moved[j, r_idx] * inv_top
+                        else:
+                            gauge_all[ri, r_idx] += g_add
+                            for j in range(width):
+                                cur_all[ri, j, r_idx] = moved[j, r_idx]
+                else:
+                    for r_idx in range(width):
+                        if not math.isfinite(gauge_all[ri, r_idx]):
+                            for j in range(width):
+                                cur_all[ri, j, r_idx] = 0.0
+                            continue
+                        sh = -np.inf
+                        for m_i in range(width):
+                            if cur_all[ri, m_i, r_idx] > 0.0 and g_cur[u, m_i] > sh:
+                                sh = g_cur[u, m_i]
+                        if not math.isfinite(sh):
+                            gauge_all[ri, r_idx] = -np.inf
+                            for j in range(width):
+                                cur_all[ri, j, r_idx] = 0.0
+                            continue
+                        for m_i in range(width):
+                            c_val = cur_all[ri, m_i, r_idx]
+                            gm = g_cur[u, m_i]
+                            scaled_col[m_i] = c_val * math.exp(gm - sh) if (c_val > 0.0 and math.isfinite(gm)) else 0.0
+                        top = 0.0
+                        for j in range(width):
+                            acc = 0.0
+                            for m_i in range(width):
+                                acc += scaled_col[m_i] * m_cur[u, j, m_i]
+                            moved[j, r_idx] = acc
+                            if acc > top:
+                                top = acc
+                        if top == 0.0:
+                            gauge_all[ri, r_idx] = -np.inf
+                            for j in range(width):
+                                cur_all[ri, j, r_idx] = 0.0
+                        elif top < 1e-100 or top > 1e100 or final_step:
+                            gauge_all[ri, r_idx] += sh + math.log(top)
+                            inv_top = 1.0 / top
+                            for j in range(width):
+                                cur_all[ri, j, r_idx] = moved[j, r_idx] * inv_top
+                        else:
+                            gauge_all[ri, r_idx] += sh
+                            for j in range(width):
+                                cur_all[ri, j, r_idx] = moved[j, r_idx]
+
+
+@kernel(
     overloads=sigs(
         "i64, i64[1]*4, i64[2], f64[2], f64[4], b[1], f64[4], f64[2], i64[2], b[2], i64[1], f32[5], f64[3]"
     ),
@@ -716,14 +1222,15 @@ def _compile_bins_task(
     if not bypass[s]:
         for b in range(b_start, b_stop):
             blen = stops[b] - starts[b]
-            if blen <= _BIN_TEMPER_MAX_SITES and blen > max_len:
+            if blen > max_len:
                 max_len = blen
-    obs_sites = np.empty(max_len + 1, dtype=np.int64) if max_len > 0 else np.empty(0, dtype=np.int64)
-    t_comp = np.empty((max_len + 1, width, width)) if max_len > 0 else np.empty((0, 0, 0))
+    seg_cap = max_len if max_len <= _BIN_TEMPER_MAX_SITES else np.int64(_BIN_TEMPER_MAX_SITES)
+    obs_sites = np.empty(seg_cap + 1, dtype=np.int64) if seg_cap > 0 else np.empty(0, dtype=np.int64)
+    t_comp = np.empty((seg_cap + 1, width, width)) if seg_cap > 0 else np.empty((0, 0, 0))
     t_buf = np.empty((width, width))
     bin_factors = (
-        np.empty((max_len, ALLELE_FACTOR_ROWS, width))
-        if (max_len > 0 and codes.size)
+        np.empty((seg_cap + 1, ALLELE_FACTOR_ROWS, width))
+        if (seg_cap > 0 and codes.size)
         else np.empty((0, 0, 0))
     )
     current = np.empty((width, width))
@@ -731,16 +1238,38 @@ def _compile_bins_task(
     weighted = np.empty(width)
     row_max = np.empty(width)
     row_gauge = np.empty(width)
+    rep_pairs = np.empty(pairs, dtype=np.int64)
+    named = np.int64(len(alt) - 1)
     for b in range(b_start, b_stop):
         b0 = starts[b]
         b1 = stops[b]
         blen = b1 - b0
         w_bin = exponent[s, b]
-        use_pre = (not bypass[s]) and 0 < blen <= _BIN_TEMPER_MAX_SITES
-        n_steps = np.int64(0)
-        use_cache = False
-        if use_pre:
-            n_steps = _precompose_bin_runs(transition, factors, s, b0, b1, obs_sites, t_comp, t_buf)
+        if bypass[s] or blen <= 0:
+            for p in range(pairs):
+                if bypass[s]:
+                    matrices[s, p, b] = 0.0
+                    matrices[s, p, b, 0, 0] = 1.0
+                    scales[s, p, b] = 0.0
+                else:
+                    matrices[s, p, b] = 0.0
+                    for c in range(width):
+                        matrices[s, p, b, c, c] = 1.0
+                    scales[s, p, b] = 0.0
+            continue
+        n_rep = np.int64(0)
+        for p in range(pairs):
+            r = representative[p, b] if representative.size else p
+            if r == p:
+                rep_pairs[n_rep] = p
+                n_rep += 1
+        n_steps, next_t = _precompose_bin_runs_seg(
+            transition, factors, s, b0, b1, seg_cap, obs_sites, t_comp, t_buf
+        )
+        single_seg = next_t >= b1
+        use_trie = codes.size > 0 and n_rep >= 12 and (n_steps >= 3 or not single_seg)
+        if single_seg and not use_trie:
+            use_cache = False
             if codes.size and w_bin != 1.0:
                 for k in range(n_steps):
                     t = obs_sites[k]
@@ -749,30 +1278,24 @@ def _compile_bins_task(
                             for c in range(width):
                                 bin_factors[k, row, c] = factors[s, t, row, c] ** w_bin
                 use_cache = True
-        for p in range(pairs):
-            if bypass[s]:
-                matrices[s, p, b] = 0.0
-                matrices[s, p, b, 0, 0] = 1.0
-                scales[s, p, b] = 0.0
-                continue
-            r = representative[p, b] if representative.size else p
-            if r != p:
-                if swapped[p, b]:
-                    for i in range(width):
-                        pi = swap_perm[i]
-                        for j in range(width):
-                            matrices[s, p, b, i, j] = matrices[s, r, b, pi, swap_perm[j]]
-                else:
-                    matrices[s, p, b] = matrices[s, r, b]
-                scales[s, p, b] = scales[s, r, b]
-                continue
-            x, y = first[p], second[p]
-            repeated = x == y and x < len(alt) - 1
-            current[:, :] = 0.0
-            for c in range(width):
-                current[c, c] = 1.0
-            row_gauge[:] = 0.0
-            if use_pre:
+            for p in range(pairs):
+                r = representative[p, b] if representative.size else p
+                if r != p:
+                    if swapped[p, b]:
+                        for i in range(width):
+                            pi = swap_perm[i]
+                            for j in range(width):
+                                matrices[s, p, b, i, j] = matrices[s, r, b, pi, swap_perm[j]]
+                    else:
+                        matrices[s, p, b] = matrices[s, r, b]
+                    scales[s, p, b] = scales[s, r, b]
+                    continue
+                x, y = first[p], second[p]
+                repeated = x == y and x < named
+                current[:, :] = 0.0
+                for c in range(width):
+                    current[c, c] = 1.0
+                row_gauge[:] = 0.0
                 for k in range(n_steps):
                     t = obs_sites[k]
                     has_em = t >= 0
@@ -814,44 +1337,129 @@ def _compile_bins_task(
                             row_gauge[i] += math.log(top)
                             for j in range(width):
                                 current[j, i] /= top
-            else:
-                for t in range(b0, b1):
-                    table = p
-                    if codes.size:
-                        code = codes[t, x]
-                        table = ALLELE_FACTOR_ROWS - 1 if repeated and code == 2 else 4 * code + codes[t, y]
-                    factor = factors[s, t, table]
+                gauge = np.max(row_gauge)
+                if not math.isfinite(gauge):
+                    gauge = 0.0
+                for i in range(width):
+                    scale = math.exp(row_gauge[i] - gauge)
                     for j in range(width):
-                        weighted[j] = factor[j] if w_bin == 1.0 else factor[j] ** w_bin
-                    row_max[:] = 0.0
-                    for j in range(width):
-                        moved[j] = 0.0
+                        matrices[s, p, b, i, j] = current[j, i] * scale
+                scales[s, p, b] = gauge
+        else:
+            # Either trie-accelerated (large n_rep, F108) or multi-segment (> _BIN_TEMPER_MAX_SITES obs sites, F109).
+            cur_all = np.zeros((n_rep, width, width), dtype=np.float64)
+            for ri in range(n_rep):
+                for c in range(width):
+                    cur_all[ri, c, c] = 1.0
+            gauge_all = np.zeros((n_rep, width), dtype=np.float64)
+            is_first_seg = True
+            seg_n = n_steps
+            seg_next = next_t
+            while True:
+                is_last_seg = seg_next >= b1
+                use_cache = False
+                if codes.size and w_bin != 1.0:
+                    for k in range(seg_n):
+                        t = obs_sites[k]
+                        if t >= 0:
+                            for row in range(ALLELE_FACTOR_ROWS):
+                                for c in range(width):
+                                    bin_factors[k, row, c] = factors[s, t, row, c] ** w_bin
+                    use_cache = True
+                if codes.size > 0 and n_rep >= 12 and seg_n >= 3:
+                    _apply_segment_trie(
+                        seg_n, obs_sites, t_comp, factors, s, bin_factors, use_cache, w_bin,
+                        codes, first, second, named, rep_pairs, n_rep, width,
+                        cur_all, gauge_all, is_first_seg, is_last_seg,
+                    )
+                else:
+                    for ri in range(n_rep):
+                        p = rep_pairs[ri]
+                        x, y = first[p], second[p]
+                        repeated = x == y and x < named
+                        for j in range(width):
+                            for i in range(width):
+                                current[j, i] = cur_all[ri, j, i]
                         for i in range(width):
-                            coefficient = transition[t, s, i, j]
-                            for r_idx in range(width):
-                                moved[j, r_idx] += current[i, r_idx] * coefficient
-                        wj = weighted[j]
-                        for r_idx in range(width):
-                            value = moved[j, r_idx] * wj
-                            moved[j, r_idx] = value
-                            row_max[r_idx] = max(row_max[r_idx], value)
-                    current, moved = moved, current
-                    for i in range(width):
-                        top = row_max[i]
-                        if top == 0.0:
-                            row_gauge[i] = -np.inf
-                        elif top < 1e-100 or top > 1e100 or t + 1 == b1:
-                            row_gauge[i] += math.log(top)
+                            row_gauge[i] = gauge_all[ri, i]
+                        for k in range(seg_n):
+                            t = obs_sites[k]
+                            has_em = t >= 0
+                            if has_em:
+                                table = p
+                                if codes.size:
+                                    code = codes[t, x]
+                                    table = ALLELE_FACTOR_ROWS - 1 if repeated and code == 2 else 4 * code + codes[t, y]
+                                if use_cache:
+                                    for j in range(width):
+                                        weighted[j] = bin_factors[k, table, j]
+                                else:
+                                    factor = factors[s, t, table]
+                                    for j in range(width):
+                                        weighted[j] = factor[j] if w_bin == 1.0 else factor[j] ** w_bin
+                            row_max[:] = 0.0
                             for j in range(width):
-                                current[j, i] /= top
-            gauge = np.max(row_gauge)
-            if not math.isfinite(gauge):
-                gauge = 0.0
-            for i in range(width):
-                scale = math.exp(row_gauge[i] - gauge)
-                for j in range(width):
-                    matrices[s, p, b, i, j] = current[j, i] * scale
-            scales[s, p, b] = gauge
+                                moved[j] = 0.0
+                                for i in range(width):
+                                    coefficient = t_comp[k, i, j]
+                                    for r_idx in range(width):
+                                        moved[j, r_idx] += current[i, r_idx] * coefficient
+                                if has_em:
+                                    wj = weighted[j]
+                                    for r_idx in range(width):
+                                        value = moved[j, r_idx] * wj
+                                        moved[j, r_idx] = value
+                                        row_max[r_idx] = max(row_max[r_idx], value)
+                                else:
+                                    for r_idx in range(width):
+                                        value = moved[j, r_idx]
+                                        row_max[r_idx] = max(row_max[r_idx], value)
+                            current, moved = moved, current
+                            for i in range(width):
+                                top = row_max[i]
+                                if top == 0.0:
+                                    row_gauge[i] = -np.inf
+                                elif top < 1e-100 or top > 1e100 or (is_last_seg and k + 1 == seg_n):
+                                    row_gauge[i] += math.log(top)
+                                    for j in range(width):
+                                        current[j, i] /= top
+                        for j in range(width):
+                            for i in range(width):
+                                cur_all[ri, j, i] = current[j, i]
+                        for i in range(width):
+                            gauge_all[ri, i] = row_gauge[i]
+                is_first_seg = False
+                if is_last_seg:
+                    break
+                seg_n, seg_next = _precompose_bin_runs_seg(
+                    transition, factors, s, seg_next, b1, seg_cap, obs_sites, t_comp, t_buf
+                )
+            ri = np.int64(0)
+            for p in range(pairs):
+                r = representative[p, b] if representative.size else p
+                if r == p:
+                    gauge = -np.inf
+                    for i in range(width):
+                        if gauge_all[ri, i] > gauge:
+                            gauge = gauge_all[ri, i]
+                    if not math.isfinite(gauge):
+                        gauge = 0.0
+                    for i in range(width):
+                        gi = gauge_all[ri, i]
+                        scale = math.exp(gi - gauge) if math.isfinite(gi) else 0.0
+                        for j in range(width):
+                            matrices[s, p, b, i, j] = cur_all[ri, j, i] * scale
+                    scales[s, p, b] = gauge
+                    ri += 1
+                else:
+                    if swapped[p, b]:
+                        for i in range(width):
+                            pi = swap_perm[i]
+                            for j in range(width):
+                                matrices[s, p, b, i, j] = matrices[s, r, b, pi, swap_perm[j]]
+                    else:
+                        matrices[s, p, b] = matrices[s, r, b]
+                    scales[s, p, b] = scales[s, r, b]
 
 @kernel(overloads=sigs("TAPE, f64[2], i64[2], b[2], i64[1], f32[5], f64[3]", TAPE=_TAPE),
         cache=True, parallel=True, nogil=True)

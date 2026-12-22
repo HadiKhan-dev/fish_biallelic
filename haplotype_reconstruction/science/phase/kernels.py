@@ -87,6 +87,23 @@ _OVERLOADS = overload_table(
             "i64, i64[1]*2, b*2, i64[1], f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1]*2, i8[1], i64, "
             "f64[2]*2, f64[1]*5, f64*2, f64[1], i32[1]*2, f64[1]:ro, i64"
         ),
+        "_gauge_children_splice": "i64*3, i8[3]*2, i64[1], f64[1]*2",
+        "_pairing_child_scores_splice_kernel": (
+            "i64, i64[1]*2, i64[1], f32[4]|f64[4], i64[3], i8[3], i64[3], i8[3], i64[2], i64[1]*2, i8[1], i64, "
+            "f64[2]*2, f64[1]*5, f64*2, f64[1], i32[1]*4, i32[1]*3, b, f64*2, f64[1]:ro, i64"
+        ),
+        "_overlap_tables_kernel": (
+            "i64, i64[1]*2, f32[4]|f64[4], i64[3], i8[3], i64[3], i8[3], i64[2], i64[1]*2, i8[1], i64, "
+            "f64[2]*2, f64[1]*5, f64*2, f64[1], i32[1]*4, f64[1]:ro"
+        ),
+        "_overlap_trace_c0_kernel": (
+            "i64[1], f64[4]*2, i64*3, i8[3]*2, i64[1], "
+            "f64[2]*2, f64[1]*6, f64[1]:ro, i32[1]*5, f64, i64*2"
+        ),
+        "_overlap_c1_local_delta_kernel": (
+            "i64, i64[1]*2, i64*3, f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1]*2, i8[1], i64, "
+            "f64[2]*2, f64[1]*6, f64[1]:ro, i32[1]*4, f64[3]*2, f64"
+        ),
         "_objective_kernel": "f32[4]|f64[4], i64[3], i8[3], i64[2], f64[2]*2, f64[1]*5, f64*2, f64[1], f64[1]:ro, b",
         "_row_terms_kernel": "f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1], f64[2]*2, f64[1]*5, f64*2, f64[1], f64[1]:ro, b",
         "evidence_terms": "i64[2]*2, i8[2], f64[3], f64[2]",
@@ -421,6 +438,96 @@ def _contract_slot_1d(
                         best, arg = _pick2(s, vs, r_max, vm, pref, tie)
                     dst[s] = best
                     arg_dst[s] = arg
+        elif v_max > neg_guard:
+            # Exact O(n_st) contraction for ties (tied/tied2/flat) and partial impossible destinations (dest0).
+            all_src_fin = True
+            u_best = NEG
+            u_arg = z0
+            seen_top = False
+            v_max_pre = NEG
+            near_tie = False
+            top_lo = v_max - tie
+            for i in range(n_st):
+                r = n_st - 1 - i if rev else i
+                v = src[r]
+                if math.isnan(v) or math.isinf(v):
+                    all_src_fin = False
+                    break
+                if not seen_top:
+                    if v >= top_lo:
+                        seen_top = True
+                    elif v > v_max_pre:
+                        v_max_pre = v
+                if u_best > neg_guard:
+                    diff = v - u_best
+                    adiff = -diff if diff < 0.0 else diff
+                    tol_u = 1.0e-11 * (1.0 + abs(u_best))
+                    if adiff >= tie - tol_u and adiff <= tie + tol_u:
+                        near_tie = True
+                if v > u_best + tie or (abs(v - u_best) <= tie and r == pref and u_arg != pref):
+                    u_best = v
+                    u_arg = r
+            can_shortcut = (
+                all_src_fin
+                and not near_tie
+                and (v_max_pre < v_max - tie3)
+                and (u_best >= v_max - tie)
+            )
+            pref_safe_base = (
+                pref < z0
+                or pref >= n_st
+                or pref == u_arg
+                or src[pref] < v_max - tie3
+            )
+            can_band = can_shortcut and (u_best == v_max) and (v_max_pre < v_max - 6.0 * tie)
+            for s in range(n_st):
+                ls = lstay[eb, s]
+                lm = lmove[eb, s]
+                if all_src_fin and math.isfinite(ls) and math.isfinite(lm) and lm > -1.0e100 and ls >= lm:
+                    vs = src[s] + ls
+                    v_other_max = (v_sec if s == r_max else v_max) + lm
+                    if vs > v_other_max + tie3 and vs > neg_guard:
+                        dst[s] = vs
+                        arg_dst[s] = s
+                        continue
+                    vm = u_best + lm
+                    if can_shortcut and abs(lm) < 1.0e6 and s != u_arg and vm > neg_guard:
+                        if vs < v_max + lm - tie3:
+                            dst[s] = vm
+                            arg_dst[s] = u_arg
+                            continue
+                        if can_band and (pref_safe_base or s == pref) and vs > neg_guard:
+                            diff_b = vs - vm
+                            if diff_b < 0.0:
+                                diff_b = -diff_b
+                            tol_b = 1.0e-11 * (1.0 + abs(vm))
+                            if diff_b < tie - tol_b or diff_b > tie + tol_b:
+                                if (s < u_arg) != rev:
+                                    best, arg = _pick2(s, vs, u_arg, vm, pref, tie)
+                                else:
+                                    best, arg = _pick2(u_arg, vm, s, vs, pref, tie)
+                                dst[s] = best
+                                arg_dst[s] = arg
+                                continue
+                elif all_src_fin and math.isinf(lm) and lm < 0.0 and math.isfinite(ls):
+                    vs = src[s] + ls
+                    if vs > NEG + tie or (abs(vs - NEG) <= tie and s == pref and pref != z0):
+                        dst[s] = vs
+                        arg_dst[s] = s
+                    else:
+                        dst[s] = NEG
+                        arg_dst[s] = z0
+                    continue
+                best = NEG
+                arg = z0
+                for i in range(n_st):
+                    r = n_st - 1 - i if rev else i
+                    val = src[r] + (ls if r == s else lm)
+                    if val > best + tie or (abs(val - best) <= tie and r == pref and arg != pref):
+                        best = val
+                        arg = r
+                dst[s] = best
+                arg_dst[s] = arg
         else:
             for s in range(n_st):
                 ls = lstay[eb, s]
@@ -475,6 +582,125 @@ def _contract_slot_1d(
                         best, arg = _pick4(z0, v_0, z1, v_1, r_fmax, v_fm, s, v_fs, pref, tie, rev)
                     else:
                         best, arg = _pick4(z0, v_0, z1, v_1, s, v_fs, r_fmax, v_fm, pref, tie, rev)
+                dst[s] = best
+                arg_dst[s] = arg
+        elif v_fmax > neg_guard and math.isfinite(src[0]) and math.isfinite(src[1]):
+            # Exact O(n_st) contraction for linked slots under ties and partial impossible destinations.
+            sc0 = src[0]
+            sc1 = src[1]
+            all_src_fin = True
+            uf_best = NEG
+            uf_arg = z0
+            seen_top = False
+            vf_max_pre = NEG
+            near_tie_f = False
+            top_lo = v_fmax - tie
+            pref_f = pref if pref >= 2 else np.int64(-1)
+            for i in range(S):
+                r = (n_st - 1 - i) if rev else (2 + i)
+                v = src[r]
+                if math.isnan(v) or math.isinf(v):
+                    all_src_fin = False
+                    break
+                if not seen_top:
+                    if v >= top_lo:
+                        seen_top = True
+                    elif v > vf_max_pre:
+                        vf_max_pre = v
+                if uf_best > neg_guard:
+                    diff = v - uf_best
+                    adiff = -diff if diff < 0.0 else diff
+                    tol_u = 1.0e-11 * (1.0 + abs(uf_best))
+                    if adiff >= tie - tol_u and adiff <= tie + tol_u:
+                        near_tie_f = True
+                if v > uf_best + tie or (abs(v - uf_best) <= tie and r == pref_f and uf_arg != pref_f):
+                    uf_best = v
+                    uf_arg = r
+            can_shortcut_f = (
+                all_src_fin
+                and not near_tie_f
+                and (vf_max_pre < v_fmax - tie3)
+                and (uf_best >= v_fmax - tie)
+            )
+            # Only 2 copy states (s = 0, 1): exact row scan is already O(n_st).
+            for s in range(2):
+                best = NEG
+                arg = z0
+                for i in range(n_st):
+                    r = n_st - 1 - i if rev else i
+                    if r < 2:
+                        t_tr = c_stay if r == s else c_swap
+                    else:
+                        t_tr = l_exit
+                    val = src[r] + t_tr
+                    if val > best + tie or (abs(val - best) <= tie and r == pref and arg != pref):
+                        best = val
+                        arg = r
+                dst[s] = best
+                arg_dst[s] = arg
+            l_bstay_ok = math.isfinite(l_bstay) and l_bstay > -1.0e100
+            l_ain_ok = math.isfinite(l_ain) and l_ain > -1.0e100
+            for lab in range(S):
+                s = 2 + lab
+                t_ent = l_ain + ldest[lab]
+                ls = l_bstay + lstay[eb, lab]
+                lm = l_bstay + lmove[eb, lab]
+                if (
+                    all_src_fin
+                    and l_bstay_ok
+                    and l_ain_ok
+                    and math.isfinite(t_ent)
+                    and t_ent > -1.0e100
+                    and math.isfinite(ls)
+                    and math.isfinite(lm)
+                    and lm > -1.0e100
+                    and ls >= lm
+                ):
+                    v_0 = sc0 + t_ent
+                    v_1 = sc1 + t_ent
+                    v_copy_max = v_0 if v_0 >= v_1 else v_1
+                    vs = src[s] + ls
+                    v_other_fmax = (v_fsec if s == r_fmax else v_fmax) + lm
+                    if v_copy_max > neg_guard and v_copy_max > vs + tie3 and v_copy_max > v_other_fmax + tie3:
+                        if not rev:
+                            best, arg = _pick2(z0, v_0, z1, v_1, pref, tie)
+                        else:
+                            best, arg = _pick2(z1, v_1, z0, v_0, pref, tie)
+                        dst[s] = best
+                        arg_dst[s] = arg
+                        continue
+                    if vs > neg_guard and vs > v_copy_max + tie3 and vs > v_other_fmax + tie3:
+                        dst[s] = vs
+                        arg_dst[s] = s
+                        continue
+                    if vs > v_other_fmax + tie3 and v_copy_max > v_other_fmax + tie3:
+                        best, arg = _pick3(z0, v_0, z1, v_1, s, vs, pref, tie, rev)
+                        dst[s] = best
+                        arg_dst[s] = arg
+                        continue
+                    if (
+                        can_shortcut_f
+                        and abs(lm) < 1.0e6
+                        and s != uf_arg
+                        and vs < v_fmax + lm - tie3
+                        and v_copy_max < v_fmax + lm - tie3
+                        and (uf_best + lm) > neg_guard
+                    ):
+                        dst[s] = uf_best + lm
+                        arg_dst[s] = uf_arg
+                        continue
+                best = NEG
+                arg = z0
+                for i in range(n_st):
+                    r = n_st - 1 - i if rev else i
+                    if r < 2:
+                        t_tr = t_ent
+                    else:
+                        t_tr = ls if r == s else lm
+                    val = src[r] + t_tr
+                    if val > best + tie or (abs(val - best) <= tie and r == pref and arg != pref):
+                        best = val
+                        arg = r
                 dst[s] = best
                 arg_dst[s] = arg
         else:
@@ -1400,6 +1626,1282 @@ def _pairing_child_scores_core_kernel(
     return deltas, valid
 
 
+@kernel(overloads=_OVERLOADS["_gauge_children_splice"], cache=True, nogil=True)
+def _gauge_children_splice(b, g0, g1, V_pre, V_suf, child_tracks, mstay, mmove):
+    """Gauge transition across edge (b - 1, b) reading b - 1 from V_pre and b from V_suf."""
+    total = 0.0
+    for i in range(len(child_tracks)):
+        t = child_tracks[i]
+        c = t // 2
+        k = t % 2
+        v0 = V_pre[c, k, b - 1]
+        v1 = V_suf[c, k, b]
+        if v0 > 1 or v1 > 1:
+            continue
+        total += mstay[b - 1] if (v0 ^ g0) == (v1 ^ g1) else mmove[b - 1]
+    return total
+
+
+@kernel(overloads=_OVERLOADS["_pairing_child_scores_splice_kernel"], cache=True, nogil=True)
+def _pairing_child_scores_splice_kernel(
+    n,
+    kinds,
+    parents,
+    cands,
+    E,
+    X_pre,
+    V_pre,
+    X_suf,
+    V_suf,
+    par,
+    desc,
+    child_tracks,
+    mark,
+    S,
+    lstay,
+    lmove,
+    mstay,
+    mmove,
+    ain,
+    astay,
+    bout,
+    init_copy,
+    init_bottom,
+    ldest,
+    cur0_pre,
+    cur1_pre,
+    cur0_suf,
+    cur1_suf,
+    sw0,
+    sw1,
+    swg,
+    check_splice,
+    gap_tol,
+    match_tol_cap,
+    bstay,
+    chk_budget,
+):
+    """Exact pure max-product block gain for splicing prefix (X_pre, V_pre)[:j] with suffix (X_suf, V_suf)[j:].
+
+    Returns ``(deltas float64[C], valid bool[C], splice_ok bool[C])``. When ``check_splice`` is True,
+    ``splice_ok[ci]`` certifies that the spliced path ``(cur_pre[:j], sw[j:])`` matches the exact maximum
+    within tight float rounding (capped by ``match_tol_cap < tie_quantum``) and beats every alternative state
+    at bin ``j`` by strictly more than ``gap_tol``, guaranteeing that applying ``n`` produces
+    ``(X_pre[:j], X_next[j:])`` for subsequent overlapping siblings.
+    """
+    n_cands = len(cands)
+    deltas = np.zeros(n_cands, dtype=np.float64)
+    valid = np.zeros(n_cands, dtype=np.bool_)
+    splice_ok = np.ones(n_cands, dtype=np.bool_)
+    if n_cands == 0:
+        return deltas, valid, splice_ok
+    B = E.shape[3]
+    first_cand = cands[0]
+    last_cand = cands[n_cands - 1]
+    if first_cand <= 0 or last_cand >= B:
+        return deltas, valid, splice_ok
+    for i in range(1, n_cands):
+        if cands[i] <= cands[i - 1]:
+            return deltas, valid, splice_ok
+    kind0 = kinds[0]
+    kind1 = kinds[1]
+    p0 = parents[0]
+    p1 = parents[1]
+    n0 = S + 2 if kind0 == 1 else S
+    n1 = S + 2 if kind1 == 1 else S
+    G = 2 if len(child_tracks) > 0 else 1
+    has_desc = len(desc) > 0
+    neg_guard = NEG * 0.5
+    fin_lim = 1.0e100
+    log_half = math.log(0.5)
+    use_chk = last_cand >= 4 and chk_budget > 0 and (n_cands * G * n0 * n1 * 8 > chk_budget)
+    stride = int(math.sqrt(float(last_cand + 1))) if use_chk else 1
+    if use_chk and stride < 2:
+        stride = 2
+    n_chk = (last_cand + stride) // stride if use_chk else 0
+    score = np.full((G, n0, n1), NEG, dtype=np.float64)
+    pred = np.full((G, n0, n1), NEG, dtype=np.float64)
+    em = np.empty((G, n0, n1), dtype=np.float64)
+    A = np.empty((G, n0, n1), dtype=np.float64)
+    Bm = np.empty((G, n0, n1), dtype=np.float64)
+    fwd_pred = np.empty((1, 1, 1, 1), dtype=np.float64) if use_chk else np.empty((n_cands, G, n0, n1), dtype=np.float64)
+    chk_score = np.empty((n_chk, G, n0, n1), dtype=np.float64) if use_chk else np.empty((0, 0, 0, 0), dtype=np.float64)
+    seg_pred = np.empty((stride, G, n0, n1), dtype=np.float64) if use_chk else np.empty((0, 0, 0, 0), dtype=np.float64)
+    f_score = np.empty((G, n0, n1), dtype=np.float64) if use_chk else np.empty((0, 0, 0), dtype=np.float64)
+    cur_step_pre = np.zeros(last_cand + 1, dtype=np.float64)
+    TG = np.zeros((2, 2), dtype=np.float64)
+    tmpF0 = np.zeros(S, dtype=np.float64)
+    tmpF1 = np.zeros(S, dtype=np.float64)
+    tmpP = np.zeros((S, S), dtype=np.float64)
+    lab0 = np.empty(n0, dtype=np.int64)
+    lab1 = np.empty(n1, dtype=np.int64)
+    ci = np.int64(0)
+    # Forward pass (0 .. last_cand) on (X_pre, V_pre).
+    for b in range(last_cand + 1):
+        for s0 in range(n0):
+            lab0[s0] = slot_label(kind0, p0, s0, X_pre, b)
+        for s1 in range(n1):
+            lab1[s1] = slot_label(kind1, p1, s1, X_pre, b)
+        if has_desc:
+            for g in range(G):
+                hpg = subtree_terms(n, b, g, E, X_pre, V_pre, par, desc, mark, tmpF0, tmpF1, tmpP)
+                for s0 in range(n0):
+                    l0 = lab0[s0]
+                    f0 = tmpF0[l0]
+                    for s1 in range(n1):
+                        l1 = lab1[s1]
+                        e = _read_E(E, n, l0, l1, b) + f0 + tmpF1[l1]
+                        if hpg:
+                            e += tmpP[l0, l1]
+                        if math.isnan(e) or math.isinf(e):
+                            return deltas, valid, splice_ok
+                        em[g, s0, s1] = e if e > neg_guard else NEG
+        else:
+            for s0 in range(n0):
+                l0 = lab0[s0]
+                for s1 in range(n1):
+                    e = _read_E(E, n, l0, lab1[s1], b)
+                    if math.isnan(e) or math.isinf(e):
+                        return deltas, valid, splice_ok
+                    em[0, s0, s1] = e if e > neg_guard else NEG
+        if b == 0:
+            i0c = slot_init(kind0, np.int64(cur0_pre[0]), init_copy, init_bottom, ldest)
+            i1c = slot_init(kind1, np.int64(cur1_pre[0]), init_copy, init_bottom, ldest)
+            cs = _gadd(_gadd(i0c, i1c, neg_guard), em[0, cur0_pre[0], cur1_pre[0]], neg_guard)
+            if not math.isfinite(cs) or abs(cs) >= fin_lim:
+                return deltas, valid, splice_ok
+            cur_step_pre[0] = cs
+            for s0 in range(n0):
+                i0 = slot_init(kind0, s0, init_copy, init_bottom, ldest)
+                for s1 in range(n1):
+                    i1 = slot_init(kind1, s1, init_copy, init_bottom, ldest)
+                    score[0, s0, s1] = _gadd(
+                        _gadd(_gadd(i0, i1, neg_guard), em[0, s0, s1], neg_guard), -cs, neg_guard
+                    )
+                    if G == 2:
+                        score[1, s0, s1] = NEG
+            if use_chk:
+                for gg in range(G):
+                    for s0 in range(n0):
+                        for s1 in range(n1):
+                            chk_score[0, gg, s0, s1] = score[gg, s0, s1]
+            continue
+        eb = b - 1
+        c_stay = astay[eb] + mstay[eb]
+        c_swap = astay[eb] + mmove[eb]
+        l_ain = ain[eb]
+        l_exit = bout[eb] + log_half
+        l_bstay = bstay[eb]
+        if G == 2:
+            for h in range(2):
+                for g in range(2):
+                    tv = gauge_children_terms(b, h, g, V_pre, child_tracks, mstay, mmove)
+                    if math.isnan(tv) or math.isinf(tv):
+                        return deltas, valid, splice_ok
+                    TG[h, g] = tv
+        t0c = _slot_log_transition_kernel(
+            kind0, np.int64(cur0_pre[eb]), np.int64(cur0_pre[b]), b, lstay, lmove, mstay, mmove, ain, astay, bout,
+            ldest, bstay, np.bool_(True),
+        )
+        t1c = _slot_log_transition_kernel(
+            kind1, np.int64(cur1_pre[eb]), np.int64(cur1_pre[b]), b, lstay, lmove, mstay, mmove, ain, astay, bout,
+            ldest, bstay, np.bool_(True),
+        )
+        cs = _gadd(_gadd(_gadd(t0c, t1c, neg_guard), TG[0, 0] if G == 2 else 0.0, neg_guard), em[0, cur0_pre[b], cur1_pre[b]], neg_guard)
+        if not math.isfinite(cs) or abs(cs) >= fin_lim:
+            return deltas, valid, splice_ok
+        cur_step_pre[b] = cs
+        for h in range(G):
+            for r1 in range(n1):
+                _max_slot_fwd_1d(
+                    score[h, :, r1], A[h, :, r1], kind0, n0, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        for h in range(G):
+            for s0 in range(n0):
+                _max_slot_fwd_1d(
+                    A[h, s0], Bm[h, s0], kind1, n1, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        if G == 1:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    pv = Bm[0, s0, s1]
+                    pred[0, s0, s1] = pv
+                    score[0, s0, s1] = _gadd(pv, _gadd(em[0, s0, s1], -cs, neg_guard), neg_guard)
+        else:
+            t00, t01 = TG[0, 0], TG[0, 1]
+            t10, t11 = TG[1, 0], TG[1, 1]
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    bm0 = Bm[0, s0, s1]
+                    bm1 = Bm[1, s0, s1]
+                    q0a = _gadd(bm0, t00, neg_guard)
+                    q0b = _gadd(bm1, t10, neg_guard)
+                    p_0 = q0a if q0a >= q0b else q0b
+                    q1a = _gadd(bm0, t01, neg_guard)
+                    q1b = _gadd(bm1, t11, neg_guard)
+                    p_1 = q1a if q1a >= q1b else q1b
+                    pred[0, s0, s1] = p_0
+                    pred[1, s0, s1] = p_1
+                    score[0, s0, s1] = _gadd(p_0, _gadd(em[0, s0, s1], -cs, neg_guard), neg_guard)
+                    score[1, s0, s1] = _gadd(p_1, _gadd(em[1, s0, s1], -cs, neg_guard), neg_guard)
+        if not use_chk and ci < n_cands and b == cands[ci]:
+            for g in range(G):
+                for s0 in range(n0):
+                    for s1 in range(n1):
+                        fwd_pred[ci, g, s0, s1] = pred[g, s0, s1]
+            ci += 1
+        elif use_chk and ((b + 1) % stride == 0) and (b + 1) <= last_cand:
+            c_idx = (b + 1) // stride
+            for gg in range(G):
+                for s0 in range(n0):
+                    for s1 in range(n1):
+                        chk_score[c_idx, gg, s0, s1] = score[gg, s0, s1]
+
+    # Backward pass (B - 1 .. first_cand) on (X_suf, V_suf).
+    for g in range(G):
+        for s0 in range(n0):
+            for s1 in range(n1):
+                score[g, s0, s1] = 0.0
+    ci = n_cands - 1
+    cur_seg_ci = np.int64(-1)
+    sw_suf_delta = 0.0
+    sw_fin_ok = True
+    z0 = np.int64(0)
+    z1 = np.int64(1)
+    for b in range(B - 1, first_cand - 1, -1):
+        for s0 in range(n0):
+            lab0[s0] = slot_label(kind0, p0, s0, X_suf, b)
+        for s1 in range(n1):
+            lab1[s1] = slot_label(kind1, p1, s1, X_suf, b)
+        eb = b - 1
+        t0c_suf = _slot_log_transition_kernel(
+            kind0, np.int64(cur0_suf[eb]), np.int64(cur0_suf[b]), b, lstay, lmove, mstay, mmove, ain, astay, bout,
+            ldest, bstay, np.bool_(True),
+        )
+        t1c_suf = _slot_log_transition_kernel(
+            kind1, np.int64(cur1_suf[eb]), np.int64(cur1_suf[b]), b, lstay, lmove, mstay, mmove, ain, astay, bout,
+            ldest, bstay, np.bool_(True),
+        )
+        if G == 2:
+            t00 = gauge_children_terms(b, z0, z0, V_suf, child_tracks, mstay, mmove)
+            t01 = gauge_children_terms(b, z0, z1, V_suf, child_tracks, mstay, mmove)
+            t10 = gauge_children_terms(b, z1, z0, V_suf, child_tracks, mstay, mmove)
+            t11 = gauge_children_terms(b, z1, z1, V_suf, child_tracks, mstay, mmove)
+            if math.isnan(t00) or math.isinf(t00) or math.isnan(t01) or math.isinf(t01) or math.isnan(t10) or math.isinf(t10) or math.isnan(t11) or math.isinf(t11):
+                return deltas, valid, splice_ok
+            t_cur_suf = _gadd(_gadd(t0c_suf, t1c_suf, neg_guard), t00, neg_guard)
+        else:
+            t00 = t01 = t10 = t11 = 0.0
+            t_cur_suf = _gadd(t0c_suf, t1c_suf, neg_guard)
+        if has_desc:
+            for g in range(G):
+                hpg = subtree_terms(n, b, g, E, X_suf, V_suf, par, desc, mark, tmpF0, tmpF1, tmpP)
+                for s0 in range(n0):
+                    l0 = lab0[s0]
+                    f0 = tmpF0[l0]
+                    for s1 in range(n1):
+                        l1 = lab1[s1]
+                        e = _read_E(E, n, l0, l1, b) + f0 + tmpF1[l1]
+                        if hpg:
+                            e += tmpP[l0, l1]
+                        if math.isnan(e) or math.isinf(e):
+                            return deltas, valid, splice_ok
+                        em[g, s0, s1] = e if e > neg_guard else NEG
+        else:
+            for s0 in range(n0):
+                l0 = lab0[s0]
+                for s1 in range(n1):
+                    e = _read_E(E, n, l0, lab1[s1], b)
+                    if math.isnan(e) or math.isinf(e):
+                        return deltas, valid, splice_ok
+                    em[0, s0, s1] = e if e > neg_guard else NEG
+        cs = _gadd(t_cur_suf, em[0, cur0_suf[b], cur1_suf[b]], neg_guard)
+        if not math.isfinite(cs) or abs(cs) >= fin_lim:
+            return deltas, valid, splice_ok
+        for g in range(G):
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    ev = _gadd(em[g, s0, s1], -cs, neg_guard)
+                    pred[g, s0, s1] = _gadd(score[g, s0, s1], ev, neg_guard)
+        t_sw_b = 0.0
+        if check_splice and sw_fin_ok:
+            s0_p = np.int64(sw0[eb])
+            s0_c = np.int64(sw0[b])
+            s1_p = np.int64(sw1[eb])
+            s1_c = np.int64(sw1[b])
+            g_p = np.int64(swg[eb]) if G == 2 else z0
+            g_c = np.int64(swg[b]) if G == 2 else z0
+            t0_sw = _slot_log_transition_kernel(
+                kind0, s0_p, s0_c, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True),
+            )
+            t1_sw = _slot_log_transition_kernel(
+                kind1, s1_p, s1_c, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True),
+            )
+            tg_sw = 0.0
+            if G == 2:
+                tg_sw = (t00 if g_c == 0 else t01) if g_p == 0 else (t10 if g_c == 0 else t11)
+            t_sw_b = _gadd(_gadd(t0_sw, t1_sw, neg_guard), tg_sw, neg_guard)
+            sw_step = _gadd(t_sw_b, em[g_c, s0_c, s1_c], neg_guard)
+            if not math.isfinite(sw_step) or abs(sw_step) >= fin_lim or abs(t_sw_b) >= fin_lim:
+                sw_fin_ok = False
+            else:
+                sw_suf_delta += sw_step - cs
+        if ci >= 0 and b == cands[ci]:
+            if use_chk:
+                need_ci = b // stride
+                if need_ci != cur_seg_ci:
+                    seg_lo = need_ci * stride
+                    seg_hi = seg_lo + stride
+                    if seg_hi > last_cand + 1:
+                        seg_hi = last_cand + 1
+                    for gg in range(G):
+                        for i0 in range(n0):
+                            for i1 in range(n1):
+                                f_score[gg, i0, i1] = chk_score[need_ci, gg, i0, i1]
+                    bk_start = 1 if seg_lo == 0 else seg_lo
+                    for bk in range(bk_start, seg_hi):
+                        _pairing_fwd_step(
+                            n, bk, kind0, kind1, p0, p1, n0, n1, G, has_desc, S,
+                            E, X_pre, V_pre, par, desc, child_tracks, mark,
+                            lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay,
+                            cur_step_pre[bk], neg_guard, log_half,
+                            lab0, lab1, tmpF0, tmpF1, tmpP, TG, em, f_score, A, Bm, seg_pred[bk - seg_lo],
+                        )
+                    cur_seg_ci = need_ci
+                fp_slice = seg_pred[b - cur_seg_ci * stride]
+            else:
+                fp_slice = fwd_pred[ci]
+            best = NEG
+            best_other = NEG
+            sw_g_j = np.int64(swg[b]) if (check_splice and G == 2) else z0
+            sw_0_j = np.int64(sw0[b]) if check_splice else z0
+            sw_1_j = np.int64(sw1[b]) if check_splice else z0
+            for g in range(G):
+                for s0 in range(n0):
+                    for s1 in range(n1):
+                        val = _gadd(fp_slice[g, s0, s1], pred[g, s0, s1], neg_guard)
+                        if val > best:
+                            best = val
+                        if check_splice and (g != sw_g_j or s0 != sw_0_j or s1 != sw_1_j):
+                            if val > best_other:
+                                best_other = val
+            t0_os = _slot_log_transition_kernel(
+                kind0, np.int64(cur0_pre[eb]), np.int64(cur0_suf[b]), b, lstay, lmove, mstay, mmove, ain, astay, bout,
+                ldest, bstay, np.bool_(True),
+            )
+            t1_os = _slot_log_transition_kernel(
+                kind1, np.int64(cur1_pre[eb]), np.int64(cur1_suf[b]), b, lstay, lmove, mstay, mmove, ain, astay, bout,
+                ldest, bstay, np.bool_(True),
+            )
+            tg_os = _gauge_children_splice(b, z0, z0, V_pre, V_suf, child_tracks, mstay, mmove) if G == 2 else 0.0
+            t_orig_to_suf = _gadd(_gadd(t0_os, t1_os, neg_guard), tg_os, neg_guard)
+            if math.isfinite(best) and abs(best) < fin_lim and math.isfinite(t_orig_to_suf) and abs(t_orig_to_suf) < fin_lim:
+                deltas[ci] = best + (t_cur_suf - t_orig_to_suf)
+                valid[ci] = True
+                if check_splice:
+                    if not sw_fin_ok:
+                        splice_ok[ci] = False
+                    else:
+                        t0_ow = _slot_log_transition_kernel(
+                            kind0, np.int64(cur0_pre[eb]), sw_0_j, b, lstay, lmove, mstay, mmove, ain, astay, bout,
+                            ldest, bstay, np.bool_(True),
+                        )
+                        t1_ow = _slot_log_transition_kernel(
+                            kind1, np.int64(cur1_pre[eb]), sw_1_j, b, lstay, lmove, mstay, mmove, ain, astay, bout,
+                            ldest, bstay, np.bool_(True),
+                        )
+                        tg_ow = _gauge_children_splice(b, z0, sw_g_j, V_pre, V_suf, child_tracks, mstay, mmove) if G == 2 else 0.0
+                        t_orig_to_sw = _gadd(_gadd(t0_ow, t1_ow, neg_guard), tg_ow, neg_guard)
+                        if math.isfinite(t_orig_to_sw) and abs(t_orig_to_sw) < fin_lim:
+                            splice_val = (t_orig_to_sw - t_sw_b) + sw_suf_delta
+                            round_tol = 1e-12 * float(B) * (1.0 + abs(best))
+                            if round_tol < 1e-12:
+                                round_tol = 1e-12
+                            mtol = round_tol if (match_tol_cap <= 0.0 or round_tol < match_tol_cap) else match_tol_cap
+                            if mtol > gap_tol:
+                                mtol = gap_tol
+                            splice_ok[ci] = (abs(best - splice_val) <= mtol) and (best_other < best - gap_tol)
+                        else:
+                            splice_ok[ci] = False
+            else:
+                splice_ok[ci] = False
+            ci -= 1
+        if b == first_cand:
+            break
+        c_stay = astay[eb] + mstay[eb]
+        c_swap = astay[eb] + mmove[eb]
+        l_ain = ain[eb]
+        l_exit = bout[eb] + log_half
+        l_bstay = bstay[eb]
+        if G == 1:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    Bm[0, s0, s1] = pred[0, s0, s1]
+        else:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    bi0 = pred[0, s0, s1]
+                    bi1 = pred[1, s0, s1]
+                    q0a = _gadd(t00, bi0, neg_guard)
+                    q0b = _gadd(t01, bi1, neg_guard)
+                    Bm[0, s0, s1] = q0a if q0a >= q0b else q0b
+                    q1a = _gadd(t10, bi0, neg_guard)
+                    q1b = _gadd(t11, bi1, neg_guard)
+                    Bm[1, s0, s1] = q1a if q1a >= q1b else q1b
+        for h in range(G):
+            for s0 in range(n0):
+                _max_slot_bwd_1d(
+                    Bm[h, s0], A[h, s0], kind1, n1, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        for h in range(G):
+            for r1 in range(n1):
+                _max_slot_bwd_1d(
+                    A[h, :, r1], score[h, :, r1], kind0, n0, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+    return deltas, valid, splice_ok
+
+
+def pairing_child_scores_splice(
+    n,
+    kinds,
+    parents,
+    cands,
+    E,
+    X_pre,
+    V_pre,
+    X_suf,
+    V_suf,
+    par,
+    desc,
+    child_tracks,
+    mark,
+    S,
+    lstay,
+    lmove,
+    mstay,
+    mmove,
+    ain,
+    astay,
+    bout,
+    init_copy,
+    init_bottom,
+    ldest,
+    cur0_pre,
+    cur1_pre,
+    cur0_suf,
+    cur1_suf,
+    sw0,
+    sw1,
+    swg,
+    check_splice,
+    splice_tol,
+    bstay,
+    match_tol_cap=5e-10,
+):
+    """Exact pure max-product splice deltas for overlapping descendants across candidate edges ``cands``."""
+    return _pairing_child_scores_splice_kernel(
+        n, kinds, parents, cands, E, X_pre, V_pre, X_suf, V_suf, par, desc, child_tracks, mark, S,
+        lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+        cur0_pre, cur1_pre, cur0_suf, cur1_suf, sw0, sw1, swg, np.bool_(check_splice),
+        float(splice_tol), float(match_tol_cap),
+        ro_view(bstay), np.int64(_VITERBI_ARG_BUDGET_BYTES),
+    )
+
+
+@kernel(overloads=_OVERLOADS["_overlap_tables_kernel"], cache=True, nogil=True)
+def _overlap_tables_kernel(
+    n, kinds, parents, E, X_pre, V_pre, X_suf, V_suf, par, desc, child_tracks, mark, S,
+    lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+    cur0_pre, cur1_pre, cur0_suf, cur1_suf, bstay,
+):
+    """Compute dense forward score table on ``(X_pre, V_pre)`` and backward inclusive table on ``(X_suf, V_suf)``."""
+    B = E.shape[3]
+    kind0 = kinds[0]
+    kind1 = kinds[1]
+    p0 = parents[0]
+    p1 = parents[1]
+    n0 = S + 2 if kind0 == 1 else S
+    n1 = S + 2 if kind1 == 1 else S
+    G = 2 if len(child_tracks) > 0 else 1
+    has_desc = len(desc) > 0
+    neg_guard = NEG * 0.5
+    fin_lim = 1.0e100
+    log_half = math.log(0.5)
+    z0 = np.int64(0)
+    z1 = np.int64(1)
+
+    fwd_score = np.full((B, G, n0, n1), NEG)
+    bwd_inc = np.full((B, G, n0, n1), NEG)
+    t_cur_suf_arr = np.zeros(B, dtype=np.float64)
+    if B == 0:
+        return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(True)
+
+    em = np.empty((G, n0, n1))
+    A = np.empty((G, n0, n1))
+    Bm = np.empty((G, n0, n1))
+    score = np.full((G, n0, n1), NEG)
+    lab0 = np.empty(n0, dtype=np.int64)
+    lab1 = np.empty(n1, dtype=np.int64)
+    tmpF0 = np.zeros(S)
+    tmpF1 = np.zeros(S)
+    tmpP = np.zeros((S, S))
+    TG = np.zeros((2, 2))
+    init0 = np.empty(n0)
+    init1 = np.empty(n1)
+    for s0 in range(n0):
+        init0[s0] = slot_init(kind0, s0, init_copy, init_bottom, ldest)
+    for s1 in range(n1):
+        init1[s1] = slot_init(kind1, s1, init_copy, init_bottom, ldest)
+
+    # Forward pass on (X_pre, V_pre), b = 0 .. B - 1.
+    for s0 in range(n0):
+        lab0[s0] = slot_label(kind0, p0, s0, X_pre, z0)
+    for s1 in range(n1):
+        lab1[s1] = slot_label(kind1, p1, s1, X_pre, z0)
+    if has_desc:
+        for g in range(G):
+            hpg = subtree_terms(n, z0, g, E, X_pre, V_pre, par, desc, mark, tmpF0, tmpF1, tmpP)
+            for s0 in range(n0):
+                l0 = lab0[s0]
+                f0 = tmpF0[l0]
+                for s1 in range(n1):
+                    l1 = lab1[s1]
+                    e = _read_E(E, n, l0, l1, z0) + f0 + tmpF1[l1]
+                    if hpg:
+                        e += tmpP[l0, l1]
+                    if math.isnan(e) or math.isinf(e):
+                        return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(False)
+                    em[g, s0, s1] = e if e > neg_guard else NEG
+    else:
+        for s0 in range(n0):
+            l0 = lab0[s0]
+            for s1 in range(n1):
+                e = _read_E(E, n, l0, lab1[s1], z0)
+                if math.isnan(e) or math.isinf(e):
+                    return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(False)
+                em[0, s0, s1] = e if e > neg_guard else NEG
+    cs0 = _gadd(_gadd(init0[cur0_pre[0]], init1[cur1_pre[0]], neg_guard), em[0, cur0_pre[0], cur1_pre[0]], neg_guard)
+    if not math.isfinite(cs0) or abs(cs0) >= fin_lim:
+        return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(False)
+    for s0 in range(n0):
+        i0v = init0[s0]
+        for s1 in range(n1):
+            v = _gadd(_gadd(i0v, init1[s1], neg_guard), _gadd(em[0, s0, s1], -cs0, neg_guard), neg_guard)
+            score[0, s0, s1] = v
+            fwd_score[0, 0, s0, s1] = v
+            if G == 2:
+                score[1, s0, s1] = NEG
+                fwd_score[0, 1, s0, s1] = NEG
+    for b in range(1, B):
+        eb = b - 1
+        for s0 in range(n0):
+            lab0[s0] = slot_label(kind0, p0, s0, X_pre, b)
+        for s1 in range(n1):
+            lab1[s1] = slot_label(kind1, p1, s1, X_pre, b)
+        c_stay = astay[eb] + mstay[eb]
+        c_swap = astay[eb] + mmove[eb]
+        l_ain = ain[eb]
+        l_exit = bout[eb] + log_half
+        l_bstay = bstay[eb]
+        if G == 2:
+            for g0 in range(2):
+                for g1 in range(2):
+                    tg = gauge_children_terms(b, g0, g1, V_pre, child_tracks, mstay, mmove)
+                    if math.isnan(tg) or math.isinf(tg):
+                        return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(False)
+                    TG[g0, g1] = tg
+        if has_desc:
+            for g in range(G):
+                hpg = subtree_terms(n, b, g, E, X_pre, V_pre, par, desc, mark, tmpF0, tmpF1, tmpP)
+                for s0 in range(n0):
+                    l0 = lab0[s0]
+                    f0 = tmpF0[l0]
+                    for s1 in range(n1):
+                        l1 = lab1[s1]
+                        e = _read_E(E, n, l0, l1, b) + f0 + tmpF1[l1]
+                        if hpg:
+                            e += tmpP[l0, l1]
+                        if math.isnan(e) or math.isinf(e):
+                            return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(False)
+                        em[g, s0, s1] = e if e > neg_guard else NEG
+        else:
+            for s0 in range(n0):
+                l0 = lab0[s0]
+                for s1 in range(n1):
+                    e = _read_E(E, n, l0, lab1[s1], b)
+                    if math.isnan(e) or math.isinf(e):
+                        return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(False)
+                    em[0, s0, s1] = e if e > neg_guard else NEG
+        t0c = _slot_log_transition_kernel(
+            kind0, np.int64(cur0_pre[eb]), np.int64(cur0_pre[b]), b, lstay, lmove, mstay, mmove, ain, astay, bout,
+            ldest, bstay, np.bool_(True),
+        )
+        t1c = _slot_log_transition_kernel(
+            kind1, np.int64(cur1_pre[eb]), np.int64(cur1_pre[b]), b, lstay, lmove, mstay, mmove, ain, astay, bout,
+            ldest, bstay, np.bool_(True),
+        )
+        cs = _gadd(_gadd(_gadd(t0c, t1c, neg_guard), TG[0, 0] if G == 2 else 0.0, neg_guard), em[0, cur0_pre[b], cur1_pre[b]], neg_guard)
+        if not math.isfinite(cs) or abs(cs) >= fin_lim:
+            return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(False)
+        for h in range(G):
+            for r1 in range(n1):
+                _max_slot_fwd_1d(
+                    score[h, :, r1], A[h, :, r1], kind0, n0, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        for h in range(G):
+            for s0 in range(n0):
+                _max_slot_fwd_1d(
+                    A[h, s0], Bm[h, s0], kind1, n1, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        if G == 1:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    v = _gadd(Bm[0, s0, s1], _gadd(em[0, s0, s1], -cs, neg_guard), neg_guard)
+                    score[0, s0, s1] = v
+                    fwd_score[b, 0, s0, s1] = v
+        else:
+            t00, t01 = TG[0, 0], TG[0, 1]
+            t10, t11 = TG[1, 0], TG[1, 1]
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    bm0 = Bm[0, s0, s1]
+                    bm1 = Bm[1, s0, s1]
+                    q0a = _gadd(bm0, t00, neg_guard)
+                    q0b = _gadd(bm1, t10, neg_guard)
+                    p_0 = q0a if q0a >= q0b else q0b
+                    q1a = _gadd(bm0, t01, neg_guard)
+                    q1b = _gadd(bm1, t11, neg_guard)
+                    p_1 = q1a if q1a >= q1b else q1b
+                    v0 = _gadd(p_0, _gadd(em[0, s0, s1], -cs, neg_guard), neg_guard)
+                    v1 = _gadd(p_1, _gadd(em[1, s0, s1], -cs, neg_guard), neg_guard)
+                    score[0, s0, s1] = v0
+                    score[1, s0, s1] = v1
+                    fwd_score[b, 0, s0, s1] = v0
+                    fwd_score[b, 1, s0, s1] = v1
+
+    # Backward pass on (X_suf, V_suf), b = B - 1 .. 1.
+    for g in range(G):
+        for s0 in range(n0):
+            for s1 in range(n1):
+                score[g, s0, s1] = 0.0
+    for b in range(B - 1, 0, -1):
+        eb = b - 1
+        for s0 in range(n0):
+            lab0[s0] = slot_label(kind0, p0, s0, X_suf, b)
+        for s1 in range(n1):
+            lab1[s1] = slot_label(kind1, p1, s1, X_suf, b)
+        t0c_suf = _slot_log_transition_kernel(
+            kind0, np.int64(cur0_suf[eb]), np.int64(cur0_suf[b]), b, lstay, lmove, mstay, mmove, ain, astay, bout,
+            ldest, bstay, np.bool_(True),
+        )
+        t1c_suf = _slot_log_transition_kernel(
+            kind1, np.int64(cur1_suf[eb]), np.int64(cur1_suf[b]), b, lstay, lmove, mstay, mmove, ain, astay, bout,
+            ldest, bstay, np.bool_(True),
+        )
+        if G == 2:
+            t00 = gauge_children_terms(b, z0, z0, V_suf, child_tracks, mstay, mmove)
+            t01 = gauge_children_terms(b, z0, z1, V_suf, child_tracks, mstay, mmove)
+            t10 = gauge_children_terms(b, z1, z0, V_suf, child_tracks, mstay, mmove)
+            t11 = gauge_children_terms(b, z1, z1, V_suf, child_tracks, mstay, mmove)
+            if math.isnan(t00) or math.isinf(t00) or math.isnan(t01) or math.isinf(t01) or math.isnan(t10) or math.isinf(t10) or math.isnan(t11) or math.isinf(t11):
+                return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(False)
+            t_cur_suf = _gadd(_gadd(t0c_suf, t1c_suf, neg_guard), t00, neg_guard)
+        else:
+            t00 = t01 = t10 = t11 = 0.0
+            t_cur_suf = _gadd(t0c_suf, t1c_suf, neg_guard)
+        t_cur_suf_arr[b] = t_cur_suf
+        if has_desc:
+            for g in range(G):
+                hpg = subtree_terms(n, b, g, E, X_suf, V_suf, par, desc, mark, tmpF0, tmpF1, tmpP)
+                for s0 in range(n0):
+                    l0 = lab0[s0]
+                    f0 = tmpF0[l0]
+                    for s1 in range(n1):
+                        l1 = lab1[s1]
+                        e = _read_E(E, n, l0, l1, b) + f0 + tmpF1[l1]
+                        if hpg:
+                            e += tmpP[l0, l1]
+                        if math.isnan(e) or math.isinf(e):
+                            return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(False)
+                        em[g, s0, s1] = e if e > neg_guard else NEG
+        else:
+            for s0 in range(n0):
+                l0 = lab0[s0]
+                for s1 in range(n1):
+                    e = _read_E(E, n, l0, lab1[s1], b)
+                    if math.isnan(e) or math.isinf(e):
+                        return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(False)
+                    em[0, s0, s1] = e if e > neg_guard else NEG
+        cs = _gadd(t_cur_suf, em[0, cur0_suf[b], cur1_suf[b]], neg_guard)
+        if not math.isfinite(cs) or abs(cs) >= fin_lim:
+            return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(False)
+        for g in range(G):
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    v = _gadd(score[g, s0, s1], _gadd(em[g, s0, s1], -cs, neg_guard), neg_guard)
+                    bwd_inc[b, g, s0, s1] = v
+        c_stay = astay[eb] + mstay[eb]
+        c_swap = astay[eb] + mmove[eb]
+        l_ain = ain[eb]
+        l_exit = bout[eb] + log_half
+        l_bstay = bstay[eb]
+        if G == 1:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    Bm[0, s0, s1] = bwd_inc[b, 0, s0, s1]
+        else:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    bi0 = bwd_inc[b, 0, s0, s1]
+                    bi1 = bwd_inc[b, 1, s0, s1]
+                    q0a = _gadd(t00, bi0, neg_guard)
+                    q0b = _gadd(t01, bi1, neg_guard)
+                    Bm[0, s0, s1] = q0a if q0a >= q0b else q0b
+                    q1a = _gadd(t10, bi0, neg_guard)
+                    q1b = _gadd(t11, bi1, neg_guard)
+                    Bm[1, s0, s1] = q1a if q1a >= q1b else q1b
+        for h in range(G):
+            for s0 in range(n0):
+                _max_slot_bwd_1d(
+                    Bm[h, s0], A[h, s0], kind1, n1, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        for h in range(G):
+            for r1 in range(n1):
+                _max_slot_bwd_1d(
+                    A[h, :, r1], score[h, :, r1], kind0, n0, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+    return fwd_score, bwd_inc, t_cur_suf_arr, np.bool_(True)
+
+
+@kernel(overloads=_OVERLOADS["_overlap_trace_c0_kernel"], cache=True, nogil=True)
+def _overlap_trace_c0_kernel(
+    cands, fwd_score, bwd_inc, kind0, kind1, S, V_pre, V_suf, child_tracks,
+    lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay,
+    cur0_pre, cur1_pre, sw0, sw1, swg, tol, max_back, max_fwd,
+):
+    """Trace exact bounded local deviation window ``[b_lo, b_hi)`` of first overlap child around each edge ``j``."""
+    n_cands = len(cands)
+    B, G, n0, n1 = fwd_score.shape
+    neg_guard = NEG * 0.5
+    log_half = math.log(0.5)
+    z0 = np.int64(0)
+    z1 = np.int64(1)
+    tr_ok = np.zeros(n_cands, dtype=np.bool_)
+    b_lo_arr = np.zeros(n_cands, dtype=np.int64)
+    b_hi_arr = np.zeros(n_cands, dtype=np.int64)
+    max_w = max_back + max_fwd + 1
+    p0_out = np.empty((n_cands, max_w), dtype=np.int32)
+    p1_out = np.empty((n_cands, max_w), dtype=np.int32)
+    pg_out = np.empty((n_cands, max_w), dtype=np.int32)
+
+    A = np.empty((G, n0, n1))
+    Bm = np.empty((G, n0, n1))
+    fpred = np.empty((G, n0, n1))
+    back_0 = np.empty(max_back + 1, dtype=np.int32)
+    back_1 = np.empty(max_back + 1, dtype=np.int32)
+    back_g = np.empty(max_back + 1, dtype=np.int32)
+    fwd_0 = np.empty(max_fwd + 1, dtype=np.int32)
+    fwd_1 = np.empty(max_fwd + 1, dtype=np.int32)
+    fwd_g = np.empty(max_fwd + 1, dtype=np.int32)
+
+    min_j = B
+    max_j = z0
+    for ci in range(n_cands):
+        jc = cands[ci]
+        if 0 < jc < B:
+            if jc < min_j:
+                min_j = jc
+            if jc > max_j:
+                max_j = jc
+    if min_j >= B:
+        return tr_ok, b_lo_arr, b_hi_arr, p0_out, p1_out, pg_out
+
+    # Certify exact prefix optimality of (0, cur0_pre[:b+1], cur1_pre[:b+1]) on [0..b]
+    # and suffix optimality of (swg[b:], sw0[b:], sw1[b:]) on [b..B-1] before accepting coalescence.
+    pre_opt = np.zeros(B, dtype=np.bool_)
+    suf_opt = np.zeros(B, dtype=np.bool_)
+    t0_vec = np.empty(n0, dtype=np.float64)
+    t1_vec = np.empty(n1, dtype=np.float64)
+    if fwd_score[0, 0, cur0_pre[0], cur1_pre[0]] > neg_guard:
+        pre_opt[0] = True
+        for b in range(1, max_j):
+            pb = b - 1
+            c0_b = np.int64(cur0_pre[b])
+            c1_b = np.int64(cur1_pre[b])
+            if fwd_score[b, 0, c0_b, c1_b] <= neg_guard:
+                break
+            p0_ref = np.int64(cur0_pre[pb])
+            p1_ref = np.int64(cur1_pre[pb])
+            for r0 in range(n0):
+                t0_vec[r0] = _slot_log_transition_kernel(
+                    kind0, r0, c0_b, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True)
+                )
+            for r1 in range(n1):
+                t1_vec[r1] = _slot_log_transition_kernel(
+                    kind1, r1, c1_b, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True)
+                )
+            v_cur = NEG
+            best_other = NEG
+            for gp in range(G):
+                tg = gauge_children_terms(b, gp, z0, V_pre, child_tracks, mstay, mmove) if G == 2 else 0.0
+                for r0 in range(n0):
+                    t0v = t0_vec[r0]
+                    for r1 in range(n1):
+                        v = _gadd(_gadd(_gadd(fwd_score[pb, gp, r0, r1], t0v, neg_guard), t1_vec[r1], neg_guard), tg, neg_guard)
+                        if gp == 0 and r0 == p0_ref and r1 == p1_ref:
+                            v_cur = v
+                        elif v > best_other:
+                            best_other = v
+            if v_cur > neg_guard and best_other < v_cur - tol:
+                pre_opt[b] = True
+            else:
+                break
+
+    g_last = np.int64(swg[B - 1]) if G == 2 else z0
+    if bwd_inc[B - 1, g_last, sw0[B - 1], sw1[B - 1]] > neg_guard:
+        suf_opt[B - 1] = True
+        for b in range(B - 2, min_j - 1, -1):
+            nb_idx = b + 1
+            g_b = np.int64(swg[b]) if G == 2 else z0
+            s0_b = np.int64(sw0[b])
+            s1_b = np.int64(sw1[b])
+            if bwd_inc[b, g_b, s0_b, s1_b] <= neg_guard:
+                break
+            g_n = np.int64(swg[nb_idx]) if G == 2 else z0
+            s0_n = np.int64(sw0[nb_idx])
+            s1_n = np.int64(sw1[nb_idx])
+            for s0 in range(n0):
+                t0_vec[s0] = _slot_log_transition_kernel(
+                    kind0, s0_b, s0, nb_idx, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True)
+                )
+            for s1 in range(n1):
+                t1_vec[s1] = _slot_log_transition_kernel(
+                    kind1, s1_b, s1, nb_idx, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True)
+                )
+            v_sw = NEG
+            best_other = NEG
+            for gn in range(G):
+                tg = gauge_children_terms(nb_idx, g_b, gn, V_suf, child_tracks, mstay, mmove) if G == 2 else 0.0
+                for s0 in range(n0):
+                    t0v = t0_vec[s0]
+                    for s1 in range(n1):
+                        v = _gadd(_gadd(_gadd(t0v, t1_vec[s1], neg_guard), tg, neg_guard), bwd_inc[nb_idx, gn, s0, s1], neg_guard)
+                        if gn == g_n and s0 == s0_n and s1 == s1_n:
+                            v_sw = v
+                        elif v > best_other:
+                            best_other = v
+            if v_sw > neg_guard and best_other < v_sw - tol:
+                suf_opt[b] = True
+            else:
+                break
+
+    for ci in range(n_cands):
+        j = cands[ci]
+        if j <= 0 or j >= B:
+            continue
+        eb = j - 1
+        c_stay = astay[eb] + mstay[eb]
+        c_swap = astay[eb] + mmove[eb]
+        l_ain = ain[eb]
+        l_exit = bout[eb] + log_half
+        l_bstay = bstay[eb]
+        for h in range(G):
+            for r1 in range(n1):
+                _max_slot_fwd_1d(
+                    fwd_score[eb, h, :, r1], A[h, :, r1], kind0, n0, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        for h in range(G):
+            for s0 in range(n0):
+                _max_slot_fwd_1d(
+                    A[h, s0], Bm[h, s0], kind1, n1, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        if G == 1:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    fpred[0, s0, s1] = Bm[0, s0, s1]
+        else:
+            t00 = _gauge_children_splice(j, z0, z0, V_pre, V_suf, child_tracks, mstay, mmove)
+            t01 = _gauge_children_splice(j, z0, z1, V_pre, V_suf, child_tracks, mstay, mmove)
+            t10 = _gauge_children_splice(j, z1, z0, V_pre, V_suf, child_tracks, mstay, mmove)
+            t11 = _gauge_children_splice(j, z1, z1, V_pre, V_suf, child_tracks, mstay, mmove)
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    bm0 = Bm[0, s0, s1]
+                    bm1 = Bm[1, s0, s1]
+                    q0a = _gadd(bm0, t00, neg_guard)
+                    q0b = _gadd(bm1, t10, neg_guard)
+                    fpred[0, s0, s1] = q0a if q0a >= q0b else q0b
+                    q1a = _gadd(bm0, t01, neg_guard)
+                    q1b = _gadd(bm1, t11, neg_guard)
+                    fpred[1, s0, s1] = q1a if q1a >= q1b else q1b
+        best = NEG
+        sec = NEG
+        bg = z0
+        b0 = z0
+        b1 = z0
+        for g in range(G):
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    v = _gadd(fpred[g, s0, s1], bwd_inc[j, g, s0, s1], neg_guard)
+                    if v > best:
+                        sec = best
+                        best = v
+                        bg = g
+                        b0 = s0
+                        b1 = s1
+                    elif v > sec:
+                        sec = v
+        if best <= neg_guard or sec >= best - tol:
+            continue
+
+        # Backward trace from j to find b_lo <= j where optimal path coalesces onto (0, cur0_pre, cur1_pre).
+        nb = np.int64(0)
+        cg, c0, c1 = bg, b0, b1
+        ok_b = False
+        b_cur = j
+        while nb <= max_back and b_cur > 0:
+            pb = b_cur - 1
+            best_p = NEG
+            sec_p = NEG
+            pg_s = z0
+            p0_s = z0
+            p1_s = z0
+            for gp in range(G):
+                tg = (
+                    (_gauge_children_splice(b_cur, gp, cg, V_pre, V_suf, child_tracks, mstay, mmove) if b_cur == j
+                     else gauge_children_terms(b_cur, gp, cg, V_pre, child_tracks, mstay, mmove))
+                    if G == 2
+                    else 0.0
+                )
+                for r0 in range(n0):
+                    t0 = _slot_log_transition_kernel(
+                        kind0, r0, c0, b_cur, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True)
+                    )
+                    for r1 in range(n1):
+                        t1 = _slot_log_transition_kernel(
+                            kind1, r1, c1, b_cur, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True)
+                        )
+                        v = _gadd(_gadd(_gadd(fwd_score[pb, gp, r0, r1], t0, neg_guard), t1, neg_guard), tg, neg_guard)
+                        if v > best_p:
+                            sec_p = best_p
+                            best_p = v
+                            pg_s = gp
+                            p0_s = r0
+                            p1_s = r1
+                        elif v > sec_p:
+                            sec_p = v
+            if best_p <= neg_guard or sec_p >= best_p - tol:
+                break
+            if pre_opt[pb] and pg_s == 0 and p0_s == cur0_pre[pb] and p1_s == cur1_pre[pb]:
+                ok_b = True
+                break
+            if nb >= max_back or pb == 0:
+                break
+            back_0[nb] = np.int32(p0_s)
+            back_1[nb] = np.int32(p1_s)
+            back_g[nb] = np.int32(pg_s)
+            nb += 1
+            cg, c0, c1 = pg_s, p0_s, p1_s
+            b_cur = pb
+        if not ok_b:
+            continue
+        b_lo = j - nb
+
+        # Forward trace from j to find b_hi >= j where optimal path coalesces onto (swg, sw0, sw1).
+        nf = np.int64(0)
+        cg, c0, c1 = bg, b0, b1
+        ok_f = False
+        b_cur = j
+        while nf <= max_fwd and b_cur < B:
+            swg_b = np.int64(swg[b_cur]) if G == 2 else z0
+            if suf_opt[b_cur] and cg == swg_b and c0 == sw0[b_cur] and c1 == sw1[b_cur]:
+                ok_f = True
+                break
+            if nf >= max_fwd or b_cur + 1 >= B:
+                break
+            fwd_0[nf] = np.int32(c0)
+            fwd_1[nf] = np.int32(c1)
+            fwd_g[nf] = np.int32(cg)
+            nf += 1
+            nb_idx = b_cur + 1
+            best_n = NEG
+            sec_n = NEG
+            ng_s = z0
+            n0_s = z0
+            n1_s = z0
+            for gn in range(G):
+                tg = gauge_children_terms(nb_idx, cg, gn, V_suf, child_tracks, mstay, mmove) if G == 2 else 0.0
+                for s0 in range(n0):
+                    t0 = _slot_log_transition_kernel(
+                        kind0, c0, s0, nb_idx, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True)
+                    )
+                    for s1 in range(n1):
+                        t1 = _slot_log_transition_kernel(
+                            kind1, c1, s1, nb_idx, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True)
+                        )
+                        v = _gadd(_gadd(_gadd(t0, t1, neg_guard), tg, neg_guard), bwd_inc[nb_idx, gn, s0, s1], neg_guard)
+                        if v > best_n:
+                            sec_n = best_n
+                            best_n = v
+                            ng_s = gn
+                            n0_s = s0
+                            n1_s = s1
+                        elif v > sec_n:
+                            sec_n = v
+            if best_n <= neg_guard or sec_n >= best_n - tol:
+                break
+            cg, c0, c1 = ng_s, n0_s, n1_s
+            b_cur = nb_idx
+        if not ok_f:
+            continue
+        b_hi = j + nf
+        if b_lo <= 0 or b_hi >= B:
+            continue
+        w = b_hi - b_lo
+        if w > max_w:
+            continue
+        for k in range(nb):
+            src_k = nb - 1 - k
+            p0_out[ci, k] = back_0[src_k]
+            p1_out[ci, k] = back_1[src_k]
+            pg_out[ci, k] = back_g[src_k]
+        for k in range(nf):
+            p0_out[ci, nb + k] = fwd_0[k]
+            p1_out[ci, nb + k] = fwd_1[k]
+            pg_out[ci, nb + k] = fwd_g[k]
+        b_lo_arr[ci] = b_lo
+        b_hi_arr[ci] = b_hi
+        tr_ok[ci] = True
+    return tr_ok, b_lo_arr, b_hi_arr, p0_out, p1_out, pg_out
+
+
+@kernel(overloads=_OVERLOADS["_overlap_c1_local_delta_kernel"], cache=True, nogil=True)
+def _overlap_c1_local_delta_kernel(
+    n, kinds, parents, j, b_lo, b_hi, E, X_work, V_work, par, desc, child_tracks, mark, S,
+    lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay,
+    cur0_pre, cur1_pre, cur0_suf, cur1_suf, fwd_in, bwd_bhi, t_cur_suf_bhi,
+):
+    """Exact local-window forward Viterbi delta for second overlap child across ``[b_lo, b_hi)`` stitched at ``b_hi``."""
+    kind0 = kinds[0]
+    kind1 = kinds[1]
+    p0 = parents[0]
+    p1 = parents[1]
+    G, n0, n1 = fwd_in.shape
+    has_desc = len(desc) > 0
+    neg_guard = NEG * 0.5
+    fin_lim = 1.0e100
+    log_half = math.log(0.5)
+    z0 = np.int64(0)
+    z1 = np.int64(1)
+
+    score = fwd_in.copy()
+    em = np.empty((G, n0, n1))
+    A = np.empty((G, n0, n1))
+    Bm = np.empty((G, n0, n1))
+    lab0 = np.empty(n0, dtype=np.int64)
+    lab1 = np.empty(n1, dtype=np.int64)
+    tmpF0 = np.zeros(S)
+    tmpF1 = np.zeros(S)
+    tmpP = np.zeros((S, S))
+    TG = np.zeros((2, 2))
+
+    for b in range(b_lo, b_hi):
+        eb = b - 1
+        for s0 in range(n0):
+            lab0[s0] = slot_label(kind0, p0, s0, X_work, b)
+        for s1 in range(n1):
+            lab1[s1] = slot_label(kind1, p1, s1, X_work, b)
+        c_stay = astay[eb] + mstay[eb]
+        c_swap = astay[eb] + mmove[eb]
+        l_ain = ain[eb]
+        l_exit = bout[eb] + log_half
+        l_bstay = bstay[eb]
+        if G == 2:
+            for g0 in range(2):
+                for g1 in range(2):
+                    tg = gauge_children_terms(b, g0, g1, V_work, child_tracks, mstay, mmove)
+                    if math.isnan(tg) or math.isinf(tg):
+                        return 0.0, np.bool_(False)
+                    TG[g0, g1] = tg
+        if has_desc:
+            for g in range(G):
+                hpg = subtree_terms(n, b, g, E, X_work, V_work, par, desc, mark, tmpF0, tmpF1, tmpP)
+                for s0 in range(n0):
+                    l0 = lab0[s0]
+                    f0 = tmpF0[l0]
+                    for s1 in range(n1):
+                        l1 = lab1[s1]
+                        e = _read_E(E, n, l0, l1, b) + f0 + tmpF1[l1]
+                        if hpg:
+                            e += tmpP[l0, l1]
+                        if math.isnan(e) or math.isinf(e):
+                            return 0.0, np.bool_(False)
+                        em[g, s0, s1] = e if e > neg_guard else NEG
+        else:
+            for s0 in range(n0):
+                l0 = lab0[s0]
+                for s1 in range(n1):
+                    e = _read_E(E, n, l0, lab1[s1], b)
+                    if math.isnan(e) or math.isinf(e):
+                        return 0.0, np.bool_(False)
+                    em[0, s0, s1] = e if e > neg_guard else NEG
+        c0_prev = np.int64(cur0_pre[eb] if eb < j else cur0_suf[eb])
+        c0_curr = np.int64(cur0_pre[b] if b < j else cur0_suf[b])
+        c1_prev = np.int64(cur1_pre[eb] if eb < j else cur1_suf[eb])
+        c1_curr = np.int64(cur1_pre[b] if b < j else cur1_suf[b])
+        t0c = _slot_log_transition_kernel(
+            kind0, c0_prev, c0_curr, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True)
+        )
+        t1c = _slot_log_transition_kernel(
+            kind1, c1_prev, c1_curr, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True)
+        )
+        cs = _gadd(_gadd(_gadd(t0c, t1c, neg_guard), TG[0, 0] if G == 2 else 0.0, neg_guard), em[0, c0_curr, c1_curr], neg_guard)
+        if not math.isfinite(cs) or abs(cs) >= fin_lim:
+            return 0.0, np.bool_(False)
+        for h in range(G):
+            for r1 in range(n1):
+                _max_slot_fwd_1d(
+                    score[h, :, r1], A[h, :, r1], kind0, n0, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        for h in range(G):
+            for s0 in range(n0):
+                _max_slot_fwd_1d(
+                    A[h, s0], Bm[h, s0], kind1, n1, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        if G == 1:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    score[0, s0, s1] = _gadd(Bm[0, s0, s1], _gadd(em[0, s0, s1], -cs, neg_guard), neg_guard)
+        else:
+            t00, t01 = TG[0, 0], TG[0, 1]
+            t10, t11 = TG[1, 0], TG[1, 1]
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    bm0 = Bm[0, s0, s1]
+                    bm1 = Bm[1, s0, s1]
+                    q0a = _gadd(bm0, t00, neg_guard)
+                    q0b = _gadd(bm1, t10, neg_guard)
+                    p_0 = q0a if q0a >= q0b else q0b
+                    q1a = _gadd(bm0, t01, neg_guard)
+                    q1b = _gadd(bm1, t11, neg_guard)
+                    p_1 = q1a if q1a >= q1b else q1b
+                    score[0, s0, s1] = _gadd(p_0, _gadd(em[0, s0, s1], -cs, neg_guard), neg_guard)
+                    score[1, s0, s1] = _gadd(p_1, _gadd(em[1, s0, s1], -cs, neg_guard), neg_guard)
+
+    # Final stitch across edge b_hi into bwd_bhi.
+    eb = b_hi - 1
+    c_stay = astay[eb] + mstay[eb]
+    c_swap = astay[eb] + mmove[eb]
+    l_ain = ain[eb]
+    l_exit = bout[eb] + log_half
+    l_bstay = bstay[eb]
+    for h in range(G):
+        for r1 in range(n1):
+            _max_slot_fwd_1d(
+                score[h, :, r1], A[h, :, r1], kind0, n0, S, eb,
+                lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+            )
+    for h in range(G):
+        for s0 in range(n0):
+            _max_slot_fwd_1d(
+                A[h, s0], Bm[h, s0], kind1, n1, S, eb,
+                lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+            )
+    best = NEG
+    if G == 1:
+        for s0 in range(n0):
+            for s1 in range(n1):
+                v = _gadd(Bm[0, s0, s1], bwd_bhi[0, s0, s1], neg_guard)
+                if v > best:
+                    best = v
+        tg_cur = 0.0
+    else:
+        t00 = gauge_children_terms(b_hi, z0, z0, V_work, child_tracks, mstay, mmove)
+        t01 = gauge_children_terms(b_hi, z0, z1, V_work, child_tracks, mstay, mmove)
+        t10 = gauge_children_terms(b_hi, z1, z0, V_work, child_tracks, mstay, mmove)
+        t11 = gauge_children_terms(b_hi, z1, z1, V_work, child_tracks, mstay, mmove)
+        if math.isnan(t00) or math.isinf(t00) or math.isnan(t01) or math.isinf(t01) or math.isnan(t10) or math.isinf(t10) or math.isnan(t11) or math.isinf(t11):
+            return 0.0, np.bool_(False)
+        for s0 in range(n0):
+            for s1 in range(n1):
+                bm0 = Bm[0, s0, s1]
+                bm1 = Bm[1, s0, s1]
+                q0a = _gadd(bm0, t00, neg_guard)
+                q0b = _gadd(bm1, t10, neg_guard)
+                p_0 = q0a if q0a >= q0b else q0b
+                q1a = _gadd(bm0, t01, neg_guard)
+                q1b = _gadd(bm1, t11, neg_guard)
+                p_1 = q1a if q1a >= q1b else q1b
+                v0 = _gadd(p_0, bwd_bhi[0, s0, s1], neg_guard)
+                v1 = _gadd(p_1, bwd_bhi[1, s0, s1], neg_guard)
+                if v0 > best:
+                    best = v0
+                if v1 > best:
+                    best = v1
+        tg_cur = t00
+    c0_prev = np.int64(cur0_pre[eb] if eb < j else cur0_suf[eb])
+    c1_prev = np.int64(cur1_pre[eb] if eb < j else cur1_suf[eb])
+    t0_cur = _slot_log_transition_kernel(
+        kind0, c0_prev, np.int64(cur0_suf[b_hi]), b_hi, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True)
+    )
+    t1_cur = _slot_log_transition_kernel(
+        kind1, c1_prev, np.int64(cur1_suf[b_hi]), b_hi, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, np.bool_(True)
+    )
+    t_loc_to_suf = _gadd(_gadd(t0_cur, t1_cur, neg_guard), tg_cur, neg_guard)
+    if not math.isfinite(best) or abs(best) >= fin_lim or not math.isfinite(t_loc_to_suf) or abs(t_loc_to_suf) >= fin_lim:
+        return 0.0, np.bool_(False)
+    return best + (t_cur_suf_bhi - t_loc_to_suf), np.bool_(True)
+
+
+def overlap_tables(
+    n, kinds, parents, E, X_pre, V_pre, X_suf, V_suf, par, desc, child_tracks, mark, S,
+    lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+    cur0_pre, cur1_pre, cur0_suf, cur1_suf, bstay,
+):
+    return _overlap_tables_kernel(
+        n, kinds, parents, E, X_pre, V_pre, X_suf, V_suf, par, desc, child_tracks, mark, S,
+        lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+        cur0_pre, cur1_pre, cur0_suf, cur1_suf, ro_view(bstay),
+    )
+
+
+def overlap_trace_c0(
+    cands, fwd_score, bwd_inc, kind0, kind1, S, V_pre, V_suf, child_tracks,
+    lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay,
+    cur0_pre, cur1_pre, sw0, sw1, swg, tol, max_back=32, max_fwd=64,
+):
+    return _overlap_trace_c0_kernel(
+        cands, fwd_score, bwd_inc, np.int64(kind0), np.int64(kind1), np.int64(S),
+        V_pre, V_suf, child_tracks, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, ro_view(bstay),
+        cur0_pre, cur1_pre, sw0, sw1, swg, float(tol), np.int64(max_back), np.int64(max_fwd),
+    )
+
+
+def overlap_c1_local_delta(
+    n, kinds, parents, j, b_lo, b_hi, E, X_work, V_work, par, desc, child_tracks, mark, S,
+    lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay,
+    cur0_pre, cur1_pre, cur0_suf, cur1_suf, fwd_in, bwd_bhi, t_cur_suf_bhi,
+):
+    return _overlap_c1_local_delta_kernel(
+        np.int64(n), kinds, parents, np.int64(j), np.int64(b_lo), np.int64(b_hi),
+        E, X_work, V_work, par, desc, child_tracks, mark, np.int64(S),
+        lstay, lmove, mstay, mmove, ain, astay, bout, ldest, ro_view(bstay),
+        cur0_pre, cur1_pre, cur0_suf, cur1_suf, fwd_in, bwd_bhi, float(t_cur_suf_bhi),
+    )
+
+
 def _pairing_child_scores_core(
     n, kinds, parents, swap0, swap1, cands, E, X, V, par, desc, child_tracks, mark, S,
     lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
@@ -1553,6 +3055,7 @@ __all__ = [
     "gauge_children_terms",
     "block_viterbi",
     "pairing_child_scores",
+    "pairing_child_scores_splice",
     "objective",
     "row_terms",
 ]

@@ -11,11 +11,10 @@ import numpy as np
 from ...contracts.likelihoods import CodedLikelihoods
 from ...core.immutable import declare_immutable
 from ...core.kernels import bounded_team
-from ...core.positions import radix_order
 from .likelihoods import (
     _ROW_SUM_TOLERANCE,
     COMPACT_GRID_MAX,
-    _collect_tail_keys,
+    _dedup_tail_from_counts,
     _encode_sample_codes,
     _invalid_likelihood_cells,
     _merge_grid_and_tail,
@@ -28,8 +27,7 @@ from .likelihoods import (
 # Storage policy only. GL + two int32 depths + bool mask cost 33 bytes/cell.
 ROW_METADATA_BYTES = 17
 _TAIL_BUF_CAP = 1024
-_PLAN_RETENTION_SAMPLES = 512
-_PLAN_RETENTION_TAIL = 4096
+_PLAN_RETENTION_BYTES = 128 << 20
 _EMPTY_U64 = np.empty(0, dtype=np.uint64)
 _EMPTY_U64.setflags(write=False)
 
@@ -57,17 +55,6 @@ def storage_width(distinct, sites):
     return width if width and 32 * distinct + width * sites + ROW_METADATA_BYTES < 33 * sites else 0
 
 
-def _key_plan(keys):
-    """First occurrence of each distinct packed pair in key order, plus inverse codes."""
-    order = radix_order(keys)
-    sorted_keys = keys[order]
-    first = np.ones(len(keys), dtype=np.bool_)
-    first[1:] = sorted_keys[1:] != sorted_keys[:-1]
-    inverse = np.empty(len(keys), dtype=np.int64)
-    inverse[order] = np.cumsum(first) - 1
-    return order[first], inverse
-
-
 def _scan_one_sample(row_ro):
     """Discover distinct (ref, alt) pairs in one O(L) pass via an L1-sized 2D grid, deduplicating only tail counts."""
     grid_seen = np.full((COMPACT_GRID_MAX + 1, COMPACT_GRID_MAX + 1), -1, dtype=np.int32)
@@ -75,15 +62,14 @@ def _scan_one_sample(row_ro):
     n_grid, n_tail, deepest = _scan_sample_pairs(row_ro, grid_seen, tail_buf)
     if n_tail == 0:
         tail_unique = _EMPTY_U64
-        inverse = np.empty(0, dtype=np.int64)
+        inverse = np.empty(0, dtype=np.int32)
     elif n_tail <= _TAIL_BUF_CAP:
-        unique, inverse = np.unique(tail_buf[:n_tail], return_inverse=True)
+        unique, inv64 = np.unique(tail_buf[:n_tail], return_inverse=True)
         tail_unique = _ro_view(unique, np.uint64)
+        inverse = np.ascontiguousarray(inv64, dtype=np.int32)
     else:
-        tail_all = np.empty(n_tail, dtype=np.uint64)
-        _collect_tail_keys(row_ro, COMPACT_GRID_MAX, tail_all)
-        first, inverse = _key_plan(tail_all)
-        tail_unique = _ro_view(tail_all[first], np.uint64)
+        unique, inverse = _dedup_tail_from_counts(row_ro, COMPACT_GRID_MAX, int(n_tail))
+        tail_unique = _ro_view(unique, np.uint64)
     return int(n_grid) + len(tail_unique), int(deepest), grid_seen, tail_unique, inverse
 
 
@@ -105,21 +91,29 @@ def build_likelihoods(counts, error, heterozygote, het_inverse, lookup_depth, *,
     widths = np.zeros(n, np.uint8)
     sizes = np.zeros(n, np.int64)
     deepests = np.zeros(n, np.int64)
-    retain_plans = n <= _PLAN_RETENTION_SAMPLES
     plans: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] = [None] * n
+    # Bound aggregate retained scan plans by total bytes (rather than tight sample/tail cutoffs)
+    # so high-depth or N>512 cohorts avoid redundant second-pass rescans while capping peak RAM.
+    per_sample_plan_cap = max(64 << 10, _PLAN_RETENTION_BYTES // max(1, n))
 
     def scan(sample):
         row_ro = _ro_view(counts[sample], np.int32)
         distinct, deepest, grid_seen, tail_unique, inverse = _scan_one_sample(row_ro)
         width = storage_width(distinct, sites)
-        plan = (grid_seen, tail_unique, inverse) if (width and retain_plans and len(inverse) <= _PLAN_RETENTION_TAIL) else None
+        plan_bytes = grid_seen.nbytes + tail_unique.nbytes + inverse.nbytes
+        plan = (grid_seen, tail_unique, inverse) if (width and plan_bytes <= per_sample_plan_cap) else None
         return distinct, width, deepest, plan
 
+    retained_bytes = 0
     for sample, (distinct, width, deepest, plan) in enumerate(map_work(scan, range(n))):
         sizes[sample] = distinct
         widths[sample] = width
         deepests[sample] = deepest
-        plans[sample] = plan
+        if plan is not None:
+            pbytes = plan[0].nbytes + plan[1].nbytes + plan[2].nbytes
+            if retained_bytes + pbytes <= _PLAN_RETENTION_BYTES:
+                plans[sample] = plan
+                retained_bytes += pbytes
 
     # A mixed container's maps also describe dense rows. Do not keep a container
     # whose overhead would outweigh its total saving, even if one row could code.

@@ -8,7 +8,6 @@ The decoded-chunk cache is bounded, shared by the selected arrays, and discarded
 from __future__ import annotations
 
 import bisect
-import tempfile
 import zlib
 from collections import OrderedDict
 
@@ -284,6 +283,8 @@ class ArrayReader:
         self.handle, self.context = handle, context
         self.closed = False
         self.groups, self.cache, self.cache_bytes = [], OrderedDict(), 0
+        self._blob_cache: OrderedDict[tuple[int, int], bytes] = OrderedDict()
+        self._blob_cache_bytes = 0
         self._cache_limit_override = None if cache_bytes is None else max(0, int(cache_bytes))
         self._group_counts: dict[int, int] = {}
         self._group_bytes: dict[int, int] = {}
@@ -304,8 +305,7 @@ class ArrayReader:
             self.groups.append((chunks, raw_starts))
             for _descriptor, offset in zip(descriptors, offsets, strict=False):
                 locations.append((group, offset))
-        with tempfile.SpooledTemporaryFile(max_size=codec._METADATA_SPOOL_BYTES, mode="w+b") as metadata:
-            codec._spool_metadata(handle, end, nthreads, metadata)
+        with codec._open_metadata(handle, end, nthreads) as metadata:
             record = codec._unpickle(metadata, codec._PlaceholderBuffers(expected_buffers))
             if check is not None:
                 check(record)
@@ -354,6 +354,10 @@ class ArrayReader:
         self.cache_bytes -= discarded.nbytes
         del discarded
 
+    def _blob_cache_limit(self, limit: int | None = None) -> int:
+        cap = self._effective_cache_bytes() if limit is None else limit
+        return min(256 << 20, cap // 2) if cap > 0 else 0
+
     def set_cache_bytes(self, cache_bytes: int | None) -> None:
         """Override (or restore, when ``None``) the decoded-chunk cache budget and evict excess entries."""
         self._cache_limit_override = None if cache_bytes is None else max(0, int(cache_bytes))
@@ -366,6 +370,10 @@ class ArrayReader:
                     self._evict_key(next(k for k in self.cache if k[0] == grp))
         while self.cache and self.cache_bytes > limit:
             self._evict_key(next(iter(self.cache)))
+        blob_limit = self._blob_cache_limit(limit)
+        while self._blob_cache and self._blob_cache_bytes > blob_limit:
+            _k, evicted = self._blob_cache.popitem(last=False)
+            self._blob_cache_bytes -= len(evicted)
 
     def __getitem__(self, key):
         return self.arrays[key]
@@ -374,11 +382,39 @@ class ArrayReader:
         self.closed = True
         self.cache.clear()
         self.cache_bytes = 0
+        self._blob_cache.clear()
+        self._blob_cache_bytes = 0
         self._group_counts.clear()
         self._group_bytes.clear()
         self._group_tick.clear()
         self._last_key = None
         self._switch_tick = 0
+
+    def _get_verified_blob(self, group: int, index: int) -> bytes:
+        """Return the CRC-verified compressed chunk bytes, caching in a bounded compressed-blob LRU."""
+        key = (group, index)
+        blob = self._blob_cache.get(key)
+        if blob is not None:
+            self._blob_cache.move_to_end(key)
+            return blob
+        _raw_size, compressed_size, checksum, payload_offset = self.groups[group][0][index]
+        self.handle.seek(payload_offset)
+        blob = codec._read_exact(self.handle, compressed_size, "window chunk")
+        if zlib.crc32(blob) != checksum:
+            raise ValueError(f"{self.context}: corrupt checkpoint: window chunk checksum mismatch")
+        blob_limit = self._blob_cache_limit()
+        if blob_limit and len(blob) <= blob_limit:
+            while self._blob_cache and self._blob_cache_bytes + len(blob) > blob_limit:
+                _k, evicted = self._blob_cache.popitem(last=False)
+                self._blob_cache_bytes -= len(evicted)
+            self._blob_cache[key] = blob
+            self._blob_cache_bytes += len(blob)
+        return blob
+
+    def _read_partial(self, group: int, index: int, left: int, length: int, destination) -> None:
+        """Read ``[left, left + length)`` directly from a verified compressed chunk without evicting cached chunks."""
+        blob = self._get_verified_blob(group, index)
+        codec._decompress_slice(blob, left, length, destination, "window chunk")
 
     def _chunk(self, group, index):
         """Return owned decoded bytes, using only the codec's full-chunk primitive."""
@@ -428,14 +464,31 @@ class ArrayReader:
     def read_range(self, group, start, stop, destination):
         chunks, starts = self.groups[group]
         offset = 0
+        limit = self._effective_cache_bytes()
+        can_slice = codec._has_decompress_slice()
         while start < stop:
             index = bisect.bisect_right(starts, start) - 1
-            end = min(stop, starts[index] + chunks[index][0])
+            raw_size = chunks[index][0]
+            end = min(stop, starts[index] + raw_size)
             left, right = start - starts[index], end - starts[index]
-            raw = self._chunk(group, index)
-            destination[offset : offset + end - start] = raw[left:right]
-            del raw
-            offset += end - start
+            length = end - start
+            key = (group, index)
+            if (
+                key not in self.cache
+                and can_slice
+                and self.cache
+                and self.cache_bytes + raw_size > limit
+                and raw_size >= (16 << 20)
+                and length * 4 < raw_size
+            ):
+                # Avoid evicting a large resident decoded chunk for a small partial slice of another chunk:
+                # decompress only the touched Blosc2 blocks from the CRC-verified compressed chunk.
+                self._read_partial(group, index, left, length, destination[offset : offset + length])
+            else:
+                raw = self._chunk(group, index)
+                destination[offset : offset + length] = raw[left:right]
+                del raw
+            offset += length
             start = end
 
 

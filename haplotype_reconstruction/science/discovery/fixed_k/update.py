@@ -312,6 +312,80 @@ def _rle_singleton_prepare(
     return (row_ptr, f_sample, f_lo, f_hi, f_kind, f_partner), order, usage_tied, (not usage_tied) or commuting
 
 
+@kernel(overloads="i64[1]*2, i8[1], i64[1], i64[1]", cache=True, nogil=True)
+def _singleton_coupled_mask(row_ptr, f_lo, f_kind, f_partner, f_hi):
+    """Per-founder mask of founders sharing a heterozygote segment with an equal-usage partner."""
+    k = len(row_ptr) - 1
+    usage = np.zeros(k, dtype=np.int64)
+    for f in range(k):
+        u = np.int64(0)
+        for e in range(row_ptr[f], row_ptr[f + 1]):
+            w = f_hi[e] - f_lo[e]
+            u += (2 * w) if f_kind[e] == 0 else w
+        usage[f] = u
+    coupled = np.zeros(k, dtype=np.bool_)
+    for f in range(k):
+        uf = usage[f]
+        if uf <= 0:
+            continue
+        for e in range(row_ptr[f], row_ptr[f + 1]):
+            if f_kind[e] == 1 and usage[f_partner[e]] == uf:
+                coupled[f] = True
+                break
+    return coupled
+
+
+@kernel(overloads="f64[1], i64[1]*3", cache=True, nogil=True)
+def _fractional_coupled_mask(usage, row_ptr, partner_ptr, partners):
+    """Per-founder mask of founders sharing a fractional heterozygote term with an equal-usage partner."""
+    k = len(usage)
+    coupled = np.zeros(k, dtype=np.bool_)
+    for f in range(k):
+        uf = usage[f]
+        if uf <= 0.0:
+            continue
+        for e in range(row_ptr[f], row_ptr[f + 1]):
+            for at in range(partner_ptr[e], partner_ptr[e + 1]):
+                if usage[partners[at]] == uf:
+                    coupled[f] = True
+                    break
+            if coupled[f]:
+                break
+    return coupled
+
+
+@kernel(overloads="i64[2], b[1]", cache=True, nogil=True)
+def _snapshot_masked_rows(haplotypes, mask):
+    """Copy rows where mask[f] is True for dynamic post-sweep commutation certification."""
+    k, length = haplotypes.shape
+    n_c = 0
+    for f in range(k):
+        if mask[f]:
+            n_c += 1
+    idx = np.empty(n_c, dtype=np.int64)
+    snap = np.empty((n_c, length), dtype=np.int64)
+    pos = 0
+    for f in range(k):
+        if mask[f]:
+            idx[pos] = f
+            for l in range(length):
+                snap[pos, l] = haplotypes[f, l]
+            pos += 1
+    return idx, snap
+
+
+@kernel(overloads="i64[2], i64[1], i64[2]", cache=True, nogil=True)
+def _masked_rows_unchanged(haplotypes, idx, snap):
+    """True iff every row in idx is bit-identical to its pre-sweep snapshot."""
+    length = haplotypes.shape[1]
+    for pos in range(len(idx)):
+        f = idx[pos]
+        for l in range(length):
+            if haplotypes[f, l] != snap[pos, l]:
+                return False
+    return True
+
+
 @kernel(overloads=_OVERLOADS["s_step"], cache=True, nogil=True)
 def rle_singleton_step(
     haplotypes, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b,
@@ -324,9 +398,17 @@ def rle_singleton_step(
     )
     if length == 0 or len(order) == 0:
         return 0, usage_tied, commutes
+    c_idx = np.empty(0, dtype=np.int64)
+    c_snap = np.empty((0, 0), dtype=np.int64)
+    if not commutes:
+        row_ptr, _fs, f_lo, f_hi, f_kind, f_partner = buckets
+        coupled = _singleton_coupled_mask(row_ptr, f_lo, f_kind, f_partner, f_hi)
+        c_idx, c_snap = _snapshot_masked_rows(haplotypes, coupled)
     changes = _rle_singleton_sweep_tile(
         haplotypes, np.int64(0), np.int64(length), order, buckets, genotype_cost_by_sample, unknown_cost_by_sample, tie
     )
+    if (not commutes) and changes > 0 and _masked_rows_unchanged(haplotypes, c_idx, c_snap):
+        commutes = True
     return changes, usage_tied, commutes
 
 
@@ -342,6 +424,12 @@ def _rle_singleton_step_parallel(
     )
     if length == 0 or len(order) == 0:
         return 0, usage_tied, commutes
+    c_idx = np.empty(0, dtype=np.int64)
+    c_snap = np.empty((0, 0), dtype=np.int64)
+    if not commutes:
+        row_ptr, _fs, f_lo, f_hi, f_kind, f_partner = buckets
+        coupled = _singleton_coupled_mask(row_ptr, f_lo, f_kind, f_partner, f_hi)
+        c_idx, c_snap = _snapshot_masked_rows(haplotypes, coupled)
     tiles = min(length, max(1, n_tiles))
     changes = 0
     for tile in prange(tiles):
@@ -350,6 +438,8 @@ def _rle_singleton_step_parallel(
             changes += _rle_singleton_sweep_tile(
                 haplotypes, t_lo, t_hi, order, buckets, genotype_cost_by_sample, unknown_cost_by_sample, tie
             )
+    if (not commutes) and changes > 0 and _masked_rows_unchanged(haplotypes, c_idx, c_snap):
+        commutes = True
     return changes, usage_tied, commutes
 
 
@@ -797,15 +887,28 @@ def rle_fractional_step(
 ):
     """One-thread fractional RLE H sweep returning (changes, usage_tied, commuting)."""
     k, length = haplotypes.shape
-    buckets, order, usage_tied, commutes = _rle_fractional_prepare(
+    (
+        row_ptr, samples, seg_lo, seg_hi, homozygous, unknown,
+        denominator, partner_ptr, partners, usage, static_comm,
+    ) = _rle_fractional_buckets(
         k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b,
-        tie_offsets, tie_states, first, second, uninformative, reverse,
+        tie_offsets, tie_states, first, second, uninformative,
     )
+    order, usage_tied = _usage_schedule(usage, reverse)
+    commutes = (not usage_tied) or static_comm
     if length == 0 or len(order) == 0:
         return 0, usage_tied, commutes
+    buckets = (row_ptr, samples, seg_lo, seg_hi, homozygous, unknown, denominator, partner_ptr, partners)
+    c_idx = np.empty(0, dtype=np.int64)
+    c_snap = np.empty((0, 0), dtype=np.int64)
+    if not commutes:
+        coupled = _fractional_coupled_mask(usage, row_ptr, partner_ptr, partners)
+        c_idx, c_snap = _snapshot_masked_rows(haplotypes, coupled)
     changes = _rle_fractional_sweep_tile(
         haplotypes, np.int64(0), np.int64(length), order, buckets, genotype_cost, unknown_cost, tie, cost_bound
     )
+    if (not commutes) and changes > 0 and _masked_rows_unchanged(haplotypes, c_idx, c_snap):
+        commutes = True
     return changes, usage_tied, commutes
 
 
@@ -817,12 +920,23 @@ def _rle_fractional_step_parallel(
 ):
     """Site-tile-parallel fractional RLE H sweep (bit-identical to rle_fractional_step)."""
     k, length = haplotypes.shape
-    buckets, order, usage_tied, commutes = _rle_fractional_prepare(
+    (
+        row_ptr, samples, seg_lo, seg_hi, homozygous, unknown,
+        denominator, partner_ptr, partners, usage, static_comm,
+    ) = _rle_fractional_buckets(
         k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b,
-        tie_offsets, tie_states, first, second, uninformative, reverse,
+        tie_offsets, tie_states, first, second, uninformative,
     )
+    order, usage_tied = _usage_schedule(usage, reverse)
+    commutes = (not usage_tied) or static_comm
     if length == 0 or len(order) == 0:
         return 0, usage_tied, commutes
+    buckets = (row_ptr, samples, seg_lo, seg_hi, homozygous, unknown, denominator, partner_ptr, partners)
+    c_idx = np.empty(0, dtype=np.int64)
+    c_snap = np.empty((0, 0), dtype=np.int64)
+    if not commutes:
+        coupled = _fractional_coupled_mask(usage, row_ptr, partner_ptr, partners)
+        c_idx, c_snap = _snapshot_masked_rows(haplotypes, coupled)
     tiles = min(length, max(1, n_tiles))
     changes = 0
     for tile in prange(tiles):
@@ -831,6 +945,8 @@ def _rle_fractional_step_parallel(
             changes += _rle_fractional_sweep_tile(
                 haplotypes, t_lo, t_hi, order, buckets, genotype_cost, unknown_cost, tie, cost_bound
             )
+    if (not commutes) and changes > 0 and _masked_rows_unchanged(haplotypes, c_idx, c_snap):
+        commutes = True
     return changes, usage_tied, commutes
 
 

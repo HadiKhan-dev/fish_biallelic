@@ -160,7 +160,7 @@ def betabinom_log_pq(alt, ref, p, q, inv, conc, bb_depth):
     if dp <= 0:
         return 0.0
     if not (inv > 0.0):
-        return alt * math.log(p) + ref * math.log(q)
+        return (0.0 if alt == 0 else alt * math.log(p)) + (0.0 if ref == 0 else ref * math.log(q))
     # Avoid lgamma(conc) catastrophic cancellation when conc is large (small inv_eff near hemizygous deletion),
     # staying O(1) across arbitrarily deep sites (matches observation.py's 1e-5 switchover) with no discontinuity
     # at small positive inv (P3-01).
@@ -168,7 +168,196 @@ def betabinom_log_pq(alt, ref, p, q, inv, conc, bb_depth):
         return (_rising_log_sum(alt, p, inv) + _rising_log_sum(ref, q, inv)) - _rising_log_sum(dp, 1.0, inv)
     a = p * conc
     b = q * conc
-    return (math.lgamma(alt + a) - math.lgamma(a)) + (math.lgamma(ref + b) - math.lgamma(b)) + bb_depth
+    # When inv >= _BB_LGAMMA_INV_MIN (1e-5), conc <= 1e5, so for k <= 24 the rising product
+    # a*(a+1)*...*(a+k-1) lies in [a, (1e5+24)^24 < 1.1e120], strictly free of under/overflow
+    # and avoiding 2 math.lgamma calls per term.
+    if alt == 0:
+        ta = 0.0
+    elif alt <= 24:
+        prod = a
+        for j in range(1, alt):
+            prod *= a + j
+        ta = math.log(prod)
+    else:
+        ta = math.lgamma(alt + a) - math.lgamma(a)
+    if ref == 0:
+        tb = 0.0
+    elif ref <= 24:
+        prod = b
+        for j in range(1, ref):
+            prod *= b + j
+        tb = math.log(prod)
+    else:
+        tb = math.lgamma(ref + b) - math.lgamma(b)
+    return ta + tb + bb_depth
+
+
+@kernel(overloads="f64*7, f64[1]", cache=True, inline="always", nogil=True)
+def _fill_pair_params(rx, ry, e_n, one_me, b_alt, b_ref, inv, out):
+    """Precompute site-independent ordered-yield Beta-Binomial constants for one unequal pair ``(rx, ry)``.
+
+    Layout of ``out[14]``:
+      0..3:  p10, q10, p01, q01 (clamped to [_PROB_FLOOR, 1 - _PROB_FLOOR])
+      4:     inv_eff (0 = binomial, < _BB_LGAMMA_INV_MIN = rising-log, >= _BB_LGAMMA_INV_MIN = lgamma)
+      5:     conc_eff (1 / inv_eff if lgamma mode else 0)
+      6:     lgamma(conc_eff) if lgamma mode else log(p10)
+      7:     lgamma(a10) if lgamma mode else log(q10)
+      8:     lgamma(b10) if lgamma mode else log(p01)
+      9:     lgamma(a01) if lgamma mode else log(q01)
+      10:    lgamma(b01) if lgamma mode else 0
+      11..14: a10, b10, a01, b01 (only used in lgamma mode)
+    """
+    r_max = rx if rx >= ry else ry
+    if r_max > 0.0:
+        sx = rx / r_max
+        sy = ry / r_max
+        ax10 = sx * b_alt
+        ry10 = sy * b_ref
+        den10 = ax10 + ry10
+        if den10 > 0.0:
+            w10 = ax10 / den10
+            v10 = ry10 / den10
+        else:
+            w10 = b_alt
+            v10 = b_ref
+        ay01 = sy * b_alt
+        rx01 = sx * b_ref
+        den01 = ay01 + rx01
+        if den01 > 0.0:
+            w01 = ay01 / den01
+            v01 = rx01 / den01
+        else:
+            w01 = b_alt
+            v01 = b_ref
+    else:
+        sx = 1.0
+        sy = 1.0
+        w10 = b_alt
+        v10 = b_ref
+        w01 = b_alt
+        v01 = b_ref
+    p10 = w10 * one_me + v10 * e_n
+    q10 = v10 * one_me + w10 * e_n
+    p01 = w01 * one_me + v01 * e_n
+    q01 = v01 * one_me + w01 * e_n
+    if p10 < _PROB_FLOOR:
+        p10, q10 = _PROB_FLOOR, 1.0 - _PROB_FLOOR
+    elif q10 < _PROB_FLOOR:
+        q10, p10 = _PROB_FLOOR, 1.0 - _PROB_FLOOR
+    if p01 < _PROB_FLOOR:
+        p01, q01 = _PROB_FLOOR, 1.0 - _PROB_FLOOR
+    elif q01 < _PROB_FLOOR:
+        q01, p01 = _PROB_FLOOR, 1.0 - _PROB_FLOOR
+    if inv > 0.0:
+        if sx == sy:
+            inv_eff = inv
+        else:
+            s_sum = sx + sy
+            inv_eff = ((4.0 * sx * sy) / (s_sum * s_sum)) * inv
+    else:
+        inv_eff = 0.0
+    out[0] = p10
+    out[1] = q10
+    out[2] = p01
+    out[3] = q01
+    out[4] = inv_eff
+    if inv_eff >= _BB_LGAMMA_INV_MIN:
+        conc_eff = 1.0 / inv_eff
+        a10 = p10 * conc_eff
+        b10 = q10 * conc_eff
+        a01 = p01 * conc_eff
+        b01 = q01 * conc_eff
+        out[5] = conc_eff
+        out[6] = math.lgamma(conc_eff)
+        out[7] = math.lgamma(a10)
+        out[8] = math.lgamma(b10)
+        out[9] = math.lgamma(a01)
+        out[10] = math.lgamma(b01)
+        out[11] = a10
+        out[12] = b10
+        out[13] = a01
+        out[14] = b01
+    else:
+        out[5] = 0.0
+        out[6] = math.log(p10)
+        out[7] = math.log(q10)
+        out[8] = math.log(p01)
+        out[9] = math.log(q01)
+        out[10] = 0.0
+        out[11] = 0.0
+        out[12] = 0.0
+        out[13] = 0.0
+        out[14] = 0.0
+
+
+@kernel(overloads="i64*2, f64*2, f64[1]", cache=True, inline="always", nogil=True)
+def _ordered_yield_gl_from_params(ref, alt, l00, l11, params):
+    """Unmixed normalized (g00, g01, g10, g11) from pre-hoisted ``params[15]`` (zero per-site lgamma(a)/lgamma(b))."""
+    dp = ref + alt
+    if dp <= 0:
+        return 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0
+    inv_eff = params[4]
+    if not (inv_eff > 0.0):
+        l10 = (0.0 if alt == 0 else alt * params[6]) + (0.0 if ref == 0 else ref * params[7])
+        l01 = (0.0 if alt == 0 else alt * params[8]) + (0.0 if ref == 0 else ref * params[9])
+    elif inv_eff < _BB_LGAMMA_INV_MIN:
+        rd = _rising_log_sum(dp, 1.0, inv_eff)
+        l10 = (_rising_log_sum(alt, params[0], inv_eff) + _rising_log_sum(ref, params[1], inv_eff)) - rd
+        l01 = (_rising_log_sum(alt, params[2], inv_eff) + _rising_log_sum(ref, params[3], inv_eff)) - rd
+    else:
+        conc_eff = params[5]
+        if dp <= 24:
+            prod = conc_eff
+            for j in range(1, dp):
+                prod *= conc_eff + j
+            bb_eff = -math.log(prod)
+        else:
+            bb_eff = params[6] - math.lgamma(dp + conc_eff)
+        a10, b10, a01, b01 = params[11], params[12], params[13], params[14]
+        if alt == 0:
+            t_a10 = 0.0
+            t_a01 = 0.0
+        elif alt <= 24:
+            p1 = a10
+            p2 = a01
+            for j in range(1, alt):
+                p1 *= a10 + j
+                p2 *= a01 + j
+            t_a10 = math.log(p1)
+            t_a01 = math.log(p2)
+        else:
+            t_a10 = math.lgamma(alt + a10) - params[7]
+            t_a01 = math.lgamma(alt + a01) - params[9]
+        if ref == 0:
+            t_b10 = 0.0
+            t_b01 = 0.0
+        elif ref <= 24:
+            p1 = b10
+            p2 = b01
+            for j in range(1, ref):
+                p1 *= b10 + j
+                p2 *= b01 + j
+            t_b10 = math.log(p1)
+            t_b01 = math.log(p2)
+        else:
+            t_b10 = math.lgamma(ref + b10) - params[8]
+            t_b01 = math.lgamma(ref + b01) - params[10]
+        l10 = t_a10 + t_b10 + bb_eff
+        l01 = t_a01 + t_b01 + bb_eff
+    top = l00 if l00 >= l11 else l11
+    if l10 > top:
+        top = l10
+    if l01 > top:
+        top = l01
+    g00 = math.exp(l00 - top)
+    g11 = math.exp(l11 - top)
+    g10 = math.exp(l10 - top)
+    g01 = math.exp(l01 - top)
+    norm = (g00 + g11) + 0.5 * (g01 + g10)
+    if norm <= 0.0:
+        return 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0
+    inv_norm = 1.0 / norm
+    return g00 * inv_norm, g01 * inv_norm, g10 * inv_norm, g11 * inv_norm
 
 
 @kernel(overloads="i64, i64, f64*9", cache=True, inline="always", nogil=True)
@@ -232,7 +421,13 @@ def ordered_yield_het_logs(alt, ref, e_n, one_me, b_alt, b_ref, inv, conc, bb_de
             inv_eff = h_mix * inv
             if inv_eff >= _BB_LGAMMA_INV_MIN:
                 conc_eff = 1.0 / inv_eff
-                bb_eff = math.lgamma(conc_eff) - math.lgamma(dp + conc_eff)
+                if dp <= 24:
+                    prod = conc_eff
+                    for j in range(1, dp):
+                        prod *= conc_eff + j
+                    bb_eff = -math.log(prod)
+                else:
+                    bb_eff = math.lgamma(conc_eff) - math.lgamma(dp + conc_eff)
             else:
                 conc_eff = 0.0
                 bb_eff = 0.0
@@ -242,7 +437,10 @@ def ordered_yield_het_logs(alt, ref, e_n, one_me, b_alt, b_ref, inv, conc, bb_de
         bb_eff = 0.0
 
     l10 = betabinom_log_pq(alt, ref, p10, q10, inv_eff, conc_eff, bb_eff)
-    l01 = betabinom_log_pq(alt, ref, p01, q01, inv_eff, conc_eff, bb_eff)
+    if sx == sy:
+        l01 = l10
+    else:
+        l01 = betabinom_log_pq(alt, ref, p01, q01, inv_eff, conc_eff, bb_eff)
     return l10, l01
 
 
@@ -311,9 +509,12 @@ def ordered_yield_mixed_logs(
     else:
         one_me = 1.0 - e_n
         l10, l01 = ordered_yield_het_logs(alt, ref, e_n, one_me, b_alt, b_ref, inv, conc, bb_depth, rx, ry)
-        p_eq = b_alt * one_me + b_ref * e_n
-        q_eq = b_ref * one_me + b_alt * e_n
-        l_eq = betabinom_log_pq(alt, ref, p_eq, q_eq, inv, conc, bb_depth)
+        if rx == ry:
+            l_eq = l10
+        else:
+            p_eq = b_alt * one_me + b_ref * e_n
+            q_eq = b_ref * one_me + b_alt * e_n
+            l_eq = betabinom_log_pq(alt, ref, p_eq, q_eq, inv, conc, bb_depth)
         top = l00 if l00 >= l11 else l11
         if l10 > top:
             top = l10
@@ -963,25 +1164,60 @@ def _patch_site_posteriors_yield(
     a_stay = 1.0 - e_hom
     a_stay2 = a_stay * a_stay
     d = allele_misread
-    use_lgamma = inverse >= _BB_LGAMMA_INV_MIN
-    conc = 1.0 / inverse if use_lgamma else 0.0
-    lgamma_conc = math.lgamma(conc) if use_lgamma else 0.0
 
     flip = np.empty(n_states, dtype=np.float64)
     uniq_rho = np.empty(n_states, dtype=np.float64)
     rho_id = np.empty(n_states, dtype=np.int32)
     cache_stamp = np.full((n_states, n_states), -1, dtype=np.int32)
     cache_gl = np.empty((n_states, n_states, 4), dtype=np.float64)
+    pair_params = np.empty((n_states, n_states, 15), dtype=np.float64)
+    pair_stamp = np.full((n_states, n_states), -1, dtype=np.int32)
+    run_sites = np.empty(width, dtype=np.int32)
+    run_keys = np.empty(width, dtype=np.int64)
+    one_me = 1.0 - err_n
+    run_id = np.int32(0)
+    ra_stamp = np.int32(0)
 
-    for i in range(width):
-        slot = site_slot[i]
-        if slot < 0:
+    # Process active sites in maximal contiguous runs sharing identical state_rho[:, slot],
+    # sorting each multi-site run by (ref, alt) so repeated (ref, alt) count pairs reuse cache_gl
+    # and per-(ux, uy) Beta-Binomial constants with zero redundant lgamma calls (exact bit-for-bit).
+    pos = 0
+    while pos < width:
+        slot0 = site_slot[pos]
+        if slot0 < 0:
+            pos += 1
             continue
+        run_len = 0
+        run_sites[run_len] = np.int32(pos)
+        r0 = np.int64(counts_active[slot0, 0])
+        a0 = np.int64(counts_active[slot0, 1])
+        run_keys[run_len] = (r0 << np.int64(32)) | a0
+        run_len += 1
+        nxt = pos + 1
+        while nxt < width:
+            sn = site_slot[nxt]
+            if sn < 0:
+                nxt += 1
+                continue
+            same_rho = True
+            for x in range(n_states):
+                if state_rho[x, sn] != state_rho[x, slot0]:
+                    same_rho = False
+                    break
+            if not same_rho:
+                break
+            run_sites[run_len] = np.int32(nxt)
+            rn = np.int64(counts_active[sn, 0])
+            an = np.int64(counts_active[sn, 1])
+            run_keys[run_len] = (rn << np.int64(32)) | an
+            run_len += 1
+            nxt += 1
+        pos = nxt
 
-        # Collect distinct rho values at this active site (typically U = 2: intact 1.0 and 1 depressed founder)
+        # Collect distinct rho values once for the entire constant-rho run.
         n_uniq = 0
         for x in range(n_states):
-            rx = state_rho[x, slot]
+            rx = state_rho[x, slot0]
             found = -1
             for u in range(n_uniq):
                 if uniq_rho[u] == rx:
@@ -995,130 +1231,150 @@ def _patch_site_posteriors_yield(
         if n_uniq <= 1:
             continue
 
-        b = local_bin[i]
-        out[0, i] = 0.0
-        out[1, i] = 0.0
-        out[2, i] = 0.0
-        out[3, i] = 0.0
-        g0 = float(gl[i, 0])
-        g1 = float(gl[i, 1])
-        g2 = float(gl[i, 2])
-        q1 = cohort[i, 1]
-        q2 = cohort[i, 2]
-        pi1 = q2 + 0.5 * q1
-        pi0 = 1.0 - pi1
-        ref = np.int64(counts_active[slot, 0])
-        alt = np.int64(counts_active[slot, 1])
-        dp = ref + alt
-        l00 = alt * log_e_n + ref * log_1me_n
-        l11 = ref * log_e_n + alt * log_1me_n
-        bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_lgamma and dp > 0) else 0.0
-        m0s = m0_win[i] if has_miss else 0.0
-        m2s = m2_win[i] if has_miss else 0.0
+        run_id += np.int32(1)
+        if run_len > 1:
+            order = np.argsort(run_keys[:run_len], kind="mergesort")
+        else:
+            order = np.zeros(1, dtype=np.int64)
+        prev_key = np.int64(-1)
 
-        for x in range(n_states):
-            flip[x] = flips[x, i]
-        for t in range(2):
-            st = own_state[t, i]
-            if st >= 0:
-                flip[st] = own_flip[t, i]
+        for kk in range(run_len):
+            ord_idx = order[kk]
+            i = int(run_sites[ord_idx])
+            key_i = run_keys[ord_idx]
+            if key_i != prev_key:
+                ra_stamp += np.int32(1)
+                prev_key = key_i
+            slot = site_slot[i]
+            b = local_bin[i]
+            out[0, i] = 0.0
+            out[1, i] = 0.0
+            out[2, i] = 0.0
+            out[3, i] = 0.0
+            g0 = float(gl[i, 0])
+            g1 = float(gl[i, 1])
+            g2 = float(gl[i, 2])
+            q1 = cohort[i, 1]
+            q2 = cohort[i, 2]
+            pi1 = q2 + 0.5 * q1
+            pi0 = 1.0 - pi1
+            ref = np.int64(counts_active[slot, 0])
+            alt = np.int64(counts_active[slot, 1])
+            l00 = alt * log_e_n + ref * log_1me_n
+            l11 = ref * log_e_n + alt * log_1me_n
+            m0s = m0_win[i] if has_miss else 0.0
+            m2s = m2_win[i] if has_miss else 0.0
 
-        t0, t1, t2 = misread_unordered(g0, g1, g2, d)
+            for x in range(n_states):
+                flip[x] = flips[x, i]
+            for t in range(2):
+                st = own_state[t, i]
+                if st >= 0:
+                    flip[st] = own_flip[t, i]
 
-        for x in range(n_states):
-            ax = alleles[x, i]
-            if ax < 0:
-                continue
-            dx = flip[x]
-            f1x = dx if ax == 0 else (1.0 - dx)
-            f0x = 1.0 - f1x
-            h00 = a_stay * f0x + e_hom * pi0
-            h01 = a_stay * f1x + e_hom * pi1
-            ux = rho_id[x]
-            rx = uniq_rho[ux]
-            for y in range(n_states):
-                ay = alleles[y, i]
-                if ay < 0:
+            t0, t1, t2 = misread_unordered(g0, g1, g2, d)
+
+            for x in range(n_states):
+                ax = alleles[x, i]
+                if ax < 0:
                     continue
-                p = post[b, x, y]
-                if p <= 0.0:
-                    continue
-                dy = flip[y]
-                f1y = dy if ay == 0 else (1.0 - dy)
-                f0y = 1.0 - f1y
-                h10 = a_stay * f0y + e_hom * pi0
-                h11 = a_stay * f1y + e_hom * pi1
-                uy = rho_id[y]
-                ry = uniq_rho[uy]
-                diff = abs(rx - ry)
-                if ux != uy and diff > YIELD_DIFF_TOLERANCE:
-                    if cache_stamp[ux, uy] != i:
-                        g00, g01, g10, g11 = ordered_yield_gl_hoisted(
-                            ref, alt, err_n, b_alt_n, b_ref_n, inverse, conc, l00, l11, bb_depth,
-                            rx, ry, m0s, m2s,
-                        )
-                        cache_gl[ux, uy, 0] = g00
-                        cache_gl[ux, uy, 1] = g01
-                        cache_gl[ux, uy, 2] = g10
-                        cache_gl[ux, uy, 3] = g11
-                        cache_stamp[ux, uy] = i
-                        cache_gl[uy, ux, 0] = g00
-                        cache_gl[uy, ux, 1] = g10
-                        cache_gl[uy, ux, 2] = g01
-                        cache_gl[uy, ux, 3] = g11
-                        cache_stamp[uy, ux] = i
+                dx = flip[x]
+                f1x = dx if ax == 0 else (1.0 - dx)
+                f0x = 1.0 - f1x
+                h00 = a_stay * f0x + e_hom * pi0
+                h01 = a_stay * f1x + e_hom * pi1
+                ux = rho_id[x]
+                rx = uniq_rho[ux]
+                for y in range(n_states):
+                    ay = alleles[y, i]
+                    if ay < 0:
+                        continue
+                    p = post[b, x, y]
+                    if p <= 0.0:
+                        continue
+                    dy = flip[y]
+                    f1y = dy if ay == 0 else (1.0 - dy)
+                    f0y = 1.0 - f1y
+                    h10 = a_stay * f0y + e_hom * pi0
+                    h11 = a_stay * f1y + e_hom * pi1
+                    uy = rho_id[y]
+                    ry = uniq_rho[uy]
+                    diff = abs(rx - ry)
+                    if ux != uy and diff > YIELD_DIFF_TOLERANCE:
+                        if cache_stamp[ux, uy] != ra_stamp:
+                            if pair_stamp[ux, uy] != run_id:
+                                _fill_pair_params(rx, ry, err_n, one_me, b_alt_n, b_ref_n, inverse, pair_params[ux, uy])
+                                pair_stamp[ux, uy] = run_id
+                                _fill_pair_params(ry, rx, err_n, one_me, b_alt_n, b_ref_n, inverse, pair_params[uy, ux])
+                                pair_stamp[uy, ux] = run_id
+                            g00, g01, g10, g11 = _ordered_yield_gl_from_params(ref, alt, l00, l11, pair_params[ux, uy])
+                            cache_gl[ux, uy, 0] = g00
+                            cache_gl[ux, uy, 1] = g01
+                            cache_gl[ux, uy, 2] = g10
+                            cache_gl[ux, uy, 3] = g11
+                            cache_stamp[ux, uy] = ra_stamp
+                            cache_gl[uy, ux, 0] = g00
+                            cache_gl[uy, ux, 1] = g10
+                            cache_gl[uy, ux, 2] = g01
+                            cache_gl[uy, ux, 3] = g11
+                            cache_stamp[uy, ux] = ra_stamp
+                        else:
+                            g00 = cache_gl[ux, uy, 0]
+                            g01 = cache_gl[ux, uy, 1]
+                            g10 = cache_gl[ux, uy, 2]
+                            g11 = cache_gl[ux, uy, 3]
+                        if m0s > 0.0 or m2s > 0.0:
+                            keep_m = 1.0 - (m0s + m2s)
+                            loss_term = m0s * g00 + m2s * g11
+                            g10 = keep_m * g10 + loss_term
+                            g01 = keep_m * g01 + loss_term
+                        ord_w = clean_weight
+                        if diff < 10.0 * YIELD_DIFF_TOLERANCE:
+                            u_w = (diff - YIELD_DIFF_TOLERANCE) / (9.0 * YIELD_DIFF_TOLERANCE)
+                            ord_w *= u_w * u_w * (3.0 - 2.0 * u_w)
+                        if ord_w < 1.0:
+                            g00 = (1.0 - ord_w) * g0 + ord_w * g00
+                            g01 = (1.0 - ord_w) * g1 + ord_w * g01
+                            g10 = (1.0 - ord_w) * g1 + ord_w * g10
+                            g11 = (1.0 - ord_w) * g2 + ord_w * g11
+                        if d == 0.0:
+                            w00 = h00 * h10 * g00
+                            w01 = h00 * h11 * g01
+                            w10 = h01 * h10 * g10
+                            w11 = h01 * h11 * g11
+                        else:
+                            c00, c01, c10, c11 = misread_ordered(g00, g01, g10, g11, d)
+                            l00_p = a_stay2 * f0x * f0y
+                            l01_p = a_stay2 * f0x * f1y
+                            l10_p = a_stay2 * f1x * f0y
+                            l11_p = a_stay2 * f1x * f1y
+                            w00 = l00_p * c00 + (h00 * h10 - l00_p) * g00
+                            w01 = l01_p * c01 + (h00 * h11 - l01_p) * g01
+                            w10 = l10_p * c10 + (h01 * h10 - l10_p) * g10
+                            w11 = l11_p * c11 + (h01 * h11 - l11_p) * g11
                     else:
-                        g00 = cache_gl[ux, uy, 0]
-                        g01 = cache_gl[ux, uy, 1]
-                        g10 = cache_gl[ux, uy, 2]
-                        g11 = cache_gl[ux, uy, 3]
-                    ord_w = clean_weight
-                    if diff < 10.0 * YIELD_DIFF_TOLERANCE:
-                        u_w = (diff - YIELD_DIFF_TOLERANCE) / (9.0 * YIELD_DIFF_TOLERANCE)
-                        ord_w *= u_w * u_w * (3.0 - 2.0 * u_w)
-                    if ord_w < 1.0:
-                        g00 = (1.0 - ord_w) * g0 + ord_w * g00
-                        g01 = (1.0 - ord_w) * g1 + ord_w * g01
-                        g10 = (1.0 - ord_w) * g1 + ord_w * g10
-                        g11 = (1.0 - ord_w) * g2 + ord_w * g11
-                    if d == 0.0:
-                        w00 = h00 * h10 * g00
-                        w01 = h00 * h11 * g01
-                        w10 = h01 * h10 * g10
-                        w11 = h01 * h11 * g11
-                    else:
-                        c00, c01, c10, c11 = misread_ordered(g00, g01, g10, g11, d)
-                        l00_p = a_stay2 * f0x * f0y
-                        l01_p = a_stay2 * f0x * f1y
-                        l10_p = a_stay2 * f1x * f0y
-                        l11_p = a_stay2 * f1x * f1y
-                        w00 = l00_p * c00 + (h00 * h10 - l00_p) * g00
-                        w01 = l01_p * c01 + (h00 * h11 - l01_p) * g01
-                        w10 = l10_p * c10 + (h01 * h10 - l10_p) * g10
-                        w11 = l11_p * c11 + (h01 * h11 - l11_p) * g11
-                else:
-                    if d == 0.0:
-                        w00 = h00 * h10 * g0
-                        w01 = h00 * h11 * g1
-                        w10 = h01 * h10 * g1
-                        w11 = h01 * h11 * g2
-                    else:
-                        l00_p = a_stay2 * f0x * f0y
-                        l01_p = a_stay2 * f0x * f1y
-                        l10_p = a_stay2 * f1x * f0y
-                        l11_p = a_stay2 * f1x * f1y
-                        w00 = l00_p * t0 + (h00 * h10 - l00_p) * g0
-                        w01 = l01_p * t1 + (h00 * h11 - l01_p) * g1
-                        w10 = l10_p * t1 + (h01 * h10 - l10_p) * g1
-                        w11 = l11_p * t2 + (h01 * h11 - l11_p) * g2
-                z = (w00 + w11) + (w01 + w10)
-                if z <= 0.0:
-                    continue
-                scale = p / z
-                out[0, i] += scale * w00
-                out[1, i] += scale * w01
-                out[2, i] += scale * w10
-                out[3, i] += scale * w11
+                        if d == 0.0:
+                            w00 = h00 * h10 * g0
+                            w01 = h00 * h11 * g1
+                            w10 = h01 * h10 * g1
+                            w11 = h01 * h11 * g2
+                        else:
+                            l00_p = a_stay2 * f0x * f0y
+                            l01_p = a_stay2 * f0x * f1y
+                            l10_p = a_stay2 * f1x * f0y
+                            l11_p = a_stay2 * f1x * f1y
+                            w00 = l00_p * t0 + (h00 * h10 - l00_p) * g0
+                            w01 = l01_p * t1 + (h00 * h11 - l01_p) * g1
+                            w10 = l10_p * t1 + (h01 * h10 - l10_p) * g1
+                            w11 = l11_p * t2 + (h01 * h11 - l11_p) * g2
+                    z = (w00 + w11) + (w01 + w10)
+                    if z <= 0.0:
+                        continue
+                    scale = p / z
+                    out[0, i] += scale * w00
+                    out[1, i] += scale * w01
+                    out[2, i] += scale * w10
+                    out[3, i] += scale * w11
 
 
 def patch_site_posteriors_yield(

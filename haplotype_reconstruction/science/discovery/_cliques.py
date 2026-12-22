@@ -32,11 +32,10 @@ __all__ = ["edge_clique_cover", "screened_components", "lift_groups"]
 
 @kernel(overloads="u64", cache=True, inline="always", nogil=True)
 def _count(word):
-    count = 0
-    while word:
-        word &= word - np.uint64(1)
-        count += 1
-    return count
+    word = word - ((word >> np.uint64(1)) & np.uint64(0x5555555555555555))
+    word = (word & np.uint64(0x3333333333333333)) + ((word >> np.uint64(2)) & np.uint64(0x3333333333333333))
+    word = (word + (word >> np.uint64(4))) & np.uint64(0x0F0F0F0F0F0F0F0F)
+    return int((word * np.uint64(0x0101010101010101)) >> np.uint64(56))
 
 
 @kernel(overloads="u64", cache=True, inline="always", nogil=True)
@@ -73,16 +72,22 @@ def _edge_cover(adjacent, edges):
     diagnostics count the intersections attributable to every edge.
     """
     n, words = adjacent.shape
-    output = np.zeros((edges, words), dtype=np.uint64)
+    cap = 64 if 4 * n < 64 else 4 * n
+    if edges < cap:
+        cap = edges
+    if cap < 1:
+        cap = 1
+    output = np.zeros((cap, words), dtype=np.uint64)
     # The closed common neighbourhood determines the extension, independently
     # of which of its universal vertices supplied the seed edge. Cache that
     # exact bitset, rather than repeating a large clique for every seed pair.
-    keys = np.empty((edges, words), dtype=np.uint64)
+    keys = np.empty((cap, words), dtype=np.uint64)
+    key_digests = np.empty(cap, dtype=np.uint64)
     table_size = 1
-    while table_size <= 2 * edges:
+    while table_size <= 2 * cap:
         table_size *= 2
     slots = np.full(table_size, -1, dtype=np.int64)
-    key_work = np.empty(edges, dtype=np.int64)
+    key_work = np.empty(cap, dtype=np.int64)
     candidates = np.empty(words, dtype=np.uint64)
     common = np.empty(words, dtype=np.uint64)
     emitted, work = 0, 0
@@ -97,23 +102,60 @@ def _edge_cover(adjacent, edges):
             digest = np.uint64(0x9E3779B97F4A7C15)
             for word in range(words):
                 digest = _mix_word(digest ^ common[word])
-            slot = np.int64(digest & np.uint64(table_size - 1))
+            mask = np.uint64(table_size - 1)
+            slot = np.int64(digest & mask)
             duplicate = False
             while slots[slot] >= 0:
                 existing = slots[slot]
-                equal = True
-                for word in range(words):
-                    if common[word] != keys[existing, word]:
-                        equal = False
+                if key_digests[existing] == digest:
+                    equal = True
+                    for word in range(words):
+                        if common[word] != keys[existing, word]:
+                            equal = False
+                            break
+                    if equal:
+                        duplicate = True
+                        work += key_work[existing]
                         break
-                if equal:
-                    duplicate = True
-                    work += key_work[existing]
-                    break
                 slot = (slot + 1) & (table_size - 1)
             if duplicate:
                 continue
+            if emitted == cap:
+                new_cap = cap * 2
+                if new_cap > edges:
+                    new_cap = edges
+                new_output = np.zeros((new_cap, words), dtype=np.uint64)
+                new_keys = np.empty((new_cap, words), dtype=np.uint64)
+                new_digests = np.empty(new_cap, dtype=np.uint64)
+                new_work = np.empty(new_cap, dtype=np.int64)
+                for idx in range(emitted):
+                    new_digests[idx] = key_digests[idx]
+                    new_work[idx] = key_work[idx]
+                    for word in range(words):
+                        new_output[idx, word] = output[idx, word]
+                        new_keys[idx, word] = keys[idx, word]
+                output = new_output
+                keys = new_keys
+                key_digests = new_digests
+                key_work = new_work
+                cap = new_cap
+                new_ts = table_size
+                while new_ts <= 2 * cap:
+                    new_ts *= 2
+                if new_ts != table_size:
+                    table_size = new_ts
+                    slots = np.full(table_size, -1, dtype=np.int64)
+                    mask = np.uint64(table_size - 1)
+                    for idx in range(emitted):
+                        sl = np.int64(key_digests[idx] & mask)
+                        while slots[sl] >= 0:
+                            sl = (sl + 1) & (table_size - 1)
+                        slots[sl] = idx
+                slot = np.int64(digest & mask)
+                while slots[slot] >= 0:
+                    slot = (slot + 1) & (table_size - 1)
             slots[slot] = emitted
+            key_digests[emitted] = digest
             row = output[emitted]
             row[first // 64] |= np.uint64(1) << np.uint64(first % 64)
             row[second // 64] |= np.uint64(1) << np.uint64(second % 64)
@@ -337,23 +379,92 @@ def _decode_members(row):
     return tuple(members)
 
 
+@kernel(overloads="i64[1]*2, u64[2]*2, b", cache=True, nogil=True)
+def _lift_groups_packed(g_offsets, g_idx, memberships, compat, has_compat):
+    n_groups = len(g_offsets) - 1
+    n_words = memberships.shape[1]
+    lifted = np.zeros((n_groups, n_words), dtype=np.uint64)
+    counts = np.zeros(n_groups, dtype=np.int64)
+    all_ones = ~np.uint64(0)
+    inter = np.empty(n_words, dtype=np.uint64)
+    total = 0
+    for g in range(n_groups):
+        lo = g_offsets[g]
+        hi = g_offsets[g + 1]
+        if lo >= hi:
+            continue
+        if has_compat:
+            for w in range(n_words):
+                inter[w] = all_ones
+            for p in range(lo, hi):
+                v = g_idx[p]
+                for w in range(n_words):
+                    lifted[g, w] |= memberships[v, w]
+                    inter[w] &= compat[v, w]
+            cnt = 0
+            for w in range(n_words):
+                val = lifted[g, w] & inter[w]
+                lifted[g, w] = val
+                cnt += _count(val)
+        else:
+            for p in range(lo, hi):
+                v = g_idx[p]
+                for w in range(n_words):
+                    lifted[g, w] |= memberships[v, w]
+            cnt = 0
+            for w in range(n_words):
+                cnt += _count(lifted[g, w])
+        if cnt >= 2:
+            counts[g] = cnt
+            total += cnt
+    out_offsets = np.zeros(n_groups + 1, dtype=np.int64)
+    for g in range(n_groups):
+        out_offsets[g + 1] = out_offsets[g] + counts[g]
+    out_members = np.empty(total, dtype=np.int64)
+    pos = 0
+    for g in range(n_groups):
+        if counts[g] == 0:
+            continue
+        for w in range(n_words):
+            val = lifted[g, w]
+            while val:
+                out_members[pos] = 64 * w + _low_index(val)
+                val &= val - np.uint64(1)
+                pos += 1
+    return out_offsets, out_members
+
+
 def lift_groups(
     groups: Iterable[Sequence[int]],
     memberships: np.ndarray,
     compat: np.ndarray | None = None,
 ) -> list[tuple[int, ...]]:
     """Small hierarchy/core families, outside the alternative-group budget."""
+    group_list = [list(g) for g in groups if len(g)]
+    if not group_list:
+        return []
+    m_arr = np.ascontiguousarray(memberships, dtype=np.uint64)
+    c_arr = m_arr if compat is None else np.ascontiguousarray(compat, dtype=np.uint64)
+    offsets = np.empty(len(group_list) + 1, dtype=np.int64)
+    offsets[0] = 0
+    flat_len = 0
+    for i, grp in enumerate(group_list):
+        flat_len += len(grp)
+        offsets[i + 1] = flat_len
+    g_idx = np.empty(flat_len, dtype=np.int64)
+    pos = 0
+    for grp in group_list:
+        ln = len(grp)
+        g_idx[pos : pos + ln] = grp
+        pos += ln
+    out_offsets, out_members = _lift_groups_packed(offsets, g_idx, m_arr, c_arr, compat is not None)
+    members_list = out_members.tolist()
     lifted = set()
-    for group in groups:
-        idx = list(group)
-        if not idx:
-            continue
-        bits = np.bitwise_or.reduce(memberships[idx], axis=0)
-        if compat is not None:
-            bits = bits & np.bitwise_and.reduce(compat[idx], axis=0)
-        decoded = _decode_members(bits)
-        if len(decoded) >= 2:
-            lifted.add(decoded)
+    for g in range(len(group_list)):
+        lo = int(out_offsets[g])
+        hi = int(out_offsets[g + 1])
+        if hi - lo >= 2:
+            lifted.add(tuple(members_list[lo:hi]))
     return sorted(lifted)
 
 

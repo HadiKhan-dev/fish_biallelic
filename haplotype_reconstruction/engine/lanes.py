@@ -165,23 +165,39 @@ class LaneAuthority:
                         previous_floor = current_floor
                         self.state.floors[index] = minimum
         acquired = False
+        needs_post_refresh = False
         try:
             self.refresh()
-            self._reclaim_idle(index, minimum)
             group = self.groups[index]
+            # Only sweep peer lanes via _reclaim_idle when refresh() did not already satisfy ``minimum`` (F230).
             with self._try_lock(index) as locked:
                 if not locked:
                     return None
                 claim = int(self.state.claims[index])
-                if claim < minimum:
-                    if self.state.available(index) < minimum:
+                if claim >= minimum:
+                    was_lent = int(self.state.lent[index]) != 0
+                    self.state.lent[index] = 0
+                    if minimum > int(self.state.floors[index]):
+                        self.state.floors[index] = minimum
+                    group._set_total_locked(claim)
+                    acquired = True
+                    needs_post_refresh = was_lent
+            if not acquired:
+                self._reclaim_idle(index, minimum)
+                with self._try_lock(index) as locked:
+                    if not locked:
                         return None
-                    self.state.claims[index] = minimum
-                self.state.lent[index] = 0
-                if minimum > int(self.state.floors[index]):
-                    self.state.floors[index] = minimum
-                group._set_total_locked(int(self.state.claims[index]))
-                acquired = True
+                    claim = int(self.state.claims[index])
+                    if claim < minimum:
+                        if self.state.available(index) < minimum:
+                            return None
+                        self.state.claims[index] = minimum
+                    self.state.lent[index] = 0
+                    if minimum > int(self.state.floors[index]):
+                        self.state.floors[index] = minimum
+                    group._set_total_locked(int(self.state.claims[index]))
+                    acquired = True
+                    needs_post_refresh = True
         finally:
             if not acquired and previous_floor is not None:
                 if self.state.lock.acquire(timeout=CPU_POLL_SECONDS):
@@ -190,7 +206,8 @@ class LaneAuthority:
                             self.state.floors[index] = previous_floor
                     finally:
                         self.state.lock.release()
-        self.refresh()
+        if needs_post_refresh:
+            self.refresh()
         return index
 
     def _reclaim_idle(self, target: int, minimum: int) -> None:
@@ -277,6 +294,7 @@ class LaneAuthority:
                 target_by_lane: dict[int, int] = {}
                 short_by_lane: dict[int, int] = {}
                 total_short = 0
+                deferred_grow: list[int] = []
                 for index in held_indices:
                     group = self.groups[index]
                     before = claims[index]
@@ -327,6 +345,8 @@ class LaneAuthority:
                     target = max(available, max(1, new_held)) if others_short == 0 else share
                     target = max(target, committed)
                     after = max(1, min(target, available))
+                    if after < target:
+                        deferred_grow.append(index)
                     if after != before:
                         state.claims[index] = after
                         claims[index] = after
@@ -337,6 +357,31 @@ class LaneAuthority:
                         total_short += new_sh - short_by_lane[index]
                         short_by_lane[index] = new_sh
                     group._set_total_locked(after)  # tasks waiting in begin_task start on the new CPUs
+                # Second micro-pass (same lock): grant CPUs freed by higher-index shrinks to earlier growing lanes (F230).
+                if deferred_grow and budget > used_sum:
+                    for index in deferred_grow:
+                        free = budget - used_sum
+                        if free <= 0:
+                            break
+                        before = claims[index]
+                        new_held = held[index]
+                        share = share_by_lane[index]
+                        others_short = total_short - short_by_lane[index]
+                        available = (before if before >= new_held else new_held) + free
+                        committed = raw_floors[index]
+                        target = max(available, max(1, new_held)) if others_short == 0 else share
+                        target = max(target, committed)
+                        after = max(1, min(target, available))
+                        if after > before:
+                            state.claims[index] = after
+                            claims[index] = after
+                            used_sum += (after if after >= new_held else new_held) - (
+                                before if before >= new_held else new_held
+                            )
+                            new_sh = target_by_lane[index] - after if target_by_lane[index] > after else 0
+                            total_short += new_sh - short_by_lane[index]
+                            short_by_lane[index] = new_sh
+                            self.groups[index]._set_total_locked(after)
         finally:
             for index in reversed(held_indices):
                 self.groups[index].admission.release()

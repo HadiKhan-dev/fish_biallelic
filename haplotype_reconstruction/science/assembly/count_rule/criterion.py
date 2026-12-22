@@ -68,12 +68,21 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass
 
+import numba
 import numpy as np
 
 from haplotype_reconstruction.contracts.roles import record_field
+from haplotype_reconstruction.core.kernels import kernel, ro_view
 from haplotype_reconstruction.core.random import bootstrap_seed
 
-from .interval import _chernoff_bound, _retained_samples, chernoff_polytope_lower_bound, count_band
+from .interval import (
+    _chernoff_bound,
+    _marginal_quantile,
+    _retained_samples,
+    chernoff_polytope_lower_bound,
+    count_band,
+    omission_ceiling,
+)
 from .parameters import TOP_SAMPLES, CountRuleParameters
 
 CRITERION = "path_code+sequence"
@@ -299,6 +308,21 @@ class ShadowDecisionFamily:
         self.level = float(config.bootstrap_level)
         self.total = _test(self._total_diff, cost, True)
         self._decisions: dict[bytes, CountDecision] = {}
+        self._a_quantiles: tuple[float, float] | None = None
+        self._om_total: float | None = None
+        if self.samples > 0:
+            a_vec = self._total_diff - self.cost.start
+            if np.isfinite(a_vec).all():
+                a_sorted = np.sort(a_vec)
+                tail = 0.5 * (1.0 - self.level)
+                self._a_quantiles = (
+                    _marginal_quantile(a_sorted, tail),
+                    _marginal_quantile(a_sorted, 1.0 - tail),
+                )
+            if self.samples > 1:
+                self._om_total = omission_ceiling(
+                    self._total_diff, self.cost.threshold + self.cost.start * self.samples, self.level
+                )
 
     def decide(self, per_sample_shadow) -> CountDecision:
         shadow = np.asarray(per_sample_shadow, np.float64)
@@ -309,7 +333,13 @@ class ShadowDecisionFamily:
         differences = self.larger - shadow
         sequence = _test(differences, self.cost, False)
         band = count_band(
-            self._total_diff, differences, start=self.cost.start, threshold=self.cost.threshold, level=self.level
+            self._total_diff,
+            differences,
+            start=self.cost.start,
+            threshold=self.cost.threshold,
+            level=self.level,
+            a_quantiles=self._a_quantiles,
+            om_total=self._om_total,
         )
         decision = CountDecision(
             kind=self.kind,
@@ -370,6 +400,331 @@ def _block_chunks(option_starts, options, width):
 
 
 _CHUNK_ENTRIES = 1 << 21
+_COMMON_ALLOC_BYTES = 64 << 20
+_FLOAT_EPS = float(np.finfo(np.float64).eps)
+_FLOAT_TINY = float(np.finfo(np.float64).tiny)
+
+
+@kernel(
+    overloads="f64[2]:ro, i64[1], i64[1], b, i64, i64, f64[2]",
+    cache=True,
+    parallel=True,
+    nogil=True,
+    error_model="numpy",
+)
+def _shared_option_chunk_kernel(sigma, starts, cols, use_cols, b0, b1, out_pref):
+    """Per-block minimum sorted-loss prefix sums over ``b in [b0, b1)`` (F046)."""
+    n = out_pref.shape[1]
+    n_opts_total = sigma.shape[0]
+    n_blocks = starts.shape[0]
+    for bi in numba.prange(b1 - b0):
+        b = b0 + bi
+        o0 = starts[b]
+        o1 = starts[b + 1] if b + 1 < n_blocks else n_opts_total
+        bmax = np.empty(n, np.float64)
+        for j in range(n):
+            c = cols[j] if use_cols else j
+            mx = sigma[o0, c]
+            for o in range(o0 + 1, o1):
+                v = sigma[o, c]
+                if math.isnan(v) or v > mx:
+                    mx = v
+            bmax[j] = mx
+        row = np.empty(n, np.float64)
+        best = np.full(n, np.inf, np.float64)
+        for o in range(o0, o1):
+            for j in range(n):
+                c = cols[j] if use_cols else j
+                row[j] = bmax[j] - sigma[o, c]
+            row.sort()
+            acc = 0.0
+            for j in range(n):
+                acc += row[j]
+                if math.isnan(acc) or acc < best[j]:
+                    best[j] = acc
+        for j in range(n):
+            out_pref[bi, j] = best[j]
+
+
+@kernel(
+    overloads="f64[2]:ro, i64[1], i64[1], b, i64, i64, f64[1], f64[2], f64[2], b[1]",
+    cache=True,
+    parallel=True,
+    nogil=True,
+    error_model="numpy",
+)
+def _coherent_init_chunk_kernel(sigma, starts, cols, use_cols, b0, b1, out_mass, out_upper, out_alloc, out_active):
+    """Single-pass per-block coherent omission clipping + initial Jensen allocation over ``[b0, b1)`` (F046)."""
+    n = out_upper.shape[1]
+    n_opts_total = sigma.shape[0]
+    n_blocks = starts.shape[0]
+    for bi in numba.prange(b1 - b0):
+        b = b0 + bi
+        o0 = starts[b]
+        o1 = starts[b + 1] if b + 1 < n_blocks else n_opts_total
+        m = o1 - o0
+        bmax = np.empty(n, np.float64)
+        for j in range(n):
+            c = cols[j] if use_cols else j
+            mx = sigma[o0, c]
+            for o in range(o0 + 1, o1):
+                v = sigma[o, c]
+                if math.isnan(v) or v > mx:
+                    mx = v
+            bmax[j] = mx
+        totals = np.empty(m, np.float64)
+        forced = np.inf
+        for oi in range(m):
+            o = o0 + oi
+            s = 0.0
+            for j in range(n):
+                c = cols[j] if use_cols else j
+                s += bmax[j] - sigma[o, c]
+            totals[oi] = s
+            if math.isnan(s) or s < forced:
+                forced = s
+        if math.isnan(forced):
+            out_active[bi] = True
+            out_mass[bi] = np.nan
+            for j in range(n):
+                out_upper[bi, j] = np.nan
+                out_alloc[bi, j] = np.nan
+            continue
+        if not (forced > 0.0):
+            out_active[bi] = False
+            out_mass[bi] = 0.0
+            for j in range(n):
+                out_upper[bi, j] = 0.0
+                out_alloc[bi, j] = 0.0
+            continue
+        out_active[bi] = True
+        row = np.empty(n, np.float64)
+        ordered = np.empty(n, np.float64)
+        up = np.zeros(n, np.float64)
+        al = np.zeros(n, np.float64)
+        blk_mass = np.inf
+        eps_f = _FLOAT_EPS * forced
+        for oi in range(m):
+            o = o0 + oi
+            rel = forced / totals[oi]
+            for j in range(n):
+                c = cols[j] if use_cols else j
+                lv = bmax[j] - sigma[o, c]
+                row[j] = lv
+                ordered[j] = lv
+                av = lv * rel
+                if math.isnan(av) or av > al[j]:
+                    al[j] = av
+            ordered.sort()
+            before = 0.0
+            cap = -np.inf
+            for j in range(n):
+                cand = (forced - before) / float(n - j)
+                if math.isnan(cand) or cand > cap:
+                    cap = cand
+                before += ordered[j]
+            csum = 0.0
+            for j in range(n):
+                rj = row[j]
+                cv = rj if (math.isnan(rj) or rj <= cap) else cap
+                csum += cv
+                if math.isnan(cv) or cv > up[j]:
+                    up[j] = cv
+            if math.isnan(csum) or csum < blk_mass:
+                blk_mass = csum
+        out_mass[bi] = blk_mass
+        for j in range(n):
+            out_upper[bi, j] = up[j]
+            out_alloc[bi, j] = al[j] + eps_f
+
+
+@kernel(
+    overloads="f64[2]:ro, i64[1], i64[1], b, i64[1], f64[1], f64[2], f64[2], f64[1]",
+    cache=True,
+    parallel=True,
+    nogil=True,
+    error_model="numpy",
+)
+def _common_step_cached_kernel(sigma, starts, cols, use_cols, active_blocks, t_over_o, p_buf, upd_buf, out_least):
+    """One damped perspective-gradient step over cached per-active-block allocations ``p_buf`` (F046)."""
+    n_act = active_blocks.shape[0]
+    n = p_buf.shape[1]
+    n_opts_total = sigma.shape[0]
+    n_blocks = starts.shape[0]
+    for ai in numba.prange(n_act):
+        b = active_blocks[ai]
+        o0 = starts[b]
+        o1 = starts[b + 1] if b + 1 < n_blocks else n_opts_total
+        m = o1 - o0
+        bmax = np.empty(n, np.float64)
+        for j in range(n):
+            c = cols[j] if use_cols else j
+            mx = sigma[o0, c]
+            for o in range(o0 + 1, o1):
+                v = sigma[o, c]
+                if math.isnan(v) or v > mx:
+                    mx = v
+            bmax[j] = mx
+        terms = np.empty(m, np.float64)
+        least = np.inf
+        for oi in range(m):
+            o = o0 + oi
+            tsum = 0.0
+            for j in range(n):
+                c = cols[j] if use_cols else j
+                pj = p_buf[ai, j]
+                ratio = (bmax[j] - sigma[o, c]) * t_over_o[j] / pj
+                tsum += math.log1p(ratio) * pj
+            terms[oi] = tsum
+            if math.isnan(tsum) or tsum < least:
+                least = tsum
+        out_least[ai] = least
+        denom_l = least if least > _FLOAT_TINY else _FLOAT_TINY
+        weights = np.empty(m, np.float64)
+        wsum = 0.0
+        for oi in range(m):
+            rel = terms[oi] / denom_l
+            ex = rel - 1.0
+            wv = np.nan if math.isnan(ex) else (math.exp(-4.0 * ex) if ex > 0.0 else 1.0)
+            weights[oi] = wv
+            wsum += wv
+        inv_w = 1.0 / wsum
+        for oi in range(m):
+            weights[oi] *= inv_w
+        grad = np.zeros(n, np.float64)
+        for oi in range(m):
+            o = o0 + oi
+            wv = weights[oi]
+            for j in range(n):
+                c = cols[j] if use_cols else j
+                pj = p_buf[ai, j]
+                ratio = (bmax[j] - sigma[o, c]) * t_over_o[j] / pj
+                slope = math.log1p(ratio) - ratio / (1.0 + ratio)
+                grad[j] += slope * wv
+        for j in range(n):
+            gj = grad[j]
+            if math.isnan(gj):
+                upd_buf[ai, j] = np.nan
+            else:
+                gv = gj if gj > _FLOAT_EPS else _FLOAT_EPS
+                upd_buf[ai, j] = p_buf[ai, j] * math.sqrt(gv)
+
+
+@kernel(
+    overloads="f64[2]:ro, i64[1], i64[1], b, i64[1], i64, i64, f64[1], f64[1], f64[2], i64, f64[2], f64[1]",
+    cache=True,
+    parallel=True,
+    nogil=True,
+    error_model="numpy",
+)
+def _common_step_replay_kernel(
+    sigma,
+    starts,
+    cols,
+    use_cols,
+    active_blocks,
+    a0,
+    a1,
+    t_over_o,
+    first_inv,
+    scales_mat,
+    attempt,
+    upd_chunk,
+    least_chunk,
+):
+    """Bounded-memory replay variant when ``n_active * n * 8 > _COMMON_ALLOC_BYTES`` (F046)."""
+    n = first_inv.shape[0]
+    n_opts_total = sigma.shape[0]
+    n_blocks = starts.shape[0]
+    for ii in numba.prange(a1 - a0):
+        b = active_blocks[a0 + ii]
+        o0 = starts[b]
+        o1 = starts[b + 1] if b + 1 < n_blocks else n_opts_total
+        m = o1 - o0
+        bmax = np.empty(n, np.float64)
+        for j in range(n):
+            c = cols[j] if use_cols else j
+            mx = sigma[o0, c]
+            for o in range(o0 + 1, o1):
+                v = sigma[o, c]
+                if math.isnan(v) or v > mx:
+                    mx = v
+            bmax[j] = mx
+        totals = np.empty(m, np.float64)
+        forced = np.inf
+        for oi in range(m):
+            o = o0 + oi
+            s = 0.0
+            for j in range(n):
+                c = cols[j] if use_cols else j
+                s += bmax[j] - sigma[o, c]
+            totals[oi] = s
+            if math.isnan(s) or s < forced:
+                forced = s
+        p = np.zeros(n, np.float64)
+        eps_f = _FLOAT_EPS * forced
+        for oi in range(m):
+            o = o0 + oi
+            rel = forced / totals[oi]
+            for j in range(n):
+                c = cols[j] if use_cols else j
+                av = (bmax[j] - sigma[o, c]) * rel
+                if math.isnan(av) or av > p[j]:
+                    p[j] = av
+        for j in range(n):
+            p[j] = (p[j] + eps_f) * first_inv[j]
+        terms = np.empty(m, np.float64)
+        weights = np.empty(m, np.float64)
+        grad = np.empty(n, np.float64)
+        upd = np.empty(n, np.float64)
+        least = np.inf
+        for step in range(attempt + 1):
+            least = np.inf
+            for oi in range(m):
+                o = o0 + oi
+                tsum = 0.0
+                for j in range(n):
+                    c = cols[j] if use_cols else j
+                    pj = p[j]
+                    ratio = (bmax[j] - sigma[o, c]) * t_over_o[j] / pj
+                    tsum += math.log1p(ratio) * pj
+                terms[oi] = tsum
+                if math.isnan(tsum) or tsum < least:
+                    least = tsum
+            denom_l = least if least > _FLOAT_TINY else _FLOAT_TINY
+            wsum = 0.0
+            for oi in range(m):
+                rel = terms[oi] / denom_l
+                ex = rel - 1.0
+                wv = np.nan if math.isnan(ex) else (math.exp(-4.0 * ex) if ex > 0.0 else 1.0)
+                weights[oi] = wv
+                wsum += wv
+            inv_w = 1.0 / wsum
+            for oi in range(m):
+                weights[oi] *= inv_w
+            for j in range(n):
+                grad[j] = 0.0
+            for oi in range(m):
+                o = o0 + oi
+                wv = weights[oi]
+                for j in range(n):
+                    c = cols[j] if use_cols else j
+                    pj = p[j]
+                    ratio = (bmax[j] - sigma[o, c]) * t_over_o[j] / pj
+                    grad[j] += (math.log1p(ratio) - ratio / (1.0 + ratio)) * wv
+            for j in range(n):
+                gj = grad[j]
+                if math.isnan(gj):
+                    upd[j] = np.nan
+                else:
+                    gv = gj if gj > _FLOAT_EPS else _FLOAT_EPS
+                    upd[j] = p[j] * math.sqrt(gv)
+            if step < attempt:
+                for j in range(n):
+                    p[j] = 0.5 * (p[j] + upd[j] / scales_mat[step, j])
+        least_chunk[ii] = least
+        for j in range(n):
+            upd_chunk[ii, j] = upd[j]
 
 
 def _shared_option_bound(low, sigma, starts, sample_indices, *, offset, level):
@@ -393,16 +748,17 @@ def _shared_option_bound(low, sigma, starts, sample_indices, *, offset, level):
     """
     n = len(low)
     prefix = np.cumsum(np.sort(low))
-    for b0, b1, o0, o1 in _block_chunks(starts, len(sigma), n):
-        rel = starts[b0:b1] - o0
-        slab = sigma[o0:o1] if sample_indices is None else sigma[o0:o1][:, sample_indices]
-        maxima = np.maximum.reduceat(slab, rel, axis=0)
-        loss = np.repeat(maxima, np.diff(np.append(rel, len(slab))), axis=0)
-        loss -= slab
-        loss.sort(axis=1)
-        np.cumsum(loss, axis=1, out=loss)
-        prefix += np.minimum.reduceat(loss, rel, axis=0).sum(axis=0)
-        del slab, loss, maxima
+    sigma_ro = ro_view(np.ascontiguousarray(sigma, np.float64))
+    starts_arr = np.ascontiguousarray(starts, np.int64)
+    use_cols = sample_indices is not None
+    cols_arr = np.ascontiguousarray(sample_indices, np.int64) if use_cols else np.empty(0, np.int64)
+    n_blocks = len(starts_arr)
+    chunk_b = max(1, _COMMON_ALLOC_BYTES // max(1, 8 * n))
+    for b0 in range(0, n_blocks, chunk_b):
+        b1 = min(n_blocks, b0 + chunk_b)
+        out_pref = np.empty((b1 - b0, n), np.float64)
+        _shared_option_chunk_kernel(sigma_ro, starts_arr, cols_arr, use_cols, b0, b1, out_pref)
+        prefix += out_pref.sum(axis=0)
     k = _retained_samples(n, level)
     omission = n * prefix[k - 1] / k - offset
     if omission <= 0.0 or not np.all(np.isfinite(prefix)):
@@ -413,64 +769,6 @@ def _shared_option_bound(low, sigma, starts, sample_indices, *, offset, level):
     log_tail = math.log(0.25 * (1.0 - level)) - 1e-10
     quantile = n * _chernoff_bound(z, z, float(prefix[-1]), log_tail) - offset
     return min(omission, quantile)
-
-
-def _loss_chunks(sigma, starts, columns, n):
-    """Bound the simultaneous loss and log-factor slabs. One full block must fit."""
-    # Allow for sort, clipping and update arrays live across chunk boundaries.
-    for b0, b1, o0, o1 in _block_chunks(starts, len(sigma), 16 * n):
-        rel = starts[b0:b1] - o0
-        slab = sigma[o0:o1] if columns is None else sigma[o0:o1][:, columns]
-        width = np.diff(np.append(rel, len(slab)))
-        loss = np.repeat(np.maximum.reduceat(slab, rel, axis=0), width, axis=0)
-        loss -= slab
-        total = loss.sum(axis=1)
-        forced = np.minimum.reduceat(total, rel)
-        active = forced > 0.0
-        if not np.any(active):
-            continue
-        use = np.repeat(active, width)
-        sizes = width[active]
-        active_loss = loss[use]
-        del loss, slab
-        yield active_loss, sizes, np.cumsum(sizes) - sizes, total[use], forced[active]
-
-
-def _coherent_omission(low, sigma, starts, columns, offset, k):
-    """Lower bound for the k-th order statistic when the *same* samples are removed at every block.
-
-    In block b each option loses at least M_b in aggregate. Clip each
-    option to its most uniform subvector with sum M_b, using the maximum
-    over j of (M_b - sum of n-j smallest values)/j as the common cap.
-    The loss in the omitted samples is at most the sum of their individual
-    maxima *after* clipping. Accumulate these maxima before removing n-k.
-    """
-    n = len(low)
-    upper = low.copy()
-    whole = float(low.sum())
-    mass = 0.0
-    for loss, sizes, rel, _, forced in _loss_chunks(sigma, starts, columns, n):
-        ordered = np.sort(loss, axis=1)
-        before = np.cumsum(ordered, axis=1) - ordered
-        needed = np.repeat(forced, sizes)[:, None] - before
-        cap = np.max(needed / np.arange(n, 0, -1), axis=1)
-        clipped = np.minimum(loss, cap[:, None])
-        # Use the mass actually achieved, allowing for rounding of the cap.
-        mass += float(np.minimum.reduceat(clipped.sum(axis=1), rel).sum())
-        upper += np.maximum.reduceat(clipped, rel, axis=0).sum(axis=0)
-    retained = whole + mass - float(np.partition(upper, k - 1)[k:].sum())
-    # Round outwards for the difference of potentially large, near-equal sums.
-    size = float(np.abs(low).sum() + mass + np.abs(upper).sum())
-    allowance = 8 * (n + len(starts) + 1) * np.finfo(float).eps * size
-    return n * (retained - allowance) / k - offset, mass
-
-
-def _allocation(loss, sizes, rel, total, forced):
-    # Start by giving a block more of a sample's log term where even
-    # an inexpensive omission can make that sample carry a large loss.
-    relative = np.repeat(forced, sizes) / total
-    start = np.maximum.reduceat(loss * relative[:, None], rel, axis=0)
-    return start + np.finfo(float).eps * forced[:, None]
 
 
 def _common_sample_bound(low, sigma, starts, columns, *, offset, level):
@@ -484,62 +782,125 @@ def _common_sample_bound(low, sigma, starts, columns, *, offset, level):
     """
     n = len(low)
     k = _retained_samples(n, level)
-    omission, mass = _coherent_omission(low, sigma, starts, columns, offset, k)
-    if not (omission > 0.0 and mass > 0.0):
+    sigma_ro = ro_view(np.ascontiguousarray(sigma, np.float64))
+    starts_arr = np.ascontiguousarray(starts, np.int64)
+    use_cols = columns is not None
+    cols_arr = np.ascontiguousarray(columns, np.int64) if use_cols else np.empty(0, np.int64)
+    n_blocks = len(starts_arr)
+
+    upper = low.copy()
+    whole = float(low.sum())
+    mass = 0.0
+    first = np.zeros(n, np.float64)
+    active_list: list[np.ndarray] = []
+    alloc_chunks: list[np.ndarray] = []
+    keep_alloc = True
+    alloc_bytes = 0
+    chunk_b = max(1, _COMMON_ALLOC_BYTES // max(1, 24 * n))
+    for b0 in range(0, n_blocks, chunk_b):
+        b1 = min(n_blocks, b0 + chunk_b)
+        cnt = b1 - b0
+        out_mass = np.empty(cnt, np.float64)
+        out_upper = np.empty((cnt, n), np.float64)
+        out_alloc = np.empty((cnt, n), np.float64)
+        out_active = np.empty(cnt, np.bool_)
+        _coherent_init_chunk_kernel(
+            sigma_ro, starts_arr, cols_arr, use_cols, b0, b1, out_mass, out_upper, out_alloc, out_active
+        )
+        act_local = np.flatnonzero(out_active)
+        if act_local.size:
+            mass += float(out_mass[act_local].sum())
+            upper += out_upper[act_local].sum(axis=0)
+            act_alloc = out_alloc[act_local]
+            first += act_alloc.sum(axis=0)
+            active_list.append(act_local + b0)
+            if keep_alloc:
+                alloc_bytes += int(act_alloc.nbytes)
+                if alloc_bytes <= _COMMON_ALLOC_BYTES:
+                    alloc_chunks.append(np.ascontiguousarray(act_alloc))
+                else:
+                    keep_alloc = False
+                    alloc_chunks.clear()
+
+    retained = whole + mass - float(np.partition(upper, k - 1)[k:].sum())
+    size = float(np.abs(low).sum() + mass + np.abs(upper).sum())
+    allowance = 8 * (n + n_blocks + 1) * _FLOAT_EPS * size
+    omission = n * (retained - allowance) / k - offset
+    if not (omission > 0.0 and mass > 0.0 and active_list):
         return -math.inf
+    if not (np.all(first > 0.0) and np.all(np.isfinite(first))):
+        return -math.inf
+
     a = low - offset / n
     # Scale the tilt by the larger of mean forced loss and maximum deficit.
     # Leave at least 3/4 of every logarithm's positive argument at zero loss.
     tilt = 0.25 / max(mass / n, -float(a.min()))
     origin = 1.0 + tilt * a
     common = float(np.log(origin).sum()) + math.log(0.25 * (1.0 - level)) - 1e-10
-    first = np.zeros(n)
-    for part in _loss_chunks(sigma, starts, columns, n):
-        first += _allocation(*part).sum(axis=0)
-    if not (np.all(first > 0.0) and np.all(np.isfinite(first))):
-        return -math.inf
+    t_over_o = np.ascontiguousarray(tilt / origin, np.float64)
     # Jensen permits unused mass (an extra zero-loss term). Round each
     # normaliser upwards so chunked summation cannot give a sample more
     # than unit mass. The score comparison also has its own outward tolerance.
-    padding = 1.0 + 8 * (len(starts) + 8) * np.finfo(float).eps
+    padding = 1.0 + 8 * (n_blocks + 8) * _FLOAT_EPS
     first *= padding
-    # Store just the sample normalisers. Rebuild block allocations per chunk.
-    scales = []
-    # A short series of trial allocations. Neither the iteration count
-    # nor the tilt, damping or relative weights enter a count decision.
-    # Reaching the end without a proof leaves all candidates eligible.
+    active_blocks = np.ascontiguousarray(np.concatenate(active_list), np.int64)
+    n_act = int(active_blocks.size)
+
+    if keep_alloc:
+        p_buf = np.ascontiguousarray(np.vstack(alloc_chunks), np.float64)
+        p_buf /= first[None, :]
+        upd_buf = np.empty_like(p_buf)
+        out_least = np.empty(n_act, np.float64)
+        for attempt in range(5):
+            _common_step_cached_kernel(
+                sigma_ro, starts_arr, cols_arr, use_cols, active_blocks, t_over_o, p_buf, upd_buf, out_least
+            )
+            scale = upd_buf.sum(axis=0)
+            margin_val = common + float(out_least.sum())
+            if not (math.isfinite(margin_val) and np.all(scale > 0.0) and np.all(np.isfinite(scale))):
+                return -math.inf
+            if margin_val > 0.0:
+                value = n * float(origin.min()) * (-math.expm1(-margin_val / n)) / tilt
+                return min(omission, value)
+            if attempt < 4:
+                scale_pad = scale * padding
+                p_buf += upd_buf / scale_pad[None, :]
+                p_buf *= 0.5
+        return -math.inf
+
+    first_inv = np.ascontiguousarray(1.0 / first, np.float64)
+    scales_mat = np.empty((5, n), np.float64)
+    act_chunk = max(1, _COMMON_ALLOC_BYTES // max(1, 8 * n))
     for attempt in range(5):
-        scale = np.zeros(n)
-        margin = common
-        for part in _loss_chunks(sigma, starts, columns, n):
-            loss, sizes, rel, _, _ = part
-            p = _allocation(*part) / first
-            for j in range(attempt + 1):
-                weights_by_option = np.repeat(p, sizes, axis=0)
-                ratio = loss * (tilt / origin) / weights_by_option
-                logs = np.log1p(ratio)
-                terms = np.add.reduce(logs * weights_by_option, axis=1)
-                least = np.minimum.reduceat(terms, rel)
-                # Weight options near the least supported one, then take a
-                # damped multiplicative step on the perspective derivative.
-                relative = terms / np.repeat(np.maximum(least, np.finfo(float).tiny), sizes)
-                weights = np.exp(-4.0 * np.maximum(0.0, relative - 1.0))
-                weights /= np.repeat(np.add.reduceat(weights, rel), sizes)
-                slope = logs - ratio / (1.0 + ratio)
-                grad = np.add.reduceat(slope * weights[:, None], rel, axis=0)
-                update = p * np.sqrt(np.maximum(grad, np.finfo(float).eps))
-                if j < attempt:
-                    p = 0.5 * (p + update / scales[j])
-            scale += update.sum(axis=0)
-            margin += float(least.sum())
-        if not (math.isfinite(margin) and np.all(scale > 0.0)):
+        scale = np.zeros(n, np.float64)
+        margin_val = common
+        for a0 in range(0, n_act, act_chunk):
+            a1 = min(n_act, a0 + act_chunk)
+            upd_chunk = np.empty((a1 - a0, n), np.float64)
+            least_chunk = np.empty(a1 - a0, np.float64)
+            _common_step_replay_kernel(
+                sigma_ro,
+                starts_arr,
+                cols_arr,
+                use_cols,
+                active_blocks,
+                a0,
+                a1,
+                t_over_o,
+                first_inv,
+                scales_mat,
+                attempt,
+                upd_chunk,
+                least_chunk,
+            )
+            scale += upd_chunk.sum(axis=0)
+            margin_val += float(least_chunk.sum())
+        if not (math.isfinite(margin_val) and np.all(scale > 0.0) and np.all(np.isfinite(scale))):
             return -math.inf
-        if margin > 0.0:
-            # Subtracting x/n from each sample can reduce the log sum by
-            # at most -n log(1 - tilt*x/(n*min(origin))). Invert for x.
-            value = n * float(origin.min()) * (-math.expm1(-margin / n)) / tilt
+        if margin_val > 0.0:
+            value = n * float(origin.min()) * (-math.expm1(-margin_val / n)) / tilt
             return min(omission, value)
-        scales.append(scale * padding)
+        scales_mat[attempt] = scale * padding
     return -math.inf
 
 

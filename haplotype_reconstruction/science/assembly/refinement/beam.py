@@ -454,7 +454,7 @@ def _focal_partition(first, second, focal):
     return active, active_other, bg
 
 
-@kernel(overloads=(), inline="always", cache=True, nogil=True)
+@kernel(overloads=(), inline="always", cache=True, nogil=True, error_model="numpy")
 def _fill_unit_prefix_seg(logs, cols, first, second, bg, prefix, seg):
     """Fill background prefix sums and segment maxima into preallocated buffers (unit-stride over bg)."""
     n, b, _ = logs.shape
@@ -549,33 +549,46 @@ def _extract_focal_seg(seg_best, seg_bx, seg_by, seg_mx, seg_my, focal, seg_out)
                     seg_out[s, t, j] = seg_best[s, t, j]
 
 
-@kernel(overloads=(), inline="always", cache=True, nogil=True)
+@kernel(overloads=(), inline="always", cache=True, nogil=True, error_model="numpy")
 def _extend_inplace(buf, logs, rho, states, cols, candidate, first, second, focal):
     """In-place full-state recursion of one unit on buf (N, Q), zero heap allocations."""
     n, b, _ = logs.shape
     q = len(first)
+    pidx = np.empty((b, q), np.int64)
+    for j in range(b):
+        cj = candidate[j]
+        for z in range(q):
+            aa = first[z]
+            bb = second[z]
+            ra = cj if aa == focal else cols[aa, j]
+            rb = cj if bb == focal else cols[bb, j]
+            pidx[j, z] = 1 + pair(ra, rb)
     for s in range(n):
         for j in range(b):
             if logs[s, j, 0] == 0.0:
                 continue
             floor = row_max(buf[s]) - bin_cost(rho, s, j, states)
-            cj = candidate[j]
             for z in range(q):
-                aa = first[z]
-                bb = second[z]
-                ra = cj if aa == focal else cols[aa, j]
-                rb = cj if bb == focal else cols[bb, j]
                 v = buf[s, z]
                 if floor > v:
                     v = floor
-                buf[s, z] = v + logs[s, j, 1 + pair(ra, rb)]
+                buf[s, z] = v + logs[s, j, pidx[j, z]]
 
 
-@kernel(overloads=(), inline="always", cache=True, nogil=True)
+@kernel(overloads=(), inline="always", cache=True, nogil=True, error_model="numpy")
 def _extend_normalize_acc(src, dst, logs, rho, states, cols, candidate, first, second, focal, total):
     """Fused copy + extend + normalize per sample into dst (N, Q), accumulating row maxima onto ``total``."""
     n, b, _ = logs.shape
     q = len(first)
+    pidx = np.empty((b, q), np.int64)
+    for j in range(b):
+        cj = candidate[j]
+        for z in range(q):
+            aa = first[z]
+            bb = second[z]
+            ra = cj if aa == focal else cols[aa, j]
+            rb = cj if bb == focal else cols[bb, j]
+            pidx[j, z] = 1 + pair(ra, rb)
     for s in range(n):
         for z in range(q):
             dst[s, z] = src[s, z]
@@ -583,16 +596,11 @@ def _extend_normalize_acc(src, dst, logs, rho, states, cols, candidate, first, s
             if logs[s, j, 0] == 0.0:
                 continue
             floor = row_max(dst[s]) - bin_cost(rho, s, j, states)
-            cj = candidate[j]
             for z in range(q):
-                aa = first[z]
-                bb = second[z]
-                ra = cj if aa == focal else cols[aa, j]
-                rb = cj if bb == focal else cols[bb, j]
                 v = dst[s, z]
                 if floor > v:
                     v = floor
-                dst[s, z] = v + logs[s, j, 1 + pair(ra, rb)]
+                dst[s, z] = v + logs[s, j, pidx[j, z]]
         top = row_max(dst[s])
         if math.isfinite(top):
             for z in range(q):
@@ -601,7 +609,7 @@ def _extend_normalize_acc(src, dst, logs, rho, states, cols, candidate, first, s
     return total
 
 
-@kernel(overloads=(), inline="always", cache=True, nogil=True)
+@kernel(overloads=(), inline="always", cache=True, nogil=True, error_model="numpy")
 def _extend_normalize_into(src, dst, logs, rho, states, cols, candidate, first, second, focal):
     """Fused copy + extend + normalize per sample into dst (N, Q), zero heap allocations."""
     return _extend_normalize_acc(src, dst, logs, rho, states, cols, candidate, first, second, focal, 0.0)
@@ -609,7 +617,7 @@ def _extend_normalize_into(src, dst, logs, rho, states, cols, candidate, first, 
 
 @kernel(
     overloads="f64[3], f64[2], i64, i64[2], i64[2], i64, i64[1]*3, f64[3], f64[3], f64[2]*3",
-    cache=True, nogil=True,
+    cache=True, nogil=True, error_model="numpy",
 )
 def _box_unit_core(
     logs,
@@ -727,7 +735,7 @@ def _box_unit_core(
             out[s, bg[zi]] = bg_out[zi]
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(overloads=(), cache=True, nogil=True, error_model="numpy")
 def _rank_children_acc(
     messages,
     n_parents,
@@ -746,7 +754,11 @@ def _rank_children_acc(
     tail,
     totals,
 ):
-    """Accumulate per-sample child upper bounds onto ``totals[:n_parents, :rmax]`` in exact sample order."""
+    """Accumulate per-sample child upper bounds onto ``totals[:n_parents, :rmax]`` in exact sample order.
+
+    Iterates sample-outer, parent-inner so ``prefix[s]``, ``seg[s]``, ``endseg[s]``, ``tail[s]``,
+    ``logs[s]``, and hoisted ``bin_cost`` / pair-index tables stay L1/L2-resident across all parents (F027).
+    """
     n, b, _ = logs.shape
     rmax = len(candidates)
     k = len(active)
@@ -757,36 +769,54 @@ def _rank_children_acc(
     tail_active = np.empty(k)
     focalvals = np.empty(k)
     floors = np.empty(b)
-    for p in range(n_parents):
-        for s in range(n):
+    bin_c = np.empty(b)
+    bin_inf = np.empty(b, np.bool_)
+    p_plus_t = np.empty(nb)
+    pref_bg = np.empty((b, nb)) if indexed_prefix else np.empty((0, 0))
+    cand_pidx = np.empty((rmax, b, k), np.int64)
+    for r in range(rmax):
+        for j in range(b):
+            cr = candidates[r, j]
+            for zi in range(k):
+                other = active_other[zi]
+                rb = cr if other == focal else cols[other, j]
+                cand_pidx[r, j, zi] = 1 + pair(cr, rb)
+    for s in range(n):
+        for j in range(b):
+            inf_j = logs[s, j, 0] != 0.0
+            bin_inf[j] = inf_j
+            bin_c[j] = bin_cost(rho, s, j, states) if inf_j else 0.0
+        for zi in range(k):
+            tail_active[zi] = tail[s, active[zi]]
+        if indexed_prefix:
+            for zi in range(nb):
+                z = bg[zi]
+                p_plus_t[zi] = prefix[s, b, z] + tail[s, z]
+            for j in range(b):
+                for zi in range(nb):
+                    pref_bg[j, zi] = prefix[s, j + 1, bg[zi]]
+        else:
+            for zi in range(nb):
+                p_plus_t[zi] = prefix[s, b, zi] + tail[s, bg[zi]]
+        for p in range(n_parents):
             endbase = -np.inf
             bgstart = -np.inf
+            for zi in range(nb):
+                mz = messages[p, s, bg[zi]]
+                if mz > bgstart:
+                    bgstart = mz
+                eb = mz + p_plus_t[zi]
+                if eb > endbase:
+                    endbase = eb
             if indexed_prefix:
-                for zi in range(nb):
-                    z = bg[zi]
-                    mz = messages[p, s, z]
-                    if mz > bgstart:
-                        bgstart = mz
-                    eb = mz + prefix[s, b, z] + tail[s, z]
-                    if eb > endbase:
-                        endbase = eb
                 for j in range(b):
                     bb_j = -np.inf
                     for zi in range(nb):
-                        z = bg[zi]
-                        v = messages[p, s, z] + prefix[s, j + 1, z]
+                        v = messages[p, s, bg[zi]] + pref_bg[j, zi]
                         if v > bb_j:
                             bb_j = v
                     bgbase[j] = bb_j
             else:
-                for zi in range(nb):
-                    z = bg[zi]
-                    mz = messages[p, s, z]
-                    if mz > bgstart:
-                        bgstart = mz
-                    eb = mz + prefix[s, b, zi] + tail[s, z]
-                    if eb > endbase:
-                        endbase = eb
                 for j in range(b):
                     bb_j = -np.inf
                     for zi in range(nb):
@@ -795,29 +825,24 @@ def _rank_children_acc(
                             bb_j = v
                     bgbase[j] = bb_j
             for zi in range(k):
-                z = active[zi]
-                parent_active[zi] = messages[p, s, z]
-                tail_active[zi] = tail[s, z]
+                parent_active[zi] = messages[p, s, active[zi]]
             for r in range(rmax):
                 for zi in range(k):
                     focalvals[zi] = parent_active[zi]
                 bgmax = bgstart
                 for j in range(b):
-                    if logs[s, j, 0] != 0.0:
+                    if bin_inf[j]:
                         fmax = -np.inf
                         for zi in range(k):
                             if focalvals[zi] > fmax:
                                 fmax = focalvals[zi]
-                        fl = (bgmax if bgmax > fmax else fmax) - bin_cost(rho, s, j, states)
+                        fl = (bgmax if bgmax > fmax else fmax) - bin_c[j]
                         floors[j] = fl
-                        cr = candidates[r, j]
                         for zi in range(k):
-                            other = active_other[zi]
-                            rb = cr if other == focal else cols[other, j]
                             v = focalvals[zi]
                             if fl > v:
                                 v = fl
-                            focalvals[zi] = v + logs[s, j, 1 + pair(cr, rb)]
+                            focalvals[zi] = v + logs[s, j, cand_pidx[r, j, zi]]
                     else:
                         floors[j] = -np.inf
                     bgmax = bgbase[j]
@@ -995,7 +1020,7 @@ def normalized(message):
     return out, total
 
 
-@kernel(overloads=overloads_for(__name__, "dominates"), cache=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "dominates"), cache=True, nogil=True, error_model="numpy")
 def dominates(loser, loser_total, winner, winner_total, tolerance):
     """sum_s max_z (M_loser - M_winner) + T_loser - T_winner <= tolerance (normalised messages)."""
     difference = loser_total - winner_total
@@ -1542,15 +1567,24 @@ def _beam_template_tiled(
     upper_cache_bytes = np.int64(8) * (n_ckpts + u_stride + 1) * n * q
     cache_upper = w > 2 and n > 0 and upper_cache_bytes <= sample_budget // 3
     used_budget = upper_cache_bytes if cache_upper else np.int64(0)
-    fwd_cache_bytes = np.int64(8) * 2 * cap * n * q
-    cache_fwd = n > 0 and fwd_cache_bytes <= (sample_budget - used_budget) // 2
-    if cache_fwd:
-        used_budget += fwd_cache_bytes
+    # Single in-place fwd_cur buffer (updated chunk-by-chunk via mat_v) halves forward-cache RAM
+    # and caches as many samples as fit within 75% of remaining budget (eliminating O(W^2) replay; F023).
+    one_sample_fwd = np.int64(8) * cap * q
+    fwd_allow = ((sample_budget - used_budget) * 3) // 4
+    if n > 0 and one_sample_fwd > 0 and fwd_allow >= one_sample_fwd:
+        n_fwd_cached = fwd_allow // one_sample_fwd
+        if n_fwd_cached > n:
+            n_fwd_cached = np.int64(n)
+    else:
+        n_fwd_cached = np.int64(0)
+    all_fwd_cached = n_fwd_cached >= n
+    if n_fwd_cached > 0:
+        used_budget += n_fwd_cached * one_sample_fwd
     rem_budget = sample_budget - used_budget
     if rem_budget < 1:
         rem_budget = np.int64(1)
     per_sample = np.int64(8) * (
-        q * (3 * cap + (0 if cache_fwd else w) + 7)
+        q * (3 * cap + (0 if all_fwd_cached else w) + 7)
         + (0 if use_shared else (max_b + 1) * nb)
         + max_b * max_b
         + max_b
@@ -1699,10 +1733,9 @@ def _beam_template_tiled(
 
     msg_raw = np.empty(cap * cs * q)
     mat_raw = np.empty(max_cohort * cs * q)
-    stack_raw = np.empty(1 if cache_fwd else w * cs * q)
+    stack_raw = np.empty(1 if all_fwd_cached else w * cs * q)
     ext_raw = np.empty(cs * q)
-    fwd_cur = np.empty((cap, n, q)) if cache_fwd else np.empty((0, 0, 0))
-    fwd_nxt = np.empty((cap, n, q)) if cache_fwd else np.empty((0, 0, 0))
+    fwd_cur = np.empty((cap, n_fwd_cached, q)) if n_fwd_cached > 0 else np.empty((0, 0, 0))
     totals = np.empty(cap)
     next_totals = np.empty(cap)
     distinct = np.zeros(cap, np.bool_)
@@ -1724,14 +1757,14 @@ def _beam_template_tiled(
         if active_s[s] and q > 0:
             top = row_max(start_in[s])
             initial += top
-            if cache_fwd:
+            if s < n_fwd_cached:
                 if math.isfinite(top):
                     for z in range(q):
                         fwd_cur[0, s, z] = start_in[s, z] - top
                 else:
                     for z in range(q):
                         fwd_cur[0, s, z] = start_in[s, z]
-        elif cache_fwd:
+        elif s < n_fwd_cached:
             for z in range(q):
                 fwd_cur[0, s, z] = 0.0
     totals[0] = initial
@@ -1796,12 +1829,18 @@ def _beam_template_tiled(
                             upper_seg[uu - a - seg_lo, s0:s1] = upper_cur
         for p in range(n_parents):
             parent_needed[p] = True
-        for s0 in range(0, n, cs):
-            s1 = s0 + cs if s0 + cs < n else n
+        s0 = np.int64(0)
+        while s0 < n:
+            s1 = s0 + cs
+            if s0 < n_fwd_cached and s1 > n_fwd_cached:
+                s1 = n_fwd_cached
+            if s1 > n:
+                s1 = n
             cs_cur = s1 - s0
+            chunk_cached = s1 <= n_fwd_cached
             loaded_u = np.int64(-1)
             msg_v = msg_raw[: n_parents * cs_cur * q].reshape((n_parents, cs_cur, q))
-            if cache_fwd:
+            if chunk_cached:
                 for p in range(n_parents):
                     msg_v[p] = fwd_cur[p, s0:s1]
             else:
@@ -1904,6 +1943,7 @@ def _beam_template_tiled(
                     msg_v, np.int64(n_parents), lu, ru, states, cols[u], candidates[u], focal,
                     active, active_other, bg, pref_v, seg_v, endseg_v, upper_cur, bounds,
                 )
+            s0 = s1
 
         flat = bounds.ravel()
         n_flat = len(flat)
@@ -1947,13 +1987,19 @@ def _beam_template_tiled(
 
         # Pass 1: accumulate exact normalised child additions in flat 0..n-1 sample order,
         # then add totals[p] once (matching _beam_forward_loop bit-for-bit before tolerance-0 dominance).
-        single_chunk = cs >= n
+        single_chunk = cs >= n and (all_fwd_cached or n_fwd_cached == 0)
         if cohort > 0:
-            for s0 in range(0, n, cs):
-                s1 = s0 + cs if s0 + cs < n else n
+            s0 = np.int64(0)
+            while s0 < n:
+                s1 = s0 + cs
+                if s0 < n_fwd_cached and s1 > n_fwd_cached:
+                    s1 = n_fwd_cached
+                if s1 > n:
+                    s1 = n
                 cs_cur = s1 - s0
+                chunk_cached = s1 <= n_fwd_cached
                 loaded_u = np.int64(-1)
-                if not cache_fwd and not single_chunk:
+                if not chunk_cached and not single_chunk:
                     init_c = base_raw[: cs_cur * q].reshape((cs_cur, q))
                     for si in range(cs_cur):
                         s = s0 + si
@@ -1988,7 +2034,7 @@ def _beam_template_tiled(
                         v = order[j]
                         p = v // rmax
                         r = v % rmax
-                        src_p = fwd_cur[p, s0:s1] if cache_fwd else msg_v[p]
+                        src_p = fwd_cur[p, s0:s1] if chunk_cached else msg_v[p]
                         mt[j] = _extend_normalize_acc(
                             src_p, mat_v[j], lu, ru, states, cols[u], candidates[u][r], first, second, focal, mt[j]
                         )
@@ -1998,10 +2044,11 @@ def _beam_template_tiled(
                         v = order[j]
                         p = v // rmax
                         r = v % rmax
-                        src_p = fwd_cur[p, s0:s1] if cache_fwd else msg_v[p]
+                        src_p = fwd_cur[p, s0:s1] if chunk_cached else msg_v[p]
                         mt[j] = _extend_normalize_acc(
                             src_p, ext_v, lu, ru, states, cols[u], candidates[u][r], first, second, focal, mt[j]
                         )
+                s0 = s1
             for j in range(cohort):
                 mt[j] = totals[order[j] // rmax] + mt[j]
 
@@ -2021,11 +2068,15 @@ def _beam_template_tiled(
                         any_alive = True
                     else:
                         dom_alive[j, v] = False
-            for s0 in range(0, n, cs):
-                if not any_alive:
-                    break
-                s1 = s0 + cs if s0 + cs < n else n
+            s0 = np.int64(0)
+            while s0 < n and any_alive:
+                s1 = s0 + cs
+                if s0 < n_fwd_cached and s1 > n_fwd_cached:
+                    s1 = n_fwd_cached
+                if s1 > n:
+                    s1 = n
                 cs_cur = s1 - s0
+                chunk_cached = s1 <= n_fwd_cached
                 mat_v = mat_raw[: cohort * cs_cur * q].reshape((cohort, cs_cur, q))
                 if not single_chunk:
                     for j in range(cohort):
@@ -2041,7 +2092,7 @@ def _beam_template_tiled(
                         if child_needed[j]:
                             parent_needed[order[j] // rmax] = True
                     loaded_u = np.int64(-1)
-                    if not cache_fwd:
+                    if not chunk_cached:
                         init_c = base_raw[: cs_cur * q].reshape((cs_cur, q))
                         for si in range(cs_cur):
                             s = s0 + si
@@ -2075,7 +2126,7 @@ def _beam_template_tiled(
                             v = order[j]
                             p = v // rmax
                             r = v % rmax
-                            src_p = fwd_cur[p, s0:s1] if cache_fwd else msg_v[p]
+                            src_p = fwd_cur[p, s0:s1] if chunk_cached else msg_v[p]
                             _extend_normalize_into(
                                 src_p, mat_v[j], lu, ru, states, cols[u], candidates[u][r], first, second, focal
                             )
@@ -2101,6 +2152,7 @@ def _beam_template_tiled(
                         dom_alive[j, v] = alive
                         if alive:
                             any_alive = True
+                s0 = s1
             for j in range(cohort):
                 if not keep[j]:
                     continue
@@ -2128,28 +2180,31 @@ def _beam_template_tiled(
         sel = selected[:used]
         canon = np.argsort(order[sel], kind="mergesort")
         sel = sel[canon]
-        if cache_fwd and used > 0:
-            if single_chunk and cohort > 0:
+        if n_fwd_cached > 0 and used > 0:
+            if single_chunk and all_fwd_cached and cohort > 0:
                 mat_v = mat_raw[: cohort * n * q].reshape((cohort, n, q))
                 for j in range(used):
-                    fwd_nxt[j] = mat_v[sel[j]]
+                    fwd_cur[j] = mat_v[sel[j]]
             else:
-                for s0 in range(0, n, cs):
-                    s1 = s0 + cs if s0 + cs < n else n
+                for s0 in range(0, n_fwd_cached, cs):
+                    s1 = s0 + cs if s0 + cs < n_fwd_cached else n_fwd_cached
+                    cs_cur = s1 - s0
                     loaded_u = np.int64(-1)
                     lu, ru, loaded_u = _get_unit_chunk(
                         log_mode, logs, costs, dense_logs, flat_logs, col_offsets, emissions, rho,
                         groups, bin_offsets, unit_max_pairs, u, s0, s1, log_raw, rho_raw, loaded_u,
                     )
+                    mat_v = mat_raw[: used * cs_cur * q].reshape((used, cs_cur, q))
                     for j in range(used):
                         v = sel[j]
                         p = order[v] // rmax
                         r = order[v] % rmax
                         _extend_normalize_into(
-                            fwd_cur[p, s0:s1], fwd_nxt[j, s0:s1], lu, ru, states, cols[u], candidates[u][r],
+                            fwd_cur[p, s0:s1], mat_v[j], lu, ru, states, cols[u], candidates[u][r],
                             first, second, focal,
                         )
-            fwd_cur, fwd_nxt = fwd_nxt, fwd_cur
+                    for j in range(used):
+                        fwd_cur[j, s0:s1] = mat_v[j]
         for j in range(used):
             v = sel[j]
             p = order[v] // rmax
@@ -2171,13 +2226,13 @@ def _beam_template_tiled(
         for p in range(n_parents):
             vals[p] = totals[p]
             parent_needed[p] = True
-        if cache_fwd:
+        if n_fwd_cached > 0:
             for p in range(n_parents):
-                for s in range(n):
+                for s in range(n_fwd_cached):
                     if active_s[s]:
                         vals[p] += _sum_max_row(fwd_cur[p, s], end_in[s])
-        else:
-            for s0 in range(0, n, cs):
+        if n_fwd_cached < n:
+            for s0 in range(n_fwd_cached, n, cs):
                 s1 = s0 + cs if s0 + cs < n else n
                 cs_cur = s1 - s0
                 loaded_u = np.int64(-1)

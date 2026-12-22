@@ -91,6 +91,7 @@ def plan_level(
         max_sites=settings.linker.max_sites,
         masks=masks,
         release_level=release_level,
+        weight_cache=getattr(evidence, "_weight_cache", None),
         **proxy_kwargs,
     )
     tasks = {}

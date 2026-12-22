@@ -61,6 +61,8 @@ class CanonicalOrderSource:
         self.reverse = reverse
         self._input: tuple[str, ...] | None = None
         self._order: np.ndarray | None = None
+        self._resolved_path: str | None = None
+        self._verified_stamps: dict[tuple[str, int, str, str], tuple[str, int, int, int, int]] = {}
 
     @property
     def kind(self) -> str:
@@ -170,23 +172,36 @@ class CanonicalOrderSource:
                 return False
             from ...store.protocol import _PAYLOAD_SCHEMA
 
-            if not file.has("input/payload-cache"):
-                return False
-            cached = file.get("input/payload-cache")
-            if cached.get("payload_schema") != _PAYLOAD_SCHEMA or cached.get("identity") != expected_identity:
+            info = file.info("input/payload-cache")
+            if info is None:
                 return False
             try:
                 status = self.path.stat()
             except OSError:
                 return False
+            resolved = self._resolved_path
+            if resolved is None:
+                resolved = self._resolved_path = str(self.path.resolve())
+            live_tuple = (resolved, status.st_size, status.st_mtime_ns, status.st_ino, status.st_ctime_ns)
+            cache_key = (str(getattr(file, "path", id(file))), int(info.seq), str(info.identity), str(expected_identity))
+            if self._verified_stamps.get(cache_key) == live_tuple:
+                return True
+            cached = file.get("input/payload-cache")
+            if cached.get("payload_schema") != _PAYLOAD_SCHEMA or cached.get("identity") != expected_identity:
+                return False
             live = dict(
-                path=str(self.path.resolve()),
+                path=resolved,
                 size=status.st_size,
                 mtime_ns=status.st_mtime_ns,
                 ino=status.st_ino,
                 ctime_ns=status.st_ctime_ns,
             )
-            return cached.get("source") == live
+            if cached.get("source") == live:
+                if len(self._verified_stamps) >= 128:
+                    self._verified_stamps.clear()
+                self._verified_stamps[cache_key] = live_tuple
+                return True
+            return False
         if self.payload_identity(contig) != expected_identity:
             raise InvariantError(f"{contig}: simulation payload identity differs from evidence")
         return True

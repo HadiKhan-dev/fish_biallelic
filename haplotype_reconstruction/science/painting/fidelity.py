@@ -575,6 +575,38 @@ def chain_statistics(
     need_stats=False). With need_stats=False only log-likelihoods and requested posteriors are computed (skips Track 2
     backward contractions)."""
     capable = np.require(capable, dtype=np.int64, requirements=("C", "W"))
+    n_labels = len(capable)
+    n_classes = n_labels - 1
+    if (
+        not want_masses
+        and not emission_masses
+        and not label_masses
+        and not bin_likelihood
+        and need_stats
+        and checkpoint_stride is None
+        and n_classes > 0
+        and np.all(capable[:-1])
+        and not capable[-1]
+    ):
+        raw_c = np.require(emissions, dtype=np.float64, requirements=("C", "W"))
+        trans_c = np.require(transition, dtype=np.float64, requirements=("C", "W"))
+        fid_c = np.require(fidelity_edges, dtype=np.float64, requirements=("C", "W"))
+        dest_c = np.require(destination, dtype=np.float64, requirements=("C", "W"))
+        if fidelity_blocks.safe_geometry(trans_c, fid_c, float(share), dest_c):
+            direct = fidelity_blocks.direct_statistics(
+                raw_c, trans_c, fid_c, float(share),
+                np.require(eligible, dtype=np.bool_, requirements=("C", "W")),
+                dest_c,
+            )
+            if direct is not None:
+                n_bins = raw_c.shape[2]
+                empty_m = (
+                    np.zeros((0, 0, n_labels * n_labels, n_bins), dtype=np.float64)
+                    if slice_major
+                    else np.zeros((0, 0, n_bins), dtype=np.float64)
+                )
+                base = (*direct[:10], empty_m)
+                return base + (direct[10], direct[11]) if stays else base
     stride = (
         chain_checkpoint_stride(emissions.shape[2], tracks.n_track * tracks.n_track)
         if checkpoint_stride is None
@@ -1520,10 +1552,7 @@ def estimate_chain(
     n_classes = n_labels - 1
     tracks_states = track_states(capable)
     amplitudes = None
-    if (
-        amplitude_cache_bytes is not None and n_classes > 0 and np.all(capable[:-1]) and not capable[-1]
-        and chain_checkpoint_stride(len(morgans) + 1, tracks_states.n_track**2) == 1
-    ):
+    if amplitude_cache_bytes is not None and n_classes > 0 and np.all(capable[:-1]) and not capable[-1]:
         amplitudes = fidelity_blocks.Amplitudes(amplitude_cache_bytes)
     rate = float(np.clip(config.initial_switch_rate, *RATE_BOUNDS))
     edge_bp = np.ascontiguousarray(edge_bp, dtype=np.float64)

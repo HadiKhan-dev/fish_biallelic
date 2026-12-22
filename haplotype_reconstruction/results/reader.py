@@ -152,6 +152,50 @@ class _DiscoverySearchTie:
     omissions: tuple[Any, ...]
 
 
+@dataclass(frozen=True)
+class _RecombinationView:
+    """Partial recombination fields decoded for selective report recovery."""
+
+    map: Any | None = None
+    junctions: tuple[Any, ...] = ()
+    summary: Any | None = None
+
+
+@dataclass(frozen=True)
+class _PaintingReportView:
+    """Partial painting report inputs; omitted fields are None or empty."""
+
+    painting: Any | None = None
+    positions: Any | None = None
+    observed: Any | None = None
+    searches: tuple[Any, ...] = ()
+    feedback_searches: tuple[Any, ...] = ()
+
+
+@dataclass(frozen=True)
+class _LabelContinuityView:
+    """Minimal painting stub exposing only ``label_continuity`` for selective report recovery."""
+
+    label_continuity: tuple[Any, ...]
+
+
+_MISS_FIT_SUMMARY_ITEMS = (
+    "schema",
+    "classes",
+    "shares",
+    "class_sites",
+    "hard_rate",
+    "log_likelihood",
+    "eligible_sites",
+    "hard_sites",
+    "direction_sites",
+    "iterations",
+    "kkt_gap",
+    "capped",
+    "homozygote_factor",
+)
+
+
 def _raw_tie_counts(payload: Any) -> TieCounts:
     if isinstance(payload, TieCounts):
         return payload
@@ -401,6 +445,65 @@ class Results(ProductInputs):
         decision = self.require(qc.Reader(contamination, "contamination", qc.CONTAMINATION))
         return product, decision
 
+    def _contamination_by_identity(self, identity: str) -> dict[str, Any]:
+        """Decode the run's contamination decision directly from its checked prerequisite identity."""
+        from ..stages.painting import contamination_records as qc
+
+        return self.require(qc.Reader(identity, "contamination", qc.CONTAMINATION))
+
+    def _relatedness_by_identity(self, identity: str) -> RelatednessFamilies:
+        """Decode relatedness families directly from its checked prerequisite identity."""
+        from ..stages.relatedness import families_records
+
+        return self.require(families_records.Reader(identity))
+
+    def _recombination_report_fields(
+        self,
+        contig: str,
+        *,
+        identity: str | None = None,
+        need_map: bool = True,
+        need_meioses: bool = True,
+        need_junctions: bool = True,
+        need_summary: bool = True,
+    ) -> Any | None:
+        """Decode only the needed Recombination fields, using a checked prerequisite identity when supplied."""
+        if need_map and need_meioses and need_junctions and need_summary and identity is None:
+            return self.recombination(contig)
+        from ..contracts.payload import from_payload
+        from ..contracts.recombination import JunctionLocus, RecombinationMap, RecombinationSummary
+        from ..stages.recombination import records
+
+        if identity is None:
+            if not self._has(contig, "recombination"):
+                return None
+            request = self.request(records, "recombination", contig)
+            if request is None:
+                return None
+            identity = request.identity
+        if need_meioses:
+            return self.read(records.Reader(identity), contig)
+        items: list[str] = ["schema"]
+        if need_map:
+            items.append("map")
+        if need_junctions:
+            items.append("junctions")
+        if need_summary:
+            items.append("summary")
+        saved = read_items(self._file(contig), records.KEY, identity, tuple(items))
+        if saved is None:
+            return None
+        require_schema(saved.payload, records.RecombinationAdapter.schema)
+        return _RecombinationView(
+            map=from_payload(RecombinationMap, saved.payload["map"]) if need_map else None,
+            junctions=(
+                tuple(from_payload(JunctionLocus, item) for item in saved.payload["junctions"])
+                if need_junctions
+                else ()
+            ),
+            summary=from_payload(RecombinationSummary, saved.payload["summary"]) if need_summary else None,
+        )
+
     def phase(self, contig: str) -> PhasedSamples | None:
         """Read PhasedSamples on its recorded site and sample axes."""
         if not self._has(contig, "phase"):
@@ -601,8 +704,133 @@ class Results(ProductInputs):
         request = _without_genotype_laws(self.request(records, "painting_report", contig))
         return None if request is None else self.read(request, contig)
 
-    def _discovery_tie_sources(self, contig: str, request: Any) -> tuple[Any, ...]:
+    def _painting_report_subset(
+        self,
+        contig: str,
+        *,
+        need_painting: bool = True,
+        need_panels: bool = True,
+        need_only_continuity: bool = False,
+        need_observed: bool = True,
+        need_searches: bool = True,
+        need_feedback: bool = True,
+        painting_identity: str | None = None,
+    ) -> Any | None:
+        """Load only the requested painting-report inputs, avoiding unneeded decodes and upstream derivations."""
+        if (
+            need_painting
+            and need_panels
+            and not need_only_continuity
+            and need_observed
+            and need_searches
+            and need_feedback
+            and painting_identity is None
+        ):
+            return self.painting_report(contig)
+        if not self._has(contig, "painting"):
+            return None
+        from ..contracts.painting import LabelContinuity
+        from ..contracts.payload import from_payload
+        from ..stages.assembly import records as assembly_records
+        from ..stages.evidence import records as evidence_records
+        from ..stages.painting import records as painting_records
+
+        file = self._file(contig)
+        identity = painting_identity
+        if identity is None:
+            req = painting_records.expected(self._store, self._manifest, product="painting_report", contig=contig)
+            if req is None or read_items(file, req.key, req.identity, ("schema",)) is None:
+                return None
+            identity = req.identity
+        elif not need_painting:
+            if read_items(file, painting_records.PAINTING, identity, ("schema",)) is None:
+                return None
+
+        painting: Any = None
+        if need_only_continuity:
+            saved = read_items(file, painting_records.PAINTING, identity, ("schema", "label_continuity"))
+            if saved is None:
+                return None
+            require_schema(saved.payload, painting_records.SCHEMA)
+            continuity = tuple(from_payload(LabelContinuity, item) for item in saved.payload["label_continuity"])
+            painting = _LabelContinuityView(continuity)
+        elif need_painting:
+            assembly = None
+            if need_panels:
+                assembled = assembly_records.result_reader(
+                    self._store, self._manifest, product="assembly", contig=contig
+                )
+                if assembled is None:
+                    raise InvariantError("painting upstream publication is incomplete")
+                assembly_record = self.read(assembled, contig)
+                if assembly_record is None:
+                    raise InvariantError("painting upstream publication is incomplete")
+                assembly = (tuple(assembly_record.prepared), tuple(assembly_record.components))
+            request = painting_records.Reader(identity, "painting", assembly=assembly, genotypes=False)
+            painting = self.read(request, contig)
+            if painting is None:
+                return None
+
+        positions = observed = None
+        if need_observed:
+            ev_ident: str | None = None
+            binding = read_items(file, painting_records.IDENTITY, identity, ("schema", "evidence_identity"))
+            if binding is not None:
+                require_schema(binding.payload, painting_records.SCHEMA)
+                ev_ident = binding.payload.get("evidence_identity")
+            if not ev_ident:
+                evidence = evidence_records.result_reader(
+                    self._store, self._manifest, product="evidence", contig=contig
+                )
+                if evidence is None:
+                    raise InvariantError("painting upstream evidence publication is incomplete")
+                ev_ident = evidence.identity
+            arrays = evidence_records.load_arrays(file, ("positions", "observed"), expected_identity=ev_ident)
+            arrays["observed"].flags.writeable = False
+            positions = arrays["positions"]
+            observed = arrays["observed"]
+
+        searches: tuple[Any, ...] = ()
+        feedback_searches: tuple[Any, ...] = ()
+        if need_searches or need_feedback:
+            rounds: tuple[str | None, ...] = (
+                (None, "l1", "l2")
+                if (need_searches and need_feedback)
+                else (None,)
+                if need_searches
+                else ("l1", "l2")
+            )
+            histories: dict[str | None, tuple[Any, ...]] = {}
+            for round_name in rounds:
+                jreq = assembly_records.result_reader(
+                    self._store, self._manifest, product="join_searches", contig=contig, round_name=round_name
+                )
+                if jreq is None:
+                    if round_name is None:
+                        raise InvariantError("painting report requires final assembly search history")
+                    histories[round_name] = ()
+                    continue
+                saved = read_items(file, jreq.key, jreq.identity, jreq.items)
+                if saved is None:
+                    raise InvariantError("painting report search history is incomplete")
+                histories[round_name] = jreq.decode(saved.payload)
+            searches = histories.get(None, ())
+            feedback_searches = histories.get("l1", ()) + histories.get("l2", ())
+
+        return _PaintingReportView(
+            painting=painting,
+            positions=positions,
+            observed=observed,
+            searches=searches,
+            feedback_searches=feedback_searches,
+        )
+
+    def _discovery_tie_sources(
+        self, contig: str, request: Any, *, need_counters: bool = True, need_ambiguity: bool = True
+    ) -> tuple[Any, ...]:
         """Read discovery tie counters and scalar search diagnostics without decompressing haplotype arrays."""
+        if not need_counters and not need_ambiguity:
+            return ()
         if not (hasattr(request, "identities") and hasattr(request, "blocks")):
             return self.read(request, contig) or ()
         from ..contracts.discovery import DiscoveryOmission
@@ -620,56 +848,66 @@ class Results(ProductInputs):
             for index in range(request.blocks):
                 bkey = discovery_records.block_key(index)
                 ident = request.identities[bkey]
-                info = reader.info(bkey)
-                if info is None:
-                    raise InvariantError("discovery block domain is incomplete")
-                box: list[_DiscoverySearchTie] = []
+                if need_ambiguity:
+                    info = reader.info(bkey)
+                    if info is None:
+                        raise InvariantError("discovery block domain is incomplete")
+                    box: list[_DiscoverySearchTie] = []
 
-                def _capture_block(record: Mapping[str, Any], _id=ident, _lbl=f"{file.label}:{bkey}", _out=box) -> None:
-                    _check_envelope(record, _id, _lbl)
-                    payload = record["payload"]
-                    require_schema(payload, discovery_records.BlockAdapter.schema)
-                    res = payload.get("result")
-                    if res is not None:
-                        s = res["search"]
-                        omissions = tuple(
-                            DiscoveryOmission(
-                                str(item["kind"]),
-                                str(item["cause"]),
-                                int(item["count"]),
-                                str(item["scope"]),
-                                str(item["count_kind"]),
-                            )
-                            for item in s["omissions"]
-                        )
-                        _out.append(
-                            _DiscoverySearchTie(
-                                stop_reason=str(s["stop_reason"]),
-                                ambiguous=bool(s["ambiguous"]),
-                                tied_alternatives=int(s["tied_alternatives"]),
-                                score_margin=float(s["score_margin"]),
-                                search_incomplete=bool(s["search_incomplete"]),
-                                unresolved=bool(s["unresolved"]),
-                                omissions=omissions,
-                            )
-                        )
-
-                reader._read(info, file.nthreads, items=(), path=("payload",), metadata_only=True, check=_capture_block)
-                if box:
-                    searches.append(box[0])
-                dkey = discovery_records.diagnostic_key(index)
-                dinfo = reader.info(dkey)
-                if dinfo is not None:
-                    dbox: list[TieCounts] = []
-
-                    def _capture_diag(record: Mapping[str, Any], _id=ident, _lbl=f"{file.label}:{dkey}", _out=dbox) -> None:
+                    def _capture_block(
+                        record: Mapping[str, Any], _id=ident, _lbl=f"{file.label}:{bkey}", _out=box
+                    ) -> None:
                         _check_envelope(record, _id, _lbl)
                         payload = record["payload"]
-                        require_schema(payload, 1)
-                        _out.append(_raw_tie_counts(payload["tie_events"]))
+                        require_schema(payload, discovery_records.BlockAdapter.schema)
+                        res = payload.get("result")
+                        if res is not None:
+                            s = res["search"]
+                            omissions = tuple(
+                                DiscoveryOmission(
+                                    str(item["kind"]),
+                                    str(item["cause"]),
+                                    int(item["count"]),
+                                    str(item["scope"]),
+                                    str(item["count_kind"]),
+                                )
+                                for item in s["omissions"]
+                            )
+                            _out.append(
+                                _DiscoverySearchTie(
+                                    stop_reason=str(s["stop_reason"]),
+                                    ambiguous=bool(s["ambiguous"]),
+                                    tied_alternatives=int(s["tied_alternatives"]),
+                                    score_margin=float(s["score_margin"]),
+                                    search_incomplete=bool(s["search_incomplete"]),
+                                    unresolved=bool(s["unresolved"]),
+                                    omissions=omissions,
+                                )
+                            )
 
-                    reader._read(dinfo, file.nthreads, items=(), path=("payload",), metadata_only=True, check=_capture_diag)
-                    counters.append(dbox[0])
+                    reader._read(
+                        info, file.nthreads, items=(), path=("payload",), metadata_only=True, check=_capture_block
+                    )
+                    if box:
+                        searches.append(box[0])
+                if need_counters:
+                    dkey = discovery_records.diagnostic_key(index)
+                    dinfo = reader.info(dkey)
+                    if dinfo is not None:
+                        dbox: list[TieCounts] = []
+
+                        def _capture_diag(
+                            record: Mapping[str, Any], _id=ident, _lbl=f"{file.label}:{dkey}", _out=dbox
+                        ) -> None:
+                            _check_envelope(record, _id, _lbl)
+                            payload = record["payload"]
+                            require_schema(payload, 1)
+                            _out.append(_raw_tie_counts(payload["tie_events"]))
+
+                        reader._read(
+                            dinfo, file.nthreads, items=(), path=("payload",), metadata_only=True, check=_capture_diag
+                        )
+                        counters.append(dbox[0])
         return (TieSource("discovery/blocks", tuple(counters), tuple(searches)),)
 
     def _selection_tie_sources(self, contig: str, request: Any) -> tuple[Any, ...]:
@@ -725,6 +963,67 @@ class Results(ProductInputs):
             )
         return tuple(sources)
 
+    def _assembly_tie_sources(
+        self, contig: str, request: Any, *, need_counters: bool = True, need_ambiguity: bool = True
+    ) -> tuple[Any, ...]:
+        """Read only the needed assembly tie counters and/or ambiguity fields (skipping joins or final components)."""
+        if not need_counters and not need_ambiguity:
+            return ()
+        if (need_counters and need_ambiguity) or not hasattr(request, "records") or getattr(request, "context", False):
+            return self.read(request, contig) or ()
+        from contextlib import nullcontext
+
+        from ..stages.assembly import records as assembly_records
+
+        rec = request.records
+        completion = rec.load_items(assembly_records.COMPLETION, ("schema", "summary") if need_counters else ("schema",))
+        if completion is None:
+            return ()
+        require_schema(completion, assembly_records.SCHEMA)
+        sources: list[Any] = []
+        if need_counters:
+            sources.extend(assembly_records.context_tie_sources(rec, completion=completion))
+        level = 1
+        while rec.has(assembly_records.level_key(level)):
+            index = rec.load(assembly_records.refinement_index_key(level))
+            if index is None:
+                if rec.has(assembly_records.refined_key(level)):
+                    raise InputError("refined level lacks its bound component index")
+                break
+            require_schema(index, assembly_records.SCHEMA)
+            entries = index["components"]
+            counters: list[TieCounts] = []
+            agreement: list[bool | None] = []
+            batch_ctx = rec.file.batch() if (entries and hasattr(rec.file, "batch")) else nullcontext()
+            with batch_ctx as reader:
+                for entry in entries:
+                    item = assembly_records.RecordCapability(rec.file, entry["prefix"], entry["identity"]).load_items(
+                        entry["name"], ("refinement",), reader=reader
+                    )
+                    if item is None:
+                        continue
+                    refinement = assembly_records.decode_refinement(item["refinement"])
+                    if need_counters:
+                        counters.append(assembly_records._tie_counts(refinement.tie_events))
+                    if need_ambiguity:
+                        agreement.extend(d.tie_decisions_agree for d in refinement.decisions)
+            sources.append(
+                TieSource(
+                    rec.key(assembly_records.refine_scope(level)),
+                    tuple(counters),
+                    refinement_agreement=tuple(agreement),
+                )
+            )
+            level += 1
+        if need_ambiguity:
+            final = rec.load_items(assembly_records.FINAL, ("schema", "components"))
+            if final is not None:
+                calls = tuple(
+                    c.count_call for c in assembly_records.decode_components(final["components"]) if c.count_call is not None
+                )
+                sources.append(TieSource(rec.key(assembly_records.FINAL), (), count_calls=calls))
+        return tuple(sources)
+
     def _painting_tie_sources(self, contig: str, request: Any) -> tuple[Any, ...]:
         """Read only label_continuity from painting checkpoints (skipping 200+ MB components and genotype_laws)."""
         from ..contracts.painting import LabelContinuity
@@ -737,11 +1036,20 @@ class Results(ProductInputs):
         counters = tuple(from_payload(LabelContinuity, item).tie_events for item in saved.payload["label_continuity"])
         return (TieSource("painting", counters),)
 
-    def tie_sources(self, contig: str) -> tuple[Any, ...]:
-        """Collect only explicitly declared stage tie views in the published report order."""
+    def _tie_sources_subset(
+        self,
+        contig: str,
+        *,
+        need_counters: bool = True,
+        need_ambiguity: bool = True,
+        painting_identity: str | None = None,
+    ) -> tuple[Any, ...]:
+        """Collect only the requested tie counters and/or ambiguity diagnostics in published report order."""
+        if not need_counters and not need_ambiguity:
+            return ()
         sources: list[Any] = []
         ev_id: str | None = None
-        if self._has(contig, "evidence"):
+        if need_counters and self._has(contig, "evidence"):
             from ..stages.evidence import records as evidence_records
 
             ev_req = self.request(evidence_records, "diagnostics", contig)
@@ -757,8 +1065,12 @@ class Results(ProductInputs):
             disc_req = self.request(discovery_records, "tie_sources", contig)
             if disc_req is not None:
                 disc_id = disc_req.identity
-                sources.extend(self._discovery_tie_sources(contig, disc_req))
-        if self._has(contig, "selection"):
+                sources.extend(
+                    self._discovery_tie_sources(
+                        contig, disc_req, need_counters=need_counters, need_ambiguity=need_ambiguity
+                    )
+                )
+        if need_counters and self._has(contig, "selection"):
             from ..stages.selection import records as selection_records
 
             sel_upstream = {"evidence": ev_id, "discovery": disc_id} if (ev_id and disc_id) else None
@@ -768,14 +1080,40 @@ class Results(ProductInputs):
         if self._has(contig, "assembly"):
             from ..stages.assembly import records as assembly_records
 
-            sources.extend(self._read(assembly_records, "tie_sources", contig) or ())
-        if self._has(contig, "painting"):
+            asm_req = self.request(assembly_records, "tie_sources", contig)
+            if asm_req is not None:
+                sources.extend(
+                    self._assembly_tie_sources(
+                        contig, asm_req, need_counters=need_counters, need_ambiguity=need_ambiguity
+                    )
+                )
+        if need_counters and self._has(contig, "painting"):
             from ..stages.painting import records as painting_records
 
-            paint_req = self.request(painting_records, "tie_sources", contig)
+            if painting_identity is not None:
+                paint_req = painting_records.Reader(painting_identity, "tie_sources")
+            else:
+                paint_req = self.request(painting_records, "tie_sources", contig)
             if paint_req is not None:
                 sources.extend(self._painting_tie_sources(contig, paint_req))
         return tuple(sources)
+
+    def tie_sources(self, contig: str) -> tuple[Any, ...]:
+        """Collect only explicitly declared stage tie views in the published report order."""
+        return self._tie_sources_subset(contig, need_counters=True, need_ambiguity=True)
+
+    def _pedigree_ties_by_identity(self, identity: str) -> Any | None:
+        """Read pedigree tie summary directly from its checked prerequisite identity."""
+        from ..stages.pedigree import records
+
+        request = records.Reader(identity, "pedigree_ties")
+        saved = read_items(self._file(None), request.key, request.identity, ("schema", "retained"))
+        if saved is None:
+            return None
+        require_schema(saved.payload, request.schema)
+        if saved.payload.get("retained") is None:
+            return TieCounts(())
+        return self.read(request, None)
 
     def pedigree_ties(self) -> Any | None:
         """Return the pedigree's recorded tie summary without decoding full pedigree arrays when retained is None."""
@@ -793,6 +1131,30 @@ class Results(ProductInputs):
         if saved.payload.get("retained") is None:
             return TieCounts(())
         return self.read(request, None)
+
+    def _refit_summaries_by_identities(self, identities: Mapping[str, str]) -> tuple[Any, ...]:
+        """Decode per-contig refit summaries directly from checked prerequisite identities."""
+        from ..stages.refit import records
+
+        rows = []
+        for contig in self.contigs:
+            ident = identities.get(contig)
+            if ident is None:
+                continue
+            rows.append(self.require(records.Reader(ident, "summary", key=records.SUMMARY), contig))
+        return tuple(rows)
+
+    def _site_miss_by_identity(self, identity: str, *, include_contigs: bool = True) -> dict[str, Any]:
+        """Decode the run's site allele-loss fit directly from its checked prerequisite identity."""
+        from ..stages.refit import records
+
+        if not include_contigs:
+            saved = read_items(self._file(None), records.MISS_FIT, identity, _MISS_FIT_SUMMARY_ITEMS)
+            if saved is None:
+                raise InvariantError("refit report requires a published miss_fit record")
+            require_schema(saved.payload, records.SCHEMA)
+            return dict(saved.payload)
+        return self.require(records.Reader(identity, "miss_fit", key=records.MISS_FIT, _run_file=self._file(None)))
 
     def refit_summaries(self) -> tuple[Any, ...]:
         """Read available contig summaries in the bound contig order."""

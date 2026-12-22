@@ -65,6 +65,38 @@ def _coded_rows(widths, rows, offsets, values, codes8, codes16, codes32, dense, 
 
 @kernel(
     overloads=(
+        "u8[1]:ro, i64[1]:ro, i64[1]:ro, f64[2]:ro, u8[2]:ro, u16[2]:ro, u32[2]:ro, f64[3]:ro, i64[1]:ro, "
+        "i64[1]:ro, f64[3]"
+    ),
+    cache=True, nogil=True,
+)
+def _coded_rows_serial(widths, rows, offsets, values, codes8, codes16, codes32, dense, samples, columns, out):
+    """Serial compiled counterpart of ``_coded_rows`` for sub-threshold resident gathers (zero thread wakeup)."""
+    for target in range(samples.shape[0]):
+        sample = samples[target]
+        width = widths[sample]
+        row = rows[sample]
+        base = offsets[sample]
+        for index in range(columns.shape[0]):
+            column = columns[index]
+            if width == 0:
+                out[target, index, 0] = dense[row, column, 0]
+                out[target, index, 1] = dense[row, column, 1]
+                out[target, index, 2] = dense[row, column, 2]
+                continue
+            if width == 1:
+                code = np.int64(codes8[row, column])
+            elif width == 2:
+                code = np.int64(codes16[row, column])
+            else:
+                code = np.int64(codes32[row, column])
+            out[target, index, 0] = values[base + code, 0]
+            out[target, index, 1] = values[base + code, 1]
+            out[target, index, 2] = values[base + code, 2]
+
+
+@kernel(
+    overloads=(
         "u8[1]:ro, i64[1]:ro, i64[1]:ro, i32[2]:ro, u8[2]:ro, u16[2]:ro, u32[2]:ro, b[2]:ro, i64[1]:ro, i64[1]:ro, "
         "b[2]"
     ),
@@ -91,6 +123,198 @@ def _coded_flags(widths, rows, offsets, pairs, codes8, codes16, codes32, dense, 
             else:
                 code = np.int64(codes32[row, column])
             out[target, index] = pairs[base + code, 0] != 0 or pairs[base + code, 1] != 0
+
+
+@kernel(
+    overloads=(
+        "u8[1]:ro, i64[1]:ro, i64[1]:ro, i32[2]:ro, u8[2]:ro, u16[2]:ro, u32[2]:ro, b[2]:ro, i64[1]:ro, i64[1]:ro, "
+        "b[2]"
+    ),
+    cache=True, nogil=True,
+)
+def _coded_flags_serial(widths, rows, offsets, pairs, codes8, codes16, codes32, dense, samples, columns, out):
+    """Serial compiled counterpart of ``_coded_flags`` for sub-threshold resident gathers (F244)."""
+    for target in range(samples.shape[0]):
+        sample = samples[target]
+        width = widths[sample]
+        row = rows[sample]
+        base = offsets[sample]
+        for index in range(columns.shape[0]):
+            column = columns[index]
+            if width == 0:
+                out[target, index] = dense[row, column]
+                continue
+            if width == 1:
+                code = np.int64(codes8[row, column])
+            elif width == 2:
+                code = np.int64(codes16[row, column])
+            else:
+                code = np.int64(codes32[row, column])
+            out[target, index] = pairs[base + code, 0] != 0 or pairs[base + code, 1] != 0
+
+
+@kernel(
+    overloads=(
+        "u8[1]:ro, i64[1]:ro, i64[1]:ro, i32[2]:ro, u8[2]:ro, u16[2]:ro, u32[2]:ro, i32[3]:ro, i64[1]:ro, i64[1]:ro, "
+        "i32[3]"
+    ),
+    cache=True, parallel=True, nogil=True,
+)
+def _coded_counts(widths, rows, offsets, pairs, codes8, codes16, codes32, dense, samples, columns, out):
+    """Sample-parallel resident count gather matching ``observations.gather_pairs(..., 'counts', ...)`` (F244)."""
+    for target in prange(samples.shape[0]):
+        sample = samples[target]
+        width = widths[sample]
+        row = rows[sample]
+        base = offsets[sample]
+        for index in range(columns.shape[0]):
+            column = columns[index]
+            if width == 0:
+                out[target, index, 0] = dense[row, column, 0]
+                out[target, index, 1] = dense[row, column, 1]
+                continue
+            if width == 1:
+                code = np.int64(codes8[row, column])
+            elif width == 2:
+                code = np.int64(codes16[row, column])
+            else:
+                code = np.int64(codes32[row, column])
+            out[target, index, 0] = pairs[base + code, 0]
+            out[target, index, 1] = pairs[base + code, 1]
+
+
+@kernel(
+    overloads=(
+        "u8[1]:ro, i64[1]:ro, i64[1]:ro, i32[2]:ro, u8[2]:ro, u16[2]:ro, u32[2]:ro, i32[3]:ro, i64[1]:ro, i64[1]:ro, "
+        "i32[3]"
+    ),
+    cache=True, nogil=True,
+)
+def _coded_counts_serial(widths, rows, offsets, pairs, codes8, codes16, codes32, dense, samples, columns, out):
+    """Serial compiled counterpart of ``_coded_counts`` for sub-threshold resident gathers (F244)."""
+    for target in range(samples.shape[0]):
+        sample = samples[target]
+        width = widths[sample]
+        row = rows[sample]
+        base = offsets[sample]
+        for index in range(columns.shape[0]):
+            column = columns[index]
+            if width == 0:
+                out[target, index, 0] = dense[row, column, 0]
+                out[target, index, 1] = dense[row, column, 1]
+                continue
+            if width == 1:
+                code = np.int64(codes8[row, column])
+            elif width == 2:
+                code = np.int64(codes16[row, column])
+            else:
+                code = np.int64(codes32[row, column])
+            out[target, index, 0] = pairs[base + code, 0]
+            out[target, index, 1] = pairs[base + code, 1]
+
+
+@kernel(
+    overloads="u8[1]:ro, i64[1]:ro, i64[1]:ro, u8[2], u16[2], u32[2], i64[1], i64[1]",
+    cache=True, nogil=True,
+)
+def _compact_coded_slice(widths, rows, offsets, c8, c16, c32, new_offsets, global_idx):
+    """Compact per-sample codebooks in place for all samples where ``count > n_sites`` (F243).
+
+    Produces exact sorted-unique remapping matching ``np.unique(row, return_inverse=True)``
+    without O(N) Python loops: O(n_sites + count) direct LUT for 1-byte codes and sorted-unique
+    binary search for 2-/4-byte codes. Returns the total entries written into ``global_idx``.
+    """
+    n_samples = widths.shape[0]
+    n_sites = c8.shape[1]
+    if c16.shape[1] > n_sites:
+        n_sites = c16.shape[1]
+    if c32.shape[1] > n_sites:
+        n_sites = c32.shape[1]
+    seen8 = np.zeros(256, dtype=np.int32)
+    remap8 = np.zeros(256, dtype=np.uint8)
+    scratch = np.empty(n_sites, dtype=np.int64)
+    uniq = np.empty(n_sites, dtype=np.int64)
+    new_offsets[0] = 0
+    cursor = np.int64(0)
+    gen = np.int32(0)
+    for sample in range(n_samples):
+        width = widths[sample]
+        if width == 0:
+            new_offsets[sample + 1] = cursor
+            continue
+        first = offsets[sample]
+        last = offsets[sample + 1]
+        count = last - first
+        if count <= n_sites:
+            for k in range(count):
+                global_idx[cursor + k] = first + k
+            cursor += count
+            new_offsets[sample + 1] = cursor
+            continue
+        row = rows[sample]
+        if width == 1:
+            gen += 1
+            if gen == 0x7FFFFFFF:
+                for k in range(256):
+                    seen8[k] = 0
+                gen = 1
+            for j in range(n_sites):
+                seen8[c8[row, j]] = gen
+            u = 0
+            cap = count if count < 256 else 256
+            for code in range(cap):
+                if seen8[code] == gen:
+                    remap8[code] = np.uint8(u)
+                    global_idx[cursor + u] = first + code
+                    u += 1
+            for j in range(n_sites):
+                c8[row, j] = remap8[c8[row, j]]
+            cursor += u
+            new_offsets[sample + 1] = cursor
+            continue
+        if width == 2:
+            for j in range(n_sites):
+                scratch[j] = np.int64(c16[row, j])
+        else:
+            for j in range(n_sites):
+                scratch[j] = np.int64(c32[row, j])
+        scratch.sort()
+        u = 0
+        prev = np.int64(-1)
+        for j in range(n_sites):
+            val = scratch[j]
+            if val != prev:
+                uniq[u] = val
+                global_idx[cursor + u] = first + val
+                u += 1
+                prev = val
+        if width == 2:
+            for j in range(n_sites):
+                target = np.int64(c16[row, j])
+                lo = 0
+                hi = u
+                while lo < hi:
+                    mid = (lo + hi) >> 1
+                    if uniq[mid] < target:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                c16[row, j] = np.uint16(lo)
+        else:
+            for j in range(n_sites):
+                target = np.int64(c32[row, j])
+                lo = 0
+                hi = u
+                while lo < hi:
+                    mid = (lo + hi) >> 1
+                    if uniq[mid] < target:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                c32[row, j] = np.uint32(lo)
+        cursor += u
+        new_offsets[sample + 1] = cursor
+    return cursor
 
 
 _WIDTH_ATTR = {1: "codes8", 2: "codes16", 4: "codes32"}
@@ -130,7 +354,7 @@ def _set_readonly(array: Any) -> Any:
 def resident_coded(source: Any) -> bool:
     """Whether every table, code and dense array of a coded source is an in-memory ndarray."""
     names = ("values", "codes8", "codes16", "codes32", "dense")
-    return all(isinstance(getattr(source, name), np.ndarray) for name in names)
+    return all(isinstance(getattr(source, name, None), np.ndarray) for name in names)
 
 
 def coded_arguments(source: Any, table: str) -> tuple[np.ndarray, ...]:
@@ -227,40 +451,33 @@ class CodedLikelihoods:
             global_idx = np.empty(0, dtype=np.int64)
             values = np.empty((0, 3), dtype=np.float64)
         else:
-            code_arrays: dict[int, np.ndarray] = {1: c8, 2: c16, 4: c32}
-            owned_widths: set[int] = set()
-            idx_parts: list[np.ndarray] = []
-            cursor = 0
-            widths_list = widths.tolist()
-            rows_list = rows.tolist()
-            offsets_list = offsets.tolist()
-            for sample in range(n_samples):
-                width = widths_list[sample]
-                if width == 0:
-                    new_offsets[sample + 1] = cursor
-                    continue
-                first = offsets_list[sample]
-                last = offsets_list[sample + 1]
-                count = last - first
-                if count <= n_sites:
-                    if count:
-                        idx_parts.append(np.arange(first, last, dtype=np.int64))
-                        cursor += count
-                else:
-                    arr = code_arrays[width]
-                    if width not in owned_widths:
-                        if not arr.flags.writeable or np.shares_memory(arr, getattr(self, _WIDTH_ATTR[width])):
-                            arr = arr.copy()
-                            code_arrays[width] = arr
-                        owned_widths.add(width)
-                    row = rows_list[sample]
-                    used, inv = np.unique(arr[row], return_inverse=True)
-                    arr[row] = inv
-                    idx_parts.append(first + used.astype(np.int64, copy=False))
-                    cursor += len(used)
-                new_offsets[sample + 1] = cursor
-            c8, c16, c32 = code_arrays[1], code_arrays[2], code_arrays[4]
-            global_idx = np.concatenate(idx_parts) if idx_parts else np.empty(0, dtype=np.int64)
+            if c8.size and (not c8.flags.writeable or np.shares_memory(c8, self.codes8)):
+                c8 = c8.copy()
+            elif not c8.flags.writeable:
+                c8 = c8.copy()
+            if c16.size and (not c16.flags.writeable or np.shares_memory(c16, self.codes16)):
+                c16 = c16.copy()
+            elif not c16.flags.writeable:
+                c16 = c16.copy()
+            if c32.size and (not c32.flags.writeable or np.shares_memory(c32, self.codes32)):
+                c32 = c32.copy()
+            elif not c32.flags.writeable:
+                c32 = c32.copy()
+            max_entries = int(np.sum(np.minimum(counts, n_sites)[widths > 0]))
+            global_buf = np.empty(max_entries, dtype=np.int64)
+            total_used = int(
+                _compact_coded_slice(
+                    readonly(widths, np.uint8),
+                    readonly(rows, np.int64),
+                    readonly(offsets, np.int64),
+                    c8,
+                    c16,
+                    c32,
+                    new_offsets,
+                    global_buf,
+                )
+            )
+            global_idx = global_buf[:total_used].copy() if total_used * 2 < max_entries else global_buf[:total_used]
             new_pairs = np.ascontiguousarray(self.pairs[global_idx])
             values = (
                 np.ascontiguousarray(self.values[global_idx])
@@ -545,16 +762,17 @@ def gather_coded(source: Any, samples: Any, columns: Any, *, out: np.ndarray | N
     result = np.empty(shape, dtype=np.float64) if out is None else out
     if result.shape != shape or result.dtype != np.float64:
         raise ValueError("GL projection requires a matching float64 destination")
-    if len(selected) * len(columns) >= PARALLEL_GATHER_CELLS and resident_coded(source) and result.flags.c_contiguous:
-        _coded_rows(
+    if not len(selected) or not len(columns):
+        return result
+    if resident_coded(source) and result.flags.c_contiguous:
+        fn = _coded_rows if len(selected) * len(columns) >= PARALLEL_GATHER_CELLS else _coded_rows_serial
+        fn(
             *coded_arguments(source, "values"),
             readonly(source.dense, np.float64),
             readonly(selected, np.int64),
             readonly(columns, np.int64),
             result,
         )
-        return result
-    if not len(selected) or not len(columns):
         return result
     by_width: dict[int, list[tuple[int, int, int]]] = {}
     for target, sample in enumerate(selected.tolist()):

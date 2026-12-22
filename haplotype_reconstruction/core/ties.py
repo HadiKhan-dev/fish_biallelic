@@ -325,12 +325,16 @@ def tie_classes(
         raise ValueError("tie classes of NaN are undefined")
     if not math.isfinite(quantum) or quantum <= 0.0:
         raise ValueError("the tie quantum must be positive and finite")
-    keys = [(_exact_key(content[i]) if content is not None else i) for i in range(n)]
     sign = -1.0 if descending else 1.0
-    xs = x.tolist()
-    sx = [-v for v in xs] if descending else xs
-    exact_order = sorted(range(n), key=lambda i: (sx[i], keys[i]))
-    exact_arr = np.asarray(exact_order, dtype=np.int64)
+    if content is None:
+        exact_arr = np.argsort(-x if descending else x, kind="stable").astype(np.int64, copy=False)
+        keys = None
+    else:
+        keys = [_exact_key(content[i]) for i in range(n)]
+        xs = x.tolist()
+        sx = [-v for v in xs] if descending else xs
+        exact_order = sorted(range(n), key=lambda i: (sx[i], keys[i]))
+        exact_arr = np.asarray(exact_order, dtype=np.int64)
     classes, spans_array, boundary = _class_membership(
         x,
         exact_arr,
@@ -346,15 +350,47 @@ def tie_classes(
                 _exact_key(secondary[i])
         order = exact_arr
     else:
-        second = [(_exact_key(secondary[i]) if secondary is not None else ()) for i in range(n)]
-        last = (
-            [conv_key(key, reverse=reverse) for key in keys] if reverse_conventions(reverse) else keys
-        )  # the arbitrary component
-        cls_list = classes.tolist()
-        order = np.asarray(
-            sorted(range(n), key=lambda i: (cls_list[i], second[i], last[i])),
-            dtype=np.int64,
-        )
+        rev_flag = reverse_conventions(reverse)
+        if secondary is None:
+            if keys is None:
+                if rev_flag:
+                    order = (n - 1 - np.argsort(classes[::-1], kind="stable")).astype(np.int64, copy=False)
+                else:
+                    order = np.argsort(classes, kind="stable").astype(np.int64, copy=False)
+            else:
+                cls_list = classes.tolist()
+                if rev_flag:
+                    # Stable C-level Timsort on (-class, key) reversed matches (class, _Descending(key))
+                    # without allocating O(n) _Descending wrappers or invoking Python __lt__ O(n log n) times (F247).
+                    order = np.asarray(
+                        sorted(range(n), key=lambda i: (-cls_list[i], keys[i]), reverse=True),
+                        dtype=np.int64,
+                    )
+                else:
+                    order = np.asarray(
+                        sorted(range(n), key=lambda i: (cls_list[i], keys[i])),
+                        dtype=np.int64,
+                    )
+        else:
+            second = [_exact_key(secondary[i]) for i in range(n)]
+            cls_list = classes.tolist()
+            if rev_flag:
+                if keys is None:
+                    idx = list(range(n - 1, -1, -1))
+                else:
+                    idx = sorted(range(n), key=keys.__getitem__, reverse=True)
+                idx.sort(key=lambda i: (cls_list[i], second[i]))
+                order = np.asarray(idx, dtype=np.int64)
+            elif keys is None:
+                order = np.asarray(
+                    sorted(range(n), key=lambda i: (cls_list[i], second[i])),
+                    dtype=np.int64,
+                )
+            else:
+                order = np.asarray(
+                    sorted(range(n), key=lambda i: (cls_list[i], second[i], keys[i])),
+                    dtype=np.int64,
+                )
     return TieClasses(
         order=order,
         classes=classes,

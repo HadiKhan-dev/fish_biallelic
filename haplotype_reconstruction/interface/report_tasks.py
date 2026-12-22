@@ -9,8 +9,9 @@ from __future__ import annotations
 import json
 import threading
 from collections import OrderedDict
+from collections.abc import Collection, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ..contracts.recombination import RecombinationMap
@@ -159,28 +160,55 @@ def _task_seconds(reader: Results, stage: str) -> dict[str, float]:
     return seconds
 
 
+def _single_identity(value: Any) -> str | None:
+    """Extract the one publication identity from a resumed string or a live single-identity receipt dict."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping) and value:
+        values = set(value.values())
+        if len(values) == 1:
+            return next(iter(values))
+    return None
+
+
 def _recombination_contig(
     output: Path,
     reader: Results,
     contig: str,
+    recombination: Any = None,
     *,
     elapsed_seconds: float | None = None,
     lookup_elapsed: bool = True,
-) -> tuple[tuple[str, dict[str, Path]], RecombinationMap]:
+    reuse: Collection[str] = frozenset(),
+) -> tuple[tuple[str, dict[str, Path]], RecombinationMap | None]:
     """Attach observed task timings from invocation records to recombination's report rows."""
     from ..outputs.reports.recombination import contig_recombination
+    from ..outputs.reports.tables import reuse_names
 
-    if lookup_elapsed:
+    if lookup_elapsed and "summary.csv" not in reuse_names(reuse, "recombination"):
         elapsed_seconds = _task_seconds(reader, "recombination").get(contig)
-    return contig_recombination(output, reader, contig, elapsed_seconds=elapsed_seconds)
+    return contig_recombination(
+        output,
+        reader,
+        contig,
+        elapsed_seconds=elapsed_seconds,
+        reuse=reuse,
+        recombination_identity=_single_identity(recombination),
+    )
 
 
-def _recombination_report(output: Path, parts, *, reader: Results) -> list[Path]:
+def _recombination_report(
+    output: Path, parts, *, reader: Results, reuse: Collection[str] = frozenset()
+) -> list[Path]:
     """Publish recombination tables and attach latest contig elapsed_seconds once at gather time."""
     from ..outputs.reports.recombination import write_recombination
+    from ..outputs.reports.tables import reuse_names
 
-    elapsed = _task_seconds(reader, "recombination") if parts else None
-    return write_recombination(output, parts, elapsed_seconds=elapsed)
+    reused = reuse_names(reuse, "recombination")
+    elapsed = _task_seconds(reader, "recombination") if (parts and "summary.csv" not in reused) else None
+    return write_recombination(output, parts, elapsed_seconds=elapsed, reuse=reuse)
 
 
 def _phase_report(output: Path, reader: Results) -> Path:
@@ -190,16 +218,79 @@ def _phase_report(output: Path, reader: Results) -> Path:
     return write_family_phase(output, reader.phase_summaries(elapsed_seconds=_task_seconds(reader, "phase")))
 
 
-def _pedigree_report(output: Path, reader: Results, *, pedigree, contamination, reuse=frozenset()) -> list[Path]:
+def _pedigree_report(
+    output: Path, reader: Results, *, pedigree, contamination, reuse: Collection[str] = frozenset()
+) -> list[Path]:
     """Use the graph's checked upstream identities to avoid deriving every contig a second time."""
     from ..outputs.reports.pedigree import write_pedigree
     from ..outputs.reports.quality import contamination_tiers
+    from ..outputs.reports.tables import reuse_names
 
     # A live gather returns its one product receipt. Resumed prerequisites use the identity itself.
-    if not isinstance(pedigree, str):
-        (pedigree,) = pedigree.values()
-    product, decision = reader._pedigree_report_inputs(pedigree, contamination)
+    ped_ident = _single_identity(pedigree)
+    if ped_ident is None:
+        (ped_ident,) = pedigree.values()
+    contam_ident = _single_identity(contamination) or contamination
+    product, decision = reader._pedigree_report_inputs(ped_ident, contam_ident)
     return write_pedigree(
-        output, product, reader.input_sample_ids, contamination=contamination_tiers(decision),
-        map_work=_map_output, reuse=reuse,
+        output,
+        product,
+        reader.input_sample_ids,
+        contamination=contamination_tiers(decision),
+        map_work=_map_output,
+        reuse=reuse_names(reuse, "pedigree"),
     )
+
+
+def _refit_report(
+    output: Path,
+    reader: Results,
+    *,
+    refits: Mapping[str, Any],
+    miss_fit: Any,
+    reuse: Collection[str] = frozenset(),
+) -> list[Path]:
+    """Use the graph's checked refit and miss_fit identities and skip intact sibling files."""
+    from ..outputs.reports.tables import reuse_names, write_founder_refit, write_site_miss
+
+    reused = reuse_names(reuse, "founder_refit")
+    directory = Path(output) / "founder_refit"
+    summary_path = directory / "summary.csv"
+    excluded_path = directory / "excluded_samples.csv"
+    if not ({"summary.csv", "excluded_samples.csv"} <= reused):
+        identities = {c: ident for c, raw in refits.items() if (ident := _single_identity(raw)) is not None}
+        summaries = (
+            reader._refit_summaries_by_identities(identities)
+            if len(identities) == len(reader.contigs)
+            else reader.refit_summaries()
+        )
+        summary_path = write_founder_refit(output, summaries, reuse=reuse)
+        excluded_path = summary_path.with_name("excluded_samples.csv")
+    if {"site_miss.csv", "site_miss_fit.csv"} <= reused:
+        miss_paths = [directory / "site_miss.csv", directory / "site_miss_fit.csv"]
+    else:
+        miss_ident = _single_identity(miss_fit)
+        need_miss = "site_miss.csv" not in reused
+        fit = (
+            reader._site_miss_by_identity(miss_ident, include_contigs=need_miss)
+            if miss_ident is not None
+            else reader.site_miss()
+        )
+        miss_paths = write_site_miss(output, fit, reuse=reuse)
+    return [summary_path, excluded_path, *miss_paths]
+
+
+def _relatedness_report(
+    output: Path, reader: Results, *, relatedness: Any, reuse: Collection[str] = frozenset()
+) -> list[Path]:
+    """Use the graph's checked relatedness identity and skip intact sibling files."""
+    from ..outputs.reports.relatedness import write_relatedness
+    from ..outputs.reports.tables import reuse_names
+
+    reused = reuse_names(reuse, "relatedness")
+    directory = Path(output) / "relatedness"
+    if {"families.csv", "half_sib_links.csv", "summary.json"} <= reused:
+        return [directory / "families.csv", directory / "half_sib_links.csv", directory / "summary.json"]
+    ident = _single_identity(relatedness)
+    product = reader._relatedness_by_identity(ident) if ident is not None else reader.relatedness()
+    return [] if product is None else write_relatedness(output, product, reader.input_sample_ids, reuse=reuse)

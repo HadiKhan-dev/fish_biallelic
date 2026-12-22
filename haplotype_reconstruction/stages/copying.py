@@ -10,17 +10,25 @@ checks continue from it.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ..contracts.contigs import AnalysisContigs
 from ..core.errors import InvariantError
 from ..store.container import RecordInfo
-from .analysis.records import DEFINITION as _ANALYSIS_DEFINITION
+from .analysis.records import (
+    DEFINITION as _ANALYSIS_DEFINITION,
+    is_shared_stage,
+    split_physical_key as _logical,
+)
 from .catalog import COPY_STAGES, STAGES
 from .graph import build_graph
 
-__all__ = ["CopyPlan", "record_stage", "kept_nodes", "select", "unfinished", "reused_packages", "divided_packages"]
+__all__ = [
+    "CopyPlan", "record_stage", "kept_nodes", "select", "unfinished",
+    "reused_packages", "divided_packages", "is_shared_stage",
+]
 
 # The stage that owns each record key, by its longest listed path prefix. Records of initialisation (the run's
 # bindings, simulated truth and reads, input digests) are in every copy. ``_CACHES`` are content-addressed
@@ -70,7 +78,6 @@ _OWNERS = {
     "outputs/export": "export",
 }
 _CACHES = frozenset({"assembly/joins", "assembly/join_probes", "assembly/read_setup", "painting/read_detection"})
-_NAMESPACE = "analysis/"
 _LEVEL = {stage: level for level, (_, stages) in enumerate(COPY_STAGES) for stage in stages}
 # The record whose presence shows a stage finished: (container, key), with {contig} filled in.
 _FINISHED = {
@@ -96,14 +103,6 @@ class CopyPlan:
     stages: frozenset[str]
 
 
-def _logical(key: str) -> tuple[str, str]:
-    """A physical key as (analysis namespace or "", logical key)."""
-    if key.startswith(_NAMESPACE):
-        namespace, _, logical = key.removeprefix(_NAMESPACE).partition("/")
-        return namespace, logical
-    return "", key
-
-
 def _prefixes(key: str) -> Iterable[str]:
     while key:
         yield key
@@ -120,27 +119,46 @@ def record_stage(key: str) -> str | None:
     raise InvariantError(f"checkpoint record {key!r} belongs to no known stage; add it to stages.copying")
 
 
-def kept_nodes(
-    through: str, selected: Collection[str], analysis: AnalysisContigs, *, adopt_rate: bool = False
+@functools.lru_cache(maxsize=64)
+def _kept_nodes_cached(
+    through: str,
+    selected: tuple[str, ...],
+    included: tuple[str, ...],
+    excluded: tuple[str, ...],
+    adopt_rate: bool,
 ) -> frozenset[tuple[str, str]]:
-    """The (stage, contig or "run") pairs a copy of ``selected`` contigs up to ``through`` holds."""
+    analysis = AnalysisContigs((*included, *excluded), excluded)
     last = [name for name, _ in COPY_STAGES].index(through)
     graph = build_graph((*analysis.included, *analysis.excluded), analysis=analysis, adopt_rate=adopt_rate)
 
     def stage(key):
         return "selection" if key.stage == "assembly" and key.round else key.stage
 
+    selected_set = frozenset(selected)
     targets = [
         node.key for node in graph.nodes
-        if _LEVEL[stage(node.key)] <= last and (node.key.scope == "run" or node.key.scope in selected)
+        if _LEVEL[stage(node.key)] <= last and (node.key.scope == "run" or node.key.scope in selected_set)
     ]
     kept = {(stage(key), key.scope) for key in graph.closure(targets)}
     # Site decisions and releases are output nodes outside the model graph; their inputs precede the phase.
     kept |= {
         (name, contig) for name in ("sites", "release") if _LEVEL[name] <= last
-        for contig in analysis.included if contig in selected
+        for contig in analysis.included if contig in selected_set
     }
     return frozenset(kept)
+
+
+def kept_nodes(
+    through: str, selected: Collection[str], analysis: AnalysisContigs, *, adopt_rate: bool = False
+) -> frozenset[tuple[str, str]]:
+    """The (stage, contig or "run") pairs a copy of ``selected`` contigs up to ``through`` holds."""
+    return _kept_nodes_cached(
+        through,
+        tuple(sorted(set(selected))),
+        tuple(analysis.included),
+        tuple(analysis.excluded),
+        bool(adopt_rate),
+    )
 
 
 def _select(records: Sequence[RecordInfo], contig: str | None, kept: Mapping[str, frozenset[tuple[str, str]]]):
@@ -149,6 +167,14 @@ def _select(records: Sequence[RecordInfo], contig: str | None, kept: Mapping[str
         namespace: info.seq for info in records for namespace, key in (_logical(info.key),)
         if key == f"selection/selected/{contig}/l2"
     }
+    # Precompute union and stage-presence sets once per container instead of per record (F225/F258).
+    union_pairs = frozenset().union(*kept.values()) if kept else frozenset()
+    if contig is None:
+        stages_by_ns = {ns: frozenset(name for name, _ in pairs) for ns, pairs in kept.items()}
+        union_stages = frozenset(name for name, _ in union_pairs)
+    else:
+        stages_by_ns = {}
+        union_stages = frozenset()
     chosen, stages = [], set()
     for info in records:
         namespace, key = _logical(info.key)
@@ -159,21 +185,23 @@ def _select(records: Sequence[RecordInfo], contig: str | None, kept: Mapping[str
         if not namespace and key.startswith(_ANALYSIS_DEFINITION):
             if key.removeprefix(_ANALYSIS_DEFINITION) not in kept:
                 continue
-        # Records outside an analysis namespace are shared by every analysis (evidence, sites, initialisation).
-        pairs = kept[namespace] if namespace else frozenset().union(*kept.values())
         if stage is None:
             # Content-addressed: one written before the contig's last selection served selection.
             if contig is None:
-                hold = any(name == "selection" for name, _ in pairs)
+                ns_stages = stages_by_ns[namespace] if namespace else union_stages
+                hold = "selection" in ns_stages
             else:
+                pairs = kept[namespace] if namespace else union_pairs
                 hold = ("assembly", contig) in pairs or (
                     ("selection", contig) in pairs and info.seq < finished.get(namespace, info.seq + 1)
                 )
         elif stage == "init":
             hold = True
         elif contig is None:
-            hold = any(name == stage for name, _ in pairs)
+            ns_stages = stages_by_ns[namespace] if namespace else union_stages
+            hold = stage in ns_stages
         else:
+            pairs = kept[namespace] if namespace else union_pairs
             hold = (stage, contig) in pairs or (stage, "run") in pairs
         if hold:
             chosen.append(info)

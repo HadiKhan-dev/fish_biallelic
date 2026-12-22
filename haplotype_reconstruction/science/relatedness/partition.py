@@ -22,15 +22,25 @@ from .class_kernels import (
 )
 from .family_kernels import (
     alone_logliks,
+    build_obs_sites,
     family_loglik_parallel,
     family_logliks,
     family_screen,
+    family_screen_batch,
+    family_screen_norm,
+    family_site_ll_kernel,
     join_entries,
+    join_entries_sparse,
     join_screen,
+    join_screen_fused,
+    join_screen_sparse,
     leave_entries,
+    leave_entries_sparse,
     member_parent_logliks,
     posterior_screen,
     sample_screen,
+    sample_screen_sparse,
+    scan_child_structure,
     slot_gains,
     slot_screen,
 )
@@ -156,6 +166,18 @@ class _Partition:
         self._children: dict[int, list[int]] = {}
         self._posterior = None  # float32 genotype posteriors for the slot screen
         self._samples_screen = None  # samples' linear-domain terms for the join screen
+        self._child_struct_ready = False
+        self._sym_C = False
+        self._obs_sparse: tuple[np.ndarray, np.ndarray] | None = None
+        self._sparse_screen: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._empty_1d = np.empty(0, dtype=np.float64)
+        self._site_lls = List([self._empty_1d for _ in range(capacity)])
+        self._site_ll_at = np.full(capacity, -1, dtype=np.int64)
+        self._C_ro: np.ndarray | None = None
+        if class_prior is None and isinstance(C, np.ndarray):
+            c_ro = C.view()
+            c_ro.flags.writeable = False
+            self._C_ro = c_ro
         self._held_mask: np.ndarray | None = None
         self._held_buf: np.ndarray | None = None
         self.estimate = np.zeros((capacity, self.N))  # the join screen's estimates of join, per row version
@@ -739,6 +761,8 @@ class _Partition:
         self.slots[f] = -1
         self.S[f] = self.empty_sum
         self.shared_sum[f] = False
+        self._site_lls[f] = self._empty_1d
+        self._site_ll_at[f] = -1
         self.ll[f] = 0.0
         self.free.append(f)
         self.touch(f)
@@ -814,6 +838,7 @@ class _Partition:
     def restore(self, state):
         """Back to a snapshot: the family sums and log-likelihoods are computed again from the members."""
         self._children_slots = None
+        self._site_ll_at[:] = -1
         for f in self.live():
             self.S[f] = self.empty_sum
             self.shared_sum[f] = False
@@ -959,6 +984,43 @@ class _Partition:
 
     # --- kept gains ---------------------------------------------------------------------------------------------
 
+    def _ensure_child_structure(self) -> None:
+        if self._child_struct_ready or self.class_prior is not None or self._C_ro is None:
+            return
+        sym_c, obs_counts = scan_child_structure(self._C_ro)
+        self._sym_C = bool(sym_c)
+        nnz = int(obs_counts.sum())
+        if self.N > 0 and self.M > 0 and nnz * 2 < self.N * self.M:
+            obs_off = np.empty(self.N + 1, dtype=np.int64)
+            obs_off[0] = 0
+            np.cumsum(obs_counts, out=obs_off[1:])
+            obs_off_ro = obs_off.view()
+            obs_off_ro.flags.writeable = False
+            obs_sites = np.empty(nnz, dtype=np.int64)
+            build_obs_sites(self._C_ro, obs_off_ro, obs_sites)
+            obs_sites_ro = obs_sites.view()
+            obs_sites_ro.flags.writeable = False
+            self._obs_sparse = (obs_off_ro, obs_sites_ro)
+        else:
+            self._obs_sparse = None
+        self._child_struct_ready = True
+
+    def _ensure_site_lls(self, families: np.ndarray) -> None:
+        if not len(families):
+            return
+        uniq = np.unique(families)
+        for f in uniq.tolist():
+            vf = int(self.version[f])
+            if self._site_ll_at[f] == vf:
+                continue
+            buf = self._site_lls[f]
+            if len(buf) != self.M:
+                buf = np.empty(self.M, dtype=np.float64)
+                self._site_lls[f] = buf
+            u, v = self.slots[f]
+            family_site_ll_kernel(self.S[f], self.law(u), self.law(v), buf)
+            self._site_ll_at[f] = vf
+
     def sync_pairs(self, families, samples):
         """join[families[t], samples[t]] current (exact)."""
         families, samples = np.asarray(families, dtype=np.int64), np.asarray(samples, dtype=np.int64)
@@ -970,7 +1032,16 @@ class _Partition:
         if self.class_prior is not None:
             out[:] = self.class_values(FAMILY_SAMPLE, families, samples, 1.0, self.slots[families]) - self.ll[families]
         else:
-            join_entries(self.S, self.C, self.slots, self.ll, self.logpi, self.logpost, families, samples, out)
+            self._ensure_child_structure()
+            if self._obs_sparse is not None and self._C_ro is not None:
+                obs_off_ro, obs_sites_ro = self._obs_sparse
+                self._ensure_site_lls(families)
+                join_entries_sparse(
+                    self.S, self._C_ro, self.slots, self._site_lls, self.logpi, self.logpost,
+                    families, samples, obs_off_ro, obs_sites_ro, out,
+                )
+            else:
+                join_entries(self.S, self.C, self.slots, self.ll, self.logpi, self.logpost, families, samples, out)
         self.join[families, samples] = out
         self.join_at[families, samples] = self.version[families]
 
@@ -995,12 +1066,56 @@ class _Partition:
                 self.join[r_chunk] = exact
                 self.join_at[r_chunk] = self.version[r_chunk][:, None]
             return
+        self._ensure_child_structure()
         budget = max(1, int(_rel_params.ANCESTRY_CHUNK_BYTES))
-        if self._samples_screen is not None or self.N * self.M * 44 <= budget:
-            if self._samples_screen is None:
-                n, G = np.empty((self.N, self.M)), np.empty((self.N, self.M, 9), dtype=np.float32)
-                sample_screen(self.C, n, G)
-                self._samples_screen = (n, G, n.sum(axis=1))
+        if self._samples_screen is not None:
+            n, G, nsum = self._samples_screen
+            h, H = np.empty(self.M), np.empty((self.M, 9))
+            for g in rows:
+                u, v = self.slots[g]
+                family_screen(self.S[g], self.law(u), self.law(v), h, H)
+                join_screen(
+                    self.S[g], self.law(u), self.law(v), h, H, h.sum() - self.ll[g], self.C, n, G, nsum, self.estimate[g]
+                )
+                self.estimate_at[g] = self.version[g]
+            return
+        if self._obs_sparse is not None and self._C_ro is not None:
+            obs_off_ro, obs_sites_ro = self._obs_sparse
+            nnz = len(obs_sites_ro)
+            cols = 6 if self._sym_C else 9
+            if self._sparse_screen is not None or (self.N * self.M * 44 <= budget and nnz * (8 + 4 * cols) <= budget):
+                if self._sparse_screen is None:
+                    n_vals = np.empty(nnz, dtype=np.float64)
+                    g_vals = np.empty((nnz, cols), dtype=np.float32)
+                    nsum = np.empty(self.N, dtype=np.float64)
+                    sample_screen_sparse(self._C_ro, obs_off_ro, obs_sites_ro, self._sym_C, n_vals, g_vals, nsum)
+                    n_ro = n_vals.view()
+                    n_ro.flags.writeable = False
+                    g_ro = g_vals.view()
+                    g_ro.flags.writeable = False
+                    ns_ro = nsum.view()
+                    ns_ro.flags.writeable = False
+                    self._sparse_screen = (n_ro, g_ro, ns_ro)
+                n_ro, g_ro, ns_ro = self._sparse_screen
+                H_norm = np.empty((self.M, cols), dtype=np.float64)
+                for g in rows.tolist():
+                    u, v = self.slots[g]
+                    sll = self._site_lls[g]
+                    if len(sll) != self.M:
+                        sll = np.empty(self.M, dtype=np.float64)
+                        self._site_lls[g] = sll
+                    family_screen_norm(self.S[g], self.law(u), self.law(v), H_norm, sll, self._sym_C)
+                    self._site_ll_at[g] = self.version[g]
+                    join_screen_sparse(
+                        self.S[g], self.law(u), self.law(v), H_norm, sll, self._C_ro,
+                        n_ro, g_ro, ns_ro, obs_off_ro, obs_sites_ro, self._sym_C, self.estimate[g],
+                    )
+                    self.estimate_at[g] = self.version[g]
+                return
+        if self.N * self.M * 44 <= budget:
+            n, G = np.empty((self.N, self.M)), np.empty((self.N, self.M, 9), dtype=np.float32)
+            sample_screen(self.C, n, G)
+            self._samples_screen = (n, G, n.sum(axis=1))
             n, G, nsum = self._samples_screen
             h, H = np.empty(self.M), np.empty((self.M, 9))
             for g in rows:
@@ -1012,57 +1127,48 @@ class _Partition:
                 self.estimate_at[g] = self.version[g]
             return
         # AUDIT-05:153: avoid retaining persistent 44 N M sample screen arrays (n, G) above ANCESTRY_CHUNK_BYTES.
-        # Deduplicate so duplicate stale family IDs cannot double-accumulate chunked tails below.
+        # Deduplicate so duplicate stale family IDs are evaluated once.
         rows = np.unique(rows)
-        # For 1-2 dirty rows, evaluate exact join_entries directly (no C_chunk copy, zero screen RAM, exact cache hit).
+        # For 1-2 dirty rows, evaluate exact join_entries directly (zero screen RAM, exact cache hit).
         if len(rows) <= 2:
             families = np.repeat(rows, self.N)
             samples = np.tile(self.everyone, len(rows))
             exact_flat = np.empty(len(families), dtype=np.float64)
-            join_entries(self.S, self.C, self.slots, self.ll, self.logpi, self.logpost, families, samples, exact_flat)
+            if self._obs_sparse is not None and self._C_ro is not None:
+                obs_off_ro, obs_sites_ro = self._obs_sparse
+                self._ensure_site_lls(rows)
+                join_entries_sparse(
+                    self.S, self._C_ro, self.slots, self._site_lls, self.logpi, self.logpost,
+                    families, samples, obs_off_ro, obs_sites_ro, exact_flat,
+                )
+            else:
+                join_entries(self.S, self.C, self.slots, self.ll, self.logpi, self.logpost, families, samples, exact_flat)
             exact = exact_flat.reshape(len(rows), self.N)
             self.estimate[rows] = exact
             self.estimate_at[rows] = self.version[rows]
             self.join[rows] = exact
             self.join_at[rows] = self.version[rows][:, None]
             return
-        # For >= 3 rows, chunk over sites so sample_screen is amortized across all rows in <= ANCESTRY_CHUNK_BYTES
-        # (C_chunk 72 + n_chunk 8 + G_chunk 36 = 116 B/cell).
-        step = max(1, min(self.M, budget // max(1, self.N * 116)))
-        c_buf = np.empty((self.N, step, 9), dtype=np.float64)
-        n_buf = np.empty((self.N, step), dtype=np.float64)
-        g_buf = np.empty((self.N, step, 9), dtype=np.float32)
-        h_buf = np.empty(step, dtype=np.float64)
-        H_buf = np.empty((step, 9), dtype=np.float64)
-        est_buf = np.empty(self.N, dtype=np.float64) if self.M > step else None
-        row_list = rows.tolist()
-        for lo in range(0, self.M, step):
-            hi = min(self.M, lo + step)
-            w = hi - lo
-            if w == step:
-                c_w, n_w, g_w, h_w, H_w = c_buf, n_buf, g_buf, h_buf, H_buf
-            else:
-                c_w = c_buf.ravel()[: self.N * w * 9].reshape(self.N, w, 9)
-                n_w = n_buf.ravel()[: self.N * w].reshape(self.N, w)
-                g_w = g_buf.ravel()[: self.N * w * 9].reshape(self.N, w, 9)
-                h_w = h_buf[:w]
-                H_w = H_buf[:w]
-            np.copyto(c_w, self.C[:, lo:hi])
-            sample_screen(c_w, n_w, g_w)
-            nsum_w = n_w.sum(axis=1)
-            for g in row_list:
-                u, v = self.slots[g]
-                s_w = np.ascontiguousarray(self.S[g][lo:hi])
-                au_w = np.ascontiguousarray(self.law(u)[lo:hi])
-                av_w = np.ascontiguousarray(self.law(v)[lo:hi])
-                family_screen(s_w, au_w, av_w, h_w, H_w)
-                base_w = float(h_w.sum()) - (float(self.ll[g]) if lo == 0 else 0.0)
-                if lo == 0:
-                    join_screen(s_w, au_w, av_w, h_w, H_w, base_w, c_w, n_w, g_w, nsum_w, self.estimate[g])
-                else:
-                    assert est_buf is not None
-                    join_screen(s_w, au_w, av_w, h_w, H_w, base_w, c_w, n_w, g_w, nsum_w, est_buf)
-                    self.estimate[g] += est_buf
+        # For >= 3 rows, stream C directly in 64-site L1 tiles with zero N*step scratch copies (F149).
+        assert self._C_ro is not None
+        sym_c = bool(self._sym_C)
+        cols = 6 if sym_c else 9
+        per_row_bytes = max(1, self.M * (cols + 1) * 8 + self.N * 8)
+        r_step = max(1, min(len(rows), budget // per_row_bytes))
+        for r_lo in range(0, len(rows), r_step):
+            r_chunk = rows[r_lo : r_lo + r_step]
+            r_list = r_chunk.tolist()
+            n_r = len(r_list)
+            s_rows = List([self.S[g] for g in r_list])
+            au_rows = List([self.law(int(self.slots[g, 0])) for g in r_list])
+            av_rows = List([self.law(int(self.slots[g, 1])) for g in r_list])
+            h_rows = np.empty((n_r, self.M), dtype=np.float64)
+            H_rows = np.empty((n_r, self.M, cols), dtype=np.float64)
+            family_screen_batch(s_rows, au_rows, av_rows, sym_c, h_rows, H_rows)
+            bases = np.ascontiguousarray(h_rows.sum(axis=1) - self.ll[r_chunk], dtype=np.float64)
+            out_batch = np.empty((n_r, self.N), dtype=np.float64)
+            join_screen_fused(s_rows, au_rows, av_rows, H_rows, h_rows, bases, self._C_ro, sym_c, out_batch)
+            self.estimate[r_chunk] = out_batch
         self.estimate_at[rows] = self.version[rows]
 
     def sync_leave(self, samples):
@@ -1083,9 +1189,18 @@ class _Partition:
                 FAMILY_SAMPLE, families[many], samples[many], -1.0, self.slots[families[many]]
             )
         else:
-            leave_entries(
-                self.S, self.C, self.slots, self.ll, self.logpi, self.logpost, families, samples, single, out
-            )
+            self._ensure_child_structure()
+            if self._obs_sparse is not None and self._C_ro is not None:
+                obs_off_ro, obs_sites_ro = self._obs_sparse
+                self._ensure_site_lls(families[~single])
+                leave_entries_sparse(
+                    self.S, self._C_ro, self.slots, self.ll, self._site_lls, self.logpi, self.logpost,
+                    families, samples, single, obs_off_ro, obs_sites_ro, out,
+                )
+            else:
+                leave_entries(
+                    self.S, self.C, self.slots, self.ll, self.logpi, self.logpost, families, samples, single, out
+                )
         self.leave[samples] = out
         self.leave_at[samples] = self.version[families]
 

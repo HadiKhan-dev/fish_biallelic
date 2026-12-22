@@ -35,6 +35,7 @@ import numpy as np
 from haplotype_reconstruction.contracts.panels import ComponentPanel
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.core import ties
+from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.core.ties import count_vector_classes, motion, quantum
 from haplotype_reconstruction.science.shared.parameters import COPYING_RATE
 
@@ -510,7 +511,455 @@ def path_linkage(transitions: Transitions, max_gap: int | None = None):
     return score
 
 
-def _single_direction_beam(
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _cmp_virtual_mirror_path(base_paths, col_block, is_append, u1, c1, u2, c2, reverse):
+    """Compare mirror-symmetric keys ``(min(p, p[::-1]), p)`` of virtual paths ``(u1, c1)`` vs ``(u2, c2)``."""
+    b_cols = base_paths.shape[1]
+    length = b_cols + 1 if is_append else b_cols
+    half = length // 2
+    rev1 = False
+    for t in range(half):
+        a = c1 if t == col_block else base_paths[u1, t]
+        t_r = length - 1 - t
+        b = c1 if t_r == col_block else base_paths[u1, t_r]
+        if a != b:
+            rev1 = b < a
+            break
+    rev2 = False
+    for t in range(half):
+        a = c2 if t == col_block else base_paths[u2, t]
+        t_r = length - 1 - t
+        b = c2 if t_r == col_block else base_paths[u2, t_r]
+        if a != b:
+            rev2 = b < a
+            break
+    res = 0
+    for t in range(length):
+        t1 = (length - 1 - t) if rev1 else t
+        t2 = (length - 1 - t) if rev2 else t
+        v1 = c1 if t1 == col_block else base_paths[u1, t1]
+        v2 = c2 if t2 == col_block else base_paths[u2, t2]
+        if v1 != v2:
+            res = -1 if v1 < v2 else 1
+            break
+    if res == 0:
+        for t in range(length):
+            v1 = c1 if t == col_block else base_paths[u1, t]
+            v2 = c2 if t == col_block else base_paths[u2, t]
+            if v1 != v2:
+                res = -1 if v1 < v2 else 1
+                break
+    return -res if reverse else res
+
+
+@kernel(overloads="i64[2], i64, b, i64[1], i64, b", cache=True, nogil=True)
+def _sort_open_mirror(base_paths, col_block, is_append, open_idx, choices, reverse):
+    """Stable bottom-up mergesort of candidate indices by mirror-symmetric virtual path key."""
+    n = len(open_idx)
+    if n <= 1:
+        return
+    if n <= 24:
+        for i in range(1, n):
+            key = open_idx[i]
+            uk = key // choices
+            ck = key % choices
+            j = i - 1
+            while j >= 0:
+                cur = open_idx[j]
+                if _cmp_virtual_mirror_path(
+                    base_paths, col_block, is_append, cur // choices, cur % choices, uk, ck, reverse
+                ) > 0:
+                    open_idx[j + 1] = cur
+                    j -= 1
+                else:
+                    break
+            open_idx[j + 1] = key
+        return
+    buf = np.empty(n, np.int64)
+    src = open_idx
+    dst = buf
+    width = 1
+    while width < n:
+        for lo in range(0, n, 2 * width):
+            mid = lo + width
+            if mid > n:
+                mid = n
+            hi = lo + 2 * width
+            if hi > n:
+                hi = n
+            i = lo
+            j = mid
+            k = lo
+            while i < mid and j < hi:
+                ai = src[i]
+                bj = src[j]
+                if _cmp_virtual_mirror_path(
+                    base_paths, col_block, is_append, ai // choices, ai % choices, bj // choices, bj % choices, reverse
+                ) <= 0:
+                    dst[k] = ai
+                    i += 1
+                else:
+                    dst[k] = bj
+                    j += 1
+                k += 1
+            while i < mid:
+                dst[k] = src[i]
+                i += 1
+                k += 1
+            while j < hi:
+                dst[k] = src[j]
+                j += 1
+                k += 1
+        src, dst = dst, src
+        width *= 2
+    if src is not open_idx:
+        for i in range(n):
+            open_idx[i] = src[i]
+
+
+@kernel(overloads="i64[2], f64[2], i64", cache=True, nogil=True)
+def _dedup_scaffolds_except_col(scaffold_paths, totals_2d, skip_col):
+    """Deduplicate ``scaffold_paths`` on all columns except ``skip_col``, taking columnwise max score."""
+    n, b = scaffold_paths.shape
+    choices = totals_2d.shape[1]
+    if n <= 1:
+        return scaffold_paths.copy(), totals_2d.copy()
+    order = np.arange(n, dtype=np.int64)
+    buf = np.empty(n, dtype=np.int64)
+    src = order
+    dst = buf
+    width = 1
+    while width < n:
+        for lo in range(0, n, 2 * width):
+            mid = lo + width
+            if mid > n:
+                mid = n
+            hi = lo + 2 * width
+            if hi > n:
+                hi = n
+            i = lo
+            j = mid
+            k = lo
+            while i < mid and j < hi:
+                ri = src[i]
+                rj = src[j]
+                cmp = 0
+                for col in range(b):
+                    if col == skip_col:
+                        continue
+                    vi = scaffold_paths[ri, col]
+                    vj = scaffold_paths[rj, col]
+                    if vi != vj:
+                        cmp = -1 if vi < vj else 1
+                        break
+                if cmp <= 0:
+                    dst[k] = ri
+                    i += 1
+                else:
+                    dst[k] = rj
+                    j += 1
+                k += 1
+            while i < mid:
+                dst[k] = src[i]
+                i += 1
+                k += 1
+            while j < hi:
+                dst[k] = src[j]
+                j += 1
+                k += 1
+        src, dst = dst, src
+        width *= 2
+    if src is not order:
+        for i in range(n):
+            order[i] = src[i]
+    # Count unique rows and collapse duplicates columnwise (max score per column).
+    group_id = np.empty(n, dtype=np.int64)
+    group_id[0] = 0
+    n_uniq = 1
+    for i in range(1, n):
+        r_prev = order[i - 1]
+        r_cur = order[i]
+        same = True
+        for col in range(b):
+            if col != skip_col and scaffold_paths[r_prev, col] != scaffold_paths[r_cur, col]:
+                same = False
+                break
+        if not same:
+            n_uniq += 1
+        group_id[i] = n_uniq - 1
+    if n_uniq == n:
+        return scaffold_paths, totals_2d
+    out_paths = np.empty((n_uniq, b), dtype=np.int64)
+    out_totals = np.empty((n_uniq, choices), dtype=np.float64)
+    i = 0
+    while i < n:
+        g = group_id[i]
+        r0 = order[i]
+        for col in range(b):
+            out_paths[g, col] = scaffold_paths[r0, col]
+        for c in range(choices):
+            out_totals[g, c] = totals_2d[r0, c]
+        i += 1
+        while i < n and group_id[i] == g:
+            r = order[i]
+            for c in range(choices):
+                v = totals_2d[r, c]
+                if v > out_totals[g, c]:
+                    out_totals[g, c] = v
+            i += 1
+    return out_paths, out_totals
+
+
+@kernel(overloads="i64[2], f64[2], i64, b, i64[1], b, f64*2, b", cache=True, nogil=True)
+def _endpoint_order_2d_kernel(
+    base_paths, scores_2d, col_block, is_append, limits, reverse, q, guard, with_guard
+):
+    """Exact zero-materialization endpoint selection + boundary-guard extraction on 2D ``(n_rows, choices)`` scores."""
+    n_rows, choices = scores_2d.shape
+    m = n_rows * choices
+    b_cols = base_paths.shape[1]
+    out_cols = b_cols + 1 if is_append else b_cols
+    max_kept = 0
+    rem_cols = 0
+    for c in range(choices):
+        lim = limits[c]
+        if lim > 0:
+            max_kept += lim if lim < n_rows else n_rows
+            rem_cols += 1
+    if m == 0 or max_kept == 0:
+        return (
+            np.empty((0, out_cols), dtype=np.int64),
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+            False,
+        )
+    flat_scores = scores_2d.ravel()
+    neg = np.empty(m, dtype=np.float64)
+    for i in range(m):
+        neg[i] = -flat_scores[i]
+    order = np.argsort(neg, kind="mergesort")
+
+    # Build leader-anchored classes matching core.ties._class_membership exactly.
+    cls_start = np.empty(m + 1, dtype=np.int64)
+    cls_high = np.empty(m, dtype=np.float64)
+    n_cls = 0
+    start_value = 0.0
+    for pos in range(m):
+        idx = order[pos]
+        val = neg[idx]
+        if pos == 0 or (val != start_value and not (val - start_value <= q)):
+            cls_start[n_cls] = pos
+            cls_high[n_cls] = flat_scores[idx]
+            n_cls += 1
+            start_value = val
+    cls_start[n_cls] = m
+
+    col_kept = np.zeros(choices, dtype=np.int64)
+    kept_u = np.empty(max_kept, dtype=np.int64)
+    kept_c = np.empty(max_kept, dtype=np.int64)
+    kept_scores = np.empty(max_kept, dtype=np.float64)
+    n_kept = 0
+    cut_flag = np.zeros(n_cls, dtype=np.bool_)
+    inside = False
+    open_buf = np.empty(m, dtype=np.int64)
+
+    for cls in range(n_cls):
+        if rem_cols == 0:
+            break
+        lo = cls_start[cls]
+        hi = cls_start[cls + 1]
+        if hi - lo == 1:
+            idx = order[lo]
+            u = idx // choices
+            c = idx % choices
+            lim = limits[c]
+            if col_kept[c] < lim:
+                kept_u[n_kept] = u
+                kept_c[n_kept] = c
+                kept_scores[n_kept] = flat_scores[idx]
+                n_kept += 1
+                col_kept[c] += 1
+                if col_kept[c] == lim:
+                    rem_cols -= 1
+                    if n_rows > lim:
+                        cut_flag[cls] = True
+            continue
+        k_open = 0
+        for pos in range(lo, hi):
+            idx = order[pos]
+            c = idx % choices
+            if col_kept[c] < limits[c]:
+                open_buf[k_open] = idx
+                k_open += 1
+        if k_open == 0:
+            continue
+        if k_open > 1:
+            _sort_open_mirror(base_paths, col_block, is_append, open_buf[:k_open], choices, reverse)
+        for t in range(k_open):
+            idx = open_buf[t]
+            u = idx // choices
+            c = idx % choices
+            lim = limits[c]
+            if col_kept[c] < lim:
+                kept_u[n_kept] = u
+                kept_c[n_kept] = c
+                kept_scores[n_kept] = flat_scores[idx]
+                n_kept += 1
+                col_kept[c] += 1
+                if col_kept[c] == lim:
+                    rem_cols -= 1
+                    if n_rows > lim:
+                        cut_flag[cls] = True
+            else:
+                inside = True
+
+    # Materialize ONLY kept paths.
+    kept_paths = np.empty((n_kept, out_cols), dtype=np.int64)
+    if is_append:
+        for i in range(n_kept):
+            u = kept_u[i]
+            for col in range(b_cols):
+                kept_paths[i, col] = base_paths[u, col]
+            kept_paths[i, col_block] = kept_c[i]
+    else:
+        for i in range(n_kept):
+            u = kept_u[i]
+            for col in range(b_cols):
+                kept_paths[i, col] = base_paths[u, col]
+            kept_paths[i, col_block] = kept_c[i]
+
+    # Exact _cut_boundaries events in ascending edge index order.
+    if not with_guard:
+        return kept_paths, kept_scores[:n_kept], np.empty(0, dtype=np.float64), inside
+    edge_flag = np.zeros(max(0, n_cls - 1), dtype=np.bool_)
+    edge_gap = np.empty(max(0, n_cls - 1), dtype=np.float64)
+    n_events = 0
+    for cls in range(n_cls):
+        if not cut_flag[cls]:
+            continue
+        if cls > 0 and not edge_flag[cls - 1]:
+            gap = cls_high[cls - 1] - cls_high[cls]
+            if math.isfinite(gap) and abs(gap - q) <= guard:
+                edge_flag[cls - 1] = True
+                edge_gap[cls - 1] = gap
+                n_events += 1
+        if cls + 1 < n_cls and not edge_flag[cls]:
+            gap = cls_high[cls] - cls_high[cls + 1]
+            if math.isfinite(gap) and abs(gap - q) <= guard:
+                edge_flag[cls] = True
+                edge_gap[cls] = gap
+                n_events += 1
+    events = np.empty(n_events, dtype=np.float64)
+    ptr = 0
+    for e in range(n_cls - 1):
+        if edge_flag[e]:
+            events[ptr] = edge_gap[e]
+            ptr += 1
+    return kept_paths, kept_scores[:n_kept], events, inside
+
+
+@kernel(overloads="i64[2]", cache=True, nogil=True)
+def _dedup_paths_array(paths):
+    """Deduplicate rows of ``int64[n, B]`` in O(n B log n) without Python tuples or void views."""
+    n, b = paths.shape
+    if n <= 1:
+        return paths.copy()
+    order = np.arange(n, dtype=np.int64)
+    buf = np.empty(n, dtype=np.int64)
+    src = order
+    dst = buf
+    width = 1
+    while width < n:
+        for lo in range(0, n, 2 * width):
+            mid = lo + width
+            if mid > n:
+                mid = n
+            hi = lo + 2 * width
+            if hi > n:
+                hi = n
+            i = lo
+            j = mid
+            k = lo
+            while i < mid and j < hi:
+                ri = src[i]
+                rj = src[j]
+                cmp = 0
+                for col in range(b):
+                    vi = paths[ri, col]
+                    vj = paths[rj, col]
+                    if vi != vj:
+                        cmp = -1 if vi < vj else 1
+                        break
+                if cmp <= 0:
+                    dst[k] = ri
+                    i += 1
+                else:
+                    dst[k] = rj
+                    j += 1
+                k += 1
+            while i < mid:
+                dst[k] = src[i]
+                i += 1
+                k += 1
+            while j < hi:
+                dst[k] = src[j]
+                j += 1
+                k += 1
+        src, dst = dst, src
+        width *= 2
+    if src is not order:
+        for i in range(n):
+            order[i] = src[i]
+    keep = np.empty(n, dtype=np.int64)
+    keep[0] = order[0]
+    n_u = 1
+    for i in range(1, n):
+        rp = order[i - 1]
+        rc = order[i]
+        same = True
+        for col in range(b):
+            if paths[rp, col] != paths[rc, col]:
+                same = False
+                break
+        if not same:
+            keep[n_u] = rc
+            n_u += 1
+    out = np.empty((n_u, b), dtype=np.int64)
+    for i in range(n_u):
+        r = keep[i]
+        for col in range(b):
+            out[i, col] = paths[r, col]
+    return out
+
+
+@kernel(overloads="i64[2], f64[1], b, f64", cache=True, nogil=True)
+def _rank_unique_paths_kernel(paths, scores, reverse, q):
+    """Order unique paths by leader-anchored score classes and mirror-symmetric path keys."""
+    n = len(scores)
+    if n <= 1:
+        return np.arange(n, dtype=np.int64)
+    neg = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        neg[i] = -scores[i]
+    order = np.argsort(neg, kind="mergesort")
+    start_value = 0.0
+    cls_lo = 0
+    for pos in range(n):
+        val = neg[order[pos]]
+        if pos == 0:
+            start_value = val
+            cls_lo = 0
+        elif val != start_value and not (val - start_value <= q):
+            if pos - cls_lo > 1:
+                _sort_open_mirror(paths, np.int64(-1), np.bool_(False), order[cls_lo:pos], np.int64(1), reverse)
+            start_value = val
+            cls_lo = pos
+    if n - cls_lo > 1:
+        _sort_open_mirror(paths, np.int64(-1), np.bool_(False), order[cls_lo:n], np.int64(1), reverse)
+    return order
+
+
+def _single_direction_beam_arrays(
     transitions: Transitions,
     lookup: list[list[np.ndarray | None]],
     weights: list[list[float]],
@@ -520,10 +969,15 @@ def _single_direction_beam(
     counter: ties.TieCounter | None,
     key: str | None,
     tie_settings: ties.TieSettings,
-) -> dict[tuple[int, ...], float]:
-    """One directional pass-1 (left-to-right) + pass-2 (right-to-left refinement) endpoint beam."""
+) -> np.ndarray:
+    """One directional pass-1 + pass-2 endpoint beam returning archived ``int64[M, B]`` rows."""
     num_blocks = transitions.blocks
     first_founders = int(transitions.founders[0])
+    collect = key is not None and ties.census_enabled(sink=tie_settings.census)
+    guard_motion = motion("beam")
+    with_guard = guard_motion is not None
+    guard = ties.BOUNDARY_GUARD * guard_motion if with_guard else 0.0
+
     beam_paths = np.arange(first_founders, dtype=np.int64)[:, None]
     beam_scores = np.zeros(first_founders, dtype=np.float64)
     for current in range(1, num_blocks):
@@ -534,33 +988,57 @@ def _single_direction_beam(
             matrix = lookup[past][current]
             if matrix is not None:
                 transition_to_current += weights[past][current] * matrix[beam_paths[:, past], :]
-        scores = (beam_scores[:, None] + transition_to_current).ravel()
-        paths = np.empty((len(beam_paths) * choices, current + 1), dtype=np.int64)
-        paths[:, :current] = np.repeat(beam_paths, choices, axis=0)
-        paths[:, current] = np.tile(np.arange(choices, dtype=np.int64), len(beam_paths))
-        kept = _endpoint_order(
-            paths,
-            scores,
-            current,
-            quota,
-            overrides,
-            dedup=False,
-            counter=counter,
-            census_key=None if key is None else f"{key}/p1/b{current}",
-            tie_settings=tie_settings,
-        )
-        beam_paths, beam_scores = paths[kept], scores[kept]
+        scores_2d = np.ascontiguousarray(beam_scores[:, None] + transition_to_current, dtype=np.float64)
+        if collect:
+            scores = scores_2d.ravel()
+            paths = np.empty((len(beam_paths) * choices, current + 1), dtype=np.int64)
+            paths[:, :current] = np.repeat(beam_paths, choices, axis=0)
+            paths[:, current] = np.tile(np.arange(choices, dtype=np.int64), len(beam_paths))
+            kept = _endpoint_order(
+                paths,
+                scores,
+                current,
+                quota,
+                overrides,
+                dedup=False,
+                counter=counter,
+                census_key=f"{key}/p1/b{current}",
+                tie_settings=tie_settings,
+            )
+            beam_paths, beam_scores = paths[kept], scores[kept]
+        else:
+            if np.isnan(scores_2d).any():
+                raise ValueError("tie classes of NaN are undefined")
+            finite = scores_2d[np.isfinite(scores_2d)]
+            q = quantum("beam", float(np.max(np.abs(finite))) if finite.size else 0.0)
+            limits = np.full(choices, int(quota), dtype=np.int64)
+            if overrides:
+                for c in range(choices):
+                    v = overrides.get((current, c))
+                    if v is not None:
+                        limits[c] = int(v)
+            beam_paths, beam_scores, boundary, inside = _endpoint_order_2d_kernel(
+                np.ascontiguousarray(beam_paths, dtype=np.int64),
+                scores_2d,
+                current,
+                True,
+                limits,
+                bool(tie_settings.reverse),
+                float(q),
+                float(guard),
+                bool(with_guard),
+            )
+            count_vector_classes(counter, "assembly.beam_cut", 0, tuple(boundary.tolist()), bool(inside))
 
-    scaffold_paths = beam_paths
-    scaffold_totals = _step_scores_many(beam_paths, lookup, gap_limit, weights=weights).sum(axis=1)
-    archive: dict[tuple[int, ...], float] = {}
-    for path, total in zip(map(tuple, scaffold_paths.tolist()), scaffold_totals.tolist(), strict=False):
-        archive.setdefault(path, float(total))
+    scaffold_paths = np.ascontiguousarray(beam_paths, dtype=np.int64)
+    scaffold_totals = np.ascontiguousarray(
+        _step_scores_many(scaffold_paths, lookup, gap_limit, weights=weights).sum(axis=1), dtype=np.float64
+    )
+    archived_chunks: list[np.ndarray] = [scaffold_paths]
     for refine_block in range(num_blocks - 1, -1, -1):
         choices = int(transitions.founders[refine_block])
         n_scaffolds = len(scaffold_paths)
         original = scaffold_paths[:, refine_block]
-        # Only edges incident to refine_block (at most 2 * gap_limit edges) change when refine_block changes.
         old_inc = np.zeros(n_scaffolds, dtype=np.float64)
         new_inc = np.zeros((n_scaffolds, choices), dtype=np.float64)
         for past in range(max(0, refine_block - gap_limit), refine_block):
@@ -579,7 +1057,6 @@ def _single_direction_beam(
                 new_inc += w * matrix[:, cols_n].T
         with np.errstate(invalid="ignore"):
             base_without = scaffold_totals - old_inc
-        # Guard (-inf) - (-inf) -> NaN by recomputing non-incident edge sums directly on affected scaffolds.
         bad = ~np.isfinite(old_inc) | ~np.isfinite(base_without)
         if np.any(bad):
             bad_idx = np.flatnonzero(bad)
@@ -595,27 +1072,76 @@ def _single_direction_beam(
                     if matrix is not None:
                         rebuilt += weights[past][cur] * matrix[sub_paths[:, past], sub_paths[:, cur]]
             base_without[bad_idx] = rebuilt
-        totals_2d = base_without[:, None] + new_inc
+        totals_2d = np.ascontiguousarray(base_without[:, None] + new_inc, dtype=np.float64)
         totals_2d[np.arange(n_scaffolds), original] = scaffold_totals
-        paths = np.repeat(scaffold_paths, choices, axis=0)
-        paths[:, refine_block] = np.tile(np.arange(choices, dtype=np.int64), n_scaffolds)
-        totals = totals_2d.ravel()
-        kept = _endpoint_order(
-            paths,
-            totals,
-            refine_block,
-            quota,
-            overrides,
-            dedup=True,
-            counter=counter,
-            census_key=None if key is None else f"{key}/p2/b{refine_block}",
-            tie_settings=tie_settings,
+        if collect:
+            paths = np.repeat(scaffold_paths, choices, axis=0)
+            paths[:, refine_block] = np.tile(np.arange(choices, dtype=np.int64), n_scaffolds)
+            totals = totals_2d.ravel()
+            kept = _endpoint_order(
+                paths,
+                totals,
+                refine_block,
+                quota,
+                overrides,
+                dedup=True,
+                counter=counter,
+                census_key=f"{key}/p2/b{refine_block}",
+                tie_settings=tie_settings,
+            )
+            scaffold_paths = paths[kept]
+            scaffold_totals = totals[kept]
+        else:
+            if np.isnan(totals_2d).any():
+                raise ValueError("tie classes of NaN are undefined")
+            uniq_paths, uniq_totals = _dedup_scaffolds_except_col(scaffold_paths, totals_2d, refine_block)
+            finite = uniq_totals[np.isfinite(uniq_totals)]
+            q = quantum("beam", float(np.max(np.abs(finite))) if finite.size else 0.0)
+            limits = np.full(choices, int(quota), dtype=np.int64)
+            if overrides:
+                for c in range(choices):
+                    v = overrides.get((refine_block, c))
+                    if v is not None:
+                        limits[c] = int(v)
+            scaffold_paths, scaffold_totals, boundary, inside = _endpoint_order_2d_kernel(
+                uniq_paths,
+                uniq_totals,
+                refine_block,
+                False,
+                limits,
+                bool(tie_settings.reverse),
+                float(q),
+                float(guard),
+                bool(with_guard),
+            )
+            count_vector_classes(counter, "assembly.beam_cut", 0, tuple(boundary.tolist()), bool(inside))
+        archived_chunks.append(scaffold_paths)
+    if not archived_chunks:
+        return np.empty((0, num_blocks), dtype=np.int64)
+    return np.ascontiguousarray(np.vstack(archived_chunks), dtype=np.int64)
+
+
+def _single_direction_beam(
+    transitions: Transitions,
+    lookup: list[list[np.ndarray | None]],
+    weights: list[list[float]],
+    gap_limit: int,
+    quota: int,
+    overrides: Mapping[tuple[int, int], int] | None,
+    counter: ties.TieCounter | None,
+    key: str | None,
+    tie_settings: ties.TieSettings,
+) -> dict[tuple[int, ...], float]:
+    """One directional pass-1 (left-to-right) + pass-2 (right-to-left refinement) endpoint beam."""
+    rows = _dedup_paths_array(
+        _single_direction_beam_arrays(
+            transitions, lookup, weights, gap_limit, quota, overrides, counter, key, tie_settings
         )
-        scaffold_paths = paths[kept]
-        scaffold_totals = totals[kept]
-        for path, total in zip(map(tuple, scaffold_paths.tolist()), scaffold_totals.tolist(), strict=False):
-            archive[path] = float(total)
-    return archive
+    )
+    if len(rows) == 0:
+        return {}
+    totals = _step_scores_many(rows, lookup, gap_limit, weights=weights).sum(axis=1)
+    return {tuple(r): float(t) for r, t in zip(rows.tolist(), totals.tolist(), strict=True)}
 
 
 def endpoint_beam(
@@ -665,7 +1191,7 @@ def endpoint_beam(
         )
         return family
 
-    archive_fwd = _single_direction_beam(
+    fwd_rows = _single_direction_beam_arrays(
         transitions,
         lookup,
         weights,
@@ -684,7 +1210,7 @@ def endpoint_beam(
         if overrides
         else None
     )
-    archive_bwd_rev = _single_direction_beam(
+    bwd_rev_rows = _single_direction_beam_arrays(
         rev_transitions,
         rev_lookup,
         rev_weights,
@@ -695,11 +1221,21 @@ def endpoint_beam(
         None if key is None else f"{key}/bwd",
         tie_settings,
     )
-    all_paths = list(set(archive_fwd) | {path[::-1] for path in archive_bwd_rev})
-    path_arr = np.asarray(all_paths, dtype=np.int64).reshape(len(all_paths), num_blocks)
-    totals = _step_scores_many(path_arr, lookup, gap_limit, weights=weights).sum(axis=1)
-    archive = {path: float(total) for path, total in zip(all_paths, totals.tolist(), strict=True)}
-    return _ordered_archive(archive, num_blocks, tie_settings=tie_settings)
+    combined = np.ascontiguousarray(np.vstack((fwd_rows, bwd_rev_rows[:, ::-1])), dtype=np.int64)
+    uniq_paths = _dedup_paths_array(combined)
+    if len(uniq_paths) == 0:
+        return []
+    totals = np.ascontiguousarray(
+        _step_scores_many(uniq_paths, lookup, gap_limit, weights=weights).sum(axis=1), dtype=np.float64
+    )
+    if np.isnan(totals).any():
+        raise ValueError("tie classes of NaN are undefined")
+    finite = totals[np.isfinite(totals)]
+    q = quantum("beam", float(np.max(np.abs(finite))) if finite.size else 0.0)
+    ranked = _rank_unique_paths_kernel(uniq_paths, totals, bool(tie_settings.reverse), float(q))
+    ordered_paths = uniq_paths[ranked].tolist()
+    ordered_scores = totals[ranked].tolist()
+    return [(tuple(p), float(s)) for p, s in zip(ordered_paths, ordered_scores, strict=True)]
 
 
 def max_gap(

@@ -8,7 +8,6 @@ Method: docs/methods/assembly.md#hierarchy.
 
 from __future__ import annotations
 
-import gc
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -92,6 +91,31 @@ def source_partition(rows: np.ndarray) -> np.ndarray:
     return np.argmax(rows[:, None, :] == rows[None, :, :], axis=1).astype(np.int32)
 
 
+def _block_view_entries(task: JoinTask) -> list[list[str]]:
+    """Per-component digest lists read by ``join_view`` and per-block batch caches."""
+    unmasked = tuple(materialise(task.components, task.prepared))
+    return [
+        [
+            array_digest(array)
+            for array in (
+                block.positions,
+                block.kept,
+                block.inference,
+                grades,
+                # The count rule uses posterior distances on jointly called
+                # cells. Uncalled cells include fills outside the common mask.
+                np.where(grades >= 0, block.alt_probability, 0.5),
+                block.atomic_offsets,
+                block.atomic_site_starts,
+                source_partition(block.rows),
+                whole.inference,
+            )
+        ]
+        for block, whole in zip(_input_blocks(task), unmasked, strict=True)
+        for grades in (scoring_alleles(block),)
+    ]
+
+
 def join_view(task: JoinTask) -> str:
     """Digest of everything a join search reads from its input components (u13 shared branch searches).
 
@@ -106,29 +130,7 @@ def join_view(task: JoinTask) -> str:
     supporters, breaks and count calls are not read by the search (the census label, which does read the rows, is
     handled by run_batch).
     """
-    unmasked = tuple(materialise(task.components, task.prepared))
-    return json_digest(
-        [
-            [
-                array_digest(array)
-                for array in (
-                    block.positions,
-                    block.kept,
-                    block.inference,
-                    grades,
-                    # The count rule uses posterior distances on jointly called
-                    # cells. Uncalled cells include fills outside the common mask.
-                    np.where(grades >= 0, block.alt_probability, 0.5),
-                    block.atomic_offsets,
-                    block.atomic_site_starts,
-                    source_partition(block.rows),
-                    whole.inference,
-                )
-            ]
-            for block, whole in zip(_input_blocks(task), unmasked, strict=True)
-            for grades in (scoring_alleles(block),)
-        ]
-    )
+    return json_digest(_block_view_entries(task))
 
 
 def join_inputs(
@@ -210,9 +212,37 @@ def _founder_gate_evidence(
     return np.ascontiguousarray(inputs.gl, dtype=np.float32), np.arange(inputs.gl.shape[1], dtype=np.int64)
 
 
+@dataclass
+class _BatchShared:
+    """Immutable evidence, founder gate, and unchanged-block caches shared across distinct branch views of one batch."""
+
+    founder_code: Any = None
+    founder_gate: Any = None
+    sites_key: bytes | None = None
+    gl: np.ndarray | None = None
+    cohort_slice: np.ndarray | None = None
+    columns: np.ndarray | None = None
+    linker_block_cache: dict[tuple[int, str], Any] = None  # type: ignore[assignment]
+    binned_block_cache: dict[tuple[int, str], np.ndarray] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.linker_block_cache is None:
+            self.linker_block_cache = {}
+        if self.binned_block_cache is None:
+            self.binned_block_cache = {}
+
+    def clear(self) -> None:
+        self.linker_block_cache.clear()
+        self.binned_block_cache.clear()
+        self.gl = None
+        self.cohort_slice = None
+        self.columns = None
+        self.founder_gate = None
+
+
 def _search(
     task: JoinTask, scoring: np.ndarray, budget, *, report_switches, max_branches, progress=None, cohort=None,
-    plain=None, nearest_log=None,
+    plain=None, nearest_log=None, _shared: _BatchShared | None = None, _block_keys: tuple[str, ...] | None = None,
 ) -> _LocalJoin:
     """The join search of one batch in local row terms; its outcome reads only the batch's join view (and, with a
     census attached, the census label). ``progress`` (core.progress) reaches the panel search; a resumed search
@@ -246,7 +276,30 @@ def _search(
         lane_threads=None if budget is None else budget.threads,
         census=settings.census,
     )
-    inputs = join_inputs(task, scoring, cohort, plain)
+    if _shared is not None:
+        blocks = _input_blocks(task)
+        sites = np.concatenate([block.site_indices() for block in blocks])
+        offsets = np.zeros(len(blocks) + 1, dtype=np.int64)
+        np.cumsum([len(block.positions) for block in blocks], out=offsets[1:])
+        sites_key = sites.tobytes()
+        if _shared.sites_key == sites_key and _shared.gl is not None:
+            inputs = JoinInputs(
+                blocks=blocks,
+                gl=_shared.gl,
+                offsets=offsets,
+                samples=task.samples,
+                cohort=_shared.cohort_slice,
+                plain=plain,
+                columns=_shared.columns,
+            )
+        else:
+            inputs = join_inputs(task, scoring, cohort, plain)
+            _shared.sites_key = sites_key
+            _shared.gl = inputs.gl
+            _shared.cohort_slice = inputs.cohort
+            _shared.columns = inputs.columns
+    else:
+        inputs = join_inputs(task, scoring, cohort, plain)
     # The batch's content label (valley-census keys): its inputs, without settings or evidence identity.
     label = (
         f"join/{task.prepared[0].positions[0]}-{task.prepared[-1].positions[-1]}/"
@@ -260,7 +313,14 @@ def _search(
         else join_beam.max_gap(inputs.blocks, settings.genetic_map, settings.recombination_tolerance)
     )
     transitions = linker_em.fit_transitions(
-        inputs, settings.genetic_map, max_gap=gap, config=linker_parameters, workspace=workspace, label=label
+        inputs,
+        settings.genetic_map,
+        max_gap=gap,
+        config=linker_parameters,
+        workspace=workspace,
+        label=label,
+        block_cache=None if _shared is None else _shared.linker_block_cache,
+        block_keys=_block_keys,
     )
     linker_event = dict(stage="linker_em", gaps=[asdict(event) for event in transitions.diagnostics])
     # Tie-class decisions of the beam and the search (the join summary's tie_events).
@@ -277,20 +337,29 @@ def _search(
         # Pool extension and saturation re-runs of this batch's beam.
         return bounded_beam(quota, overrides)
 
-    gate_evidence, gate_columns = _founder_gate_evidence(task, scoring, inputs)
+    if _shared is not None and _shared.founder_code is not None and _shared.founder_gate is not None:
+        f_code = _shared.founder_code
+        f_gate = _shared.founder_gate
+    else:
+        f_code = count_criterion.founder_code([panel.inference.shape[0] for panel in task.prepared])
+        gate_evidence, gate_columns = _founder_gate_evidence(task, scoring, inputs)
+        f_gate = founder_gate(
+            task.prepared,
+            settings.genetic_map,
+            gate_evidence,
+            gate_columns,
+        )
+        if _shared is not None:
+            _shared.founder_code = f_code
+            _shared.founder_gate = f_gate
     outcome = join_search.search_panel(
         inputs,
         beam,
         beam_runner,
         config=join_parameters,
         count_rule=count_parameters,
-        founder_code=count_criterion.founder_code([panel.inference.shape[0] for panel in task.prepared]),
-        founder_gate=founder_gate(
-            task.prepared,
-            settings.genetic_map,
-            gate_evidence,
-            gate_columns,
-        ),
+        founder_code=f_code,
+        founder_gate=f_gate,
         claim_threads=None if budget is None else budget.threads,
         map_tasks=ordered_map,
         tie_settings=ties,
@@ -303,6 +372,8 @@ def _search(
         genetic_map=settings.genetic_map,
         corrected=settings.corrected,
         nearest_log=nearest_log,
+        _binned_block_cache=None if _shared is None else _shared.binned_block_cache,
+        _binned_block_keys=_block_keys,
     )
     return _LocalJoin(
         outcome=outcome,
@@ -485,26 +556,30 @@ def run_batch(
     def batch_state():
         return dict(searches=tuple(searches), search_of_view=dict(search_of_view), branch_search=tuple(branch_search))
 
-    with progress_frame(progress, "batch", batch_state):
-        for index in range(len(branch_search), len(task.branches)):
-            branch = replace(task, components=task.branches[index], branches=(), branch_sources=())
-            view = join_view(branch) if task.settings.census is None else index
-            if view not in search_of_view:
-                if searches:
-                    # CountStep callbacks hold a search cycle. Retire the previous
-                    # mutable caches before constructing the next sequential branch.
-                    gc.collect()
-                # The complete incoming family shares at most 16 executions. Do not
-                # multiply that allowance by an independent per-input replay budget.
-                # Unperformed inner histories remain explicit source uncertainty.
-                searched = _search(
-                    branch, scoring, budget, report_switches=True, max_branches=1, progress=progress, cohort=cohort,
-                    plain=plain, nearest_log=search_log(),
-                )
-                search_of_view[view] = len(searches)
-                searches.append(searched)
-            branch_search.append(search_of_view[view])
-            results.append(_record(branch, searches[branch_search[-1]]))
+    shared = _BatchShared()
+    try:
+        with progress_frame(progress, "batch", batch_state):
+            for index in range(len(branch_search), len(task.branches)):
+                branch = replace(task, components=task.branches[index], branches=(), branch_sources=())
+                entries = _block_view_entries(branch)
+                view = json_digest(entries) if task.settings.census is None else index
+                if view not in search_of_view:
+                    # search_panel breaks CountStep cycles and clears its caches deterministically in finally:,
+                    # eliminating per-branch gc.collect() stalls while keeping sequential peak RAM bounded (F084/F085).
+                    block_keys = tuple(json_digest(e) for e in entries)
+                    # The complete incoming family shares at most 16 executions. Do not
+                    # multiply that allowance by an independent per-input replay budget.
+                    # Unperformed inner histories remain explicit source uncertainty.
+                    searched = _search(
+                        branch, scoring, budget, report_switches=True, max_branches=1, progress=progress, cohort=cohort,
+                        plain=plain, nearest_log=search_log(), _shared=shared, _block_keys=block_keys,
+                    )
+                    search_of_view[view] = len(searches)
+                    searches.append(searched)
+                branch_search.append(search_of_view[view])
+                results.append(_record(branch, searches[branch_search[-1]]))
+    finally:
+        shared.clear()
     survivors = terminal_winners(results, reverse=task.settings.reverse)
     # Smaller count, then fewest exact switches (stated priors); the remaining content order is the convention,
     # reversed under the reversal (aj27).

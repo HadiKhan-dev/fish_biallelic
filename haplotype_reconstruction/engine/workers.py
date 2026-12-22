@@ -1219,6 +1219,11 @@ def _graph_worker(
                 message = connection.recv()
                 if message is None:
                     return
+                if message == "trim-idle":
+                    _release_idle_cache()
+                    affinities = _resident_affinities()
+                    connection.send(("idle-released", (affinities, False)))
+                    continue
                 if message == "release-idle":
                     _release_idle_cache()
                     affinities = _resident_affinities()
@@ -1399,9 +1404,9 @@ class _TransportPickler(ForkingPickler):
         super().__init__(file, pickle.HIGHEST_PROTOCOL)
         self.transport = transport
         self.names: set[str] = set()
-        # The arrays referenced, alive until pack() has recorded their flight: a reducer may build temporary arrays,
-        # whose segment would otherwise be released (the transport holds sources weakly) before then.
-        self.kept: list[np.ndarray] = []
+        # The arrays (and mutable-snapshot hold sentinels) referenced, alive until pack() has recorded their flight:
+        # a reducer may build temporary arrays or evict an earlier snapshot before then.
+        self.kept: list[Any] = []
         self._maps = _ProcMaps()
 
     def reducer_override(self, obj: Any) -> Any:
@@ -1413,6 +1418,8 @@ class _TransportPickler(ForkingPickler):
                 is_mapped = _read_only_mapping(obj)
                 if is_mapped or _fixed(obj):
                     reference = self.transport.reference(obj, maps=self._maps if is_mapped else None)
+                else:
+                    reference = self.transport.reference_mutable(obj, kept=self.kept)
             if reference is not None:
                 self.names.add(reference[1].name)
                 self.kept.append(obj)
@@ -1845,6 +1852,33 @@ class _HoldSentinel:
     __slots__ = ("__weakref__",)
 
 
+_LIBC_MEMCMP = None
+_MUTABLE_SNAPSHOT_LIMIT = 512 << 20
+
+
+def _buffers_equal(contiguous: np.ndarray, buf: Any, nbytes: int) -> bool:
+    """Exact byte equality between a C-contiguous ndarray and a SharedMemory buffer via C memcmp (F233)."""
+    global _LIBC_MEMCMP
+    if _LIBC_MEMCMP is None:
+        try:
+            import ctypes
+
+            fn = ctypes.CDLL(None).memcmp
+            fn.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+            fn.restype = ctypes.c_int
+            _LIBC_MEMCMP = fn
+        except Exception:
+            _LIBC_MEMCMP = False
+    if _LIBC_MEMCMP:
+        import ctypes
+
+        src_ptr = int(contiguous.__array_interface__["data"][0])
+        dst_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+        return _LIBC_MEMCMP(src_ptr, dst_ptr, nbytes) == 0
+    with memoryview(contiguous).cast("B") as cur_view, memoryview(buf)[:nbytes] as seg_view:
+        return cur_view == seg_view
+
+
 class _ArrayTransport:
     """The coordinator's shared copies of large immutable task arrays (TRANSPORT_SHARE_BYTES, _fixed).
 
@@ -1865,6 +1899,10 @@ class _ArrayTransport:
         self.in_flight: dict[int, set[str]] = {}
         self.copied: dict[tuple, list[int]] = {}  # large arrays sent by value: (shape, dtype) -> [tasks, bytes]
         self._group_holders: dict[int, weakref.ref] = {}
+        # Bounded content-verified snapshots of large writable contiguous plain-dtype arrays (F233).
+        # key -> (source_weakref, handle, seg_name, pid, sentinel, nbytes); byte-verified via C memcmp on reuse.
+        self._mutable_snapshots: dict[tuple, tuple[weakref.ref, SharedMemory, str, tuple, _HoldSentinel, int]] = {}
+        self._mutable_snapshot_bytes = 0
 
     def pack(self, index: int, task: Task) -> _PackedTask:
         buffer = io.BytesIO()
@@ -2007,6 +2045,97 @@ class _ArrayTransport:
                 self.filling.pop(handle.name, None)
             return pid
 
+    def _drop_mutable_key(self, key: tuple, expected_name: str | None = None) -> None:
+        release_sentinel = None
+        with self.lock:
+            entry = self._mutable_snapshots.get(key)
+            if entry is None or (expected_name is not None and entry[2] != expected_name):
+                return
+            self._mutable_snapshots.pop(key, None)
+            self._mutable_snapshot_bytes = max(0, self._mutable_snapshot_bytes - entry[5])
+            release_sentinel = entry[4]
+        del release_sentinel
+
+    def reference_mutable(self, array: np.ndarray, *, kept: list[Any] | None = None) -> tuple | None:
+        """Share a content-verified read-only snapshot of a large writable contiguous plain-dtype array (F233).
+
+        Each snapshot copies the array's current bytes into /dev/shm once and is reused for subsequent
+        tasks only after exact C-level byte comparison against the cached segment succeeds; any mutation
+        in the coordinator creates a fresh segment without disturbing in-flight tasks.
+        """
+        if (
+            self.closed
+            or not _plain_dtype(array.dtype)
+            or not (array.flags.c_contiguous or array.flags.f_contiguous)
+            or array.nbytes > _MUTABLE_SNAPSHOT_LIMIT
+        ):
+            return None
+        transposed = not array.flags.c_contiguous
+        contiguous = array.T if transposed else array
+        key = (int(array.__array_interface__["data"][0]), array.nbytes, tuple(contiguous.shape), array.dtype.str)
+        drop_old = None
+        with self.lock:
+            if self.closed:
+                return None
+            entry = self._mutable_snapshots.get(key)
+            if entry is not None:
+                src_ref, handle, seg_name, pid, sentinel, nbytes = entry
+                if src_ref() is not None and seg_name in self.segments and handle.buf is not None:
+                    matches = _buffers_equal(contiguous, handle.buf, nbytes)
+                    if matches:
+                        # Refresh LRU order by re-inserting at dict tail.
+                        self._mutable_snapshots.pop(key, None)
+                        self._mutable_snapshots[key] = entry
+                        if kept is not None:
+                            kept.append(sentinel)
+                        return _pid(pid[1], transposed)
+                self._mutable_snapshots.pop(key, None)
+                self._mutable_snapshot_bytes = max(0, self._mutable_snapshot_bytes - nbytes)
+                drop_old = sentinel
+        del drop_old
+        try:
+            with self.lock:
+                if self.closed:
+                    return None
+                handle = self._new_segment(array.nbytes)
+        except OSError:
+            return None
+        try:
+            reference = _fill_shared(contiguous, handle, 1)
+            pid = _pid(reference, transposed)
+            sentinel = _HoldSentinel()
+            evicted: list[_HoldSentinel] = []
+            with self.lock:
+                if self.closed:
+                    _unlink_segment(handle.name, handle)
+                    return None
+                prev_entry = self._mutable_snapshots.pop(key, None)
+                if prev_entry is not None:
+                    self._mutable_snapshot_bytes = max(0, self._mutable_snapshot_bytes - prev_entry[5])
+                    evicted.append(prev_entry[4])
+                self.segments[handle.name] = _Segment(handle)
+                self.hold(handle.name, sentinel)
+                if kept is not None:
+                    kept.append(sentinel)
+                while self._mutable_snapshots and self._mutable_snapshot_bytes + array.nbytes > _MUTABLE_SNAPSHOT_LIMIT:
+                    old_key, old_entry = next(iter(self._mutable_snapshots.items()))
+                    self._mutable_snapshots.pop(old_key, None)
+                    self._mutable_snapshot_bytes = max(0, self._mutable_snapshot_bytes - old_entry[5])
+                    evicted.append(old_entry[4])
+                src_ref = weakref.ref(array, functools.partial(self._drop_mutable_key, key, handle.name))
+                self._mutable_snapshots[key] = (src_ref, handle, handle.name, pid, sentinel, array.nbytes)
+                self._mutable_snapshot_bytes += array.nbytes
+            del evicted
+            return pid
+        except BaseException:
+            with self.lock:
+                self.segments.pop(handle.name, None)
+            _unlink_segment(handle.name, handle)
+            raise
+        finally:
+            with self.lock:
+                self.filling.pop(handle.name, None)
+
     def _bind_source(
         self, key: tuple, array: np.ndarray, reference: SharedArrayRef | MappedArrayRef, name: str, transposed: bool
     ) -> tuple:
@@ -2078,6 +2207,8 @@ class _ArrayTransport:
             self.in_flight.clear()
             self.copied.clear()
             self._group_holders.clear()
+            self._mutable_snapshots.clear()
+            self._mutable_snapshot_bytes = 0
         for name, segment in segments:
             _unlink_segment(name, segment.handle)
         close_shared_memory(handles, unlink=True)
@@ -2128,6 +2259,7 @@ class _WorkerHandle:
     busy: TaskKey | None = None
     ready: bool = False
     announced: bool = False
+    idle_trimmed: bool = False
     idle_released: bool = False
 
     @property
@@ -2157,9 +2289,13 @@ class WorkerGroup:
         from .lanes import LaneAuthority
 
         self.authority = LaneAuthority(self.context, cores, lanes, processes, chains)
+        from ..store.container import _active_prefix_dir, share_verified_prefixes
+
         self.settings = bootstrap.worker_settings()
         self.threshold = recycle_threshold(processes, recycle_bytes)
         self._prefixes = tempfile.TemporaryDirectory(prefix="hr-verified-")
+        self._previous_prefix_dir = _active_prefix_dir()
+        share_verified_prefixes(self._prefixes.name)
         self.handles: list[_WorkerHandle] = []
         # Replaced workers whose announced exit is still in progress, with the monotonic deadline for it.
         self.retiring: list[tuple[_WorkerHandle, float]] = []
@@ -2272,8 +2408,45 @@ class WorkerGroup:
         for handle in self.handles:
             if handle.idle and not handle.idle_released:
                 handle.ready = False
+                handle.idle_trimmed = True
                 handle.idle_released = True
                 handle.connection.send("release-idle")
+
+    def trim_idle(self, *, hard: bool = False, keep_warm: int = 1) -> None:
+        """Hysteresis pressure recovery: soft-trim warmed idle workers before retiring surplus workers (F234).
+
+        Avoids killing and respawning a warmed worker (and reloading its Numba kernels) between consecutive
+        tasks while still releasing Python/glibc heap caches via ``trim-idle``. Under hard pressure, surplus
+        idle workers beyond ``keep_warm`` still retire via ``release-idle``.
+        """
+        idle_indexed = [(idx, handle) for idx, handle in enumerate(self.handles) if handle.idle]
+        if not idle_indexed:
+            return
+        keep = max(0, int(keep_warm))
+        # Prefer keeping idle workers that already hold affinities or have not yet been retired/trimmed.
+        retire_set: set[int] = set()
+        if hard and len(idle_indexed) > keep:
+            affinity_workers = set(self.affinities.values())
+            ordered = sorted(
+                idle_indexed,
+                key=lambda item: (item[0] in affinity_workers, not item[1].idle_released, not item[1].idle_trimmed),
+            )
+            for _idx, handle in ordered[: len(idle_indexed) - keep]:
+                retire_set.add(id(handle))
+        for _idx, handle in idle_indexed:
+            if id(handle) in retire_set:
+                if handle.idle_released:
+                    continue
+                handle.ready = False
+                handle.idle_trimmed = True
+                handle.idle_released = True
+                handle.connection.send("release-idle")
+            else:
+                if handle.idle_trimmed or handle.idle_released:
+                    continue
+                handle.ready = False
+                handle.idle_trimmed = True
+                handle.connection.send("trim-idle")
 
     def _retired(self, index: int, *, idle: bool = False) -> None:
         """Replace a worker that announced its retirement. A retiring worker owns no shared values or resident
@@ -2308,6 +2481,7 @@ class WorkerGroup:
                 break
         self.shared.pop(index, None)
         self._spawn(index)
+        self.handles[index].idle_trimmed = idle
         self.handles[index].idle_released = idle
 
     def _reap_retiring(self) -> None:
@@ -2407,6 +2581,7 @@ class WorkerGroup:
                         if value.key != handle.busy:
                             raise InvariantError("worker replied for a different task")
                         handle.busy = None
+                        handle.idle_trimmed = False
                         handle.idle_released = False
                         self.transport.done(index)
                         replies.append((index, value))
@@ -2498,7 +2673,11 @@ class WorkerGroup:
                         pass
                 self._unlink_shared()
             finally:
+                from ..store.container import share_verified_prefixes
+
                 self.transport.close()
+                if hasattr(self, "_previous_prefix_dir"):
+                    share_verified_prefixes(self._previous_prefix_dir)
                 self._prefixes.cleanup()
         if forced:
             _LOG.warning(

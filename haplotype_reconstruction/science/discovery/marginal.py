@@ -24,6 +24,7 @@ every copying path, times the prior of the panel:
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -215,18 +216,33 @@ def copy_frequencies(
     return (counts + 1.0 / k) / (counts.sum() + 1.0)
 
 
+def _ll_cache_key(rows: np.ndarray, freqs: np.ndarray) -> bytes:
+    """Exact 20-byte BLAKE2b content key matching selection.search.content_key(panel, frequency)."""
+    digest = hashlib.blake2b(digest_size=20)
+    for array in (rows, freqs):
+        value = np.ascontiguousarray(array)
+        digest.update(str((value.shape, value.dtype.str)).encode())
+        digest.update(memoryview(value).cast("B"))
+    return digest.digest()
+
+
 def score_solutions(
     workspace: ScoreWorkspace,
     solutions: Sequence[FixedKSolution],
     active: np.ndarray,
     tie_masks: Sequence[np.ndarray] | None = None,
+    *,
+    ll_cache: dict[bytes, float] | None = None,
 ) -> tuple[PanelScore, ...]:
     """Scores of solutions of the block (``active``: bool[N] samples with depth; the workspace holds exactly those
     samples). ``tie_masks`` optionally supplies the uint8[N, states] tied-state masks that decide which alleles an
-    assigned sample observes (default: the solution's bin-aware RLE assignments when present, else tie mask)."""
+    assigned sample observes (default: the solution's bin-aware RLE assignments when present, else tie mask).
+    When ``ll_cache`` is supplied (keyed by exact (rows, freqs) content digest), reuses and populates exact
+    forward log-likelihoods without mutating the dict from worker threads."""
     if not solutions:
         return ()
     samples = None if bool(np.all(active)) else np.flatnonzero(active)
+    new_ll: list[tuple[bytes, float] | None] | None = [None] * len(solutions) if ll_cache is not None else None
 
     def score_one(index):
         solution = solutions[index]
@@ -246,7 +262,17 @@ def score_solutions(
                 mask = np.ascontiguousarray(mask, dtype=np.uint8)
             freqs = copy_frequencies(scored.assignments, k)
             obs_weight = carrier_observation_weight(scored.assignments, workspace.observed, k, tie_mask=mask)
-        likelihood = log_likelihood(rows, freqs, workspace.prepared)
+        if ll_cache is not None:
+            lk = _ll_cache_key(rows, freqs)
+            cached = ll_cache.get(lk)
+            if cached is not None:
+                likelihood = float(cached)
+            else:
+                likelihood = log_likelihood(rows, freqs, workspace.prepared)
+                assert new_ll is not None
+                new_ll[index] = (lk, float(likelihood))
+        else:
+            likelihood = log_likelihood(rows, freqs, workspace.prepared)
         log_k_prior = -math.log(k) - math.log(k + 1)
         log_set_code = -smooth_set_code(solution.haplotypes, workspace.site_frequency, obs_weight)
         return PanelScore(
@@ -271,8 +297,14 @@ def score_solutions(
         workspace.prepared._threads = 1
         workspace.prepared.lane_emissions()
         try:
-            return tuple(workspace.map_work(score_one, range(len(solutions))))
+            results = tuple(workspace.map_work(score_one, range(len(solutions))))
         finally:
             workspace.prepared._threads = previous_threads
-    workspace.prepared._threads = workspace.threads
-    return tuple(map(score_one, range(len(solutions))))
+    else:
+        workspace.prepared._threads = workspace.threads
+        results = tuple(map(score_one, range(len(solutions))))
+    if ll_cache is not None and new_ll is not None:
+        for item in new_ll:
+            if item is not None:
+                ll_cache[item[0]] = item[1]
+    return results

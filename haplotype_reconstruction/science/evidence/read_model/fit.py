@@ -42,12 +42,16 @@ from haplotype_reconstruction.contracts.evidence import (
     StationaryStart,
 )
 
+from haplotype_reconstruction.core.kernels import bounded_team
+
 from .emission import (
     em_statistics,
     samples_objective_parallel,
     samples_objective_serial,
     samples_objective_sym_parallel,
     samples_objective_sym_serial,
+    shared_binomial_hessian_sym,
+    shared_binomial_objective_sym,
 )
 from .parameters import (
     EM_DECREASE_PER_OBSERVATION,
@@ -356,54 +360,148 @@ _SHARED_ENDPOINT_TOLERANCE = 1e-2
 _SHARED_FIT_OPTIONS = dict(maxiter=1200, ftol=1e-12, gtol=1e-8, maxcor=20)
 
 
-def _em(hist, depth, alt, initial, config: ReadModelParameters):
-    """EM for P(ALT count | depth, sample) with ordered components e < q < 1 - e.
+def _em_decode_sym(theta: np.ndarray, n: int):
+    """Decode REF/ALT-symmetric coordinates (logit e, logit bal, u_het, u_skew) -> (error, het, mixture[N, 3])."""
+    e = float(expit(theta[0]))
+    bal = float(expit(theta[1]))
+    het = e * (1.0 - bal) + (1.0 - e) * bal
+    u = theta[2:].reshape(n, 2)
+    p1 = expit(u[:, 0])
+    phom = expit(-u[:, 0])
+    p0 = phom * expit(u[:, 1])
+    p2 = phom * expit(-u[:, 1])
+    mix = np.column_stack((p0, p1, p2))
+    return e, het, mix
 
-    An iteration-capped run whose likelihood remained finite and monotone within the ordered domain
-    returns its final iterate for L-BFGS-B refinement (handling slow O(1/t) boundary convergence on
-    100%-het F1 cohorts without aborting to the fixed fallback).
+
+def _em_encode_sym(error: float, heterozygote: float, mixture: np.ndarray) -> np.ndarray:
+    """Encode (error, heterozygote, mixture) into REF/ALT-symmetric coordinates."""
+    bal = (heterozygote - error) / (1.0 - 2.0 * error)
+    u_sym = _mixture_to_sym(mixture)
+    return np.r_[float(logit(error)), float(logit(bal)), u_sym.ravel()]
+
+
+def _em(hist, depth, alt, initial, config: ReadModelParameters, *, handoff: bool = True):
+    """Monotone-safeguarded SQUAREM for P(ALT count | depth, sample) with ordered components e < q < 1 - e.
+
+    Uses REF/ALT-symmetric logit coordinates so SQUAREM step lengths are exactly swap-invariant, and verifies
+    strict log-likelihood monotonicity before accepting any extrapolated iterate (falling back to plain EM
+    otherwise). When ``handoff=True`` (used by ``fit_shared``), hands off to quadratic arrowhead Newton
+    refinement once EM enters the slow linear-crawl regime after its initial rapid descent.
     """
     hist_c = _writable_contiguous(hist, np.float64)
     depth_c = _writable_contiguous(depth, np.int64)
     alt_c = _writable_contiguous(alt, np.int64)
-    error, heterozygote = initial
-    mixture = np.full((len(hist_c), 3), 1 / 3.0)
+    n = len(hist_c)
+    error, heterozygote = float(initial[0]), float(initial[1])
+    mixture = np.full((n, 3), 1 / 3.0)
     sample_weight = hist_c.sum(axis=1)
     scale = max(1.0, float(sample_weight.sum()))
+    tol = config.em_tolerance_per_observation * scale
+    handoff_tol = 1e-4 * scale
+    dec_tol = EM_DECREASE_PER_OBSERVATION * scale
     old = -np.inf
     last_gain = None
     value = -np.inf
-    iteration = 0
-    for iteration in range(config.em_maximum_iterations):
-        values, mass, moments = em_statistics(hist_c, depth_c, alt_c, error, heterozygote, mixture)
-        value = float(values.sum())  # the binomial coefficient cancels in comparisons
-        if not np.isfinite(value) or value < old - EM_DECREASE_PER_OBSERVATION * scale:
-            raise RuntimeError("read-model EM likelihood decreased or became non-finite")
-        if iteration:
-            last_gain = value - old
-            if last_gain <= config.em_tolerance_per_observation * scale:
-                break
-        old = value
-        mixture = np.divide(
+    max_iters = int(config.em_maximum_iterations)
+    used_iters = 0
+
+    def _m_step(mass, moments):
+        mix_n = np.divide(
             mass, sample_weight[:, None], out=np.full_like(mass, 1 / 3.0), where=sample_weight[:, None] > 0
         )
         totals = moments.sum(axis=0)
-        if totals[3] > POSITIVE_WEIGHT_FLOOR:
-            heterozygote = float(totals[2] / totals[3])
-        else:
-            heterozygote = 0.5
-        if totals[1] > POSITIVE_WEIGHT_FLOOR:
-            error = float(totals[0] / totals[1])
-        else:
-            error = min(float(config.fixed_error), 0.5 * min(heterozygote, 1.0 - heterozygote))
-        if not (0 < error < heterozygote < 1 - error < 1):
+        het_n = float(totals[2] / totals[3]) if totals[3] > POSITIVE_WEIGHT_FLOOR else 0.5
+        err_n = (
+            float(totals[0] / totals[1])
+            if totals[1] > POSITIVE_WEIGHT_FLOOR
+            else min(float(config.fixed_error), 0.5 * min(het_n, 1.0 - het_n))
+        )
+        if not (0.0 < err_n < het_n < 1.0 - err_n < 1.0):
             raise ValueError("EM left the ordered-component domain")
+        return err_n, het_n, mix_n
+
+    # Track cached (values, mass, moments) when SQUAREM pre-evaluates the accepted point.
+    cached = None
+    while used_iters < max_iters:
+        # Step 1: plain EM from current state (x0 -> x1).
+        if cached is not None:
+            values, mass, moments = cached
+            cached = None
+        else:
+            values, mass, moments = em_statistics(hist_c, depth_c, alt_c, error, heterozygote, mixture)
+        value = float(values.sum())
+        if not np.isfinite(value) or value < old - dec_tol:
+            raise RuntimeError("read-model EM likelihood decreased or became non-finite")
+        if used_iters > 0:
+            last_gain = value - old
+            if last_gain <= tol or (handoff and used_iters >= 24 and last_gain <= handoff_tol):
+                used_iters += 1
+                break
+        old = value
+        e0, h0, mix0 = error, heterozygote, mixture
+        error, heterozygote, mixture = _m_step(mass, moments)
+        used_iters += 1
+        if used_iters >= max_iters:
+            break
+
+        # Step 2: second plain EM step (x1 -> x2) to form SQUAREM secant direction.
+        values2, mass2, moments2 = em_statistics(hist_c, depth_c, alt_c, error, heterozygote, mixture)
+        value2 = float(values2.sum())
+        if not np.isfinite(value2) or value2 < old - dec_tol:
+            raise RuntimeError("read-model EM likelihood decreased or became non-finite")
+        last_gain = value2 - old
+        value = value2
+        if last_gain <= tol or (handoff and used_iters >= 24 and last_gain <= handoff_tol):
+            used_iters += 1
+            break
+        old = value2
+        e1, h1, mix1 = error, heterozygote, mixture
+        e2, h2, mix2 = _m_step(mass2, moments2)
+        used_iters += 1
+        error, heterozygote, mixture = e2, h2, mix2
+        if used_iters >= max_iters:
+            break
+
+        # Safeguarded SQUAREM step in symmetric logit coordinates with backtracking halving.
+        x0 = _em_encode_sym(e0, h0, mix0)
+        x1 = _em_encode_sym(e1, h1, mix1)
+        x2 = _em_encode_sym(e2, h2, mix2)
+        r = x1 - x0
+        v = (x2 - x1) - r
+        r2 = float(np.dot(r, r))
+        v2 = float(np.dot(v, v))
+        if v2 > 1e-30 and r2 > 0.0:
+            alpha = -min(50.0, max(1.0, float(np.sqrt(r2 / v2))))
+            for _bt in range(3):
+                if alpha >= -1.0:
+                    break
+                x_try = np.clip(x0 - 2.0 * alpha * r + (alpha * alpha) * v, -30.0, 30.0)
+                e_try, h_try, mix_try = _em_decode_sym(x_try, n)
+                if 0.0 < e_try < h_try < 1.0 - e_try < 1.0:
+                    val_try_arr, mass_try, mom_try = em_statistics(hist_c, depth_c, alt_c, e_try, h_try, mix_try)
+                    val_try = float(val_try_arr.sum())
+                    if np.isfinite(val_try) and val_try >= value2 - dec_tol:
+                        try:
+                            e_next, h_next, mix_next = _m_step(mass_try, mom_try)
+                        except ValueError:
+                            pass
+                        else:
+                            val_st_arr, mass_st, mom_st = em_statistics(
+                                hist_c, depth_c, alt_c, e_next, h_next, mix_next
+                            )
+                            val_st = float(val_st_arr.sum())
+                            if np.isfinite(val_st) and val_st > value2:
+                                error, heterozygote, mixture = e_next, h_next, mix_next
+                                cached = (val_st_arr, mass_st, mom_st)
+                                break
+                alpha = 0.5 * (alpha - 1.0)
     return dict(
         error=error,
         heterozygote_alt=heterozygote,
         mixture=mixture,
         log_likelihood=value,
-        iterations=iteration + 1,
+        iterations=used_iters,
         last_gain=last_gain,
     )
 
@@ -419,11 +517,21 @@ def shared_objective(vector, hist, depth, alt):
 
 def _shared_objective_sym(vector_sym, hist, depth, alt):
     """Shared binomial error/balance and per-sample symmetric (u_het, u_skew) logits."""
-    local = np.empty((len(hist), 4))
-    local[:, :2] = vector_sym[:2]
-    local[:, 2:] = vector_sym[2:].reshape(len(hist), 2)
-    value, gradients = _objective_sym(local, 0.0, hist, depth, alt, np.zeros(2), np.zeros(2))
-    return value, np.r_[gradients[:, :2].sum(axis=0), gradients[:, 2:4].ravel()]
+    vec_c = _writable_contiguous(vector_sym, np.float64)
+    hist_a = (
+        hist
+        if isinstance(hist, np.ndarray)
+        and hist.dtype == np.float64
+        and (hist.flags.c_contiguous or hist.flags.f_contiguous)
+        and hist.flags.writeable
+        else np.array(hist, dtype=np.float64, order="C", copy=True)
+    )
+    depth_c = _writable_contiguous(depth, np.int64)
+    alt_c = _writable_contiguous(alt, np.int64)
+    with bounded_team(len(hist_a)):
+        values, g_shared, g_mix = shared_binomial_objective_sym(vec_c, hist_a, depth_c, alt_c)
+    scale = max(1.0, float(hist_a.sum()))
+    return -float(values.sum()) / scale, -np.r_[g_shared.sum(axis=0), g_mix.ravel()] / scale
 
 
 def _shared_em_sym_vector(endpoint):
@@ -440,28 +548,191 @@ def _shared_em_vector(endpoint):
     return _sym_vector_to_mixing_vector(_shared_em_sym_vector(endpoint))
 
 
+def _shared_hessian_sym(vector_sym, hist, depth, alt):
+    """Minimisation objective, gradient and arrowhead Hessian blocks in symmetric coordinates."""
+    vec_c = _writable_contiguous(vector_sym, np.float64)
+    hist_a = (
+        hist
+        if isinstance(hist, np.ndarray)
+        and hist.dtype == np.float64
+        and (hist.flags.c_contiguous or hist.flags.f_contiguous)
+        and hist.flags.writeable
+        else np.array(hist, dtype=np.float64, order="C", copy=True)
+    )
+    depth_c = _writable_contiguous(depth, np.int64)
+    alt_c = _writable_contiguous(alt, np.int64)
+    with bounded_team(len(hist_a)):
+        values, g_shared, g_mix, h_tt, h_ts, h_ss = shared_binomial_hessian_sym(vec_c, hist_a, depth_c, alt_c)
+    inv_scale = -1.0 / max(1.0, float(hist_a.sum()))
+    return (
+        float(values.sum()) * inv_scale,
+        g_shared.sum(axis=0) * inv_scale,
+        g_mix * inv_scale,
+        h_tt.sum(axis=0) * inv_scale,
+        h_ts * inv_scale,
+        h_ss * inv_scale,
+    )
+
+
+def _solve_arrowhead_step(g_t, g_s, h_tt, h_ts, h_ss, free_t, free_s, lam):
+    """Exact O(N) damped active-set Schur-complement Newton step for 2 shared + N x 2 sample blocks."""
+    n = len(g_s)
+    # Mask held coordinates of each sample's 2x2 block (exact REF/ALT symmetry preserved).
+    f0 = free_s[:, 0]
+    f1 = free_s[:, 1]
+    a = np.where(f0, h_ss[:, 0, 0], 1.0)
+    b = np.where(f1, h_ss[:, 1, 1], 1.0)
+    c = np.where(f0 & f1, h_ss[:, 0, 1], 0.0)
+    tr = a + b
+    diff = a - b
+    lam_min = 0.5 * (tr - np.sqrt(diff * diff + 4.0 * c * c))
+    shift = np.maximum(0.0, -lam_min) + lam
+    a_d = np.where(f0, a + shift, 1.0)
+    b_d = np.where(f1, b + shift, 1.0)
+    inv_det = 1.0 / np.maximum(a_d * b_d - c * c, 1e-300)
+    ai00 = b_d * inv_det
+    ai11 = a_d * inv_det
+    ai01 = -c * inv_det
+
+    gs0 = np.where(f0, g_s[:, 0], 0.0)
+    gs1 = np.where(f1, g_s[:, 1], 0.0)
+    # H_ts with held sample columns zeroed: shape (N, 2, 2).
+    m00 = np.where(f0, h_ts[:, 0, 0], 0.0)
+    m01 = np.where(f1, h_ts[:, 0, 1], 0.0)
+    m10 = np.where(f0, h_ts[:, 1, 0], 0.0)
+    m11 = np.where(f1, h_ts[:, 1, 1], 0.0)
+
+    # K = H_ts @ A^{-1}, shape (N, 2, 2).
+    k00 = m00 * ai00 + m01 * ai01
+    k01 = m00 * ai01 + m01 * ai11
+    k10 = m10 * ai00 + m11 * ai01
+    k11 = m10 * ai01 + m11 * ai11
+
+    # Schur complement S = H_tt - sum_s K_s H_ts_s^T, rhs_t = -g_t + sum_s K_s g_s.
+    s00 = float(h_tt[0, 0]) - float(np.sum(k00 * m00 + k01 * m01))
+    s01 = float(h_tt[0, 1]) - float(np.sum(k00 * m10 + k01 * m11))
+    s11 = float(h_tt[1, 1]) - float(np.sum(k10 * m10 + k11 * m11))
+    rt0 = -float(g_t[0]) + float(np.sum(k00 * gs0 + k01 * gs1))
+    rt1 = -float(g_t[1]) + float(np.sum(k10 * gs0 + k11 * gs1))
+
+    if not free_t[0]:
+        s00, s01, rt0 = 1.0, 0.0, 0.0
+    if not free_t[1]:
+        s11, s01, rt1 = 1.0, 0.0, 0.0
+    t_min = 0.5 * ((s00 + s11) - np.hypot(s00 - s11, 2.0 * s01))
+    t_shift = max(0.0, -float(t_min)) + lam
+    if free_t[0]:
+        s00 += t_shift
+    if free_t[1]:
+        s11 += t_shift
+    det_s = s00 * s11 - s01 * s01
+    if not (np.isfinite(det_s) and det_s > 0.0):
+        return None
+    dt0 = (s11 * rt0 - s01 * rt1) / det_s if free_t[0] else 0.0
+    dt1 = (s00 * rt1 - s01 * rt0) / det_s if free_t[1] else 0.0
+
+    # Back-substitute: d_s = -A^{-1} (g_s + H_ts^T d_t).
+    rs0 = gs0 + m00 * dt0 + m10 * dt1
+    rs1 = gs1 + m01 * dt0 + m11 * dt1
+    ds0 = np.where(f0, -(ai00 * rs0 + ai01 * rs1), 0.0)
+    ds1 = np.where(f1, -(ai01 * rs0 + ai11 * rs1), 0.0)
+    step = np.empty(2 + 2 * n, dtype=np.float64)
+    step[0] = dt0
+    step[1] = dt1
+    step[2::2] = ds0
+    step[3::2] = ds1
+    return step
+
+
 def _refine_shared(vector_sym, hist, depth, alt):
-    """Refine a shared-binomial EM endpoint in symmetric (u_het, u_skew) box coordinates."""
+    """Refine a shared-binomial EM endpoint in symmetric (u_het, u_skew) box coordinates.
+
+    Runs an O(N) REF/ALT-symmetric damped arrowhead Schur-complement Newton phase when the EM endpoint is
+    not yet stationary (eliminating 1000-iteration L-BFGS-B stalls on flat/singular mixture ridges such as
+    all-heterozygote cohorts), followed by L-BFGS-B KKT polish to the standard tolerance.
+    """
     n = len(hist)
     bounds = [_ERROR_LOGIT_BOUNDS, _BALANCE_LOGIT_BOUNDS] + [_MIXING_BOUNDS] * (2 * n)
     lower, upper = np.asarray(bounds, float).T
     start = np.clip(np.asarray(vector_sym, float), lower, upper)
-    init_value, _ = _shared_objective_sym(start, hist, depth, alt)
+    init_value, init_grad = _shared_objective_sym(start, hist, depth, alt)
+    x = start
+    cur_val = init_value
+    newton_it = 0
+    pg_init = float(np.max(np.abs(x - np.clip(x - init_grad, lower, upper)), initial=0.0))
+    if np.isfinite(cur_val) and pg_init > _SHARED_FIT_OPTIONS["gtol"] and n > 0:
+        lam = 1e-6
+        val, g_t, g_s, h_tt, h_ts, h_ss = _shared_hessian_sym(x, hist, depth, alt)
+        if np.isfinite(val):
+            for _ in range(80):
+                grad = np.r_[g_t, g_s.ravel()]
+                pg = float(np.max(np.abs(x - np.clip(x - grad, lower, upper)), initial=0.0))
+                if pg <= 1e-10:
+                    break
+                held = _held(x, grad, lower, upper)
+                free_t = ~held[:2]
+                free_s = (~held[2:]).reshape(n, 2)
+                if not (free_t.any() or free_s.any()):
+                    break
+                accepted = False
+                for _retry in range(7):
+                    step = _solve_arrowhead_step(g_t, g_s, h_tt, h_ts, h_ss, free_t, free_s, lam)
+                    if step is None or not np.all(np.isfinite(step)):
+                        lam = min(1e6, lam * 10.0)
+                        continue
+                    s_inf = float(np.max(np.abs(step)))
+                    if s_inf <= 1e-14:
+                        break
+                    if s_inf > 8.0:
+                        step = step * (8.0 / s_inf)
+                    alpha = 1.0
+                    for _bt in range(6):
+                        cand = np.clip(x + alpha * step, lower, upper)
+                        if np.array_equal(cand, x):
+                            alpha *= 0.5
+                            continue
+                        c_val, _ = _shared_objective_sym(cand, hist, depth, alt)
+                        if np.isfinite(c_val) and c_val < cur_val:
+                            x = cand
+                            gain = cur_val - c_val
+                            cur_val = c_val
+                            newton_it += 1
+                            lam = max(1e-12, lam * 0.25)
+                            accepted = True
+                            break
+                        alpha *= 0.5
+                    if accepted:
+                        break
+                    lam = min(1e6, lam * 10.0)
+                if not accepted:
+                    break
+                if gain <= 1e-14 * max(1.0, abs(cur_val)):
+                    break
+                val, g_t, g_s, h_tt, h_ts, h_ss = _shared_hessian_sym(x, hist, depth, alt)
+                if not np.isfinite(val):
+                    break
+
     opt = minimize(
         _shared_objective_sym,
-        start,
+        x,
         args=(hist, depth, alt),
         jac=True,
         method="L-BFGS-B",
         bounds=bounds,
         options=_SHARED_FIT_OPTIONS,
     )
-    point = np.clip(np.asarray(opt.x, float), lower, upper)
-    if not np.isfinite(opt.fun) or opt.fun > init_value:
-        point = start
+    point = start
+    best_val = init_value
+    if np.isfinite(cur_val) and cur_val < best_val:
+        point = x
+        best_val = cur_val
+    opt_val = float(opt.fun) if np.isfinite(opt.fun) else np.inf
+    if opt_val <= best_val and np.isfinite(opt_val):
+        point = np.clip(np.asarray(opt.x, float), lower, upper)
+        best_val = opt_val
     converged = bool(opt.success)
     termination = "lbfgsb" if converged else str(opt.message)
-    return point, int(opt.nit), converged, termination
+    return point, int(newton_it + opt.nit), converged, termination
 
 
 def _fit_pure_het_shared(hist, depth, alt, config: ReadModelParameters):

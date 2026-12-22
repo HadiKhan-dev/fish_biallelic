@@ -34,16 +34,22 @@ _WIDE_RANGE = 500.0
 _SHIFT = 512.0
 # A reciprocal of a smaller mass is too close to the floating range limit.
 _MIN_MASS = 1.0e-290
+# Match fidelity's 32 MiB per-sample forward table target before switching to exact sqrt(B) checkpointing (F096).
+_CHECKPOINT_TARGET_BYTES = 32 << 20
 
 
 def safe_geometry(transition, fidelity, share, destination):
-    """Verify the lower bound for every start, reset, self-transition and flip."""
+    """Verify the lower bound and named-label uniformity for every start, reset, self-transition and flip."""
     stationary = min(share, 1.0 - share)
-    if not stationary * np.min(destination) >= _PROBABILITY_FLOOR:
+    if not len(destination) or not stationary * np.min(destination) >= _PROBABILITY_FLOOR:
+        return False
+    if len(destination) > 2 and not np.all(destination[:-1] == destination[0]):
         return False
     if not len(transition):
         return True
-    return (
+    if transition.shape[2] > 2 and not np.all(transition[:, :, :-1] == transition[:, :, :1]):
+        return False
+    return bool(
         stationary * np.min(transition[:, 1]) >= _PROBABILITY_FLOOR
         and np.min(transition[:, 0]) * np.min(fidelity) >= _PROBABILITY_FLOOR
     )
@@ -193,13 +199,14 @@ def _adjoint(source, tmp, out, alpha, k, fac, transition, fid, prior, err):
     return scale, total, moves, starts, ends, stayf, staye, entere, enterf, staybg, bg_count
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(overloads="f64[3], f64, f64[3]*2, f64, f64[1], f64[2], f64[1]*2", cache=True, nogil=True)
 def _sample(fac, gauge, tr, fid, share, dest, edge, initial, bg):
     # Forward recursion and adjoint each depend on the previous bin in that direction.
+    # Uses direct forward storage up to _CHECKPOINT_TARGET_BYTES per sample and exact sqrt(B)
+    # checkpointing above that so long chromosomes never drop out to the generic log-space chain (F096).
     k = len(dest) - 1
     n = 2 * k + 1
     nb = len(fac)
-    a = np.empty((nb, n, n))
     tmp = np.empty((n, n))
     bwd = np.ones((n, n))
     new = np.empty((n, n))
@@ -210,52 +217,137 @@ def _sample(fac, gauge, tr, fid, share, dest, edge, initial, bg):
         p[i + k] = share * dest[i]
     p[-1] = dest[-1]
     ll = gauge
-    for b in range(nb):
-        if b == 0:
-            scale = 0.0
+    row_bytes = n * n * 8
+    use_ckpt = nb > 2 and nb * row_bytes > _CHECKPOINT_TARGET_BYTES
+    if not use_ckpt:
+        a = np.empty((nb, n, n))
+        for b in range(nb):
+            if b == 0:
+                scale = 0.0
+                for i in range(n):
+                    for j in range(n):
+                        v = p[i] * p[j] * fac[0, min(k, i), min(k, j)]
+                        a[0, i, j] = v
+                        scale += v
+            else:
+                scale = _forward_step(a[b - 1], tmp, a[b], k, fac[b], tr[b - 1], fid[b - 1], prior, share)
+            if not scale > _MIN_MASS:
+                return False
+            ll += math.log(scale)
+            inv = 1.0 / scale
             for i in range(n):
                 for j in range(n):
-                    v = p[i] * p[j] * fac[0, min(k, i), min(k, j)]
-                    a[0, i, j] = v
-                    scale += v
-        else:
-            scale = _forward_step(a[b - 1], tmp, a[b], k, fac[b], tr[b - 1], fid[b - 1], prior, share)
-        if not scale > _MIN_MASS:
-            return False
-        ll += math.log(scale)
-        inv = 1.0 / scale
+                    a[b, i, j] *= inv
+        initial[4] = ll
+        bg[nb - 1] = 2.0 * a[nb - 1, n - 1, :].sum()
+        for b in range(nb - 1, 0, -1):
+            h = b - 1
+            scale, total, changes, starts, ends, kf, ke, ie, iy, sb, bc = _adjoint(
+                bwd, tmp, new, a[h], k, fac[b], tr[h], fid[h], prior, share
+            )
+            if not total > _MIN_MASS or not scale > _MIN_MASS:
+                return False
+            inv = 2.0 / total
+            edge[0, h] = changes * inv
+            edge[1, h] = starts * inv
+            edge[2, h] = ends * inv
+            edge[3, h] = kf * inv
+            edge[4, h] = ke * inv
+            edge[5, h] = sb * inv
+            bg[h] = bc * inv
+            initial[0] += ie * inv
+            initial[1] += iy * inv
+            inv = 1.0 / scale
+            for i in range(n):
+                for j in range(n):
+                    bwd[i, j] = new[i, j] * inv
+        fs = es = bs = 0.0
         for i in range(n):
-            for j in range(n):
-                a[b, i, j] *= inv
-    initial[4] = ll
-    bg[nb - 1] = 2.0 * a[nb - 1, n - 1, :].sum()
-    for b in range(nb - 1, 0, -1):
-        h = b - 1
-        scale, total, changes, starts, ends, kf, ke, ie, iy, sb, bc = _adjoint(
-            bwd, tmp, new, a[h], k, fac[b], tr[h], fid[h], prior, share
-        )
-        if not total > _MIN_MASS or not scale > _MIN_MASS:
-            return False
-        inv = 2.0 / total
-        edge[0, h] = changes * inv
-        edge[1, h] = starts * inv
-        edge[2, h] = ends * inv
-        edge[3, h] = kf * inv
-        edge[4, h] = ke * inv
-        edge[5, h] = sb * inv
-        bg[h] = bc * inv
-        initial[0] += ie * inv
-        initial[1] += iy * inv
-        inv = 1.0 / scale
+            for j in range(k):
+                fs += a[0, i, j] * bwd[i, j]
+                es += a[0, i, j + k] * bwd[i, j + k]
+            bs += a[0, i, n - 1] * bwd[i, n - 1]
+    else:
+        stride = np.int64(math.sqrt(float(nb)))
+        if stride < 2:
+            stride = np.int64(2)
+        n_ckpts = (nb + stride - 1) // stride
+        ckpts = np.empty((n_ckpts, n, n))
+        cur = np.empty((n, n))
+        nxt = np.empty((n, n))
+        for b in range(nb):
+            if b == 0:
+                scale = 0.0
+                for i in range(n):
+                    for j in range(n):
+                        v = p[i] * p[j] * fac[0, min(k, i), min(k, j)]
+                        cur[i, j] = v
+                        scale += v
+            else:
+                scale = _forward_step(cur, tmp, nxt, k, fac[b], tr[b - 1], fid[b - 1], prior, share)
+                cur, nxt = nxt, cur
+            if not scale > _MIN_MASS:
+                return False
+            ll += math.log(scale)
+            inv = 1.0 / scale
+            for i in range(n):
+                for j in range(n):
+                    cur[i, j] *= inv
+            if b % stride == 0:
+                ci = b // stride
+                for i in range(n):
+                    for j in range(n):
+                        ckpts[ci, i, j] = cur[i, j]
+        initial[4] = ll
+        bg[nb - 1] = 2.0 * cur[n - 1, :].sum()
+        win = np.empty((stride, n, n))
+        for ci in range(n_ckpts - 1, -1, -1):
+            b_lo = ci * stride
+            h_hi = b_lo + stride - 1
+            if h_hi > nb - 2:
+                h_hi = nb - 2
+            if h_hi < b_lo:
+                continue
+            seg_len = h_hi - b_lo + 1
+            for i in range(n):
+                for j in range(n):
+                    win[0, i, j] = ckpts[ci, i, j]
+            for off in range(1, seg_len):
+                bb = b_lo + off
+                scale = _forward_step(win[off - 1], tmp, win[off], k, fac[bb], tr[bb - 1], fid[bb - 1], prior, share)
+                if not scale > _MIN_MASS:
+                    return False
+                inv = 1.0 / scale
+                for i in range(n):
+                    for j in range(n):
+                        win[off, i, j] *= inv
+            for h in range(h_hi, b_lo - 1, -1):
+                b = h + 1
+                scale, total, changes, starts, ends, kf, ke, ie, iy, sb, bc = _adjoint(
+                    bwd, tmp, new, win[h - b_lo], k, fac[b], tr[h], fid[h], prior, share
+                )
+                if not total > _MIN_MASS or not scale > _MIN_MASS:
+                    return False
+                inv = 2.0 / total
+                edge[0, h] = changes * inv
+                edge[1, h] = starts * inv
+                edge[2, h] = ends * inv
+                edge[3, h] = kf * inv
+                edge[4, h] = ke * inv
+                edge[5, h] = sb * inv
+                bg[h] = bc * inv
+                initial[0] += ie * inv
+                initial[1] += iy * inv
+                inv = 1.0 / scale
+                for i in range(n):
+                    for j in range(n):
+                        bwd[i, j] = new[i, j] * inv
+        fs = es = bs = 0.0
         for i in range(n):
-            for j in range(n):
-                bwd[i, j] = new[i, j] * inv
-    fs = es = bs = 0.0
-    for i in range(n):
-        for j in range(k):
-            fs += a[0, i, j] * bwd[i, j]
-            es += a[0, i, j + k] * bwd[i, j + k]
-        bs += a[0, i, n - 1] * bwd[i, n - 1]
+            for j in range(k):
+                fs += ckpts[0, i, j] * bwd[i, j]
+                es += ckpts[0, i, j + k] * bwd[i, j + k]
+            bs += ckpts[0, i, n - 1] * bwd[i, n - 1]
     if not fs + es + bs > _MIN_MASS:
         return False
     initial[2] = 2.0 * es / (fs + es + bs)
@@ -274,6 +366,37 @@ def _block_stats(fac, gauge, tr, fid, share, eligible, dest):
         if eligible[s]:
             safe[s] = _sample(fac[s], gauge[s], tr, fid, share, dest, edges[s], init[s], bg[s])
     return edges, init, bg, safe
+
+
+def direct_statistics(raw, transition, fidelity, share, eligible, destination):
+    """Stateless zero-cache symmetric scalar E-step for ``fidelity.chain_statistics`` (F096), or None for fallback."""
+    labels = len(destination)
+    if (
+        not isinstance(raw, np.ndarray)
+        or raw.dtype != np.float64
+        or not raw.flags.c_contiguous
+        or raw.ndim != 3
+        or raw.shape[1] != labels * labels
+        or not raw.shape[2]
+    ):
+        return None
+    with bounded_team(len(raw)):
+        factors, gauge, safe = _prepare(ro_view(raw), labels)
+    if not np.all(safe):
+        return None
+    with bounded_team(len(factors)):
+        edges, first, background, safe = _block_stats(
+            factors,
+            gauge,
+            transition,
+            fidelity,
+            share,
+            ro_view(np.ascontiguousarray(eligible, dtype=np.bool_)),
+            destination,
+        )
+    if not np.all(safe):
+        return None
+    return (*(edges[:, i] for i in range(5)), *(first[:, i] for i in range(5)), edges[:, 5], background)
 
 
 class PackedBatch:

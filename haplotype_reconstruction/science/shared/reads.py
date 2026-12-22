@@ -46,7 +46,7 @@ from ...core.concurrency import live_threads
 from ...core.kernels import bounded_team, kernel, overload_table
 from ...core.positions import radix_order
 from ..painting.parameters import READ_TABLE_CACHE_BYTES
-from .depth_tables import DepthSlots, slot_bytes
+from .depth_tables import DepthSlots, _fill_classes, _fill_depth, _mark_offsets_sites, slot_bytes
 
 if TYPE_CHECKING:
     from ..painting.parameters import ReadStateParameters
@@ -522,35 +522,151 @@ class DepthCache:
         # just the occupied bin IDs, never all chromosome sites.
         order = np.asarray(sorted(set(b_lo[1:]).union(set(b_hi[1:]))), dtype=np.int64)
         grid = minor, parameters.survival_step, parameters.depth_step, parameters.minimum_arrival_depth
-        # cls, within, law, split and ordered grid, in addition to the slots.
-        fixed = order.nbytes + 16 * width * (width + count)
-        capacity = min(self._limit, (budget - fixed) // slot_bytes(width, count, len(order)))
-        # The direct recurrence seeds a double Poisson rate of at most 600,
-        # leaving exponent headroom. Extreme arrivals use the PMF-based tables.
-        if not len(order) or not len(depths) or capacity < len(depths) or np.max(means) >= 300.:
+        if not len(order) or not len(depths):
             self._slots = None
             return build_tables(
                 gaps, survival, covering, nmax, minor, parameters, cache_bytes=0,
                 map_work=map_work, max_table_bytes=max(1, budget),
             )
-        if (
-            self._slots is None or self._grid != grid or self._slots.nbytes > budget
-            or len(self._slots.law) < width or len(self._slots.means) < len(depths)
-            or not np.array_equal(self._slots.order, order)
-        ):
-            # Drop the old allocation before reserving a larger table.
-            self._slots = None
-            self._slots = DepthSlots(order, _split_tables(int(nmax), int(minor)), capacity)
-            self._grid = grid
-        slots = self._slots
-        loaded = slots.load(depths, means, parameters.survival_step)
-        sample_slots_lo = loaded[idx_lo]
-        sample_slots_hi = loaded[idx_hi]
+        # cls, within, law, split and ordered grid, in addition to the slots.
+        fixed = order.nbytes + 16 * width * (width + count)
+        capacity = min(self._limit, max(0, budget - fixed) // slot_bytes(width, count, len(order)))
+        need_extra = 1 if bool(np.any(idx_hi != idx_lo)) else 0
+        deep_bound = deep_depth(minor, parameters.deep_tail)
+        offsets_i = int(parameters.offsets)
+        max_loss = float(parameters.maximum_loss)
+
+        # Case A: all distinct depth keys of this batch fit in resident DepthSlots.
+        if capacity >= len(depths):
+            if (
+                self._slots is None or self._grid != grid or self._slots.nbytes > budget
+                or len(self._slots.law) < width or len(self._slots.means) < len(depths)
+                or not np.array_equal(self._slots.order, order)
+            ):
+                # Drop the old allocation before reserving a larger table.
+                self._slots = None
+                self._slots = DepthSlots(order, _split_tables(int(nmax), int(minor)), capacity)
+                self._grid = grid
+            slots = self._slots
+            loaded = slots.load(depths, means, parameters.survival_step)
+            sample_slots_lo = loaded[idx_lo]
+            sample_slots_hi = loaded[idx_hi]
+            return ReadTables(
+                b_lo, sample_slots_lo, nmax, minor, {}, {}, offsets_i,
+                deep_bound, max_loss, slots.means,
+                (slots.order, slots.both, slots.transitions), _resident=slots,
+                survival_bin_hi=b_hi, survival_weight_hi=b_w, depth_bin_hi=sample_slots_hi, depth_weight_hi=d_w,
+            )
+
+        # Case B: fewer slots fit than distinct depth keys, but at least 1 + need_extra slots fit ->
+        # stream depth slices reusing one bounded DepthSlots instead of falling back to dense build_tables (F195).
+        if capacity >= 1 + need_extra:
+            if (
+                self._slots is None or self._grid != grid or self._slots.nbytes > budget
+                or len(self._slots.law) < width or len(self._slots.means) < capacity
+                or not np.array_equal(self._slots.order, order)
+            ):
+                self._slots = None
+                self._slots = DepthSlots(order, _split_tables(int(nmax), int(minor)), capacity)
+                self._grid = grid
+            slots = self._slots
+            batch_d = max(1, capacity - need_extra)
+
+            def build_resident_slice(
+                d0: int,
+                d1: int,
+                local_lo: np.ndarray,
+                local_hi: np.ndarray | None = None,
+                local_w: np.ndarray | None = None,
+            ) -> ReadTables:
+                d_end = min(
+                    len(depths),
+                    max(d1, int(local_hi.max()) + d0 + 1) if (local_hi is not None and len(local_hi)) else d1,
+                )
+                loaded = slots.load(depths[d0:d_end], means[d0:d_end], parameters.survival_step)
+                sub_lo = loaded[local_lo]
+                sub_hi = loaded[local_hi] if local_hi is not None else sub_lo
+                return ReadTables(
+                    b_lo, sub_lo, nmax, minor, {}, {}, offsets_i,
+                    deep_bound, max_loss, slots.means,
+                    (slots.order, slots.both, slots.transitions), _resident=slots,
+                    survival_bin_hi=b_hi, survival_weight_hi=b_w, depth_bin_hi=sub_hi, depth_weight_hi=local_w,
+                )
+
+            return ReadTables(
+                b_lo, idx_lo, nmax, minor, {}, {}, offsets_i,
+                deep_bound, max_loss, means, None,
+                _stream=(len(depths), batch_d, build_resident_slice),
+                survival_bin_hi=b_hi, survival_weight_hi=b_w, depth_bin_hi=idx_hi, depth_weight_hi=d_w,
+            )
+
+        # Case C: ultra-tight budget (< 1 full-order DepthSlot, including budget == 0) ->
+        # stream depth slices (1 + need_extra slots) with lazy bin-chunked DepthSlots class materialisation,
+        # avoiding O(nmax^4) dense build_tables while staying within minimal transient RAM (F195 / F211).
+        self._slots = None
+        cls_arr, _, within_arr, law_arr = _split_tables(int(nmax), int(minor))
+        split_arr = np.full((width, count), -1, dtype=np.int64)
+        tot_idx, fst_idx = np.tril_indices(width)
+        split_arr[tot_idx, cls_arr[tot_idx, fst_idx]] = fst_idx
+        survival_all = np.array([1.0 - min(parameters.survival_step ** float(b), 1.0) for b in order], dtype=np.float64)
+        d_slots = 1 + need_extra
+        depth_only_bytes = d_slots * len(order) * width * width * 16
+        per_bin_cls_bytes = d_slots * width * width * (8 * count * count + 1)
+        batch_b = max(1, min(len(order), max(0, budget - fixed - depth_only_bytes) // max(1, per_bin_cls_bytes)))
+
+        def build_lazy_slice(
+            d0: int,
+            d1: int,
+            local_lo: np.ndarray,
+            local_hi: np.ndarray | None = None,
+            local_w: np.ndarray | None = None,
+        ) -> ReadTables:
+            d_end = min(
+                len(depths),
+                max(d1, int(local_hi.max()) + d0 + 1) if (local_hi is not None and len(local_hi)) else d1,
+            )
+            n_loc = d_end - d0
+            loc_means = np.ascontiguousarray(means[d0:d_end], dtype=np.float64)
+            single = np.empty((n_loc, len(order), width, width), dtype=np.float64)
+            both = np.empty((n_loc, len(order), width, width), dtype=np.float64)
+            flags_d = np.empty((n_loc, len(order), width, width), dtype=np.uint8)
+            slot_ids = np.arange(n_loc, dtype=np.int64)
+            with bounded_team(n_loc * len(order)):
+                _fill_depth(slot_ids, survival_all, loc_means, single, both, flags_d)
+            del flags_d
+
+            def build_lazy_class_slice(b0, b1, sites_chunk=None, cdepth=None, sindex=None, sindex_hi=None,
+                                       sweight=None, dbin_loc=None, dbin_hi_loc=None, dweight_loc=None, support=None):
+                b_end = min(len(order), b1 + 1)
+                nb_loc = b_end - b0
+                s_slice = np.ascontiguousarray(single[:, b0:b_end])
+                b_slice = np.ascontiguousarray(both[:, b0:b_end])
+                flags_c = np.zeros((n_loc, nb_loc, width, width), dtype=np.uint8)
+                ctab_c = np.empty((n_loc, nb_loc, width, width, count, count), dtype=np.float64)
+                if sites_chunk is not None:
+                    with bounded_team(n_loc):
+                        _mark_offsets_sites(
+                            cdepth, sindex, sindex_hi, dbin_loc, dbin_hi_loc, sweight, dweight_loc,
+                            support, sites_chunk, int(b0), flags_c,
+                        )
+                else:
+                    flags_c[:] = 1
+                with bounded_team(n_loc * nb_loc):
+                    _fill_classes(s_slice, b_slice, cls_arr, within_arr, law_arr, split_arr, slot_ids, flags_c, ctab_c)
+                return ctab_c
+
+            return ReadTables(
+                b_lo, local_lo, nmax, minor, {}, {}, offsets_i,
+                deep_bound, max_loss, loc_means, (order, both, None),
+                _class_stream=(len(order), batch_b, build_lazy_class_slice),
+                survival_bin_hi=b_hi, survival_weight_hi=b_w, depth_bin_hi=local_hi, depth_weight_hi=local_w,
+            )
+
         return ReadTables(
-            b_lo, sample_slots_lo, nmax, minor, {}, {}, int(parameters.offsets),
-            deep_depth(minor, parameters.deep_tail), float(parameters.maximum_loss), slots.means,
-            (slots.order, slots.both, slots.transitions), _resident=slots,
-            survival_bin_hi=b_hi, survival_weight_hi=b_w, depth_bin_hi=sample_slots_hi, depth_weight_hi=d_w,
+            b_lo, idx_lo, nmax, minor, {}, {}, offsets_i,
+            deep_bound, max_loss, means, None,
+            _stream=(len(depths), 1, build_lazy_slice),
+            survival_bin_hi=b_hi, survival_weight_hi=b_w, depth_bin_hi=idx_hi, depth_weight_hi=d_w,
         )
 
 
@@ -1103,129 +1219,267 @@ def _log_split_likelihood(n1, n2, a, lp1, lq1, lp2, lq2):
     return top + math.log(acc)
 
 
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _log_split_rel_binom(n, cm, a, lp_maj, lq_maj, lp_min, lq_min):
+    """Exact ``_log_split_likelihood(n - cm, cm, a, lp_maj, lq_maj, lp_min, lq_min) - _log_choose(n, a)``
+    for small ``cm <= minor`` using <= cm falling-factorial multiplications and ZERO lgamma calls.
+
+    Identical to the shifted split log-likelihood since ``log C(n, a)`` is common across all split classes.
+    """
+    n_maj = n - cm
+    lo_r = 0 if a <= n_maj else a - n_maj
+    hi_r = cm if cm < a else a
+    if lo_r > hi_r or n_maj < 0 or cm < 0:
+        return -np.inf
+    # Common denominator prod_{t=0}^{cm-1} (n - t) cancels nothing here (needed vs balanced class cm-free term).
+    den = 1.0
+    for t in range(cm):
+        den *= float(n - t)
+    inv_den = 1.0 / den
+    na = n - a
+    top = -np.inf
+    # cm is small (typically <= 3, at most minor); keep terms in tiny local stack buffer.
+    terms = np.empty(cm + 1, dtype=np.float64)
+    c_cm_r = 1.0
+    for r in range(cm + 1):
+        if r > 0:
+            c_cm_r = c_cm_r * float(cm - r + 1) / float(r)
+        if r < lo_r or r > hi_r:
+            terms[r] = -np.inf
+            continue
+        k = a - r
+        # C(n - cm, a - r) * C(cm, r) / C(n, a) = C(cm, r) * prod_{t<r}(a - t) * prod_{t<cm-r}(n-a-t) / prod_{t<cm}(n - t)
+        num = c_cm_r
+        for t in range(r):
+            num *= float(a - t)
+        for t in range(cm - r):
+            num *= float(na - t)
+        ratio = num * inv_den
+        if ratio <= 0.0:
+            terms[r] = -np.inf
+            continue
+        v = (
+            math.log(ratio)
+            + (0.0 if k == 0 else k * lp_maj)
+            + (0.0 if n_maj == k else (n_maj - k) * lq_maj)
+            + (0.0 if r == 0 else r * lp_min)
+            + (0.0 if cm == r else (cm - r) * lq_min)
+        )
+        terms[r] = v
+        if v > top:
+            top = v
+    if not math.isfinite(top):
+        return -np.inf
+    acc = 0.0
+    for r in range(lo_r, hi_r + 1):
+        v = terms[r]
+        if math.isfinite(v):
+            d = v - top
+            if d > -746.0:
+                acc += math.exp(d)
+    return top + math.log(acc)
+
+
 @kernel(overloads=_OVERLOADS["_deep_site"], cache=True, nogil=True)
 def _deep_site(out, s, l, n, a, log_p, log_q, n_classes, posterior, law, nmax):
     """Class likelihoods at a deep site (n >= the deep bound): balanced = closed form Bin(a; n, (p1 + p2) / 2);
     tail classes j <= minor marginalise hypergeometric thinning of the j minor-homologue covering reads over the
-    class-conditional offset posterior so emissions stay continuous across n = deep - 1 -> deep when loss > 0 (D03-15)."""
+    class-conditional offset posterior with zero lgamma calls (F198; exact to ~1e-15)."""
     minor = (n_classes - 3) // 2
     n_offsets = posterior.shape[2]
-    log_vals = np.empty(n_classes)
-    split_m2 = np.empty(minor + 1)
-    split_m1 = np.empty(minor + 1)
-    # Check whether any positive offset carries posterior mass at this site.
+    # Configs 0 (0,0) and 3 (1,1): all classes share identical log_vals[0], so exp(lv - top) == 1.0 whenever finite.
+    p0_v = math.exp(log_p[0])
+    p1_v = math.exp(log_p[1])
+    if not ((p0_v == 0.0 and a > 0) or (p0_v == 1.0 and n > a)):
+        for c in range(n_classes):
+            out[s, l, 0, c] += 1.0
+    if not ((p1_v == 0.0 and a > 0) or (p1_v == 1.0 and n > a)):
+        for c in range(n_classes):
+            out[s, l, 3, c] += 1.0
+
+    # Heterozygote configs 1 (0, 1) and 2 (1, 0): subtract common log C(n, a) from every class log-likelihood.
+    pa_het = 0.5 * (p0_v + p1_v)
+    lpa_het = -np.inf if pa_het == 0.0 else math.log(pa_het)
+    lqa_het = -np.inf if pa_het == 1.0 else math.log(1.0 - pa_het)
+    bal_rel = (0.0 if a == 0 else a * lpa_het) + (0.0 if n == a else (n - a) * lqa_het)
+
+    split_m2 = np.empty(minor + 1, dtype=np.float64)
+    split_m1 = np.empty(minor + 1, dtype=np.float64)
+    lp0, lq0 = log_p[0], log_q[0]
+    lp1, lq1 = log_p[1], log_q[1]
+    for cm in range(minor + 1):
+        # For config (0, 1): m2 has minor cm on homologue 2 (allele 1), m1 has minor cm on homologue 1 (allele 0).
+        split_m2[cm] = _log_split_rel_binom(n, cm, a, lp0, lq0, lp1, lq1)
+        split_m1[cm] = _log_split_rel_binom(n, cm, a, lp1, lq1, lp0, lq0)
+
     has_loss = False
     for o in range(1, n_offsets):
         if posterior[l, s, o] > 0.0:
             has_loss = True
             break
-    w_off = np.empty((n_offsets, n_classes))
-    if has_loss:
+
+    log_vals_01 = np.empty(n_classes, dtype=np.float64)
+    log_vals_10 = np.empty(n_classes, dtype=np.float64)
+    log_vals_01[0] = bal_rel
+    log_vals_10[0] = bal_rel
+
+    if not has_loss:
+        for j in range(minor + 1):
+            log_vals_01[1 + j] = split_m2[j]
+            log_vals_01[minor + 2 + j] = split_m1[j]
+            log_vals_10[1 + j] = split_m1[j]
+            log_vals_10[minor + 2 + j] = split_m2[j]
+    else:
+        # Precompute class-conditional offset weights w_off[o, 1 + j] (equal to w_off[o, minor + 2 + j] by symmetry,
+        # computed directly for each class to preserve exact generality) and pooled hypergeometric thinning P[j, cm].
+        w_off = np.empty((n_offsets, n_classes), dtype=np.float64)
         for o in range(n_offsets):
             tot_cov = n + o
             if tot_cov > nmax:
                 tot_cov = nmax
             p_o = posterior[l, s, o]
-            for c in range(n_classes):
+            for c in range(1, n_classes):
                 w_off[o, c] = p_o * law[tot_cov, c]
-        for c in range(n_classes):
+        for c in range(1, n_classes):
             tot_w = 0.0
             for o in range(n_offsets):
                 tot_w += w_off[o, c]
             if tot_w > 0.0:
+                inv_w = 1.0 / tot_w
                 for o in range(n_offsets):
-                    w_off[o, c] /= tot_w
+                    w_off[o, c] *= inv_w
             else:
                 w_off[0, c] = 1.0
                 for o in range(1, n_offsets):
                     w_off[o, c] = 0.0
-    for g1 in range(2):
-        for g2 in range(2):
-            config = g1 * 2 + g2
-            pa = 0.5 * (math.exp(log_p[g1]) + math.exp(log_p[g2]))
-            lpa = -np.inf if pa == 0.0 else math.log(pa)
-            lqa = -np.inf if pa == 1.0 else math.log(1.0 - pa)
-            log_vals[0] = (
-                _log_choose(n, a)
-                + (0.0 if a == 0 else a * lpa)
-                + (0.0 if n == a else (n - a) * lqa)
-            )
-            if g1 == g2:
-                for c in range(1, n_classes):
-                    log_vals[c] = log_vals[0]
+
+        # Pool thinning probabilities over offsets o BEFORE combining with split_m2/split_m1 (zero lgamma!).
+        # hg(j, cm; n + o, n) = C(j, cm) * prod_{t<cm}(n - t) * prod_{t<j-cm}(o - t) / prod_{t<j}(n + o - t).
+        p_thin2 = np.empty(minor + 1, dtype=np.float64)
+        p_thin1 = np.empty(minor + 1, dtype=np.float64)
+        for j in range(minor + 1):
+            c_m2 = 1 + j
+            c_m1 = minor + 2 + j
+            for cm in range(j + 1):
+                p_thin2[cm] = 0.0
+                p_thin1[cm] = 0.0
+            for o in range(n_offsets):
+                w2 = w_off[o, c_m2]
+                w1 = w_off[o, c_m1]
+                if w2 <= 0.0 and w1 <= 0.0:
+                    continue
+                if j == 0:
+                    p_thin2[0] += w2
+                    p_thin1[0] += w1
+                    continue
+                den = 1.0
+                for t in range(j):
+                    den *= float(n + o - t)
+                inv_den = 1.0 / den
+                cm_lo = 0 if j <= o else j - o
+                c_j_cm = 1.0
+                for cm in range(j + 1):
+                    if cm > 0:
+                        c_j_cm = c_j_cm * float(j - cm + 1) / float(cm)
+                    if cm < cm_lo:
+                        continue
+                    num = c_j_cm
+                    for t in range(cm):
+                        num *= float(n - t)
+                    for t in range(j - cm):
+                        num *= float(o - t)
+                    hg = num * inv_den
+                    p_thin2[cm] += w2 * hg
+                    p_thin1[cm] += w1 * hg
+
+            # Combine pooled thinning weights with split_m2/split_m1 for both (0, 1) and (1, 0).
+            top_01_m2 = -np.inf
+            top_01_m1 = -np.inf
+            top_10_m2 = -np.inf
+            top_10_m1 = -np.inf
+            for cm in range(j + 1):
+                pt2 = p_thin2[cm]
+                pt1 = p_thin1[cm]
+                if pt2 > 0.0:
+                    lpt2 = math.log(pt2)
+                    if math.isfinite(split_m2[cm]):
+                        v = lpt2 + split_m2[cm]
+                        if v > top_01_m2:
+                            top_01_m2 = v
+                    if math.isfinite(split_m1[cm]):
+                        v = lpt2 + split_m1[cm]
+                        if v > top_10_m2:
+                            top_10_m2 = v
+                if pt1 > 0.0:
+                    lpt1 = math.log(pt1)
+                    if math.isfinite(split_m1[cm]):
+                        v = lpt1 + split_m1[cm]
+                        if v > top_01_m1:
+                            top_01_m1 = v
+                    if math.isfinite(split_m2[cm]):
+                        v = lpt1 + split_m2[cm]
+                        if v > top_10_m1:
+                            top_10_m1 = v
+            if math.isfinite(top_01_m2):
+                acc = 0.0
+                for cm in range(j + 1):
+                    if p_thin2[cm] > 0.0 and math.isfinite(split_m2[cm]):
+                        d = math.log(p_thin2[cm]) + split_m2[cm] - top_01_m2
+                        if d > -746.0:
+                            acc += math.exp(d)
+                log_vals_01[c_m2] = top_01_m2 + math.log(acc)
             else:
-                for cm in range(minor + 1):
-                    split_m2[cm] = _log_split_likelihood(n - cm, cm, a, log_p[g1], log_q[g1], log_p[g2], log_q[g2])
-                    split_m1[cm] = _log_split_likelihood(cm, n - cm, a, log_p[g1], log_q[g1], log_p[g2], log_q[g2])
-                if not has_loss:
-                    for j in range(minor + 1):
-                        log_vals[1 + j] = split_m2[j]
-                        log_vals[minor + 2 + j] = split_m1[j]
-                else:
-                    for j in range(minor + 1):
-                        c_m2 = 1 + j
-                        c_m1 = minor + 2 + j
-                        top2 = -np.inf
-                        top1 = -np.inf
-                        for o in range(n_offsets):
-                            w2 = w_off[o, c_m2]
-                            w1 = w_off[o, c_m1]
-                            if w2 <= 0.0 and w1 <= 0.0:
-                                continue
-                            lw2 = math.log(w2) if w2 > 0.0 else -np.inf
-                            lw1 = math.log(w1) if w1 > 0.0 else -np.inf
-                            log_den = _log_choose(n + o, n)
-                            cm_lo = 0 if j <= o else j - o
-                            for cm in range(cm_lo, j + 1):
-                                log_hg = _log_choose(j, cm) + _log_choose(n + o - j, n - cm) - log_den
-                                if w2 > 0.0 and math.isfinite(split_m2[cm]):
-                                    v2 = lw2 + log_hg + split_m2[cm]
-                                    if v2 > top2:
-                                        top2 = v2
-                                if w1 > 0.0 and math.isfinite(split_m1[cm]):
-                                    v1 = lw1 + log_hg + split_m1[cm]
-                                    if v1 > top1:
-                                        top1 = v1
-                        if math.isfinite(top2):
-                            acc2 = 0.0
-                            for o in range(n_offsets):
-                                w2 = w_off[o, c_m2]
-                                if w2 <= 0.0:
-                                    continue
-                                lw2 = math.log(w2)
-                                log_den = _log_choose(n + o, n)
-                                cm_lo = 0 if j <= o else j - o
-                                for cm in range(cm_lo, j + 1):
-                                    if math.isfinite(split_m2[cm]):
-                                        log_hg = _log_choose(j, cm) + _log_choose(n + o - j, n - cm) - log_den
-                                        acc2 += math.exp(lw2 + log_hg + split_m2[cm] - top2)
-                            log_vals[c_m2] = top2 + math.log(acc2)
-                        else:
-                            log_vals[c_m2] = -np.inf
-                        if math.isfinite(top1):
-                            acc1 = 0.0
-                            for o in range(n_offsets):
-                                w1 = w_off[o, c_m1]
-                                if w1 <= 0.0:
-                                    continue
-                                lw1 = math.log(w1)
-                                log_den = _log_choose(n + o, n)
-                                cm_lo = 0 if j <= o else j - o
-                                for cm in range(cm_lo, j + 1):
-                                    if math.isfinite(split_m1[cm]):
-                                        log_hg = _log_choose(j, cm) + _log_choose(n + o - j, n - cm) - log_den
-                                        acc1 += math.exp(lw1 + log_hg + split_m1[cm] - top1)
-                            log_vals[c_m1] = top1 + math.log(acc1)
-                        else:
-                            log_vals[c_m1] = -np.inf
-            top = log_vals[0]
-            for c in range(1, n_classes):
-                if log_vals[c] > top:
-                    top = log_vals[c]
-            if math.isfinite(top):
-                for c in range(n_classes):
-                    lv = log_vals[c]
-                    out[s, l, config, c] += math.exp(lv - top) if math.isfinite(lv) else 0.0
+                log_vals_01[c_m2] = -np.inf
+            if math.isfinite(top_01_m1):
+                acc = 0.0
+                for cm in range(j + 1):
+                    if p_thin1[cm] > 0.0 and math.isfinite(split_m1[cm]):
+                        d = math.log(p_thin1[cm]) + split_m1[cm] - top_01_m1
+                        if d > -746.0:
+                            acc += math.exp(d)
+                log_vals_01[c_m1] = top_01_m1 + math.log(acc)
+            else:
+                log_vals_01[c_m1] = -np.inf
+            if math.isfinite(top_10_m2):
+                acc = 0.0
+                for cm in range(j + 1):
+                    if p_thin2[cm] > 0.0 and math.isfinite(split_m1[cm]):
+                        d = math.log(p_thin2[cm]) + split_m1[cm] - top_10_m2
+                        if d > -746.0:
+                            acc += math.exp(d)
+                log_vals_10[c_m2] = top_10_m2 + math.log(acc)
+            else:
+                log_vals_10[c_m2] = -np.inf
+            if math.isfinite(top_10_m1):
+                acc = 0.0
+                for cm in range(j + 1):
+                    if p_thin1[cm] > 0.0 and math.isfinite(split_m2[cm]):
+                        d = math.log(p_thin1[cm]) + split_m2[cm] - top_10_m1
+                        if d > -746.0:
+                            acc += math.exp(d)
+                log_vals_10[c_m1] = top_10_m1 + math.log(acc)
+            else:
+                log_vals_10[c_m1] = -np.inf
+
+    top01 = log_vals_01[0]
+    top10 = log_vals_10[0]
+    for c in range(1, n_classes):
+        if log_vals_01[c] > top01:
+            top01 = log_vals_01[c]
+        if log_vals_10[c] > top10:
+            top10 = log_vals_10[c]
+    if math.isfinite(top01):
+        for c in range(n_classes):
+            lv = log_vals_01[c]
+            if math.isfinite(lv):
+                d = lv - top01
+                out[s, l, 1, c] += 0.0 if d < -746.0 else math.exp(d)
+    if math.isfinite(top10):
+        for c in range(n_classes):
+            lv = log_vals_10[c]
+            if math.isfinite(lv):
+                d = lv - top10
+                out[s, l, 2, c] += 0.0 if d < -746.0 else math.exp(d)
 
 
 def _stacked_tables(tables: ReadTables, depth: bool = True, classes: bool = True):
@@ -1343,16 +1597,101 @@ def _fill_resident_corners(resident, depths, b0, b1, sw, d0, d1, dw, support):
 
 
 def observed_depth_operators(depth: np.ndarray, tables: ReadTables):
-    """Zero-loss painting with resident tables, retaining just the supported offset."""
+    """Zero-loss painting with resident or streamed tables, retaining just the supported offset."""
     samples, sites = depth.shape
+    if tables._stream is not None:
+        n_depths, batch_d, build_slice = tables._stream
+        _, n_classes, _, _ = _split_tables(tables.nmax, tables.minor)
+        operators = np.empty((sites, samples, n_classes, n_classes), dtype=np.float64)
+        counts = np.ascontiguousarray(np.minimum(depth, tables.nmax - tables.offsets), dtype=np.int64).reshape(
+            samples, sites, 1
+        )
+        dbin = np.asarray(tables.depth_bin, dtype=np.int64)
+        order_s = np.argsort(dbin, kind="stable")
+        offsets_d = np.searchsorted(dbin[order_s], np.arange(0, n_depths + 1, dtype=np.int64))
+        for d0 in range(0, n_depths, batch_d):
+            d1 = min(d0 + batch_d, n_depths)
+            lo, hi = int(offsets_d[d0]), int(offsets_d[d1])
+            if hi <= lo:
+                continue
+            sel = order_s[lo:hi]
+            if batch_d > 1 and hi - lo > 1:
+                sel = np.sort(sel)
+            local_lo = np.ascontiguousarray(dbin[sel] - d0, dtype=np.int64)
+            local_hi = (
+                np.ascontiguousarray(tables.depth_bin_hi[sel] - d0, dtype=np.int64)
+                if tables.depth_bin_hi is not None
+                else None
+            )
+            local_w = (
+                np.ascontiguousarray(tables.depth_weight_hi[sel], dtype=np.float64)
+                if tables.depth_weight_hi is not None
+                else None
+            )
+            sub_tables = build_slice(d0, d1, local_lo, local_hi, local_w)
+            _, sub_ops, _ = observed_depth_operators(depth[sel], sub_tables)
+            operators[:, sel] = sub_ops
+            del sub_ops, sub_tables
+        return np.ones((sites, samples, 1)), operators, counts
+    if tables._class_stream is not None:
+        # Lazy bin-streamed zero-loss path (width = 1): mark and fill only observed (n0, n1) per bin chunk.
+        counts = np.ascontiguousarray(np.minimum(depth, tables.nmax - tables.offsets), dtype=np.int64).reshape(
+            samples, sites, 1
+        )
+        bins, _, _ = _stacked_tables(tables, classes=False)
+        dbin = np.ascontiguousarray(tables.depth_bin, dtype=np.int64)
+        bins_hi, sweight, dbin_hi, dweight = _interp_indices(tables, bins, dbin)
+        _, width, _, _ = _split_tables(tables.nmax, tables.minor)
+        operators = np.empty((sites, samples, width, width), dtype=np.float64)
+        if sites > 0:
+            operators[0] = np.eye(width, dtype=np.float64)
+        n_bins, batch_b, build_class_slice = tables._class_stream
+        edge_bins = bins[1:]
+        site_order = np.argsort(edge_bins, kind="stable") + 1
+        b_offsets = np.searchsorted(edge_bins[site_order - 1], np.arange(0, n_bins + 1, dtype=np.int64))
+        empty_sup = np.empty((0, 0), dtype=np.int64)
+        for b0 in range(0, n_bins, batch_b):
+            b1 = min(b0 + batch_b, n_bins)
+            lo, hi = int(b_offsets[b0]), int(b_offsets[b1])
+            if hi <= lo:
+                continue
+            sites_chunk = np.ascontiguousarray(site_order[lo:hi], dtype=np.int64)
+            try:
+                ctab_chunk = build_class_slice(
+                    b0, b1, sites_chunk, counts, bins, bins_hi, sweight, dbin, dbin_hi, dweight, empty_sup
+                )
+            except TypeError:
+                ctab_chunk = build_class_slice(b0, b1)
+            for l in sites_chunk:
+                lb0 = int(bins[l]) - int(b0)
+                lb1 = int(bins_hi[l]) - int(b0)
+                ws = float(sweight[l])
+                for s in range(samples):
+                    d0_s, d1_s, wd = int(dbin[s]), int(dbin_hi[s]), float(dweight[s])
+                    left, right = int(counts[s, l - 1, 0]), int(counts[s, l, 0])
+                    if wd == 0.0 and ws == 0.0:
+                        operators[l, s] = ctab_chunk[d0_s, lb0, left, right]
+                    elif wd == 0.0:
+                        operators[l, s] = (1.0 - ws) * ctab_chunk[d0_s, lb0, left, right] + ws * ctab_chunk[d0_s, lb1, left, right]
+                    elif ws == 0.0:
+                        operators[l, s] = (1.0 - wd) * ctab_chunk[d0_s, lb0, left, right] + wd * ctab_chunk[d1_s, lb0, left, right]
+                    else:
+                        operators[l, s] = (
+                            (1.0 - wd) * (1.0 - ws) * ctab_chunk[d0_s, lb0, left, right]
+                            + (1.0 - wd) * ws * ctab_chunk[d0_s, lb1, left, right]
+                            + wd * (1.0 - ws) * ctab_chunk[d1_s, lb0, left, right]
+                            + wd * ws * ctab_chunk[d1_s, lb1, left, right]
+                        )
+            del ctab_chunk
+        return np.ones((sites, samples, 1)), operators, counts
     counts = np.ascontiguousarray(np.minimum(depth, tables.nmax - tables.offsets), dtype=np.int64)
     counts = counts.reshape(samples, sites, 1)
     bins, _, classes = _stacked_tables(tables)
     dbin = np.ascontiguousarray(tables.depth_bin, dtype=np.int64)
     bins_hi, sweight, dbin_hi, dweight = _interp_indices(tables, bins, dbin)
-    assert tables._resident is not None
-    empty_sup = np.empty((0, 0), dtype=np.int64)
-    _fill_resident_corners(tables._resident, counts, bins, bins_hi, sweight, dbin, dbin_hi, dweight, empty_sup)
+    if tables._resident is not None:
+        empty_sup = np.empty((0, 0), dtype=np.int64)
+        _fill_resident_corners(tables._resident, counts, bins, bins_hi, sweight, dbin, dbin_hi, dweight, empty_sup)
     width = classes.shape[-1]
     operators = np.empty((sites, samples, width, width))
     with bounded_team(samples * _site_blocks(sites)):
@@ -1362,56 +1701,236 @@ def observed_depth_operators(depth: np.ndarray, tables: ReadTables):
 
 @kernel(overloads=_OVERLOADS["_class_flow"], cache=True, nogil=True)
 def _class_flow(joint, left, right, previous, current, ctab, d0, d1, b0, b1, wd, ws, law, flow, marg, targ, out):
-    """Mix the bilinearly interpolated class transition over one edge's joint depth law, in offset order."""
+    """Mix the bilinearly interpolated class transition over one edge's joint depth law, in offset order.
+
+    Exploits exact homologue symmetry (computing only rows 0..half and mirroring), certified marginal-scaled
+    negligible-entry pruning (< 1e-14 per-row contribution), hoisted interpolation dispatch, and lazy target fallback.
+    """
     n_classes = law.shape[1]
-    flow[:, :] = 0.0
-    marg[:] = 0.0
-    targ[:] = 0.0
-    w00 = (1.0 - wd) * (1.0 - ws)
-    w01 = (1.0 - wd) * ws
-    w10 = wd * (1.0 - ws)
-    w11 = wd * ws
-    simple = wd == 0.0 and ws == 0.0
+    half = (n_classes - 1) >> 1
+    for x in range(half + 1):
+        marg[x] = 0.0
+        for y in range(n_classes):
+            flow[x, y] = 0.0
+    # Compute source-class marginals first to obtain exact per-offset pruning thresholds (zero loss of minor-class accuracy).
     for o in range(previous):
-        n0 = left[o]
+        p_o = 0.0
         for q in range(current):
-            p = joint[o, q]
-            if p == 0.0:
+            p_o += joint[o, q]
+        if p_o == 0.0:
+            continue
+        n0 = left[o]
+        for x in range(half + 1):
+            marg[x] += p_o * law[n0, x]
+
+    # Hoist bilinear interpolation mode outside the (o, q) loop (zero per-entry branches or 6D indexing).
+    if wd == 0.0 and ws == 0.0:
+        c00 = ctab[d0, b0]
+        for o in range(previous):
+            n0 = left[o]
+            # Per-offset skip threshold: skipping p <= cut changes every row x by at most 1e-14.
+            max_rel = 0.0
+            for x in range(half + 1):
+                mx = marg[x]
+                if mx > 0.0:
+                    r = law[n0, x] / mx
+                    if r > max_rel:
+                        max_rel = r
+            if max_rel == 0.0:
+                continue
+            cut = 1e-15 / max_rel
+            for q in range(current):
+                p = joint[o, q]
+                if p <= cut:
+                    continue
+                n1 = right[q]
+                w0 = p * law[n0, 0]
+                if w0 > 0.0:
+                    for y in range(half + 1):
+                        flow[0, y] += w0 * c00[n0, n1, 0, y]
+                for x in range(1, half + 1):
+                    wx = p * law[n0, x]
+                    if wx == 0.0:
+                        continue
+                    for y in range(n_classes):
+                        flow[x, y] += wx * c00[n0, n1, x, y]
+    elif wd == 0.0:
+        w00 = 1.0 - ws
+        c00 = ctab[d0, b0]
+        c01 = ctab[d0, b1]
+        for o in range(previous):
+            n0 = left[o]
+            max_rel = 0.0
+            for x in range(half + 1):
+                mx = marg[x]
+                if mx > 0.0:
+                    r = law[n0, x] / mx
+                    if r > max_rel:
+                        max_rel = r
+            if max_rel == 0.0:
+                continue
+            cut = 1e-15 / max_rel
+            for q in range(current):
+                p = joint[o, q]
+                if p <= cut:
+                    continue
+                n1 = right[q]
+                w0 = p * law[n0, 0]
+                if w0 > 0.0:
+                    a0 = w0 * w00
+                    a1 = w0 * ws
+                    for y in range(half + 1):
+                        flow[0, y] += a0 * c00[n0, n1, 0, y] + a1 * c01[n0, n1, 0, y]
+                for x in range(1, half + 1):
+                    wx = p * law[n0, x]
+                    if wx == 0.0:
+                        continue
+                    a0 = wx * w00
+                    a1 = wx * ws
+                    for y in range(n_classes):
+                        flow[x, y] += a0 * c00[n0, n1, x, y] + a1 * c01[n0, n1, x, y]
+    elif ws == 0.0:
+        w00 = 1.0 - wd
+        c00 = ctab[d0, b0]
+        c10 = ctab[d1, b0]
+        for o in range(previous):
+            n0 = left[o]
+            max_rel = 0.0
+            for x in range(half + 1):
+                mx = marg[x]
+                if mx > 0.0:
+                    r = law[n0, x] / mx
+                    if r > max_rel:
+                        max_rel = r
+            if max_rel == 0.0:
+                continue
+            cut = 1e-15 / max_rel
+            for q in range(current):
+                p = joint[o, q]
+                if p <= cut:
+                    continue
+                n1 = right[q]
+                w0 = p * law[n0, 0]
+                if w0 > 0.0:
+                    a0 = w0 * w00
+                    a1 = w0 * wd
+                    for y in range(half + 1):
+                        flow[0, y] += a0 * c00[n0, n1, 0, y] + a1 * c10[n0, n1, 0, y]
+                for x in range(1, half + 1):
+                    wx = p * law[n0, x]
+                    if wx == 0.0:
+                        continue
+                    a0 = wx * w00
+                    a1 = wx * wd
+                    for y in range(n_classes):
+                        flow[x, y] += a0 * c00[n0, n1, x, y] + a1 * c10[n0, n1, x, y]
+    else:
+        w00 = (1.0 - wd) * (1.0 - ws)
+        w01 = (1.0 - wd) * ws
+        w10 = wd * (1.0 - ws)
+        w11 = wd * ws
+        c00 = ctab[d0, b0]
+        c01 = ctab[d0, b1]
+        c10 = ctab[d1, b0]
+        c11 = ctab[d1, b1]
+        for o in range(previous):
+            n0 = left[o]
+            max_rel = 0.0
+            for x in range(half + 1):
+                mx = marg[x]
+                if mx > 0.0:
+                    r = law[n0, x] / mx
+                    if r > max_rel:
+                        max_rel = r
+            if max_rel == 0.0:
+                continue
+            cut = 1e-15 / max_rel
+            for q in range(current):
+                p = joint[o, q]
+                if p <= cut:
+                    continue
+                n1 = right[q]
+                w0 = p * law[n0, 0]
+                if w0 > 0.0:
+                    for y in range(half + 1):
+                        flow[0, y] += w0 * (
+                            w00 * c00[n0, n1, 0, y]
+                            + w01 * c01[n0, n1, 0, y]
+                            + w10 * c10[n0, n1, 0, y]
+                            + w11 * c11[n0, n1, 0, y]
+                        )
+                for x in range(1, half + 1):
+                    wx = p * law[n0, x]
+                    if wx == 0.0:
+                        continue
+                    for y in range(n_classes):
+                        flow[x, y] += wx * (
+                            w00 * c00[n0, n1, x, y]
+                            + w01 * c01[n0, n1, x, y]
+                            + w10 * c10[n0, n1, x, y]
+                            + w11 * c11[n0, n1, x, y]
+                        )
+
+    need_targ = False
+    for x in range(half + 1):
+        if marg[x] <= 0.0:
+            need_targ = True
+            break
+    if need_targ:
+        for y in range(n_classes):
+            targ[y] = 0.0
+        for q in range(current):
+            p_q = 0.0
+            for o in range(previous):
+                p_q += joint[o, q]
+            if p_q == 0.0:
                 continue
             n1 = right[q]
             for y in range(n_classes):
-                targ[y] += p * law[n1, y]
-            for x in range(n_classes):
-                wx = p * law[n0, x]
-                if wx == 0.0:
-                    continue
-                marg[x] += wx
-                if simple:
-                    for y in range(n_classes):
-                        flow[x, y] += wx * ctab[d0, b0, n0, n1, x, y]
-                else:
-                    for y in range(n_classes):
-                        cv = w00 * ctab[d0, b0, n0, n1, x, y]
-                        if w01 > 0.0:
-                            cv += w01 * ctab[d0, b1, n0, n1, x, y]
-                        if w10 > 0.0:
-                            cv += w10 * ctab[d1, b0, n0, n1, x, y]
-                        if w11 > 0.0:
-                            cv += w11 * ctab[d1, b1, n0, n1, x, y]
-                        flow[x, y] += wx * cv
-    targ_mass = 0.0
-    for y in range(n_classes):
-        targ_mass += targ[y]
-    if targ_mass > 0.0:
+                targ[y] += p_q * law[n1, y]
+        targ_mass = 0.0
         for y in range(n_classes):
-            targ[y] /= targ_mass
+            targ_mass += targ[y]
+        if targ_mass > 0.0:
+            inv_tm = 1.0 / targ_mass
+            for y in range(n_classes):
+                targ[y] *= inv_tm
+        else:
+            n1_fallback = right[0]
+            for y in range(n_classes):
+                targ[y] = law[n1_fallback, y]
+
+    # Row 0 (balanced source): symmetric destination halves.
+    if marg[0] > 0.0:
+        inv0 = 1.0 / marg[0]
+        out[0, 0] = flow[0, 0] * inv0
+        for y in range(1, half + 1):
+            v = flow[0, y] * inv0
+            out[0, y] = v
+            out[0, y + half] = v
     else:
-        n1_fallback = right[0]
         for y in range(n_classes):
-            targ[y] = law[n1_fallback, y]
-    for x in range(n_classes):
-        for y in range(n_classes):
-            out[x, y] = flow[x, y] / marg[x] if marg[x] > 0.0 else targ[y]
+            out[0, y] = targ[y]
+
+    # Rows 1..half mirrored into rows half+1..n_classes-1 with swapped destination halves.
+    for x in range(1, half + 1):
+        x_dual = x + half
+        if marg[x] > 0.0:
+            invx = 1.0 / marg[x]
+            v0 = flow[x, 0] * invx
+            out[x, 0] = v0
+            out[x_dual, 0] = v0
+            for y in range(1, half + 1):
+                vy = flow[x, y] * invx
+                vd = flow[x, y + half] * invx
+                out[x, y] = vy
+                out[x, y + half] = vd
+                out[x_dual, y] = vd
+                out[x_dual, y + half] = vy
+        else:
+            for y in range(n_classes):
+                out[x, y] = targ[y]
+                out[x_dual, y] = targ[y]
 
 
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
@@ -1971,7 +2490,12 @@ def _fit_offsets(depth, covering, loss, tables, minimum_offsets, span_tail, *, s
             if hi <= lo:
                 continue
             sites_chunk = np.ascontiguousarray(site_order[lo:hi], dtype=np.int64)
-            ctab_chunk = build_class_slice(b0, b1)
+            try:
+                ctab_chunk = build_class_slice(
+                    b0, b1, sites_chunk, covering_depth, sindex, sindex_hi, sweight, dbin, dbin_hi, dweight, support
+                )
+            except TypeError:
+                ctab_chunk = build_class_slice(b0, b1)
             with bounded_team(n_samples * _site_blocks(len(sites_chunk))):
                 _offset_operators_chunk(
                     *inputs[1:], support, fwd, bwd, posterior, sites_chunk, int(b0), ctab_chunk, law, operators

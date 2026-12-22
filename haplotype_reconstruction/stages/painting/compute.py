@@ -321,18 +321,38 @@ def _size_projected_batches(builder, selected, states, bins, samples, requested,
     triangle = 8 * samples * (labels * (labels + 1) // 2) * count
     fits = triangle + per_sample <= usable
     retained = triangle if fits else 0
-    width = max(1, min(samples, requested, (usable - retained) // per_sample))
-    work = fixed + width * per_sample + retained
-    available = max(0, raw_headroom - work)
-    # Prioritize reusing untempered scores across strengths and the decode, then the depth table.
+    # When the packed triangle does not fit, reserve enough headroom for the depth table and pilot
+    # cache before widening the sample batch; otherwise a wide batch can starve table_cache_bytes
+    # to zero and rebuild read operators on every EM iteration (F211).
     full = samples * cache_row_bytes(len(selected), labels, count)
     pilot = min(PILOT_CACHE_BYTES, full)
-    scores = min(available, max(0, pilot - builder.used_bytes))
-    available -= scores
-    # A resident table reserves virtual slots. Most class pages may still be untouched and
-    # absent from RSS, so a renewed lease must cover all pages that the next batch can touch.
-    table = min(available, READ_TABLE_CACHE_BYTES)
-    available -= table
+    pilot_need = max(0, pilot - builder.used_bytes)
+    if fits:
+        width = max(1, min(samples, requested, (usable - retained) // per_sample))
+    else:
+        cache_reserve = min(
+            max(0, usable - per_sample),
+            pilot_need + min(READ_TABLE_CACHE_BYTES, max(0, usable - per_sample) // 16),
+        )
+        width = max(1, min(samples, requested, max(per_sample, usable - cache_reserve) // per_sample))
+    work = fixed + width * per_sample + retained
+    available = max(0, raw_headroom - work)
+    # Under tight headroom without a retained triangle, prioritize packed pilot scores (to avoid rebuilding
+    # the coherent read pilot on every EM iteration) while keeping a lean depth-table share so DepthCache
+    # never thrashes (F211).
+    if fits:
+        scores = min(available, pilot_need)
+        available -= scores
+        # A resident table reserves virtual slots. Most class pages may still be untouched and
+        # absent from RSS, so a renewed lease must cover all pages that the next batch can touch.
+        table = min(available, READ_TABLE_CACHE_BYTES)
+        available -= table
+    else:
+        table_floor = min(READ_TABLE_CACHE_BYTES, available // 16)
+        scores = min(max(0, available - table_floor), pilot_need)
+        available -= scores
+        table = min(available, READ_TABLE_CACHE_BYTES)
+        available -= table
     amplitudes = min(available, AMPLITUDE_CACHE_BYTES, samples * (8 * labels * labels * count + 9))
     available -= amplitudes
     tiling = 8 * samples * len(selected) * (own * own + 5 * own + 1)

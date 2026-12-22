@@ -438,15 +438,33 @@ def test_cr2_row_geometry_bounded_cache_and_parity(monkeypatch):
     assert geom.nearest_options(0, 0, (29, 1)) == (1,)
     assert geom.nearest_options(0, 29, (3, 1)) == (3, 1)
 
-    # Large R_b > _MAX_DISTANCE_ROWS direct fallback and no oversized subset retention.
-    big = rng.integers(0, 2, size=(geometry._MAX_DISTANCE_ROWS + 40, 16)).astype(np.int8)
-    big_geom = RowGeometry([big])
+    # Smooth full-row (<= 2048) and lazy (> 2048) caching across the former 512 cliff (F055).
+    big = rng.integers(0, 2, size=(552, 16)).astype(np.int8)
     big_cov = tuple(range(1, big.shape[0]))
-    got_big = big_geom.nearest_options(0, 0, big_cov)
     d_big = (big[1:] != big[0:1]).sum(axis=1)
-    assert got_big == tuple(int(i + 1) for i in np.flatnonzero(d_big == d_big.min()))
-    assert len(big_geom._row_distances) == 0
-    assert len(big_geom._nearest_options) == 0
+    expected_big = tuple(int(i + 1) for i in np.flatnonzero(d_big == d_big.min()))
+    smooth_geom = RowGeometry([big])
+    assert smooth_geom.nearest_options(0, 0, big_cov) == expected_big
+    assert len(smooth_geom._row_distances) == 1
+    assert smooth_geom._distance_slots == big.shape[0]
+
+    lazy_calls = rng.integers(0, 2, size=(2100, 16)).astype(np.int8)
+    lazy_cov = (1, 50, 500, 1500, 2099)
+    d_lazy = (lazy_calls[list(lazy_cov)] != lazy_calls[0:1]).sum(axis=1)
+    expected_lazy = tuple(lazy_cov[int(i)] for i in np.flatnonzero(d_lazy == d_lazy.min()))
+    lazy_geom = RowGeometry([lazy_calls])
+    assert lazy_geom.nearest_options(0, 0, lazy_cov) == expected_lazy
+    assert len(lazy_geom._row_distances) == 1
+    assert np.count_nonzero(~np.isnan(lazy_geom._row_distances[(0, 0)])) == len(lazy_cov)
+
+    # Large R_b > _DISTANCE_CACHE_SLOTS direct fallback and no oversized subset retention (> _NEAREST_CACHE_SLOTS).
+    with monkeypatch.context() as mp:
+        mp.setattr(geometry, "_DISTANCE_CACHE_SLOTS", 512)
+        mp.setattr(geometry, "_NEAREST_CACHE_SLOTS", 512)
+        big_geom = RowGeometry([big])
+        assert big_geom.nearest_options(0, 0, big_cov) == expected_big
+        assert len(big_geom._row_distances) == 0
+        assert len(big_geom._nearest_options) == 0
 
     # Distance-slot LRU eviction under tight cap and concurrent access.
     monkeypatch.setattr(geometry, "_NEAREST_CACHE_ENTRIES", 64)

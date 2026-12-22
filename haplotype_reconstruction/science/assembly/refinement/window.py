@@ -342,6 +342,15 @@ def indexed_hazards(ev, kept, hazards):
     return ro_view(_indexed_hazards(ro_view(ev), ro_view(kept), ro_view(hazards)))
 
 
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _ext_from_er(exists, reset):
+    if exists <= 0.0 or reset <= 0.0:
+        return 0.0
+    if reset >= exists:
+        return np.inf
+    return -math.log1p(-reset / exists)
+
+
 @kernel(overloads=(), cache=True, nogil=True)
 def _anchor_extension(ev, kept, hazards, s, f, reverse):
     """Conditional log survival from f to the nearest retained outer marker.
@@ -363,11 +372,42 @@ def _anchor_extension(ev, kept, hazards, s, f, reverse):
         j = sites - 1 - t if reverse else t
         mass = hazards[j + reverse] if t else 0.0
         exists, reset = _anchor_step(exists, reset, _anchor_weight(ev, kept, s, j), mass)
-    if exists <= 0.0 or reset <= 0.0:
-        return 0.0
-    if reset >= exists:
-        return np.inf
-    return -math.log1p(-reset / exists)
+    return _ext_from_er(exists, reset)
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _fill_anchor_ext_slice(ev, kept, hazards, s, f0, f1, reverse):
+    """Bit-identical ``_anchor_extension(ev, kept, hazards, s, f, reverse)`` for all ``f in [f0, f1)`` in O(f1 - f0)."""
+    sites = len(kept)
+    n = f1 - f0
+    out = np.empty(n, np.float64)
+    has_tiles = len(hazards) > sites
+    tiles = (sites + _SURVIVAL_TILE - 1) // _SURVIVAL_TILE
+    exists, reset = 0.0, 0.0
+    if reverse == 0:
+        t0 = (f0 // _SURVIVAL_TILE) * _SURVIVAL_TILE if has_tiles else np.int64(0)
+        for t in range(t0, f1):
+            if has_tiles and t % _SURVIVAL_TILE == 0:
+                idx = sites + 4 * (s * tiles + t // _SURVIVAL_TILE)
+                exists, reset = hazards[idx], hazards[idx + 1]
+            mass = hazards[t] if t else 0.0
+            exists, reset = _anchor_step(exists, reset, _anchor_weight(ev, kept, s, t), mass)
+            if t >= f0:
+                out[t - f0] = _ext_from_er(exists, reset)
+    else:
+        end_lo = sites - f1
+        end_hi = sites - 1 - f0
+        t0 = (end_lo // _SURVIVAL_TILE) * _SURVIVAL_TILE if has_tiles else np.int64(0)
+        for t in range(t0, end_hi + 1):
+            if has_tiles and t % _SURVIVAL_TILE == 0:
+                idx = sites + 4 * (s * tiles + t // _SURVIVAL_TILE) + 2
+                exists, reset = hazards[idx], hazards[idx + 1]
+            j = sites - 1 - t
+            mass = hazards[j + 1] if t else 0.0
+            exists, reset = _anchor_step(exists, reset, _anchor_weight(ev, kept, s, j), mass)
+            if t >= end_lo:
+                out[j - f0] = _ext_from_er(exists, reset)
+    return out
 
 
 @kernel(overloads=(), cache=True, nogil=True)
@@ -1166,6 +1206,10 @@ def _fill_costs_fwd0_sample(s, s0, ev, kept, hazards, costs, unit, base, f0, f1,
     seen = False
     mass = 0.0
     last = np.int64(-1)
+    has_fwd = False
+    has_rev = False
+    ext_fwd = np.empty(0, np.float64)
+    ext_rev = np.empty(0, np.float64)
     for f in range(f0, f1):
         if seen and f - last <= _LOCAL_PROBE:
             mass += hazards[f]
@@ -1174,12 +1218,34 @@ def _fill_costs_fwd0_sample(s, s0, ev, kept, hazards, costs, unit, base, f0, f1,
             continue
         if not seen:
             costs[r, f - base] = np.inf
-        elif last == f - 1:
-            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, last, f, hazards[f], K, unit[f - lo])
         else:
-            if f - last > _LOCAL_PROBE:
-                mass = _hazard_sum_direct(hazards, last + 1, f + 1)
-            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, last, f, mass, K, gap_cost(mass, K))
+            if last == f - 1:
+                m = hazards[f]
+                ordinary = unit[f - lo]
+            else:
+                if f - last > _LOCAL_PROBE:
+                    mass = _hazard_sum_direct(hazards, last + 1, f + 1)
+                m = mass
+                ordinary = gap_cost(m, K)
+            if m <= 0.0:
+                costs[r, f - base] = ordinary
+            else:
+                wa = _anchor_weight(ev, kept, s, last)
+                wb = _anchor_weight(ev, kept, s, f)
+                if wa >= 1.0 and wb >= 1.0:
+                    costs[r, f - base] = ordinary
+                else:
+                    if wa < 1.0:
+                        if not has_fwd:
+                            ext_fwd = _fill_anchor_ext_slice(ev, kept, hazards, s, f0, f1, np.int64(0))
+                            has_fwd = True
+                        m += ext_fwd[last - f0]
+                    if wb < 1.0:
+                        if not has_rev:
+                            ext_rev = _fill_anchor_ext_slice(ev, kept, hazards, s, f0, f1, np.int64(1))
+                            has_rev = True
+                        m += ext_rev[f - f0]
+                    costs[r, f - base] = gap_cost(m, K)
         seen = True
         mass = 0.0
         last = f
@@ -1206,6 +1272,10 @@ def _fill_costs_fwd_sample(
                 mass += hazards[t]
         need_pre_mass = False
     last = i
+    has_fwd = False
+    has_rev = False
+    ext_fwd = np.empty(0, np.float64)
+    ext_rev = np.empty(0, np.float64)
     for f in range(f0, f1):
         if seen and not need_pre_mass and f - last <= _LOCAL_PROBE:
             mass += hazards[f]
@@ -1214,15 +1284,40 @@ def _fill_costs_fwd_sample(
             continue
         if not seen:
             costs[r, f - base] = np.inf
-        elif last == f - 1:
-            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, last, f, hazards[f], K, unit[f - lo])
         else:
-            if need_pre_mass:
-                mass = _hazard_sum(hazards, haz_tree, haz_leaves, i + 1, f + 1)
-                need_pre_mass = False
-            elif f - last > _LOCAL_PROBE:
-                mass = _hazard_sum_direct(hazards, last + 1, f + 1)
-            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, last, f, mass, K, gap_cost(mass, K))
+            if last == f - 1:
+                m = hazards[f]
+                ordinary = unit[f - lo]
+            else:
+                if need_pre_mass:
+                    mass = _hazard_sum(hazards, haz_tree, haz_leaves, i + 1, f + 1)
+                    need_pre_mass = False
+                elif f - last > _LOCAL_PROBE:
+                    mass = _hazard_sum_direct(hazards, last + 1, f + 1)
+                m = mass
+                ordinary = gap_cost(m, K)
+            if m <= 0.0:
+                costs[r, f - base] = ordinary
+            else:
+                wa = _anchor_weight(ev, kept, s, last)
+                wb = _anchor_weight(ev, kept, s, f)
+                if wa >= 1.0 and wb >= 1.0:
+                    costs[r, f - base] = ordinary
+                else:
+                    if wa < 1.0:
+                        if last >= f0:
+                            if not has_fwd:
+                                ext_fwd = _fill_anchor_ext_slice(ev, kept, hazards, s, f0, f1, np.int64(0))
+                                has_fwd = True
+                            m += ext_fwd[last - f0]
+                        else:
+                            m += _anchor_extension(ev, kept, hazards, s, last, 0)
+                    if wb < 1.0:
+                        if not has_rev:
+                            ext_rev = _fill_anchor_ext_slice(ev, kept, hazards, s, f0, f1, np.int64(1))
+                            has_rev = True
+                        m += ext_rev[f - f0]
+                    costs[r, f - base] = gap_cost(m, K)
         seen = True
         mass = 0.0
         last = f
@@ -1233,22 +1328,47 @@ def _fill_costs_rev0_sample(s, s0, ev, kept, hazards, costs, unit, base, f0, f1,
     """Reversed switch costs for sample ``s`` ending at ``sites`` (no trailing-site probe)."""
     r = s - s0
     nxt = sites
+    has_fwd = False
+    has_rev = False
+    ext_fwd = np.empty(0, np.float64)
+    ext_rev = np.empty(0, np.float64)
     for f in range(f1 - 1, f0 - 1, -1):
         if not informative_at(ev, kept, s, f):
             costs[r, f - base] = np.inf
             continue
         if nxt >= sites:
             costs[r, f - base] = np.inf
-        elif nxt == f + 1:
-            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, hazards[nxt], K, unit[nxt - lo])
-        elif nxt - f > _LOCAL_PROBE:
-            mass = _hazard_sum_direct(hazards, f + 1, nxt + 1)
-            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, mass, K, gap_cost(mass, K))
         else:
-            mass = 0.0
-            for t in range(f + 1, nxt + 1):
-                mass += hazards[t]
-            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, mass, K, gap_cost(mass, K))
+            if nxt == f + 1:
+                m = hazards[nxt]
+                ordinary = unit[nxt - lo]
+            elif nxt - f > _LOCAL_PROBE:
+                m = _hazard_sum_direct(hazards, f + 1, nxt + 1)
+                ordinary = gap_cost(m, K)
+            else:
+                m = 0.0
+                for t in range(f + 1, nxt + 1):
+                    m += hazards[t]
+                ordinary = gap_cost(m, K)
+            if m <= 0.0:
+                costs[r, f - base] = ordinary
+            else:
+                wa = _anchor_weight(ev, kept, s, f)
+                wb = _anchor_weight(ev, kept, s, nxt)
+                if wa >= 1.0 and wb >= 1.0:
+                    costs[r, f - base] = ordinary
+                else:
+                    if wa < 1.0:
+                        if not has_fwd:
+                            ext_fwd = _fill_anchor_ext_slice(ev, kept, hazards, s, f0, f1, np.int64(0))
+                            has_fwd = True
+                        m += ext_fwd[f - f0]
+                    if wb < 1.0:
+                        if not has_rev:
+                            ext_rev = _fill_anchor_ext_slice(ev, kept, hazards, s, f0, f1, np.int64(1))
+                            has_rev = True
+                        m += ext_rev[nxt - f0]
+                    costs[r, f - base] = gap_cost(m, K)
         nxt = f
 
 
@@ -1285,25 +1405,53 @@ def _fill_costs_rev_sample(
     else:
         nxt = b
         from_idx = False
+    has_fwd = False
+    has_rev = False
+    ext_fwd = np.empty(0, np.float64)
+    ext_rev = np.empty(0, np.float64)
     for f in range(f1 - 1, f0 - 1, -1):
         if not informative_at(ev, kept, s, f):
             costs[r, f - base] = np.inf
             continue
         if nxt >= sites:
             costs[r, f - base] = np.inf
-        elif nxt == f + 1:
-            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, hazards[nxt], K, unit[nxt - lo])
-        elif from_idx and nxt >= f1:
-            mass = _hazard_sum(hazards, haz_tree, haz_leaves, f + 1, nxt + 1)
-            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, mass, K, gap_cost(mass, K))
-        elif nxt - f > _LOCAL_PROBE:
-            mass = _hazard_sum_direct(hazards, f + 1, nxt + 1)
-            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, mass, K, gap_cost(mass, K))
         else:
-            mass = 0.0
-            for t in range(f + 1, nxt + 1):
-                mass += hazards[t]
-            costs[r, f - base] = _edge_cost(ev, kept, hazards, s, f, nxt, mass, K, gap_cost(mass, K))
+            if nxt == f + 1:
+                m = hazards[nxt]
+                ordinary = unit[nxt - lo]
+            elif from_idx and nxt >= f1:
+                m = _hazard_sum(hazards, haz_tree, haz_leaves, f + 1, nxt + 1)
+                ordinary = gap_cost(m, K)
+            elif nxt - f > _LOCAL_PROBE:
+                m = _hazard_sum_direct(hazards, f + 1, nxt + 1)
+                ordinary = gap_cost(m, K)
+            else:
+                m = 0.0
+                for t in range(f + 1, nxt + 1):
+                    m += hazards[t]
+                ordinary = gap_cost(m, K)
+            if m <= 0.0:
+                costs[r, f - base] = ordinary
+            else:
+                wa = _anchor_weight(ev, kept, s, f)
+                wb = _anchor_weight(ev, kept, s, nxt)
+                if wa >= 1.0 and wb >= 1.0:
+                    costs[r, f - base] = ordinary
+                else:
+                    if wa < 1.0:
+                        if not has_fwd:
+                            ext_fwd = _fill_anchor_ext_slice(ev, kept, hazards, s, f0, f1, np.int64(0))
+                            has_fwd = True
+                        m += ext_fwd[f - f0]
+                    if wb < 1.0:
+                        if nxt < f1:
+                            if not has_rev:
+                                ext_rev = _fill_anchor_ext_slice(ev, kept, hazards, s, f0, f1, np.int64(1))
+                                has_rev = True
+                            m += ext_rev[nxt - f0]
+                        else:
+                            m += _anchor_extension(ev, kept, hazards, s, nxt, 1)
+                    costs[r, f - base] = gap_cost(m, K)
         nxt = f
 
 

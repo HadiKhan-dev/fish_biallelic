@@ -133,18 +133,23 @@ class WindowWorkState:
         self._physical = set()
         self._aborted = False
 
-    def _materialize_binding_locked(self, entry):
-        ord_i, label, p_digest, kind, branch = entry
-        row_digests = self._panels[p_digest]
-        input_panel = tuple(tuple(self._row_pool[rd].tolist()) for rd in row_digests)
-        return FitOrdinalBinding(ord_i, label, input_panel, kind, branch)
-
     def _get_fit_binding(self, ordinal):
         with self._lock:
             entry = self._fit_entries.get(ordinal)
             if entry is None:
                 raise KeyError(ordinal)
-            return self._materialize_binding_locked(entry)
+            ord_i, label, p_digest, kind, branch = entry
+            row_digests = self._panels[p_digest]
+            packed_rows = [self._row_pool[rd] for rd in row_digests]
+        row_cache: dict[bytes, tuple[int, ...]] = {}
+        rows_out = []
+        for rd, arr in zip(row_digests, packed_rows, strict=True):
+            rt = row_cache.get(rd)
+            if rt is None:
+                rt = tuple(arr.tolist())
+                row_cache[rd] = rt
+            rows_out.append(rt)
+        return FitOrdinalBinding(ord_i, label, tuple(rows_out), kind, branch)
 
     def _fit_ordinals(self):
         with self._lock:
@@ -359,17 +364,34 @@ class WindowWorkState:
             stop = self._bound
             if not domains or stop is None:
                 return None
-            prefix = tuple(
-                LogicalWindowReceipt(key, self.account(self._receipts[key][0]), False)
+            prefix_items = [
+                (key, self._receipts[key][0])
                 for key in sorted(self._planned)
                 if key <= stop
-            )
-            fits = tuple(
-                self._materialize_binding_locked(self._fit_entries[key])
+            ]
+            fit_entries = [
+                self._fit_entries[key]
                 for key in sorted(self._fit_entries)
                 if key <= stop.fit
-            )
-            physical = PhysicalWindowWork(**asdict(self._totals([self._receipts[key] for key in self._physical])))
+            ]
+            panels_snap = {entry[2]: self._panels[entry[2]] for entry in fit_entries}
+            rows_snap = {rd: self._row_pool[rd] for rds in panels_snap.values() for rd in rds}
+            physical_receipts = [self._receipts[key] for key in self._physical]
+        prefix = tuple(
+            LogicalWindowReceipt(key, self.account(diag), False)
+            for key, diag in prefix_items
+        )
+        # Materialize each unique interned row and panel once outside self._lock (F045).
+        row_tuples = {rd: tuple(arr.tolist()) for rd, arr in rows_snap.items()}
+        panel_tuples = {
+            pd: tuple(row_tuples[rd] for rd in rds)
+            for pd, rds in panels_snap.items()
+        }
+        fits = tuple(
+            FitOrdinalBinding(ord_i, label, panel_tuples[pd], kind, branch)
+            for ord_i, label, pd, kind, branch in fit_entries
+        )
+        physical = PhysicalWindowWork(**asdict(self._totals(physical_receipts)))
         return WindowStop(stop, fits, prefix, work, domains[0], physical)
 
 

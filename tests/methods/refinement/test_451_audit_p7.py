@@ -645,7 +645,7 @@ def test_p7_11_all_neginf_rows_no_nan():
     rho_u = np.full((n, 1), 0.1, dtype=np.float64)
     cols_u = np.array([[0], [1], [2]], dtype=np.int64)
     cands_u = np.array([[0], [1], [2]], dtype=np.int64)
-    prefix_u = np.zeros((n, 1, len(bg)), dtype=np.float64)
+    prefix_u = np.zeros((n, 2, len(bg)), dtype=np.float64)
     seg_u = np.zeros((n, 1, 1), dtype=np.float64)
     tail_u = np.full((n, q), -np.inf, dtype=np.float64)
     out_b = np.empty((n, q), dtype=np.float64)

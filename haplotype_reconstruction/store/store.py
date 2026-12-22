@@ -157,7 +157,10 @@ class CheckpointStore:
         except ValueError as error:
             raise unsupported_release(f"{self.root} (checkpoint layout: {error})") from None
         with run._append_lock() as (fd, index):
-            marker = index.records.get(LAYOUT_KEY)
+            phys_index = getattr(index, "physical", index)
+            with phys_index.lock:
+                marker = index.records.get(LAYOUT_KEY)
+                has_records = bool(index.records)
             if marker is not None:
                 saved = run._read(marker, 1)
                 if saved != LAYOUT:
@@ -165,7 +168,7 @@ class CheckpointStore:
                         f"{self.root} (checkpoint layout)", saved.get("release") if isinstance(saved, dict) else None
                     )
                 return
-            if index.records or any(self.contig(name).keys() for name in self.contig_names()):
+            if has_records or any(self.contig(name).keys() for name in self.contig_names()):
                 raise unsupported_release(f"{self.root} (checkpoint layout marker absent)")
             run._append(fd, index, LAYOUT_KEY, LAYOUT, None, None)
 

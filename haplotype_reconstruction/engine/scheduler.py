@@ -602,6 +602,8 @@ class _GraphRun:
         self._blocked_in_owner: dict[str | None, int] = {}
         self._blocked_synced_len: int = 0
         self._blocked_version: int = 0
+        self._waiter_version: int = 0
+        self._bypass_index_cache: Any = None
         self._blocked_owner_cache: tuple[bool, int, int, dict[str | None, list[int]]] | None = None
         self._memory_released_seen: int = self.governor._released()
         self._memory_blocked_at: float = 0.0
@@ -783,11 +785,13 @@ class _GraphRun:
         else:
             self._pending_waiters.discard(key)
         self._requests_tracked = len(self.requests)
+        self._waiter_version += 1
 
     def _pop_request(self, key: TaskKey) -> AdmissionToken | None:
         token = self.requests.pop(key, None)
         self._pending_waiters.discard(key)
         self._requests_tracked = len(self.requests)
+        self._waiter_version += 1
         return token
 
     def _sync_pending_waiters(self) -> set[TaskKey]:
@@ -796,7 +800,8 @@ class _GraphRun:
             gathers = self.gathers
             self._pending_waiters = {k for k in self.requests if k in pending and k not in gathers}
             self._requests_tracked = len(self.requests)
-        return set(self._pending_waiters) if self._pending_waiters else set()
+            self._waiter_version += 1
+        return self._pending_waiters
 
     def _ensure_blocked_counts(self) -> None:
         blocked = self._memory_blocked
@@ -816,6 +821,7 @@ class _GraphRun:
         self._blocked_in_owner = in_owner
         self._blocked_synced_len = len(blocked)
         self._blocked_version += 1
+        self._waiter_version += 1
 
     def _clear_memory_blocked(self) -> None:
         if not self._memory_blocked and self._blocked_synced_len == 0:
@@ -825,6 +831,7 @@ class _GraphRun:
         self._blocked_in_owner.clear()
         self._blocked_synced_len = 0
         self._blocked_version += 1
+        self._waiter_version += 1
 
     def _add_memory_blocked(self, key: TaskKey) -> None:
         if key in self._memory_blocked:
@@ -837,7 +844,8 @@ class _GraphRun:
             self._blocked_in_bucket[bkey] = self._blocked_in_bucket.get(bkey, 0) + 1
             owner = bkey[0]
             self._blocked_in_owner[owner] = self._blocked_in_owner.get(owner, 0) + 1
-            self._blocked_version += 1
+        self._blocked_version += 1
+        self._waiter_version += 1
 
     def _discard_memory_blocked(self, key: TaskKey) -> None:
         if key not in self._memory_blocked:
@@ -858,7 +866,8 @@ class _GraphRun:
                 self._blocked_in_owner.pop(owner, None)
             else:
                 self._blocked_in_owner[owner] = rem_o
-            self._blocked_version += 1
+        self._blocked_version += 1
+        self._waiter_version += 1
 
     def _bucket_all_blocked(self, bkey: tuple[Any, ...]) -> bool:
         return bool(self._memory_blocked) and self._blocked_in_bucket.get(bkey, 0) >= self._bucket_count.get(bkey, 0)
@@ -907,6 +916,100 @@ class _GraphRun:
         blocked = self._memory_blocked if self.running else ()
         indexed = self.indexed
         owners = self.owners
+        # For large waiter pools, cache a compact sorted summary keyed by pool/block state so repeated
+        # dispatch/refusal checks resolve in O(1) instead of rescanning up to O(W) waiters (F235).
+        if len(pool) >= 64:
+            sig = (
+                id(pool),
+                len(pool),
+                len(blocked),
+                getattr(self, "_blocked_version", 0),
+                getattr(self, "_waiter_version", 0),
+                len(requests),
+                len(pending),
+                len(gathers),
+                bool(self.running),
+                len(in_heap),
+            )
+            cache = getattr(self, "_bypass_index_cache", None)
+            if cache is None or cache[0] != sig:
+                stale_keys: list[TaskKey] = []
+                active_entries: list[tuple[int, int, TaskKey, int, bool, Any, Any, Any]] = []
+                by_bucket: dict[tuple[Any, ...], list[tuple[int, int, TaskKey, int, bool, Any, Any, Any]]] = {}
+                has_granted = False
+                min_tid = 0
+                for k2 in pool:
+                    tk = requests.get(k2)
+                    if tk is None or k2 not in pending or k2 in gathers:
+                        stale_keys.append(k2)
+                        continue
+                    granted = bool(tk.granted)
+                    if not granted and blocked and k2 in blocked:
+                        continue
+                    tid = int(getattr(tk, "id", 0) or 0)
+                    if not granted and tid <= 0:
+                        continue
+                    if granted:
+                        has_granted = True
+                    elif min_tid == 0 or tid < min_tid:
+                        min_tid = tid
+                    in_h = k2 in in_heap
+                    b2 = key_bucket.get(k2)
+                    entry = (
+                        0 if granted else 1,
+                        tid,
+                        k2,
+                        depths.get(k2, 0),
+                        in_h,
+                        owners.get(k2),
+                        indexed[k2].affinity,
+                        b2,
+                    )
+                    active_entries.append(entry)
+                    if b2 is not None:
+                        by_bucket.setdefault(b2, []).append(entry)
+                if stale_keys:
+                    pool.difference_update(stale_keys)
+                    sig = (
+                        id(pool),
+                        len(pool),
+                        len(blocked),
+                        getattr(self, "_blocked_version", 0),
+                        getattr(self, "_waiter_version", 0),
+                        len(requests),
+                        len(pending),
+                        len(gathers),
+                        bool(self.running),
+                        len(in_heap),
+                    )
+                active_entries.sort(key=lambda item: (item[0], item[1]))
+                for blist in by_bucket.values():
+                    blist.sort(key=lambda item: (item[0], item[1]))
+                cache = (sig, has_granted, min_tid, active_entries, by_bucket)
+                self._bypass_index_cache = cache
+            _, has_granted, min_tid, active_entries, by_bucket = cache
+            if not active_entries:
+                return False
+            if not has_granted and (cut_tid <= 0 or min_tid == 0 or cut_tid <= min_tid):
+                return False
+            scan = by_bucket.get(bucket, ()) if bucket is not None else active_entries
+            for rank, tid, k2, d2, in_h, own2, aff2, _b2 in scan:
+                if rank == 1 and (cut_tid <= 0 or tid >= cut_tid):
+                    return False
+                if k2 == exclude:
+                    continue
+                if require_in_heap and not in_h:
+                    continue
+                if d2 > depth:
+                    continue
+                if skip_owners is not None and own2 in skip_owners:
+                    continue
+                if skip_pinned_affs is not None and aff2 is not None and aff2 in skip_pinned_affs:
+                    continue
+                if skip_keys is not None and k2 in skip_keys:
+                    continue
+                return True
+            return False
         stale: list[TaskKey] | None = None
         found = False
         for k2 in pool:
@@ -964,6 +1067,7 @@ class _GraphRun:
         self.pending.add(key)
         if key in self.requests and key not in self.gathers:
             self._pending_waiters.add(key)
+        self._waiter_version += 1
         owner = self.owners[key]
         count = self._owner_pending_count.get(owner, 0) + 1
         self._owner_pending_count[owner] = count
@@ -976,6 +1080,7 @@ class _GraphRun:
             return
         self.pending.remove(key)
         self._pending_waiters.discard(key)
+        self._waiter_version += 1
         self._dec_pending_owner(key)
 
     def _dec_pending_owner(self, key: TaskKey) -> None:
@@ -1211,6 +1316,7 @@ class _GraphRun:
         ws_bin = 0 if ws <= 0 else min(_WS_BITS, ws.bit_length())
         bkey = (owner, task.affinity is not None, is_gather, cost_kind, task.resources.min_cores, ws <= 0, ws_bin)
         self._ready_in_heap.add(key)
+        self._waiter_version += 1
         self._ready_key_bucket[key] = bkey
         self._bucket_count[bkey] = self._bucket_count.get(bkey, 0) + 1
         if ws > 0:
@@ -1263,6 +1369,7 @@ class _GraphRun:
         if key not in self._ready_in_heap:
             return False
         self._ready_in_heap.remove(key)
+        self._waiter_version += 1
         bkey = self._ready_key_bucket.pop(key)
         owner, _, is_gather, cost_kind, _, _, _ = bkey
         rem_bc = self._bucket_count.get(bkey, 0) - 1
@@ -1546,6 +1653,8 @@ class _GraphRun:
             self._add_pending(gather.key)
             self.depths[gather.key] = self.depths[parent]
             self.gathers[gather.key] = (parent, worker)
+            self._pending_waiters.discard(gather.key)
+            self._waiter_version += 1
             self._register_task_deps(gather)
 
     def _unlock_result(self, key: TaskKey) -> None:
@@ -1655,6 +1764,7 @@ class _GraphRun:
         finished = reply.key
         while finished in self.gathers:
             parent, _ = self.gathers.pop(finished)
+            self._waiter_version += 1
             self.results[parent] = reply.value
             self._unlock_result(parent)
             children, continuation, _ = self.expansions.pop(parent)
@@ -2435,9 +2545,17 @@ class _GraphRun:
         """Admit ready tasks in order, then send the pass's counted arrivals."""
         from .workers import perform_task
 
+        self._bypass_index_cache = None
         under_pressure_now = bool(self.governor.under_pressure())
-        if self.group is not None and (under_pressure_now or self.governor.recovery_requested()):
-            self.group.release_idle()
+        recovery_now = bool(self.governor.recovery_requested())
+        if self.group is not None and (under_pressure_now or recovery_now):
+            if recovery_now:
+                self.group.release_idle()
+            elif hasattr(self.group, "trim_idle"):
+                hard_fn = getattr(self.governor, "hard_pressure", None)
+                self.group.trim_idle(hard=bool(hard_fn()) if callable(hard_fn) else False, keep_warm=1 if self.pending else 0)
+            else:
+                self.group.release_idle()
         if self._memory_gate_blocked and (
             not self.running
             or (getattr(self, "_memory_gate_under_pressure", True) and not under_pressure_now)
@@ -2510,6 +2628,7 @@ class _GraphRun:
         if self._memory_blocked:
             self._ensure_blocked_counts()
         pass_waiters = self._sync_pending_waiters()
+        tried_in_pass: set[TaskKey] = set()
         pinned_buckets = set(self._pinned_buckets) if self.group is not None else set()
         pinned_affs = {bkey[0] for bkey in pinned_buckets}
 
@@ -2541,7 +2660,7 @@ class _GraphRun:
             nonlocal dispatched, running_cores, idle, memory_blocked_changed, authority_changed, action
             if idle is not None and idle <= 0:
                 return "stop_all"  # every worker is busy: nothing more can start this pass
-            pass_waiters.discard(key)
+            tried_in_pass.add(key)
             p1_pinned = pinned_affs if (in_phase1 and self.group is not None) else None
             if key in self._memory_blocked and self.running:
                 refused.add(key)
@@ -2561,6 +2680,7 @@ class _GraphRun:
                                 require_in_heap=use_buckets,
                                 skip_pinned_affs=p1_pinned,
                                 skip_owners=skip_owners,
+                                skip_keys=tried_in_pass,
                             ):
                                 return "stop_all"
                 if skip_buckets is not None and bkey is not None and self._bucket_all_blocked(bkey):
@@ -2587,6 +2707,7 @@ class _GraphRun:
                                 require_in_heap=use_buckets,
                                 skip_pinned_affs=p1_pinned,
                                 skip_owners=skip_owners,
+                                skip_keys=tried_in_pass,
                             ):
                                 return "stop_all"
                             if (
@@ -2600,6 +2721,7 @@ class _GraphRun:
                                     exclude=key,
                                     require_in_heap=use_buckets,
                                     skip_pinned_affs=p1_pinned,
+                                    skip_keys=tried_in_pass,
                                 )
                             ):
                                 skip_buckets.add(bkey)
@@ -2615,6 +2737,7 @@ class _GraphRun:
                                 exclude=key,
                                 require_in_heap=use_buckets,
                                 skip_pinned_affs=p1_pinned,
+                                skip_keys=tried_in_pass,
                             )
                         ):
                             skip_buckets.add(bkey)
@@ -2744,6 +2867,7 @@ class _GraphRun:
                             require_in_heap=use_buckets,
                             skip_pinned_affs=p1_pinned,
                             skip_owners=skip_owners,
+                            skip_keys=tried_in_pass,
                         ):
                             return "stop_all"
                     elif (
@@ -2758,10 +2882,12 @@ class _GraphRun:
                             exclude=key,
                             require_in_heap=use_buckets,
                             skip_pinned_affs=p1_pinned,
+                            skip_keys=tried_in_pass,
                         )
                     ):
                         skip_buckets.add(bkey)
                 return "next"
+            self._waiter_version += 1
             if self.group is not None:
                 was_owned = owner in self.group.authority.owners
                 lane = self.group.authority.acquire(owner, minimum=needed_floor)
@@ -2952,6 +3078,7 @@ class _GraphRun:
         # still starting) AND fit within both global cores and their lane's CPU allowance. Bounding per-lane
         # arrivals prevents queued tasks on a full lane from inflating arriving(), slashing fair share and
         # blocking work-conserving borrowing.
+        self._bypass_index_cache = None
         counted = {key: lane for key, *_, lane in sends}
         free_list = [i for i, handle in enumerate(self.group.handles) if handle.busy is None]
         free_set = set(free_list)
@@ -2974,6 +3101,7 @@ class _GraphRun:
         if self._memory_blocked and self.running:
             self._ensure_blocked_counts()
         arrival_waiters = self._sync_pending_waiters() if ref_map is not None else set()
+        arrival_skip: set[TaskKey] = set(refused)
         refused_in_bucket: dict[tuple[Any, ...], int] | None = None
         if ready is None and refused:
             refused_in_bucket = {}
@@ -2987,8 +3115,7 @@ class _GraphRun:
             nonlocal committed, free_pos
             if not free_set or committed >= self.cores:
                 return False
-            if arrival_waiters:
-                arrival_waiters.discard(key)
+            arrival_skip.add(key)
             lane = authority.owners.get(self.owners[key])
             if key in counted or key in self.gathers or lane is None:
                 return True
@@ -3019,7 +3146,7 @@ class _GraphRun:
                                 arrival_waiters,
                                 exclude=key,
                                 require_in_heap=True,
-                                skip_keys=refused,
+                                skip_keys=arrival_skip,
                             ):
                                 return False
                             if (
@@ -3032,7 +3159,7 @@ class _GraphRun:
                                     bucket=bkey,
                                     exclude=key,
                                     require_in_heap=True,
-                                    skip_keys=refused,
+                                    skip_keys=arrival_skip,
                                 )
                             ):
                                 skip_buckets.add(bkey)
@@ -3050,7 +3177,7 @@ class _GraphRun:
                                     bucket=bkey,
                                     exclude=key,
                                     require_in_heap=True,
-                                    skip_keys=refused,
+                                    skip_keys=arrival_skip,
                                 ):
                                     skip_buckets.add(bkey)
                             return True

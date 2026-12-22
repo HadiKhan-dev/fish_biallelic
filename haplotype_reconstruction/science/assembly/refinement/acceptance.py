@@ -69,11 +69,20 @@ from .guard import (
     _shared_savings_smooth_impl,
     removed_events_raw,
 )
-from .messages import advance, advance_lex, backward_chain, backward_chain_lex, forward_boundaries, forward_boundaries_lex
+from .messages import (
+    DOSAGE_BYTES,
+    advance,
+    advance_lex,
+    backward_chain,
+    backward_chain_lex,
+    forward_boundaries,
+    forward_boundaries_lex,
+)
 from .objective import (
     backward_sites,
     backward_sites_lex,
     centred,
+    forward_sites,
     forward_sites_lex,
     lex_emit_scan,
     lex_founder_maxima,
@@ -3073,6 +3082,93 @@ _PASS_CHUNK_RUN_OVERLOADS = sigs(
 )
 
 
+@kernel(overloads=(), cache=True, nogil=True)
+def _advance_subset_sample(s, founders, j0, j1, lo, dos, win, row, cnt, use_lex):
+    """Advance one unsynced sample's forward message over sites ``[j0, j1)``."""
+    R = np.empty(founders)
+    Rc = np.empty(founders if use_lex else 0)
+    e = np.empty(ASSEMBLY_CODES)
+    if use_lex:
+        forward_sites_lex(row, cnt, dos, lo, win, s, j0, j1, R, Rc, e)
+    else:
+        forward_sites(row, dos, lo, win, s, j0, j1, R, e)
+
+
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _advance_synced_block(
+    haps, win, offsets, f, fcnt, start_fwd, start_fcnt, fwd_synced, p, guarded, permuted, gperm
+):
+    """Advance ``(f, fcnt)`` over unedited block ``p >= frontier`` skipping samples bitwise synced with ``start_fwd`` (F022)."""
+    founders = np.int64(len(haps))
+    samples, states = f.shape
+    f_next = np.empty((samples, states))
+    fcnt_next = np.empty((samples, states)) if guarded else fcnt
+    unsynced = np.empty(samples, np.int64)
+    n_uns = 0
+    for s in range(samples):
+        if not fwd_synced[s]:
+            unsynced[n_uns] = s
+            n_uns += 1
+    for s in prange(samples):
+        if fwd_synced[s]:
+            if permuted:
+                for q in range(states):
+                    sq = gperm[q]
+                    f_next[s, q] = start_fwd[p + 1, s, sq]
+                    if guarded:
+                        fcnt_next[s, q] = start_fcnt[p + 1, s, sq]
+            else:
+                for q in range(states):
+                    f_next[s, q] = start_fwd[p + 1, s, q]
+                    if guarded:
+                        fcnt_next[s, q] = start_fcnt[p + 1, s, q]
+    if n_uns > 0:
+        first, second = unordered_pairs(founders)
+        site_limit = min(capacity(win), max(1, DOSAGE_BYTES // max(1, states)))
+        b_lo = offsets[p]
+        b_hi = offsets[p + 1]
+        for i in prange(n_uns):
+            s = unsynced[i]
+            for q in range(states):
+                f_next[s, q] = f[s, q]
+                if guarded:
+                    fcnt_next[s, q] = fcnt[s, q]
+        j0 = b_lo
+        while j0 < b_hi:
+            j1 = j0 + site_limit
+            if j1 > b_hi:
+                j1 = b_hi
+            cover(win, j0, j1, np.int64(0), np.int64(samples), np.bool_(False))
+            dos = pair_dosages(haps, first, second, j0, j1)
+            for i in prange(n_uns):
+                s = unsynced[i]
+                _advance_subset_sample(
+                    s, founders, j0, j1, j0, dos, win, f_next[s], fcnt_next[s] if guarded else fcnt_next[0], guarded
+                )
+            j0 = j1
+        for i in prange(n_uns):
+            s = unsynced[i]
+            normalise(f_next[s])
+            same = True
+            if permuted:
+                for q in range(states):
+                    sq = gperm[q]
+                    if f_next[s, q] != start_fwd[p + 1, s, sq] or (
+                        guarded and fcnt_next[s, q] != start_fcnt[p + 1, s, sq]
+                    ):
+                        same = False
+                        break
+            else:
+                for q in range(states):
+                    if f_next[s, q] != start_fwd[p + 1, s, q] or (
+                        guarded and fcnt_next[s, q] != start_fcnt[p + 1, s, q]
+                    ):
+                        same = False
+                        break
+            fwd_synced[s] = same
+    return f_next, fcnt_next
+
+
 @kernel(overloads=_PASS_CHUNK_RUN_OVERLOADS, cache=True, nogil=True)
 def _pass_chunk_run_kernel(
     haps,
@@ -3157,6 +3253,10 @@ def _pass_chunk_run_kernel(
     epoch = state_i64[1] if use_epoch else np.int64(0)
     cbuf = cbuf0
     accepted_any = False
+    n_samples = stored[0].shape[1]
+    has_start = start_fwd.shape[0] > blocks
+    fwd_synced = np.full(n_samples, pristine, np.bool_)
+    synced_stale = (not pristine) and has_start
     for p in range(j0, j1):
         if old_chain.ok and (p >= old_chain.end or (chain.ok and chain.end == frontier and p >= chain.start)):
             old_chain = Chain(
@@ -3872,6 +3972,9 @@ def _pass_chunk_run_kernel(
                 gm_meta[_GM_CURSOR] = 0
         if accepted_here:
             pristine = False
+            for s_i in range(n_samples):
+                fwd_synced[s_i] = False
+            synced_stale = False
         if p + 1 < blocks:
             if pristine:
                 f = start_fwd[p + 1]
@@ -3881,10 +3984,39 @@ def _pass_chunk_run_kernel(
                 f = ahead.values[p + 1 - ahead.start]
                 if guarded:
                     fcnt = ahead.counts[p + 1 - ahead.start]
+                synced_stale = True
+            elif has_start and p >= frontier:
+                if synced_stale or (p == frontier and not accepted_here):
+                    for s_i in range(n_samples):
+                        same = True
+                        if permuted:
+                            for q in range(states):
+                                sq = gperm[q]
+                                if f[s_i, q] != start_fwd[p, s_i, sq] or (
+                                    guarded and fcnt[s_i, q] != start_fcnt[p, s_i, sq]
+                                ):
+                                    same = False
+                                    break
+                        else:
+                            for q in range(states):
+                                if f[s_i, q] != start_fwd[p, s_i, q] or (
+                                    guarded and fcnt[s_i, q] != start_fcnt[p, s_i, q]
+                                ):
+                                    same = False
+                                    break
+                        fwd_synced[s_i] = same
+                    synced_stale = False
+                f, fcnt = _advance_synced_block(
+                    haps, win, offsets, f, fcnt, start_fwd, start_fcnt, fwd_synced, p, guarded, permuted, gperm
+                )
             elif guarded:
                 f, fcnt = advance_lex(haps, win, offsets, f, fcnt, p, p + 1)
+                if p + 1 == frontier:
+                    synced_stale = True
             else:
                 f = advance(haps, win, offsets, f, p, p + 1)
+                if p + 1 == frontier:
+                    synced_stale = True
         if accepted_here:
             accepted_any = True
     return (

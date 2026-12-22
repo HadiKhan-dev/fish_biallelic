@@ -288,6 +288,103 @@ def _observed_rows(likelihoods, observed, site, rows, index):
     return count
 
 
+@kernel(overloads="f64*20", cache=True, nogil=True, inline="always")
+def _newton_taylor_loo_deg2(
+    m10, m01, m20, m11, m02, m30, m21, m12, m03,
+    q0, q1, q2, am, bm, prior, tolerance, q_floor, s_a, s_b, a_max_b_max_sum,
+):
+    """Fast register-only certified degree-2 2D Taylor LOO Newton (O(1), zero array allocs).
+
+    Certified by the exact remainder bound ``rem_fac = nrho^3 / (1 - nrho)`` (sufficient whenever ``N >= ~150``);
+    returns ``ok=False`` whenever higher order or exact Newton is needed.
+    """
+    if q0 <= 0.0 or q1 <= 0.0 or q2 <= 0.0:
+        return q0, q1, q2, False
+    d0 = 0.0
+    d1 = 0.0
+    for _ in range(6):
+        p0 = q0 + d0
+        p1 = q1 + d1
+        p2 = q2 - d0 - d1
+        if p0 <= 0.0 or p1 <= 0.0 or p2 <= 0.0:
+            return q0, q1, q2, False
+        rho = abs(d0) / q0
+        r1 = abs(d1) / q1
+        r2 = abs(d0 + d1) / q2
+        if r1 > rho:
+            rho = r1
+        if r2 > rho:
+            rho = r2
+        if rho > 0.02 or a_max_b_max_sum * (abs(d0) + abs(d1)) > 0.4:
+            return q0, q1, q2, False
+        zm = 1.0 + am * d0 + bm * d1
+        if not (zm > 0.0):
+            return q0, q1, q2, False
+        # Degree-2 Taylor of data gradient (-sum (a_k, b_k) / (1 + a_k d0 + b_k d1)):
+        # d=0: -m10, -m01; d=1: +(d0 m20 + d1 m11), +(d0 m11 + d1 m02);
+        # d=2: -(d0^2 m30 + 2 d0 d1 m21 + d1^2 m12), -(d0^2 m21 + 2 d0 d1 m12 + d1^2 m03)
+        d00 = d0 * d0
+        d01 = 2.0 * d0 * d1
+        d11 = d1 * d1
+        gd0 = -m10 + (d0 * m20 + d1 * m11) - (d00 * m30 + d01 * m21 + d11 * m12)
+        gd1 = -m01 + (d0 * m11 + d1 * m02) - (d00 * m21 + d01 * m12 + d11 * m03)
+        # Degree-1 Taylor of data Hessian:
+        hd00 = m20 - 2.0 * (d0 * m30 + d1 * m21)
+        hd01 = m11 - 2.0 * (d0 * m21 + d1 * m12)
+        hd11 = m02 - 2.0 * (d0 * m12 + d1 * m03)
+        inv_zm = 1.0 / zm
+        amp = am * inv_zm
+        bmp = bm * inv_zm
+        g0 = (prior / p2 - prior / p0) + gd0 + amp
+        g1 = (prior / p2 - prior / p1) + gd1 + bmp
+        h22 = prior / (p2 * p2)
+        h00 = prior / (p0 * p0) + h22 + hd00 - amp * amp
+        h01 = h22 + hd01 - amp * bmp
+        h11 = prior / (p1 * p1) + h22 + hd11 - bmp * bmp
+        det = h00 * h11 - h01 * h01
+        if not (det > 0.0 and np.isfinite(det)):
+            return q0, q1, q2, False
+        step0 = (h01 * g1 - h11 * g0) / det
+        step1 = (h01 * g0 - h00 * g1) / det
+        step2 = -step0 - step1
+        step_norm = abs(step0) + abs(step1) + abs(step2)
+        newton_dec = -(g0 * step0 + g1 * step1)
+        if not (np.isfinite(step_norm) and newton_dec >= 0.0 and np.isfinite(newton_dec)):
+            return q0, q1, q2, False
+        d0 += step0
+        d1 += step1
+        np0 = q0 + d0
+        np1 = q1 + d1
+        np2 = q2 - d0 - d1
+        if np0 <= 0.0 or np1 <= 0.0 or np2 <= 0.0:
+            return q0, q1, q2, False
+        if (
+            step_norm <= tolerance
+            and newton_dec <= tolerance
+            and np0 >= q_floor
+            and np1 >= q_floor
+            and np2 >= q_floor
+        ):
+            nrho = abs(d0) / q0
+            nr1 = abs(d1) / q1
+            nr2 = abs(d0 + d1) / q2
+            if nr1 > nrho:
+                nrho = nr1
+            if nr2 > nrho:
+                nrho = nr2
+            if nrho <= 0.02 and a_max_b_max_sum * (abs(d0) + abs(d1)) <= 0.4:
+                rem_fac = (nrho * nrho * nrho) / (1.0 - nrho)
+                rem0 = s_a * rem_fac
+                rem1 = s_b * rem_fac
+                e0 = (abs(h11) * rem0 + abs(h01) * rem1) / det
+                e1 = (abs(h01) * rem0 + abs(h00) * rem1) / det
+                if np.isfinite(e0 + e1) and 4.0 * (e0 + e1) <= tolerance:
+                    tot = np0 + np1 + np2
+                    return np0 / tot, np1 / tot, np2 / tot, True
+            return q0, q1, q2, False
+    return q0, q1, q2, False
+
+
 @kernel(overloads="f64[2], f64[2], f64*12", cache=True, nogil=True)
 def _newton_taylor_loo(moments, binom, q0, q1, q2, am, bm, prior, tolerance, q_floor, s_a, s_b, a_max, b_max):
     """O(1) LOO 2x2 Newton via degree-6 2D Taylor expansion of the data gradient at pivoted q* (q2 >= 1/3).
@@ -450,11 +547,13 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
         n_u = count - count  # non-literal int64 zero so _newton_weighted uses its declared int64 overload
         if use_dedup:
             stamp = np.int64(site + 1)
+            obs_seen = 0
             for n in range(samples):
                 m = index[n]
                 if m < 0:
                     sample_u[n] = -1
                     continue
+                obs_seen += 1
                 l0 = rows[m, 0]
                 l1 = rows[m, 1]
                 l2 = rows[m, 2]
@@ -492,6 +591,10 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                     ht_slot[pos] = n_u
                     sample_u[n] = n_u
                     n_u += 1
+                    # Early abort on jittered/continuous rows (>85% unique in first 32 observed rows).
+                    if obs_seen == 32 and n_u >= 28 and count >= 64:
+                        use_dedup = False
+                        break
                 else:
                     use_dedup = False
                     break
@@ -638,7 +741,8 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                     else:
                         loo[n, site, 0], loo[n, site, 1] = up0[u], up2[u]
             else:
-                # Precompute full-cohort gradient, Hessian, and Taylor moments at q* once in O(count).
+                # Precompute full-cohort gradient, Hessian, and degree-3 Taylor moments at q* in one lightweight O(count) pass;
+                # lazily build degree-4..7 moments only if any sample fails the certified degree-2 remainder bound.
                 h22_p = prior / (q2 * q2)
                 full_h00 = prior / (q0 * q0) + h22_p
                 full_h01 = h22_p
@@ -659,10 +763,7 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                 s_b = 0.0
                 a_max = 0.0
                 b_max = 0.0
-                if use_taylor:
-                    for ii in range(8):
-                        for jj in range(8 - ii):
-                            moments[ii, jj] = 0.0
+                m10 = m01 = m20 = m11 = m02 = m30 = m21 = m12 = m03 = 0.0
                 for k in range(count):
                     l0, l1, l2 = rows[k, 0], rows[k, 1], rows[k, 2]
                     inv = 1.0 / (q0 * l0 + q1 * l1 + q2 * l2)
@@ -689,24 +790,30 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                             a_max = aa
                         if ab > b_max:
                             b_max = ab
-                        pa_v = 1.0
-                        for ii in range(8):
-                            pb_v = pa_v
-                            for jj in range(8 - ii):
-                                moments[ii, jj] += pb_v
-                                pb_v *= pbk
-                            pa_v *= pak
+                        m10 += pak
+                        m01 += pbk
+                        aa2 = pak * pak
+                        ab2 = pak * pbk
+                        bb2 = pbk * pbk
+                        m20 += aa2
+                        m11 += ab2
+                        m02 += bb2
+                        m30 += aa2 * pak
+                        m21 += aa2 * pbk
+                        m12 += pak * bb2
+                        m03 += bb2 * pbk
                 if use_taylor:
-                    if not (np.isfinite(s_a) and np.isfinite(s_b) and np.isfinite(a_max) and np.isfinite(b_max)):
+                    if not (
+                        np.isfinite(s_a)
+                        and np.isfinite(s_b)
+                        and np.isfinite(a_max)
+                        and np.isfinite(b_max)
+                        and np.isfinite(m30 + m21 + m12 + m03)
+                    ):
                         use_taylor = False
-                    else:
-                        for ii in range(8):
-                            for jj in range(8 - ii):
-                                if not np.isfinite(moments[ii, jj]):
-                                    use_taylor = False
-                                    break
-                            if not use_taylor:
-                                break
+                ab_bound = a_max if a_max >= b_max else b_max
+                have_deg6 = False
+                deg6_ok = use_taylor
                 last = count - 1
                 q_min = prior / (last + 3.0 * prior)
                 q_half = 0.5 * q_min
@@ -721,14 +828,46 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                         loo[n, site, 0], loo[n, site, 1] = q0, q2
                         continue
                     if use_taylor:
-                        rp0, rp1, rp2, tok = _newton_taylor_loo(
-                            moments, binom, pq0, pq1, pq2, tay_a[m], tay_b[m],
-                            prior, tolerance, q_half, s_a, s_b, a_max, b_max,
+                        rp0, rp1, rp2, tok = _newton_taylor_loo_deg2(
+                            m10, m01, m20, m11, m02, m30, m21, m12, m03,
+                            pq0, pq1, pq2, tay_a[m], tay_b[m],
+                            prior, tolerance, q_half, s_a, s_b, ab_bound,
                         )
                         if tok:
                             loo[n, site, 0] = rp2 if u2 == 0 else rp0
                             loo[n, site, 1] = rp0 if u0 == 2 else (rp1 if u1 == 2 else rp2)
                             continue
+                        if deg6_ok and not have_deg6:
+                            for ii in range(8):
+                                for jj in range(8 - ii):
+                                    moments[ii, jj] = 0.0
+                            for kk in range(count):
+                                pak = tay_a[kk]
+                                pbk = tay_b[kk]
+                                pa_v = 1.0
+                                for ii in range(8):
+                                    pb_v = pa_v
+                                    for jj in range(8 - ii):
+                                        moments[ii, jj] += pb_v
+                                        pb_v *= pbk
+                                    pa_v *= pak
+                            for ii in range(8):
+                                for jj in range(8 - ii):
+                                    if not np.isfinite(moments[ii, jj]):
+                                        deg6_ok = False
+                                        break
+                                if not deg6_ok:
+                                    break
+                            have_deg6 = True
+                        if deg6_ok:
+                            rp0, rp1, rp2, tok = _newton_taylor_loo(
+                                moments, binom, pq0, pq1, pq2, tay_a[m], tay_b[m],
+                                prior, tolerance, q_half, s_a, s_b, a_max, b_max,
+                            )
+                            if tok:
+                                loo[n, site, 0] = rp2 if u2 == 0 else rp0
+                                loo[n, site, 1] = rp0 if u0 == 2 else (rp1 if u1 == 2 else rp2)
+                                continue
                     g0 = full_g0 + am
                     g1 = full_g1 + bm
                     h00 = full_h00 - am * am
@@ -879,8 +1018,8 @@ def _row_index(source: np.ndarray, samples) -> np.ndarray | None:
 
 @kernel(
     overloads=(
-        "f32[3]:?, i64[1], i64[1], f32[3]",
-        "f64[3]:?, i64[1], i64[1], f64[3]",
+        "f32[3]:?, i64[1]:?, i64[1], f32[3]",
+        "f64[3]:?, i64[1]:?, i64[1], f64[3]",
     ),
     cache=True, parallel=True, nogil=True,
 )

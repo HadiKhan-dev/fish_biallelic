@@ -140,6 +140,29 @@ def _advance_sample(s, founders, b0, b1, lo, dos, win, offsets, out, out_cnt, us
 
 
 @kernel(overloads=(), cache=True, nogil=True)
+def _clamp_reverse_one(carried_row, carried_cnt_row, entering_row, out_row, out_cnt_row, use_lex):
+    """Clamp one boundary slice ``(S, Q)`` into ``(out_row, out_cnt_row)`` in parallel-safe form (F013)."""
+    samples, states = carried_row.shape
+    founders = np.int64(pair_founders(states))
+    R = np.empty(founders)
+    Rc = np.empty(founders if use_lex else 0)
+    row = np.empty(states)
+    cnt = np.empty(states if use_lex else 0)
+    for s in range(samples):
+        m = row_max(carried_row[s])
+        row[:] = carried_row[s]
+        if use_lex:
+            cnt[:] = carried_cnt_row[s]
+            transition_lex(row, cnt, entering_row[s], R, Rc)
+        else:
+            transition(row, entering_row[s], R)
+        for q in range(states):
+            out_row[s, q] = row[q] - m
+            if use_lex:
+                out_cnt_row[s, q] = cnt[q]
+
+
+@kernel(overloads=(), cache=True, nogil=True)
 def _clamp_reverse_slice(c, nb, samples, states, founders, carried, carried_cnt, entering, out, out_cnt, use_lex):
     """Clamp and reverse one boundary slice ``c`` of carried forward messages across all samples."""
     R = np.empty(founders)
@@ -521,7 +544,19 @@ def _update_messages_impl(haps, win, offsets, changed, fwd, bwd, fcnt, bcnt, fsc
             _update_fwd_sample(
                 np.int64(s), s0, founders, states, b0, b1, lo, dos, win, offsets, changed, dirty, fwd, fcnt, fscale, use_lex
             )
-    dirty[:] = not backward_known
+    if not backward_known:
+        zero = np.int64(0)
+        for t in range(len(bounds) - 2, -1, -1):
+            b0, b1 = bounds[t], bounds[t + 1]
+            lo = offsets[b0]
+            cover(win, lo, offsets[b1], s0, s1, bwd_flag)
+            dos = pair_dosages(haps, first, second, lo, offsets[b1])
+            for s in prange(s0, s1):
+                _bwd_stretch_sample(
+                    np.int64(s), founders, b0, b1, zero, lo, dos, win, offsets, bwd, bcnt, bscale, use_lex
+                )
+        return
+    dirty[:] = False
     for t in range(len(bounds) - 2, -1, -1):
         b0, b1 = bounds[t], bounds[t + 1]
         if not (dirty.any() or changed[b0:b1].any()):

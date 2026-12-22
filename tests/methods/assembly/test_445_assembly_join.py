@@ -326,7 +326,19 @@ def test_certify_empty_blocks_exact_vs_move_bounds(block_bins, k):
         if layout.total_bins == 0:
             assert np.isneginf(sums[pi, 0])
         else:
-            assert_allclose(sums[pi, 0], ref_b.sum(), **FLOAT_TOL)
+            # v4.56 F065: birth_values uses tighter per-copy copy_birth_bounds when pf._copy_vr is active,
+            # removing 2-copy Potts switch slack relative to 4.55 move_bounds. Verify exact parity with
+            # copy_birth_bounds (when active) / move_bounds (otherwise) AND upper-bound soundness exact <= bound.
+            if pf._copy_vr is not None:
+                c_rows, copy_v, copy_r, _, _ = pf._copy_vr
+                b_ref = certify.copy_birth_bounds(
+                    *layout.arrays(), c_rows, pen, copy_v, copy_r, nr, np.zeros(1, dtype=np.int64), offsets, 0, 1, 1
+                )[:, 0]
+            else:
+                b_ref = ref_b
+            exact_b = objective.scores_and_uses(*layout.arrays(), np.vstack([rows, nr]), pen, samples)[0]
+            assert_allclose(sums[pi, 0], b_ref.sum(), **FLOAT_TOL)
+            assert sums[pi, 0] >= float(exact_b.sum()) - 1e-9 * (1.0 + abs(float(exact_b.sum())))
         for f in range(k):
             ref_r = certify.move_bounds(
                 *layout.arrays(),
@@ -347,9 +359,15 @@ def test_certify_empty_blocks_exact_vs_move_bounds(block_bins, k):
             if layout.total_bins == 0:
                 assert np.all(np.isneginf(vec))
             else:
+                p_rep = rows.copy()
+                p_rep[f] = nr[0]
+                exact_r = objective.scores_and_uses(*layout.arrays(), p_rep, pen, samples)[0]
                 cov = pf.index[:, f] >= 0
-                assert_allclose(vec[cov], ref_r[cov], **FLOAT_TOL)
-                assert_allclose(vec[~cov], ref_b[~cov], **FLOAT_TOL)
+                # On single-cover samples pool_bounds tightens replace_bounds with birth_values:
+                # V_s((P \ {f}) U {q}) <= V_s(P U {q}) <= birth_values, and <= move_bounds(replace).
+                assert_allclose(vec[cov], np.minimum(b_ref[cov], ref_r[cov]), **FLOAT_TOL)
+                assert_allclose(vec[~cov], b_ref[~cov], **FLOAT_TOL)
+                assert np.all(vec >= exact_r - 1e-9 * (1.0 + np.abs(exact_r)))
 
 
 # ---------------------------------------------------------------------------

@@ -634,10 +634,12 @@ def test_structural_and_replace_bounds_match_move_bounds_under_wild_asymmetric_p
         checked_kinds[kind] += 1
     assert all(count > 0 for count in checked_kinds.values())
 
-    # 2) replace_bounds (via pool_bounds) == move_bounds for EVERY (path, founder) replacement on single-cover samples
+    # 2) pool_bounds replacement bounds take min(birth_values, replace_bounds) on single-cover samples
+    # (v4.56 F065 tightens birth_values via copy_birth_bounds; valid since (P\{f}) U {q} <= P U {q}).
     _, pool_per_sample = forwards.pool_bounds(
         moves.pool_paths, offsets, lambda sums: np.ones(sums.shape, dtype=bool)
     )
+    birth_vals = forwards.birth_values(moves.pool_paths, offsets)
     replace_checked = 0
     for (path_idx, column), vec in pool_per_sample.items():
         if column == 0:
@@ -662,8 +664,13 @@ def test_structural_and_replace_bounds_match_move_bounds_under_wild_asymmetric_p
             -1,
             sample_ids,
         )
-        # On samples with single cover (index >= 0), pool_bounds reads replace_bounds directly.
-        assert_allclose(vec[single_mask], direct[single_mask], **DP_TOL)
+        p_rep = rows.copy()
+        p_rep[founder] = new_row[0]
+        exact_r = panel_scores(layout, p_rep, penalties)
+        expected_single = np.minimum(birth_vals[single_mask, path_idx], direct[single_mask])
+        assert_allclose(vec[single_mask], expected_single, **DP_TOL)
+        assert np.all(vec[single_mask] <= direct[single_mask] + 2.5e-10 * (1.0 + np.abs(direct[single_mask])))
+        assert np.all(exact_r[single_mask] <= vec[single_mask] + 2.5e-10 * (1.0 + np.abs(vec[single_mask])))
         replace_checked += 1
     assert replace_checked > 0
 

@@ -17,7 +17,7 @@ from .pedigree import write_pedigree
 from .quality import contamination_tiers, contig_quality, write_contamination, write_quality
 from .recombination import contig_recombination, write_recombination
 from .relatedness import write_relatedness
-from .tables import write_family_phase, write_founder_refit, write_site_miss, write_truth_pedigree
+from .tables import reuse_names, write_family_phase, write_founder_refit, write_site_miss, write_truth_pedigree
 from .ties import contig_ties, write_ties
 
 if TYPE_CHECKING:
@@ -49,9 +49,13 @@ def make_task(
     )
 
 
-def _relatedness(output: Path, results: Results):
+def _relatedness(output: Path, results: Results, *, reuse: Collection[str] = frozenset()):
+    reused = reuse_names(reuse, "relatedness")
+    directory = Path(output) / "relatedness"
+    if {"families.csv", "half_sib_links.csv", "summary.json"} <= reused:
+        return [directory / "families.csv", directory / "half_sib_links.csv", directory / "summary.json"]
     product = results.relatedness()
-    return [] if product is None else write_relatedness(output, product, results.input_sample_ids)
+    return [] if product is None else write_relatedness(output, product, results.input_sample_ids, reuse=reuse)
 
 
 def _pedigree(output: Path, results: Results, *, map_work=None):
@@ -63,9 +67,19 @@ def _pedigree(output: Path, results: Results, *, map_work=None):
     return write_pedigree(output, product, results.input_sample_ids, map_work=map_work, contamination=tiers)
 
 
-def _refit(output: Path, results: Results):
-    summary = write_founder_refit(output, results.refit_summaries())
-    return [summary, summary.with_name("excluded_samples.csv"), *write_site_miss(output, results.site_miss())]
+def _refit(output: Path, results: Results, *, reuse: Collection[str] = frozenset()):
+    reused = reuse_names(reuse, "founder_refit")
+    directory = Path(output) / "founder_refit"
+    summary_path = directory / "summary.csv"
+    excluded_path = directory / "excluded_samples.csv"
+    if not ({"summary.csv", "excluded_samples.csv"} <= reused):
+        summary_path = write_founder_refit(output, results.refit_summaries(), reuse=reuse)
+        excluded_path = summary_path.with_name("excluded_samples.csv")
+    if {"site_miss.csv", "site_miss_fit.csv"} <= reused:
+        miss_paths = [directory / "site_miss.csv", directory / "site_miss_fit.csv"]
+    else:
+        miss_paths = write_site_miss(output, results.site_miss(), reuse=reuse)
+    return [summary_path, excluded_path, *miss_paths]
 
 
 def _phase(output: Path, results: Results):

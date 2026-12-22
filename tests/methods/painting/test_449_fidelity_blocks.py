@@ -32,7 +32,7 @@ def test_symmetric_e_step_matches_all_event_masses(k, bins, wide):
     fid = fidelity.fidelity_table(bp, 0.002, 1.0e-4)
     assert blocks.safe_geometry(tr, fid, 0.002, dest)
     reference = fidelity.chain_statistics(
-        raw, fidelity.track_states(cap), cap, tr, fid, 0.002, eligible, dest, stays=True
+        raw, fidelity.track_states(cap), cap, tr, fid, 0.002, eligible, dest, stays=True, checkpoint_stride=1
     )
     # Exactly one immutable batch fits. Recompute subsequent batches without retaining them.
     budget = raw.nbytes + 8 * len(raw)
@@ -47,7 +47,7 @@ def test_symmetric_e_step_matches_all_event_masses(k, bins, wide):
 
 @pytest.mark.parametrize("budget", [0, 1 << 20])
 @pytest.mark.parametrize("corr", [3 / 99, 7 / 99])
-def test_both_strengths_match_on_the_fitted_grid(budget, corr):
+def test_both_strengths_match_on_the_fitted_grid(monkeypatch, budget, corr):
     raw, cap, bp, eligible = _inputs(5, 36, True)
     params = PaintingParameters(estimation_iterations=3)
     tempered = raw / (1.0 + 12 * corr)
@@ -69,7 +69,15 @@ def test_both_strengths_match_on_the_fitted_grid(budget, corr):
             amplitude_cache_bytes=allow,
         )
 
-    ref, actual = fit(None), fit(budget)
+    raw_chain_statistics = fidelity.chain_statistics
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            fidelity,
+            "chain_statistics",
+            lambda *args, **kwargs: raw_chain_statistics(*args, **{**kwargs, "checkpoint_stride": 1}),
+        )
+        ref = fit(None)
+    actual = fit(budget)
 
     # The final rates are on a log grid. Check discrete indices as well as the
     # final support curve, allowing for differences in the optimizer on a flat maximum.

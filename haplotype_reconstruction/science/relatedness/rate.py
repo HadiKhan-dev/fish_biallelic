@@ -2419,12 +2419,18 @@ def _sandwich_interval_streamed(
     grid_shape = (E, A, R)
     grid_size = E * A * R
     budget = max(1, int(_UNIT_TABLE_BUDGET_BYTES))
-    f_step = F if F * grid_size * 8 <= budget else max(1, budget // max(1, grid_size * 8))
-    u_step = max(1, budget // max(1, f_step * grid_size * 8))
     n_u = max(1, int(n_units))
 
-    scratch = None if unit_workspace is None else unit_workspace((F, n_u) + grid_shape)
+    # Maximize unit span before family batch width so each family is tabulated across all units
+    # in one contig pass whenever one family's units fit in budget (avoids multi-pass contig revisits at large F).
+    u_step = min(n_u, max(1, budget // max(1, grid_size * 8)))
+    f_step = max(1, min(F, budget // max(1, u_step * grid_size * 8))) if F > 0 else 1
+    # Only request disk-backed scratch when a single family's units exceed RAM budget (u_step < n_u);
+    # when u_step >= n_u, RAM-bounded family batching already completes in one single contig pass.
+    scratch = None if (unit_workspace is None or u_step >= n_u) else unit_workspace((F, n_u) + grid_shape)
     if scratch is not None:
+        f_step = F if F * grid_size * 8 <= budget else max(1, budget // max(1, grid_size * 8))
+        u_step = max(1, budget // max(1, f_step * grid_size * 8))
         _tabulate_plans(
             terms, active_plans, class_weights, unit_of, n_u, parameters, threads, contig_mask,
             include_units=True, unit_window=(0, n_u), unit_output=scratch,

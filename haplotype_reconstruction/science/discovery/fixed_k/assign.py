@@ -272,7 +272,25 @@ _SegScratch = namedtuple("_SegScratch", ["bstart", "bstop", "a", "b", "cat", "n_
 _SummaryOut = namedtuple("_SummaryOut", ["assignments", "per_sample_cost", "unknown_slots", "unknown_float", "summary_mask"])
 _RleOut = namedtuple(
     "_RleOut",
-    ["seg_offsets", "seg_bstart", "seg_bstop", "seg_a", "seg_b", "seg_cat", "tie_offsets", "tie_states", "cap_segs", "cap_ties"],
+    [
+        "seg_offsets", "seg_bstart", "seg_bstop", "seg_a", "seg_b", "seg_cat",
+        "tie_offsets", "tie_states", "cap_segs", "cap_ties", "allow_grow",
+    ],
+)
+
+
+_CoreTileData = namedtuple(
+    "_CoreTileData",
+    [
+        "c_v", "c_is_cert", "c_valid", "c_mask_tied", "c_m_bin", "c_max_alpha", "c_max_ebeta",
+        "c_asg", "c_cost", "c_unk_slots", "c_unk_float", "c_mask",
+        "c_seg_off", "c_bstart", "c_bstop", "c_a", "c_b", "c_cat", "c_tie_off", "c_tie_st",
+        "c_cap_segs", "c_cap_ties",
+    ],
+)
+_PanelMaps = namedtuple(
+    "_PanelMaps",
+    ["row_inverse", "pair_inverse", "panel_group", "panel_d_pairs", "panel_d_row", "panel_c_row_map", "panel_c_st_map"],
 )
 
 
@@ -286,6 +304,12 @@ _OVERLOADS = overload_table(
         "_write_certified_summary": "i64*3, f64*2, f64[1], i64[1]:ro*2, SUMMARY",
         "_assign_sample_rle": "i64, BLOCK, PANEL, SCRATCH, SEG_TMP, SUMMARY",
         "_assign_range_core": "i64*2, BLOCK, PANEL, UNIQUE, TILE_WS, SCRATCH, SEG_TMP, SUMMARY, RLE_OUT",
+        "_eval_core_group_tile": (
+            "i64*3, BLOCK, PANEL, i64[1], i64[1], f64[3]*2, SCRATCH, SEG_TMP, CORE_TILE"
+        ),
+        "_eval_panel_tile_shared": (
+            "i64*3, BLOCK, PANEL, MAPS, f64[3]*2, CORE_TILE, SCRATCH, SEG_TMP, SUMMARY, RLE_OUT, i64*2, b, i64*3"
+        ),
     },
     BLOCK=_nt(
         _BlockData,
@@ -297,7 +321,12 @@ _OVERLOADS = overload_table(
     SCRATCH=_nt(_SampleScratch, "f64[1], i64[1], f64[2], f64[1]*3, f64[2]*2, f64[1]*5, i32[1]*2"),
     SEG_TMP=_nt(_SegScratch, "i32[1]*2, i16[1]*2, i8[1], i32[1]"),
     SUMMARY=_nt(_SummaryOut, "i64[2], f64[1], i64[1], f64[1], u8[2]"),
-    RLE_OUT=_nt(_RleOut, "i32[1]*3, i16[1]*2, i8[1], i64[1], i32[1], i64*2"),
+    RLE_OUT=_nt(_RleOut, "i32[1]*3, i16[1]*2, i8[1], i64[1], i32[1], i64*2, b"),
+    CORE_TILE=_nt(
+        _CoreTileData,
+        "f64[2], b[2]*3, f64[3]*3, i64[3], f64[2], i64[2], f64[2], u8[3], i32[2]*3, i16[2]*2, i8[2], i64[2], i32[2], i64*2",
+    ),
+    MAPS=_nt(_PanelMaps, "i64[2]*2, i64[1], i64[2], i64[1], i16[2], i32[2]"),
 )
 
 
@@ -369,26 +398,9 @@ def _write_uninformative(s, k, st_uu, summary):
     summary.summary_mask[s, st_uu] = 1
 
 
-@kernel(overloads="f64[1], i64*2", cache=True, inline="always", nogil=True)
-def _soft_unknown_copies(costs, n_pairs, k):
-    """Smooth expected unknown copy count in [0, 2] from per-category minima (c0, c1, c2) (D04-36).
-
-    Uses category-level minima so there is zero O(K^2) multiplicity leakage at large K. Follows
-    exact Bayesian Boltzmann weights ``exp(-d)`` on ``d in [0, 6]`` nats, tapering C^1 smoothly to
-    exact 0.0 across ``[6, 12]`` nats so clean high-depth samples keep exact 0.0 unknown mass while
-    uncertain/tied boundaries vary smoothly across category transitions.
-    """
-    c0 = np.inf
-    for st in range(n_pairs):
-        v = costs[st]
-        if v < c0:
-            c0 = v
-    c1 = np.inf
-    for st in range(n_pairs, n_pairs + k):
-        v = costs[st]
-        if v < c1:
-            c1 = v
-    c2 = costs[n_pairs + k]
+@kernel(overloads="f64*3", cache=True, inline="always", nogil=True)
+def _soft_unknown_from_cats(c0, c1, c2):
+    """Smooth expected unknown copy count in [0, 2] from precomputed category minima (c0, c1, c2) (D04-36)."""
     c_min = c0
     if c1 < c_min:
         c_min = c1
@@ -427,6 +439,23 @@ def _soft_unknown_copies(costs, n_pairs, k):
     if denom <= 0.0:
         return 2.0
     return (w1 + 2.0 * w2) / denom
+
+
+@kernel(overloads="f64[1], i64*2", cache=True, inline="always", nogil=True)
+def _soft_unknown_copies(costs, n_pairs, k):
+    """Smooth expected unknown copy count in [0, 2] from per-category minima (c0, c1, c2) (D04-36)."""
+    c0 = np.inf
+    for st in range(n_pairs):
+        v = costs[st]
+        if v < c0:
+            c0 = v
+    c1 = np.inf
+    for st in range(n_pairs, n_pairs + k):
+        v = costs[st]
+        if v < c1:
+            c1 = v
+    c2 = costs[n_pairs + k]
+    return _soft_unknown_from_cats(c0, c1, c2)
 
 
 @kernel(overloads="f64[1], i64[1]:ro*2, i64*2, f64", cache=True, nogil=True)
@@ -510,19 +539,32 @@ def _rep_bin_threshold(a_rep, b_rep_row, n_states, thr):
     return thr if thr >= min_rep else min_rep
 
 
+@kernel(overloads="i64*2", cache=True, inline="always", nogil=True)
+def _adaptive_tile_width(b_alloc, n_states):
+    """Tile width in [4, _ASSIGN_TILE] keeping t_em_keep inside _ASSIGN_KEEP_BYTES whenever >= 4 samples fit."""
+    denom = 8 * b_alloc * n_states
+    if denom <= 0:
+        return _ASSIGN_TILE
+    max_w = _ASSIGN_KEEP_BYTES // denom
+    if max_w >= _ASSIGN_TILE:
+        return _ASSIGN_TILE
+    if max_w >= 4:
+        return (max_w // 4) * 4
+    return _ASSIGN_TILE
+
+
 @kernel(overloads="i64*4", cache=True, nogil=True)
 def _alloc_worker_scratch(n_states, b_alloc, k_alloc, max_u):
     """Allocate one worker's reusable tiled, Viterbi-FB, and per-sample segment scratch bundles."""
+    tile_w = _adaptive_tile_width(b_alloc, n_states)
+    keep_bins = b_alloc if 8 * b_alloc * n_states * tile_w <= _ASSIGN_KEEP_BYTES else 0
     tile_ws = _TileScratch(
         np.empty((max_u, _ASSIGN_TILE), dtype=np.float64),
         np.empty((k_alloc, _ASSIGN_TILE), dtype=np.float64),
         np.empty((n_states, _ASSIGN_TILE), dtype=np.float64),
         np.empty((n_states, _ASSIGN_TILE), dtype=np.float64),
         np.empty(_ASSIGN_TILE, dtype=np.float64),
-        np.empty(
-            (b_alloc if 8 * b_alloc * n_states * _ASSIGN_TILE <= _ASSIGN_KEEP_BYTES else 0, n_states, _ASSIGN_TILE),
-            dtype=np.float64,
-        ),
+        np.empty((keep_bins, n_states, tile_w), dtype=np.float64),
     )
     scratch = _SampleScratch(
         np.empty(k_alloc, dtype=np.float64),
@@ -565,6 +607,7 @@ def _alloc_rle_out(seg_offsets, cap_segs, cap_ties):
         np.empty(cap_ties, dtype=np.int32),
         np.int64(cap_segs),
         np.int64(cap_ties),
+        np.bool_(True),
     )
 
 
@@ -588,7 +631,6 @@ def _assign_sample_switching(s, block, panel, scratch, seg_tmp, summary):
 
     alpha = scratch.alpha
     beta = scratch.beta
-    bin_cost = scratch.bin_cost
     cur_ties = scratch.cur_ties
     prev_ties = scratch.prev_ties
     obs_bin_counts = block.obs_bin_counts
@@ -607,29 +649,89 @@ def _assign_sample_switching(s, block, panel, scratch, seg_tmp, summary):
     obs_unk = 0.0
     hard_unk = 0
 
+    st_uu = n_pairs + k
     for b in range(n_bins):
         a_b = alpha[b]
         b_b = beta[b]
-        min_bc = np.inf
-        for st in range(n_states):
+        c0 = np.inf
+        c0_2 = np.inf
+        st0 = 0
+        for st in range(n_pairs):
             c_st = -(a_b[st] + b_b[st])
-            bin_cost[st] = c_st
-            if c_st < min_bc:
-                min_bc = c_st
+            if c_st < c0:
+                c0_2 = c0
+                c0 = c_st
+                st0 = st
+            elif c_st < c0_2:
+                c0_2 = c_st
+        c1 = np.inf
+        c1_2 = np.inf
+        st1 = n_pairs
+        for st in range(n_pairs, st_uu):
+            c_st = -(a_b[st] + b_b[st])
+            if c_st < c1:
+                c1_2 = c1
+                c1 = c_st
+                st1 = st
+            elif c_st < c1_2:
+                c1_2 = c_st
+        c2 = -(a_b[st_uu] + b_b[st_uu])
+        min_bc = c0
+        if c1 < min_bc:
+            min_bc = c1
+        if c2 < min_bc:
+            min_bc = c2
         bin_thr = thr if thr >= min_bc else min_bc
-        a0, a1, cat, tied = band_meet(bin_cost, bin_thr, first, second, n_pairs, k)
+        if c0 <= bin_thr:
+            cat = 0
+            if c0_2 > bin_thr:
+                tied = 1
+                a0 = int(first[st0])
+                a1 = int(second[st0])
+            else:
+                tied = 0
+                a0 = k
+                a1 = k
+                for st in range(n_pairs):
+                    if -(a_b[st] + b_b[st]) <= bin_thr:
+                        cur_ties[tied] = st
+                        c = int(first[st])
+                        d = int(second[st])
+                        if tied == 0:
+                            a0 = c
+                            a1 = d
+                        else:
+                            a0, a1 = meet_pairs(a0, a1, c, d, k)
+                        tied += 1
+        elif c1 <= bin_thr:
+            cat = 1
+            if c1_2 > bin_thr:
+                tied = 1
+                a0 = st1 - n_pairs
+                a1 = k
+            else:
+                tied = 0
+                a0 = k
+                a1 = k
+                for st in range(n_pairs, st_uu):
+                    if -(a_b[st] + b_b[st]) <= bin_thr:
+                        cur_ties[tied] = st
+                        c = st - n_pairs
+                        if tied == 0:
+                            a0 = c
+                            a1 = k
+                        else:
+                            a0, a1 = meet_pairs(a0, a1, c, k, k)
+                        tied += 1
+        else:
+            cat = 2
+            a0 = k
+            a1 = k
+            tied = 1
         nb_obs = obs_bin_counts[s, b]
         obs_tot += nb_obs
         hard_unk += nb_obs * cat
-        obs_unk += float(nb_obs) * _soft_unknown_copies(bin_cost, n_pairs, k)
-
-        if tied > 1:
-            lo, hi = category_bounds(cat, n_pairs, k)
-            ti = 0
-            for st in range(lo, hi):
-                if bin_cost[st] <= bin_thr:
-                    cur_ties[ti] = st
-                    ti += 1
+        obs_unk += float(nb_obs) * _soft_unknown_from_cats(c0, c1, c2)
 
         can_merge = False
         if n_segs > 0:
@@ -852,7 +954,7 @@ def _fill_chunk_unique_slots(pair_slots_t, u_offsets, u_slots, local_id, slot_to
 
 @kernel(overloads=_OVERLOADS["_assign_range_core"], cache=True, nogil=True)
 def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_tmp, summary, rle_out):
-    """Evaluate samples [s_lo, s_hi) of one panel via tiled unique-slot streaming + exact fallback."""
+    """Evaluate samples [s_lo, s_hi) of one panel via adaptive-tile unique-slot streaming + exact fallback."""
     em_mode = block.em_mode
     c0b = block.c0b
     kw_cb = block.kw_cb
@@ -878,7 +980,7 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
     summary_mask = summary.summary_mask
     (
         seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, seg_cat,
-        tie_offsets, tie_states, cap_segs, cap_ties,
+        tie_offsets, tie_states, cap_segs, cap_ties, allow_grow,
     ) = rle_out
 
     n_bins = c0b.shape[1]
@@ -889,18 +991,22 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
     drop_pen = -block.unknown_entry if block.unknown_entry < 0.0 else 0.0
     use_tiled = (em_mode >= 2) and (n_bins > 0) and (k > 0)
     keep_em = use_tiled and t_em_keep.shape[0] >= n_bins
+    tile_w = t_em_keep.shape[2] if keep_em else _ASSIGN_TILE
 
     if len(tie_offsets) > 0:
         tie_offsets[0] = 0
-    seg_cnt = 0
-    tie_len = 0
-    cert_hits = 0
-    active_cnt = 0
+    seg_cnt = np.int64(0)
+    tie_len = np.int64(0)
+    cert_hits = np.int64(0)
+    active_cnt = np.int64(0)
     overflowed = False
+    first_ov_s = np.int64(s_hi)
+    ov_seg_cnt = np.int64(0)
+    ov_tie_len = np.int64(0)
     t_mb = np.empty(_ASSIGN_TILE, dtype=np.float64)
 
-    for s0 in range(s_lo, s_hi, _ASSIGN_TILE):
-        s_len = _ASSIGN_TILE if s0 + _ASSIGN_TILE <= s_hi else s_hi - s0
+    for s0 in range(s_lo, s_hi, tile_w):
+        s_len = tile_w if s0 + tile_w <= s_hi else s_hi - s0
         if use_tiled:
             for st in range(n_states):
                 for u in range(s_len):
@@ -960,19 +1066,40 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
 
         for u in range(s_len):
             s = s0 + u
-            seg_offsets[s - s_lo] = seg_cnt
+            seg_offsets[s - s_lo] = np.int32(seg_cnt)
             if use_tiled:
                 if uninformative[s]:
                     _write_uninformative(s, k, st_uu, summary)
-                    if seg_cnt < cap_segs:
+                    if allow_grow and seg_cnt + 1 > cap_segs:
+                        new_cap = max(cap_segs * 2, seg_cnt + 1)
+                        nb0 = np.empty(new_cap, dtype=np.int32)
+                        nb1 = np.empty(new_cap, dtype=np.int32)
+                        na = np.empty(new_cap, dtype=np.int16)
+                        nb = np.empty(new_cap, dtype=np.int16)
+                        nc = np.empty(new_cap, dtype=np.int8)
+                        nto = np.zeros(new_cap + 1, dtype=np.int64)
+                        for ii in range(seg_cnt):
+                            nb0[ii] = seg_bstart[ii]
+                            nb1[ii] = seg_bstop[ii]
+                            na[ii] = seg_a[ii]
+                            nb[ii] = seg_b[ii]
+                            nc[ii] = seg_cat[ii]
+                        for ii in range(seg_cnt + 1):
+                            nto[ii] = tie_offsets[ii]
+                        seg_bstart, seg_bstop, seg_a, seg_b, seg_cat, tie_offsets = nb0, nb1, na, nb, nc, nto
+                        cap_segs = new_cap
+                    if (not overflowed) and seg_cnt < cap_segs:
                         seg_bstart[seg_cnt] = 0
                         seg_bstop[seg_cnt] = n_bins
                         seg_a[seg_cnt] = np.int16(k)
                         seg_b[seg_cnt] = np.int16(k)
                         seg_cat[seg_cnt] = np.int8(2)
                         tie_offsets[seg_cnt + 1] = tie_len
-                    else:
+                    elif not overflowed:
                         overflowed = True
+                        first_ov_s = np.int64(s)
+                        ov_seg_cnt = seg_cnt
+                        ov_tie_len = tie_len
                     seg_cnt += 1
                     continue
 
@@ -998,26 +1125,54 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
                     a0, a1, cat, tied, lo, hi = _write_certified_summary(
                         s, n_pairs, k, thr, v_const, sstate_cost, first, second, summary
                     )
-                    if seg_cnt < cap_segs:
+                    need_ties = tied if tied > 1 else 0
+                    if allow_grow:
+                        if seg_cnt + 1 > cap_segs:
+                            new_cap = max(cap_segs * 2, seg_cnt + 1)
+                            nb0 = np.empty(new_cap, dtype=np.int32)
+                            nb1 = np.empty(new_cap, dtype=np.int32)
+                            na = np.empty(new_cap, dtype=np.int16)
+                            nb = np.empty(new_cap, dtype=np.int16)
+                            nc = np.empty(new_cap, dtype=np.int8)
+                            nto = np.zeros(new_cap + 1, dtype=np.int64)
+                            for ii in range(seg_cnt):
+                                nb0[ii] = seg_bstart[ii]
+                                nb1[ii] = seg_bstop[ii]
+                                na[ii] = seg_a[ii]
+                                nb[ii] = seg_b[ii]
+                                nc[ii] = seg_cat[ii]
+                            for ii in range(seg_cnt + 1):
+                                nto[ii] = tie_offsets[ii]
+                            seg_bstart, seg_bstop, seg_a, seg_b, seg_cat, tie_offsets = nb0, nb1, na, nb, nc, nto
+                            cap_segs = new_cap
+                        if tie_len + need_ties > cap_ties:
+                            new_tcap = max(cap_ties * 2, tie_len + need_ties)
+                            nts = np.empty(new_tcap, dtype=np.int32)
+                            for ii in range(tie_len):
+                                nts[ii] = tie_states[ii]
+                            tie_states = nts
+                            cap_ties = new_tcap
+                    if (not overflowed) and seg_cnt + 1 <= cap_segs and tie_len + need_ties <= cap_ties:
                         seg_bstart[seg_cnt] = 0
                         seg_bstop[seg_cnt] = n_bins
                         seg_a[seg_cnt] = np.int16(a0)
                         seg_b[seg_cnt] = np.int16(a1)
                         seg_cat[seg_cnt] = np.int8(cat)
-                    else:
-                        overflowed = True
-                    if tied > 1:
-                        if tie_len + tied <= cap_ties:
+                        if tied > 1:
                             for st in range(lo, hi):
                                 if sstate_cost[st] <= thr:
                                     tie_states[tie_len] = st
                                     tie_len += 1
-                        else:
-                            overflowed = True
-                            tie_len += tied
-                    if seg_cnt < cap_segs:
                         tie_offsets[seg_cnt + 1] = tie_len
-                    seg_cnt += 1
+                        seg_cnt += 1
+                    else:
+                        if not overflowed:
+                            overflowed = True
+                            first_ov_s = np.int64(s)
+                            ov_seg_cnt = seg_cnt
+                            ov_tie_len = tie_len
+                        seg_cnt += 1
+                        tie_len += need_ties
                     continue
 
             if keep_em:
@@ -1030,24 +1185,64 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
                 n_segs, ch, act, _multi_tied, thr = _assign_sample_switching(
                     np.int64(s), block, panel, scratch, seg_tmp, summary
                 )
+            elif use_tiled:
+                # Tiled pass already checked uninformative and failed _certifies_assignment: skip redundant cert check.
+                _fill_emissions_sample(
+                    np.int64(s), em_mode, block.log_probs, block.unknown_cost_by_sample,
+                    c0b, kw_cb, ww_b, d_tab, w_tab, k_tab,
+                    row_slots_t, panel.pair_slots_t,
+                    block.bin_starts, block.bin_stops, bin_cstart, bin_cstop,
+                    panel.haplotypes, first, second, k, scratch.f_d1, scratch.h_col, sem,
+                )
+                n_segs, ch, act, _multi_tied, thr = _assign_sample_switching(
+                    np.int64(s), block, panel, scratch, seg_tmp, summary
+                )
             else:
                 n_segs, ch, act, _multi_tied, thr = _assign_sample_rle(
                     np.int64(s), block, panel, scratch, seg_tmp, summary
                 )
             cert_hits += ch
             active_cnt += act
+            need_ties = np.int64(0)
             for idx in range(n_segs):
-                if seg_cnt < cap_segs:
+                nt = out_n_ties[idx]
+                if nt > 1:
+                    need_ties += nt
+            if allow_grow:
+                if seg_cnt + n_segs > cap_segs:
+                    new_cap = max(cap_segs * 2, seg_cnt + n_segs)
+                    nb0 = np.empty(new_cap, dtype=np.int32)
+                    nb1 = np.empty(new_cap, dtype=np.int32)
+                    na = np.empty(new_cap, dtype=np.int16)
+                    nb = np.empty(new_cap, dtype=np.int16)
+                    nc = np.empty(new_cap, dtype=np.int8)
+                    nto = np.zeros(new_cap + 1, dtype=np.int64)
+                    for ii in range(seg_cnt):
+                        nb0[ii] = seg_bstart[ii]
+                        nb1[ii] = seg_bstop[ii]
+                        na[ii] = seg_a[ii]
+                        nb[ii] = seg_b[ii]
+                        nc[ii] = seg_cat[ii]
+                    for ii in range(seg_cnt + 1):
+                        nto[ii] = tie_offsets[ii]
+                    seg_bstart, seg_bstop, seg_a, seg_b, seg_cat, tie_offsets = nb0, nb1, na, nb, nc, nto
+                    cap_segs = new_cap
+                if tie_len + need_ties > cap_ties:
+                    new_tcap = max(cap_ties * 2, tie_len + need_ties)
+                    nts = np.empty(new_tcap, dtype=np.int32)
+                    for ii in range(tie_len):
+                        nts[ii] = tie_states[ii]
+                    tie_states = nts
+                    cap_ties = new_tcap
+            if (not overflowed) and seg_cnt + n_segs <= cap_segs and tie_len + need_ties <= cap_ties:
+                for idx in range(n_segs):
                     seg_bstart[seg_cnt] = out_bstart[idx]
                     seg_bstop[seg_cnt] = out_bstop[idx]
                     seg_a[seg_cnt] = out_a[idx]
                     seg_b[seg_cnt] = out_b[idx]
                     seg_cat[seg_cnt] = out_cat[idx]
-                else:
-                    overflowed = True
-                nt = out_n_ties[idx]
-                if nt > 1:
-                    if tie_len + nt <= cap_ties:
+                    nt = out_n_ties[idx]
+                    if nt > 1:
                         if n_segs == 1:
                             for st in range(n_states):
                                 if summary_mask[s, st] != 0:
@@ -1063,15 +1258,22 @@ def _assign_range_core(s_lo, s_hi, block, panel, unique, tile_ws, scratch, seg_t
                                 if -(a_rep[st] + b_rep_row[st]) <= rep_thr:
                                     tie_states[tie_len] = st
                                     tie_len += 1
-                    else:
-                        overflowed = True
-                        tie_len += nt
-                if seg_cnt < cap_segs:
                     tie_offsets[seg_cnt + 1] = tie_len
-                seg_cnt += 1
+                    seg_cnt += 1
+            else:
+                if not overflowed:
+                    overflowed = True
+                    first_ov_s = np.int64(s)
+                    ov_seg_cnt = seg_cnt
+                    ov_tie_len = tie_len
+                seg_cnt += n_segs
+                tie_len += need_ties
 
-    seg_offsets[s_hi - s_lo] = seg_cnt
-    return seg_cnt, tie_len, cert_hits, active_cnt, overflowed
+    seg_offsets[s_hi - s_lo] = np.int32(seg_cnt)
+    return (
+        seg_cnt, tie_len, cert_hits, active_cnt, overflowed, first_ov_s, ov_seg_cnt, ov_tie_len,
+        seg_bstart, seg_bstop, seg_a, seg_b, seg_cat, tie_offsets, tie_states,
+    )
 
 
 @kernel(
@@ -1087,7 +1289,7 @@ def assign_serial(
     bin_starts, bin_stops, bin_cstart, bin_cstop, haplotypes, first, second,
     penalties, unknown_entry, k, tie, uninformative, obs_bin_counts,
 ):
-    """One-thread Option 4B + H4 A-step with bin-streaming unique-slot tiling and dynamic RLE sizing."""
+    """One-thread Option 4B + H4 A-step with adaptive-tile unique-slot streaming and growable RLE buffers."""
     n = c0b.shape[0]
     n_bins = c0b.shape[1]
     n_pairs = len(first)
@@ -1130,32 +1332,21 @@ def assign_serial(
     )
     tile_ws, scratch, seg_tmp = _alloc_worker_scratch(n_states, max(1, n_bins), max(1, k), np.int64(max_u))
     seg_offsets = np.zeros(n + 1, dtype=np.int32)
-    rle_out = _alloc_rle_out(seg_offsets, max(64, n * 2), max(64, n * 4))
+    rle_out = _alloc_rle_out(seg_offsets, max(64, n * 4), max(64, n * 8))
 
-    seg_cnt, tie_len, cert_hits, active_cnt, overflowed = _assign_range_core(
+    (
+        seg_cnt, tie_len, cert_hits, active_cnt, _ov, _fov, _os, _ot,
+        seg_bstart, seg_bstop, seg_a, seg_b, seg_cat, tie_offsets, tie_states,
+    ) = _assign_range_core(
         np.int64(0), np.int64(n), block, panel, unique, tile_ws, scratch, seg_tmp, summary, rle_out
     )
-
-    if overflowed:
-        summary.summary_mask[:, :] = 0
-        rle_out = _alloc_rle_out(seg_offsets, np.int64(seg_cnt), np.int64(tie_len))
-        seg_cnt, tie_len, cert_hits, active_cnt, _ = _assign_range_core(
-            np.int64(0), np.int64(n), block, panel, unique, tile_ws, scratch, seg_tmp, summary, rle_out
-        )
-        return (
-            summary.assignments, summary.per_sample_cost, summary.unknown_slots,
-            summary.summary_mask, summary.unknown_float,
-            seg_offsets, rle_out.seg_bstart, rle_out.seg_bstop,
-            rle_out.seg_a, rle_out.seg_b, rle_out.seg_cat, rle_out.tie_offsets, rle_out.tie_states,
-            cert_hits, active_cnt,
-        )
 
     return (
         summary.assignments, summary.per_sample_cost, summary.unknown_slots,
         summary.summary_mask, summary.unknown_float,
-        seg_offsets, rle_out.seg_bstart[:seg_cnt].copy(), rle_out.seg_bstop[:seg_cnt].copy(),
-        rle_out.seg_a[:seg_cnt].copy(), rle_out.seg_b[:seg_cnt].copy(), rle_out.seg_cat[:seg_cnt].copy(),
-        rle_out.tie_offsets[: seg_cnt + 1].copy(), rle_out.tie_states[:tie_len].copy(), cert_hits, active_cnt,
+        seg_offsets, seg_bstart[:seg_cnt].copy(), seg_bstop[:seg_cnt].copy(),
+        seg_a[:seg_cnt].copy(), seg_b[:seg_cnt].copy(), seg_cat[:seg_cnt].copy(),
+        tie_offsets[: seg_cnt + 1].copy(), tie_states[:tie_len].copy(), cert_hits, active_cnt,
     )
 
 
@@ -1279,8 +1470,14 @@ def assign_batch_parallel(
     n_workers = w_count if w_count < n_tasks else n_tasks
 
     max_task_n = min(n, ((n_tiles + n_slices - 1) // n_slices) * _ASSIGN_TILE)
-    cap_segs = max(8, max_task_n * 2)
-    cap_ties = max(16, max_task_n * 4)
+    # Size initial per-task RLE capacities generously within a bounded 16 MiB total scratch ceiling so switching
+    # and high-tie K=30 workloads never overflow; if a massive batch still overflows, only the tail from first_ov_s retries.
+    seg_budget_per_s = (8 << 20) // max(1, n_tasks * max_task_n * 21)
+    segs_per_s = min(max(1, n_bins), max(4, min(8, seg_budget_per_s)))
+    tie_budget_per_s = (8 << 20) // max(1, n_tasks * max_task_n * 4)
+    ties_per_s = max(4, min(max(16, 2 * k), tie_budget_per_s))
+    cap_segs = max(64, max_task_n * segs_per_s)
+    cap_ties = max(64, max_task_n * ties_per_s)
 
     t_seg_off = np.zeros((n_tasks, max_task_n + 1), dtype=np.int32)
     t_bstart = np.empty((n_tasks, cap_segs), dtype=np.int32)
@@ -1293,6 +1490,9 @@ def assign_batch_parallel(
     t_n_segs = np.zeros(n_tasks, dtype=np.int32)
     t_n_ties = np.zeros(n_tasks, dtype=np.int64)
     t_overflow = np.zeros(n_tasks, dtype=np.bool_)
+    t_first_ov_s = np.zeros(n_tasks, dtype=np.int64)
+    t_ov_seg = np.zeros(n_tasks, dtype=np.int64)
+    t_ov_tie = np.zeros(n_tasks, dtype=np.int64)
     t_hits = np.zeros(n_tasks, dtype=np.int64)
     t_act = np.zeros(n_tasks, dtype=np.int64)
 
@@ -1309,12 +1509,13 @@ def assign_batch_parallel(
             summary = _SummaryOut(assignments[p], per_sample_cost[p], unknown_slots[p], unknown_float[p], summary_mask[p])
             rle_out = _RleOut(
                 t_seg_off[t], t_bstart[t], t_bstop[t], t_a[t], t_b[t], t_cat[t],
-                t_tie_off[t], t_tie_st[t], np.int64(cap_segs), np.int64(cap_ties),
+                t_tie_off[t], t_tie_st[t], np.int64(cap_segs), np.int64(cap_ties), np.bool_(False),
             )
-            ns, nt, hits, act, ov = _assign_range_core(
+            ns, nt, hits, act, ov, fov, oseg, otie, _b0, _b1, _sa, _sb, _sc, _to, _ts = _assign_range_core(
                 np.int64(s_lo), np.int64(s_hi), block, panel, unique, tile_ws, scratch, seg_tmp, summary, rle_out
             )
             t_n_segs[t], t_n_ties[t], t_overflow[t], t_hits[t], t_act[t] = ns, nt, ov, hits, act
+            t_first_ov_s[t], t_ov_seg[t], t_ov_tie[t] = fov, oseg, otie
 
     task_local_seg = np.zeros(n_tasks, dtype=np.int32)
     task_local_tie = np.zeros(n_tasks, dtype=np.int64)
@@ -1369,28 +1570,1086 @@ def assign_batch_parallel(
                 for j in range(nt):
                     all_tie_states[dst_tie + j] = t_tie_st[t, j]
             else:
-                for s in range(s_lo, s_hi):
+                # Copy the non-overflowed prefix [s_lo, first_ov_s) intact and recompute only [first_ov_s, s_hi).
+                fov = int(t_first_ov_s[t])
+                oseg = int(t_ov_seg[t])
+                otie = int(t_ov_tie[t])
+                for s in range(s_lo, fov):
+                    all_seg_offsets[p, s] = l_seg + t_seg_off[t, s - s_lo]
+                for i in range(oseg):
+                    all_seg_bstart[dst_seg + i] = t_bstart[t, i]
+                    all_seg_bstop[dst_seg + i] = t_bstop[t, i]
+                    all_seg_a[dst_seg + i] = t_a[t, i]
+                    all_seg_b[dst_seg + i] = t_b[t, i]
+                    all_seg_cat[dst_seg + i] = t_cat[t, i]
+                    all_tie_offsets[dst_to + i + 1] = l_tie + t_tie_off[t, i + 1]
+                for j in range(otie):
+                    all_tie_states[dst_tie + j] = t_tie_st[t, j]
+                rem_segs = ns - oseg
+                rem_ties = nt - otie
+                for s in range(fov, s_hi):
                     for st in range(n_states):
                         summary_mask[p, s, st] = 0
-                tmp_seg_off = np.empty((s_hi - s_lo) + 1, dtype=np.int32)
-                tmp_tie_off = np.zeros(ns + 1, dtype=np.int64)
+                tmp_seg_off = np.empty((s_hi - fov) + 1, dtype=np.int32)
+                tmp_tie_off = np.zeros(rem_segs + 1, dtype=np.int64)
                 tile_ws, scratch, seg_tmp = _alloc_worker_scratch(n_states, b_alloc, k_alloc, np.int64(max_u))
                 panel = _PanelData(all_row_slots[p], all_pair_slots[p], batch[p])
                 unique = _UniqueSlots(p_u_offsets[p], p_u_slots[p], p_local_id[p])
                 summary = _SummaryOut(assignments[p], per_sample_cost[p], unknown_slots[p], unknown_float[p], summary_mask[p])
                 rle_out = _RleOut(
-                    tmp_seg_off, all_seg_bstart[dst_seg : dst_seg + ns], all_seg_bstop[dst_seg : dst_seg + ns],
-                    all_seg_a[dst_seg : dst_seg + ns], all_seg_b[dst_seg : dst_seg + ns],
-                    all_seg_cat[dst_seg : dst_seg + ns], tmp_tie_off, all_tie_states[dst_tie : dst_tie + nt],
-                    np.int64(ns), np.int64(nt),
+                    tmp_seg_off, all_seg_bstart[dst_seg + oseg : dst_seg + ns], all_seg_bstop[dst_seg + oseg : dst_seg + ns],
+                    all_seg_a[dst_seg + oseg : dst_seg + ns], all_seg_b[dst_seg + oseg : dst_seg + ns],
+                    all_seg_cat[dst_seg + oseg : dst_seg + ns], tmp_tie_off, all_tie_states[dst_tie + otie : dst_tie + nt],
+                    np.int64(rem_segs), np.int64(rem_ties), np.bool_(False),
                 )
                 _assign_range_core(
-                    np.int64(s_lo), np.int64(s_hi), block, panel, unique, tile_ws, scratch, seg_tmp, summary, rle_out
+                    np.int64(fov), np.int64(s_hi), block, panel, unique, tile_ws, scratch, seg_tmp, summary, rle_out
                 )
-                for s in range(s_lo, s_hi):
-                    all_seg_offsets[p, s] = l_seg + tmp_seg_off[s - s_lo]
+                for s in range(fov, s_hi):
+                    all_seg_offsets[p, s] = l_seg + oseg + tmp_seg_off[s - fov]
+                for i in range(rem_segs):
+                    all_tie_offsets[dst_to + oseg + i + 1] = l_tie + otie + tmp_tie_off[i + 1]
+
+    return (
+        assignments, per_sample_cost, unknown_slots, summary_mask, unknown_float,
+        panel_seg_ptr, panel_tie_ptr, all_seg_offsets, all_seg_bstart, all_seg_bstop,
+        all_seg_a, all_seg_b, all_seg_cat, all_tie_offsets, all_tie_states, cert_hits, active_cnt,
+    )
+
+
+@kernel(
+    overloads="i64*2, f64[2]:ro*2, f64[2]*3, i32[2]*2, i64[1]*2, i64[1]:ro*2, f64[3]*3, i64",
+    cache=True, parallel=True, nogil=True,
+)
+def _fill_shared_tile_emissions(
+    s0, s_len, c0b, kw_cb, d_tab, w_tab, k_tab,
+    distinct_row_slots_t, distinct_pair_slots_t, pair_i, pair_j,
+    bin_cstart, bin_cstop, d_f_d1, d_row_em, d_pair_em, workers,
+):
+    """Fill distinct-row and distinct-pair bin emissions once for sample tile [s0, s0 + s_len)."""
+    n_bins = c0b.shape[1]
+    n_rows = distinct_row_slots_t.shape[1]
+    n_pairs = distinct_pair_slots_t.shape[1]
+    if workers > 1 and n_bins >= workers:
+        for b in prange(n_bins):
+            cs = bin_cstart[b]
+            ce = bin_cstop[b]
+            for dr in range(n_rows):
+                for u in range(s_len):
+                    d_f_d1[b, dr, u] = 0.0
+                    d_row_em[b, dr, u] = kw_cb[s0 + u, b]
+                for c in range(cs, ce):
+                    sl = distinct_row_slots_t[c, dr]
+                    if sl != 0:
+                        d_row = d_tab[sl]
+                        k_row = k_tab[sl]
+                        for u in range(s_len):
+                            s = s0 + u
+                            d_f_d1[b, dr, u] += d_row[s]
+                            d_row_em[b, dr, u] += k_row[s]
+            for dp in range(n_pairs):
+                ri = pair_i[dp]
+                rj = pair_j[dp]
+                for u in range(s_len):
+                    d_pair_em[b, dp, u] = c0b[s0 + u, b] + (d_f_d1[b, ri, u] + d_f_d1[b, rj, u])
+                for c in range(cs, ce):
+                    sl = distinct_pair_slots_t[c, dp]
+                    if sl != 0:
+                        w_row = w_tab[sl]
+                        for u in range(s_len):
+                            d_pair_em[b, dp, u] += w_row[s0 + u]
+    else:
+        for b in range(n_bins):
+            cs = bin_cstart[b]
+            ce = bin_cstop[b]
+            for dr in range(n_rows):
+                for u in range(s_len):
+                    d_f_d1[b, dr, u] = 0.0
+                    d_row_em[b, dr, u] = kw_cb[s0 + u, b]
+                for c in range(cs, ce):
+                    sl = distinct_row_slots_t[c, dr]
+                    if sl != 0:
+                        d_row = d_tab[sl]
+                        k_row = k_tab[sl]
+                        for u in range(s_len):
+                            s = s0 + u
+                            d_f_d1[b, dr, u] += d_row[s]
+                            d_row_em[b, dr, u] += k_row[s]
+            if workers > 1 and n_pairs >= 64:
+                for dp in prange(n_pairs):
+                    ri = pair_i[dp]
+                    rj = pair_j[dp]
+                    for u in range(s_len):
+                        d_pair_em[b, dp, u] = c0b[s0 + u, b] + (d_f_d1[b, ri, u] + d_f_d1[b, rj, u])
+                    for c in range(cs, ce):
+                        sl = distinct_pair_slots_t[c, dp]
+                        if sl != 0:
+                            w_row = w_tab[sl]
+                            for u in range(s_len):
+                                d_pair_em[b, dp, u] += w_row[s0 + u]
+            else:
+                for dp in range(n_pairs):
+                    ri = pair_i[dp]
+                    rj = pair_j[dp]
+                    for u in range(s_len):
+                        d_pair_em[b, dp, u] = c0b[s0 + u, b] + (d_f_d1[b, ri, u] + d_f_d1[b, rj, u])
+                    for c in range(cs, ce):
+                        sl = distinct_pair_slots_t[c, dp]
+                        if sl != 0:
+                            w_row = w_tab[sl]
+                            for u in range(s_len):
+                                d_pair_em[b, dp, u] += w_row[s0 + u]
+
+
+@kernel(overloads=_OVERLOADS["_assign_sample_rle"], cache=True, nogil=True)
+def _eval_one_sample_from_em(s, block, panel, scratch, seg_tmp, summary):
+    """Evaluate one active sample from prefilled scratch.em[n_bins, n_states].
+
+    Returns ``(n_segs, cert_hit, active_inc, is_cert, thr)``.
+    """
+    k = block.k
+    first = block.first
+    second = block.second
+    n_bins = block.c0b.shape[1]
+    n_pairs = len(first)
+    n_states = n_pairs + k + 1
+    st_uu = n_pairs + k
+    em = scratch.em
+    const_tot = scratch.const_tot
+    for st in range(n_states):
+        const_tot[st] = 0.0
+    m_all = 0.0
+    for b in range(n_bins):
+        em_b = em[b]
+        mb = em_b[0]
+        const_tot[0] += mb
+        for st in range(1, n_states):
+            v = em_b[st]
+            const_tot[st] += v
+            if v > mb:
+                mb = v
+        m_all += mb
+    add_pen = block.unknown_entry if block.unknown_entry >= 0.0 else 0.0
+    drop_pen = -block.unknown_entry if block.unknown_entry < 0.0 else 0.0
+    v_const = -np.inf
+    for st in range(n_states):
+        tot = const_tot[st]
+        if st < n_pairs:
+            tot -= 2.0 * drop_pen
+        elif st < st_uu:
+            tot -= add_pen + drop_pen
+        else:
+            tot -= 2.0 * add_pen
+        const_tot[st] = tot
+        if tot > v_const:
+            v_const = tot
+    tie = block.tie
+    state_cost = scratch.state_cost
+    for st in range(n_states):
+        state_cost[st] = -const_tot[st]
+    if _certifies_assignment(n_bins, block.min_pen, v_const, m_all, tie, block.unknown_entry, state_cost, n_pairs, k):
+        thr = -v_const + tie
+        a0, a1, cat, tied, _, _ = _write_certified_summary(
+            s, n_pairs, k, thr, v_const, state_cost, first, second, summary
+        )
+        out_bstart, out_bstop, out_a, out_b, out_cat, out_n_ties = seg_tmp
+        out_bstart[0] = 0
+        out_bstop[0] = n_bins
+        out_a[0] = np.int16(a0)
+        out_b[0] = np.int16(a1)
+        out_cat[0] = np.int8(cat)
+        out_n_ties[0] = tied
+        return 1, 1, 1, True, thr
+    n_segs, ch, act, _mt, thr = _assign_sample_switching(s, block, panel, scratch, seg_tmp, summary)
+    return n_segs, ch, act, False, thr
+
+
+@kernel(overloads=_OVERLOADS["_eval_core_group_tile"], cache=True, nogil=True)
+def _eval_core_group_tile(
+    g, s0, s_len, c_block, dummy_panel, core_rows, core_pairs, d_row_em, d_pair_em, c_scratch, c_seg_tmp, core_tile
+):
+    """Solve core C_g (k_c = k - 1 rows at full-K penalties) on sample tile [s0, s0 + s_len)."""
+    k_c = c_block.k
+    n_bins = c_block.c0b.shape[1]
+    n_c_pairs = len(c_block.first)
+    n_c_states = n_c_pairs + k_c + 1
+    st_uu = n_c_pairs + k_c
+    ww_b = c_block.ww_b
+    uninformative = c_block.uninformative
+    sem = c_scratch.em
+    salpha = c_scratch.alpha
+    sbeta = c_scratch.beta
+    out_bstart, out_bstop, out_a, out_b, out_cat, out_n_ties = c_seg_tmp
+    c_summary = _SummaryOut(
+        core_tile.c_asg[g], core_tile.c_cost[g], core_tile.c_unk_slots[g], core_tile.c_unk_float[g], core_tile.c_mask[g]
+    )
+    seg_off = core_tile.c_seg_off[g]
+    bstart = core_tile.c_bstart[g]
+    bstop = core_tile.c_bstop[g]
+    sa = core_tile.c_a[g]
+    sb = core_tile.c_b[g]
+    scat = core_tile.c_cat[g]
+    tie_off = core_tile.c_tie_off[g]
+    tie_st = core_tile.c_tie_st[g]
+    cap_segs = core_tile.c_cap_segs
+    cap_ties = core_tile.c_cap_ties
+
+    seg_cnt = np.int64(0)
+    tie_len = np.int64(0)
+    tie_off[0] = 0
+    for u in range(s_len):
+        s = s0 + u
+        seg_off[u] = np.int32(seg_cnt)
+        core_tile.c_valid[g, u] = False
+        core_tile.c_is_cert[g, u] = False
+        core_tile.c_mask_tied[g, u] = False
+        if uninformative[s]:
+            continue
+        for st in range(n_c_states):
+            core_tile.c_mask[g, u, st] = 0
+        for b in range(n_bins):
+            sem_b = sem[b]
+            mb = -np.inf
+            for cp in range(n_c_pairs):
+                v = d_pair_em[b, core_pairs[cp], u]
+                sem_b[cp] = v
+                if v > mb:
+                    mb = v
+            for r in range(k_c):
+                v = d_row_em[b, core_rows[r], u]
+                sem_b[n_c_pairs + r] = v
+                if v > mb:
+                    mb = v
+            v = ww_b[s, b]
+            sem_b[st_uu] = v
+            if v > mb:
+                mb = v
+            core_tile.c_m_bin[g, b, u] = mb
+
+        n_segs, _ch, _act, is_cert, thr = _eval_one_sample_from_em(
+            np.int64(u), c_block, dummy_panel, c_scratch, c_seg_tmp, c_summary
+        )
+        need_ties = np.int64(0)
+        for idx in range(n_segs):
+            nt = out_n_ties[idx]
+            if nt > 1:
+                need_ties += nt
+        if seg_cnt + n_segs > cap_segs or tie_len + need_ties > cap_ties:
+            continue
+
+        core_tile.c_v[g, u] = -core_tile.c_cost[g, u]
+        core_tile.c_is_cert[g, u] = is_cert
+        n_m = 0
+        for st in range(n_c_states):
+            if core_tile.c_mask[g, u, st] != 0:
+                n_m += 1
+        core_tile.c_mask_tied[g, u] = n_m > 1
+        if not is_cert:
+            for b in range(n_bins):
+                a_b = salpha[b]
+                b_b = sbeta[b]
+                e_b = sem[b]
+                ma = -np.inf
+                meb = -np.inf
+                for st in range(n_c_states):
+                    va = a_b[st]
+                    if va > ma:
+                        ma = va
+                    veb = e_b[st] + b_b[st]
+                    if veb > meb:
+                        meb = veb
+                core_tile.c_max_alpha[g, b, u] = ma
+                core_tile.c_max_ebeta[g, b, u] = meb
+
+        for idx in range(n_segs):
+            bstart[seg_cnt] = out_bstart[idx]
+            bstop[seg_cnt] = out_bstop[idx]
+            sa[seg_cnt] = out_a[idx]
+            sb[seg_cnt] = out_b[idx]
+            scat[seg_cnt] = out_cat[idx]
+            nt = out_n_ties[idx]
+            if nt > 1:
+                if is_cert or n_segs == 1:
+                    for st in range(n_c_states):
+                        if core_tile.c_mask[g, u, st] != 0:
+                            tie_st[tie_len] = st
+                            tie_len += 1
+                else:
+                    b_rep = out_bstart[idx]
+                    a_rep = salpha[b_rep]
+                    b_rep_row = sbeta[b_rep]
+                    rep_thr = _rep_bin_threshold(a_rep, b_rep_row, n_c_states, thr)
+                    lo, hi = category_bounds(int(out_cat[idx]), n_c_pairs, k_c)
+                    for st in range(lo, hi):
+                        if -(a_rep[st] + b_rep_row[st]) <= rep_thr:
+                            tie_st[tie_len] = st
+                            tie_len += 1
+            tie_off[seg_cnt + 1] = tie_len
+            seg_cnt += 1
+        core_tile.c_valid[g, u] = True
+    seg_off[s_len] = np.int32(seg_cnt)
+
+
+@kernel(overloads=_OVERLOADS["_eval_panel_tile_shared"], cache=True, nogil=True)
+def _eval_panel_tile_shared(
+    p, s0, s_len, block, dummy_panel, maps, d_row_em, d_pair_em, core_tile,
+    scratch, seg_tmp, summary, rle_out, seg_cnt, tie_len, overflowed, first_ov_s, ov_seg_cnt, ov_tie_len,
+):
+    """Evaluate panel p on sample tile [s0, s0 + s_len) using shared distinct-pair emissions & exact UB_D core pruning."""
+    k = block.k
+    first = block.first
+    n_bins = block.c0b.shape[1]
+    n_pairs = len(first)
+    n_states = n_pairs + k + 1
+    st_uu = n_pairs + k
+    ww_b = block.ww_b
+    uninformative = block.uninformative
+    penalties = block.penalties
+    min_pen = block.min_pen
+    tie = block.tie
+    margin = tie if tie > _UNKNOWN_TAPER_END else _UNKNOWN_TAPER_END
+    add_pen = block.unknown_entry if block.unknown_entry >= 0.0 else 0.0
+    drop_pen = -block.unknown_entry if block.unknown_entry < 0.0 else 0.0
+
+    row_inv = maps.row_inverse[p]
+    pair_inv = maps.pair_inverse[p]
+    g = maps.panel_group[p]
+    has_core = g >= 0
+    d_pairs = maps.panel_d_pairs[p]
+    d_row = maps.panel_d_row[p]
+    d_dr = row_inv[d_row] if (has_core and d_row >= 0) else np.int64(0)
+    c_row_map = maps.panel_c_row_map[p]
+    c_st_map = maps.panel_c_st_map[p]
+    n_c_states = core_tile.c_mask.shape[2]
+
+    sem = scratch.em
+    salpha = scratch.alpha
+    sbeta = scratch.beta
+    out_bstart, out_bstop, out_a, out_b, out_cat, out_n_ties = seg_tmp
+    summary_mask = summary.summary_mask
+    (
+        seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, seg_cat,
+        tie_offsets, tie_states, cap_segs, cap_ties, _allow_grow,
+    ) = rle_out
+
+    t_m_d = np.empty((n_bins if has_core else 1, s_len if has_core else 1), dtype=np.float64)
+    t_d_const = np.zeros((k + 1 if has_core else 1, s_len if has_core else 1), dtype=np.float64)
+    if has_core:
+        d_pids = np.empty(k, dtype=np.int64)
+        for j in range(k):
+            d_pids[j] = pair_inv[d_pairs[j]]
+        for b in range(n_bins):
+            r_row = d_row_em[b, d_dr]
+            md_row = t_m_d[b]
+            dc_k = t_d_const[k]
+            for u in range(s_len):
+                v = r_row[u]
+                md_row[u] = v
+                dc_k[u] += v
+            for j in range(k):
+                p_row = d_pair_em[b, d_pids[j]]
+                dc_j = t_d_const[j]
+                for u in range(s_len):
+                    v = p_row[u]
+                    dc_j[u] += v
+                    if v > md_row[u]:
+                        md_row[u] = v
+    cert_hits = np.int64(0)
+    active_cnt = np.int64(0)
+
+    for u in range(s_len):
+        s = s0 + u
+        seg_offsets[s] = np.int32(seg_cnt)
+        if uninformative[s]:
+            _write_uninformative(s, k, st_uu, summary)
+            if (not overflowed) and seg_cnt < cap_segs:
+                seg_bstart[seg_cnt] = 0
+                seg_bstop[seg_cnt] = n_bins
+                seg_a[seg_cnt] = np.int16(k)
+                seg_b[seg_cnt] = np.int16(k)
+                seg_cat[seg_cnt] = np.int8(2)
+                tie_offsets[seg_cnt + 1] = tie_len
+            elif not overflowed:
+                overflowed = True
+                first_ov_s = np.int64(s)
+                ov_seg_cnt = seg_cnt
+                ov_tie_len = tie_len
+            seg_cnt += 1
+            continue
+
+        pruned = False
+        if has_core and core_tile.c_valid[g, u]:
+            v_c = core_tile.c_v[g, u]
+            if math.isfinite(v_c):
+                d_const_max = t_d_const[k, u] - (add_pen + drop_pen)
+                two_drop = 2.0 * drop_pen
+                for j in range(k):
+                    v = t_d_const[j, u] - two_drop
+                    if v > d_const_max:
+                        d_const_max = v
+                slack0 = 1e-11 * max(1.0, abs(v_c), abs(d_const_max))
+                if d_const_max < v_c - (margin + slack0):
+                    if n_bins == 1:
+                        pruned = True
+                    elif core_tile.c_is_cert[g, u]:
+                        if min_pen > 0.0:
+                            m_all_new = 0.0
+                            min_gap = np.inf
+                            for b in range(n_bins):
+                                mc = core_tile.c_m_bin[g, b, u]
+                                md = t_m_d[b, u]
+                                ma = mc if mc > md else md
+                                m_all_new += ma
+                                gap = ma - md
+                                if gap < min_gap:
+                                    min_gap = gap
+                            ub = (m_all_new - min_gap) - min_pen
+                            slack1 = 1e-11 * max(1.0, abs(v_c), abs(ub), abs(m_all_new))
+                            if ub < v_c - (margin + slack1):
+                                pruned = True
+                    else:
+                        in_d = t_m_d[0, u]
+                        in_c = -np.inf
+                        ub = in_d - penalties[0] + core_tile.c_max_ebeta[g, 1, u]
+                        for b in range(1, n_bins):
+                            pen = penalties[b - 1]
+                            ma_prev = core_tile.c_max_alpha[g, b - 1, u]
+                            prev_c = ma_prev if ma_prev > in_c else in_c
+                            enter = prev_c - pen
+                            next_d = (in_d if in_d > enter else enter) + t_m_d[b, u]
+                            leave = in_d - pen
+                            next_c = (in_c if in_c > leave else leave) + core_tile.c_m_bin[g, b, u]
+                            in_d = next_d
+                            in_c = next_c
+                            cand = in_d if b == n_bins - 1 else (in_d - penalties[b] + core_tile.c_max_ebeta[g, b + 1, u])
+                            if cand > ub:
+                                ub = cand
+                        slack1 = 1e-11 * max(1.0, abs(v_c), abs(ub))
+                        if ub < v_c - (margin + slack1):
+                            pruned = True
+
+        if pruned:
+            a_p = int(c_row_map[core_tile.c_asg[g, u, 0]])
+            b_p = int(c_row_map[core_tile.c_asg[g, u, 1]])
+            if a_p > b_p:
+                a_p, b_p = b_p, a_p
+            summary.assignments[s, 0] = a_p
+            summary.assignments[s, 1] = b_p
+            summary.per_sample_cost[s] = core_tile.c_cost[g, u]
+            summary.unknown_slots[s] = core_tile.c_unk_slots[g, u]
+            summary.unknown_float[s] = core_tile.c_unk_float[g, u]
+            if core_tile.c_mask_tied[g, u]:
+                for cst in range(n_c_states):
+                    if core_tile.c_mask[g, u, cst] != 0:
+                        summary_mask[s, c_st_map[cst]] = 1
+            else:
+                summary_mask[s, encode_state(a_p, b_p, n_pairs, k)] = 1
+            cs0 = int(core_tile.c_seg_off[g, u])
+            cs1 = int(core_tile.c_seg_off[g, u + 1])
+            n_segs = cs1 - cs0
+            ct0 = int(core_tile.c_tie_off[g, cs0])
+            ct1 = int(core_tile.c_tie_off[g, cs1])
+            need_ties = ct1 - ct0
+            if core_tile.c_is_cert[g, u]:
+                cert_hits += 1
+            active_cnt += 1
+            if (not overflowed) and seg_cnt + n_segs <= cap_segs and tie_len + need_ties <= cap_ties:
+                for idx in range(cs0, cs1):
+                    seg_bstart[seg_cnt] = core_tile.c_bstart[g, idx]
+                    seg_bstop[seg_cnt] = core_tile.c_bstop[g, idx]
+                    ra = int(c_row_map[core_tile.c_a[g, idx]])
+                    rb = int(c_row_map[core_tile.c_b[g, idx]])
+                    if ra > rb:
+                        ra, rb = rb, ra
+                    seg_a[seg_cnt] = np.int16(ra)
+                    seg_b[seg_cnt] = np.int16(rb)
+                    seg_cat[seg_cnt] = core_tile.c_cat[g, idx]
+                    t0_i = int(core_tile.c_tie_off[g, idx])
+                    t1_i = int(core_tile.c_tie_off[g, idx + 1])
+                    for ti in range(t0_i, t1_i):
+                        tie_states[tie_len] = c_st_map[core_tile.c_tie_st[g, ti]]
+                        tie_len += 1
+                    tie_offsets[seg_cnt + 1] = tie_len
+                    seg_cnt += 1
+            else:
+                if not overflowed:
+                    overflowed = True
+                    first_ov_s = np.int64(s)
+                    ov_seg_cnt = seg_cnt
+                    ov_tie_len = tie_len
+                seg_cnt += n_segs
+                tie_len += need_ties
+            continue
+
+        for b in range(n_bins):
+            sem_b = sem[b]
+            for st in range(n_pairs):
+                sem_b[st] = d_pair_em[b, pair_inv[st], u]
+            for r in range(k):
+                sem_b[n_pairs + r] = d_row_em[b, row_inv[r], u]
+            sem_b[st_uu] = ww_b[s, b]
+        n_segs, ch, act, is_cert, thr = _eval_one_sample_from_em(
+            np.int64(s), block, dummy_panel, scratch, seg_tmp, summary
+        )
+        cert_hits += ch
+        active_cnt += act
+        need_ties = np.int64(0)
+        for idx in range(n_segs):
+            nt = out_n_ties[idx]
+            if nt > 1:
+                need_ties += nt
+        if (not overflowed) and seg_cnt + n_segs <= cap_segs and tie_len + need_ties <= cap_ties:
+            for idx in range(n_segs):
+                seg_bstart[seg_cnt] = out_bstart[idx]
+                seg_bstop[seg_cnt] = out_bstop[idx]
+                seg_a[seg_cnt] = out_a[idx]
+                seg_b[seg_cnt] = out_b[idx]
+                seg_cat[seg_cnt] = out_cat[idx]
+                nt = out_n_ties[idx]
+                if nt > 1:
+                    if is_cert or n_segs == 1:
+                        for st in range(n_states):
+                            if summary_mask[s, st] != 0:
+                                tie_states[tie_len] = st
+                                tie_len += 1
+                    else:
+                        b_rep = out_bstart[idx]
+                        a_rep = salpha[b_rep]
+                        b_rep_row = sbeta[b_rep]
+                        rep_thr = _rep_bin_threshold(a_rep, b_rep_row, n_states, thr)
+                        lo, hi = category_bounds(int(out_cat[idx]), n_pairs, k)
+                        for st in range(lo, hi):
+                            if -(a_rep[st] + b_rep_row[st]) <= rep_thr:
+                                tie_states[tie_len] = st
+                                tie_len += 1
+                tie_offsets[seg_cnt + 1] = tie_len
+                seg_cnt += 1
+        else:
+            if not overflowed:
+                overflowed = True
+                first_ov_s = np.int64(s)
+                ov_seg_cnt = seg_cnt
+                ov_tie_len = tie_len
+            seg_cnt += n_segs
+            tie_len += need_ties
+
+    return seg_cnt, tie_len, cert_hits, active_cnt, overflowed, first_ov_s, ov_seg_cnt, ov_tie_len
+
+
+@kernel(
+    overloads=(
+        "i64, f64[3]:ro*2, f64[2]:ro*3, f64[2]*3, i32[2]*2, i64[1]*2, i64[2]*2,"
+        " i64[1]:ro*4, i64[1]:ro*2, i64[1]:ro*2, f64[1]:ro, f64, i64, f64, b[1]:ro, i32[2]:ro,"
+        " i64[2]*2, i64[1], i64[2], i64[1], i16[2], i32[2], i64*2"
+    ),
+    cache=True, parallel=True, nogil=True,
+)
+def assign_batch_shared_parallel(
+    em_mode, log_probs, unknown_cost_by_sample, c0b, kw_cb, ww_b,
+    d_tab, w_tab, k_tab, distinct_row_slots_t, distinct_pair_slots_t, pair_i, pair_j,
+    row_inverse, pair_inverse,
+    bin_starts, bin_stops, bin_cstart, bin_cstop, first, second, c_first, c_second,
+    penalties, unknown_entry, k, tie, uninformative, obs_bin_counts,
+    group_core_rows, group_core_pairs, panel_group, panel_d_pairs, panel_d_row,
+    panel_c_row_map, panel_c_st_map, tile_w, workers,
+):
+    """Batched Option 4B + H4 A-step sharing distinct-row/pair emissions and exact UB_D core solutions."""
+    b_count = row_inverse.shape[0]
+    n = c0b.shape[0]
+    n_bins = c0b.shape[1]
+    n_pairs = len(first)
+    n_states = n_pairs + k + 1
+    k_c = k - 1
+    n_c_pairs = len(c_first)
+    n_c_states = n_c_pairs + k_c + 1
+    n_groups = group_core_rows.shape[0]
+    n_d_rows = distinct_row_slots_t.shape[1]
+    n_d_pairs = distinct_pair_slots_t.shape[1]
+
+    assignments = np.empty((b_count, n, 2), dtype=np.int64)
+    per_sample_cost = np.zeros((b_count, n), dtype=np.float64)
+    unknown_slots = np.empty((b_count, n), dtype=np.int64)
+    unknown_float = np.zeros((b_count, n), dtype=np.float64)
+    summary_mask = np.zeros((b_count, n, n_states), dtype=np.uint8)
+    all_seg_offsets = np.zeros((b_count, n + 1), dtype=np.int32)
+    panel_seg_ptr = np.zeros(b_count + 1, dtype=np.int64)
+    panel_tie_ptr = np.zeros(b_count + 1, dtype=np.int64)
+
+    if b_count == 0 or n == 0:
+        return (
+            assignments, per_sample_cost, unknown_slots, summary_mask, unknown_float,
+            panel_seg_ptr, panel_tie_ptr, all_seg_offsets,
+            np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.int16), np.empty(0, dtype=np.int16), np.empty(0, dtype=np.int8),
+            np.zeros(b_count, dtype=np.int64), np.empty(0, dtype=np.int32), 0, 0,
+        )
+
+    min_pen = _min_penalty(penalties)
+    block = _BlockData(
+        em_mode, log_probs, unknown_cost_by_sample, c0b, kw_cb, ww_b,
+        d_tab, w_tab, k_tab, bin_starts, bin_stops, bin_cstart, bin_cstop,
+        first, second, penalties, min_pen, unknown_entry, k, tie, uninformative, obs_bin_counts,
+    )
+    dummy_slots = np.zeros((1, 1), dtype=np.int32)
+    dummy_h = np.zeros((1, 1), dtype=np.int64)
+    dummy_panel = _PanelData(dummy_slots, dummy_slots, dummy_h)
+    maps = _PanelMaps(
+        row_inverse, pair_inverse, panel_group, panel_d_pairs, panel_d_row, panel_c_row_map, panel_c_st_map
+    )
+
+    w_count = workers if workers > 1 else 1
+    n_workers = w_count if w_count < b_count else b_count
+    tw = tile_w if tile_w >= 1 else 1
+    if tw > n:
+        tw = n
+
+    seg_budget_per_s = (8 << 20) // max(1, b_count * n * 21)
+    segs_per_s = min(max(1, n_bins), max(4, min(8, seg_budget_per_s)))
+    tie_budget_per_s = (8 << 20) // max(1, b_count * n * 4)
+    ties_per_s = max(4, min(max(16, 2 * k), tie_budget_per_s))
+    cap_segs = max(64, n * segs_per_s)
+    cap_ties = max(64, n * ties_per_s)
+
+    p_bstart = np.empty((b_count, cap_segs), dtype=np.int32)
+    p_bstop = np.empty((b_count, cap_segs), dtype=np.int32)
+    p_a = np.empty((b_count, cap_segs), dtype=np.int16)
+    p_b = np.empty((b_count, cap_segs), dtype=np.int16)
+    p_cat = np.empty((b_count, cap_segs), dtype=np.int8)
+    p_tie_off = np.zeros((b_count, cap_segs + 1), dtype=np.int64)
+    p_tie_st = np.empty((b_count, cap_ties), dtype=np.int32)
+    p_seg_cnt = np.zeros(b_count, dtype=np.int64)
+    p_tie_len = np.zeros(b_count, dtype=np.int64)
+    p_overflow = np.zeros(b_count, dtype=np.bool_)
+    p_first_ov_s = np.full(b_count, n, dtype=np.int64)
+    p_ov_seg = np.zeros(b_count, dtype=np.int64)
+    p_ov_tie = np.zeros(b_count, dtype=np.int64)
+    p_hits = np.zeros(b_count, dtype=np.int64)
+    p_act = np.zeros(b_count, dtype=np.int64)
+
+    d_f_d1 = np.empty((n_bins, max(1, n_d_rows), tw), dtype=np.float64)
+    d_row_em = np.empty((n_bins, max(1, n_d_rows), tw), dtype=np.float64)
+    d_pair_em = np.empty((n_bins, max(1, n_d_pairs), tw), dtype=np.float64)
+
+    g_alloc = max(1, n_groups)
+    c_cap_segs = max(16, tw * n_bins)
+    c_cap_ties = max(256, tw * max(16, 4 * k))
+    core_tile = _CoreTileData(
+        np.zeros((g_alloc, tw), dtype=np.float64),
+        np.zeros((g_alloc, tw), dtype=np.bool_),
+        np.zeros((g_alloc, tw), dtype=np.bool_),
+        np.zeros((g_alloc, tw), dtype=np.bool_),
+        np.zeros((g_alloc, n_bins, tw), dtype=np.float64),
+        np.zeros((g_alloc, n_bins, tw), dtype=np.float64),
+        np.zeros((g_alloc, n_bins, tw), dtype=np.float64),
+        np.empty((g_alloc, tw, 2), dtype=np.int64),
+        np.zeros((g_alloc, tw), dtype=np.float64),
+        np.empty((g_alloc, tw), dtype=np.int64),
+        np.zeros((g_alloc, tw), dtype=np.float64),
+        np.zeros((g_alloc, tw, n_c_states), dtype=np.uint8),
+        np.zeros((g_alloc, tw + 1), dtype=np.int32),
+        np.empty((g_alloc, c_cap_segs), dtype=np.int32),
+        np.empty((g_alloc, c_cap_segs), dtype=np.int32),
+        np.empty((g_alloc, c_cap_segs), dtype=np.int16),
+        np.empty((g_alloc, c_cap_segs), dtype=np.int16),
+        np.empty((g_alloc, c_cap_segs), dtype=np.int8),
+        np.zeros((g_alloc, c_cap_segs + 1), dtype=np.int64),
+        np.empty((g_alloc, c_cap_ties), dtype=np.int32),
+        np.int64(c_cap_segs),
+        np.int64(c_cap_ties),
+    )
+
+    b_alloc = max(1, n_bins)
+    k_alloc = max(1, k)
+    kc_alloc = max(1, k_c)
+    # Preallocate reusable worker scratch outside the sample-tile loop.
+    w_f_d1 = np.empty((n_workers, k_alloc), dtype=np.float64)
+    w_h_col = np.empty((n_workers, k_alloc), dtype=np.int64)
+    w_em = np.empty((n_workers, b_alloc, n_states), dtype=np.float64)
+    w_const = np.empty((n_workers, n_states), dtype=np.float64)
+    w_scost = np.empty((n_workers, n_states), dtype=np.float64)
+    w_bcost = np.empty((n_workers, n_states), dtype=np.float64)
+    w_alpha = np.empty((n_workers, b_alloc, n_states), dtype=np.float64)
+    w_beta = np.empty((n_workers, b_alloc, n_states), dtype=np.float64)
+    w_bwk = np.empty((n_workers, k_alloc), dtype=np.float64)
+    w_bku = np.empty((n_workers, k_alloc), dtype=np.float64)
+    w_gbuf = np.empty((n_workers, n_states), dtype=np.float64)
+    w_gwk = np.empty((n_workers, k_alloc), dtype=np.float64)
+    w_gku = np.empty((n_workers, k_alloc), dtype=np.float64)
+    w_cties = np.empty((n_workers, n_states), dtype=np.int32)
+    w_pties = np.empty((n_workers, n_states), dtype=np.int32)
+    w_sb0 = np.empty((n_workers, b_alloc), dtype=np.int32)
+    w_sb1 = np.empty((n_workers, b_alloc), dtype=np.int32)
+    w_sa = np.empty((n_workers, b_alloc), dtype=np.int16)
+    w_sb = np.empty((n_workers, b_alloc), dtype=np.int16)
+    w_sc = np.empty((n_workers, b_alloc), dtype=np.int8)
+    w_snt = np.empty((n_workers, b_alloc), dtype=np.int32)
+
+    g_workers = w_count if w_count < n_groups else n_groups
+    if g_workers < 1:
+        g_workers = 1
+    cg_f_d1 = np.empty((g_workers, kc_alloc), dtype=np.float64)
+    cg_h_col = np.empty((g_workers, kc_alloc), dtype=np.int64)
+    cg_em = np.empty((g_workers, b_alloc, n_c_states), dtype=np.float64)
+    cg_const = np.empty((g_workers, n_c_states), dtype=np.float64)
+    cg_scost = np.empty((g_workers, n_c_states), dtype=np.float64)
+    cg_bcost = np.empty((g_workers, n_c_states), dtype=np.float64)
+    cg_alpha = np.empty((g_workers, b_alloc, n_c_states), dtype=np.float64)
+    cg_beta = np.empty((g_workers, b_alloc, n_c_states), dtype=np.float64)
+    cg_bwk = np.empty((g_workers, kc_alloc), dtype=np.float64)
+    cg_bku = np.empty((g_workers, kc_alloc), dtype=np.float64)
+    cg_gbuf = np.empty((g_workers, n_c_states), dtype=np.float64)
+    cg_gwk = np.empty((g_workers, kc_alloc), dtype=np.float64)
+    cg_gku = np.empty((g_workers, kc_alloc), dtype=np.float64)
+    cg_cties = np.empty((g_workers, n_c_states), dtype=np.int32)
+    cg_pties = np.empty((g_workers, n_c_states), dtype=np.int32)
+    cg_sb0 = np.empty((g_workers, b_alloc), dtype=np.int32)
+    cg_sb1 = np.empty((g_workers, b_alloc), dtype=np.int32)
+    cg_sa = np.empty((g_workers, b_alloc), dtype=np.int16)
+    cg_sb = np.empty((g_workers, b_alloc), dtype=np.int16)
+    cg_sc = np.empty((g_workers, b_alloc), dtype=np.int8)
+    cg_snt = np.empty((g_workers, b_alloc), dtype=np.int32)
+
+    for s0 in range(0, n, tw):
+        s_len = tw if s0 + tw <= n else n - s0
+        _fill_shared_tile_emissions(
+            np.int64(s0), np.int64(s_len), c0b, kw_cb, d_tab, w_tab, k_tab,
+            distinct_row_slots_t, distinct_pair_slots_t, pair_i, pair_j,
+            bin_cstart, bin_cstop, d_f_d1, d_row_em, d_pair_em, np.int64(w_count),
+        )
+        if n_groups > 0:
+            c_block = _BlockData(
+                em_mode, log_probs, unknown_cost_by_sample, c0b, kw_cb, ww_b,
+                d_tab, w_tab, k_tab, bin_starts, bin_stops, bin_cstart, bin_cstop,
+                c_first, c_second, penalties, min_pen, unknown_entry, k_c, tie,
+                uninformative, obs_bin_counts[s0 : s0 + s_len],
+            )
+            if g_workers > 1:
+                for gw in prange(g_workers):
+                    c_sc = _SampleScratch(
+                        cg_f_d1[gw], cg_h_col[gw], cg_em[gw], cg_const[gw], cg_scost[gw], cg_bcost[gw],
+                        cg_alpha[gw], cg_beta[gw], cg_bwk[gw], cg_bku[gw], cg_gbuf[gw], cg_gwk[gw], cg_gku[gw],
+                        cg_cties[gw], cg_pties[gw],
+                    )
+                    c_st = _SegScratch(cg_sb0[gw], cg_sb1[gw], cg_sa[gw], cg_sb[gw], cg_sc[gw], cg_snt[gw])
+                    for g in range(gw, n_groups, g_workers):
+                        _eval_core_group_tile(
+                            np.int64(g), np.int64(s0), np.int64(s_len), c_block, dummy_panel,
+                            group_core_rows[g], group_core_pairs[g], d_row_em, d_pair_em, c_sc, c_st, core_tile,
+                        )
+            else:
+                c_sc = _SampleScratch(
+                    cg_f_d1[0], cg_h_col[0], cg_em[0], cg_const[0], cg_scost[0], cg_bcost[0],
+                    cg_alpha[0], cg_beta[0], cg_bwk[0], cg_bku[0], cg_gbuf[0], cg_gwk[0], cg_gku[0],
+                    cg_cties[0], cg_pties[0],
+                )
+                c_st = _SegScratch(cg_sb0[0], cg_sb1[0], cg_sa[0], cg_sb[0], cg_sc[0], cg_snt[0])
+                for g in range(n_groups):
+                    _eval_core_group_tile(
+                        np.int64(g), np.int64(s0), np.int64(s_len), c_block, dummy_panel,
+                        group_core_rows[g], group_core_pairs[g], d_row_em, d_pair_em, c_sc, c_st, core_tile,
+                    )
+
+        if n_workers > 1:
+            for w in prange(n_workers):
+                sc = _SampleScratch(
+                    w_f_d1[w], w_h_col[w], w_em[w], w_const[w], w_scost[w], w_bcost[w],
+                    w_alpha[w], w_beta[w], w_bwk[w], w_bku[w], w_gbuf[w], w_gwk[w], w_gku[w],
+                    w_cties[w], w_pties[w],
+                )
+                st_tmp = _SegScratch(w_sb0[w], w_sb1[w], w_sa[w], w_sb[w], w_sc[w], w_snt[w])
+                for p in range(w, b_count, n_workers):
+                    summary = _SummaryOut(
+                        assignments[p], per_sample_cost[p], unknown_slots[p], unknown_float[p], summary_mask[p]
+                    )
+                    rle_out = _RleOut(
+                        all_seg_offsets[p], p_bstart[p], p_bstop[p], p_a[p], p_b[p], p_cat[p],
+                        p_tie_off[p], p_tie_st[p], np.int64(cap_segs), np.int64(cap_ties), np.bool_(False),
+                    )
+                    scnt, tlen, hits, act, ov, fov, oseg, otie = _eval_panel_tile_shared(
+                        np.int64(p), np.int64(s0), np.int64(s_len), block, dummy_panel, maps,
+                        d_row_em, d_pair_em, core_tile, sc, st_tmp, summary, rle_out,
+                        p_seg_cnt[p], p_tie_len[p], p_overflow[p], p_first_ov_s[p], p_ov_seg[p], p_ov_tie[p],
+                    )
+                    p_seg_cnt[p] = scnt
+                    p_tie_len[p] = tlen
+                    p_hits[p] += hits
+                    p_act[p] += act
+                    p_overflow[p] = ov
+                    p_first_ov_s[p] = fov
+                    p_ov_seg[p] = oseg
+                    p_ov_tie[p] = otie
+        else:
+            sc = _SampleScratch(
+                w_f_d1[0], w_h_col[0], w_em[0], w_const[0], w_scost[0], w_bcost[0],
+                w_alpha[0], w_beta[0], w_bwk[0], w_bku[0], w_gbuf[0], w_gwk[0], w_gku[0],
+                w_cties[0], w_pties[0],
+            )
+            st_tmp = _SegScratch(w_sb0[0], w_sb1[0], w_sa[0], w_sb[0], w_sc[0], w_snt[0])
+            for p in range(b_count):
+                summary = _SummaryOut(
+                    assignments[p], per_sample_cost[p], unknown_slots[p], unknown_float[p], summary_mask[p]
+                )
+                rle_out = _RleOut(
+                    all_seg_offsets[p], p_bstart[p], p_bstop[p], p_a[p], p_b[p], p_cat[p],
+                    p_tie_off[p], p_tie_st[p], np.int64(cap_segs), np.int64(cap_ties), np.bool_(False),
+                )
+                scnt, tlen, hits, act, ov, fov, oseg, otie = _eval_panel_tile_shared(
+                    np.int64(p), np.int64(s0), np.int64(s_len), block, dummy_panel, maps,
+                    d_row_em, d_pair_em, core_tile, sc, st_tmp, summary, rle_out,
+                    p_seg_cnt[p], p_tie_len[p], p_overflow[p], p_first_ov_s[p], p_ov_seg[p], p_ov_tie[p],
+                )
+                p_seg_cnt[p] = scnt
+                p_tie_len[p] = tlen
+                p_hits[p] += hits
+                p_act[p] += act
+                p_overflow[p] = ov
+                p_first_ov_s[p] = fov
+                p_ov_seg[p] = oseg
+                p_ov_tie[p] = otie
+
+    any_overflow = False
+    est_ov_segs = 0
+    est_ov_ties = 0
+    for p in range(b_count):
+        if p_overflow[p]:
+            any_overflow = True
+            rs = int(p_seg_cnt[p]) - int(p_ov_seg[p])
+            rt = int(p_tie_len[p]) - int(p_ov_tie[p])
+            if rs > 0:
+                est_ov_segs += rs
+            if rt > 0:
+                est_ov_ties += rt
+
+    ov_tail_seg_start = np.zeros(b_count, dtype=np.int64)
+    ov_tail_tie_start = np.zeros(b_count, dtype=np.int64)
+    if any_overflow:
+        ov_seg_cap = np.int64(max(64, est_ov_segs + 64))
+        ov_tie_cap = np.int64(max(64, est_ov_ties + 64))
+        ov_bstart = np.empty(ov_seg_cap, dtype=np.int32)
+        ov_bstop = np.empty(ov_seg_cap, dtype=np.int32)
+        ov_a = np.empty(ov_seg_cap, dtype=np.int16)
+        ov_b = np.empty(ov_seg_cap, dtype=np.int16)
+        ov_cat = np.empty(ov_seg_cap, dtype=np.int8)
+        ov_tie_off = np.empty(ov_seg_cap, dtype=np.int64)
+        ov_tie_st = np.empty(ov_tie_cap, dtype=np.int32)
+        ov_seg_pos = np.int64(0)
+        ov_tie_pos = np.int64(0)
+        sc = _SampleScratch(
+            w_f_d1[0], w_h_col[0], w_em[0], w_const[0], w_scost[0], w_bcost[0],
+            w_alpha[0], w_beta[0], w_bwk[0], w_bku[0], w_gbuf[0], w_gwk[0], w_gku[0],
+            w_cties[0], w_pties[0],
+        )
+        st_tmp = _SegScratch(w_sb0[0], w_sb1[0], w_sa[0], w_sb[0], w_sc[0], w_snt[0])
+        f_d1 = w_f_d1[0]
+        sem = w_em[0]
+        salpha = w_alpha[0]
+        sbeta = w_beta[0]
+        st_uu = n_pairs + k
+        for p in range(b_count):
+            if not p_overflow[p]:
+                continue
+            ov_tail_seg_start[p] = ov_seg_pos
+            ov_tail_tie_start[p] = ov_tie_pos
+            fov = int(p_first_ov_s[p])
+            seg_cur = np.int64(p_ov_seg[p])
+            tie_cur = np.int64(p_ov_tie[p])
+            row_inv = row_inverse[p]
+            pair_inv = pair_inverse[p]
+            summary = _SummaryOut(
+                assignments[p], per_sample_cost[p], unknown_slots[p], unknown_float[p], summary_mask[p]
+            )
+            for s in range(fov, n):
+                for st in range(n_states):
+                    summary_mask[p, s, st] = 0
+                all_seg_offsets[p, s] = np.int32(seg_cur)
+                if uninformative[s]:
+                    assignments[p, s, 0] = k
+                    assignments[p, s, 1] = k
+                    unknown_slots[p, s] = 2
+                    unknown_float[p, s] = 0.0
+                    per_sample_cost[p, s] = 0.0
+                    summary_mask[p, s, st_uu] = 1
+                    if ov_seg_pos + 1 > ov_seg_cap:
+                        new_cap = max(ov_seg_cap * 2, ov_seg_pos + 1)
+                        nb0 = np.empty(new_cap, dtype=np.int32)
+                        nb1 = np.empty(new_cap, dtype=np.int32)
+                        na = np.empty(new_cap, dtype=np.int16)
+                        nb = np.empty(new_cap, dtype=np.int16)
+                        nc = np.empty(new_cap, dtype=np.int8)
+                        nto = np.empty(new_cap, dtype=np.int64)
+                        for ii in range(ov_seg_pos):
+                            nb0[ii] = ov_bstart[ii]
+                            nb1[ii] = ov_bstop[ii]
+                            na[ii] = ov_a[ii]
+                            nb[ii] = ov_b[ii]
+                            nc[ii] = ov_cat[ii]
+                            nto[ii] = ov_tie_off[ii]
+                        ov_bstart, ov_bstop, ov_a, ov_b, ov_cat, ov_tie_off = nb0, nb1, na, nb, nc, nto
+                        ov_seg_cap = new_cap
+                    ov_bstart[ov_seg_pos] = 0
+                    ov_bstop[ov_seg_pos] = n_bins
+                    ov_a[ov_seg_pos] = np.int16(k)
+                    ov_b[ov_seg_pos] = np.int16(k)
+                    ov_cat[ov_seg_pos] = np.int8(2)
+                    ov_tie_off[ov_seg_pos] = tie_cur
+                    ov_seg_pos += 1
+                    seg_cur += 1
+                    continue
+                for b in range(n_bins):
+                    c0 = c0b[s, b]
+                    kw_c = kw_cb[s, b]
+                    sem_b = sem[b]
+                    cs = bin_cstart[b]
+                    ce = bin_cstop[b]
+                    for r in range(k):
+                        dr = row_inv[r]
+                        da = 0.0
+                        em_r = kw_c
+                        for c in range(cs, ce):
+                            sl = distinct_row_slots_t[c, dr]
+                            if sl != 0:
+                                da += d_tab[sl, s]
+                                em_r += k_tab[sl, s]
+                        f_d1[r] = da
+                        sem_b[n_pairs + r] = em_r
+                    for st in range(n_pairs):
+                        dp = pair_inv[st]
+                        em_st = c0 + (f_d1[first[st]] + f_d1[second[st]])
+                        for c in range(cs, ce):
+                            sl = distinct_pair_slots_t[c, dp]
+                            if sl != 0:
+                                em_st += w_tab[sl, s]
+                        sem_b[st] = em_st
+                    sem_b[st_uu] = ww_b[s, b]
+                n_segs_s, _ch, _act, is_cert, thr = _eval_one_sample_from_em(
+                    np.int64(s), block, dummy_panel, sc, st_tmp, summary
+                )
+                if ov_seg_pos + n_segs_s > ov_seg_cap:
+                    new_cap = max(ov_seg_cap * 2, ov_seg_pos + n_segs_s)
+                    nb0 = np.empty(new_cap, dtype=np.int32)
+                    nb1 = np.empty(new_cap, dtype=np.int32)
+                    na = np.empty(new_cap, dtype=np.int16)
+                    nb = np.empty(new_cap, dtype=np.int16)
+                    nc = np.empty(new_cap, dtype=np.int8)
+                    nto = np.empty(new_cap, dtype=np.int64)
+                    for ii in range(ov_seg_pos):
+                        nb0[ii] = ov_bstart[ii]
+                        nb1[ii] = ov_bstop[ii]
+                        na[ii] = ov_a[ii]
+                        nb[ii] = ov_b[ii]
+                        nc[ii] = ov_cat[ii]
+                        nto[ii] = ov_tie_off[ii]
+                    ov_bstart, ov_bstop, ov_a, ov_b, ov_cat, ov_tie_off = nb0, nb1, na, nb, nc, nto
+                    ov_seg_cap = new_cap
+                for idx in range(n_segs_s):
+                    ov_bstart[ov_seg_pos] = st_tmp.bstart[idx]
+                    ov_bstop[ov_seg_pos] = st_tmp.bstop[idx]
+                    ov_a[ov_seg_pos] = st_tmp.a[idx]
+                    ov_b[ov_seg_pos] = st_tmp.b[idx]
+                    ov_cat[ov_seg_pos] = st_tmp.cat[idx]
+                    nt_s = st_tmp.n_ties[idx]
+                    if nt_s > 1:
+                        if ov_tie_pos + n_states > ov_tie_cap:
+                            new_tcap = max(ov_tie_cap * 2, ov_tie_pos + n_states)
+                            nts = np.empty(new_tcap, dtype=np.int32)
+                            for ii in range(ov_tie_pos):
+                                nts[ii] = ov_tie_st[ii]
+                            ov_tie_st = nts
+                            ov_tie_cap = new_tcap
+                        if is_cert or n_segs_s == 1:
+                            for st in range(n_states):
+                                if summary_mask[p, s, st] != 0:
+                                    ov_tie_st[ov_tie_pos] = st
+                                    ov_tie_pos += 1
+                                    tie_cur += 1
+                        else:
+                            b_rep = st_tmp.bstart[idx]
+                            a_rep = salpha[b_rep]
+                            b_rep_row = sbeta[b_rep]
+                            rep_thr = _rep_bin_threshold(a_rep, b_rep_row, n_states, thr)
+                            lo, hi = category_bounds(int(st_tmp.cat[idx]), n_pairs, k)
+                            for st in range(lo, hi):
+                                if -(a_rep[st] + b_rep_row[st]) <= rep_thr:
+                                    ov_tie_st[ov_tie_pos] = st
+                                    ov_tie_pos += 1
+                                    tie_cur += 1
+                    ov_tie_off[ov_seg_pos] = tie_cur
+                    ov_seg_pos += 1
+                    seg_cur += 1
+            p_seg_cnt[p] = seg_cur
+            p_tie_len[p] = tie_cur
+    else:
+        ov_bstart = np.empty(0, dtype=np.int32)
+        ov_bstop = np.empty(0, dtype=np.int32)
+        ov_a = np.empty(0, dtype=np.int16)
+        ov_b = np.empty(0, dtype=np.int16)
+        ov_cat = np.empty(0, dtype=np.int8)
+        ov_tie_off = np.empty(0, dtype=np.int64)
+        ov_tie_st = np.empty(0, dtype=np.int32)
+
+    cert_hits = 0
+    active_cnt = 0
+    for p in range(b_count):
+        ns = int(p_seg_cnt[p])
+        nt = int(p_tie_len[p])
+        panel_seg_ptr[p + 1] = panel_seg_ptr[p] + ns
+        panel_tie_ptr[p + 1] = panel_tie_ptr[p] + nt
+        all_seg_offsets[p, n] = np.int32(ns)
+        cert_hits += int(p_hits[p])
+        active_cnt += int(p_act[p])
+
+    total_segs = int(panel_seg_ptr[b_count])
+    total_ties = int(panel_tie_ptr[b_count])
+    all_seg_bstart = np.empty(total_segs, dtype=np.int32)
+    all_seg_bstop = np.empty(total_segs, dtype=np.int32)
+    all_seg_a = np.empty(total_segs, dtype=np.int16)
+    all_seg_b = np.empty(total_segs, dtype=np.int16)
+    all_seg_cat = np.empty(total_segs, dtype=np.int8)
+    all_tie_offsets = np.zeros(total_segs + b_count, dtype=np.int64)
+    all_tie_states = np.empty(total_ties, dtype=np.int32)
+
+    for w in prange(n_workers):
+        for p in range(w, b_count, n_workers):
+            ns = int(p_seg_cnt[p])
+            nt = int(p_tie_len[p])
+            dst_seg = int(panel_seg_ptr[p])
+            dst_tie = int(panel_tie_ptr[p])
+            dst_to = dst_seg + p
+            if not p_overflow[p]:
                 for i in range(ns):
-                    all_tie_offsets[dst_to + i + 1] = l_tie + tmp_tie_off[i + 1]
+                    all_seg_bstart[dst_seg + i] = p_bstart[p, i]
+                    all_seg_bstop[dst_seg + i] = p_bstop[p, i]
+                    all_seg_a[dst_seg + i] = p_a[p, i]
+                    all_seg_b[dst_seg + i] = p_b[p, i]
+                    all_seg_cat[dst_seg + i] = p_cat[p, i]
+                    all_tie_offsets[dst_to + i + 1] = p_tie_off[p, i + 1]
+                for j in range(nt):
+                    all_tie_states[dst_tie + j] = p_tie_st[p, j]
+            else:
+                oseg = int(p_ov_seg[p])
+                otie = int(p_ov_tie[p])
+                for i in range(oseg):
+                    all_seg_bstart[dst_seg + i] = p_bstart[p, i]
+                    all_seg_bstop[dst_seg + i] = p_bstop[p, i]
+                    all_seg_a[dst_seg + i] = p_a[p, i]
+                    all_seg_b[dst_seg + i] = p_b[p, i]
+                    all_seg_cat[dst_seg + i] = p_cat[p, i]
+                    all_tie_offsets[dst_to + i + 1] = p_tie_off[p, i + 1]
+                for j in range(otie):
+                    all_tie_states[dst_tie + j] = p_tie_st[p, j]
+                src_seg = int(ov_tail_seg_start[p])
+                src_tie = int(ov_tail_tie_start[p])
+                tail_segs = ns - oseg
+                tail_ties = nt - otie
+                for i in range(tail_segs):
+                    all_seg_bstart[dst_seg + oseg + i] = ov_bstart[src_seg + i]
+                    all_seg_bstop[dst_seg + oseg + i] = ov_bstop[src_seg + i]
+                    all_seg_a[dst_seg + oseg + i] = ov_a[src_seg + i]
+                    all_seg_b[dst_seg + oseg + i] = ov_b[src_seg + i]
+                    all_seg_cat[dst_seg + oseg + i] = ov_cat[src_seg + i]
+                    all_tie_offsets[dst_to + oseg + i + 1] = ov_tie_off[src_seg + i]
+                for j in range(tail_ties):
+                    all_tie_states[dst_tie + otie + j] = ov_tie_st[src_tie + j]
 
     return (
         assignments, per_sample_cost, unknown_slots, summary_mask, unknown_float,
@@ -1628,6 +2887,355 @@ def assign(
 
 
 @kernel(
+    overloads="f64[2], f64[2], f64[1]:ro, f64, i64, f64[2], f64[1]*3, i64[1]*3",
+    cache=True,
+    nogil=True,
+)
+def _viterbi_12_bwd_and_bounds(
+    emissions, alpha, penalties, entry, k, beta, g, best_wk, best_ku, arg_wk, fwd_first, bwd_last
+):
+    """Exact backward DP table plus per-founder divergence bounds ``[fwd_first[r], bwd_last[r]]`` (F199).
+
+    For any founder ``r``:
+    - ``alpha_excl_r[b, st] == alpha[b, st]`` for all ``b <= fwd_first[r]`` and all states ``st`` avoiding ``r``;
+    - ``beta_excl_r[b, st] == beta[b, st]`` for all ``b >= bwd_last[r] + 1`` and all states ``st`` avoiding ``r``.
+    """
+    n_bins, n_states = emissions.shape
+    n_pairs = (k * (k + 1)) >> 1
+    st_uu = n_pairs + k
+    add_pen = entry if entry >= 0.0 else 0.0
+    drop_pen = -entry if entry < 0.0 else 0.0
+
+    for r in range(k):
+        fwd_first[r] = n_bins - 1
+        bwd_last[r] = -1
+
+    # 1. Forward divergence bounds from already-computed alpha[0..n_bins-2].
+    for b in range(n_bins - 1):
+        a_b = alpha[b]
+        for i in range(k):
+            best_wk[i] = -np.inf
+            arg_wk[i] = -1
+        best0 = -np.inf
+        i0 = -1
+        j0 = -1
+        p = 0
+        for i in range(k):
+            row_max = best_wk[i]
+            row_arg = arg_wk[i]
+            for j in range(i, k):
+                v = a_b[p]
+                if v > best0:
+                    best0 = v
+                    i0 = i
+                    j0 = j
+                if v > row_max:
+                    row_max = v
+                    row_arg = j
+                if v > best_wk[j]:
+                    best_wk[j] = v
+                    arg_wk[j] = i
+                p += 1
+            best_wk[i] = row_max
+            arg_wk[i] = row_arg
+        best1 = -np.inf
+        i1 = -1
+        for r in range(k):
+            v = a_b[n_pairs + r]
+            if v > best1:
+                best1 = v
+                i1 = r
+        if i0 >= 0 and fwd_first[i0] > b:
+            fwd_first[i0] = b
+        if j0 >= 0 and fwd_first[j0] > b:
+            fwd_first[j0] = b
+        if i1 >= 0 and fwd_first[i1] > b:
+            fwd_first[i1] = b
+        for i in range(k):
+            aj = arg_wk[i]
+            if aj >= 0 and aj != i and fwd_first[aj] > b:
+                fwd_first[aj] = b
+
+    # 2. Backward DP pass (exact transpose: add_b = drop_pen, drop_b = add_pen) + bwd_last bounds.
+    last = n_bins - 1
+    b_last_row = beta[last]
+    for st in range(n_states):
+        b_last_row[st] = 0.0
+    add_b = drop_pen
+    drop_b = add_pen
+    for b in range(last - 1, -1, -1):
+        b_next = beta[b + 1]
+        em_next = emissions[b + 1]
+        b_cur = beta[b]
+        for st in range(n_states):
+            g[st] = b_next[st] + em_next[st]
+        c1 = penalties[b]
+        c2 = 2.0 * c1
+        c1_ku = c1 + add_b
+        c2_ku = c2 + add_b
+        c2_2u = c2 + 2.0 * add_b
+        c1_uk = c1 + drop_b
+        c2_uk = c2 + drop_b
+        c2_2k = c2 + 2.0 * drop_b
+
+        for i in range(k):
+            best_wk[i] = -np.inf
+            arg_wk[i] = -1
+        best0 = -np.inf
+        i0 = -1
+        j0 = -1
+        p = 0
+        for i in range(k):
+            row_max = best_wk[i]
+            row_arg = arg_wk[i]
+            for j in range(i, k):
+                v = g[p]
+                if v > best0:
+                    best0 = v
+                    i0 = i
+                    j0 = j
+                if v > row_max:
+                    row_max = v
+                    row_arg = j
+                if v > best_wk[j]:
+                    best_wk[j] = v
+                    arg_wk[j] = i
+                p += 1
+            best_wk[i] = row_max
+            arg_wk[i] = row_arg
+        best1 = -np.inf
+        i1 = -1
+        for r in range(k):
+            v = g[n_pairs + r]
+            if v > best1:
+                best1 = v
+                i1 = r
+            w_r = best_wk[r] - c1
+            u_r = v - c1_uk
+            best_ku[r] = w_r if w_r > u_r else u_r
+        if i0 >= 0 and bwd_last[i0] < b:
+            bwd_last[i0] = b
+        if j0 >= 0 and bwd_last[j0] < b:
+            bwd_last[j0] = b
+        if i1 >= 0 and bwd_last[i1] < b:
+            bwd_last[i1] = b
+        for i in range(k):
+            aj = arg_wk[i]
+            if aj >= 0 and aj != i and bwd_last[aj] < b:
+                bwd_last[aj] = b
+
+        best2 = g[st_uu]
+        d2_to_pair = best0 - c2
+        v_tmp = best1 - c2_uk
+        if v_tmp > d2_to_pair:
+            d2_to_pair = v_tmp
+        v_tmp = best2 - c2_2k
+        if v_tmp > d2_to_pair:
+            d2_to_pair = v_tmp
+        p = 0
+        for i in range(k):
+            bi = best_ku[i]
+            floor_i = bi if bi > d2_to_pair else d2_to_pair
+            for j in range(i, k):
+                m = g[p]
+                if floor_i > m:
+                    m = floor_i
+                bj = best_ku[j]
+                if bj > m:
+                    m = bj
+                b_cur[p] = m
+                p += 1
+
+        tail_to_ku = best1 - c1
+        v_tmp = best2 - c1_uk
+        if v_tmp > tail_to_ku:
+            tail_to_ku = v_tmp
+        v_tmp = best0 - c2_ku
+        if v_tmp > tail_to_ku:
+            tail_to_ku = v_tmp
+        for r in range(k):
+            st = n_pairs + r
+            m = g[st]
+            v1 = best_wk[r] - c1_ku
+            if v1 > m:
+                m = v1
+            if tail_to_ku > m:
+                m = tail_to_ku
+            b_cur[st] = m
+
+        m = g[st_uu]
+        v1 = best1 - c1_ku
+        if v1 > m:
+            m = v1
+        v2 = best0 - c2_2u
+        if v2 > m:
+            m = v2
+        b_cur[st_uu] = m
+
+
+@kernel(
+    overloads="f64[2], f64[2], f64[2], f64[1]:ro, f64, i64, i64, i64, i64, f64[1]*4",
+    cache=True,
+    nogil=True,
+)
+def _viterbi_12_excl_range(
+    emissions, alpha, beta, penalties, entry, k, drop_r, b0, b1, cur, nxt, best_wk, best_ku
+):
+    """Exact Viterbi score excluding founder ``drop_r``, advancing only across ``[b0, b1]`` (F199)."""
+    n_pairs = (k * (k + 1)) >> 1
+    st_uu = n_pairs + k
+    if b0 >= b1:
+        a_m = alpha[b0]
+        b_m = beta[b0]
+        best = a_m[st_uu] + b_m[st_uu]
+        p = 0
+        for i in range(k):
+            if i == drop_r:
+                p += k - i
+                continue
+            for j in range(i, k):
+                if j != drop_r:
+                    v = a_m[p] + b_m[p]
+                    if v > best:
+                        best = v
+                p += 1
+        for r in range(k):
+            if r != drop_r:
+                v = a_m[n_pairs + r] + b_m[n_pairs + r]
+                if v > best:
+                    best = v
+        return best
+
+    add_pen = entry if entry >= 0.0 else 0.0
+    drop_pen = -entry if entry < 0.0 else 0.0
+    a_0 = alpha[b0]
+    for st in range(st_uu + 1):
+        cur[st] = a_0[st]
+    use_cur = True
+    for b in range(b0 + 1, b1 + 1):
+        src = cur if use_cur else nxt
+        dst = nxt if use_cur else cur
+        em = emissions[b]
+        c1 = penalties[b - 1]
+        c2 = 2.0 * c1
+        c1_ku = c1 + add_pen
+        c2_ku = c2 + add_pen
+        c2_2u = c2 + 2.0 * add_pen
+        c1_uk = c1 + drop_pen
+        c2_uk = c2 + drop_pen
+        c2_2k = c2 + 2.0 * drop_pen
+
+        for r in range(k):
+            best_wk[r] = -np.inf
+        best0 = -np.inf
+        p = 0
+        for i in range(k):
+            if i == drop_r:
+                p += k - i
+                continue
+            row_max = best_wk[i]
+            for j in range(i, k):
+                if j != drop_r:
+                    v = src[p]
+                    if v > best0:
+                        best0 = v
+                    if v > row_max:
+                        row_max = v
+                    if v > best_wk[j]:
+                        best_wk[j] = v
+                p += 1
+            best_wk[i] = row_max
+
+        best1 = -np.inf
+        for r in range(k):
+            if r == drop_r:
+                best_ku[r] = -np.inf
+                continue
+            v = src[n_pairs + r]
+            if v > best1:
+                best1 = v
+            w_r = best_wk[r] - c1
+            u_r = v - c1_uk
+            best_ku[r] = w_r if w_r > u_r else u_r
+        best2 = src[st_uu]
+
+        d2_to_pair = best0 - c2
+        v_tmp = best1 - c2_uk
+        if v_tmp > d2_to_pair:
+            d2_to_pair = v_tmp
+        v_tmp = best2 - c2_2k
+        if v_tmp > d2_to_pair:
+            d2_to_pair = v_tmp
+        p = 0
+        for i in range(k):
+            if i == drop_r:
+                p += k - i
+                continue
+            bi = best_ku[i]
+            floor_i = bi if bi > d2_to_pair else d2_to_pair
+            for j in range(i, k):
+                if j != drop_r:
+                    m = src[p]
+                    if floor_i > m:
+                        m = floor_i
+                    bj = best_ku[j]
+                    if bj > m:
+                        m = bj
+                    dst[p] = em[p] + m
+                p += 1
+
+        tail_to_ku = best1 - c1
+        v_tmp = best2 - c1_uk
+        if v_tmp > tail_to_ku:
+            tail_to_ku = v_tmp
+        v_tmp = best0 - c2_ku
+        if v_tmp > tail_to_ku:
+            tail_to_ku = v_tmp
+        for r in range(k):
+            if r == drop_r:
+                continue
+            st = n_pairs + r
+            m = src[st]
+            v1 = best_wk[r] - c1_ku
+            if v1 > m:
+                m = v1
+            if tail_to_ku > m:
+                m = tail_to_ku
+            dst[st] = em[st] + m
+
+        m = src[st_uu]
+        v1 = best1 - c1_ku
+        if v1 > m:
+            m = v1
+        v2 = best0 - c2_2u
+        if v2 > m:
+            m = v2
+        dst[st_uu] = em[st_uu] + m
+        use_cur = not use_cur
+
+    final_v = cur if use_cur else nxt
+    b_m = beta[b1]
+    best = final_v[st_uu] + b_m[st_uu]
+    p = 0
+    for i in range(k):
+        if i == drop_r:
+            p += k - i
+            continue
+        for j in range(i, k):
+            if j != drop_r:
+                v = final_v[p] + b_m[p]
+                if v > best:
+                    best = v
+            p += 1
+    for r in range(k):
+        if r != drop_r:
+            v = final_v[n_pairs + r] + b_m[n_pairs + r]
+            if v > best:
+                best = v
+    return best
+
+
+@kernel(
     overloads=(
         "i64*3, b, i64, f64[3]:ro, f64[3]:ro, f64[2]:ro*3, f64[2]*3, i32[2]*2, i32[1]*2, i16[2], i64,"
         " i64[1]:ro*4, i64[2], i64[1]:ro*2, f64[1]:ro, f64*2, i64, f64, b[1]:ro, f64[2]"
@@ -1662,18 +3270,24 @@ def _death_drop_costs_worker(
     k_sw = k if n_bins > 1 else 1
     em_s = np.empty((b_sw if use_tiled else 1, s_sw if use_tiled else 1), dtype=np.float64)
     alpha = np.empty((b_sw, s_sw), dtype=np.float64)
+    beta = np.empty((1, 1), dtype=np.float64)
+    g_bwd = np.empty(s_sw, dtype=np.float64)
     best_wk = np.empty(k_sw, dtype=np.float64)
     best_ku = np.empty(k_sw, dtype=np.float64)
+    arg_wk = np.empty(k_sw, dtype=np.int64)
+    fwd_first = np.empty(k_sw, dtype=np.int64)
+    bwd_last = np.empty(k_sw, dtype=np.int64)
     cur_v = np.empty(s_sw, dtype=np.float64)
     nxt_v = np.empty(s_sw, dtype=np.float64)
 
+    tile_w = _adaptive_tile_width(max(1, n_bins), n_states) if use_tiled else _ASSIGN_TILE
     if use_tiled:
-        u_buf = np.empty((max_u, _ASSIGN_TILE), dtype=np.float64)
-        t_f_d1 = np.empty((k, _ASSIGN_TILE), dtype=np.float64)
-        t_em_keep = np.empty((n_bins if n_bins > 1 else 1, n_states, _ASSIGN_TILE), dtype=np.float64)
-        t_const_tot = np.empty((n_states, _ASSIGN_TILE), dtype=np.float64)
-        t_m_all = np.empty(_ASSIGN_TILE, dtype=np.float64)
-        t_mb = np.empty(_ASSIGN_TILE, dtype=np.float64)
+        u_buf = np.empty((max_u, tile_w), dtype=np.float64)
+        t_f_d1 = np.empty((k, tile_w), dtype=np.float64)
+        t_em_keep = np.empty((n_bins if n_bins > 1 else 1, n_states, tile_w), dtype=np.float64)
+        t_const_tot = np.empty((n_states, tile_w), dtype=np.float64)
+        t_m_all = np.empty(tile_w, dtype=np.float64)
+        t_mb = np.empty(tile_w, dtype=np.float64)
         em = np.empty((1, 1), dtype=np.float64)
         f_d1 = np.empty(1, dtype=np.float64)
         h_col = np.empty(1, dtype=np.int64)
@@ -1691,8 +3305,8 @@ def _death_drop_costs_worker(
     t_lo = (worker * n_tiles) // n_workers
     t_hi = ((worker + 1) * n_tiles) // n_workers
     for tile in range(t_lo, t_hi):
-        s0 = tile * _ASSIGN_TILE
-        s_len = _ASSIGN_TILE if s0 + _ASSIGN_TILE <= n else n - s0
+        s0 = tile * tile_w
+        s_len = tile_w if s0 + tile_w <= n else n - s0
         if use_tiled:
             any_inf = False
             for u in range(s_len):
@@ -1843,17 +3457,40 @@ def _death_drop_costs_worker(
                     em_cur, first, second, penalties, unknown_entry_prev, k,
                     alpha, best_wk, best_ku, used,
                 )
+                n_excl = 0
                 for r in range(k):
-                    if certified[r]:
-                        tile_totals[tile, r] -= const_best[r]
-                    elif not used[r]:
-                        tile_totals[tile, r] -= v_all
-                    else:
-                        v_r = _viterbi_12_fwd_excluding(
-                            em_cur, first, second, penalties, unknown_entry_prev, k, r,
-                            cur_v, nxt_v, best_wk, best_ku,
-                        )
-                        tile_totals[tile, r] -= v_r
+                    if not certified[r] and used[r]:
+                        n_excl += 1
+                if n_excl >= 3 and n_bins > 2:
+                    if beta.shape[0] < n_bins:
+                        beta = np.empty((n_bins, n_states), dtype=np.float64)
+                    _viterbi_12_bwd_and_bounds(
+                        em_cur, alpha, penalties, unknown_entry_prev, k,
+                        beta, g_bwd, best_wk, best_ku, arg_wk, fwd_first, bwd_last,
+                    )
+                    for r in range(k):
+                        if certified[r]:
+                            tile_totals[tile, r] -= const_best[r]
+                        elif not used[r]:
+                            tile_totals[tile, r] -= v_all
+                        else:
+                            v_r = _viterbi_12_excl_range(
+                                em_cur, alpha, beta, penalties, unknown_entry_prev, k, r,
+                                fwd_first[r], bwd_last[r] + 1, cur_v, nxt_v, best_wk, best_ku,
+                            )
+                            tile_totals[tile, r] -= v_r
+                else:
+                    for r in range(k):
+                        if certified[r]:
+                            tile_totals[tile, r] -= const_best[r]
+                        elif not used[r]:
+                            tile_totals[tile, r] -= v_all
+                        else:
+                            v_r = _viterbi_12_fwd_excluding(
+                                em_cur, first, second, penalties, unknown_entry_prev, k, r,
+                                cur_v, nxt_v, best_wk, best_ku,
+                            )
+                            tile_totals[tile, r] -= v_r
             else:
                 for r in range(k):
                     tile_totals[tile, r] -= const_best[r]
@@ -1888,10 +3525,12 @@ def _death_drop_costs_kernel(
     if n == 0 or n_bins == 0 or k < 2:
         return totals
     n_pairs = len(first)
-    # The deletion pass retains all bin emissions for the witness replay.
-    # Above the assignment tile allowance, fill one sample at a time from
-    # the same chunk tables (modes 2 and 3) within the planned DP scratch.
-    use_tiled = em_mode >= 2 and 8 * n_bins * (n_pairs + k + 1) * _ASSIGN_TILE <= _ASSIGN_KEEP_BYTES
+    n_states = n_pairs + k + 1
+    # The deletion pass retains all bin emissions for the witness replay using adaptive tile width inside _ASSIGN_KEEP_BYTES.
+    tile_w = _adaptive_tile_width(max(1, n_bins), n_states)
+    use_tiled = em_mode >= 2 and 8 * n_bins * n_states * tile_w <= _ASSIGN_KEEP_BYTES
+    if not use_tiled:
+        tile_w = _ASSIGN_TILE
     if use_tiled:
         n_chunks = pair_slots.shape[0]
         max_sl = 0
@@ -1914,7 +3553,7 @@ def _death_drop_costs_kernel(
         local_id = np.zeros((1, 1), dtype=np.int16)
         max_u = np.int64(1)
 
-    n_tiles = (n + _ASSIGN_TILE - 1) // _ASSIGN_TILE
+    n_tiles = (n + tile_w - 1) // tile_w
     w_count = workers if workers > 1 else 1
     n_workers = w_count if w_count < n_tiles else n_tiles
     tile_totals = np.zeros((n_tiles, k), dtype=np.float64)
@@ -2010,6 +3649,7 @@ __all__ = [
     "assign",
     "assign_from_slots",
     "assign_batch_parallel",
+    "assign_batch_shared_parallel",
     "death_drop_costs",
     "tie_mask",
     "pair_indices",

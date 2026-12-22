@@ -590,6 +590,156 @@ def lex_emit_scan(row, cst, Rn, Rcn, ec, dos, i):
     _lex_emit_scan_eps(row, cst, Rn, Rcn, ec, dos, i, _LEX_COST_EPS)
 
 
+@kernel(overloads=(), cache=True, inline="always", nogil=True, error_model="numpy")
+def _lex_fast_init(row, cst, eff):
+    """Initialize shifted Lagrangian ``eff[q] = (row[q] - r_off) - _LEX_COST_EPS * (cst[q] - c_off)`` if all finite."""
+    states = len(row)
+    r_off = -np.inf
+    c_off = 0.0
+    for q in range(states):
+        rq = row[q]
+        cq = cst[q]
+        if not (math.isfinite(rq) and math.isfinite(cq)):
+            return False, 0.0, 0.0
+        if rq > r_off:
+            r_off = rq
+            c_off = cq
+    for q in range(states):
+        eff[q] = (row[q] - r_off) - _LEX_COST_EPS * (cst[q] - c_off)
+    return True, r_off, c_off
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True, error_model="numpy")
+def _lex_fast_step(eff, cst, c, R, Rc, Rn, Rcn, S, Sc, ec, dos, i, emit_here, scanned, r_off):
+    """Shifted-Lagrangian lex transition + optional emission + founder-max scan (F017/F021).
+
+    Maintains ``eff[q] = (row[q] - r_off) - _LEX_COST_EPS * (cst[q] - c_off)`` with exact tie-breaking
+    ``(va > vb) | ((va == vb) & (ka < kb))`` and periodic rescaling at ``|G| > 4.0`` so ``|eff|`` stays
+    bounded and ULP stays well below ``_LEX_COST_EPS * c``; hoists ``both`` into O(K) ``(S, Sc)``.
+    """
+    K = len(R)
+    states = len(eff)
+    if not scanned:
+        for x in range(K):
+            R[x] = -np.inf
+            Rc[x] = 0.0
+        q = 0
+        for a in range(K):
+            m = R[a]
+            mc = Rc[a]
+            for t in range(K - a):
+                v = eff[q + t]
+                k = cst[q + t]
+                t1 = (v > m) | ((v == m) & (k < mc))
+                m = v if t1 else m
+                mc = k if t1 else mc
+                r = R[a + t]
+                rc = Rc[a + t]
+                t2 = (v > r) | ((v == r) & (k < rc))
+                R[a + t] = v if t2 else r
+                Rc[a + t] = k if t2 else rc
+            R[a] = m
+            Rc[a] = mc
+            q += K - a
+    G = R[0]
+    Gc = Rc[0]
+    for x in range(1, K):
+        rx = R[x]
+        rxc = Rc[x]
+        tg = (rx > G) | ((rx == G) & (rxc < Gc))
+        G = rx if tg else G
+        Gc = rxc if tg else Gc
+    if abs(G) > 1.0 and math.isfinite(G):
+        for q in range(states):
+            eff[q] -= G
+        for x in range(K):
+            R[x] -= G
+        r_off += G
+        G = 0.0
+    c_eff = c * (1.0 + _LEX_COST_EPS)
+    both = G - 2.0 * c_eff
+    both_c = Gc + 2.0 * c
+    for x in range(K):
+        w = R[x] - c_eff
+        wc = Rc[x] + c
+        tb = (both > w) | ((both == w) & (both_c < wc))
+        S[x] = both if tb else w
+        Sc[x] = both_c if tb else wc
+        Rn[x] = -np.inf
+        Rcn[x] = 0.0
+    q = 0
+    for a in range(K):
+        sa = S[a]
+        sac = Sc[a]
+        m = Rn[a]
+        mc = Rcn[a]
+        for t in range(K - a):
+            sb = S[a + t]
+            sbc = Sc[a + t]
+            ub = (sb > sa) | ((sb == sa) & (sbc < sac))
+            w = sb if ub else sa
+            wc = sbc if ub else sac
+            v = eff[q + t]
+            k = cst[q + t]
+            t1 = (w > v) | ((w == v) & (wc < k))
+            v = w if t1 else v
+            k = wc if t1 else k
+            if emit_here:
+                v += ec[dos[i, q + t]]
+            eff[q + t] = v
+            cst[q + t] = k
+            t3 = (v > m) | ((v == m) & (k < mc))
+            m = v if t3 else m
+            mc = k if t3 else mc
+            r = Rn[a + t]
+            rc = Rcn[a + t]
+            t4 = (v > r) | ((v == r) & (k < rc))
+            Rn[a + t] = v if t4 else r
+            Rcn[a + t] = k if t4 else rc
+        Rn[a] = m
+        Rcn[a] = mc
+        q += K - a
+    return r_off
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True, error_model="numpy")
+def _lex_fast_emit(eff, cst, Rn, Rcn, ec, dos, i):
+    """Shifted-Lagrangian emission + founder-max scan when ``c == +inf``."""
+    K = len(Rn)
+    for x in range(K):
+        Rn[x] = -np.inf
+        Rcn[x] = 0.0
+    q = 0
+    for a in range(K):
+        m = Rn[a]
+        mc = Rcn[a]
+        for t in range(K - a):
+            v = eff[q + t] + ec[dos[i, q + t]]
+            k = cst[q + t]
+            eff[q + t] = v
+            t1 = (v > m) | ((v == m) & (k < mc))
+            m = v if t1 else m
+            mc = k if t1 else mc
+            r = Rn[a + t]
+            rc = Rcn[a + t]
+            t2 = (v > r) | ((v == r) & (k < rc))
+            Rn[a + t] = v if t2 else r
+            Rcn[a + t] = k if t2 else rc
+        Rn[a] = m
+        Rcn[a] = mc
+        q += K - a
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True, error_model="numpy")
+def _lex_fast_finish(row, cst, eff, R, Rc, r_off, c_off, scanned):
+    """Recover exact ``row`` (and ``R`` if scanned) from shifted Lagrangian ``eff``."""
+    for q in range(len(row)):
+        row[q] = eff[q] + r_off + _LEX_COST_EPS * (cst[q] - c_off)
+    if scanned:
+        for x in range(len(R)):
+            R[x] = R[x] + r_off + _LEX_COST_EPS * (Rc[x] - c_off)
+
+
 @kernel(overloads=(), cache=True, nogil=True)
 def forward_sites_lex_reference(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
     """forward_sites_lex() through the per-site accessors: the route of a stretch the window does not hold,
@@ -597,34 +747,55 @@ def forward_sites_lex_reference(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
     K = len(R)
     Rn = np.empty(K)
     Rcn = np.empty(K)
+    S = np.empty(K)
+    Sc = np.empty(K)
+    eff = np.empty(len(row))
     ec = np.empty(ASSEMBLY_CODES)
     scanned = False
+    touched = False
+    fast_ok = False
+    r_off = 0.0
+    c_off = 0.0
     for j in range(j0, j1):
         f, k, r = locate(win, s, j)
         if not site_logs(win, s, f, k, r, e):
             continue
+        if not touched:
+            fast_ok, r_off, c_off = _lex_fast_init(row, cst, eff)
+            touched = True
         centred(e, ec)
         c = site_cost(win, s, f, k, r)
-        if c < np.inf:
-            if not scanned:
-                lex_founder_maxima(row, cst, R, Rc)
-            lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, j - lo, True)
+        if fast_ok and 0.0 < c < 0.05:
+            _lex_fast_finish(row, cst, eff, R, Rc, r_off, c_off, scanned)
+            fast_ok = False
+        if fast_ok:
+            if c < np.inf:
+                r_off = _lex_fast_step(eff, cst, c, R, Rc, Rn, Rcn, S, Sc, ec, dos, j - lo, True, scanned, r_off)
+            else:
+                _lex_fast_emit(eff, cst, Rn, Rcn, ec, dos, j - lo)
         else:
-            lex_emit_scan(row, cst, Rn, Rcn, ec, dos, j - lo)
+            if c < np.inf:
+                if not scanned:
+                    lex_founder_maxima(row, cst, R, Rc)
+                lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, j - lo, True)
+            else:
+                lex_emit_scan(row, cst, Rn, Rcn, ec, dos, j - lo)
         for x in range(K):
             R[x] = Rn[x]
             Rc[x] = Rcn[x]
         scanned = True
+    if touched and fast_ok:
+        _lex_fast_finish(row, cst, eff, R, Rc, r_off, c_off, scanned)
 
 
 @kernel(overloads=overloads_for(__name__, "forward_sites_lex"), cache=True, inline="always", nogil=True)
 def forward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
     """forward_sites() with the lexicographic switch costs.
 
-    Each site's transition and emission run as one pass (lex_fused_step) that also takes the
-    founder maxima the next site's transition reads; bitwise transition_lex() then emit(). A held
-    stretch is read column by column (forward_sites); the values and their order are
-    forward_sites_lex_reference()'s."""
+    Each site's transition and emission run as one pass (shifted Lagrangian when finite, falling back
+    to ``lex_fused_step`` on non-finite inputs) that also takes the founder maxima the next site's
+    transition reads. A held stretch is read column by column (forward_sites); the values and their
+    order are forward_sites_lex_reference()'s."""
     k, step, r = held(win, s, j0, j1)
     if step == 0:
         forward_sites_lex_reference(row, cst, dos, lo, win, s, j0, j1, R, Rc, e)
@@ -632,23 +803,44 @@ def forward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
         K = len(R)
         Rn = np.empty(K)
         Rcn = np.empty(K)
+        S = np.empty(K)
+        Sc = np.empty(K)
+        eff = np.empty(len(row))
         ec = np.empty(ASSEMBLY_CODES)
         costs = win[7]
         scanned = False
+        touched = False
+        fast_ok = False
+        r_off = 0.0
+        c_off = 0.0
         for j in range(j0, j1):
             if held_site(win, r, k, ec):
+                if not touched:
+                    fast_ok, r_off, c_off = _lex_fast_init(row, cst, eff)
+                    touched = True
                 c = costs[r, k]
-                if c < np.inf:
-                    if not scanned:
-                        lex_founder_maxima(row, cst, R, Rc)
-                    lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, j - lo, True)
+                if fast_ok and 0.0 < c < 0.05:
+                    _lex_fast_finish(row, cst, eff, R, Rc, r_off, c_off, scanned)
+                    fast_ok = False
+                if fast_ok:
+                    if c < np.inf:
+                        r_off = _lex_fast_step(eff, cst, c, R, Rc, Rn, Rcn, S, Sc, ec, dos, j - lo, True, scanned, r_off)
+                    else:
+                        _lex_fast_emit(eff, cst, Rn, Rcn, ec, dos, j - lo)
                 else:
-                    lex_emit_scan(row, cst, Rn, Rcn, ec, dos, j - lo)
+                    if c < np.inf:
+                        if not scanned:
+                            lex_founder_maxima(row, cst, R, Rc)
+                        lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, j - lo, True)
+                    else:
+                        lex_emit_scan(row, cst, Rn, Rcn, ec, dos, j - lo)
                 for x in range(K):
                     R[x] = Rn[x]
                     Rc[x] = Rcn[x]
                 scanned = True
             k += step
+        if touched and fast_ok:
+            _lex_fast_finish(row, cst, eff, R, Rc, r_off, c_off, scanned)
 
 
 @kernel(overloads=(), cache=True, nogil=True)
@@ -658,18 +850,37 @@ def backward_sites_lex_reference(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
     K = len(R)
     Rn = np.empty(K)
     Rcn = np.empty(K)
+    S = np.empty(K)
+    Sc = np.empty(K)
+    eff = np.empty(len(row))
     ec = np.empty(ASSEMBLY_CODES)
     owed = False
     owed_c = 0.0
+    touched = False
+    fast_ok = False
+    r_off = 0.0
+    c_off = 0.0
     for j in range(j1 - 1, j0 - 1, -1):
         f, k, r = locate(win, s, j)
         if not site_logs(win, s, f, k, r, e):
             continue
+        if not touched:
+            fast_ok, r_off, c_off = _lex_fast_init(row, cst, eff)
+            touched = True
         centred(e, ec)
-        if owed:
-            lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, j - lo, True)
+        if fast_ok and owed and 0.0 < owed_c < 0.05:
+            _lex_fast_finish(row, cst, eff, R, Rc, r_off, c_off, True)
+            fast_ok = False
+        if fast_ok:
+            if owed:
+                r_off = _lex_fast_step(eff, cst, owed_c, R, Rc, Rn, Rcn, S, Sc, ec, dos, j - lo, True, True, r_off)
+            else:
+                _lex_fast_emit(eff, cst, Rn, Rcn, ec, dos, j - lo)
         else:
-            lex_emit_scan(row, cst, Rn, Rcn, ec, dos, j - lo)
+            if owed:
+                lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, j - lo, True)
+            else:
+                lex_emit_scan(row, cst, Rn, Rcn, ec, dos, j - lo)
         for x in range(K):
             R[x] = Rn[x]
             Rc[x] = Rcn[x]
@@ -677,7 +888,18 @@ def backward_sites_lex_reference(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
         owed = c < np.inf
         owed_c = c
     if owed:
-        lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, 0, False)
+        if fast_ok and 0.0 < owed_c < 0.05:
+            _lex_fast_finish(row, cst, eff, R, Rc, r_off, c_off, True)
+            fast_ok = False
+        if fast_ok:
+            r_off = _lex_fast_step(eff, cst, owed_c, R, Rc, Rn, Rcn, S, Sc, ec, dos, 0, False, True, r_off)
+            for x in range(K):
+                R[x] = Rn[x]
+                Rc[x] = Rcn[x]
+        else:
+            lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, 0, False)
+    if touched and fast_ok:
+        _lex_fast_finish(row, cst, eff, R, Rc, r_off, c_off, True)
 
 
 @kernel(overloads=overloads_for(__name__, "backward_sites_lex"), cache=True, inline="always", nogil=True)
@@ -685,9 +907,9 @@ def backward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
     """backward_sites() with the lexicographic switch costs.
 
     A site's transition is completed in the same pass as the next site's emission
-    (lex_fused_step), which also takes that site's founder maxima; the last transition is completed alone.
-    Bitwise emit() then transition_lex() per site. A held stretch is read column by column
-    (forward_sites); the values and their order are backward_sites_lex_reference()'s."""
+    (shifted Lagrangian when finite, falling back to ``lex_fused_step``), which also takes that
+    site's founder maxima; the last transition is completed alone. A held stretch is read column by
+    column (forward_sites); the values and their order are backward_sites_lex_reference()'s."""
     k, step, r = held(win, s, j0, j1)
     if step == 0:
         backward_sites_lex_reference(row, cst, dos, lo, win, s, j0, j1, R, Rc, e)
@@ -695,17 +917,36 @@ def backward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
         K = len(R)
         Rn = np.empty(K)
         Rcn = np.empty(K)
+        S = np.empty(K)
+        Sc = np.empty(K)
+        eff = np.empty(len(row))
         ec = np.empty(ASSEMBLY_CODES)
         costs = win[7]
         owed = False
         owed_c = 0.0
+        touched = False
+        fast_ok = False
+        r_off = 0.0
+        c_off = 0.0
         k += (j1 - 1 - j0) * step
         for j in range(j1 - 1, j0 - 1, -1):
             if held_site(win, r, k, ec):
-                if owed:
-                    lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, j - lo, True)
+                if not touched:
+                    fast_ok, r_off, c_off = _lex_fast_init(row, cst, eff)
+                    touched = True
+                if fast_ok and owed and 0.0 < owed_c < 0.05:
+                    _lex_fast_finish(row, cst, eff, R, Rc, r_off, c_off, True)
+                    fast_ok = False
+                if fast_ok:
+                    if owed:
+                        r_off = _lex_fast_step(eff, cst, owed_c, R, Rc, Rn, Rcn, S, Sc, ec, dos, j - lo, True, True, r_off)
+                    else:
+                        _lex_fast_emit(eff, cst, Rn, Rcn, ec, dos, j - lo)
                 else:
-                    lex_emit_scan(row, cst, Rn, Rcn, ec, dos, j - lo)
+                    if owed:
+                        lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, j - lo, True)
+                    else:
+                        lex_emit_scan(row, cst, Rn, Rcn, ec, dos, j - lo)
                 for x in range(K):
                     R[x] = Rn[x]
                     Rc[x] = Rcn[x]
@@ -714,7 +955,18 @@ def backward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
                 owed_c = c
             k -= step
         if owed:
-            lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, 0, False)
+            if fast_ok and 0.0 < owed_c < 0.05:
+                _lex_fast_finish(row, cst, eff, R, Rc, r_off, c_off, True)
+                fast_ok = False
+            if fast_ok:
+                r_off = _lex_fast_step(eff, cst, owed_c, R, Rc, Rn, Rcn, S, Sc, ec, dos, 0, False, True, r_off)
+                for x in range(K):
+                    R[x] = Rn[x]
+                    Rc[x] = Rcn[x]
+            else:
+                lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, 0, False)
+        if touched and fast_ok:
+            _lex_fast_finish(row, cst, eff, R, Rc, r_off, c_off, True)
 
 
 @kernel(overloads=overloads_for(__name__, "normalise"), cache=True, inline="always", nogil=True)
@@ -901,31 +1153,140 @@ score_direct.kernel_declaration = _score_direct_kernel.kernel_declaration  # typ
 score_direct.overloads = _score_direct_kernel.overloads  # type: ignore[attr-defined]
 
 
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
-def _switches_step(row, count, c, R, Rc, Rn, Rcn, ec, dos, i, scanned):
-    """One informative site of the (score, -switch count) recursion: the fused transition (cost c finite, one
-    switch per changed homologue) or the emission alone, then (R, Rc) = the emitted row's founder maxima."""
+@kernel(overloads=(), cache=True, inline="always", nogil=True, error_model="numpy")
+def _switches_step(eff, count, c, R, Rc, Rn, Rcn, S, Sc, ec, dos, i, scanned):
+    """One informative site of the Lagrangian (score - _LEX_COUNT_EPS * switches) recursion (F039).
+
+    Folds the switch tie-break penalty directly into ``c_eff = c + _LEX_COUNT_EPS`` and tracks the
+    effective float64 score ``eff`` alongside an ``int32`` switch count with exact ``(v == m) & (k < mc)``
+    tie-breaks and hoisted ``both`` into O(K) ``(S, Sc)``; returns the updated global maximum ``top``
+    for founder-order-symmetric rescaling.
+    """
+    K = len(R)
     if c < np.inf:
         if not scanned:
-            _lex_founder_maxima_eps(row, count, R, Rc, _LEX_COUNT_EPS)
-        _lex_fused_step_inc(row, count, c, np.int64(1), R, Rc, Rn, Rcn, ec, dos, i, True, _LEX_COUNT_EPS)
-    else:
-        _lex_emit_scan_eps(row, count, Rn, Rcn, ec, dos, i, _LEX_COUNT_EPS)
-    for x in range(len(R)):
-        R[x] = Rn[x]
-        Rc[x] = Rcn[x]
+            for x in range(K):
+                R[x] = -np.inf
+                Rc[x] = np.int32(0)
+            q = 0
+            for a in range(K):
+                m = R[a]
+                mc = Rc[a]
+                for t in range(K - a):
+                    v = eff[q + t]
+                    k = count[q + t]
+                    t1 = (v > m) | ((v == m) & (k < mc))
+                    m = v if t1 else m
+                    mc = k if t1 else mc
+                    r = R[a + t]
+                    rc = Rc[a + t]
+                    t2 = (v > r) | ((v == r) & (k < rc))
+                    R[a + t] = v if t2 else r
+                    Rc[a + t] = k if t2 else rc
+                R[a] = m
+                Rc[a] = mc
+                q += K - a
+        G = R[0]
+        Gc = Rc[0]
+        for x in range(1, K):
+            rx = R[x]
+            rxc = Rc[x]
+            tg = (rx > G) | ((rx == G) & (rxc < Gc))
+            G = rx if tg else G
+            Gc = rxc if tg else Gc
+        c_eff = c + _LEX_COUNT_EPS
+        both = G - 2.0 * c_eff
+        both_c = Gc + np.int32(2)
+        for x in range(K):
+            w = R[x] - c_eff
+            wc = Rc[x] + np.int32(1)
+            tb = (both > w) | ((both == w) & (both_c < wc))
+            S[x] = both if tb else w
+            Sc[x] = both_c if tb else wc
+            Rn[x] = -np.inf
+            Rcn[x] = np.int32(0)
+        q = 0
+        for a in range(K):
+            sa = S[a]
+            sac = Sc[a]
+            m = Rn[a]
+            mc = Rcn[a]
+            for t in range(K - a):
+                sb = S[a + t]
+                sbc = Sc[a + t]
+                use_b = (sb > sa) | ((sb == sa) & (sbc < sac))
+                w = sb if use_b else sa
+                wc = sbc if use_b else sac
+                v = eff[q + t]
+                k = count[q + t]
+                t1 = (w > v) | ((w == v) & (wc < k))
+                v = (w if t1 else v) + ec[dos[i, q + t]]
+                k = wc if t1 else k
+                eff[q + t] = v
+                count[q + t] = k
+                t3 = (v > m) | ((v == m) & (k < mc))
+                m = v if t3 else m
+                mc = k if t3 else mc
+                r = Rn[a + t]
+                rc = Rcn[a + t]
+                t4 = (v > r) | ((v == r) & (k < rc))
+                Rn[a + t] = v if t4 else r
+                Rcn[a + t] = k if t4 else rc
+            Rn[a] = m
+            Rcn[a] = mc
+            q += K - a
+        top = Rn[0]
+        R[0] = top
+        Rc[0] = Rcn[0]
+        for x in range(1, K):
+            rx = Rn[x]
+            R[x] = rx
+            Rc[x] = Rcn[x]
+            if rx > top:
+                top = rx
+        return top
+    for x in range(K):
+        R[x] = -np.inf
+        Rc[x] = np.int32(0)
+    q = 0
+    for a in range(K):
+        m = R[a]
+        mc = Rc[a]
+        for t in range(K - a):
+            v = eff[q + t] + ec[dos[i, q + t]]
+            k = count[q + t]
+            eff[q + t] = v
+            t1 = (v > m) | ((v == m) & (k < mc))
+            m = v if t1 else m
+            mc = k if t1 else mc
+            r = R[a + t]
+            rc = Rc[a + t]
+            t2 = (v > r) | ((v == r) & (k < rc))
+            R[a + t] = v if t2 else r
+            Rc[a + t] = k if t2 else rc
+        R[a] = m
+        Rc[a] = mc
+        q += K - a
+    top = R[0]
+    for x in range(1, K):
+        if R[x] > top:
+            top = R[x]
+    return top
 
 
 @kernel(overloads=(), cache=True, nogil=True)
-def _score_switches_sample_reference(rows, counts, s, s0, dos, lo, hi, win, founders):
-    """_score_switches_sample() through the per-site accessors: the route of a stretch the window does not
+def _score_switches_strip_reference(rows, counts, scales, s, s0, dos, lo, hi, win, founders):
+    """_score_switches_strip() through the per-site accessors: the route of a stretch the window does not
     hold, and the reference of the direct route."""
     row = rows[s - s0]
     count = counts[s - s0]
+    states = len(row)
     R = np.empty(founders)
-    Rc = np.empty(founders, np.int64)
+    Rc = np.empty(founders, np.int32)
     Rn = np.empty(founders)
-    Rcn = np.empty(founders, np.int64)
+    Rcn = np.empty(founders, np.int32)
+    S = np.empty(founders)
+    Sc = np.empty(founders, np.int32)
     e = np.empty(ASSEMBLY_CODES)
     ec = np.empty(ASSEMBLY_CODES)
     scanned = False
@@ -935,32 +1296,88 @@ def _score_switches_sample_reference(rows, counts, s, s0, dos, lo, hi, win, foun
             continue
         centred(e, ec)
         c = site_cost(win, s, f, k, r)
-        _switches_step(row, count, c, R, Rc, Rn, Rcn, ec, dos, j - lo, scanned)
+        top = _switches_step(row, count, c, R, Rc, Rn, Rcn, S, Sc, ec, dos, j - lo, scanned)
         scanned = True
+        if abs(top) > 32.0 and math.isfinite(top):
+            for q in range(states):
+                row[q] -= top
+            for x in range(founders):
+                R[x] -= top
+            scales[s - s0] += top
 
 
 @kernel(overloads=(), cache=True, nogil=True)
-def _score_switches_sample(rows, counts, s, s0, dos, lo, hi, win, founders):
-    """Advance one sample's lexicographic (score, -switch count) row over ``[lo, hi)``. A held stretch is read
-    column by column (forward_sites); the values and their order are _score_switches_sample_reference()'s."""
+def _score_switches_strip(rows, counts, scales, s, s0, dos, lo, hi, win, founders):
+    """Advance one sample's Lagrangian (score - _LEX_COUNT_EPS * switches, int32 switches) row over ``[lo, hi)``.
+    A held stretch is read column by column (forward_sites); rescaling keeps ``|G| <= ~32`` so float64 ULP
+    (<= 2^-47) stays >= 512x finer than ``_LEX_COUNT_EPS = 2^-38``."""
     k, step, r = held(win, s, lo, hi)
     if step == 0:
-        _score_switches_sample_reference(rows, counts, s, s0, dos, lo, hi, win, founders)
+        _score_switches_strip_reference(rows, counts, scales, s, s0, dos, lo, hi, win, founders)
     else:
         row = rows[s - s0]
         count = counts[s - s0]
+        states = len(row)
         R = np.empty(founders)
-        Rc = np.empty(founders, np.int64)
+        Rc = np.empty(founders, np.int32)
         Rn = np.empty(founders)
-        Rcn = np.empty(founders, np.int64)
+        Rcn = np.empty(founders, np.int32)
+        S = np.empty(founders)
+        Sc = np.empty(founders, np.int32)
         ec = np.empty(ASSEMBLY_CODES)
         costs = win[7]
         scanned = False
         for j in range(lo, hi):
             if held_site(win, r, k, ec):
-                _switches_step(row, count, costs[r, k], R, Rc, Rn, Rcn, ec, dos, j - lo, scanned)
+                top = _switches_step(row, count, costs[r, k], R, Rc, Rn, Rcn, S, Sc, ec, dos, j - lo, scanned)
                 scanned = True
+                if abs(top) > 32.0 and math.isfinite(top):
+                    for q in range(states):
+                        row[q] -= top
+                    for x in range(founders):
+                        R[x] -= top
+                    scales[s - s0] += top
             k += step
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _score_switches_sample_reference(rows, counts, s, s0, dos, lo, hi, win, founders):
+    """Single-strip wrapper preserving the 9-arg raw-score API for tests (reference route)."""
+    states = rows.shape[1]
+    eff = np.empty((1, states), np.float64)
+    cnt = np.empty((1, states), np.int32)
+    scales = np.zeros(1, np.float64)
+    idx = s - s0
+    for q in range(states):
+        c_q = np.int32(counts[idx, q])
+        cnt[0, q] = c_q
+        eff[0, q] = rows[idx, q] - _LEX_COUNT_EPS * float(c_q)
+    _score_switches_strip_reference(eff, cnt, scales, s, s, dos, lo, hi, win, founders)
+    sc = scales[0]
+    for q in range(states):
+        c_q = cnt[0, q]
+        counts[idx, q] = np.int64(c_q)
+        rows[idx, q] = eff[0, q] + sc + _LEX_COUNT_EPS * float(c_q)
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _score_switches_sample(rows, counts, s, s0, dos, lo, hi, win, founders):
+    """Single-strip wrapper preserving the 9-arg raw-score API for tests (direct held route)."""
+    states = rows.shape[1]
+    eff = np.empty((1, states), np.float64)
+    cnt = np.empty((1, states), np.int32)
+    scales = np.zeros(1, np.float64)
+    idx = s - s0
+    for q in range(states):
+        c_q = np.int32(counts[idx, q])
+        cnt[0, q] = c_q
+        eff[0, q] = rows[idx, q] - _LEX_COUNT_EPS * float(c_q)
+    _score_switches_strip(eff, cnt, scales, s, s, dos, lo, hi, win, founders)
+    sc = scales[0]
+    for q in range(states):
+        c_q = cnt[0, q]
+        counts[idx, q] = np.int64(c_q)
+        rows[idx, q] = eff[0, q] + sc + _LEX_COUNT_EPS * float(c_q)
 
 
 @kernel(overloads=overloads_for(__name__, "score_switches_direct"), cache=True, parallel=True, nogil=True)
@@ -974,7 +1391,7 @@ def score_switches_direct(haps, win, s0, s1):
     first, second = unordered_pairs(founders)
     states = len(first)
     rows = np.zeros((s1 - s0, states))
-    counts = np.zeros((s1 - s0, states), np.int64)
+    counts = np.zeros((s1 - s0, states), np.int32)
     scales = np.zeros(s1 - s0)
     step = min(capacity(win), max(1, SCORE_DOSAGE_BYTES // max(1, states)))
     fwd_flag = np.bool_(False)
@@ -983,13 +1400,7 @@ def score_switches_direct(haps, win, s0, s1):
         cover(win, lo, hi, s0, s1, fwd_flag)
         dos = pair_dosages(haps, first, second, lo, hi)
         for s in prange(s0, s1):
-            _score_switches_sample(rows, counts, np.int64(s), s0, dos, lo, hi, win, founders)
-            row = rows[s - s0]
-            top = row_max(row)
-            if math.isfinite(top) and abs(top) > 1024.0:
-                for q in range(states):
-                    row[q] -= top
-                scales[s - s0] += top
+            _score_switches_strip(rows, counts, scales, np.int64(s), s0, dos, lo, hi, win, founders)
     scores = np.empty(s1 - s0)
     switches = np.empty(s1 - s0, np.int64)
     for s in prange(s0, s1):
@@ -998,11 +1409,13 @@ def score_switches_direct(haps, win, s0, s1):
         m = row[0]
         k = count[0]
         for q in range(1, len(row)):
-            if _lex_better_eps(row[q], count[q], m, k, _LEX_COUNT_EPS):
-                m = row[q]
-                k = count[q]
-        scores[s - s0] = m + scales[s - s0]
-        switches[s - s0] = k
+            v = row[q]
+            kk = count[q]
+            if v > m or (v == m and kk < k):
+                m = v
+                k = kk
+        scores[s - s0] = m + scales[s - s0] + _LEX_COUNT_EPS * float(k)
+        switches[s - s0] = np.int64(k)
     return scores, switches
 
 

@@ -49,7 +49,7 @@ from ...science.phase.read_emissions import (
 from ...science.phase.switch_refine import CalibrationReference, extract_carry_bp
 from ...science.selection.parameters import LANE_WIDTH
 from ...store.container import CheckpointFile
-from ...store.protocol import Derivation
+from ...store.protocol import Derivation, claim
 from ..context import StageRun, default_scratch
 from ..framework import RecordKey, ResourceRequest, Task, TaskKey, claim_or_load, read_matching_header
 from ..inputs.products import required_product, task_inputs
@@ -937,6 +937,7 @@ def publish_contig(
     calibration_reference: CalibrationReference | Callable[[], CalibrationReference | None] | None = None,
     storage: str = "auto",
     root: str | Path | None = None,
+    _claimed: bool = False,
 ) -> PhasedSamples:
     """Validate external identities before resume; write completion after all scientific records."""
     from ...core.errors import InvariantError
@@ -989,7 +990,12 @@ def publish_contig(
         record_diagnostic(f"{evidence.contig}: family phase reused {memo.reused} intermediate units")
         return product
 
+    if _claimed:
+        return _compute()
     return claim_or_load(file, records.KEY, expected.identity, load=_load, compute=_compute)
+
+
+_PUBLISH_CONTIG_DEFAULT = publish_contig
 
 
 def _smoothstep_scalar(u: float) -> float:
@@ -1132,9 +1138,7 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
     reader, store = task_inputs(root)
     expected, bound = records.expected_with_inputs(store, reader.manifest, product="phase", contig=contig)
     file = store.contig(contig)
-    # Resume before decoding any input: a current saved record needs none of them. Decoding first cost ~2 min per
-    # TroMau contig on the final run of a scattered workflow (4.22 release validation). Same branch as publish_contig.
-    if read_matching_header(file, records.KEY, expected.identity, schemas=records.PhasedSamplesAdapter.schema) is not None:
+    def _fast_resume() -> str:
         from ...engine.records import record_diagnostic
         from ...store.protocol import mark_complete
 
@@ -1147,58 +1151,55 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
             memo.remove()
         record_diagnostic(f"{contig}: family phase reused 0 intermediate units; final record resumed")
         return expected.identity
-    # Reuse the already-verified refit request and ParentEdges from expected_with_inputs; decode painting once (R-08).
-    (evidence, read_model), painting = _load_phase_inputs((
-        partial(_phase_evidence, reader, contig),
-        partial(required_product, reader, painting_records, "painting", contig),
-    ))
-    refit_request = bound["refit"]
-    edges = bound["edges"]
-    if refit_request is None:
-        refit_request = reader.request(refit_records, "refit", contig, panels=False)
-    if refit_request is None:
-        raise SettingsError(f"{contig}: required publication is missing")
-    refit = reader.require(replace(refit_request, painting=painting), contig)
-    # 4.22 QC A: flagged libraries phased on contamination-corrected likelihoods. The decision is a function of every
-    # contig's painting and evidence, which the phase identity binds through the refit's run priors, and the
-    # correction's code is in the phase task's code closure
-    from ..painting import contamination as contamination_stage
 
-    identities = PhaseInputIdentities(**expected.inputs)
-    evidence, corrected_rows = contamination_stage.corrected_evidence_with_rows(
-        store, reader.manifest, contig, evidence, evidence_identity=identities.evidence, painting=painting,
-    )
-    # 4.34 / 4.38: the observation law from the refit on (gated conversion/misfit overrides + allele-loss channel)
-    evidence = refit_records.missed_evidence(
-        store, reader.manifest, contig, evidence,
-        corrected_rows=corrected_rows, painting=painting, read_model=read_model,
-    )
-    setup_loader = (
-        cache(partial(_calibrated_read_setup, store, reader.manifest, contig))
-        if painting.parameters.read_classes > 1
-        else None
-    )
-    read_carry_bp = (
-        extract_carry_bp(setup_loader(), len(evidence.sample_ids))
-        if setup_loader is not None
-        else None
-    )
-    n_active_components = sum(1 for c in painting.components if len(c.bins.edges) > 1)
-    phase_root = (default_scratch(Path(root)) if scratch is None else Path(scratch)) / "phase" / json_digest(contig)[:16]
-    cal_ref_loader = _CalibrationReferenceLoader(
-        partial(_indexed_reference, store, reader.manifest, contig, phase_root), n_active_components
-    )
-    try:
-        publish_contig(
-            file,
-            evidence,
-            painting,
-            refit,
-            edges,
-            working_maps(store, reader.manifest, maps).for_contig(contig),
-            resolved.parameters.family_phase,
-            identities,
-            expected,
+    # Resume before decoding any input: a current saved record needs none of them. Decoding first cost ~2 min per
+    # TroMau contig on the final run of a scattered workflow (4.22 release validation). Same branch as publish_contig.
+    if read_matching_header(file, records.KEY, expected.identity, schemas=records.PhasedSamplesAdapter.schema) is not None:
+        return _fast_resume()
+
+    def _run_body(*, claimed: bool) -> str:
+        # Reuse the already-verified refit request and ParentEdges from expected_with_inputs; decode painting once (R-08).
+        (evidence, read_model), painting = _load_phase_inputs((
+            partial(_phase_evidence, reader, contig),
+            partial(required_product, reader, painting_records, "painting", contig),
+        ))
+        refit_request = bound["refit"]
+        edges = bound["edges"]
+        if refit_request is None:
+            refit_request = reader.request(refit_records, "refit", contig, panels=False)
+        if refit_request is None:
+            raise SettingsError(f"{contig}: required publication is missing")
+        refit = reader.require(replace(refit_request, painting=painting), contig)
+        # 4.22 QC A: flagged libraries phased on contamination-corrected likelihoods. The decision is a function of every
+        # contig's painting and evidence, which the phase identity binds through the refit's run priors, and the
+        # correction's code is in the phase task's code closure
+        from ..painting import contamination as contamination_stage
+
+        identities = PhaseInputIdentities(**expected.inputs)
+        evidence, corrected_rows = contamination_stage.corrected_evidence_with_rows(
+            store, reader.manifest, contig, evidence, evidence_identity=identities.evidence, painting=painting,
+        )
+        # 4.34 / 4.38: the observation law from the refit on (gated conversion/misfit overrides + allele-loss channel)
+        evidence = refit_records.missed_evidence(
+            store, reader.manifest, contig, evidence,
+            corrected_rows=corrected_rows, painting=painting, read_model=read_model,
+        )
+        setup_loader = (
+            cache(partial(_calibrated_read_setup, store, reader.manifest, contig))
+            if painting.parameters.read_classes > 1
+            else None
+        )
+        read_carry_bp = (
+            extract_carry_bp(setup_loader(), len(evidence.sample_ids))
+            if setup_loader is not None
+            else None
+        )
+        n_active_components = sum(1 for c in painting.components if len(c.bins.edges) > 1)
+        phase_root = (default_scratch(Path(root)) if scratch is None else Path(scratch)) / "phase" / json_digest(contig)[:16]
+        cal_ref_loader = _CalibrationReferenceLoader(
+            partial(_indexed_reference, store, reader.manifest, contig, phase_root), n_active_components
+        )
+        pub_kwargs: dict[str, Any] = dict(
             read_builder=read_state_builder(
                 painting, evidence, file, identities.evidence,
                 painting_identity=identities.painting, read_setup=setup_loader, corrected_rows=corrected_rows,
@@ -1209,9 +1210,33 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
             calibration_reference=cal_ref_loader,
             root=phase_root,
         )
-    finally:
-        cal_ref_loader.clear()
-    return expected.identity
+        if claimed:
+            pub_kwargs["_claimed"] = True
+        try:
+            publish_contig(
+                file,
+                evidence,
+                painting,
+                refit,
+                edges,
+                working_maps(store, reader.manifest, maps).for_contig(contig),
+                resolved.parameters.family_phase,
+                identities,
+                expected,
+                **pub_kwargs,
+            )
+        finally:
+            cal_ref_loader.clear()
+        return expected.identity
+
+    if publish_contig is _PUBLISH_CONTIG_DEFAULT:
+        # Acquire non-blocking claim BEFORE decoding large upstream evidence/painting/refit records (F221)
+        # so contended duplicate phase tasks fail fast with ClaimBusy instead of decoding all inputs first.
+        with claim(file, records.KEY, expected.identity, blocking=False) as needed:
+            if not needed:
+                return _fast_resume()
+            return _run_body(claimed=True)
+    return _run_body(claimed=False)
 
 
 def phase_working_set_bytes(file: CheckpointFile, context: StageRun) -> int:

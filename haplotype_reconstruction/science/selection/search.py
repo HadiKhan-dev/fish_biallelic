@@ -964,6 +964,7 @@ class LikelihoodMemo:
         }
         self.scores = {bytes.fromhex(key): value for key, value in state.scores.items()}
         self.bounds = {bytes.fromhex(key): list(value) for key, value in state.bounds.items()}
+        self._obs_scores: dict[bytes, float] = {}
         self.hits = dict(fits=0, scores=0, bounds=0, completed=0)
 
     def state(self, *, keep_context_free: bool = True) -> SelectionMemo:
@@ -1596,10 +1597,24 @@ def search_panel(
         allele_probability, occupancy = completed[key]
         return replace(value, allele_probability=allele_probability, occupancy=occupancy)
 
+    obs_cols = np.asarray(prepared.observed, dtype=np.bool_).any(axis=0)
+    has_unobserved_cols = not bool(obs_cols.all())
+
     def score(panel, frequency) -> float:
         memo_key = content_key(panel, frequency)
         value = memo.scores.get(memo_key)
         if value is None:
+            if has_unobserved_cols:
+                obs_key = content_key(panel[:, obs_cols], frequency)
+                value = memo._obs_scores.get(obs_key)
+                if value is None:
+                    value = log_likelihood(panel, frequency, prepared)
+                    work["score_calls"] += 1
+                    memo._obs_scores[obs_key] = value
+                else:
+                    memo.hits["scores"] += 1
+                memo.scores[memo_key] = value
+                return value
             value = log_likelihood(panel, frequency, prepared)
             work["score_calls"] += 1
             memo.scores[memo_key] = value

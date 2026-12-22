@@ -684,10 +684,11 @@ class _FitTokenList(list[Any]):
 
 @dataclass
 class _ScoreAdmission:
-    """Shared residence accounting for optional scores, separate from fitted ones."""
+    """Shared LRU residence accounting for optional scores, separate from fitted ones."""
 
     entries: int = 0
     used: int = 0
+    optional: OrderedDict[bytes, int] = field(default_factory=OrderedDict)
     lock: Any = field(default_factory=threading.Lock)
 
 
@@ -699,6 +700,7 @@ class FitLedger:
         self.fits: dict[Any, tuple[Fit, ...]] = _FitTokenDict()
         self.scores: dict[Any, NDArray[np.float64]] = _DigestDict()
         self._score_admission = _ScoreAdmission()
+        self._score_inflight: dict[bytes, threading.Event] = {}
         self.minimum_switches: OrderedDict[bytes, int] = OrderedDict()
         self.death_classes: OrderedDict[tuple[tuple[int, ...], bytes], list[int]] = OrderedDict()
         self._meta_lock = threading.Lock()
@@ -724,6 +726,7 @@ class FitLedger:
         child.lock = self.lock
         child.scores = self.scores
         child._score_admission = self._score_admission
+        child._score_inflight = self._score_inflight
         child.minimum_switches = self.minimum_switches
         child.death_classes = self.death_classes
         child._meta_lock = self._meta_lock
@@ -774,43 +777,58 @@ class FitLedger:
         return val
 
     def get_score(self, key: PanelKey | NDArray[np.int64] | bytes) -> NDArray[np.float64] | None:
-        """Read a cached exact per-sample score vector by compact 32-byte digest."""
-        return dict.get(self.scores, panel_digest(key))
+        """Read a cached exact per-sample score vector by compact 32-byte digest (touching optional LRU)."""
+        dkey = panel_digest(key)
+        admission = self._score_admission
+        with admission.lock:
+            val = dict.get(self.scores, dkey)
+            if val is not None and dkey in admission.optional:
+                admission.optional.move_to_end(dkey)
+            return val
 
     def remember_score(self, key: PanelKey | NDArray[np.int64] | bytes, scores: NDArray[np.float64]) -> None:
-        """Retain an owned exact miss vector if its key and storage fit the allowance.
+        """Retain an owned exact miss vector under bounded LRU eviction of optional entries (F010).
 
         The immutable workspace fixes the score function. Count endpoints keep
         their own decisions and bootstrap bands; only panel score vectors share.
         Entries are keyed by a compact 32-byte ``panel_digest`` rather than the
-        full nested ``PanelKey`` tuple (which at K=30, B=4000 would consume ~4 MiB
-        per key and saturate SCORE_LEDGER_BYTES after ~15 entries).
-        Reads may race with identical computations; admission and fit publication
-        share a lock so neither the limits nor fitted-vector precedence can race.
+        full nested ``PanelKey`` tuple. Fitted vectors published via
+        ``publish_score`` are never evicted; optional miss vectors rotate by
+        recency once ``SCORE_LEDGER_ENTRIES`` or ``SCORE_LEDGER_BYTES`` is reached.
         """
         dkey = panel_digest(key)
         admission = self._score_admission
+        size = shallow_bytes(scores) + shallow_bytes(dkey) + SCORE_LEDGER_ENTRY_OVERHEAD
         with admission.lock:
-            if dict.__contains__(self.scores, dkey) or admission.entries >= SCORE_LEDGER_ENTRIES:
+            if dict.__contains__(self.scores, dkey):
+                if dkey in admission.optional:
+                    admission.optional.move_to_end(dkey)
                 return
-            size = shallow_bytes(scores) + shallow_bytes(dkey) + SCORE_LEDGER_ENTRY_OVERHEAD
-            if admission.used + size > SCORE_LEDGER_BYTES:
+            if SCORE_LEDGER_ENTRIES <= 0 or size > SCORE_LEDGER_BYTES:
+                return
+            while admission.optional and (
+                admission.entries >= SCORE_LEDGER_ENTRIES or admission.used + size > SCORE_LEDGER_BYTES
+            ):
+                old_k, old_sz = admission.optional.popitem(last=False)
+                dict.pop(self.scores, old_k, None)
+                admission.entries -= 1
+                admission.used -= old_sz
+            if admission.entries >= SCORE_LEDGER_ENTRIES or admission.used + size > SCORE_LEDGER_BYTES:
                 return
             dict.__setitem__(self.scores, dkey, scores)
+            admission.optional[dkey] = size
             admission.entries += 1
             admission.used += size
 
     def publish_score(self, key: PanelKey | NDArray[np.int64] | bytes, scores: NDArray[np.float64]) -> None:
-        """Publish a completed fit unconditionally, taking precedence over a miss.
-
-        Fitted vectors have the completed-fit lifetime. Miss admission is
-        cumulative for the component, including misses later published by fits:
-        their keys and dictionary capacity may remain resident. The allowance
-        bounds additional misses, not the whole completed-fit ledger.
-        """
+        """Publish a completed fit unconditionally, taking precedence over and freeing any optional miss slot."""
         dkey = panel_digest(key)
         admission = self._score_admission
         with admission.lock:
+            old_sz = admission.optional.pop(dkey, None)
+            if old_sz is not None:
+                admission.entries -= 1
+                admission.used -= old_sz
             dict.__setitem__(self.scores, dkey, scores)
 
     def start_count_pass(self) -> None:

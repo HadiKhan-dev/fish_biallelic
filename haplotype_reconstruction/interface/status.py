@@ -7,7 +7,9 @@ certify completion. Stage progress adapters supply index-only summaries.
 
 from __future__ import annotations
 
+import copy
 import json
+import os
 import re
 from bisect import bisect_left
 from collections import defaultdict
@@ -33,31 +35,64 @@ def _natural_key(name: str) -> list[Any]:
     return [int(part) if index % 2 else part for index, part in enumerate(re.split(r"(\d+)", name))]
 
 
+_RECORD_CACHE: dict[str, tuple[int, int, int, dict[str, Any]]] = {}
+_RECORD_CACHE_MAX = 8192
+
+
+def _copy_record_row(row: dict[str, Any]) -> dict[str, Any]:
+    copied = dict(row)
+    copied["memory"] = copy.deepcopy(row["memory"])
+    copied["task_summaries"] = {k: dict(v) for k, v in row["task_summaries"].items()}
+    copied["task_wall_seconds"] = dict(row["task_wall_seconds"])
+    copied["active_stages"] = list(row["active_stages"])
+    copied["exclusive_stage_seconds"] = dict(row["exclusive_stage_seconds"])
+    return copied
+
+
 def _records(directory: Path) -> list[dict[str, Any]]:
-    rows = []
-    for path in sorted((directory / "run_records").glob("*.json")):
-        data = json.loads(path.read_text())
+    records_dir = directory / "run_records"
+    try:
+        with os.scandir(records_dir) as it:
+            entries = [entry for entry in it if entry.name.endswith(".json")]
+    except FileNotFoundError:
+        return []
+    entries.sort(key=lambda entry: entry.name)
+    rows: list[dict[str, Any]] = []
+    cache = _RECORD_CACHE
+    for entry in entries:
+        path_str = entry.path
+        st = entry.stat()
+        stamp = (st.st_size, st.st_mtime_ns, st.st_ino)
+        cached = cache.get(path_str)
+        if cached is not None and cached[:3] == stamp:
+            rows.append(_copy_record_row(cached[3]))
+            continue
+        with open(path_str, "rb") as handle:
+            data = json.loads(handle.read())
         stages = data.get("stages", [])
         summaries = task_summaries(data)
-        rows.append(
-            dict(
-                record=str(path),
-                command=data.get("command"),
-                state=data.get("state"),
-                host=data.get("host"),
-                pid=data.get("pid"),
-                wall_seconds=data.get("wall_seconds"),
-                memory=data.get("memory", {}),
-                peak_live_use_bytes=data.get("memory", {}).get("peak_live_use_bytes"),
-                task_count=data.get("task_count", 0),
-                task_summaries=summaries,
-                task_wall_seconds={name: row["wall_seconds"] for name, row in sorted(summaries.items())},
-                updated_utc=data.get("updated_utc"),
-                active_stages=data.get("active_stages", []),
-                error=data.get("error"),
-                exclusive_stage_seconds=_exclusive_stage_seconds(stages),
-            )
+        memory = data.get("memory", {})
+        row = dict(
+            record=path_str,
+            command=data.get("command"),
+            state=data.get("state"),
+            host=data.get("host"),
+            pid=data.get("pid"),
+            wall_seconds=data.get("wall_seconds"),
+            memory=memory,
+            peak_live_use_bytes=memory.get("peak_live_use_bytes"),
+            task_count=data.get("task_count", 0),
+            task_summaries=summaries,
+            task_wall_seconds={name: item["wall_seconds"] for name, item in sorted(summaries.items())},
+            updated_utc=data.get("updated_utc"),
+            active_stages=data.get("active_stages", []),
+            error=data.get("error"),
+            exclusive_stage_seconds=_exclusive_stage_seconds(stages),
         )
+        if len(cache) >= _RECORD_CACHE_MAX:
+            cache.clear()
+        cache[path_str] = (*stamp, row)
+        rows.append(_copy_record_row(row))
     return rows
 
 

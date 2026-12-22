@@ -205,7 +205,7 @@ def _block_scans(
     )
 
 
-def _messages(scans, founders, log_forward, gap, workspace: LinkerWorkspace):
+def _messages(scans, founders, log_forward, gap, workspace: LinkerWorkspace, active_chains: Sequence[int] | None = None):
     """Forward scores S[i] (i < n - gap) and backward scores R[i] (i >= gap) of the gap's chains under the
     current log transitions; terminal messages the M-step does not read are not computed. Every residue-class
     chain (min(gap, n - gap) forward and backward chains) reads only the fixed transitions and runs concurrently
@@ -213,6 +213,10 @@ def _messages(scans, founders, log_forward, gap, workspace: LinkerWorkspace):
     and rounds of lane blocks, so chains still running take up the threads of those that finished."""
     n = len(scans)
     chains = min(gap, n - gap)
+    residues = tuple(range(chains)) if active_chains is None else tuple(active_chains)
+    n_act = len(residues)
+    if n_act == 0:
+        return [None] * n, [None] * n
 
     def forward_chain(residue: int, child: LinkerWorkspace):
         out = []
@@ -241,23 +245,32 @@ def _messages(scans, founders, log_forward, gap, workspace: LinkerWorkspace):
             out.append((i, prev))
         return out
 
+    offsets = tuple((n - 1) - (r + ((n - 1 - r) // gap) * gap) for r in residues)
     tasks = (
-        *(partial(forward_chain, r) for r in range(chains)),
-        *(partial(backward_chain, off) for off in range(chains)),
+        *(partial(forward_chain, r) for r in residues),
+        *(partial(backward_chain, off) for off in offsets),
     )
     results = _run_tasks(tasks, workspace)
     forward_scores = [None] * n
     backward_scores = [None] * n
-    for chain_out in results[:chains]:
+    for chain_out in results[:n_act]:
         for i, score in chain_out:
             forward_scores[i] = score
-    for chain_out in results[chains:]:
+    for chain_out in results[n_act:]:
         for i, score in chain_out:
             backward_scores[i] = score
     return forward_scores, backward_scores
 
 
-def _m_step(forward_scores, backward_scores, log_forward, gap, config, workspace: LinkerWorkspace | None = None):
+def _m_step(
+    forward_scores,
+    backward_scores,
+    log_forward,
+    gap,
+    config,
+    workspace: LinkerWorkspace | None = None,
+    active_edges: Sequence[int] | None = None,
+):
     """Undamped regularised forward transitions from posterior homologue edge counts.
 
     This is the fixed-point map M(T). Damping belongs to the iteration, not its convergence residual.
@@ -266,6 +279,7 @@ def _m_step(forward_scores, backward_scores, log_forward, gap, config, workspace
     """
     log_pseudo = math.log(config.pseudo_count) if config.pseudo_count > 0.0 else -math.inf
     ws = LinkerWorkspace() if workspace is None else workspace
+    edge_indices = tuple(range(len(log_forward))) if active_edges is None else tuple(active_edges)
 
     def edge_target(index: int, child: LinkerWorkspace) -> np.ndarray:
         if child.lane_threads is not None:
@@ -277,9 +291,9 @@ def _m_step(forward_scores, backward_scores, log_forward, gap, config, workspace
         )
         return regularised_symmetric(log_counts, log_pseudo, config.min_log_probability, config.uniform_mix)
 
-    if len(log_forward) <= 1 or ws.run_tasks is None:
-        return [edge_target(i, ws) for i in range(len(log_forward))]
-    return list(_run_tasks(tuple(partial(edge_target, i) for i in range(len(log_forward))), ws))
+    if len(edge_indices) <= 1 or ws.run_tasks is None:
+        return [edge_target(i, ws) for i in edge_indices]
+    return list(_run_tasks(tuple(partial(edge_target, i) for i in edge_indices), ws))
 
 
 def _largest_change(old, new):
@@ -299,35 +313,104 @@ _SMOOTH_RESIDUAL_TOL = 1e-6
 
 
 def _fit_gap_with_history(scans, founders, gap, config: LinkerParameters, workspace: LinkerWorkspace):
-    """Fit one gap and return ``(forward, diagnostic, residual_tail)`` without touching external census sinks."""
+    """Fit one gap and return ``(forward, diagnostic, residual_tail)`` without touching external census sinks.
+
+    When ``learning_rate_decay == 1.0`` and ``eff_tol > 0``, each decoupled residue-class chain follows its exact
+    undamped EM trajectory independently and stops updating once its own chain residual drops to ``<= eff_tol``.
+    Single-edge chains (``len(chain_edges[r]) == 1``, e.g. all ``gap >= ceil(n / 2)``) cache their constant
+    zero-prior boundary messages once so EM iterations skip redundant ``_messages`` calls.
+    """
     n = len(scans)
+    n_edges = n - gap
     forward = [
         np.full((founders[i], founders[i + gap]), 1.0 / math.sqrt(founders[i] * founders[i + gap]))
-        for i in range(n - gap)
+        for i in range(n_edges)
     ]
     eff_tol = min(float(config.min_change), _SMOOTH_RESIDUAL_TOL) if config.min_change > 0.0 else 0.0
+    decoupled = eff_tol > 0.0 and float(config.learning_rate_decay) == 1.0
+    chains = min(gap, n_edges)
+    chain_edges = tuple(tuple(range(r, n_edges, gap)) for r in range(chains))
+    chain_done = [False] * chains
+    const_fwd: dict[int, np.ndarray] = {}
+    const_bwd: dict[int, np.ndarray] = {}
+
+    residuals = [0.0] * n_edges
     residual_history = []
     last_change = None
+    converged = n_edges == 0
+    residual = 0.0
+    updates = 0
     for updates in range(config.max_iterations + 1):
-        log_forward = [entrywise_log(table) for table in forward]
-        forward_scores, backward_scores = _messages(scans, founders, log_forward, gap, workspace)
-        target = _m_step(forward_scores, backward_scores, log_forward, gap, config, workspace)
-        residuals = [_largest_change((table,), (value,)) for table, value in zip(forward, target, strict=False)]
+        active_chains = [r for r in range(chains) if not chain_done[r]] if decoupled else list(range(chains))
+        if not active_chains:
+            converged = True
+            break
+        active_edges = [e for r in active_chains for e in chain_edges[r]]
+        log_forward: list[np.ndarray | None] = [None] * n_edges
+        for e in active_edges:
+            log_forward[e] = entrywise_log(forward[e])
+        msg_chains = [r for r in active_chains if len(chain_edges[r]) >= 2 or chain_edges[r][0] not in const_fwd]
+        if msg_chains:
+            forward_scores, backward_scores = _messages(
+                scans, founders, log_forward, gap, workspace, active_chains=msg_chains
+            )
+            for r in msg_chains:
+                if len(chain_edges[r]) == 1:
+                    e = chain_edges[r][0]
+                    const_fwd[e] = forward_scores[e]
+                    const_bwd[e] = backward_scores[e + gap]
+        else:
+            forward_scores = [None] * n
+            backward_scores = [None] * n
+        for r in active_chains:
+            if len(chain_edges[r]) == 1:
+                e = chain_edges[r][0]
+                forward_scores[e] = const_fwd[e]
+                backward_scores[e + gap] = const_bwd[e]
+        active_targets = _m_step(
+            forward_scores, backward_scores, log_forward, gap, config, workspace, active_edges=active_edges
+        )
+        target_by_edge = dict(zip(active_edges, active_targets, strict=True))
+        for r in active_chains:
+            c_res = 0.0
+            for e in chain_edges[r]:
+                er = _largest_change((forward[e],), (target_by_edge[e],))
+                residuals[e] = er
+                if er > c_res:
+                    c_res = er
+            if decoupled and c_res <= eff_tol:
+                chain_done[r] = True
+                for e in chain_edges[r]:
+                    forward[e] = target_by_edge[e]
         residual = max(residuals, default=0.0)
         residual_history.append(residual)
         converged = residual <= eff_tol
         if converged:
-            # Return target = M(T) on convergence so crossing eff_tol never jumps backwards to T (D05-19).
-            forward = target
+            if not decoupled:
+                # Return target = M(T) on convergence so crossing eff_tol never jumps backwards to T (D05-19).
+                forward = [target_by_edge[e] for e in range(n_edges)]
             break
         if updates == config.max_iterations:
             break
-        learning_rate = max(config.learning_rate_decay**updates, config.minimum_learning_rate)
-        new_forward = [
-            (1.0 - learning_rate) * table + learning_rate * value for table, value in zip(forward, target, strict=False)
-        ]
-        last_change = _largest_change(forward, new_forward)
-        forward = new_forward
+        if decoupled:
+            step_change = 0.0
+            for r in active_chains:
+                if chain_done[r]:
+                    continue
+                for e in chain_edges[r]:
+                    nxt = target_by_edge[e]
+                    ch = _largest_change((forward[e],), (nxt,))
+                    if ch > step_change:
+                        step_change = ch
+                    forward[e] = nxt
+            last_change = step_change
+        else:
+            learning_rate = max(config.learning_rate_decay**updates, config.minimum_learning_rate)
+            new_forward = [
+                (1.0 - learning_rate) * forward[e] + learning_rate * target_by_edge[e] for e in range(n_edges)
+            ]
+            last_change = _largest_change(forward, new_forward)
+            forward = new_forward
     diagnostic = LinkerConvergence(
         gap=int(gap),
         iterations=updates,
@@ -353,6 +436,8 @@ def fit_transitions(
     config: LinkerParameters,
     workspace: LinkerWorkspace | None = None,
     label: str | None = None,
+    block_cache: dict[tuple[int, str], tuple[_BlockData, BlockScans]] | None = None,
+    block_keys: Sequence[str] | None = None,
 ) -> Transitions:
     """Fit all requested forward transitions from immutable float32 batch evidence.
 
@@ -365,11 +450,33 @@ def fit_transitions(
     n = len(inputs.blocks)
     last_gap = n - 1 if max_gap is None else min(n - 1, int(max_gap))
     founders = [int(block.founders) for block in inputs.blocks]
-    operation = partial(_block_data, inputs, genetic_map, config)
-    blocks = tuple(
-        map(operation, range(n)) if workspace.map_tasks is None else workspace.map_tasks(operation, tuple(range(n)))
-    )
-    scans = tuple(_run_tasks(tuple(partial(_block_scans, data, genetic_map, config) for data in blocks), workspace))
+    if block_cache is not None and block_keys is not None:
+        cached_scans: list[BlockScans | None] = [None] * n
+        missing: list[int] = []
+        for idx in range(n):
+            hit = block_cache.get((idx, block_keys[idx]))
+            if hit is not None:
+                cached_scans[idx] = hit[1]
+            else:
+                missing.append(idx)
+        if missing:
+            operation = partial(_block_data, inputs, genetic_map, config)
+            miss_blocks = tuple(
+                map(operation, missing) if workspace.map_tasks is None else workspace.map_tasks(operation, tuple(missing))
+            )
+            miss_scans = tuple(
+                _run_tasks(tuple(partial(_block_scans, data, genetic_map, config) for data in miss_blocks), workspace)
+            )
+            for idx, data, sc in zip(missing, miss_blocks, miss_scans, strict=True):
+                block_cache[(idx, block_keys[idx])] = (data, sc)
+                cached_scans[idx] = sc
+        scans = tuple(cached_scans)
+    else:
+        operation = partial(_block_data, inputs, genetic_map, config)
+        blocks = tuple(
+            map(operation, range(n)) if workspace.map_tasks is None else workspace.map_tasks(operation, tuple(range(n)))
+        )
+        scans = tuple(_run_tasks(tuple(partial(_block_scans, data, genetic_map, config) for data in blocks), workspace))
     fits = tuple(partial(_fit_gap_with_history, scans, founders, gap, config) for gap in range(1, last_gap + 1))
     fitted = _run_tasks(fits, workspace)
     # Emit gap census records deterministically in ascending gap order after concurrent fits complete.

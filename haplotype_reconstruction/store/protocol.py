@@ -393,7 +393,9 @@ def publish(file: CheckpointFile, key: str, identity: str, payload: Any) -> Reco
         with file.encode(envelope) as encoded:
             return file._commit_published([(key, identity, encoded)])[0]
     with file.encode(envelope) as encoded, file._append_lock() as (fd, index):
-        existing = index.records.get(key)
+        phys_index = getattr(index, "physical", index)
+        with phys_index.lock:
+            existing = index.records.get(key)
         if existing is not None:
             envelope = file._read(existing, 1, items=("publication_schema", "derivation"))
             _check(envelope, identity, f"{file.label}:{key}")
@@ -445,13 +447,15 @@ def publish_many(file: CheckpointFile, records: Sequence[tuple[str, str, Any]]) 
                 resolved = {}
                 existing_checks: list[tuple[str, str, RecordInfo]] = []
                 to_append: list[tuple[str, Any]] = []
-                for key in order:
-                    identity, _payload = unique[key]
-                    existing = index.records.get(key)
-                    if existing is not None:
-                        existing_checks.append((key, identity, existing))
-                    else:
-                        to_append.append((key, encoded[key]))
+                phys_index = getattr(index, "physical", index)
+                with phys_index.lock:
+                    for key in order:
+                        identity, _payload = unique[key]
+                        existing = index.records.get(key)
+                        if existing is not None:
+                            existing_checks.append((key, identity, existing))
+                        else:
+                            to_append.append((key, encoded[key]))
                 if existing_checks:
                     with open(file.path, "rb") as handle:
                         for key, identity, existing in existing_checks:
@@ -492,6 +496,7 @@ def read_items(
     *,
     out: Mapping[str, np.ndarray] | None = None,
     reader: Any = None,
+    metadata_only: bool = False,
 ) -> PublishedRecord | None:
     """Read selected stored fields from one identity-checked immutable snapshot.
 
@@ -511,6 +516,7 @@ def read_items(
         items=items,
         out=out,
         path=("payload",),
+        metadata_only=metadata_only,
         check=lambda record: _check(record, identity, label),
     )
     return PublishedRecord(identity, payload, info)
@@ -560,7 +566,9 @@ def publish_output(
         publication_schema=_PUBLICATION_SCHEMA, derivation=identity, payload=payload, publication_kind="output"
     )
     with file.encode(envelope) as encoded, file._append_lock() as (fd, index):
-        existing = index.records.get(key)
+        phys_index = getattr(index, "physical", index)
+        with phys_index.lock:
+            existing = index.records.get(key)
         if existing is not None:
             envelope = file._read(existing, 1, items=("publication_schema", "derivation", "publication_kind"))
             if envelope.get("publication_kind") != "output":

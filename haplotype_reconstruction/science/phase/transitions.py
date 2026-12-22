@@ -99,6 +99,7 @@ _OVERLOADS = overload_table(
         "failure_edge_params": "f64*3",
         "guarded_add": "f64*3",
         "guarded_add3": "f64*4",
+        "_fast_log_add": "f64*3",
         "is_identity_gauge": "f64*5",
         "mix_gauge_log_pair": "f64*7",
         "lin_slot_from_packed": "f64[2], i64, f64[1]*3",
@@ -164,6 +165,20 @@ def guarded_add(a, b, neg_guard):
 def guarded_add3(a, b, c, neg_guard):
     """Return ``a + (b + c)`` when all three operands exceed ``neg_guard``, else ``NEG``."""
     return a + (b + c) if (a > neg_guard and b > neg_guard and c > neg_guard) else NEG
+
+
+@kernel(overloads=_OVERLOADS["_fast_log_add"], cache=True, inline="always", nogil=True)
+def _fast_log_add(a, b, neg_guard):
+    """Pure log-space ``log(exp(a) + exp(b))`` skipping transcendentals when ``|a - b| >= 45`` (``exp(-45) < 3e-20``)."""
+    if a <= neg_guard:
+        return b if b > neg_guard else NEG
+    if b <= neg_guard:
+        return a
+    if a >= b:
+        d = b - a
+        return a if d <= -45.0 else a + math.log1p(math.exp(d))
+    d = a - b
+    return b if d <= -45.0 else b + math.log1p(math.exp(d))
 
 
 @kernel(overloads=_OVERLOADS["is_identity_gauge"], cache=True, inline="always", nogil=True)
@@ -623,77 +638,136 @@ def step_log_bwd_2d(src, tmp, dst, pref, ubuf, S, slot0, slot1, neg_guard):
 def _step_log_rates_fwd_1d(
     src, dst, S, kind, cstay, cmove, l_ain, l_cstay, l_cswap, l_exit, l_nc_stay, l_nc_move, ldest, neg_guard
 ):
-    """Exact ``O(n)`` single-pass inclusive log-space 1D forward step into ``dst``."""
+    """Exact ``O(n)`` max-shifted inclusive log-space 1D forward step into ``dst`` (pure log-space safeguard)."""
     if kind == 0:
-        l_all = NEG
+        m = NEG
         for r in range(S):
             v = src[r]
-            if v > neg_guard:
-                l_all = log_add(l_all, v)
-        if l_all <= neg_guard:
+            if v > m:
+                m = v
+        if m <= neg_guard:
             for t in range(S):
                 dst[t] = NEG
             return
+        acc = 0.0
+        for r in range(S):
+            d = src[r] - m
+            if d > -45.0:
+                acc += math.exp(d)
+        l_all = m + math.log(acc)
         l_base = guarded_add(l_all, cmove, neg_guard)
         for t in range(S):
-            dst[t] = log_add(guarded_add(src[t], cstay, neg_guard), guarded_add(l_base, ldest[t], neg_guard))
+            dst[t] = _fast_log_add(guarded_add(src[t], cstay, neg_guard), guarded_add(l_base, ldest[t], neg_guard), neg_guard)
         return
     a0, a1 = src[0], src[1]
-    l_c = log_add(a0, a1)
-    l_f = NEG
+    l_c = _fast_log_add(a0, a1, neg_guard)
+    m_f = NEG
     for r in range(2, S + 2):
         v = src[r]
-        if v > neg_guard:
-            l_f = log_add(l_f, v)
+        if v > m_f:
+            m_f = v
+    if m_f > neg_guard:
+        acc_f = 0.0
+        for r in range(2, S + 2):
+            d = src[r] - m_f
+            if d > -45.0:
+                acc_f += math.exp(d)
+        l_f = m_f + math.log(acc_f)
+    else:
+        l_f = NEG
     if l_c <= neg_guard and l_f <= neg_guard:
         for t in range(S + 2):
             dst[t] = NEG
         return
     from_f = guarded_add(l_f, l_exit, neg_guard)
-    dst[0] = log_add(log_add(guarded_add(a0, l_cstay, neg_guard), guarded_add(a1, l_cswap, neg_guard)), from_f)
-    dst[1] = log_add(log_add(guarded_add(a0, l_cswap, neg_guard), guarded_add(a1, l_cstay, neg_guard)), from_f)
-    l_m = log_add(guarded_add(l_ain, l_c, neg_guard), guarded_add(l_nc_move, l_f, neg_guard))
+    dst[0] = _fast_log_add(
+        _fast_log_add(guarded_add(a0, l_cstay, neg_guard), guarded_add(a1, l_cswap, neg_guard), neg_guard),
+        from_f,
+        neg_guard,
+    )
+    dst[1] = _fast_log_add(
+        _fast_log_add(guarded_add(a0, l_cswap, neg_guard), guarded_add(a1, l_cstay, neg_guard), neg_guard),
+        from_f,
+        neg_guard,
+    )
+    l_m = _fast_log_add(guarded_add(l_ain, l_c, neg_guard), guarded_add(l_nc_move, l_f, neg_guard), neg_guard)
     for l in range(S):
         t = 2 + l
-        dst[t] = log_add(guarded_add(src[t], l_nc_stay, neg_guard), guarded_add(l_m, ldest[l], neg_guard))
+        dst[t] = _fast_log_add(guarded_add(src[t], l_nc_stay, neg_guard), guarded_add(l_m, ldest[l], neg_guard), neg_guard)
 
 
 @kernel(overloads=_OVERLOADS["_step_log_rates_bwd_1d"], cache=True, inline="always", nogil=True)
 def _step_log_rates_bwd_1d(
     src, dst, S, kind, cstay, cmove, l_ain, l_cstay, l_cswap, l_exit, l_nc_stay, l_nc_move, ldest, neg_guard
 ):
-    """Exact ``O(n)`` single-pass inclusive log-space 1D backward (adjoint) step into ``dst``."""
+    """Exact ``O(n)`` max-shifted inclusive log-space 1D backward (adjoint) step into ``dst`` (pure log-space safeguard)."""
     if kind == 0:
-        l_pi = NEG
+        m = NEG
         for t in range(S):
             v = src[t]
             lt = ldest[t]
             if v > neg_guard and lt > neg_guard:
-                l_pi = log_add(l_pi, lt + v)
+                u = lt + v
+                if u > m:
+                    m = u
+        if m > neg_guard:
+            acc = 0.0
+            for t in range(S):
+                v = src[t]
+                lt = ldest[t]
+                if v > neg_guard and lt > neg_guard:
+                    d = (lt + v) - m
+                    if d > -45.0:
+                        acc += math.exp(d)
+            l_pi = m + math.log(acc)
+        else:
+            l_pi = NEG
         move_v = guarded_add(cmove, l_pi, neg_guard)
         for s in range(S):
-            dst[s] = log_add(guarded_add(cstay, src[s], neg_guard), move_v)
+            dst[s] = _fast_log_add(guarded_add(cstay, src[s], neg_guard), move_v, neg_guard)
         return
     b0, b1 = src[0], src[1]
-    l_c = log_add(b0, b1)
-    l_pi = NEG
+    l_c = _fast_log_add(b0, b1, neg_guard)
+    m_pi = NEG
     for l in range(S):
         v = src[2 + l]
         lt = ldest[l]
         if v > neg_guard and lt > neg_guard:
-            l_pi = log_add(l_pi, lt + v)
+            u = lt + v
+            if u > m_pi:
+                m_pi = u
+    if m_pi > neg_guard:
+        acc_pi = 0.0
+        for l in range(S):
+            v = src[2 + l]
+            lt = ldest[l]
+            if v > neg_guard and lt > neg_guard:
+                d = (lt + v) - m_pi
+                if d > -45.0:
+                    acc_pi += math.exp(d)
+        l_pi = m_pi + math.log(acc_pi)
+    else:
+        l_pi = NEG
     to_f = guarded_add(l_ain, l_pi, neg_guard)
-    dst[0] = log_add(log_add(guarded_add(l_cstay, b0, neg_guard), guarded_add(l_cswap, b1, neg_guard)), to_f)
-    dst[1] = log_add(log_add(guarded_add(l_cswap, b0, neg_guard), guarded_add(l_cstay, b1, neg_guard)), to_f)
-    l_m = log_add(guarded_add(l_exit, l_c, neg_guard), guarded_add(l_nc_move, l_pi, neg_guard))
+    dst[0] = _fast_log_add(
+        _fast_log_add(guarded_add(l_cstay, b0, neg_guard), guarded_add(l_cswap, b1, neg_guard), neg_guard),
+        to_f,
+        neg_guard,
+    )
+    dst[1] = _fast_log_add(
+        _fast_log_add(guarded_add(l_cswap, b0, neg_guard), guarded_add(l_cstay, b1, neg_guard), neg_guard),
+        to_f,
+        neg_guard,
+    )
+    l_m = _fast_log_add(guarded_add(l_exit, l_c, neg_guard), guarded_add(l_nc_move, l_pi, neg_guard), neg_guard)
     for l in range(S):
         s = 2 + l
-        dst[s] = log_add(guarded_add(l_nc_stay, src[s], neg_guard), l_m)
+        dst[s] = _fast_log_add(guarded_add(l_nc_stay, src[s], neg_guard), l_m, neg_guard)
 
 
 @kernel(overloads=_OVERLOADS["step_log_rates_fwd_2d"], cache=True, nogil=True)
 def step_log_rates_fwd_2d(src, tmp, dst, S, slot0, slot1, neg_guard):
-    """Zero-allocation exact ``O(n0 * n1)`` inclusive log-space forward transition."""
+    """Exact ``O(n0 * n1)`` 100%-unit-stride max-shifted inclusive log-space forward transition."""
     n0, n1 = src.shape
     k0, cs0, cm0, ai0, lc0, lw0, ex0, ns0, nm0, ld0 = (
         slot0.kind, slot0.cstay, slot0.cmove, slot0.l_ain, slot0.l_cstay,
@@ -703,15 +777,101 @@ def step_log_rates_fwd_2d(src, tmp, dst, S, slot0, slot1, neg_guard):
         slot1.kind, slot1.cstay, slot1.cmove, slot1.l_ain, slot1.l_cstay,
         slot1.l_cswap, slot1.l_exit, slot1.l_nc_stay, slot1.l_nc_move, slot1.ldest,
     )
-    for s1 in range(n1):
-        _step_log_rates_fwd_1d(src[:, s1], tmp[:, s1], S, k0, cs0, cm0, ai0, lc0, lw0, ex0, ns0, nm0, ld0, neg_guard)
+    col_max = np.empty(n1, dtype=np.float64)
+    col_sum = np.empty(n1, dtype=np.float64)
+    col_base = np.empty(n1, dtype=np.float64)
+    # Pass 1: Axis 0 (s0 -> t0), unit-stride along s1
+    if k0 == 0:
+        for s1 in range(n1):
+            col_max[s1] = NEG
+            col_sum[s1] = 0.0
+        for s0 in range(n0):
+            for s1 in range(n1):
+                v = src[s0, s1]
+                if v > col_max[s1]:
+                    col_max[s1] = v
+        for s0 in range(n0):
+            for s1 in range(n1):
+                m1 = col_max[s1]
+                if m1 > neg_guard:
+                    d = src[s0, s1] - m1
+                    if d > -45.0:
+                        col_sum[s1] += math.exp(d)
+        for s1 in range(n1):
+            m1 = col_max[s1]
+            if m1 > neg_guard and col_sum[s1] > 0.0:
+                col_base[s1] = guarded_add(m1 + math.log(col_sum[s1]), cm0, neg_guard)
+            else:
+                col_base[s1] = NEG
+        for t0 in range(n0):
+            lt = ld0[t0]
+            for s1 in range(n1):
+                if col_max[s1] <= neg_guard:
+                    tmp[t0, s1] = NEG
+                else:
+                    tmp[t0, s1] = _fast_log_add(
+                        guarded_add(src[t0, s1], cs0, neg_guard),
+                        guarded_add(col_base[s1], lt, neg_guard),
+                        neg_guard,
+                    )
+    else:
+        for s1 in range(n1):
+            col_max[s1] = NEG
+            col_sum[s1] = 0.0
+        for s0 in range(2, n0):
+            for s1 in range(n1):
+                v = src[s0, s1]
+                if v > col_max[s1]:
+                    col_max[s1] = v
+        for s0 in range(2, n0):
+            for s1 in range(n1):
+                m1 = col_max[s1]
+                if m1 > neg_guard:
+                    d = src[s0, s1] - m1
+                    if d > -45.0:
+                        col_sum[s1] += math.exp(d)
+        for s1 in range(n1):
+            a0 = src[0, s1]
+            a1 = src[1, s1]
+            l_c = _fast_log_add(a0, a1, neg_guard)
+            m1 = col_max[s1]
+            l_f = (m1 + math.log(col_sum[s1])) if (m1 > neg_guard and col_sum[s1] > 0.0) else NEG
+            if l_c <= neg_guard and l_f <= neg_guard:
+                tmp[0, s1] = NEG
+                tmp[1, s1] = NEG
+                col_base[s1] = NEG
+            else:
+                from_f = guarded_add(l_f, ex0, neg_guard)
+                tmp[0, s1] = _fast_log_add(
+                    _fast_log_add(guarded_add(a0, lc0, neg_guard), guarded_add(a1, lw0, neg_guard), neg_guard),
+                    from_f,
+                    neg_guard,
+                )
+                tmp[1, s1] = _fast_log_add(
+                    _fast_log_add(guarded_add(a0, lw0, neg_guard), guarded_add(a1, lc0, neg_guard), neg_guard),
+                    from_f,
+                    neg_guard,
+                )
+                col_base[s1] = _fast_log_add(
+                    guarded_add(ai0, l_c, neg_guard), guarded_add(nm0, l_f, neg_guard), neg_guard
+                )
+        for l in range(S):
+            t0 = 2 + l
+            lt = ld0[l]
+            for s1 in range(n1):
+                tmp[t0, s1] = _fast_log_add(
+                    guarded_add(src[t0, s1], ns0, neg_guard),
+                    guarded_add(col_base[s1], lt, neg_guard),
+                    neg_guard,
+                )
+    # Pass 2: Axis 1 (s1 -> t1), unit-stride along t1
     for t0 in range(n0):
         _step_log_rates_fwd_1d(tmp[t0, :], dst[t0, :], S, k1, cs1, cm1, ai1, lc1, lw1, ex1, ns1, nm1, ld1, neg_guard)
 
 
 @kernel(overloads=_OVERLOADS["step_log_rates_bwd_2d"], cache=True, nogil=True)
 def step_log_rates_bwd_2d(src, tmp, dst, S, slot0, slot1, neg_guard):
-    """Zero-allocation exact ``O(n0 * n1)`` inclusive log-space backward (adjoint) transition."""
+    """Exact ``O(n0 * n1)`` 100%-unit-stride max-shifted inclusive log-space backward (adjoint) transition."""
     n0, n1 = src.shape
     k0, cs0, cm0, ai0, lc0, lw0, ex0, ns0, nm0, ld0 = (
         slot0.kind, slot0.cstay, slot0.cmove, slot0.l_ain, slot0.l_cstay,
@@ -721,10 +881,91 @@ def step_log_rates_bwd_2d(src, tmp, dst, S, slot0, slot1, neg_guard):
         slot1.kind, slot1.cstay, slot1.cmove, slot1.l_ain, slot1.l_cstay,
         slot1.l_cswap, slot1.l_exit, slot1.l_nc_stay, slot1.l_nc_move, slot1.ldest,
     )
+    # Pass 1: Axis 1 adjoint (t1 -> s1), unit-stride along s1
     for t0 in range(n0):
         _step_log_rates_bwd_1d(src[t0, :], tmp[t0, :], S, k1, cs1, cm1, ai1, lc1, lw1, ex1, ns1, nm1, ld1, neg_guard)
-    for s1 in range(n1):
-        _step_log_rates_bwd_1d(tmp[:, s1], dst[:, s1], S, k0, cs0, cm0, ai0, lc0, lw0, ex0, ns0, nm0, ld0, neg_guard)
+    # Pass 2: Axis 0 adjoint (t0 -> s0), unit-stride along s1
+    col_max = np.empty(n1, dtype=np.float64)
+    col_sum = np.empty(n1, dtype=np.float64)
+    col_base = np.empty(n1, dtype=np.float64)
+    if k0 == 0:
+        for s1 in range(n1):
+            col_max[s1] = NEG
+            col_sum[s1] = 0.0
+        for t0 in range(n0):
+            lt = ld0[t0]
+            if lt > neg_guard:
+                for s1 in range(n1):
+                    v = tmp[t0, s1]
+                    if v > neg_guard:
+                        u = lt + v
+                        if u > col_max[s1]:
+                            col_max[s1] = u
+        for t0 in range(n0):
+            lt = ld0[t0]
+            if lt > neg_guard:
+                for s1 in range(n1):
+                    m1 = col_max[s1]
+                    v = tmp[t0, s1]
+                    if m1 > neg_guard and v > neg_guard:
+                        d = (lt + v) - m1
+                        if d > -45.0:
+                            col_sum[s1] += math.exp(d)
+        for s1 in range(n1):
+            m1 = col_max[s1]
+            l_pi = (m1 + math.log(col_sum[s1])) if (m1 > neg_guard and col_sum[s1] > 0.0) else NEG
+            col_base[s1] = guarded_add(cm0, l_pi, neg_guard)
+        for s0 in range(n0):
+            for s1 in range(n1):
+                dst[s0, s1] = _fast_log_add(guarded_add(cs0, tmp[s0, s1], neg_guard), col_base[s1], neg_guard)
+    else:
+        for s1 in range(n1):
+            col_max[s1] = NEG
+            col_sum[s1] = 0.0
+        for l in range(S):
+            lt = ld0[l]
+            if lt > neg_guard:
+                t0 = 2 + l
+                for s1 in range(n1):
+                    v = tmp[t0, s1]
+                    if v > neg_guard:
+                        u = lt + v
+                        if u > col_max[s1]:
+                            col_max[s1] = u
+        for l in range(S):
+            lt = ld0[l]
+            if lt > neg_guard:
+                t0 = 2 + l
+                for s1 in range(n1):
+                    m1 = col_max[s1]
+                    v = tmp[t0, s1]
+                    if m1 > neg_guard and v > neg_guard:
+                        d = (lt + v) - m1
+                        if d > -45.0:
+                            col_sum[s1] += math.exp(d)
+        for s1 in range(n1):
+            b0 = tmp[0, s1]
+            b1 = tmp[1, s1]
+            l_c = _fast_log_add(b0, b1, neg_guard)
+            m1 = col_max[s1]
+            l_pi = (m1 + math.log(col_sum[s1])) if (m1 > neg_guard and col_sum[s1] > 0.0) else NEG
+            to_f = guarded_add(ai0, l_pi, neg_guard)
+            dst[0, s1] = _fast_log_add(
+                _fast_log_add(guarded_add(lc0, b0, neg_guard), guarded_add(lw0, b1, neg_guard), neg_guard),
+                to_f,
+                neg_guard,
+            )
+            dst[1, s1] = _fast_log_add(
+                _fast_log_add(guarded_add(lw0, b0, neg_guard), guarded_add(lc0, b1, neg_guard), neg_guard),
+                to_f,
+                neg_guard,
+            )
+            col_base[s1] = _fast_log_add(
+                guarded_add(ex0, l_c, neg_guard), guarded_add(nm0, l_pi, neg_guard), neg_guard
+            )
+        for s0 in range(2, n0):
+            for s1 in range(n1):
+                dst[s0, s1] = _fast_log_add(guarded_add(ns0, tmp[s0, s1], neg_guard), col_base[s1], neg_guard)
 
 
 __all__ = [

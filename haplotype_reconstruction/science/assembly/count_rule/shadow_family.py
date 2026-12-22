@@ -60,12 +60,16 @@ def _bnb_shadow_family(
     reverse: bool,
     slot_bounds,
     base_margin: float,
+    allow_clamped_prune: bool = False,
+    track_min_accept: bool = False,
+    combinations: int | None = None,
 ):
     """Exact lossless branch-and-bound over ``choices`` using additive per-slot sequence-margin bounds.
 
     ``slot_bounds[i][j] = (lo, hi)`` must satisfy:
         ``base_margin + sum_i lo_i[idx_i] <= sequence_margin(path) <= base_margin + sum_i hi_i[idx_i]``
-    for every path in ``itertools.product(*choices)``. Returns ``(decisions, best_decision, complete, unresolved)``.
+    for every path in ``itertools.product(*choices)``. Returns
+    ``(decisions, best_decision, complete, unresolved, fallback_batch)``.
     """
     varying = tuple(i for i, opts in enumerate(choices) if len(opts) > 1)
     m = len(varying)
@@ -117,7 +121,13 @@ def _bnb_shadow_family(
     can_accept_globally = True if not finite_bounds else global_hi + eps > 0.0
 
     if budget <= 0:
-        return [], None, False, False
+        return [], None, False, False, False
+
+    # When the family fits within budget and every leaf is provably clamped at total_margin,
+    # all leaves tie on (accept_larger=True, margin=total_margin) and compete on sequence.loso_margin
+    # (and count band / ambiguity). Defer straight to batched family evaluation for exactness & speed.
+    if not allow_clamped_prune and finite_bounds and (global_lo - eps) >= (total_margin - eps):
+        return [], None, False, False, True
 
     base_path = [opts[0] for opts in choices]
 
@@ -134,18 +144,43 @@ def _bnb_shadow_family(
     best_decision = None
     best_metric = None
     best_v_idx: tuple[int, ...] | None = None
+    best_reject = None
+    best_reject_metric = None
+    best_reject_v_idx: tuple[int, ...] | None = None
+    best_accept = None
+    best_accept_metric = None
+    best_accept_v_idx: tuple[int, ...] | None = None
 
     def _eval_leaf(v_idx: tuple[int, ...]) -> None:
         nonlocal has_accept, has_reject, best_decision, best_metric, best_v_idx
+        nonlocal best_reject, best_reject_metric, best_reject_v_idx
+        nonlocal best_accept, best_accept_metric, best_accept_v_idx
         if v_idx in evaluated_leaves:
             return
         res = evaluate([_to_path(v_idx)], False)[0]
         evaluated_leaves.add(v_idx)
         decisions_in_order.append((v_idx, res))
+        vm = (res.margin, res.sequence.loso_margin)
         if res.accept_larger:
             has_accept = True
+            if best_accept_metric is None or vm < best_accept_metric or (
+                vm == best_accept_metric
+                and best_accept_v_idx is not None
+                and (v_idx > best_accept_v_idx if reverse else v_idx < best_accept_v_idx)
+            ):
+                best_accept_metric = vm
+                best_accept_v_idx = v_idx
+                best_accept = res
         else:
             has_reject = True
+            if best_reject_metric is None or vm < best_reject_metric or (
+                vm == best_reject_metric
+                and best_reject_v_idx is not None
+                and (v_idx > best_reject_v_idx if reverse else v_idx < best_reject_v_idx)
+            ):
+                best_reject_metric = vm
+                best_reject_v_idx = v_idx
+                best_reject = res
         metric = (res.accept_larger, res.margin, res.sequence.loso_margin)
         if best_metric is None or metric < best_metric or (
             metric == best_metric and best_v_idx is not None and (v_idx > best_v_idx if reverse else v_idx < best_v_idx)
@@ -159,29 +194,42 @@ def _bnb_shadow_family(
             return False
         lo_s = sub_lo - eps
         hi_s = sub_hi + eps
-        # Criterion (b): if unresolved is not yet proven, keep any subtree that could yield the missing sign.
-        if not (has_accept and has_reject):
-            if not has_reject and can_reject_globally and lo_s <= 0.0:
+        # 1. Keep any subtree that can produce a rejecting leaf or beat/tie best_reject.
+        if can_reject_globally and lo_s <= 0.0:
+            if not has_reject:
                 return False
-            if not has_accept and can_accept_globally and hi_s > 0.0:
+            if lo_s <= best_reject.margin:
                 return False
-        # Criterion (a): keep any subtree that could beat or tie best_decision.
-        if best_decision is None:
-            return False
-        if not best_decision.accept_larger:
-            return lo_s > 0.0 or lo_s > best_decision.margin
-        if best_decision.margin < total_margin - eps:
-            return lo_s > best_decision.margin
-        # When best_decision is clamped at total_margin (> 0), any subtree with lo_s > total_margin
-        # guarantees every leaf accepts with the exact same margin == total_margin (only diagnostic
-        # loso_margin can vary). Prune so clamped accepting families certify instead of exhausting budget.
-        return lo_s > total_margin and lo_s > best_decision.margin
+        # 2. Keep any subtree that can produce a needed accepting leaf:
+        #    - until has_accept is proven, OR
+        #    - to certify exact best_accept (when all-accept or when tracking per-verdict minimizers).
+        if can_accept_globally and hi_s > 0.0:
+            if not has_accept:
+                return False
+            if (not has_reject) or track_min_accept:
+                if best_accept.margin < total_margin - eps:
+                    if lo_s <= best_accept.margin:
+                        return False
+                else:
+                    # Clamped at total_margin: never prune admitted families where sequence.loso_margin
+                    # breaks ties and sets decision.band / decision.ambiguous.
+                    if not allow_clamped_prune:
+                        return False
+                    if lo_s <= total_margin or lo_s <= best_accept.margin:
+                        return False
+        return True
 
     # Seed with conventional incumbent first (guaranteed evaluated on budget exhaustion), then
     # extremal leaves (min lower bound & max upper bound if sign can vary) if not already certified.
     incumbent_idx = tuple(len(choices[slot]) - 1 if reverse else 0 for slot in varying)
     _eval_leaf(incumbent_idx)
     incumbent_decision = decisions_in_order[0][1]
+    if allow_clamped_prune and m > 0 and best_accept is not None and best_accept.margin >= total_margin - eps:
+        # On overflow clamped families, evaluate both canonical corners when budget allows so
+        # forward and reverse conventions evaluate the same symmetric corner pair.
+        other_idx = tuple(0 if reverse else len(choices[slot]) - 1 for slot in varying)
+        if len(evaluated_leaves) < budget and other_idx not in evaluated_leaves:
+            _eval_leaf(other_idx)
     if not _subtree_prunable(global_lo, global_hi):
         if len(evaluated_leaves) < budget:
             min_tup = tuple(ordered[pos][0][2] for pos in range(m))
@@ -193,18 +241,30 @@ def _bnb_shadow_family(
                 _eval_leaf(max_tup)
 
     if m == 0:
-        return [res for _, res in decisions_in_order], best_decision, True, has_accept and has_reject
+        return [res for _, res in decisions_in_order], best_decision, True, has_accept and has_reject, False
+
+    def _clamped_accept_blocks_pruning() -> bool:
+        return (
+            not allow_clamped_prune
+            and best_accept is not None
+            and best_accept.margin >= total_margin - eps
+            and ((not has_reject) or track_min_accept)
+        )
+
+    # If the family is admitted and already known to be all-accept clamped after seeding min_tup,
+    # defer immediately to batched family evaluation instead of walking leaves one by one.
+    if _clamped_accept_blocks_pruning() and not can_reject_globally and not _subtree_prunable(global_lo, global_hi):
+        return [], None, False, False, True
 
     def _next_unpruned(depth: int, start_rank: int, p_dlo: float, p_dhi: float) -> int:
         opts = ordered[depth]
-        need_accept = not has_accept and can_accept_globally and (not finite_bounds or (global_hi - p_dhi) + eps > 0.0)
         for rank in range(start_rank, len(opts)):
             d_lo, d_hi, _ = opts[rank]
             if not _subtree_prunable(global_lo + (p_dlo + d_lo), global_hi - (p_dhi + d_hi)):
                 return rank
-            # ordered[depth] is sorted by nondecreasing d_lo; if sub_hi cannot rescue a child,
-            # no later sibling can survive pruning either.
-            if not need_accept:
+            # ordered[depth] is sorted by nondecreasing d_lo; if even the parent's upper bound
+            # global_hi - p_dhi cannot rescue this d_lo, no later sibling can survive pruning.
+            if _subtree_prunable(global_lo + (p_dlo + d_lo), global_hi - p_dhi):
                 break
         return -1
 
@@ -228,6 +288,10 @@ def _bnb_shadow_family(
         if first_rank >= 0:
             _push(1, 0, first_rank, 0.0, 0.0)
 
+    clamp_fallback_limit = min(
+        combinations if combinations is not None else budget,
+        max(8, min(32, (combinations // 4) if combinations is not None else (budget // 32))),
+    )
     max_expansions = min(max(4096, (budget + 4) * (m + 1) * 4), max(4 * (m + 1), _MAX_BNB_EXPANSIONS))
     expansions = 0
     exhausted_budget = False
@@ -235,6 +299,8 @@ def _bnb_shadow_family(
         c_dlo, neg_depth, _, parent_id, rank, c_dhi = heapq.heappop(heap)
         if _subtree_prunable(global_lo + c_dlo, global_hi):
             break
+        if _clamped_accept_blocks_pruning() and len(evaluated_leaves) >= clamp_fallback_limit:
+            return [], None, False, False, True
         if expansions >= max_expansions:
             exhausted_budget = True
             break
@@ -276,7 +342,7 @@ def _bnb_shadow_family(
     # On budget exhaustion without proven opposed verdicts, return the conventional incumbent
     # (matching the non-B&B overflow policy) rather than a traversal-order-dependent partial leaf.
     selected = best_decision if (complete or unresolved) else incumbent_decision
-    return decisions, selected, complete, unresolved
+    return decisions, selected, complete, unresolved, False
 
 
 def _bounded_shadow_subset(choices, incumbent: tuple, budget: int, *, reverse: bool) -> list[tuple]:
@@ -516,6 +582,7 @@ def shadow_family_decision(
     decision_options=None,
     slot_bounds=None,
     base_margin: float | None = None,
+    track_min_accept: bool = False,
 ):
     """Evaluate an admitted family or its conventional incumbent; reduce one rule.
 
@@ -534,9 +601,10 @@ def shadow_family_decision(
     diff = np.asarray(larger, np.float64) - np.asarray(smaller, np.float64)
     total_passes = passes(diff, cost, True)
     incumbent = tuple(options[-1] if reverse else options[0] for options in choices)
+    admitted = combinations <= budget
     if total_passes and combinations > 1 and budget >= 1 and slot_bounds is not None and base_margin is not None:
         total_margin = float(diff.sum() - len(diff) * cost.start - cost.threshold)
-        decisions, decision, complete, unresolved = _bnb_shadow_family(
+        decisions, decision, complete, unresolved, fallback_batch = _bnb_shadow_family(
             choices,
             total_margin,
             budget,
@@ -544,26 +612,29 @@ def shadow_family_decision(
             reverse=reverse,
             slot_bounds=slot_bounds,
             base_margin=float(base_margin),
-        )
-        if decision_options is not None:
-            decision_options.extend(decisions)
-        assert not unresolved or not decision.accept_larger
-        details = dict(
-            nearest_choices=choices,
+            allow_clamped_prune=not admitted,
+            track_min_accept=bool(track_min_accept or decision_options is not None),
             combinations=combinations,
-            combinations_capped=combinations_capped,
-            evaluated=len(decisions),
-            complete=complete,
-            resolved_by_total=False,
-            unresolved=unresolved,
-            count_unverified=not complete,
-            incumbent_shadow=incumbent,
-            verdicts=[d.accept_larger for d in decisions],
-            sequence_margins=[d.sequence.margin for d in decisions],
-            sequence_loso_margins=[d.sequence.loso_margin for d in decisions],
         )
-        return decision, details
-    admitted = combinations <= budget
+        if not fallback_batch:
+            if decision_options is not None:
+                decision_options.extend(decisions)
+            assert not unresolved or not decision.accept_larger
+            details = dict(
+                nearest_choices=choices,
+                combinations=combinations,
+                combinations_capped=combinations_capped,
+                evaluated=len(decisions),
+                complete=complete,
+                resolved_by_total=False,
+                unresolved=unresolved,
+                count_unverified=not complete,
+                incumbent_shadow=incumbent,
+                verdicts=[d.accept_larger for d in decisions],
+                sequence_margins=[d.sequence.margin for d in decisions],
+                sequence_loso_margins=[d.sequence.loso_margin for d in decisions],
+            )
+            return decision, details
     enumerate_family = admitted and total_passes
     if enumerate_family:
         paths = itertools.product(*choices)

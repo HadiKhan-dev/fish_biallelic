@@ -151,8 +151,12 @@ _OVERLOADS = overload_table(
         "_lin_apply_em_gauge": "f64[3], f64[1], f64[3], f64[1], f64[2], f64, b*3, f64[4], i64",
         "_norm_log_boundary_gauge": "f64[3], f64[2], b*2, f64[4], i64, f64[3], f64[1]",
         "_combine_log_post_gauge": "f64[4], f64[1], i64, f64[3], f64[1], b, f64[3], f64[1], b, b, f64[4], i64",
+        "_normalize_boundary_3d": "f64[3], f64[1], b",
+        "_site_zone_fb_gauge_log_core": "GRID, PAR, EV, PARAMS, YLD, b, b",
         "site_zone_fb_gauge_log": "GRID, PAR, EV, PARAMS, YLD, b",
+        "_site_zone_fb_gauge_core": "GRID, PAR, EV, PARAMS, YLD, b, b",
         "site_zone_fb_gauge": "GRID, PAR, EV, PARAMS, YLD, b",
+        "site_zone_fb_gauge_with_next": "GRID, PAR, EV, PARAMS, YLD, b",
         "_site_zone_fb_fwd_chunk_log": "GRID, PAR, EV, PARAMS, YLD",
         "site_zone_fb_fwd_chunk": "GRID, PAR, EV, PARAMS, YLD",
         "_site_zone_fb_bwd_chunk_log": "GRID, PAR, EV, PARAMS, YLD",
@@ -330,13 +334,23 @@ def _site_em_ratios(em_scr, i, ev, a_keep, e_dep, allele_misread, yld):
     if bg_s <= 1e-300:
         bg_s = 1e-300
     t0s, t1s, t2s = misread_unordered(g0s, g1s, g2s, allele_misread)
+    inv_bg_s = 1.0 / bg_s
 
+    al_loc = np.empty(S, dtype=np.int8)
+    any_flip = False
     for s in range(S):
-        flip_loc[s] = flips_z[s, i]
+        al_loc[s] = alleles_z[s, i]
+        fs = flips_z[s, i]
+        flip_loc[s] = fs
+        if fs != 0.0:
+            any_flip = True
     for k in range(2):
         os_k = own_state_z[k, i]
         if os_k >= 0:
-            flip_loc[os_k] = own_flip_z[k, i]
+            fk = own_flip_z[k, i]
+            flip_loc[os_k] = fk
+            if fk != 0.0:
+                any_flip = True
 
     r_00 = r_01 = r_11 = 1.0
     if not use_yield:
@@ -350,30 +364,105 @@ def _site_em_ratios(em_scr, i, ev, a_keep, e_dep, allele_misread, yld):
         r_11 = _site_pair_ratio(
             np.int8(1), np.int8(1), 0.0, 0.0, g0s, g1s, g2s, t0s, t1s, t2s, pi0, pi1, bg_s, a_keep, e_dep, allele_misread
         )
-        for x in range(S):
-            ax = alleles_z[x, i]
-            dx = flip_loc[x]
-            if ax < 0:
-                rat_scratch[x, x] = 1.0
-            elif dx == 0.0:
-                rat_scratch[x, x] = r_00 if ax == 0 else r_11
-            else:
-                rat_scratch[x, x] = _site_pair_ratio(
-                    ax, ax, dx, dx, g0s, g1s, g2s, t0s, t1s, t2s, pi0, pi1, bg_s, a_keep, e_dep, allele_misread
-                )
-            for y in range(x + 1, S):
-                ay = alleles_z[y, i]
-                dy = flip_loc[y]
-                if ax < 0 or ay < 0:
-                    r_xy = 1.0
-                elif dx == 0.0 and dy == 0.0:
-                    r_xy = r_00 if (ax == 0 and ay == 0) else (r_11 if (ax == 1 and ay == 1) else r_01)
+        if not any_flip:
+            for x in range(S):
+                ax = al_loc[x]
+                if ax < 0:
+                    for y in range(x, S):
+                        rat_scratch[x, y] = 1.0
+                        rat_scratch[y, x] = 1.0
+                elif ax == 0:
+                    rat_scratch[x, x] = r_00
+                    for y in range(x + 1, S):
+                        ay = al_loc[y]
+                        r_xy = r_00 if ay == 0 else (r_01 if ay == 1 else 1.0)
+                        rat_scratch[x, y] = r_xy
+                        rat_scratch[y, x] = r_xy
                 else:
-                    r_xy = _site_pair_ratio(
-                        ax, ay, dx, dy, g0s, g1s, g2s, t0s, t1s, t2s, pi0, pi1, bg_s, a_keep, e_dep, allele_misread
-                    )
-                rat_scratch[x, y] = r_xy
-                rat_scratch[y, x] = r_xy
+                    rat_scratch[x, x] = r_11
+                    for y in range(x + 1, S):
+                        ay = al_loc[y]
+                        r_xy = r_01 if ay == 0 else (r_11 if ay == 1 else 1.0)
+                        rat_scratch[x, y] = r_xy
+                        rat_scratch[y, x] = r_xy
+        else:
+            f0_loc = np.empty(S, dtype=np.float64)
+            f1_loc = np.empty(S, dtype=np.float64)
+            h0_loc = np.empty(S, dtype=np.float64)
+            h1_loc = np.empty(S, dtype=np.float64)
+            e_pi0 = e_dep * pi0
+            e_pi1 = e_dep * pi1
+            for s in range(S):
+                ax = al_loc[s]
+                if ax >= 0:
+                    dx = flip_loc[s]
+                    f0 = (1.0 - dx) if ax == 0 else dx
+                    f1 = dx if ax == 0 else (1.0 - dx)
+                    f0_loc[s] = f0
+                    f1_loc[s] = f1
+                    h0_loc[s] = a_keep * f0 + e_pi0
+                    h1_loc[s] = a_keep * f1 + e_pi1
+                else:
+                    f0_loc[s] = 0.0
+                    f1_loc[s] = 0.0
+                    h0_loc[s] = 0.0
+                    h1_loc[s] = 0.0
+            aa = a_keep * a_keep
+            has_misread = allele_misread != 0.0
+            for x in range(S):
+                ax = al_loc[x]
+                if ax < 0:
+                    for y in range(x, S):
+                        rat_scratch[x, y] = 1.0
+                        rat_scratch[y, x] = 1.0
+                    continue
+                dx = flip_loc[x]
+                h00 = h0_loc[x]
+                h01 = h1_loc[x]
+                if not has_misread:
+                    c0 = h00 * g0s
+                    c1 = h01 * g2s
+                    c0_1 = h00 * g1s
+                    c1_1 = h01 * g1s
+                    for y in range(x, S):
+                        ay = al_loc[y]
+                        if ay < 0:
+                            r_xy = 1.0
+                        elif dx == 0.0 and flip_loc[y] == 0.0:
+                            r_xy = r_00 if (ax == 0 and ay == 0) else (r_11 if (ax == 1 and ay == 1) else r_01)
+                        else:
+                            h10 = h0_loc[y]
+                            h11 = h1_loc[y]
+                            val = (c0 * h10 + c1 * h11) + (c0_1 * h11 + c1_1 * h10)
+                            r_xy = val * inv_bg_s if val > 0.0 else 0.0
+                        rat_scratch[x, y] = r_xy
+                        rat_scratch[y, x] = r_xy
+                else:
+                    aa_f0x = aa * f0_loc[x]
+                    aa_f1x = aa * f1_loc[x]
+                    for y in range(x, S):
+                        ay = al_loc[y]
+                        if ay < 0:
+                            r_xy = 1.0
+                        elif dx == 0.0 and flip_loc[y] == 0.0:
+                            r_xy = r_00 if (ax == 0 and ay == 0) else (r_11 if (ax == 1 and ay == 1) else r_01)
+                        else:
+                            f0y = f0_loc[y]
+                            f1y = f1_loc[y]
+                            h10 = h0_loc[y]
+                            h11 = h1_loc[y]
+                            l00 = aa_f0x * f0y
+                            l01 = aa_f0x * f1y
+                            l10 = aa_f1x * f0y
+                            l11 = aa_f1x * f1y
+                            term0 = l00 * t0s + (h00 * h10 - l00) * g0s
+                            term2 = l11 * t2s + (h01 * h11 - l11) * g2s
+                            l_het = l01 + l10
+                            term1 = l_het * t1s + ((h00 * h11 + h01 * h10) - l_het) * g1s
+                            val = (term0 + term2) + term1
+                            r_xy = val * inv_bg_s if val > 0.0 else 0.0
+                        rat_scratch[x, y] = r_xy
+                        rat_scratch[y, x] = r_xy
     else:
         # C^1 smoothstep log-linear transition between normalized VCF GLs (rho_spread <= YIELD_DIFF_TOLERANCE)
         # and exact ordered Beta-Binomial yield likelihoods (rho_spread >= 10 * YIELD_DIFF_TOLERANCE), matching
@@ -640,12 +729,8 @@ def _site_em_tile_core(out, em_scr, i, kind0, kind1, parents, ev, a_keep, e_dep,
 
     r_max = 1e-300
     for x in range(S):
-        s0 = off0 + x
         for y in range(S):
             r = rat[x, y]
-            if r < 1e-300:
-                r = 1e-300
-            out[s0, off1 + y] = r
             if r > r_max:
                 r_max = r
     if kind0 == 1 or kind1 == 1:
@@ -654,9 +739,19 @@ def _site_em_tile_core(out, em_scr, i, kind0, kind1, parents, ev, a_keep, e_dep,
         return False, NEG
     inv_rmax = 1.0 / r_max
     if inv_t == 1.0:
-        for s0 in range(n0):
+        for x in range(S):
+            s0 = off0 + x
+            for y in range(S):
+                r = rat[x, y]
+                out[s0, off1 + y] = (r if r > 1e-300 else 1e-300) * inv_rmax
+        if kind0 == 1:
             for s1 in range(n1):
-                out[s0, s1] *= inv_rmax
+                out[0, s1] *= inv_rmax
+                out[1, s1] *= inv_rmax
+        if kind1 == 1:
+            for s0 in range(off0, n0):
+                out[s0, 0] *= inv_rmax
+                out[s0, 1] *= inv_rmax
     elif not use_yield:
         w_unk = math.pow(inv_rmax, inv_t)
         w_00 = math.pow((r_00 if r_00 > 1e-300 else 1e-300) * inv_rmax, inv_t)
@@ -672,9 +767,19 @@ def _site_em_tile_core(out, em_scr, i, kind0, kind1, parents, ev, a_keep, e_dep,
                 out[s0, 0] = math.pow(out[s0, 0] * inv_rmax, inv_t)
                 out[s0, 1] = math.pow(out[s0, 1] * inv_rmax, inv_t)
     else:
-        for s0 in range(n0):
+        for x in range(S):
+            s0 = off0 + x
+            for y in range(S):
+                r = rat[x, y]
+                out[s0, off1 + y] = math.pow((r if r > 1e-300 else 1e-300) * inv_rmax, inv_t)
+        if kind0 == 1:
             for s1 in range(n1):
-                out[s0, s1] = math.pow(out[s0, s1] * inv_rmax, inv_t)
+                out[0, s1] = math.pow(out[0, s1] * inv_rmax, inv_t)
+                out[1, s1] = math.pow(out[1, s1] * inv_rmax, inv_t)
+        if kind1 == 1:
+            for s0 in range(off0, n0):
+                out[s0, 0] = math.pow(out[s0, 0] * inv_rmax, inv_t)
+                out[s0, 1] = math.pow(out[s0, 1] * inv_rmax, inv_t)
     return False, math.log(r_max) * inv_t
 
 
@@ -775,31 +880,30 @@ def _log_step_gauge(src, dst, ws, grid, params, e, has_tg, backward):
         grid.kind0, grid.kind1, params.r_site[e], params.rho_site[e], params.d_site[e],
         params.failure_rate, params.failure_length, ldest, _NEG_GUARD,
     )
-    for h in range(G):
-        if not backward:
-            step_log_rates_fwd_2d(src[h], tmp_2d, ap_tmp[h], S, slot0, slot1, _NEG_GUARD)
-        else:
-            step_log_rates_bwd_2d(src[h], tmp_2d, ap_tmp[h], S, slot0, slot1, _NEG_GUARD)
+    need_mix = False
+    t00 = t01 = t10 = t11 = 0.0
     if has_tg:
         tg_site = grid.tg_site
         t00, t01 = tg_site[e, 0, 0], tg_site[e, 0, 1]
         t10, t11 = tg_site[e, 1, 0], tg_site[e, 1, 1]
-        if not is_identity_gauge(t00, t01, t10, t11, _NEG_GUARD):
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    a0 = ap_tmp[0, s0, s1]
-                    a1 = ap_tmp[1, s0, s1]
-                    if not backward:
-                        o0, o1 = mix_gauge_log_pair(a0, a1, t00, t10, t01, t11, _NEG_GUARD)
-                    else:
-                        o0, o1 = mix_gauge_log_pair(a0, a1, t00, t01, t10, t11, _NEG_GUARD)
-                    dst[0, s0, s1] = o0
-                    dst[1, s0, s1] = o1
-            return
-    for g in range(G):
+        need_mix = not is_identity_gauge(t00, t01, t10, t11, _NEG_GUARD)
+    target = ap_tmp if need_mix else dst
+    for h in range(G):
+        if not backward:
+            step_log_rates_fwd_2d(src[h], tmp_2d, target[h], S, slot0, slot1, _NEG_GUARD)
+        else:
+            step_log_rates_bwd_2d(src[h], tmp_2d, target[h], S, slot0, slot1, _NEG_GUARD)
+    if need_mix:
         for s0 in range(n0):
             for s1 in range(n1):
-                dst[g, s0, s1] = ap_tmp[g, s0, s1]
+                a0 = ap_tmp[0, s0, s1]
+                a1 = ap_tmp[1, s0, s1]
+                if not backward:
+                    o0, o1 = mix_gauge_log_pair(a0, a1, t00, t10, t01, t11, _NEG_GUARD)
+                else:
+                    o0, o1 = mix_gauge_log_pair(a0, a1, t00, t01, t10, t11, _NEG_GUARD)
+                dst[0, s0, s1] = o0
+                dst[1, s0, s1] = o1
 
 
 @kernel(overloads=_OVERLOADS["_lin_step_gauge"], cache=True, nogil=True)
@@ -812,72 +916,72 @@ def _lin_step_gauge(src, c_src, dst, c_dst, ws, grid, params, pi, e, has_tg, bac
     a_e = b_e = 0.0
     if kind0 == 1 or kind1 == 1:
         a_e, b_e = failure_edge_params(params.d_site[e], params.failure_rate, params.failure_length)
+    need_mix = False
+    t00 = t01 = t10 = t11 = 0.0
+    if has_tg:
+        tg_site = grid.tg_site
+        t00, t01 = tg_site[e, 0, 0], tg_site[e, 0, 1]
+        t10, t11 = tg_site[e, 1, 0], tg_site[e, 1, 1]
+        need_mix = not is_identity_gauge(t00, t01, t10, t11, _NEG_GUARD)
+    target = ap_tmp if need_mix else dst
     for h in range(G):
         if c_src[h] > _NEG_GUARD:
             if not backward:
-                step_lin_rates_fwd_2d(src[h], tmp_2d, ap_tmp[h], col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
+                step_lin_rates_fwd_2d(src[h], tmp_2d, target[h], col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
             else:
-                step_lin_rates_bwd_2d(src[h], tmp_2d, ap_tmp[h], col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
+                step_lin_rates_bwd_2d(src[h], tmp_2d, target[h], col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
             sa = 0.0
             for s0 in range(n0):
                 for s1 in range(n1):
-                    sa += ap_tmp[h, s0, s1]
+                    sa += target[h, s0, s1]
             if not math.isfinite(sa) or sa <= _LINEAR_Z_FLOOR:
                 return False
             inv_sa = 1.0 / sa
             for s0 in range(n0):
                 for s1 in range(n1):
-                    ap_tmp[h, s0, s1] *= inv_sa
+                    target[h, s0, s1] *= inv_sa
             c_step[h] = c_src[h] + math.log(sa)
         else:
             c_step[h] = NEG
+            if not need_mix:
+                _zero_slice_2d(dst, h)
 
-    if has_tg:
-        tg_site = grid.tg_site
-        t00, t01 = tg_site[e, 0, 0], tg_site[e, 0, 1]
-        t10, t11 = tg_site[e, 1, 0], tg_site[e, 1, 1]
-        if not is_identity_gauge(t00, t01, t10, t11, _NEG_GUARD):
-            for g in range(2):
-                if not backward:
-                    tg0 = t00 if g == 0 else t01
-                    tg1 = t10 if g == 0 else t11
-                else:
-                    tg0 = t00 if g == 0 else t10
-                    tg1 = t01 if g == 0 else t11
-                l0 = guarded_add(c_step[0], tg0, _NEG_GUARD)
-                l1 = guarded_add(c_step[1], tg1, _NEG_GUARD)
-                lm = l0 if l0 >= l1 else l1
-                if lm <= _NEG_GUARD:
-                    c_dst[g] = NEG
-                    _zero_slice_2d(dst, g)
-                else:
-                    w0 = math.exp(l0 - lm) if (l0 > _NEG_GUARD and (l0 - lm) > -745.0) else 0.0
-                    w1 = math.exp(l1 - lm) if (l1 > _NEG_GUARD and (l1 - lm) > -745.0) else 0.0
-                    wsum = w0 + w1
-                    if not math.isfinite(wsum) or wsum <= _LINEAR_Z_FLOOR:
-                        return False
-                    inv_w = 1.0 / wsum
-                    w0 *= inv_w
-                    w1 *= inv_w
-                    c_dst[g] = lm + math.log(wsum)
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            val = 0.0
-                            if w0 > 0.0:
-                                val += w0 * ap_tmp[0, s0, s1]
-                            if w1 > 0.0:
-                                val += w1 * ap_tmp[1, s0, s1]
-                            dst[g, s0, s1] = val
-            return True
+    if need_mix:
+        for g in range(2):
+            if not backward:
+                tg0 = t00 if g == 0 else t01
+                tg1 = t10 if g == 0 else t11
+            else:
+                tg0 = t00 if g == 0 else t10
+                tg1 = t01 if g == 0 else t11
+            l0 = guarded_add(c_step[0], tg0, _NEG_GUARD)
+            l1 = guarded_add(c_step[1], tg1, _NEG_GUARD)
+            lm = l0 if l0 >= l1 else l1
+            if lm <= _NEG_GUARD:
+                c_dst[g] = NEG
+                _zero_slice_2d(dst, g)
+            else:
+                w0 = math.exp(l0 - lm) if (l0 > _NEG_GUARD and (l0 - lm) > -745.0) else 0.0
+                w1 = math.exp(l1 - lm) if (l1 > _NEG_GUARD and (l1 - lm) > -745.0) else 0.0
+                wsum = w0 + w1
+                if not math.isfinite(wsum) or wsum <= _LINEAR_Z_FLOOR:
+                    return False
+                inv_w = 1.0 / wsum
+                w0 *= inv_w
+                w1 *= inv_w
+                c_dst[g] = lm + math.log(wsum)
+                for s0 in range(n0):
+                    for s1 in range(n1):
+                        val = 0.0
+                        if w0 > 0.0:
+                            val += w0 * ap_tmp[0, s0, s1]
+                        if w1 > 0.0:
+                            val += w1 * ap_tmp[1, s0, s1]
+                        dst[g, s0, s1] = val
+        return True
 
     for g in range(G):
         c_dst[g] = c_step[g]
-        if c_step[g] > _NEG_GUARD:
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    dst[g, s0, s1] = ap_tmp[g, s0, s1]
-        else:
-            _zero_slice_2d(dst, g)
     return True
 
 
@@ -1075,9 +1179,40 @@ def _combine_log_post_gauge(
                     post_loso_g[gi, s0, s1, og] *= inv_z
 
 
-@kernel(overloads=_OVERLOADS["site_zone_fb_gauge_log"], cache=True, nogil=True)
-def site_zone_fb_gauge_log(grid, parents, evidence, params, yield_data, collapse_gauge):
-    """Exact log-space checkpointed on-the-fly ``O(W * n0 * n1 * G)`` LOSO FB with descendant emissions and gauge coupling."""
+@kernel(overloads=_OVERLOADS["_normalize_boundary_3d"], cache=True, nogil=True, inline="always")
+def _normalize_boundary_3d(mat, scale, is_log):
+    """Convert ``[G, n0, n1]`` (log or scaled linear) boundary message to max-shifted log ``[n0, n1, G]``."""
+    G, n0, n1 = mat.shape
+    out = np.full((n0, n1, G), NEG, dtype=np.float64)
+    top = NEG
+    for g in range(G):
+        if not is_log and scale[g] <= _NEG_GUARD:
+            continue
+        sg = 0.0 if is_log else scale[g]
+        for s0 in range(n0):
+            for s1 in range(n1):
+                v = _log_entry(mat[g, s0, s1], sg, is_log)
+                if v > top:
+                    top = v
+    if top <= _NEG_GUARD:
+        return out
+    for g in range(G):
+        if not is_log and scale[g] <= _NEG_GUARD:
+            continue
+        sg = 0.0 if is_log else scale[g]
+        for s0 in range(n0):
+            for s1 in range(n1):
+                v = _log_entry(mat[g, s0, s1], sg, is_log)
+                if v > _NEG_GUARD:
+                    d = v - top
+                    if d > _NEG_GUARD:
+                        out[s0, s1, g] = d
+    return out
+
+
+@kernel(overloads=_OVERLOADS["_site_zone_fb_gauge_log_core"], cache=True, nogil=True)
+def _site_zone_fb_gauge_log_core(grid, parents, evidence, params, yield_data, collapse_gauge, want_next):
+    """Exact pure-log-space ``O(W * n0 * n1 * G)`` LOSO FB safeguard (zero forward replay when ``out_g == G``)."""
     W = evidence.gl.shape[0]
     S = evidence.alleles.shape[0]
     kind0, kind1 = grid.kind0, grid.kind1
@@ -1087,8 +1222,11 @@ def site_zone_fb_gauge_log(grid, parents, evidence, params, yield_data, collapse
     out_g = 1 if collapse_gauge else G
     post_loso_g = np.zeros((W, n0, n1, out_g), dtype=np.float64)
     log_z_loso = np.full(W, NEG, dtype=np.float64)
+    next_alpha = np.empty((0, 0, 0), dtype=np.float64)
     if W == 0 or n0 == 0 or n1 == 0 or G == 0:
-        return post_loso_g, log_z_loso
+        if want_next:
+            next_alpha = grid.init_log_g.copy()
+        return post_loso_g, log_z_loso, next_alpha
 
     child_em_site, sb_local, init_log_g, end_log_g = (
         grid.child_em_site, grid.sb_local, grid.init_log_g, grid.end_log_g
@@ -1098,18 +1236,90 @@ def site_zone_fb_gauge_log(grid, parents, evidence, params, yield_data, collapse
     e_dep = 1.0 - math.sqrt(1.0 - params.eps_em) if params.eps_em > 0.0 else 0.0
     a_keep = 1.0 - e_dep
     misread = params.allele_misread
-    stride = _CHECKPOINT_STRIDE
-    n_chk = (W + stride - 1) // stride
-    c_buf = min(stride, W)
 
-    chk_ap = np.full((n_chk, G, n0, n1), NEG, dtype=np.float64)
     em_tile = np.zeros((n0, n1), dtype=np.float64)
     em_scr = _alloc_em_scratch(S)
     ws = _alloc_gauge_workspace(G, n0, n1)
     alpha_cur = np.full((G, n0, n1), NEG, dtype=np.float64)
     ap_buf = np.full((G, n0, n1), NEG, dtype=np.float64)
     zero_scale = np.zeros(G, dtype=np.float64)
+    beta_cur = np.empty((G, n0, n1), dtype=np.float64)
+    b_em = np.full((G, n0, n1), NEG, dtype=np.float64)
+    for g in range(G):
+        for s0 in range(n0):
+            for s1 in range(n1):
+                beta_cur[g, s0, s1] = end_log_g[s0, s1, g]
 
+    direct_ap = out_g == G
+    if direct_ap:
+        # Store alpha_pred[1..W-1] directly inside post_loso_g (zero extra RAM, zero Pass-2 forward replay).
+        cache_em = W <= _CHECKPOINT_STRIDE
+        em_cache = np.zeros((W if cache_em else 1, n0, n1), dtype=np.float64)
+        flat_cache = np.zeros(W if cache_em else 1, dtype=np.bool_)
+        init_g_t = np.empty((G, n0, n1), dtype=np.float64)
+        for g in range(G):
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    init_g_t[g, s0, s1] = init_log_g[s0, s1, g]
+        em0 = em_cache[0] if cache_em else em_tile
+        flat0, _ = _site_em_tile_core(
+            em0, em_scr, np.int64(0), kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
+        )
+        if cache_em:
+            flat_cache[0] = flat0
+        lb0 = sb_local[0] if has_child else np.int64(0)
+        _log_apply_em_gauge(init_g_t, alpha_cur, em0, flat0, has_child, child_em_site, lb0)
+        for i in range(1, W):
+            _log_step_gauge(alpha_cur, ap_buf, ws, grid, params, i - 1, has_tg, np.bool_(False))
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    for g in range(G):
+                        post_loso_g[i, s0, s1, g] = ap_buf[g, s0, s1]
+            if i + 1 < W or cache_em or want_next:
+                em_dst = em_cache[i] if cache_em else em_tile
+                fl_i, _ = _site_em_tile_core(
+                    em_dst, em_scr, i, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
+                )
+                if cache_em:
+                    flat_cache[i] = fl_i
+                if i + 1 < W or want_next:
+                    lbi = sb_local[i] if has_child else np.int64(0)
+                    _log_apply_em_gauge(ap_buf, alpha_cur, em_dst, fl_i, has_child, child_em_site, lbi)
+        if want_next:
+            _log_step_gauge(alpha_cur, ap_buf, ws, grid, params, W - 1, has_tg, np.bool_(False))
+            next_alpha = _normalize_boundary_3d(ap_buf, zero_scale, np.bool_(True))
+
+        for gi in range(W - 1, -1, -1):
+            lbg = sb_local[gi] if has_child else np.int64(0)
+            if gi == 0:
+                _combine_log_post_gauge(
+                    post_loso_g, log_z_loso, np.int64(0),
+                    init_g_t, zero_scale, np.bool_(True), beta_cur, zero_scale, np.bool_(True), has_child, child_em_site, lbg,
+                )
+                continue
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    for g in range(G):
+                        ap_buf[g, s0, s1] = post_loso_g[gi, s0, s1, g]
+                        post_loso_g[gi, s0, s1, g] = 0.0
+            _combine_log_post_gauge(
+                post_loso_g, log_z_loso, gi,
+                ap_buf, zero_scale, np.bool_(True), beta_cur, zero_scale, np.bool_(True), has_child, child_em_site, lbg,
+            )
+            if cache_em:
+                _log_apply_em_gauge(beta_cur, b_em, em_cache[gi], bool(flat_cache[gi]), has_child, child_em_site, lbg)
+            else:
+                fl_g, _ = _site_em_tile_core(
+                    em_tile, em_scr, gi, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
+                )
+                _log_apply_em_gauge(beta_cur, b_em, em_tile, fl_g, has_child, child_em_site, lbg)
+            _log_step_gauge(b_em, beta_cur, ws, grid, params, gi - 1, has_tg, np.bool_(True))
+        return post_loso_g, log_z_loso, next_alpha
+
+    stride = _CHECKPOINT_STRIDE
+    n_chk = (W + stride - 1) // stride
+    c_buf = min(stride, W)
+    chk_ap = np.full((n_chk, G, n0, n1), NEG, dtype=np.float64)
     for g in range(G):
         for s0 in range(n0):
             for s1 in range(n1):
@@ -1124,21 +1334,19 @@ def site_zone_fb_gauge_log(grid, parents, evidence, params, yield_data, collapse
         _log_step_gauge(alpha_cur, ap_buf, ws, grid, params, i - 1, has_tg, np.bool_(False))
         if i % stride == 0:
             chk_ap[i // stride] = ap_buf
-        flat_i, _ = _site_em_tile_core(
-            em_tile, em_scr, i, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
-        )
-        lbi = sb_local[i] if has_child else np.int64(0)
-        _log_apply_em_gauge(ap_buf, alpha_cur, em_tile, flat_i, has_child, child_em_site, lbi)
+        if i + 1 < W or want_next:
+            flat_i, _ = _site_em_tile_core(
+                em_tile, em_scr, i, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
+            )
+            lbi = sb_local[i] if has_child else np.int64(0)
+            _log_apply_em_gauge(ap_buf, alpha_cur, em_tile, flat_i, has_child, child_em_site, lbi)
+    if want_next:
+        _log_step_gauge(alpha_cur, ap_buf, ws, grid, params, W - 1, has_tg, np.bool_(False))
+        next_alpha = _normalize_boundary_3d(ap_buf, zero_scale, np.bool_(True))
 
     chunk_ap = np.full((c_buf, G, n0, n1), NEG, dtype=np.float64)
     chunk_em = np.zeros((c_buf, n0, n1), dtype=np.float64)
     chunk_flat = np.zeros(c_buf, dtype=np.bool_)
-    beta_cur = np.empty((G, n0, n1), dtype=np.float64)
-    for g in range(G):
-        for s0 in range(n0):
-            for s1 in range(n1):
-                beta_cur[g, s0, s1] = end_log_g[s0, s1, g]
-    b_em = np.full((G, n0, n1), NEG, dtype=np.float64)
 
     for c in range(n_chk - 1, -1, -1):
         c_lo = c * stride
@@ -1168,12 +1376,21 @@ def site_zone_fb_gauge_log(grid, parents, evidence, params, yield_data, collapse
                 _log_apply_em_gauge(beta_cur, b_em, chunk_em[k], bool(chunk_flat[k]), has_child, child_em_site, lbg)
                 _log_step_gauge(b_em, beta_cur, ws, grid, params, gi - 1, has_tg, np.bool_(True))
 
+    return post_loso_g, log_z_loso, next_alpha
+
+
+@kernel(overloads=_OVERLOADS["site_zone_fb_gauge_log"], cache=True, nogil=True)
+def site_zone_fb_gauge_log(grid, parents, evidence, params, yield_data, collapse_gauge):
+    """Exact log-space checkpointed on-the-fly ``O(W * n0 * n1 * G)`` LOSO FB with descendant emissions and gauge coupling."""
+    post_loso_g, log_z_loso, _ = _site_zone_fb_gauge_log_core(
+        grid, parents, evidence, params, yield_data, collapse_gauge, np.bool_(False)
+    )
     return post_loso_g, log_z_loso
 
 
-@kernel(overloads=_OVERLOADS["site_zone_fb_gauge"], cache=True, nogil=True)
-def site_zone_fb_gauge(grid, parents, evidence, params, yield_data, collapse_gauge):
-    """Exact cap-free ``O(W * n0 * n1 * G)`` checkpointed on-the-fly LOSO FB with per-gauge scaling & log fallback."""
+@kernel(overloads=_OVERLOADS["_site_zone_fb_gauge_core"], cache=True, nogil=True)
+def _site_zone_fb_gauge_core(grid, parents, evidence, params, yield_data, collapse_gauge, want_next):
+    """Exact cap-free ``O(W * n0 * n1 * G)`` LOSO FB with per-gauge scaling, zero-replay ``out_g == G``, and log safeguard."""
     W = evidence.gl.shape[0]
     S = evidence.alleles.shape[0]
     kind0, kind1 = grid.kind0, grid.kind1
@@ -1183,8 +1400,11 @@ def site_zone_fb_gauge(grid, parents, evidence, params, yield_data, collapse_gau
     out_g = 1 if collapse_gauge else G
     post_loso_g = np.zeros((W, n0, n1, out_g), dtype=np.float64)
     log_z_loso = np.full(W, NEG, dtype=np.float64)
+    next_alpha = np.empty((0, 0, 0), dtype=np.float64)
     if W == 0 or n0 == 0 or n1 == 0 or G == 0:
-        return post_loso_g, log_z_loso
+        if want_next:
+            next_alpha = grid.init_log_g.copy()
+        return post_loso_g, log_z_loso, next_alpha
 
     child_em_site, sb_local, init_log_g, end_log_g = (
         grid.child_em_site, grid.sb_local, grid.init_log_g, grid.end_log_g
@@ -1206,28 +1426,19 @@ def site_zone_fb_gauge(grid, parents, evidence, params, yield_data, collapse_gau
             post_loso_g, log_z_loso, np.int64(0),
             init_g_t, zero_scale, np.bool_(True), end_g_t, zero_scale, np.bool_(True), has_child, child_em_site, lb0,
         )
-        return post_loso_g, log_z_loso
+        if want_next:
+            next_alpha = site_zone_fb_fwd_chunk(grid, parents, evidence, params, yield_data)
+        return post_loso_g, log_z_loso, next_alpha
 
     pi = np.zeros(S, dtype=np.float64)
     fallback = not _check_linear_safe(
         params.r_site, params.rho_site, params.d_site, kind0, kind1, params.failure_rate, params.failure_length, params.ldest, pi
     )
+    direct_ap = out_g == G
     if not fallback:
         e_dep = 1.0 - math.sqrt(1.0 - params.eps_em) if params.eps_em > 0.0 else 0.0
         a_keep = 1.0 - e_dep
         misread = params.allele_misread
-        stride = _CHECKPOINT_STRIDE
-        n_chk = (W + stride - 1) // stride
-        c_buf = min(stride, W)
-
-        chk_ap = np.empty((n_chk if n_chk > 1 else 1, G, n0, n1), dtype=np.float64)
-        chk_scale = np.full((n_chk if n_chk > 1 else 1, G), NEG, dtype=np.float64)
-        chunk_ap = np.empty((c_buf, G, n0, n1), dtype=np.float64)
-        chunk_scale = np.full((c_buf, G), NEG, dtype=np.float64)
-        chunk_em = np.zeros((c_buf, n0, n1), dtype=np.float64)
-        chunk_m = np.zeros(c_buf, dtype=np.float64)
-        chunk_flat = np.zeros(c_buf, dtype=np.bool_)
-
         alpha_cur = np.zeros((G, n0, n1), dtype=np.float64)
         ap_buf = np.zeros((G, n0, n1), dtype=np.float64)
         c_alpha = np.full(G, NEG, dtype=np.float64)
@@ -1236,249 +1447,411 @@ def site_zone_fb_gauge(grid, parents, evidence, params, yield_data, collapse_gau
         em_scr = _alloc_em_scratch(S)
         ws = _alloc_gauge_workspace(G, n0, n1)
 
-        em0_ref = chunk_em[0] if n_chk == 1 else em_tile
-        flat0, _ = _site_em_tile_core(
-            em0_ref, em_scr, np.int64(0), kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
-        )
-        if n_chk == 1:
-            chunk_flat[0] = flat0
-        lb0 = sb_local[0] if has_child else np.int64(0)
-        if not _norm_log_boundary_gauge(init_g_t, em0_ref, flat0, has_child, child_em_site, lb0, alpha_cur, c_alpha):
-            fallback = True
+        if direct_ap:
+            # Store alpha_pred[1..W-1] directly inside post_loso_g (zero extra RAM, zero Pass-2 forward replay).
+            cache_em = W <= _CHECKPOINT_STRIDE
+            ap_scale = np.full((W, G), NEG, dtype=np.float64)
+            em_cache = np.zeros((W if cache_em else 1, n0, n1), dtype=np.float64)
+            m_cache = np.zeros(W if cache_em else 1, dtype=np.float64)
+            flat_cache = np.zeros(W if cache_em else 1, dtype=np.bool_)
 
-    if not fallback:
-        alpha0_saved = alpha_cur.copy() if n_chk > 1 else alpha_cur
-        c_alpha0_saved = c_alpha.copy()
-
-        # Pass 1: forward sweep
-        for i in range(1, W):
-            if not _lin_step_gauge(alpha_cur, c_alpha, ap_buf, c_pred, ws, grid, params, pi, i - 1, has_tg, np.bool_(False)):
-                fallback = True
-                break
-            if n_chk == 1:
-                chunk_ap[i] = ap_buf
-                for g in range(G):
-                    chunk_scale[i, g] = c_pred[g]
-            elif i % stride == 0:
-                ci = i // stride
-                chk_ap[ci] = ap_buf
-                for g in range(G):
-                    chk_scale[ci, g] = c_pred[g]
-            if i == W - 1 and n_chk > 1:
-                continue
-            em_dst = chunk_em[i] if n_chk == 1 else em_tile
-            use_lin_i = (not has_child) and (i < W - 1)
-            flat_i, m_i = _site_em_tile_core(
-                em_dst, em_scr, i, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(use_lin_i)
+            em0_ref = em_cache[0] if cache_em else em_tile
+            flat0, _ = _site_em_tile_core(
+                em0_ref, em_scr, np.int64(0), kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
             )
-            if n_chk == 1:
-                chunk_flat[i] = flat_i
-                chunk_m[i] = m_i
-            if i + 1 < W:
-                lbi = sb_local[i] if has_child else np.int64(0)
-                if not _lin_apply_em_gauge(
-                    ap_buf, c_pred, alpha_cur, c_alpha, em_dst, m_i, flat_i, use_lin_i, has_child, child_em_site, lbi
-                ):
-                    fallback = True
-                    break
+            if cache_em:
+                flat_cache[0] = flat0
+            lb0 = sb_local[0] if has_child else np.int64(0)
+            if not _norm_log_boundary_gauge(init_g_t, em0_ref, flat0, has_child, child_em_site, lb0, alpha_cur, c_alpha):
+                fallback = True
 
-    if not fallback:
-        beta_cur = np.zeros((G, n0, n1), dtype=np.float64)
-        b_em = np.zeros((G, n0, n1), dtype=np.float64)
-        c_beta = np.full(G, NEG, dtype=np.float64)
-        d_b = np.full(G, NEG, dtype=np.float64)
-        mc_g = np.full(G, NEG, dtype=np.float64)
-        lg_g = np.full(G, NEG, dtype=np.float64)
-
-        # Pass 2: backward sweep by chunks
-        for c in range(n_chk - 1, -1, -1):
-            c_lo = c * stride
-            c_len = min(W, c_lo + stride) - c_lo
-
-            if n_chk > 1:
-                if c_lo == 0:
-                    chunk_flat[0] = flat0
+            if not fallback:
+                for i in range(1, W):
+                    if not _lin_step_gauge(alpha_cur, c_alpha, ap_buf, c_pred, ws, grid, params, pi, i - 1, has_tg, np.bool_(False)):
+                        fallback = True
+                        break
+                    for s0 in range(n0):
+                        for s1 in range(n1):
+                            for g in range(G):
+                                post_loso_g[i, s0, s1, g] = ap_buf[g, s0, s1]
                     for g in range(G):
-                        c_alpha[g] = c_alpha0_saved[g]
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                alpha_cur[g, s0, s1] = alpha0_saved[g, s0, s1]
-                else:
-                    chunk_ap[0] = chk_ap[c]
-                    for g in range(G):
-                        chunk_scale[0, g] = chk_scale[c, g]
-                    use_lin_0 = (not has_child) and (c_lo < W - 1)
-                    fl0, m0_c = _site_em_tile_core(
-                        chunk_em[0], em_scr, c_lo, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(use_lin_0)
+                        ap_scale[i, g] = c_pred[g]
+                    if i == W - 1 and not cache_em and not want_next:
+                        continue
+                    em_dst = em_cache[i] if cache_em else em_tile
+                    use_lin_i = (not has_child) and (i < W - 1)
+                    flat_i, m_i = _site_em_tile_core(
+                        em_dst, em_scr, i, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(use_lin_i)
                     )
-                    chunk_flat[0] = fl0
-                    chunk_m[0] = m0_c
-                    if c_len > 1:
-                        lb_c = sb_local[c_lo] if has_child else np.int64(0)
+                    if cache_em:
+                        flat_cache[i] = flat_i
+                        m_cache[i] = m_i
+                    if i + 1 < W or want_next:
+                        lbi = sb_local[i] if has_child else np.int64(0)
                         if not _lin_apply_em_gauge(
-                            chunk_ap[0], chunk_scale[0], alpha_cur, c_alpha,
-                            chunk_em[0], m0_c, fl0, use_lin_0, has_child, child_em_site, lb_c,
+                            ap_buf, c_pred, alpha_cur, c_alpha, em_dst, m_i, flat_i, use_lin_i, has_child, child_em_site, lbi
                         ):
                             fallback = True
                             break
-
-                for k in range(1, c_len):
-                    gi = c_lo + k
-                    if not _lin_step_gauge(alpha_cur, c_alpha, ap_buf, c_pred, ws, grid, params, pi, gi - 1, has_tg, np.bool_(False)):
+                if not fallback and want_next:
+                    if not _lin_step_gauge(alpha_cur, c_alpha, ap_buf, c_pred, ws, grid, params, pi, W - 1, has_tg, np.bool_(False)):
                         fallback = True
-                        break
-                    chunk_ap[k] = ap_buf
-                    for g in range(G):
-                        chunk_scale[k, g] = c_pred[g]
-                    use_lin_k = (not has_child) and (gi < W - 1)
-                    fl_k, m_k = _site_em_tile_core(
-                        chunk_em[k], em_scr, gi, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(use_lin_k)
-                    )
-                    chunk_flat[k] = fl_k
-                    chunk_m[k] = m_k
-                    if k + 1 < c_len:
-                        lbg = sb_local[gi] if has_child else np.int64(0)
-                        if not _lin_apply_em_gauge(
-                            ap_buf, c_pred, alpha_cur, c_alpha,
-                            chunk_em[k], m_k, fl_k, use_lin_k, has_child, child_em_site, lbg,
-                        ):
-                            fallback = True
-                            break
-                if fallback:
-                    break
-
-            for k in range(c_len - 1, -1, -1):
-                gi = c_lo + k
-                lbg = sb_local[gi] if has_child else np.int64(0)
-                if gi == W - 1:
-                    _combine_log_post_gauge(
-                        post_loso_g, log_z_loso, gi,
-                        chunk_ap[k], chunk_scale[k], np.bool_(False), end_g_t, zero_scale, np.bool_(True), has_child, child_em_site, lbg,
-                    )
-                    if not _norm_log_boundary_gauge(
-                        end_g_t, chunk_em[k], bool(chunk_flat[k]), has_child, child_em_site, lbg, b_em, d_b
-                    ):
-                        fallback = True
-                        break
-                elif gi == 0:
-                    _combine_log_post_gauge(
-                        post_loso_g, log_z_loso, np.int64(0),
-                        init_g_t, zero_scale, np.bool_(True), beta_cur, c_beta, np.bool_(False), has_child, child_em_site, lbg,
-                    )
-                    continue
-                else:
-                    # Kept directly inline (single call site) so LLVM preserves noalias across chunk_ap/beta_cur/post.
-                    if not has_child and G == 1:
-                        z_acc = 0.0
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                wl = chunk_ap[k, 0, s0, s1] * beta_cur[0, s0, s1]
-                                post_loso_g[gi, s0, s1, 0] = wl
-                                z_acc += wl
-                        if not math.isfinite(z_acc) or z_acc <= _LINEAR_Z_FLOOR:
-                            fallback = True
-                            break
-                        log_z_loso[gi] = chunk_scale[k, 0] + c_beta[0] + math.log(z_acc)
-                        inv_z = 1.0 / z_acc
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                post_loso_g[gi, s0, s1, 0] *= inv_z
                     else:
-                        lm = NEG
-                        for g in range(G):
-                            if chunk_scale[k, g] > _NEG_GUARD and c_beta[g] > _NEG_GUARD:
-                                if has_child:
-                                    m_c = NEG
-                                    for s0 in range(n0):
-                                        for s1 in range(n1):
-                                            ce = child_em_site[lbg, s0, s1, g]
-                                            if ce > m_c:
-                                                m_c = ce
-                                    mc_g[g] = m_c
-                                    lg_g[g] = chunk_scale[k, g] + c_beta[g] + m_c if m_c > _NEG_GUARD else NEG
-                                else:
-                                    mc_g[g] = 0.0
-                                    lg_g[g] = chunk_scale[k, g] + c_beta[g]
-                                if lg_g[g] > lm:
-                                    lm = lg_g[g]
-                            else:
-                                mc_g[g] = NEG
-                                lg_g[g] = NEG
-                        if lm <= _NEG_GUARD:
+                        next_alpha = _normalize_boundary_3d(ap_buf, c_pred, np.bool_(False))
+
+            if not fallback:
+                beta_cur = np.zeros((G, n0, n1), dtype=np.float64)
+                b_em = np.zeros((G, n0, n1), dtype=np.float64)
+                c_beta = np.full(G, NEG, dtype=np.float64)
+                d_b = np.full(G, NEG, dtype=np.float64)
+                mc_g = np.full(G, NEG, dtype=np.float64)
+                lg_g = np.full(G, NEG, dtype=np.float64)
+
+                for gi in range(W - 1, -1, -1):
+                    lbg = sb_local[gi] if has_child else np.int64(0)
+                    if gi == W - 1:
+                        for s0 in range(n0):
+                            for s1 in range(n1):
+                                for g in range(G):
+                                    ap_buf[g, s0, s1] = post_loso_g[gi, s0, s1, g]
+                                    post_loso_g[gi, s0, s1, g] = 0.0
+                        _combine_log_post_gauge(
+                            post_loso_g, log_z_loso, gi,
+                            ap_buf, ap_scale[gi], np.bool_(False), end_g_t, zero_scale, np.bool_(True), has_child, child_em_site, lbg,
+                        )
+                        if cache_em:
+                            em_last = em_cache[gi]
+                            fl_last = bool(flat_cache[gi])
+                        else:
+                            em_last = em_tile
+                            fl_last, _ = _site_em_tile_core(
+                                em_tile, em_scr, gi, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
+                            )
+                        if not _norm_log_boundary_gauge(
+                            end_g_t, em_last, fl_last, has_child, child_em_site, lbg, b_em, d_b
+                        ):
                             fallback = True
                             break
-                        z_acc = 0.0
-                        for g in range(G):
-                            og = 0 if out_g == 1 else g
-                            if lg_g[g] > _NEG_GUARD and (lg_g[g] - lm) > -745.0:
-                                wg = math.exp(lg_g[g] - lm)
-                                m_c = mc_g[g]
-                                for s0 in range(n0):
-                                    for s1 in range(n1):
-                                        if has_child:
-                                            ce = child_em_site[lbg, s0, s1, g]
-                                            if ce <= _NEG_GUARD:
-                                                continue
-                                            wl = wg * chunk_ap[k, g, s0, s1] * beta_cur[g, s0, s1] * math.exp(ce - m_c)
-                                        else:
-                                            wl = wg * chunk_ap[k, g, s0, s1] * beta_cur[g, s0, s1]
-                                        post_loso_g[gi, s0, s1, og] += wl
-                                        z_acc += wl
-                        if not math.isfinite(z_acc) or z_acc <= _LINEAR_Z_FLOOR:
-                            fallback = True
-                            break
-                        log_z_loso[gi] = lm + math.log(z_acc)
-                        inv_z = 1.0 / z_acc
-                        for og in range(out_g):
+                    elif gi == 0:
+                        _combine_log_post_gauge(
+                            post_loso_g, log_z_loso, np.int64(0),
+                            init_g_t, zero_scale, np.bool_(True), beta_cur, c_beta, np.bool_(False), has_child, child_em_site, lbg,
+                        )
+                        continue
+                    else:
+                        if not has_child and G == 1:
+                            z_acc = 0.0
                             for s0 in range(n0):
                                 for s1 in range(n1):
-                                    post_loso_g[gi, s0, s1, og] *= inv_z
-                    if not _lin_apply_em_gauge(
-                        beta_cur, c_beta, b_em, d_b,
-                        chunk_em[k], chunk_m[k], bool(chunk_flat[k]), not has_child, has_child, child_em_site, lbg,
-                    ):
+                                    wl = post_loso_g[gi, s0, s1, 0] * beta_cur[0, s0, s1]
+                                    post_loso_g[gi, s0, s1, 0] = wl
+                                    z_acc += wl
+                            if not math.isfinite(z_acc) or z_acc <= _LINEAR_Z_FLOOR:
+                                fallback = True
+                                break
+                            log_z_loso[gi] = ap_scale[gi, 0] + c_beta[0] + math.log(z_acc)
+                            inv_z = 1.0 / z_acc
+                            for s0 in range(n0):
+                                for s1 in range(n1):
+                                    post_loso_g[gi, s0, s1, 0] *= inv_z
+                        else:
+                            lm = NEG
+                            for g in range(G):
+                                if ap_scale[gi, g] > _NEG_GUARD and c_beta[g] > _NEG_GUARD:
+                                    if has_child:
+                                        m_c = NEG
+                                        for s0 in range(n0):
+                                            for s1 in range(n1):
+                                                ce = child_em_site[lbg, s0, s1, g]
+                                                if ce > m_c:
+                                                    m_c = ce
+                                        mc_g[g] = m_c
+                                        lg_g[g] = ap_scale[gi, g] + c_beta[g] + m_c if m_c > _NEG_GUARD else NEG
+                                    else:
+                                        mc_g[g] = 0.0
+                                        lg_g[g] = ap_scale[gi, g] + c_beta[g]
+                                    if lg_g[g] > lm:
+                                        lm = lg_g[g]
+                                else:
+                                    mc_g[g] = NEG
+                                    lg_g[g] = NEG
+                            if lm <= _NEG_GUARD:
+                                fallback = True
+                                break
+                            z_acc = 0.0
+                            for g in range(G):
+                                if lg_g[g] > _NEG_GUARD and (lg_g[g] - lm) > -745.0:
+                                    wg = math.exp(lg_g[g] - lm)
+                                    m_c = mc_g[g]
+                                    for s0 in range(n0):
+                                        for s1 in range(n1):
+                                            if has_child:
+                                                ce = child_em_site[lbg, s0, s1, g]
+                                                if ce <= _NEG_GUARD:
+                                                    post_loso_g[gi, s0, s1, g] = 0.0
+                                                    continue
+                                                wl = wg * post_loso_g[gi, s0, s1, g] * beta_cur[g, s0, s1] * math.exp(ce - m_c)
+                                            else:
+                                                wl = wg * post_loso_g[gi, s0, s1, g] * beta_cur[g, s0, s1]
+                                            post_loso_g[gi, s0, s1, g] = wl
+                                            z_acc += wl
+                                else:
+                                    for s0 in range(n0):
+                                        for s1 in range(n1):
+                                            post_loso_g[gi, s0, s1, g] = 0.0
+                            if not math.isfinite(z_acc) or z_acc <= _LINEAR_Z_FLOOR:
+                                fallback = True
+                                break
+                            log_z_loso[gi] = lm + math.log(z_acc)
+                            inv_z = 1.0 / z_acc
+                            for g in range(G):
+                                for s0 in range(n0):
+                                    for s1 in range(n1):
+                                        post_loso_g[gi, s0, s1, g] *= inv_z
+                        if cache_em:
+                            em_g = em_cache[gi]
+                            m_g = m_cache[gi]
+                            fl_g = bool(flat_cache[gi])
+                        else:
+                            em_g = em_tile
+                            fl_g, m_g = _site_em_tile_core(
+                                em_tile, em_scr, gi, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(not has_child)
+                            )
+                        if not _lin_apply_em_gauge(
+                            beta_cur, c_beta, b_em, d_b,
+                            em_g, m_g, fl_g, not has_child, has_child, child_em_site, lbg,
+                        ):
+                            fallback = True
+                            break
+                    if not _lin_step_gauge(b_em, d_b, beta_cur, c_beta, ws, grid, params, pi, gi - 1, has_tg, np.bool_(True)):
                         fallback = True
                         break
-                if not _lin_step_gauge(b_em, d_b, beta_cur, c_beta, ws, grid, params, pi, gi - 1, has_tg, np.bool_(True)):
-                    fallback = True
-                    break
-            if fallback:
-                break
+        else:
+            stride = _CHECKPOINT_STRIDE
+            n_chk = (W + stride - 1) // stride
+            c_buf = min(stride, W)
+
+            chk_ap = np.empty((n_chk if n_chk > 1 else 1, G, n0, n1), dtype=np.float64)
+            chk_scale = np.full((n_chk if n_chk > 1 else 1, G), NEG, dtype=np.float64)
+            chunk_ap = np.empty((c_buf, G, n0, n1), dtype=np.float64)
+            chunk_scale = np.full((c_buf, G), NEG, dtype=np.float64)
+            chunk_em = np.zeros((c_buf, n0, n1), dtype=np.float64)
+            chunk_m = np.zeros(c_buf, dtype=np.float64)
+            chunk_flat = np.zeros(c_buf, dtype=np.bool_)
+
+            em0_ref = chunk_em[0] if n_chk == 1 else em_tile
+            flat0, _ = _site_em_tile_core(
+                em0_ref, em_scr, np.int64(0), kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
+            )
+            if n_chk == 1:
+                chunk_flat[0] = flat0
+            lb0 = sb_local[0] if has_child else np.int64(0)
+            if not _norm_log_boundary_gauge(init_g_t, em0_ref, flat0, has_child, child_em_site, lb0, alpha_cur, c_alpha):
+                fallback = True
+
+            if not fallback:
+                alpha0_saved = alpha_cur.copy() if n_chk > 1 else alpha_cur
+                c_alpha0_saved = c_alpha.copy()
+
+                for i in range(1, W):
+                    if not _lin_step_gauge(alpha_cur, c_alpha, ap_buf, c_pred, ws, grid, params, pi, i - 1, has_tg, np.bool_(False)):
+                        fallback = True
+                        break
+                    if n_chk == 1:
+                        chunk_ap[i] = ap_buf
+                        for g in range(G):
+                            chunk_scale[i, g] = c_pred[g]
+                    elif i % stride == 0:
+                        ci = i // stride
+                        chk_ap[ci] = ap_buf
+                        for g in range(G):
+                            chk_scale[ci, g] = c_pred[g]
+                    if i == W - 1 and n_chk > 1 and not want_next:
+                        continue
+                    em_dst = chunk_em[i] if n_chk == 1 else em_tile
+                    use_lin_i = (not has_child) and (i < W - 1)
+                    flat_i, m_i = _site_em_tile_core(
+                        em_dst, em_scr, i, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(use_lin_i)
+                    )
+                    if n_chk == 1:
+                        chunk_flat[i] = flat_i
+                        chunk_m[i] = m_i
+                    if i + 1 < W or want_next:
+                        lbi = sb_local[i] if has_child else np.int64(0)
+                        if not _lin_apply_em_gauge(
+                            ap_buf, c_pred, alpha_cur, c_alpha, em_dst, m_i, flat_i, use_lin_i, has_child, child_em_site, lbi
+                        ):
+                            fallback = True
+                            break
+                if not fallback and want_next:
+                    if not _lin_step_gauge(alpha_cur, c_alpha, ap_buf, c_pred, ws, grid, params, pi, W - 1, has_tg, np.bool_(False)):
+                        fallback = True
+                    else:
+                        next_alpha = _normalize_boundary_3d(ap_buf, c_pred, np.bool_(False))
+
+            if not fallback:
+                beta_cur = np.zeros((G, n0, n1), dtype=np.float64)
+                b_em = np.zeros((G, n0, n1), dtype=np.float64)
+                c_beta = np.full(G, NEG, dtype=np.float64)
+                d_b = np.full(G, NEG, dtype=np.float64)
+                mc_g = np.full(G, NEG, dtype=np.float64)
+                lg_g = np.full(G, NEG, dtype=np.float64)
+
+                for c in range(n_chk - 1, -1, -1):
+                    c_lo = c * stride
+                    c_len = min(W, c_lo + stride) - c_lo
+
+                    if n_chk > 1:
+                        if c_lo == 0:
+                            chunk_flat[0] = flat0
+                            for g in range(G):
+                                c_alpha[g] = c_alpha0_saved[g]
+                                for s0 in range(n0):
+                                    for s1 in range(n1):
+                                        alpha_cur[g, s0, s1] = alpha0_saved[g, s0, s1]
+                        else:
+                            chunk_ap[0] = chk_ap[c]
+                            for g in range(G):
+                                chunk_scale[0, g] = chk_scale[c, g]
+                            use_lin_0 = (not has_child) and (c_lo < W - 1)
+                            fl0, m0_c = _site_em_tile_core(
+                                chunk_em[0], em_scr, c_lo, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(use_lin_0)
+                            )
+                            chunk_flat[0] = fl0
+                            chunk_m[0] = m0_c
+                            if c_len > 1:
+                                lb_c = sb_local[c_lo] if has_child else np.int64(0)
+                                if not _lin_apply_em_gauge(
+                                    chunk_ap[0], chunk_scale[0], alpha_cur, c_alpha,
+                                    chunk_em[0], m0_c, fl0, use_lin_0, has_child, child_em_site, lb_c,
+                                ):
+                                    fallback = True
+                                    break
+
+                        for k in range(1, c_len):
+                            gi = c_lo + k
+                            if not _lin_step_gauge(alpha_cur, c_alpha, ap_buf, c_pred, ws, grid, params, pi, gi - 1, has_tg, np.bool_(False)):
+                                fallback = True
+                                break
+                            chunk_ap[k] = ap_buf
+                            for g in range(G):
+                                chunk_scale[k, g] = c_pred[g]
+                            use_lin_k = (not has_child) and (gi < W - 1)
+                            fl_k, m_k = _site_em_tile_core(
+                                chunk_em[k], em_scr, gi, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(use_lin_k)
+                            )
+                            chunk_flat[k] = fl_k
+                            chunk_m[k] = m_k
+                            if k + 1 < c_len:
+                                lbg = sb_local[gi] if has_child else np.int64(0)
+                                if not _lin_apply_em_gauge(
+                                    ap_buf, c_pred, alpha_cur, c_alpha,
+                                    chunk_em[k], m_k, fl_k, use_lin_k, has_child, child_em_site, lbg,
+                                ):
+                                    fallback = True
+                                    break
+                        if fallback:
+                            break
+
+                    for k in range(c_len - 1, -1, -1):
+                        gi = c_lo + k
+                        lbg = sb_local[gi] if has_child else np.int64(0)
+                        if gi == W - 1:
+                            _combine_log_post_gauge(
+                                post_loso_g, log_z_loso, gi,
+                                chunk_ap[k], chunk_scale[k], np.bool_(False), end_g_t, zero_scale, np.bool_(True), has_child, child_em_site, lbg,
+                            )
+                            if not _norm_log_boundary_gauge(
+                                end_g_t, chunk_em[k], bool(chunk_flat[k]), has_child, child_em_site, lbg, b_em, d_b
+                            ):
+                                fallback = True
+                                break
+                        elif gi == 0:
+                            _combine_log_post_gauge(
+                                post_loso_g, log_z_loso, np.int64(0),
+                                init_g_t, zero_scale, np.bool_(True), beta_cur, c_beta, np.bool_(False), has_child, child_em_site, lbg,
+                            )
+                            continue
+                        else:
+                            lm = NEG
+                            for g in range(G):
+                                if chunk_scale[k, g] > _NEG_GUARD and c_beta[g] > _NEG_GUARD:
+                                    if has_child:
+                                        m_c = NEG
+                                        for s0 in range(n0):
+                                            for s1 in range(n1):
+                                                ce = child_em_site[lbg, s0, s1, g]
+                                                if ce > m_c:
+                                                    m_c = ce
+                                        mc_g[g] = m_c
+                                        lg_g[g] = chunk_scale[k, g] + c_beta[g] + m_c if m_c > _NEG_GUARD else NEG
+                                    else:
+                                        mc_g[g] = 0.0
+                                        lg_g[g] = chunk_scale[k, g] + c_beta[g]
+                                    if lg_g[g] > lm:
+                                        lm = lg_g[g]
+                                else:
+                                    mc_g[g] = NEG
+                                    lg_g[g] = NEG
+                            if lm <= _NEG_GUARD:
+                                fallback = True
+                                break
+                            z_acc = 0.0
+                            for g in range(G):
+                                og = 0 if out_g == 1 else g
+                                if lg_g[g] > _NEG_GUARD and (lg_g[g] - lm) > -745.0:
+                                    wg = math.exp(lg_g[g] - lm)
+                                    m_c = mc_g[g]
+                                    for s0 in range(n0):
+                                        for s1 in range(n1):
+                                            if has_child:
+                                                ce = child_em_site[lbg, s0, s1, g]
+                                                if ce <= _NEG_GUARD:
+                                                    continue
+                                                wl = wg * chunk_ap[k, g, s0, s1] * beta_cur[g, s0, s1] * math.exp(ce - m_c)
+                                            else:
+                                                wl = wg * chunk_ap[k, g, s0, s1] * beta_cur[g, s0, s1]
+                                            post_loso_g[gi, s0, s1, og] += wl
+                                            z_acc += wl
+                            if not math.isfinite(z_acc) or z_acc <= _LINEAR_Z_FLOOR:
+                                fallback = True
+                                break
+                            log_z_loso[gi] = lm + math.log(z_acc)
+                            inv_z = 1.0 / z_acc
+                            for og in range(out_g):
+                                for s0 in range(n0):
+                                    for s1 in range(n1):
+                                        post_loso_g[gi, s0, s1, og] *= inv_z
+                            if not _lin_apply_em_gauge(
+                                beta_cur, c_beta, b_em, d_b,
+                                chunk_em[k], chunk_m[k], bool(chunk_flat[k]), not has_child, has_child, child_em_site, lbg,
+                            ):
+                                fallback = True
+                                break
+                        if not _lin_step_gauge(b_em, d_b, beta_cur, c_beta, ws, grid, params, pi, gi - 1, has_tg, np.bool_(True)):
+                            fallback = True
+                            break
+                    if fallback:
+                        break
 
     if fallback:
-        return site_zone_fb_gauge_log(grid, parents, evidence, params, yield_data, out_g == 1)
+        return _site_zone_fb_gauge_log_core(grid, parents, evidence, params, yield_data, out_g == 1, want_next)
+    return post_loso_g, log_z_loso, next_alpha
+
+
+@kernel(overloads=_OVERLOADS["site_zone_fb_gauge"], cache=True, nogil=True)
+def site_zone_fb_gauge(grid, parents, evidence, params, yield_data, collapse_gauge):
+    """Exact cap-free ``O(W * n0 * n1 * G)`` LOSO FB with per-gauge scaling and automatic log-space safeguard."""
+    post_loso_g, log_z_loso, _ = _site_zone_fb_gauge_core(
+        grid, parents, evidence, params, yield_data, collapse_gauge, np.bool_(False)
+    )
     return post_loso_g, log_z_loso
 
 
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _normalize_boundary_3d(mat, scale, is_log):
-    """Convert ``[G, n0, n1]`` (log or scaled linear) boundary message to max-shifted log ``[n0, n1, G]``."""
-    G, n0, n1 = mat.shape
-    out = np.full((n0, n1, G), NEG, dtype=np.float64)
-    top = NEG
-    for g in range(G):
-        if not is_log and scale[g] <= _NEG_GUARD:
-            continue
-        sg = 0.0 if is_log else scale[g]
-        for s0 in range(n0):
-            for s1 in range(n1):
-                v = _log_entry(mat[g, s0, s1], sg, is_log)
-                if v > top:
-                    top = v
-    if top <= _NEG_GUARD:
-        return out
-    for g in range(G):
-        if not is_log and scale[g] <= _NEG_GUARD:
-            continue
-        sg = 0.0 if is_log else scale[g]
-        for s0 in range(n0):
-            for s1 in range(n1):
-                v = _log_entry(mat[g, s0, s1], sg, is_log)
-                if v > _NEG_GUARD:
-                    d = v - top
-                    if d > _NEG_GUARD:
-                        out[s0, s1, g] = d
-    return out
+@kernel(overloads=_OVERLOADS["site_zone_fb_gauge_with_next"], cache=True, nogil=True)
+def site_zone_fb_gauge_with_next(grid, parents, evidence, params, yield_data, collapse_gauge):
+    """Same as ``site_zone_fb_gauge`` while also returning the outgoing ``alpha_pred[W]`` boundary for chunk streaming."""
+    return _site_zone_fb_gauge_core(grid, parents, evidence, params, yield_data, collapse_gauge, np.bool_(True))
 
 
 @kernel(overloads=_OVERLOADS["_site_zone_fb_fwd_chunk_log"], cache=True, nogil=True)
@@ -1696,4 +2069,5 @@ __all__ = [
     "site_em_tile_log",
     "site_zone_fb_gauge",
     "site_zone_fb_gauge_log",
+    "site_zone_fb_gauge_with_next",
 ]

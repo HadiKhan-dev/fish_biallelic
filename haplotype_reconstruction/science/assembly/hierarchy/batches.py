@@ -24,6 +24,7 @@ from numba import prange
 from numba.typed import List
 
 from haplotype_reconstruction.contracts.panels import FounderComponent
+from haplotype_reconstruction.core.digest import array_digest
 from haplotype_reconstruction.core.kernels import kernel
 
 from ...shared.parameters import FOUNDER_CALL_PROBABILITY
@@ -214,6 +215,57 @@ def _sample_information_kernel(neutral, site_sets, weight_sets):
     return result
 
 
+_WEIGHT_CACHE_LIMIT = 2048
+
+
+def _panel_meta_for_cache(panel):
+    """Per-panel precomputed masks reused across multi-level hierarchy continuations."""
+    kept = np.asarray(panel.kept, dtype=np.bool_)
+    inf_called = panel.inference >= 0
+    alt = getattr(panel, "alt_probability", None)
+    alt_arr = None
+    if alt is not None:
+        arr = np.asarray(alt, dtype=np.float64)
+        if arr.size and np.any(np.abs(arr - 0.5) > 1e-12):
+            alt_arr = arr
+    sc_called = scoring_alleles(panel) >= 0
+    site_idx = np.arange(panel.site_start, panel.site_start + panel.sites, dtype=np.int64)
+    return kept, inf_called, alt_arr, sc_called, site_idx
+
+
+def _component_site_weights_cached(
+    component: FounderComponent,
+    prepared,
+    panel_meta_cache: dict[int, tuple],
+    *,
+    release_level: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """component_site_weights using per-panel cached masks across components and hierarchy levels."""
+    level = FOUNDER_CALL_PROBABILITY if release_level is None else float(release_level)
+    panels = prepared[component.start : component.stop]
+    sites_parts = []
+    usable_parts = []
+    weight_parts = []
+    for b, panel in enumerate(panels):
+        pid = id(panel)
+        meta = panel_meta_cache.get(pid)
+        if meta is None:
+            meta = _panel_meta_for_cache(panel)
+            panel_meta_cache[pid] = meta
+        kept, inf_called, alt_arr, sc_called, site_idx = meta
+        rows = component.rows[:, b]
+        sites_parts.append(site_idx)
+        hard = kept & np.any(inf_called[rows], axis=0)
+        w = hard.astype(np.float64)
+        if alt_arr is not None:
+            soft = site_informativity(alt_arr[rows], kept, level)
+            w = np.maximum(w, soft)
+        usable = kept & np.any(sc_called[rows], axis=0)
+        usable_parts.append(usable)
+        weight_parts.append(np.where(usable, w, 0.0))
+    return np.concatenate(sites_parts), np.concatenate(usable_parts), np.concatenate(weight_parts)
+
+
 def informative_weights(
     components,
     prepared,
@@ -225,25 +277,148 @@ def informative_weights(
     genetic_map: ChromosomeGeneticMap | None = None,
     endpoint_anchors: int = DEFAULT_ENDPOINT_ANCHORS,
     coldspot_cap: int = DEFAULT_COLDSPOT_CAP,
+    weight_cache: dict | None = None,
 ) -> np.ndarray:
-    """float64[n, N] continuous effective sample informativity weights in [0, 1] per component (D05-02, D05-07)."""
+    """float64[n, N] continuous effective sample informativity weights in [0, 1] per component (D05-02, D05-07).
+
+    When ``weight_cache`` is provided (and ``usable_masks is None``), unchanged singleton/terminal/pass-through
+    components across L1->L2->L3->L4 reuse their exact weight vectors and per-panel called masks with zero
+    redundant neutral scans.
+    """
+    n_comps = len(components)
+    samples = int(neutral.shape[0])
+    if n_comps == 0:
+        return np.zeros((0, samples), np.float64)
+
+    use_cache = weight_cache is not None and usable_masks is None
+    panel_meta: dict[int, tuple] = {}
+    comp_store: dict | None = None
+    map_key = None
+    if use_cache:
+        assert weight_cache is not None
+        if genetic_map is None:
+            map_key = None
+        elif hasattr(genetic_map, "_digest") and hasattr(genetic_map, "default_rate_cm_per_mb"):
+            map_key = (genetic_map._digest, float(genetic_map.default_rate_cm_per_mb))
+        elif callable(getattr(genetic_map, "identity", None)):
+            map_key = tuple(sorted(genetic_map.identity().items()))
+        else:
+            use_cache = False
+    if use_cache:
+        assert weight_cache is not None
+        prepared_ids = tuple(id(p) for p in prepared)
+        scope = (prepared_ids, id(neutral), neutral.shape)
+        if weight_cache.get("_scope") != scope:
+            weight_cache.clear()
+            weight_cache["_scope"] = scope
+            weight_cache["_panel_meta"] = {}
+            weight_cache["_comp_weights"] = {}
+        panel_meta = weight_cache["_panel_meta"]
+        comp_store = weight_cache["_comp_weights"]
+
+    result = np.zeros((n_comps, samples), np.float64)
+    miss_indices: list[int] = []
+    miss_keys: list[tuple] = []
     site_sets = List.empty_list(numba.types.int64[::1])
     weight_sets = List.empty_list(numba.types.float64[::1])
+    rel_key = None if release_level is None else float(release_level)
+
     for index, component in enumerate(components):
-        shared = None if usable_masks is None else usable_masks[index]
-        s_idx, s_w = _informative_sites_and_weights(
-            component,
-            prepared,
-            max_sites,
-            shared,
-            release_level=release_level,
-            genetic_map=genetic_map,
-            endpoint_anchors=endpoint_anchors,
-            coldspot_cap=coldspot_cap,
-        )
+        if comp_store is not None:
+            c_key = (
+                int(component.start),
+                int(component.stop),
+                array_digest(np.ascontiguousarray(component.rows, np.int32)),
+                int(max_sites),
+                rel_key,
+                map_key,
+                int(endpoint_anchors),
+                int(coldspot_cap),
+            )
+            cached_row = comp_store.get(c_key)
+            if cached_row is not None:
+                result[index] = cached_row
+                continue
+            miss_keys.append(c_key)
+            sites, usable, weights = _component_site_weights_cached(
+                component, prepared, panel_meta, release_level=release_level
+            )
+            positions = (
+                np.concatenate([panel.positions for panel in prepared[component.start : component.stop]])
+                if genetic_map is not None
+                else None
+            )
+            proxy = proxy_from_usable(
+                usable,
+                max_sites,
+                positions=positions,
+                genetic_map=genetic_map,
+                endpoint_anchors=endpoint_anchors,
+                coldspot_cap=coldspot_cap,
+            )
+            keep = proxy[usable[proxy]]
+            s_idx = np.ascontiguousarray(sites[keep], dtype=np.int64)
+            s_w = np.ascontiguousarray(weights[keep], dtype=np.float64)
+        else:
+            shared = None if usable_masks is None else usable_masks[index]
+            s_idx, s_w = _informative_sites_and_weights(
+                component,
+                prepared,
+                max_sites,
+                shared,
+                release_level=release_level,
+                genetic_map=genetic_map,
+                endpoint_anchors=endpoint_anchors,
+                coldspot_cap=coldspot_cap,
+            )
+        miss_indices.append(index)
         site_sets.append(s_idx)
         weight_sets.append(s_w)
-    return _sample_information_kernel(neutral, site_sets, weight_sets)
+
+    if miss_indices:
+        computed = _sample_information_kernel(neutral, site_sets, weight_sets)
+        for pos, comp_idx in enumerate(miss_indices):
+            row = computed[pos]
+            result[comp_idx] = row
+            if comp_store is not None and len(comp_store) < _WEIGHT_CACHE_LIMIT:
+                comp_store[miss_keys[pos]] = row.copy()
+    return result
+
+
+@kernel(overloads="f32[3]:?|f64[3]|f64[3]:ro, b[2], i64[1], list(i64[1])", cache=True, parallel=True, nogil=True)
+def _filter_informative_samples(neutral, shared, comp_indices, site_sets):
+    """Clear ``shared[comp, sample]`` whenever ``sample`` is not informative on any distinct site set for ``comp``."""
+    samples = neutral.shape[0]
+    n_sets = len(site_sets)
+    if n_sets == 0 or samples == 0:
+        return
+    # Group by sample across prange(samples) so concurrent writes target distinct (comp, sample) cells.
+    for sample in prange(samples):
+        for idx in range(n_sets):
+            comp = comp_indices[idx]
+            if not shared[comp, sample]:
+                continue
+            sites = site_sets[np.int64(idx)]
+            info = 0.0
+            ok = False
+            for k in range(len(sites)):
+                site = sites[k]
+                a = np.float64(neutral[sample, site, 0])
+                b = np.float64(neutral[sample, site, 1])
+                c = np.float64(neutral[sample, site, 2])
+                v_max = a if a > b else b
+                if c > v_max:
+                    v_max = c
+                v_min = a if a < b else b
+                if c < v_min:
+                    v_min = c
+                if v_max > 0.0 and v_max > v_min:
+                    info += math.log(v_max / (v_min + 1e-12 * v_max))
+                    if info >= _SAMPLE_INFO_MIN_NATS:
+                        ok = True
+                        break
+            if not ok:
+                shared[comp, sample] = False
 
 
 def informative_masks(
@@ -273,6 +448,9 @@ def informative_masks(
             )
         )
     return _informative_samples(neutral, site_sets)
+
+
+_default_informative_masks = informative_masks
 
 
 @dataclass(frozen=True)
@@ -342,6 +520,7 @@ def partition(
     genetic_map: ChromosomeGeneticMap | None = None,
     endpoint_anchors: int = DEFAULT_ENDPOINT_ANCHORS,
     coldspot_cap: int = DEFAULT_COLDSPOT_CAP,
+    weight_cache: dict | None = None,
 ) -> LevelPartition:
     """Mark phase breaks and cut the components into batches (see the module docstring)."""
     components = list(components)
@@ -355,6 +534,7 @@ def partition(
             genetic_map=genetic_map,
             endpoint_anchors=endpoint_anchors,
             coldspot_cap=coldspot_cap,
+            weight_cache=weight_cache,
         )
         masks = weights >= _INFO_WEIGHT_FLOOR
     else:
@@ -369,6 +549,7 @@ def partition(
                 genetic_map=genetic_map,
                 endpoint_anchors=endpoint_anchors,
                 coldspot_cap=coldspot_cap,
+                weight_cache=weight_cache,
             )
             weights = np.where(masks, weights, 0.0)
         else:

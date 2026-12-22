@@ -1,5 +1,51 @@
 # Changelog
 
+## 4.56.0 (22 December 2026)
+
+### Expensive-fallback elimination across the pipeline
+
+- Eliminate slow fallback and rare-regime bottlenecks across all non-pedigree
+  stages (relatedness, observation, evidence, discovery, local selection,
+  assembly, painting, founder refit, family phase, recombination, engine,
+  checkpoint storage and reporting) while preserving scientific equivalence
+  and `<= O(K^3 log K)` scaling up to `K = 30`.
+- **Evidence, shared kernels, painting and founder refit:** Add three-tier
+  depth-table caching, Stirling negative-binomial tail updates, arrowhead
+  Newton shared-emission fitting, packed upper-triangle painting scores,
+  parallel Louis-identity contamination Newton updates, bounded geometric/Newton
+  root solvers in observation fitting and class priors, and fast segment-trie
+  read operators while retaining the full physical read-sharing lag range.
+- **Discovery and local selection:** Add dynamic commutation certification,
+  shared-core upper-bound pruning, lockstep batched ordinary moves, exact
+  bidirectional divergence-interval exclusion for death drop costs, fused
+  Newton partial Sinkhorn selection, and thread-safe candidate-bank caching.
+- **Assembly, refinement and count rule:** Unify window work-state and
+  multi-level hierarchy continuation paths; add tropical-potential shadow-family
+  branch-and-bound with exact Bernstein/Cramér Gil-Pelaez bounds, bounded
+  LRU deletion floors, two-slot checkpoint reversal, exact per-copy join
+  upper bounds, incremental site-exchange pricing and checkpoint interval
+  verification, exact factor-graph marginals on small components, and damped
+  limit-cycle detection on non-converged frustrated loopy-BP sites (converged
+  sites stay identical; non-converged frustrated sites avoid 500-iteration
+  stalls while improving accuracy against exact ground truth).
+- **Family phase, relatedness, recombination and observation:** Remove the
+  unreachable `refine=None` dense replay path while keeping the pure log-space
+  gauge safeguard intact; add exact `O(1)` slot contractions, certified
+  local-window inbred pairing splices, exact vector read-emission projections,
+  histogram-bucketed weighted medians, 64-site tiled site posteriors,
+  RAM-gated sandwich-interval streaming, thick-restart block-Krylov ancestry
+  orthogonalization, cancellation-free observation pair scans, and an exact
+  sparse branch-and-bound recombination search that preserves every optimal
+  pairing and tie-break.
+- **Engine, checkpoint storage and reporting:** Add run-scoped CRC32-verified
+  lazy binary hash-indexed prefix scans (`HRPFX003`/`HRDEL003`) with full
+  verification on namespace copies, in-process group-commit batching, live
+  grant widening in refinement teams, fd-verified kernel archive reuse,
+  bounded superaccumulator carry sums, fast CSV table merging, and
+  receipt-gated missing-only sibling reuse with selective checkpoint reading
+  across all multi-file report families (painting, recombination, ties,
+  founder refit and relatedness, matching pedigree report resume).
+
 ## 4.55.0 (21 December 2026)
 
 ### Founder refinement

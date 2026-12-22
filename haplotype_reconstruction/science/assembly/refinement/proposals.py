@@ -403,7 +403,7 @@ def _focal_layout(focal, first, second):
     return fz, bg
 
 
-@kernel(overloads=overloads_for(__name__, "_state_tables"), cache=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "_state_tables"), cache=True, nogil=True, error_model="numpy")
 def _state_tables_ro(emis, col, first, second):
     """Focal-independent sums of one unit for every state z (rows fixed by col), shared by every focal problem of a
     window: P[s, z, k] = sum_{m <= k} e_m(z), T[s, z, k] = sum_{m >= k} e_m(z) (T[.., t] = 0).
@@ -519,14 +519,15 @@ def _unit_tables(P, T, best, bx, by, mx, my, focal, bg):
     return prefix, suffix, seg
 
 
-@kernel(overloads=overloads_for(__name__, "window_box"), cache=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "window_box"), cache=True, nogil=True, error_model="numpy")
 def _window_box_ro(emissions, cols, cands, offsets, focal, first, second, penalty, end, fz, bg, prefixes, suffixes, segs):
     """U[u] >= the value of units u.. plus the end flank from any state, per sample.
 
     Each sample may choose f's row of every later unit freely (a relaxation); the backward bin recursion is
     emission-then-switch, matching the forward one. Shared background: per row only the K focal states and t
-    switch maxima m_k are carried when ``seg`` is populated; when ``seg`` is empty (linear-DP units), the exact
-    background state vector ``yb[nb]`` is stepped directly in O(b Q) time and O(Q) scratch RAM.
+    switch maxima m_k are carried when ``seg`` is populated; when ``seg`` is empty (linear-DP units) and
+    ``bins <= _SEG_TABLE_MAX_BINS``, builds a single-sample O(b^2) L1 scratch ``seg_s`` (<= 2 KB, O(1) in N)
+    once per sample to avoid O(R b Q) scattered reads (F035); larger units pack contiguous ``bg_em[b, nb]``.
     """
     units = len(emissions)
     samples, states = end.shape
@@ -537,12 +538,14 @@ def _window_box_ro(emissions, cols, cands, offsets, focal, first, second, penalt
     yf = np.empty(founders)
     yb = np.empty(nb)
     bg_pidx = np.empty(nb, np.int64)
+    seg_s = np.empty((_SEG_TABLE_MAX_BINS, _SEG_TABLE_MAX_BINS))
     for u in range(units - 1, -1, -1):
         emis = emissions[u]
         bins = emis.shape[2]
         col = cols[u]
         prefix, suffix, seg = prefixes[u], suffixes[u], segs[u]
         linear_bg = bins > 1 and seg.shape[0] == 0
+        use_local_seg = linear_bg and bins <= _SEG_TABLE_MAX_BINS and nb > 0
         if linear_bg:
             for b in range(nb):
                 z = bg[b]
@@ -552,6 +555,9 @@ def _window_box_ro(emissions, cols, cands, offsets, focal, first, second, penalt
         ue = np.empty(bins)
         begin = offsets[u]
         rows = offsets[u + 1] - begin
+        if use_local_seg and rows <= 2:
+            use_local_seg = False
+        bg_em = np.empty((bins, nb)) if (linear_bg and not use_local_seg) else np.empty((0, 0))
         ra, rb = _unit_rows(cands, begin, rows, col, focal, first, second, fz)
         pidx = np.empty((rows, founders), np.int64)
         for g in range(rows):
@@ -560,7 +566,7 @@ def _window_box_ro(emissions, cols, cands, offsets, focal, first, second, penalt
         start = np.empty(founders)
         top = np.empty(founders)
         for s in range(samples):
-            if not linear_bg:
+            if not linear_bg or use_local_seg:
                 # ue[k] = max over background of the no-floor chain U + e_k + ... + e_{t-1}.
                 for k in range(bins):
                     ue[k] = -np.inf
@@ -570,6 +576,23 @@ def _window_box_ro(emissions, cols, cands, offsets, focal, first, second, penalt
                         v = ub + suffix[s, b, k]
                         if v > ue[k]:
                             ue[k] = v
+                if use_local_seg:
+                    for a_i in range(bins):
+                        for c_i in range(a_i, bins):
+                            seg_s[a_i, c_i] = -np.inf
+                    for b in range(nb):
+                        pz = bg_pidx[b]
+                        for a_i in range(bins):
+                            run = 0.0
+                            for c_i in range(a_i, bins):
+                                run += emis[s, pz, c_i]
+                                if run > seg_s[a_i, c_i]:
+                                    seg_s[a_i, c_i] = run
+            else:
+                for b in range(nb):
+                    pz = bg_pidx[b]
+                    for k in range(bins):
+                        bg_em[k, b] = emis[s, pz, k]
             for c in range(founders):
                 start[c] = upper[u + 1, s, fz[c]]
                 top[c] = -np.inf
@@ -598,13 +621,29 @@ def _window_box_ro(emissions, cols, cands, offsets, focal, first, second, penalt
                     continue
                 for c in range(founders):
                     yf[c] = start[c]
-                if linear_bg:
+                if use_local_seg:
+                    for k in range(bins - 1, -1, -1):
+                        m = ue[k]
+                        for l in range(k + 1, bins):
+                            v = mrow[l] - penalty + seg_s[k, l - 1]
+                            if v > m:
+                                m = v
+                        for c in range(founders):
+                            yf[c] += emis[s, gp[c], k]
+                            if yf[c] > m:
+                                m = yf[c]
+                        mrow[k] = m
+                        sw = m - penalty
+                        for c in range(founders):
+                            if sw > yf[c]:
+                                yf[c] = sw
+                elif linear_bg:
                     for b in range(nb):
                         yb[b] = upper[u + 1, s, bg[b]]
                     for k in range(bins - 1, -1, -1):
                         m = -np.inf
                         for b in range(nb):
-                            v = yb[b] + emis[s, bg_pidx[b], k]
+                            v = yb[b] + bg_em[k, b]
                             yb[b] = v
                             if v > m:
                                 m = v
@@ -941,7 +980,7 @@ def _parent_floor_linear(
         fsb[s] = cs + best
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(overloads=(), cache=True, nogil=True, error_model="numpy")
 def _child_range_linear(
     parent_n,
     parent_c,
@@ -1077,7 +1116,7 @@ def _child_range_linear(
     return total, bound
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(overloads=(), cache=True, nogil=True, error_model="numpy")
 def _child_range(
     parent_c,
     pmax,
@@ -3167,27 +3206,69 @@ _canonical_restricted.kernel_declaration = _canonical_restricted_ro.kernel_decla
 
 
 @kernel(overloads=(), inline="always", cache=True, nogil=True)
-def _active_incumbent_scale(emissions, start_n, start_c, end, incumbent_value):
-    """incumbent_value excluding path-independent offsets of samples with all-zero emissions in the window."""
+def _active_incumbent_scale(emissions, cols, start_n, start_c, end, incumbent_value):
+    """incumbent_value excluding path-independent offsets of samples with all-zero active emissions in the window.
+
+    Scans only active pairs (diagonal or touching a current panel row in ``cols``) so coarse emissions
+    gathered by ``_gather_macro_active_ro`` never have uninitialized off-panel x off-panel slots read.
+    """
     samples, states = start_n.shape
     units = len(emissions)
+    founders = cols.shape[1]
+    sample_active = np.zeros(samples, np.bool_)
+    n_inactive = samples
+    for u in range(units):
+        if n_inactive == 0:
+            break
+        e = emissions[u]
+        pairs = e.shape[1]
+        bins = e.shape[2]
+        n_rows = np.int64(np.sqrt(np.float64(2 * pairs)))
+        while (n_rows + 1) * (n_rows + 2) // 2 <= pairs:
+            n_rows += 1
+        while n_rows * (n_rows + 1) // 2 > pairs:
+            n_rows -= 1
+        in_col = np.zeros(n_rows, np.bool_)
+        for f in range(founders):
+            idx = cols[u, f]
+            if 0 <= idx < n_rows:
+                in_col[idx] = True
+        n_act = 0
+        for b_idx in range(n_rows):
+            if in_col[b_idx]:
+                n_act += b_idx + 1
+            else:
+                for a_idx in range(b_idx + 1):
+                    if a_idx == b_idx or in_col[a_idx]:
+                        n_act += 1
+        act_pidx = np.empty(n_act, np.int64)
+        k_act = 0
+        p = 0
+        for b_idx in range(n_rows):
+            b_in = in_col[b_idx]
+            for a_idx in range(b_idx + 1):
+                if a_idx == b_idx or b_in or in_col[a_idx]:
+                    act_pidx[k_act] = p
+                    k_act += 1
+                p += 1
+        for s in range(samples):
+            if sample_active[s]:
+                continue
+            found = False
+            for k_i in range(n_act):
+                dp = act_pidx[k_i]
+                for t in range(bins):
+                    if e[s, dp, t] != 0.0:
+                        found = True
+                        break
+                if found:
+                    break
+            if found:
+                sample_active[s] = True
+                n_inactive -= 1
     inactive = 0.0
     for s in range(samples):
-        active = False
-        for u in range(units):
-            e = emissions[u]
-            pairs = e.shape[1]
-            bins = e.shape[2]
-            for p in range(pairs):
-                for t in range(bins):
-                    if e[s, p, t] != 0.0:
-                        active = True
-                        break
-                if active:
-                    break
-            if active:
-                break
-        if not active:
+        if not sample_active[s]:
             m = start_n[s, 0] + end[s, 0]
             for z in range(1, states):
                 v = start_n[s, z] + end[s, z]
@@ -3365,9 +3446,9 @@ def _focal_setup(emissions, cols, cands, offsets, focal, first, second, penalty,
 
 
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
-def _focal_scales(emissions, start_n, start_c, end, incumbent_value):
+def _focal_scales(emissions, cols, start_n, start_c, end, incumbent_value):
     """Return ``(scale_mag, tol, certificate)`` for one window problem."""
-    scale_mag = max(1.0, abs(_active_incumbent_scale(emissions, start_n, start_c, end, incumbent_value)))
+    scale_mag = max(1.0, abs(_active_incumbent_scale(emissions, cols, start_n, start_c, end, incumbent_value)))
     tol = CANONICAL_TOL + PROGRAMME_RELATIVE_MARGIN * scale_mag
     certificate = incumbent_value + tol - BOX_ARITHMETIC_MARGIN * scale_mag
     return scale_mag, tol, certificate
@@ -3532,7 +3613,7 @@ def _solve_focal_ro(
     work,
 ):
     """Box certificate, frontier-64 exact attempt, heuristic seeded answer on overflow."""
-    scale_mag, tol, certificate = _focal_scales(emissions, start_n, start_c, end, incumbent_value)
+    scale_mag, tol, certificate = _focal_scales(emissions, cols, start_n, start_c, end, incumbent_value)
     return _solve_focal_with_scales(
         emissions, cols, cands, offsets, focal, incumbent, first, second, penalty, start_n, start_c, end,
         incumbent_value, scale_mag, tol, certificate, tables, store_limit, work,
@@ -3596,7 +3677,7 @@ def _solve_template_ro(
     incumbent_value = _path_value_ro(
         emissions, cols, k0, np.ascontiguousarray(cols[:, k0]), first, second, penalty, start_n, start_c, end
     )
-    scale_mag, tol, certificate = _focal_scales(emissions, start_n, start_c, end, incumbent_value)
+    scale_mag, tol, certificate = _focal_scales(emissions, cols, start_n, start_c, end, incumbent_value)
     tables = List()
     for u in range(units):
         tables.append(_state_tables_ro(emissions[u], cols[u], first, second))
@@ -3671,7 +3752,7 @@ def _solve_template_stage1_ro(emissions, cols, sizes, focals, penalty, start, en
     incumbent_value = _path_value_ro(
         emissions, cols, k0, np.ascontiguousarray(cols[:, k0]), first, second, penalty, start_n, start_c, end
     )
-    scale_mag, tol, certificate = _focal_scales(emissions, start_n, start_c, end, incumbent_value)
+    scale_mag, tol, certificate = _focal_scales(emissions, cols, start_n, start_c, end, incumbent_value)
     tables = List()
     for u in range(units):
         tables.append(_state_tables_ro(emissions[u], cols[u], first, second))
@@ -3736,7 +3817,7 @@ def _solve_template_stage2_ro(
         incumbent_value = _path_value_ro(
             emissions, cols, k0, np.ascontiguousarray(cols[:, k0]), first, second, penalty, start_n, start_c, end
         )
-        scale_mag = max(1.0, abs(_active_incumbent_scale(emissions, start_n, start_c, end, incumbent_value)))
+        scale_mag = max(1.0, abs(_active_incumbent_scale(emissions, cols, start_n, start_c, end, incumbent_value)))
     for u in range(units):
         if needed:
             tables.append(_state_tables_ro(emissions[u], cols[u], first, second))
@@ -3849,6 +3930,68 @@ def _gather_macro_ro(emissions, groups, rows_by_group):
                     sp = src_pidx[p]
                     for site in range(n_bins):
                         output[sample, p, offset + site] = value[sample, sp, site]
+            offset += n_bins
+    return outputs
+
+
+@kernel(overloads=overloads_for(__name__, "_gather_macro_active_ro"), cache=True, parallel=True, nogil=True)
+def _gather_macro_active_ro(emissions, groups, rows_by_group, cols):
+    """Coarse-unit emissions gathering only active pairs (diagonal or touching a current panel row in ``cols``).
+
+    Single-focal window search only evaluates ``(col[a], col[b])``, ``(cand, col[b])``, and ``(cand, cand)``;
+    skipping off-panel x off-panel pairs reduces gather work and page touches from O(N A^2 B) to O(N A K B) (F035).
+    """
+    outputs = List()
+    for group in range(len(groups)):
+        start, stop = groups[group]
+        bins = 0
+        for block in range(start, stop):
+            bins += emissions[block].shape[2]
+        count = len(rows_by_group[group])
+        outputs.append(np.empty((emissions[0].shape[0], count * (count + 1) // 2, bins)))
+    samples = emissions[0].shape[0]
+    founders = cols.shape[1]
+    for group_index in prange(len(groups)):
+        group = np.int64(group_index)
+        rows, output = rows_by_group[group], outputs[group]
+        start, stop = groups[group]
+        n_rows = len(rows)
+        in_col = np.zeros(n_rows, np.bool_)
+        for f in range(founders):
+            idx = cols[group, f]
+            if 0 <= idx < n_rows:
+                in_col[idx] = True
+        n_active = 0
+        for b_idx in range(n_rows):
+            if in_col[b_idx]:
+                n_active += b_idx + 1
+            else:
+                for a_idx in range(b_idx + 1):
+                    if a_idx == b_idx or in_col[a_idx]:
+                        n_active += 1
+        dst_pidx = np.empty(n_active, np.int64)
+        src_pidx = np.empty(n_active, np.int64)
+        offset = 0
+        for block in range(start, stop):
+            value = emissions[block]
+            k_act = 0
+            p = 0
+            for b_idx in range(n_rows):
+                bb = rows[b_idx, block - start]
+                b_in = in_col[b_idx]
+                for a_idx in range(b_idx + 1):
+                    if a_idx == b_idx or b_in or in_col[a_idx]:
+                        dst_pidx[k_act] = p
+                        src_pidx[k_act] = pair_index(rows[a_idx, block - start], bb)
+                        k_act += 1
+                    p += 1
+            n_bins = value.shape[2]
+            for sample in range(samples):
+                for k_i in range(n_active):
+                    dp = dst_pidx[k_i]
+                    sp = src_pidx[k_i]
+                    for site in range(n_bins):
+                        output[sample, dp, offset + site] = value[sample, sp, site]
             offset += n_bins
     return outputs
 
@@ -4434,7 +4577,17 @@ class WindowSolver:
 
         solution = None
         stage2_limit = False
-        if stage1 is not None and len(focals) == founders:
+        if stage1 is not None and not stage1.get("limited", False):
+            s1_use = stage1
+            if len(focals) != founders:
+                s1_use = dict(
+                    code=np.ascontiguousarray(stage1["code"][focals], np.int64),
+                    value=np.ascontiguousarray(stage1["value"][focals], np.float64),
+                    paths=np.ascontiguousarray(stage1["paths"][focals], np.int64),
+                    frontier=np.ascontiguousarray(stage1["frontier"][focals], np.int64),
+                    work=stage1["work"],
+                    limited=False,
+                )
             solution = self._solve_stage2(
                 emissions,
                 cols,
@@ -4444,7 +4597,7 @@ class WindowSolver:
                 end,
                 store_limit,
                 convention,
-                stage1,
+                s1_use,
                 team=team,
                 split=split,
                 samples=samples,
@@ -4871,12 +5024,16 @@ class WindowSolver:
             lookup = {row.tobytes(): index for index, row in enumerate(rows)}
             alphabets.append(np.asarray(rows, np.int64))
             lookups.append(lookup)
-        emissions = _ro_f64_list(gather_macro(self.emissions, np.asarray(groups[i:j], np.int64), List(alphabets)))
         cols = np.empty((j - i, len(X)), np.int64)
         for u, unit in enumerate(range(i, j)):
             start, stop = groups[unit]
             for founder in range(len(X)):
                 cols[u, founder] = lookups[u][np.ascontiguousarray(X[founder, start:stop], np.int64).tobytes()]
+        emissions = _ro_f64_list(
+            _gather_macro_active_ro(
+                _ro_f64_list(self.emissions), np.asarray(groups[i:j], np.int64), List(alphabets), cols
+            )
+        )
         return emissions, cols, [len(x) for x in alphabets], alphabets, groups[i][0], groups[j - 1][1]
 
     def focal_chunk_cap(self, index, samples, founders):

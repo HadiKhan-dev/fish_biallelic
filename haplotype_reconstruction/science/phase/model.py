@@ -723,6 +723,297 @@ class LabelModel:
                     records[rec_pos] = (p, j, float(gain_est))
         return records, kept
 
+    def _pairing_move_overlap_only(self, p, j, overlap_children, ov_desc, ov_rows_with_p):
+        """Evaluate exact gain of swapping X[p, :, j:] and re-solving only ``overlap_children``, then restore."""
+        X0, V0 = self.X[ov_rows_with_p], self.V[ov_rows_with_p]
+        self.X[p, :, j:] = self.X[p, ::-1, j:].copy()
+        self.propagate(ov_desc)
+        for c in overlap_children:
+            kinds = self.kinds(c)
+            path0, path1, gpath, _ = self.block(c, kinds)
+            self.apply(c, path0, path1, gpath, kinds)
+        gain, changed = self._gain(ov_rows_with_p, X0, V0)
+        self._restore(ov_rows_with_p, X0, V0, changed)
+        return float(gain), bool(len(changed))
+
+    def _overlap_child_scores(self, p, overlap_children, rem_arr, mark, fin_lim, tol):
+        """Exact O(|overlap| * B * G * S^2) batch gains for overlapping children via global-swap trajectory splicing.
+
+        Computes the global-swap trajectory once on a copy of ``X, V``, then runs one forward-backward splice pass per
+        overlapping child. Whenever an earlier overlapping child's optimal path deviates from its spliced path at edge
+        ``j`` (or ties at bin ``j``), ``ok[j]`` is cleared so ``pairing_pass`` falls back to exact ``_pairing_move``
+        only on that specific edge.
+        """
+        n_cands = len(rem_arr)
+        deltas = np.zeros(n_cands, dtype=np.float64)
+        ok = np.ones(n_cands, dtype=np.bool_)
+        ov_rows_set: set[int] = set()
+        for c in overlap_children:
+            ov_rows_set.update(int(u) for u in self.affected[c])
+        ov_rows = sorted(ov_rows_set)
+
+        # Save original full arrays (or just affected[p] rows) and construct global-swap trajectory once.
+        X_pre = self.X.copy()
+        V_pre = self.V.copy()
+        rows_p = self.affected[p]
+        X_save, V_save = self.X[rows_p].copy(), self.V[rows_p].copy()
+        try:
+            # Step 0: global swap of p + propagate(desc[p]).
+            self.X[p] = self.X[p, ::-1].copy()
+            self.propagate(self.desc[p])
+            # Exact emission change of ov_rows under Step 0 (propagate never changes any descendant transition term).
+            b_idx = np.arange(self.B, dtype=np.int64)
+            step0_diff = np.zeros(self.B, dtype=np.float64)
+            step0_bad = np.zeros(self.B, dtype=np.bool_)
+            for u in ov_rows:
+                e0 = self.E[u, X_pre[u, 0], X_pre[u, 1], b_idx].astype(np.float64, copy=False)
+                e1 = self.E[u, self.X[u, 0], self.X[u, 1], b_idx].astype(np.float64, copy=False)
+                if self.E.itemsize == 4:
+                    e0 = np.where((e0 <= -1e29) & np.isfinite(e0), IMPOSSIBLE_LOG_WEIGHT, e0)
+                    e1 = np.where((e1 <= -1e29) & np.isfinite(e1), IMPOSSIBLE_LOG_WEIGHT, e1)
+                neq = e0 != e1
+                bad = neq & (~np.isfinite(e0) | ~np.isfinite(e1) | (np.abs(e0) >= fin_lim) | (np.abs(e1) >= fin_lim))
+                step0_bad |= bad
+                step0_diff += np.subtract(e1, e0, out=np.zeros_like(e0), where=neq & ~bad)
+            suf_step0 = np.cumsum(step0_diff[::-1])[::-1]
+            if np.any(step0_bad):
+                suf_bad = np.logical_or.accumulate(step0_bad[::-1])[::-1]
+                ok &= ~suf_bad[rem_arr]
+            deltas += suf_step0[rem_arr]
+
+            n_ov = len(overlap_children)
+            empty_sw = np.zeros(0, dtype=np.int32)
+            match_tol_cap = 0.5 * float(self.config.tie_quantum)
+            ok_step0 = ok.copy()
+            d_step0 = deltas.copy()
+            # Keep first/second child artifacts when n_ov == 2 so local coalescent tracing can certify
+            # edges where c0 only deviates from global_sw for a small window around j.
+            pair_info: list[tuple] = []
+            for idx_c, c in enumerate(overlap_children):
+                kinds = self.kinds(c)
+                # cur_pre from X_pre/V_pre (before Step 0) and cur_suf from self.X/self.V (before c runs).
+                cur_pre = [
+                    np.where(V_pre[c, k] < 2, V_pre[c, k], 2 + X_pre[c, k]).astype(np.int32)
+                    if kinds[k] == 1
+                    else X_pre[c, k].astype(np.int32)
+                    for k in range(2)
+                ]
+                cur_suf = self._current(c, kinds)
+                X_suf_i = self.X.copy()
+                V_suf_i = self.V.copy()
+                check_splice = idx_c < n_ov - 1
+                if check_splice:
+                    sw0, sw1, swg, _ = self.block(c, kinds)
+                    # Advance global-swap trajectory for subsequent overlapping siblings.
+                    self.apply(c, sw0, sw1, swg, kinds)
+                else:
+                    sw0 = sw1 = swg = empty_sw
+                d_c, ok_c, sp_c = kernels.pairing_child_scores_splice(
+                    c,
+                    kinds,
+                    self.parents(c),
+                    rem_arr,
+                    self.E,
+                    X_pre,
+                    V_pre,
+                    X_suf_i,
+                    V_suf_i,
+                    self.par,
+                    self.desc[c],
+                    self.child_tracks[c],
+                    mark,
+                    self.S,
+                    self.lstay,
+                    self.lmove,
+                    self.mstay,
+                    self.mmove,
+                    self.ain,
+                    self.astay,
+                    self.bout,
+                    self.init_copy,
+                    self.init_bottom,
+                    self.ldest,
+                    cur_pre[0],
+                    cur_pre[1],
+                    cur_suf[0],
+                    cur_suf[1],
+                    sw0,
+                    sw1,
+                    swg,
+                    check_splice,
+                    tol,
+                    self.bstay,
+                    match_tol_cap,
+                )
+                deltas += d_c
+                ok &= ok_c
+                if check_splice:
+                    ok &= sp_c
+                if n_ov == 2:
+                    pair_info.append((c, kinds, cur_pre, cur_suf, X_suf_i, V_suf_i, sw0, sw1, swg, d_c, ok_c, sp_c))
+
+            # Exact gauge-0 alternate splice + boundary-coalescent local resolution for 2 non-nested overlapping
+            # siblings (e.g. inbred full/half sibs sharing grandchildren).
+            if n_ov == 2:
+                c0, k0, cp0, cs0, Xs0, Vs0, sw0_0, sw1_0, swg_0, d_c0, ok_c0, sp_c0 = pair_info[0]
+                c1, k1, cp1, cs1, Xs1, Vs1, _, _, _, _, _, _ = pair_info[1]
+                bad_mask = ok_step0 & ok_c0 & ~sp_c0
+                n_bad = int(np.count_nonzero(bad_mask))
+                nested = (c1 in set(int(u) for u in self.desc[c0])) or (c0 in set(int(u) for u in self.desc[c1]))
+                if n_bad > 0 and not nested and len(self.child_tracks[c0]) > 0:
+                    # Solve c0 on (Xs0, Vs0) constrained to pure gauge g=0 or g=1 (G=1 with full desc[c0]) and
+                    # splice-check bad_cands against that exact trajectory using c0's full unconstrained G=2 DP.
+                    empty_tracks = np.zeros(0, dtype=np.int64)
+                    c0_tracks_g = [(int(t // 2), int(t % 2)) for t in self.child_tracks[c0]]
+                    for g_target in (0, 1):
+                        if n_bad == 0:
+                            break
+                        if g_target == 0 and not np.any(swg_0 == 1):
+                            continue
+                        if g_target == 1 and np.all(swg_0[1:] == 1):
+                            continue
+                        bad_pos_g = np.flatnonzero(bad_mask)
+                        bad_cands_g = rem_arr[bad_pos_g]
+                        self.X[rows_p] = Xs0[rows_p]
+                        self.V[rows_p] = Vs0[rows_p]
+                        if g_target == 1:
+                            for ch, ck in c0_tracks_g:
+                                v_tr = self.V[ch, ck]
+                                m_tr = v_tr < 2
+                                v_tr[m_tr] ^= 1
+                        sw0_alt, sw1_alt, _, _ = kernels.block_viterbi(
+                            c0, k0, self.parents(c0), self.E, self.X, self.V, self.par,
+                            self.desc[c0], empty_tracks, mark, self.S,
+                            self.lstay, self.lmove, self.mstay, self.mmove, self.ain, self.astay, self.bout,
+                            self.init_copy, self.init_bottom, self.ldest, cs0[0], cs0[1],
+                            self.config.tie_quantum, self.reverse, self.bstay,
+                        )
+                        swg_alt = np.full(self.B, g_target, dtype=np.int32)
+                        d_c0_alt, ok_c0_alt, sp_c0_alt = kernels.pairing_child_scores_splice(
+                            c0, k0, self.parents(c0), bad_cands_g, self.E, X_pre, V_pre, Xs0, Vs0,
+                            self.par, self.desc[c0], self.child_tracks[c0], mark, self.S,
+                            self.lstay, self.lmove, self.mstay, self.mmove, self.ain, self.astay, self.bout,
+                            self.init_copy, self.init_bottom, self.ldest,
+                            cp0[0], cp0[1], cs0[0], cs0[1], sw0_alt, sw1_alt, swg_alt, True, tol, self.bstay, match_tol_cap,
+                        )
+                        hit_local = ok_c0_alt & sp_c0_alt
+                        if np.any(hit_local):
+                            hit_idx = np.flatnonzero(hit_local)
+                            hit_orig = bad_pos_g[hit_idx]
+                            hit_cands = bad_cands_g[hit_idx]
+                            if g_target == 1:
+                                self.V[rows_p] = Vs0[rows_p]
+                            self.apply(c0, sw0_alt, sw1_alt, swg_alt, k0)
+                            cs1_alt = self._current(c1, k1)
+                            d_c1_alt, ok_c1_alt, _ = kernels.pairing_child_scores_splice(
+                                c1, k1, self.parents(c1), hit_cands, self.E, X_pre, V_pre, self.X, self.V,
+                                self.par, self.desc[c1], self.child_tracks[c1], mark, self.S,
+                                self.lstay, self.lmove, self.mstay, self.mmove, self.ain, self.astay, self.bout,
+                                self.init_copy, self.init_bottom, self.ldest,
+                                cp1[0], cp1[1], cs1_alt[0], cs1_alt[1], empty_sw, empty_sw, empty_sw, False, tol, self.bstay, match_tol_cap,
+                            )
+                            for hi in range(len(hit_orig)):
+                                if ok_c1_alt[hi]:
+                                    oi = int(hit_orig[hi])
+                                    deltas[oi] = float(d_step0[oi]) + float(d_c0_alt[int(hit_idx[hi])]) + float(d_c1_alt[hi])
+                                    ok[oi] = True
+                                    bad_mask[oi] = False
+                        n_bad = int(np.count_nonzero(bad_mask))
+                n_st_max = self.S + 2
+                table_bytes = self.B * 2 * n_st_max * n_st_max * 8
+                if n_bad > 0 and not nested and table_bytes <= (32 << 20):
+                    bad_pos = np.flatnonzero(bad_mask)
+                    bad_cands = rem_arr[bad_pos]
+                    fwd0, bwd0, _, tab_ok0 = kernels.overlap_tables(
+                        c0, k0, self.parents(c0), self.E, X_pre, V_pre, Xs0, Vs0,
+                        self.par, self.desc[c0], self.child_tracks[c0], mark, self.S,
+                        self.lstay, self.lmove, self.mstay, self.mmove, self.ain, self.astay, self.bout,
+                        self.init_copy, self.init_bottom, self.ldest, cp0[0], cp0[1], cs0[0], cs0[1], self.bstay,
+                    )
+                    if tab_ok0:
+                        tr_ok, b_lo_arr, b_hi_arr, p0_out, p1_out, pg_out = kernels.overlap_trace_c0(
+                            bad_cands, fwd0, bwd0, int(k0[0]), int(k0[1]), self.S,
+                            V_pre, Vs0, self.child_tracks[c0],
+                            self.lstay, self.lmove, self.mstay, self.mmove, self.ain, self.astay, self.bout,
+                            self.ldest, self.bstay, cp0[0], cp0[1], sw0_0, sw1_0, swg_0, tol,
+                        )
+                        if np.any(tr_ok):
+                            fwd1, bwd1, t_suf1, tab_ok1 = kernels.overlap_tables(
+                                c1, k1, self.parents(c1), self.E, X_pre, V_pre, Xs1, Vs1,
+                                self.par, self.desc[c1], self.child_tracks[c1], mark, self.S,
+                                self.lstay, self.lmove, self.mstay, self.mmove, self.ain, self.astay, self.bout,
+                                self.init_copy, self.init_bottom, self.ldest, cp1[0], cp1[1], cs1[0], cs1[1], self.bstay,
+                            )
+                            if tab_ok1:
+                                X_work = Xs1.copy()
+                                V_work = Vs1.copy()
+                                c0_tracks = [(int(t // 2), int(t % 2)) for t in self.child_tracks[c0]]
+                                c0_desc = [int(u) for u in self.desc[c0]]
+                                c1_par = self.parents(c1)
+                                for bi in range(n_bad):
+                                    if not tr_ok[bi]:
+                                        continue
+                                    orig_ci = int(bad_pos[bi])
+                                    j = int(bad_cands[bi])
+                                    b_lo = int(b_lo_arr[bi])
+                                    b_hi = int(b_hi_arr[bi])
+                                    w = b_hi - b_lo
+                                    # Build exact local (X_work, V_work) on [b_lo - 1, b_hi):
+                                    # pre on [b_lo - 1, j), suf_0 on [j, b_hi), suf_1 at b_hi and beyond.
+                                    if j > b_lo - 1:
+                                        X_work[:, :, b_lo - 1 : j] = X_pre[:, :, b_lo - 1 : j]
+                                        V_work[:, :, b_lo - 1 : j] = V_pre[:, :, b_lo - 1 : j]
+                                    if b_hi > j:
+                                        X_work[:, :, j:b_hi] = Xs0[:, :, j:b_hi]
+                                        V_work[:, :, j:b_hi] = Vs0[:, :, j:b_hi]
+                                    # Apply c0's traced path on [b_lo, b_hi) + propagate c0_desc on [b_lo, b_hi).
+                                    if w > 0:
+                                        sl = slice(b_lo, b_hi)
+                                        p0_s = p0_out[bi, :w]
+                                        p1_s = p1_out[bi, :w]
+                                        pg_s = pg_out[bi, :w]
+                                        for kk, pth in ((0, p0_s), (1, p1_s)):
+                                            if k0[kk] == 1:
+                                                pp = int(self.par[c0, kk])
+                                                V_work[c0, kk, sl] = np.where(pth < 2, pth, 2).astype(np.int8)
+                                                X_work[c0, kk, sl] = np.where(
+                                                    pth >= 2, pth - 2,
+                                                    np.where(pth == 1, X_work[pp, 1, sl], X_work[pp, 0, sl]),
+                                                )
+                                            else:
+                                                X_work[c0, kk, sl] = pth
+                                        if np.any(pg_s == 1):
+                                            g_flip = pg_s == 1
+                                            for ch, ck in c0_tracks:
+                                                v_sl = V_work[ch, ck, sl]
+                                                fl = g_flip & (v_sl < 2)
+                                                V_work[ch, ck, sl] = np.where(fl, v_sl ^ 1, v_sl)
+                                        for u in c0_desc:
+                                            for kk in range(2):
+                                                pp = int(self.par[u, kk])
+                                                if pp < 0:
+                                                    continue
+                                                v_sl = V_work[u, kk, sl]
+                                                src_sl = np.where(v_sl == 1, X_work[pp, 1, sl], X_work[pp, 0, sl])
+                                                X_work[u, kk, sl] = np.where(v_sl < 2, src_sl, X_work[u, kk, sl])
+                                    d_c1_loc, ok_loc = kernels.overlap_c1_local_delta(
+                                        c1, k1, c1_par, j, b_lo, b_hi, self.E, X_work, V_work,
+                                        self.par, self.desc[c1], self.child_tracks[c1], mark, self.S,
+                                        self.lstay, self.lmove, self.mstay, self.mmove, self.ain, self.astay, self.bout,
+                                        self.ldest, self.bstay, cp1[0], cp1[1], cs1[0], cs1[1],
+                                        fwd1[b_lo - 1], bwd1[b_hi], float(t_suf1[b_hi]),
+                                    )
+                                    # Restore only the tiny mutated slice [b_lo - 1, b_hi) from (Xs1, Vs1).
+                                    X_work[:, :, b_lo - 1 : b_hi] = Xs1[:, :, b_lo - 1 : b_hi]
+                                    V_work[:, :, b_lo - 1 : b_hi] = Vs1[:, :, b_lo - 1 : b_hi]
+                                    if ok_loc:
+                                        deltas[orig_ci] = float(d_step0[orig_ci]) + float(d_c0[orig_ci]) + float(d_c1_loc)
+                                        ok[orig_ci] = True
+        finally:
+            self.X[rows_p] = X_save
+            self.V[rows_p] = V_save
+        return deltas, ok
+
     def pairing_pass(self, keep=True):
         """One pass over pairing_candidates: each move is kept when it raises J by more than ``pairing_odds`` (and
         ``keep``), else undone. Records (p, j, gain) of every candidate in ``pairings``; returns the number kept. A move
@@ -742,22 +1033,8 @@ class LabelModel:
             # 8 * C * B * tie_quantum keeps a 2 * C * B * tie_quantum margin across C children.
             tol = max(1e-6, 8.0 * float(self.config.tie_quantum) * self.B * max(1, len(children)))
             disjoint = sum(len(self.affected[c]) for c in children) == len(self.desc[p])
-            if not disjoint or len(cands) <= 2:
-                for idx, j in enumerate(cands):
-                    if not disjoint and idx >= _PAIRING_INBRED_EXACT_CAP:
-                        het_idx = np.flatnonzero(self.X[p, 0] != self.X[p, 1])
-                        last_het = int(het_idx[-1]) if len(het_idx) else -1
-                        rem_tail = cands[idx:]
-                        t_split = 0
-                        while t_split < len(rem_tail) and rem_tail[t_split] <= last_het:
-                            t_split += 1
-                        t_rec, t_kept = self._pairing_flip_tail(p, rem_tail[:t_split], keep, margin, last_het, fin_lim)
-                        records.extend(t_rec)
-                        kept.extend(t_kept)
-                        h_rec, h_kept = self._pairing_homozygous_tail(p, rem_tail[t_split:], keep, margin)
-                        records.extend(h_rec)
-                        kept.extend(h_kept)
-                        break
+            if len(cands) <= 2:
+                for j in cands:
                     gain, rows, X0, V0, changed = self._pairing_move(p, j)
                     if not len(changed):
                         continue  # the same state: nothing to choose between
@@ -768,6 +1045,25 @@ class LabelModel:
                     else:
                         self._restore(rows, X0, V0, changed)
                 return p, (records, kept)
+
+            if disjoint:
+                disjoint_children = children
+                overlap_children: list[int] = []
+                ov_desc = np.empty(0, dtype=np.int64)
+                ov_rows_with_p = np.empty(0, dtype=np.int64)
+            else:
+                row_counts: dict[int, int] = {}
+                for c in children:
+                    for u in self.affected[c]:
+                        ui = int(u)
+                        row_counts[ui] = row_counts.get(ui, 0) + 1
+                disjoint_children = [c for c in children if all(row_counts[int(u)] == 1 for u in self.affected[c])]
+                overlap_children = [c for c in children if any(row_counts[int(u)] > 1 for u in self.affected[c])]
+                ov_set: set[int] = set()
+                for c in overlap_children:
+                    ov_set.update(int(u) for u in self.affected[c])
+                ov_desc = np.asarray([int(u) for u in self.desc[p] if int(u) in ov_set], dtype=np.int64)
+                ov_rows_with_p = np.asarray([p, *ov_desc], dtype=np.int64)
 
             het_idx = np.flatnonzero(self.X[p, 0] != self.X[p, 1])
             last_het = int(het_idx[-1]) if len(het_idx) else -1
@@ -786,7 +1082,8 @@ class LabelModel:
                 rem = active[pos:]
                 if accepts >= _PAIRING_EXACT_ACCEPT_CAP:
                     t_rec, t_kept = self._pairing_flip_tail(
-                        p, rem, keep, margin, last_het, fin_lim, children=children, mark=mark, tol=tol
+                        p, rem, keep, margin, last_het, fin_lim,
+                        children=children if disjoint else None, mark=mark, tol=tol,
                     )
                     records.extend(t_rec)
                     kept.extend(t_kept)
@@ -805,9 +1102,9 @@ class LabelModel:
                             self._restore(rows, X0, V0, changed)
                     break
                 rem_arr = np.asarray(rem, dtype=np.int64)
-                deltas = np.zeros(len(rem), dtype=np.float64)
-                ok = np.ones(len(rem), dtype=np.bool_)
-                for c in children:
+                deltas_disj = np.zeros(len(rem), dtype=np.float64)
+                ok_disj = np.ones(len(rem), dtype=np.bool_)
+                for c in disjoint_children:
                     kinds = self.kinds(c)
                     cur = self._current(c, kinds)
                     d_c, ok_c = kernels.pairing_child_scores(
@@ -839,8 +1136,15 @@ class LabelModel:
                         cur[1],
                         self.bstay,
                     )
-                    deltas += d_c
-                    ok &= ok_c
+                    deltas_disj += d_c
+                    ok_disj &= ok_c
+                if overlap_children:
+                    d_ov, ok_ov = self._overlap_child_scores(p, overlap_children, rem_arr, mark, fin_lim, tol)
+                    deltas = deltas_disj + d_ov
+                    ok = ok_disj & ok_ov
+                else:
+                    deltas = deltas_disj
+                    ok = ok_disj
                 suf_p_em = self._parent_suffix_em_diff(p, fin_lim)
                 accepted_here = False
                 for idx, j in enumerate(rem):
@@ -855,7 +1159,37 @@ class LabelModel:
                         or abs(gain_est + self.pairing_odds) <= tol
                     )
                     if bad_est or above_band or in_band:
-                        if rechecks >= _PAIRING_EXACT_RECHECK_CAP:
+                        if overlap_children:
+                            # Overlap families match base455's _PAIRING_INBRED_EXACT_CAP (32) and fall back
+                            # to _pairing_flip_tail beyond it (never clobbering decided edges to hint=0.0).
+                            if rechecks >= _PAIRING_INBRED_EXACT_CAP:
+                                t_rec, t_kept = self._pairing_flip_tail(
+                                    p, rem[idx:], keep, margin, last_het, fin_lim
+                                )
+                                records.extend(t_rec)
+                                kept.extend(t_kept)
+                                accepted_here = False
+                                break
+                            if disjoint_children and bad_est and bool(ok_disj[idx]):
+                                # Overlap splice deviated while disjoint children are already certified in batch:
+                                # re-solve only the overlapping subset to avoid re-solving all disjoint children.
+                                ov_gain, ov_changed = self._pairing_move_overlap_only(
+                                    p, j, overlap_children, ov_desc, ov_rows_with_p
+                                )
+                                comb_gain = ov_gain + float(deltas_disj[idx])
+                                comb_ok = math.isfinite(comb_gain)
+                                comb_decided = (
+                                    comb_ok
+                                    and not (keep and comb_gain > margin - tol)
+                                    and abs(comb_gain - margin) > tol
+                                    and abs(comb_gain + self.pairing_odds) > tol
+                                )
+                                if comb_decided:
+                                    rechecks += 1
+                                    if ov_changed or abs(float(deltas_disj[idx])) > 0.0:
+                                        records.append((p, j, comb_gain))
+                                    continue
+                        elif rechecks >= _PAIRING_EXACT_RECHECK_CAP:
                             # Record 0.0 only for genuinely undecided edges (bad_est or within +/-tol of
                             # -pairing_odds); never clobber clearly decided gains (D10-09).
                             hint = 0.0 if (bad_est or abs(gain_est + self.pairing_odds) <= tol) else float(gain_est)

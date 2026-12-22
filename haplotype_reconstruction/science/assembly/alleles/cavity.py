@@ -584,30 +584,141 @@ def _redraw_log_coeffs(u):
     return -2.0 * u, log_r - u, 2.0 * log_r, True
 
 
+@kernel(overloads="f64*4", cache=True, inline="always", nogil=True)
+def _lse4(a, b, c, d):
+    """Exact 4-way logsumexp with branchless cutoff for negligible terms (< max - 38, < 0.3 ULP in float64)."""
+    m = a if a >= b else b
+    m2 = c if c >= d else d
+    if m2 > m:
+        m = m2
+    if m == -np.inf:
+        return -np.inf
+    acc = 0.0
+    da = a - m
+    if da > -38.0:
+        acc += 1.0 if da == 0.0 else math.exp(da)
+    db = b - m
+    if db > -38.0:
+        acc += 1.0 if db == 0.0 else math.exp(db)
+    dc = c - m
+    if dc > -38.0:
+        acc += 1.0 if dc == 0.0 else math.exp(dc)
+    dd = d - m
+    if dd > -38.0:
+        acc += 1.0 if dd == 0.0 else math.exp(dd)
+    return m if acc == 1.0 else m + math.log(acc)
+
+
+@kernel(overloads="f64[2], f64[1], f64, f64[1], f64[1], f64[1], b, f64[2]", cache=True, nogil=True)
+def _redraw_forward_log_inplace(log_x, log_pi, u, log_row, log_col, buf, sym, out):
+    """Zero-alloc exact log-space forward redraw transition exploiting symmetry and 4-way LSE."""
+    s = len(log_pi)
+    two_log_stay, log_r_stay, two_log_r, active = _redraw_log_coeffs(u)
+    if not active:
+        _copy_2d(log_x, out)
+        return
+    for i in range(s):
+        log_row[i] = _lse_1d(log_x[i])
+    if sym:
+        for i in range(s):
+            log_col[i] = log_row[i]
+    else:
+        for j in range(s):
+            for i in range(s):
+                buf[i] = log_x[i, j]
+            log_col[j] = _lse_1d(buf)
+    log_tot = _lse_1d(log_row)
+    two_log_r_tot = two_log_r + log_tot
+    for i in range(s):
+        log_row[i] += log_r_stay
+        log_col[i] += log_r_stay
+    if sym:
+        for i in range(s):
+            ri = log_row[i]
+            lpi = log_pi[i]
+            rt_i = two_log_r_tot + lpi
+            for j in range(i, s):
+                lpj = log_pi[j]
+                val = _lse4(
+                    two_log_stay + log_x[i, j],
+                    rt_i + lpj,
+                    ri + lpj,
+                    log_col[j] + lpi,
+                )
+                out[i, j] = val
+                out[j, i] = val
+    else:
+        for i in range(s):
+            ri = log_row[i]
+            lpi = log_pi[i]
+            rt_i = two_log_r_tot + lpi
+            for j in range(s):
+                lpj = log_pi[j]
+                out[i, j] = _lse4(
+                    two_log_stay + log_x[i, j],
+                    rt_i + lpj,
+                    ri + lpj,
+                    log_col[j] + lpi,
+                )
+
+
+@kernel(overloads="f64[2], f64[1], f64, f64[1], f64[1], f64[1], b, f64[2]", cache=True, nogil=True)
+def _redraw_backward_log_inplace(log_y, log_pi, u, log_row, log_col, buf, sym, out):
+    """Zero-alloc exact log-space backward redraw transition exploiting symmetry and 4-way LSE."""
+    s = len(log_pi)
+    two_log_stay, log_r_stay, two_log_r, active = _redraw_log_coeffs(u)
+    if not active:
+        _copy_2d(log_y, out)
+        return
+    for i in range(s):
+        for k in range(s):
+            buf[k] = log_y[i, k] + log_pi[k]
+        log_row[i] = _lse_1d(buf)
+    if sym:
+        for i in range(s):
+            log_col[i] = log_row[i]
+    else:
+        for j in range(s):
+            for k in range(s):
+                buf[k] = log_y[k, j] + log_pi[k]
+            log_col[j] = _lse_1d(buf)
+    for i in range(s):
+        buf[i] = log_pi[i] + log_row[i]
+    log_tot = _lse_1d(buf)
+    two_log_r_tot = two_log_r + log_tot
+    for i in range(s):
+        log_row[i] += log_r_stay
+        log_col[i] += log_r_stay
+    if sym:
+        for i in range(s):
+            ri = log_row[i]
+            for j in range(i, s):
+                val = _lse4(
+                    two_log_stay + log_y[i, j],
+                    two_log_r_tot,
+                    ri,
+                    log_col[j],
+                )
+                out[i, j] = val
+                out[j, i] = val
+    else:
+        for i in range(s):
+            ri = log_row[i]
+            for j in range(s):
+                out[i, j] = _lse4(
+                    two_log_stay + log_y[i, j],
+                    two_log_r_tot,
+                    ri,
+                    log_col[j],
+                )
+
+
 @kernel(overloads="f64[2], f64[1], f64", cache=True, nogil=True)
 def _redraw_forward_log(log_x, log_pi, u):
     """Exact log-space forward redraw transition for scaled genetic distance ``u = rate * dm``."""
     s = len(log_pi)
-    two_log_stay, log_r_stay, two_log_r, active = _redraw_log_coeffs(u)
-    if not active:
-        return log_x.copy()
-    log_row = np.empty(s, dtype=np.float64)
-    log_col = np.empty(s, dtype=np.float64)
-    buf = np.empty(s, dtype=np.float64)
-    for i in range(s):
-        log_row[i] = _lse_1d(log_x[i])
-    for j in range(s):
-        for i in range(s):
-            buf[i] = log_x[i, j]
-        log_col[j] = _lse_1d(buf)
-    log_tot = _lse_1d(log_row)
     out = np.empty_like(log_x)
-    for i in range(s):
-        for j in range(s):
-            out[i, j] = log_add(
-                log_add(two_log_stay + log_x[i, j], (two_log_r + log_tot) + (log_pi[i] + log_pi[j])),
-                log_add((log_r_stay + log_row[i]) + log_pi[j], (log_r_stay + log_col[j]) + log_pi[i]),
-            )
+    _redraw_forward_log_inplace(log_x, log_pi, u, np.empty(s), np.empty(s), np.empty(s), np.bool_(False), out)
     return out
 
 
@@ -615,30 +726,8 @@ def _redraw_forward_log(log_x, log_pi, u):
 def _redraw_backward_log(log_y, log_pi, u):
     """Exact log-space backward redraw transition for scaled genetic distance ``u = rate * dm``."""
     s = len(log_pi)
-    two_log_stay, log_r_stay, two_log_r, active = _redraw_log_coeffs(u)
-    if not active:
-        return log_y.copy()
-    log_row = np.empty(s, dtype=np.float64)
-    log_col = np.empty(s, dtype=np.float64)
-    buf = np.empty(s, dtype=np.float64)
-    for i in range(s):
-        for k in range(s):
-            buf[k] = log_y[i, k] + log_pi[k]
-        log_row[i] = _lse_1d(buf)
-    for j in range(s):
-        for k in range(s):
-            buf[k] = log_y[k, j] + log_pi[k]
-        log_col[j] = _lse_1d(buf)
-    for i in range(s):
-        buf[i] = log_pi[i] + log_row[i]
-    log_tot = _lse_1d(buf)
     out = np.empty_like(log_y)
-    for i in range(s):
-        for j in range(s):
-            out[i, j] = log_add(
-                log_add(two_log_stay + log_y[i, j], two_log_r + log_tot),
-                log_add(log_r_stay + log_row[i], log_r_stay + log_col[j]),
-            )
+    _redraw_backward_log_inplace(log_y, log_pi, u, np.empty(s), np.empty(s), np.empty(s), np.bool_(False), out)
     return out
 
 
@@ -978,18 +1067,49 @@ def _carrier_weights_lane(
     beta_next = np.empty((s, s), dtype=np.float64)
     row = np.empty(s, dtype=np.float64)
     col = np.empty(s, dtype=np.float64)
-    log_e = np.empty((s, s), dtype=np.float64)
     log_w = np.empty((s, s), dtype=np.float64)
     log_post = np.empty((s, s), dtype=np.float64)
+    buf = np.empty(s, dtype=np.float64)
+    # Per-tiny-edge linear eligibility: even when one edge has r * min_pos_pi < _MIN_EDGE_FLOOR (e.g. 1e-60 M),
+    # linear arithmetic remains exact whenever min_pos_pi >= _MIN_EDGE_FLOOR, every edge has r > 0, and every
+    # reachable state after each tiny edge stays >= 1e-140 (guaranteeing predicted * beta >= 1e-280 >> _MIN_NORMAL).
+    can_try_linear = not has_tiny_edge
+    min_pos_pi = 1.0
+    if has_tiny_edge:
+        has_p = False
+        for i in range(s):
+            if pi[i] > 0.0:
+                if not has_p or pi[i] < min_pos_pi:
+                    min_pos_pi = pi[i]
+                    has_p = True
+        if has_p and min_pos_pi >= _MIN_EDGE_FLOOR:
+            all_r_pos = True
+            for b in range(1, bins):
+                if not (r_arr[b] > 0.0 and intervals_morgans[b - 1] > 0.0):
+                    all_r_pos = False
+                    break
+            can_try_linear = all_r_pos
     for sample in range(lane, n, active):
-        ok = not has_tiny_edge
-        sym = _is_sample_sym(weights, sample) if ok else False
+        sym = _is_sample_sym(weights, sample)
+        ok = can_try_linear
         if ok:
             _copy_2d(pi_outer, x)
             for b in range(bins):
                 if b:
                     _redraw_forward_inplace(x, pi, r_arr[b], row, col, sym, x_next)
                     x, x_next = x_next, x
+                    if has_tiny_edge and r_arr[b] * min_pos_pi < _MIN_EDGE_FLOOR:
+                        for i in range(s):
+                            if pi[i] > 0.0:
+                                j0 = i if sym else 0
+                                for j in range(j0, s):
+                                    if pi[j] > 0.0 and not (x[i, j] >= 1e-140):
+                                        ok = False
+                                        break
+                            if not ok:
+                                break
+                        if not ok:
+                            break
                 if sym and all_pos_pi:
                     m_e = -np.inf
                     for i in range(s):
@@ -1075,9 +1195,22 @@ def _carrier_weights_lane(
                 slots[sample, b] = _bg_count_from_post(x_next, best, count_band, s)
                 if expected.size:
                     expected[sample, b] = _background_mean(x_next, s, tot_p)
-                if b and not _lin_bwd_step(beta, e_all[b], pi, r_arr[b], row, col, sym, x, beta_next):
-                    ok = False
-                    break
+                if b:
+                    if not _lin_bwd_step(beta, e_all[b], pi, r_arr[b], row, col, sym, x, beta_next):
+                        ok = False
+                        break
+                    if has_tiny_edge and r_arr[b] * min_pos_pi < _MIN_EDGE_FLOOR:
+                        for i in range(s):
+                            if pi[i] > 0.0:
+                                j0 = i if sym else 0
+                                for j in range(j0, s):
+                                    if pi[j] > 0.0 and not (beta[i, j] >= 1e-140):
+                                        ok = False
+                                        break
+                            if not ok:
+                                break
+                        if not ok:
+                            break
         if write_is_log:
             is_log_out[sample] = not ok
         if ok:
@@ -1088,18 +1221,19 @@ def _carrier_weights_lane(
                     x[i, j] = log_pi[i] + log_pi[j]
             for b in range(bins):
                 if b:
-                    x = _redraw_forward_log(x, log_pi, rate * intervals_morgans[b - 1])
+                    _redraw_forward_log_inplace(x, log_pi, rate * intervals_morgans[b - 1], row, col, buf, sym, x_next)
+                    x, x_next = x_next, x
                 _copy_2d(x, predicted[b])
-                _extract_log_e(weights, sample, b, pi, log_e)
-                _log_fwd_update(x, log_e, log_pi)
+                _extract_log_e(weights, sample, b, pi, e_all[b])
+                _log_fwd_update(x, e_all[b], log_pi)
             beta[:, :] = 0.0
             for b in range(bins - 1, -1, -1):
-                _extract_log_e(weights, sample, b, pi, log_e)
+                le_b = e_all[b]
                 for i in range(s):
                     for j in range(s):
                         lw = predicted[b, i, j] + beta[i, j]
                         log_w[i, j] = lw
-                        log_post[i, j] = lw + log_e[i, j]
+                        log_post[i, j] = lw + le_b[i, j]
                 lse_w = _lse_2d(log_w)
                 w_fin = math.isfinite(lse_w)
                 for i in range(s):
@@ -1122,7 +1256,11 @@ def _carrier_weights_lane(
                     if expected.size:
                         expected[sample, b] = 2.0 * pi[s - 1]
                 if b:
-                    _log_bwd_step(beta, log_e, log_pi, rate * intervals_morgans[b - 1], log_post)
+                    for i in range(s):
+                        for j in range(s):
+                            log_post[i, j] = beta[i, j] + le_b[i, j]
+                    _redraw_backward_log_inplace(log_post, log_pi, rate * intervals_morgans[b - 1], row, col, buf, sym, beta_next)
+                    _normalise_log_bwd(beta_next, beta)
 
 
 @kernel(
@@ -2515,3 +2653,719 @@ def _cavity_block_rescue(
         log_em, em_full, em_unc, em_self_c2, sub_recomb, intervals_morgans, rate, background_mass,
         blk_sub_starts, blk_sub_stops, active_blocks, class_id, lanes, unmasked_sub, em_c2_c2,
     )
+
+
+@kernel(
+    overloads="i64*3, f64[4], f64[1]:ro, f64*2, f64[1]*2, f64[2], f64[1], b*3, f64, f64[4]*3, i8[2], b[1], f64[2], f64[2]*6, f64[1]*3",
+    cache=True, nogil=True,
+)
+def _inc_cavity_sample_full(
+    sample, bins, s, log_em, intervals_morgans, rate, count_band,
+    pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi, can_try_linear, min_pos_pi,
+    fwd_pred, bwd_msg, cav_out, slots_out, is_log_out, expected_out,
+    x, x_next, beta, beta_next, log_w, log_post, row, col, buf,
+):
+    """Exact full-chain forward/backward pass for one sample storing ``fwd_pred``, ``bwd_msg``, ``cav_out``."""
+    sym = _is_sample_sym(log_em, sample)
+    ok = can_try_linear
+    if ok:
+        e_all = np.empty((bins, s, s), dtype=np.float64)
+        _copy_2d(pi_outer, x)
+        for b in range(bins):
+            if b:
+                _redraw_forward_inplace(x, pi, r_arr[b], row, col, sym, x_next)
+                x, x_next = x_next, x
+                if has_tiny_edge and r_arr[b] * min_pos_pi < _MIN_EDGE_FLOOR:
+                    for i in range(s):
+                        if pi[i] > 0.0:
+                            j0 = i if sym else 0
+                            for j in range(j0, s):
+                                if pi[j] > 0.0 and not (x[i, j] >= 1e-140):
+                                    ok = False
+                                    break
+                        if not ok:
+                            break
+                    if not ok:
+                        break
+            _copy_2d(x, fwd_pred[sample, b])
+            if not _extract_linear_e(log_em, sample, b, pi, sym, all_pos_pi, e_all[b]) or not _lin_fwd_update(x, e_all[b], sym):
+                ok = False
+                break
+        if ok:
+            inv_ss = 1.0 / (s * s)
+            for i in range(s):
+                for j in range(s):
+                    beta[i, j] = inv_ss
+            for b in range(bins - 1, -1, -1):
+                _copy_2d(beta, bwd_msg[sample, b])
+                tot_w = 0.0
+                tot_p = 0.0
+                best = -1.0
+                if sym:
+                    for i in range(s):
+                        for j in range(i, s):
+                            wv = fwd_pred[sample, b, i, j] * beta[i, j]
+                            cav_out[sample, b, i, j] = wv
+                            tot_w += wv if i == j else 2.0 * wv
+                            pv = wv * e_all[b, i, j]
+                            x_next[i, j] = pv
+                            x_next[j, i] = pv
+                            tot_p += pv if i == j else 2.0 * pv
+                            if pv > best:
+                                best = pv
+                    if not (tot_w > _MIN_NORMAL and math.isfinite(tot_w) and tot_p > _MIN_NORMAL and math.isfinite(tot_p)):
+                        ok = False
+                        break
+                    inv_w = 1.0 / tot_w
+                    for i in range(s):
+                        for j in range(i, s):
+                            wv = cav_out[sample, b, i, j] * inv_w
+                            cav_out[sample, b, i, j] = wv
+                            cav_out[sample, b, j, i] = wv
+                else:
+                    for i in range(s):
+                        for j in range(s):
+                            wv = fwd_pred[sample, b, i, j] * beta[i, j]
+                            cav_out[sample, b, i, j] = wv
+                            pv = wv * e_all[b, i, j]
+                            x_next[i, j] = pv
+                            tot_p += pv
+                            if pv > best:
+                                best = pv
+                    if not (_normalize_inplace(cav_out[sample, b]) and tot_p > _MIN_NORMAL and math.isfinite(tot_p)):
+                        ok = False
+                        break
+                slots_out[sample, b] = _bg_count_from_post(x_next, best, count_band, s)
+                if expected_out.size:
+                    expected_out[sample, b] = _background_mean(x_next, s, tot_p)
+                if b:
+                    if not _lin_bwd_step(beta, e_all[b], pi, r_arr[b], row, col, sym, x, beta_next):
+                        ok = False
+                        break
+                    if has_tiny_edge and r_arr[b] * min_pos_pi < _MIN_EDGE_FLOOR:
+                        for i in range(s):
+                            if pi[i] > 0.0:
+                                j0 = i if sym else 0
+                                for j in range(j0, s):
+                                    if pi[j] > 0.0 and not (beta[i, j] >= 1e-140):
+                                        ok = False
+                                        break
+                            if not ok:
+                                break
+                        if not ok:
+                            break
+    is_log_out[sample] = not ok
+    if not ok:
+        log_e_all = np.empty((bins, s, s), dtype=np.float64)
+        for i in range(s):
+            for j in range(s):
+                x[i, j] = log_pi[i] + log_pi[j]
+        for b in range(bins):
+            if b:
+                _redraw_forward_log_inplace(x, log_pi, rate * intervals_morgans[b - 1], row, col, buf, sym, x_next)
+                x, x_next = x_next, x
+            _copy_2d(x, fwd_pred[sample, b])
+            _extract_log_e(log_em, sample, b, pi, log_e_all[b])
+            _log_fwd_update(x, log_e_all[b], log_pi)
+        b_init = -2.0 * math.log(float(s)) if s > 0 else 0.0
+        for i in range(s):
+            for j in range(s):
+                beta[i, j] = b_init
+        for b in range(bins - 1, -1, -1):
+            _copy_2d(beta, bwd_msg[sample, b])
+            le_b = log_e_all[b]
+            for i in range(s):
+                for j in range(s):
+                    lw = fwd_pred[sample, b, i, j] + beta[i, j]
+                    log_w[i, j] = lw
+                    log_post[i, j] = lw + le_b[i, j]
+            lse_w = _lse_2d(log_w)
+            w_fin = math.isfinite(lse_w)
+            for i in range(s):
+                for j in range(s):
+                    cav_out[sample, b, i, j] = math.exp(log_w[i, j] - lse_w) if w_fin else pi_outer[i, j]
+            lse_post = _lse_2d(log_post)
+            if math.isfinite(lse_post):
+                best = -1.0
+                for i in range(s):
+                    for j in range(s):
+                        v = math.exp(log_post[i, j] - lse_post)
+                        x_next[i, j] = v
+                        if v > best:
+                            best = v
+                slots_out[sample, b] = _bg_count_from_post(x_next, best, count_band, s)
+                if expected_out.size:
+                    expected_out[sample, b] = _background_mean(x_next, s, 1.0)
+            else:
+                slots_out[sample, b] = 0
+                if expected_out.size:
+                    expected_out[sample, b] = 2.0 * pi[s - 1]
+            if b:
+                for i in range(s):
+                    for j in range(s):
+                        log_post[i, j] = beta[i, j] + le_b[i, j]
+                _redraw_backward_log_inplace(log_post, log_pi, rate * intervals_morgans[b - 1], row, col, buf, sym, beta_next)
+                _normalise_log_bwd(beta_next, beta)
+
+
+@kernel(
+    overloads="f64[4], f64[1]:ro, f64*3, i64, f64[4]*3, i8[2], b[1], f64[2]",
+    cache=True, parallel=True, nogil=True,
+)
+def _inc_cavity_init_kernel(
+    log_em, intervals_morgans, rate, background_mass, count_band, lanes,
+    fwd_pred, bwd_msg, cav_out, slots_out, is_log_out, expected_out,
+):
+    """Initialize cached ``fwd_pred`` / ``bwd_msg`` / ``cav_out`` for incremental coalescing cavity updates."""
+    n, bins, s, _ = log_em.shape
+    if s <= 0 or bins <= 0:
+        return
+    pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi = _prepare_hmm_params(s, background_mass, intervals_morgans, bins, rate)
+    can_try_linear = not has_tiny_edge
+    min_pos_pi = 1.0
+    if has_tiny_edge:
+        has_p = False
+        for i in range(s):
+            if pi[i] > 0.0:
+                if not has_p or pi[i] < min_pos_pi:
+                    min_pos_pi = pi[i]
+                    has_p = True
+        if has_p and min_pos_pi >= _MIN_EDGE_FLOOR:
+            all_r_pos = True
+            for b in range(1, bins):
+                if not (r_arr[b] > 0.0 and intervals_morgans[b - 1] > 0.0):
+                    all_r_pos = False
+                    break
+            can_try_linear = all_r_pos
+    active = min(n, max(1, lanes))
+    for lane in prange(active):
+        x = np.empty((s, s), dtype=np.float64)
+        x_next = np.empty((s, s), dtype=np.float64)
+        beta = np.empty((s, s), dtype=np.float64)
+        beta_next = np.empty((s, s), dtype=np.float64)
+        log_w = np.empty((s, s), dtype=np.float64)
+        log_post = np.empty((s, s), dtype=np.float64)
+        row = np.empty(s, dtype=np.float64)
+        col = np.empty(s, dtype=np.float64)
+        buf = np.empty(s, dtype=np.float64)
+        for sample in range(lane, n, active):
+            _inc_cavity_sample_full(
+                np.int64(sample), np.int64(bins), np.int64(s), log_em, intervals_morgans, rate, count_band,
+                pi, log_pi, pi_outer, r_arr, np.bool_(has_tiny_edge), np.bool_(all_pos_pi),
+                np.bool_(can_try_linear), min_pos_pi,
+                fwd_pred, bwd_msg, cav_out, slots_out, is_log_out, expected_out,
+                x, x_next, beta, beta_next, log_w, log_post, row, col, buf,
+            )
+
+
+@kernel(
+    overloads="f64[4], f64[1]:ro, f64*3, i64*3, f64[4]*3, i8[2], b[1], f64[2], i64[1]*2",
+    cache=True, parallel=True, nogil=True,
+)
+def _inc_cavity_update_kernel(
+    log_em, intervals_morgans, rate, background_mass, count_band, c_lo, c_hi, lanes,
+    fwd_pred, bwd_msg, cav_out, slots_out, is_log_out, expected_out, dirty_lo, dirty_hi,
+):
+    """Exact coalescing incremental cavity update when emissions changed only inside ``[c_lo, c_hi]``."""
+    n, bins, s, _ = log_em.shape
+    if s <= 0 or bins <= 0:
+        return
+    pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi = _prepare_hmm_params(s, background_mass, intervals_morgans, bins, rate)
+    min_pos_pi = 1.0
+    if has_tiny_edge:
+        has_p = False
+        for i in range(s):
+            if pi[i] > 0.0:
+                if not has_p or pi[i] < min_pos_pi:
+                    min_pos_pi = pi[i]
+                    has_p = True
+    active = min(n, max(1, lanes))
+    for lane in prange(active):
+        x = np.empty((s, s), dtype=np.float64)
+        x_next = np.empty((s, s), dtype=np.float64)
+        beta = np.empty((s, s), dtype=np.float64)
+        beta_next = np.empty((s, s), dtype=np.float64)
+        e_b = np.empty((s, s), dtype=np.float64)
+        log_w = np.empty((s, s), dtype=np.float64)
+        log_post = np.empty((s, s), dtype=np.float64)
+        row = np.empty(s, dtype=np.float64)
+        col = np.empty(s, dtype=np.float64)
+        buf = np.empty(s, dtype=np.float64)
+        for sample in range(lane, n, active):
+            sym = _is_sample_sym(log_em, sample)
+            fwd_end = c_hi
+            bwd_start = c_lo
+            need_full = False
+            if not is_log_out[sample]:
+                # Forward coalescing pass from c_lo rightward.
+                _copy_2d(fwd_pred[sample, c_lo], x)
+                for b in range(c_lo, bins):
+                    if not _extract_linear_e(log_em, sample, b, pi, sym, all_pos_pi, e_b) or not _lin_fwd_update(x, e_b, sym):
+                        need_full = True
+                        break
+                    if b + 1 < bins:
+                        _redraw_forward_inplace(x, pi, r_arr[b + 1], row, col, sym, x_next)
+                        x, x_next = x_next, x
+                        if has_tiny_edge and r_arr[b + 1] * min_pos_pi < _MIN_EDGE_FLOOR:
+                            for i in range(s):
+                                if pi[i] > 0.0:
+                                    j0 = i if sym else 0
+                                    for j in range(j0, s):
+                                        if pi[j] > 0.0 and not (x[i, j] >= 1e-140):
+                                            need_full = True
+                                            break
+                                if need_full:
+                                    break
+                            if need_full:
+                                break
+                        if b + 1 > c_hi:
+                            same = True
+                            for i in range(s):
+                                j0 = i if sym else 0
+                                for j in range(j0, s):
+                                    nv = x[i, j]
+                                    ov = fwd_pred[sample, b + 1, i, j]
+                                    mx = nv if nv > ov else ov
+                                    if not (abs(nv - ov) <= 1e-12 * (mx + 1e-300)):
+                                        same = False
+                                        break
+                                if not same:
+                                    break
+                            if same:
+                                break
+                        _copy_2d(x, fwd_pred[sample, b + 1])
+                        fwd_end = b + 1
+                # Backward coalescing pass from c_hi leftward.
+                if not need_full:
+                    _copy_2d(bwd_msg[sample, c_hi], beta)
+                    for b in range(c_hi, 0, -1):
+                        if not _extract_linear_e(log_em, sample, b, pi, sym, all_pos_pi, e_b):
+                            need_full = True
+                            break
+                        if not _lin_bwd_step(beta, e_b, pi, r_arr[b], row, col, sym, x, beta_next):
+                            need_full = True
+                            break
+                        if has_tiny_edge and r_arr[b] * min_pos_pi < _MIN_EDGE_FLOOR:
+                            for i in range(s):
+                                if pi[i] > 0.0:
+                                    j0 = i if sym else 0
+                                    for j in range(j0, s):
+                                        if pi[j] > 0.0 and not (beta[i, j] >= 1e-140):
+                                            need_full = True
+                                            break
+                                if need_full:
+                                    break
+                            if need_full:
+                                break
+                        if b - 1 < c_lo:
+                            same = True
+                            for i in range(s):
+                                j0 = i if sym else 0
+                                for j in range(j0, s):
+                                    nv = beta[i, j]
+                                    ov = bwd_msg[sample, b - 1, i, j]
+                                    mx = nv if nv > ov else ov
+                                    if not (abs(nv - ov) <= 1e-12 * (mx + 1e-300)):
+                                        same = False
+                                        break
+                                if not same:
+                                    break
+                            if same:
+                                break
+                        _copy_2d(beta, bwd_msg[sample, b - 1])
+                        bwd_start = b - 1
+                # Refresh cav_out / slots_out only on [bwd_start, fwd_end].
+                if not need_full:
+                    for b in range(bwd_start, fwd_end + 1):
+                        if not _extract_linear_e(log_em, sample, b, pi, sym, all_pos_pi, e_b):
+                            need_full = True
+                            break
+                        tot_w = 0.0
+                        tot_p = 0.0
+                        best = -1.0
+                        if sym:
+                            for i in range(s):
+                                for j in range(i, s):
+                                    wv = fwd_pred[sample, b, i, j] * bwd_msg[sample, b, i, j]
+                                    cav_out[sample, b, i, j] = wv
+                                    tot_w += wv if i == j else 2.0 * wv
+                                    pv = wv * e_b[i, j]
+                                    x_next[i, j] = pv
+                                    x_next[j, i] = pv
+                                    tot_p += pv if i == j else 2.0 * pv
+                                    if pv > best:
+                                        best = pv
+                            if not (tot_w > _MIN_NORMAL and math.isfinite(tot_w) and tot_p > _MIN_NORMAL and math.isfinite(tot_p)):
+                                need_full = True
+                                break
+                            inv_w = 1.0 / tot_w
+                            for i in range(s):
+                                for j in range(i, s):
+                                    wv = cav_out[sample, b, i, j] * inv_w
+                                    cav_out[sample, b, i, j] = wv
+                                    cav_out[sample, b, j, i] = wv
+                        else:
+                            for i in range(s):
+                                for j in range(s):
+                                    wv = fwd_pred[sample, b, i, j] * bwd_msg[sample, b, i, j]
+                                    cav_out[sample, b, i, j] = wv
+                                    pv = wv * e_b[i, j]
+                                    x_next[i, j] = pv
+                                    tot_p += pv
+                                    if pv > best:
+                                        best = pv
+                            if not (_normalize_inplace(cav_out[sample, b]) and tot_p > _MIN_NORMAL and math.isfinite(tot_p)):
+                                need_full = True
+                                break
+                        slots_out[sample, b] = _bg_count_from_post(x_next, best, count_band, s)
+                        if expected_out.size:
+                            expected_out[sample, b] = _background_mean(x_next, s, tot_p)
+                if need_full:
+                    _inc_cavity_sample_full(
+                        np.int64(sample), np.int64(bins), np.int64(s), log_em, intervals_morgans, rate, count_band,
+                        pi, log_pi, pi_outer, r_arr, np.bool_(has_tiny_edge), np.bool_(all_pos_pi),
+                        np.bool_(False), min_pos_pi,
+                        fwd_pred, bwd_msg, cav_out, slots_out, is_log_out, expected_out,
+                        x, x_next, beta, beta_next, log_w, log_post, row, col, buf,
+                    )
+                    bwd_start = 0
+                    fwd_end = bins - 1
+            else:
+                # Exact coalescing update in log-space (handles 0 cM coldspots and extreme inputs cleanly).
+                _copy_2d(fwd_pred[sample, c_lo], x)
+                for b in range(c_lo, bins):
+                    _extract_log_e(log_em, sample, b, pi, e_b)
+                    _log_fwd_update(x, e_b, log_pi)
+                    if b + 1 < bins:
+                        _redraw_forward_log_inplace(x, log_pi, rate * intervals_morgans[b], row, col, buf, sym, x_next)
+                        x, x_next = x_next, x
+                        if b + 1 > c_hi:
+                            same = True
+                            for i in range(s):
+                                j0 = i if sym else 0
+                                for j in range(j0, s):
+                                    nv = x[i, j]
+                                    ov = fwd_pred[sample, b + 1, i, j]
+                                    if nv == -np.inf and ov == -np.inf:
+                                        continue
+                                    if not (math.isfinite(nv) and math.isfinite(ov) and abs(nv - ov) <= 1e-12 * (1.0 + abs(ov))):
+                                        same = False
+                                        break
+                                if not same:
+                                    break
+                            if same:
+                                break
+                        _copy_2d(x, fwd_pred[sample, b + 1])
+                        fwd_end = b + 1
+                _copy_2d(bwd_msg[sample, c_hi], beta)
+                for b in range(c_hi, 0, -1):
+                    _extract_log_e(log_em, sample, b, pi, e_b)
+                    for i in range(s):
+                        for j in range(s):
+                            log_post[i, j] = beta[i, j] + e_b[i, j]
+                    _redraw_backward_log_inplace(log_post, log_pi, rate * intervals_morgans[b - 1], row, col, buf, sym, beta_next)
+                    _normalise_log_bwd(beta_next, beta)
+                    if b - 1 < c_lo:
+                        same = True
+                        for i in range(s):
+                            j0 = i if sym else 0
+                            for j in range(j0, s):
+                                nv = beta[i, j]
+                                ov = bwd_msg[sample, b - 1, i, j]
+                                if nv == -np.inf and ov == -np.inf:
+                                    continue
+                                if not (math.isfinite(nv) and math.isfinite(ov) and abs(nv - ov) <= 1e-12 * (1.0 + abs(ov))):
+                                    same = False
+                                    break
+                            if not same:
+                                break
+                        if same:
+                            break
+                    _copy_2d(beta, bwd_msg[sample, b - 1])
+                    bwd_start = b - 1
+                for b in range(bwd_start, fwd_end + 1):
+                    _extract_log_e(log_em, sample, b, pi, e_b)
+                    for i in range(s):
+                        for j in range(s):
+                            lw = fwd_pred[sample, b, i, j] + bwd_msg[sample, b, i, j]
+                            log_w[i, j] = lw
+                            log_post[i, j] = lw + e_b[i, j]
+                    lse_w = _lse_2d(log_w)
+                    w_fin = math.isfinite(lse_w)
+                    for i in range(s):
+                        for j in range(s):
+                            cav_out[sample, b, i, j] = math.exp(log_w[i, j] - lse_w) if w_fin else pi_outer[i, j]
+                    lse_post = _lse_2d(log_post)
+                    if math.isfinite(lse_post):
+                        best = -1.0
+                        for i in range(s):
+                            for j in range(s):
+                                v = math.exp(log_post[i, j] - lse_post)
+                                x_next[i, j] = v
+                                if v > best:
+                                    best = v
+                        slots_out[sample, b] = _bg_count_from_post(x_next, best, count_band, s)
+                        if expected_out.size:
+                            expected_out[sample, b] = _background_mean(x_next, s, 1.0)
+                    else:
+                        slots_out[sample, b] = 0
+                        if expected_out.size:
+                            expected_out[sample, b] = 2.0 * pi[s - 1]
+            dirty_lo[sample] = bwd_start
+            dirty_hi[sample] = fwd_end
+
+
+@kernel(
+    overloads="f64[4]*2, f64[3], f64[2], f64[1], i64[1], b[2]:ro, f64[2]:ro, b, f64[2]*3",
+    cache=True, parallel=True, nogil=True,
+)
+def _cavity_block_stats_bins_kernel(
+    cavity, em_full, em_unc, em_self_c2, block_recomb, dirty_bins, unmasked_sub, em_c2_c2, apply_partner_mask,
+    car_mass, delta_own, delta_mix,
+):
+    """Update per-founder stats in-place ONLY for sub-bins listed in ``dirty_bins``."""
+    n, _, s, _ = cavity.shape
+    k = s - 1
+    m = len(dirty_bins)
+    for idx in prange(m):
+        b = dirty_bins[idx]
+        _cavity_block_stats_bin(
+            np.int64(b), n, k, s, cavity, em_full, em_unc, em_self_c2, block_recomb,
+            unmasked_sub, em_c2_c2, apply_partner_mask, car_mass, delta_own, delta_mix,
+        )
+
+
+def _cavity_block_stats_bins(
+    cavity, em_full, em_unc, em_self_c2, block_recomb, dirty_bins, car_mass, delta_own, delta_mix,
+    unmasked_sub=None, em_c2_c2=None,
+):
+    apply_pm = unmasked_sub is not None and em_c2_c2 is not None
+    pm_arr = ro_view(unmasked_sub) if apply_pm else ro_view(np.empty((0, 0), dtype=np.bool_))
+    c2_arr = ro_view(em_c2_c2) if apply_pm else ro_view(np.empty((0, 0), dtype=np.float64))
+    _cavity_block_stats_bins_kernel(
+        cavity, em_full, em_unc, em_self_c2, block_recomb, np.ascontiguousarray(dirty_bins, dtype=np.int64),
+        pm_arr, c2_arr, apply_pm, car_mass, delta_own, delta_mix,
+    )
+
+
+@kernel(
+    overloads=(
+        "f64[4]*4, b[1], f64[3], f64[2], f64[2]:ro, b[2]:ro, b, f64[1]*2, f64[1]:ro, f64*2, "
+        "i64[1]*2, b[1], i8[2]:ro, f64[3], b[2], f64[3], i64[1]*2, b[2], f64, i64"
+    ),
+    cache=True, parallel=True, nogil=True,
+)
+def _wb_relapse_from_cached_kernel(
+    fwd_pred, bwd_msg, cav_cur, em_full, is_log, em_unc, em_self_c2, em_c2_c2, partner_unmasked_sub,
+    apply_partner_mask, sub_recomb, sub_weights, intervals_morgans, rate, background_mass,
+    blk_sub_starts, blk_sub_stops, active_blocks, h, gl, obs, law, sub_starts, sub_stops,
+    eval_flip_mask, site_flip_floor, lanes,
+):
+    """Exact whole-block relapse evaluation reading cached ``fwd_pred`` / ``bwd_msg`` / ``cav_cur`` (zero full HMM)."""
+    n, n_sub, s, _ = cav_cur.shape
+    k = s - 1
+    n_blk = len(blk_sub_starts)
+    out_cm = np.zeros((k, n_blk), dtype=np.float64)
+    out_do = np.zeros((k, n_blk), dtype=np.float64)
+    out_dm = np.zeros((k, n_blk), dtype=np.float64)
+    out_pos_flip = np.zeros((k, n_blk), dtype=np.float64)
+    n_active = 0
+    for b in range(n_blk):
+        if active_blocks[b]:
+            n_active += 1
+    if n_active == 0 or n == 0 or s <= 1 or n_blk < 2:
+        return out_cm, out_do, out_dm, out_pos_flip
+    active_idx = np.empty(n_active, dtype=np.int64)
+    a_ptr = 0
+    max_span = 1
+    for b in range(n_blk):
+        if active_blocks[b]:
+            active_idx[a_ptr] = b
+            span_b = blk_sub_stops[b] - blk_sub_starts[b]
+            if span_b > max_span:
+                max_span = span_b
+            a_ptr += 1
+
+    cell_site_off = np.full((k, n_active), -1, dtype=np.int64)
+    blk_has_flip = np.zeros(n_active, dtype=np.bool_)
+    n_flip_sites_total = 0
+    for a_i in range(n_active):
+        b = active_idx[a_i]
+        s0, s1 = blk_sub_starts[b], blk_sub_stops[b]
+        blk_len = sub_stops[s1 - 1] - sub_starts[s0]
+        for r in range(k):
+            if eval_flip_mask[r, b]:
+                cell_site_off[r, a_i] = n_flip_sites_total
+                n_flip_sites_total += blk_len
+                blk_has_flip[a_i] = True
+
+    background, informative, _ = _prepare_panel_codes(h) if n_flip_sites_total > 0 else (
+        np.empty(0, dtype=np.float64), np.empty(0, dtype=np.bool_), np.empty((0, 0), dtype=np.int8)
+    )
+    pair_term = np.empty(16, dtype=np.int8)
+    for idx_t in range(16):
+        pair_term[idx_t] = _CODE_PAIR_TERM[idx_t]
+    pi, log_pi, pi_outer, r_arr, _, _ = _prepare_hmm_params(s, background_mass, intervals_morgans, n_sub, rate)
+    log_stay = np.empty(n_sub, dtype=np.float64)
+    log_switch = np.empty(n_sub, dtype=np.float64)
+    for u in range(n_sub):
+        rho = sub_recomb[u]
+        log_stay[u] = math.log1p(-rho)
+        log_switch[u] = math.log(rho)
+
+    # Parallelize over samples; only touch active_idx blocks (zero chromosome sweep!).
+    active_lanes = min(n, max(1, lanes))
+    cm_lane = np.zeros((active_lanes, k, n_active), dtype=np.float64)
+    do_lane = np.zeros((active_lanes, k, n_active), dtype=np.float64)
+    dm_lane = np.zeros((active_lanes, k, n_active), dtype=np.float64)
+    flip_lane = np.zeros((active_lanes, max(1, n_flip_sites_total)), dtype=np.float64)
+    dummy_i1 = np.empty(0, dtype=np.int64)
+    dummy_c = np.empty((0, 0, 0), dtype=np.float64)
+    for lane in prange(active_lanes):
+        lane_i = np.int64(lane)
+        fwd_sub = np.empty((max_span, s, s), dtype=np.float64)
+        bwd_sub = np.empty((max_span, s, s), dtype=np.float64)
+        c_mat = np.empty((s, s), dtype=np.float64)
+        row = np.empty(s, dtype=np.float64)
+        col = np.empty(s, dtype=np.float64)
+        terms = np.empty(_EMISSION_TERMS, dtype=np.float64)
+        row_w_active = np.empty(k, dtype=np.bool_)
+        for sample in range(lane_i, n, active_lanes):
+            is_lin = not is_log[sample]
+            for a_i in range(n_active):
+                b = active_idx[a_i]
+                s0, s1 = blk_sub_starts[b], blk_sub_stops[b]
+                span = s1 - s0
+                blk_f0 = sub_starts[s0] if blk_has_flip[a_i] else 0
+                if span == 1:
+                    # Identity sub-bin: cav_cur[sample, s0] IS the exact whole-block cavity!
+                    w_tot = sub_weights[s0] if sub_weights[s0] > 0.0 else 1.0
+                    _wb_accum_c_stats(
+                        cav_cur[sample, s0], em_full, em_unc, em_self_c2, em_c2_c2, partner_unmasked_sub,
+                        apply_partner_mask, sample, s0, log_stay[s0], log_switch[s0],
+                        sub_weights[s0] / w_tot, np.bool_(True), dummy_i1, dummy_i1, dummy_i1,
+                        a_i, s, k, lane_i, dummy_c, cm_lane, do_lane, dm_lane,
+                    )
+                    if blk_has_flip[a_i]:
+                        _wb_accum_site_flip(
+                            cav_cur[sample, s0], h, gl, obs, law, background, informative,
+                            partner_unmasked_sub, apply_partner_mask, pair_term, TINY_LIKELIHOOD,
+                            sample, s0, sub_starts[s0], sub_stops[s0], blk_f0, a_i, s, k,
+                            cell_site_off, row_w_active, terms, lane_i, flip_lane,
+                        )
+                    continue
+                sym = True
+                for i in range(s):
+                    for j in range(i + 1, s):
+                        if fwd_pred[sample, s0, i, j] != fwd_pred[sample, s0, j, i] or bwd_msg[sample, s1 - 1, i, j] != bwd_msg[sample, s1 - 1, j, i]:
+                            sym = False
+                            break
+                    if not sym:
+                        break
+                ok_sp = _propagate_span_cavity(
+                    is_lin, sym, s0, span, fwd_pred[sample, s0], bwd_msg[sample, s1 - 1],
+                    pi, r_arr, intervals_morgans, rate, log_pi, row, col, fwd_sub, bwd_sub,
+                )
+                if not ok_sp:
+                    for i in range(s):
+                        for j in range(s):
+                            fv = fwd_pred[sample, s0, i, j]
+                            bv = bwd_msg[sample, s1 - 1, i, j]
+                            fwd_sub[0, i, j] = math.log(fv) if fv > 0.0 else -np.inf
+                            bwd_sub[span - 1, i, j] = math.log(bv) if bv > 0.0 else -np.inf
+                    _propagate_span_cavity(
+                        np.bool_(False), sym, s0, span, fwd_sub[0].copy(), bwd_sub[span - 1].copy(),
+                        pi, r_arr, intervals_morgans, rate, log_pi, row, col, fwd_sub, bwd_sub,
+                    )
+                w_tot = 0.0
+                for m_i in range(span):
+                    w_tot += sub_weights[s0 + m_i]
+                if w_tot <= 0.0:
+                    w_tot = 1.0
+                for m_i in range(span):
+                    u_sub = s0 + m_i
+                    if not _prepare_pair_density(ok_sp and is_lin, fwd_sub[m_i], bwd_sub[m_i], pi_outer, c_mat):
+                        for i in range(s):
+                            for j in range(s):
+                                fv = fwd_sub[m_i, i, j]
+                                bv = bwd_sub[m_i, i, j]
+                                c_mat[i, j] = (math.log(fv) if fv > 0.0 else -np.inf) + (math.log(bv) if bv > 0.0 else -np.inf)
+                        _normalise_log_density_inplace(c_mat, pi_outer, np.bool_(True))
+                    _wb_accum_c_stats(
+                        c_mat, em_full, em_unc, em_self_c2, em_c2_c2, partner_unmasked_sub,
+                        apply_partner_mask, sample, u_sub, log_stay[u_sub], log_switch[u_sub],
+                        sub_weights[u_sub] / w_tot, np.bool_(True), dummy_i1, dummy_i1, dummy_i1,
+                        a_i, s, k, lane_i, dummy_c, cm_lane, do_lane, dm_lane,
+                    )
+                    if blk_has_flip[a_i]:
+                        _wb_accum_site_flip(
+                            c_mat, h, gl, obs, law, background, informative, partner_unmasked_sub,
+                            apply_partner_mask, pair_term, TINY_LIKELIHOOD, sample, u_sub,
+                            sub_starts[u_sub], sub_stops[u_sub], blk_f0, a_i, s, k,
+                            cell_site_off, row_w_active, terms, lane_i, flip_lane,
+                        )
+
+    for a_i in range(n_active):
+        b = active_idx[a_i]
+        for r in range(k):
+            cm_s = 0.0
+            do_s = 0.0
+            dm_s = 0.0
+            for lane in range(active_lanes):
+                cm_s += cm_lane[lane, r, a_i]
+                do_s += do_lane[lane, r, a_i]
+                dm_s += dm_lane[lane, r, a_i]
+            out_cm[r, b] = cm_s
+            out_do[r, b] = do_s
+            out_dm[r, b] = dm_s
+
+    if n_flip_sites_total > 0:
+        hw = 0.25 if site_flip_floor >= 1.0 else (0.25 * site_flip_floor if site_flip_floor > 0.0 else 0.0)
+        lo_f = site_flip_floor - hw
+        hi_f = site_flip_floor + hw
+        inv_4hw = (0.25 / hw) if hw > 0.0 else 0.0
+        for a_i in range(n_active):
+            if not blk_has_flip[a_i]:
+                continue
+            b = active_idx[a_i]
+            blk_len = sub_stops[blk_sub_stops[b] - 1] - sub_starts[blk_sub_starts[b]]
+            for r in range(k):
+                off0 = cell_site_off[r, a_i]
+                if off0 < 0:
+                    continue
+                p_exc = 0.0
+                for off_s in range(blk_len):
+                    v = 0.0
+                    for lane in range(active_lanes):
+                        v += flip_lane[lane, off0 + off_s]
+                    if hw > 0.0:
+                        if v >= hi_f:
+                            p_exc += v - site_flip_floor
+                        elif v > lo_f:
+                            d = v - lo_f
+                            p_exc += d * d * inv_4hw
+                    elif v > site_flip_floor:
+                        p_exc += v - site_flip_floor
+                out_pos_flip[r, b] = p_exc
+    return out_cm, out_do, out_dm, out_pos_flip
+
+
+def _wb_relapse_from_cached_lanes(
+    fwd_pred, bwd_msg, cav_cur, em_full, is_log, em_unc, em_self_c2, em_c2_c2, partner_unmasked_sub,
+    sub_recomb, sub_weights, intervals_morgans, rate, background_mass,
+    blk_sub_starts, blk_sub_stops, active_blocks, h, gl, obs, law, sub_starts, sub_stops,
+    eval_flip_mask, site_flip_floor, lanes,
+):
+    """Exact whole-block relapse evaluation directly from cached ``fwd_pred`` / ``bwd_msg`` / ``cav_cur``."""
+    return _wb_relapse_from_cached_kernel(
+        fwd_pred, bwd_msg, cav_cur, em_full, is_log, em_unc, em_self_c2,
+        ro_view(em_c2_c2), ro_view(partner_unmasked_sub), True,
+        sub_recomb, sub_weights, ro_view(intervals_morgans), float(rate), float(background_mass),
+        blk_sub_starts, blk_sub_stops, active_blocks, ro_view(h), gl, obs, law,
+        sub_starts, sub_stops, eval_flip_mask, float(site_flip_floor), int(lanes),
+    )
+
+
+_wb_relapse_from_cached_lanes.kernel_declaration = _wb_relapse_from_cached_kernel.kernel_declaration  # type: ignore[attr-defined]
+_wb_relapse_from_cached_lanes.overloads = _wb_relapse_from_cached_kernel.overloads  # type: ignore[attr-defined]
+_wb_relapse_from_cached_lanes.signatures = _wb_relapse_from_cached_kernel.overloads.keys()  # type: ignore[attr-defined]

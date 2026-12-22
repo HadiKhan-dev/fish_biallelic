@@ -499,10 +499,11 @@ def lower_bounds(
                 if mapped is not None:
                     sample_bounds[path * group + mapped] = vector
     if moves.kernel_moves > pool:
+        local_new = to_local(moves.new_paths)
         totals[pool : moves.kernel_moves], kept = structural_move_bounds(
             forwards,
             moves,
-            to_local(moves.new_paths),
+            local_new,
             offsets,
             keep,
             splice_totals=splice_totals,
@@ -511,6 +512,8 @@ def lower_bounds(
         )
         for position, vector in kept.items():
             sample_bounds[pool + position] = vector
+        if hasattr(forwards, "tighten_structural_bounds"):
+            forwards.tighten_structural_bounds(moves, pool, local_new, offsets, totals, sample_bounds, keep)
     result = -2.0 * (totals - likelihood)
     result[moves.size_change != 0] = np.inf
     return result, sample_bounds

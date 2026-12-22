@@ -11,10 +11,9 @@ from ..shared.parameters import YIELD_DIFF_TOLERANCE, YIELD_LOG_FLOOR
 from ..shared.yield_loss import (
     _BB_LGAMMA_INV_MIN,
     _PROB_FLOOR,
-    betabinom_log_pq,
     library_allele_balance,
-    ordered_yield_het_logs,
 )
+from .allele_evidence import _bb_log_pq_fast
 from .parameters import RELEASE_WINDOW
 from .window import site_windows
 
@@ -45,7 +44,10 @@ def _tied_passages(labels, sources, parents, child):
 
 
 @kernel(
-    overloads="i64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64",
+    overloads=(
+        "i64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64",
+        "i64[3], i64[1], i8[2]:F|i8[2]:A, f32[2], f64[2], f64, f64[2]:A, i64[2]:A, f64[2]:A, f64",
+    ),
     cache=True, nogil=True,
 )
 def _bin_evidence(labels, bins, alleles, gl, cohort, eps, flips, own_state, own_flip, allele_misread=0.0):
@@ -97,6 +99,14 @@ def _bin_evidence(labels, bins, alleles, gl, cohort, eps, flips, own_state, own_
             "i64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64, i32[1], f64[2], "
             "i32[2], f64*7"
         ),
+        (
+            "i64[3], i64[1], i8[2]:F|i8[2]:A, f32[2], f64[2], f64, f64[2]:A, i64[2]:A, f64[2]:A, f64, i32[1]:ro, "
+            "f64[2]:ro, i32[2]:ro, f64*7"
+        ),
+        (
+            "i64[3], i64[1], i8[2]:F|i8[2]:A, f32[2], f64[2], f64, f64[2]:A, i64[2]:A, f64[2]:A, f64, i32[1], f64[2], "
+            "i32[2], f64*7"
+        ),
     ),
     cache=True, nogil=True,
 )
@@ -128,6 +138,20 @@ def _bin_evidence_yield(
     use_lgamma = inverse >= _BB_LGAMMA_INV_MIN
     conc = 1.0 / inverse if use_lgamma else 0.0
     lgamma_conc = math.lgamma(conc) if use_lgamma else 0.0
+    bb_lut = np.empty(128, dtype=np.float64)
+    if use_lgamma:
+        bb_lut[0] = 0.0
+        acc_d = 0.0
+        for d in range(1, 128):
+            acc_d -= math.log(conc + float(d - 1))
+            bb_lut[d] = acc_d
+    one_me = 1.0 - err_n
+    p_eq = b_alt_n * one_me + b_ref_n * err_n
+    q_eq = b_ref_n * one_me + b_alt_n * err_n
+    l01_h = np.empty(4, dtype=np.float64)
+    l10_h = np.empty(4, dtype=np.float64)
+    g01_h = np.empty(4, dtype=np.float64)
+    g10_h = np.empty(4, dtype=np.float64)
     for i, b in enumerate(bins):
         if labels[b, 0, 0] == labels[b, 0, 1] and labels[b, 1, 0] == labels[b, 1, 1]:
             continue
@@ -184,25 +208,70 @@ def _bin_evidence_yield(
                 u_y = (rho_spread - YIELD_DIFF_TOLERANCE) / (9.0 * YIELD_DIFF_TOLERANCE)
                 w_y = u_y * u_y * (3.0 - 2.0 * u_y)
             w_y *= clean_weight
-            bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if use_lgamma else 0.0
-            one_me = 1.0 - err_n
+            if use_lgamma:
+                bb_depth = bb_lut[dp] if dp < 128 else (lgamma_conc - math.lgamma(dp + conc))
+            else:
+                bb_depth = 0.0
             l00 = alt * log_e_n + ref * log_1me_n
             l11 = ref * log_e_n + alt * log_1me_n
-            p_eq = b_alt_n * one_me + b_ref_n * err_n
-            q_eq = b_ref_n * one_me + b_alt_n * err_n
-            l_eq = betabinom_log_pq(alt, ref, p_eq, q_eq, inverse, conc, bb_depth)
+            l_eq = _bb_log_pq_fast(alt, ref, p_eq, q_eq, inverse, conc, bb_depth)
             l_top = l00 if l00 >= l11 else l11
             if l_eq > l_top:
                 l_top = l_eq
-            l01_h = np.empty(4, dtype=np.float64)
-            l10_h = np.empty(4, dtype=np.float64)
             for h in range(4):
                 rx = state_rho[labels[b, 0, h // 2], slot]
                 ry = state_rho[labels[b, 1, h % 2], slot]
                 if rx != ry:
-                    l10_v, l01_v = ordered_yield_het_logs(
-                        alt, ref, err_n, one_me, b_alt_n, b_ref_n, inverse, conc, bb_depth, rx, ry
-                    )
+                    # Normalize (rx, ry) by max(rx, ry) and scale BB inverse concentration by
+                    # h_mix = 4 * rx * ry / (rx + ry)^2, matching ordered_yield_het_logs exactly (BH06-02).
+                    r_max_h = rx if rx >= ry else ry
+                    if r_max_h > 0.0:
+                        sx = rx / r_max_h
+                        sy = ry / r_max_h
+                        ax10 = sx * b_alt_n
+                        ry10 = sy * b_ref_n
+                        den10 = ax10 + ry10
+                        if den10 > 0.0:
+                            w10 = ax10 / den10
+                            v10 = ry10 / den10
+                        else:
+                            w10 = b_alt_n
+                            v10 = b_ref_n
+                        ay01 = sy * b_alt_n
+                        rx01 = sx * b_ref_n
+                        den01 = ay01 + rx01
+                        if den01 > 0.0:
+                            w01 = ay01 / den01
+                            v01 = rx01 / den01
+                        else:
+                            w01 = b_alt_n
+                            v01 = b_ref_n
+                        s_sum = sx + sy
+                        inv_eff = ((4.0 * sx * sy) / (s_sum * s_sum)) * inverse if inverse > 0.0 else 0.0
+                    else:
+                        w10 = b_alt_n
+                        v10 = b_ref_n
+                        w01 = b_alt_n
+                        v01 = b_ref_n
+                        inv_eff = inverse
+                    p10 = w10 * one_me + v10 * err_n
+                    q10 = v10 * one_me + w10 * err_n
+                    p01 = w01 * one_me + v01 * err_n
+                    q01 = v01 * one_me + w01 * err_n
+                    if inv_eff >= _BB_LGAMMA_INV_MIN:
+                        conc_eff = 1.0 / inv_eff
+                        if dp <= 24:
+                            prod = conc_eff
+                            for j_d in range(1, dp):
+                                prod *= conc_eff + j_d
+                            bb_eff = -math.log(prod)
+                        else:
+                            bb_eff = math.lgamma(conc_eff) - math.lgamma(dp + conc_eff)
+                    else:
+                        conc_eff = 0.0
+                        bb_eff = 0.0
+                    l10_v = _bb_log_pq_fast(alt, ref, p10, q10, inv_eff, conc_eff, bb_eff)
+                    l01_v = _bb_log_pq_fast(alt, ref, p01, q01, inv_eff, conc_eff, bb_eff)
                 else:
                     l01_v = l_eq
                     l10_v = l_eq
@@ -212,8 +281,6 @@ def _bin_evidence_yield(
                     l_top = l01_v
                 if l10_v > l_top:
                     l_top = l10_v
-            g01_h = np.empty(4, dtype=np.float64)
-            g10_h = np.empty(4, dtype=np.float64)
             if w_y >= 1.0:
                 g00_c = math.exp(l00 - l_top)
                 g11_c = math.exp(l11 - l_top)
@@ -367,6 +434,11 @@ def _contiguous_slice(arr: np.ndarray, left: int, right: int, *, allow_f: bool =
     return np.ascontiguousarray(view)
 
 
+def _slice_view(arr: np.ndarray, left: int, right: int) -> np.ndarray:
+    """Return a zero-copy view of ``arr[:, left:right]`` (strided view accepted by ``:A`` overloads)."""
+    return arr if (left == 0 and right == arr.shape[1]) else arr[:, left:right]
+
+
 def transmission_breaks(model, child, ctx, flips):
     """Symmetric interior boundaries (left + 1, right) of passages below the set-continuation odds, ascending."""
     parents = model.par[child]
@@ -410,17 +482,19 @@ def transmission_breaks(model, child, ctx, flips):
         and ctx.site_cohort.flags.c_contiguous
     )
     windows = ((0, n_sites),) if (not ctx.windowed and full_contig) else site_windows(ctx.site_bin, window=win_size)
+    active_bin = (labels[:, 0, 0] != labels[:, 0, 1]) | (labels[:, 1, 0] != labels[:, 1, 1])
     for left, right in windows:
         if right == left:
             continue
-        # Sub-chunk oversized single bins when copies are needed so per-worker scratch stays bounded.
         step = (right - left) if (left == 0 and right == n_sites and full_contig) else win_size
         for s_lo in range(left, right, step):
             s_hi = min(right, s_lo + step)
             bins = ctx.site_bin[s_lo:s_hi]
             first, last = int(bins[0]), int(bins[-1]) + 1
-            win_alleles = _contiguous_slice(ctx.site_alleles, s_lo, s_hi, allow_f=True)
-            win_flips = tuple(_contiguous_slice(a, s_lo, s_hi) for a in flips)
+            if not np.any(active_bin[first:last]):
+                continue
+            win_alleles = _slice_view(ctx.site_alleles, s_lo, s_hi)
+            win_flips = tuple(_slice_view(a, s_lo, s_hi) for a in flips)
             win_cohort = dosage_window(ctx.site_cohort, s_lo, s_hi)
             if y_active and bool(np.any(y_slot[s_lo:s_hi] >= 0)):
                 chunk_em = _bin_evidence_yield(

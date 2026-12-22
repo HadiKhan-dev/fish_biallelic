@@ -371,15 +371,205 @@ def _incumbent_fb_linear(
             G_b[u, j] = gb[j]
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(overloads=(), cache=True, nogil=True, error_model="numpy")
+def _single_sample_context(background_emissions, s, start, end, fz, bg, penalty, runs_s, head_s, tail_s, fs_s, fe_s):
+    """Build single-sample background run tables in O(B^2 * nb) time and O(B^2) thread-local scratch (F036/F029)."""
+    bins = background_emissions.shape[1]
+    nb = len(bg)
+    k = len(fz)
+    q = start.shape[1]
+    top = -np.inf
+    for z in range(q):
+        v = start[s, z]
+        if v > top:
+            top = v
+    fl = top - penalty
+    for c in range(k):
+        v = start[s, fz[c]]
+        fs_s[c] = v if v > fl else fl
+        fe_s[c] = end[s, fz[c]]
+    for i in range(bins):
+        head_s[i] = -np.inf
+        tail_s[i] = -np.inf
+        for t in range(i, bins):
+            runs_s[i, t] = -np.inf
+    full_s = -np.inf
+    if nb == 0 or bins == 0:
+        return full_s
+    a_buf = np.empty(nb)
+    b_buf = np.empty(nb)
+    acc_buf = np.empty(nb)
+    for j in range(nb):
+        v = start[s, bg[j]]
+        a_buf[j] = v if v > fl else fl
+        b_buf[j] = end[s, bg[j]]
+    for i in range(bins):
+        for j in range(nb):
+            acc_buf[j] = 0.0
+        if i == 0:
+            for t in range(bins):
+                rm = -np.inf
+                hm = -np.inf
+                for j in range(nb):
+                    val = acc_buf[j] + background_emissions[s, t, j]
+                    acc_buf[j] = val
+                    if val > rm:
+                        rm = val
+                    av = a_buf[j] + val
+                    if av > hm:
+                        hm = av
+                runs_s[0, t] = rm
+                head_s[t] = hm
+            tm = -np.inf
+            fm = -np.inf
+            for j in range(nb):
+                val = acc_buf[j]
+                vb = val + b_buf[j]
+                if vb > tm:
+                    tm = vb
+                avb = a_buf[j] + vb
+                if avb > fm:
+                    fm = avb
+            tail_s[0] = tm
+            full_s = fm
+        else:
+            for t in range(i, bins):
+                rm = -np.inf
+                for j in range(nb):
+                    val = acc_buf[j] + background_emissions[s, t, j]
+                    acc_buf[j] = val
+                    if val > rm:
+                        rm = val
+                runs_s[i, t] = rm
+            tm = -np.inf
+            for j in range(nb):
+                vb = acc_buf[j] + b_buf[j]
+                if vb > tm:
+                    tm = vb
+            tail_s[i] = tm
+    return full_s
+
+
+@kernel(overloads=(), cache=True, nogil=True, error_model="numpy")
+def _incumbent_covector_1s(
+    s,
+    focal_emissions,
+    bins,
+    rows,
+    runs_s,
+    head_s,
+    tail_s,
+    full_s,
+    fs_s,
+    fe_s,
+    penalty,
+    width,
+    total,
+    k,
+    focal_values,
+    boundary,
+    incumbent_maxima,
+    beta,
+    gamma,
+    const,
+    beta_work,
+    gamma_work,
+):
+    """Single-sample incumbent covector using O(B^2) local ``runs_s`` (no N x B^2 allocation)."""
+    top = -np.inf
+    for c in range(k):
+        v = fs_s[c]
+        focal_values[c] = v
+        boundary[0, c] = v
+        if v > top:
+            top = v
+    first_top = top
+    for u in range(width):
+        row = rows[u]
+        b_lo = bins[u]
+        b_hi = bins[u + 1]
+        for t in range(b_lo, b_hi):
+            b = head_s[t]
+            for i in range(1, t + 1):
+                v = incumbent_maxima[i - 1] - penalty + runs_s[i, t]
+                if v > b:
+                    b = v
+            fl = top - penalty
+            ftop = -np.inf
+            for c in range(k):
+                fv = focal_values[c]
+                if fl > fv:
+                    fv = fl
+                fv += focal_emissions[s, t, row, c]
+                focal_values[c] = fv
+                if fv > ftop:
+                    ftop = fv
+            top = b if b > ftop else ftop
+            incumbent_maxima[t] = top
+        for c in range(k):
+            boundary[u + 1, c] = focal_values[c]
+    for c in range(k):
+        beta_work[c] = fe_s[c]
+        beta[width, c] = fe_s[c]
+    for j in range(total):
+        gamma_work[j] = -np.inf
+    for j in range(total - 1):
+        gamma_work[j] = -penalty + tail_s[j + 1]
+    suffix_constant = full_s
+    for j in range(total):
+        gamma[width, j] = gamma_work[j]
+    const[width] = suffix_constant
+    for u in range(width - 1, 0, -1):
+        row = rows[u]
+        b_lo = bins[u]
+        b_hi = bins[u + 1]
+        for t in range(b_hi - 1, b_lo - 1, -1):
+            g = gamma_work[t]
+            reach = -np.inf
+            for c in range(k):
+                bw = beta_work[c]
+                if g > bw:
+                    bw = g
+                bw += focal_emissions[s, t, row, c]
+                beta_work[c] = bw
+                if bw > reach:
+                    reach = bw
+            for j in range(t):
+                v = -penalty + runs_s[j + 1, t] + g
+                if v > gamma_work[j]:
+                    gamma_work[j] = v
+            if t > 0:
+                v = -penalty + reach
+                if v > gamma_work[t - 1]:
+                    gamma_work[t - 1] = v
+            v_sc = head_s[t] + g
+            if v_sc > suffix_constant:
+                suffix_constant = v_sc
+            gamma_work[t] = -np.inf
+        for c in range(k):
+            beta[u, c] = beta_work[c]
+        for j in range(total):
+            gamma[u, j] = gamma_work[j]
+        const[u] = suffix_constant
+    return first_top
+
+
+@kernel(overloads=(), cache=True, nogil=True, error_model="numpy")
 def _interval_scores_linear(
     focal_emissions, background_emissions, bins, seeds, incumbent, start, end, fz, bg, penalty,
 ):
-    """Exact linear-in-bins equivalent of ``interval_scores`` with O(W Q) per-sample scratch (zero ``runs``)."""
+    """Exact linear-in-bins equivalent of ``interval_scores`` with O(W Q) / O(B^2) per-sample scratch (zero N*B^2 ``runs``).
+
+    When ``total_bins <= 96`` and ``2 * total_bins <= nb`` (e.g. B=33..96 at moderate/large K), builds
+    a single-sample O(B^2) background table (<= 74 KB, independent of N) inside the sample loop so
+    all seed restrictions score in O(B K + B^2) instead of O(B Q) (F036/F029). Larger spans stay strictly
+    O(B Q) linear in bins.
+    """
     n = start.shape[0]
     k = len(fz)
     nb = len(bg)
     width = len(incumbent)
+    total = focal_emissions.shape[1]
     count = len(seeds)
     scores = np.zeros((count, width, width + 1))
     valid = np.zeros((count, width, width + 1), np.bool_)
@@ -401,15 +591,20 @@ def _interval_scores_linear(
     a_off = np.zeros(width + 1, np.int64)
     a_seeds = np.empty(count * width, np.int64)
     a_resume = np.empty(count * width, np.int64)
+    a_max_stop = np.zeros(width, np.int64)
     sort_a = np.empty(count, np.int64)
     sort_b = np.empty(count, np.int64)
     pos = 0
     for a in range(width):
         n_act = 0
+        max_stop = 0
         for i in range(count):
             if seeds[i, a] != incumbent[a]:
                 sort_a[n_act] = i
                 n_act += 1
+                st = last_diff[i] + 1
+                if st > max_stop:
+                    max_stop = st
         if n_act > 1:
             src = _mergesort_row_indices(seeds, sort_a, sort_b, n_act, a, incumbent, np.bool_(False))
             for m in range(n_act):
@@ -430,6 +625,138 @@ def _interval_scores_linear(
                 a_resume[pos + m] = u_res
         pos += n_act
         a_off[a + 1] = pos
+        a_max_stop[a] = max_stop
+
+    # Per-sample background elimination when total <= 96 and 2 * total <= nb (<= 74 KB per thread, O(1) in N).
+    if total > 0 and total <= 96 and 2 * total <= nb and pos > 0:
+        runs_s = np.empty((total, total))
+        head_s = np.empty(total)
+        tail_s = np.empty(total)
+        fs_s = np.empty(k)
+        fe_s = np.empty(k)
+        boundary = np.empty((width + 1, k))
+        incumbent_maxima = np.empty(total)
+        bin_maxima = np.empty(total)
+        base_b = np.empty(total)
+        focal_values = np.empty(k)
+        saved_focal = np.empty((width + 1, k))
+        saved_score = np.empty(width + 1)
+        beta = np.empty((width + 1, k))
+        gamma = np.full((width + 1, total), -np.inf)
+        const = np.empty(width + 1)
+        prefix = np.empty((width + 1, width + 1))
+        beta_work = np.empty(k)
+        gamma_work = np.empty(total)
+        for s in range(n):
+            full_s = _single_sample_context(
+                background_emissions, s, start, end, fz, bg, penalty, runs_s, head_s, tail_s, fs_s, fe_s
+            )
+            first_top = _incumbent_covector_1s(
+                s,
+                focal_emissions,
+                bins,
+                incumbent,
+                runs_s,
+                head_s,
+                tail_s,
+                full_s,
+                fs_s,
+                fe_s,
+                penalty,
+                width,
+                total,
+                k,
+                focal_values,
+                boundary,
+                incumbent_maxima,
+                beta,
+                gamma,
+                const,
+                beta_work,
+                gamma_work,
+            )
+            for c in range(1, width + 1):
+                best = -np.inf
+                for j in range(bins[0]):
+                    v = incumbent_maxima[j] + gamma[c, j]
+                    if v > best:
+                        best = v
+                prefix[0, c] = best
+                for a in range(1, c):
+                    for j in range(bins[a - 1], bins[a]):
+                        v = incumbent_maxima[j] + gamma[c, j]
+                        if v > best:
+                            best = v
+                    prefix[a, c] = best
+            for a in range(width):
+                p0 = a_off[a]
+                p1 = a_off[a + 1]
+                if p0 == p1:
+                    continue
+                split = bins[a]
+                max_bin = bins[a_max_stop[a]]
+                for t in range(split, max_bin):
+                    b = head_s[t]
+                    for j in range(1, split + 1):
+                        v = incumbent_maxima[j - 1] - penalty + runs_s[j, t]
+                        if v > b:
+                            b = v
+                    base_b[t] = b
+                for c in range(k):
+                    saved_focal[a, c] = boundary[a, c]
+                for j in range(split):
+                    bin_maxima[j] = incumbent_maxima[j]
+                for m in range(p0, p1):
+                    i = a_seeds[m]
+                    u_res = a_resume[m]
+                    stop_u = last_diff[i] + 1
+                    for c2 in range(a + 1, u_res + 1):
+                        if valid[i, a, c2]:
+                            scores[i, a, c2] += saved_score[c2]
+                    if u_res >= stop_u:
+                        continue
+                    for c in range(k):
+                        focal_values[c] = saved_focal[u_res, c]
+                    top = first_top if bins[u_res] == 0 else bin_maxima[bins[u_res] - 1]
+                    for u in range(u_res, stop_u):
+                        row = seeds[i, u]
+                        b_lo = bins[u]
+                        b_hi = bins[u + 1]
+                        for t in range(b_lo, b_hi):
+                            b = base_b[t]
+                            for j in range(split + 1, t + 1):
+                                v = bin_maxima[j - 1] - penalty + runs_s[j, t]
+                                if v > b:
+                                    b = v
+                            ftop = -np.inf
+                            fl = top - penalty
+                            for c in range(k):
+                                fv = focal_values[c]
+                                if fl > fv:
+                                    fv = fl
+                                fv += focal_emissions[s, t, row, c]
+                                focal_values[c] = fv
+                                if fv > ftop:
+                                    ftop = fv
+                            top = b if b > ftop else ftop
+                            bin_maxima[t] = top
+                        c2 = u + 1
+                        for c in range(k):
+                            saved_focal[c2, c] = focal_values[c]
+                        if not valid[i, a, c2]:
+                            continue
+                        value = const[c2] if const[c2] > prefix[a, c2] else prefix[a, c2]
+                        for c in range(k):
+                            v = focal_values[c] + beta[c2, c]
+                            if v > value:
+                                value = v
+                        for j in range(split, b_hi):
+                            v = bin_maxima[j] + gamma[c2, j]
+                            if v > value:
+                                value = v
+                        saved_score[c2] = value
+                        scores[i, a, c2] += value
+        return scores, valid
 
     F_f = np.empty((width + 1, k))
     F_b = np.empty((width + 1, nb))
@@ -515,11 +842,16 @@ def _interval_scores_linear(
     return scores, valid
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(overloads=(), cache=True, nogil=True, error_model="numpy")
 def _unit_scores_linear(
     focal_emissions, background_emissions, bins, rows, cands, offsets, start, end, fz, bg, penalty, current,
 ):
-    """Exact linear-in-bins equivalent of ``unit_scores`` in O(N R B Q) time and O(W Q) scratch (zero ``runs``)."""
+    """Exact linear-in-bins equivalent of ``unit_scores`` with per-unit background elimination (F036/F029).
+
+    For any unit with ``0 < b_u <= _RUNS_MAX_BINS`` and ``2 * b_u <= nb``, eliminates background states
+    locally over ``[bu0, bu1)`` using an O(b_u^2) stack table (<= 8 KB, independent of N and total B),
+    scoring all R candidates in O(R * (b_u K + b_u^2)) instead of O(R * b_u * Q).
+    """
     n = start.shape[0]
     k = len(fz)
     nb = len(bg)
@@ -532,6 +864,13 @@ def _unit_scores_linear(
     G_b = np.empty((width + 1, nb))
     cf = np.empty(k)
     cb = np.empty(nb)
+    entry_fv = np.empty(k)
+    a_u = np.empty(nb)
+    acc_u = np.empty(nb)
+    runs_u = np.empty((_RUNS_MAX_BINS, _RUNS_MAX_BINS))
+    head_u = np.empty(_RUNS_MAX_BINS)
+    tail_u = np.empty(_RUNS_MAX_BINS)
+    m_u = np.empty(_RUNS_MAX_BINS)
     for s in range(n):
         _incumbent_fb_linear(
             s, focal_emissions, background_emissions, bins, rows, start, end, fz, bg, penalty,
@@ -541,8 +880,121 @@ def _unit_scores_linear(
             c2 = u + 1
             bu0 = bins[u]
             bu1 = bins[c2]
+            b_u = bu1 - bu0
             ru_cur = rows[u]
-            for i in range(offsets[u], offsets[u + 1]):
+            o0 = offsets[u]
+            o1 = offsets[u + 1]
+            if o1 <= o0:
+                continue
+            if b_u > 0 and b_u <= _RUNS_MAX_BINS and nb > 0 and 2 * b_u <= nb and (o1 - o0) > 2:
+                fl0 = F_top[u] - penalty
+                for c in range(k):
+                    v = F_f[u, c]
+                    entry_fv[c] = v if v > fl0 else fl0
+                for j in range(nb):
+                    v = F_b[u, j]
+                    a_u[j] = v if v > fl0 else fl0
+                full_u = -np.inf
+                for ii in range(b_u):
+                    for j in range(nb):
+                        acc_u[j] = 0.0
+                    if ii == 0:
+                        for tt in range(b_u):
+                            bn = bu0 + tt
+                            rm = -np.inf
+                            hm = -np.inf
+                            for j in range(nb):
+                                val = acc_u[j] + background_emissions[s, bn, j]
+                                acc_u[j] = val
+                                if val > rm:
+                                    rm = val
+                                av = a_u[j] + val
+                                if av > hm:
+                                    hm = av
+                            runs_u[0, tt] = rm
+                            head_u[tt] = hm
+                        tm = -np.inf
+                        fm = -np.inf
+                        for j in range(nb):
+                            vb = acc_u[j] + G_b[c2, j]
+                            if vb > tm:
+                                tm = vb
+                            avb = a_u[j] + vb
+                            if avb > fm:
+                                fm = avb
+                        tail_u[0] = tm
+                        full_u = fm
+                    else:
+                        for tt in range(ii, b_u):
+                            bn = bu0 + tt
+                            rm = -np.inf
+                            for j in range(nb):
+                                val = acc_u[j] + background_emissions[s, bn, j]
+                                acc_u[j] = val
+                                if val > rm:
+                                    rm = val
+                            runs_u[ii, tt] = rm
+                        tm = -np.inf
+                        for j in range(nb):
+                            vb = acc_u[j] + G_b[c2, j]
+                            if vb > tm:
+                                tm = vb
+                        tail_u[ii] = tm
+                if b_u == 1:
+                    for i in range(o0, o1):
+                        row = cands[i]
+                        if row == ru_cur:
+                            continue
+                        val = full_u
+                        for c in range(k):
+                            v = entry_fv[c] + focal_emissions[s, bu0, row, c] + G_f[c2, c]
+                            if v > val:
+                                val = v
+                        scores[i] += val
+                else:
+                    for i in range(o0, o1):
+                        row = cands[i]
+                        if row == ru_cur:
+                            continue
+                        ftop = -np.inf
+                        for c in range(k):
+                            fv = entry_fv[c] + focal_emissions[s, bu0, row, c]
+                            cf[c] = fv
+                            if fv > ftop:
+                                ftop = fv
+                        top = head_u[0] if head_u[0] > ftop else ftop
+                        m_u[0] = top
+                        for tt in range(1, b_u):
+                            bn = bu0 + tt
+                            b_bg = head_u[tt]
+                            for ii in range(1, tt + 1):
+                                v = m_u[ii - 1] - penalty + runs_u[ii, tt]
+                                if v > b_bg:
+                                    b_bg = v
+                            fl = top - penalty
+                            ftop = -np.inf
+                            for c in range(k):
+                                fv = cf[c]
+                                if fl > fv:
+                                    fv = fl
+                                fv += focal_emissions[s, bn, row, c]
+                                cf[c] = fv
+                                if fv > ftop:
+                                    ftop = fv
+                            top = b_bg if b_bg > ftop else ftop
+                            m_u[tt] = top
+                        val = full_u
+                        for ii in range(1, b_u):
+                            v = m_u[ii - 1] - penalty + tail_u[ii]
+                            if v > val:
+                                val = v
+                        for c in range(k):
+                            v = cf[c] + G_f[c2, c]
+                            if v > val:
+                                val = v
+                        scores[i] += val
+                continue
+            for i in range(o0, o1):
                 row = cands[i]
                 if row == ru_cur:
                     continue

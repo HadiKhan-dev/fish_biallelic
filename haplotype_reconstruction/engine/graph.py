@@ -239,6 +239,7 @@ def cyclic_keys(depends: Mapping[TaskKey, Sequence[TaskKey]]) -> list[TaskKey]:
 _FIELD_NAMES: dict[type, tuple[str, ...] | None] = {}
 _INIT_FIELD_NAMES: dict[type, tuple[str, ...]] = {}
 _RESOLVE_ATOMIC = (str, bytes, int, float, complex, bool, type(None))
+_RESOLVE_ATOMIC_SET = frozenset(_RESOLVE_ATOMIC)
 
 
 def _field_names(item) -> tuple[str, ...] | None:
@@ -266,33 +267,93 @@ def _readonly(value):
     """
     import numpy as np
 
+    ndarray = np.ndarray
+    atomic_set = frozenset((
+        str, bytes, int, float, complex, bool, type(None),
+        np.bool_, np.int8, np.int16, np.int32, np.int64,
+        np.uint8, np.uint16, np.uint32, np.uint64,
+        np.float16, np.float32, np.float64, np.complex64, np.complex128,
+    ))
     atomic = (str, bytes, int, float, complex, bool, type(None), np.generic)
     seen: set[int] = set()
+    field_names_fn = _field_names
     pending = [value]
     while pending:
         item = pending.pop()
-        if isinstance(item, np.ndarray):
+        kind = type(item)
+        if kind in atomic_set:
+            continue
+        if kind is ndarray or isinstance(item, ndarray):
             item.flags.writeable = False
             if item.dtype.hasobject and id(item) not in seen:
                 # The flag freezes only the object references; their arrays are frozen here too.
                 seen.add(id(item))
-                pending.extend(child for child in item.flat if not isinstance(child, atomic))
+                for child in item.flat:
+                    ck = type(child)
+                    if ck is ndarray:
+                        child.flags.writeable = False
+                        if child.dtype.hasobject:
+                            pending.append(child)
+                    elif ck not in atomic_set and not isinstance(child, atomic):
+                        pending.append(child)
             continue
         if isinstance(item, atomic) or id(item) in seen:
             continue
-        names = _field_names(item)
+        if kind is list or kind is tuple:
+            seen.add(id(item))
+            for child in item:
+                ck = type(child)
+                if ck in atomic_set:
+                    continue
+                if ck is ndarray:
+                    child.flags.writeable = False
+                    if child.dtype.hasobject:
+                        pending.append(child)
+                    continue
+                if ck is tuple:
+                    # Inline atomic-tuple check avoids seen/pending churn on lists of scalar tuples (F231).
+                    all_atom = True
+                    for sub in child:
+                        if type(sub) not in atomic_set:
+                            all_atom = False
+                            break
+                    if all_atom:
+                        continue
+                names = field_names_fn(child)
+                if names is not None:
+                    # Inline atomic-dataclass check avoids seen/pending churn on lists of scalar records (F231).
+                    all_atom = True
+                    for name in names:
+                        if type(getattr(child, name)) not in atomic_set:
+                            all_atom = False
+                            break
+                    if all_atom:
+                        continue
+                if not isinstance(child, atomic):
+                    pending.append(child)
+            continue
+        names = field_names_fn(item)
         if names is not None:
             seen.add(id(item))
             for name in names:
                 child = getattr(item, name)
-                if not isinstance(child, atomic):
+                ck = type(child)
+                if ck in atomic_set:
+                    continue
+                if ck is ndarray:
+                    child.flags.writeable = False
+                    if child.dtype.hasobject:
+                        pending.append(child)
+                elif not isinstance(child, atomic):
                     pending.append(child)
         elif isinstance(item, (list, tuple)):
             seen.add(id(item))
-            pending.extend(child for child in item if not isinstance(child, atomic))
+            pending.extend(child for child in item if type(child) not in atomic_set and not isinstance(child, atomic))
         elif isinstance(item, Mapping):
             seen.add(id(item))
-            pending.extend(child for child in item.values() if not isinstance(child, atomic))
+            pending.extend(
+                child for child in item.values() if type(child) not in atomic_set and not isinstance(child, atomic)
+            )
     return value
 
 
@@ -313,26 +374,102 @@ RELEASED_RESULT = object()
 
 
 def resolve_results(value: Any, results: Mapping[TaskKey, Any]) -> Any:
+    import numpy as np
+
+    ndarray = np.ndarray
+    atomic_set = _RESOLVE_ATOMIC_SET
+    field_names_fn = _field_names
+    init_field_names = _INIT_FIELD_NAMES
     memo: dict[int, tuple[Any, bool, Any]] = {}
 
     def walk(item: Any) -> tuple[bool, Any, bool]:
         kind = type(item)
-        if kind in _RESOLVE_ATOMIC or kind is PackedCall:
+        if kind in atomic_set or kind is ndarray or kind is PackedCall:
             return False, item, False
         if kind is ResultRef or isinstance(item, ResultRef):
             result = results[item.task]
             if result is RELEASED_RESULT:
                 raise SettingsError(f"{item.task}: expansion-local result already consumed; use retain_intermediates=True")
             return True, result, False
+        if kind is list:
+            changed = False
+            parts: list[Any] | None = None
+            for idx, element in enumerate(item):
+                ek = type(element)
+                if ek in atomic_set or ek is ndarray or ek is PackedCall:
+                    if parts is not None:
+                        parts.append(element)
+                    continue
+                if ek is tuple:
+                    all_atom = True
+                    for sub in element:
+                        sk = type(sub)
+                        if sk not in atomic_set and sk is not ndarray and sk is not PackedCall:
+                            all_atom = False
+                            break
+                    if all_atom:
+                        if parts is not None:
+                            parts.append(element)
+                        continue
+                elif field_names_fn(element) is not None:
+                    all_atom = True
+                    for name in init_field_names[ek]:
+                        fk = type(getattr(element, name))
+                        if fk not in atomic_set and fk is not ndarray and fk is not PackedCall:
+                            all_atom = False
+                            break
+                    if all_atom:
+                        if parts is not None:
+                            parts.append(element)
+                        continue
+                el_changed, el_resolved, _ = walk(element)
+                if el_changed:
+                    changed = True
+                if parts is None and (el_changed or el_resolved is not element):
+                    parts = item[:idx]
+                    parts.append(el_resolved)
+                elif parts is not None:
+                    parts.append(el_resolved)
+            return changed, (list(item) if parts is None else parts), True
         item_id = id(item)
         cached = memo.get(item_id)
         if cached is not None and cached[0] is item:
             return cached[1], cached[2], False
+        if kind is tuple:
+            all_atom = True
+            for element in item:
+                ek = type(element)
+                if ek not in atomic_set and ek is not ndarray and ek is not PackedCall:
+                    all_atom = False
+                    break
+            if all_atom:
+                return False, item, False
+            changed = False
+            same_objs = True
+            has_mutable = False
+            parts_t = []
+            for element in item:
+                ek = type(element)
+                if ek in atomic_set or ek is ndarray or ek is PackedCall:
+                    parts_t.append(element)
+                    continue
+                el_changed, el_resolved, el_mut = walk(element)
+                if el_changed:
+                    changed = True
+                if el_mut:
+                    has_mutable = True
+                if el_resolved is not element:
+                    same_objs = False
+                parts_t.append(el_resolved)
+            out = (False, item, has_mutable) if (not changed and same_objs) else (changed, tuple(parts_t), has_mutable)
+            if not has_mutable:
+                memo[item_id] = (item, out[0], out[1])
+            return out
         if isinstance(item, tuple):
             changed = False
             same_objs = True
             has_mutable = False
-            parts = []
+            parts_nt = []
             for element in item:
                 el_changed, el_resolved, el_mut = walk(element)
                 if el_changed:
@@ -341,12 +478,12 @@ def resolve_results(value: Any, results: Mapping[TaskKey, Any]) -> Any:
                     has_mutable = True
                 if el_resolved is not element:
                     same_objs = False
-                parts.append(el_resolved)
+                parts_nt.append(el_resolved)
             is_named = hasattr(kind, "_fields") and hasattr(kind, "_make")
-            if not changed and same_objs and (kind is tuple or is_named):
+            if not changed and same_objs and is_named:
                 out = (False, item, has_mutable)
             else:
-                resolved = tuple(parts)
+                resolved = tuple(parts_nt)
                 if is_named:
                     resolved = kind._make(resolved)
                 out = (changed, resolved, has_mutable)
@@ -355,20 +492,23 @@ def resolve_results(value: Any, results: Mapping[TaskKey, Any]) -> Any:
             return out
         if isinstance(item, list):
             changed = False
-            parts = []
+            parts_l = []
             for element in item:
                 el_changed, el_resolved, _ = walk(element)
                 if el_changed:
                     changed = True
-                parts.append(el_resolved)
-            return changed, parts, True
-        if _field_names(item) is not None:
+                parts_l.append(el_resolved)
+            return changed, parts_l, True
+        if field_names_fn(item) is not None:
             changed = False
             has_mutable = False
             updates: dict[str, Any] = {}
             mut_updates: dict[str, Any] = {}
-            for name in _INIT_FIELD_NAMES[kind]:
+            for name in init_field_names[kind]:
                 field_val = getattr(item, name)
+                fk = type(field_val)
+                if fk in atomic_set or fk is ndarray or fk is PackedCall:
+                    continue
                 f_changed, f_resolved, f_mut = walk(field_val)
                 if f_changed:
                     changed = True
@@ -390,6 +530,10 @@ def resolve_results(value: Any, results: Mapping[TaskKey, Any]) -> Any:
             changed = False
             rebuilt: dict[Any, Any] = {}
             for key, element in item.items():
+                ek = type(element)
+                if ek in atomic_set or ek is ndarray or ek is PackedCall:
+                    rebuilt[key] = element
+                    continue
                 el_changed, el_resolved, _ = walk(element)
                 if el_changed:
                     changed = True

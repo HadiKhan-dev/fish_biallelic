@@ -31,7 +31,6 @@ from typing import Any
 
 import numpy as np
 from numba import prange
-from scipy.optimize import brentq
 
 from ...core.kernels import bounded_team, kernel, overload_table
 from ..shared.cohort import dosage_window
@@ -56,6 +55,7 @@ from .gauge_fb import (
     site_zone_fb_fwd_chunk,
     site_zone_fb_gauge,
     site_zone_fb_gauge_log,
+    site_zone_fb_gauge_with_next,
 )
 from .inputs import apply_protected_edges, index_protected, interval_hits_protected
 from .kernels import slot_init
@@ -122,6 +122,8 @@ _OVERLOADS = overload_table(
     {
         "_cal_ref_sample_bounds": "i64[1]:ro, i32[1]:ro, i64, i64",
         "_interior_epsilon_score_stream": "f64[2]:ro, i64[1], i64[1], i32[1]:ro, i64, i64[1], f64[2], f64, f64",
+        "_interior_epsilon_score_batch": "f64[2]:ro, i64[1], i64[1], i32[1]:ro, i64, i64[1], f64[2], f64, f64[1]",
+        "_interior_epsilon_derivs_stream": "f64[2]:ro, i64[1], i64[1], i32[1]:ro, i64, i64[1], f64[2], f64, f64",
         "_contract_sparse_core": (
             "f64[3], i64, f64[3], b, i64, i64, f64[2]:ro, f64[2]:ro, b, f64[2]:ro, f64[2]:ro, b, i64, i64"
         ),
@@ -656,6 +658,196 @@ def _interior_epsilon_score_stream(coefficients, starts, stops, markers, abs_lo,
     return rows, valid_weights
 
 
+@kernel(overloads=_OVERLOADS["_interior_epsilon_score_batch"], parallel=True, cache=True, nogil=True)
+def _interior_epsilon_score_batch(coefficients, starts, stops, markers, abs_lo, obs_bins, interior, d, eps_arr):
+    """Evaluate exact interior-cell scores and valid weights for ``K`` candidate eps values in one memory pass."""
+    n_samples = len(starts)
+    k_eps = len(eps_arr)
+    span = len(obs_bins)
+    rows = np.empty((k_eps, n_samples), dtype=np.float64)
+    valid_weights = np.empty((k_eps, n_samples), dtype=np.float64)
+    keep_arr = np.empty(k_eps, dtype=np.float64)
+    for j in range(k_eps):
+        keep_arr[j] = 1.0 - eps_arr[j]
+    for n in prange(n_samples):
+        sc = np.zeros(k_eps, dtype=np.float64)
+        vw = np.zeros(k_eps, dtype=np.float64)
+        for i in range(starts[n], stops[n]):
+            rel = int(markers[i]) - abs_lo
+            if 0 <= rel < span:
+                b = obs_bins[rel]
+                if b >= 0:
+                    w = interior[n, b]
+                    if w > 0.0:
+                        a0 = coefficients[i, 0]
+                        a1 = coefficients[i, 1]
+                        a2 = coefficients[i, 2]
+                        bg = coefficients[i, 3]
+                        a = a0 + d * (a1 + d * a2)
+                        diff = bg - a
+                        wd = w * diff
+                        for j in range(k_eps):
+                            q = keep_arr[j] * a + eps_arr[j] * bg
+                            if q > 0.0:
+                                sc[j] -= wd / q
+                                vw[j] += w
+        for j in range(k_eps):
+            rows[j, n] = sc[j]
+            valid_weights[j, n] = vw[j]
+    return rows, valid_weights
+
+
+@kernel(overloads=_OVERLOADS["_interior_epsilon_derivs_stream"], parallel=True, cache=True, nogil=True)
+def _interior_epsilon_derivs_stream(coefficients, starts, stops, markers, abs_lo, obs_bins, interior, d, eps):
+    """Single-pass exact ``(S_data, S'_data, S''_data, valid_weights)`` at ``eps`` for cubic Halley convergence."""
+    n_samples = len(starts)
+    span = len(obs_bins)
+    s_rows = np.empty(n_samples, dtype=np.float64)
+    d1_rows = np.empty(n_samples, dtype=np.float64)
+    d2_rows = np.empty(n_samples, dtype=np.float64)
+    valid_weights = np.empty(n_samples, dtype=np.float64)
+    keep = 1.0 - eps
+    for n in prange(n_samples):
+        s0 = 0.0
+        s1 = 0.0
+        s2 = 0.0
+        w_valid = 0.0
+        for i in range(starts[n], stops[n]):
+            rel = int(markers[i]) - abs_lo
+            if 0 <= rel < span:
+                b = obs_bins[rel]
+                if b >= 0:
+                    w = interior[n, b]
+                    if w > 0.0:
+                        a0 = coefficients[i, 0]
+                        a1 = coefficients[i, 1]
+                        a2 = coefficients[i, 2]
+                        bg = coefficients[i, 3]
+                        a = a0 + d * (a1 + d * a2)
+                        q = keep * a + eps * bg
+                        if q > 0.0:
+                            r = (bg - a) / q
+                            wr = w * r
+                            s0 -= wr
+                            wr2 = wr * r
+                            s1 += wr2
+                            s2 -= 2.0 * wr2 * r
+                            w_valid += w
+        s_rows[n] = s0
+        d1_rows[n] = s1
+        d2_rows[n] = s2
+        valid_weights[n] = w_valid
+    return s_rows, d1_rows, d2_rows, valid_weights
+
+
+def _solve_eb_root(eval_batch, eval_derivs, m0: float, eps0: float) -> float | None:
+    """Solve strictly increasing ``S_EB(eps) = 0`` on ``[CAL_REF_RATE_FLOOR, CAL_REF_RATE_LIMIT]`` in ~4 passes."""
+    def _eb_score(data_slope: float, eps: float) -> float:
+        if m0 <= 0.0:
+            return data_slope
+        return data_slope + m0 * (eps - eps0) / (eps * (1.0 - eps))
+
+    def _eb_derivs(d0: float, d1: float, d2: float, eps: float) -> tuple[float, float, float]:
+        if m0 <= 0.0:
+            return d0, d1, d2
+        one_me = 1.0 - eps
+        inv_e = 1.0 / eps
+        inv_1me = 1.0 / one_me
+        s = d0 + m0 * (eps - eps0) * inv_e * inv_1me
+        ds = d1 + m0 * ((1.0 - eps0) * inv_1me * inv_1me + eps0 * inv_e * inv_e)
+        d2s = d2 + 2.0 * m0 * ((1.0 - eps0) * inv_1me * inv_1me * inv_1me - eps0 * inv_e * inv_e * inv_e)
+        return s, ds, d2s
+
+    # Pass 1: 4-point single-pass probe (endpoints + 2 log anchors -> 1 AVX2 vdivpd).
+    p1_eps = np.array([CAL_REF_RATE_FLOOR, 1e-6, 1e-3, CAL_REF_RATE_LIMIT], dtype=np.float64)
+    p1_res = eval_batch(p1_eps)
+    d_lo, w_lo = p1_res[0]
+    if w_lo <= 0.0 or not math.isfinite(d_lo):
+        return None
+    s_lo = _eb_score(d_lo, CAL_REF_RATE_FLOOR)
+    if s_lo >= 0.0:
+        return CAL_REF_RATE_FLOOR
+    d_hi, w_hi = p1_res[-1]
+    if w_hi <= 0.0 or not math.isfinite(d_hi):
+        return None
+    s_hi = _eb_score(d_hi, CAL_REF_RATE_LIMIT)
+    if s_hi <= 0.0:
+        return CAL_REF_RATE_LIMIT
+
+    br_lo, br_hi = CAL_REF_RATE_FLOOR, CAL_REF_RATE_LIMIT
+    for k in range(1, len(p1_eps) - 1):
+        dk, wk = p1_res[k]
+        if wk > 0.0 and math.isfinite(dk):
+            ek = float(p1_eps[k])
+            sk = _eb_score(dk, ek)
+            if sk == 0.0:
+                return ek
+            if sk < 0.0:
+                br_lo, s_lo = ek, sk
+            else:
+                br_hi, s_hi = ek, sk
+                break
+
+    # Pass 2: 8-point log-spaced refinement inside (br_lo, br_hi) -> narrows bracket to <= ~1.9x width.
+    if br_hi - br_lo > CAL_REF_RATE_FLOOR:
+        ratio = br_hi / br_lo
+        if ratio > 2.0:
+            p2_eps = np.geomspace(br_lo, br_hi, 10)[1:-1]
+        else:
+            p2_eps = np.linspace(br_lo, br_hi, 10)[1:-1]
+        p2_res = eval_batch(np.ascontiguousarray(p2_eps, dtype=np.float64))
+        for k in range(len(p2_eps)):
+            dk, wk = p2_res[k]
+            if wk > 0.0 and math.isfinite(dk):
+                ek = float(p2_eps[k])
+                sk = _eb_score(dk, ek)
+                if sk == 0.0:
+                    return ek
+                if sk < 0.0:
+                    br_lo, s_lo = ek, sk
+                else:
+                    br_hi, s_hi = ek, sk
+                    break
+
+    # Safeguarded cubic Halley iterations (typically 2 passes to < CAL_REF_RATE_FLOOR).
+    frac = max(0.05, min(0.95, -s_lo / (s_hi - s_lo))) if s_hi > s_lo else 0.5
+    eps = br_lo * math.pow(br_hi / br_lo, frac) if (br_hi / br_lo) > 1.5 else (br_lo + frac * (br_hi - br_lo))
+    tol = CAL_REF_RATE_FLOOR
+    for it in range(32):
+        d0, d1, d2, wv = eval_derivs(eps)
+        if wv <= 0.0 or not (math.isfinite(d0) and math.isfinite(d1) and math.isfinite(d2)):
+            eps = 0.5 * (br_lo + br_hi)
+            continue
+        s, ds, d2s = _eb_derivs(d0, d1, d2, eps)
+        if s == 0.0:
+            return eps
+        if s < 0.0:
+            br_lo, s_lo = eps, s
+        else:
+            br_hi, s_hi = eps, s
+        if br_hi - br_lo <= tol:
+            return 0.5 * (br_lo + br_hi)
+        if ds > 0.0:
+            n_step = s / ds
+            denom = ds - 0.5 * n_step * d2s
+            h_step = (s / denom) if (denom > 0.0 and math.isfinite(denom)) else n_step
+            cand = eps - h_step
+            if abs(n_step) <= 0.5 * tol and abs(h_step) <= 0.5 * tol:
+                return cand if br_lo < cand < br_hi else eps
+            if br_lo < cand < br_hi:
+                eps = cand
+                continue
+        # Safeguard fallback: secant or bisection strictly inside (br_lo, br_hi).
+        if it % 2 == 0 and s_hi > s_lo:
+            sec = br_lo - s_lo * (br_hi - br_lo) / (s_hi - s_lo)
+            margin = 0.05 * (br_hi - br_lo)
+            if br_lo + margin < sec < br_hi - margin:
+                eps = sec
+                continue
+        eps = math.sqrt(br_lo * br_hi) if (br_hi / br_lo) > 4.0 else 0.5 * (br_lo + br_hi)
+    return 0.5 * (br_lo + br_hi)
+
+
 def _readonly_contiguous(arr: np.ndarray, dtype) -> np.ndarray:
     """Zero-copy read-only view of a C-contiguous ndarray so Numba dispatches one readonly=True overload."""
     out = np.ascontiguousarray(arr, dtype=dtype).view()
@@ -696,11 +888,6 @@ def interior_release_epsilon(
     m0 = float(max(0, int(min_cells)))
     eps0 = min(max(saved, CAL_REF_RATE_FLOOR), CAL_REF_RATE_LIMIT)
 
-    def _eb_score(data_slope: float, eps: float) -> float:
-        if m0 <= 0.0:
-            return data_slope
-        return data_slope + m0 * (eps - eps0) / (eps * (1.0 - eps))
-
     iter_shards_fn = getattr(cal_ref, "iter_shards", None)
     if callable(iter_shards_fn):
         min_marker = getattr(cal_ref, "min_marker", None)
@@ -710,11 +897,7 @@ def interior_release_epsilon(
         ):
             return saved
 
-        def _stream_eval(eps_values: tuple[float, ...]) -> list[tuple[float, float]]:
-            k_eps = len(eps_values)
-            row_sums = [np.zeros(n_samples, dtype=np.float64) for _ in range(k_eps)]
-            weights = [0.0] * k_eps
-            eps_f = tuple(float(e) for e in eps_values)
+        def _iter_valid_shards():
             for r0, r1, local_offsets, slab in iter_shards_fn():
                 r0_i, r1_i = int(r0), int(r1)
                 if r1_i <= r0_i:
@@ -741,38 +924,51 @@ def interior_release_epsilon(
                 coeffs_s = _readonly_contiguous(slab["coefficients"], np.float64)
                 with bounded_team(r1_i - r0_i):
                     st_s, sp_s = _cal_ref_sample_bounds(loc_off, marks_s, abs_lo_i, abs_hi_i)
-                    if int((sp_s - st_s).sum()) == 0:
-                        continue
-                    for j, ev in enumerate(eps_f):
-                        rows_s, vw_s = _interior_epsilon_score_stream(
-                            coeffs_s, st_s, sp_s, marks_s, abs_lo_i, obs_bins_w, inter_s, d, ev
-                        )
-                        row_sums[j][r0_i:r1_i] += rows_s
-                        weights[j] += float(np.sort(vw_s).sum())
-            return [(float(np.sort(row_sums[j]).sum()), weights[j]) for j in range(k_eps)]
+                if int((sp_s - st_s).sum()) == 0:
+                    continue
+                yield r0_i, r1_i, inter_s, marks_s, coeffs_s, st_s, sp_s
 
-        (d_lo, w_lo), (d_hi, w_hi) = _stream_eval((CAL_REF_RATE_FLOOR, CAL_REF_RATE_LIMIT))
-        if w_lo <= 0.0 or not math.isfinite(d_lo):
-            return saved
-        s_lo = _eb_score(d_lo, CAL_REF_RATE_FLOOR)
-        if s_lo >= 0.0:
-            eps_int = CAL_REF_RATE_FLOOR
-        elif w_hi <= 0.0 or not math.isfinite(d_hi):
-            return saved
-        else:
-            s_hi = _eb_score(d_hi, CAL_REF_RATE_LIMIT)
-            if s_hi <= 0.0:
-                eps_int = CAL_REF_RATE_LIMIT
-            else:
-                eps_int = float(
-                    brentq(
-                        lambda e: _eb_score(_stream_eval((e,))[0][0], e),
-                        CAL_REF_RATE_FLOOR,
-                        CAL_REF_RATE_LIMIT,
-                        xtol=CAL_REF_RATE_FLOOR,
+        def _stream_batch(eps_arr: np.ndarray) -> list[tuple[float, float]]:
+            k_eps = len(eps_arr)
+            row_sums = np.zeros((k_eps, n_samples), dtype=np.float64)
+            w_sums = np.zeros((k_eps, n_samples), dtype=np.float64)
+            for r0_i, r1_i, inter_s, marks_s, coeffs_s, st_s, sp_s in _iter_valid_shards():
+                with bounded_team(r1_i - r0_i):
+                    rows_s, vw_s = _interior_epsilon_score_batch(
+                        coeffs_s, st_s, sp_s, marks_s, abs_lo_i, obs_bins_w, inter_s, d, eps_arr
                     )
-                )
-        return min(saved, eps_int)
+                row_sums[:, r0_i:r1_i] += rows_s
+                w_sums[:, r0_i:r1_i] += vw_s
+            return [
+                (float(np.sort(row_sums[j]).sum()), float(np.sort(w_sums[j]).sum()))
+                for j in range(k_eps)
+            ]
+
+        def _stream_derivs(eps: float) -> tuple[float, float, float, float]:
+            s0_all = np.zeros(n_samples, dtype=np.float64)
+            s1_all = np.zeros(n_samples, dtype=np.float64)
+            s2_all = np.zeros(n_samples, dtype=np.float64)
+            w_all = np.zeros(n_samples, dtype=np.float64)
+            ev = float(eps)
+            for r0_i, r1_i, inter_s, marks_s, coeffs_s, st_s, sp_s in _iter_valid_shards():
+                with bounded_team(r1_i - r0_i):
+                    r0_s, r1_s, r2_s, vw_s = _interior_epsilon_derivs_stream(
+                        coeffs_s, st_s, sp_s, marks_s, abs_lo_i, obs_bins_w, inter_s, d, ev
+                    )
+                s0_all[r0_i:r1_i] += r0_s
+                s1_all[r0_i:r1_i] += r1_s
+                s2_all[r0_i:r1_i] += r2_s
+                w_all[r0_i:r1_i] += vw_s
+            return (
+                float(np.sort(s0_all).sum()),
+                float(np.sort(s1_all).sum()),
+                float(np.sort(s2_all).sum()),
+                float(np.sort(w_all).sum()),
+            )
+
+        eps_int = _solve_eb_root(_stream_batch, _stream_derivs, m0, eps0)
+        return saved if eps_int is None else min(saved, eps_int)
+
     markers = _readonly_contiguous(cal_ref.markers, np.int32)
     coefficients = _readonly_contiguous(cal_ref.coefficients, np.float64)
     cursor = getattr(cal_ref, "cursor", None)
@@ -784,36 +980,30 @@ def interior_release_epsilon(
     if int((stops - starts).sum()) == 0:
         return saved
 
-    def slope_and_weight(eps: float) -> tuple[float, float]:
+    def _mem_batch(eps_arr: np.ndarray) -> list[tuple[float, float]]:
         with bounded_team(n_samples):
-            rows, vweights = _interior_epsilon_score_stream(
+            rows, vweights = _interior_epsilon_score_batch(
+                coefficients, starts, stops, markers, abs_lo_i, obs_bins_w, interior_w, d, eps_arr
+            )
+        return [
+            (float(np.sort(rows[j]).sum()), float(np.sort(vweights[j]).sum()))
+            for j in range(len(eps_arr))
+        ]
+
+    def _mem_derivs(eps: float) -> tuple[float, float, float, float]:
+        with bounded_team(n_samples):
+            r0, r1, r2, vw = _interior_epsilon_derivs_stream(
                 coefficients, starts, stops, markers, abs_lo_i, obs_bins_w, interior_w, d, float(eps)
             )
-        return float(np.sort(rows).sum()), float(np.sort(vweights).sum())
+        return (
+            float(np.sort(r0).sum()),
+            float(np.sort(r1).sum()),
+            float(np.sort(r2).sum()),
+            float(np.sort(vw).sum()),
+        )
 
-    d_lo, w_lo = slope_and_weight(CAL_REF_RATE_FLOOR)
-    if w_lo <= 0.0 or not math.isfinite(d_lo):
-        return saved
-    s_lo = _eb_score(d_lo, CAL_REF_RATE_FLOOR)
-    if s_lo >= 0.0:
-        eps_int = CAL_REF_RATE_FLOOR
-    else:
-        d_hi, w_hi = slope_and_weight(CAL_REF_RATE_LIMIT)
-        if w_hi <= 0.0 or not math.isfinite(d_hi):
-            return saved
-        s_hi = _eb_score(d_hi, CAL_REF_RATE_LIMIT)
-        if s_hi <= 0.0:
-            eps_int = CAL_REF_RATE_LIMIT
-        else:
-            eps_int = float(
-                brentq(
-                    lambda e: _eb_score(slope_and_weight(e)[0], e),
-                    CAL_REF_RATE_FLOOR,
-                    CAL_REF_RATE_LIMIT,
-                    xtol=CAL_REF_RATE_FLOOR,
-                )
-            )
-    return min(saved, eps_int)
+    eps_int = _solve_eb_root(_mem_batch, _mem_derivs, m0, eps0)
+    return saved if eps_int is None else min(saved, eps_int)
 
 
 @kernel(overloads=_OVERLOADS["_contract_sparse_core"], cache=True, nogil=True)
@@ -1977,16 +2167,14 @@ class _ChunkedZoneRunner:
         self.yield_tail = yield_tail
         init_g_w = np.require(init_g, dtype=np.float64, requirements=("C", "W"))
         end_g_w = np.require(end_g, dtype=np.float64, requirements=("C", "W"))
+        self._end_g_w = end_g_w
         self.n_chk = (self.W + self.chunk_w - 1) // self.chunk_w
         if self.n_chk == 0:
-            self.chk_alpha = []
-            self.chk_beta = []
+            self.chk_alpha: list[np.ndarray | None] = []
+            self.chk_beta: list[np.ndarray] = []
             return
-        chk_alpha: list[np.ndarray] = [init_g_w]
-        for c in range(self.n_chk - 1):
-            i0 = c * self.chunk_w
-            i1 = i0 + self.chunk_w
-            chk_alpha.append(site_zone_fb_fwd_chunk(*self._bundle(i0, i1, i0, i1, chk_alpha[-1], end_g_w)))
+        # Precompute only backward boundary checkpoints upfront; forward chk_alpha[c + 1] is populated for free
+        # as chunks are evaluated sequentially left-to-right (or on demand for random access).
         chk_beta_opt: list[np.ndarray | None] = [None] * self.n_chk
         chk_beta_opt[self.n_chk - 1] = end_g_w
         for c in range(self.n_chk - 1, 0, -1):
@@ -1995,12 +2183,34 @@ class _ChunkedZoneRunner:
             cur_b = chk_beta_opt[c]
             assert cur_b is not None
             chk_beta_opt[c - 1] = site_zone_fb_bwd_chunk(*self._bundle(i0, i1, i0 - 1, i1 - 1, init_g_w, cur_b))
-        self.chk_alpha = chk_alpha
+        self.chk_alpha = [init_g_w] + [None] * (self.n_chk - 1)
         self.chk_beta = [b for b in chk_beta_opt if b is not None]
+        self._chk_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._chunk_cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._cache_bytes = 0
         self._cache_budget = max(0, int(_ZONE_CHUNK_BYTES))
+
+    def _ensure_alpha(self, c: int) -> np.ndarray:
+        cur = self.chk_alpha[c]
+        if cur is not None:
+            return cur
+        with self._chk_lock:
+            cur = self.chk_alpha[c]
+            if cur is not None:
+                return cur
+            k = c - 1
+            while k > 0 and self.chk_alpha[k] is None:
+                k -= 1
+            a_k = self.chk_alpha[k]
+            assert a_k is not None
+            while k < c:
+                i0 = k * self.chunk_w
+                i1 = i0 + self.chunk_w
+                a_k = site_zone_fb_fwd_chunk(*self._bundle(i0, i1, i0, i1, a_k, self._end_g_w))
+                k += 1
+                self.chk_alpha[k] = a_k
+            return a_k
 
     def collapse(self) -> None:
         """Switch to gauge-collapsed evaluation (out_g = 1), collapsing any cached chunks in place."""
@@ -2081,9 +2291,19 @@ class _ChunkedZoneRunner:
             collapse = self.collapse_gauge
         i0 = c * self.chunk_w
         i1 = min(self.W, i0 + self.chunk_w)
-        post_g, _ = site_zone_fb_gauge(
-            *self._bundle(i0, i1, i0, i1 - 1, self.chk_alpha[c], self.chk_beta[c]), collapse
-        )
+        alpha_c = self._ensure_alpha(c)
+        need_next = (c + 1 < self.n_chk) and (self.chk_alpha[c + 1] is None)
+        if need_next:
+            post_g, _, next_a = site_zone_fb_gauge_with_next(
+                *self._bundle(i0, i1, i0, i1, alpha_c, self.chk_beta[c]), collapse
+            )
+            with self._chk_lock:
+                if self.chk_alpha[c + 1] is None:
+                    self.chk_alpha[c + 1] = next_a
+        else:
+            post_g, _ = site_zone_fb_gauge(
+                *self._bundle(i0, i1, i0, i1 - 1, alpha_c, self.chk_beta[c]), collapse
+            )
         with self._cache_lock:
             if self.collapse_gauge and post_g.shape[3] != 1:
                 post_g = np.ascontiguousarray(post_g.sum(axis=3, keepdims=True), dtype=np.float64)
@@ -2413,20 +2633,25 @@ def refine_sample_posteriors(
                         np.ascontiguousarray(w2 * h1_arr + (1.0 - w2) * my_bin_h1[sb_sub], dtype=np.float64),
                     )
 
-                chunk_this = W > chunk_limit or (lazy_zones and total_in_sites > chunk_limit) or (not return_zones)
+                chunk_this = W > chunk_limit or (lazy_zones and total_in_sites > chunk_limit)
                 if not chunk_this:
                     post_g = _run_site_zone(
                         lo_b, hi_b, s_lo, s_hi, 0, 0, init_prior_u,
                         _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
                     )
-                    z_gp = _blend_u_z(_collapse_post_g(post_g, S), s_lo, s_hi)
-                    zones.append((s_lo, s_hi, z_gp))
+                    z_gp = None
+                    if return_zones or (refine.return_parent_state and G != 2):
+                        z_gp = _blend_u_z(_collapse_post_g(post_g, S), s_lo, s_hi)
+                    if return_zones:
+                        assert z_gp is not None
+                        zones.append((s_lo, s_hi, z_gp))
                     if refine.return_parent_state:
                         if G == 2:
                             h0 = post_g[:, :, :, 0].sum(axis=2) + post_g[:, :, :, 1].sum(axis=1)
                             h1 = post_g[:, :, :, 0].sum(axis=1) + post_g[:, :, :, 1].sum(axis=2)
                             h0, h1 = _blend_u_hom(h0, h1, s_lo, s_hi)
                         else:
+                            assert z_gp is not None
                             h0 = z_gp.sum(axis=2)
                             h1 = z_gp.sum(axis=1)
                         _record_site_hom(my_site_hom, h0, h1, lo_b, hi_b, s_lo, bin_first, bin_last)
@@ -2678,9 +2903,7 @@ def refine_sample_posteriors(
         W = s_hi - s_lo
         if W <= 0:
             continue
-        chunk_this = (
-            use_chunked_own or W > chunk_limit or (lazy_zones and total_comb_sites > chunk_limit) or (not return_zones)
-        )
+        chunk_this = use_chunked_own or W > chunk_limit or (lazy_zones and total_comb_sites > chunk_limit)
         if not chunk_this:
             z_gp = np.zeros((W, S, S), dtype=np.float64)
             for b in range(lo_b, hi_b + 1):
@@ -2719,7 +2942,8 @@ def refine_sample_posteriors(
                             z_g1, 0, np.ascontiguousarray(joint_g_bin[b, :, :, 1]), kind0, kind1,
                             q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
                         )
-                    z_gp[b_lo_i:b_hi_i] = z_g0 + z_g1
+                    if return_zones:
+                        z_gp[b_lo_i:b_hi_i] = z_g0 + z_g1
                     my_site_hom[b] = (
                         np.ascontiguousarray(z_g0.sum(axis=2) + z_g1.sum(axis=1), dtype=np.float64),
                         np.ascontiguousarray(z_g0.sum(axis=1) + z_g1.sum(axis=2), dtype=np.float64),
@@ -2739,7 +2963,8 @@ def refine_sample_posteriors(
                         z_gp, b_lo_i, post_bin[b], kind0, kind1,
                         q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
                     )
-            zones.append((s_lo, s_hi, z_gp))
+            if return_zones:
+                zones.append((s_lo, s_hi, z_gp))
             if refine.return_parent_state and not need_gauge_cf:
                 h0 = z_gp.sum(axis=2)
                 h1 = z_gp.sum(axis=1)

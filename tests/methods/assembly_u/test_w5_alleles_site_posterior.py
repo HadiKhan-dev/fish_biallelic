@@ -495,12 +495,19 @@ def test_b169_ball_recentre_pulls_newly_uncertain_founder_into_refreshed_ball_co
         rows_gl.append(np.array([0.25, 0.50, 0.25], dtype=np.float64))
 
     # Founders 6..12: moderately informed self-homozygotes (~-4.5 nats -> stay in core so refreshed core == 14,
-    # while keeping distance-3 ball shell mass negligible ~1e-5 so q[13] stays close to exact 0.5)
+    # while keeping distance-3 ball shell mass negligible ~1e-5 so q[13] stays close to exact 0.5).
+    # Weak chain couplings (5-6-7-...-12, |log(0.99)| ~ 0.01 nats) connect founders 6..12 into the main component
+    # (width = 14 > exact_bits = 12) so v4.56 F080 exact factorization does not bypass B-169 _core_ball recentring.
     for f in range(6, 13):
         w = np.zeros((k + 1, k + 1), dtype=np.float64)
         w[f, f] = 1.0
         rows_w.append(w)
         rows_gl.append(np.array([0.98, 0.01, 0.01], dtype=np.float64))
+        w_chain = np.zeros((k + 1, k + 1), dtype=np.float64)
+        w_chain[f - 1, f] = 0.5
+        w_chain[f, f - 1] = 0.5
+        rows_w.append(w_chain)
+        rows_gl.append(np.array([1.0, 0.99, 1.0], dtype=np.float64))
 
     # Founder 13: coupled to BOTH founder 3 and founder 4 with e = [tiny, 1.0, 1.0]:
     #   - at T2 = [0,0,0]: b[13]=1 satisfies both; any single or pair flip breaks >= 1 edge (> 27 nats) -> OUTSIDE core!

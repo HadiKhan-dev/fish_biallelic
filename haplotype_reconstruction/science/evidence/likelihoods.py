@@ -12,6 +12,7 @@ from .parameters import ROW_SUM_TOLERANCE as _ROW_SUM_TOLERANCE
 
 COMPACT_GRID_MAX = 64
 _HET_PREFIX_CAP = 256
+_HET_PREFIX_MAX = 16384
 
 
 @kernel(overloads="f64, f64, i64", cache=True, nogil=True)
@@ -51,10 +52,25 @@ def _cell_probs_fast(
             + _rising_log_sum(ref, 1.0 - het_s, het_inv)
             - _rising_log_sum(depth, 1.0, het_inv)
         )
-    high = max(l0, l1, l2)
-    p0 = math.exp(l0 - high)
-    p1 = math.exp(l1 - high)
-    p2 = math.exp(l2 - high)
+    # Skip exp(0.0) on the winning genotype and skip IEEE-754 float64 underflows (< -746 nats -> exact 0.0).
+    if l0 >= l1 and l0 >= l2:
+        p0 = 1.0
+        d1 = l1 - l0
+        d2 = l2 - l0
+        p1 = 0.0 if d1 < -746.0 else math.exp(d1)
+        p2 = 0.0 if d2 < -746.0 else math.exp(d2)
+    elif l1 >= l2:
+        p1 = 1.0
+        d0 = l0 - l1
+        d2 = l2 - l1
+        p0 = 0.0 if d0 < -746.0 else math.exp(d0)
+        p2 = 0.0 if d2 < -746.0 else math.exp(d2)
+    else:
+        p2 = 1.0
+        d0 = l0 - l2
+        d1 = l1 - l2
+        p0 = 0.0 if d0 < -746.0 else math.exp(d0)
+        p1 = 0.0 if d1 < -746.0 else math.exp(d1)
     total = p0 + p1 + p2
     return p0 / total, p1 / total, p2 / total
 
@@ -78,7 +94,7 @@ def likelihoods_into(counts, error, heterozygote, het_inverse, lookup_depth, out
         lh = -np.inf if h_s == 0.0 else math.log(h_s)
         l1h = -np.inf if h_s == 1.0 else math.log(1.0 - h_s)
         use_bb = het_inverse > 0.0 and 0.0 < h_s < 1.0
-        pref_limit = min(deepest, max(cap, _HET_PREFIX_CAP)) if use_bb else 0
+        pref_limit = min(deepest, max(cap, min(length, _HET_PREFIX_MAX))) if use_bb else 0
         het_pref = _het_prefix_3(h_s, het_inverse if use_bb else 0.0, pref_limit)
         kappa = (1.0 / het_inverse) if use_bb else 0.0
         lg_a = math.lgamma(h_s * kappa) if (use_bb and het_inverse >= _BB_LGAMMA_INV_MIN) else 0.0
@@ -201,6 +217,58 @@ def _collect_tail_keys(row_counts, gmax, out):
             pos += 1
 
 
+@kernel(overloads="i32[2]:ro, i64, i64", cache=True, nogil=True)
+def _dedup_tail_from_counts(row_counts, gmax, n_tail):
+    """Single-pass O(L + U log U) open-addressing hash deduplication of tail (ref, alt) pairs in ascending key order."""
+    ht_size = np.int64(16)
+    target_cap = max(n_tail * 2, 16)
+    while ht_size < target_cap:
+        ht_size <<= 1
+    ht_keys = np.empty(ht_size, np.uint64)
+    ht_vals = np.full(ht_size, -1, np.int32)
+    mask = ht_size - 1
+    raw_unique = np.empty(n_tail, np.uint64)
+    raw_inv = np.empty(n_tail, np.int32)
+    n_unique = np.int64(0)
+    t_pos = np.int64(0)
+    shift32 = np.uint64(32)
+    for site in range(row_counts.shape[0]):
+        r = row_counts[site, 0]
+        a = row_counts[site, 1]
+        if not (0 <= r <= gmax and 0 <= a <= gmax):
+            key = (np.uint64(np.uint32(r)) << shift32) | np.uint64(np.uint32(a))
+            hv = key ^ (key >> np.uint64(33))
+            hv *= np.uint64(0xFF51AFD7ED558CCD)
+            hv ^= hv >> np.uint64(33)
+            slot = np.int64(hv) & mask
+            while True:
+                existing = ht_vals[slot]
+                if existing < 0:
+                    idx = np.int32(n_unique)
+                    ht_keys[slot] = key
+                    ht_vals[slot] = idx
+                    raw_unique[n_unique] = key
+                    raw_inv[t_pos] = idx
+                    n_unique += 1
+                    break
+                if ht_keys[slot] == key:
+                    raw_inv[t_pos] = existing
+                    break
+                slot = (slot + 1) & mask
+            t_pos += 1
+    unique_unsorted = raw_unique[:n_unique]
+    order = np.argsort(unique_unsorted, kind="mergesort")
+    sorted_unique = np.empty(n_unique, np.uint64)
+    remap = np.empty(n_unique, np.int32)
+    for i in range(n_unique):
+        orig = order[i]
+        sorted_unique[i] = unique_unsorted[orig]
+        remap[orig] = np.int32(i)
+    for t in range(n_tail):
+        raw_inv[t] = remap[raw_inv[t]]
+    return sorted_unique, raw_inv
+
+
 @kernel(overloads="i32[2], u64[1]:ro, i32[2], i32[1]", cache=True, nogil=True)
 def _merge_grid_and_tail(grid_map, tail_keys, pairs_out, tail_codes_out):
     """Assign consecutive codes in ascending uint64 key order across grid and sorted unique tail keys."""
@@ -235,7 +303,7 @@ def _merge_grid_and_tail(grid_map, tail_keys, pairs_out, tail_codes_out):
         ti += 1
 
 
-@kernel(overloads="i32[2]:ro, i32[2], i64[1], i32[1], u8[1]|u16[1]|u32[1]", cache=True, nogil=True)
+@kernel(overloads="i32[2]:ro, i32[2], i32[1]|i64[1], i32[1], u8[1]|u16[1]|u32[1]", cache=True, nogil=True)
 def _encode_sample_codes(row_counts, grid_map, tail_inverse, tail_codes, out):
     """The tail was collected in site order. Scatter its labels in the same order."""
     gmax = grid_map.shape[0] - 1
@@ -261,7 +329,7 @@ def _sample_pair_likelihoods_checked(pairs, error_s, het_s, het_inverse, deepest
     lh = -np.inf if het_s == 0.0 else math.log(het_s)
     l1h = -np.inf if het_s == 1.0 else math.log(1.0 - het_s)
     use_bb = het_inverse > 0.0 and 0.0 < het_s < 1.0
-    pref_limit = min(deepest, _HET_PREFIX_CAP) if use_bb else 0
+    pref_limit = min(deepest, max(_HET_PREFIX_CAP, min(n_pairs, _HET_PREFIX_MAX))) if use_bb else 0
     het_pref = _het_prefix_3(het_s, het_inverse if use_bb else 0.0, pref_limit)
     kappa = (1.0 / het_inverse) if use_bb else 0.0
     lg_a = math.lgamma(het_s * kappa) if (use_bb and het_inverse >= _BB_LGAMMA_INV_MIN) else 0.0
@@ -312,7 +380,7 @@ def _sample_dense_likelihoods_checked(row_counts, error_s, het_s, het_inverse, l
     lh = -np.inf if het_s == 0.0 else math.log(het_s)
     l1h = -np.inf if het_s == 1.0 else math.log(1.0 - het_s)
     use_bb = het_inverse > 0.0 and 0.0 < het_s < 1.0
-    pref_limit = min(deepest, max(cap, _HET_PREFIX_CAP)) if use_bb else 0
+    pref_limit = min(deepest, max(cap, min(length, _HET_PREFIX_MAX))) if use_bb else 0
     het_pref = _het_prefix_3(het_s, het_inverse if use_bb else 0.0, pref_limit)
     kappa = (1.0 / het_inverse) if use_bb else 0.0
     lg_a = math.lgamma(het_s * kappa) if (use_bb and het_inverse >= _BB_LGAMMA_INV_MIN) else 0.0

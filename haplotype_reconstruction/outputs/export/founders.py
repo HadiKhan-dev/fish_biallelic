@@ -449,17 +449,22 @@ def write_founder_vcf(
     alts = sites.alt.tolist()
     filters = sites.filters()
     writer = RecordWriter(path, header, "vcf", threads=threads)
-    dot_tail = ("\tGT\t" + "\t".join(["."] * total_cols) + "\n") if total_cols else "\n"
+    contig_b = contig.encode("utf-8")
+    dot_tail_b = (b"\tGT" + b"\t." * total_cols + b"\n") if total_cols else b"\n"
+    filt_b_cache: dict[str, bytes] = {}
 
-    def write_lines(lines: list[str]) -> None:
-        if not lines:
+    def _row_prefix(row: int) -> bytes:
+        flt = filters[row]
+        fb = filt_b_cache.get(flt)
+        if fb is None:
+            fb = filt_b_cache[flt] = f"\t.\t{flt}\t.".encode("utf-8")
+        return contig_b + f"\t{rows[row]}\t.\t{refs[row]}\t{alts[row]}".encode("ascii") + fb
+
+    def write_byte_lines(byte_lines: list[bytes]) -> None:
+        if not byte_lines:
             return
-        joined = "".join(lines)
-        raw = joined.encode()
-        if len(raw) == len(joined):
-            line_ends = np.cumsum([len(line) for line in lines], dtype=np.int64)
-        else:
-            line_ends = np.cumsum([len(line.encode()) for line in lines], dtype=np.int64)
+        raw = b"".join(byte_lines)
+        line_ends = np.cumsum([len(line) for line in byte_lines], dtype=np.int64)
         writer.write_chunk(np.frombuffer(raw, dtype=np.uint8), line_ends)
 
     step = _founder_chunk_sites(total_cols)
@@ -468,33 +473,57 @@ def write_founder_vcf(
             if not total_cols or not cover:
                 for start in range(a, b, step):
                     stop = min(b, start + step)
-                    lines = [
-                        f"{contig}\t{rows[row]}\t.\t{refs[row]}\t{alts[row]}\t.\t{filters[row]}\t.{dot_tail}"
-                        for row in range(start, stop)
+                    write_byte_lines([_row_prefix(row) + dot_tail_b for row in range(start, stop)])
+                continue
+            if len(cover) == 1:
+                # Disjoint single-segment fast path (F250): format only the K active columns and reuse
+                # constant left/right missing-column byte spans (zero UTF-8 decode/encode, zero O(L*total_cols) temp).
+                index = cover[0]
+                lo, _, values = blocks[index]
+                c0 = col_offsets[index]
+                k_cols = values.shape[0]
+                c1 = c0 + k_cols
+                left_b = b"\tGT" + b"\t." * c0
+                right_b = b"\t." * (total_cols - c1) + b"\n"
+                active_width = 2 * k_cols
+                active_buf = np.empty((min(step, b - a), active_width), dtype=np.uint8)
+                active_buf[:, 0::2] = 9  # '\t'
+                for start in range(a, b, step):
+                    stop = min(b, start + step)
+                    chunk_len = stop - start
+                    sub = active_buf[:chunk_len]
+                    sub[:, 1::2] = _ALLELE_BYTES[values[:, start - lo : stop - lo].T + 1]
+                    raw_active = memoryview(sub).cast("B")
+                    byte_lines = [
+                        _row_prefix(start + i)
+                        + left_b
+                        + raw_active[i * active_width : (i + 1) * active_width].tobytes()
+                        + right_b
+                        for i in range(chunk_len)
                     ]
-                    write_lines(lines)
+                    write_byte_lines(byte_lines)
                 continue
             suffix_width = 4 + 2 * total_cols
+            geno_buf = np.full((min(step, b - a), suffix_width), 9, dtype=np.uint8)  # '\t'
+            geno_buf[:, 1] = 71  # 'G'
+            geno_buf[:, 2] = 84  # 'T'
+            geno_buf[:, 4::2] = 46  # '.'
+            geno_buf[:, -1] = 10  # '\n'
             for start in range(a, b, step):
                 stop = min(b, start + step)
                 chunk_len = stop - start
-                # Vectorized byte formatting of "\tGT\t<c0>\t<c1>...\n" for all rows in chunk.
-                geno = np.full((chunk_len, suffix_width), 9, dtype=np.uint8)  # '\t'
-                geno[:, 1] = 71  # 'G'
-                geno[:, 2] = 84  # 'T'
-                geno[:, 4::2] = 46  # '.'
-                geno[:, -1] = 10  # '\n'
+                geno = geno_buf[:chunk_len]
                 for index in cover:
                     lo, _, values = blocks[index]
                     c0 = col_offsets[index]
                     c1 = c0 + values.shape[0]
                     geno[:, 4 + 2 * c0 : 4 + 2 * c1 : 2] = _ALLELE_BYTES[values[:, start - lo : stop - lo].T + 1]
-                tails = geno.tobytes().decode("ascii").splitlines(True)
-                lines = [
-                    f"{contig}\t{rows[row]}\t.\t{refs[row]}\t{alts[row]}\t.\t{filters[row]}\t.{tail}"
-                    for row, tail in zip(range(start, stop), tails, strict=True)
+                raw_geno = memoryview(geno).cast("B")
+                byte_lines = [
+                    _row_prefix(start + i) + raw_geno[i * suffix_width : (i + 1) * suffix_width].tobytes()
+                    for i in range(chunk_len)
                 ]
-                write_lines(lines)
+                write_byte_lines(byte_lines)
     finally:
         writer.close()
 
@@ -524,6 +553,8 @@ def _write_founder_bcf(
         bits_list = sites.removed_bits.tolist() if sites.full_length else None
 
         step = _founder_chunk_sites(total_cols)
+        # Reuse one pre-zeroed genotype matrix and clear only the active cover columns between chunks (F250).
+        gt_buf = np.zeros((min(step, n_rows), total_cols), dtype=np.int32) if total_cols else None
         for a, b, cover in _iter_boundary_covers(blocks, boundaries):
             for start in range(a, b, step):
                 stop = min(b, start + step)
@@ -539,16 +570,21 @@ def _write_founder_bcf(
                     filter_ids = [(None, 0)] * chunk_len
                 else:
                     filter_ids = [filt_table[bits_list[row]] for row in range(start, stop)]
-                if not total_cols:
+                if gt_buf is None:
                     gt_chunk = None
                 else:
-                    gt_chunk = np.zeros((chunk_len, total_cols), dtype=np.int32)
+                    gt_chunk = gt_buf[:chunk_len]
                     for index in cover:
                         lo, _, values = blocks[index]
                         c0 = col_offsets[index]
                         c1 = c0 + values.shape[0]
                         gt_chunk[:, c0:c1] = _HAPLOID_BCF[values[:, start - lo : stop - lo].T + 1]
                 writer.write_haploid_gt_chunk(rid, sites.positions[start:stop], allele_pairs, filter_ids, gt_chunk)
+                if gt_chunk is not None:
+                    for index in cover:
+                        c0 = col_offsets[index]
+                        c1 = c0 + blocks[index][2].shape[0]
+                        gt_chunk[:, c0:c1] = 0
     finally:
         writer.close()
 

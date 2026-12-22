@@ -498,10 +498,32 @@ class _Ledger:
         if 0 <= high < cap and ids[high] == 0:
             self.h[high_i] = high + 1
             return high
-        slot = int(ids.argmin(axis=0))
-        if ids[slot]:
-            slot = cap
-            self.grow(table)
+        # Repair free list in one bounded pass over ids[:limit] so invalidated heads never force repeated O(cap) scans (F232).
+        # If ids[high] != 0 (e.g. a caller populated slots beyond the tracked high watermark), scan the full capacity.
+        limit = cap if (0 <= high < cap and ids[high] != 0) else min(cap, high)
+        holes = np.flatnonzero(ids[:limit] == 0) if limit > 0 else np.empty(0, dtype=np.int64)
+        if holes.size > 0:
+            slot = int(holes[0])
+            links[slot] = 0
+            prevs[slot] = 0
+            marks[slot] = 0
+            if holes.size > 1:
+                relink = holes[1:257]
+                prev_one = 0
+                first_one = int(relink[0]) + 1
+                for idx_pos in range(len(relink)):
+                    s_cur = int(relink[idx_pos])
+                    s_nxt = int(relink[idx_pos + 1]) + 1 if idx_pos + 1 < len(relink) else 0
+                    prevs[s_cur] = prev_one
+                    links[s_cur] = s_nxt
+                    marks[s_cur] = _FREE_MARK
+                    prev_one = s_cur + 1
+                self.h[head_i] = first_one
+            if slot + 1 > high:
+                self.h[high_i] = slot + 1
+            return slot
+        slot = cap
+        self.grow(table)
         if slot + 1 > high:
             self.h[high_i] = slot + 1
         return slot
@@ -784,6 +806,7 @@ class MemoryGovernor:
         self._cached_limit = int(ledger.h[_LIMIT])
         self._labels: dict[str, int] = {}
         self._slots: dict[int, int] = {}
+        self._foreign_slots: dict[int, int] = {}
         self._last_slot: tuple[int, int] = (0, -1)
         self._purged_at = 0.0
         self._logged: dict[str, float] = {}
@@ -1061,11 +1084,20 @@ class MemoryGovernor:
         last_token, last_slot = self._last_slot
         if last_token == token and 0 <= last_slot < len(t_id) and t_id[last_slot] == token:
             return last_slot
+        fslot = self._foreign_slots.get(token, -1)
+        if 0 <= fslot < len(t_id) and t_id[fslot] == token:
+            self._last_slot = (token, fslot)
+            return fslot
+        if fslot >= 0:
+            self._foreign_slots.pop(token, None)
         hi = min(len(t_id), int(ledger.h[_T_HIGH]))
         found = np.flatnonzero(t_id[:hi] == token) if hi > 0 else np.empty(0, dtype=np.int64)
         slot = int(found[0]) if found.size else -1
         if slot >= 0:
             self._last_slot = (token, slot)
+            if len(self._foreign_slots) >= 4096:
+                self._foreign_slots.clear()
+            self._foreign_slots[token] = slot
         elif last_token == token:
             self._last_slot = (0, -1)
         return slot
@@ -1283,6 +1315,13 @@ class MemoryGovernor:
         if values is None:
             return False
         return values[0] > MEMORY_SOFT_FRACTION * values[1]
+
+    def hard_pressure(self) -> bool:
+        """Whether measured working set has reached hard pressure (>= MEMORY_HARD_FRACTION * limit)."""
+        values = _read_header(self._ledger, _LIVE_BYTES, _LIMIT)
+        if values is None:
+            return False
+        return values[0] >= MEMORY_HARD_FRACTION * values[1]
 
     def _first_in_a_while(self, key) -> bool:
         """Whether this process last logged ``key`` more than LOG_SECONDS ago (then it logs it now)."""

@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -259,8 +260,27 @@ def _inactive_file_bytes(directory: Path, version1: bool) -> int:
     return 0
 
 
-def _process_pss_bytes(pid: int, page_size: int) -> int | None:
-    """Proportional Set Size (PSS) in bytes from /proc/<pid>/smaps_rollup, falling back to statm VmRSS."""
+# Bounded statm-gated PSS cache: pid -> (statm_rss_bytes, statm_shared_bytes, monotonic_s, pss_bytes).
+# Avoids walking kernel page tables (/proc/<pid>/smaps_rollup) on every 0.5s sample for unchanged workers (F227).
+_PSS_CACHE: dict[int, tuple[int, int, float, int]] = {}
+_PSS_CACHE_TTL_SECONDS = 5.0
+_PSS_CACHE_MIN_DELTA_BYTES = 4 << 20
+
+
+def _read_statm_bytes(pid: int, page_size: int) -> tuple[int, int] | None:
+    try:
+        with open(f"/proc/{pid}/statm", "rb") as handle:
+            parts = handle.readline().split()
+        if len(parts) >= 3:
+            return int(parts[1]) * page_size, int(parts[2]) * page_size
+        if len(parts) >= 2:
+            return int(parts[1]) * page_size, 0
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _read_smaps_pss_bytes(pid: int) -> int | None:
     try:
         with open(f"/proc/{pid}/smaps_rollup", "rb") as handle:
             for line in handle:
@@ -268,11 +288,31 @@ def _process_pss_bytes(pid: int, page_size: int) -> int | None:
                     return int(line.split()[1]) << 10
     except (OSError, ValueError, IndexError):
         pass
-    try:
-        with open(f"/proc/{pid}/statm", encoding="ascii") as handle:
-            return int(handle.readline().split()[1]) * page_size
-    except (OSError, ValueError, IndexError):
-        return None
+    return None
+
+
+def _process_pss_bytes(pid: int, page_size: int, *, now: float | None = None) -> int | None:
+    """Proportional Set Size (PSS) in bytes from /proc/<pid>/smaps_rollup (statm-gated cache), fallback VmRSS."""
+    statm = _read_statm_bytes(pid, page_size)
+    if statm is not None:
+        rss, shared = statm
+        ts = time.monotonic() if now is None else now
+        cached = _PSS_CACHE.get(pid)
+        if cached is not None:
+            prev_rss, prev_shared, prev_ts, prev_pss = cached
+            tol = max(_PSS_CACHE_MIN_DELTA_BYTES, prev_rss >> 5)
+            if (
+                ts - prev_ts < _PSS_CACHE_TTL_SECONDS
+                and abs(rss - prev_rss) <= tol
+                and abs(shared - prev_shared) <= tol
+            ):
+                return max(0, prev_pss + (rss - prev_rss))
+        pss = _read_smaps_pss_bytes(pid)
+        if pss is not None:
+            _PSS_CACHE[pid] = (rss, shared, ts, pss)
+            return pss
+        return rss
+    return _read_smaps_pss_bytes(pid)
 
 
 def resident_bytes() -> int:
@@ -299,24 +339,36 @@ def _process_tree_rss_bytes(root: int | None = None) -> int:
         page_size = os.sysconf("SC_PAGE_SIZE")
     except (OSError, ValueError):
         return 0
+    now = time.monotonic()
     pending, seen, total = [root], set(), 0
     while pending:
         pid = pending.pop()
         if pid in seen:
             continue
         seen.add(pid)
-        used = _process_pss_bytes(pid, page_size)
+        used = _process_pss_bytes(pid, page_size, now=now)
         if used is None:
+            _PSS_CACHE.pop(pid, None)
             continue
         total += used
         try:
-            for task in Path(f"/proc/{pid}/task").iterdir():
-                try:
-                    pending.extend(map(int, (task / "children").read_text().split()))
-                except (OSError, ValueError):
-                    continue
+            with os.scandir(f"/proc/{pid}/task") as entries:
+                for entry in entries:
+                    try:
+                        with open(f"/proc/{pid}/task/{entry.name}/children", "rb") as ch:
+                            raw = ch.read()
+                        if raw:
+                            pending.extend(map(int, raw.split()))
+                    except (OSError, ValueError):
+                        continue
         except OSError:
             continue
+    if len(_PSS_CACHE) > 256:
+        for stale_pid in list(_PSS_CACHE):
+            if stale_pid not in seen:
+                cached_pss = _PSS_CACHE.get(stale_pid)
+                if cached_pss is not None and now - cached_pss[2] >= _PSS_CACHE_TTL_SECONDS:
+                    _PSS_CACHE.pop(stale_pid, None)
     return total
 
 
@@ -368,6 +420,8 @@ def memory_pressure() -> tuple[int, int, int] | None:
             key, _, value = line.partition(":")
             if key in ("MemTotal", "MemAvailable"):
                 info[key] = int(value.split()[0]) * 1024
+                if len(info) == 2:
+                    break
     except (OSError, ValueError, IndexError):
         pass
     groups: list[tuple[bool, int, int]] = []

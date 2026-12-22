@@ -38,8 +38,15 @@ from scipy.stats import f as f_dist
 from ...core.kernels import bounded_team, kernel
 from ..shared.cohort import gather_laws
 from ..shared.parameters import RELEASE_LOG_ODDS
-from ..shared.observation import misread_unordered
-from ..shared.yield_loss import _BB_LGAMMA_INV_MIN, betabinom_log_pq, ordered_yield_mixed_logs, sample_read_scalars
+from ..shared.observation import misread_ordered, misread_unordered
+from ..shared.yield_loss import (
+    _BB_LGAMMA_INV_MIN,
+    _PROB_FLOOR,
+    YIELD_LOG_FLOOR,
+    betabinom_log_pq,
+    ordered_yield_mixed_logs,
+    sample_read_scalars,
+)
 from .parameters import (
     ARTEFACT_CARRIER_LLR,
     ARTEFACT_SITE_TILE,
@@ -1920,6 +1927,153 @@ def _refit_yield_loss_site(
             out[r, j] = cur[r]
         return
 
+    # Check if all active samples share one read model (err, b_alt, b_ref) and find max_dp / unique rho pairs
+    # so Beta-Binomial log-factors can be looked up from tiny O(max_dp) prefix tables instead of calling
+    # 6-9 math.lgamma evaluations per sample (F118).
+    same_read = use_bb
+    e0 = 0.0
+    ba0 = 0.5
+    br0 = 0.5
+    have_read = False
+    max_dp = np.int64(0)
+    u_rho = np.empty(K, dtype=np.float64)
+    f_u = np.empty(K, dtype=np.int64)
+    n_u = np.int64(0)
+    if use_bb:
+        for r in range(K):
+            rv = rho[r, j]
+            found_u = np.int64(-1)
+            for ui in range(n_u):
+                if u_rho[ui] == rv:
+                    found_u = ui
+                    break
+            if found_u < 0:
+                found_u = n_u
+                u_rho[n_u] = rv
+                n_u += 1
+            f_u[r] = found_u
+    pair_slot = np.full((n_u, n_u), -1, dtype=np.int64) if use_bb else np.empty((0, 0), dtype=np.int64)
+    n_pair_slots = np.int64(0)
+    slot_ulo = np.empty(n_u * n_u, dtype=np.int64) if use_bb else np.empty(0, dtype=np.int64)
+    slot_uhi = np.empty(n_u * n_u, dtype=np.int64) if use_bb else np.empty(0, dtype=np.int64)
+    if use_bb:
+        for n in range(N):
+            if not observed[n, j]:
+                continue
+            a = lab0[n, j]
+            c = lab1[n, j]
+            if a < 0 or a >= K or c < 0 or c >= K:
+                continue
+            if not (dep[a] or dep[c]):
+                continue
+            dp = np.int64(counts[n, j, 0]) + np.int64(counts[n, j, 1])
+            if dp > max_dp:
+                max_dp = dp
+            if same_read:
+                if not have_read:
+                    e0 = err[n]
+                    ba0 = b_alt[n]
+                    br0 = b_ref[n]
+                    have_read = True
+                elif err[n] != e0 or b_alt[n] != ba0 or b_ref[n] != br0:
+                    same_read = False
+            ua = f_u[a]
+            uc = f_u[c]
+            if ua != uc:
+                lo_u = ua if ua < uc else uc
+                hi_u = uc if ua < uc else ua
+                if pair_slot[lo_u, hi_u] < 0:
+                    pair_slot[lo_u, hi_u] = n_pair_slots
+                    slot_ulo[n_pair_slots] = lo_u
+                    slot_uhi[n_pair_slots] = hi_u
+                    n_pair_slots += 1
+    pref_cap = np.int64(0)
+    if same_read and have_read and max_dp > 0:
+        pref_cap = max_dp if max_dp <= 128 else np.int64(128)
+    eq_pref = np.zeros((3, pref_cap + 1), dtype=np.float64) if pref_cap > 0 else np.empty((0, 0), dtype=np.float64)
+    pair_pref = (
+        np.zeros((n_pair_slots, 5, pref_cap + 1), dtype=np.float64)
+        if (pref_cap > 0 and n_pair_slots > 0)
+        else np.empty((0, 0, 0), dtype=np.float64)
+    )
+    slot_ok = np.zeros(n_pair_slots, dtype=np.bool_) if (pref_cap > 0 and n_pair_slots > 0) else np.empty(0, dtype=np.bool_)
+    if pref_cap > 0:
+        one_me0 = 1.0 - e0
+        p_eq = ba0 * one_me0 + br0 * e0
+        q_eq = br0 * one_me0 + ba0 * e0
+        if p_eq < _PROB_FLOOR:
+            p_eq, q_eq = _PROB_FLOOR, 1.0 - _PROB_FLOOR
+        elif q_eq < _PROB_FLOOR:
+            q_eq, p_eq = _PROB_FLOOR, 1.0 - _PROB_FLOOR
+        a_eq = p_eq * conc
+        b_eq = q_eq * conc
+        for k_i in range(pref_cap):
+            fk = float(k_i)
+            eq_pref[0, k_i + 1] = eq_pref[0, k_i] + math.log(conc + fk)
+            eq_pref[1, k_i + 1] = eq_pref[1, k_i] + math.log(a_eq + fk)
+            eq_pref[2, k_i + 1] = eq_pref[2, k_i] + math.log(b_eq + fk)
+        for sl in range(n_pair_slots):
+            rx = u_rho[slot_ulo[sl]]
+            ry = u_rho[slot_uhi[sl]]
+            r_max = rx if rx >= ry else ry
+            if r_max > 0.0:
+                sx = rx / r_max
+                sy = ry / r_max
+                den10 = sx * ba0 + sy * br0
+                if den10 > 0.0:
+                    w10 = (sx * ba0) / den10
+                    v10 = (sy * br0) / den10
+                else:
+                    w10, v10 = ba0, br0
+                den01 = sy * ba0 + sx * br0
+                if den01 > 0.0:
+                    w01 = (sy * ba0) / den01
+                    v01 = (sx * br0) / den01
+                else:
+                    w01, v01 = ba0, br0
+                s_sum = sx + sy
+                inv_eff = ((4.0 * sx * sy) / (s_sum * s_sum)) * inverse
+            else:
+                w10, v10 = ba0, br0
+                w01, v01 = ba0, br0
+                inv_eff = inverse
+            p10 = w10 * one_me0 + v10 * e0
+            q10 = v10 * one_me0 + w10 * e0
+            p01 = w01 * one_me0 + v01 * e0
+            q01 = v01 * one_me0 + w01 * e0
+            if p10 < _PROB_FLOOR:
+                p10, q10 = _PROB_FLOOR, 1.0 - _PROB_FLOOR
+            elif q10 < _PROB_FLOOR:
+                q10, p10 = _PROB_FLOOR, 1.0 - _PROB_FLOOR
+            if p01 < _PROB_FLOOR:
+                p01, q01 = _PROB_FLOOR, 1.0 - _PROB_FLOOR
+            elif q01 < _PROB_FLOOR:
+                q01, p01 = _PROB_FLOOR, 1.0 - _PROB_FLOOR
+            if inv_eff == 0.0:
+                lp10, lq10 = math.log(p10), math.log(q10)
+                lp01, lq01 = math.log(p01), math.log(q01)
+                for k_i in range(pref_cap):
+                    pair_pref[sl, 0, k_i + 1] = 0.0
+                    pair_pref[sl, 1, k_i + 1] = pair_pref[sl, 1, k_i] + lp10
+                    pair_pref[sl, 2, k_i + 1] = pair_pref[sl, 2, k_i] + lq10
+                    pair_pref[sl, 3, k_i + 1] = pair_pref[sl, 3, k_i] + lp01
+                    pair_pref[sl, 4, k_i + 1] = pair_pref[sl, 4, k_i] + lq01
+                slot_ok[sl] = True
+            elif inv_eff >= _BB_LGAMMA_INV_MIN:
+                c_eff = 1.0 / inv_eff
+                a10 = p10 * c_eff
+                b10 = q10 * c_eff
+                a01 = p01 * c_eff
+                b01 = q01 * c_eff
+                for k_i in range(pref_cap):
+                    fk = float(k_i)
+                    pair_pref[sl, 0, k_i + 1] = pair_pref[sl, 0, k_i] + math.log(c_eff + fk)
+                    pair_pref[sl, 1, k_i + 1] = pair_pref[sl, 1, k_i] + math.log(a10 + fk)
+                    pair_pref[sl, 2, k_i + 1] = pair_pref[sl, 2, k_i] + math.log(b10 + fk)
+                    pair_pref[sl, 3, k_i + 1] = pair_pref[sl, 3, k_i] + math.log(a01 + fk)
+                    pair_pref[sl, 4, k_i + 1] = pair_pref[sl, 4, k_i] + math.log(b01 + fk)
+                slot_ok[sl] = True
+
     # Accumulate exact pairwise sufficient statistics and co-carrier adjacency in one O(N) pass so
     # coordinate ascent and tie-conflict checks run in O(K^3) per site (O(M (N + K^3)) total).
     together = np.zeros((K, K), dtype=np.bool_)
@@ -1952,11 +2106,88 @@ def _refit_yield_loss_site(
         dp = ref + alt
         l00 = alt * log_e[n] + ref * log_1me[n]
         l11 = ref * log_e[n] + alt * log_1me[n]
-        bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_bb and dp > 0) else 0.0
-        lg00, lg01, lg10, lg11 = ordered_yield_mixed_logs(
-            ref, alt, err[n], b_alt[n], b_ref[n], inverse, conc, l00, l11, bb_depth,
-            rho[a, j], rho[c, j], 0.0, 0.0, laws[n, j, 0], laws[n, j, 1], eps, allele_misread, pair_mass[n, j],
-        )
+        used_fast = False
+        lg00 = lg01 = lg10 = lg11 = 0.0
+        if pref_cap > 0 and 0 < dp <= pref_cap:
+            ua = f_u[a]
+            uc = f_u[c]
+            l_eq = eq_pref[1, alt] + eq_pref[2, ref] - eq_pref[0, dp]
+            if ua == uc:
+                l10 = l_eq
+                l01 = l_eq
+                used_fast = True
+            else:
+                lo_u = ua if ua < uc else uc
+                hi_u = uc if ua < uc else ua
+                sl = pair_slot[lo_u, hi_u]
+                if sl >= 0 and slot_ok[sl]:
+                    bb_p = -pair_pref[sl, 0, dp]
+                    l_a = pair_pref[sl, 1, alt] + pair_pref[sl, 2, ref] + bb_p
+                    l_b = pair_pref[sl, 3, alt] + pair_pref[sl, 4, ref] + bb_p
+                    if ua < uc:
+                        l10, l01 = l_a, l_b
+                    else:
+                        l10, l01 = l_b, l_a
+                    used_fast = True
+            if used_fast:
+                top = l00 if l00 >= l11 else l11
+                if l10 > top:
+                    top = l10
+                if l01 > top:
+                    top = l01
+                if l_eq > top:
+                    top = l_eq
+                g00 = math.exp(l00 - top)
+                g11 = math.exp(l11 - top)
+                g10 = math.exp(l10 - top)
+                g01 = math.exp(l01 - top)
+                g_eq = math.exp(l_eq - top)
+                het_scale = 0.5 * (g01 + g10)
+                if g_eq > het_scale:
+                    het_scale = g_eq
+                norm = (g00 + g11) + het_scale
+                if norm <= 0.0:
+                    g00 = g01 = g10 = g11 = g_eq = 1.0 / 3.0
+                else:
+                    inv_norm = 1.0 / norm
+                    g00 *= inv_norm
+                    g11 *= inv_norm
+                    g10 *= inv_norm
+                    g01 *= inv_norm
+                    g_eq *= inv_norm
+                q0 = laws[n, j, 0]
+                q2 = laws[n, j, 1]
+                q1 = 1.0 - (q0 + q2)
+                if q1 < 0.0:
+                    q1 = 0.0
+                bg = (q0 * g00 + q2 * g11) + q1 * g_eq
+                c00, c01, c10, c11 = misread_ordered(g00, g01, g10, g11, allele_misread)
+                keep = 1.0 - eps
+                pm = pair_mass[n, j]
+                wb = (1.0 - pm) * bg
+                p00 = pm * (keep * c00 + eps * bg) + wb
+                p01 = pm * (keep * c01 + eps * bg) + wb
+                p10 = pm * (keep * c10 + eps * bg) + wb
+                p11 = pm * (keep * c11 + eps * bg) + wb
+                lg00 = math.log(p00 if p00 > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR)
+                lg01 = math.log(p01 if p01 > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR)
+                lg10 = math.log(p10 if p10 > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR)
+                lg11 = math.log(p11 if p11 > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR)
+        if not used_fast:
+            if use_bb and dp > 0:
+                if dp <= 24:
+                    prod = conc
+                    for jj in range(1, dp):
+                        prod *= conc + jj
+                    bb_depth = -math.log(prod)
+                else:
+                    bb_depth = lgamma_conc - math.lgamma(dp + conc)
+            else:
+                bb_depth = 0.0
+            lg00, lg01, lg10, lg11 = ordered_yield_mixed_logs(
+                ref, alt, err[n], b_alt[n], b_ref[n], inverse, conc, l00, l11, bb_depth,
+                rho[a, j], rho[c, j], 0.0, 0.0, laws[n, j, 0], laws[n, j, 1], eps, allele_misread, pair_mass[n, j],
+            )
         if a == c:
             dh = lg11 - lg00
             mf = mass_first[n, j]

@@ -20,11 +20,33 @@ from .transitions import destination_law, edge_morgans, reset_probabilities
 
 
 def cache_row_bytes(n_sites: int, n_labels: int, n_bins: int) -> int:
-    """Bytes per sample for untempered ordered scores, two masks and the window design.
+    """Bytes per sample for exact float64 symmetric-packed untempered scores, two masks and the window design.
 
-    Allow 2 KiB per row for the index, key and array headers even if each insertion is a singleton.
+    Diploid pair emissions are symmetric in ``(a, b)``, so storing only the ``L * (L + 1) // 2`` upper triangle
+    preserves exact float64 values while nearly halving pilot cache memory (F211).
     """
-    return 8 * ((n_labels * n_labels + 2) * n_bins + 1) + 2 * n_sites + 2048
+    n_pairs = n_labels * (n_labels + 1) // 2
+    return 8 * ((n_pairs + 2) * n_bins + 1) + 2 * n_sites + 512
+
+
+_SYM_INDEX_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _sym_pair_indices(n_labels: int) -> tuple[np.ndarray, np.ndarray]:
+    """Cached ``(upper_flat, expand_flat)`` mapping between ``L*L`` ordered pairs and ``L*(L+1)//2`` packed pairs."""
+    hit = _SYM_INDEX_CACHE.get(n_labels)
+    if hit is not None:
+        return hit
+    left, right = np.triu_indices(n_labels)
+    upper_flat = np.ascontiguousarray(left * n_labels + right, dtype=np.int64)
+    expand = np.empty((n_labels, n_labels), dtype=np.int64)
+    expand[left, right] = expand[right, left] = np.arange(len(left), dtype=np.int64)
+    expand_flat = np.ascontiguousarray(expand.ravel(), dtype=np.int64)
+    upper_flat.setflags(write=False)
+    expand_flat.setflags(write=False)
+    pair = (upper_flat, expand_flat)
+    _SYM_INDEX_CACHE[n_labels] = pair
+    return pair
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +157,9 @@ class ProjectedBuilder:
         contig = emissions.contig_columns(np.asarray(sites, dtype=np.int64), columns)
         first, stop, step = samples.indices(reads.counts.shape[0])
 
+        n_labels = len(alt_probability) + 1
+        upper_flat, expand_flat = _sym_pair_indices(n_labels)
+
         def build(start, end):
             positions = reads.positions[contig]
             rows = np.arange(start, end, step, dtype=np.int64)
@@ -164,11 +189,10 @@ class ProjectedBuilder:
                 resets = reset_probabilities(edge_morgans(centers, self.genetic_map), config.initial_switch_rate)
                 prior = destination_law(len(alt), self.mass)
                 correction = coherent_likelihood(tape, initial, raw, 1.0 / design.divisor(self.path_correlation), prior, resets)
-                left, right = np.triu_indices(len(alt))
-                index = np.empty((len(alt), len(alt)), np.int64)
-                index[left, right] = index[right, left] = np.arange(len(left))
-                raw += correction[:, index.ravel(), :]
-            return _Scores(start, raw, flags, informative, design)
+                packed = np.ascontiguousarray(raw[:, upper_flat, :] + correction, dtype=np.float64)
+            else:
+                packed = np.ascontiguousarray(raw[:, upper_flat, :], dtype=np.float64)
+            return _Scores(start, packed, flags, informative, design)
 
         def _record_design(design_obj: emissions.WindowDesign, info_arr: np.ndarray) -> None:
             if step == 1 and stop > first:
@@ -184,7 +208,8 @@ class ProjectedBuilder:
         if not self.cache_bytes or step != 1 or stop <= first:
             fresh = build(first, stop)
             _record_design(fresh.design, fresh.informative)
-            return fresh.raw / fresh.design.divisor(site_correlation)[:, None, :], fresh.flags, fresh.informative
+            scaled = fresh.raw / fresh.design.divisor(site_correlation)[:, None, :]
+            return np.ascontiguousarray(scaled[:, expand_flat, :]), fresh.flags, fresh.informative
 
         # Histories depend on the complete panel and the original marker axis. They are independent
         # across samples. Strength changes only the final divisor, including on overlapping requests.
@@ -200,10 +225,10 @@ class ProjectedBuilder:
         # populate _cache, preventing rejected trials from consuming cache_bytes or lingering in RAM.
         if path_only and cached is None:
             fresh = build(first, stop)
-            return fresh.raw / fresh.design.divisor(site_correlation)[:, None, :], fresh.flags, fresh.informative
+            scaled = fresh.raw / fresh.design.divisor(site_correlation)[:, None, :]
+            return np.ascontiguousarray(scaled[:, expand_flat, :]), fresh.flags, fresh.informative
         if cached is None:
             cached = {}
-        n_labels = len(alt_probability) + 1
         row_bytes = cache_row_bytes(len(contig), n_labels, len(bin_starts))
         result = None
         design_size = design_eff = design_wt = None
@@ -234,7 +259,8 @@ class ProjectedBuilder:
             divisor = sub_design.divisor(site_correlation)[:, None, :]
             if start == first and end == stop:
                 _record_design(sub_design, block.informative[take])
-                return block.raw[take] / divisor, block.flags[take], block.informative[take]
+                scaled = block.raw[take] / divisor
+                return np.ascontiguousarray(scaled[:, expand_flat, :]), block.flags[take], block.informative[take]
             if result is None:
                 result = np.empty((stop - first, n_labels * n_labels, len(bin_starts)), dtype=np.float64)
                 flags = np.empty((stop - first, len(contig)), dtype=np.bool_)
@@ -243,7 +269,8 @@ class ProjectedBuilder:
                 design_eff = np.empty((stop - first, len(bin_starts)), dtype=np.float64)
                 design_wt = np.empty(stop - first, dtype=np.float64)
             dest = slice(start - first, end - first)
-            np.divide(block.raw[take], divisor, out=result[dest])
+            scaled = block.raw[take] / divisor
+            result[dest] = scaled[:, expand_flat, :]
             flags[dest] = block.flags[take]
             informative[dest] = block.informative[take]
             design_size[dest] = sub_design.size

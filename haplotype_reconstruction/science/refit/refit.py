@@ -1555,6 +1555,10 @@ def class_priors(
     penalty = np.full(classes, np.inf)
     bound = np.zeros(classes, dtype=bool)
     n_groups = len(groups)
+    # Precompute exp(+-centres) once across all groups (exact match to _prior_score; F119).
+    large_all = centres > 30.0
+    exp_neg_all = np.exp(-np.where(large_all, centres, 0.0))
+    exp_pos_all = np.exp(np.where(large_all, 0.0, centres))
     for number, group in enumerate(groups):
         own = group_info[number]
         # Smooth local Empirical-Bayes borrowing from neighboring carrier classes weighted by exp(-|d|).
@@ -1568,23 +1572,82 @@ def class_priors(
         used = counts > 0.0
         c = floor
         if used.any():
-            gains, weights = centres[used], counts[used]
+            used_l = used & large_all
+            used_s = used & ~large_all
+            s_l = exp_neg_all[used_l]
+            om_s = 1.0 - s_l
+            w_l = counts[used_l]
+            x_s = exp_pos_all[used_s]
+            xm1 = x_s - 1.0
+            w_s = counts[used_s]
             # Constant conservative pseudo-negative count smooths small total-cell runs continuously toward floor
             # without depending on zero-gain cells or jumping at MINIMUM_CLASS_CELLS.
             beta_neg = _EB_CONSERVATIVE_NEG
-            if _prior_score(floor, gains, weights, beta_neg) <= 0.0:
+
+            def _score_and_deriv(p_val: float) -> tuple[float, float]:
+                val = 0.0
+                der = 0.0
+                if w_l.size:
+                    ratio_l = om_s / (p_val + (1.0 - p_val) * s_l)
+                    val += float(np.dot(w_l, ratio_l))
+                    der -= float(np.dot(w_l, ratio_l * ratio_l))
+                if w_s.size:
+                    ratio_s = xm1 / ((1.0 - p_val) + p_val * x_s)
+                    val += float(np.dot(w_s, ratio_s))
+                    der -= float(np.dot(w_s, ratio_s * ratio_s))
+                if beta_neg > 0.0:
+                    inv_omp = 1.0 / (1.0 - p_val)
+                    val -= beta_neg * inv_omp
+                    der -= beta_neg * inv_omp * inv_omp
+                return val, der
+
+            f_lo, d_lo = _score_and_deriv(floor)
+            if f_lo <= 0.0:
                 c = floor
-            elif _prior_score(0.5, gains, weights, beta_neg) >= 0.0:
-                c = 0.5
             else:
-                low, high = floor, 0.5
-                for _ in range(100):
-                    middle = 0.5 * (low + high)
-                    if _prior_score(middle, gains, weights, beta_neg) > 0.0:
-                        low = middle
-                    else:
-                        high = middle
-                c = 0.5 * (low + high)
+                f_hi, _ = _score_and_deriv(0.5)
+                if f_hi >= 0.0:
+                    c = 0.5
+                else:
+                    # Strictly decreasing score (strictly concave mixture LL): safeguarded Newton-bisection.
+                    low, high = floor, 0.5
+                    p_cur = floor - f_lo / d_lo if d_lo < 0.0 else 0.5 * (low + high)
+                    if not (low < p_cur < high) or (low > 0.0 and p_cur <= 10.0 * low and high > 1e4 * low):
+                        p_cur = math.sqrt(low * high) if (low > 0.0 and high > 4.0 * low) else 0.5 * (low + high)
+                    for _ in range(64):
+                        f_cur, d_cur = _score_and_deriv(p_cur)
+                        if f_cur == 0.0:
+                            low = high = p_cur
+                            break
+                        if f_cur > 0.0:
+                            low = p_cur
+                        else:
+                            high = p_cur
+                        if high - low <= 4.0 * float(np.spacing(max(p_cur, floor))):
+                            break
+                        p_next = p_cur - f_cur / d_cur if d_cur < 0.0 else 0.5 * (low + high)
+                        if f_cur > 0.0 and p_next <= low:
+                            p_probe = min(high, low + 4.0 * float(np.spacing(max(low, floor))))
+                            if p_probe <= low:
+                                break
+                            if _score_and_deriv(p_probe)[0] <= 0.0:
+                                high = p_probe
+                                break
+                            low = p_probe
+                        elif f_cur < 0.0 and p_next >= high:
+                            p_probe = max(low, high - 4.0 * float(np.spacing(max(high, floor))))
+                            if p_probe >= high:
+                                break
+                            if _score_and_deriv(p_probe)[0] >= 0.0:
+                                low = p_probe
+                                break
+                            high = p_probe
+                        elif f_cur > 0.0 and low > 0.0 and high > 1e4 * low and 1.25 * p_cur <= p_next <= 4.0 * p_cur:
+                            p_next = math.sqrt(low * high)
+                        if not (low < p_next < high):
+                            p_next = math.sqrt(low * high) if (low > 0.0 and high > 4.0 * low) else 0.5 * (low + high)
+                        p_cur = p_next
+                    c = 0.5 * (low + high)
         for index in group:
             merged[index] = number
             coefficient[index] = c

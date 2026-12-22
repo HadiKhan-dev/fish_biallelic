@@ -43,6 +43,7 @@ Invariant: Only changed ordered pool content triggers additional count evidence;
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import hashlib
 import math
@@ -509,6 +510,11 @@ _UNSAVED = frozenset(
         "_pool_key",
         "_state_cache",
         "_state_gen",
+        "_shared_replay",
+        "_terminal_snapshots",
+        "_restore_terminal",
+        "_binned_block_cache",
+        "_binned_block_keys",
     }
 )
 # CountStep attributes a snapshot does not hold: its callbacks into the search, lock, shared tie counter, the
@@ -539,6 +545,32 @@ _COUNT_STEP_UNSAVED = frozenset(
 )
 
 
+@dataclasses.dataclass
+class _SharedReplayState:
+    """Pure immutable inputs and bounded pure-function caches shared across bounded replays of one search_panel call."""
+
+    binning: Any
+    base_penalty: np.ndarray
+    penalty: np.ndarray
+    layout: Any
+    static_totals: list[np.ndarray]
+    static_flat: Any
+    beam_cache: dict[tuple[int, tuple[tuple[tuple[int, int], int], ...]], Panel] | None
+    forwards_cache: dict[PanelKey, PanelForwards]
+    births_by_set: dict[PanelKey, dict[bytes, np.ndarray]]
+    switch_counts: dict[PanelKey, int]
+    terminal_snapshots: dict[tuple[Any, ...], dict[str, Any]] | None
+
+    def clear_caches(self) -> None:
+        if self.beam_cache is not None:
+            self.beam_cache.clear()
+        self.forwards_cache.clear()
+        self.births_by_set.clear()
+        self.switch_counts.clear()
+        if self.terminal_snapshots is not None:
+            self.terminal_snapshots.clear()
+
+
 class PanelSearch:
     """One join's certified panel search (see the module docstring); :meth:`run` executes it.
 
@@ -555,6 +587,8 @@ class PanelSearch:
     work or tie counter. state_key digests it; a replay whose key equals an earlier execution's adopts that
     execution's continuation (alternatives.ReplayMerge, AJ29).
     """
+
+    _accepts_precomputed_splice = True
 
     STATE_FIELDS = (
         "selected",
@@ -603,7 +637,16 @@ class PanelSearch:
         genetic_map: Any,
         corrected: bool = False,
         nearest_log: count_geometry.NearestLog | None = None,
+        _shared_replay: _SharedReplayState | None = None,
+        _restore_terminal: dict[str, Any] | None = None,
+        _binned_block_cache: dict[tuple[int, str], np.ndarray] | None = None,
+        _binned_block_keys: tuple[str, ...] | None = None,
     ) -> None:
+        self._shared_replay = _shared_replay
+        self._terminal_snapshots = None if _shared_replay is None else _shared_replay.terminal_snapshots
+        self._restore_terminal = _restore_terminal
+        self._binned_block_cache = _binned_block_cache
+        self._binned_block_keys = _binned_block_keys
         self.tie_settings = tie_settings
         self.choice_plan = choice_plan
         self.merge = merge
@@ -641,27 +684,39 @@ class PanelSearch:
             candidates = _paths(beam)
         if not candidates:
             raise ValueError("a join needs at least one beam path")
-        self.binning = _bin_inputs(inputs.blocks, genetic_map, config)
-        # Per-edge copying-model switch penalties at the path strength (base_penalty), scaled by the
-        # continuous Morgan batch-length factor (emissions.switch_penalties).
-        self.base_penalty = emissions.base_switch_penalties(inputs.blocks, self.binning.bin_morgans, corrected)
-        self.penalty = np.ascontiguousarray(
-            self.base_penalty
-            * emissions.length_factor(
-                self.binning.span_morgans,
-                config.length_reference_morgans,
-                n_sites=self.binning.total_sites,
-                reference_sites=config.length_reference_sites,
-            ),
-            dtype=np.float64,
-        )
+        if _shared_replay is not None:
+            self.binning = _shared_replay.binning
+            self.base_penalty = _shared_replay.base_penalty
+            self.penalty = _shared_replay.penalty
+            self.layout = _shared_replay.layout
+        else:
+            self.binning = _bin_inputs(inputs.blocks, genetic_map, config)
+            # Per-edge copying-model switch penalties at the path strength (base_penalty), scaled by the
+            # continuous Morgan batch-length factor (emissions.switch_penalties).
+            self.base_penalty = emissions.base_switch_penalties(inputs.blocks, self.binning.bin_morgans, corrected)
+            self.penalty = np.ascontiguousarray(
+                self.base_penalty
+                * emissions.length_factor(
+                    self.binning.span_morgans,
+                    config.length_reference_morgans,
+                    n_sites=self.binning.total_sites,
+                    reference_sites=config.length_reference_sites,
+                ),
+                dtype=np.float64,
+            )
+            self.layout = (
+                emissions.binned_emissions(
+                    inputs,
+                    self.binning,
+                    self.claim,
+                    block_cache=_binned_block_cache,
+                    block_keys=_binned_block_keys,
+                )
+                if shared_layout is None
+                else shared_layout
+            )
         # The founder path code of this batch's span (count_criterion.founder_code over its prepared rows).
         self.code = founder_code
-        self.layout = (
-            emissions.binned_emissions(inputs, self.binning, self.claim)
-            if shared_layout is None
-            else shared_layout
-        )
         self.total_bins = self.layout.total_bins
         self.block_offsets = np.ascontiguousarray(self.layout.offsets[:-1], dtype=np.int64)
         self.block_sizes = [int(k) for k in self.layout.founders]
@@ -678,7 +733,9 @@ class PanelSearch:
         self._state_gen: dict[str, int] = {}
         self._terminal_choices = 0
         self.seed_families: dict[str, list[dict[str, Any]]] = {}
-        self._switch_counts: dict[PanelKey, int] = {}
+        self._switch_counts: dict[PanelKey, int] = (
+            {} if _shared_replay is None else _shared_replay.switch_counts
+        )
         self.counter = CountStep(
             layout=self.layout,
             penalty=self.penalty,
@@ -703,9 +760,17 @@ class PanelSearch:
         self.candidates: Panel = cast("Panel", None)
         self.candidate_array = self.candidate_workspace = None
         self.capacity = 0
-        self.beam_cache: dict[tuple[int, tuple[tuple[tuple[int, int], int], ...]], Panel] = {}
-        self.forwards_cache: dict[PanelKey, PanelForwards] = {}
-        self.births_by_set: dict[PanelKey, dict[bytes, np.ndarray]] = {}
+        self.beam_cache: dict[tuple[int, tuple[tuple[tuple[int, int], int], ...]], Panel] = (
+            {}
+            if (_shared_replay is None or _shared_replay.beam_cache is None)
+            else _shared_replay.beam_cache
+        )
+        self.forwards_cache: dict[PanelKey, PanelForwards] = (
+            {} if _shared_replay is None else _shared_replay.forwards_cache
+        )
+        self.births_by_set: dict[PanelKey, dict[bytes, np.ndarray]] = (
+            {} if _shared_replay is None else _shared_replay.births_by_set
+        )
         self.birth_sets = BIRTH_SETS
         self.forwards_kept = FORWARDS_KEPT
         self._cache_lock = threading.Lock()
@@ -741,72 +806,85 @@ class PanelSearch:
             state_revisits=0,
             count_backstop_reached=False,
         )
+        if _shared_replay is not None:
+            self.static_totals = _shared_replay.static_totals
+            self._static_flat = _shared_replay.static_flat
+        else:
+            self.static_totals = [self.layout.block(j).sum(axis=2) for j in range(self.blocks)]
+            self._static_flat = pack_static_totals(self.static_totals)
         # The start: the anchor-covering panel of largest likelihood (tie classes of the join log
         # likelihood, the panel's content inside a class). It only seeds the search; the count rule
         # decides the panel size.
         self.initialization = []
         # None until set_panel installs the start panel below (nothing reads it before).
         self.selected: Panel = cast("Panel", None)
-        initial_panels = set()
-        trials = []
-        for anchor in range(self.blocks):
-            seen = set()
-            trial = []
-            anchor_candidates = (
-                candidates
-                if self.initial_family is None
-                else [
-                    self.initial_family.first_covering(anchor, row)
-                    for row in (
-                        range(self.initial_family.founders[anchor] - 1, -1, -1)
-                        if self.initial_family.reverse
-                        else range(self.initial_family.founders[anchor])
-                    )
-                ]
-            )
-            for path in anchor_candidates:
-                if path[anchor] not in seen:
-                    trial.append(path)
-                    seen.add(path[anchor])
-            signature = tie_rules.panel_key(trial)
-            if signature in initial_panels:
-                continue
-            initial_panels.add(signature)
-            trial_scores = self._score(trial)
-            trial_ll = float(trial_scores.sum())
-            self.initialization.append(InitialPanel(anchor, len(trial), trial_ll))
-            trials.append((trial_ll, signature, anchor, trial_scores))
-        best = self.class_winner(
-            "assembly.join_start",
-            trials,
-            lambda item: item[0],
-            lambda item: item[1],
-            census_key="start",
-            quantum_kind="join_ll_wide",
-            link=lambda item: self.panel_link(item[1]),
-            panel=lambda item: item[1],
-        )
-        self.set_panel(best[1], best[3], best[0])
-        self.selected_anchor = best[2]
-        self.count_states.add(tie_rules.panel_key(self.selected))
-        self.start_size = len(self.selected)
-        self.count["start_size"] = self.start_size
-        # Panel size at the start and after every count change, and the changes that deleted a
-        # path without sequence of its own (count_criterion.pre_cycle_count).
-        self.sizes = [self.start_size]
-        self.cleanup_steps: set[int] = set()
-        self.static_totals = [self.layout.block(j).sum(axis=2) for j in range(self.blocks)]
-        self._static_flat = pack_static_totals(self.static_totals)
-        self._set_pool(self.original_pool)
-        if self.initial_family is not None:
-            self.events.append(
-                dict(
-                    stage="beam_covering_proposals",
-                    represented_paths=self.initial_family.cardinality,
-                    proposed_paths=len(candidates),
-                    complete=False,
+        if _restore_terminal is not None:
+            # Terminal prefix snapshot restores exact initialization, selected panel, pool, and state in _search().
+            self.baseline_scores = np.empty(0, dtype=np.float64)
+            self.likelihood = 0.0
+            self.selected_anchor = 0
+            self.start_size = 0
+            self.sizes = []
+            self.cleanup_steps: set[int] = set()
+        else:
+            initial_panels = set()
+            trials = []
+            for anchor in range(self.blocks):
+                seen = set()
+                trial = []
+                anchor_candidates = (
+                    candidates
+                    if self.initial_family is None
+                    else [
+                        self.initial_family.first_covering(anchor, row)
+                        for row in (
+                            range(self.initial_family.founders[anchor] - 1, -1, -1)
+                            if self.initial_family.reverse
+                            else range(self.initial_family.founders[anchor])
+                        )
+                    ]
                 )
+                for path in anchor_candidates:
+                    if path[anchor] not in seen:
+                        trial.append(path)
+                        seen.add(path[anchor])
+                signature = tie_rules.panel_key(trial)
+                if signature in initial_panels:
+                    continue
+                initial_panels.add(signature)
+                trial_scores = self._score(trial)
+                trial_ll = float(trial_scores.sum())
+                self.initialization.append(InitialPanel(anchor, len(trial), trial_ll))
+                trials.append((trial_ll, signature, anchor, trial_scores))
+            best = self.class_winner(
+                "assembly.join_start",
+                trials,
+                lambda item: item[0],
+                lambda item: item[1],
+                census_key="start",
+                quantum_kind="join_ll_wide",
+                link=lambda item: self.panel_link(item[1]),
+                panel=lambda item: item[1],
             )
+            self.set_panel(best[1], best[3], best[0])
+            self.selected_anchor = best[2]
+            self.count_states.add(tie_rules.panel_key(self.selected))
+            self.start_size = len(self.selected)
+            self.count["start_size"] = self.start_size
+            # Panel size at the start and after every count change, and the changes that deleted a
+            # path without sequence of its own (count_criterion.pre_cycle_count).
+            self.sizes = [self.start_size]
+            self.cleanup_steps: set[int] = set()
+            self._set_pool(self.original_pool)
+            if self.initial_family is not None:
+                self.events.append(
+                    dict(
+                        stage="beam_covering_proposals",
+                        represented_paths=self.initial_family.cardinality,
+                        proposed_paths=len(candidates),
+                        complete=False,
+                    )
+                )
 
     # -- tie classes -----------------------------------------------------------------------------
 
@@ -1026,6 +1104,39 @@ class PanelSearch:
             plan=None if plan is None else (tuple(plan.observed), tuple(plan.excluded)),
         )
 
+    def _make_terminal_snapshot(self, loop: _Loop, t2_capped: bool, stall_capped: bool) -> dict[str, Any]:
+        """Deep snapshot of semantic state immediately before ``_continue_terminal_family`` for bounded replays."""
+        skip = _UNSAVED | frozenset({"beam_cache", "_switch_counts"})
+        plan = self.choice_plan
+        return dict(
+            state={name: copy.deepcopy(value) for name, value in vars(self).items() if name not in skip},
+            count_step={
+                name: copy.deepcopy(value) for name, value in vars(self.counter).items() if name not in _COUNT_STEP_UNSAVED
+            },
+            loop=dataclasses.replace(loop),
+            plan=None if plan is None else (tuple(plan.observed), tuple(plan.excluded)),
+            t2_capped=bool(t2_capped),
+            stall_capped=bool(stall_capped),
+        )
+
+    def _apply_terminal_snapshot(self, saved: dict[str, Any]) -> tuple[_Loop, bool, bool]:
+        """Restore a terminal prefix snapshot; resets execution-local work counters to count only new work."""
+        for name, value in saved["state"].items():
+            setattr(self, name, copy.deepcopy(value))
+        self.evaluations = 0
+        self._state_cache = {}
+        self._state_gen = {}
+        capacity = self.capacity
+        self._set_pool(self.candidates)
+        self.capacity = capacity
+        vars(self.counter).update(copy.deepcopy(saved["count_step"]))
+        self.counter.exact_scores = 0
+        self.counter.exact_sample_scores = 0
+        if saved["plan"] is not None and self.choice_plan is not None:
+            self.choice_plan.observed = list(saved["plan"][0])
+            self.choice_plan.excluded = list(saved["plan"][1])
+        return dataclasses.replace(saved["loop"]), bool(saved["t2_capped"]), bool(saved["stall_capped"])
+
     def _restore(self, saved: dict[str, Any]) -> _Loop:
         """Continue a snapshot (_snapshot) on this search, freshly constructed from the same inputs and plan: its
         constants and caches are the snapshot's own by construction (caches of pure functions refill with equal
@@ -1209,6 +1320,7 @@ class PanelSearch:
         slots=None,
         refit_scores=None,
         key=None,
+        precomputed_splice=None,
     ):
         """Bound every same-count move of N(P, pool) (or only replacements by pool paths).
 
@@ -1239,13 +1351,61 @@ class PanelSearch:
         )
         splice_table = None
         if has_splice:
-            g_last = (
-                np.ascontiguousarray(forwards.scores, dtype=np.float64)
-                if forwards.total_bins > 0
-                else None
-            )
-            splice_table = splice_totals(self.layout, rows, self.penalty, g_last=g_last, wanted=wanted)
-            splice_work["tables"] += 1
+            k_panel = len(panel)
+            pkey_tuple = tuple(map(tuple, panel))
+            if precomputed_splice is not None:
+                s_path_set, s_table = precomputed_splice
+                if pkey_tuple == s_path_set:
+                    splice_table = s_table
+                elif k_panel == len(s_path_set) and tuple(sorted(set(pkey_tuple))) == s_path_set:
+                    pos_of = {p: idx for idx, p in enumerate(s_path_set)}
+                    remapped = np.full((s_table.shape[0], k_panel * (k_panel - 1) // 2), -np.inf, dtype=np.float64)
+                    for f in range(k_panel):
+                        pf = pos_of[pkey_tuple[f]]
+                        for g in range(f + 1, k_panel):
+                            if wanted is not None and not (wanted[f] or wanted[g]):
+                                continue
+                            pg = pos_of[pkey_tuple[g]]
+                            a, b = (pf, pg) if pf < pg else (pg, pf)
+                            remapped[:, pair_column(k_panel, f, g)] = s_table[:, pair_column(k_panel, a, b)]
+                    splice_table = remapped
+            if splice_table is None:
+                g_last = (
+                    np.ascontiguousarray(forwards.scores, dtype=np.float64)
+                    if forwards.total_bins > 0
+                    else None
+                )
+                # Deduplicate identical wanted rows (e.g. pass-0 duplicate-seed P + [P[seed]]):
+                # splice(first, g) == splice(dup, g) identically, halving pass-0 splice_totals work.
+                dup_map: list[tuple[int, int]] = []
+                eff_wanted = wanted
+                if wanted is not None:
+                    first_of: dict[Path, int] = {}
+                    dedup_w = wanted.copy()
+                    for idx_r, p in enumerate(pkey_tuple):
+                        if not wanted[idx_r]:
+                            continue
+                        prev_i = first_of.get(p)
+                        if prev_i is not None:
+                            dedup_w[idx_r] = False
+                            dup_map.append((prev_i, idx_r))
+                        else:
+                            first_of[p] = idx_r
+                    if dup_map:
+                        eff_wanted = dedup_w
+                splice_table = splice_totals(self.layout, rows, self.penalty, g_last=g_last, wanted=eff_wanted)
+                if dup_map:
+                    splice_table = splice_table.copy()
+                    for src_f, dst_f in dup_map:
+                        for g in range(k_panel):
+                            if g == src_f or g == dst_f:
+                                continue
+                            a0, b0 = (src_f, g) if src_f < g else (g, src_f)
+                            a1, b1 = (dst_f, g) if dst_f < g else (g, dst_f)
+                            splice_table[:, pair_column(k_panel, a1, b1)] = splice_table[
+                                :, pair_column(k_panel, a0, b0)
+                            ]
+                splice_work["tables"] += 1
         bounds, sample_bounds = lower_bounds(
             moves,
             forwards,
@@ -1349,10 +1509,11 @@ class PanelSearch:
             move_row = replaced_row(moves, move)
             row = move_row if move_row is not None and panel[move_row] == removed_path else panel.index(removed_path)
             shared = None
+            has_live = refit_scores is not None and hasattr(refit_scores, "get_live")
             if refit_scores is not None:
                 shared = (tuple(sorted(path for i, path in enumerate(panel) if i != row)), added_path)
                 with self.tie_lock:
-                    found = refit_scores.get(shared)
+                    found = refit_scores.get_live(shared) if has_live else refit_scores.get(shared)
                 if found is not None:
                     return found
             self.claim()
@@ -1367,11 +1528,14 @@ class PanelSearch:
             result = -2.0 * trial_ll, (trial_ll, values)
             if shared is not None:
                 with self.tie_lock:
-                    existing = refit_scores.get(shared)
-                    if existing is None:
-                        refit_scores[shared] = result
+                    if has_live:
+                        result = refit_scores.set_live(shared, result)
                     else:
-                        result = existing
+                        existing = refit_scores.get(shared)
+                        if existing is None:
+                            refit_scores[shared] = result
+                        else:
+                            result = existing
             return result
 
         q_ll = self._quantum(panel_ll)
@@ -1964,8 +2128,22 @@ class PanelSearch:
     def _search(self) -> JoinOutcome:
         config = self.config
         saved = None if self.progress is None else self.progress.take("search")
+        enter_loop = True
+        final_forwards = None
         if saved is not None:
             loop = self._restore(saved)
+            resumed = True
+        elif self._restore_terminal is not None:
+            loop, t2_capped, stall_capped = self._apply_terminal_snapshot(self._restore_terminal)
+            self._restore_terminal = None
+            resumed = False
+            if not self._continue_terminal_family():
+                if t2_capped or stall_capped or loop.backstop_reached:
+                    loop.backstop_reached = True
+                else:
+                    loop.certified = True
+                final_forwards = self.panel_forwards(self.selected)
+                enter_loop = False
         else:
             loop = _Loop(
                 quota=config.paths_per_endpoint,
@@ -1973,11 +2151,10 @@ class PanelSearch:
                 quota_backstop=config.paths_per_endpoint * 2**POOL_EXTENDED_DOUBLINGS,
                 largest_pool=len(self.candidates),
             )
+            resumed = False
         # A resumed search re-enters the loop at the boundary its snapshot was taken at, past that boundary's merge
         # check (the snapshot holds its effect) and its own snapshot.
-        resumed = saved is not None
-        final_forwards = None
-        while True:
+        while enter_loop:
             # A sweep boundary: the rest of the search reads only the state STATE_FIELDS and loop hold (AJ29).
             if not resumed:
                 if self.merge is not None:
@@ -2120,6 +2297,17 @@ class PanelSearch:
                         stall_capped = stall_capped or _saw_count_cap(self.events, events_before, self.likelihood)
                 t2_capped = t2_capped or bool(record.get("survivor_cap_reached"))
             if not accepted:
+                if (
+                    self._terminal_snapshots is not None
+                    and self.choice_plan is not None
+                    and self._plateau_candidates
+                    and len(self._terminal_snapshots) < MAX_BRANCHES
+                ):
+                    prefix_key = tuple(self.choice_plan.observed)
+                    if prefix_key not in self._terminal_snapshots:
+                        self._terminal_snapshots[prefix_key] = self._make_terminal_snapshot(
+                            loop, t2_capped, stall_capped
+                        )
                 if self._continue_terminal_family():
                     # No fresh sweep/backstop/quota budget and no improvement
                     # counter. The chosen neighbor must pass its own continuation.
@@ -2205,6 +2393,8 @@ def search_panel(
     genetic_map: Any,
     corrected: bool = False,
     nearest_log: count_geometry.NearestLog | None = None,
+    _binned_block_cache: dict[tuple[int, str], np.ndarray] | None = None,
+    _binned_block_keys: tuple[str, ...] | None = None,
 ) -> JoinOutcome:
     """The certified panel of one joined batch.
 
@@ -2240,18 +2430,28 @@ def search_panel(
     from .alternatives import ReplayLoop, ReplayMerge, resolve_replays, run_bounded_replays
 
     shared_layout = None
+    shared_replay: _SharedReplayState | None = None
     last_search = None
     shared_counter = counter if counter is not None else ties.SharedCounter()
+    census_on = label is not None and ties.census_enabled(sink=tie_settings.census)
     if replay_merge not in ("on", "off", "verify"):
         raise ValueError(f"unknown replay merge mode: {replay_merge}")
     # One execution has nothing to merge with.
     merge = ReplayMerge(verify=replay_merge == "verify") if replay_merge != "off" and max_branches > 1 else None
 
     def run(plan):
-        nonlocal shared_layout, last_search
-        # Only emissions are immutable shared state. Born paths, count cycles,
-        # candidate pools, histories and caches start from the original inputs.
+        nonlocal shared_layout, shared_replay, last_search
+        # Semantic search state starts fresh for every execution; immutable inputs and bounded
+        # pure-function caches (emissions, beam outputs, PanelForwards, switch counts) are reused,
+        # and deterministic terminal-choice prefix snapshots avoid re-running identical pre-choice work (F056).
         last_search = None
+        restore_terminal = None
+        if shared_replay is not None and shared_replay.terminal_snapshots and plan.forced:
+            for cut in range(len(plan.forced) - 1, -1, -1):
+                hit = shared_replay.terminal_snapshots.get(plan.forced[:cut])
+                if hit is not None:
+                    restore_terminal = hit
+                    break
         last_search = PanelSearch(
             inputs,
             beam,
@@ -2273,17 +2473,45 @@ def search_panel(
             genetic_map=genetic_map,
             corrected=corrected,
             nearest_log=nearest_log,
+            _shared_replay=shared_replay,
+            _restore_terminal=restore_terminal,
+            _binned_block_cache=_binned_block_cache,
+            _binned_block_keys=_binned_block_keys,
         )
         shared_layout = last_search.layout
+        if shared_replay is None and max_branches > 1:
+            snaps = {} if (progress is None and not census_on) else None
+            shared_replay = _SharedReplayState(
+                binning=last_search.binning,
+                base_penalty=last_search.base_penalty,
+                penalty=last_search.penalty,
+                layout=last_search.layout,
+                static_totals=last_search.static_totals,
+                static_flat=last_search._static_flat,
+                beam_cache=None if census_on else last_search.beam_cache,
+                forwards_cache=last_search.forwards_cache,
+                births_by_set=last_search.births_by_set,
+                switch_counts=last_search._switch_counts,
+                terminal_snapshots=snaps,
+            )
+            last_search._shared_replay = shared_replay
+            last_search._terminal_snapshots = snaps
         try:
             outcome = last_search.run()
             if merge is not None:
                 merge.complete(last_search, outcome)
             return outcome
         finally:
-            # The finished CountStep owns bound callbacks to this search. Break
-            # that cycle so sequential branches release their large caches now.
+            # Break reference cycles and release per-execution scratch immediately via refcounting
+            # so sequential hierarchy branches never need gc.collect() (F084/F085).
             last_search.counter = None
+            last_search.beam_runner = None
+            last_search.sweep_forwards = None
+            last_search._state_cache.clear()
+            if shared_replay is None:
+                last_search.forwards_cache.clear()
+                last_search.births_by_set.clear()
+                last_search.beam_cache.clear()
 
     saved = None if progress is None else progress.take("replays")
     loop = ReplayLoop() if saved is None else saved["loop"]
@@ -2293,41 +2521,50 @@ def search_panel(
     def replay_state():
         return dict(loop=loop, merge=None if merge is None else merge.state())
 
-    with progress_frame(progress, "replays", replay_state):
-        replay = run_bounded_replays(run, max_branches=max_branches, loop=loop)
+    try:
+        with progress_frame(progress, "replays", replay_state):
+            replay = run_bounded_replays(run, max_branches=max_branches, loop=loop)
 
-    # A failed forced prefix may have raised during construction. Reuse the
-    # immutable layout directly for finalist priors rather than depending on that
-    # partially constructed mutable search.
-    def minimum_switches(panel):
-        nonlocal shared_layout
+        # A failed forced prefix may have raised during construction. Reuse the
+        # immutable layout directly for finalist priors rather than depending on that
+        # partially constructed mutable search.
+        def minimum_switches(panel):
+            nonlocal shared_layout
+            if last_search is not None:
+                return last_search.minimum_switch_count(panel)
+            binning = _bin_inputs(inputs.blocks, genetic_map, config)
+            penalties = emissions.switch_penalties(
+                inputs.blocks,
+                binning,
+                corrected,
+                reference_morgans=config.length_reference_morgans,
+                reference_sites=config.length_reference_sites,
+            )
+            if shared_layout is None:
+                shared_layout = emissions.binned_emissions(inputs, binning, claim_threads or numba.get_num_threads)
+            if claim_threads is not None:
+                claim_threads()
+            return int(
+                objective.minimum_switches(
+                    *shared_layout.arrays(),
+                    np.ascontiguousarray(panel, dtype=np.int64),
+                    penalties,
+                    int(inputs.sample_count),
+                ).sum()
+            )
+
+        return resolve_replays(
+            replay,
+            minimum_switches,
+            report_switches=report_switches,
+            tie_events=shared_counter.record(),
+            tie_settings=tie_settings,
+        )
+    finally:
+        if shared_replay is not None:
+            shared_replay.clear_caches()
         if last_search is not None:
-            return last_search.minimum_switch_count(panel)
-        binning = _bin_inputs(inputs.blocks, genetic_map, config)
-        penalties = emissions.switch_penalties(
-            inputs.blocks,
-            binning,
-            corrected,
-            reference_morgans=config.length_reference_morgans,
-            reference_sites=config.length_reference_sites,
-        )
-        if shared_layout is None:
-            shared_layout = emissions.binned_emissions(inputs, binning, claim_threads or numba.get_num_threads)
-        if claim_threads is not None:
-            claim_threads()
-        return int(
-            objective.minimum_switches(
-                *shared_layout.arrays(),
-                np.ascontiguousarray(panel, dtype=np.int64),
-                penalties,
-                int(inputs.sample_count),
-            ).sum()
-        )
-
-    return resolve_replays(
-        replay,
-        minimum_switches,
-        report_switches=report_switches,
-        tie_events=shared_counter.record(),
-        tie_settings=tie_settings,
-    )
+            last_search.forwards_cache.clear()
+            last_search.births_by_set.clear()
+            last_search.beam_cache.clear()
+            last_search._switch_counts.clear()

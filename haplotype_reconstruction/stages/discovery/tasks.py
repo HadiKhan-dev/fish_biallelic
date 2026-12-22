@@ -206,6 +206,9 @@ def execute_block(
     )
 
 
+_BATCH_FLUSH_SECONDS = 10.0
+
+
 def execute_block_batch(
     file: CheckpointFile,
     identities: Sequence[str],
@@ -221,31 +224,48 @@ def execute_block_batch(
     threads: int = 1,
     return_results: bool = True,
 ) -> tuple[DiscoveredBlock | None, ...]:
-    """Resume or compute a chunk of blocks and publish all new diagnostic + block records in one atomic batch."""
+    """Resume or compute a chunk of blocks, batching fast publishes while preserving completed work on interrupt.
+
+    Fast chunks flush all new diagnostic + block records in one atomic ``publish_many`` call (M-P05).
+    Long-running chunks flush periodically (every ``_BATCH_FLUSH_SECONDS``) and any interruption or error
+    flushes already-completed blocks before unwinding so resume never discards completed work (F208).
+    """
     adapter = BlockAdapter()
     results: list[DiscoveredBlock | None] = []
     team = _block_team(threads)
     with ClaimedBatch(file) as batch:
-        for identity, evidence, br, iv in zip(identities, evidences, bin_resets, intervals, strict=True):
-            key = block_key(evidence.block)
-            with batch.acquire(key, identity) as needed:
-                if needed is None:
-                    continue
-                if not needed:
+        last_flush = time.monotonic()
+        try:
+            for identity, evidence, br, iv in zip(identities, evidences, bin_resets, intervals, strict=True):
+                key = block_key(evidence.block)
+                with batch.acquire(key, identity) as needed:
+                    if needed is None:
+                        continue
+                    if not needed:
+                        if return_results:
+                            payload = require_record(file, key, identity, error="completed discovery claim has no record")
+                            results.append(adapter.decode(payload).result)
+                        continue
+                    progress = unit_progress(file, key, identity)
+                    result, entries = _discover_block_entries(
+                        evidence, key, identity, parameters, adapter,
+                        outlier_rate=outlier_rate, bin_reset=float(br), intervals=iv,
+                        allele_misread=allele_misread, ties=ties, diagnostics=diagnostics,
+                        team=team, progress=progress,
+                    )
+                    batch.stage(entries, progress=progress)
                     if return_results:
-                        payload = require_record(file, key, identity, error="completed discovery claim has no record")
-                        results.append(adapter.decode(payload).result)
-                    continue
-                progress = unit_progress(file, key, identity)
-                result, entries = _discover_block_entries(
-                    evidence, key, identity, parameters, adapter,
-                    outlier_rate=outlier_rate, bin_reset=float(br), intervals=iv,
-                    allele_misread=allele_misread, ties=ties, diagnostics=diagnostics,
-                    team=team, progress=progress,
-                )
-                batch.stage(entries, progress=progress)
-                if return_results:
-                    results.append(result)
+                        results.append(result)
+                    now = time.monotonic()
+                    if now - last_flush >= _BATCH_FLUSH_SECONDS:
+                        batch.flush()
+                        last_flush = now
+        except BaseException:
+            try:
+                batch.flush()
+            except Exception:
+                pass
+            raise
     batch.raise_if_busy()
     return tuple(results) if return_results else ()
 

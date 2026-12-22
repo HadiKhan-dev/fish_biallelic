@@ -122,21 +122,30 @@ def identities(
         )))
 
     # The units' derivations differ only in the unit: write the canonical text once around a marker unit and
-    # substitute each unit's own text. The digests are those of Derivation(...).identity; converting and
-    # serialising the whole derivation for each of ~10^3 blocks took about a second per contig in every process
-    # that reads any product downstream of discovery (ten seconds and more of a pedigree step on one CPU).
+    # substitute each unit's own text, pre-hashing the shared prefix once via sha256.copy() (F209).
     marker = ("\0unit\0", -1)
     head, found, tail = text(marker).partition(canonical_json(list(marker)))
     if not found or canonical_json(list(marker)) in tail:
         raise InvariantError("discovery derivation text does not hold its unit exactly once")
+    prefix_hash = hashlib.sha256(head.encode())
+    tail_bytes = tail.encode()
 
-    def derive(unit: tuple[str, int]) -> str:
-        return hashlib.sha256((head + canonical_json(list(unit)) + tail).encode()).hexdigest()
+    def derive_plan() -> str:
+        h = prefix_hash.copy()
+        h.update(b'["plan",0]')
+        h.update(tail_bytes)
+        return h.hexdigest()
+
+    def derive_block(index: int) -> str:
+        h = prefix_hash.copy()
+        h.update(f'["block",{index}]'.encode())
+        h.update(tail_bytes)
+        return h.hexdigest()
 
     # The plan identity binds evidence, observation, working genetic map, discovery parameters (including
     # BlockPartitionParameters), code, policy and ties — which uniquely determine block_spans and block count.
     result: Mapping[str, str] = MappingProxyType(
-        {PLAN: derive(("plan", 0)), **{block_key(i): derive(("block", i)) for i in range(blocks)}}
+        {PLAN: derive_plan(), **{block_key(i): derive_block(i) for i in range(blocks)}}
     )
     with _CACHE_LOCK:
         is_plan_only = int(blocks) == 0
@@ -335,7 +344,14 @@ def result_reader(
             file, PLAN, expected_identities[PLAN], ("schema", "blocks", "block_spans"), reader=reader
         )
         blocks = [
-            read_items(file, block_key(i), expected_identities[block_key(i)], ("schema", "block", "kind"), reader=reader)
+            read_items(
+                file,
+                block_key(i),
+                expected_identities[block_key(i)],
+                ("schema", "block", "kind"),
+                reader=reader,
+                metadata_only=True,
+            )
             for i in range(count)
         ]
     present = [block for block in blocks if block is not None]

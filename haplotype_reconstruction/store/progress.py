@@ -94,6 +94,7 @@ class UnitProgress:
         stem = json_digest(dict(key=self.key, identity=self.identity))[:40]
         directory = os.path.join(progress_directory(self.container), stem[:2])
         self.state_path = os.path.join(directory, f"{stem}.state{codec.PAYLOAD_SUFFIX}")
+        self.backup_path = os.path.join(directory, f"{stem}.state.prev{codec.PAYLOAD_SUFFIX}")
         self.records_path = os.path.join(directory, f"{stem}.ckpt")
         self.interval = max(0.0, float(interval))
         self._clock = clock
@@ -112,26 +113,52 @@ class UnitProgress:
 
     # -- snapshots ---------------------------------------------------------------------------------
 
+    def _read_snapshot(self, path: str) -> tuple[dict[str, Any] | None, BaseException | None]:
+        try:
+            envelope = codec.read_payload(path)
+        except FileNotFoundError:
+            return None, None
+        except (OSError, ValueError, EOFError, pickle.UnpicklingError, AttributeError, ImportError) as error:
+            self._remove(path)
+            return None, error
+        if not isinstance(envelope, dict) or envelope.get("identity") != self.identity:
+            self._remove(path)
+            return None, None
+        frames = envelope.get("frames")
+        if not isinstance(frames, dict):
+            self._remove(path)
+            return None, ValueError("malformed progress frames")
+        return dict(frames), None
+
     def _load(self) -> None:
         self._loaded = True
-        try:
-            envelope = codec.read_payload(self.state_path)
-        except FileNotFoundError:
+        frames, primary_error = self._read_snapshot(self.state_path)
+        if frames is not None:
+            self._restored = frames
+            self._written = True  # an earlier attempt's file: removed with this unit's progress
+            self.restored += 1
             return
-        except (OSError, ValueError, EOFError, pickle.UnpicklingError, AttributeError, ImportError) as error:
+        # Fall back to the previous generation (F241) if the newest snapshot was missing or truncated/corrupted.
+        backup_frames, backup_error = self._read_snapshot(self.backup_path)
+        if backup_frames is not None:
+            if primary_error is not None:
+                warnings.warn(
+                    f"{self.state_path}: unreadable progress of {self.key} discarded ({primary_error}); "
+                    "resumed from prior snapshot",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+            self._restored = backup_frames
+            self._written = True
+            self.restored += 1
+            return
+        error = primary_error or backup_error
+        if error is not None:
             warnings.warn(
                 f"{self.state_path}: unreadable progress of {self.key} discarded ({error}); the unit restarts",
                 RuntimeWarning,
                 stacklevel=3,
             )
-            self._remove(self.state_path)
-            return
-        if not isinstance(envelope, dict) or envelope.get("identity") != self.identity:
-            self._remove(self.state_path)
-            return
-        self._restored = dict(envelope["frames"])
-        self._written = True  # an earlier attempt's file: removed with this unit's progress
-        self.restored += 1
 
     def take(self, name: str) -> Any | None:
         """The frame ``name`` of the saved snapshot, once (None when there is none): a resuming layer's state."""
@@ -177,11 +204,15 @@ class UnitProgress:
         payload = dict(identity=self.identity, key=self.key, frames=frames)
         os.makedirs(parent, exist_ok=True)
         try:
-            size = codec.write_payload(self.state_path, payload, clevel=codec.FAST_CLEVEL)
+            size = codec.write_payload(
+                self.state_path, payload, clevel=codec.FAST_CLEVEL, backup=self.backup_path
+            )
         except FileNotFoundError:
             # A sibling unit clearing the last entry in this shard may have removed the empty shard directory.
             os.makedirs(parent, exist_ok=True)
-            size = codec.write_payload(self.state_path, payload, clevel=codec.FAST_CLEVEL)
+            size = codec.write_payload(
+                self.state_path, payload, clevel=codec.FAST_CLEVEL, backup=self.backup_path
+            )
         self._written = True
         self.saved += 1
         self.saved_bytes += int(size)
@@ -204,7 +235,7 @@ class UnitProgress:
         """Remove the unit's progress once its record is published."""
         was_written = self._written
         if self._written:
-            for path in (self.state_path, self.records_path):
+            for path in (self.state_path, self.backup_path, self.records_path):
                 self._remove(path)
             forget_index(self.records_path)
             self._written = False

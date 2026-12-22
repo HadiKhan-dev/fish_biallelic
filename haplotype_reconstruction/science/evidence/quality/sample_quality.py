@@ -1595,6 +1595,186 @@ def _detection_amplitude(law, share, minimum, ceiling, target):
     return ceiling, True
 
 
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _rel_ent_fast(alternative, log_null, null):
+    """Exact nonnegative KL term using precomputed ``null = exp(log_null)``."""
+    if alternative == 0.0:
+        return null
+    return alternative * (math.log(alternative) - log_null) - alternative + null
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _fill_binom_active(d, a, lg_tbl, out):
+    """Fill active range [k_lo, k_hi] of Bin(k; d, a) via multiplicative recurrence around mode int(d*a).
+    Entries outside [k_lo, k_hi] are guaranteed <= 1e-30 (contribution to KL < 1e-19)."""
+    if a <= 0.0:
+        out[0] = 1.0
+        return np.int64(0), np.int64(0)
+    if a >= 1.0:
+        out[d] = 1.0
+        return np.int64(d), np.int64(d)
+    k0 = np.int64(int(float(d) * a))
+    if k0 < 0:
+        k0 = np.int64(0)
+    elif k0 > d:
+        k0 = np.int64(d)
+    lgd = lg_tbl[d]
+    p0 = math.exp(lgd - lg_tbl[k0] - lg_tbl[d - k0] + (0.0 if k0 == 0 else k0 * math.log(a)) + (0.0 if k0 == d else (d - k0) * math.log1p(-a)))
+    out[k0] = p0
+    cut = 1e-30
+    ratio_up = a / (1.0 - a)
+    ratio_dn = (1.0 - a) / a
+    k_lo = k0
+    p = p0
+    k = k0
+    while k > 0:
+        p = p * (float(k) / float(d - k + 1)) * ratio_dn
+        k -= 1
+        if p < cut:
+            break
+        out[k] = p
+        k_lo = k
+    k_hi = k0
+    p = p0
+    k = k0
+    while k < d:
+        p = p * (float(d - k) / float(k + 1)) * ratio_up
+        k += 1
+        if p < cut:
+            break
+        out[k] = p
+        k_hi = k
+    return k_lo, k_hi
+
+
+@kernel(overloads="i64[1]*3, f64[1]*7, f64, f64[1]*3, f64*2", cache=True, nogil=True)
+def _asimov_bound_grouped(
+    u_depths, d_k_off, dk_row_off, mode_probs,
+    row_base, row_foreign, row_log_null, row_null, row_weight, row_base_term,
+    base_total, lg_tbl, p_lo_buf, p_hi_buf, lower, upper,
+):
+    """Exact grouped equivalent of _asimov_bound: evaluates Bin(k; d, a) once per distinct (d, k)
+    via multiplicative recurrence and visits only active k where Bin(k; d, [lower, upper]) > 1e-30."""
+    delta = 0.0
+    n_depths = len(u_depths)
+    is_interval = upper > lower
+    for di in range(n_depths):
+        d = u_depths[di]
+        k_base = d_k_off[di]
+        lo1, hi1 = _fill_binom_active(d, lower, lg_tbl, p_lo_buf)
+        if not is_interval:
+            for k in range(lo1, hi1 + 1):
+                p = p_lo_buf[k]
+                dk_idx = k_base + k
+                r0 = dk_row_off[dk_idx]
+                r1 = dk_row_off[dk_idx + 1]
+                for row in range(r0, r1):
+                    t = _rel_ent_fast(row_base[row] + row_foreign[row] * p, row_log_null[row], row_null[row])
+                    delta += row_weight[row] * (t - row_base_term[row])
+            continue
+        lo2, hi2 = _fill_binom_active(d, upper, lg_tbl, p_hi_buf)
+        k_in_lo = np.int64(math.floor(float(d) * lower)) + 1
+        k_in_hi = np.int64(math.ceil(float(d) * upper)) - 1
+        k_start = lo1 if lo1 < lo2 else lo2
+        k_end = hi1 if hi1 > hi2 else hi2
+        if k_in_lo <= k_in_hi:
+            if k_in_lo < k_start:
+                k_start = k_in_lo
+            if k_in_hi > k_end:
+                k_end = k_in_hi
+        if k_start < 0:
+            k_start = np.int64(0)
+        if k_end > d:
+            k_end = d
+        for k in range(k_start, k_end + 1):
+            pl = p_lo_buf[k] if (lo1 <= k <= hi1) else 0.0
+            pr = p_hi_buf[k] if (lo2 <= k <= hi2) else 0.0
+            in_mid = d > 0 and lower < float(k) / float(d) < upper
+            dk_idx = k_base + k
+            pm = mode_probs[dk_idx] if in_mid else 0.0
+            r0 = dk_row_off[dk_idx]
+            r1 = dk_row_off[dk_idx + 1]
+            # Convexity of KL(base + foreign * p || null): max over {pl, pr, pm} is attained at min(pl, pr) or max(pl, pr, pm).
+            p_min = pl if pl <= pr else pr
+            p_max = pr if pr >= pl else pl
+            if in_mid and pm > p_max:
+                p_max = pm
+            for row in range(r0, r1):
+                rb = row_base[row]
+                rf = row_foreign[row]
+                rln = row_log_null[row]
+                rn = row_null[row]
+                rbt = row_base_term[row]
+                t_lo = rbt if p_min == 0.0 else _rel_ent_fast(rb + rf * p_min, rln, rn)
+                t_hi = t_lo if p_max == p_min else _rel_ent_fast(rb + rf * p_max, rln, rn)
+                term = t_hi if t_hi > t_lo else t_lo
+                delta += row_weight[row] * (term - rbt)
+    return 2.0 * (base_total + delta)
+
+
+@kernel(overloads="i64[1]*3, f64[1]*8, f64*4", cache=True, nogil=True)
+def _detection_amplitude_grouped(
+    u_depths, d_k_off, dk_row_off, mode_probs,
+    row_ord, row_art, row_log_null, row_null, row_oshare, row_weight,
+    lg_tbl, share, minimum, ceiling, target,
+):
+    """Exact grouped equivalent of _detection_amplitude: precomputes per-row baseline KL once per share."""
+    n_rows = len(row_ord)
+    max_d = int(u_depths[len(u_depths) - 1]) if len(u_depths) > 0 else 0
+    row_base = np.empty(n_rows, np.float64)
+    row_foreign = np.empty(n_rows, np.float64)
+    row_base_term = np.empty(n_rows, np.float64)
+    one_minus_s = 1.0 - share
+    base_total = 0.0
+    for row in range(n_rows):
+        rb = one_minus_s * row_ord[row] + row_art[row]
+        rf = share * row_oshare[row]
+        bt = _rel_ent_fast(rb, row_log_null[row], row_null[row])
+        row_base[row] = rb
+        row_foreign[row] = rf
+        row_base_term[row] = bt
+        base_total += row_weight[row] * bt
+    p_lo_buf = np.empty(max_d + 1, np.float64)
+    p_hi_buf = np.empty(max_d + 1, np.float64)
+
+    if _asimov_bound_grouped(
+        u_depths, d_k_off, dk_row_off, mode_probs,
+        row_base, row_foreign, row_log_null, row_null, row_weight, row_base_term,
+        base_total, lg_tbl, p_lo_buf, p_hi_buf, minimum, minimum,
+    ) >= target:
+        return minimum, False
+    if share == 0.0:
+        return ceiling, True
+
+    tolerance = SAMPLE_DETECTION_AMPLITUDE_TOLERANCE
+    levels = 2 + int(math.ceil(math.log2(max(1.0, (ceiling - minimum) / tolerance))))
+    pending = np.empty((levels, 2))
+    pending[0, 0], pending[0, 1] = minimum, ceiling
+    size = 1
+    nodes = 0
+    while size and nodes < _DETECTION_NODE_LIMIT:
+        nodes += 1
+        size -= 1
+        lower, upper = pending[size]
+        if upper - lower <= tolerance:
+            if _asimov_bound_grouped(
+                u_depths, d_k_off, dk_row_off, mode_probs,
+                row_base, row_foreign, row_log_null, row_null, row_weight, row_base_term,
+                base_total, lg_tbl, p_lo_buf, p_hi_buf, upper, upper,
+            ) >= target:
+                return upper, False
+        elif _asimov_bound_grouped(
+            u_depths, d_k_off, dk_row_off, mode_probs,
+            row_base, row_foreign, row_log_null, row_null, row_weight, row_base_term,
+            base_total, lg_tbl, p_lo_buf, p_hi_buf, lower, upper,
+        ) >= target:
+            middle = (lower + upper) * 0.5
+            pending[size, 0], pending[size, 1] = middle, upper
+            pending[size + 1, 0], pending[size + 1, 1] = lower, middle
+            size += 2
+    return ceiling, True
+
+
 @kernel(
     overloads="i64[1], i64[1], f64[1], i64[1], i64[2], i64[1], i64[1], f64[1], f64[1], f64[2]*3, f64*4",
     cache=True, nogil=True, parallel=True,
@@ -1603,11 +1783,8 @@ def _detection_limits(
     offsets, orientation, depth, labels, region_start, pair_offsets, pair_bin, pair_weight,
     errors, balances, mix, region_share, minimum, ceiling, population_share, target,
 ):
-    """Parallel over libraries. Build the full minor-count laws from the winning null fit.
-
-    Conditional on library, region, orientation and depth, every cell has the same law, so first sum their
-    composite weights. The KL then enumerates all k = 0..d once per group, including counts absent from the data.
-    """
+    """Parallel over libraries. Build the full minor-count laws grouped by distinct (depth, minor) so
+    binomial evaluations are shared across orientations and regions and active-k recurrences skip zero tails."""
     n_lib = len(offsets) - 1
     limits = np.full((n_lib, 2), np.nan)
     capped = np.zeros((n_lib, 2), np.bool_)
@@ -1620,14 +1797,17 @@ def _detection_limits(
         group_of_bin = np.empty(hi - lo, np.int64)
         first_bin = np.empty(hi - lo, np.int64)
         groups = 0
+        max_d = np.int64(0)
         for b in range(lo, hi):
             if b == lo or orientation[b] != orientation[b - 1] or depth[b] != depth[b - 1]:
                 first_bin[groups] = b
+                d_b = np.int64(depth[b])
+                if d_b > max_d:
+                    max_d = d_b
                 groups += 1
             group_of_bin[b - lo] = groups - 1
         starts = region_start[lib]
         n_regions = len(starts) - 1
-        # Merge regions sharing an identical null artefact share pi (identical cell law; sums weights exactly).
         pi_vals = region_share[lib, :n_regions]
         pi_order = np.argsort(pi_vals, kind="mergesort")
         unique_pi = np.empty(n_regions, np.float64)
@@ -1647,52 +1827,138 @@ def _detection_limits(
             for entry in range(pair_start + starts[r], pair_start + starts[r + 1]):
                 weights[group_of_bin[pair_bin[entry]], bucket] += pair_weight[entry]
 
-        n_rows = 0
+        # Group by unique depths across both orientations (at most 2 groups per depth).
+        g_depths = np.empty(groups, np.int64)
         for g in range(groups):
-            n_rows += (int(depth[first_bin[g]]) + 1) * np.count_nonzero(weights[g])
-        law = np.empty((n_rows, 9))
-        row = 0
+            g_depths[g] = np.int64(depth[first_bin[g]])
+        g_order = np.argsort(g_depths, kind="mergesort")
+        u_depths = np.empty(groups, np.int64)
+        dg_start = np.empty(groups + 1, np.int64)
+        n_ud = 0
+        for idx in range(groups):
+            d_val = g_depths[g_order[idx]]
+            if n_ud == 0 or d_val != u_depths[n_ud - 1]:
+                u_depths[n_ud] = d_val
+                dg_start[n_ud] = idx
+                n_ud += 1
+        dg_start[n_ud] = groups
+        u_depths = u_depths[:n_ud]
+
+        lg_tbl = np.empty(max_d + 1, np.float64)
+        lg_tbl[0] = 0.0
+        for j in range(1, max_d + 1):
+            lg_tbl[j] = lg_tbl[j - 1] + math.log(float(j))
+
+        # Precompute (d, k) index layout and total active law rows.
+        d_k_off = np.empty(n_ud + 1, np.int64)
+        d_k_off[0] = 0
+        n_rows = np.int64(0)
+        for di in range(n_ud):
+            d_val = u_depths[di]
+            d_k_off[di + 1] = d_k_off[di] + d_val + 1
+            nz_for_d = np.int64(0)
+            for idx in range(dg_start[di], dg_start[di + 1]):
+                nz_for_d += np.count_nonzero(weights[g_order[idx]])
+            n_rows += (d_val + 1) * nz_for_d
+
+        n_dk = d_k_off[n_ud]
+        dk_row_off = np.empty(n_dk + 1, np.int64)
+        mode_probs = np.empty(n_dk, np.float64)
+        row_ord = np.empty(n_rows, np.float64)
+        row_art = np.empty(n_rows, np.float64)
+        row_log_null = np.empty(n_rows, np.float64)
+        row_null = np.empty(n_rows, np.float64)
+        row_oshare = np.empty(n_rows, np.float64)
+        row_weight = np.empty(n_rows, np.float64)
+
         n_errors = len(errors)
         n_components = n_errors + len(balances)
-        for g in range(groups):
-            b = first_bin[g]
-            d = depth[b]
-            base = labels[b] * n_components
-            for count in range(int(d) + 1):
-                k = float(count)  # the declared float64 overloads of the count kernels (stage tier 01-kernels)
-                log_choose = math.lgamma(d + 1.0) - math.lgamma(k + 1.0) - math.lgamma(d - k + 1.0)
-                mode_probability = 1.0
-                if 0 < k < d:
-                    mode_probability = math.exp(log_choose + _log_binomial(k, d, k / d))
-                log_ordinary = -np.inf
-                for j in range(n_components):
-                    mass = mix[lib, base + j]
-                    if mass <= 0.0:
-                        continue
-                    if j < n_errors:
-                        log_component = _log_binomial(k, d, errors[j])
-                    else:
-                        h, rho = balances[j - n_errors]
-                        log_component = _log_beta_binomial(k, d, h if orientation[b] else 1.0 - h, rho)
-                    log_ordinary = np.logaddexp(log_ordinary, math.log(mass) + log_component)
-                log_ordinary += log_choose
-                for r in range(n_pi):
-                    if weights[g, r] == 0.0:
-                        continue
-                    pi = unique_pi[r]
-                    artefact = pi / (d + 1.0)
-                    log_ordinary_part = math.log1p(-pi) + log_ordinary
-                    log_null = log_ordinary_part
-                    if artefact > 0.0:
-                        log_null = np.logaddexp(log_null, math.log(artefact))
-                    law[row, 0], law[row, 1], law[row, 2] = d, k, log_choose
-                    law[row, 3], law[row, 4], law[row, 5] = mode_probability, math.exp(log_ordinary_part), artefact
-                    law[row, 6], law[row, 7], law[row, 8] = log_null, 1.0 - pi, weights[g, r]
-                    row += 1
+        # Precompute log(mix) and active component indices per depth class for this library.
+        log_errors = np.empty(n_errors, np.float64)
+        log1m_errors = np.empty(n_errors, np.float64)
+        for j in range(n_errors):
+            log_errors[j] = math.log(errors[j]) if errors[j] > 0.0 else -np.inf
+            log1m_errors[j] = math.log1p(-errors[j]) if errors[j] < 1.0 else -np.inf
 
-        amplitude, capped[lib, 0] = _detection_amplitude(law, population_share, minimum, ceiling, target)
+        row = np.int64(0)
+        dk_idx = np.int64(0)
+        for di in range(n_ud):
+            d_i = u_depths[di]
+            d = float(d_i)
+            lgd = lg_tbl[d_i]
+            g_lo = dg_start[di]
+            g_hi = dg_start[di + 1]
+            # Collect active (group, r) pairs for this depth once.
+            n_g = g_hi - g_lo
+            # Precompute log_ordinary[g_local, k] for the 1 or 2 orientations at depth d_i.
+            log_ord_buf = np.empty((n_g, d_i + 1), np.float64)
+            for gi in range(n_g):
+                g = g_order[g_lo + gi]
+                b = first_bin[g]
+                ori_b = orientation[b]
+                base = labels[b] * n_components
+                # Pre-collect active components for this depth class.
+                for count in range(d_i + 1):
+                    k = float(count)
+                    log_choose = lgd - lg_tbl[count] - lg_tbl[d_i - count]
+                    log_ordinary = -np.inf
+                    for j in range(n_components):
+                        mass = mix[lib, base + j]
+                        if mass <= 0.0:
+                            continue
+                        if j < n_errors:
+                            log_component = (0.0 if count == 0 else k * log_errors[j]) + (
+                                0.0 if count == d_i else (d - k) * log1m_errors[j]
+                            )
+                        else:
+                            h, rho = balances[j - n_errors]
+                            log_component = _log_beta_binomial(k, d, h if ori_b else 1.0 - h, rho)
+                        log_ordinary = np.logaddexp(log_ordinary, math.log(mass) + log_component)
+                    log_ord_buf[gi, count] = log_ordinary + log_choose
+
+            for count in range(d_i + 1):
+                dk_row_off[dk_idx] = row
+                k = float(count)
+                log_choose = lgd - lg_tbl[count] - lg_tbl[d_i - count]
+                if 0 < count < d_i:
+                    p_m = k / d
+                    mode_probs[dk_idx] = math.exp(log_choose + k * math.log(p_m) + (d - k) * math.log1p(-p_m))
+                else:
+                    mode_probs[dk_idx] = 1.0
+                for gi in range(n_g):
+                    g = g_order[g_lo + gi]
+                    log_ordinary = log_ord_buf[gi, count]
+                    for r in range(n_pi):
+                        wt = weights[g, r]
+                        if wt == 0.0:
+                            continue
+                        pi = unique_pi[r]
+                        artefact = pi / (d + 1.0)
+                        log_ordinary_part = math.log1p(-pi) + log_ordinary
+                        log_null = log_ordinary_part
+                        if artefact > 0.0:
+                            log_null = np.logaddexp(log_null, math.log(artefact))
+                        row_ord[row] = math.exp(log_ordinary_part)
+                        row_art[row] = artefact
+                        row_log_null[row] = log_null
+                        row_null[row] = math.exp(log_null)
+                        row_oshare[row] = 1.0 - pi
+                        row_weight[row] = wt
+                        row += 1
+                dk_idx += 1
+        dk_row_off[n_dk] = row
+
+        amplitude, capped[lib, 0] = _detection_amplitude_grouped(
+            u_depths, d_k_off, dk_row_off, mode_probs,
+            row_ord, row_art, row_log_null, row_null, row_oshare, row_weight,
+            lg_tbl, population_share, minimum, ceiling, target,
+        )
         limits[lib, 0] = 2.0 * amplitude
-        limits[lib, 1], capped[lib, 1] = _detection_amplitude(law, 1.0, minimum, ceiling, target)
+        limits[lib, 1], capped[lib, 1] = _detection_amplitude_grouped(
+            u_depths, d_k_off, dk_row_off, mode_probs,
+            row_ord, row_art, row_log_null, row_null, row_oshare, row_weight,
+            lg_tbl, 1.0, minimum, ceiling, target,
+        )
     return limits, capped
 
 

@@ -1226,7 +1226,9 @@ class ReadEmissionBuilder:
                 cache_bytes=self.table_cache_bytes, map_work=self.map_work or threaded_each,
             )
         local_sites = np.ascontiguousarray(sites - first)
-        if survival.loss == 0.0 and tables._resident is not None:
+        if survival.loss == 0.0 and (
+            tables._resident is not None or tables._stream is not None or tables._class_stream is not None
+        ):
             posterior, operators, covering_depth = reads.observed_depth_operators(depth, tables)
         elif adaptive:
             widths = self._offset_span(first, last, tables)

@@ -33,8 +33,8 @@ from ..prepared import scoring_alleles
 
 # Per-RowGeometry LRU caps so arbitrary cover subsets never retain O(B R_b 2^{R_b}) memory.
 _NEAREST_CACHE_ENTRIES = 4096
+_NEAREST_CACHE_SLOTS = 1_048_576
 _DISTANCE_CACHE_SLOTS = 1_048_576
-_MAX_DISTANCE_ROWS = 512
 _MAX_DISTANCE_CELLS = 16 << 20
 # Laplace smoothing prior (Beta(alpha, alpha) at alpha = 0.5): yields smooth distance 0.5 at
 # zero overlap (eliminating the overlap == 0 -> n_sites + 1 cliff; D06-27) and prefers 99/100
@@ -238,7 +238,8 @@ class RowGeometry:
             ]
         self._lock = threading.Lock()
         self._nearest_options: OrderedDict[tuple[int, int, tuple[int, ...]], tuple[int, ...]] = OrderedDict()
-        self._row_distances: OrderedDict[tuple[int, int], tuple[float, ...]] = OrderedDict()
+        self._nearest_slots = 0
+        self._row_distances: OrderedDict[tuple[int, int], np.ndarray] = OrderedDict()
         self._distance_slots = 0
         self._stream_key: str | None = None
 
@@ -276,7 +277,8 @@ class RowGeometry:
         if not covered:
             return ()
         block_i, row_i = int(block), int(row)
-        key = (block_i, row_i, covered)
+        cov_key = covered if isinstance(covered, tuple) else tuple(int(c) for c in covered)
+        key = (block_i, row_i, cov_key)
         rkey = (block_i, row_i)
         with self._lock:
             found = self._nearest_options.get(key)
@@ -290,49 +292,92 @@ class RowGeometry:
         block_calls = self.calls[block_i]
         block_probs = self.alt_probabilities[block_i]
         n_rows, _ = block_calls.shape
-        # Cached entry stores only an O(n_rows) tuple of floats; chunked _laplace_distances bounds transient RAM.
-        if dist_row is None and n_rows <= _MAX_DISTANCE_ROWS:
-            t_prob = None if block_probs is None else block_probs[row_i]
-            computed = tuple(_laplace_distances(block_calls[row_i], block_calls, t_prob, block_probs).tolist())
-            with self._lock:
-                existing = self._row_distances.get(rkey)
-                if existing is not None:
-                    self._row_distances.move_to_end(rkey)
-                    dist_row = existing
+        cov_arr = np.asarray(cov_key, dtype=np.intp)
+        if n_rows <= _DISTANCE_CACHE_SLOTS:
+            # Blocks up to 2048 rows compute the full row once in a single vectorized pass
+            # (smooth across the old 512 -> 513 cliff); larger blocks lazily populate only
+            # requested candidate columns into a compact float64[n_rows] array bounded by
+            # _DISTANCE_CACHE_SLOTS.
+            if dist_row is None:
+                if n_rows <= 2048:
+                    t_prob = None if block_probs is None else block_probs[row_i]
+                    computed_full = _laplace_distances(block_calls[row_i], block_calls, t_prob, block_probs)
+                    with self._lock:
+                        existing = self._row_distances.get(rkey)
+                        if existing is not None:
+                            self._row_distances.move_to_end(rkey)
+                            dist_row = existing
+                        else:
+                            dist_row = np.asarray(computed_full, dtype=np.float64)
+                            self._row_distances[rkey] = dist_row
+                            self._distance_slots += n_rows
+                            while self._distance_slots > _DISTANCE_CACHE_SLOTS and len(self._row_distances) > 1:
+                                _, evicted = self._row_distances.popitem(last=False)
+                                self._distance_slots -= int(evicted.size)
                 else:
-                    self._row_distances[rkey] = computed
-                    self._distance_slots += len(computed)
-                    while self._distance_slots > _DISTANCE_CACHE_SLOTS and len(self._row_distances) > 1:
-                        _, evicted = self._row_distances.popitem(last=False)
-                        self._distance_slots -= len(evicted)
-                    dist_row = computed
-
-        if dist_row is not None:
-            dists = [dist_row[int(candidate)] for candidate in covered]
-            best = min(dists)
+                    with self._lock:
+                        dist_row = self._row_distances.get(rkey)
+                        if dist_row is None:
+                            dist_row = np.full(n_rows, np.nan, dtype=np.float64)
+                            self._row_distances[rkey] = dist_row
+                            self._distance_slots += n_rows
+                            while self._distance_slots > _DISTANCE_CACHE_SLOTS and len(self._row_distances) > 1:
+                                _, evicted = self._row_distances.popitem(last=False)
+                                self._distance_slots -= int(evicted.size)
+                        else:
+                            self._row_distances.move_to_end(rkey)
+            with self._lock:
+                vals = dist_row[cov_arr].copy()
+            missing_mask = np.isnan(vals)
+            if np.any(missing_mask):
+                miss_idx = cov_arr[missing_mask]
+                if miss_idx.size > 1:
+                    miss_unique, inv = np.unique(miss_idx, return_inverse=True)
+                else:
+                    miss_unique = miss_idx
+                    inv = None
+                t_prob = None if block_probs is None else block_probs[row_i]
+                c_probs = None if block_probs is None else block_probs[miss_unique]
+                computed = _laplace_distances(block_calls[row_i], block_calls[miss_unique], t_prob, c_probs)
+                # Populate vals locally so an intervening LRU eviction + NaN re-insertion of rkey
+                # can never overwrite non-missing entries in vals with NaN.
+                vals[missing_mask] = computed if inv is None else computed[inv]
+                with self._lock:
+                    live = self._row_distances.get(rkey)
+                    if live is not None:
+                        self._row_distances.move_to_end(rkey)
+                        live[cov_arr] = vals
+                    else:
+                        dist_row[cov_arr] = vals
+            best = float(vals.min())
             tol = _DISTANCE_TIE_REL * max(1.0, abs(best))
-            found = tuple(int(candidate) for candidate, d in zip(covered, dists, strict=True) if d <= best + tol)
+            found = tuple(int(cov_key[i]) for i in np.flatnonzero(vals <= best + tol))
         else:
-            cov_list = [int(c) for c in covered]
             t_prob = None if block_probs is None else block_probs[row_i]
-            c_probs = None if block_probs is None else block_probs[cov_list]
-            distance = _laplace_distances(block_calls[row_i], block_calls[cov_list], t_prob, c_probs)
+            c_probs = None if block_probs is None else block_probs[cov_arr]
+            distance = _laplace_distances(block_calls[row_i], block_calls[cov_arr], t_prob, c_probs)
             best = float(distance.min())
             tol = _DISTANCE_TIE_REL * max(1.0, abs(best))
-            found = tuple(int(covered[i]) for i in np.flatnonzero(distance <= best + tol))
+            found = tuple(int(cov_key[i]) for i in np.flatnonzero(distance <= best + tol))
 
-        if len(covered) <= _MAX_DISTANCE_ROWS:
+        entry_slots = len(cov_key) + len(found)
+        if entry_slots <= _NEAREST_CACHE_SLOTS:
             with self._lock:
                 if key in self._nearest_options:
                     self._nearest_options.move_to_end(key)
                 else:
                     self._nearest_options[key] = found
-                    if len(self._nearest_options) > _NEAREST_CACHE_ENTRIES:
-                        self._nearest_options.popitem(last=False)
+                    self._nearest_slots += entry_slots
+                    while (
+                        len(self._nearest_options) > _NEAREST_CACHE_ENTRIES
+                        or self._nearest_slots > _NEAREST_CACHE_SLOTS
+                    ) and len(self._nearest_options) > 1:
+                        old_k, old_v = self._nearest_options.popitem(last=False)
+                        self._nearest_slots -= len(old_k[2]) + len(old_v)
         if self.log is not None:
             # Every answer leaves through this line or the cache above, and a cached answer was recorded when it
             # was computed (the log keeps it after the LRU evicts it).
-            self.log.record((block_i, row_i, tuple(int(candidate) for candidate in covered)), found)
+            self.log.record((block_i, row_i, tuple(int(candidate) for candidate in cov_key)), found)
         return found
 
 

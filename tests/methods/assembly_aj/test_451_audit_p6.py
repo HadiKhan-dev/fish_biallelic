@@ -60,8 +60,8 @@ class _Dec:
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_p6_01_shadow_family_clamped_pruning_and_incumbent_fallback(reverse):
-    """Clamped accepting families (seq_margin >= total_margin > 0) certify in 1 eval instead of 2048;
-    budget exhaustion without opposed verdicts returns the conventional incumbent."""
+    """Overflow clamped accepting families (seq_margin >= total_margin > 0) certify in 2 symmetric corner evals
+    instead of 2048; budget exhaustion without opposed verdicts returns the conventional incumbent."""
     cost = CountCost(3, 1.0, 0.5)
     # total_margin = 20 * 0.8 - 20 * 0.5 - 1.0 = 5.0 > 0
     larger = np.full(20, 0.8)
@@ -69,7 +69,9 @@ def test_p6_01_shadow_family_clamped_pruning_and_incumbent_fallback(reverse):
     total_margin = float((larger - smaller).sum() - 20 * 0.5 - 1.0)
     assert_allclose(total_margin, 5.0, **TOL)
 
-    # 1. All 2^20 leaves have seq_margin >= 10.0 > total_margin = 5.0 -> must prune in 1 eval!
+    # 1. All 2^20 leaves (> budget=2048) have seq_margin >= 12.0 > total_margin = 5.0.
+    #    Overflow clamped seeding evaluates both canonical corners so forward and reverse conventions
+    #    select the same symmetric winner (0,)*n_slots in 2 evals instead of 2048 (CRIT-1 / R2-4).
     n_slots = 20
     choices = ((0, 1),) * n_slots
     slot_bounds = [((0.5, 0.5), (1.0, 1.0)) for _ in range(n_slots)]
@@ -95,13 +97,12 @@ def test_p6_01_shadow_family_clamped_pruning_and_incumbent_fallback(reverse):
         slot_bounds=slot_bounds,
         base_margin=2.0,
     )
-    incumbent = (1,) * n_slots if reverse else (0,) * n_slots
     assert det["complete"] is True
     assert det["count_unverified"] is False
     assert det["unresolved"] is False
-    assert det["evaluated"] == 1
+    assert det["evaluated"] == 2
     assert d.accept_larger is True
-    assert d.path == incumbent
+    assert d.path == (0,) * n_slots
     assert_allclose(d.margin, total_margin, **TOL)
 
     # 2. Mixed regime: most subtrees have lo > total_margin, one leaf dips negative -> must STILL find witness!

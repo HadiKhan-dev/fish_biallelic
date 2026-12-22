@@ -85,7 +85,8 @@ from .certify import (
 from .diagnostics import ordered_refit_events, record_family
 from .emissions import as_penalties
 from .moves import improves as _improves
-from .objective import column_sums, panel_scores, score_removals, score_samples, scores_and_uses
+from .objective import column_sums, panel_scores, score_removals, score_samples, scores_and_uses, scores_and_uses_samples
+from .splice import splice_totals
 from .state import DEFAULT_TIE_SETTINGS, Panel, PanelKey, Path, SearchState, choose_tie_order, search_tie_policy
 
 if TYPE_CHECKING:
@@ -302,8 +303,8 @@ class _PureRemovalView:
             cur_set = set(cur_paths)
             if cur_set.issubset(prev_view._path_index):
                 dropped_idx = [i for i, p in enumerate(prev_view._paths) if p not in cur_set]
-                if not dropped_idx or not bool(np.any(prev_view.uses[:, dropped_idx])):
-                    perm = np.asarray([prev_view._path_index[p] for p in cur_paths], dtype=np.int64)
+                perm = np.asarray([prev_view._path_index[p] for p in cur_paths], dtype=np.int64)
+                if not dropped_idx:
                     return cls(
                         layout,
                         rows_c,
@@ -313,6 +314,25 @@ class _PureRemovalView:
                         cur_paths,
                         True,
                     )
+                dirty = np.flatnonzero(np.any(prev_view.uses[:, dropped_idx], axis=1)).astype(np.int64)
+                if not len(dirty):
+                    return cls(
+                        layout,
+                        rows_c,
+                        penalty,
+                        prev_view.scores,
+                        prev_view.uses[:, perm].copy(),
+                        cur_paths,
+                        True,
+                    )
+                if len(dirty) < layout.samples:
+                    new_scores = prev_view.scores.copy()
+                    new_uses = prev_view.uses[:, perm].copy()
+                    with bounded_team(len(dirty)):
+                        d_scores, d_uses = scores_and_uses_samples(*layout.arrays(), rows_c, penalty, dirty)
+                    new_scores[dirty] = d_scores
+                    new_uses[dirty] = d_uses
+                    return cls(layout, rows_c, penalty, new_scores, new_uses, cur_paths, True)
         scores, raw_uses = scores_and_uses(*layout.arrays(), rows_c, penalty, layout.samples)
         if all_distinct:
             uses = raw_uses
@@ -816,13 +836,19 @@ class CountStep:
             owner = np.full(len(base_arr), -1, dtype=np.int64)
             if ok:
                 rest_panel = [path for i, path in enumerate(panel) if i not in cand_set]
-                cand_scores = panel_scores(self.layout, self.rows(rest_panel), self.penalty)
                 expected = base_arr.copy()
                 for j, d in enumerate(cand):
                     s_d = np.flatnonzero(cov_mask[:, j])
                     if len(s_d):
                         expected[s_d] = removal[s_d, d]
                         owner[s_d] = j
+                affected_s = np.flatnonzero(owner >= 0).astype(np.int64, copy=False)
+                cand_scores = base_arr.copy()
+                if len(affected_s):
+                    with bounded_team(len(affected_s)):
+                        cand_scores[affected_s] = score_samples(
+                            *self.layout.arrays(), self.rows(rest_panel), self.penalty, affected_s
+                        )
                 if np.any(cand_scores < expected - tol):
                     ok = False
             if ok and m >= 3:
@@ -1640,13 +1666,25 @@ def apply_same_count(search: SearchState, new_panel, new_scores):
 
 class _LayeredRefitScores:
     """Per-seed score cache view: reads a frozen pass snapshot plus seed-local writes,
-    then merges into the shared dict in deterministic seed order after each concurrent round."""
+    then merges into the shared dict in deterministic seed order after each concurrent round.
 
-    __slots__ = ("_snapshot", "local")
+    For pure deterministic PanelSearch exact scores, ``get_live``/``set_live`` (guarded by
+    ``search.tie_lock``) additionally share within-round exact scores across concurrent seeds
+    so identical ``(P \\ {row}, added_path)`` evaluations are never repeated K times (F064)."""
 
-    def __init__(self, snapshot: Mapping[Any, Any]):
+    __slots__ = ("_snapshot", "local", "_live", "_live_max")
+
+    def __init__(
+        self,
+        snapshot: Mapping[Any, Any],
+        *,
+        live: dict[Any, Any] | None = None,
+        live_max: int = 0,
+    ):
         self._snapshot = snapshot
         self.local: dict[Any, Any] = {}
+        self._live = live
+        self._live_max = int(live_max)
 
     def get(self, key: Any, default: Any = None) -> Any:
         if key in self.local:
@@ -1655,6 +1693,30 @@ class _LayeredRefitScores:
 
     def __setitem__(self, key: Any, value: Any) -> None:
         self.local[key] = value
+
+    def get_live(self, key: Any, default: Any = None) -> Any:
+        found = self.local.get(key)
+        if found is not None:
+            return found
+        found = self._snapshot.get(key)
+        if found is not None:
+            return found
+        if self._live is not None:
+            found = self._live.get(key)
+            if found is not None:
+                return found
+        return default
+
+    def set_live(self, key: Any, value: Any) -> Any:
+        if self._live is not None:
+            existing = self._live.get(key)
+            if existing is not None:
+                self.local[key] = existing
+                return existing
+            if len(self._live) < self._live_max:
+                self._live[key] = value
+        self.local[key] = value
+        return value
 
 
 def refit_seeds(search: SearchState, seeds, refit_scores):
@@ -1681,6 +1743,8 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
     dedup_ok = not (census_label is not None and ties.census_enabled(sink=tie_settings.census))
     step = search.count_steps
     round_locals: dict[int, _LayeredRefitScores] = {}
+    accepts_splice = bool(getattr(search, "_accepts_precomputed_splice", False))
+    shared_splices: dict[PanelKey, tuple[PanelKey, np.ndarray]] = {}
 
     def _trajectory_key(index: int):
         # Two active refits have an identical future iff both their panel multiset AND their movable-slot
@@ -1699,6 +1763,21 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
 
     def certify_pass(index):
         panel, _, panel_ll, slots, passes = states[index]
+        if accepts_splice:
+            path_set = tuple(sorted(set(map(tuple, panel))))
+            pre_sp = shared_splices.get(path_set) if len(panel) == len(path_set) else None
+            return search.certify(
+                panel,
+                candidates,
+                0,
+                True,
+                len(candidates) + 1,
+                panel_ll=panel_ll,
+                slots=slots,
+                refit_scores=round_locals[index],
+                key=f"c{step}/seed{seeds[index]}/p{len(passes)}",
+                precomputed_splice=pre_sp,
+            )[:2]
         return search.certify(
             panel,
             candidates,
@@ -1752,11 +1831,14 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
             # requested unique-slot exclusions across all seeds sharing each path_set (pass 0 is a single set
             # with all-False wanted, so seeds 0..K-1 all reuse P's cached canonical PanelForwards).
             wanted_by_set: dict[PanelKey, np.ndarray] = {}
+            distinct_users: dict[PanelKey, int] = {}
             for index in run_active:
                 panel = cast("Panel", states[index][0])  # state rows: [panel, scores, ll, slots, passes]
                 slots = cast("frozenset[int]", states[index][3])
                 pkey = tuple(map(tuple, panel))
                 path_set = tuple(sorted(set(pkey)))
+                if len(pkey) == len(path_set):
+                    distinct_users[path_set] = distinct_users.get(path_set, 0) + 1
                 mask = wanted_by_set.get(path_set)
                 if mask is None:
                     mask = np.zeros(len(path_set), dtype=np.bool_)
@@ -1784,6 +1866,7 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
                 # allowing up to len(wanted_by_set) sparse |wanted| <= 2 entries only while their total bytes fit.
                 search.forwards_kept = max(saved_forwards, len(wanted_by_set))
             warm_chunk = max(1, min(_BIRTH_CHUNK, birth_budget // (8 * max(1, n_samples))))
+            shared_splices = {}
             for path_set, canon_wanted in wanted_by_set.items():
                 members = set(path_set)
                 outside = [path for path in candidates if path not in members]
@@ -1793,6 +1876,29 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
                     with getattr(forwards, "_births_lock", cache_lock):
                         while len(births_cache) > max_birth_entries:
                             births_cache.pop(next(iter(births_cache)))
+                if (
+                    accepts_splice
+                    and distinct_users.get(path_set, 0) >= 2
+                    and len(path_set) >= 2
+                    and getattr(search, "blocks", 0) >= 2
+                    and bool(np.any(canon_wanted))
+                ):
+                    g_last = (
+                        np.ascontiguousarray(forwards.scores, dtype=np.float64)
+                        if forwards.total_bins > 0
+                        else None
+                    )
+                    search.claim()
+                    shared_splices[path_set] = (
+                        path_set,
+                        splice_totals(
+                            search.layout,
+                            search.rows(list(path_set)),
+                            search.penalty,
+                            g_last=g_last,
+                            wanted=canon_wanted,
+                        ),
+                    )
                 if outside:
                     outside_rows = search.rows(outside)
                     if births_cache is not None and len(outside_rows) > warm_chunk and outside_rows.ndim == 2 and outside_rows.shape[1]:
@@ -1807,14 +1913,18 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
                             max_cache_bytes=birth_budget,
                         )
             moved = []
-            # Each concurrent seed reads a zero-copy read-only view of completed rounds and writes only to its
-            # own local buffer, then merges into refit_scores in deterministic active-seed order (capped).
-            snapshot = MappingProxyType(refit_scores)
-            round_locals = {index: _LayeredRefitScores(snapshot) for index in run_active}
-            outcomes = search.concurrent(certify_pass, run_active)
             max_refit = max(
                 256, min(_REFIT_SCORES_MAX, _REFIT_SCORES_BYTES // (8 * max(1, len(search.baseline_scores))))
             )
+            # Each concurrent seed reads a zero-copy read-only view of completed rounds and writes only to its
+            # own local buffer, then merges into refit_scores in deterministic active-seed order (capped).
+            # Pure deterministic PanelSearch scores additionally share within-round exact scores via round_live.
+            snapshot = MappingProxyType(refit_scores)
+            round_live: dict[Any, Any] = {}
+            round_locals = {
+                index: _LayeredRefitScores(snapshot, live=round_live, live_max=max_refit) for index in run_active
+            }
+            outcomes = search.concurrent(certify_pass, run_active)
             for index in run_active:
                 for shared_key, shared_value in round_locals[index].local.items():
                     if shared_key not in refit_scores and len(refit_scores) < max_refit:
@@ -1933,6 +2043,7 @@ def deaths(search: SearchState, forwards) -> bool:
                     active_fw = pure_view
                 uncond = _unconditionally_pure(panel, novel, pure)
                 all_uncond = len(uncond) == len(pure) and len(panel) - len(uncond) >= 1
+                disjoint_all = all_uncond and not bool(np.any(np.sum(active_fw.uses[:, pure], axis=1) > 1))
                 covered_pure = int(np.count_nonzero(np.any(active_fw.uses[:, pure], axis=0)))
                 step = 1 if (covered_pure <= 2 or cooldown > 0) else (1 << gallop_round)
                 removal, totals = counter._pure_removal_totals(
@@ -1941,12 +2052,12 @@ def deaths(search: SearchState, forwards) -> bool:
                     pure,
                     search.baseline_scores,
                     prev_rem,
-                    need_all=(all_uncond or step >= 2),
+                    need_all=(disjoint_all or step >= 2),
                 )
                 ordered, tc = counter._order_deaths(panel, pure, totals, float(np.sum(search.baseline_scores)), key)
                 joint_scores = None
                 exact_disjoint = False
-                if all_uncond:
+                if disjoint_all:
                     cov_mask = active_fw.uses[:, ordered]
                     if not np.any(cov_mask):
                         # No sample's optimal path uses any pure row: V_s is invariant across every
@@ -1954,29 +2065,34 @@ def deaths(search: SearchState, forwards) -> bool:
                         base_arr = np.asarray(search.baseline_scores, dtype=np.float64)
                         pending_drops = [(panel[f], base_arr.copy()) for f in ordered]
                         continue
-                    if not np.any(np.sum(cov_mask, axis=1) > 1):
-                        base_arr = np.asarray(search.baseline_scores, dtype=np.float64)
-                        tol = SPARSE_RELATIVE * (1.0 + np.abs(base_arr))
-                        drop_set = set(ordered)
-                        core_panel = [row for i, row in enumerate(panel) if i not in drop_set]
-                        core_scores = panel_scores(counter.layout, counter.rows(core_panel), counter.penalty)
-                        expected = base_arr.copy()
-                        for j, f in enumerate(ordered):
+                    base_arr = np.asarray(search.baseline_scores, dtype=np.float64)
+                    tol = SPARSE_RELATIVE * (1.0 + np.abs(base_arr))
+                    drop_set = set(ordered)
+                    core_panel = [row for i, row in enumerate(panel) if i not in drop_set]
+                    affected_c = np.flatnonzero(np.any(cov_mask, axis=1)).astype(np.int64, copy=False)
+                    core_scores = base_arr.copy()
+                    if len(affected_c):
+                        with bounded_team(len(affected_c)):
+                            core_scores[affected_c] = score_samples(
+                                *counter.layout.arrays(), counter.rows(core_panel), counter.penalty, affected_c
+                            )
+                    expected = base_arr.copy()
+                    for j, f in enumerate(ordered):
+                        s_f = np.flatnonzero(cov_mask[:, j])
+                        if len(s_f):
+                            expected[s_f] = removal[s_f, f]
+                    if not np.any(core_scores < expected - tol):
+                        # Disjoint and additive: removal losses are invariant under every prefix,
+                        # so ordered matches sequential 1-by-1 deletion with 1 sparse score_samples call total.
+                        cur_sc = base_arr.copy()
+                        pending_drops = []
+                        for j, f in enumerate(ordered[:-1]):
                             s_f = np.flatnonzero(cov_mask[:, j])
                             if len(s_f):
-                                expected[s_f] = removal[s_f, f]
-                        if not np.any(core_scores < expected - tol):
-                            # Disjoint and additive: removal losses are invariant under every prefix,
-                            # so ordered matches sequential 1-by-1 deletion with 1 panel_scores call total.
-                            cur_sc = base_arr.copy()
-                            pending_drops = []
-                            for j, f in enumerate(ordered[:-1]):
-                                s_f = np.flatnonzero(cov_mask[:, j])
-                                if len(s_f):
-                                    cur_sc[s_f] = removal[s_f, f]
-                                pending_drops.append((panel[f], cur_sc.copy()))
-                            pending_drops.append((panel[ordered[-1]], core_scores))
-                            continue
+                                cur_sc[s_f] = removal[s_f, f]
+                            pending_drops.append((panel[f], cur_sc.copy()))
+                        pending_drops.append((panel[ordered[-1]], core_scores))
+                        continue
                 if covered_pure <= 2:
                     drop = [ordered[0]]
                 else:

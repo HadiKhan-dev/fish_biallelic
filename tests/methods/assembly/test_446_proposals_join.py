@@ -291,21 +291,29 @@ def test_join_certify_replace_bounds_both_directions_and_birth_values():
         else:
             pool[:, 2:] = 1
         sums, kept = pf.pool_bounds(pool, offs, lambda sm: np.ones_like(sm, dtype=bool))
+        bv_pool = pf.birth_values(pool, offs)
         sids = np.arange(s, dtype=np.int64)
         for pi in range(len(pool)):
             nr = np.ascontiguousarray(pool[pi : pi + 1], dtype=np.int64)
-            ref_b = certify.move_bounds(
-                *lay.arrays(), rows, pen, lay.total_bins, pf.forward, pf.index, pf.excluded,
-                pf.second, pf.pairs, nr, -1, -1, sids,
-            )
-            assert_allclose(sums[pi, 0], float(np.sum(ref_b)), **FLOAT_TOL)
+            # v4.56 F065: pool_bounds uses tighter copy_birth_bounds (when pf._copy_vr is active) for birth
+            # and min(birth_values, replace_bounds) on single-cover replacement samples. Verify parity + soundness.
+            exact_b = objective.scores_and_uses(*lay.arrays(), np.vstack([rows, nr]), pen, s)[0]
+            b_col = bv_pool[:, pi]
+            assert np.all(b_col >= exact_b - 1e-9 * (1.0 + np.abs(exact_b)))
+            assert_allclose(sums[pi, 0], float(np.sum(b_col)), **FLOAT_TOL)
             for f in range(k):
                 ref_r = certify.move_bounds(
                     *lay.arrays(), rows, pen, lay.total_bins, pf.forward, pf.index, pf.excluded,
                     pf.second, pf.pairs, nr, f, -1, sids,
                 )
-                assert_allclose(sums[pi, 1 + f], float(np.sum(ref_r)), **FLOAT_TOL)
-                assert_allclose(kept[(pi, 1 + f)], ref_r, **FLOAT_TOL)
+                cov = pf.index[:, f] >= 0
+                expected_r = np.where(cov, np.minimum(b_col, ref_r), b_col)
+                assert_allclose(sums[pi, 1 + f], float(np.sum(expected_r)), **FLOAT_TOL)
+                assert_allclose(kept[(pi, 1 + f)], expected_r, **FLOAT_TOL)
+                p_rep = rows.copy()
+                p_rep[f] = nr[0]
+                exact_r = objective.scores_and_uses(*lay.arrays(), p_rep, pen, s)[0]
+                assert np.all(kept[(pi, 1 + f)] >= exact_r - 1e-9 * (1.0 + np.abs(exact_r)))
 
     # birth_values deduplicates unsorted duplicate queries
     q = np.array([[0, 1, 2, 0], [1, 0, 0, 1], [0, 1, 2, 0]], dtype=np.int64)

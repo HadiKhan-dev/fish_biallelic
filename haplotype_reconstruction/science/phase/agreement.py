@@ -21,6 +21,34 @@ def unanchored_frame_bins(agreed: AgreedRelease, site_bin: np.ndarray, B: int) -
     return (n_unphased > 0) & (n_phased == 0)
 
 
+def _apply_flip_bin_resets(
+    reset: np.ndarray,
+    blocked: np.ndarray,
+    b_prev: np.ndarray,
+    b_cur: np.ndarray,
+    B: int,
+) -> None:
+    """Vectorized difference-array update for same-bin and cross-bin orientation flips."""
+    if len(b_prev) == 0:
+        return
+    same = b_cur == b_prev
+    if np.any(same):
+        sb = b_cur[same]
+        blocked[sb] = True
+        reset[sb] = True
+        sb1 = sb + 1
+        reset[sb1[sb1 < B]] = True
+    cross = ~same
+    if np.any(cross):
+        starts = b_prev[cross] + 1
+        stops = b_cur[cross] + 1
+        valid = starts < stops
+        if np.any(valid):
+            diff = np.bincount(starts[valid], minlength=B + 1)
+            diff -= np.bincount(stops[valid], minlength=B + 1)
+            reset |= np.cumsum(diff[:B]) > 0
+
+
 def agreed_bin_resets(
     first: SampleRelease,
     second: SampleRelease,
@@ -55,16 +83,9 @@ def agreed_bin_resets(
         p_seg = bin_seg[p_bins]
         p_flip = first.calls[phased_idx, 0] != second.calls[phased_idx, 0]
         changed = (p_seg[1:] == p_seg[:-1]) & (p_flip[1:] != p_flip[:-1])
-        for k in np.flatnonzero(changed):
-            b_prev = int(p_bins[k])
-            b_cur = int(p_bins[k + 1])
-            if b_cur == b_prev:
-                blocked[b_cur] = True
-                reset[b_cur] = True
-                if b_cur + 1 < B:
-                    reset[b_cur + 1] = True
-            else:
-                reset[b_prev + 1 : b_cur + 1] = True
+        idx = np.flatnonzero(changed)
+        if len(idx):
+            _apply_flip_bin_resets(reset, blocked, p_bins[idx], p_bins[idx + 1], B)
     return reset, blocked
 
 
@@ -104,11 +125,16 @@ def align_unlinked_parent_segments(
         c_seg = segment[comp_idx]
         c_swap = swapped[comp_idx]
         changed = (c_seg[1:] == c_seg[:-1]) & (c_swap[1:] != c_swap[:-1])
-        for k in np.flatnonzero(changed):
-            b_prev = int(comp_idx[k])
-            b_cur = int(comp_idx[k + 1])
-            reset[b_prev + 1 : b_cur + 1] = True
-            blocked[b_prev : b_cur + 1] = True
+        idx = np.flatnonzero(changed)
+        if len(idx):
+            b_prev = comp_idx[idx]
+            b_cur = comp_idx[idx + 1]
+            diff = np.bincount(b_prev + 1, minlength=B + 1)
+            diff -= np.bincount(b_cur + 1, minlength=B + 1)
+            span = np.cumsum(diff[:B]) > 0
+            reset |= span
+            blocked |= span
+            blocked[b_prev] = True
     segment = np.cumsum(reset)
     size = int(segment[-1]) + 1
     n_swapped = np.bincount(segment[swapped & ~blocked], minlength=size)

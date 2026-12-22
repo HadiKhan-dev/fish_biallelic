@@ -414,14 +414,15 @@ def _block_subspace_top2(
     tol: float = 1e-10,
     max_iter: int = 200,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Deterministic matrix-free block subspace iteration for top-2 eigenpairs of ``(c @ c.T) / scale`` (O(N M)).
+    """Deterministic matrix-free thick-restart block-Krylov iteration for top-2 eigenpairs of ``(c @ c.T) / scale``.
 
-    Iterates on Gaussian probes alone so exact subdominant eigenvectors in ``seed_vecs``, ``top_cols``, or
-    cohort-summary vectors cannot satisfy the residual exit check before the probes amplify the dominant modes, then
-    combines the converged probe subspace with those candidates once via ``_rayleigh_ritz_top2`` (width <= 16).
+    Iterates on Gaussian probes alone (block width 6, Krylov subspace width <= 18 per restart) so exact subdominant
+    eigenvectors in ``seed_vecs``, ``top_cols``, or cohort-summary vectors cannot satisfy the residual exit check
+    before the probes amplify the dominant modes, then combines the converged probe subspace with those candidates
+    once via ``_rayleigh_ritz_top2`` (width <= 18).
     """
     n = c.shape[0]
-    rng_block = np.random.default_rng(_SPECTRAL_PROBE_SEED + 1).standard_normal((n, 12))
+    rng_block = np.random.default_rng(_SPECTRAL_PROBE_SEED + 1).standard_normal((n, 6))
     rng_block[~active] = 0.0
     q = _orthonormalize_cols(rng_block)
     best_vals = np.zeros(2, dtype=np.float64)
@@ -429,27 +430,67 @@ def _block_subspace_top2(
     probe_vecs = np.empty((n, 0), dtype=np.float64)
     if q.shape[1] > 0:
         res_tol = tol * max(trace, 1e-12)
-        for _ in range(max_iter):
-            w = (c @ (c.T @ q)) / scale
-            h = q.T @ w
-            h = 0.5 * (h + h.T)
-            vals, u = np.linalg.eigh(h)
-            vecs = q @ u
-            probe_vecs = vecs[:, -min(6, vals.size) :]
+        keep_k = min(6, q.shape[1])
+        aw = (c @ (c.T @ q)) / scale
+        max_cycles = max(1, min(int(max_iter), 48))
+        for _ in range(max_cycles):
+            # Build 3-block Krylov subspace [V0, V1, V2] of total width <= 18 (2 new matmul blocks per cycle).
+            v_blocks = [q]
+            av_blocks = [aw]
+            cur_av = aw
+            for _step in range(2):
+                # Re-orthogonalize cur_av against all prior blocks (CGS2 for full machine precision).
+                col_norms = np.linalg.norm(cur_av, axis=0)
+                col_max = float(col_norms.max(initial=0.0))
+                if not (col_max > 0.0):
+                    break
+                rem = cur_av.copy()
+                for vb in v_blocks:
+                    rem -= vb @ (vb.T @ rem)
+                for vb in v_blocks:
+                    rem -= vb @ (vb.T @ rem)
+                floor = max(1e-12 * max(trace, 1e-30), 1e-12 * col_max)
+                keep = np.linalg.norm(rem, axis=0) > np.maximum(1e-12 * col_norms, floor)
+                if not np.any(keep):
+                    break
+                u_r, s_r, _ = np.linalg.svd(rem[:, keep], full_matrices=False)
+                q_next = u_r[:, s_r > max(1e-12 * float(s_r[0]), floor)]
+                if q_next.shape[1] == 0:
+                    break
+                for vb in v_blocks:
+                    q_next = q_next - vb @ (vb.T @ q_next)
+                q_next = q_next[:, np.linalg.norm(q_next, axis=0) > 0.5]
+                q_next = _orthonormalize_cols(q_next)
+                if q_next.shape[1] == 0:
+                    break
+                av_next = (c @ (c.T @ q_next)) / scale
+                v_blocks.append(q_next)
+                av_blocks.append(av_next)
+                cur_av = av_next
+                if sum(b.shape[1] for b in v_blocks) >= 18:
+                    break
+            V = np.hstack(v_blocks)
+            AV = np.hstack(av_blocks)
+            H = V.T @ AV
+            H = 0.5 * (H + H.T)
+            vals, u = np.linalg.eigh(H)
+            k_take = min(keep_k, vals.size)
+            u_top = u[:, -k_take:]
+            q = V @ u_top
+            aw = AV @ u_top
+            probe_vecs = q
             if vals.size >= 2:
-                best_vals, best_vecs = vals[-2:], vecs[:, -2:]
-                res = np.linalg.norm(w @ u[:, -2:] - best_vecs * best_vals[None, :], axis=0)
+                best_vals = vals[-2:]
+                best_vecs = q[:, -2:]
+                res = np.linalg.norm(aw[:, -2:] - best_vecs * best_vals[None, :], axis=0)
             else:
                 best_vals = np.array([0.0, float(vals[0])], dtype=np.float64)
-                best_vecs = np.column_stack((np.zeros(n, dtype=np.float64), vecs[:, 0]))
-                res = np.linalg.norm(w @ u - vecs * vals[None, :], axis=0)
+                best_vecs = np.column_stack((np.zeros(n, dtype=np.float64), q[:, 0]))
+                res = np.linalg.norm(aw - q * vals[None, :], axis=0)
             if float(res.max()) <= res_tol:
                 break
-            u_next, s_next, _ = np.linalg.svd(w, full_matrices=False)
-            s_max = float(s_next[0]) if s_next.size else 0.0
-            if not (s_max > 1e-14 * max(1e-30, trace)):
+            if len(v_blocks) == 1:
                 break
-            q = u_next[:, s_next > 1e-15 * s_max]
     alt = np.where(active, 1.0 - 2.0 * (np.arange(n) & 1), 0.0)
     d_norm = diag / d_max if d_max > 0.0 else np.zeros_like(diag, dtype=np.float64)
     all_active = bool(np.all(active))
@@ -1163,22 +1204,61 @@ _CHILD_COEFF, _CHILD_ERR, _CHILD_U, _CHILD_V = _build_child_tables()
 PACKED_PAIR_COUNT = len(_CHILD_U)
 
 
+def _build_child_basis_indices() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Map each of the 55 symmetric pairs' 3 state rows to one of 8 basis values of (g0, g1, g2, error),
+    plus unpacked column (0..99) -> packed pair index (0..54) for O(1) scattered element evaluation."""
+    basis_spec = (
+        (0.0, 0.0, 0.0, 1.0),
+        (1.0, 0.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0, 0.0),
+        (0.0, 0.0, 1.0, 0.0),
+        (0.5, 0.5, 0.0, 0.0),
+        (0.0, 0.5, 0.5, 0.0),
+        (0.5, 0.0, 0.5, 0.0),
+        (0.25, 0.5, 0.25, 0.0),
+    )
+    n_pairs = len(_CHILD_U)
+    b0 = np.empty(n_pairs, dtype=np.int64)
+    b1 = np.empty(n_pairs, dtype=np.int64)
+    b2 = np.empty(n_pairs, dtype=np.int64)
+    lookup = {spec: i for i, spec in enumerate(basis_spec)}
+    for idx in range(n_pairs):
+        for s_idx, dst in ((0, b0), (1, b1), (2, b2)):
+            key = (
+                float(_CHILD_COEFF[idx, s_idx, 0]),
+                float(_CHILD_COEFF[idx, s_idx, 1]),
+                float(_CHILD_COEFF[idx, s_idx, 2]),
+                float(_CHILD_ERR[idx, s_idx]),
+            )
+            dst[idx] = lookup[key]
+    g_len = len(CONFIGURATIONS)
+    col_to_pair = np.empty(g_len * g_len, dtype=np.int64)
+    for idx in range(n_pairs):
+        u = int(_CHILD_U[idx])
+        v = int(_CHILD_V[idx])
+        col_to_pair[g_len * u + v] = idx
+        col_to_pair[g_len * v + u] = idx
+    for arr in (b0, b1, b2, col_to_pair):
+        arr.setflags(write=False)
+    return b0, b1, b2, col_to_pair
+
+
+_CHILD_B0, _CHILD_B1, _CHILD_B2, _CHILD_COL_TO_PAIR = _build_child_basis_indices()
+
+
 @kernel(
-    overloads="f64[3]:ro, f64[3]:ro, b[2]:ro, f64[3]:ro, f64[2]:ro, i64[1]:ro, i64[1]:ro, f64, f64, i64, b, f64[3]",
+    overloads="f64[3]:ro, f64[3]:ro, b[2]:ro, i64[1]:ro*5, f64, f64, i64, b, f64[3]",
     parallel=True, cache=True, nogil=True,
 )
-def _child_terms_kernel(g, states, observed, coeff, err_flag, pair_u, pair_v, error, floor, col_offset, packed, out):
-    """Single-pass sample-parallel child_terms exploiting (hu, hv) symmetry with zero intermediate arrays.
-
-    Unobserved cells (``not observed[n, m]``) emit exact 0.0, matching 1-source ``family_terms`` neutrality.
-    When ``packed`` is True, writes the 55 upper-triangle (u <= v) entries to ``out[n, col_offset + m, idx]``;
-    otherwise writes the symmetric 100-entry (G x G) table.
-    """
+def _child_terms_kernel(g, states, observed, b0_idx, b1_idx, b2_idx, pair_u, pair_v, error, floor, col_offset, packed, out):
+    """Single-pass sample-parallel child_terms exploiting (hu, hv) symmetry and the 8-basis form."""
     N, M = g.shape[0], g.shape[1]
     G = 10
     n_pairs = len(pair_u)
     width = n_pairs if packed else G * G
     for n in numba.prange(N):
+        basis = np.empty(8, dtype=np.float64)
+        basis[0] = error
         for m in range(M):
             dest = col_offset + m
             if not observed[n, m]:
@@ -1188,14 +1268,18 @@ def _child_terms_kernel(g, states, observed, coeff, err_flag, pair_u, pair_v, er
             g0 = g[n, m, 0]
             g1 = g[n, m, 1]
             g2 = g[n, m, 2]
+            basis[1] = g0
+            basis[2] = g1
+            basis[3] = g2
+            basis[4] = 0.5 * (g0 + g1)
+            basis[5] = 0.5 * (g1 + g2)
+            basis[6] = 0.5 * (g0 + g2)
+            basis[7] = 0.25 * g0 + 0.5 * g1 + 0.25 * g2
             s0 = states[n, m, 0]
             s1 = states[n, m, 1]
             s2 = states[n, m, 2]
             for idx in range(n_pairs):
-                t0 = coeff[idx, 0, 0] * g0 + coeff[idx, 0, 1] * g1 + coeff[idx, 0, 2] * g2 + err_flag[idx, 0] * error
-                t1 = coeff[idx, 1, 0] * g0 + coeff[idx, 1, 1] * g1 + coeff[idx, 1, 2] * g2 + err_flag[idx, 1] * error
-                t2 = coeff[idx, 2, 0] * g0 + coeff[idx, 2, 1] * g1 + coeff[idx, 2, 2] * g2 + err_flag[idx, 2] * error
-                term = s0 * t0 + s1 * t1 + s2 * t2
+                term = s0 * basis[b0_idx[idx]] + s1 * basis[b1_idx[idx]] + s2 * basis[b2_idx[idx]]
                 val = math.log(term if term > floor else floor)
                 if packed:
                     out[n, dest, idx] = val
@@ -1236,7 +1320,7 @@ def child_terms(
     if g_ro.shape[0] and g_ro.shape[1]:
         with bounded_team(g_ro.shape[0]):
             _child_terms_kernel(
-                g_ro, states_ro, obs_ro, _CHILD_COEFF, _CHILD_ERR, _CHILD_U, _CHILD_V,
+                g_ro, states_ro, obs_ro, _CHILD_B0, _CHILD_B1, _CHILD_B2, _CHILD_U, _CHILD_V,
                 float(error), float(floor), int(col_offset), bool(packed), out,
             )
     return out
@@ -1244,51 +1328,151 @@ def child_terms(
 
 @kernel(
     overloads=(
-        "f32[3]:ro|f64[3]:ro, f64[3]:ro, b[2]:ro, f64[3]:ro, f64[2]:ro, i64[1]:ro, i64[1]:ro, "
+        "f32[3]:ro|f64[3]:ro, f64[3]:ro, b[2]:ro, i64[1]:ro*5, "
         "f64, f64, i64[1]:ro, i64[1]:ro, i64, i64, b, f64[3]"
     ),
     parallel=True, cache=True, nogil=True,
 )
 def _fill_family_sums_kernel(
-    scaled, states, observed, coeff, err_flag, pair_u, pair_v,
+    scaled, states, observed, b0_idx, b1_idx, b2_idx, pair_u, pair_v,
     error, floor, member_off, member_ids, c_lo, c_hi, packed, out,
 ):
-    """Fill ``out[lf, 0 : c_hi - c_lo, width]`` with canonical-order sums of packed-55 or unpacked-100 child terms."""
+    """Fill ``out[lf, 0 : c_hi - c_lo, width]`` with sums of packed-55 or unpacked-100 child terms.
+
+    Uses the 8-basis linear form and guarded product-domain accumulation across members so each family-site
+    takes ~1 math.log per configuration pair instead of 1 per member, and mirrors (u, v)/(v, u) once.
+    """
     n_fams = len(member_off) - 1
     w = c_hi - c_lo
     G = 10
     n_pairs = len(pair_u)
-    width = n_pairs if packed else G * G
     for job in numba.prange(n_fams * w):
         lf = job // w
         dm = job - lf * w
         m = c_lo + dm
-        for k in range(width):
-            out[lf, dm, k] = 0.0
-        for r in range(member_off[lf], member_off[lf + 1]):
+        r_lo = member_off[lf]
+        r_hi = member_off[lf + 1]
+        basis = np.empty(8, dtype=np.float64)
+        basis[0] = error
+        prod = np.ones(n_pairs, dtype=np.float64)
+        acc = np.zeros(n_pairs, dtype=np.float64)
+        for r in range(r_lo, r_hi):
             s = member_ids[r]
             if not observed[s, m]:
                 continue
-            g0 = float(scaled[s, m, 0])
-            g1 = float(scaled[s, m, 1])
-            g2 = float(scaled[s, m, 2])
+            g0 = np.float64(scaled[s, m, 0])
+            g1 = np.float64(scaled[s, m, 1])
+            g2 = np.float64(scaled[s, m, 2])
+            basis[1] = g0
+            basis[2] = g1
+            basis[3] = g2
+            basis[4] = 0.5 * (g0 + g1)
+            basis[5] = 0.5 * (g1 + g2)
+            basis[6] = 0.5 * (g0 + g2)
+            basis[7] = 0.25 * g0 + 0.5 * g1 + 0.25 * g2
             s0 = states[s, m, 0]
             s1 = states[s, m, 1]
             s2 = states[s, m, 2]
             for idx in range(n_pairs):
-                t0 = coeff[idx, 0, 0] * g0 + coeff[idx, 0, 1] * g1 + coeff[idx, 0, 2] * g2 + err_flag[idx, 0] * error
-                t1 = coeff[idx, 1, 0] * g0 + coeff[idx, 1, 1] * g1 + coeff[idx, 1, 2] * g2 + err_flag[idx, 1] * error
-                t2 = coeff[idx, 2, 0] * g0 + coeff[idx, 2, 1] * g1 + coeff[idx, 2, 2] * g2 + err_flag[idx, 2] * error
-                term = s0 * t0 + s1 * t1 + s2 * t2
-                val = math.log(term if term > floor else floor)
-                if packed:
-                    out[lf, dm, idx] += val
+                term = s0 * basis[b0_idx[idx]] + s1 * basis[b1_idx[idx]] + s2 * basis[b2_idx[idx]]
+                if term < floor:
+                    term = floor
+                if term < 1e-100 or term > 1e100:
+                    acc[idx] += math.log(term)
                 else:
-                    u = pair_u[idx]
-                    v = pair_v[idx]
-                    out[lf, dm, G * u + v] += val
-                    if u != v:
-                        out[lf, dm, G * v + u] += val
+                    p = prod[idx] * term
+                    if p < 1e-150 or p > 1e150:
+                        acc[idx] += math.log(p)
+                        prod[idx] = 1.0
+                    else:
+                        prod[idx] = p
+        for idx in range(n_pairs):
+            pv = prod[idx]
+            val = acc[idx] + (math.log(pv) if pv != 1.0 else 0.0)
+            if packed:
+                out[lf, dm, idx] = val
+            else:
+                u = pair_u[idx]
+                v = pair_v[idx]
+                out[lf, dm, G * u + v] = val
+                if u != v:
+                    out[lf, dm, G * v + u] = val
+
+
+@kernel(
+    overloads=(
+        "f32[3]:ro|f64[3]:ro, f64[3]:ro, b[2]:ro, i64[1]:ro*4, "
+        "f64, f64, b, i64[1]:ro*3, f64[1]"
+    ),
+    parallel=True, cache=True, nogil=True,
+)
+def _scatter_child_terms_kernel(
+    scaled, states, observed, b0_idx, b1_idx, b2_idx, col_to_pair,
+    error, floor, packed, r0, r1, r2, out,
+):
+    """Evaluate only the requested scattered (r0[k], r1[k], r2[k]) entries without materializing full rows."""
+    n = len(r0)
+    for k in numba.prange(n):
+        s = r0[k]
+        m = r1[k]
+        if not observed[s, m]:
+            out[k] = 0.0
+            continue
+        col = r2[k]
+        idx = col if packed else col_to_pair[col]
+        g0 = np.float64(scaled[s, m, 0])
+        g1 = np.float64(scaled[s, m, 1])
+        g2 = np.float64(scaled[s, m, 2])
+        b0 = b0_idx[idx]
+        b1 = b1_idx[idx]
+        b2 = b2_idx[idx]
+        t0 = error
+        if b0 == 1:
+            t0 = g0
+        elif b0 == 2:
+            t0 = g1
+        elif b0 == 3:
+            t0 = g2
+        elif b0 == 4:
+            t0 = 0.5 * (g0 + g1)
+        elif b0 == 5:
+            t0 = 0.5 * (g1 + g2)
+        elif b0 == 6:
+            t0 = 0.5 * (g0 + g2)
+        elif b0 == 7:
+            t0 = 0.25 * g0 + 0.5 * g1 + 0.25 * g2
+        t1 = error
+        if b1 == 1:
+            t1 = g0
+        elif b1 == 2:
+            t1 = g1
+        elif b1 == 3:
+            t1 = g2
+        elif b1 == 4:
+            t1 = 0.5 * (g0 + g1)
+        elif b1 == 5:
+            t1 = 0.5 * (g1 + g2)
+        elif b1 == 6:
+            t1 = 0.5 * (g0 + g2)
+        elif b1 == 7:
+            t1 = 0.25 * g0 + 0.5 * g1 + 0.25 * g2
+        t2 = error
+        if b2 == 1:
+            t2 = g0
+        elif b2 == 2:
+            t2 = g1
+        elif b2 == 3:
+            t2 = g2
+        elif b2 == 4:
+            t2 = 0.5 * (g0 + g1)
+        elif b2 == 5:
+            t2 = 0.5 * (g1 + g2)
+        elif b2 == 6:
+            t2 = 0.5 * (g0 + g2)
+        elif b2 == 7:
+            t2 = 0.25 * g0 + 0.5 * g1 + 0.25 * g2
+        term = states[s, m, 0] * t0 + states[s, m, 1] * t1 + states[s, m, 2] * t2
+        out[k] = math.log(term if term > floor else floor)
 
 
 @kernel(
@@ -1529,7 +1713,7 @@ class LazyAncestryChild:
         ids_ro = _ro_array(member_ids, np.int64)
         with bounded_team(n_fams * w):
             _fill_family_sums_kernel(
-                self.scaled, self.states, self.observed, _CHILD_COEFF, _CHILD_ERR, _CHILD_U, _CHILD_V,
+                self.scaled, self.states, self.observed, _CHILD_B0, _CHILD_B1, _CHILD_B2, _CHILD_U, _CHILD_V,
                 self.error, self.floor, off_ro, ids_ro, int(c_lo), int(c_hi), self.packed, out,
             )
 
@@ -1558,18 +1742,13 @@ class LazyAncestryChild:
             total = int(f0.size)
             out = np.empty(total, dtype=np.float64)
             if total:
-                m = self.shape[1]
-                step = max(1, int(_rel_params.ANCESTRY_CHUNK_BYTES) // max(1, self.width * 8 + 64))
-                for lo in range(0, total, step):
-                    hi = min(total, lo + step)
-                    r0, r1, r2 = f0[lo:hi], f1[lo:hi], f2[lo:hi]
-                    uniq, inv = np.unique(r0 * m + r1, return_inverse=True)
-                    u0, u1 = uniq // m, uniq % m
-                    vals = child_terms(
-                        self.scaled[u0, u1][:, None, :], self.states[u0, u1][:, None, :],
-                        self.error, self.floor, observed=self.observed[u0, u1][:, None], packed=self.packed,
+                with bounded_team(total):
+                    _scatter_child_terms_kernel(
+                        self.scaled, self.states, self.observed,
+                        _CHILD_B0, _CHILD_B1, _CHILD_B2, _CHILD_COL_TO_PAIR,
+                        self.error, self.floor, self.packed,
+                        _ro_array(f0, np.int64), _ro_array(f1, np.int64), _ro_array(f2, np.int64), out,
                     )
-                    out[lo:hi] = vals[inv, 0, r2]
             return np.float64(out[0]) if is_scalar else out.reshape(out_shape)
         prefix, tail = split
         sub_g = self.scaled[prefix]

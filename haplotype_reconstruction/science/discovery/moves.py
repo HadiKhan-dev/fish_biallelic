@@ -80,6 +80,7 @@ from .panel import (
     lexicographic_row_order,
     panel_key,
     sort_solutions,
+    unique_rows,
     whole_class_cut,
 )
 from .parameters import COUNT_CHUNK as _COUNT_CHUNK
@@ -126,6 +127,7 @@ __all__ = [
     "growth_inputs",
     "initial_solutions",
     "ordinary_moves",
+    "ordinary_moves_batch",
     "data_births",
     "soft_births",
     "replacements",
@@ -1374,48 +1376,15 @@ def collect_birth_starts(
     return collected, cut
 
 
-def data_births(
+def _prepare_data_births(
     workspace: FixedKWorkspace,
-    solution: FixedKSolution,
+    parents: tuple[FixedKSolution, ...],
+    parent_k: int,
+    width: int,
     growth: GrowthInputs,
-    max_iterations: int,
     search: SearchParameters,
-    counter: TieCounter | None = None,
-    cache: dict[bytes, DataBirths] | None = None,
-) -> DataBirths:
-    """K + 1 children of a panel from its most misfit samples (``search``: SearchParameters).
-
-    The parent is first refitted to its complete schedule family (unless the workspace
-    certified both schedules fixed). Parent/sample pairs with depth are ranked together by excess NLL over their
-    genotype oracle in tie classes (kind
-    ``sample``; an excess within the quantum of an all-unknown sample's exact value (its cells under the cohort
-    law plus the entry of two unknown copies, less the oracle) is that value, so mathematically equal excesses are equal), then observed sites, then
-    canonical sample order (data_birth_order). Each sample contributes both winning-class extremal dosage families: K
-    subtraction seeds
-    clip(dosage - row, 0, 1) and a direct dosage seed row for each, deduplicated before admission. Tie groups are
-    consumed whole: novel seeds
-    are collected group by group until the attempt budget (search.data_birth_attempts(K)) is
-    reached, then fitted group by group until search.data_birth_children(K) distinct complete
-    children exist or the budget is spent, both tested only at group boundaries. A group crossing
-    search.data_birth_tie_budget_factor x the budget is omitted whole (``tie_cut``). If no child is
-    complete, distinct assignment-only fits are returned by whole NLL classes at width K+1:
-    the requested K without moving an unsupported row.
-    """
-    if cache is not None:
-        cached = cache.get(solution.key)
-        if cached is not None:
-            return cached
-    parents: tuple[FixedKSolution, ...]
-    if solution.fixed_point and workspace.certifies_fixed_point(solution.haplotypes):
-        parents = (solution,)
-    else:
-        (family,) = cast(list[tuple[FitResult, ...]], fit_families(workspace, [solution.haplotypes], max_iterations))
-        distinct: dict[bytes, FixedKSolution] = {}
-        for endpoint in family:
-            parent = canonical_solution(endpoint, workspace)
-            distinct.setdefault(parent.key, parent)
-        parents = tuple(distinct[key] for key in sorted(distinct))
-    parent_k = solution.k
+):
+    """Prepare ranked excess/coverage seed groups for a resolved parent family without fitting."""
     quantum = workspace.quanta.sample
     # Rank parent/sample pairs together and spend one budget for the complete parent family.
     excess = np.concatenate([np.maximum(parent.per_sample_cost - growth.oracle_nll, 0.0) for parent in parents])
@@ -1432,7 +1401,6 @@ def data_births(
     target = search.data_birth_children(parent_k)
     budget = search.data_birth_attempts(parent_k)
     hard_cap = budget * max(1, int(search.data_birth_tie_budget_factor))
-    width = solution.sites
     parent_rows = [
         tuple(parent.key[i * width : (i + 1) * width] for i in range(parent.k))
         if len(parent.key) == parent.k * width
@@ -1576,27 +1544,27 @@ def data_births(
         digest_of=_compact_birth_digest,
         reverse=workspace.reverse,
     )
-    children = []
-    child_keys: set[bytes] = set()
-    fitted = []
-    for descriptors in collected:
-        group = [
-            _canonical_rows(
-                np.vstack(
-                    (parents[parent_index].haplotypes, np.frombuffer(key, dtype=np.int8).astype(np.int64)[None, :])
-                )
-            )
-            for _, parent_index, key in descriptors
-        ]
-        for family in cast(list[tuple[FitResult, ...]], fit_families(workspace, group, max_iterations)):
-            for fit in family:
-                child = canonical_solution(fit, workspace)
-                if has_distinct_rows(child):
-                    children.append(child)
-                    child_keys.add(child.key)
-        fitted.extend(group)
-        if len(child_keys) >= target or len(fitted) >= budget:
-            break
+    return classes, target, budget, hard_cap, collected, cut, omissions
+
+
+def _finalize_data_births(
+    workspace: FixedKWorkspace,
+    solution: FixedKSolution,
+    parent_k: int,
+    classes: TieClasses | None,
+    target: int,
+    budget: int,
+    hard_cap: int,
+    collected: list[list[Any]],
+    cut: bool,
+    omissions: list[dict],
+    children: list[FixedKSolution],
+    child_keys: set[bytes],
+    fitted: list[np.ndarray],
+    counter: TieCounter | None,
+    cache: dict[bytes, DataBirths] | None,
+) -> DataBirths:
+    """Finalize omissions, tie counter, fallback assignment-only fits, and cache write for data births."""
     leading_cut = cut and len(collected) == 1 and len(collected[0]) == hard_cap
     tie_cut = leading_cut or (cut and len(child_keys) < target and len(fitted) < budget)
     if not tie_cut:
@@ -1623,15 +1591,15 @@ def data_births(
         return outcome
     fallbacks = [canonical_solution(fit, workspace) for fit in cast(list[FitResult], fit_starts(workspace, fitted, 0))]
     ordered = list(deduplicate((child for child in fallbacks if has_distinct_rows(child)), reverse=workspace.reverse))
-    # The fallback reuses ``classes`` for its int64 class indices.
-    classes = tie_classes(  # type: ignore[assignment]
+    # The fallback reuses ``fallback_classes`` for its int64 class indices.
+    fallback_classes = tie_classes(
         [child.nll for child in ordered],
         fixed_policy("discovery.data_birth", workspace.quanta.nll, reverse=workspace.reverse).quantum(),
         reverse=workspace.reverse,
     ).classes
-    kept, cut = whole_class_cut(
+    kept, _ = whole_class_cut(
         ordered,
-        classes.tolist(),  # type: ignore[union-attr]
+        fallback_classes.tolist(),
         parent_k + 1,
         omissions,
         cause="data_birth_fallback",
@@ -1641,6 +1609,91 @@ def data_births(
     if cache is not None:
         cache[solution.key] = outcome
     return outcome
+
+
+def data_births(
+    workspace: FixedKWorkspace,
+    solution: FixedKSolution,
+    growth: GrowthInputs,
+    max_iterations: int,
+    search: SearchParameters,
+    counter: TieCounter | None = None,
+    cache: dict[bytes, DataBirths] | None = None,
+) -> DataBirths:
+    """K + 1 children of a panel from its most misfit samples (``search``: SearchParameters).
+
+    The parent is first refitted to its complete schedule family (unless the workspace
+    certified both schedules fixed). Parent/sample pairs with depth are ranked together by excess NLL over their
+    genotype oracle in tie classes (kind
+    ``sample``; an excess within the quantum of an all-unknown sample's exact value (its cells under the cohort
+    law plus the entry of two unknown copies, less the oracle) is that value, so mathematically equal excesses are equal), then observed sites, then
+    canonical sample order (data_birth_order). Each sample contributes both winning-class extremal dosage families: K
+    subtraction seeds
+    clip(dosage - row, 0, 1) and a direct dosage seed row for each, deduplicated before admission. Tie groups are
+    consumed whole: novel seeds
+    are collected group by group until the attempt budget (search.data_birth_attempts(K)) is
+    reached, then fitted group by group until search.data_birth_children(K) distinct complete
+    children exist or the budget is spent, both tested only at group boundaries. A group crossing
+    search.data_birth_tie_budget_factor x the budget is omitted whole (``tie_cut``). If no child is
+    complete, distinct assignment-only fits are returned by whole NLL classes at width K+1:
+    the requested K without moving an unsupported row.
+    """
+    if cache is not None:
+        cached = cache.get(solution.key)
+        if cached is not None:
+            return cached
+    parents: tuple[FixedKSolution, ...]
+    if solution.fixed_point and workspace.certifies_fixed_point(solution.haplotypes):
+        parents = (solution,)
+    else:
+        (family,) = cast(list[tuple[FitResult, ...]], fit_families(workspace, [solution.haplotypes], max_iterations))
+        distinct: dict[bytes, FixedKSolution] = {}
+        for endpoint in family:
+            parent = canonical_solution(endpoint, workspace)
+            distinct.setdefault(parent.key, parent)
+        parents = tuple(distinct[key] for key in sorted(distinct))
+    parent_k = solution.k
+    classes, target, budget, hard_cap, collected, cut, omissions = _prepare_data_births(
+        workspace, parents, parent_k, solution.sites, growth, search
+    )
+    children: list[FixedKSolution] = []
+    child_keys: set[bytes] = set()
+    fitted: list[np.ndarray] = []
+    for descriptors in collected:
+        group = [
+            _canonical_rows(
+                np.vstack(
+                    (parents[parent_index].haplotypes, np.frombuffer(key, dtype=np.int8).astype(np.int64)[None, :])
+                )
+            )
+            for _, parent_index, key in descriptors
+        ]
+        for family in cast(list[tuple[FitResult, ...]], fit_families(workspace, group, max_iterations)):
+            for fit in family:
+                child = canonical_solution(fit, workspace)
+                if has_distinct_rows(child):
+                    children.append(child)
+                    child_keys.add(child.key)
+        fitted.extend(group)
+        if len(child_keys) >= target or len(fitted) >= budget:
+            break
+    return _finalize_data_births(
+        workspace,
+        solution,
+        parent_k,
+        classes,
+        target,
+        budget,
+        hard_cap,
+        collected,
+        cut,
+        omissions,
+        children,
+        child_keys,
+        fitted,
+        counter,
+        cache,
+    )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1954,25 +2007,15 @@ class OrdinaryMoves:
     omissions: tuple = record_field("state", dtype="tuple", default=())
 
 
-def ordinary_moves(
+def _ordinary_death_gauge_buckets(
     workspace: FixedKWorkspace,
     solution: FixedKSolution,
     likelihoods: np.ndarray,
-    growth: GrowthInputs,
-    ceiling: int,
     cuts: MaximumCuts,
-    config: DiscoveryParameters,
-    counter: TieCounter | None = None,
-    birth_cache: dict[bytes, DataBirths] | None = None,
-) -> OrdinaryMoves:
-    """Whole death and gauge proposal families, in that search-priority order, then births.
-
-    Screen death and gauge buckets separately by fixed-row NLL, then admit whole
-    families through twice max_proposals_per_expansion. Data births bypass screening.
-    """
-    search = config.search
+    search: SearchParameters,
+):
+    """Build death and gauge candidate buckets (with death pre-screening) for one parent."""
     buckets: dict[int, list[np.ndarray]] = {-1: [], 0: []}
-    limits: list[str] = []
     omissions: list[dict] = []
     death_screened = False
     death_total = 0
@@ -2052,21 +2095,33 @@ def ordinary_moves(
         cap = 4 * search.max_cut_ties
         partitions = gauge_cut_family(cuts, weights, solution.haplotypes, 2 * cap, omissions)
         buckets[0].extend(gauge_starts(solution, likelihoods, partitions, workspace.quanta.nll))
-    unique: dict[int, list[np.ndarray]] = {}
-    unique[-1] = list(buckets[-1])
+    unique_deaths = list(buckets[-1])
     by_gkey: dict[tuple[tuple[int, ...], bytes], np.ndarray] = {}
     for start in buckets[0]:
         value = _canonical_rows(start)
         by_gkey.setdefault((value.shape, value.tobytes()), value)
-    unique[0] = [
+    unique_gauge = [
         by_gkey[key] for key in sorted(by_gkey, reverse=rev("d9p", reverse=workspace.reverse, keep=cuts.keep))
     ]
-    total = (death_total if death_screened else len(unique[-1])) + len(unique[0])
+    return unique_deaths, unique_gauge, death_total, death_screened, omissions
+
+
+def _finish_death_gauge_retained(
+    workspace: FixedKWorkspace,
+    unique_deaths: list[np.ndarray],
+    unique_gauge: list[np.ndarray],
+    death_total: int,
+    death_screened: bool,
+    search: SearchParameters,
+    omissions: list[dict],
+) -> tuple[list[np.ndarray], int]:
+    """Screen death/gauge buckets and admit whole families through twice max_proposals_per_expansion."""
+    total = (death_total if death_screened else len(unique_deaths)) + len(unique_gauge)
     if not death_screened:
-        unique[-1] = _screen_starts(workspace, unique[-1], search.death_screen_width, "death", omissions)
-    unique[0] = _screen_starts(workspace, unique[0], search.gauge_screen_width, "gauge", omissions)
-    ordered = [start for offset in (-1, 0) for start in unique[offset]]
-    classes = [offset for offset in (-1, 0) for start in unique[offset]]
+        unique_deaths = _screen_starts(workspace, unique_deaths, search.death_screen_width, "death", omissions)
+    unique_gauge = _screen_starts(workspace, unique_gauge, search.gauge_screen_width, "gauge", omissions)
+    ordered = [*unique_deaths, *unique_gauge]
+    classes = [-1] * len(unique_deaths) + [0] * len(unique_gauge)
     retained, _ = whole_class_cut(
         ordered,
         classes,
@@ -2075,22 +2130,324 @@ def ordinary_moves(
         cause="proposal",
         scope="death/gauge proposal families",
     )
-    omitted = total - len(retained)
+    return retained, total - len(retained)
+
+
+def _finalize_ordinary_moves(
+    workspace: FixedKWorkspace,
+    solution: FixedKSolution,
+    synchronized: tuple[FixedKSolution, ...],
+    refitted: tuple[FixedKSolution, ...],
+    births_outcome: DataBirths | None,
+    omitted: int,
+    omissions: list[dict],
+) -> OrdinaryMoves:
+    """Assemble an OrdinaryMoves record from fitted death/gauge solutions and optional data births."""
+    children: list[FixedKSolution] = list(deduplicate((*refitted, *synchronized), reverse=workspace.reverse))
+    if births_outcome is not None:
+        omissions.extend(births_outcome.omissions)
+        children.extend(child for child in births_outcome.children if child.k == solution.k + 1)
+    deduped = deduplicate(children, reverse=workspace.reverse)
+    births = tuple(child for child in deduped if child.k == solution.k + 1)
+    limits = tuple(dict.fromkeys(item["cause"] for item in omissions if item.get("kind") != "ranked_truncation"))
+    return OrdinaryMoves(deduped, births, omitted, limits, tuple(omissions))
+
+
+def ordinary_moves(
+    workspace: FixedKWorkspace,
+    solution: FixedKSolution,
+    likelihoods: np.ndarray,
+    growth: GrowthInputs,
+    ceiling: int,
+    cuts: MaximumCuts,
+    config: DiscoveryParameters,
+    counter: TieCounter | None = None,
+    birth_cache: dict[bytes, DataBirths] | None = None,
+) -> OrdinaryMoves:
+    """Whole death and gauge proposal families, in that search-priority order, then births.
+
+    Screen death and gauge buckets separately by fixed-row NLL, then admit whole
+    families through twice max_proposals_per_expansion. Data births bypass screening.
+    """
+    search = config.search
+    unique_deaths, unique_gauge, death_total, death_screened, omissions = _ordinary_death_gauge_buckets(
+        workspace, solution, likelihoods, cuts, search
+    )
+    retained, omitted = _finish_death_gauge_retained(
+        workspace, unique_deaths, unique_gauge, death_total, death_screened, search, omissions
+    )
     synchronized, refitted = cast(
         tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...]],
         fit_panels(workspace, retained, config.model.max_iterations, omissions=omissions),
     )
-    children: list[FixedKSolution] | tuple[FixedKSolution, ...] = list(
-        deduplicate((*refitted, *synchronized), reverse=workspace.reverse)
-    )
-    births: DataBirths | tuple[FixedKSolution, ...]
+    births_outcome: DataBirths | None = None
     if solution.k < ceiling:
-        births = data_births(
+        births_outcome = data_births(
             workspace, solution, growth, config.model.max_iterations, search, counter=counter, cache=birth_cache
         )
-        omissions.extend(births.omissions)
-        cast(list[FixedKSolution], children).extend(child for child in births.children if child.k == solution.k + 1)
-    children = deduplicate(children, reverse=workspace.reverse)
-    births = tuple(child for child in children if child.k == solution.k + 1)
-    limits.extend(item["cause"] for item in omissions if item.get("kind") != "ranked_truncation")
-    return OrdinaryMoves(children, births, omitted, tuple(dict.fromkeys(limits)), tuple(omissions))
+    return _finalize_ordinary_moves(workspace, solution, synchronized, refitted, births_outcome, omitted, omissions)
+
+
+def ordinary_moves_batch(
+    workspace: FixedKWorkspace,
+    solutions: Sequence[FixedKSolution],
+    likelihoods: np.ndarray,
+    growth: GrowthInputs,
+    ceiling: int,
+    cuts: MaximumCuts,
+    config: DiscoveryParameters,
+    counter: TieCounter | None = None,
+    birth_cache: dict[bytes, DataBirths] | None = None,
+) -> tuple[OrdinaryMoves, ...]:
+    """Exact batched ordinary moves across a frozen tied parent class (F162).
+
+    Produces the exact same per-parent ``OrdinaryMoves``, omissions, tie-counter records,
+    and ``birth_cache`` entries as sequential ``ordinary_moves`` calls while pooling
+    death/gauge fits and lockstep round-by-round ``data_births`` starts across all active
+    parents so ``assign_batch_shared_parallel`` amortizes shared founder rows/pairs.
+    """
+    parents_seq = tuple(solutions)
+    n_parents = len(parents_seq)
+    if n_parents <= 1:
+        return tuple(
+            ordinary_moves(
+                workspace,
+                sol,
+                likelihoods,
+                growth,
+                ceiling,
+                cuts,
+                config,
+                counter=counter,
+                birth_cache=birth_cache,
+            )
+            for sol in parents_seq
+        )
+
+    search = config.search
+    max_iter = config.model.max_iterations
+
+    # 1. Generate per-parent death/gauge buckets in exact parent order.
+    bucket_data = [
+        _ordinary_death_gauge_buckets(workspace, sol, likelihoods, cuts, search) for sol in parents_seq
+    ]
+
+    # Pre-warm gauge fixed-row NLL screening assignments across parents if any parent needs screening.
+    gauge_screen_by_k: dict[int, list[np.ndarray]] = {}
+    gauge_screen_seen: set[tuple] = set()
+    for _, unique_gauge, _, _, _ in bucket_data:
+        if len(unique_gauge) > search.gauge_screen_width:
+            for start in unique_gauge:
+                canon = _canonical_rows(start)
+                s_key = workspace.state_key(canon)
+                if s_key not in gauge_screen_seen and workspace.cached_assignment(s_key) is None:
+                    gauge_screen_seen.add(s_key)
+                    gauge_screen_by_k.setdefault(int(canon.shape[0]), []).append(canon)
+    for k_g in sorted(gauge_screen_by_k):
+        group_g = gauge_screen_by_k[k_g]
+        if len(group_g) >= 2:
+            fit_starts(workspace, group_g, 0)
+
+    # Complete per-parent screening and whole-class admission.
+    retained_list: list[list[np.ndarray]] = []
+    omitted_list: list[int] = []
+    omissions_list: list[list[dict]] = []
+    for unique_deaths, unique_gauge, death_total, death_screened, omissions in bucket_data:
+        retained, omitted = _finish_death_gauge_retained(
+            workspace, unique_deaths, unique_gauge, death_total, death_screened, search, omissions
+        )
+        retained_list.append(retained)
+        omitted_list.append(omitted)
+        omissions_list.append(omissions)
+
+    # Pool all uncached death/gauge starts across parents by K into one fit_families warm pass
+    # before per-parent fit_panels (preserves exact per-parent collapse_budget and omissions).
+    warm_by_k: dict[int, list[np.ndarray]] = {}
+    warm_seen: set[tuple] = set()
+    for retained in retained_list:
+        for start in retained:
+            rows = np.ascontiguousarray(unique_rows(np.asarray(start)), dtype=np.int64)
+            s_key = workspace.state_key(rows)
+            if s_key in warm_seen:
+                continue
+            warm_seen.add(s_key)
+            fit_k = workspace.fit_key_from_state(s_key, max_iter, False)
+            init_k = workspace.fit_key_from_state(s_key, 0)
+            if workspace.cached_fit(fit_k) is None or workspace.cached_fit(init_k) is None:
+                warm_by_k.setdefault(int(rows.shape[0]), []).append(rows)
+    for k_w in sorted(warm_by_k):
+        group_w = warm_by_k[k_w]
+        if len(group_w) >= 2:
+            fit_families(workspace, group_w, max_iter, with_initial=True)
+
+    fitted_dg: list[tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...]]] = [
+        cast(
+            tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...]],
+            fit_panels(workspace, retained_list[i], max_iter, omissions=omissions_list[i]),
+        )
+        for i in range(n_parents)
+    ]
+
+    # 2. Lockstep batched data_births across all uncached parents with k < ceiling.
+    births_results: list[DataBirths | None] = [None] * n_parents
+    alias_of: dict[int, int] = {}
+    seen_birth_keys: dict[bytes, int] = {}
+    active_indices: list[int] = []
+    for i, sol in enumerate(parents_seq):
+        if sol.k >= ceiling:
+            continue
+        if birth_cache is not None:
+            cached = birth_cache.get(sol.key)
+            if cached is not None:
+                births_results[i] = cached
+                continue
+            prev_i = seen_birth_keys.get(sol.key)
+            if prev_i is not None:
+                alias_of[i] = prev_i
+                continue
+            seen_birth_keys[sol.key] = i
+        active_indices.append(i)
+
+    if active_indices:
+        # 2a. Batch-resolve uncertified parent schedule families.
+        parent_families: dict[int, tuple[FixedKSolution, ...]] = {}
+        uncert_by_k: dict[int, list[int]] = {}
+        for i in active_indices:
+            sol = parents_seq[i]
+            if sol.fixed_point and workspace.certifies_fixed_point(sol.haplotypes):
+                parent_families[i] = (sol,)
+            else:
+                uncert_by_k.setdefault(sol.k, []).append(i)
+        for k_u in sorted(uncert_by_k):
+            idxs = uncert_by_k[k_u]
+            fams = cast(
+                list[tuple[FitResult, ...]],
+                fit_families(workspace, [parents_seq[i].haplotypes for i in idxs], max_iter),
+            )
+            for i, family in zip(idxs, fams, strict=True):
+                distinct: dict[bytes, FixedKSolution] = {}
+                for endpoint in family:
+                    parent_sol = canonical_solution(endpoint, workspace)
+                    distinct.setdefault(parent_sol.key, parent_sol)
+                parent_families[i] = tuple(distinct[key] for key in sorted(distinct))
+
+        # 2b. Prepare per-parent ranked seed groups in exact parent order.
+        birth_states: list[dict[str, Any]] = []
+        for i in active_indices:
+            sol = parents_seq[i]
+            pfam = parent_families[i]
+            classes, target, budget, hard_cap, collected, cut, b_omissions = _prepare_data_births(
+                workspace, pfam, sol.k, sol.sites, growth, search
+            )
+            birth_states.append(
+                {
+                    "index": i,
+                    "solution": sol,
+                    "parents": pfam,
+                    "parent_k": sol.k,
+                    "classes": classes,
+                    "target": target,
+                    "budget": budget,
+                    "hard_cap": hard_cap,
+                    "collected": collected,
+                    "cut": cut,
+                    "omissions": b_omissions,
+                    "round_idx": 0,
+                    "children": [],
+                    "child_keys": set(),
+                    "fitted": [],
+                }
+            )
+
+        # 2c. Advance all active parents lockstep round-by-round with one pooled fit_families per K.
+        running = [st for st in birth_states if st["collected"]]
+        while running:
+            round_groups: list[list[np.ndarray]] = []
+            pooled_by_k: dict[int, list[np.ndarray]] = {}
+            pooled_map: dict[tuple, tuple[int, int]] = {}
+            for st in running:
+                pfam = st["parents"]
+                descriptors = st["collected"][st["round_idx"]]
+                group = [
+                    _canonical_rows(
+                        np.vstack(
+                            (pfam[parent_index].haplotypes, np.frombuffer(key, dtype=np.int8).astype(np.int64)[None, :])
+                        )
+                    )
+                    for _, parent_index, key in descriptors
+                ]
+                round_groups.append(group)
+                for start in group:
+                    s_key = workspace.state_key(start)
+                    if s_key not in pooled_map:
+                        k_s = int(start.shape[0])
+                        bucket = pooled_by_k.setdefault(k_s, [])
+                        pooled_map[s_key] = (k_s, len(bucket))
+                        bucket.append(start)
+
+            fitted_by_k: dict[int, list[tuple[FitResult, ...]]] = {
+                k_s: cast(list[tuple[FitResult, ...]], fit_families(workspace, pooled_by_k[k_s], max_iter))
+                for k_s in sorted(pooled_by_k)
+            }
+            canon_cache: dict[tuple[int, int], FixedKSolution] = {}
+            next_running: list[dict[str, Any]] = []
+            for st, group in zip(running, round_groups, strict=True):
+                children = st["children"]
+                child_keys = st["child_keys"]
+                for start in group:
+                    k_s, pos = pooled_map[workspace.state_key(start)]
+                    for fit in fitted_by_k[k_s][pos]:
+                        c_key = (id(fit[1]), int(fit[4]))
+                        child = canon_cache.get(c_key)
+                        if child is None:
+                            child = canonical_solution(fit, workspace)
+                            canon_cache[c_key] = child
+                        if has_distinct_rows(child):
+                            children.append(child)
+                            child_keys.add(child.key)
+                st["fitted"].extend(group)
+                st["round_idx"] += 1
+                if (
+                    len(child_keys) < st["target"]
+                    and len(st["fitted"]) < st["budget"]
+                    and st["round_idx"] < len(st["collected"])
+                ):
+                    next_running.append(st)
+            running = next_running
+
+        # 2d. Finalize counter.note, fallbacks, and birth_cache in exact parent order.
+        for st in birth_states:
+            births_results[st["index"]] = _finalize_data_births(
+                workspace,
+                st["solution"],
+                st["parent_k"],
+                st["classes"],
+                st["target"],
+                st["budget"],
+                st["hard_cap"],
+                st["collected"],
+                st["cut"],
+                st["omissions"],
+                st["children"],
+                st["child_keys"],
+                st["fitted"],
+                counter,
+                birth_cache,
+            )
+
+        for dst_i, src_i in alias_of.items():
+            births_results[dst_i] = births_results[src_i]
+
+    # 3. Assemble per-parent OrdinaryMoves in exact parent order.
+    return tuple(
+        _finalize_ordinary_moves(
+            workspace,
+            parents_seq[i],
+            fitted_dg[i][0],
+            fitted_dg[i][1],
+            births_results[i],
+            omitted_list[i],
+            omissions_list[i],
+        )
+        for i in range(n_parents)
+    )

@@ -871,45 +871,23 @@ def _build_pedigree_model(seed: int, B: int, S: int = 4, *, f32: bool = False, w
 @pytest.mark.parametrize("f32", [False, True])
 @pytest.mark.parametrize("with_bstay", [False, True])
 def test_item5_forward_backward_stream_and_chain_checkpoints_parity(B, f32, with_bstay):
-    """forward_backward_stream and chain_checkpoints + _CheckpointedChain match dense kernels."""
+    """Unified forward_backward matches chain_messages + posterior_bins and unreachable F132 helpers are removed."""
+    assert not hasattr(rk, "forward_backward_stream")
+    assert not hasattr(rk, "chain_checkpoints")
+    assert not hasattr(phase_release, "_CheckpointedChain")
+    assert not hasattr(phase_release, "_CHAIN_CHECKPOINT_MIN_B")
     mdl = _build_pedigree_model(500 + B + int(f32), B, S=4, f32=f32, with_bstay=with_bstay)
     for n in range(4):
         tables = phase_release.release_tables(mdl, n)
         em, T0, T1, TG = tables.emissions, tables.transition0, tables.transition1, tables.gauge_transition
-        kinds = tables.kinds
         alpha_r, beta_r = rk.chain_messages(em, T0, T1, TG)
         post_r = rk.posterior_bins(alpha_r, beta_r)
-        gp_r = phase_release.label_pair_posterior(post_r, tables.labels0, tables.labels1, mdl.S)
-        ch_r = np.full((2, 2, B), np.nan)
-        for k in (0, 1):
-            if kinds[k] == 1:
-                src = post_r.sum(axis=2 - k)
-                ch_r[k, 0] = src[:, 0]
-                ch_r[k, 1] = src[:, 1]
-
-        gp_s, ch_s = rk.forward_backward_stream(
-            n, kinds, mdl.parents(n), mdl.E, mdl.X, mdl.V, mdl.par,
-            mdl.release_desc[n], mdl.child_tracks[n], np.full_like(mdl.mark, -1),
-            mdl.S, mdl.lstay, mdl.lmove, mdl.mstay, mdl.mmove,
-            mdl.ain, mdl.astay, mdl.bout, mdl.init_copy, mdl.init_bottom, mdl.ldest,
-            True, mdl.bstay,
-        )
-        assert_allclose(gp_s, gp_r, **_FTOL)
-        assert_allclose(ch_s, ch_r, equal_nan=True, **_FTOL)
-
-        chk_a, chk_b, post_c, stride = rk.chain_checkpoints(em, T0, T1, TG)
-        assert_allclose(post_c, post_r, **_FTOL)
-        cc = phase_release._CheckpointedChain(chk_a, chk_b, int(stride), em, T0, T1, TG)
-        cur = cc.cursor()
-        for b in (0, B // 2, B - 1):
-            assert_allclose(cur.alpha_at(b), alpha_r[b], **_FTOL)
-            assert_allclose(cur.beta_at(b), beta_r[b], **_FTOL)
-        assert_allclose(cur.alpha_slice(0, B), alpha_r, **_FTOL)
-        assert_allclose(cur.beta_slice(0, B), beta_r, **_FTOL)
+        post_fb = rk.forward_backward(em, T0, T1, TG, -1, np.ones((1, 1), dtype=np.bool_))
+        assert_allclose(post_fb, post_r, **_FTOL)
 
 
 def test_item5_release_sample_checkpointed_vs_dense_with_threads(monkeypatch):
-    """release_sample_with_refine matches dense when checkpointing & streaming are forced (incl. map_work)."""
+    """release_sample_with_refine matches across _PAIR_DOM_CHUNK sizes and threaded map_work."""
     B, S, spb = 18, 4, 4
     mdl = _build_pedigree_model(555, B, S=S)
     rng = np.random.default_rng(556)
@@ -928,11 +906,9 @@ def test_item5_release_sample_checkpointed_vs_dense_with_threads(monkeypatch):
                 break_bins=(6, 12), tie_bins=(6,), allele_evidence=np.zeros((S, m)), flips=flips0,
                 logit_prior=0.0, robust_epsilon=0.01, excluded=False, windowed=False, scores=True, chain=True,
             )
-            monkeypatch.setattr(phase_release, "_CHAIN_CHECKPOINT_MIN_B", 10_000)
             monkeypatch.setattr(phase_release, "_PAIR_DOM_CHUNK", 10_000)
             ref, _ = phase_release.release_sample_with_refine(mdl, n, ctx, refine=None)
 
-            monkeypatch.setattr(phase_release, "_CHAIN_CHECKPOINT_MIN_B", 3)
             monkeypatch.setattr(phase_release, "_PAIR_DOM_CHUNK", 4)
             got, _ = phase_release.release_sample_with_refine(mdl, n, ctx, refine=None, map_work=pool.map)
 
@@ -1258,37 +1234,22 @@ def test_adv47_04_01_normalize_bin_posterior_zeroes_degenerate_buffer(bad_kind):
 @pytest.mark.parametrize("deg_bin", [11, 5])
 @pytest.mark.parametrize("deg_val", [rk.NEG, np.nan])
 def test_adv47_04_01_forward_backward_stream_degenerate_bin_parity(deg_bin, deg_val):
-    """forward_backward_stream matches forward_backward + label_pair_posterior with exact 0.0 on degenerate bins."""
+    """forward_backward matches chain_messages + posterior_bins with exact 0.0 on degenerate bins."""
     B, S = 12, 4
     mdl = _build_pedigree_model(4701 + deg_bin, B, S=S, f32=False)
     for n in range(4):
         mdl.E[n, :, :, deg_bin] = deg_val
         tables = phase_release.release_tables(mdl, n)
         em, T0, T1, TG = tables.emissions, tables.transition0, tables.transition1, tables.gauge_transition
-        kinds = tables.kinds
         post_r = rk.forward_backward(em, T0, T1, TG, -1, np.ones((1, 1), dtype=np.bool_))
+        alpha_m, beta_m = rk.chain_messages(em, T0, T1, TG)
+        post_m = rk.posterior_bins(alpha_m, beta_m)
         gp_r = phase_release.label_pair_posterior(post_r, tables.labels0, tables.labels1, S)
-        ch_r = np.full((2, 2, B), np.nan)
-        for k in (0, 1):
-            if kinds[k] == 1:
-                src = post_r.sum(axis=2 - k)
-                ch_r[k, 0] = src[:, 0]
-                ch_r[k, 1] = src[:, 1]
-
-        gp_s, ch_s = rk.forward_backward_stream(
-            n, kinds, mdl.parents(n), mdl.E, mdl.X, mdl.V, mdl.par,
-            mdl.release_desc[n], mdl.child_tracks[n], np.full_like(mdl.mark, -1),
-            S, mdl.lstay, mdl.lmove, mdl.mstay, mdl.mmove,
-            mdl.ain, mdl.astay, mdl.bout, mdl.init_copy, mdl.init_bottom, mdl.ldest,
-            True, mdl.bstay,
-        )
+        gp_m = phase_release.label_pair_posterior(post_m, tables.labels0, tables.labels1, S)
         # Exact zero-fill on degenerate bins (no stale/uninitialized floats or NaNs).
-        assert_array_equal(gp_s[deg_bin], np.zeros((S, S), dtype=np.float64))
-        assert_allclose(gp_s, gp_r, **_FTOL)
-        assert_allclose(ch_s, ch_r, equal_nan=True, **_FTOL)
-        for k in (0, 1):
-            if kinds[k] == 1:
-                assert_array_equal(ch_s[k, :, deg_bin], np.zeros(2, dtype=np.float64))
+        assert_array_equal(gp_r[deg_bin], np.zeros((S, S), dtype=np.float64))
+        assert_array_equal(gp_m[deg_bin], np.zeros((S, S), dtype=np.float64))
+        assert_allclose(gp_m, gp_r, **_FTOL)
 
 
 def test_adv47_04_02_stream_batch_buf_file_backed_and_scores_dropped(tmp_path):

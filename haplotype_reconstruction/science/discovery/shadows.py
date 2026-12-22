@@ -550,6 +550,24 @@ def dropout_null_evidence(
     return val, n_car
 
 
+@kernel(overloads="i64[2]:?", cache=True, nogil=True)
+def _pairwise_hamming_i64(haplotypes):
+    """Exact pairwise Hamming distance matrix (diagonal = L + 1) without a (K, K, L) temporary."""
+    k, length = haplotypes.shape
+    ham = np.empty((k, k), dtype=np.int64)
+    diag_val = length + 1
+    for i in range(k):
+        ham[i, i] = diag_val
+        for j in range(i + 1, k):
+            d = 0
+            for l in range(length):
+                if haplotypes[i, l] != haplotypes[j, l]:
+                    d += 1
+            ham[i, j] = d
+            ham[j, i] = d
+    return ham
+
+
 def dropout_shadow_penalty(
     haplotypes: np.ndarray,
     assignments: np.ndarray,
@@ -573,8 +591,7 @@ def dropout_shadow_penalty(
     k, length = haplotypes.shape
     if k < 2 or length == 0:
         return 0.0, ()
-    ham = (haplotypes[:, None, :] != haplotypes[None, :, :]).sum(axis=2)
-    np.fill_diagonal(ham, length + 1)
+    ham = _pairwise_hamming_i64(np.ascontiguousarray(haplotypes, dtype=np.int64))
 
     if bin_assignments is not None:
         rle = bin_assignments
@@ -774,6 +791,7 @@ def merge_dropout_shadows(
     exact_budget: int | None = None,
     omissions: list[dict] | None = None,
     seen_scored_keys: set[bytes] | None = None,
+    scalar_scores: dict[bytes, tuple[float, float, float, float]] | None = None,
 ) -> tuple[tuple[PanelScore, ...], int, int, bool]:
     """Greedily eliminate dropout-null shadow rows from the selected panel set.
 
@@ -940,14 +958,23 @@ def merge_dropout_shadows(
         for sol in candidates:
             if sol.key in cached_scores or sol.key in novel_keys:
                 continue
+            digest = _score_key_digest(sol.key)
             hit = score_cache.get(sol.key)
             if hit is not None:
                 cached_scores[sol.key] = hit
-                seen_scored_keys.add(_score_key_digest(sol.key))
+                seen_scored_keys.add(digest)
+                if scalar_scores is not None and digest not in scalar_scores:
+                    scalar_scores[digest] = (hit.log_likelihood, hit.log_k_prior, hit.log_set_code, hit.log_score)
+            elif scalar_scores is not None and digest in scalar_scores:
+                vals = scalar_scores[digest]
+                rebuilt = PanelScore(sol, vals[0], vals[1], vals[2], vals[3])
+                cached_scores[sol.key] = rebuilt
+                score_cache[sol.key] = rebuilt
+                seen_scored_keys.add(digest)
             else:
                 novel.append(sol)
                 novel_keys.add(sol.key)
-                if _score_key_digest(sol.key) not in seen_scored_keys:
+                if digest not in seen_scored_keys:
                     unseen_count += 1
         if unseen_count and ((exact_added >= budget and exact_added > 0) or exact_added + unseen_count > 2 * budget):
             if omissions is not None:
@@ -967,9 +994,17 @@ def merge_dropout_shadows(
         hits_added += len(candidates) - len(novel)
         if novel:
             for scored in score_solutions(score_workspace, novel, active):
+                digest = _score_key_digest(scored.solution.key)
                 cached_scores[scored.solution.key] = scored
                 score_cache[scored.solution.key] = scored
-                seen_scored_keys.add(_score_key_digest(scored.solution.key))
+                seen_scored_keys.add(digest)
+                if scalar_scores is not None:
+                    scalar_scores[digest] = (
+                        scored.log_likelihood,
+                        scored.log_k_prior,
+                        scored.log_set_code,
+                        scored.log_score,
+                    )
             exact_added += unseen_count
         # Smooth shadow-adjusted competition (D04-05): keep frontier panels in the pool at
         # ``log_score - dropout_shadow_penalty`` alongside reduced drop refits and archived panels.

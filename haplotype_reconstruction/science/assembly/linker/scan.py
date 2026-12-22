@@ -192,6 +192,7 @@ def _scan_lane_block(
     sites = wl.shape[1]
     pairs = founders * (founders + 1) // 2
     base = block * wl.shape[3]
+    any_safe = False
     for j in range(lanes):
         sample = base + j
         flag = invalid_emission[sample]
@@ -208,6 +209,10 @@ def _scan_lane_block(
                 flag = True
         unsafe[sample] = flag
         vec[1, j] = prior_max
+        if not flag:
+            any_safe = True
+    if not any_safe:
+        return
     first = sites - 1 if backward else 0
     for j in range(lanes):
         vec[0, j] = 0.0
@@ -237,16 +242,28 @@ def _scan_lane_block(
         if scale <= 0.0 or not np.isfinite(scale):
             unsafe[sample] = True
             log_scale[j] = 0.0
+            vec[0, j] = 0.0
         elif not unsafe[sample]:
             log_scale[j] = vec[1, j] + math.log(scale)
+            vec[0, j] = 1.0 / scale
+        else:
+            vec[0, j] = 1.0 / scale
     for p in range(pairs):
         for j in range(lanes):
-            n = normal[p, j] / vec[0, j]
-            e = error[p, j] / vec[0, j]
+            inv_s = vec[0, j]
+            n = normal[p, j] * inv_s
+            e = error[p, j] * inv_s
             normal[p, j] = n
             error[p, j] = e
             if n < _MIN_SCALED_MASS or (error_fraction > 0.0 and e < _MIN_SCALED_MASS):
                 unsafe[base + j] = True
+    any_safe = False
+    for j in range(lanes):
+        if not unsafe[base + j]:
+            any_safe = True
+            break
+    if not any_safe:
+        return
     for step in range(1, sites):
         site = sites - 1 - step if backward else step
         interval = site if backward else site - 1
@@ -314,12 +331,17 @@ def _scan_lane_block(
             scale = vec[0, j]
             if scale <= 0.0 or not np.isfinite(scale):
                 unsafe[sample] = True
+                vec[0, j] = 0.0
             elif not unsafe[sample]:
                 log_scale[j] += math.log(scale)
+                vec[0, j] = 1.0 / scale
+            else:
+                vec[0, j] = 1.0 / scale
         for p in range(pairs):
             for j in range(lanes):
-                n = nxt_normal[p, j] / vec[0, j]
-                e = nxt_error[p, j] / vec[0, j]
+                inv_s = vec[0, j]
+                n = nxt_normal[p, j] * inv_s
+                e = nxt_error[p, j] * inv_s
                 normal[p, j] = n
                 error[p, j] = e
                 if n < _MIN_SCALED_MASS or (error_fraction > 0.0 and e < _MIN_SCALED_MASS):
@@ -590,6 +612,43 @@ def _scaled_scan_zero_cm(
         )
 
 
+@kernel(overloads="f64*2", cache=True, inline="always", nogil=True)
+def _lse2_fast(a, b):
+    """Exact log-add-exp with branchless cutoff when |a - b| >= 38 (< 0.3 ULP in float64)."""
+    if a >= b:
+        if a == -np.inf:
+            return -np.inf
+        d = b - a
+        return a if d <= -38.0 else a + math.log1p(math.exp(d))
+    d = a - b
+    return b if d <= -38.0 else b + math.log1p(math.exp(d))
+
+
+@kernel(overloads="f64*4", cache=True, inline="always", nogil=True)
+def _lse4_fast(a, b, c, d):
+    """Exact 4-way log-sum-exp with branchless -38 cutoff."""
+    m = a if a >= b else b
+    m2 = c if c >= d else d
+    if m2 > m:
+        m = m2
+    if m == -np.inf:
+        return -np.inf
+    acc = 0.0
+    da = a - m
+    if da > -38.0:
+        acc += 1.0 if da == 0.0 else math.exp(da)
+    db = b - m
+    if db > -38.0:
+        acc += 1.0 if db == 0.0 else math.exp(db)
+    dc = c - m
+    if dc > -38.0:
+        acc += 1.0 if dc == 0.0 else math.exp(dc)
+    dd = d - m
+    if dd > -38.0:
+        acc += 1.0 if dd == 0.0 else math.exp(dd)
+    return m if acc == 1.0 else m + math.log(acc)
+
+
 @kernel(overloads="f32[3], f64[1]*3, f64[2], f64[2], i64, b, u8[2], f64", cache=True, parallel=True, nogil=True)
 def _log_scan(
     log_emissions,
@@ -603,100 +662,337 @@ def _log_scan(
     emission_indices,
     error_fraction,
 ):
-    """Exact log-domain scan of the same independent diploid Li-Stephens model (numerical fallback for unsafe
-    samples): O(K^2) per site using O(K) row log-sum-exp buffers and zero subtraction."""
-    samples, sites, _ = log_emissions.shape
+    """Exact scan of the independent diploid Li-Stephens model with dynamic per-step dual-scale linear/log switching.
+
+    Maintains separate log scales ``(scale_n, scale_e)`` for the normal and error channels so tiny error_fraction
+    (e.g. ``1e-260``) never forces log-space, and automatically enters pure linear O(K^2) arithmetic on every
+    step whose channel spread is <= 500 nats (e.g. step 1..L-1 after a -600 prior mixes), falling back to
+    branchless -38-cutoff log-domain arithmetic only on individual extreme steps (F061).
+    """
+    samples, sites, n_classes = log_emissions.shape
+    pairs = founders * (founders + 1) // 2
     output = np.full((samples, founders * founders), -np.inf)
-    log_quality = np.log(quality)
+    log_quality = np.empty_like(quality)
+    for iv in range(len(quality)):
+        for c in range(4):
+            qv = quality[iv, c]
+            log_quality[iv, c] = math.log(qv) if qv > 0.0 else -np.inf
     lp = math.log(error_fraction) if error_fraction > 0 else -np.inf
     ln = math.log1p(-error_fraction)
+    # Precompute linear transition coeffs once across all samples.
+    n_iv = len(lc0)
+    tc0 = np.empty(n_iv, dtype=np.float64)
+    tc1 = np.empty(n_iv, dtype=np.float64)
+    tc2 = np.empty(n_iv, dtype=np.float64)
+    for iv in range(n_iv):
+        tc0[iv] = math.exp(lc0[iv]) if lc0[iv] > -np.inf else 0.0
+        tc1[iv] = math.exp(lc1[iv]) if lc1[iv] > -np.inf else 0.0
+        tc2[iv] = math.exp(lc2[iv]) if lc2[iv] > -np.inf else 0.0
+
     for sample in prange(samples):
-        normal = np.empty((founders, founders))
-        error = np.empty_like(normal)
-        next_normal = np.empty_like(normal)
-        next_error = np.empty_like(normal)
-        rn = np.empty(founders)
-        re = np.empty(founders)
+        # Log-space upper-triangle buffers (length ``pairs``) and linear dual-scale buffers.
+        normal = np.empty(pairs, dtype=np.float64)
+        error = np.empty(pairs, dtype=np.float64)
+        lin_n = np.empty(pairs, dtype=np.float64)
+        lin_e = np.empty(pairs, dtype=np.float64)
+        nxt_n = np.empty(pairs, dtype=np.float64)
+        nxt_e = np.empty(pairs, dtype=np.float64)
+        rn = np.empty(founders, dtype=np.float64)
+        re = np.empty(founders, dtype=np.float64)
+        em_lin = np.empty(n_classes, dtype=np.float64)
         first = sites - 1 if backward else 0
         k = 0
         for a in range(founders):
             for b in range(a, founders):
                 prior = priors[sample, a * founders + b]
-                n = prior + np.float64(log_emissions[sample, first, emission_indices[first, k]])
-                e = prior  # outlier law has log emission 0.0 / weight 1.0 in the centred view
+                n_v = prior + np.float64(log_emissions[sample, first, emission_indices[first, k]])
+                e_v = prior
                 if not backward:
-                    n += ln
-                    e += lp
-                normal[a, b] = normal[b, a] = n
-                error[a, b] = error[b, a] = e
+                    n_v += ln
+                    e_v += lp
+                normal[k] = n_v
+                error[k] = e_v
                 k += 1
+
+        in_lin = False
+        scale_n = -np.inf
+        scale_e = -np.inf
+        e_active = False
+
         for step in range(1, sites):
             site = sites - 1 - step if backward else step
             interval = site if backward else site - 1
-            nn, ne, en, ee = log_quality[interval]
-            w0, w1, w2 = lc0[interval], lc1[interval], lc2[interval]
-            if w1 == -np.inf and w2 == -np.inf:
-                # 0 cM interval: skip row/total logaddexp reductions and update pairs in place (A15-10).
-                k = 0
-                for a in range(founders):
-                    for b in range(a, founders):
-                        hn = w0 + normal[a, b]
-                        he = w0 + error[a, b]
-                        if backward:
-                            n = _lse2(nn + hn, ne + he)
-                            e = _lse2(en + hn, ee + he)
-                        else:
-                            n = _lse2(nn + hn, en + he)
-                            e = _lse2(ne + hn, ee + he)
-                        n += np.float64(log_emissions[sample, site, emission_indices[site, k]])
-                        normal[a, b] = normal[b, a] = n
-                        error[a, b] = error[b, a] = e
-                        k += 1
+            nn_l, ne_l, en_l, ee_l = log_quality[interval, 0], log_quality[interval, 1], log_quality[interval, 2], log_quality[interval, 3]
+            w0_l, w1_l, w2_l = lc0[interval], lc1[interval], lc2[interval]
+            zero_cm = (w1_l == -np.inf) and (w2_l == -np.inf)
+
+            # Fast 0 cM path (no founder mixing).
+            if zero_cm:
+                if in_lin:
+                    for p in range(pairs):
+                        normal[p] = (math.log(lin_n[p]) + scale_n) if lin_n[p] > 0.0 else -np.inf
+                        error[p] = (math.log(lin_e[p]) + scale_e) if (e_active and lin_e[p] > 0.0) else -np.inf
+                    in_lin = False
+                for p in range(pairs):
+                    hn = w0_l + normal[p]
+                    he = w0_l + error[p]
+                    if backward:
+                        nv = _lse2_fast(nn_l + hn, ne_l + he)
+                        ev = _lse2_fast(en_l + hn, ee_l + he)
+                    else:
+                        nv = _lse2_fast(nn_l + hn, en_l + he)
+                        ev = _lse2_fast(ne_l + hn, ee_l + he)
+                    normal[p] = nv + np.float64(log_emissions[sample, site, emission_indices[site, p]])
+                    error[p] = ev
                 continue
+
+            # Try to enter dual-scale linear mode when current log spreads are <= 500 nats.
+            if not in_lin:
+                mx_n = -np.inf
+                mn_n = np.inf
+                mx_e = -np.inf
+                mn_e = np.inf
+                for p in range(pairs):
+                    nv = normal[p]
+                    ev = error[p]
+                    if nv > mx_n:
+                        mx_n = nv
+                    if nv < mn_n:
+                        mn_n = nv
+                    if ev > mx_e:
+                        mx_e = ev
+                    if ev < mn_e:
+                        mn_e = ev
+                n_ok = math.isfinite(mx_n) and math.isfinite(mn_n) and (mx_n - mn_n <= 500.0)
+                e_fin = math.isfinite(mx_e)
+                e_ok = (mx_e == -np.inf) or (e_fin and math.isfinite(mn_e) and (mx_e - mn_e <= 500.0))
+                if n_ok and e_ok:
+                    scale_n = mx_n
+                    for p in range(pairs):
+                        lin_n[p] = math.exp(normal[p] - scale_n)
+                    e_active = e_fin
+                    if e_active:
+                        scale_e = mx_e
+                        for p in range(pairs):
+                            lin_e[p] = math.exp(error[p] - scale_e)
+                    else:
+                        scale_e = -np.inf
+                        for p in range(pairs):
+                            lin_e[p] = 0.0
+                    in_lin = True
+
+            # Execute step in dual-scale linear mode if emissions are finite and output stays above 1e-220 * max.
+            if in_lin:
+                em_max = -np.inf
+                em_min = np.inf
+                for c in range(n_classes):
+                    ev_c = np.float64(log_emissions[sample, site, c])
+                    if ev_c > em_max:
+                        em_max = ev_c
+                    if ev_c < em_min:
+                        em_min = ev_c
+                em_ok = math.isfinite(em_max) and math.isfinite(em_min) and (em_max - em_min <= 200.0)
+                if em_ok:
+                    for c in range(n_classes):
+                        em_lin[c] = math.exp(np.float64(log_emissions[sample, site, c]) - em_max)
+                    w0, w1, w2 = tc0[interval], tc1[interval], tc2[interval]
+                    for a in range(founders):
+                        rn[a] = 0.0
+                        re[a] = 0.0
+                    k = 0
+                    for a in range(founders):
+                        rn[a] += lin_n[k]
+                        if e_active:
+                            re[a] += lin_e[k]
+                        k += 1
+                        for b in range(a + 1, founders):
+                            vn = lin_n[k]
+                            rn[a] += vn
+                            rn[b] += vn
+                            if e_active:
+                                ve = lin_e[k]
+                                re[a] += ve
+                                re[b] += ve
+                            k += 1
+                    tot_n = 0.0
+                    tot_e = 0.0
+                    for a in range(founders):
+                        tot_n += rn[a]
+                        tot_e += re[a]
+                    q_n_from_e = ne_l if backward else en_l
+                    q_e_from_n = en_l if backward else ne_l
+                    log_an = nn_l + scale_n
+                    log_ae = (q_n_from_e + scale_e) if e_active else -np.inf
+                    sn_out = log_an if log_an >= log_ae else log_ae
+                    fac_nn = math.exp(log_an - sn_out) if (sn_out > -np.inf and log_an > sn_out - 700.0) else 0.0
+                    fac_ne = math.exp(log_ae - sn_out) if (sn_out > -np.inf and log_ae > sn_out - 700.0) else 0.0
+                    log_bn = q_e_from_n + scale_n
+                    log_be = (ee_l + scale_e) if e_active else -np.inf
+                    se_out = log_bn if log_bn >= log_be else log_be
+                    fac_en = math.exp(log_bn - se_out) if (se_out > -np.inf and log_bn > se_out - 700.0) else 0.0
+                    fac_ee = math.exp(log_be - se_out) if (se_out > -np.inf and log_be > se_out - 700.0) else 0.0
+
+                    mx_n = 0.0
+                    mn_n = np.inf
+                    mx_e = 0.0
+                    mn_e = np.inf
+                    k = 0
+                    for a in range(founders):
+                        rna = rn[a]
+                        rea = re[a]
+                        for b in range(a, founders):
+                            hn = w0 * lin_n[k] + w1 * (rna + rn[b]) + w2 * tot_n
+                            he = (w0 * lin_e[k] + w1 * (rea + re[b]) + w2 * tot_e) if e_active else 0.0
+                            nv = (fac_nn * hn + fac_ne * he) * em_lin[emission_indices[site, k]]
+                            ev = fac_en * hn + fac_ee * he
+                            nxt_n[k] = nv
+                            nxt_e[k] = ev
+                            if nv > mx_n:
+                                mx_n = nv
+                            if nv < mn_n:
+                                mn_n = nv
+                            if ev > mx_e:
+                                mx_e = ev
+                            if ev < mn_e:
+                                mn_e = ev
+                            k += 1
+                    n_step_ok = (mx_n > 0.0) and math.isfinite(mx_n) and (mn_n >= 1e-220 * mx_n)
+                    e_step_ok = (se_out == -np.inf) or ((mx_e > 0.0) and math.isfinite(mx_e) and (mn_e >= 1e-220 * mx_e))
+                    if n_step_ok and e_step_ok:
+                        inv_n = 1.0 / mx_n
+                        for p in range(pairs):
+                            lin_n[p] = nxt_n[p] * inv_n
+                        scale_n = sn_out + em_max + math.log(mx_n)
+                        if se_out > -np.inf:
+                            inv_e = 1.0 / mx_e
+                            for p in range(pairs):
+                                lin_e[p] = nxt_e[p] * inv_e
+                            scale_e = se_out + math.log(mx_e)
+                            e_active = True
+                        else:
+                            for p in range(pairs):
+                                lin_e[p] = 0.0
+                            scale_e = -np.inf
+                            e_active = False
+                        continue
+                # Emissions extreme or linear output dropped below floor: convert back to log-space for this step.
+                for p in range(pairs):
+                    normal[p] = (math.log(lin_n[p]) + scale_n) if lin_n[p] > 0.0 else -np.inf
+                    error[p] = (math.log(lin_e[p]) + scale_e) if (e_active and lin_e[p] > 0.0) else -np.inf
+                in_lin = False
+
+            # Exact log-space step (fast -38-cutoff 4-way LSE, O(K^2) with O(K) row maxima).
+            for a in range(founders):
+                rn[a] = -np.inf
+                re[a] = -np.inf
+            # First find per-row maxima for exact shifted linear row-sum (1 log per row instead of K^2 log1p).
+            k = 0
+            for a in range(founders):
+                nv = normal[k]
+                ev = error[k]
+                if nv > rn[a]:
+                    rn[a] = nv
+                if ev > re[a]:
+                    re[a] = ev
+                k += 1
+                for b in range(a + 1, founders):
+                    nv = normal[k]
+                    ev = error[k]
+                    if nv > rn[a]:
+                        rn[a] = nv
+                    if nv > rn[b]:
+                        rn[b] = nv
+                    if ev > re[a]:
+                        re[a] = ev
+                    if ev > re[b]:
+                        re[b] = ev
+                    k += 1
+            # Accumulate exp(val - row_max) per row in nxt_n[:founders] / nxt_e[:founders].
+            for a in range(founders):
+                nxt_n[a] = 0.0
+                nxt_e[a] = 0.0
+            k = 0
+            for a in range(founders):
+                rna = rn[a]
+                rea = re[a]
+                if rna > -np.inf:
+                    d = normal[k] - rna
+                    if d > -38.0:
+                        nxt_n[a] += 1.0 if d == 0.0 else math.exp(d)
+                if rea > -np.inf:
+                    d = error[k] - rea
+                    if d > -38.0:
+                        nxt_e[a] += 1.0 if d == 0.0 else math.exp(d)
+                k += 1
+                for b in range(a + 1, founders):
+                    nv = normal[k]
+                    ev = error[k]
+                    if rna > -np.inf:
+                        d = nv - rna
+                        if d > -38.0:
+                            nxt_n[a] += 1.0 if d == 0.0 else math.exp(d)
+                    if rn[b] > -np.inf:
+                        d = nv - rn[b]
+                        if d > -38.0:
+                            nxt_n[b] += 1.0 if d == 0.0 else math.exp(d)
+                    if rea > -np.inf:
+                        d = ev - rea
+                        if d > -38.0:
+                            nxt_e[a] += 1.0 if d == 0.0 else math.exp(d)
+                    if re[b] > -np.inf:
+                        d = ev - re[b]
+                        if d > -38.0:
+                            nxt_e[b] += 1.0 if d == 0.0 else math.exp(d)
+                    k += 1
             tn = -np.inf
             te = -np.inf
             for a in range(founders):
-                acc_n = -np.inf
-                acc_e = -np.inf
-                for b in range(founders):
-                    acc_n = _lse2(acc_n, normal[a, b])
-                    acc_e = _lse2(acc_e, error[a, b])
-                rn[a] = acc_n
-                re[a] = acc_e
-                tn = _lse2(tn, acc_n)
-                te = _lse2(te, acc_e)
+                if rn[a] > -np.inf and nxt_n[a] > 0.0:
+                    rn[a] = rn[a] + math.log(nxt_n[a])
+                    tn = _lse2_fast(tn, rn[a])
+                else:
+                    rn[a] = -np.inf
+                if re[a] > -np.inf and nxt_e[a] > 0.0:
+                    re[a] = re[a] + math.log(nxt_e[a])
+                    te = _lse2_fast(te, re[a])
+                else:
+                    re[a] = -np.inf
+            w2_tn = w2_l + tn
+            w2_te = w2_l + te
             k = 0
             for a in range(founders):
+                w1_rna = w1_l + rn[a]
+                w1_rea = w1_l + re[a]
                 for b in range(a, founders):
-                    hn = _lse2(
-                        _lse2(w0 + normal[a, b], w1 + _lse2(rn[a], rn[b])),
-                        w2 + tn,
-                    )
-                    he = _lse2(
-                        _lse2(w0 + error[a, b], w1 + _lse2(re[a], re[b])),
-                        w2 + te,
-                    )
+                    hn = _lse4_fast(w0_l + normal[k], w1_rna, w1_l + rn[b], w2_tn)
+                    he = _lse4_fast(w0_l + error[k], w1_rea, w1_l + re[b], w2_te)
                     if backward:
-                        n = _lse2(nn + hn, ne + he)
-                        e = _lse2(en + hn, ee + he)
+                        nv = _lse2_fast(nn_l + hn, ne_l + he)
+                        ev = _lse2_fast(en_l + hn, ee_l + he)
                     else:
-                        n = _lse2(nn + hn, en + he)
-                        e = _lse2(ne + hn, ee + he)
-                    n += np.float64(log_emissions[sample, site, emission_indices[site, k]])
-                    # outlier law has log emission 0.0 / weight 1.0 in the centred view
-                    next_normal[a, b] = next_normal[b, a] = n
-                    next_error[a, b] = next_error[b, a] = e
+                        nv = _lse2_fast(nn_l + hn, en_l + he)
+                        ev = _lse2_fast(ne_l + hn, ee_l + he)
+                    nxt_n[k] = nv + np.float64(log_emissions[sample, site, emission_indices[site, k]])
+                    nxt_e[k] = ev
                     k += 1
-            normal, next_normal = next_normal, normal
-            error, next_error = next_error, error
+            for p in range(pairs):
+                normal[p] = nxt_n[p]
+                error[p] = nxt_e[p]
+
+        if in_lin:
+            for p in range(pairs):
+                normal[p] = (math.log(lin_n[p]) + scale_n) if lin_n[p] > 0.0 else -np.inf
+                error[p] = (math.log(lin_e[p]) + scale_e) if (e_active and lin_e[p] > 0.0) else -np.inf
+        k = 0
         for a in range(founders):
             for b in range(a, founders):
                 value = (
-                    _lse2(normal[a, b] + ln, error[a, b] + lp)
+                    _lse2(normal[k] + ln, error[k] + lp)
                     if backward
-                    else _lse2(normal[a, b], error[a, b])
+                    else _lse2(normal[k], error[k])
                 )
                 output[sample, a * founders + b] = output[sample, b * founders + a] = value
+                k += 1
     return output
 
 

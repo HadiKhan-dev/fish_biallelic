@@ -254,15 +254,56 @@ def _consensus_panel_with_witness(
             alternatives = head
     released = []
     has_ctx = context is not None and task.witness is not None and len(context) > 0
+    # Direct release statistics depend only on (panel[:, obs_cols], frequencies, prepared); cache direct
+    # releases across tied alternatives differing only at unobserved sites and apply O(K*L) witness rescue.
+    use_direct_cache = (
+        isinstance(prepared, PreparedBlock)
+        and not census_enabled(sink=census_sink)
+    )
+    obs_cols = np.asarray(prepared.observed, dtype=np.bool_).any(axis=0) if use_direct_cache else None
+    direct_cache: dict[tuple[bytes, bytes], PathRelease] = {}
+    if use_direct_cache and obs_cols is not None:
+        out_obs_key = (
+            np.ascontiguousarray(outcome.fit.panel[:, obs_cols], dtype=np.int8).tobytes(),
+            np.ascontiguousarray(outcome.fit.frequencies, dtype=np.float64).tobytes(),
+        )
+        if getattr(path_release, "context_cells", 0) == 0:
+            direct_cache[out_obs_key] = path_release
+        elif getattr(path_release, "direct_support", None) is not None:
+            direct_conf = (path_release.probability >= release_config.min_call_probability) & (
+                path_release.direct_support >= release_config.min_supporters
+            )
+            direct_cache[out_obs_key] = replace(
+                path_release,
+                calls=np.where(direct_conf, outcome.fit.panel, -1).astype(np.int8),
+                context_cells=0,
+            )
     for alternative in alternatives:
         same_as_outcome = alternative is outcome or (
             np.array_equal(alternative.fit.panel, outcome.fit.panel)
             and np.array_equal(alternative.fit.frequencies, outcome.fit.frequencies)
         )
-        own = (
-            path_release
-            if same_as_outcome
-            else release(
+        if same_as_outcome:
+            own = path_release
+        elif use_direct_cache and obs_cols is not None:
+            alt_obs_key = (
+                np.ascontiguousarray(alternative.fit.panel[:, obs_cols], dtype=np.int8).tobytes(),
+                np.ascontiguousarray(alternative.fit.frequencies, dtype=np.float64).tobytes(),
+            )
+            base_rel = direct_cache.get(alt_obs_key)
+            if base_rel is None:
+                base_rel = release(alternative.fit, prepared, release_config, census_sink=census_sink)
+                direct_cache[alt_obs_key] = base_rel
+            else:
+                direct_calls = np.where(base_rel.calls >= 0, alternative.fit.panel, -1).astype(np.int8)
+                base_rel = replace(base_rel, calls=direct_calls)
+            own = (
+                release_with_witness(alternative.fit, base_rel, release_config, context=context, witness=task.witness)
+                if has_ctx
+                else base_rel
+            )
+        else:
+            own = release(
                 alternative.fit,
                 prepared,
                 release_config,
@@ -270,7 +311,6 @@ def _consensus_panel_with_witness(
                 witness=task.witness,
                 census_sink=census_sink,
             )
-        )
         if has_ctx and getattr(own, "context_cells", 0) > 0:
             rescued_a = _rescued_cells(own, release_config.min_supporters)
         else:
@@ -750,6 +790,8 @@ def select_block(
                     ties.note("ls.start.set.overflow", inside_tie=True)
         else:
             ties, outcomes = TieCounter(), []
+            incoming_memo = task.memo if task.memo is not None else (None if load_memo is None else load_memo())
+            memo = LikelihoodMemo(incoming_memo)
             starts, bank, bank_summary = candidate_bank(
                 likelihoods,
                 observed,
@@ -773,9 +815,8 @@ def select_block(
                 threads=threads,
                 prepared=prepared,
                 redraw_rate=redraw_rate,
+                ll_cache=memo.scores,
             )
-            incoming_memo = task.memo if task.memo is not None else (None if load_memo is None else load_memo())
-            memo = LikelihoodMemo(incoming_memo)
             searched = _searched_starts(starts, prepared, config, memo, context, ties, reverse, census_sink)
 
         def block_state():

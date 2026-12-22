@@ -6,6 +6,8 @@ Method: docs/methods/relatedness.md.
 
 from __future__ import annotations
 
+import math
+
 import numba
 import numpy as np
 
@@ -27,20 +29,93 @@ def _family_value(member_sum, change, sign, parent_u, parent_v):
 
 @kernel(overloads="f64[1], f64[1], f64, f64[1], f64[1]", inline="always", cache=True, nogil=True)
 def _family_site(S, D, sign, Au, Av):
-    """L13: member sum first; retain the genotype, exponential and site reduction orders."""
-    best = LOG_ZERO
-    for gu in range(3):
-        for gv in range(3):
-            k = 3 * gu + gv
-            value = _family_value(S[k], D[k], sign, Au[gu], Av[gv])
-            if value > best:
-                best = value
+    """L13: member sum first; exact log-sum-exp skipping exp(0) and below-ULP terms."""
+    au0, au1, au2 = Au[0], Au[1], Au[2]
+    av0, av1, av2 = Av[0], Av[1], Av[2]
+    if sign == 0.0:
+        v0 = (au0 + av0) + S[0]
+        v1 = (au0 + av1) + S[1]
+        v2 = (au0 + av2) + S[2]
+        v3 = (au1 + av0) + S[3]
+        v4 = (au1 + av1) + S[4]
+        v5 = (au1 + av2) + S[5]
+        v6 = (au2 + av0) + S[6]
+        v7 = (au2 + av1) + S[7]
+        v8 = (au2 + av2) + S[8]
+    else:
+        v0 = (au0 + av0) + (S[0] + sign * D[0])
+        v1 = (au0 + av1) + (S[1] + sign * D[1])
+        v2 = (au0 + av2) + (S[2] + sign * D[2])
+        v3 = (au1 + av0) + (S[3] + sign * D[3])
+        v4 = (au1 + av1) + (S[4] + sign * D[4])
+        v5 = (au1 + av2) + (S[5] + sign * D[5])
+        v6 = (au2 + av0) + (S[6] + sign * D[6])
+        v7 = (au2 + av1) + (S[7] + sign * D[7])
+        v8 = (au2 + av2) + (S[8] + sign * D[8])
+    best = v0
+    if v1 > best:
+        best = v1
+    if v2 > best:
+        best = v2
+    if v3 > best:
+        best = v3
+    if v4 > best:
+        best = v4
+    if v5 > best:
+        best = v5
+    if v6 > best:
+        best = v6
+    if v7 > best:
+        best = v7
+    if v8 > best:
+        best = v8
     acc = 0.0
-    for gu in range(3):
-        for gv in range(3):
-            k = 3 * gu + gv
-            acc += np.exp(_family_value(S[k], D[k], sign, Au[gu], Av[gv]) - best)
-    return best + np.log(acc)
+    d = v0 - best
+    if d == 0.0:
+        acc += 1.0
+    elif d > -42.0:
+        acc += math.exp(d)
+    d = v1 - best
+    if d == 0.0:
+        acc += 1.0
+    elif d > -42.0:
+        acc += math.exp(d)
+    d = v2 - best
+    if d == 0.0:
+        acc += 1.0
+    elif d > -42.0:
+        acc += math.exp(d)
+    d = v3 - best
+    if d == 0.0:
+        acc += 1.0
+    elif d > -42.0:
+        acc += math.exp(d)
+    d = v4 - best
+    if d == 0.0:
+        acc += 1.0
+    elif d > -42.0:
+        acc += math.exp(d)
+    d = v5 - best
+    if d == 0.0:
+        acc += 1.0
+    elif d > -42.0:
+        acc += math.exp(d)
+    d = v6 - best
+    if d == 0.0:
+        acc += 1.0
+    elif d > -42.0:
+        acc += math.exp(d)
+    d = v7 - best
+    if d == 0.0:
+        acc += 1.0
+    elif d > -42.0:
+        acc += math.exp(d)
+    d = v8 - best
+    if d == 0.0:
+        acc += 1.0
+    elif d > -42.0:
+        acc += math.exp(d)
+    return best if acc == 1.0 else (best + math.log(acc))
 
 
 @kernel(overloads="f64[2], f64[2], f64, f64[2], f64[2], lit(0)|i64, i64", cache=True, nogil=True)
@@ -69,34 +144,82 @@ def family_loglik_parallel(S, D, sign, Au, Av, lo, hi):
 
 @kernel(overloads="f64[1]*3", inline="always", cache=True, nogil=True)
 def _half_sib_site(Sf_i, Sg_i, logpi_i):
-    """Single-site half-sib log-likelihood (one shared latent parent u, two independent latent parents v, w)."""
-    a0 = 0.0
-    a1 = 0.0
-    a2 = 0.0
-    for gu in range(3):
-        mf = LOG_ZERO
-        mg = LOG_ZERO
-        for gv in range(3):
-            vf = logpi_i[gv] + Sf_i[3 * gu + gv]
-            vg = logpi_i[gv] + Sg_i[3 * gu + gv]
-            if vf > mf:
-                mf = vf
-            if vg > mg:
-                mg = vg
-        af = 0.0
-        ag = 0.0
-        for gv in range(3):
-            af += np.exp(logpi_i[gv] + Sf_i[3 * gu + gv] - mf)
-            ag += np.exp(logpi_i[gv] + Sg_i[3 * gu + gv] - mg)
-        value = logpi_i[gu] + mf + np.log(af) + mg + np.log(ag)
-        if gu == 0:
-            a0 = value
-        elif gu == 1:
-            a1 = value
-        else:
-            a2 = value
-    m = max(a0, max(a1, a2))
-    return m + np.log(np.exp(a0 - m) + np.exp(a1 - m) + np.exp(a2 - m))
+    """Single-site half-sib log-likelihood (one shared latent parent u, two independent latent parents v, w).
+
+    Factors inner sums in the shifted linear domain so each site uses 1 log instead of 7 and skips exp(0)
+    and below-ULP terms (exact to float64 precision).
+    """
+    lp0, lp1, lp2 = logpi_i[0], logpi_i[1], logpi_i[2]
+    # gu = 0
+    vf0 = lp0 + Sf_i[0]
+    vf1 = lp1 + Sf_i[1]
+    vf2 = lp2 + Sf_i[2]
+    mf = vf0 if vf0 >= vf1 else vf1
+    if vf2 > mf:
+        mf = vf2
+    af = (1.0 if vf0 == mf else (math.exp(vf0 - mf) if vf0 - mf > -42.0 else 0.0))
+    af += (1.0 if vf1 == mf else (math.exp(vf1 - mf) if vf1 - mf > -42.0 else 0.0))
+    af += (1.0 if vf2 == mf else (math.exp(vf2 - mf) if vf2 - mf > -42.0 else 0.0))
+    vg0 = lp0 + Sg_i[0]
+    vg1 = lp1 + Sg_i[1]
+    vg2 = lp2 + Sg_i[2]
+    mg = vg0 if vg0 >= vg1 else vg1
+    if vg2 > mg:
+        mg = vg2
+    ag = (1.0 if vg0 == mg else (math.exp(vg0 - mg) if vg0 - mg > -42.0 else 0.0))
+    ag += (1.0 if vg1 == mg else (math.exp(vg1 - mg) if vg1 - mg > -42.0 else 0.0))
+    ag += (1.0 if vg2 == mg else (math.exp(vg2 - mg) if vg2 - mg > -42.0 else 0.0))
+    e0 = lp0 + mf + mg
+    w0 = af * ag
+    # gu = 1
+    vf0 = lp0 + Sf_i[3]
+    vf1 = lp1 + Sf_i[4]
+    vf2 = lp2 + Sf_i[5]
+    mf = vf0 if vf0 >= vf1 else vf1
+    if vf2 > mf:
+        mf = vf2
+    af = (1.0 if vf0 == mf else (math.exp(vf0 - mf) if vf0 - mf > -42.0 else 0.0))
+    af += (1.0 if vf1 == mf else (math.exp(vf1 - mf) if vf1 - mf > -42.0 else 0.0))
+    af += (1.0 if vf2 == mf else (math.exp(vf2 - mf) if vf2 - mf > -42.0 else 0.0))
+    vg0 = lp0 + Sg_i[3]
+    vg1 = lp1 + Sg_i[4]
+    vg2 = lp2 + Sg_i[5]
+    mg = vg0 if vg0 >= vg1 else vg1
+    if vg2 > mg:
+        mg = vg2
+    ag = (1.0 if vg0 == mg else (math.exp(vg0 - mg) if vg0 - mg > -42.0 else 0.0))
+    ag += (1.0 if vg1 == mg else (math.exp(vg1 - mg) if vg1 - mg > -42.0 else 0.0))
+    ag += (1.0 if vg2 == mg else (math.exp(vg2 - mg) if vg2 - mg > -42.0 else 0.0))
+    e1 = lp1 + mf + mg
+    w1 = af * ag
+    # gu = 2
+    vf0 = lp0 + Sf_i[6]
+    vf1 = lp1 + Sf_i[7]
+    vf2 = lp2 + Sf_i[8]
+    mf = vf0 if vf0 >= vf1 else vf1
+    if vf2 > mf:
+        mf = vf2
+    af = (1.0 if vf0 == mf else (math.exp(vf0 - mf) if vf0 - mf > -42.0 else 0.0))
+    af += (1.0 if vf1 == mf else (math.exp(vf1 - mf) if vf1 - mf > -42.0 else 0.0))
+    af += (1.0 if vf2 == mf else (math.exp(vf2 - mf) if vf2 - mf > -42.0 else 0.0))
+    vg0 = lp0 + Sg_i[6]
+    vg1 = lp1 + Sg_i[7]
+    vg2 = lp2 + Sg_i[8]
+    mg = vg0 if vg0 >= vg1 else vg1
+    if vg2 > mg:
+        mg = vg2
+    ag = (1.0 if vg0 == mg else (math.exp(vg0 - mg) if vg0 - mg > -42.0 else 0.0))
+    ag += (1.0 if vg1 == mg else (math.exp(vg1 - mg) if vg1 - mg > -42.0 else 0.0))
+    ag += (1.0 if vg2 == mg else (math.exp(vg2 - mg) if vg2 - mg > -42.0 else 0.0))
+    e2 = lp2 + mf + mg
+    w2 = af * ag
+    m = e0 if e0 >= e1 else e1
+    if e2 > m:
+        m = e2
+    acc = w0 * (1.0 if e0 == m else (math.exp(e0 - m) if e0 - m > -42.0 else 0.0))
+    acc += w1 * (1.0 if e1 == m else (math.exp(e1 - m) if e1 - m > -42.0 else 0.0))
+    acc += w2 * (1.0 if e2 == m else (math.exp(e2 - m) if e2 - m > -42.0 else 0.0))
+    return m + math.log(acc)
 
 
 @kernel(overloads="f64[2]*3, lit(0)|i64, i64", cache=True, nogil=True)
@@ -564,6 +687,475 @@ def join_screen(S_f, Au, Av, h, H, base, C, n, G, nsum, out):
         out[c] = base + nsum[c] + np.log(P) + E * _LOG_SCALE + X
 
 
+@kernel(overloads="f64[3]:ro", cache=True, nogil=True)
+def scan_child_structure(C):
+    """Scan 1-source C[N, M, 9] once to check parental-pair symmetry and count observed (non-zero) sites per sample."""
+    N, M = C.shape[0], C.shape[1]
+    obs_counts = np.zeros(N, dtype=np.int64)
+    sym_c = True
+    for c in range(N):
+        cnt = np.int64(0)
+        for i in range(M):
+            c0 = C[c, i, 0]
+            c1 = C[c, i, 1]
+            c2 = C[c, i, 2]
+            c3 = C[c, i, 3]
+            c4 = C[c, i, 4]
+            c5 = C[c, i, 5]
+            c6 = C[c, i, 6]
+            c7 = C[c, i, 7]
+            c8 = C[c, i, 8]
+            if sym_c and (c1 != c3 or c2 != c6 or c5 != c7):
+                sym_c = False
+            if c0 != 0.0 or c1 != 0.0 or c2 != 0.0 or c3 != 0.0 or c4 != 0.0 or c5 != 0.0 or c6 != 0.0 or c7 != 0.0 or c8 != 0.0:
+                cnt += 1
+        obs_counts[c] = cnt
+    return sym_c, obs_counts
+
+
+@kernel(overloads="f64[3]:ro, i64[1]:ro, i64[1]", parallel=True, cache=True, nogil=True)
+def build_obs_sites(C, obs_off, obs_sites):
+    """Fill CSR array ``obs_sites`` with ascending observed (non-zero) site indices per sample."""
+    N, M = C.shape[0], C.shape[1]
+    for c in numba.prange(N):
+        pos = obs_off[c]
+        for i in range(M):
+            if (
+                C[c, i, 0] != 0.0 or C[c, i, 1] != 0.0 or C[c, i, 2] != 0.0
+                or C[c, i, 3] != 0.0 or C[c, i, 4] != 0.0 or C[c, i, 5] != 0.0
+                or C[c, i, 6] != 0.0 or C[c, i, 7] != 0.0 or C[c, i, 8] != 0.0
+            ):
+                obs_sites[pos] = i
+                pos += 1
+
+
+@kernel(overloads="f64[2]*3, f64[1]", parallel=True, cache=True, nogil=True)
+def family_site_ll_kernel(S_f, Au, Av, out):
+    """Per-site exact family log-likelihood for sparse observed-site updates."""
+    M = S_f.shape[0]
+    for i in numba.prange(M):
+        out[i] = _family_site(S_f[i], S_f[i], 0.0, Au[i], Av[i])
+
+
+@kernel(overloads="f64[2]*3, f64[2], f64[1], b", parallel=True, cache=True, nogil=True)
+def family_screen_norm(S_f, Au, Av, H_norm, site_ll, sym_c):
+    """Normalized per-site family weights ``H_norm`` (summing to 1.0, folded to 6 cols when ``sym_c``) and ``site_ll``."""
+    M = S_f.shape[0]
+    for i in numba.prange(M):
+        au0, au1, au2 = Au[i, 0], Au[i, 1], Au[i, 2]
+        av0, av1, av2 = Av[i, 0], Av[i, 1], Av[i, 2]
+        v0 = au0 + av0 + S_f[i, 0]
+        v1 = au0 + av1 + S_f[i, 1]
+        v2 = au0 + av2 + S_f[i, 2]
+        v3 = au1 + av0 + S_f[i, 3]
+        v4 = au1 + av1 + S_f[i, 4]
+        v5 = au1 + av2 + S_f[i, 5]
+        v6 = au2 + av0 + S_f[i, 6]
+        v7 = au2 + av1 + S_f[i, 7]
+        v8 = au2 + av2 + S_f[i, 8]
+        best = v0
+        if v1 > best:
+            best = v1
+        if v2 > best:
+            best = v2
+        if v3 > best:
+            best = v3
+        if v4 > best:
+            best = v4
+        if v5 > best:
+            best = v5
+        if v6 > best:
+            best = v6
+        if v7 > best:
+            best = v7
+        if v8 > best:
+            best = v8
+        e0 = math.exp(v0 - best)
+        e1 = math.exp(v1 - best)
+        e2 = math.exp(v2 - best)
+        e3 = math.exp(v3 - best)
+        e4 = math.exp(v4 - best)
+        e5 = math.exp(v5 - best)
+        e6 = math.exp(v6 - best)
+        e7 = math.exp(v7 - best)
+        e8 = math.exp(v8 - best)
+        h_sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7 + e8
+        inv = 1.0 / h_sum
+        site_ll[i] = best + math.log(h_sum)
+        if sym_c:
+            H_norm[i, 0] = e0 * inv
+            H_norm[i, 1] = (e1 + e3) * inv
+            H_norm[i, 2] = (e2 + e6) * inv
+            H_norm[i, 3] = e4 * inv
+            H_norm[i, 4] = (e5 + e7) * inv
+            H_norm[i, 5] = e8 * inv
+        else:
+            H_norm[i, 0] = e0 * inv
+            H_norm[i, 1] = e1 * inv
+            H_norm[i, 2] = e2 * inv
+            H_norm[i, 3] = e3 * inv
+            H_norm[i, 4] = e4 * inv
+            H_norm[i, 5] = e5 * inv
+            H_norm[i, 6] = e6 * inv
+            H_norm[i, 7] = e7 * inv
+            H_norm[i, 8] = e8 * inv
+
+
+@kernel(overloads="f64[3]:ro, i64[1]:ro, i64[1]:ro, b, f64[1], f32[2], f64[1]", parallel=True, cache=True, nogil=True)
+def sample_screen_sparse(C, obs_off, obs_sites, sym_c, n_vals, G_vals, nsum):
+    """Build compact linear-domain sample screen over observed (non-zero) sites only."""
+    N = len(obs_off) - 1
+    for c in numba.prange(N):
+        p0 = obs_off[c]
+        p1 = obs_off[c + 1]
+        acc = 0.0
+        for p in range(p0, p1):
+            i = obs_sites[p]
+            if sym_c:
+                c0 = C[c, i, 0]
+                c1 = C[c, i, 1]
+                c2 = C[c, i, 2]
+                c4 = C[c, i, 4]
+                c5 = C[c, i, 5]
+                c8 = C[c, i, 8]
+                best = c0
+                if c1 > best:
+                    best = c1
+                if c2 > best:
+                    best = c2
+                if c4 > best:
+                    best = c4
+                if c5 > best:
+                    best = c5
+                if c8 > best:
+                    best = c8
+                n_vals[p] = best
+                acc += best
+                G_vals[p, 0] = np.float32(1.0 if c0 == best else (math.exp(c0 - best) if c0 - best > -88.0 else 0.0))
+                G_vals[p, 1] = np.float32(1.0 if c1 == best else (math.exp(c1 - best) if c1 - best > -88.0 else 0.0))
+                G_vals[p, 2] = np.float32(1.0 if c2 == best else (math.exp(c2 - best) if c2 - best > -88.0 else 0.0))
+                G_vals[p, 3] = np.float32(1.0 if c4 == best else (math.exp(c4 - best) if c4 - best > -88.0 else 0.0))
+                G_vals[p, 4] = np.float32(1.0 if c5 == best else (math.exp(c5 - best) if c5 - best > -88.0 else 0.0))
+                G_vals[p, 5] = np.float32(1.0 if c8 == best else (math.exp(c8 - best) if c8 - best > -88.0 else 0.0))
+            else:
+                best = LOG_ZERO
+                for k in range(9):
+                    if C[c, i, k] > best:
+                        best = C[c, i, k]
+                n_vals[p] = best
+                acc += best
+                for k in range(9):
+                    dk = C[c, i, k] - best
+                    G_vals[p, k] = np.float32(1.0 if dk == 0.0 else (math.exp(dk) if dk > -88.0 else 0.0))
+        nsum[c] = acc
+
+
+@kernel(
+    overloads="f64[2]*3, f64[2], f64[1], f64[3]:ro, f64[1]:ro, f32[2]:ro, f64[1]:ro, i64[1]:ro, i64[1]:ro, b, f64[1]",
+    parallel=True, cache=True, nogil=True,
+)
+def join_screen_sparse(S_f, Au, Av, H_norm, site_ll, C, n_vals, G_vals, nsum, obs_off, obs_sites, sym_c, out):
+    """Exact join screen looping strictly over each sample's observed (non-zero) sites."""
+    N = len(obs_off) - 1
+    for c in numba.prange(N):
+        p0 = obs_off[c]
+        p1 = obs_off[c + 1]
+        P = 1.0
+        E = 0
+        X = 0.0
+        if sym_c:
+            for p in range(p0, p1):
+                i = obs_sites[p]
+                d = (
+                    H_norm[i, 0] * np.float64(G_vals[p, 0])
+                    + H_norm[i, 1] * np.float64(G_vals[p, 1])
+                    + H_norm[i, 2] * np.float64(G_vals[p, 2])
+                    + H_norm[i, 3] * np.float64(G_vals[p, 3])
+                    + H_norm[i, 4] * np.float64(G_vals[p, 4])
+                    + H_norm[i, 5] * np.float64(G_vals[p, 5])
+                )
+                if d < _SCREEN_FLOOR:
+                    X += _family_site(S_f[i], C[c, i], 1.0, Au[i], Av[i]) - site_ll[i] - n_vals[p]
+                else:
+                    P *= d
+                    if P < _SCALE_DOWN:
+                        P *= _SCALE_UP
+                        E -= 1
+                    elif P > _SCALE_UP:
+                        P *= _SCALE_DOWN
+                        E += 1
+        else:
+            for p in range(p0, p1):
+                i = obs_sites[p]
+                d = 0.0
+                for k in range(9):
+                    d += H_norm[i, k] * np.float64(G_vals[p, k])
+                if d < _SCREEN_FLOOR:
+                    X += _family_site(S_f[i], C[c, i], 1.0, Au[i], Av[i]) - site_ll[i] - n_vals[p]
+                else:
+                    P *= d
+                    if P < _SCALE_DOWN:
+                        P *= _SCALE_UP
+                        E -= 1
+                    elif P > _SCALE_UP:
+                        P *= _SCALE_DOWN
+                        E += 1
+        out[c] = nsum[c] + math.log(P) + E * _LOG_SCALE + X
+
+
+@kernel(
+    overloads="list(f64[2]), f64[3]:ro, i64[2], list(f64[1]), f64[2], f64[3], i64[1], i64[1], i64[1]:ro, i64[1]:ro, f64[1]",
+    parallel=True, cache=True, nogil=True,
+)
+def join_entries_sparse(S, C, slots, site_lls, logpi, logpost, families, samples, obs_off, obs_sites, out):
+    """Exact join_entries summing strictly over each sample's observed (non-zero) sites."""
+    for t in numba.prange(families.shape[0]):
+        f = families[t]
+        c = samples[t]
+        Au = logpi if slots[f, 0] < 0 else logpost[slots[f, 0]]
+        Av = logpi if slots[f, 1] < 0 else logpost[slots[f, 1]]
+        Sf = S[f]
+        sll = site_lls[f]
+        total = 0.0
+        for p in range(obs_off[c], obs_off[c + 1]):
+            i = obs_sites[p]
+            total += _family_site(Sf[i], C[c, i], 1.0, Au[i], Av[i]) - sll[i]
+        out[t] = total
+
+
+@kernel(
+    overloads="list(f64[2]), f64[3]:ro, i64[2], f64[1], list(f64[1]), f64[2], f64[3], i64[1], i64[1], b[1], i64[1]:ro, i64[1]:ro, f64[1]",
+    parallel=True, cache=True, nogil=True,
+)
+def leave_entries_sparse(S, C, slots, ll, site_lls, logpi, logpost, families, samples, single, obs_off, obs_sites, out):
+    """Exact leave_entries summing strictly over each sample's observed (non-zero) sites."""
+    for t in numba.prange(families.shape[0]):
+        f = families[t]
+        if single[t]:
+            out[t] = -ll[f]
+        else:
+            c = samples[t]
+            Au = logpi if slots[f, 0] < 0 else logpost[slots[f, 0]]
+            Av = logpi if slots[f, 1] < 0 else logpost[slots[f, 1]]
+            Sf = S[f]
+            sll = site_lls[f]
+            total = 0.0
+            for p in range(obs_off[c], obs_off[c + 1]):
+                i = obs_sites[p]
+                total += _family_site(Sf[i], C[c, i], -1.0, Au[i], Av[i]) - sll[i]
+            out[t] = total
+
+
+@kernel(overloads="list(f64[2])*3, b, f64[2], f64[3]", parallel=True, cache=True, nogil=True)
+def family_screen_batch(S_rows, Au_rows, Av_rows, sym_c, h_rows, H_rows):
+    """Prepare ``h_rows[r, i]`` and ``H_rows[r, i, k]`` (6 cols folded if ``sym_c``, else 9) in parallel."""
+    R = len(S_rows)
+    M = h_rows.shape[1]
+    tiles = (M + SCREEN_SITE_TILE - 1) // SCREEN_SITE_TILE
+    for job in numba.prange(R * tiles):
+        r = job // tiles
+        tile = job - r * tiles
+        Sf = S_rows[r]
+        Au = Au_rows[r]
+        Av = Av_rows[r]
+        i0 = tile * SCREEN_SITE_TILE
+        i1 = min(M, i0 + SCREEN_SITE_TILE)
+        for i in range(i0, i1):
+            au0, au1, au2 = Au[i, 0], Au[i, 1], Au[i, 2]
+            av0, av1, av2 = Av[i, 0], Av[i, 1], Av[i, 2]
+            v0 = au0 + av0 + Sf[i, 0]
+            v1 = au0 + av1 + Sf[i, 1]
+            v2 = au0 + av2 + Sf[i, 2]
+            v3 = au1 + av0 + Sf[i, 3]
+            v4 = au1 + av1 + Sf[i, 4]
+            v5 = au1 + av2 + Sf[i, 5]
+            v6 = au2 + av0 + Sf[i, 6]
+            v7 = au2 + av1 + Sf[i, 7]
+            v8 = au2 + av2 + Sf[i, 8]
+            best = v0
+            if v1 > best:
+                best = v1
+            if v2 > best:
+                best = v2
+            if v3 > best:
+                best = v3
+            if v4 > best:
+                best = v4
+            if v5 > best:
+                best = v5
+            if v6 > best:
+                best = v6
+            if v7 > best:
+                best = v7
+            if v8 > best:
+                best = v8
+            h_rows[r, i] = best
+            e0 = math.exp(v0 - best)
+            e1 = math.exp(v1 - best)
+            e2 = math.exp(v2 - best)
+            e3 = math.exp(v3 - best)
+            e4 = math.exp(v4 - best)
+            e5 = math.exp(v5 - best)
+            e6 = math.exp(v6 - best)
+            e7 = math.exp(v7 - best)
+            e8 = math.exp(v8 - best)
+            if sym_c:
+                H_rows[r, i, 0] = e0
+                H_rows[r, i, 1] = e1 + e3
+                H_rows[r, i, 2] = e2 + e6
+                H_rows[r, i, 3] = e4
+                H_rows[r, i, 4] = e5 + e7
+                H_rows[r, i, 5] = e8
+            else:
+                H_rows[r, i, 0] = e0
+                H_rows[r, i, 1] = e1
+                H_rows[r, i, 2] = e2
+                H_rows[r, i, 3] = e3
+                H_rows[r, i, 4] = e4
+                H_rows[r, i, 5] = e5
+                H_rows[r, i, 6] = e6
+                H_rows[r, i, 7] = e7
+                H_rows[r, i, 8] = e8
+
+
+@kernel(
+    overloads="list(f64[2])*3, f64[3], f64[2], f64[1], f64[3]:ro, b, f64[2]",
+    parallel=True, cache=True, nogil=True,
+)
+def join_screen_fused(S_rows, Au_rows, Av_rows, H_rows, h_rows, bases, C, sym_c, out):
+    """Zero-buffer L1-tiled streaming join_screen across ``R`` dirty families in one pass over ``C``.
+
+    Avoids allocating or copying ``N * step`` screen scratch (``c_buf``, ``n_buf``, ``g_buf``), computes each
+    sample-site's linear terms once per 64-site L1 tile, skips unobserved all-zero sites, and folds symmetric
+    parental pairs when ``sym_c`` is True.
+    """
+    R = len(S_rows)
+    N = C.shape[0]
+    M = C.shape[1]
+    TILE = 64
+    cols = 6 if sym_c else 9
+    for c in numba.prange(N):
+        P = np.ones(R, dtype=np.float64)
+        E = np.zeros(R, dtype=np.int64)
+        X = np.zeros(R, dtype=np.float64)
+        g_tile = np.empty((TILE, cols), dtype=np.float32)
+        n_tile = np.empty(TILE, dtype=np.float64)
+        nsum = 0.0
+        for i0 in range(0, M, TILE):
+            w = M - i0
+            if w > TILE:
+                w = TILE
+            if sym_c:
+                for t in range(w):
+                    i = i0 + t
+                    c0 = C[c, i, 0]
+                    c1 = C[c, i, 1]
+                    c2 = C[c, i, 2]
+                    c4 = C[c, i, 4]
+                    c5 = C[c, i, 5]
+                    c8 = C[c, i, 8]
+                    if c0 == 0.0 and c1 == 0.0 and c2 == 0.0 and c4 == 0.0 and c5 == 0.0 and c8 == 0.0:
+                        n_tile[t] = 0.0
+                        g_tile[t, 0] = np.float32(1.0)
+                        g_tile[t, 1] = np.float32(1.0)
+                        g_tile[t, 2] = np.float32(1.0)
+                        g_tile[t, 3] = np.float32(1.0)
+                        g_tile[t, 4] = np.float32(1.0)
+                        g_tile[t, 5] = np.float32(1.0)
+                    else:
+                        best = c0
+                        if c1 > best:
+                            best = c1
+                        if c2 > best:
+                            best = c2
+                        if c4 > best:
+                            best = c4
+                        if c5 > best:
+                            best = c5
+                        if c8 > best:
+                            best = c8
+                        n_tile[t] = best
+                        nsum += best
+                        g_tile[t, 0] = np.float32(1.0 if c0 == best else (math.exp(c0 - best) if c0 - best > -88.0 else 0.0))
+                        g_tile[t, 1] = np.float32(1.0 if c1 == best else (math.exp(c1 - best) if c1 - best > -88.0 else 0.0))
+                        g_tile[t, 2] = np.float32(1.0 if c2 == best else (math.exp(c2 - best) if c2 - best > -88.0 else 0.0))
+                        g_tile[t, 3] = np.float32(1.0 if c4 == best else (math.exp(c4 - best) if c4 - best > -88.0 else 0.0))
+                        g_tile[t, 4] = np.float32(1.0 if c5 == best else (math.exp(c5 - best) if c5 - best > -88.0 else 0.0))
+                        g_tile[t, 5] = np.float32(1.0 if c8 == best else (math.exp(c8 - best) if c8 - best > -88.0 else 0.0))
+                for r in range(R):
+                    pr = P[r]
+                    er = E[r]
+                    xr = X[r]
+                    for t in range(w):
+                        i = i0 + t
+                        d = (
+                            H_rows[r, i, 0] * np.float64(g_tile[t, 0])
+                            + H_rows[r, i, 1] * np.float64(g_tile[t, 1])
+                            + H_rows[r, i, 2] * np.float64(g_tile[t, 2])
+                            + H_rows[r, i, 3] * np.float64(g_tile[t, 3])
+                            + H_rows[r, i, 4] * np.float64(g_tile[t, 4])
+                            + H_rows[r, i, 5] * np.float64(g_tile[t, 5])
+                        )
+                        if d < _SCREEN_FLOOR:
+                            xr += _family_site(S_rows[r][i], C[c, i], 1.0, Au_rows[r][i], Av_rows[r][i]) - h_rows[r, i] - n_tile[t]
+                        else:
+                            pr *= d
+                            if pr < _SCALE_DOWN:
+                                pr *= _SCALE_UP
+                                er -= 1
+                            elif pr > _SCALE_UP:
+                                pr *= _SCALE_DOWN
+                                er += 1
+                    P[r] = pr
+                    E[r] = er
+                    X[r] = xr
+            else:
+                for t in range(w):
+                    i = i0 + t
+                    best = LOG_ZERO
+                    all_zero = True
+                    for k in range(9):
+                        ck = C[c, i, k]
+                        if ck != 0.0:
+                            all_zero = False
+                        if ck > best:
+                            best = ck
+                    if all_zero:
+                        n_tile[t] = 0.0
+                        for k in range(9):
+                            g_tile[t, k] = np.float32(1.0)
+                    else:
+                        n_tile[t] = best
+                        nsum += best
+                        for k in range(9):
+                            dk = C[c, i, k] - best
+                            g_tile[t, k] = np.float32(1.0 if dk == 0.0 else (math.exp(dk) if dk > -88.0 else 0.0))
+                for r in range(R):
+                    pr = P[r]
+                    er = E[r]
+                    xr = X[r]
+                    for t in range(w):
+                        i = i0 + t
+                        d = 0.0
+                        for k in range(9):
+                            d += H_rows[r, i, k] * np.float64(g_tile[t, k])
+                        if d < _SCREEN_FLOOR:
+                            xr += _family_site(S_rows[r][i], C[c, i], 1.0, Au_rows[r][i], Av_rows[r][i]) - h_rows[r, i] - n_tile[t]
+                        else:
+                            pr *= d
+                            if pr < _SCALE_DOWN:
+                                pr *= _SCALE_UP
+                                er -= 1
+                            elif pr > _SCALE_UP:
+                                pr *= _SCALE_DOWN
+                                er += 1
+                    P[r] = pr
+                    E[r] = er
+                    X[r] = xr
+        for r in range(R):
+            out[r, c] = bases[r] + nsum + math.log(P[r]) + E[r] * _LOG_SCALE + X[r]
+
+
 @kernel(overloads="i64[1]:ro, i64[1]:ro, i64, i64, i64", cache=True, nogil=True)
 def spaced_sites_kernel(sites, pos, reach_bp, axis_start, axis_end):
     """Space family sites by two-sided peeling between fixed physical anchors (D03-28).
@@ -731,5 +1323,15 @@ __all__ = [
     "sample_screen",
     "family_screen",
     "join_screen",
+    "scan_child_structure",
+    "build_obs_sites",
+    "family_site_ll_kernel",
+    "family_screen_norm",
+    "sample_screen_sparse",
+    "join_screen_sparse",
+    "join_entries_sparse",
+    "leave_entries_sparse",
+    "family_screen_batch",
+    "join_screen_fused",
     "spaced_sites_kernel",
 ]

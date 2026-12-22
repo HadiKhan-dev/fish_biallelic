@@ -104,10 +104,13 @@ _OVERLOADS = overload_table(
         "_build_pairing_index": "u64[2]*2, i64[1]*2",
         "_canonicalize_and_bounds": "u64[2]*2, i64[1], f64",
         "_decidable_matrix": "f64[1]:ro*2, f64[2]:ro, i64[1]:ro",
+        "_eval_grid_max_cached": "i64, i64[1]*2, f64[1], i64, f64[1], i64[1], f64[2], i64*2, f64[1]*2, i32[3], f64[2]",
         "_pack_parent_bits": "b[2], u8[2], i64[1]*3",
         "_pairing_best_sparse": "u64[2]*2, i64[1]*16, f64[1]*6, i64*3, b",
         "_pairing_scores_dense": "u64[2]*2, i64[1], f64[1]*4, i64*3, b*2",
         "_pairing_self_scores": "u64[2]*2, i64[1]*2, f64[1]*4, i64*3",
+        "_refine_grid_max_w": "i64[1]*2, f64[1], i64, f64[1]*2",
+        "_score_pair_bits_core": "u64[2]*2, i64[1], u64[1], i64*2, i64[2]*2, f64[2], f64[1]*2, i64[1], f64[2], i64[1], f64[2], i64*2, f64[1]*4, b*2, f64*3, i32[3], f64[2]",
     }
 )
 
@@ -271,51 +274,93 @@ def mixture_terms(counts, grid):
 def _decidable_matrix(firsts, lasts, callable_spans, callable_offsets):
     """bool [J, E]: whether edge e has a callable span covering [firsts[j], lasts[j]].
 
-    Uses an O(J + spans_e) two-pointer scan whenever loci are ordered and an edge's spans are
-    strictly disjoint and sorted (always true for follow_chain outputs), falling back to an exact
-    scan otherwise.
+    Uses an O(J + spans_e) two-pointer scan whenever an edge's spans are strictly disjoint and
+    sorted. Unsorted loci are sorted once in O(J log J) instead of triggering per-edge sorting,
+    and edges with overlapping/unsorted spans sort their spans once and complete via an O(J + spans_e)
+    prefix-max two-pointer scan rather than J binary searches.
     """
     n_loci = len(firsts)
     n_edges = len(callable_offsets) - 1
     out = np.zeros((n_loci, n_edges), dtype=np.bool_)
     if n_loci == 0 or n_edges == 0:
         return out
-    loci_sorted = not math.isnan(firsts[0])
+    loci_sorted = not (math.isnan(firsts[0]) or math.isnan(lasts[0]))
     if loci_sorted:
         for j in range(1, n_loci):
             fj = firsts[j]
-            if math.isnan(fj) or fj < firsts[j - 1]:
+            lj = lasts[j]
+            if math.isnan(fj) or math.isnan(lj) or fj < firsts[j - 1]:
                 loci_sorted = False
                 break
+    if not loci_sorted:
+        n_valid = 0
+        for j in range(n_loci):
+            if not (math.isnan(firsts[j]) or math.isnan(lasts[j])):
+                n_valid += 1
+        if n_valid == 0:
+            return out
+        v_idx = np.empty(n_valid, np.int64)
+        v_first = np.empty(n_valid, np.float64)
+        pos = 0
+        for j in range(n_loci):
+            fj = firsts[j]
+            lj = lasts[j]
+            if not (math.isnan(fj) or math.isnan(lj)):
+                v_idx[pos] = j
+                v_first[pos] = fj
+                pos += 1
+        l_ord = np.argsort(v_first, kind="mergesort")
+        s_orig = np.empty(n_valid, np.int64)
+        s_first = np.empty(n_valid, np.float64)
+        s_last = np.empty(n_valid, np.float64)
+        for k in range(n_valid):
+            orig = v_idx[l_ord[k]]
+            s_orig[k] = orig
+            s_first[k] = firsts[orig]
+            s_last[k] = lasts[orig]
+    else:
+        n_valid = n_loci
+        s_orig = np.empty(0, np.int64)
+        s_first = np.empty(0, np.float64)
+        s_last = np.empty(0, np.float64)
+
     for edge in range(n_edges):
         s0 = callable_offsets[edge]
         s1 = callable_offsets[edge + 1]
         if s0 == s1:
             continue
-        disjoint_sorted = loci_sorted
-        if disjoint_sorted:
-            a0 = callable_spans[s0, 0]
-            a1 = callable_spans[s0, 1]
-            if math.isnan(a0) or math.isnan(a1) or a1 < a0:
-                disjoint_sorted = False
-            else:
-                for sp in range(s0 + 1, s1):
-                    b0 = callable_spans[sp, 0]
-                    b1 = callable_spans[sp, 1]
-                    if math.isnan(b0) or math.isnan(b1) or b0 <= callable_spans[sp - 1, 1] or b1 < b0:
-                        disjoint_sorted = False
-                        break
+        disjoint_sorted = True
+        a0 = callable_spans[s0, 0]
+        a1 = callable_spans[s0, 1]
+        if math.isnan(a0) or math.isnan(a1) or a1 < a0:
+            disjoint_sorted = False
+        else:
+            for sp in range(s0 + 1, s1):
+                b0 = callable_spans[sp, 0]
+                b1 = callable_spans[sp, 1]
+                if math.isnan(b0) or math.isnan(b1) or b0 <= callable_spans[sp - 1, 1] or b1 < b0:
+                    disjoint_sorted = False
+                    break
         if disjoint_sorted:
             sp = s0
-            for j in range(n_loci):
-                f = firsts[j]
-                l = lasts[j]
-                while sp < s1 and callable_spans[sp, 1] < f:
-                    sp += 1
-                if sp < s1 and callable_spans[sp, 0] <= f and callable_spans[sp, 1] >= l:
-                    out[j, edge] = True
+            if loci_sorted:
+                for j in range(n_loci):
+                    f = firsts[j]
+                    l = lasts[j]
+                    while sp < s1 and callable_spans[sp, 1] < f:
+                        sp += 1
+                    if sp < s1 and callable_spans[sp, 0] <= f and callable_spans[sp, 1] >= l:
+                        out[j, edge] = True
+            else:
+                for k in range(n_valid):
+                    f = s_first[k]
+                    l = s_last[k]
+                    while sp < s1 and callable_spans[sp, 1] < f:
+                        sp += 1
+                    if sp < s1 and callable_spans[sp, 0] <= f and callable_spans[sp, 1] >= l:
+                        out[s_orig[k], edge] = True
         else:
-            # O((m + J) log m) exact fallback: sort non-NaN spans by start, build prefix-max end, binary search.
+            # O(m log m + J) exact fallback: sort non-NaN spans by start, prefix-max end, two-pointer scan.
             valid_m = 0
             for sp in range(s0, s1):
                 if not (math.isnan(callable_spans[sp, 0]) or math.isnan(callable_spans[sp, 1])):
@@ -343,21 +388,23 @@ def _decidable_matrix(firsts, lasts, callable_spans, callable_offsets):
                 if ev > running:
                     running = ev
                 pref_e[idx] = running
-            for j in range(n_loci):
-                f = firsts[j]
-                l = lasts[j]
-                if math.isnan(f) or math.isnan(l):
-                    continue
-                lo = 0
-                hi = valid_m
-                while lo < hi:
-                    mid = (lo + hi) >> 1
-                    if srt_s[mid] <= f:
-                        lo = mid + 1
-                    else:
-                        hi = mid
-                if lo > 0 and pref_e[lo - 1] >= l:
-                    out[j, edge] = True
+            sp = 0
+            if loci_sorted:
+                for j in range(n_loci):
+                    f = firsts[j]
+                    l = lasts[j]
+                    while sp < valid_m and srt_s[sp] <= f:
+                        sp += 1
+                    if sp > 0 and pref_e[sp - 1] >= l:
+                        out[j, edge] = True
+            else:
+                for k in range(n_valid):
+                    f = s_first[k]
+                    l = s_last[k]
+                    while sp < valid_m and srt_s[sp] <= f:
+                        sp += 1
+                    if sp > 0 and pref_e[sp - 1] >= l:
+                        out[s_orig[k], edge] = True
     return out
 
 
@@ -384,109 +431,303 @@ def _mix_term_scalar(m, n, lp, l1mp):
 
 
 @kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _eval_mix_sum(c_n, c_m, rows, p):
+def _compress_counts(c_n, c_m, rows, u_n, u_m, u_w):
+    """Collapse duplicate (n, m) parent count rows into canonically sorted weighted unique entries."""
+    nu = np.int64(0)
+    for idx in range(rows):
+        nv = c_n[idx]
+        mv = c_m[idx]
+        # Binary search in sorted (u_n[:nu], u_m[:nu])
+        lo = np.int64(0)
+        hi = nu
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            mn = u_n[mid]
+            if mn < nv or (mn == nv and u_m[mid] < mv):
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo < nu and u_n[lo] == nv and u_m[lo] == mv:
+            u_w[lo] += 1.0
+        else:
+            for k in range(nu, lo, -1):
+                u_n[k] = u_n[k - 1]
+                u_m[k] = u_m[k - 1]
+                u_w[k] = u_w[k - 1]
+            u_n[lo] = nv
+            u_m[lo] = mv
+            u_w[lo] = 1.0
+            nu += 1
+    return nu
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _same_multiset(an, am, aw, na, bn, bm, bw, nb):
+    if na != nb:
+        return False
+    for k in range(na):
+        if an[k] != bn[k] or am[k] != bm[k] or aw[k] != bw[k]:
+            return False
+    return True
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _multiset_slot(u_n, u_m, u_w, nu, cap_mask):
+    h = np.uint64(0xCBF29CE484222325) ^ np.uint64(nu)
+    for k in range(nu):
+        h = (h ^ np.uint64(u_n[k])) * np.uint64(0x100000001B3)
+        h = (h ^ np.uint64(u_m[k])) * np.uint64(0x100000001B3)
+        h = (h ^ np.uint64(np.int64(u_w[k]))) * np.uint64(0x100000001B3)
+    h ^= h >> np.uint64(33)
+    h *= np.uint64(0xFF51AFD7ED558CCD)
+    h ^= h >> np.uint64(33)
+    return np.int64(h) & cap_mask
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _multiset_cache_hit(mc_keys, which, slot, u_n, u_m, u_w, nu):
+    if mc_keys[which, slot, 0] != np.int32(nu):
+        return False
+    for k in range(nu):
+        base = 1 + 3 * k
+        if (
+            mc_keys[which, slot, base] != np.int32(u_n[k])
+            or mc_keys[which, slot, base + 1] != np.int32(u_m[k])
+            or mc_keys[which, slot, base + 2] != np.int32(u_w[k])
+        ):
+            return False
+    return True
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _multiset_cache_store(mc_keys, mc_vals, which, slot, u_n, u_m, u_w, nu, val):
+    mc_keys[which, slot, 0] = np.int32(nu)
+    for k in range(nu):
+        base = 1 + 3 * k
+        mc_keys[which, slot, base] = np.int32(u_n[k])
+        mc_keys[which, slot, base + 1] = np.int32(u_m[k])
+        mc_keys[which, slot, base + 2] = np.int32(u_w[k])
+    mc_vals[which, slot] = val
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _multiset_slot_row(comp_nm, comp_w, r_n, r_m, r_w, nu, cap_mask):
+    h = np.uint64(0xCBF29CE484222325) ^ np.uint64(nu)
+    for k in range(nu):
+        h = (h ^ np.uint64(comp_nm[r_n, k])) * np.uint64(0x100000001B3)
+        h = (h ^ np.uint64(comp_nm[r_m, k])) * np.uint64(0x100000001B3)
+        h = (h ^ np.uint64(np.int64(comp_w[r_w, k]))) * np.uint64(0x100000001B3)
+    h ^= h >> np.uint64(33)
+    h *= np.uint64(0xFF51AFD7ED558CCD)
+    h ^= h >> np.uint64(33)
+    return np.int64(h) & cap_mask
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _multiset_hit_row(mc_keys, which, slot, comp_nm, comp_w, r_n, r_m, r_w, nu):
+    if mc_keys[which, slot, 0] != np.int32(nu):
+        return False
+    for k in range(nu):
+        base = 1 + 3 * k
+        if (
+            mc_keys[which, slot, base] != np.int32(comp_nm[r_n, k])
+            or mc_keys[which, slot, base + 1] != np.int32(comp_nm[r_m, k])
+            or mc_keys[which, slot, base + 2] != np.int32(comp_w[r_w, k])
+        ):
+            return False
+    return True
+
+
+@kernel(overloads=_OVERLOADS["_eval_grid_max_cached"], cache=True, nogil=True)
+def _eval_grid_max_cached(which, u_n, u_m, u_w, nu, sums, keys, tbl, mask, shift, lp, l1mp, mc_keys, mc_vals):
+    """Exact grid-and-continuous maximum of the 1D mixture log-likelihood with collision-verified multiset memoization."""
+    cap_mask = np.int64(mc_keys.shape[1] - 1)
+    can_cache = cap_mask >= 0 and nu >= 1 and nu <= 8
+    slot = np.int64(0)
+    if can_cache:
+        slot = _multiset_slot(u_n, u_m, u_w, nu, cap_mask)
+        if _multiset_cache_hit(mc_keys, which, slot, u_n, u_m, u_w, nu):
+            return mc_vals[which, slot]
+    n_g = lp.shape[0]
+    for g in range(n_g):
+        sums[g] = 0.0
+    for idx in range(nu):
+        tslot = _cache_lookup(keys, tbl, mask, shift, u_n[idx], u_m[idx], lp, l1mp)
+        wt = u_w[idx]
+        for g in range(n_g):
+            sums[g] += wt * tbl[tslot, g]
+    _, val = _refine_grid_max_w(u_n, u_m, u_w, nu, sums, lp)
+    if can_cache:
+        _multiset_cache_store(mc_keys, mc_vals, which, slot, u_n, u_m, u_w, nu, val)
+    return val
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _eval_mix_sum_w(u_n, u_m, u_w, nu, p):
     lp = math.log(p)
     l1mp = math.log1p(-p)
     total = 0.0
-    for idx in range(rows):
-        total += _mix_term_scalar(c_m[idx], c_n[idx], lp, l1mp)
+    for idx in range(nu):
+        total += u_w[idx] * _mix_term_scalar(u_m[idx], u_n[idx], lp, l1mp)
     return total
 
 
 @kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _golden_max_mix(c_n, c_m, rows, lo, hi, val_lo, val_hi):
-    """Maximize the 1D mixture log-likelihood on [lo, hi] via golden-section search (D10-35)."""
-    best_val = val_lo if val_lo >= val_hi else val_hi
-    if hi <= lo:
-        return best_val
-    a = lo
-    b = hi
-    span = b - a
-    c = b - _INV_PHI * span
-    d = a + _INV_PHI * span
-    fc = _eval_mix_sum(c_n, c_m, rows, c)
-    fd = _eval_mix_sum(c_n, c_m, rows, d)
-    for _ in range(_GOLDEN_ITERS):
-        if fc >= fd:
-            b = d
-            d = c
-            fd = fc
-            c = b - _INV_PHI * (b - a)
-            fc = _eval_mix_sum(c_n, c_m, rows, c)
-        else:
-            a = c
-            c = d
-            fc = fd
-            d = a + _INV_PHI * (b - a)
-            fd = _eval_mix_sum(c_n, c_m, rows, d)
-    if fc > best_val:
-        best_val = fc
-    if fd > best_val:
-        best_val = fd
-    fm = _eval_mix_sum(c_n, c_m, rows, 0.5 * (a + b))
-    if fm > best_val:
-        best_val = fm
-    return best_val
+def _eval_mix_sum_lp_w(u_n, u_m, u_w, nu, lp, l1mp):
+    total = 0.0
+    for idx in range(nu):
+        total += u_w[idx] * _mix_term_scalar(u_m[idx], u_n[idx], lp, l1mp)
+    return total
 
 
 @kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _eval_mix_deriv(c_n, c_m, rows, p):
-    """Exact first derivative d/dp of the 1D flip-mixture log-likelihood at p in (0, 0.5)."""
+def _brent_max_mix_w(u_n, u_m, u_w, nu, lo, hi, val_lo, val_hi, p_mid, val_mid):
+    """Exact Brent parabolic-interpolation + golden-section 1D maximizer on [lo, hi]."""
+    best_p = lo
+    best_val = val_lo
+    if val_hi > best_val:
+        best_p = hi
+        best_val = val_hi
+    if val_mid > best_val:
+        best_p = p_mid
+        best_val = val_mid
+    if hi <= lo:
+        return best_p, best_val
+    a = lo
+    b = hi
+    x = w = v = p_mid
+    fx = fw = fv = val_mid
+    d = 0.0
+    e = 0.0
+    cgold = 1.0 - _INV_PHI
+    for _ in range(36):
+        xm = 0.5 * (a + b)
+        tol1 = 1e-11 * abs(x) + 1e-13
+        tol2 = 2.0 * tol1
+        if abs(x - xm) <= (tol2 - 0.5 * (b - a)):
+            break
+        use_golden = True
+        if abs(e) > tol1:
+            r = (x - w) * (fx - fv)
+            q = (x - v) * (fx - fw)
+            p_num = (x - v) * q - (x - w) * r
+            q_den = 2.0 * (q - r)
+            if q_den > 0.0:
+                p_num = -p_num
+            else:
+                q_den = -q_den
+            etemp = e
+            e = d
+            if abs(p_num) < abs(0.5 * q_den * etemp) and p_num > q_den * (a - x) and p_num < q_den * (b - x):
+                d = p_num / q_den
+                u = x + d
+                if (u - a) < tol2 or (b - u) < tol2:
+                    d = tol1 if x < xm else -tol1
+                use_golden = False
+        if use_golden:
+            e = (a - x) if x >= xm else (b - x)
+            d = cgold * e
+        u = (x + d) if abs(d) >= tol1 else (x + (tol1 if d > 0.0 else -tol1))
+        if u <= a or u >= b:
+            u = 0.5 * (a + b)
+            if u == a or u == b:
+                break
+        fu = _eval_mix_sum_w(u_n, u_m, u_w, nu, u)
+        if fu > best_val:
+            best_val = fu
+            best_p = u
+        if fu >= fx:
+            if u < x:
+                b = x
+            else:
+                a = x
+            v = w
+            fv = fw
+            w = x
+            fw = fx
+            x = u
+            fx = fu
+        else:
+            if u < x:
+                a = u
+            else:
+                b = u
+            if fu >= fw or w == x:
+                v = w
+                fv = fw
+                w = u
+                fw = fu
+            elif fu >= fv or v == x or v == w:
+                v = u
+                fv = fu
+    return best_p, best_val
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _eval_mix_deriv_w(u_n, u_m, u_w, nu, p):
+    """Exact first derivative d/dp of the weighted 1D flip-mixture log-likelihood at p in (0, 0.5)."""
     lp = math.log(p)
     q = 1.0 - p
     lq = math.log(q)
     inv_p = 1.0 / p
     inv_q = 1.0 / q
     deriv = 0.0
-    for idx in range(rows):
-        n = c_n[idx]
-        m = c_m[idx]
+    for idx in range(nu):
+        n = u_n[idx]
+        m = u_m[idx]
         nk = n - m
         if m == nk:
-            deriv += m * (inv_p - inv_q)
+            deriv += u_w[idx] * (m * (inv_p - inv_q))
         else:
             a = m * lp + nk * lq
             b = nk * lp + m * lq
             r = math.exp(b - a)
             w = 1.0 / (1.0 + r)
-            deriv += w * (m * inv_p - nk * inv_q) + (1.0 - w) * (nk * inv_p - m * inv_q)
+            deriv += u_w[idx] * (w * (m * inv_p - nk * inv_q) + (1.0 - w) * (nk * inv_p - m * inv_q))
     return deriv
 
 
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def _refine_grid_max(c_n, c_m, rows, sums, log_p):
-    """Continuously refine the global maximum of the 1D mixture log-likelihood over the grid range."""
+@kernel(overloads=_OVERLOADS["_refine_grid_max_w"], cache=True, nogil=True)
+def _refine_grid_max_w(u_n, u_m, u_w, nu, sums, log_p):
+    """Continuously refine the global maximum of the weighted 1D mixture log-likelihood over the grid range."""
     n_g = sums.shape[0]
     best = sums[0]
+    best_p = math.exp(log_p[0])
     for g in range(1, n_g):
         if sums[g] > best:
             best = sums[g]
+            best_p = math.exp(log_p[g])
     if n_g <= 1:
-        return best
+        return best_p, best
     for g in range(n_g):
         sg = sums[g]
         if (g > 0 and sg < sums[g - 1]) or (g < n_g - 1 and sg < sums[g + 1]):
             continue
         if g == 0:
             p_lo = math.exp(log_p[0])
-            if _eval_mix_deriv(c_n, c_m, rows, p_lo) <= 0.0:
+            if _eval_mix_deriv_w(u_n, u_m, u_w, nu, p_lo) <= 0.0:
                 continue
-            val = _golden_max_mix(c_n, c_m, rows, p_lo, math.exp(log_p[1]), sums[0], sums[1])
+            p_hi = math.exp(log_p[1])
+            pm = 0.5 * (p_lo + p_hi)
+            cp, val = _brent_max_mix_w(u_n, u_m, u_w, nu, p_lo, p_hi, sums[0], sums[1], pm, _eval_mix_sum_w(u_n, u_m, u_w, nu, pm))
         elif g == n_g - 1:
             p_hi = math.exp(log_p[n_g - 1])
             p_test = p_hi - 1e-7 if p_hi >= 0.5 - 1e-7 else p_hi
-            if _eval_mix_deriv(c_n, c_m, rows, p_test) >= 0.0:
+            if _eval_mix_deriv_w(u_n, u_m, u_w, nu, p_test) >= 0.0:
                 continue
-            val = _golden_max_mix(
-                c_n, c_m, rows, math.exp(log_p[n_g - 2]), p_hi, sums[n_g - 2], sums[n_g - 1]
+            p_lo = math.exp(log_p[n_g - 2])
+            pm = 0.5 * (p_lo + p_hi)
+            cp, val = _brent_max_mix_w(
+                u_n, u_m, u_w, nu, p_lo, p_hi, sums[n_g - 2], sums[n_g - 1], pm, _eval_mix_sum_w(u_n, u_m, u_w, nu, pm)
             )
         else:
-            val = _golden_max_mix(
-                c_n, c_m, rows, math.exp(log_p[g - 1]), math.exp(log_p[g + 1]), sums[g - 1], sums[g + 1]
-            )
+            p_lo = math.exp(log_p[g - 1])
+            p_hi = math.exp(log_p[g + 1])
+            cp, val = _brent_max_mix_w(u_n, u_m, u_w, nu, p_lo, p_hi, sums[g - 1], sums[g + 1], math.exp(log_p[g]), sg)
         if val > best:
             best = val
-    return best
+            best_p = cp
+    return best_p, best
 
 
 @kernel(overloads=(), cache=True, nogil=True, inline="always")
@@ -504,6 +745,341 @@ def _cache_lookup(keys, table, mask, shift, n, m, log_p, log_1mp):
                 table[slot, g] = b + math.log1p(math.exp(a - b)) - _LOG2
         keys[slot] = key
     return slot
+
+
+@kernel(overloads=_OVERLOADS["_score_pair_bits_core"], cache=True, nogil=True)
+def _score_pair_bits_core(
+    dec_bits,
+    odd_bits,
+    pw_off,
+    full_masks,
+    first,
+    second,
+    counts,
+    comp_nm,
+    comp_w,
+    disc_sums,
+    sw_sums,
+    sw_keys,
+    sw_tbl,
+    dc_keys,
+    dc_tbl,
+    mask,
+    shift,
+    sw_lp,
+    sw_l1mp,
+    dc_lp,
+    dc_l1mp,
+    positive_only,
+    disc_subset,
+    threshold,
+    q_u,
+    q_v,
+    mc_keys,
+    mc_vals,
+):
+    """Exact pairing log-LR with canonical multiset compression, L2-resident collision-verified multiset memoization,
+    zero-discordance table lookup, and exact lower-bound pruning (guaranteed identical to exhaustive scoring)."""
+    n_parents = len(pw_off) - 1
+    single_word = n_parents > 0 and pw_off[n_parents] == n_parents
+    has_fast = single_word and full_masks.shape[0] == n_parents
+    n_disc = dc_lp.shape[0]
+    n_sw = sw_lp.shape[0]
+    can_zero_dc = has_fast and n_disc > 0 and dc_lp[0] <= dc_lp[n_disc - 1] and dc_lp[n_disc - 1] <= -_LOG2 + 1e-12
+    z_lim = comp_w.shape[1]
+    rows = 0
+    has_any = False
+    drop_h = False
+    drop_t = False
+    all_d_zero = True
+    same_ht = True
+    n_tot = np.int64(0)
+    mh_tot = np.int64(0)
+    mt_tot = np.int64(0)
+    paired_zero = 0.0
+    z_min = np.int64(65)
+    z_max = np.int64(-1)
+    nz_h = np.int64(0)
+    if has_fast:
+        for p in range(n_parents):
+            both = dec_bits[first, p] & dec_bits[second, p]
+            if not both:
+                continue
+            if both == full_masks[p]:
+                n = counts[5, p]
+            else:
+                n = _pop64(both)
+            if n >= 2:
+                has_any = True
+                oi = odd_bits[first, p] & both
+                oj = odd_bits[second, p] & both
+                if oi == np.uint64(0) and oj == np.uint64(0):
+                    mh = np.int64(0)
+                    mt = np.int64(0)
+                    md = np.int64(0)
+                else:
+                    k_h = _pop64(oi) if oi else np.int64(0)
+                    k_t = _pop64(oj) if oj else np.int64(0)
+                    xd = oi ^ oj
+                    k_d = _pop64(xd) if xd else np.int64(0)
+                    mh = k_h if k_h <= n - k_h else n - k_h
+                    mt = k_t if k_t <= n - k_t else n - k_t
+                    md = k_d if k_d <= n - k_d else n - k_d
+                    if md < mh:
+                        drop_h = True
+                    if md < mt:
+                        drop_t = True
+                    if md != 0:
+                        all_d_zero = False
+                    if mh != mt:
+                        same_ht = False
+                if all_d_zero and can_zero_dc and n < z_lim:
+                    paired_zero += comp_w[3, n]
+                n_tot += n
+                mh_tot += mh
+                mt_tot += mt
+                counts[0, rows] = n
+                counts[1, rows] = mh
+                counts[2, rows] = mt
+                counts[3, rows] = md
+                rows += 1
+                if mh == 0:
+                    counts[4, n] += 1
+                    if n < z_min:
+                        z_min = n
+                    if n > z_max:
+                        z_max = n
+                else:
+                    comp_nm[0, nz_h] = n
+                    comp_nm[1, nz_h] = mh
+                    nz_h += 1
+            elif n == 1:
+                has_any = True
+    else:
+        for p in range(n_parents):
+            n = np.int64(0)
+            k_h = np.int64(0)
+            k_t = np.int64(0)
+            k_d = np.int64(0)
+            for w in range(pw_off[p], pw_off[p + 1]):
+                both = dec_bits[first, w] & dec_bits[second, w]
+                if both:
+                    oi = odd_bits[first, w] & both
+                    oj = odd_bits[second, w] & both
+                    n += _pop64(both)
+                    if oi:
+                        k_h += _pop64(oi)
+                    if oj:
+                        k_t += _pop64(oj)
+                    xd = oi ^ oj
+                    if xd:
+                        k_d += _pop64(xd)
+            if n >= 2:
+                has_any = True
+                mh = k_h if k_h <= n - k_h else n - k_h
+                mt = k_t if k_t <= n - k_t else n - k_t
+                md = k_d if k_d <= n - k_d else n - k_d
+                if md < mh:
+                    drop_h = True
+                if md < mt:
+                    drop_t = True
+                if md != 0:
+                    all_d_zero = False
+                if mh != mt:
+                    same_ht = False
+                n_tot += n
+                mh_tot += mh
+                mt_tot += mt
+                counts[0, rows] = n
+                counts[1, rows] = mh
+                counts[2, rows] = mt
+                counts[3, rows] = md
+                rows += 1
+            elif n == 1:
+                has_any = True
+
+    if not has_any:
+        if z_min <= z_max:
+            for zn in range(z_min, z_max + 1):
+                counts[4, zn] = 0
+        return -np.inf
+    if rows == 0 or (positive_only and disc_subset and not (drop_h and drop_t)):
+        if z_min <= z_max:
+            for zn in range(z_min, z_max + 1):
+                counts[4, zn] = 0
+        return 0.0
+
+    # Fast exact path: single-word parents, all_d_zero, and identical h/t counts -> zero array views,
+    # O(z_max - z_min + nz_h) canonical multiset construction, and single L2-resident cache probe.
+    cap_mask = np.int64(mc_keys.shape[1] - 1)
+    if has_fast and all_d_zero and same_ht and can_zero_dc and z_max < z_lim:
+        # Build canonically sorted (hn, hm, hw) directly in rows comp_nm[2], comp_nm[3], comp_w[1]
+        nh = np.int64(0)
+        if z_min <= z_max:
+            for zn in range(z_min, z_max + 1):
+                cnt = counts[4, zn]
+                if cnt > 0:
+                    counts[4, zn] = 0
+                    comp_nm[2, nh] = zn
+                    comp_nm[3, nh] = 0
+                    comp_w[1, nh] = float(cnt)
+                    nh += 1
+        # Insert the few mh > 0 entries (typically 1..4) into sorted (comp_nm[2], comp_nm[3], comp_w[1])
+        for idx in range(nz_h):
+            nv = comp_nm[0, idx]
+            mv = comp_nm[1, idx]
+            pos = nh
+            while pos > 0:
+                pn = comp_nm[2, pos - 1]
+                if pn < nv or (pn == nv and comp_nm[3, pos - 1] <= mv):
+                    break
+                pos -= 1
+            if pos > 0 and comp_nm[2, pos - 1] == nv and comp_nm[3, pos - 1] == mv:
+                comp_w[1, pos - 1] += 1.0
+            else:
+                for k in range(nh, pos, -1):
+                    comp_nm[2, k] = comp_nm[2, k - 1]
+                    comp_nm[3, k] = comp_nm[3, k - 1]
+                    comp_w[1, k] = comp_w[1, k - 1]
+                comp_nm[2, pos] = nv
+                comp_nm[3, pos] = mv
+                comp_w[1, pos] = 1.0
+                nh += 1
+        if cap_mask >= 0 and nh >= 1 and nh <= 8:
+            sh_slot = _multiset_slot_row(comp_nm, comp_w, 2, 3, 1, nh, cap_mask)
+            if _multiset_hit_row(mc_keys, np.int64(1), sh_slot, comp_nm, comp_w, 2, 3, 1, nh):
+                ind_h = mc_vals[1, sh_slot]
+                if (positive_only and ind_h >= paired_zero) or (
+                    threshold > 0.0 and (paired_zero - ind_h) < threshold - 1e-11 * max(1.0, abs(paired_zero))
+                ):
+                    return 0.0
+                return paired_zero - ind_h
+        # Cache miss on rare multiset -> evaluate once and populate cache
+        hn = comp_nm[2]
+        hm = comp_nm[3]
+        hw = comp_w[1]
+        ind_h = _eval_grid_max_cached(
+            np.int64(1), hn, hm, hw, nh, sw_sums, sw_keys, sw_tbl, mask, shift, sw_lp, sw_l1mp, mc_keys, mc_vals
+        )
+        if positive_only and ind_h >= paired_zero:
+            return 0.0
+        return paired_zero - ind_h
+
+    if z_min <= z_max:
+        for zn in range(z_min, z_max + 1):
+            counts[4, zn] = 0
+
+    c_n = counts[0]
+    c_h = counts[1]
+    c_t = counts[2]
+    c_d = counts[3]
+    dn = comp_nm[0]
+    dm = comp_nm[1]
+    hn = comp_nm[2]
+    hm = comp_nm[3]
+    tn = comp_nm[4]
+    tm = comp_nm[5]
+    dw = comp_w[0]
+    hw = comp_w[1]
+    tw = comp_w[2]
+
+    nh = _compress_counts(c_n, c_h, rows, hn, hm, hw)
+    nt = nh if same_ht else _compress_counts(c_n, c_t, rows, tn, tm, tw)
+    if all_d_zero and n_disc > 0 and dc_lp[0] <= dc_lp[n_disc - 1] and dc_lp[n_disc - 1] <= -_LOG2 + 1e-12:
+        if can_zero_dc and z_max < z_lim:
+            paired = paired_zero
+        else:
+            nd = _compress_counts(c_n, c_d, rows, dn, dm, dw)
+            paired = _eval_mix_sum_lp_w(dn, dm, dw, nd, dc_lp[0], dc_l1mp[0])
+    else:
+        nd = _compress_counts(c_n, c_d, rows, dn, dm, dw)
+        if positive_only and disc_subset and (
+            _same_multiset(dn, dm, dw, nd, hn, hm, hw, nh)
+            or (not same_ht and _same_multiset(dn, dm, dw, nd, tn, tm, tw, nt))
+        ):
+            return 0.0
+        paired = _eval_grid_max_cached(
+            np.int64(0), dn, dm, dw, nd, disc_sums, dc_keys, dc_tbl, mask, shift, dc_lp, dc_l1mp, mc_keys, mc_vals
+        )
+
+    thr_slack = 1e-11 * max(1.0, abs(paired))
+    h_cached = False
+    t_cached = same_ht
+    ind_h = -np.inf
+    ind_t = -np.inf
+    if cap_mask >= 0 and nh >= 1 and nh <= 8:
+        sh_slot = _multiset_slot(hn, hm, hw, nh, cap_mask)
+        if _multiset_cache_hit(mc_keys, np.int64(1), sh_slot, hn, hm, hw, nh):
+            ind_h = mc_vals[1, sh_slot]
+            h_cached = True
+            if same_ht:
+                ind_t = ind_h
+            if (positive_only and ind_h >= paired) or (threshold > 0.0 and (paired - ind_h) < threshold - thr_slack):
+                return 0.0
+    if (not same_ht) and cap_mask >= 0 and nt >= 1 and nt <= 8:
+        st_slot = _multiset_slot(tn, tm, tw, nt, cap_mask)
+        if _multiset_cache_hit(mc_keys, np.int64(1), st_slot, tn, tm, tw, nt):
+            ind_t = mc_vals[1, st_slot]
+            t_cached = True
+            if (positive_only and ind_t >= paired) or (threshold > 0.0 and (paired - ind_t) < threshold - thr_slack):
+                return 0.0
+    if h_cached and (same_ht or t_cached):
+        independent = ind_h if (same_ht or ind_h >= ind_t) else ind_t
+        return paired - independent
+
+    if (positive_only or threshold > 0.0) and n_sw > 0:
+        q_min = math.exp(sw_lp[0])
+        q_max = math.exp(sw_lp[n_sw - 1])
+        ind_lb = ind_h if h_cached else -np.inf
+        if (not same_ht) and t_cached and ind_t > ind_lb:
+            ind_lb = ind_t
+        if not h_cached:
+            if q_u >= q_min and q_u <= q_max:
+                v_qu = _eval_mix_sum_w(hn, hm, hw, nh, q_u)
+                if v_qu > ind_lb:
+                    ind_lb = v_qu
+            q_eh = float(mh_tot) / float(n_tot)
+            if q_eh < q_min:
+                q_eh = q_min
+            elif q_eh > q_max:
+                q_eh = q_max
+            if q_u < 0.0 or abs(q_eh - q_u) > 1e-4:
+                v_eh = _eval_mix_sum_w(hn, hm, hw, nh, q_eh)
+                if v_eh > ind_lb:
+                    ind_lb = v_eh
+        if (not same_ht) and (not t_cached):
+            if q_v >= q_min and q_v <= q_max:
+                v_qv = _eval_mix_sum_w(tn, tm, tw, nt, q_v)
+                if v_qv > ind_lb:
+                    ind_lb = v_qv
+            q_et = float(mt_tot) / float(n_tot)
+            if q_et < q_min:
+                q_et = q_min
+            elif q_et > q_max:
+                q_et = q_max
+            if q_v < 0.0 or abs(q_et - q_v) > 1e-4:
+                v_et = _eval_mix_sum_w(tn, tm, tw, nt, q_et)
+                if v_et > ind_lb:
+                    ind_lb = v_et
+        if positive_only and ind_lb >= paired:
+            return 0.0
+        if threshold > 0.0 and (paired - ind_lb) < threshold - thr_slack:
+            return 0.0
+
+    if not h_cached:
+        ind_h = _eval_grid_max_cached(
+            np.int64(1), hn, hm, hw, nh, sw_sums, sw_keys, sw_tbl, mask, shift, sw_lp, sw_l1mp, mc_keys, mc_vals
+        )
+        if same_ht:
+            ind_t = ind_h
+        if (positive_only and ind_h >= paired) or (threshold > 0.0 and (paired - ind_h) < threshold - thr_slack):
+            return 0.0
+    if (not same_ht) and (not t_cached):
+        ind_t = _eval_grid_max_cached(
+            np.int64(1), tn, tm, tw, nt, sw_sums, sw_keys, sw_tbl, mask, shift, sw_lp, sw_l1mp, mc_keys, mc_vals
+        )
+    independent = ind_h if (same_ht or ind_h >= ind_t) else ind_t
+    return paired - independent
 
 
 @kernel(overloads=(), cache=True, nogil=True, inline="always")
@@ -532,108 +1108,21 @@ def _score_pair_bits(
     positive_only,
     disc_subset,
 ):
-    rows = 0
-    has_any = False
-    drop_h = False
-    drop_t = False
-    for p in range(len(pw_off) - 1):
-        n = np.int64(0)
-        k_h = np.int64(0)
-        k_t = np.int64(0)
-        k_d = np.int64(0)
-        for w in range(pw_off[p], pw_off[p + 1]):
-            both = dec_bits[first, w] & dec_bits[second, w]
-            if both:
-                oi = odd_bits[first, w] & both
-                oj = odd_bits[second, w] & both
-                n += _pop64(both)
-                k_h += _pop64(oi)
-                k_t += _pop64(oj)
-                k_d += _pop64(oi ^ oj)
-        if n >= 2:
-            has_any = True
-            mh = k_h if k_h <= n - k_h else n - k_h
-            mt = k_t if k_t <= n - k_t else n - k_t
-            md = k_d if k_d <= n - k_d else n - k_d
-            if md < mh:
-                drop_h = True
-            if md < mt:
-                drop_t = True
-            c_n[rows] = n
-            c_h[rows] = mh
-            c_t[rows] = mt
-            c_d[rows] = md
-            rows += 1
-        elif n == 1:
-            has_any = True
-    if not has_any:
-        return -np.inf
-    if rows == 0:
-        return 0.0
-    # When DISCORDANCE_GRID is a subset of SWITCH_GRID subset (0, 0.5], f(m, n; p) is non-increasing in m,
-    # so paired > independent requires at least one parent with m_disc < m_here and one with m_disc < m_there.
-    if positive_only and disc_subset and not (drop_h and drop_t):
-        return 0.0
-    n_disc = dc_lp.shape[0]
-    n_sw = sw_lp.shape[0]
-    for g in range(n_disc):
-        disc_sums[g] = 0.0
-    for idx in range(rows):
-        slot = _cache_lookup(dc_keys, dc_tbl, mask, shift, c_n[idx], c_d[idx], dc_lp, dc_l1mp)
-        for g in range(n_disc):
-            disc_sums[g] += dc_tbl[slot, g]
-    paired = _refine_grid_max(c_n, c_d, rows, disc_sums, dc_lp)
-    if positive_only and n_sw > 0:
-        # Exact lower-bound check: independent = max(L(here), L(there)) >= L(here, g), L(there, g)
-        # summed in identical parent order without populating the full 500-point switch cache row.
-        probe_mid = 49 if n_sw > 49 else (n_sw - 1)
-        probe_hi = n_sw - 1
-        lp0, lq0 = sw_lp[0], sw_l1mp[0]
-        lpm, lqm = sw_lp[probe_mid], sw_l1mp[probe_mid]
-        lph, lqh = sw_lp[probe_hi], sw_l1mp[probe_hi]
-        h0 = t0 = hm = tm = hh = th = 0.0
-        for idx in range(rows):
-            nv = c_n[idx]
-            mh = c_h[idx]
-            mt = c_t[idx]
-            h0 += _mix_term_scalar(mh, nv, lp0, lq0)
-            t0 += _mix_term_scalar(mt, nv, lp0, lq0)
-            hm += _mix_term_scalar(mh, nv, lpm, lqm)
-            tm += _mix_term_scalar(mt, nv, lpm, lqm)
-            hh += _mix_term_scalar(mh, nv, lph, lqh)
-            th += _mix_term_scalar(mt, nv, lph, lqh)
-        if h0 >= paired or t0 >= paired or hm >= paired or tm >= paired or hh >= paired or th >= paired:
-            return 0.0
-    for g in range(n_sw):
-        sw_sums[g] = 0.0
-    for idx in range(rows):
-        slot = _cache_lookup(sw_keys, sw_tbl, mask, shift, c_n[idx], c_h[idx], sw_lp, sw_l1mp)
-        for g in range(n_sw):
-            sw_sums[g] += sw_tbl[slot, g]
-    ind_h_grid = sw_sums[0]
-    for g in range(1, n_sw):
-        if sw_sums[g] > ind_h_grid:
-            ind_h_grid = sw_sums[g]
-    if positive_only and ind_h_grid >= paired:
-        return 0.0
-    ind_h = _refine_grid_max(c_n, c_h, rows, sw_sums, sw_lp)
-    if positive_only and ind_h >= paired:
-        return 0.0
-    for g in range(n_sw):
-        sw_sums[g] = 0.0
-    for idx in range(rows):
-        slot = _cache_lookup(sw_keys, sw_tbl, mask, shift, c_n[idx], c_t[idx], sw_lp, sw_l1mp)
-        for g in range(n_sw):
-            sw_sums[g] += sw_tbl[slot, g]
-    ind_t_grid = sw_sums[0]
-    for g in range(1, n_sw):
-        if sw_sums[g] > ind_t_grid:
-            ind_t_grid = sw_sums[g]
-    if positive_only and ind_t_grid >= paired:
-        return 0.0
-    ind_t = _refine_grid_max(c_n, c_t, rows, sw_sums, sw_lp)
-    independent = ind_h if ind_h >= ind_t else ind_t
-    return paired - independent
+    n_parents = len(pw_off) - 1
+    w_c = n_parents if n_parents >= 65 else np.int64(65)
+    counts = np.zeros((6, w_c), np.int64)
+    comp_nm = np.empty((6, n_parents), np.int64)
+    comp_w = np.empty((4, w_c), np.float64)
+    full_masks = np.empty(0, np.uint64)
+    mc_keys = np.zeros((2, 0, 25), np.int32)
+    mc_vals = np.empty((2, 0), np.float64)
+    return _score_pair_bits_core(
+        dec_bits, odd_bits, pw_off, full_masks, first, second,
+        counts, comp_nm, comp_w,
+        disc_sums, sw_sums, sw_keys, sw_tbl, dc_keys, dc_tbl, mask, shift,
+        sw_lp, sw_l1mp, dc_lp, dc_l1mp, np.bool_(positive_only), np.bool_(disc_subset), -1.0, -1.0, -1.0,
+        mc_keys, mc_vals,
+    )
 
 
 @kernel(overloads=_OVERLOADS["_pack_parent_bits"], cache=True, nogil=True)
@@ -1061,16 +1550,100 @@ def _pairing_best_sparse(
     best_sc = np.zeros(m, np.float64)
     seen = np.zeros(m, np.int64)
     cands = np.empty(m, np.int64)
-    c_n = np.empty(n_parents, np.int64)
-    c_h = np.empty(n_parents, np.int64)
-    c_t = np.empty(n_parents, np.int64)
-    c_d = np.empty(n_parents, np.int64)
+    w_c = n_parents if n_parents >= 65 else np.int64(65)
+    counts = np.zeros((6, w_c), np.int64)
+    comp_nm = np.empty((6, n_parents), np.int64)
+    comp_w = np.zeros((4, w_c), np.float64)
+    mc_keys = np.zeros((2, 1024, 25), np.int32)
+    mc_vals = np.empty((2, 1024), np.float64)
+    single_word = n_parents > 0 and pw_off[n_parents] == n_parents
+    full_masks = np.empty(n_parents if single_word else 0, np.uint64)
+    if single_word:
+        for p in range(n_parents):
+            dp = parent_sizes[p]
+            counts[5, p] = dp
+            if dp >= 64:
+                full_masks[p] = np.uint64(0xFFFFFFFFFFFFFFFF)
+            elif dp > 0:
+                full_masks[p] = (np.uint64(1) << np.uint64(dp)) - np.uint64(1)
+            else:
+                full_masks[p] = np.uint64(0)
+        if dc_lp.shape[0] > 0:
+            dc_lp0_z = dc_lp[0]
+            dc_l1mp0_z = dc_l1mp[0]
+            for zn in range(2, 65):
+                comp_w[3, zn] = _mix_term_scalar(np.int64(0), np.int64(zn), dc_lp0_z, dc_l1mp0_z)
+    c_n = counts[0]
+    c_h = counts[1]
+    hn = comp_nm[0]
+    hm = comp_nm[1]
+    hw = comp_w[0]
     disc_sums = np.empty(dc_lp.shape[0], np.float64)
     sw_sums = np.empty(sw_lp.shape[0], np.float64)
     sw_keys = np.full(cap, -1, np.int64)
     sw_tbl = np.empty((cap, sw_lp.shape[0]), np.float64)
     dc_keys = np.full(cap, -1, np.int64)
     dc_tbl = np.empty((cap, dc_lp.shape[0]), np.float64)
+
+    # O(m) prologue: compute each unique pattern's exact MLE switch rate q_star[u] and tightened exact
+    # monotonic upper bound ub_eff[u] <= sum_p [L(0, n_p; e_min) - L(m_p, n_p; max(q_star[u], e_min))].
+    ub_eff = ub.copy()
+    q_star = np.full(m, -1.0, np.float64)
+    n_sw = sw_lp.shape[0]
+    n_disc = dc_lp.shape[0]
+    can_tighten = n_sw > 0 and n_disc > 0 and dc_lp[0] <= dc_lp[n_disc - 1] and dc_lp[n_disc - 1] <= -_LOG2 + 1e-12
+    e_min = math.exp(dc_lp[0]) if can_tighten else 0.0
+    dc_lp0 = dc_lp[0] if n_disc > 0 else 0.0
+    dc_l1mp0 = dc_l1mp[0] if n_disc > 0 else 0.0
+    if can_tighten:
+        sw_max = math.exp(sw_lp[n_sw - 1])
+        for u in range(m):
+            rows = 0
+            for p in range(n_parents):
+                n_p = np.int64(0)
+                k_p = np.int64(0)
+                for w in range(pw_off[p], pw_off[p + 1]):
+                    dw = dec_bits[u, w]
+                    if dw:
+                        n_p += _pop64(dw)
+                        k_p += _pop64(odd_bits[u, w] & dw)
+                if n_p >= 2:
+                    m_p = k_p if k_p <= n_p - k_p else n_p - k_p
+                    c_n[rows] = n_p
+                    c_h[rows] = m_p
+                    rows += 1
+            if rows == 0:
+                ub_eff[u] = 0.0
+                continue
+            nh = _compress_counts(c_n, c_h, rows, hn, hm, hw)
+            for g in range(n_sw):
+                sw_sums[g] = 0.0
+            for idx in range(nh):
+                slot = _cache_lookup(sw_keys, sw_tbl, mask, shift, hn[idx], hm[idx], sw_lp, sw_l1mp)
+                wt = hw[idx]
+                for g in range(n_sw):
+                    sw_sums[g] += wt * sw_tbl[slot, g]
+            q_mle, q_val = _refine_grid_max_w(hn, hm, hw, nh, sw_sums, sw_lp)
+            q_star[u] = q_mle
+            if nh >= 1 and nh <= 8:
+                pslot = _multiset_slot(hn, hm, hw, nh, np.int64(1023))
+                _multiset_cache_store(mc_keys, mc_vals, np.int64(1), pslot, hn, hm, hw, nh, q_val)
+            q_bnd = q_mle if q_mle >= e_min else e_min
+            if q_bnd <= 0.5 and q_bnd <= sw_max:
+                lp_b = math.log(q_bnd)
+                lq_b = math.log1p(-q_bnd)
+                ub_tight = 0.0
+                for idx in range(nh):
+                    nv = hn[idx]
+                    mv = hm[idx]
+                    ub_tight += hw[idx] * (
+                        _mix_term_scalar(np.int64(0), nv, dc_lp0, dc_l1mp0)
+                        - _mix_term_scalar(mv, nv, lp_b, lq_b)
+                    )
+                if ub_tight < ub_eff[u]:
+                    ub_eff[u] = ub_tight
+
+    b_true = np.bool_(True)
     for u in range(m):
         stamp = u + 1
         n_cand = 0
@@ -1108,23 +1681,25 @@ def _pairing_best_sparse(
                     cands[n_cand] = v
                     n_cand += 1
         cur_u = best_sc[u] if best_sc[u] >= floor_sc[u] else floor_sc[u]
-        ub_u = ub[u]
+        ub_u = ub_eff[u]
+        qu = q_star[u]
         for ci in range(n_cand):
             v = cands[ci]
-            ub_pair = ub[v] if ub[v] <= ub_u else ub_u
+            ub_pair = ub_eff[v] if ub_eff[v] <= ub_u else ub_u
             cur_v = best_sc[v] if best_sc[v] >= floor_sc[v] else floor_sc[v]
             if cur_u > ub_pair + 1e-12 and cur_v > ub_pair + 1e-12:
                 continue
-            sc = _score_pair_bits(
+            thresh = cur_u if cur_u <= cur_v else cur_v
+            sc = _score_pair_bits_core(
                 dec_bits,
                 odd_bits,
                 pw_off,
+                full_masks,
                 u,
                 v,
-                c_n,
-                c_h,
-                c_t,
-                c_d,
+                counts,
+                comp_nm,
+                comp_w,
                 disc_sums,
                 sw_sums,
                 sw_keys,
@@ -1137,8 +1712,13 @@ def _pairing_best_sparse(
                 sw_l1mp,
                 dc_lp,
                 dc_l1mp,
-                True,
-                True,
+                b_true,
+                b_true,
+                thresh,
+                qu,
+                q_star[v],
+                mc_keys,
+                mc_vals,
             )
             _update_best(best_u, best_sc, rep_idx, u, v, sc, rev)
             if best_sc[u] > cur_u:

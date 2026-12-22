@@ -16,8 +16,9 @@ from __future__ import annotations
 import bisect
 import itertools
 import math
+import threading
 import warnings
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
 from hashlib import blake2b
 
@@ -25,9 +26,11 @@ import numpy as np
 
 from ...contracts.selection import BankSummary
 from ...core.concurrency import ThreadSource, threaded_each
+from ...core.digest import json_digest
 from ...core.ties import (
     NOISE_MOTION,
     WIDE_CLASS_QUANTA,
+    TieCounter,
     census,
     census_enabled,
     conv_key,
@@ -827,6 +830,7 @@ def _bank_search(
     unknown_mass: float,
     prepared: PreparedBlock | None = None,
     redraw_rate: float = COPYING_RATE,
+    ll_cache: dict[bytes, float] | None = None,
 ):
     """(best-scored tie set (solutions), released starts (calls, latent rows) of the best-scored tie set of
     each source's endpoints, summary). The score of a panel is its marginal likelihood (science.discovery.marginal:
@@ -944,6 +948,8 @@ def _bank_search(
     state = dict(budget_bound=bool(sources_capped or overflow > 0 or complete_rows_capped), selected=None)
     # Cache only scalar float log_score keyed by compact 32-byte digest (never full PanelScore/FixedKSolution).
     marginal: dict[bytes, float] = {}
+    bank_ll_cache = ll_cache if (ll_cache is not None and scorer.prepared is prepared) else None
+    ll_kw = {} if bank_ll_cache is None else {"ll_cache": bank_ll_cache}
 
     def _mark_budget_bound() -> None:
         state["budget_bound"] = True
@@ -958,7 +964,7 @@ def _bank_search(
                 seen_keys.add(ck)
                 unscored.append(solution)
         if unscored:
-            for solution, value in zip(unscored, score_solutions(scorer, unscored, active), strict=True):
+            for solution, value in zip(unscored, score_solutions(scorer, unscored, active, **ll_kw), strict=True):
                 marginal[_compact_panel_key(solution.key)] = float(value.log_score)
 
     def panel_score(solution) -> float:
@@ -966,7 +972,7 @@ def _bank_search(
         ck = _compact_panel_key(solution.key)
         value = marginal.get(ck)
         if value is None:
-            value = marginal[ck] = float(score_solutions(scorer, [solution], active)[0].log_score)
+            value = marginal[ck] = float(score_solutions(scorer, [solution], active, **ll_kw)[0].log_score)
         return value
 
     def selection_score(entry) -> float:
@@ -1090,7 +1096,9 @@ def _bank_search(
                         else:
                             unscored = []
                     if unscored:
-                        for solution, value in zip(unscored, score_solutions(scorer, unscored, active), strict=True):
+                        for solution, value in zip(
+                            unscored, score_solutions(scorer, unscored, active, **ll_kw), strict=True
+                        ):
                             marginal[_compact_panel_key(solution.key)] = float(value.log_score)
                 # Estimate the NLL-to-marginal correction separately within
                 # each founder count. A common offset would discard the K prior
@@ -1508,6 +1516,108 @@ def _bank_search(
     return (tuple(entry.solution for entry in selected), released_starts, summary)
 
 
+_BANK_CACHE_MAX_ENTRIES = 16
+_BANK_CACHE_MAX_BYTES = 8 << 20
+_BANK_CACHE_LOCK = threading.Lock()
+_BANK_SEARCH_CACHE: OrderedDict[bytes, tuple[int, tuple, tuple, BankSummary, tuple, dict[bytes, float]]] = OrderedDict()
+_BANK_SEARCH_CACHE_BYTES = 0
+
+
+def _clear_bank_cache() -> None:
+    """Clear the bounded pure-function bank-search cache (internal helper for cold benchmarks/tests)."""
+    global _BANK_SEARCH_CACHE_BYTES
+    with _BANK_CACHE_LOCK:
+        _BANK_SEARCH_CACHE.clear()
+        _BANK_SEARCH_CACHE_BYTES = 0
+
+
+def _bank_cache_key(
+    likelihoods,
+    observed,
+    original_latent,
+    proposal_panels,
+    discovery_config: DiscoveryParameters,
+    bank_config,
+    *,
+    reverse: bool,
+    bin_reset: float,
+    intervals,
+    cohort,
+    unknown_mass: float,
+    redraw_rate: float,
+) -> bytes:
+    """Exact 32-byte BLAKE2b digest of all pure inputs to ``_bank_search``."""
+    h = blake2b(digest_size=32, person=b"bank_v1")
+    for arr in (likelihoods, observed, original_latent):
+        a = np.ascontiguousarray(arr)
+        h.update(f"|{a.shape}|{a.dtype.str}|".encode())
+        h.update(memoryview(a).cast("B"))
+    h.update(f"|nprop={len(proposal_panels)}|".encode())
+    for p in proposal_panels:
+        a = np.ascontiguousarray(p)
+        h.update(f"|{a.shape}|{a.dtype.str}|".encode())
+        h.update(memoryview(a).cast("B"))
+    if intervals is not None:
+        iv = np.ascontiguousarray(intervals, dtype=np.float64)
+        h.update(f"|iv:{iv.shape}|".encode())
+        h.update(memoryview(iv).cast("B"))
+    else:
+        h.update(b"|iv:None|")
+    if cohort is not None:
+        co = np.ascontiguousarray(cohort, dtype=np.float64)
+        h.update(f"|co:{co.shape}|".encode())
+        h.update(memoryview(co).cast("B"))
+    else:
+        h.update(b"|co:None|")
+    h.update(
+        json_digest(
+            {
+                "discovery": discovery_config,
+                "bank": bank_config,
+                "reverse": bool(reverse),
+                "bin_reset": float(bin_reset),
+                "unknown_mass": float(unknown_mass),
+                "redraw_rate": float(redraw_rate),
+            }
+        ).encode()
+    )
+    return h.digest()
+
+
+def _bank_cache_put(key: bytes, entry: tuple[tuple, tuple, BankSummary, tuple, dict[bytes, float]]) -> None:
+    global _BANK_SEARCH_CACHE_BYTES
+    sel_haps, rel_starts, summary, tie_entries, ll_items = entry
+    nbytes = (
+        sum(int(arr.nbytes) for arr in sel_haps)
+        + sum(int(c.nbytes) + int(lat.nbytes) for c, lat in rel_starts)
+        + len(ll_items) * 64
+        + 1024
+    )
+    if nbytes > _BANK_CACHE_MAX_BYTES:
+        return
+    with _BANK_CACHE_LOCK:
+        old = _BANK_SEARCH_CACHE.pop(key, None)
+        if old is not None:
+            _BANK_SEARCH_CACHE_BYTES -= old[0]
+        while _BANK_SEARCH_CACHE and (
+            len(_BANK_SEARCH_CACHE) >= _BANK_CACHE_MAX_ENTRIES
+            or _BANK_SEARCH_CACHE_BYTES + nbytes > _BANK_CACHE_MAX_BYTES
+        ):
+            _, evicted = _BANK_SEARCH_CACHE.popitem(last=False)
+            _BANK_SEARCH_CACHE_BYTES -= evicted[0]
+        _BANK_SEARCH_CACHE[key] = (nbytes, sel_haps, rel_starts, summary, tie_entries, ll_items)
+        _BANK_SEARCH_CACHE_BYTES += nbytes
+
+
+_DEFAULT_BANK_SEARCH = _bank_search
+_DEFAULT_FIT_PANELS = fit_panels
+_DEFAULT_SCORE_SOLUTIONS = score_solutions
+_DEFAULT_PREPARE_WORKSPACE = prepare_workspace
+_DEFAULT_RELEASE_ALLELES = release_alleles
+_DEFAULT_COMPLETE_PROPOSALS = complete_proposals
+_DEFAULT_SCORE_WORKSPACE = ScoreWorkspace
+
+
 def candidate_bank(
     likelihoods,
     observed,
@@ -1530,6 +1640,7 @@ def candidate_bank(
     unknown_mass: float,
     prepared: PreparedBlock | None = None,
     redraw_rate: float = COPYING_RATE,
+    ll_cache: dict[bytes, float] | None = None,
 ):
     """(start panels, bank rows, summary or None) of a block's path search.
 
@@ -1580,26 +1691,103 @@ def candidate_bank(
     k_ref = max((len(p) for p in priority_panels), default=0)
     bank_cap = max(BANK_MAX_ROWS_FLOOR, BANK_MAX_ROWS_FACTOR * max(1, k_ref))
     if proposal_panels:
-        selected, released_starts, summary = _bank_search(
-            likelihoods,
-            observed,
-            original_latent,
-            [*proposal_panels, *alternatives],
-            discovery_config,
-            bank_config,
-            ties,
-            census_key,
-            reverse=reverse,
-            bin_reset=bin_reset,
-            intervals=intervals,
-            cohort=cohort,
-            census_sink=census_sink,
-            threads=threads,
-            map_work=map_work,
-            unknown_mass=unknown_mass,
-            prepared=prepared,
-            redraw_rate=redraw_rate,
+        all_proposals = [*proposal_panels, *alternatives]
+        collect = census_key is not None and census_enabled(sink=census_sink)
+        obs_arr = np.asarray(observed, dtype=np.bool_)
+        active_arr = obs_arr.any(axis=1)
+        can_reuse_prepared = (
+            prepared is not None
+            and bool(np.all(active_arr))
+            and bool(np.any(active_arr))
+            and intervals is not None
+            and math.isclose(float(redraw_rate), float(COPYING_RATE), rel_tol=0.0, abs_tol=0.0)
         )
+        can_cache = (
+            not collect
+            and map_work is None
+            and _bank_search is _DEFAULT_BANK_SEARCH
+            and fit_panels is _DEFAULT_FIT_PANELS
+            and score_solutions is _DEFAULT_SCORE_SOLUTIONS
+            and prepare_workspace is _DEFAULT_PREPARE_WORKSPACE
+            and release_alleles is _DEFAULT_RELEASE_ALLELES
+            and complete_proposals is _DEFAULT_COMPLETE_PROPOSALS
+            and (ScoreWorkspace is _DEFAULT_SCORE_WORKSPACE or can_reuse_prepared)
+        )
+        cache_hit = None
+        ckey = None
+        if can_cache:
+            ckey = _bank_cache_key(
+                likelihoods,
+                obs_arr,
+                original_latent,
+                all_proposals,
+                discovery_config,
+                bank_config,
+                reverse=reverse,
+                bin_reset=bin_reset,
+                intervals=intervals,
+                cohort=cohort,
+                unknown_mass=unknown_mass,
+                redraw_rate=redraw_rate,
+            )
+            with _BANK_CACHE_LOCK:
+                cached = _BANK_SEARCH_CACHE.get(ckey)
+                if cached is not None:
+                    _BANK_SEARCH_CACHE.move_to_end(ckey)
+                    cache_hit = cached
+        if cache_hit is not None:
+            _, selected_haps, released_starts, summary, tie_entries, ll_items = cache_hit
+            if ties is not None:
+                for kind, dec, ins, wide, bnd in tie_entries:
+                    ties.add_counts(kind, dec, ins, wide, bnd)
+            if ll_cache is not None and can_reuse_prepared and ll_items:
+                for lk, lv in ll_items.items():
+                    ll_cache.setdefault(lk, lv)
+        else:
+            local_ties = TieCounter() if can_cache else ties
+            local_ll: dict[bytes, float] | None = (
+                dict(ll_cache) if (can_cache and ll_cache is not None and can_reuse_prepared) else ll_cache
+            )
+            before_ll_keys = set(local_ll) if (can_cache and local_ll is not None) else set()
+            selected, released_starts, summary = _bank_search(
+                likelihoods,
+                observed,
+                original_latent,
+                all_proposals,
+                discovery_config,
+                bank_config,
+                local_ties,
+                census_key,
+                reverse=reverse,
+                bin_reset=bin_reset,
+                intervals=intervals,
+                cohort=cohort,
+                census_sink=census_sink,
+                threads=threads,
+                map_work=map_work,
+                unknown_mass=unknown_mass,
+                prepared=prepared,
+                redraw_rate=redraw_rate,
+                ll_cache=local_ll,
+            )
+            selected_haps = tuple(np.ascontiguousarray(solution.haplotypes, dtype=np.int64) for solution in selected)
+            if can_cache and ckey is not None:
+                tie_entries = ()
+                if local_ties is not None:
+                    tie_entries = tuple(
+                        (e.kind, e.decisions, e.inside_tie, e.wide, e.boundary) for e in local_ties.record().entries
+                    )
+                    if ties is not None and local_ties is not ties:
+                        for kind, dec, ins, wide, bnd in tie_entries:
+                            ties.add_counts(kind, dec, ins, wide, bnd)
+                new_ll_items: dict[bytes, float] = {}
+                if local_ll is not None:
+                    for lk, lv in local_ll.items():
+                        if lk not in before_ll_keys:
+                            new_ll_items[lk] = lv
+                            if ll_cache is not None:
+                                ll_cache[lk] = lv
+                _bank_cache_put(ckey, (selected_haps, released_starts, summary, tie_entries, new_ll_items))
         distinct: dict[bytes, np.ndarray] = {}
         for calls, latent in released_starts:
             # Duplicate rows determine a start's initial frequency mass; deduplicate starts by their
@@ -1618,7 +1806,7 @@ def candidate_bank(
         starts = [distinct[key] for key in dist_keys] or [original_latent]
         bank, rows_capped = _cap_bank_rows(
             priority_panels,
-            [*starts, *(solution.haplotypes for solution in selected)],
+            [*starts, *selected_haps],
             bank_cap,
             length,
             reverse=reverse,

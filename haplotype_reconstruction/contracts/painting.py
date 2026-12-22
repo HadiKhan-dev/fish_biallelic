@@ -501,9 +501,22 @@ class ComponentPainting:
                 view.flags.writeable = False
                 return view
             return np.array(self.labels, dtype=np.int16, copy=True)
-        result = np.full((n_samples, 2, n_sites), -1, dtype=np.int16)
         if n_samples == 0 or n_sites == 0 or not bool(np.any(inside)):
+            return np.full((n_samples, 2, n_sites), -1, dtype=np.int16)
+        # Single-pass zero-temporary compiled projection when labels are C-contiguous int8/int16/int32 (F245).
+        if (
+            isinstance(self.labels, np.ndarray)
+            and self.labels.ndim == 3
+            and self.labels.shape[0] == n_samples
+            and self.labels.shape[1] == 2
+            and self.labels.flags.c_contiguous
+            and self.labels.dtype in (np.int8, np.int16, np.int32)
+        ):
+            mapped_bins = np.where(inside, bins, -1).astype(np.int64, copy=False)
+            result = np.empty((n_samples, 2, n_sites), dtype=np.int16)
+            _gather_site_labels(readonly(self.labels, self.labels.dtype), readonly(mapped_bins, np.int64), result)
             return result
+        result = np.full((n_samples, 2, n_sites), -1, dtype=np.int16)
         if all_inside:
             src_bins = bins
             dst_cols = None
@@ -723,6 +736,25 @@ def segment_rows(painting: Painting, input_ids: Sequence[str] | None = None) -> 
                         )
                     )
     return rows
+
+
+@kernel(
+    overloads="i8[3]:ro|i16[3]:ro|i32[3]:ro, i64[1]:ro, i16[3]",
+    cache=True, parallel=True, nogil=True,
+)
+def _gather_site_labels(labels, mapped_bins, out):
+    """Project bin-level labels [N, 2, B] onto sites [N, 2, L] in one zero-temporary pass (F245)."""
+    n_samples = labels.shape[0]
+    n_sites = mapped_bins.shape[0]
+    for s in prange(n_samples):
+        for j in range(n_sites):
+            b = mapped_bins[j]
+            if b < 0:
+                out[s, 0, j] = np.int16(-1)
+                out[s, 1, j] = np.int16(-1)
+            else:
+                out[s, 0, j] = np.int16(labels[s, 0, b])
+                out[s, 1, j] = np.int16(labels[s, 1, b])
 
 
 @kernel(

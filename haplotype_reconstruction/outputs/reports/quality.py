@@ -9,14 +9,14 @@ from __future__ import annotations
 
 import csv
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ...results.reader import Results
 
-from .tables import contig_part, write_contig_tables
+from .tables import contig_part, reuse_names, table_filename, write_contig_tables
 
 
 def _fmt_finite(value: object, spec: str) -> str:
@@ -30,8 +30,16 @@ def contig_quality(
     contig: str,
     sample_ids: Sequence[str] | None = None,
     input_ids: Sequence[str] | None = None,
+    *,
+    reuse: Collection[str] = frozenset(),
 ):
     """Collect one contig's recorded QC tables; absent QC contributes no rows or files."""
+    reused = reuse_names(reuse, "quality")
+    need_samples = "samples.csv" not in reused
+    need_segments = "segments.csv" not in reused
+    if not need_samples and not need_segments:
+        return contig, {}
+
     import pandas as pd
 
     from ...contracts.samples import input_rows
@@ -44,10 +52,15 @@ def contig_quality(
     if input_ids is None:
         input_ids = results.input_sample_ids
     frames = {}
-    for suffix, table in (("samples", evidence_reports.sample_table), ("segments", evidence_reports.segment_table)):
+    for suffix, table, needed in (
+        ("samples", evidence_reports.sample_table, need_samples),
+        ("segments", evidence_reports.segment_table, need_segments),
+    ):
         value = table(report, sample_ids)
         if value is None:
             break
+        if not needed:
+            continue
         header, rows = value
         if suffix == "samples":
             order = input_rows(sample_ids, input_ids)
@@ -228,18 +241,31 @@ def _flagged_libraries_from_csv(path: Path, *, input_ids: Sequence[str] | None =
     return rows
 
 
-def write_quality(output, parts, *, input_ids: Sequence[str] | None = None) -> list[Path]:
+def write_quality(
+    output,
+    parts,
+    *,
+    input_ids: Sequence[str] | None = None,
+    reuse: Collection[str] = frozenset(),
+) -> list[Path]:
     """Publish QC CSVs once, with contigs in configured order, and the per-library flag summary."""
     from .tables import write_rows
 
-    paths = write_contig_tables(output, "quality", parts)
+    reused = reuse_names(reuse, "quality")
+    table_names = tuple(
+        name for name in ("samples", "segments") if table_filename(name) in reused or any(name in p for _, p in parts)
+    )
+    paths = write_contig_tables(output, "quality", parts, reuse=reuse, table_names=table_names or None)
     samples_path = next((Path(path) for path in paths if Path(path).name == "samples.csv"), None)
     if samples_path is not None and samples_path.exists():
-        rows = _flagged_libraries_from_csv(samples_path, input_ids=input_ids)
-        if rows:
-            target = samples_path.with_name("flagged_libraries.csv")
-            write_rows(target, [dict(zip(FLAGGED_COLUMNS, row, strict=True)) for row in rows], columns=FLAGGED_COLUMNS)
+        target = samples_path.with_name("flagged_libraries.csv")
+        if "flagged_libraries.csv" in reused and target.is_file():
             paths = [*paths, target]
+        else:
+            rows = _flagged_libraries_from_csv(samples_path, input_ids=input_ids)
+            if rows:
+                write_rows(target, [dict(zip(FLAGGED_COLUMNS, row, strict=True)) for row in rows], columns=FLAGGED_COLUMNS)
+                paths = [*paths, target]
     return paths
 
 

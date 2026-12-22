@@ -10,6 +10,7 @@ orientation and uses the default solve's calls wherever both solves agree.
 
 from __future__ import annotations
 
+import math
 import mmap
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 import numpy as np
+from numba import prange
 
 from ...contracts.likelihoods import gather_likelihoods
 from ...contracts.phase import (
@@ -32,21 +34,28 @@ from ...contracts.phase import (
     SampleRelease,
 )
 from ...contracts.roles import record_field
+from ...core.kernels import bounded_team, kernel, overload_table, ro_view
 
 if TYPE_CHECKING:
     from ...contracts.pedigree import ParentEdges
     from ...contracts.phase import PhasedSamples
 from ..painting.api import (
-    binned_emissions,
     design_effect,
     gather_sites,
-    informative_sites,
-    mix_window,
-    read_design_effect,
     state_alt_probabilities,
     unpack_emissions,
 )
+from ..painting.parameters import (
+    EMISSION_RESCALE_BELOW,
+    INFORMATIVE_SPREAD,
+    NOMINAL_WINDOW_SITES,
+    SHORT_READ_CARRY_REF_BP,
+)
+from ..shared.cohort import CohortColumns, dosage_frequencies, gather_laws
+from ..shared.observation import background_likelihoods, misread_unordered
+from ..painting.api import mix_window
 from .agreement import (
+    _apply_flip_bin_resets,
     agreed_bin_resets,
     agreement,
     align_unlinked_parent_segments,
@@ -152,8 +161,486 @@ class PhaseWorkspace:
     )
 
 
-from ..shared.cohort import CohortColumns, dosage_frequencies, gather_laws
-from ..shared.observation import background_likelihoods
+_EMISSION_OVERLOADS = overload_table(
+    {
+        "_prepare_chunk_site_sparse": "f64[2]:ro, i64, i64",
+        "_eval_site_laws_local": "f64*5, b, f64, f64[1]",
+        "_pair_bin_score_mixed": (
+            "f32[3]:ro|f64[3]:ro, b[2]:ro, f32[3]:ro|f64[3]:ro, i64[1]:ro, f64[2]:ro, f64[1]:ro, "
+            "i64*7, f64*4"
+        ),
+        "_chunk_windowed_emissions_kernel": (
+            "f32[3]:ro|f64[3]:ro, b[2]:ro, f32[3]:ro|f64[3]:ro, i64[1]:ro*2, f64[2]:ro, f64[1]:ro, "
+            "i64[1]:ro*4, i64, b[1]:ro*2, u8[1]:ro, f64[1]:ro, i32[1]:ro*2, i16[1]:ro*2, "
+            "b*2, i64[1]:ro, f64[1]:ro, f64*5, f32[3]|f64[3]"
+        ),
+    }
+)
+
+_EMPTY_I64_1_RO = ro_view(np.empty(0, dtype=np.int64))
+_EMPTY_F64_1_RO = ro_view(np.empty(0, dtype=np.float64))
+_LAZY_GATHER_BUDGET_BYTES = 32 << 20
+_MIX_CACHE_MAX_SITES = 4096
+
+
+@kernel(overloads=_EMISSION_OVERLOADS["_prepare_chunk_site_sparse"], cache=True, nogil=True)
+def _prepare_chunk_site_sparse(alt_probability, left, right):
+    """Classify one site chunk once across all samples into compact majority/minority/fill sparse lists."""
+    n_classes = alt_probability.shape[0]
+    L = right - left
+    site_compact = np.ones(L, dtype=np.bool_)
+    site_has_fill = np.zeros(L, dtype=np.bool_)
+    site_maj = np.zeros(L, dtype=np.uint8)
+    site_fill_q = np.zeros(L, dtype=np.float64)
+    min_off = np.empty(L + 1, dtype=np.int32)
+    fill_off = np.empty(L + 1, dtype=np.int32)
+    min_off[0] = 0
+    fill_off[0] = 0
+    # Upper bound on sparse entries: <= n_classes // 2 minority + <= n_classes fill per site.
+    n_min_tot = np.int32(0)
+    n_fill_tot = np.int32(0)
+    for s in range(L):
+        col = left + s
+        n0 = 0
+        n1 = 0
+        nf = 0
+        has_fill = False
+        fq = 0.0
+        ok = True
+        for c in range(n_classes):
+            q = alt_probability[c, col]
+            if q == 0.0:
+                n0 += 1
+            elif q == 1.0:
+                n1 += 1
+            elif math.isnan(q):
+                ok = False
+                break
+            else:
+                if not has_fill:
+                    has_fill = True
+                    fq = q
+                    nf += 1
+                elif q == fq:
+                    nf += 1
+                else:
+                    ok = False
+                    break
+        site_compact[s] = ok
+        site_has_fill[s] = has_fill if ok else False
+        site_fill_q[s] = fq if (ok and has_fill) else 0.0
+        if ok:
+            if n1 > n0:
+                site_maj[s] = 1
+                n_min_tot += np.int32(n0)
+            else:
+                site_maj[s] = 0
+                n_min_tot += np.int32(n1)
+            n_fill_tot += np.int32(nf)
+        min_off[s + 1] = n_min_tot
+        fill_off[s + 1] = n_fill_tot
+
+    min_states = np.empty(max(1, int(n_min_tot)), dtype=np.int16)
+    fill_states = np.empty(max(1, int(n_fill_tot)), dtype=np.int16)
+    mp = 0
+    fp = 0
+    for s in range(L):
+        if not site_compact[s]:
+            continue
+        col = left + s
+        min_val = 0.0 if site_maj[s] == 1 else 1.0
+        has_fill = site_has_fill[s]
+        for c in range(n_classes):
+            q = alt_probability[c, col]
+            if q == min_val:
+                min_states[mp] = np.int16(c)
+                mp += 1
+            elif has_fill and q != 0.0 and q != 1.0:
+                fill_states[fp] = np.int16(c)
+                fp += 1
+    return site_compact, site_has_fill, site_maj, site_fill_q, min_off, fill_off, min_states, fill_states
+
+
+@kernel(overloads=_EMISSION_OVERLOADS["_eval_site_laws_local"], cache=True, inline="always", nogil=True)
+def _eval_site_laws_local(l0, l1, l2, bg, fq, has_fill, floor_probability, law_log):
+    """Evaluate the 6 (or 11 with shared fill) clamped log site laws matching ``painting.emissions._eval_site_laws``."""
+    if math.isnan(l0) or math.isnan(l1) or math.isnan(l2):
+        limit = 11 if has_fill else 6
+        for idx in range(limit):
+            law_log[idx] = math.nan
+        return
+    p = l0 if l0 >= floor_probability else floor_probability
+    law_log[0] = math.log(p)
+    p = l2 if l2 >= floor_probability else floor_probability
+    law_log[1] = math.log(p)
+    p = l1 if l1 >= floor_probability else floor_probability
+    law_log[2] = math.log(p)
+    om_bg = 1.0 - bg
+    p = l0 * om_bg + l1 * (1.0 - om_bg)
+    law_log[3] = math.log(p if p >= floor_probability else floor_probability)
+    p = l1 * om_bg + l2 * bg
+    law_log[4] = math.log(p if p >= floor_probability else floor_probability)
+    p0 = om_bg * om_bg
+    p2 = bg * bg
+    p1 = 1.0 - p0 - p2
+    p = l0 * p0 + l1 * p1 + l2 * p2
+    law_log[5] = math.log(p if p >= floor_probability else floor_probability)
+    if has_fill:
+        om_fq = 1.0 - fq
+        p = l0 * om_fq + l2 * fq
+        law_log[6] = math.log(p if p >= floor_probability else floor_probability)
+        fp0 = om_fq * om_fq
+        fp2 = fq * fq
+        fp1 = 1.0 - fp0 - fp2
+        p = l0 * fp0 + l1 * fp1 + l2 * fp2
+        law_log[7] = math.log(p if p >= floor_probability else floor_probability)
+        p = l0 * om_fq + l1 * (1.0 - om_fq)
+        law_log[8] = math.log(p if p >= floor_probability else floor_probability)
+        p = l1 * om_fq + l2 * fq
+        law_log[9] = math.log(p if p >= floor_probability else floor_probability)
+        bp0 = om_fq * om_bg
+        bp2 = fq * bg
+        bp1 = 1.0 - bp0 - bp2
+        p = l0 * bp0 + l1 * bp1 + l2 * bp2
+        law_log[10] = math.log(p if p >= floor_probability else floor_probability)
+
+
+@kernel(overloads=_EMISSION_OVERLOADS["_pair_bin_score_mixed"], cache=True, inline="always", nogil=True)
+def _pair_bin_score_mixed(
+    likelihoods, observed, loo_frequencies, selected, alt_probability, background_frequency,
+    src_sample, first, second, n_classes, s_start, s_stop, left,
+    epsilon, allele_misread, floor_probability, uniform_log,
+):
+    """Exact non-compact bin fallback matching ``painting.emissions._pair_bin_score`` on mixed GLs."""
+    keep = 1.0 - epsilon
+    logs = 0.0
+    product = 1.0
+    count = 0
+    for site in range(s_start, s_stop):
+        sel = selected[site]
+        if not observed[src_sample, sel]:
+            continue
+        g0 = float(likelihoods[src_sample, sel, 0])
+        g1 = float(likelihoods[src_sample, sel, 1])
+        g2 = float(likelihoods[src_sample, sel, 2])
+        q0 = float(loo_frequencies[src_sample, sel, 0])
+        q2 = float(loo_frequencies[src_sample, sel, 1])
+        q1 = 1.0 - (q0 + q2)
+        if q1 < 0.0:
+            q1 = 0.0
+        redraw = epsilon * ((q0 * g0 + q2 * g2) + q1 * g1)
+        g0, g1, g2 = misread_unordered(g0, g1, g2, allele_misread)
+        l0 = keep * g0 + redraw
+        l1 = keep * g1 + redraw
+        l2 = keep * g2 + redraw
+
+        column = site + left
+        first_q = background_frequency[column] if first == n_classes else alt_probability[first, column]
+        second_q = background_frequency[column] if second == n_classes else alt_probability[second, column]
+        if first == second and first < n_classes:
+            p0 = 1.0 - first_q
+            p1 = 0.0
+            p2 = first_q
+        else:
+            p0 = (1.0 - first_q) * (1.0 - second_q)
+            p2 = first_q * second_q
+            p1 = 1.0 - p0 - p2
+        probability = l0 * p0 + l1 * p1 + l2 * p2
+        if probability < floor_probability:
+            probability = floor_probability
+        count += 1
+        if probability < EMISSION_RESCALE_BELOW:
+            logs += math.log(probability)
+            continue
+        product *= probability
+        if product < EMISSION_RESCALE_BELOW:
+            logs += math.log(product)
+            product = 1.0
+    return logs + math.log(product) - count * uniform_log
+
+
+@kernel(overloads=_EMISSION_OVERLOADS["_chunk_windowed_emissions_kernel"], cache=True, parallel=True, nogil=True)
+def _chunk_windowed_emissions_kernel(
+    likelihoods, observed, loo_frequencies, rows, selected, alt_probability, background_frequency,
+    bin_starts, bin_stops, rw_b0, rw_b1, first_bin_abs,
+    site_compact, site_has_fill, site_maj, site_fill_q, min_off, fill_off, min_states, fill_states,
+    direct_src, use_carry, positions, carry_bp,
+    epsilon, allele_misread, site_correlation, floor_probability, uniform_log,
+    emissions,
+):
+    """Fused sparse bilinear minority-allele emission + design-effect kernel parallel over ``(row, ref_window)``."""
+    n_rows = len(rows)
+    n_rw = len(rw_b0)
+    n_classes = alt_probability.shape[0]
+    n_states = n_classes + 1
+    is_f32 = emissions.itemsize == 4
+    keep = 1.0 - epsilon
+
+    for task in prange(n_rows * n_rw):
+        r_idx = task // n_rw
+        rw = task % n_rw
+        target_row = rows[r_idx]
+        src_sample = target_row if direct_src else r_idx
+        b0 = rw_b0[rw]
+        b1 = rw_b1[rw]
+        s_lo_rw = bin_starts[b0]
+        s_hi_rw = bin_stops[b1 - 1]
+        rw_span = s_hi_rw - s_lo_rw
+
+        # Pass 1: mix GLs over the reference window, count informative sites, and compute exact de.
+        use_cache = rw_span <= _MIX_CACHE_MAX_SITES
+        l_cache = np.empty((rw_span if use_cache else 1, 3), dtype=np.float64)
+        obs_cache = np.zeros(rw_span if use_cache else 1, dtype=np.bool_)
+        rw_inf = np.int64(0)
+        cb = carry_bp[r_idx] if use_carry else 0.0
+        do_read_de = use_carry and site_correlation != 0.0 and cb > 0.0 and math.isfinite(cb)
+        inv_c = (1.0 / cb) if do_read_de else 0.0
+        acc_fwd = 0.0
+        sum_fwd = 0.0
+        prev_pos = np.int64(0)
+        inf_pos = np.empty(rw_span if do_read_de else 1, dtype=np.int64)
+
+        for b in range(b0, b1):
+            sb0 = bin_starts[b]
+            sb1 = bin_stops[b]
+            for site in range(sb0, sb1):
+                sel = selected[site]
+                is_obs = observed[src_sample, sel]
+                if use_cache:
+                    obs_cache[site - s_lo_rw] = is_obs
+                if not is_obs:
+                    continue
+                g0 = float(likelihoods[src_sample, sel, 0])
+                g1 = float(likelihoods[src_sample, sel, 1])
+                g2 = float(likelihoods[src_sample, sel, 2])
+                q0 = float(loo_frequencies[src_sample, sel, 0])
+                q2 = float(loo_frequencies[src_sample, sel, 1])
+                q1 = 1.0 - (q0 + q2)
+                if q1 < 0.0:
+                    q1 = 0.0
+                redraw = epsilon * ((q0 * g0 + q2 * g2) + q1 * g1)
+                g0, g1, g2 = misread_unordered(g0, g1, g2, allele_misread)
+                l0 = keep * g0 + redraw
+                l1 = keep * g1 + redraw
+                l2 = keep * g2 + redraw
+                if use_cache:
+                    off = site - s_lo_rw
+                    l_cache[off, 0] = l0
+                    l_cache[off, 1] = l1
+                    l_cache[off, 2] = l2
+                hi_l = l0 if l0 >= l1 else l1
+                if l2 > hi_l:
+                    hi_l = l2
+                lo_l = l0 if l0 <= l1 else l1
+                if l2 < lo_l:
+                    lo_l = l2
+                if hi_l - lo_l > INFORMATIVE_SPREAD:
+                    if do_read_de:
+                        pos = positions[site]
+                        inf_pos[rw_inf] = pos
+                        if rw_inf > 0:
+                            dx = float(pos - prev_pos)
+                            if dx < 0.0:
+                                dx = -dx
+                            decay = math.exp(-dx * inv_c)
+                            acc_fwd = decay * (acc_fwd + 1.0)
+                            sum_fwd += acc_fwd
+                        prev_pos = pos
+                    rw_inf += 1
+
+        if site_correlation == 0.0 or rw_inf <= 1:
+            de = 1.0
+        else:
+            ordinary = 1.0 + float(rw_inf - 1) * site_correlation
+            if do_read_de:
+                acc_bwd = 0.0
+                sum_bwd = 0.0
+                next_pos = inf_pos[rw_inf - 1]
+                for idx in range(rw_inf - 2, -1, -1):
+                    pos = inf_pos[idx]
+                    dx = float(next_pos - pos)
+                    if dx < 0.0:
+                        dx = -dx
+                    decay = math.exp(-dx * inv_c)
+                    acc_bwd = decay * (acc_bwd + 1.0)
+                    sum_bwd += acc_bwd
+                    next_pos = pos
+                d_read = 1.0 + (sum_fwd + sum_bwd) / float(rw_inf)
+                if d_read < 1.0:
+                    d_read = 1.0
+                eff = float(rw_inf) / d_read
+                if eff < 1.0:
+                    eff = 1.0
+                residual = 1.0 + (eff - 1.0) * site_correlation
+                floor_de = math.sqrt(1.0 + float(NOMINAL_WINDOW_SITES - 1) * site_correlation)
+                target_de = residual if residual >= floor_de else floor_de
+                if target_de > ordinary:
+                    target_de = ordinary
+                share_w = math.exp(-SHORT_READ_CARRY_REF_BP / cb)
+                de = ordinary + share_w * (target_de - ordinary)
+            else:
+                de = ordinary
+        inv_de = 1.0 / de
+
+        # Pass 2: accumulate sparse bilinear bin emissions for every fine bin in this reference window.
+        law_log = np.empty(11, dtype=np.float64)
+        row_diff = np.empty(n_states, dtype=np.float64)
+        diag_corr = np.empty(n_states, dtype=np.float64)
+        pair_corr = np.empty((n_states, n_states), dtype=np.float64)
+
+        for b in range(b0, b1):
+            sb0 = bin_starts[b]
+            sb1 = bin_stops[b]
+            bin_abs = first_bin_abs + b
+            is_comp = True
+            for site in range(sb0, sb1):
+                if not site_compact[site]:
+                    is_comp = False
+                    break
+            if not is_comp:
+                for x in range(n_states):
+                    for y in range(x, n_states):
+                        sc = _pair_bin_score_mixed(
+                            likelihoods, observed, loo_frequencies, selected, alt_probability, background_frequency,
+                            src_sample, x, y, n_classes, sb0, sb1, 0,
+                            epsilon, allele_misread, floor_probability, uniform_log,
+                        ) * inv_de
+                        if is_f32:
+                            ov = _NEG_E_F32 if (sc <= _NEG_E_THRESHOLD and math.isfinite(sc)) else np.float32(sc)
+                            emissions[target_row, x * n_states + y, bin_abs] = ov
+                            emissions[target_row, y * n_states + x, bin_abs] = ov
+                        else:
+                            emissions[target_row, x * n_states + y, bin_abs] = sc
+                            emissions[target_row, y * n_states + x, bin_abs] = sc
+                continue
+
+            base_sum = 0.0
+            for x in range(n_states):
+                row_diff[x] = 0.0
+                diag_corr[x] = 0.0
+                for y in range(x + 1, n_states):
+                    pair_corr[x, y] = 0.0
+            obs_count = np.int64(0)
+
+            for site in range(sb0, sb1):
+                if use_cache:
+                    off = site - s_lo_rw
+                    if not obs_cache[off]:
+                        continue
+                    l0 = l_cache[off, 0]
+                    l1 = l_cache[off, 1]
+                    l2 = l_cache[off, 2]
+                else:
+                    sel = selected[site]
+                    if not observed[src_sample, sel]:
+                        continue
+                    g0 = float(likelihoods[src_sample, sel, 0])
+                    g1 = float(likelihoods[src_sample, sel, 1])
+                    g2 = float(likelihoods[src_sample, sel, 2])
+                    q0 = float(loo_frequencies[src_sample, sel, 0])
+                    q2 = float(loo_frequencies[src_sample, sel, 1])
+                    q1 = 1.0 - (q0 + q2)
+                    if q1 < 0.0:
+                        q1 = 0.0
+                    redraw = epsilon * ((q0 * g0 + q2 * g2) + q1 * g1)
+                    g0, g1, g2 = misread_unordered(g0, g1, g2, allele_misread)
+                    l0 = keep * g0 + redraw
+                    l1 = keep * g1 + redraw
+                    l2 = keep * g2 + redraw
+
+                obs_count += 1
+                has_fill = site_has_fill[site]
+                _eval_site_laws_local(
+                    l0, l1, l2, background_frequency[site], site_fill_q[site], has_fill, floor_probability, law_log
+                )
+                if site_maj[site] == 0:
+                    l_bb = law_log[0]
+                    l_bm = law_log[2]
+                    l_mm = law_log[1]
+                    l_b3 = law_log[3]
+                    l_m3 = law_log[4]
+                else:
+                    l_bb = law_log[1]
+                    l_bm = law_log[2]
+                    l_mm = law_log[0]
+                    l_b3 = law_log[4]
+                    l_m3 = law_log[3]
+                l_33 = law_log[5]
+
+                base_sum += l_bb
+                d_m = l_bm - l_bb
+                d_mm = l_mm - 2.0 * l_bm + l_bb
+                d_3 = l_b3 - l_bb
+                d_33 = l_33 - 2.0 * l_b3 + l_bb
+                d_m3 = l_m3 - l_bm - l_b3 + l_bb
+
+                row_diff[n_classes] += d_3
+                diag_corr[n_classes] += d_33
+
+                m0 = min_off[site]
+                m1 = min_off[site + 1]
+                for i in range(m0, m1):
+                    mx = int(min_states[i])
+                    row_diff[mx] += d_m
+                    diag_corr[mx] += d_mm
+                    pair_corr[mx, n_classes] += d_m3
+                    for j in range(i + 1, m1):
+                        pair_corr[mx, int(min_states[j])] += d_mm
+
+                if has_fill:
+                    if site_maj[site] == 0:
+                        l_bf = law_log[8]
+                        l_mf = law_log[9]
+                    else:
+                        l_bf = law_log[9]
+                        l_mf = law_log[8]
+                    l_ff_same = law_log[6]
+                    l_ff_diff = law_log[7]
+                    l_f3 = law_log[10]
+                    d_f = l_bf - l_bb
+                    d_ff_s = l_ff_same - 2.0 * l_bf + l_bb
+                    d_ff_d = l_ff_diff - 2.0 * l_bf + l_bb
+                    d_f3 = l_f3 - l_bf - l_b3 + l_bb
+                    d_mf = l_mf - l_bm - l_bf + l_bb
+
+                    f0 = fill_off[site]
+                    f1 = fill_off[site + 1]
+                    for i in range(f0, f1):
+                        fx = int(fill_states[i])
+                        row_diff[fx] += d_f
+                        diag_corr[fx] += d_ff_s
+                        pair_corr[fx, n_classes] += d_f3
+                        for j in range(i + 1, f1):
+                            pair_corr[fx, int(fill_states[j])] += d_ff_d
+                        for j in range(m0, m1):
+                            mx = int(min_states[j])
+                            if mx < fx:
+                                pair_corr[mx, fx] += d_mf
+                            else:
+                                pair_corr[fx, mx] += d_mf
+
+            base_net = base_sum - float(obs_count) * uniform_log
+            for x in range(n_states):
+                rx = row_diff[x]
+                diag_val = (base_net + 2.0 * rx + diag_corr[x]) * inv_de
+                if is_f32:
+                    emissions[target_row, x * n_states + x, bin_abs] = (
+                        _NEG_E_F32
+                        if (diag_val <= _NEG_E_THRESHOLD and math.isfinite(diag_val))
+                        else np.float32(diag_val)
+                    )
+                else:
+                    emissions[target_row, x * n_states + x, bin_abs] = diag_val
+                base_x = base_net + rx
+                for y in range(x + 1, n_states):
+                    val = (base_x + row_diff[y] + pair_corr[x, y]) * inv_de
+                    if is_f32:
+                        ov = _NEG_E_F32 if (val <= _NEG_E_THRESHOLD and math.isfinite(val)) else np.float32(val)
+                        emissions[target_row, x * n_states + y, bin_abs] = ov
+                        emissions[target_row, y * n_states + x, bin_abs] = ov
+                    else:
+                        emissions[target_row, x * n_states + y, bin_abs] = val
+                        emissions[target_row, y * n_states + x, bin_abs] = val
 
 
 def _window_chunks(
@@ -470,54 +957,16 @@ def component_emissions(
         )
         return cached.reshape(samples, states, states, -1)
     n_bins = len(painted.bins.starts)
-    dense_f64_bytes = samples * states * states * n_bins * 8
     dense_bytes = samples * states * states * n_bins * target_dtype.itemsize
     use_alloc = allocate is not None and dense_bytes > _EMISSION_ALLOC_BYTES and dense_bytes > 0
-    if windowed or use_alloc or dense_f64_bytes > _COMPACT_EMISSION_WINDOW_BYTES:
-        emissions = (
-            allocate((samples, states**2, n_bins), 0, dtype=target_dtype)
-            if use_alloc
-            else np.empty((samples, states**2, n_bins), dtype=target_dtype)
-        )
+    emissions = (
+        allocate((samples, states**2, n_bins), 0, dtype=target_dtype)
+        if use_alloc
+        else np.empty((samples, states**2, n_bins), dtype=target_dtype)
+    )
+    if samples > 0 and n_bins > 0:
         _fill_windowed_emissions(
             inputs, selected, probabilities, range(samples), emissions, map_work, read_carry_bp=carry,
-        )
-        return emissions.reshape(samples, states, states, -1)
-    gl, observed = gather_sites(inputs.observations.likelihoods, inputs.observations.observed, selected)
-    background = background_likelihoods(gl, gather_laws(inputs.observations.loo_frequencies, selected))
-    gl = mix_window(gl, background, painted.robustness_epsilon, painted.allele_misread)
-    emissions = binned_emissions(
-        gl,
-        observed,
-        probabilities,
-        painted.states.background_frequency,
-        painted.bins.starts,
-        painted.bins.stops,
-        log_floor=painted.emission_log_floor,
-    )
-    if carry is None:
-        de = design_effect(
-            gl,
-            observed,
-            painted.bins.starts,
-            painted.transitions.site_correlation,
-            np.asarray(painted.window_index, dtype=np.int64),
-            bin_stops=painted.bins.stops,
-        )
-    else:
-        de = read_design_effect(
-            inputs.observations.positions[selected],
-            informative_sites(gl, observed),
-            painted.bins.starts,
-            painted.bins.stops,
-            np.asarray(painted.window_index, dtype=np.int64),
-            painted.transitions.site_correlation,
-            carry,
-        )
-    emissions /= de[:, None, :]
-    if is_f32:
-        emissions = np.where((emissions <= _NEG_E_THRESHOLD) & np.isfinite(emissions), _NEG_E_F32, emissions).astype(
-            np.float32, copy=False,
         )
     return emissions.reshape(samples, states, states, -1)
 
@@ -527,56 +976,135 @@ def _fill_windowed_emissions(
     rows: tuple[int, ...] | range, emissions: np.ndarray, map_work,
     *, read_carry_bp: np.ndarray | None = None,
 ) -> None:
-    """Fill selected rows, one sample and one run of complete reference windows at a time."""
+    """Fill selected rows chunk-outer using shared sparse site coding and fused parallel ref-window emissions."""
+    del map_work
+    rows_arr = np.ascontiguousarray(rows, dtype=np.int64)
+    if len(rows_arr) == 0:
+        return
     painted = inputs.painting
     starts, stops = painted.bins.starts, painted.bins.stops
-    background = painted.states.background_frequency
+    if len(starts) == 0:
+        return
+    background = np.ascontiguousarray(painted.states.background_frequency, dtype=np.float64)
+    prob_ro = ro_view(np.ascontiguousarray(probabilities, dtype=np.float64))
     chunks = _window_chunks(painted.window_index, starts, stops, SITE_WINDOW)
-    is_f32 = emissions.dtype == np.float32
 
-    def fill(n):
-        for first, last, local_win in chunks:
-            left, right = int(starts[first]), int(stops[last - 1])
-            gl, observed = gather_sites(
-                inputs.observations.likelihoods, inputs.observations.observed, selected[left:right], slice(n, n + 1)
-            )
-            redraw = background_likelihoods(
-                gl, gather_laws(inputs.observations.loo_frequencies, selected[left:right], slice(n, n + 1)),
-            )
-            gl = mix_window(gl, redraw, painted.robustness_epsilon, painted.allele_misread)
-            raw = binned_emissions(
-                gl,
-                observed,
-                probabilities[:, left:right],
-                background[left:right],
-                starts[first:last] - left,
-                stops[first:last] - left,
-                log_floor=painted.emission_log_floor,
-            )
-            if read_carry_bp is None:
-                de = design_effect(
-                    gl, observed, starts[first:last] - left, painted.transitions.site_correlation, local_win,
-                    bin_stops=stops[first:last] - left,
-                )
-            else:
-                de = read_design_effect(
-                    inputs.observations.positions[selected[left:right]],
-                    informative_sites(gl, observed),
-                    starts[first:last] - left,
-                    stops[first:last] - left,
-                    local_win,
-                    painted.transitions.site_correlation,
-                    np.array([read_carry_bp[n]], dtype=np.float64),
-                )
-            raw /= de[:, None, :]
-            if is_f32:
-                raw = np.where((raw <= _NEG_E_THRESHOLD) & np.isfinite(raw), _NEG_E_F32, raw).astype(
-                    np.float32, copy=False,
-                )
-            emissions[n : n + 1, :, first:last] = raw
+    obs = inputs.observations
+    lik_src = obs.likelihoods
+    obs_src = obs.observed
+    loo_src = obs.loo_frequencies
+    dense_direct = (
+        isinstance(lik_src, np.ndarray)
+        and isinstance(obs_src, np.ndarray)
+        and isinstance(loo_src, np.ndarray)
+        and lik_src.ndim == 3
+        and obs_src.ndim == 2
+        and loo_src.ndim == 3
+        and loo_src.shape[2] == 2
+        and lik_src.dtype in (np.float32, np.float64)
+        and obs_src.dtype == np.bool_
+        and loo_src.dtype in (np.float32, np.float64)
+        and lik_src.flags.c_contiguous
+        and obs_src.flags.c_contiguous
+        and loo_src.flags.c_contiguous
+    )
+    if dense_direct:
+        lik_ro = ro_view(lik_src)
+        obs_ro = ro_view(obs_src)
+        loo_ro = ro_view(loo_src)
 
-    for _ in (map_work or map)(fill, rows):
-        pass
+    eps = float(painted.robustness_epsilon)
+    misread = float(painted.allele_misread)
+    corr = float(painted.transitions.site_correlation)
+    log_floor = float(painted.emission_log_floor)
+    uniform_log = max(math.log(1.0 / 3.0), log_floor)
+    floor_prob = math.exp(log_floor)
+    use_carry = read_carry_bp is not None
+    carry_rows_ro = (
+        ro_view(np.ascontiguousarray(read_carry_bp[rows_arr], dtype=np.float64))
+        if use_carry
+        else _EMPTY_F64_1_RO
+    )
+    rows_ro = ro_view(rows_arr)
+
+    for first, last, local_win in chunks:
+        left, right = int(starts[first]), int(stops[last - 1])
+        chunk_L = right - left
+        loc_starts = ro_view(np.ascontiguousarray(starts[first:last] - left, dtype=np.int64))
+        loc_stops = ro_view(np.ascontiguousarray(stops[first:last] - left, dtype=np.int64))
+        n_b = last - first
+        rw_ends = np.r_[np.flatnonzero(local_win[1:] != local_win[:-1]) + 1, n_b].astype(np.int64)
+        rw_starts = np.r_[0, rw_ends[:-1]].astype(np.int64)
+        rw_b0_ro = ro_view(rw_starts)
+        rw_b1_ro = ro_view(rw_ends)
+
+        site_compact, site_has_fill, site_maj, site_fill_q, min_off, fill_off, min_states, fill_states = (
+            _prepare_chunk_site_sparse(prob_ro, np.int64(left), np.int64(right))
+        )
+        alt_chunk_ro = ro_view(np.ascontiguousarray(probabilities[:, left:right], dtype=np.float64))
+        bg_chunk_ro = ro_view(np.ascontiguousarray(background[left:right], dtype=np.float64))
+        pos_chunk_ro = (
+            ro_view(np.ascontiguousarray(obs.positions[selected[left:right]], dtype=np.int64))
+            if use_carry
+            else _EMPTY_I64_1_RO
+        )
+
+        if dense_direct:
+            sel_ro = ro_view(np.ascontiguousarray(selected[left:right], dtype=np.int64))
+            with bounded_team(len(rows_arr) * len(rw_starts)):
+                _chunk_windowed_emissions_kernel(
+                    lik_ro, obs_ro, loo_ro, rows_ro, sel_ro, alt_chunk_ro, bg_chunk_ro,
+                    loc_starts, loc_stops, rw_b0_ro, rw_b1_ro, np.int64(first),
+                    ro_view(site_compact), ro_view(site_has_fill), ro_view(site_maj), ro_view(site_fill_q),
+                    ro_view(min_off), ro_view(fill_off), ro_view(min_states), ro_view(fill_states),
+                    True, use_carry, pos_chunk_ro, carry_rows_ro,
+                    eps, misread, corr, floor_prob, uniform_log,
+                    emissions,
+                )
+        else:
+            sel_chunk = selected[left:right]
+            sel_local_ro = ro_view(np.arange(chunk_L, dtype=np.int64))
+            per_s_bytes = max(1, chunk_L * (3 * 8 + 2 * 8 + 1))
+            batch_n = max(1, min(len(rows_arr), _LAZY_GATHER_BUDGET_BYTES // per_s_bytes))
+            for r0 in range(0, len(rows_arr), batch_n):
+                sub_rows = rows_arr[r0 : r0 + batch_n]
+                is_contig_rows = len(sub_rows) == 1 or (
+                    int(sub_rows[-1]) - int(sub_rows[0]) + 1 == len(sub_rows)
+                    and bool(np.all(np.diff(sub_rows) == 1))
+                )
+                if is_contig_rows:
+                    s_slice = slice(int(sub_rows[0]), int(sub_rows[-1]) + 1)
+                    gl_b, obs_b = gather_sites(lik_src, obs_src, sel_chunk, s_slice)
+                    loo_b = np.ascontiguousarray(gather_laws(loo_src, sel_chunk, s_slice), dtype=np.float64)
+                else:
+                    gl_list = []
+                    obs_list = []
+                    loo_list = []
+                    for r_val in sub_rows:
+                        sv = slice(int(r_val), int(r_val) + 1)
+                        g1, o1 = gather_sites(lik_src, obs_src, sel_chunk, sv)
+                        gl_list.append(g1[0])
+                        obs_list.append(o1[0])
+                        loo_list.append(np.asarray(gather_laws(loo_src, sel_chunk, sv)[0], dtype=np.float64))
+                    gl_b = np.ascontiguousarray(np.stack(gl_list, axis=0), dtype=np.float64)
+                    obs_b = np.ascontiguousarray(np.stack(obs_list, axis=0), dtype=np.bool_)
+                    loo_b = np.ascontiguousarray(np.stack(loo_list, axis=0), dtype=np.float64)
+                sub_carry_ro = (
+                    ro_view(np.ascontiguousarray(read_carry_bp[sub_rows], dtype=np.float64))
+                    if use_carry
+                    else _EMPTY_F64_1_RO
+                )
+                with bounded_team(len(sub_rows) * len(rw_starts)):
+                    _chunk_windowed_emissions_kernel(
+                        ro_view(gl_b), ro_view(obs_b), ro_view(loo_b),
+                        ro_view(sub_rows), sel_local_ro, alt_chunk_ro, bg_chunk_ro,
+                        loc_starts, loc_stops, rw_b0_ro, rw_b1_ro, np.int64(first),
+                        ro_view(site_compact), ro_view(site_has_fill), ro_view(site_maj), ro_view(site_fill_q),
+                        ro_view(min_off), ro_view(fill_off), ro_view(min_states), ro_view(fill_states),
+                        False, use_carry, pos_chunk_ro, sub_carry_ro,
+                        eps, misread, corr, floor_prob, uniform_log,
+                        emissions,
+                    )
 
 
 def _solve_one(model, map_work=None):
@@ -834,16 +1362,9 @@ def _agreed_bin_resets_from_flips(
         p_seg = bin_seg[p_bins]
         p_flip = (np.searchsorted(flip_starts, phased_idx, side="right") & 1).astype(bool)
         changed = (p_seg[1:] == p_seg[:-1]) & (p_flip[1:] != p_flip[:-1])
-        for k in np.flatnonzero(changed):
-            b_prev = int(p_bins[k])
-            b_cur = int(p_bins[k + 1])
-            if b_cur == b_prev:
-                blocked[b_cur] = True
-                reset[b_cur] = True
-                if b_cur + 1 < n_bins:
-                    reset[b_cur + 1] = True
-            else:
-                reset[b_prev + 1 : b_cur + 1] = True
+        idx = np.flatnonzero(changed)
+        if len(idx):
+            _apply_flip_bin_resets(reset, blocked, p_bins[idx], p_bins[idx + 1], n_bins)
     return reset, blocked
 
 

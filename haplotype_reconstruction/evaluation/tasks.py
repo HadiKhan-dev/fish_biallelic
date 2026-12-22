@@ -253,12 +253,24 @@ def _slice_truth_painting(painting, rows: np.ndarray):
     """Return a TruthPainting holding only the interval slices for sample indices ``rows``."""
     from ..simulation.truth import TruthPainting
 
+    p_off = painting.offsets
+    if len(rows) and int(rows[-1]) - int(rows[0]) + 1 == len(rows) and bool(np.all(rows[1:] == rows[:-1] + 1)):
+        r0 = int(rows[0])
+        r1 = int(rows[-1]) + 1
+        lo = int(p_off[r0])
+        hi = int(p_off[r1])
+        return TruthPainting(
+            offsets=np.asarray(p_off[r0 : r1 + 1] - lo, dtype=np.int64),
+            start=np.ascontiguousarray(painting.start[lo:hi], dtype=np.int64),
+            end=np.ascontiguousarray(painting.end[lo:hi], dtype=np.int64),
+            hap1=np.ascontiguousarray(painting.hap1[lo:hi], dtype=np.int32),
+            hap2=np.ascontiguousarray(painting.hap2[lo:hi], dtype=np.int32),
+        )
     offsets = [0]
     starts = []
     ends = []
     hap1s = []
     hap2s = []
-    p_off = painting.offsets
     for r in rows.tolist():
         lo, hi = int(p_off[r]), int(p_off[r + 1])
         offsets.append(offsets[-1] + (hi - lo))

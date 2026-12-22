@@ -879,43 +879,154 @@ def assign_states(
     n_mix_sc = (w_sc > 0.0).sum(axis=1)
     mix_samples = np.flatnonzero(n_mix_sc > 1)
     if len(mix_samples) and length:
-        sites_idx = np.arange(length)[None, :]
-        for s in mix_samples:
-            m_states = np.flatnonzero(w_sc[s] > 0.0)
-            m_wts = w_sc[s, m_states]
-            em_rows = np.empty((len(m_states), length), dtype=np.float64)
-            is_p = m_states < pairs
-            if is_p.any():
-                p_st = m_states[is_p]
-                ia = first_index[p_st]
-                ib = second_index[p_st]
-                ha_t, hb_t = h[ia], h[ib]
-                if not has_undet:
-                    em_p = logl[s][sites_idx, ha_t + hb_t]
-                else:
-                    both_k = (ha_t >= 0) & (hb_t >= 0)
-                    one_k = (ha_t >= 0) ^ (hb_t >= 0)
-                    shared = np.logaddexp(logl[s, :, 0], logl[s, :, 2]) - math.log(2.0)
-                    em_p = np.where((ia == ib)[:, None] & (ha_t < 0), shared, cohort_ll[s])
-                    if both_k.any():
-                        vals = logl[s][sites_idx, np.where(both_k, ha_t + hb_t, 0)]
-                        em_p = np.where(both_k, vals, em_p)
-                    if one_k.any():
-                        ka = np.where(ha_t >= 0, ha_t, hb_t)
-                        em_p = np.where(one_k, np.where(ka == 0, one_ref[s][None, :], one_alt[s][None, :]), em_p)
-                em_rows[is_p] = em_p
-            is_u1 = (m_states >= pairs) & (m_states < pairs + k)
-            if is_u1.any():
-                hr_t = h[m_states[is_u1] - pairs]
-                em_rows[is_u1] = np.where(
-                    hr_t == 0, one_ref[s][None, :], np.where(hr_t == 1, one_alt[s][None, :], cohort_ll[s][None, :])
-                )
-            is_u2 = m_states == pairs + k
-            if is_u2.any():
-                em_rows[is_u2] = cohort_ll[s][None, :]
-            m_t = em_rows.max(axis=0)
-            panel[s] = m_t + np.log((m_wts[:, None] * np.exp(em_rows - m_t[None, :])).sum(axis=0) / m_wts.sum())
+        with bounded_team(len(mix_samples)):
+            _mix_tied_panel_ll(
+                np.ascontiguousarray(mix_samples, dtype=np.int64),
+                np.ascontiguousarray(w_sc, dtype=np.float64),
+                np.ascontiguousarray(first_index, dtype=np.int64),
+                np.ascontiguousarray(second_index, dtype=np.int64),
+                np.ascontiguousarray(h, dtype=np.int8),
+                _ro_view(logl, np.float64),
+                np.ascontiguousarray(one_ref, dtype=np.float64),
+                np.ascontiguousarray(one_alt, dtype=np.float64),
+                np.ascontiguousarray(cohort_ll, dtype=np.float64),
+                int(k),
+                bool(has_undet),
+                panel,
+            )
     return first, second, panel, cohort_ll
+
+
+@kernel(
+    overloads="i64[1], f64[2], i64[1], i64[1], i8[2], f64[3]:ro, f64[2]*3, i64, b, f64[2]",
+    cache=True, parallel=True, nogil=True,
+)
+def _mix_tied_panel_ll(
+    mix_samples, w_sc, first_index, second_index, h, logl, one_ref, one_alt, cohort_ll, k, has_undet, panel
+):
+    """Exact C^1 tie-band log-likelihood mixture over at most 3 (or 7 with undet) distinct site log-likelihood values.
+
+    Replaces O(n_tied_states * L) ``em_rows`` allocation + ``exp`` calls with O(1) fast-skip on unobserved sites
+    and 3/7-bucket weight accumulation per observed site (exact to ~1e-15).
+    """
+    n_mix = len(mix_samples)
+    length = h.shape[1]
+    pairs = len(first_index)
+    n_states = w_sc.shape[1]
+    log2 = math.log(2.0)
+    for idx in numba.prange(n_mix):
+        s = mix_samples[idx]
+        # Gather sparse active states and total weight once per sample.
+        m_st = np.empty(n_states, dtype=np.int64)
+        m_wt = np.empty(n_states, dtype=np.float64)
+        n_act = 0
+        w_sum = 0.0
+        for st in range(n_states):
+            w = w_sc[s, st]
+            if w > 0.0:
+                m_st[n_act] = st
+                m_wt[n_act] = w
+                w_sum += w
+                n_act += 1
+        inv_w = 1.0 / w_sum
+        for l in range(length):
+            l0 = logl[s, l, 0]
+            l1 = logl[s, l, 1]
+            l2 = logl[s, l, 2]
+            if l0 == l1 and l1 == l2:
+                # Unobserved / flat site: all 7 emission categories equal l0 identically.
+                panel[s, l] = l0
+                continue
+            w0 = 0.0
+            w1 = 0.0
+            w2 = 0.0
+            w3 = 0.0
+            w4 = 0.0
+            w5 = 0.0
+            w6 = 0.0
+            for j in range(n_act):
+                st = m_st[j]
+                w = m_wt[j]
+                if st < pairs:
+                    ia = first_index[st]
+                    ib = second_index[st]
+                    ha = h[ia, l]
+                    hb = h[ib, l]
+                    if not has_undet or (ha >= 0 and hb >= 0):
+                        dose = ha + hb
+                        if dose == 0:
+                            w0 += w
+                        elif dose == 1:
+                            w1 += w
+                        else:
+                            w2 += w
+                    elif ha >= 0:
+                        if ha == 0:
+                            w3 += w
+                        else:
+                            w4 += w
+                    elif hb >= 0:
+                        if hb == 0:
+                            w3 += w
+                        else:
+                            w4 += w
+                    elif ia == ib:
+                        w6 += w
+                    else:
+                        w5 += w
+                elif st < pairs + k:
+                    hr = h[st - pairs, l]
+                    if hr == 0:
+                        w3 += w
+                    elif hr == 1:
+                        w4 += w
+                    else:
+                        w5 += w
+                else:
+                    w5 += w
+            # Log-sum-exp over only the populated buckets (at most 7).
+            top = -np.inf
+            if w0 > 0.0 and l0 > top:
+                top = l0
+            if w1 > 0.0 and l1 > top:
+                top = l1
+            if w2 > 0.0 and l2 > top:
+                top = l2
+            v3 = one_ref[s, l]
+            v4 = one_alt[s, l]
+            v5 = cohort_ll[s, l]
+            if w3 > 0.0 and v3 > top:
+                top = v3
+            if w4 > 0.0 and v4 > top:
+                top = v4
+            if w5 > 0.0 and v5 > top:
+                top = v5
+            v6 = -np.inf
+            if w6 > 0.0:
+                hi02 = l0 if l0 >= l2 else l2
+                lo02 = l2 if l0 >= l2 else l0
+                v6 = hi02 + math.log1p(math.exp(lo02 - hi02)) - log2 if math.isfinite(hi02) else hi02
+                if v6 > top:
+                    top = v6
+            if top == -np.inf:
+                panel[s, l] = -np.inf
+                continue
+            acc = 0.0
+            if w0 > 0.0:
+                acc += w0 * math.exp(l0 - top)
+            if w1 > 0.0:
+                acc += w1 * math.exp(l1 - top)
+            if w2 > 0.0:
+                acc += w2 * math.exp(l2 - top)
+            if w3 > 0.0:
+                acc += w3 * math.exp(v3 - top)
+            if w4 > 0.0:
+                acc += w4 * math.exp(v4 - top)
+            if w5 > 0.0:
+                acc += w5 * math.exp(v5 - top)
+            if w6 > 0.0:
+                acc += w6 * math.exp(v6 - top)
+            panel[s, l] = top + math.log(acc * inv_w)
 
 
 def _carriers(first: NDArray[np.int64], second: NDArray[np.int64], k: int):

@@ -101,6 +101,9 @@ def prefix_scores(
     return result
 
 
+_default_prefix_scores = prefix_scores
+
+
 def prepare_candidate_scores(layout, candidates):
     """The pool's sorted order and shared prefixes, reused throughout one search (layout: the
     search's EmissionLayout): (layout, order, common)."""
@@ -161,6 +164,83 @@ def _possibly_novel(restart, candidates, margin):
     return result
 
 
+@kernel(
+    overloads="f64[1], i64[1]*4, i64[2]*2, f64[1], f64[3], f64[1]*2, i64",
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def _sparse_novelty_chunk(
+    flat,
+    block_start,
+    block_haps,
+    block_bins,
+    block_offsets,
+    local,
+    paths,
+    penalties,
+    restart,
+    panel_scores,
+    margin,
+    samples,
+):
+    """Per-sample novelty gains max(score_s(c) - panel_scores[s], 0) for sorted ``paths``,
+    skipping any (sample, candidate) pair proven <= margin[s] by its block-restart bound."""
+    m, blocks = paths.shape
+    k = len(local)
+    result = np.zeros((samples, m), np.float64)
+    starts = np.zeros(blocks + 1, np.bool_)
+    for b in range(blocks):
+        starts[b + 1] = starts[b] or block_bins[b] > 0
+    if not starts[blocks] or m == 0 or samples == 0:
+        return result
+    largest = 0
+    for block in range(blocks):
+        largest = max(largest, block_haps[block])
+    mate_offsets = np.empty((blocks, largest, k + 1), np.int64)
+    for block in range(blocks):
+        for candidate in range(block_haps[block]):
+            for mate in range(k + 1):
+                partner = local[mate, block] if mate < k else candidate
+                mate_offsets[block, candidate, mate] = pair_index(candidate, partner) * block_bins[block]
+    for sample in prange(samples):
+        prefix_dp = np.zeros((blocks + 1, k + 1), np.float64)
+        has_prev = False
+        prev_idx = -1
+        m_s = margin[sample]
+        p_s = panel_scores[sample]
+        for idx in range(m):
+            bnd = 0.0
+            for b in range(blocks):
+                bnd += restart[sample, b, paths[idx, b]]
+            if bnd <= m_s:
+                continue
+            common = 0
+            if has_prev:
+                while common < blocks and paths[prev_idx, common] == paths[idx, common]:
+                    common += 1
+            for b in range(common, blocks):
+                haps, bins = block_haps[b], block_bins[b]
+                c = paths[idx, b]
+                row = block_start[b] + sample * (haps * (haps + 1) // 2) * bins
+                dp = prefix_dp[b + 1]
+                dp[:] = prefix_dp[b]
+                started = starts[b]
+                t0 = block_offsets[b]
+                for site in range(bins):
+                    switch_base = max_range(dp, 0, k + 1, -np.inf) - penalties[t0 + site] if started else 0.0
+                    for mate in range(k + 1):
+                        e = flat[row + mate_offsets[b, c, mate] + site]
+                        dp[mate] = (max(dp[mate], switch_base) if started else 0.0) + e
+                    started = True
+            diff = max_range(prefix_dp[blocks], 0, k + 1, -np.inf) - p_s
+            if diff > 0.0:
+                result[sample, idx] = diff
+            prev_idx = idx
+            has_prev = True
+    return result
+
+
 # Cap the transient (samples x chunk) score buffer in candidate_novelty to 64 MiB.
 _NOVELTY_CHUNK_BYTES = 64 << 20
 _NOVELTY_MAX_CHUNK = 4096
@@ -174,7 +254,8 @@ def candidate_novelty(local, candidates, penalty, panel_scores, eligible, *, wor
     sample by more than the float resolution (the bound and the score sum the same terms in
     another order); then score_s(c) < V_s(P) in every sample and its novelty is exactly 0 (any
     candidate with score_s(c) > V_s(P) in some sample, even by rounding, is scored). Exact scores
-    reuse DP prefixes shared by consecutive scored candidates in sorted order within each
+    skip individual (sample, candidate) pairs excluded by their per-sample block-restart bound and
+    reuse DP prefixes shared by consecutive surviving candidates per sample within each
     memory-bounded chunk (<= 64 MiB), so every scored value equals the all-candidate computation.
     Returns (novelty, candidates scored exactly)."""
     layout, order, _ = workspace
@@ -182,32 +263,48 @@ def candidate_novelty(local, candidates, penalty, panel_scores, eligible, *, wor
     penalties = as_penalties(penalty, layout.total_bins)
     offsets = np.ascontiguousarray(layout.offsets[:-1], dtype=np.int64)
     restart = block_restart_scores(*layout.arrays(), offsets, local, penalties, samples)
-    margin = panel_scores - NOVELTY_TOLERANCE * (1.0 + np.abs(panel_scores))
+    panel_arr = np.ascontiguousarray(panel_scores, dtype=np.float64)
+    margin = np.ascontiguousarray(panel_arr - NOVELTY_TOLERANCE * (1.0 + np.abs(panel_arr)), dtype=np.float64)
     possible = _possibly_novel(restart, candidates, margin) & eligible
     novelty = np.zeros(len(candidates))
     chosen = order[possible[order]]
     if not len(chosen):
         return novelty, 0
     layout_arrays = layout.arrays()
-    panel_col = np.asarray(panel_scores, dtype=np.float64)[:, None]
     step = max(1, min(_NOVELTY_MAX_CHUNK, _NOVELTY_CHUNK_BYTES // (8 * max(1, samples))))
+    use_sparse = prefix_scores is _default_prefix_scores
+    panel_col = None if use_sparse else panel_arr[:, None]
     for start in range(0, len(chosen), step):
         chunk = chosen[start : start + step]
         paths = np.ascontiguousarray(candidates[chunk], dtype=np.int64)
-        common = leading_shared(paths)
-        scores = prefix_scores(
-            *layout_arrays,
-            offsets,
-            local,
-            paths,
-            np.arange(len(chunk), dtype=np.int64),
-            common,
-            penalties,
-            samples,
-        )
-        scores -= panel_col
-        np.maximum(scores, 0.0, out=scores)
-        novelty[chunk] = scores.sum(axis=0)
+        if use_sparse:
+            gains = _sparse_novelty_chunk(
+                *layout_arrays,
+                offsets,
+                local,
+                paths,
+                penalties,
+                restart,
+                panel_arr,
+                margin,
+                samples,
+            )
+            novelty[chunk] = gains.sum(axis=0)
+        else:
+            common = leading_shared(paths)
+            scores = prefix_scores(
+                *layout_arrays,
+                offsets,
+                local,
+                paths,
+                np.arange(len(chunk), dtype=np.int64),
+                common,
+                penalties,
+                samples,
+            )
+            scores -= panel_col
+            np.maximum(scores, 0.0, out=scores)
+            novelty[chunk] = scores.sum(axis=0)
     return novelty, len(chosen)
 
 

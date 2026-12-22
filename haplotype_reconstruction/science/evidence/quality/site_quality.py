@@ -299,10 +299,24 @@ def _leak_w(a, d, lf0, lf1, lf2, le, l1e, lh, l1h):
     l0 = lf0 + (0.0 if a == 0 else a * le) + (0.0 if r == 0 else r * l1e)
     l1 = lf1 + (0.0 if a == 0 else a * lh) + (0.0 if r == 0 else r * l1h)
     l2 = lf2 + (0.0 if a == 0 else a * l1e) + (0.0 if r == 0 else r * le)
-    m = max(l0, l1, l2)
-    e0 = math.exp(l0 - m)
-    e1 = math.exp(l1 - m)
-    e2 = math.exp(l2 - m)
+    if l0 >= l1 and l0 >= l2:
+        d1 = l1 - l0
+        d2 = l2 - l0
+        e0 = 1.0
+        e1 = 0.0 if d1 < -746.0 else math.exp(d1)
+        e2 = 0.0 if d2 < -746.0 else math.exp(d2)
+    elif l1 >= l2:
+        d0 = l0 - l1
+        d2 = l2 - l1
+        e0 = 0.0 if d0 < -746.0 else math.exp(d0)
+        e1 = 1.0
+        e2 = 0.0 if d2 < -746.0 else math.exp(d2)
+    else:
+        d0 = l0 - l2
+        d1 = l1 - l2
+        e0 = 0.0 if d0 < -746.0 else math.exp(d0)
+        e1 = 0.0 if d1 < -746.0 else math.exp(d1)
+        e2 = 1.0
     return (e0 * a + e2 * r) / (e0 + e1 + e2)
 
 
@@ -338,76 +352,371 @@ def _log_leak_t2(a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h):
     return log_bin + math.log(float(r)) + (l2 - log_den)
 
 
-@kernel(overloads="i64, f64*7", cache=True, nogil=True, inline="always")
-def _deep_het_leakage(d, lf0, lf1, lf2, le, l1e, lh, l1h):
-    """O(log d) exact deep-site (d > 256) heterozygote leakage expectation via log-concave unimodal peak search."""
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _lgamma_cached(n, lg_tbl):
+    if n < len(lg_tbl):
+        return lg_tbl[n]
+    return math.lgamma(n + 1.0)
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _log_leak_t0_tbl(a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h, lg_tbl):
+    """Log of the strictly concave hom-REF leakage summand Bin(a; d, h) * a * P(g=0|a,d) on a in [1, d]."""
+    r = d - a
+    l0 = lf0 + (0.0 if a == 0 else a * le) + (0.0 if r == 0 else r * l1e)
+    l1 = lf1 + (0.0 if a == 0 else a * lh) + (0.0 if r == 0 else r * l1h)
+    l2 = lf2 + (0.0 if a == 0 else a * l1e) + (0.0 if r == 0 else r * le)
+    if l0 >= l1 and l0 >= l2:
+        d1 = l1 - l0
+        d2 = l2 - l0
+        e_extra = (0.0 if d1 < -45.0 else math.exp(d1)) + (0.0 if d2 < -45.0 else math.exp(d2))
+        log_p0 = -math.log1p(e_extra)
+    elif l1 >= l2:
+        d0 = l0 - l1
+        d2 = l2 - l1
+        e_extra = (0.0 if d0 < -45.0 else math.exp(d0)) + (0.0 if d2 < -45.0 else math.exp(d2))
+        log_p0 = d0 - math.log1p(e_extra)
+    else:
+        d0 = l0 - l2
+        d1 = l1 - l2
+        e_extra = (0.0 if d0 < -45.0 else math.exp(d0)) + (0.0 if d1 < -45.0 else math.exp(d1))
+        log_p0 = d0 - math.log1p(e_extra)
+    log_bin = (
+        lgd - _lgamma_cached(a, lg_tbl) - _lgamma_cached(r, lg_tbl)
+        + (0.0 if a == 0 else a * lh) + (0.0 if r == 0 else r * l1h)
+    )
+    return log_bin + math.log(float(a)) + log_p0
+
+
+@kernel(overloads="i64, f64, i64, f64*9", cache=True, nogil=True)
+def _sum_t0_from_peak(peak_a, peak_v, d, lf0, lf1, lf2, le, l1e, lh, l1h, ratio_h, ratio_e):
+    """Exact multiplicative outward sum of t0(a) around peak_a with zero exp/log calls inside the linear walk."""
+    if peak_v <= -700.0:
+        return 0.0
+    # Cutoff exp(-45) ~= 2.8625e-20 relative to peak (identical to peak - 45.0).
+    rel_cut = 2.8625185805493937e-20
+    r_p = d - peak_a
+    l0_p = lf0 + peak_a * le + (0.0 if r_p == 0 else r_p * l1e)
+    l1_p = lf1 + peak_a * lh + (0.0 if r_p == 0 else r_p * l1h)
+    l2_p = lf2 + peak_a * l1e + (0.0 if r_p == 0 else r_p * le)
+    dl0 = le - l1e
+    dl1 = lh - l1h
+    dl2 = l1e - le
+    inv_peak_a = 1.0 / float(peak_a)
+    acc_rel = 1.0
+    # Left walk (a = peak_a - 1 down to 1): track ratios multiplicatively without exp().
+    d10_p = l1_p - l0_p
+    d20_p = l2_p - l0_p
+    m0_p = 0.0
+    if d10_p > m0_p:
+        m0_p = d10_p
+    if d20_p > m0_p:
+        m0_p = d20_p
+    den0_p = (
+        (0.0 if -m0_p < -45.0 else math.exp(-m0_p))
+        + (0.0 if d10_p - m0_p < -45.0 else math.exp(d10_p - m0_p))
+        + (0.0 if d20_p - m0_p < -45.0 else math.exp(d20_p - m0_p))
+    )
+    inv_rh = 1.0 / ratio_h
+    dd10 = dl1 - dl0
+    dd20 = dl2 - dl0
+    d10 = d10_p
+    d20 = d20_p
+    bin_rel = 1.0
+    a = peak_a
+    log_bin_rel = 0.0
+    use_log = m0_p > 50.0 or dd10 < 0.0 or dd20 < 0.0
+    if not use_log:
+        scale0_p = den0_p * math.exp(m0_p) * inv_peak_a
+        e10 = 0.0 if d10_p < -45.0 else math.exp(d10_p)
+        e20 = 0.0 if d20_p < -45.0 else math.exp(d20_p)
+        step_e10 = math.exp(-dd10)
+        step_e20 = math.exp(-dd20)
+    else:
+        scale0_p = 0.0
+        e10 = 0.0
+        e20 = 0.0
+        step_e10 = 0.0
+        step_e20 = 0.0
+    while a > 1:
+        step_f = (float(a) / float(d - a + 1)) * inv_rh
+        a -= 1
+        d10 -= dd10
+        d20 -= dd20
+        if not use_log:
+            prev_bin = bin_rel
+            bin_rel *= step_f
+            e10 *= step_e10
+            e20 *= step_e20
+            if bin_rel > 1e100 or bin_rel < 1e-100:
+                log_bin_rel = math.log(prev_bin)
+                use_log = True
+            else:
+                val_rel = bin_rel * float(a) * (scale0_p / (1.0 + e10 + e20))
+                if val_rel < rel_cut:
+                    break
+                acc_rel += val_rel
+                continue
+        if use_log:
+            log_bin_rel += math.log(step_f)
+            m0 = 0.0
+            if d10 > m0:
+                m0 = d10
+            if d20 > m0:
+                m0 = d20
+            den0 = math.exp(-m0) + math.exp(d10 - m0) + math.exp(d20 - m0)
+            lv_rel = log_bin_rel + math.log(float(a) * inv_peak_a) + (m0_p - m0) + math.log(den0_p / den0)
+            if lv_rel < -45.0:
+                break
+            acc_rel += math.exp(lv_rel)
+    # Right walk (a = peak_a + 1 up to d): track ratios multiplicatively without exp().
+    d01_p = l0_p - l1_p
+    d21_p = l2_p - l1_p
+    m1_p = 0.0
+    if d01_p > m1_p:
+        m1_p = d01_p
+    if d21_p > m1_p:
+        m1_p = d21_p
+    den1_p = (
+        (0.0 if -m1_p < -45.0 else math.exp(-m1_p))
+        + (0.0 if d01_p - m1_p < -45.0 else math.exp(d01_p - m1_p))
+        + (0.0 if d21_p - m1_p < -45.0 else math.exp(d21_p - m1_p))
+    )
+    dd01 = dl0 - dl1
+    dd21 = dl2 - dl1
+    d01 = d01_p
+    d21 = d21_p
+    bin_rel = 1.0
+    a = peak_a
+    log_bin_rel = 0.0
+    use_log = m1_p > 50.0 or dd01 > 0.0
+    if not use_log:
+        scale1_p = den1_p * math.exp(m1_p) * inv_peak_a
+        e01 = 0.0 if d01_p < -45.0 else math.exp(d01_p)
+        step_e01 = math.exp(dd01)
+    else:
+        scale1_p = 0.0
+        e01 = 0.0
+        step_e01 = 0.0
+    while a < d:
+        step_f = (float(d - a) / float(a + 1)) * ratio_e
+        a += 1
+        d01 += dd01
+        d21 += dd21
+        if not use_log:
+            prev_bin = bin_rel
+            bin_rel *= step_f
+            e01 *= step_e01
+            if bin_rel > 1e100 or bin_rel < 1e-100 or d21 > 690.0:
+                log_bin_rel = math.log(prev_bin)
+                use_log = True
+            else:
+                e21 = 0.0 if d21 < -45.0 else math.exp(d21)
+                val_rel = bin_rel * float(a) * (scale1_p / (1.0 + e01 + e21))
+                if val_rel < rel_cut:
+                    break
+                acc_rel += val_rel
+                continue
+        if use_log:
+            log_bin_rel += math.log(step_f)
+            m1 = 0.0
+            if d01 > m1:
+                m1 = d01
+            if d21 > m1:
+                m1 = d21
+            den1 = math.exp(-m1) + math.exp(d01 - m1) + math.exp(d21 - m1)
+            lv_rel = log_bin_rel + math.log(float(a) * inv_peak_a) + (m1_p - m1) + math.log(den1_p / den1)
+            if lv_rel < -45.0:
+                break
+            acc_rel += math.exp(lv_rel)
+    return math.exp(peak_v) * acc_rel
+
+
+@kernel(overloads="i64, f64*11, f64[1], f64", cache=True, nogil=True)
+def _deep_het_leakage_core(d, lf0, lf1, lf2, le, l1e, lh, l1h, ratio_h, ratio_e, log_b0, log_b2, lg_tbl, ub_cut):
+    """O(1)-initialised exact deep-site heterozygote leakage expectation with exact Bhattacharyya pruning and
+    multiplicative outward walks. When ``ub_cut`` is finite, any summand whose proven global upper bound
+    ``f1 * sum_a t(a) <= exp(ub_cut)`` is skipped without peak search or walk."""
     w0 = _leak_w(0, d, lf0, lf1, lf2, le, l1e, lh, l1h)
     w1 = _leak_w(1, d, lf0, lf1, lf2, le, l1e, lh, l1h)
     wd1 = _leak_w(d - 1, d, lf0, lf1, lf2, le, l1e, lh, l1h)
     wd = _leak_w(d, d, lf0, lf1, lf2, le, l1e, lh, l1h)
     het = 0.0
-    lgd = math.lgamma(d + 1.0)
-    # Term 0 on [1, d] (strictly concave in a).
-    lo = np.int64(1)
-    hi = d
-    while lo < hi:
-        mid = (lo + hi) >> 1
-        if _log_leak_t0(mid, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h) < _log_leak_t0(
-            mid + 1, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h
-        ):
-            lo = mid + 1
+    # Exact closed-form Bhattacharyya upper bounds via u/(u+v) <= 0.5*sqrt(u/v):
+    # f1 * sum t0(a) <= 0.5*sqrt(f0*f1)*d*sqrt(h*eps)*(sqrt(h*eps)+sqrt((1-h)*(1-eps)))^(d-1).
+    log_half_d = math.log(0.5 * float(d))
+    ub0 = 0.5 * (lf0 + lf1) + log_half_d + 0.5 * (lh + le) + float(d - 1) * log_b0
+    ub2 = 0.5 * (lf2 + lf1) + log_half_d + 0.5 * (l1h + le) + float(d - 1) * log_b2
+    if ub0 < ub_cut and ub2 < ub_cut:
+        return 0.0, w0, w1, wd1, wd
+    lgd = _lgamma_cached(d, lg_tbl)
+    if ub0 >= ub_cut:
+        # Term 0 on [1, d] (strictly concave in a): analytic crossover guess + local climb / bracketed binary search.
+        slope01 = (le - l1e) - (lh - l1h)
+        if abs(slope01) > 1e-12:
+            g0 = int(round(-((lf0 - lf1) + float(d) * (l1e - l1h)) / slope01))
         else:
-            hi = mid
-    peak = _log_leak_t0(lo, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h)
-    if peak > -700.0:
-        acc = math.exp(peak)
-        cutoff = peak - 45.0
-        a = lo - 1
-        while a >= 1:
-            v = _log_leak_t0(a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h)
-            if v < cutoff:
-                break
-            acc += math.exp(v)
-            a -= 1
-        a = lo + 1
-        while a <= d:
-            v = _log_leak_t0(a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h)
-            if v < cutoff:
-                break
-            acc += math.exp(v)
-            a += 1
-        het += acc
-    # Term 2 on [0, d - 1] (strictly concave in a).
-    lo = np.int64(0)
-    hi = d - 1
-    while lo < hi:
-        mid = (lo + hi) >> 1
-        if _log_leak_t2(mid, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h) < _log_leak_t2(
-            mid + 1, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h
-        ):
-            lo = mid + 1
+            g0 = d >> 1
+        if g0 < 1:
+            g0 = 1
+        elif g0 > d:
+            g0 = d
+        v0 = _log_leak_t0_tbl(g0, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h, lg_tbl)
+        lo = np.int64(1)
+        hi = d
+        peak_a = np.int64(g0)
+        peak_v = v0
+        found = False
+        if g0 < d:
+            vr = _log_leak_t0_tbl(g0 + 1, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h, lg_tbl)
+            if vr > v0:
+                cur_a = g0 + 1
+                cur_v = vr
+                for _ in range(4):
+                    if cur_a >= d:
+                        peak_a, peak_v, found = np.int64(cur_a), cur_v, True
+                        break
+                    nxt_v = _log_leak_t0_tbl(cur_a + 1, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h, lg_tbl)
+                    if nxt_v <= cur_v:
+                        peak_a, peak_v, found = np.int64(cur_a), cur_v, True
+                        break
+                    cur_a += 1
+                    cur_v = nxt_v
+                if not found:
+                    lo = np.int64(cur_a)
+            elif g0 > 1:
+                vl = _log_leak_t0_tbl(g0 - 1, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h, lg_tbl)
+                if vl > v0:
+                    cur_a = g0 - 1
+                    cur_v = vl
+                    for _ in range(4):
+                        if cur_a <= 1:
+                            peak_a, peak_v, found = np.int64(cur_a), cur_v, True
+                            break
+                        nxt_v = _log_leak_t0_tbl(cur_a - 1, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h, lg_tbl)
+                        if nxt_v <= cur_v:
+                            peak_a, peak_v, found = np.int64(cur_a), cur_v, True
+                            break
+                        cur_a -= 1
+                        cur_v = nxt_v
+                    if not found:
+                        hi = np.int64(cur_a)
+                else:
+                    found = True
+            else:
+                found = True
+        elif g0 > 1:
+            vl = _log_leak_t0_tbl(g0 - 1, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h, lg_tbl)
+            if vl > v0:
+                hi = np.int64(g0 - 1)
+            else:
+                found = True
         else:
-            hi = mid
-    peak = _log_leak_t2(lo, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h)
-    if peak > -700.0:
-        acc = math.exp(peak)
-        cutoff = peak - 45.0
-        a = lo - 1
-        while a >= 0:
-            v = _log_leak_t2(a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h)
-            if v < cutoff:
-                break
-            acc += math.exp(v)
-            a -= 1
-        a = lo + 1
-        while a < d:
-            v = _log_leak_t2(a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h)
-            if v < cutoff:
-                break
-            acc += math.exp(v)
-            a += 1
-        het += acc
+            found = True
+        if not found:
+            while lo < hi:
+                mid = (lo + hi) >> 1
+                if _log_leak_t0_tbl(mid, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h, lg_tbl) < _log_leak_t0_tbl(
+                    mid + 1, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h, lg_tbl
+                ):
+                    lo = mid + 1
+                else:
+                    hi = mid
+            peak_a = lo
+            peak_v = _log_leak_t0_tbl(peak_a, d, lgd, lf0, lf1, lf2, le, l1e, lh, l1h, lg_tbl)
+        if lf1 + peak_v + math.log(float(d)) >= ub_cut:
+            het += _sum_t0_from_peak(peak_a, peak_v, d, lf0, lf1, lf2, le, l1e, lh, l1h, ratio_h, ratio_e)
+
+    if ub2 >= ub_cut:
+        # Term 2 on [0, d - 1] is the exact REF<->ALT mirror of Term 0 with (f0<->f2, h<->1-h, r=d-a in [1, d]).
+        slope21 = (le - l1e) - (l1h - lh)
+        if abs(slope21) > 1e-12:
+            g2 = int(round(-((lf2 - lf1) + float(d) * (l1e - lh)) / slope21))
+        else:
+            g2 = d >> 1
+        if g2 < 1:
+            g2 = 1
+        elif g2 > d:
+            g2 = d
+        v2 = _log_leak_t0_tbl(g2, d, lgd, lf2, lf1, lf0, le, l1e, l1h, lh, lg_tbl)
+        lo = np.int64(1)
+        hi = d
+        peak_r = np.int64(g2)
+        peak_v2 = v2
+        found = False
+        if g2 < d:
+            vr = _log_leak_t0_tbl(g2 + 1, d, lgd, lf2, lf1, lf0, le, l1e, l1h, lh, lg_tbl)
+            if vr > v2:
+                cur_r = g2 + 1
+                cur_v = vr
+                for _ in range(4):
+                    if cur_r >= d:
+                        peak_r, peak_v2, found = np.int64(cur_r), cur_v, True
+                        break
+                    nxt_v = _log_leak_t0_tbl(cur_r + 1, d, lgd, lf2, lf1, lf0, le, l1e, l1h, lh, lg_tbl)
+                    if nxt_v <= cur_v:
+                        peak_r, peak_v2, found = np.int64(cur_r), cur_v, True
+                        break
+                    cur_r += 1
+                    cur_v = nxt_v
+                if not found:
+                    lo = np.int64(cur_r)
+            elif g2 > 1:
+                vl = _log_leak_t0_tbl(g2 - 1, d, lgd, lf2, lf1, lf0, le, l1e, l1h, lh, lg_tbl)
+                if vl > v2:
+                    cur_r = g2 - 1
+                    cur_v = vl
+                    for _ in range(4):
+                        if cur_r <= 1:
+                            peak_r, peak_v2, found = np.int64(cur_r), cur_v, True
+                            break
+                        nxt_v = _log_leak_t0_tbl(cur_r - 1, d, lgd, lf2, lf1, lf0, le, l1e, l1h, lh, lg_tbl)
+                        if nxt_v <= cur_v:
+                            peak_r, peak_v2, found = np.int64(cur_r), cur_v, True
+                            break
+                        cur_r -= 1
+                        cur_v = nxt_v
+                    if not found:
+                        hi = np.int64(cur_r)
+                else:
+                    found = True
+            else:
+                found = True
+        elif g2 > 1:
+            vl = _log_leak_t0_tbl(g2 - 1, d, lgd, lf2, lf1, lf0, le, l1e, l1h, lh, lg_tbl)
+            if vl > v2:
+                hi = np.int64(g2 - 1)
+            else:
+                found = True
+        else:
+            found = True
+        if not found:
+            while lo < hi:
+                mid = (lo + hi) >> 1
+                if _log_leak_t0_tbl(mid, d, lgd, lf2, lf1, lf0, le, l1e, l1h, lh, lg_tbl) < _log_leak_t0_tbl(
+                    mid + 1, d, lgd, lf2, lf1, lf0, le, l1e, l1h, lh, lg_tbl
+                ):
+                    lo = mid + 1
+                else:
+                    hi = mid
+            peak_r = lo
+            peak_v2 = _log_leak_t0_tbl(peak_r, d, lgd, lf2, lf1, lf0, le, l1e, l1h, lh, lg_tbl)
+        if lf1 + peak_v2 + math.log(float(d)) >= ub_cut:
+            het += _sum_t0_from_peak(peak_r, peak_v2, d, lf2, lf1, lf0, le, l1e, l1h, lh, 1.0 / ratio_h, ratio_e)
     return het, w0, w1, wd1, wd
+
+
+@kernel(overloads="i64, f64*7", cache=True, nogil=True, inline="always")
+def _deep_het_leakage(d, lf0, lf1, lf2, le, l1e, lh, l1h):
+    """O(log d) exact deep-site (d > 64) heterozygote leakage expectation via log-concave unimodal peak search."""
+    empty_lg = np.empty(0, np.float64)
+    h_v = math.exp(lh)
+    e_v = math.exp(le)
+    ratio_h = math.exp(lh - l1h)
+    ratio_e = math.exp(le - l1e)
+    log_b0 = math.log(math.sqrt(h_v * e_v) + math.sqrt((1.0 - h_v) * (1.0 - e_v)))
+    log_b2 = math.log(math.sqrt((1.0 - h_v) * e_v) + math.sqrt(h_v * (1.0 - e_v)))
+    return _deep_het_leakage_core(d, lf0, lf1, lf2, le, l1e, lh, l1h, ratio_h, ratio_e, log_b0, log_b2, empty_lg, -700.0)
 
 
 @kernel(
@@ -443,9 +752,20 @@ def _genotype_counts_into(
     write_depth = len(total_depth) == len(covered)
     le, l1e = (math.log(eps), math.log(1.0 - eps))
     lh, l1h = (math.log(h), math.log(1.0 - h))
+    ratio_h = h / (1.0 - h)
+    ratio_e = eps / (1.0 - eps)
+    log_b0 = math.log(math.sqrt(h * eps) + math.sqrt((1.0 - h) * (1.0 - eps)))
+    log_b2 = math.log(math.sqrt((1.0 - h) * eps) + math.sqrt(h * (1.0 - eps)))
     cap = np.int64(64)
     t_ll0, t_ll1, t_ll2, t_mx = _build_ll_tables(eps, h, cap)
-    b_len = len(binomial)
+    lg_cap = np.int64(4096)
+    if compute_leakage:
+        lg_tbl = np.empty(lg_cap + 1, np.float64)
+        lg_tbl[0] = 0.0
+        for d_i in range(1, lg_cap + 1):
+            lg_tbl[d_i] = lg_tbl[d_i - 1] + math.log(float(d_i))
+    else:
+        lg_tbl = np.empty(0, np.float64)
 
     gmax = 16
     gsize = gmax + 1
@@ -628,36 +948,9 @@ def _genotype_counts_into(
                             if a_idx == d:
                                 wd = w
                     else:
-                        lgd = math.lgamma(d + 1.0)
-                        for a_idx in range(d + 1):
-                            l0 = lf0 + a_idx * le + (d - a_idx) * l1e
-                            l1 = lf1 + a_idx * lh + (d - a_idx) * l1h
-                            l2 = lf2 + a_idx * l1e + (d - a_idx) * le
-                            m = max(l0, l1, l2)
-                            e0 = math.exp(l0 - m)
-                            e1 = math.exp(l1 - m)
-                            e2 = math.exp(l2 - m)
-                            w = (e0 * a_idx + e2 * (d - a_idx)) / (e0 + e1 + e2)
-                            prob = (
-                                binomial[d, a_idx]
-                                if d < b_len
-                                else math.exp(
-                                    lgd
-                                    - math.lgamma(a_idx + 1.0)
-                                    - math.lgamma(d - a_idx + 1.0)
-                                    + a_idx * lh
-                                    + (d - a_idx) * l1h
-                                )
-                            )
-                            het += prob * w
-                            if a_idx == 0:
-                                w0 = w
-                            if a_idx == 1:
-                                w1 = w
-                            if a_idx == d - 1:
-                                wd1 = w
-                            if a_idx == d:
-                                wd = w
+                        het, w0, w1, wd1, wd = _deep_het_leakage_core(
+                            d, lf0, lf1, lf2, le, l1e, lh, l1h, ratio_h, ratio_e, log_b0, log_b2, lg_tbl, -55.0
+                        )
                     lam += dc * (f1 * het + f0 * w0 + f2 * wd)
                     kap += dc * d * (f0 * (w1 - w0) + f2 * (wd1 - wd))
                 if n_over > 1:
@@ -682,7 +975,9 @@ def _genotype_counts_into(
                 for o in range(n_over):
                     d = over_d[o]
                     dc = float(over_cnt[o])
-                    het, w0, w1, wd1, wd = _deep_het_leakage(d, lf0, lf1, lf2, le, l1e, lh, l1h)
+                    het, w0, w1, wd1, wd = _deep_het_leakage_core(
+                        d, lf0, lf1, lf2, le, l1e, lh, l1h, ratio_h, ratio_e, log_b0, log_b2, lg_tbl, -55.0
+                    )
                     lam += dc * (f1 * het + f0 * w0 + f2 * wd)
                     kap += dc * d * (f0 * (w1 - w0) + f2 * (wd1 - wd))
                 leak[i] = lam
@@ -1477,9 +1772,113 @@ def _posterior_clean(log_clean, log_artefact):
     return 1 / (1 + np.exp(np.clip(log_artefact - log_clean, -POSTERIOR_LOG_ODDS_BOUND, POSTERIOR_LOG_ODDS_BOUND)))
 
 
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _nb_log1pmx_q_and_deriv(r):
+    """q(r) = (log(1 + r) - r) / r^2 and dq/dr without cancellation near r = 0."""
+    if abs(r) < 0.05:
+        q = -0.5 + r * (
+            1.0 / 3.0
+            + r
+            * (
+                -0.25
+                + r
+                * (
+                    0.2
+                    + r
+                    * (
+                        -1.0 / 6.0
+                        + r
+                        * (
+                            1.0 / 7.0
+                            + r
+                            * (
+                                -0.125
+                                + r * (1.0 / 9.0 + r * (-0.1 + r * (1.0 / 11.0 - r / 12.0)))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        qp = 1.0 / 3.0 + r * (
+            -0.5
+            + r
+            * (
+                0.6
+                + r
+                * (
+                    -2.0 / 3.0
+                    + r
+                    * (
+                        5.0 / 7.0
+                        + r
+                        * (
+                            -0.75
+                            + r
+                            * (
+                                7.0 / 9.0
+                                + r * (-0.8 + r * (9.0 / 11.0 - r * (10.0 / 12.0)))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        return q, qp
+    q = (math.log1p(r) - r) / (r * r)
+    qp = (-1.0 / (1.0 + r) - 2.0 * q) / r
+    return q, qp
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _nb_gamma_remainder_2(t, y):
+    """J(t, y) = log Gamma(1/t + y) - log Gamma(1/t) + y log t, dJ/dt, and d^2J/dt^2 for 0 < t <= 0.125."""
+    if y == 0.0:
+        return 0.0, 0.0, 0.0
+    r = y * t
+    lr = math.log1p(r)
+    q, qp = _nb_log1pmx_q_and_deriv(r)
+    inv_1pr = 1.0 / (1.0 + r)
+    y2 = y * y
+    val = (y - 0.5) * lr + y2 * t * q
+    d1 = -0.5 * y * inv_1pr - y2 * q
+    d2 = 0.5 * y2 * inv_1pr * inv_1pr - y2 * y * qp
+    t2 = t * t
+    p_m = t
+    p_m1 = 1.0
+    p_m2 = 0.0
+    for i in range(len(_BALANCE_STIRLING)):
+        m = 2 * i + 1
+        c = _BALANCE_STIRLING[i]
+        em = math.expm1(-m * lr)
+        em1 = math.expm1(-(m + 1) * lr)
+        val += c * p_m * em
+        d1 += m * c * p_m1 * em1
+        term2 = -(m + 1) * y * p_m1 * (1.0 + em1) * inv_1pr
+        if i > 0:
+            term2 += (m - 1) * p_m2 * em1
+        d2 += c * m * term2
+        p_m2 = p_m
+        p_m1 *= t2
+        p_m *= t2
+    return val, d1, d2
+
+
 @kernel(overloads="f64[1]*4, f64*3", cache=True, parallel=True, nogil=True)
 def _negative_binomial_values(W, lam, kap, lw, rate, shape, gamma_shape):
     result = np.empty(len(W))
+    if shape >= 8.0:
+        t = 1.0 / shape
+        for i in prange(len(W)):
+            x = W[i]
+            mu = lam[i] + kap[i] * rate
+            rm = mu * t
+            lrm = math.log1p(rm)
+            qm, _ = _nb_log1pmx_q_and_deriv(rm)
+            j_val, _, _ = _nb_gamma_remainder_2(t, x)
+            x_log_mu = 0.0 if x == 0.0 else x * math.log(mu)
+            result[i] = x_log_mu - mu + j_val - x * lrm - mu * mu * t * qm - lw[i]
+        return result
     for i in prange(len(W)):
         mu = lam[i] + kap[i] * rate
         result[i] = (
@@ -1536,9 +1935,43 @@ def _trigamma(x):
 def _negative_binomial_terms(W, lam, kap, w, rate, k):
     """Weighted sums over fixed site chunks of log NegBin(W | mean lam + kap rate, shape k) (without log W!) and its
     first and second derivatives in (log rate, log k): rows of (value, gx, gy, hxx, hyy, hxy). The mean's derivative
-    in log rate is g = kap rate (= the mean when lam = 0)."""
+    in log rate is g = kap rate (= the mean when lam = 0). Uses the exact cancellation-free Stirling remainder in
+    t = 1 / k for k >= 8 so high-shape Newton steps remain accurate to machine precision."""
     n = len(W)
     out = np.zeros((_M_STEP_CHUNKS, 6))
+    if k >= 8.0:
+        t = 1.0 / k
+        t2 = t * t
+        for chunk in prange(_M_STEP_CHUNKS):
+            s0 = s1 = s2 = s3 = s4 = s5 = 0.0
+            for i in range(chunk * n // _M_STEP_CHUNKS, (chunk + 1) * n // _M_STEP_CHUNKS):
+                wi = w[i]
+                if wi == 0.0:
+                    continue
+                x = W[i]
+                g = kap[i] * rate
+                mu = lam[i] + g
+                rm = mu * t
+                inv_1pr = 1.0 / (1.0 + rm)
+                lrm = math.log1p(rm)
+                qm, qpm = _nb_log1pmx_q_and_deriv(rm)
+                j0, j1, j2 = _nb_gamma_remainder_2(t, x)
+                x_log_mu = 0.0 if x == 0.0 else x * math.log(mu)
+                mu2 = mu * mu
+                f0 = x_log_mu - mu + j0 - x * lrm - mu2 * t * qm
+                df_dt = j1 - x * mu * inv_1pr + mu2 * (qm + inv_1pr)
+                d2f_dt2 = j2 + x * mu2 * inv_1pr * inv_1pr + mu2 * mu * (qpm - inv_1pr * inv_1pr)
+                d_mu = (x - mu) * inv_1pr / mu
+                d2_mu = -x / mu2 + (x * t + 1.0) * t * inv_1pr * inv_1pr
+                s0 += wi * f0
+                s1 += wi * d_mu * g
+                s2 += wi * (-t * df_dt)
+                s3 += wi * (d2_mu * g * g + d_mu * g)
+                s4 += wi * (t2 * d2f_dt2 + t * df_dt)
+                s5 += wi * ((x - mu) * inv_1pr * inv_1pr * g * t)
+            out[chunk, 0], out[chunk, 1], out[chunk, 2] = (s0, s1, s2)
+            out[chunk, 3], out[chunk, 4], out[chunk, 5] = (s3, s4, s5)
+        return out
     log_k, digamma_k, trigamma_k, lgamma_k = (math.log(k), _digamma(k), _trigamma(k), math.lgamma(k))
     for chunk in prange(_M_STEP_CHUNKS):
         s0 = s1 = s2 = s3 = s4 = s5 = 0.0
@@ -1601,12 +2034,25 @@ def _newton_maximum(objective, start, lower, upper, scale):
         newton = False
         if free.any():
             block = hessian[np.ix_(free, free)]
-            if np.linalg.eigvalsh(block).max() < 0:
+            eigs = np.linalg.eigvalsh(block)
+            if eigs.max() < 0:
                 step[free] = -np.linalg.solve(block, gradient[free])
                 newton = True
             else:
-                step[free] = gradient[free] / max(1.0, float(np.abs(block).max()))
-        if not free.any() or (newton and np.all(np.abs(step) <= _M_STEP_STEP * np.maximum(1.0, np.abs(q)))):
+                # Diagonally-scaled spectral modified Newton handles strongly anisotropic indefinite blocks
+                # (e.g. convex high-shape log-k tails alongside stiff log-rate curvature) without crawling at 1/|H_00|.
+                sc = np.sqrt(np.maximum(np.abs(np.diag(block)), 1e-8))
+                scaled_h = block / np.outer(sc, sc)
+                vals, vecs = np.linalg.eigh(scaled_h)
+                neg_vals = np.where(vals < -1e-2, vals, -np.maximum(np.abs(vals), 1e-2))
+                raw = -(vecs @ ((vecs.T @ (gradient[free] / sc)) / neg_vals)) / sc
+                max_raw = float(np.max(np.abs(raw)))
+                if max_raw > 2.0:
+                    raw = raw * (2.0 / max_raw)
+                step[free] = raw
+        if not free.any() or projected <= _M_STEP_GRADIENT or (
+            newton and np.all(np.abs(step) <= _M_STEP_STEP * np.maximum(1.0, np.abs(q)))
+        ):
             status = "stationary" if projected <= _M_STEP_GRADIENT else "precision"
             break
         if _ == _M_STEP_ITERATIONS:

@@ -80,6 +80,49 @@ def stop_reason(role: Role, levels: int | None, level: int, before: int, compone
     return None
 
 
+def continue_hierarchy_level(
+    components,
+    prepared,
+    evidence: AssemblyEvidence,
+    parameters: AssemblyParameters,
+    genetic_map: ChromosomeGeneticMap,
+    ties: TieSettings,
+    *,
+    level: int,
+    role: Role,
+    levels: int | None,
+    release_alternatives=(),
+    release_level: float | None = None,
+    run_task=None,
+):
+    """Unified single- and multi-level hierarchy continuation step (F094).
+
+    Plans one level reusing ``evidence._weight_cache`` so unchanged singleton/terminal/pass-through
+    components avoid redundant re-materialization and neutral scans across L1->L2->L3->L4, executes
+    only genuinely multi-component join tasks (passing singletons straight through by reference),
+    composes the output, and evaluates the exact ``level_record`` / ``stop_reason`` transition.
+    """
+    from .hierarchy.batch import run_batch
+    from .hierarchy.level import compose_level, plan_level
+
+    settings = join_settings(parameters, genetic_map, level, ties, corrected=evidence.correction_weight)
+    planned = plan_level(
+        components,
+        prepared,
+        evidence,
+        settings,
+        batch_size=parameters.batch_size,
+        min_informative=max(1, int(parameters.min_boundary_informative_samples)),
+        release_alternatives=release_alternatives,
+        release_level=release_level,
+    )
+    executor = (lambda task: run_batch(task, evidence.scoring, None)) if run_task is None else run_task
+    results = {task.index: executor(task) for task in planned.tasks}
+    output = compose_level(planned, results)
+    record = level_record(level, len(components), output, parameters, role, levels)
+    return output, record
+
+
 def initial_components(prepared) -> tuple[FounderComponent, ...]:
     """One identity row-path component per prepared panel, in genomic order."""
     return tuple(FounderComponent(i, i + 1, np.arange(p.rows, dtype=np.int32)[:, None]) for i, p in enumerate(prepared))

@@ -20,12 +20,307 @@ from haplotype_reconstruction.core.ties import (
 from .refinement.overloads import overloads_for
 
 
+@kernel(overloads="i32[2]:?|i64[2]:?", cache=True, nogil=True)
+def _lex_mergesort_paths(paths):
+    """Stable bottom-up mergesort returning int64[n] lexicographic row order with early exit on first differing column."""
+    n = paths.shape[0]
+    ncols = paths.shape[1]
+    order = np.arange(n, dtype=np.int64)
+    if n <= 1 or ncols == 0:
+        return order
+    buf = np.empty(n, dtype=np.int64)
+    width = 1
+    while width < n:
+        step = width * 2
+        for lo in range(0, n, step):
+            mid = lo + width
+            if mid >= n:
+                for p in range(lo, n):
+                    buf[p] = order[p]
+                continue
+            hi = lo + step
+            if hi > n:
+                hi = n
+            # Fast-path when already ordered across the merge seam.
+            a_last = order[mid - 1]
+            b_first = order[mid]
+            already = True
+            for c in range(ncols):
+                va = paths[a_last, c]
+                vb = paths[b_first, c]
+                if va != vb:
+                    already = va < vb
+                    break
+            if already:
+                for p in range(lo, hi):
+                    buf[p] = order[p]
+                continue
+            i = lo
+            j = mid
+            k = lo
+            while i < mid and j < hi:
+                ia = order[i]
+                ib = order[j]
+                take_a = True
+                for c in range(ncols):
+                    va = paths[ia, c]
+                    vb = paths[ib, c]
+                    if va != vb:
+                        take_a = va < vb
+                        break
+                if take_a:
+                    buf[k] = ia
+                    i += 1
+                else:
+                    buf[k] = ib
+                    j += 1
+                k += 1
+            while i < mid:
+                buf[k] = order[i]
+                i += 1
+                k += 1
+            while j < hi:
+                buf[k] = order[j]
+                j += 1
+                k += 1
+        order, buf = buf, order
+        width = step
+    return order
+
+
+@kernel(overloads="f64[1]:?, i64[2]:?", cache=True, nogil=True)
+def _lex_mergesort_values_paths(signed, paths):
+    """Stable bottom-up mergesort by (signed[i], paths[i, :]) ascending with early exit on first differing column."""
+    n = len(signed)
+    ncols = paths.shape[1]
+    order = np.arange(n, dtype=np.int64)
+    if n <= 1:
+        return order
+    buf = np.empty(n, dtype=np.int64)
+    width = 1
+    while width < n:
+        step = width * 2
+        for lo in range(0, n, step):
+            mid = lo + width
+            if mid >= n:
+                for p in range(lo, n):
+                    buf[p] = order[p]
+                continue
+            hi = lo + step
+            if hi > n:
+                hi = n
+            a_last = order[mid - 1]
+            b_first = order[mid]
+            sa = signed[a_last]
+            sb = signed[b_first]
+            if sa < sb:
+                already = True
+            elif sa > sb:
+                already = False
+            else:
+                already = True
+                for c in range(ncols):
+                    va = paths[a_last, c]
+                    vb = paths[b_first, c]
+                    if va != vb:
+                        already = va < vb
+                        break
+            if already:
+                for p in range(lo, hi):
+                    buf[p] = order[p]
+                continue
+            i = lo
+            j = mid
+            k = lo
+            while i < mid and j < hi:
+                ia = order[i]
+                ib = order[j]
+                va_s = signed[ia]
+                vb_s = signed[ib]
+                if va_s < vb_s:
+                    take_a = True
+                elif va_s > vb_s:
+                    take_a = False
+                else:
+                    take_a = True
+                    for c in range(ncols):
+                        va = paths[ia, c]
+                        vb = paths[ib, c]
+                        if va != vb:
+                            take_a = va < vb
+                            break
+                if take_a:
+                    buf[k] = ia
+                    i += 1
+                else:
+                    buf[k] = ib
+                    j += 1
+                k += 1
+            while i < mid:
+                buf[k] = order[i]
+                i += 1
+                k += 1
+            while j < hi:
+                buf[k] = order[j]
+                j += 1
+                k += 1
+        order, buf = buf, order
+        width = step
+    return order
+
+
+@kernel(overloads="i64[1]:?, i64[1]:?, i64[2]:?, b", cache=True, nogil=True)
+def _lex_mergesort_classes_paths(exact, classes, paths, reverse):
+    """Stable sort of ``exact`` by ``(classes[idx], (+/-)paths[idx, :])`` preserving ``exact`` order on equal rows."""
+    n = len(exact)
+    ncols = paths.shape[1]
+    order = np.empty(n, dtype=np.int64)
+    for i in range(n):
+        order[i] = exact[i]
+    if n <= 1 or ncols == 0:
+        return order
+    # Check if classes[order] is already non-decreasing (guaranteed by _class_membership) to sort only tied runs.
+    monotonic = True
+    prev_c = classes[order[0]]
+    for i in range(1, n):
+        cur_c = classes[order[i]]
+        if cur_c < prev_c:
+            monotonic = False
+            break
+        prev_c = cur_c
+    if monotonic:
+        # Sort each contiguous class run of size >= 2 in place using a bounded slice scratch buffer.
+        max_run = 1
+        r0 = 0
+        while r0 < n:
+            c0 = classes[order[r0]]
+            r1 = r0 + 1
+            while r1 < n and classes[order[r1]] == c0:
+                r1 += 1
+            if r1 - r0 > max_run:
+                max_run = r1 - r0
+            r0 = r1
+        if max_run <= 1:
+            return order
+        src = np.empty(max_run, dtype=np.int64)
+        dst = np.empty(max_run, dtype=np.int64)
+        r0 = 0
+        while r0 < n:
+            c0 = classes[order[r0]]
+            r1 = r0 + 1
+            while r1 < n and classes[order[r1]] == c0:
+                r1 += 1
+            m = r1 - r0
+            if m > 1:
+                for t in range(m):
+                    src[t] = order[r0 + t]
+                width = 1
+                while width < m:
+                    step = width * 2
+                    for lo in range(0, m, step):
+                        mid = lo + width
+                        if mid >= m:
+                            for p in range(lo, m):
+                                dst[p] = src[p]
+                            continue
+                        hi = lo + step
+                        if hi > m:
+                            hi = m
+                        i = lo
+                        j = mid
+                        k = lo
+                        while i < mid and j < hi:
+                            ia = src[i]
+                            ib = src[j]
+                            take_a = True
+                            for col in range(ncols):
+                                va = paths[ia, col]
+                                vb = paths[ib, col]
+                                if va != vb:
+                                    take_a = (va > vb) if reverse else (va < vb)
+                                    break
+                            if take_a:
+                                dst[k] = ia
+                                i += 1
+                            else:
+                                dst[k] = ib
+                                j += 1
+                            k += 1
+                        while i < mid:
+                            dst[k] = src[i]
+                            i += 1
+                            k += 1
+                        while j < hi:
+                            dst[k] = src[j]
+                            j += 1
+                            k += 1
+                    src, dst = dst, src
+                    width = step
+                for t in range(m):
+                    order[r0 + t] = src[t]
+            r0 = r1
+        return order
+    buf = np.empty(n, dtype=np.int64)
+    width = 1
+    while width < n:
+        step = width * 2
+        for lo in range(0, n, step):
+            mid = lo + width
+            if mid >= n:
+                for p in range(lo, n):
+                    buf[p] = order[p]
+                continue
+            hi = lo + step
+            if hi > n:
+                hi = n
+            i = lo
+            j = mid
+            k = lo
+            while i < mid and j < hi:
+                ia = order[i]
+                ib = order[j]
+                ca = classes[ia]
+                cb = classes[ib]
+                if ca < cb:
+                    take_a = True
+                elif ca > cb:
+                    take_a = False
+                else:
+                    take_a = True
+                    for col in range(ncols):
+                        va = paths[ia, col]
+                        vb = paths[ib, col]
+                        if va != vb:
+                            take_a = (va > vb) if reverse else (va < vb)
+                            break
+                if take_a:
+                    buf[k] = ia
+                    i += 1
+                else:
+                    buf[k] = ib
+                    j += 1
+                k += 1
+            while i < mid:
+                buf[k] = order[i]
+                i += 1
+                k += 1
+            while j < hi:
+                buf[k] = order[j]
+                j += 1
+                k += 1
+        order, buf = buf, order
+        width = step
+    return order
+
+
 def canonical_order(rows) -> np.ndarray:
     """int64[K] permutation putting the rows of an int matrix (K x B) in lexicographic order (stable)."""
     rows = np.asarray(rows)
     if rows.ndim != 2 or rows.shape[0] < 2:
         return np.arange(rows.shape[0] if rows.ndim else 0, dtype=np.int64)
-    return np.lexsort(tuple(rows[:, column] for column in range(rows.shape[1] - 1, -1, -1))).astype(np.int64)
+    if rows.dtype in (np.int32, np.int64):
+        return _lex_mergesort_paths(np.ascontiguousarray(rows))
+    return _lex_mergesort_paths(np.ascontiguousarray(rows, dtype=np.int64))
 
 
 def canonical_rows(rows) -> tuple[np.ndarray, np.ndarray]:
@@ -194,12 +489,11 @@ def path_class_order(
     if not np.isfinite(q) or q <= 0.0:
         raise ValueError("the tie quantum must be positive and finite")
     sign = -1.0 if descending else 1.0
-    signed = sign * values
-    # One mixed-radix code per path orders the paths exactly as their columns do (two sort keys
-    # instead of B + 1; the same stable sorts, so the same permutations).
-    codes = path_codes(paths)
-    columns = (codes,) if codes is not None else tuple(paths[:, column] for column in range(paths.shape[1] - 1, -1, -1))
-    exact = np.lexsort(columns + (signed,)).astype(np.int64)
+    signed = np.ascontiguousarray(sign * values, dtype=np.float64)
+    paths_c = np.ascontiguousarray(paths, dtype=np.int64)
+    # Direct early-exit lexicographic mergesort avoids both mixed-radix overflow and B-pass np.lexsort scans,
+    # keeping exact stable order regardless of how many block columns vary.
+    exact = _lex_mergesort_values_paths(signed, paths_c)
     classes, spans_array, boundary_arr = ties._class_membership(
         values,
         exact,
@@ -211,17 +505,9 @@ def path_class_order(
     if len(spans_array) == n:
         order = exact
     else:
-        class_sorted = classes[exact]
         # Content order inside a class: lexicographic paths, reversed under the convention
         # reversal; classes are not reversed.
-        direction = -1 if reverse else 1
-        if codes is not None:
-            content = (direction * codes[exact],)
-        else:
-            sorted_paths = paths[exact]
-            content = tuple(direction * sorted_paths[:, column] for column in range(paths.shape[1] - 1, -1, -1))
-        inner = np.lexsort(content + (class_sorted,))
-        order = exact[inner]
+        order = _lex_mergesort_classes_paths(exact, np.ascontiguousarray(classes, dtype=np.int64), paths_c, bool(reverse))
     return order.astype(np.int64), classes, 0, tuple(boundary_arr.tolist())
 
 

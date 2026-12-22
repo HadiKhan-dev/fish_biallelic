@@ -299,7 +299,19 @@ def test_m03_birth_values_prealloc_and_streaming(monkeypatch):
     monkeypatch.setattr(certify, "_BIRTH_CHUNK", 2)
     got = pf.birth_values(q, offs, max_cache_bytes=2 * 8 * samples)
     assert len(pf.births) == 2
-    assert_allclose(got, ref, **FLOAT_TOL)
+    # v4.56 F065: birth_values uses tighter copy_birth_bounds when pf._copy_vr is active (eliminating
+    # 2-copy Potts switch slack vs 4.55 move_bounds). Verify direct copy_birth_bounds parity + exact <= bound.
+    if pf._copy_vr is not None:
+        c_rows, copy_v, copy_r, _, _ = pf._copy_vr
+        expected_b = certify.copy_birth_bounds(
+            *lay.arrays(), c_rows, pen, copy_v, copy_r, q, np.zeros(len(q), dtype=np.int64), offs, 0, len(q), 1
+        )
+    else:
+        expected_b = ref
+    assert_allclose(got, expected_b, **FLOAT_TOL)
+    for idx in range(len(q)):
+        exact_b = objective.scores_and_uses(*lay.arrays(), np.vstack([rows, q[idx : idx + 1]]), pen, samples)[0]
+        assert np.all(got[:, idx] >= exact_b - 1e-9 * (1.0 + np.abs(exact_b)))
     # Exact duplicates match by construction (copied from the same first-seen column).
     assert_array_equal(got[:, 0], got[:, 2])
     assert_array_equal(got[:, 1], got[:, 4])
@@ -327,15 +339,24 @@ def test_m03_birth_values_prealloc_and_streaming(monkeypatch):
     )
     assert len(bv_sizes) >= 2 and max(bv_sizes) < len(pool)
     assert all((col - 1) in {0, 2} for _, col in kept_stream)
-    # Verify numerical parity against move_bounds on a sample of (path, wanted founder) pairs.
+    # Verify numerical parity and soundness on a sample of (path, wanted founder) pairs.
+    # Under v4.56 F065, pool_bounds takes min(birth_values, replace_bounds) on single-cover samples
+    # and birth_values elsewhere (both sound upper bounds on exact replacement score).
     for pi in (0, 37, 149):
+        b_col = orig_bv(pool[pi : pi + 1], offs)[:, 0]
         for f in (0, 2):
             mb_ref = certify.move_bounds(
                 *lay.arrays(), rows, pen, lay.total_bins, pf_full.forward, pf_full.index, pf_full.excluded,
                 pf_full.second, pf_full.pairs, np.ascontiguousarray(pool[pi : pi + 1]), f, -1, sids,
             )
-            assert_allclose(kept_stream[(pi, 1 + f)], mb_ref, **FLOAT_TOL)
-            assert_allclose(sums_stream[pi, 1 + f], float(mb_ref.sum()), **FLOAT_TOL)
+            cov = pf_full.index[:, f] >= 0
+            expected_r = np.where(cov, np.minimum(b_col, mb_ref), b_col)
+            assert_allclose(kept_stream[(pi, 1 + f)], expected_r, **FLOAT_TOL)
+            assert_allclose(sums_stream[pi, 1 + f], float(expected_r.sum()), **FLOAT_TOL)
+            p_rep = rows.copy()
+            p_rep[f] = pool[pi]
+            exact_r = objective.scores_and_uses(*lay.arrays(), p_rep, pen, samples)[0]
+            assert np.all(kept_stream[(pi, 1 + f)] >= exact_r - 1e-9 * (1.0 + np.abs(exact_r)))
 
     # CountStep.birth streams in _BIRTH_CHUNK chunks with exact parity vs single chunk.
     calls_geom = [rng.integers(0, 2, size=(5, 10), dtype=np.int8) for _ in range(blocks)]

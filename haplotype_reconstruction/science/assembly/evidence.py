@@ -899,11 +899,22 @@ class AssemblyEvidence:
     correction_weight: float | None = None
     """Continuous weight in [0, 1] for path_strength interpolation (stay_correction_weight(mean_stay), D05-01).
     Defaults to 1.0 when corrected=True and 0.0 when corrected=False for direct callers."""
+    _weight_cache: dict[Any, Any] = field(default_factory=dict, init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         if self.correction_weight is None:
             object.__setattr__(self, "correction_weight", 1.0 if self.corrected else 0.0)
         freeze_record_arrays(self)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_weight_cache", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        for key, value in state.items():
+            object.__setattr__(self, key, value)
+        object.__setattr__(self, "_weight_cache", {})
 
     @property
     def samples(self) -> int:
@@ -926,6 +937,7 @@ class AssemblyEvidence:
 
     def release_neutral(self) -> None:
         """Drop this view's neutral reference after the final join, before refinement."""
+        self._weight_cache.clear()
         object.__setattr__(self, "neutral", None)
 
     @classmethod

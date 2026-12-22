@@ -44,6 +44,8 @@ from haplotype_reconstruction.core.ties import (
 )
 
 from .marginal import PanelScore, ScoreWorkspace, score_solutions, uniform_intervals
+
+_DEFAULT_SCORE_SOLUTIONS = score_solutions
 from .diagnostics import BlockDiagnostics
 from .fixed_k.fit import prepare_workspace
 from .fixed_k.workspace import FixedKWorkspace
@@ -56,9 +58,12 @@ from .moves import (
     growth_inputs,
     initial_solutions,
     ordinary_moves,
+    ordinary_moves_batch,
     replacements,
     soft_births,
 )
+
+_DEFAULT_ORDINARY_MOVES = ordinary_moves
 from .panel import (
     FixedKSolution,
     archive_unknown_alleles,
@@ -669,6 +674,9 @@ class SearchState:
             SEARCH_CACHE_MAX_ENTRIES, SEARCH_SCORE_CACHE_BYTES, _panel_score_bytes
         )
         self.seen_scored_keys: set[bytes] = set()
+        # Compact eviction-immune scalar score map (20-byte digest -> 4 float64s, ~120 B/panel):
+        # preserves exact marginal scores across score_cache LRU evictions without holding FixedKSolution arrays.
+        self._scalar_scores: dict[bytes, tuple[float, float, float, float]] = {}
         self.scores: dict[int, PanelScore] = {}
         self.class_scores: dict[int, tuple[PanelScore, ...]] = {}
         self.scored_class_keys: dict[int, tuple[bytes, ...]] = {}
@@ -713,6 +721,7 @@ class SearchState:
         Cached members never allow a prefix of the new class to displace the incumbent.
         """
         omitted = stopped = False
+        use_scalars = score_solutions is _DEFAULT_SCORE_SOLUTIONS
         backstop = self.search.exact_score_backstop(self.archive.max_k)
         for k in sorted(self.archive.beams, key=lambda value: (abs(value - preferred_k), value)):
             group = self.archive.first_class(k)
@@ -728,15 +737,30 @@ class SearchState:
             for panel in group:
                 if panel.key in group_scores or panel.key in novel_keys:
                     continue
+                digest = _score_key_digest(panel.key)
                 cached = self.score_cache.get(panel.key)
                 if cached is not None:
                     group_scores[panel.key] = cached
-                    self.seen_scored_keys.add(_score_key_digest(panel.key))
+                    self.seen_scored_keys.add(digest)
+                    if digest not in self._scalar_scores:
+                        self._scalar_scores[digest] = (
+                            cached.log_likelihood,
+                            cached.log_k_prior,
+                            cached.log_set_code,
+                            cached.log_score,
+                        )
                 else:
-                    novel.append(panel)
-                    novel_keys.add(panel.key)
-                    if _score_key_digest(panel.key) not in self.seen_scored_keys:
-                        unseen_count += 1
+                    scalars = self._scalar_scores.get(digest) if use_scalars else None
+                    if scalars is not None:
+                        rebuilt = PanelScore(panel, scalars[0], scalars[1], scalars[2], scalars[3])
+                        group_scores[panel.key] = rebuilt
+                        self.score_cache[panel.key] = rebuilt
+                        self.seen_scored_keys.add(digest)
+                    else:
+                        novel.append(panel)
+                        novel_keys.add(panel.key)
+                        if digest not in self.seen_scored_keys:
+                            unseen_count += 1
             if unseen_count and (stopped or (self.exact_scores >= backstop and self.exact_scores > 0)):
                 self.omit(
                     "exact_score_ranked_truncation",
@@ -755,9 +779,16 @@ class SearchState:
             assert self.score_workspace is not None
             scored = score_solutions(self.score_workspace, novel, self.active)
             for score in scored:
+                digest = _score_key_digest(score.solution.key)
                 group_scores[score.solution.key] = score
                 self.score_cache[score.solution.key] = score
-                self.seen_scored_keys.add(_score_key_digest(score.solution.key))
+                self.seen_scored_keys.add(digest)
+                self._scalar_scores[digest] = (
+                    score.log_likelihood,
+                    score.log_k_prior,
+                    score.log_set_code,
+                    score.log_score,
+                )
             self.exact_scores += unseen_count
             values = tuple(group_scores[panel.key] for panel in group)
             finite_values = tuple(score for score in values if math.isfinite(score.log_score))
@@ -905,31 +936,50 @@ class SearchState:
         omissions: list[dict] = []
         expanded = self.ordinary_expanded if phase == "ordinary" else self.residual_expanded
         expanded.update(parent.key for parent in parents)
-        for parent in parents:
-            if phase == "ordinary":
-                moves = ordinary_moves(
-                    self.workspace,
-                    parent,
-                    self.likelihood,
-                    self.growth,
-                    self.ceiling,
-                    self.cuts,
-                    config,
-                    counter=self.counter,
-                    birth_cache=self.data_birth_cache,
-                )
+        if phase == "ordinary" and len(parents) > 1 and ordinary_moves is _DEFAULT_ORDINARY_MOVES:
+            batch_moves = ordinary_moves_batch(
+                self.workspace,
+                parents,
+                self.likelihood,
+                self.growth,
+                self.ceiling,
+                self.cuts,
+                config,
+                counter=self.counter,
+                birth_cache=self.data_birth_cache,
+            )
+            for parent, moves in zip(parents, batch_moves, strict=True):
                 self.heuristic_cuts |= parent.k > 1 and self.cuts.heuristic(parent.k)
                 generated.extend(moves.children)
                 births.extend(moves.births)
                 local_limits.extend(moves.limits)
                 omissions.extend(contextual_omissions(moves.omissions, parent.k, phase))
-            else:
-                result = self.soft(parent)
-                self.residual_calls += 1
-                self.residual_rows += result.emitted
-                generated.extend(result.children)
-                births.extend(result.children)
-                omissions.extend(contextual_omissions(result.omissions, parent.k, phase))
+        else:
+            for parent in parents:
+                if phase == "ordinary":
+                    moves = ordinary_moves(
+                        self.workspace,
+                        parent,
+                        self.likelihood,
+                        self.growth,
+                        self.ceiling,
+                        self.cuts,
+                        config,
+                        counter=self.counter,
+                        birth_cache=self.data_birth_cache,
+                    )
+                    self.heuristic_cuts |= parent.k > 1 and self.cuts.heuristic(parent.k)
+                    generated.extend(moves.children)
+                    births.extend(moves.births)
+                    local_limits.extend(moves.limits)
+                    omissions.extend(contextual_omissions(moves.omissions, parent.k, phase))
+                else:
+                    result = self.soft(parent)
+                    self.residual_calls += 1
+                    self.residual_rows += result.emitted
+                    generated.extend(result.children)
+                    births.extend(result.children)
+                    omissions.extend(contextual_omissions(result.omissions, parent.k, phase))
         before_refresh_omissions = len(self.omissions)
         self.archive.add(deduplicate(generated, reverse=self.reverse))
         self.refresh(parent_k)
@@ -1064,6 +1114,11 @@ class SearchState:
             setattr(self, name, value)
         if "seen_scored_keys" not in saved["state"]:
             self.seen_scored_keys = {_score_key_digest(key) for key in self.score_cache}
+        if "_scalar_scores" not in saved["state"]:
+            self._scalar_scores = {
+                _score_key_digest(key): (sc.log_likelihood, sc.log_k_prior, sc.log_set_code, sc.log_score)
+                for key, sc in self.score_cache.items()
+            }
         for name, value in saved["archive"].items():
             if name not in _ARCHIVE_UNSAVED:
                 setattr(self.archive, name, self._clone_state_value(value))
@@ -1222,6 +1277,7 @@ def _search(
             exact_budget=max(24, config.search.exact_score_backstop(pre_merge_k)),
             omissions=shadow_omissions,
             seen_scored_keys=forward.seen_scored_keys,
+            scalar_scores=forward._scalar_scores,
         )
         if shadow_omissions:
             omissions.extend(cast(list[Omission], shadow_omissions))

@@ -57,6 +57,7 @@ from .assign import (
     _emission_mode,
     assign,
     assign_batch_parallel,
+    assign_batch_shared_parallel,
     assign_from_slots,
     chunk_patterns,
     pair_indices,
@@ -204,32 +205,167 @@ def _distinct_row_pairs(row_inverse, first, second, n_rows):
     return left[:count], right[:count], inverse
 
 
-def _batch_chunk_slots(workspace: FixedKWorkspace, batch: np.ndarray, first: np.ndarray, second: np.ndarray):
-    """Populate Option 4B chunk tables once for a batch of panels and return (b, n_chunks, state) slots."""
+def _batch_distinct_slots(workspace: FixedKWorkspace, batch: np.ndarray, first: np.ndarray, second: np.ndarray):
+    """Populate Option 4B chunk tables once for a batch of panels and return distinct-row/pair maps and slots."""
     b_count, k, length = batch.shape
-    if workspace.all_unit:
-        empty = np.zeros((b_count, 1, 1), dtype=np.int32)
-        return empty, empty
     packed = np.packbits(batch, axis=2, bitorder="little")
     row_first, row_inverse = _distinct_byte_rows(packed.reshape(b_count * k, -1))
-    row_inverse = row_inverse.reshape(b_count, k)
+    row_inverse = np.ascontiguousarray(row_inverse.reshape(b_count, k), dtype=np.int64)
     distinct_rows = np.ascontiguousarray(batch.reshape(b_count * k, length)[row_first], dtype=np.int64)
     empty_idx = np.zeros(0, dtype=np.int64)
     row_pat_distinct, _ = chunk_patterns(
         distinct_rows, empty_idx, empty_idx, workspace.chunk_starts, workspace.chunk_stops
     )
     tables = workspace.patterns
-    distinct_row_slots = tables.slots(row_pat_distinct)
-    all_row_slots = np.ascontiguousarray(distinct_row_slots[row_inverse].transpose(0, 2, 1), dtype=np.int32)
-
-    pair_i, pair_j, pair_inverse = _distinct_row_pairs(row_inverse, first, second, len(row_first))
+    distinct_row_slots = np.ascontiguousarray(tables.slots(row_pat_distinct), dtype=np.int32)
+    pair_i, pair_j, pair_inverse_flat = _distinct_row_pairs(row_inverse, first, second, len(row_first))
     distinct_pair_pat = np.ascontiguousarray(row_pat_distinct[pair_i] & row_pat_distinct[pair_j], dtype=np.uint8)
-    distinct_pair_slots = tables.slots(distinct_pair_pat)
-    all_pair_slots = np.ascontiguousarray(
-        distinct_pair_slots[pair_inverse].reshape(b_count, len(first), workspace.n_chunks).transpose(0, 2, 1),
-        dtype=np.int32,
+    distinct_pair_slots = np.ascontiguousarray(tables.slots(distinct_pair_pat), dtype=np.int32)
+    pair_inverse = np.ascontiguousarray(pair_inverse_flat.reshape(b_count, len(first)), dtype=np.int64)
+    return distinct_row_slots, distinct_pair_slots, pair_i, pair_j, row_inverse, pair_inverse
+
+
+def _batch_chunk_slots(workspace: FixedKWorkspace, batch: np.ndarray, first: np.ndarray, second: np.ndarray):
+    """Populate Option 4B chunk tables once for a batch of panels and return (b, n_chunks, state) slots."""
+    b_count = batch.shape[0]
+    if workspace.all_unit:
+        empty = np.zeros((b_count, 1, 1), dtype=np.int32)
+        return empty, empty
+    distinct_row_slots, distinct_pair_slots, _pi, _pj, row_inverse, pair_inverse = _batch_distinct_slots(
+        workspace, batch, first, second
     )
+    all_row_slots = np.ascontiguousarray(distinct_row_slots[row_inverse].transpose(0, 2, 1), dtype=np.int32)
+    all_pair_slots = np.ascontiguousarray(distinct_pair_slots[pair_inverse].transpose(0, 2, 1), dtype=np.int32)
     return all_row_slots, all_pair_slots
+
+
+def _build_shared_core_groups(
+    row_inverse: np.ndarray,
+    pair_inverse: np.ndarray,
+    first: np.ndarray,
+    second: np.ndarray,
+    k: int,
+    min_group_size: int = 2,
+):
+    """Partition panels sharing an exact ordered (k - 1)-row core into groups for UB_D pruning."""
+    b_count = row_inverse.shape[0]
+    k_c = k - 1
+    n_pairs = len(first)
+    n_c_pairs = (k_c * (k_c + 1)) // 2
+    n_c_states = n_c_pairs + k_c + 1
+    c_first, c_second = pair_indices(k_c)
+
+    panel_group = np.full(b_count, -1, dtype=np.int64)
+    panel_d_pairs = np.zeros((b_count, k), dtype=np.int64)
+    panel_d_row = np.full(b_count, -1, dtype=np.int64)
+    panel_c_row_map = np.zeros((b_count, k), dtype=np.int16)
+    panel_c_st_map = np.zeros((b_count, n_c_states), dtype=np.int32)
+
+    if b_count < min_group_size or k < 2:
+        return (
+            c_first,
+            c_second,
+            np.zeros((0, k_c), dtype=np.int64),
+            np.zeros((0, n_c_pairs), dtype=np.int64),
+            panel_group,
+            panel_d_pairs,
+            panel_d_row,
+            panel_c_row_map,
+            panel_c_st_map,
+        )
+
+    rows_list = row_inverse.tolist()
+    core_members: dict[tuple[int, ...], list[tuple[int, int]]] = {}
+    for p_idx, r_list in enumerate(rows_list):
+        if len(set(r_list)) != k:
+            continue
+        r_tup = tuple(r_list)
+        for drop in range(k):
+            core = r_tup[:drop] + r_tup[drop + 1 :]
+            core_members.setdefault(core, []).append((p_idx, drop))
+
+    candidates = [(len(members), core, members) for core, members in core_members.items() if len(members) >= min_group_size]
+    if not candidates:
+        return (
+            c_first,
+            c_second,
+            np.zeros((0, k_c), dtype=np.int64),
+            np.zeros((0, n_c_pairs), dtype=np.int64),
+            panel_group,
+            panel_d_pairs,
+            panel_d_row,
+            panel_c_row_map,
+            panel_c_st_map,
+        )
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+
+    # Precompute pair state indices (in 0..n_pairs-1) touching each row r in 0..k-1.
+    row_pair_indices = [
+        np.flatnonzero((first == r) | (second == r)).astype(np.int64) for r in range(k)
+    ]
+    c_first_l = c_first.tolist()
+    c_second_l = c_second.tolist()
+    pair_idx_lut = [[0] * k for _ in range(k)]
+    for st in range(n_pairs):
+        fi = int(first[st])
+        fj = int(second[st])
+        pair_idx_lut[fi][fj] = st
+        pair_idx_lut[fj][fi] = st
+
+    assigned = [False] * b_count
+    g_core_rows: list[tuple[int, ...]] = []
+    g_core_pairs: list[list[int]] = []
+
+    for _cnt, core, members in candidates:
+        rem = [(p_idx, drop) for p_idx, drop in members if not assigned[p_idx]]
+        if len(rem) < min_group_size:
+            continue
+        g_id = len(g_core_rows)
+        g_core_rows.append(core)
+        # Extract distinct pair IDs of core from its first panel member.
+        p0, drop0 = rem[0]
+        pos0 = [r for r in range(k) if r != drop0]
+        p0_pinv = pair_inverse[p0]
+        g_core_pairs.append([int(p0_pinv[pair_idx_lut[pos0[ci]][pos0[cj]]]) for ci, cj in zip(c_first_l, c_second_l)])
+        for p_idx, drop in rem:
+            assigned[p_idx] = True
+            panel_group[p_idx] = g_id
+            panel_d_row[p_idx] = drop
+            panel_d_pairs[p_idx] = row_pair_indices[drop]
+            pos = [r for r in range(k) if r != drop]
+            for ci in range(k_c):
+                panel_c_row_map[p_idx, ci] = pos[ci]
+            panel_c_row_map[p_idx, k_c] = k
+            st_map = panel_c_st_map[p_idx]
+            for cp in range(n_c_pairs):
+                st_map[cp] = pair_idx_lut[pos[c_first_l[cp]]][pos[c_second_l[cp]]]
+            for ci in range(k_c):
+                st_map[n_c_pairs + ci] = n_pairs + pos[ci]
+            st_map[n_c_pairs + k_c] = n_pairs + k
+
+    if not g_core_rows:
+        return (
+            c_first,
+            c_second,
+            np.zeros((0, k_c), dtype=np.int64),
+            np.zeros((0, n_c_pairs), dtype=np.int64),
+            panel_group,
+            panel_d_pairs,
+            panel_d_row,
+            panel_c_row_map,
+            panel_c_st_map,
+        )
+    return (
+        c_first,
+        c_second,
+        np.ascontiguousarray(g_core_rows, dtype=np.int64),
+        np.ascontiguousarray(g_core_pairs, dtype=np.int64),
+        panel_group,
+        panel_d_pairs,
+        panel_d_row,
+        panel_c_row_map,
+        panel_c_st_map,
+    )
 
 
 @kernel(
@@ -324,7 +460,7 @@ def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
     k = matrices[0].shape[0]
     n_states = k * (k + 1) // 2 + k + 1
     threads = workspace.refresh_threads()
-    per_panel_bytes = max(1, workspace.samples * (64 + n_states) + workspace.n_chunks * n_states * 4)
+    per_panel_bytes = max(1, workspace.samples * (64 + n_states))
     frontier_budget = max(_FRONTIER_BUFFER_BYTES, _FRONTIER_BUFFER_BYTES_PER_THREAD * threads)
     max_panels = max(1, frontier_budget // per_panel_bytes)
     if b_count > 1 and b_count > max_panels:
@@ -336,7 +472,135 @@ def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
 
     batch = np.ascontiguousarray(np.stack(matrices), dtype=np.int64)
     first, second = pair_indices(k)
-    all_row_slots, all_pair_slots = _batch_chunk_slots(workspace, batch, first, second)
+    n_pairs = len(first)
+    em_mode = _emission_mode(workspace)
+    workers = max(1, int(threads))
+
+    if (not workspace.all_unit) and b_count >= 2 and k >= 2 and workspace.n_bins > 0 and workspace.samples > 0:
+        distinct_row_slots, distinct_pair_slots, pair_i, pair_j, row_inverse, pair_inverse = _batch_distinct_slots(
+            workspace, batch, first, second
+        )
+        n_d_rows = distinct_row_slots.shape[0]
+        n_d_pairs = distinct_pair_slots.shape[0]
+        # Use shared distinct-pair emissions + exact UB_D core pruning whenever distinct pairs compress well
+        # and the tile emission buffer fits within 16 MiB at tile_w >= 4.
+        tile_denom = max(1, 8 * workspace.n_bins * (2 * n_d_rows + n_d_pairs))
+        max_tw = (16 << 20) // tile_denom
+        if n_d_pairs * 4 <= 3 * b_count * n_pairs and max_tw >= 4:
+            tile_w = min(32, max(4, (max_tw // 4) * 4))
+            (
+                c_first,
+                c_second,
+                group_core_rows,
+                group_core_pairs,
+                panel_group,
+                panel_d_pairs,
+                panel_d_row,
+                panel_c_row_map,
+                panel_c_st_map,
+            ) = _build_shared_core_groups(row_inverse, pair_inverse, first, second, k)
+            distinct_row_slots_t = np.ascontiguousarray(distinct_row_slots.T, dtype=np.int32)
+            distinct_pair_slots_t = np.ascontiguousarray(distinct_pair_slots.T, dtype=np.int32)
+            workspace.fit_schedule_counts["a_evaluations"] += b_count
+            tables = workspace.patterns
+            penalties = workspace.edge_penalties(k)
+            u_entry = workspace.unknown_entry(k)
+            tie = workspace.a_policy.quantum()
+            (
+                assignments,
+                cost,
+                unknown_slots,
+                mask,
+                unknown_float,
+                panel_seg_ptr,
+                panel_tie_ptr,
+                all_seg_offsets,
+                all_seg_bstart,
+                all_seg_bstop,
+                all_seg_a,
+                all_seg_b,
+                all_seg_cat,
+                all_tie_offsets,
+                all_tie_states,
+                cert_hits,
+                active_cnt,
+            ) = assign_batch_shared_parallel(
+                em_mode,
+                workspace.log_probs,
+                workspace.unknown_cost_by_sample,
+                workspace.c0b,
+                workspace.kw_cb,
+                workspace.ww_bin_emissions,
+                tables.diff1_table,
+                tables.w_table,
+                tables.kw_diff_table,
+                distinct_row_slots_t,
+                distinct_pair_slots_t,
+                pair_i,
+                pair_j,
+                row_inverse,
+                pair_inverse,
+                workspace.bin_starts,
+                workspace.bin_stops,
+                workspace.bin_chunk_starts,
+                workspace.bin_chunk_stops,
+                first,
+                second,
+                c_first,
+                c_second,
+                penalties,
+                u_entry,
+                k,
+                tie,
+                workspace.uninformative,
+                workspace.obs_bin_counts,
+                group_core_rows,
+                group_core_pairs,
+                panel_group,
+                panel_d_pairs,
+                panel_d_row,
+                panel_c_row_map,
+                panel_c_st_map,
+                tile_w,
+                workers,
+            )
+            workspace.fit_schedule_counts["cert_hits"] += int(cert_hits)
+            workspace.fit_schedule_counts["cert_total"] += int(active_cnt)
+            out = {}
+            for index, key in enumerate(keys):
+                s0 = int(panel_seg_ptr[index])
+                s1 = int(panel_seg_ptr[index + 1])
+                to0 = s0 + index
+                to1 = s1 + index + 1
+                t0 = int(panel_tie_ptr[index])
+                t1 = int(panel_tie_ptr[index + 1])
+                bin_rle = _build_bin_assignments(
+                    workspace,
+                    k,
+                    all_seg_offsets[index].copy(),
+                    all_seg_bstart[s0:s1].copy(),
+                    all_seg_bstop[s0:s1].copy(),
+                    all_seg_a[s0:s1].copy(),
+                    all_seg_b[s0:s1].copy(),
+                    all_seg_cat[s0:s1].copy(),
+                    all_tie_offsets[to0:to1].copy(),
+                    all_tie_states[t0:t1].copy(),
+                    unknown_float[index].copy(),
+                )
+                record = _assignment_record(
+                    assignments[index].copy(),
+                    cost[index].copy(),
+                    unknown_slots[index].copy(),
+                    mask[index],
+                    bin_rle,
+                )
+                workspace.remember_assignment(key, record)
+                out[key] = record
+            return out
+        all_row_slots = np.ascontiguousarray(distinct_row_slots[row_inverse].transpose(0, 2, 1), dtype=np.int32)
+        all_pair_slots = np.ascontiguousarray(distinct_pair_slots[pair_inverse].transpose(0, 2, 1), dtype=np.int32)
+    else:
+        all_row_slots, all_pair_slots = _batch_chunk_slots(workspace, batch, first, second)
 
     if threads == 1:
         out = {}
@@ -356,7 +620,6 @@ def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
         return out
 
     workspace.fit_schedule_counts["a_evaluations"] += b_count
-    em_mode = _emission_mode(workspace)
     tables = workspace.patterns
     d_tab = _EMPTY_TABLE if workspace.all_unit else tables.diff1_table
     w_tab = _EMPTY_TABLE if workspace.all_unit else tables.w_table
@@ -364,7 +627,6 @@ def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
     penalties = workspace.edge_penalties(k)
     u_entry = workspace.unknown_entry(k)
     tie = workspace.a_policy.quantum()
-    workers = max(1, int(threads))
 
     (
         assignments,

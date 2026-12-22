@@ -48,6 +48,62 @@ MESSAGE_BYTES = 512 << 20
 FLANK_CACHE_BYTES = 256 << 20
 
 
+def _populate_segment_cache(
+    cache_dict: OrderedDict[int, np.ndarray],
+    max_entries: int,
+    source: tuple,
+    idx: int,
+) -> np.ndarray:
+    """Read boundary ``idx`` via ``source`` and populate its reconstructed segment into a bounded LRU (F012)."""
+    arr = read(source, idx)[0].copy()
+    data, _, bounds, _, _, offsets, _, reverse, _, seg_cache, _, tags, _ = source
+    n_bounds = len(bounds)
+    total_b = len(offsets)
+    if n_bounds < total_b and max_entries > 1:
+        y = total_b - 1 - idx if reverse else idx
+        t = min(n_bounds - 2, y // int(bounds[1]))
+        a, c = int(bounds[t]), int(bounds[t + 1])
+        n_slots = seg_cache.shape[0]
+        slot = -1
+        for s_i in range(n_slots):
+            if int(tags[s_i]) == t:
+                slot = s_i
+                break
+        if slot >= 0:
+            span = c - a + 1
+            if span <= max_entries:
+                for off in range(span):
+                    y_i = c - off if reverse else a + off
+                    b_idx = total_b - 1 - y_i if reverse else y_i
+                    if b_idx == idx:
+                        continue
+                    if b_idx not in cache_dict:
+                        cache_dict[b_idx] = seg_cache[slot, off].copy()
+                    else:
+                        cache_dict.move_to_end(b_idx)
+            else:
+                # Cache a local window of neighbors around idx within max_entries - 1.
+                cur_off = c - y if reverse else y - a
+                half = (max_entries - 1) // 2
+                lo_off = max(0, cur_off - half)
+                hi_off = min(span, lo_off + max_entries - 1)
+                lo_off = max(0, hi_off - (max_entries - 1))
+                for off in range(lo_off, hi_off):
+                    y_i = c - off if reverse else a + off
+                    b_idx = total_b - 1 - y_i if reverse else y_i
+                    if b_idx == idx:
+                        continue
+                    if b_idx not in cache_dict:
+                        cache_dict[b_idx] = seg_cache[slot, off].copy()
+                    else:
+                        cache_dict.move_to_end(b_idx)
+    cache_dict[idx] = arr
+    cache_dict.move_to_end(idx)
+    while len(cache_dict) > max_entries:
+        cache_dict.popitem(last=False)
+    return arr
+
+
 class _LazyFlanks:
     """Thread-safe bounded-LRU boundary view over a checkpointed ``BoundaryMessages`` instance."""
 
@@ -73,11 +129,7 @@ class _LazyFlanks:
                 return cached
             if self._source is None:
                 self._source = self._messages.source(private_view=True)
-            arr = read(self._source, idx)[0].copy()
-            self._cache[idx] = arr
-            while len(self._cache) > self._max_entries:
-                self._cache.popitem(last=False)
-            return arr
+            return _populate_segment_cache(self._cache, self._max_entries, self._source, idx)
 
     def clear(self) -> None:
         with self._lock:
@@ -179,12 +231,40 @@ update.overloads = _update_kernel.overloads  # type: ignore[attr-defined]
 
 @kernel(overloads=overloads_for(__name__, "read"), cache=True, nogil=True)
 def read(source, x):
-    """One boundary from a private two-segment cache. Views last until its slot is refilled."""
+    """One boundary from a private two-segment LRU cache. Views last until its slot is refilled."""
     data, counts, bounds, haps, win, offsets, forward, reverse, entering, cache, cc, tags, lex = source
-    # Dense sources are already in pass order, including an eagerly clamped
-    # reverse pass. No search, reconstruction cache or recomputation on this path.
+    # Dense sources are already in pass order when not lazy-reversed; a lazy-reversed dense source
+    # clamps a single boundary on demand into cache[0, 0] with zero full-array copy (F013).
     if len(bounds) == len(offsets):
-        return data[x], counts[x] if lex else counts[0]
+        if not reverse:
+            return data[x], counts[x] if lex else counts[0]
+        y = len(offsets) - 1 - x
+        n_slots = cache.shape[0]
+        slot = -1
+        for s_i in range(n_slots):
+            if tags[s_i] == y:
+                slot = s_i
+                break
+        if slot < 0:
+            for s_i in range(n_slots):
+                if tags[s_i] < 0:
+                    slot = s_i
+                    break
+            if slot < 0:
+                last_slot = tags[n_slots] if len(tags) > n_slots else np.int64(0)
+                slot = (last_slot + 1) % n_slots
+            M._clamp_reverse_one(
+                data[y],
+                counts[y] if lex else counts[0],
+                entering[y],
+                cache[slot, 0],
+                cc[slot, 0] if lex else counts[0],
+                lex,
+            )
+            tags[slot] = y
+        if len(tags) > n_slots:
+            tags[n_slots] = slot
+        return cache[slot, 0], cc[slot, 0] if lex else counts[0]
     y = len(offsets) - 1 - x if reverse else x
     # boundaries() starts at zero with regular spacing until the short tail.
     # The inclusive terminal endpoint belongs to the last segment.
@@ -194,8 +274,20 @@ def read(source, x):
         return data[t], counts[t] if lex else counts[0]
     if not reverse and y == c:
         return data[t + 1], counts[t + 1] if lex else counts[0]
-    slot = t % len(tags)
-    if tags[slot] != t:
+    n_slots = cache.shape[0]
+    slot = -1
+    for s_i in range(n_slots):
+        if tags[s_i] == t:
+            slot = s_i
+            break
+    if slot < 0:
+        for s_i in range(n_slots):
+            if tags[s_i] < 0:
+                slot = s_i
+                break
+        if slot < 0:
+            last_slot = tags[n_slots] if len(tags) > n_slots else np.int64(0)
+            slot = (last_slot + 1) % n_slots
         if forward:
             if lex:
                 values, costs = M.forward_boundaries_lex(haps, win, offsets, data[t], counts[t], a, c)
@@ -218,6 +310,8 @@ def read(source, x):
         if lex:
             cc[slot, : c - a + 1] = costs
         tags[slot] = t
+    if len(tags) > n_slots:
+        tags[n_slots] = slot
     i = c - y if reverse else y - a
     return cache[slot, i], cc[slot, i] if lex else counts[0]
 
@@ -235,7 +329,10 @@ class BoundaryMessages:
         self.reverse, self.entering = reverse, entering
         self.shape = (orientation.blocks + 1, *data.shape[1:])
         self._source = None
-        self.dense = len(bounds) == self.shape[0]
+        self._bcache: OrderedDict[int, np.ndarray] = OrderedDict()
+        per_boundary = max(1, 8 * int(self.shape[1]) * int(self.shape[2]))
+        self._bcache_max = max(2, FLANK_CACHE_BYTES // per_boundary)
+        self.dense = len(bounds) == self.shape[0] and not reverse
 
     @property
     def nbytes(self):
@@ -244,14 +341,23 @@ class BoundaryMessages:
     def source(self, *, private_view: bool = False):
         samples, states = self.data.shape[1:]
         lex = self.counts is not None
-        width = int(np.max(np.diff(self.bounds))) + 1
-        shape = (1, 1, 1, 1) if self.dense else (CACHE_SEGMENTS, width, samples, states)
+        dense_raw = len(self.bounds) == self.shape[0]
+        width = 1 if dense_raw else (int(np.max(np.diff(self.bounds))) + 1)
+        if dense_raw and not self.reverse:
+            shape = (1, 1, 1, 1)
+            tag_len = 1
+        elif dense_raw:
+            shape = (CACHE_SEGMENTS, 1, samples, states)
+            tag_len = CACHE_SEGMENTS + 1
+        else:
+            shape = (CACHE_SEGMENTS, width, samples, states)
+            tag_len = CACHE_SEGMENTS + 1
         # On a reversed pass over checkpointed forward messages (COST_ORIENT ping-pong) or a
         # checkpointed forward pass (backward segment reconstruction vs forward pass walk),
         # give checkpoint reconstruction a segment-sized private streaming window so it never
         # thrashes the pass's leased streaming window.
         windows = self.orientation.workspace.windows
-        if not self.dense and (self.reverse or private_view) and not windows.resident and hasattr(windows, "private_view"):
+        if not dense_raw and (self.reverse or private_view) and not windows.resident and hasattr(windows, "private_view"):
             seg_sites = int(np.max(self.orientation.offsets[self.bounds[1:]] - self.orientation.offsets[self.bounds[:-1]]))
             win = windows.private_view(len(self.haps), self.orientation.reverse, capacity=seg_sites)
         else:
@@ -268,7 +374,7 @@ class BoundaryMessages:
             self.entering if self.entering is not None else np.zeros((1, 1)),
             np.empty(shape),
             np.empty(shape) if lex else np.empty((1, 1, 1, 1)),
-            np.full(CACHE_SEGMENTS, -1, np.int64),
+            np.full(tag_len, -1, np.int64),
             lex,
         )
 
@@ -277,12 +383,22 @@ class BoundaryMessages:
             return self.data[index]
         if np.ndim(index):
             return np.asarray([self[int(i)] for i in index])
+        idx = int(index)
+        if idx < 0:
+            idx += self.shape[0]
+        if idx < 0 or idx >= self.shape[0]:
+            raise IndexError(index)
+        cached = self._bcache.get(idx)
+        if cached is not None:
+            self._bcache.move_to_end(idx)
+            return cached.copy()
         if self._source is None:
             self._source = self.source()
-        return read(self._source, int(index))[0].copy()
+        return _populate_segment_cache(self._bcache, self._bcache_max, self._source, idx).copy()
 
     def clear(self):
         self._source = None
+        self._bcache.clear()
 
     def flanks(self, indices):
         if self.dense:
@@ -297,8 +413,8 @@ class BoundaryMessages:
             return self.data
         return _LazyFlanks(self, max_bytes=max_bytes)
 
-    def reversed(self, entering):
-        if self.dense:
+    def reversed(self, entering, *, lazy: bool = False):
+        if self.dense and not lazy:
             if self.counts is None:
                 data, counts = M.clamp_reverse(self.data, entering), None
             else:

@@ -267,39 +267,196 @@ class SoftSites:
         """The marginal log likelihood of posterior()."""
         return self.posterior(p)[0]
 
+    @cached_property
+    def _null_reads(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Distinct (ALT, depth) read cells collapsed across q bins for alpha = 0 evaluations (F098)."""
+        if not len(self.bins):
+            empty_f = np.zeros(0, dtype=np.float64)
+            return empty_f, empty_f, np.zeros(0, dtype=np.int64), empty_f
+        _, alt_c, depth_c, site_c = self._reads
+        alt_i = alt_c.astype(np.int64)
+        depth_i = depth_c.astype(np.int64)
+        span = int(depth_i.max()) + 1 if len(depth_i) else 1
+        if span > 0 and span * span < (1 << 62):
+            keys = alt_i * span + depth_i
+            first, cell_map = integer_groups(keys)
+            u_alt = alt_c[first]
+            u_depth = depth_c[first]
+        else:
+            first, cell_map = integer_groups(alt_i, depth_i)
+            u_alt = alt_c[first]
+            u_depth = depth_c[first]
+        site_null = np.ascontiguousarray(cell_map[site_c], dtype=np.int64)
+        _, weight, _, _ = self._law
+        cell_w = np.bincount(site_null, weights=weight, minlength=len(u_alt))
+        return u_alt, u_depth, site_null, cell_w
+
     def null_log_likelihood(self, theta: np.ndarray) -> float:
         """The marginal log likelihood at alpha = 0, where each genotype's ALT probability theta [3] is common to every
         q bin (no per-bin lookups, no expected cells)."""
         if not len(self.bins):
             return 0.0
-        _, alt, depth, _ = self._reads
-        return self._mixture([alt * np.log(theta[g]) + (depth - alt) * np.log1p(-theta[g]) for g in range(3)])[0]
+        alt, depth, site_null, cell_w = self._null_reads
+        ref = depth - alt
+        log_f = [alt * np.log(theta[g]) + ref * np.log1p(-theta[g]) for g in range(3)]
+        return self._mixture(log_f, site_override=site_null, cell_weight_override=cell_w)[0]
 
     def null_posterior(self, theta: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
         """Marginal log likelihood and total (ALT, REF) [3] expected reads at alpha = 0 (common theta across q bins)."""
         if not len(self.bins):
             return 0.0, np.zeros(3), np.zeros(3)
-        _, alt, depth, _ = self._reads
+        alt, depth, site_null, cell_w = self._null_reads
         ref = depth - alt
         log_f = [alt * np.log(theta[g]) + ref * np.log1p(-theta[g]) for g in range(3)]
-        value, shares = self._mixture(log_f, shares=True)
+        value, shares = self._mixture(log_f, shares=True, site_override=site_null, cell_weight_override=cell_w)
         return value, shares @ alt, shares @ ref
 
-    def _mixture(self, log_f, *, shares: bool = False) -> tuple[float, np.ndarray | None]:
+    def null_ll_derivs(self, err_v: float, theta: np.ndarray) -> tuple[float, float, float]:
+        """Exact (ll, d(ll)/d(log e), d^2(ll)/d(log e)^2) at alpha = 0 in one pass over soft sites (F098)."""
+        if not len(self.bins):
+            return 0.0, 0.0, 0.0
+        alt, depth, site_null, cell_w = self._null_reads
+        ref = depth - alt
+        law, weight, _, weight_log_weight = self._law
+        t0, t1, t2 = float(theta[0]), float(theta[1]), float(theta[2])
+        l0 = alt * math.log(t0) + ref * math.log1p(-t0)
+        l1 = alt * math.log(t1) + ref * math.log1p(-t1)
+        l2 = alt * math.log(t2) + ref * math.log1p(-t2)
+        log_f = np.ascontiguousarray(np.stack((l0, l1, l2)), dtype=np.float64)
+        top = np.maximum(np.maximum(l0, l1), l2)
+        scaled = np.exp(log_f - top)
+        d0 = err_v if _PROBABILITY_FLOOR < err_v < 1.0 - _PROBABILITY_FLOOR else 0.0
+        # First and second derivatives of log f_g wrt log(e) per unique (alt, depth) cell:
+        df1 = np.zeros((3, len(alt)), dtype=np.float64)
+        df2 = np.zeros((3, len(alt)), dtype=np.float64)
+        if d0 > 0.0:
+            g0_1 = d0 * (alt / t0 - ref / (1.0 - t0))
+            g0_2 = g0_1 - (d0 * d0) * (alt / (t0 * t0) + ref / ((1.0 - t0) ** 2))
+            g2_1 = -d0 * (alt / t2 - ref / (1.0 - t2))
+            g2_2 = g2_1 - (d0 * d0) * (alt / (t2 * t2) + ref / ((1.0 - t2) ** 2))
+            df1[0] = g0_1
+            df2[0] = g0_2
+            df1[2] = g2_1
+            df2[2] = g2_2
+        with bounded_team(max(1, len(site_null) // 8192)):
+            fused, d1_s, d2_s = _mixture_derivs_kernel(log_f, top, scaled, df1, df2, site_null, law, weight)
+        val = fused - weight_log_weight + float(np.dot(top, cell_w))
+        return val, float(d1_s), float(d2_s)
+
+    def pop_ll_derivs_2d(self, alpha: float, err_v: float, heterozygote: float) -> tuple[float, np.ndarray, np.ndarray]:
+        """Exact (ll, grad[2], hess[2,2]) of SoftSites marginal LL wrt (alpha, log e) in one parallel pass (F098)."""
+        if not len(self.bins):
+            return 0.0, np.zeros(2, dtype=np.float64), np.zeros((2, 2), dtype=np.float64)
+        bins, alt, depth, site = self._reads
+        ref = depth - alt
+        law, weight, cell_w, weight_log_weight = self._law
+        n_u = len(bins)
+        q_u = Q_CENTRES[bins]
+        theta = own_probabilities(err_v, heterozygote)
+        slope = (1.0, 0.0, -1.0)
+        log_f = np.empty((3, n_u), dtype=np.float64)
+        df1 = np.zeros((2, 3, n_u), dtype=np.float64)
+        df2 = np.zeros((3, 3, n_u), dtype=np.float64)
+        own_w = 1.0 - alpha
+        for g in range(3):
+            raw_p = own_w * float(theta[g]) + alpha * q_u
+            p_g = np.clip(raw_p, _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
+            log_f[g] = alt * np.log(p_g) + ref * np.log1p(-p_g)
+            active = (raw_p > _PROBABILITY_FLOOR) & (raw_p < 1.0 - _PROBABILITY_FLOOR)
+            if np.any(active):
+                pa = p_g[active]
+                ompa = 1.0 - pa
+                ka = alt[active]
+                ra = ref[active]
+                lp = ka / pa - ra / ompa
+                lpp = -(ka / (pa * pa) + ra / (ompa * ompa))
+                dp_da = q_u[active] - float(theta[g])
+                df1[0, g, active] = lp * dp_da
+                df2[0, g, active] = lpp * dp_da * dp_da
+                sg = slope[g]
+                if sg != 0.0:
+                    dp_du = own_w * sg * err_v
+                    d2p_dadu = -sg * err_v
+                    df1[1, g, active] = lp * dp_du
+                    df2[1, g, active] = lpp * dp_da * dp_du + lp * d2p_dadu
+                    df2[2, g, active] = lpp * dp_du * dp_du + lp * dp_du
+        top = np.maximum(np.maximum(log_f[0], log_f[1]), log_f[2])
+        scaled = np.exp(log_f - top)
+        with bounded_team(max(1, len(site) // 8192)):
+            ll_s, ga, ge, haa, hae, hee = _mixture_2d_derivs_kernel(log_f, top, scaled, df1, df2, site, law, weight)
+        val = ll_s - weight_log_weight + float(np.dot(top, cell_w))
+        return val, np.array([ga, ge], dtype=np.float64), np.array([[haa, hae], [hae, hee]], dtype=np.float64)
+
+    def null_ll_derivs_3d(self, p: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+        """Exact (ll, grad[3], hess[3,3]) of SoftSites alpha=0 LL wrt logit(p[0..2]) in one parallel pass (F098)."""
+        if not len(self.bins):
+            return 0.0, np.zeros(3, dtype=np.float64), np.zeros((3, 3), dtype=np.float64)
+        alt, depth, site_null, cell_w = self._null_reads
+        ref = depth - alt
+        law, weight, _, weight_log_weight = self._law
+        n_u = len(alt)
+        log_f = np.empty((3, n_u), dtype=np.float64)
+        df1 = np.zeros((3, n_u), dtype=np.float64)
+        df2 = np.zeros((3, n_u), dtype=np.float64)
+        for g in range(3):
+            pg = float(p[g])
+            log_f[g] = alt * math.log(pg) + ref * math.log1p(-pg)
+            df1[g] = alt - depth * pg
+            df2[g] = -depth * (pg * (1.0 - pg))
+        top = np.maximum(np.maximum(log_f[0], log_f[1]), log_f[2])
+        scaled = np.exp(log_f - top)
+        with bounded_team(max(1, len(site_null) // 8192)):
+            ll_s, grad, hess = _mixture_3d_derivs_kernel(log_f, top, scaled, df1, df2, site_null, law, weight)
+        val = ll_s - weight_log_weight + float(np.dot(top, cell_w))
+        return val, grad, hess
+
+    def null_grid_log_likelihoods(self, thetas: np.ndarray) -> np.ndarray:
+        """Evaluate ``null_log_likelihood`` across ``G`` error grid points in one cache-tiled pass over soft sites."""
+        n_g = len(thetas)
+        if not len(self.bins) or n_g == 0:
+            return np.zeros(n_g, dtype=np.float64)
+        alt, depth, site_null, cell_w = self._null_reads
+        ref = depth - alt
+        law, weight, _, weight_log_weight = self._law
+        n_u = len(alt)
+        log_f = np.empty((n_g, 3, n_u), dtype=np.float64)
+        top = np.empty((n_g, n_u), dtype=np.float64)
+        scaled = np.empty((n_g, 3, n_u), dtype=np.float64)
+        for g_i in range(n_g):
+            th = thetas[g_i]
+            l0 = alt * math.log(th[0]) + ref * math.log1p(-th[0])
+            l1 = alt * math.log(th[1]) + ref * math.log1p(-th[1])
+            l2 = alt * math.log(th[2]) + ref * math.log1p(-th[2])
+            t_g = np.maximum(np.maximum(l0, l1), l2)
+            log_f[g_i, 0] = l0
+            log_f[g_i, 1] = l1
+            log_f[g_i, 2] = l2
+            top[g_i] = t_g
+            scaled[g_i, 0] = np.exp(l0 - t_g)
+            scaled[g_i, 1] = np.exp(l1 - t_g)
+            scaled[g_i, 2] = np.exp(l2 - t_g)
+        with bounded_team(max(1, len(site_null) // 8192)):
+            vals = _mixture_grid_kernel(log_f, top, scaled, site_null, law, weight)
+        return vals - weight_log_weight + (top @ cell_w)
+
+    def _mixture(
+        self, log_f, *, shares: bool = False, site_override=None, cell_weight_override=None,
+    ) -> tuple[float, np.ndarray | None]:
         """sum over sites of W log sum_g (law_g / W) f_g from log f_g [3][U] per read cell, and with ``shares`` the
         sites' W r_g summed per read cell [3, U]. The terms are scaled by the cell's largest f_g; a site whose named
         genotypes' terms all underflow against an unnamed genotype's is scaled by its own largest named term instead
         (the same value). The value is sum W log(total) - sum W log W + sum over cells of the cell's scale times its
-        summed W (the last two fixed or per cell); the site terms are one pass of _mixture_kernel."""
-        site = self._reads[3]
-        law, weight, cell_weight, weight_log_weight = self._law
+        summed W (the last two fixed or per cell); the site terms are one fused pass of _mixture_kernel."""
+        site = self._reads[3] if site_override is None else site_override
+        law, weight, cell_weight_default, weight_log_weight = self._law
+        cell_weight = cell_weight_default if cell_weight_override is None else cell_weight_override
         log_f = np.ascontiguousarray(np.stack(log_f), dtype=np.float64)
         top = np.maximum(np.maximum(log_f[0], log_f[1]), log_f[2])
         scaled = np.exp(log_f - top)
         cells = np.zeros((3, len(top) if shares else 0))
-        total = np.empty(len(site))
-        shift = _mixture_kernel(log_f, top, scaled, site, law, weight, cells, total)
-        value = float(np.dot(weight, np.log(total))) - weight_log_weight + float(np.dot(top, cell_weight)) + shift
+        empty_total = np.empty(0, dtype=np.float64)
+        fused = _mixture_kernel(log_f, top, scaled, site, law, weight, cells, empty_total)
+        value = fused - weight_log_weight + float(np.dot(top, cell_weight))
         return value, cells if shares else None
 
 
@@ -519,7 +676,19 @@ def _marginal_null(alt_cells, ref_cells, heterozygote: float, soft: SoftSites) -
         return float((cells_alt * np.log(theta) + cells_ref * np.log1p(-theta)).sum()) + soft.null_log_likelihood(theta)
 
     grid = np.linspace(math.log(ERROR_BOUNDS[0]), math.log(ERROR_BOUNDS[1]), _ERROR_SCAN_POINTS)
-    values = [value(float(x)) for x in grid]
+    if len(soft.bins):
+        thetas = np.stack(
+            [
+                np.clip(own_probabilities(math.exp(float(x)), heterozygote), _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
+                for x in grid
+            ],
+            axis=0,
+        )
+        cell_terms = (cells_alt[None, :] * np.log(thetas) + cells_ref[None, :] * np.log1p(-thetas)).sum(axis=1)
+        soft_terms = soft.null_grid_log_likelihoods(thetas)
+        values = [float(cell_terms[i] + soft_terms[i]) for i in range(len(grid))]
+    else:
+        values = [value(float(x)) for x in grid]
     n_grid = len(grid)
     # Refine top-2 local maxima on the log-error scan (plus overall argmax & bounds) to prevent bimodal
     # bracket-switch jumps (D08-32).
@@ -533,17 +702,74 @@ def _marginal_null(alt_cells, ref_cells, heterozygote: float, soft: SoftSites) -
     local_max.sort(key=lambda idx: (-values[idx], idx))
     found, found_value = float(grid[best]), values[best]
     seen_brackets: set[tuple[int, int]] = set()
+    def value_and_deriv(log_error: float) -> tuple[float, float, float]:
+        err_v = math.exp(log_error)
+        theta = np.clip(own_probabilities(err_v, heterozygote), _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
+        c_val = float((cells_alt * np.log(theta) + cells_ref * np.log1p(-theta)).sum())
+        if not len(soft.bins):
+            # Derivative wrt log(e): d theta_0 / d log(e) = e, d theta_2 / d log(e) = -e (when unclamped).
+            d0 = err_v if _PROBABILITY_FLOOR < err_v < 1.0 - _PROBABILITY_FLOOR else 0.0
+            t0, t2 = float(theta[0]), float(theta[2])
+            g1 = d0 * (float(cells_alt[0]) / t0 - float(cells_ref[0]) / (1.0 - t0)
+                       - float(cells_alt[2]) / t2 + float(cells_ref[2]) / (1.0 - t2))
+            g2 = g1 - d0 * d0 * (float(cells_alt[0]) / (t0 * t0) + float(cells_ref[0]) / ((1.0 - t0) ** 2)
+                                 + float(cells_alt[2]) / (t2 * t2) + float(cells_ref[2]) / ((1.0 - t2) ** 2))
+            return c_val, g1, g2
+        # Soft-site exact log-likelihood, 1st and 2nd derivative wrt log(e) in one pass.
+        s_val, s_g1, s_g2 = soft.null_ll_derivs(err_v, theta)
+        d0 = err_v if _PROBABILITY_FLOOR < err_v < 1.0 - _PROBABILITY_FLOOR else 0.0
+        t0, t2 = float(theta[0]), float(theta[2])
+        c_g1 = d0 * (float(cells_alt[0]) / t0 - float(cells_ref[0]) / (1.0 - t0)
+                     - float(cells_alt[2]) / t2 + float(cells_ref[2]) / (1.0 - t2))
+        c_g2 = c_g1 - d0 * d0 * (float(cells_alt[0]) / (t0 * t0) + float(cells_ref[0]) / ((1.0 - t0) ** 2)
+                                 + float(cells_alt[2]) / (t2 * t2) + float(cells_ref[2]) / ((1.0 - t2) ** 2))
+        return c_val + s_val, c_g1 + s_g1, c_g2 + s_g2
+
     for peak in local_max[:2]:
         lo_i, hi_i = max(0, peak - 1), min(n_grid - 1, peak + 1)
         if (lo_i, hi_i) in seen_brackets:
             continue
         seen_brackets.add((lo_i, hi_i))
         low, high = float(grid[lo_i]), float(grid[hi_i])
-        refined = float(minimize_scalar(lambda x: -value(x), bounds=(low, high), method="bounded",
-                                        options={"xatol": _SOLVER_RESOLUTION}).x)
-        refined_value = value(refined)
-        if refined_value > found_value:
-            found, found_value = refined, refined_value
+        # Safeguarded 1D Newton with exact derivatives in log(e); falls back to Brent only if non-smooth/stalled.
+        x_cur = float(grid[peak])
+        v_cur, g1, g2 = value_and_deriv(x_cur)
+        best_x, best_v = x_cur, v_cur
+        lo_b, hi_b = low, high
+        newton_ok = False
+        for _ in range(12):
+            if g1 > 0.0 and x_cur > lo_b:
+                lo_b = x_cur
+            elif g1 < 0.0 and x_cur < hi_b:
+                hi_b = x_cur
+            if g2 < 0.0 and (abs(g1) <= 1e-8 or 0.5 * (g1 * g1) / (-g2) <= _EM_TOLERANCE * (1.0 + abs(v_cur))):
+                newton_ok = True
+                break
+            if g2 == 0.0 and abs(g1) <= 1e-10:
+                newton_ok = True
+                break
+            if g2 < 0.0:
+                step = -g1 / g2
+                x_nxt = x_cur + step
+                if lo_b < x_nxt < hi_b:
+                    v_nxt, g1_nxt, g2_nxt = value_and_deriv(x_nxt)
+                    if v_nxt >= v_cur:
+                        if v_nxt > best_v:
+                            best_x, best_v = x_nxt, v_nxt
+                        if abs(x_nxt - x_cur) <= _SOLVER_RESOLUTION and g2_nxt <= 0.0:
+                            newton_ok = True
+                            break
+                        x_cur, v_cur, g1, g2 = x_nxt, v_nxt, g1_nxt, g2_nxt
+                        continue
+            break
+        if not newton_ok and hi_b - lo_b > _SOLVER_RESOLUTION:
+            refined = float(minimize_scalar(lambda x: -value(x), bounds=(lo_b, hi_b), method="bounded",
+                                            options={"xatol": _SOLVER_RESOLUTION}).x)
+            refined_value = value(refined)
+            if refined_value > best_v:
+                best_x, best_v = refined, refined_value
+        if best_v > found_value:
+            found, found_value = best_x, best_v
     return float(min(ERROR_BOUNDS[1], max(ERROR_BOUNDS[0], math.exp(found)))), found_value
 
 
@@ -584,15 +810,197 @@ def fit_population(alt_cells, ref_cells, heterozygote: float, soft: SoftSites | 
             value, soft_alt, soft_ref = soft.posterior(p)
             return float((alt_cells * np.log(p) + ref_cells * np.log1p(-p)).sum()) + value, soft_alt, soft_ref
 
+        def marginal_2d(alpha: float, log_err: float) -> tuple[float, np.ndarray, np.ndarray]:
+            err_v = min(err_hi, max(err_lo, math.exp(log_err)))
+            p = probabilities(alpha, err_v)
+            val_c = float((alt_cells * np.log(p) + ref_cells * np.log1p(-p)).sum())
+            val_s, g_s, h_s = soft.pop_ll_derivs_2d(alpha, err_v, heterozygote)
+            # Hard-cell derivatives wrt (alpha, log e)
+            theta = own_probabilities(err_v, heterozygote)
+            slope = (1.0, 0.0, -1.0)
+            own_w = 1.0 - alpha
+            g_c = np.zeros(2, dtype=np.float64)
+            h_c = np.zeros((2, 2), dtype=np.float64)
+            for g in range(3):
+                ac_g, rc_g = alt_cells[g], ref_cells[g]
+                raw_p = own_w * float(theta[g]) + alpha * centres
+                act = ((ac_g > 0.0) | (rc_g > 0.0)) & (raw_p > _PROBABILITY_FLOOR) & (raw_p < 1.0 - _PROBABILITY_FLOOR)
+                if not np.any(act):
+                    continue
+                pa = p[g, act]
+                ompa = 1.0 - pa
+                ka, ra = ac_g[act], rc_g[act]
+                lp = ka / pa - ra / ompa
+                lpp = -(ka / (pa * pa) + ra / (ompa * ompa))
+                dp_da = centres[act] - float(theta[g])
+                g_c[0] += float(np.dot(lp, dp_da))
+                h_c[0, 0] += float(np.dot(lpp, dp_da * dp_da))
+                sg = slope[g]
+                if sg != 0.0:
+                    dp_du = own_w * sg * err_v
+                    d2p_dadu = -sg * err_v
+                    g_c[1] += float(lp.sum()) * dp_du
+                    h_c[0, 1] += float(np.dot(lpp, dp_da)) * dp_du + float(lp.sum()) * d2p_dadu
+                    h_c[1, 1] += float(lpp.sum()) * (dp_du * dp_du) + float(lp.sum()) * dp_du
+            h_c[1, 0] = h_c[0, 1]
+            return val_c + val_s, g_c + g_s, h_c + h_s
+
+        alpha_lo, alpha_hi = float(ALPHA_BOUNDS[0]), float(ALPHA_BOUNDS[1])
+        err_lo, err_hi = float(ERROR_BOUNDS[0]), float(ERROR_BOUNDS[1])
+        log_err_lo, log_err_hi = math.log(err_lo), math.log(err_hi)
+        # One initial EM pass to obtain a strong warm start and verify initial responsibilities.
         value, expected_alt, expected_ref = marginal(fit.alpha, fit.error)
-        for _ in range(_EM_STEPS):
-            step = _profile(alt_cells + expected_alt, ref_cells + expected_ref, heterozygote, centres)
-            step_value, step_alt, step_ref = marginal(step.alpha, step.error)
-            gain = step_value - value
-            if gain > 0.0:
-                fit, value, expected_alt, expected_ref = step, step_value, step_alt, step_ref
-            if converged(gain, value):
-                break
+        step0 = _profile(alt_cells + expected_alt, ref_cells + expected_ref, heterozygote, centres)
+        v0, a0_e, r0_e = marginal(step0.alpha, step0.error)
+        em_steps = 1
+        gain0 = v0 - value
+        if gain0 > 0.0:
+            fit, value, expected_alt, expected_ref = step0, v0, a0_e, r0_e
+        # Safeguarded 2D projected Newton on (alpha, log e) using exact Louis-identity Hessian (F098):
+        # strictly monotone via backtracking and falls back to safeguarded SQUAREM/EM if stalled.
+        if not converged(gain0, value):
+            cur_a = min(alpha_hi, max(alpha_lo, float(fit.alpha)))
+            cur_le = min(log_err_hi, max(log_err_lo, math.log(min(err_hi, max(err_lo, float(fit.error))))))
+            cur_v, cur_g, cur_h = marginal_2d(cur_a, cur_le)
+            if cur_v > value:
+                value = cur_v
+                fit = AlphaFit(alpha=cur_a, error=min(err_hi, max(err_lo, math.exp(cur_le))),
+                               log_likelihood=cur_v, log_likelihood_null=fit.log_likelihood_null)
+            newton_converged = False
+            for _ in range(18):
+                # Active box constraints for maximization.
+                free = [
+                    not ((cur_a <= alpha_lo and cur_g[0] <= 0.0) or (cur_a >= alpha_hi and cur_g[0] >= 0.0)),
+                    not ((cur_le <= log_err_lo and cur_g[1] <= 0.0) or (cur_le >= log_err_hi and cur_g[1] >= 0.0)),
+                ]
+                pg_norm = max(abs(cur_g[0]) if free[0] else 0.0, abs(cur_g[1]) if free[1] else 0.0)
+                if pg_norm <= 1e-8:
+                    newton_converged = True
+                    break
+                # Compute damped Newton ascent direction on free coordinates.
+                step = np.zeros(2, dtype=np.float64)
+                unshifted_spd = False
+                if free[0] and free[1]:
+                    h00, h01, h11 = float(cur_h[0, 0]), float(cur_h[0, 1]), float(cur_h[1, 1])
+                    # Negative Hessian M = -H should be SPD; shift diagonal if needed.
+                    m00, m01, m11 = -h00, -h01, -h11
+                    tr = m00 + m11
+                    det = m00 * m11 - m01 * m01
+                    if m00 <= 0.0 or m11 <= 0.0 or det <= 1e-18 * max(1.0, tr * tr):
+                        disc = math.sqrt(max(0.0, (m00 - m11) ** 2 + 4.0 * m01 * m01))
+                        lam_min = 0.5 * (tr - disc)
+                        shift_d = max(1e-6, -lam_min + 1e-4 * max(1.0, abs(tr)))
+                        m00 += shift_d
+                        m11 += shift_d
+                        det = m00 * m11 - m01 * m01
+                    else:
+                        unshifted_spd = True
+                    step[0] = (m11 * cur_g[0] - m01 * cur_g[1]) / det
+                    step[1] = (-m01 * cur_g[0] + m00 * cur_g[1]) / det
+                elif free[0]:
+                    if cur_h[0, 0] < -1e-12:
+                        unshifted_spd = True
+                        denom = -float(cur_h[0, 0])
+                    else:
+                        denom = max(1.0, abs(float(cur_g[0])))
+                    step[0] = float(cur_g[0]) / denom
+                elif free[1]:
+                    if cur_h[1, 1] < -1e-12:
+                        unshifted_spd = True
+                        denom = -float(cur_h[1, 1])
+                    else:
+                        denom = max(1.0, abs(float(cur_g[1])))
+                    step[1] = float(cur_g[1]) / denom
+                # Scale-invariant Newton decrement check (nats) on unshifted SPD Hessian before step capping.
+                g_dot_s = (float(cur_g[0]) * float(step[0]) if free[0] else 0.0) + (
+                    float(cur_g[1]) * float(step[1]) if free[1] else 0.0
+                )
+                if unshifted_spd and 0.5 * g_dot_s <= _EM_TOLERANCE * (1.0 + abs(cur_v)):
+                    newton_converged = True
+                    break
+                # Cap extreme single-step jumps in log(e) or alpha.
+                scale_s = max(abs(step[0]) / 0.25, abs(step[1]) / 2.0, 1.0)
+                step /= scale_s
+                if float(np.dot(cur_g, step)) <= 0.0:
+                    break
+                moved = False
+                for frac in (1.0, 0.5, 0.25, 0.125, 0.03125):
+                    na = min(alpha_hi, max(alpha_lo, cur_a + frac * step[0]))
+                    nle = min(log_err_hi, max(log_err_lo, cur_le + frac * step[1]))
+                    if na == cur_a and nle == cur_le:
+                        continue
+                    nv, ng, nh = marginal_2d(na, nle)
+                    if nv >= cur_v:
+                        gain_n = nv - cur_v
+                        cur_a, cur_le, cur_v, cur_g, cur_h = na, nle, nv, ng, nh
+                        moved = True
+                        if (
+                            unshifted_spd
+                            and gain_n >= 0.0
+                            and converged(gain_n, cur_v)
+                            and max(abs(frac * step[0]), abs(frac * step[1])) <= 1e-9
+                        ):
+                            newton_converged = True
+                        break
+                if newton_converged or not moved:
+                    break
+            new_e = min(err_hi, max(err_lo, math.exp(cur_le)))
+            if cur_v >= value:
+                value = cur_v
+                fit = AlphaFit(alpha=cur_a, error=new_e, log_likelihood=cur_v, log_likelihood_null=fit.log_likelihood_null)
+            # Refresh expected responsibilities only if needed (EM fallback or zero_alpha_support warm start).
+            if not newton_converged:
+                value, expected_alt, expected_ref = marginal(fit.alpha, fit.error)
+                while em_steps < _EM_STEPS:
+                    x0_a, x0_le = fit.alpha, math.log(min(err_hi, max(err_lo, fit.error)))
+                    step1 = _profile(alt_cells + expected_alt, ref_cells + expected_ref, heterozygote, centres)
+                    v1, a1, r1 = marginal(step1.alpha, step1.error)
+                    em_steps += 1
+                    gain1 = v1 - value
+                    if gain1 > 0.0:
+                        fit, value, expected_alt, expected_ref = step1, v1, a1, r1
+                    if converged(gain1, value) or em_steps >= _EM_STEPS:
+                        break
+                    x1_a, x1_le = step1.alpha, math.log(min(err_hi, max(err_lo, step1.error)))
+                    step2 = _profile(alt_cells + expected_alt, ref_cells + expected_ref, heterozygote, centres)
+                    x2_a, x2_le = step2.alpha, math.log(min(err_hi, max(err_lo, step2.error)))
+                    ra, rle = x1_a - x0_a, x1_le - x0_le
+                    va, vle = (x2_a - x1_a) - ra, (x2_le - x1_le) - rle
+                    r_norm2 = ra * ra + rle * rle
+                    v_norm2 = va * va + vle * vle
+                    accepted_sq = False
+                    if v_norm2 > 1e-30 and r_norm2 > 1e-30:
+                        s_step = max(-64.0, -math.sqrt(r_norm2 / v_norm2))
+                        if s_step < -1.05:
+                            xa = min(alpha_hi, max(alpha_lo, x0_a - 2.0 * s_step * ra + s_step * s_step * va))
+                            xle = min(log_err_hi, max(log_err_lo, x0_le - 2.0 * s_step * rle + s_step * s_step * vle))
+                            xe = min(err_hi, max(err_lo, math.exp(xle)))
+                            vs, as_, rs_ = marginal(xa, xe)
+                            if vs > value:
+                                step_s = _profile(alt_cells + as_, ref_cells + rs_, heterozygote, centres)
+                                v_fin, a_fin, r_fin = marginal(step_s.alpha, step_s.error)
+                                em_steps += 1
+                                if v_fin >= vs:
+                                    gain_s = v_fin - value
+                                    fit, value, expected_alt, expected_ref = step_s, v_fin, a_fin, r_fin
+                                    accepted_sq = True
+                                    if converged(gain_s, value):
+                                        break
+                                else:
+                                    gain_s = vs - value
+                                    fit = AlphaFit(alpha=xa, error=xe, log_likelihood=vs, log_likelihood_null=fit.log_likelihood_null)
+                                    value, expected_alt, expected_ref = vs, as_, rs_
+                                    accepted_sq = True
+                                    if converged(gain_s, value):
+                                        break
+                    if not accepted_sq:
+                        v2, a2, r2 = marginal(step2.alpha, step2.error)
+                        em_steps += 1
+                        gain2 = v2 - value
+                        if gain2 > 0.0:
+                            fit, value, expected_alt, expected_ref = step2, v2, a2, r2
+                        if converged(gain2, value):
+                            break
         null_error, null = _marginal_null(alt_cells, ref_cells, heterozygote, soft)
         if fit.alpha == 0.0 and value > null:  # EM ended at alpha = 0 above the scan's maximum: the same reference
             null_error, null = fit.error, value
@@ -604,26 +1012,160 @@ def fit_population(alt_cells, ref_cells, heterozygote: float, soft: SoftSites | 
 
     # At alpha = 0, fit a constant ALT fraction for each painted genotype.
     # This reference can explain own-error and balance shifts unconnected to q. With soft sites the fractions are
-    # fitted by the same EM (closed-form M-step: each genotype's ALT share of its cells' and expected reads), starting
-    # from the responsibilities at the fit, and the reference is the marginal likelihood there.
+    # maximised in logit space by exact 3D safeguarded Newton (falling back to EM if needed; F098).
     cells_alt, cells_ref = alt_cells.sum(axis=1), ref_cells.sum(axis=1)
+    cells_dep = cells_alt + cells_ref
 
-    def reference_at(soft_alt_totals, soft_ref_totals) -> tuple[float, np.ndarray, np.ndarray]:
+    def _m_p(soft_alt_totals, soft_ref_totals) -> np.ndarray:
         alt = cells_alt + soft_alt_totals
         depth = alt + cells_ref + soft_ref_totals
-        p = np.clip(np.divide(alt, depth, out=np.full(3, 0.5), where=depth > 0), _PROBABILITY_FLOOR,
-                    1.0 - _PROBABILITY_FLOOR)
+        return np.clip(np.divide(alt, depth, out=np.full(3, 0.5), where=depth > 0), _PROBABILITY_FLOOR,
+                       1.0 - _PROBABILITY_FLOOR)
+
+    def reference_at_p(p: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
         value, next_alt, next_ref = soft.null_posterior(p)
         return float((cells_alt * np.log(p) + cells_ref * np.log1p(-p)).sum()) + value, next_alt, next_ref
 
-    reference, soft_alt, soft_ref = reference_at(expected_alt.sum(axis=1), expected_ref.sum(axis=1))
-    for _ in range(_EM_STEPS if len(soft.bins) else 0):
-        step_value, step_alt, step_ref = reference_at(soft_alt, soft_ref)
-        gain = step_value - reference
-        if gain > 0.0:
-            reference, soft_alt, soft_ref = step_value, step_alt, step_ref
-        if converged(gain, reference):
-            break
+    if not len(soft.bins):
+        p_ref = _m_p(np.zeros(3), np.zeros(3))
+        reference = float((cells_alt * np.log(p_ref) + cells_ref * np.log1p(-p_ref)).sum())
+    else:
+        # Warm start from the fitted alpha=0 genotype probabilities (no extra soft.posterior pass needed).
+        z_lo = math.log(_PROBABILITY_FLOOR / (1.0 - _PROBABILITY_FLOOR))
+        z_hi = -z_lo
+
+        def _p_from_z(zv: np.ndarray) -> np.ndarray:
+            out_p = np.empty(3, dtype=np.float64)
+            for j in range(3):
+                zj = float(zv[j])
+                if zj >= 0.0:
+                    pj = 1.0 / (1.0 + math.exp(-zj))
+                else:
+                    ez = math.exp(zj)
+                    pj = ez / (1.0 + ez)
+                out_p[j] = min(1.0 - _PROBABILITY_FLOOR, max(_PROBABILITY_FLOOR, pj))
+            return out_p
+
+        def _ref_3d(zv: np.ndarray) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+            pv = _p_from_z(zv)
+            val_c = float((cells_alt * np.log(pv) + cells_ref * np.log1p(-pv)).sum())
+            val_s, gs, hs = soft.null_ll_derivs_3d(pv)
+            g_tot = gs.copy()
+            h_tot = hs.copy()
+            for j in range(3):
+                g_tot[j] += float(cells_alt[j] - cells_dep[j] * pv[j])
+                h_tot[j, j] -= float(cells_dep[j] * pv[j] * (1.0 - pv[j]))
+            return val_c + val_s, g_tot, h_tot, pv
+
+        p_init = np.clip(own_probabilities(fit.error, heterozygote), _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
+        z_cur = np.clip(np.log(p_init / (1.0 - p_init)), z_lo, z_hi)
+        reference, g3, h3, p_ref = _ref_3d(z_cur)
+        ref_newton_ok = False
+        for _ in range(20):
+            free_idx = [
+                j for j in range(3)
+                if not ((z_cur[j] <= z_lo + 1e-12 and g3[j] <= 0.0) or (z_cur[j] >= z_hi - 1e-12 and g3[j] >= 0.0))
+            ]
+            if not free_idx:
+                ref_newton_ok = True
+                break
+            pg3 = max(abs(float(g3[j])) for j in free_idx)
+            if pg3 <= 1e-8:
+                ref_newton_ok = True
+                break
+            gf = g3[free_idx]
+            mf = -h3[np.ix_(free_idx, free_idx)]
+            # Ensure negative Hessian M is SPD via eigenvalue shift (3x3 symmetric).
+            eigvals = np.linalg.eigvalsh(mf)
+            lam_min = float(eigvals[0])
+            unshifted_spd = True
+            if lam_min <= 1e-10 * max(1.0, float(eigvals[-1])):
+                unshifted_spd = False
+                mf = mf + (max(1e-6, -lam_min + 1e-4 * max(1.0, float(abs(eigvals[-1]))))) * np.eye(len(free_idx))
+            try:
+                sf = np.linalg.solve(mf, gf)
+            except np.linalg.LinAlgError:
+                break
+            if unshifted_spd and 0.5 * float(np.dot(gf, sf)) <= _EM_TOLERANCE * (1.0 + abs(reference)):
+                ref_newton_ok = True
+                break
+            step3 = np.zeros(3, dtype=np.float64)
+            for idx_k, j in enumerate(free_idx):
+                step3[j] = float(sf[idx_k])
+            max_s = float(np.max(np.abs(step3)))
+            if max_s > 4.0:
+                step3 *= 4.0 / max_s
+            if float(np.dot(g3, step3)) <= 0.0:
+                break
+            moved = False
+            for frac in (1.0, 0.5, 0.25, 0.125, 0.03125):
+                zn = np.clip(z_cur + frac * step3, z_lo, z_hi)
+                if np.array_equal(zn, z_cur):
+                    continue
+                nv, ng, nh, npv = _ref_3d(zn)
+                if nv >= reference:
+                    gain3 = nv - reference
+                    z_cur, reference, g3, h3, p_ref = zn, nv, ng, nh, npv
+                    moved = True
+                    if (
+                        unshifted_spd
+                        and gain3 >= 0.0
+                        and converged(gain3, reference)
+                        and float(np.max(np.abs(frac * step3))) <= 1e-8
+                    ):
+                        ref_newton_ok = True
+                    break
+            if ref_newton_ok or not moved:
+                break
+        if not ref_newton_ok:
+            reference, soft_alt, soft_ref = reference_at_p(p_ref)
+            ref_steps = 0
+            while ref_steps < _EM_STEPS:
+                p0 = p_ref
+                p1 = _m_p(soft_alt, soft_ref)
+                v1, a1, r1 = reference_at_p(p1)
+                ref_steps += 1
+                gain1 = v1 - reference
+                if gain1 > 0.0:
+                    p_ref, reference, soft_alt, soft_ref = p1, v1, a1, r1
+                if converged(gain1, reference) or ref_steps >= _EM_STEPS:
+                    break
+                p2 = _m_p(soft_alt, soft_ref)
+                r_vec = p1 - p0
+                v_vec = (p2 - p1) - r_vec
+                rn2 = float(np.dot(r_vec, r_vec))
+                vn2 = float(np.dot(v_vec, v_vec))
+                accepted_sq = False
+                if vn2 > 1e-30 and rn2 > 1e-30:
+                    s_step = max(-64.0, -math.sqrt(rn2 / vn2))
+                    if s_step < -1.05:
+                        p_sq = np.clip(p0 - 2.0 * s_step * r_vec + s_step * s_step * v_vec,
+                                       _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
+                        vs, as_, rs_ = reference_at_p(p_sq)
+                        if vs > reference:
+                            p_fin = _m_p(as_, rs_)
+                            v_fin, a_fin, r_fin = reference_at_p(p_fin)
+                            ref_steps += 1
+                            if v_fin >= vs:
+                                gain_s = v_fin - reference
+                                p_ref, reference, soft_alt, soft_ref = p_fin, v_fin, a_fin, r_fin
+                                accepted_sq = True
+                                if converged(gain_s, reference):
+                                    break
+                            else:
+                                gain_s = vs - reference
+                                p_ref, reference, soft_alt, soft_ref = p_sq, vs, as_, rs_
+                                accepted_sq = True
+                                if converged(gain_s, reference):
+                                    break
+                if not accepted_sq:
+                    v2, a2, r2 = reference_at_p(p2)
+                    ref_steps += 1
+                    gain2 = v2 - reference
+                    if gain2 > 0.0:
+                        p_ref, reference, soft_alt, soft_ref = p2, v2, a2, r2
+                    if converged(gain2, reference):
+                        break
     null = max(fit.log_likelihood_null, reference)
     return replace(fit, zero_alpha_support=max(0.0, 2.0 * (fit.log_likelihood - null)))
 
@@ -1038,40 +1580,354 @@ _TINY = float(np.finfo(np.float64).tiny)
 @kernel(overloads="f64[2], f64[1], f64[2], i64[1], f64[2], f64[1], f64[2], f64[1]", cache=True, nogil=True)
 def _mixture_kernel(log_f, top, scaled, site, law, weight, cells, total):
     """SoftSites._mixture's site terms in one pass: total[s] = sum_g law[g, s] scaled[g, c], c = site[s] (scaled [3, U]
-    = f_g over the read cell's largest f, top [U] its log). A site whose named terms all underflow (total below the
-    smallest normal) is scaled by its own largest named log f_g instead; the return value is the sum of such sites'
-    W_s (own - top_c). With cells [3, U] (zeros), each site's W_s r_g = W_s law_g scaled_g / total is added to its read
-    cell in site order; with cells [3, 0], none. The logarithms stay with the caller (numpy's vectorised log).
-    Sequential: the caller's threads fit libraries in parallel."""
+    = f_g over the read cell's largest f, top [U] its log). When ``total`` is empty (len 0), fuses
+    ``weight[s] * math.log(here)`` directly into the returned sum (eliminating O(M) buffer allocation and second pass).
+    When ``total`` is non-empty, populates ``total[s]`` and returns ``shift`` (legacy caller compatibility)."""
     accumulate = cells.shape[1] > 0
+    fused_log = total.shape[0] == 0
     shift = 0.0
     for s in range(site.shape[0]):
-        if weight[s] <= 0.0:
+        ws = weight[s]
+        if ws <= 0.0:
             # A39-10: zero-weight row contributes 0 to value, shift, and cell shares (avoid 0/0 and 0*log(0)).
-            total[s] = 1.0
+            if not fused_log:
+                total[s] = 1.0
             continue
         c = site[s]
-        t0 = law[0, s] * scaled[0, c]
-        t1 = law[1, s] * scaled[1, c]
-        t2 = law[2, s] * scaled[2, c]
+        l0 = law[0, s]
+        l1 = law[1, s]
+        l2 = law[2, s]
+        t0 = l0 * scaled[0, c]
+        t1 = l1 * scaled[1, c]
+        t2 = l2 * scaled[2, c]
         here = t0 + t1 + t2
         if here < _TINY:
             own = -np.inf
-            for g in range(3):
-                if law[g, s] > 0.0 and log_f[g, c] > own:
-                    own = log_f[g, c]
-            t0 = law[0, s] * np.exp(min(log_f[0, c] - own, 0.0)) if law[0, s] > 0.0 else 0.0
-            t1 = law[1, s] * np.exp(min(log_f[1, c] - own, 0.0)) if law[1, s] > 0.0 else 0.0
-            t2 = law[2, s] * np.exp(min(log_f[2, c] - own, 0.0)) if law[2, s] > 0.0 else 0.0
+            if l0 > 0.0 and log_f[0, c] > own:
+                own = log_f[0, c]
+            if l1 > 0.0 and log_f[1, c] > own:
+                own = log_f[1, c]
+            if l2 > 0.0 and log_f[2, c] > own:
+                own = log_f[2, c]
+            t0 = l0 * math.exp(min(log_f[0, c] - own, 0.0)) if l0 > 0.0 else 0.0
+            t1 = l1 * math.exp(min(log_f[1, c] - own, 0.0)) if l1 > 0.0 else 0.0
+            t2 = l2 * math.exp(min(log_f[2, c] - own, 0.0)) if l2 > 0.0 else 0.0
             here = t0 + t1 + t2
-            shift += weight[s] * (own - top[c])
-        total[s] = here
+            shift += ws * (own - top[c])
+        if fused_log:
+            shift += ws * math.log(here)
+        else:
+            total[s] = here
         if accumulate and here > 0.0:
-            scale = weight[s] / here
+            scale = ws / here
             cells[0, c] += t0 * scale
             cells[1, c] += t1 * scale
             cells[2, c] += t2 * scale
     return shift
+
+
+@kernel(overloads="f64[2], f64[1], f64[2]*3, i64[1], f64[2], f64[1]", cache=True, parallel=True, nogil=True)
+def _mixture_derivs_kernel(log_f, top, scaled, df1, df2, site, law, weight):
+    """Exact fused SoftSites null log-likelihood plus 1st and 2nd derivatives wrt log(e) (deterministic chunks; F098)."""
+    n_sites = site.shape[0]
+    chunk = np.int64(8192)
+    n_chunks = (n_sites + chunk - 1) // chunk if n_sites > 0 else 0
+    out_c = np.zeros((n_chunks, 3), dtype=np.float64)
+    for ch in prange(n_chunks):
+        s0 = ch * chunk
+        s1 = s0 + chunk
+        if s1 > n_sites:
+            s1 = n_sites
+        ll_acc = 0.0
+        g1_acc = 0.0
+        g2_acc = 0.0
+        for s in range(s0, s1):
+            ws = weight[s]
+            if ws <= 0.0:
+                continue
+            c = site[s]
+            l0 = law[0, s]
+            l1 = law[1, s]
+            l2 = law[2, s]
+            t0 = l0 * scaled[0, c]
+            t1 = l1 * scaled[1, c]
+            t2 = l2 * scaled[2, c]
+            here = t0 + t1 + t2
+            if here < _TINY:
+                own = -np.inf
+                if l0 > 0.0 and log_f[0, c] > own:
+                    own = log_f[0, c]
+                if l1 > 0.0 and log_f[1, c] > own:
+                    own = log_f[1, c]
+                if l2 > 0.0 and log_f[2, c] > own:
+                    own = log_f[2, c]
+                t0 = l0 * math.exp(min(log_f[0, c] - own, 0.0)) if l0 > 0.0 else 0.0
+                t1 = l1 * math.exp(min(log_f[1, c] - own, 0.0)) if l1 > 0.0 else 0.0
+                t2 = l2 * math.exp(min(log_f[2, c] - own, 0.0)) if l2 > 0.0 else 0.0
+                here = t0 + t1 + t2
+                ll_acc += ws * ((own - top[c]) + math.log(here))
+            else:
+                ll_acc += ws * math.log(here)
+            if here > 0.0:
+                inv = 1.0 / here
+                r0 = t0 * inv
+                r2 = t2 * inv
+                a0 = df1[0, c]
+                a2 = df1[2, c]
+                b0 = df2[0, c]
+                b2 = df2[2, c]
+                mu = r0 * a0 + r2 * a2
+                sec = r0 * (b0 + a0 * a0) + r2 * (b2 + a2 * a2) - mu * mu
+                g1_acc += ws * mu
+                g2_acc += ws * sec
+        out_c[ch, 0] = ll_acc
+        out_c[ch, 1] = g1_acc
+        out_c[ch, 2] = g2_acc
+    ll_t = 0.0
+    g1_t = 0.0
+    g2_t = 0.0
+    for ch in range(n_chunks):
+        ll_t += out_c[ch, 0]
+        g1_t += out_c[ch, 1]
+        g2_t += out_c[ch, 2]
+    return ll_t, g1_t, g2_t
+
+
+@kernel(overloads="f64[2], f64[1], f64[2], f64[3]*2, i64[1], f64[2], f64[1]", cache=True, parallel=True, nogil=True)
+def _mixture_2d_derivs_kernel(log_f, top, scaled, df1, df2, site, law, weight):
+    """Exact fused SoftSites marginal LL, gradient and 2x2 Hessian wrt (alpha, log e) (deterministic chunks; F098)."""
+    n_sites = site.shape[0]
+    chunk = np.int64(8192)
+    n_chunks = (n_sites + chunk - 1) // chunk if n_sites > 0 else 0
+    out_c = np.zeros((n_chunks, 6), dtype=np.float64)
+    for ch in prange(n_chunks):
+        s0 = ch * chunk
+        s1 = s0 + chunk
+        if s1 > n_sites:
+            s1 = n_sites
+        ll_acc = 0.0
+        ga_acc = 0.0
+        ge_acc = 0.0
+        haa_acc = 0.0
+        hae_acc = 0.0
+        hee_acc = 0.0
+        for s in range(s0, s1):
+            ws = weight[s]
+            if ws <= 0.0:
+                continue
+            c = site[s]
+            l0 = law[0, s]
+            l1 = law[1, s]
+            l2 = law[2, s]
+            t0 = l0 * scaled[0, c]
+            t1 = l1 * scaled[1, c]
+            t2 = l2 * scaled[2, c]
+            here = t0 + t1 + t2
+            if here < _TINY:
+                own = -np.inf
+                if l0 > 0.0 and log_f[0, c] > own:
+                    own = log_f[0, c]
+                if l1 > 0.0 and log_f[1, c] > own:
+                    own = log_f[1, c]
+                if l2 > 0.0 and log_f[2, c] > own:
+                    own = log_f[2, c]
+                t0 = l0 * math.exp(min(log_f[0, c] - own, 0.0)) if l0 > 0.0 else 0.0
+                t1 = l1 * math.exp(min(log_f[1, c] - own, 0.0)) if l1 > 0.0 else 0.0
+                t2 = l2 * math.exp(min(log_f[2, c] - own, 0.0)) if l2 > 0.0 else 0.0
+                here = t0 + t1 + t2
+                ll_acc += ws * ((own - top[c]) + math.log(here))
+            else:
+                ll_acc += ws * math.log(here)
+            if here > 0.0:
+                inv = 1.0 / here
+                r0 = t0 * inv
+                r1 = t1 * inv
+                r2 = t2 * inv
+                a0 = df1[0, 0, c]
+                a1 = df1[0, 1, c]
+                a2 = df1[0, 2, c]
+                e0 = df1[1, 0, c]
+                e2 = df1[1, 2, c]
+                ga = r0 * a0 + r1 * a1 + r2 * a2
+                ge = r0 * e0 + r2 * e2
+                haa = (
+                    r0 * (df2[0, 0, c] + a0 * a0)
+                    + r1 * (df2[0, 1, c] + a1 * a1)
+                    + r2 * (df2[0, 2, c] + a2 * a2)
+                    - ga * ga
+                )
+                hae = (
+                    r0 * (df2[1, 0, c] + a0 * e0)
+                    + r2 * (df2[1, 2, c] + a2 * e2)
+                    - ga * ge
+                )
+                hee = (
+                    r0 * (df2[2, 0, c] + e0 * e0)
+                    + r2 * (df2[2, 2, c] + e2 * e2)
+                    - ge * ge
+                )
+                ga_acc += ws * ga
+                ge_acc += ws * ge
+                haa_acc += ws * haa
+                hae_acc += ws * hae
+                hee_acc += ws * hee
+        out_c[ch, 0] = ll_acc
+        out_c[ch, 1] = ga_acc
+        out_c[ch, 2] = ge_acc
+        out_c[ch, 3] = haa_acc
+        out_c[ch, 4] = hae_acc
+        out_c[ch, 5] = hee_acc
+    r0_t = r1_t = r2_t = r3_t = r4_t = r5_t = 0.0
+    for ch in range(n_chunks):
+        r0_t += out_c[ch, 0]
+        r1_t += out_c[ch, 1]
+        r2_t += out_c[ch, 2]
+        r3_t += out_c[ch, 3]
+        r4_t += out_c[ch, 4]
+        r5_t += out_c[ch, 5]
+    return r0_t, r1_t, r2_t, r3_t, r4_t, r5_t
+
+
+@kernel(overloads="f64[2], f64[1], f64[2]*3, i64[1], f64[2], f64[1]", cache=True, parallel=True, nogil=True)
+def _mixture_3d_derivs_kernel(log_f, top, scaled, df1, df2, site, law, weight):
+    """Exact fused SoftSites alpha=0 LL, gradient[3] and Hessian[3,3] wrt logit(p[0..2]) (deterministic chunks; F098)."""
+    n_sites = site.shape[0]
+    chunk = np.int64(8192)
+    n_chunks = (n_sites + chunk - 1) // chunk if n_sites > 0 else 0
+    out_c = np.zeros((n_chunks, 10), dtype=np.float64)
+    for ch in prange(n_chunks):
+        s0 = ch * chunk
+        s1 = s0 + chunk
+        if s1 > n_sites:
+            s1 = n_sites
+        ll_acc = 0.0
+        g0_acc = g1_acc = g2_acc = 0.0
+        h00_acc = h11_acc = h22_acc = 0.0
+        h01_acc = h02_acc = h12_acc = 0.0
+        for s in range(s0, s1):
+            ws = weight[s]
+            if ws <= 0.0:
+                continue
+            c = site[s]
+            l0 = law[0, s]
+            l1 = law[1, s]
+            l2 = law[2, s]
+            t0 = l0 * scaled[0, c]
+            t1 = l1 * scaled[1, c]
+            t2 = l2 * scaled[2, c]
+            here = t0 + t1 + t2
+            if here < _TINY:
+                own = -np.inf
+                if l0 > 0.0 and log_f[0, c] > own:
+                    own = log_f[0, c]
+                if l1 > 0.0 and log_f[1, c] > own:
+                    own = log_f[1, c]
+                if l2 > 0.0 and log_f[2, c] > own:
+                    own = log_f[2, c]
+                t0 = l0 * math.exp(min(log_f[0, c] - own, 0.0)) if l0 > 0.0 else 0.0
+                t1 = l1 * math.exp(min(log_f[1, c] - own, 0.0)) if l1 > 0.0 else 0.0
+                t2 = l2 * math.exp(min(log_f[2, c] - own, 0.0)) if l2 > 0.0 else 0.0
+                here = t0 + t1 + t2
+                ll_acc += ws * ((own - top[c]) + math.log(here))
+            else:
+                ll_acc += ws * math.log(here)
+            if here > 0.0:
+                inv = 1.0 / here
+                r0 = t0 * inv
+                r1 = t1 * inv
+                r2 = t2 * inv
+                a0 = df1[0, c]
+                a1 = df1[1, c]
+                a2 = df1[2, c]
+                g0 = r0 * a0
+                g1 = r1 * a1
+                g2 = r2 * a2
+                g0_acc += ws * g0
+                g1_acc += ws * g1
+                g2_acc += ws * g2
+                h00_acc += ws * (r0 * df2[0, c] + r0 * (1.0 - r0) * a0 * a0)
+                h11_acc += ws * (r1 * df2[1, c] + r1 * (1.0 - r1) * a1 * a1)
+                h22_acc += ws * (r2 * df2[2, c] + r2 * (1.0 - r2) * a2 * a2)
+                h01_acc -= ws * g0 * g1
+                h02_acc -= ws * g0 * g2
+                h12_acc -= ws * g1 * g2
+        out_c[ch, 0] = ll_acc
+        out_c[ch, 1] = g0_acc
+        out_c[ch, 2] = g1_acc
+        out_c[ch, 3] = g2_acc
+        out_c[ch, 4] = h00_acc
+        out_c[ch, 5] = h11_acc
+        out_c[ch, 6] = h22_acc
+        out_c[ch, 7] = h01_acc
+        out_c[ch, 8] = h02_acc
+        out_c[ch, 9] = h12_acc
+    ll_t = 0.0
+    grad = np.zeros(3, dtype=np.float64)
+    hess = np.zeros((3, 3), dtype=np.float64)
+    for ch in range(n_chunks):
+        ll_t += out_c[ch, 0]
+        grad[0] += out_c[ch, 1]
+        grad[1] += out_c[ch, 2]
+        grad[2] += out_c[ch, 3]
+        hess[0, 0] += out_c[ch, 4]
+        hess[1, 1] += out_c[ch, 5]
+        hess[2, 2] += out_c[ch, 6]
+        hess[0, 1] += out_c[ch, 7]
+        hess[0, 2] += out_c[ch, 8]
+        hess[1, 2] += out_c[ch, 9]
+    hess[1, 0] = hess[0, 1]
+    hess[2, 0] = hess[0, 2]
+    hess[2, 1] = hess[1, 2]
+    return ll_t, grad, hess
+
+
+@kernel(overloads="f64[3], f64[2], f64[3], i64[1], f64[2], f64[1]", cache=True, parallel=True, nogil=True)
+def _mixture_grid_kernel(log_f, top, scaled, site, law, weight):
+    """Evaluate SoftSites null log-likelihood across G error grid points in deterministic parallel L1 tiles (F098)."""
+    n_g = log_f.shape[0]
+    n_sites = site.shape[0]
+    out = np.zeros(n_g, dtype=np.float64)
+    tile = np.int64(2048)
+    n_tiles = (n_sites + tile - 1) // tile if n_sites > 0 else 0
+    if n_tiles == 0 or n_g == 0:
+        return out
+    part = np.zeros((n_tiles, n_g), dtype=np.float64)
+    for ti in prange(n_tiles):
+        s0 = ti * tile
+        s1 = s0 + tile
+        if s1 > n_sites:
+            s1 = n_sites
+        for g_i in range(n_g):
+            acc = 0.0
+            for s in range(s0, s1):
+                ws = weight[s]
+                if ws <= 0.0:
+                    continue
+                c = site[s]
+                l0 = law[0, s]
+                l1 = law[1, s]
+                l2 = law[2, s]
+                here = l0 * scaled[g_i, 0, c] + l1 * scaled[g_i, 1, c] + l2 * scaled[g_i, 2, c]
+                if here < _TINY:
+                    own = -np.inf
+                    if l0 > 0.0 and log_f[g_i, 0, c] > own:
+                        own = log_f[g_i, 0, c]
+                    if l1 > 0.0 and log_f[g_i, 1, c] > own:
+                        own = log_f[g_i, 1, c]
+                    if l2 > 0.0 and log_f[g_i, 2, c] > own:
+                        own = log_f[g_i, 2, c]
+                    t0 = l0 * math.exp(min(log_f[g_i, 0, c] - own, 0.0)) if l0 > 0.0 else 0.0
+                    t1 = l1 * math.exp(min(log_f[g_i, 1, c] - own, 0.0)) if l1 > 0.0 else 0.0
+                    t2 = l2 * math.exp(min(log_f[g_i, 2, c] - own, 0.0)) if l2 > 0.0 else 0.0
+                    here = t0 + t1 + t2
+                    acc += ws * ((own - top[g_i, c]) + math.log(here))
+                else:
+                    acc += ws * math.log(here)
+            part[ti, g_i] = acc
+    for ti in range(n_tiles):
+        for g_i in range(n_g):
+            out[g_i] += part[ti, g_i]
+    return out
 
 
 def _is_dense_laws(laws) -> bool:
@@ -1091,9 +1947,9 @@ def donor_cell_block(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Donor sufficient statistics ``[F, D, 3, 3]`` between ``row_laws`` ``[F, L, 3]`` and ``donor_laws`` ``[D, L, 3]``.
 
-    Widens one dosage channel and one site chunk at a time so transient float64 buffers stay within ``chunk_bytes``
-    (default ``_CONTAM_CHUNK_BYTES = 256 MiB``) without materializing the full ``3 x float64[N, L]`` ``law_components``
-    triplet. When ``map_work`` is supplied, only the BLAS contractions over disjoint donor slices run concurrently.
+    Packs all 6 ``(alt/ref, g=0..2)`` weighted flag rows into one ``(6 * F, S_tile)`` matrix and contracts all
+    3 donor dosage channels ``(3 * D_blk, S_tile)`` in a single BLAS GEMM per donor block so each donor tile is
+    widened and streamed once instead of 6 separate skinny GEMMs (F099), staying within ``chunk_bytes``.
     """
     row_arr = np.asarray(row_laws)
     donor_arr = np.asarray(donor_laws)
@@ -1105,36 +1961,51 @@ def donor_cell_block(
     if n_rows == 0 or n_donors == 0 or n_sites == 0:
         return alt_cells, ref_cells
     budget = max(1, int(_CONTAM_CHUNK_BYTES if chunk_bytes is None else chunk_bytes))
-    # f_alt (8) + f_ref (8) + mask (8) + w_alt (8) + w_ref (8) = 40 <= 44 per flagged cell; donor_h = 8 per donor cell.
-    site_step = max(1, budget // max(1, 44 * n_rows + 8 * n_donors))
     n_threads = live_threads() if map_work is not None else 1
     d_width = max(1, min(max(1, int(donor_block)), -(-n_donors // max(1, n_threads))))
     d_blocks = [(d0, min(n_donors, d0 + d_width)) for d0 in range(0, n_donors, d_width)]
+    # W_pack: 48 * n_rows bytes/site; f_alt + f_ref: 16 * n_rows; concurrent donor_pack tiles: 24 * d_width * n_threads.
+    active_d = min(n_donors, d_width * max(1, n_threads))
+    budget_step = max(1, budget // max(1, 64 * n_rows + 24 * active_d))
+    # Cap L3-friendly site tile so donor_pack (24 * d_width * site_step) stays warm (~6 MiB at d_width=64).
+    l3_step = max(512, (6 << 20) // max(1, 24 * d_width))
+    site_step = min(budget_step, l3_step)
     for s0 in range(0, n_sites, site_step):
         s1 = min(n_sites, s0 + site_step)
+        s_len = s1 - s0
         f_alt = np.asarray(alt_rows[:, s0:s1], dtype=np.float64)
         f_ref = np.asarray(depth_rows[:, s0:s1], dtype=np.float64) - f_alt
-        row_sub = row_arr[:, s0:s1]
+        w_pack = np.empty((6 * n_rows, s_len), dtype=np.float64)
+        for g in range(3):
+            mask = row_arr[:, s0:s1, g]
+            np.multiply(f_alt, mask, out=w_pack[2 * g * n_rows : (2 * g + 1) * n_rows])
+            np.multiply(f_ref, mask, out=w_pack[(2 * g + 1) * n_rows : (2 * g + 2) * n_rows])
+        del f_alt, f_ref
         donor_sub = donor_arr[:, s0:s1]
-        for h in range(3):
-            donor_h = np.ascontiguousarray(donor_sub[:, :, h], dtype=np.float64)
-            for g in range(3):
-                mask = np.asarray(row_sub[:, :, g], dtype=np.float64)
-                w_alt = f_alt * mask
-                w_ref = f_ref * mask
-                if map_work is not None and len(d_blocks) > 1:
-                    def _contract(bounds, w_alt=w_alt, w_ref=w_ref, donor_h=donor_h):
-                        lo, hi = bounds
-                        d_t = donor_h[lo:hi].T
-                        return lo, hi, w_alt @ d_t, w_ref @ d_t
+        if map_work is not None and len(d_blocks) > 1:
+            def _contract(bounds, w_pack=w_pack, donor_sub=donor_sub, s_len=s_len):
+                lo, hi = bounds
+                d_len = hi - lo
+                d_pack = np.ascontiguousarray(donor_sub[lo:hi].transpose(0, 2, 1), dtype=np.float64).reshape(
+                    3 * d_len, s_len
+                )
+                return lo, hi, w_pack @ d_pack.T
 
-                    for lo, hi, a_part, r_part in map_work(_contract, d_blocks):
-                        alt_cells[:, lo:hi, g, h] += a_part
-                        ref_cells[:, lo:hi, g, h] += r_part
-                else:
-                    d_t = donor_h.T
-                    alt_cells[:, :, g, h] += w_alt @ d_t
-                    ref_cells[:, :, g, h] += w_ref @ d_t
+            for lo, hi, prod in map_work(_contract, d_blocks):
+                d_len = hi - lo
+                view = prod.reshape(3, 2, n_rows, d_len, 3)
+                alt_cells[:, lo:hi] += view[:, 0].transpose(1, 2, 0, 3)
+                ref_cells[:, lo:hi] += view[:, 1].transpose(1, 2, 0, 3)
+        else:
+            for lo, hi in d_blocks:
+                d_len = hi - lo
+                d_pack = np.ascontiguousarray(donor_sub[lo:hi].transpose(0, 2, 1), dtype=np.float64).reshape(
+                    3 * d_len, s_len
+                )
+                prod = w_pack @ d_pack.T
+                view = prod.reshape(3, 2, n_rows, d_len, 3)
+                alt_cells[:, lo:hi] += view[:, 0].transpose(1, 2, 0, 3)
+                ref_cells[:, lo:hi] += view[:, 1].transpose(1, 2, 0, 3)
     return alt_cells, ref_cells
 
 

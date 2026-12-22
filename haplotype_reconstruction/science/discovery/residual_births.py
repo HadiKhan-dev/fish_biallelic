@@ -297,6 +297,27 @@ def _prim_mst(distance, core):
     return first, second, weight
 
 
+@kernel(overloads="f64[2], f64[1], f64", cache=True, nogil=True)
+def _weighted_core_distances(distance, weights, target_w):
+    """Exact weighted k-NN core distance per column without per-column Python dispatch."""
+    n = distance.shape[0]
+    core = np.empty(n, dtype=np.float64)
+    col_buf = np.empty(n, dtype=np.float64)
+    for col in range(n):
+        for row in range(n):
+            col_buf[row] = distance[row, col]
+        order = np.argsort(col_buf)
+        cum = 0.0
+        hit = n - 1
+        for k in range(n):
+            cum += weights[order[k]]
+            if cum >= target_w:
+                hit = k
+                break
+        core[col] = col_buf[order[hit]]
+    return core
+
+
 def exact_density_labels(
     distance: np.ndarray,
     min_cluster_size: int,
@@ -358,29 +379,17 @@ def level_density_cluster(
         else:
             total_w = float(np.sum(w_arr))
             target_w = min(total_w, float(int(min_samples) + 1)) - 1e-12
-            core = np.empty(n, dtype=np.float64)
-            for col in range(n):
-                d_col = distance[:, col]
-                order = np.argsort(d_col, kind="stable")
-                cum = np.cumsum(w_arr[order])
-                hit = int(np.searchsorted(cum, target_w, side="left"))
-                if hit >= n:
-                    hit = n - 1
-                core[col] = float(d_col[order[hit]])
+            core = _weighted_core_distances(distance, w_arr, float(target_w))
     first, second, weight = _prim_mst(distance, core)
     return level_density_labels(
         n, first, second, weight, mcs, bool(allow_single_cluster), weights=w_arr, core=core
     )
 
 
-def level_hierarchy(
+def _level_hierarchy_tree(
     n: int, first: np.ndarray, second: np.ndarray, weight: np.ndarray
-) -> tuple[list[list[int]], list[float], list[list[int]]]:
-    """The non-binary single-linkage hierarchy of a spanning tree on n points (edge i joins first[i] and second[i] at
-    weight[i]): all edges of one weight are merged at once, so each node is a connected component of the edges of at
-    most its weight, independent of the edge order. Returns (children, level, members) of the merge nodes; node n + i
-    is the i-th (children: its component ids, a point index or a node id; level: its weight; members: its points);
-    the last node is the root."""
+) -> tuple[list[list[int]], list[float]]:
+    """O(n log n) non-binary single-linkage tree without materialising O(n^2) member lists."""
     parent = list(range(n))
 
     def find(x):
@@ -392,40 +401,56 @@ def level_hierarchy(
         return root
 
     component = list(range(n))
-    children: list[list[int]]
-    level: list[float]
-    members: list[list[int]]
-    children, level, members = [], [], []
+    children: list[list[int]] = []
+    level: list[float] = []
     weight = np.asarray(weight, dtype=np.float64)
     order = np.argsort(weight, kind="stable")
+    n_edges = len(order)
+    first_list = first.tolist()
+    second_list = second.tolist()
+    weight_list = weight.tolist()
+    order_list = order.tolist()
     start = 0
-    while start < len(order):
-        value = weight[order[start]]
-        stop = start
-        while stop < len(order) and weight[order[stop]] == value:
+    while start < n_edges:
+        value = weight_list[order_list[start]]
+        stop = start + 1
+        while stop < n_edges and weight_list[order_list[stop]] == value:
             stop += 1
-        edges = [(int(first[index]), int(second[index])) for index in order[start:stop]]
-        previous = {}
-        for a, b in edges:
+        previous: dict[int, int] = {}
+        for idx in order_list[start:stop]:
+            a = first_list[idx]
+            b = second_list[idx]
             previous[a] = component[find(a)]
             previous[b] = component[find(b)]
-        for a, b in edges:
-            root_a, root_b = find(a), find(b)
+        for idx in order_list[start:stop]:
+            root_a = find(first_list[idx])
+            root_b = find(second_list[idx])
             if root_a != root_b:
                 parent[root_b] = root_a
         groups: dict[int, set[int]] = {}
         for point, old in previous.items():
             groups.setdefault(find(point), set()).add(old)
-        # ``olds`` is reused for the merged component set and then its sorted list.
-        olds: Any
-        for root, olds in groups.items():
+        for root, olds_set in groups.items():
             node = n + len(children)
-            olds = sorted(olds)
-            children.append(olds)
+            children.append(sorted(olds_set))
             level.append(float(value))
-            members.append([p for old in olds for p in (members[old - n] if old >= n else (old,))])
             component[root] = node
         start = stop
+    return children, level
+
+
+def level_hierarchy(
+    n: int, first: np.ndarray, second: np.ndarray, weight: np.ndarray
+) -> tuple[list[list[int]], list[float], list[list[int]]]:
+    """The non-binary single-linkage hierarchy of a spanning tree on n points (edge i joins first[i] and second[i] at
+    weight[i]): all edges of one weight are merged at once, so each node is a connected component of the edges of at
+    most its weight, independent of the edge order. Returns (children, level, members) of the merge nodes; node n + i
+    is the i-th (children: its component ids, a point index or a node id; level: its weight; members: its points);
+    the last node is the root."""
+    children, level = _level_hierarchy_tree(n, first, second, weight)
+    members: list[list[int]] = []
+    for olds in children:
+        members.append([p for old in olds for p in (members[old - n] if old >= n else (old,))])
     return children, level, members
 
 
@@ -461,18 +486,32 @@ def level_density_labels(
     if mcs < 2:
         raise ValueError(f"min_cluster_size must be at least 2; got {min_cluster_size}")
     w_arr = None if weights is None else np.ascontiguousarray(weights, dtype=np.float64)
-    children, level, members = level_hierarchy(n, first, second, weight)
+    children, level = _level_hierarchy_tree(n, first, second, weight)
     stragglers = np.zeros(n, dtype=np.bool_)
     if not children:
         return np.full(n, -1, dtype=np.int64), stragglers, []
 
-    def size(component):
-        if w_arr is None:
-            return 1.0 if component < n else float(len(members[component - n]))
-        return float(w_arr[component]) if component < n else math.fsum(float(w_arr[p]) for p in members[component - n])
+    w_list = None if w_arr is None else w_arr.tolist()
+    node_size = [1.0] * n if w_list is None else list(w_list)
+    if w_list is None:
+        for ch in children:
+            node_size.append(float(sum(node_size[c] for c in ch)))
+    else:
+        for ch in children:
+            node_size.append(math.fsum(node_size[c] for c in ch))
 
-    def points(component):
-        return (component,) if component < n else members[component - n]
+    def collect_points(component: int) -> list[int]:
+        if component < n:
+            return [component]
+        out: list[int] = []
+        sub = [component]
+        while sub:
+            cur = sub.pop()
+            if cur < n:
+                out.append(cur)
+            else:
+                sub.extend(children[cur - n])
+        return out
 
     def _safe_fsum(values: list[float]) -> float:
         for val in values:
@@ -490,14 +529,14 @@ def level_density_labels(
     while stack:
         node, cluster = stack.pop()
         if node < n:
-            assert w_arr is not None
+            assert w_list is not None
             c_val = 0.0 if core is None else float(core[node])
             lam_leaf = math.inf if c_val <= 0.0 else 1.0 / c_val
             if lam_leaf < birth[cluster]:
                 lam_leaf = birth[cluster]
             fall[node] = (cluster, lam_leaf)
             terms[cluster].append(
-                0.0 if lam_leaf == birth[cluster] else (lam_leaf - birth[cluster]) * float(w_arr[node])
+                0.0 if lam_leaf == birth[cluster] else (lam_leaf - birth[cluster]) * w_list[node]
             )
             if cluster == 0:
                 root_lambdas.append(lam_leaf)
@@ -505,12 +544,13 @@ def level_density_labels(
         value = level[node - n]
         lam = math.inf if value <= 0.0 else 1.0 / value
         components = children[node - n]
-        if w_arr is None:
-            big = [c for c in components if c >= n and size(c) >= mcs]
-            small = [c for c in components if c < n or size(c) < mcs]
+        if w_list is None:
+            big = [c for c in components if c >= n and node_size[c] >= mcs]
+            small = [c for c in components if c < n or node_size[c] < mcs]
         else:
-            big = [c for c in components if size(c) >= mcs - 1e-12]
-            small = [c for c in components if size(c) < mcs - 1e-12]
+            thresh = mcs - 1e-12
+            big = [c for c in components if node_size[c] >= thresh]
+            small = [c for c in components if node_size[c] < thresh]
         if len(big) >= 2:
             for component in big:
                 child = len(birth)
@@ -519,7 +559,9 @@ def level_density_labels(
                 terms.append([])
                 child_clusters.append([])
                 child_clusters[cluster].append(child)
-                terms[cluster].append(0.0 if lam == birth[cluster] else (lam - birth[cluster]) * size(component))
+                terms[cluster].append(
+                    0.0 if lam == birth[cluster] else (lam - birth[cluster]) * node_size[component]
+                )
                 if cluster == 0:
                     root_lambdas.append(lam)
                 stack.append((component, child))
@@ -527,21 +569,28 @@ def level_density_labels(
             stack.append((big[0], cluster))
         else:
             small = components
-        if big and len(components) >= 3 and len(small) >= 2:
+        is_straggler_split = bool(big) and len(components) >= 3 and len(small) >= 2
+        if is_straggler_split:
             # The cluster continues through a big component while several small ones fall out at one lambda: a
             # binary merge order could pair those up into clusters of their own (zero-lifetime leaves that the
             # excess of mass can select) -- the tie-dependent resolutions. Where no component is big, such pairs
             # never beat their parent, so nothing depends on the order.
             for component in small:
-                for point in points(component):
+                for point in collect_points(component):
                     stragglers[point] = True
-        for component in small:
-            for point in points(component):
-                fall[point] = (cluster, lam)
-                pw = 1.0 if w_arr is None else float(w_arr[point])
-                terms[cluster].append(0.0 if lam == birth[cluster] else (lam - birth[cluster]) * pw)
-                if cluster == 0:
-                    root_lambdas.append(lam)
+                    fall[point] = (cluster, lam)
+                    pw = 1.0 if w_list is None else w_list[point]
+                    terms[cluster].append(0.0 if lam == birth[cluster] else (lam - birth[cluster]) * pw)
+                    if cluster == 0:
+                        root_lambdas.append(lam)
+        else:
+            for component in small:
+                for point in collect_points(component):
+                    fall[point] = (cluster, lam)
+                    pw = 1.0 if w_list is None else w_list[point]
+                    terms[cluster].append(0.0 if lam == birth[cluster] else (lam - birth[cluster]) * pw)
+                    if cluster == 0:
+                        root_lambdas.append(lam)
     n_clusters = len(birth)
     stability = [_safe_fsum(values) for values in terms]
     candidates = list(range(n_clusters - 1, -1 if allow_single_cluster else 0, -1))

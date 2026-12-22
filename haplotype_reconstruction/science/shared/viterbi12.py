@@ -129,22 +129,28 @@ def _viterbi_12_step(src, first, second, c1, add_pen, drop_pen, k, best_wk, best
     for r in range(k):
         best_wk[r] = -np.inf
     best0 = -np.inf
-    for p in range(n_pairs):
-        v = src[p]
-        if v > best0:
-            best0 = v
-        i = first[p]
-        j = second[p]
-        if v > best_wk[i]:
-            best_wk[i] = v
-        if v > best_wk[j]:
-            best_wk[j] = v
+    p = 0
+    for i in range(k):
+        row_max = best_wk[i]
+        for j in range(i, k):
+            v = src[p]
+            if v > best0:
+                best0 = v
+            if v > row_max:
+                row_max = v
+            if v > best_wk[j]:
+                best_wk[j] = v
+            p += 1
+        best_wk[i] = row_max
     best1 = -np.inf
     for r in range(k):
         v = src[n_pairs + r]
-        best_ku[r] = v
         if v > best1:
             best1 = v
+        # Store max(best_wk[r] - c1, best_ku[r] - c1_uk) in best_ku[r] for contiguous O(1) inner pair updates.
+        w_r = best_wk[r] - c1
+        u_r = v - c1_uk
+        best_ku[r] = w_r if w_r > u_r else u_r
     best2 = src[n_pairs + k]
 
     d2_to_pair = best0 - c2
@@ -154,21 +160,30 @@ def _viterbi_12_step(src, first, second, c1, add_pen, drop_pen, k, best_wk, best
     v_tmp = best2 - c2_2k
     if v_tmp > d2_to_pair:
         d2_to_pair = v_tmp
-    for p in range(n_pairs):
-        i = first[p]
-        j = second[p]
-        m = src[p]
-        w_ij = best_wk[i] if best_wk[i] > best_wk[j] else best_wk[j]
-        v1 = w_ij - c1
-        if v1 > m:
-            m = v1
-        ku_ij = best_ku[i] if best_ku[i] > best_ku[j] else best_ku[j]
-        v2 = ku_ij - c1_uk
-        if v2 > m:
-            m = v2
-        if d2_to_pair > m:
-            m = d2_to_pair
-        dst[p] = em[p] + m if add_em else m
+    p = 0
+    for i in range(k):
+        bi = best_ku[i]
+        floor_i = bi if bi > d2_to_pair else d2_to_pair
+        if add_em:
+            for j in range(i, k):
+                m = src[p]
+                if floor_i > m:
+                    m = floor_i
+                bj = best_ku[j]
+                if bj > m:
+                    m = bj
+                dst[p] = em[p] + m
+                p += 1
+        else:
+            for j in range(i, k):
+                m = src[p]
+                if floor_i > m:
+                    m = floor_i
+                bj = best_ku[j]
+                if bj > m:
+                    m = bj
+                dst[p] = m
+                p += 1
 
     tail_to_ku = best1 - c1
     v_tmp = best2 - c1_uk
@@ -306,6 +321,128 @@ def viterbi_12_fb_inplace(
     return v_star
 
 
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _viterbi_12_step_excl(src, dst, em, c1, add_pen, drop_pen, k, drop_r, best_wk, best_ku):
+    """Single O(K^2) step with founder ``drop_r`` skipped directly (no indirect index loads or masking pass)."""
+    n_pairs = (k * (k + 1)) >> 1
+    c2 = 2.0 * c1
+    c1_ku = c1 + add_pen
+    c2_ku = c2 + add_pen
+    c2_2u = c2 + 2.0 * add_pen
+    c1_uk = c1 + drop_pen
+    c2_uk = c2 + drop_pen
+    c2_2k = c2 + 2.0 * drop_pen
+
+    for r in range(k):
+        best_wk[r] = -np.inf
+    best0 = -np.inf
+    p = 0
+    for i in range(k):
+        if i == drop_r:
+            p += k - i
+            continue
+        row_max = best_wk[i]
+        for j in range(i, k):
+            if j != drop_r:
+                v = src[p]
+                if v > best0:
+                    best0 = v
+                if v > row_max:
+                    row_max = v
+                if v > best_wk[j]:
+                    best_wk[j] = v
+            p += 1
+        best_wk[i] = row_max
+
+    best1 = -np.inf
+    for r in range(k):
+        if r == drop_r:
+            best_ku[r] = -np.inf
+            continue
+        v = src[n_pairs + r]
+        if v > best1:
+            best1 = v
+        w_r = best_wk[r] - c1
+        u_r = v - c1_uk
+        best_ku[r] = w_r if w_r > u_r else u_r
+    best2 = src[n_pairs + k]
+
+    d2_to_pair = best0 - c2
+    v_tmp = best1 - c2_uk
+    if v_tmp > d2_to_pair:
+        d2_to_pair = v_tmp
+    v_tmp = best2 - c2_2k
+    if v_tmp > d2_to_pair:
+        d2_to_pair = v_tmp
+    has_drop = 0 <= drop_r < k
+    p = 0
+    for i in range(k):
+        if i == drop_r:
+            p += k - i
+            continue
+        bi = best_ku[i]
+        floor_i = bi if bi > d2_to_pair else d2_to_pair
+        if has_drop and i < drop_r:
+            for j in range(i, drop_r):
+                m = src[p]
+                if floor_i > m:
+                    m = floor_i
+                bj = best_ku[j]
+                if bj > m:
+                    m = bj
+                dst[p] = em[p] + m
+                p += 1
+            p += 1  # skip j == drop_r (never read)
+            for j in range(drop_r + 1, k):
+                m = src[p]
+                if floor_i > m:
+                    m = floor_i
+                bj = best_ku[j]
+                if bj > m:
+                    m = bj
+                dst[p] = em[p] + m
+                p += 1
+        else:
+            for j in range(i, k):
+                m = src[p]
+                if floor_i > m:
+                    m = floor_i
+                bj = best_ku[j]
+                if bj > m:
+                    m = bj
+                dst[p] = em[p] + m
+                p += 1
+
+    tail_to_ku = best1 - c1
+    v_tmp = best2 - c1_uk
+    if v_tmp > tail_to_ku:
+        tail_to_ku = v_tmp
+    v_tmp = best0 - c2_ku
+    if v_tmp > tail_to_ku:
+        tail_to_ku = v_tmp
+    for r in range(k):
+        if r == drop_r:
+            continue
+        st = n_pairs + r
+        m = src[st]
+        v1 = best_wk[r] - c1_ku
+        if v1 > m:
+            m = v1
+        if tail_to_ku > m:
+            m = tail_to_ku
+        dst[st] = em[st] + m
+
+    st_uu = n_pairs + k
+    m = src[st_uu]
+    v1 = best1 - c1_ku
+    if v1 > m:
+        m = v1
+    v2 = best0 - c2_2u
+    if v2 > m:
+        m = v2
+    dst[st_uu] = em[st_uu] + m
+
+
 @kernel(
     overloads=(
         "f64[2], i64[1], i64[1], f64[1]:?, f64, i64, i64, f64[1]*4",
@@ -317,8 +454,8 @@ def viterbi_12_fb_inplace(
 def viterbi_12_fwd_excluding(emissions, first, second, penalties, entry, k, drop_r, cur, nxt, best_wk, best_ku):
     """Exact O(B * K^2) forward switching-Viterbi score with founder ``drop_r`` forbidden (D04-15).
 
-    Mathematically identical to running full switching Viterbi on the ``(K - 1)``-row panel
-    obtained by deleting row ``drop_r``, reusing the already-computed ``K``-row emission table.
+    Uses ping-pong buffers (zero per-bin state copy) and direct row-major upper-triangular traversal skipping
+    ``drop_r`` with no indirect index loads.
     """
     n_bins, n_states = emissions.shape
     n_pairs = len(first)
@@ -326,32 +463,44 @@ def viterbi_12_fwd_excluding(emissions, first, second, penalties, entry, k, drop
     drop_pen = -entry if entry < 0.0 else 0.0
 
     em0 = emissions[0]
-    for p in range(n_pairs):
-        if first[p] == drop_r or second[p] == drop_r:
-            cur[p] = -np.inf
+    p = 0
+    for i in range(k):
+        if i == drop_r:
+            for _ in range(i, k):
+                cur[p] = -np.inf
+                nxt[p] = -np.inf
+                p += 1
         else:
-            cur[p] = em0[p] - 2.0 * drop_pen
+            for j in range(i, k):
+                if j == drop_r:
+                    cur[p] = -np.inf
+                    nxt[p] = -np.inf
+                else:
+                    cur[p] = em0[p] - 2.0 * drop_pen
+                p += 1
     for r in range(k):
         if r == drop_r:
             cur[n_pairs + r] = -np.inf
+            nxt[n_pairs + r] = -np.inf
         else:
             cur[n_pairs + r] = em0[n_pairs + r] - add_pen - drop_pen
     cur[n_pairs + k] = em0[n_pairs + k] - 2.0 * add_pen
 
+    use_cur = True
     for b in range(1, n_bins):
-        _viterbi_12_step(
-            cur, first, second, penalties[b - 1], add_pen, drop_pen, k,
-            best_wk, best_ku, nxt, True, emissions[b],
-        )
-        for p in range(n_pairs):
-            if first[p] == drop_r or second[p] == drop_r:
-                nxt[p] = -np.inf
-        nxt[n_pairs + drop_r] = -np.inf
-        for st in range(n_states):
-            cur[st] = nxt[st]
+        if use_cur:
+            _viterbi_12_step_excl(cur, nxt, emissions[b], penalties[b - 1], add_pen, drop_pen, k, drop_r, best_wk, best_ku)
+        else:
+            _viterbi_12_step_excl(nxt, cur, emissions[b], penalties[b - 1], add_pen, drop_pen, k, drop_r, best_wk, best_ku)
+        use_cur = not use_cur
 
     v_star = -np.inf
-    for st in range(n_states):
-        if cur[st] > v_star:
-            v_star = cur[st]
+    if use_cur:
+        for st in range(n_states):
+            if cur[st] > v_star:
+                v_star = cur[st]
+    else:
+        for st in range(n_states):
+            if nxt[st] > v_star:
+                v_star = nxt[st]
     return v_star

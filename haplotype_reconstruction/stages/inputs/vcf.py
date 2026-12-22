@@ -29,6 +29,32 @@ _WINDOWS_PER_WORKER = 4
 _MINIMUM_WINDOW_BP = 100_000
 _INITIAL_CHUNK_SITES = 256
 _MAX_CHUNK_SITES = 4096
+# Lookup table for (n_ref_alleles, n_alt_alleles) -> fallback_gt_types code (matches vcf_alleles._FALLBACK_ALLELE_PAIRS).
+_GT_PAIR_LUT = np.array([[2, 5, 3], [4, 1, 2], [0, 2, 2]], dtype=np.int8)
+
+
+def _fast_fallback_gt_types(record: Any) -> np.ndarray:
+    """Vectorized C-array counterpart of ``vcf_alleles.fallback_gt_types(record.genotypes)`` (F204)."""
+    gt_obj = getattr(record, "genotype", None)
+    array_fn = getattr(gt_obj, "array", None)
+    if array_fn is None:
+        return vcf_alleles.fallback_gt_types(record.genotypes)
+    ga = array_fn()
+    if ga.ndim != 2 or ga.shape[1] < 2:
+        return vcf_alleles.fallback_gt_types(record.genotypes)
+    alleles = ga[:, :-1]
+    if alleles.shape[1] == 2:
+        a0 = alleles[:, 0]
+        a1 = alleles[:, 1]
+        n0 = (a0 == 0).astype(np.intp) + (a1 == 0)
+        n1 = (a0 == 1).astype(np.intp) + (a1 == 1)
+        return _GT_PAIR_LUT[n0, n1].copy()
+    n0 = np.count_nonzero(alleles == 0, axis=1)
+    n1 = np.count_nonzero(alleles == 1, axis=1)
+    valid = (n0 <= 2) & (n1 <= 2)
+    out = np.full(ga.shape[0], 2, dtype=np.int8)
+    out[valid] = _GT_PAIR_LUT[n0[valid], n1[valid]]
+    return out
 
 
 @dataclass(frozen=True)
@@ -158,7 +184,7 @@ def _decode_window(
                 refs.append(record.REF)
                 alts.append(record.ALT[0])
                 if ad is None and "GT" in record.FORMAT:
-                    fallback[raw_index] = vcf_alleles.fallback_gt_types(record.genotypes)
+                    fallback[raw_index] = _fast_fallback_gt_types(record)
             raw_index += 1
     finally:
         reader.close()

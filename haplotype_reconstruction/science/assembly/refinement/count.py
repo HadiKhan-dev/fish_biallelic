@@ -163,7 +163,7 @@ from .parameters import (
     incoming_panel_cap,
 )
 from .reductions import panel_objective
-from .window import _ro_win, capacity, cover, held, held_site, locate, samples_of, site_cost, site_logs
+from .window import _ro_win, capacity, cover, held, held_site, locate, samples_of, site_cost, site_logs, sites_of
 from .work_limit import WindowWorkLimit
 from .workspace import sample_ranges, sample_threads
 
@@ -1286,16 +1286,19 @@ def _family_scores(engine, choices, shape, budget, *, score_cache: _RoundScoreCa
     ]
     offsets = np.cumsum([0] + [len(unit) for _, unit in combos]).astype(np.int64)
     members = math.prod(len(unit) for _, unit in combos)
-    # Slabs (int16), base alleles (int16 K x L), raw and normalised scores, and per-sample kernel scratch (a prefix
-    # stack of len(combos) + 1 rows of Q states, a row and K maxima) are resident together at most.
+    # Fixed allocations (slabs, base alleles, and missing output vectors) plus per-active-thread
+    # kernel scratch and bounded sample-chunk raw buffers so large N x M families stay well inside
+    # FAMILY_BYTES instead of falling back to M individual panel evaluations (F003).
     states = founders * (founders + 1) // 2
-    nbytes = (
+    n_missing = sum(v is None for v in result)
+    fixed_bytes = (
         2 * int(offsets[-1]) * founders * width
         + 2 * founders * int(ws.offsets[-1])
-        + 16 * ws.samples * members
-        + 8 * ws.samples * ((len(combos) + 2) * states + founders)
+        + 8 * ws.samples * n_missing
     )
-    if nbytes > FAMILY_BYTES:
+    per_sample_scratch = 8 * ((len(combos) + 2) * states + founders + ASSEMBLY_CODES)
+    avail = FAMILY_BYTES - fixed_bytes
+    if avail <= per_sample_scratch + 8 * members:
         return None
     slabs = np.zeros((int(offsets[-1]), founders, width), np.int16)
     for u, (b, (cells, unit)) in enumerate(zip(unit_blocks, combos, strict=False)):
@@ -1307,29 +1310,11 @@ def _family_scores(engine, choices, shape, budget, *, score_cache: _RoundScoreCa
             slabs[offsets[u] + c, :, : unit_stop[u] - unit_start[u]] = leaf[rows]
     with budget.scope(sample_threads(ws.samples, budget)):
         base = selected_alleles(ws.leaves, ws.offsets, np.ascontiguousarray(base_rows))
-    raw = np.empty((ws.samples, members))
-    for s0, s1, _ in sample_ranges(ws.samples, budget):
-        # A streaming component reads each sample range through windows that hold every site of a
-        # bounded slice of its samples (stages.assembly.storage.Windows.samples_view).
-        for c0, c1 in ws.windows.sample_slices(s0, s1):
-            with budget.scope(sample_threads(c1 - c0, budget)):
-                _family_forward(
-                    base,
-                    ws.windows.samples_view(founders, c0, c1),
-                    c0,
-                    c1,
-                    unit_start,
-                    unit_stop,
-                    offsets,
-                    slabs,
-                    raw[c0:c1],
-                )
-    del slabs, base
     # Depth-first leaf -> product index (cells in founder-major order, the last cell fastest).
     radix = [len(choices[i]) for i in varying]
     position = {cell: k for k, cell in enumerate(varying)}
-    normalisers = engine.normalisers(founders, budget)
-    for leaf, picks in enumerate(itertools.product(*[unit for _, unit in combos])):
+    leaf_to_index: list[int] = []
+    for picks in itertools.product(*[unit for _, unit in combos]):
         digits = [0] * len(varying)
         for (cells, _), unit_picks in zip(combos, picks, strict=False):
             for cell, pick in zip(cells, unit_picks, strict=False):
@@ -1337,8 +1322,39 @@ def _family_scores(engine, choices, shape, budget, *, score_cache: _RoundScoreCa
         index = 0
         for digit, base_count in zip(digits, radix, strict=False):
             index = index * base_count + digit
-        if result[index] is None:
-            result[index] = raw[:, leaf] + normalisers
+        leaf_to_index.append(index)
+    missing_pairs = [(leaf, idx) for leaf, idx in enumerate(leaf_to_index) if result[idx] is None]
+    for _, idx in missing_pairs:
+        result[idx] = np.empty(ws.samples, np.float64)
+    normalisers = engine.normalisers(founders, budget)
+    for s0, s1, _ in sample_ranges(ws.samples, budget):
+        # A streaming component reads each sample range through windows that hold every site of a
+        # bounded slice of its samples (stages.assembly.storage.Windows.samples_view).
+        for c0, c1 in ws.windows.sample_slices(s0, s1):
+            req_threads = sample_threads(c1 - c0, budget)
+            eff_threads = max(1, min(req_threads, avail // max(1, 2 * per_sample_scratch)))
+            raw_budget = max(8 * members, avail - eff_threads * per_sample_scratch)
+            chunk_s = max(1, min(c1 - c0, raw_budget // max(1, 8 * members)))
+            for a in range(c0, c1, chunk_s):
+                b_end = min(c1, a + chunk_s)
+                raw_chunk = np.empty((b_end - a, members), np.float64)
+                with budget.scope(min(sample_threads(b_end - a, budget), eff_threads)):
+                    _family_forward(
+                        base,
+                        ws.windows.samples_view(founders, a, b_end),
+                        a,
+                        b_end,
+                        unit_start,
+                        unit_stop,
+                        offsets,
+                        slabs,
+                        raw_chunk,
+                    )
+                norm_slice = normalisers[a:b_end]
+                for leaf, idx in missing_pairs:
+                    result[idx][a:b_end] = raw_chunk[:, leaf] + norm_slice
+                del raw_chunk
+    del slabs, base
     # Only the shared shadow rule's admitted complete families reach this pass.
     # Reuse their immutable vectors across endpoint tests; each test still owns
     # its total differences, bootstrap band and conventional reduction order.
@@ -1485,8 +1501,11 @@ def _bounded_family_scores(engine, choices, paths, shape, budget, score_cache=No
         saved = score_cache.get(key)
         if saved is not None:
             return saved.T
-    scratch = 8 * ws.samples * ((len(left) + len(right) + units + 4) * states + founders + ASSEMBLY_CODES)
-    if plan_bytes + scratch + total * (states + 4 * founders) > FAMILY_BYTES:
+    # Size thread concurrency to per-active-thread scratch rather than all ws.samples (F003).
+    per_sample_scratch = 8 * ((len(left) + len(right) + units + 4) * states + founders + ASSEMBLY_CODES)
+    fixed_bytes = plan_bytes + total * (states + 4 * founders)
+    avail = FAMILY_BYTES - fixed_bytes
+    if avail < per_sample_scratch:
         return None
     haps = np.empty((founders, total), np.int16)
     with budget.scope(sample_threads(ws.samples, budget)):
@@ -1505,7 +1524,8 @@ def _bounded_family_scores(engine, choices, paths, shape, budget, score_cache=No
     raw = np.empty((ws.samples, size))
     for s0, s1, _ in sample_ranges(ws.samples, budget):
         for c0, c1 in ws.windows.sample_slices(s0, s1):
-            with budget.scope(sample_threads(c1 - c0, budget)):
+            eff_threads = max(1, min(sample_threads(c1 - c0, budget), avail // max(1, per_sample_scratch)))
+            with budget.scope(eff_threads):
                 win = _ro_win(ws.windows.samples_view(founders, c0, c1))
                 _subset_scores(dos, win, c0, founders, sites, spans, left, right, members, raw[c0:c1])
     raw += engine.normalisers(founders, budget)[:, None]
@@ -1514,15 +1534,18 @@ def _bounded_family_scores(engine, choices, paths, shape, budget, score_cache=No
     return raw.T
 
 
-def _decision_gate(engine):
+def _decision_gate(engine, nbytes: int = 0):
     """The component's count-decision gate (fit.SweepEngine.decision_lock, shared by its branch engines).
 
-    Concurrent count histories of one component take turns through their count decisions (death classes,
-    shadow families, scoring fan-outs, terminal families), so the decisions' scratch stays within one
-    COUNT_FANOUT_BYTES allowance and the shared decision caches have one writer. Decisions are pure
-    functions of their inputs. Large shadow families can dominate this serialized region."""
+    Uses byte-budgeted concurrency (``_DecisionGate.reserve``) when available so concurrent count
+    histories proceed in parallel within ``COUNT_FANOUT_BYTES`` (F007), while remaining compatible
+    with plain lock objects injected by tests.
+    """
     lock = getattr(engine, "decision_lock", None)
-    return nullcontext() if lock is None else lock
+    if lock is None:
+        return nullcontext()
+    reserve = getattr(lock, "reserve", None)
+    return reserve(nbytes) if reserve is not None else lock
 
 
 def _gated(function):
@@ -1530,7 +1553,7 @@ def _gated(function):
 
     @wraps(function)
     def gated(engine, *args, **kwargs):
-        with _decision_gate(engine):
+        with _decision_gate(engine, nbytes=FAMILY_BYTES):
             return function(engine, *args, **kwargs)
 
     return gated
@@ -1696,6 +1719,210 @@ class _ShadowPoint(NamedTuple):
     accept_larger: bool
     margin: float
     sequence: _SequenceRank
+    cells: tuple[int, ...]
+
+
+@kernel(overloads=overloads_for(__name__, "_shadow_slot_bounds"), cache=True, parallel=True, nogil=True)
+def _shadow_slot_bounds(
+    base_dos, opt_dos, opt_starts, unit_lo, unit_hi, win, sample_idx, c0, c1, founders, out_dhi, out_dlo
+):
+    """Exact two-sided tropical-potential per-option score deltas for lossless shadow B&B (F053).
+
+    For each sample ``s = sample_idx[si]``:
+      1. Upper bound on ``F_s(P) - F_s(P_0)`` via dual potential ``psi_b(q) = F_0 - beta_b(q)``:
+         zero slack on every non-carrier whose optimal path avoids the focal row.
+      2. Lower bound on ``F_s(P) - F_s(P_0)`` via Bellman-consistent optimal-path boundary states
+         ``(q_l[u], q_r[u])`` of ``P_0``: zero slack on every non-carrier and zero gap at ``P_0``.
+    """
+    n_s = len(sample_idx)
+    n_u = len(unit_lo)
+    sites = sites_of(win)
+    states = founders * (founders + 1) // 2
+    zero = np.int64(0)
+    cover(win, zero, sites, c0, c1, np.bool_(False))
+    for si in prange(n_s):
+        s = sample_idx[si]
+        R = np.empty(founders)
+        e = np.empty(ASSEMBLY_CODES)
+        beta_l = np.empty((n_u, states))
+        beta_r = np.empty((n_u, states))
+        row = np.zeros(states)
+        cur_site = sites
+        for u in range(n_u - 1, -1, -1):
+            hi_u = unit_hi[u]
+            lo_u = unit_lo[u]
+            if hi_u < cur_site:
+                backward_sites(row, base_dos, zero, win, s, hi_u, cur_site, R, e)
+            for q in range(states):
+                beta_r[u, q] = row[q]
+            backward_sites(row, base_dos, zero, win, s, lo_u, hi_u, R, e)
+            for q in range(states):
+                beta_l[u, q] = row[q]
+            cur_site = lo_u
+        if cur_site > 0:
+            backward_sites(row, base_dos, zero, win, s, zero, cur_site, R, e)
+        f0 = row_max(row)
+        fwd = np.zeros(states)
+        cur_site = zero
+        q_l = np.empty(n_u, np.int64)
+        q_r = np.empty(n_u, np.int64)
+        m0_u = np.empty(n_u, np.float64)
+        for u in range(n_u):
+            lo_u = unit_lo[u]
+            hi_u = unit_hi[u]
+            if lo_u > cur_site:
+                forward_sites(fwd, base_dos, zero, win, s, cur_site, lo_u, R, e)
+            best_q = 0
+            best_v = fwd[0] + beta_l[u, 0]
+            for q in range(1, states):
+                v = fwd[q] + beta_l[u, q]
+                if v > best_v:
+                    best_v = v
+                    best_q = q
+            q_l[u] = best_q
+            for q in range(states):
+                fwd[q] = -np.inf
+            fwd[best_q] = 0.0
+            forward_sites(fwd, base_dos, zero, win, s, lo_u, hi_u, R, e)
+            best_qr = 0
+            best_vr = fwd[0] + beta_r[u, 0]
+            for q in range(1, states):
+                v = fwd[q] + beta_r[u, q]
+                if v > best_vr:
+                    best_vr = v
+                    best_qr = q
+            q_r[u] = best_qr
+            m0_u[u] = fwd[best_qr]
+            for q in range(states):
+                fwd[q] = -np.inf
+            fwd[best_qr] = 0.0
+            cur_site = hi_u
+        opt_site_off = zero
+        for u in range(n_u):
+            lo_u = unit_lo[u]
+            hi_u = unit_hi[u]
+            w_u = hi_u - lo_u
+            ql = q_l[u]
+            qr = q_r[u]
+            m0 = m0_u[u]
+            o0 = opt_starts[u]
+            o1 = opt_starts[u + 1]
+            for oi in range(o0, o1):
+                for q in range(states):
+                    row[q] = f0 - beta_l[u, q]
+                forward_sites(row, opt_dos, lo_u - opt_site_off, win, s, lo_u, hi_u, R, e)
+                mx = -np.inf
+                for q in range(states):
+                    dv = row[q] - (f0 - beta_r[u, q])
+                    if dv > mx:
+                        mx = dv
+                out_dhi[si, oi] = mx
+                for q in range(states):
+                    row[q] = -np.inf
+                row[ql] = 0.0
+                forward_sites(row, opt_dos, lo_u - opt_site_off, win, s, lo_u, hi_u, R, e)
+                out_dlo[si, oi] = row[qr] - m0
+                opt_site_off += w_u
+
+
+def _compute_shadow_slot_bounds(engine, choices, shape, incumbent, view, budget):
+    """Build exact additive ``slot_bounds`` around ``incumbent`` for lossless shadow B&B, or None if ineligible."""
+    from .fit import SweepEngine
+
+    if getattr(type(engine), "per_sample", None) is not SweepEngine.per_sample or "per_sample" in getattr(
+        engine, "__dict__", {}
+    ):
+        return None
+    founders, blocks = shape
+    ws = getattr(engine, "workspace", None)
+    if ws is None or not hasattr(ws, "leaves") or not hasattr(ws, "windows"):
+        return None
+    varying = [i for i, opts in enumerate(choices) if len(opts) > 1]
+    if len(varying) < 2:
+        return None
+    # Each varying block must have at most one varying founder cell so slots map 1-to-1 to blocks.
+    seen_blocks: dict[int, int] = {}
+    for cell in varying:
+        b = cell % blocks
+        if b in seen_blocks:
+            return None
+        seen_blocks[b] = cell
+    unit_blocks = sorted(seen_blocks)
+    unit_cells = [seen_blocks[b] for b in unit_blocks]
+    sites = int(ws.offsets[-1])
+    states = founders * (founders + 1) // 2
+    if sites <= 0 or states <= 0 or sites * states > SCORE_DOSAGE_BYTES:
+        return None
+    n_u = len(unit_blocks)
+    if n_u * states * 16 > 16 << 20:
+        return None
+    unit_lo = np.asarray([ws.offsets[b] for b in unit_blocks], np.int64)
+    unit_hi = np.asarray([ws.offsets[b + 1] for b in unit_blocks], np.int64)
+    opt_counts = [len(choices[c]) for c in unit_cells]
+    total_opt_sites = sum(int(unit_hi[u] - unit_lo[u]) * opt_counts[u] for u in range(n_u))
+    if total_opt_sites <= 0 or total_opt_sites * states > SCORE_DOSAGE_BYTES:
+        return None
+    inc_panel = np.asarray(incumbent, np.int64).reshape(shape)
+    first, second = unordered_pairs(founders)
+    with budget.scope(sample_threads(ws.samples, budget)):
+        base_haps = selected_alleles(ws.leaves, ws.offsets, np.ascontiguousarray(inc_panel))
+        base_dos = pair_dosages(base_haps, first, second, 0, sites)
+    opt_haps_list = []
+    for u, (b, cell) in enumerate(zip(unit_blocks, unit_cells, strict=True)):
+        leaf = ws.leaves[b]
+        if leaf.ndim != 2:
+            return None
+        f_idx = cell // blocks
+        col_base = inc_panel[:, b].copy()
+        for opt_val in choices[cell]:
+            col_base[f_idx] = opt_val
+            if int(col_base.max()) >= leaf.shape[0] or int(col_base.min()) < 0:
+                return None
+            opt_haps_list.append(leaf[col_base])
+    opt_haps = np.ascontiguousarray(np.concatenate(opt_haps_list, axis=1), np.int16)
+    with budget.scope(sample_threads(ws.samples, budget)):
+        opt_dos = pair_dosages(opt_haps, first, second, 0, total_opt_sites)
+    del base_haps, opt_haps, opt_haps_list
+    opt_starts = np.cumsum([0] + opt_counts, dtype=np.int64)
+    n_opts = int(opt_starts[-1])
+    d_hi_sum = np.zeros(n_opts, np.float64)
+    d_lo_sum = np.zeros(n_opts, np.float64)
+    view_rows = view.rows
+    for s0, s1, _ in sample_ranges(ws.samples, budget):
+        for c0, c1 in ws.windows.sample_slices(s0, s1):
+            if view_rows is None:
+                sub_idx = np.arange(c0, c1, dtype=np.int64)
+            else:
+                lo_pos = int(np.searchsorted(view_rows, c0, side="left"))
+                hi_pos = int(np.searchsorted(view_rows, c1, side="left"))
+                sub_idx = np.ascontiguousarray(view_rows[lo_pos:hi_pos], np.int64)
+            if sub_idx.size == 0:
+                continue
+            out_dhi = np.empty((sub_idx.size, n_opts), np.float64)
+            out_dlo = np.empty((sub_idx.size, n_opts), np.float64)
+            with budget.scope(sample_threads(int(sub_idx.size), budget)):
+                win = _ro_win(ws.windows.samples_view(founders, c0, c1))
+                _shadow_slot_bounds(
+                    base_dos, opt_dos, opt_starts, unit_lo, unit_hi, win, sub_idx, c0, c1, founders, out_dhi, out_dlo
+                )
+            d_hi_sum += out_dhi.sum(axis=0)
+            d_lo_sum += out_dlo.sum(axis=0)
+    slot_bounds: list[tuple[tuple[float, float], ...]] = [((0.0, 0.0),) for _ in range(len(choices))]
+    for u, cell in enumerate(unit_cells):
+        o0 = int(opt_starts[u])
+        inc_val = incumbent[cell]
+        bnds = []
+        for j, opt_val in enumerate(choices[cell]):
+            if opt_val == inc_val:
+                bnds.append((0.0, 0.0))
+            else:
+                # sequence_margin(P) = sequence_margin(P_0) - sum_s (F_s(P) - F_s(P_0))
+                # => lo = -sum_s d_hi, hi = -sum_s d_lo
+                lo_m = float(-d_hi_sum[o0 + j])
+                hi_m = float(-d_lo_sum[o0 + j])
+                bnds.append((lo_m, max(lo_m, hi_m)))
+        slot_bounds[cell] = tuple(bnds)
+    return tuple(slot_bounds)
 
 
 def _shadow_decision(
@@ -1751,8 +1978,32 @@ def _shadow_decision(
     family = count_criterion.ShadowDecisionFamily(
         view(larger_scores), view(smaller_scores), cost, kind=kind, config=rule, seed_key=seed_key,
     )
-    first_best = {}
-    last_best = {}
+    incumbent = tuple(options[-1] if geometry.reverse else options[0] for options in choices)
+    incumbent_shadow_vec: list[NDArray[np.float64] | None] = [None]
+    best_by_verdict: dict[bool, tuple[tuple[float, float], tuple[int, ...], NDArray[np.float64]]] = {}
+    first_by_verdict: dict[bool, tuple[tuple[float, float], tuple[int, ...], NDArray[np.float64]]] = {}
+
+    def _score_one_shadow(rows: NDArray[np.int64]) -> NDArray[np.float64]:
+        if score_cache is not None:
+            skey = b"one:" + panel_digest(rows)
+            sc = score_cache.get(skey)
+            if sc is None:
+                sc = engine.per_sample(rows, budget)
+                score_cache.put(skey, sc, sc.nbytes + 128)
+            return sc
+        return engine.per_sample(rows, budget)
+
+    def _record_shadow(cells: tuple[int, ...], shadow: NDArray[np.float64], verdict: bool, rank: tuple[float, float]):
+        if cells == incumbent and incumbent_shadow_vec[0] is None:
+            incumbent_shadow_vec[0] = shadow.copy()
+        prev_f = first_by_verdict.get(verdict)
+        if prev_f is None or rank < prev_f[0] or (rank == prev_f[0] and cells < prev_f[1]):
+            first_by_verdict[verdict] = (rank, cells, shadow.copy())
+        prev_b = best_by_verdict.get(verdict)
+        if prev_b is None or rank < prev_b[0] or (
+            rank == prev_b[0] and (cells > prev_b[1] if geometry.reverse else cells < prev_b[1])
+        ):
+            best_by_verdict[verdict] = (rank, cells, shadow.copy())
 
     def evaluate(paths, multiple):
         cache_kw = {} if score_cache is None else {"score_cache": score_cache}
@@ -1763,29 +2014,34 @@ def _shadow_decision(
             member_scores = _bounded_family_scores(engine, choices, paths, larger.shape, budget, **cache_kw)
         decisions = []
         for m, cells in enumerate(paths):
-            rows = np.asarray(cells, np.int64).reshape(larger.shape)
-            if member_scores is not None:
-                scores = member_scores[m]
-            elif score_cache is not None:
-                skey = b"one:" + panel_digest(rows)
-                scores = score_cache.get(skey)
-                if scores is None:
-                    scores = engine.per_sample(rows, budget)
-                    score_cache.put(skey, scores, scores.nbytes + 128)
-            else:
-                scores = engine.per_sample(rows, budget)
+            cells_t = tuple(int(x) for x in cells)
+            rows = np.asarray(cells_t, np.int64).reshape(larger.shape)
+            scores = member_scores[m] if member_scores is not None else _score_one_shadow(rows)
             shadow = view(scores)
             sequence = _SequenceRank(*_point_margins(family.larger, shadow, cost))
             verdict = family.total.passes and sequence.margin > 0.0
-            point = _ShadowPoint(verdict, min(family.total.margin, sequence.margin), sequence)
+            point = _ShadowPoint(verdict, min(family.total.margin, sequence.margin), sequence, cells_t)
             decisions.append(point)
-            rank = (point.margin, sequence.loso_margin)
-            if verdict not in first_best or rank < first_best[verdict][0]:
-                first_best[verdict] = (rank, shadow.copy())
-                last_best[verdict] = first_best[verdict]
-            elif geometry.reverse and rank == first_best[verdict][0]:
-                last_best[verdict] = (rank, shadow.copy())
+            _record_shadow(cells_t, shadow, verdict, (point.margin, sequence.loso_margin))
         return decisions
+
+    # Wire lossless tropical-potential branch-and-bound on multi-block shadow families (> 4 combinations)
+    # when total passes so large K=30 shadow families certify in ~1-2 evaluations instead of 2,048 (F053).
+    slot_bounds = None
+    base_margin = None
+    n_comb = 1
+    for opts in choices:
+        if len(opts) > 1:
+            n_comb *= len(opts)
+            if n_comb > 4:
+                break
+    if family.total.passes and n_comb > 4 and int(rule.shadow_combinations) >= 1:
+        sb = _compute_shadow_slot_bounds(engine, choices, larger.shape, incumbent, view, budget)
+        if sb is not None:
+            inc_rows = np.asarray(incumbent, np.int64).reshape(larger.shape)
+            inc_shadow = view(_score_one_shadow(inc_rows))
+            base_margin = _point_margins(family.larger, inc_shadow, cost)[0]
+            slot_bounds = sb
 
     winner, details = shadow_family_decision(
         choices,
@@ -1795,11 +2051,20 @@ def _shadow_decision(
         rule,
         evaluate,
         reverse=geometry.reverse,
+        slot_bounds=slot_bounds,
+        base_margin=base_margin,
+        track_min_accept=decision_options is not None,
     )
-    chosen = last_best if geometry.reverse else first_best
-    decision = family.decide(chosen[winner.accept_larger][1])
+    best_entry = best_by_verdict[winner.accept_larger]
+    if winner.cells == best_entry[1]:
+        chosen_shadow = best_entry[2]
+    elif incumbent_shadow_vec[0] is not None and winner.cells == incumbent:
+        chosen_shadow = incumbent_shadow_vec[0]
+    else:
+        chosen_shadow = view(_score_one_shadow(np.asarray(winner.cells, np.int64).reshape(larger.shape)))
+    decision = family.decide(chosen_shadow)
     if decision_options is not None:
-        decision_options.extend(family.decide(scores) for _, scores in first_best.values())
+        decision_options.extend(family.decide(item[2]) for item in first_by_verdict.values())
     details.pop("incumbent_shadow")  # join-only path diagnostic; preserve refinement record shape
     for key in ("verdicts", "sequence_margins", "sequence_loso_margins"):
         details[key] = tuple(details[key])
@@ -2699,8 +2964,7 @@ def _tied_resolution(members, pick, outcomes, refits, X, engine, budget):
         )
     if len(distinct) > 1:
         flags["alternatives"] = tuple(distinct)
-        with _window_lease(getattr(engine, "workspace", None), len(distinct[0])):
-            counts = {panel: engine.minimum_switches(np.asarray(panel, np.int64), budget) for panel in distinct}
+        counts = _switches_many(engine, distinct, budget, "founder_refinement tied resolution switches")
         minimum = min(counts.values())
         eligible = [p for p in tied if counts[panel_of(p)] == minimum]
         winner = ties.conv_sorted(eligible, key=panel_of, reverse=engine.reverse)[0]
@@ -2927,6 +3191,36 @@ def _terminal_candidates(candidate_fits, ancestry, ancestry_labels, best_fit):
     return eligible_fits
 
 
+def _switches_many(engine, panels, budget, label):
+    """Exact minimum switches for ``panels``, reusing cached ledger values and evaluating misses concurrently (F011)."""
+    ws = getattr(engine, "workspace", None)
+    ledger = getattr(engine, "ledger", None)
+    get_sw = None if ledger is None else getattr(ledger, "get_minimum_switches", None)
+    out = {}
+    missing = []
+    for key in panels:
+        cached = None if get_sw is None else get_sw(key)
+        if cached is not None:
+            out[key] = int(cached)
+        else:
+            missing.append(key)
+    if len(missing) == 1:
+        key = missing[0]
+        with _window_lease(ws, len(key)):
+            out[key] = int(engine.minimum_switches(np.asarray(key, np.int64), budget))
+    elif len(missing) > 1:
+        def _run_one(key, child):
+            with _window_lease(ws, len(key)):
+                return int(engine.minimum_switches(np.asarray(key, np.int64), child))
+
+        for index, val in budget.concurrent(
+            [lambda child, k=k: _run_one(k, child) for k in missing],
+            label=label,
+        ):
+            out[missing[index]] = val
+    return out
+
+
 @_gated
 def _terminal_family(engine, candidate_fits, final, scores, budget):
     """Current same-K equal-F candidates, rescored together; discarded histories stay out.
@@ -2938,20 +3232,27 @@ def _terminal_family(engine, candidate_fits, final, scores, budget):
     returned = tie_rules.panel_key(final.rows)
     total = panel_objective(scores)
     candidates = {returned: (total, final)}
+    known_switches: dict[Any, int] = {}
     for fit in candidate_fits:
         if len(fit.rows) != len(final.rows):
             continue
         panel = tie_rules.panel_key(fit.rows)
         if panel not in candidates or candidates[panel][1] is None:
             candidates[panel] = (float(fit.summary.F), fit)
+        ms = getattr(fit.summary, "minimum_switches", None)
+        if ms is not None:
+            known_switches.setdefault(panel, int(ms))
         tied = getattr(fit.summary, "tied_panels", ())
         values = getattr(fit.summary, "tied_scores", ())
-        for i, panel in enumerate(tied):
-            panel = tie_rules.panel_key(np.asarray(panel))
+        tsw = getattr(fit.summary, "tied_switches", ())
+        for i, tpanel in enumerate(tied):
+            tpanel = tie_rules.panel_key(np.asarray(tpanel))
             # Old fit records lack the panel/score correspondence. They are scored
             # afresh only when they could belong to the returned objective class.
             value = float(values[i]) if len(values) == len(tied) else float(fit.summary.F)
-            candidates.setdefault(panel, (value, None))
+            candidates.setdefault(tpanel, (value, None))
+            if len(tsw) == len(tied):
+                known_switches.setdefault(tpanel, int(tsw[i]))
     scale = max(abs(item[0]) for item in candidates.values())
     quantum = tie_rules.quantum("refine_F", scale)
     keys = sorted(candidates)
@@ -2982,8 +3283,10 @@ def _terminal_family(engine, candidate_fits, final, scores, budget):
     live = tuple(sorted(possible[int(i)] for i in classes.members(current_class)))
     if len(live) < 2:
         return final, scores, ()
-    with _window_lease(getattr(engine, "workspace", None), len(live[0])):
-        switches = {key: engine.minimum_switches(np.asarray(key, np.int64), budget) for key in live}
+    switches = {key: known_switches[key] for key in live if key in known_switches}
+    need_sw = [key for key in live if key not in switches]
+    if need_sw:
+        switches.update(_switches_many(engine, need_sw, budget, "founder_refinement terminal switches"))
     # converge() already chooses this prior within a two-direction tie, so at
     # least one actual Fit supplies a minimum-count representative and its weak
     # junctions. Do not attach another panel's weak-junction diagnostics.
@@ -3452,7 +3755,7 @@ def _count_pass_point(
         can_skip_bound = use_bound and not without and not low_distinct and gate_allows_skip
         if use_bound and not without:
             excluded = False
-            with _decision_gate(engine):
+            with _decision_gate(engine, nbytes=FAMILY_BYTES):
                 terms = cost.at(K, include_start=False)
                 if gate is None or (universal and can_skip_bound):
                     gate_open = True
@@ -3504,7 +3807,6 @@ def _count_pass_point(
                         )
                         bound_kind = "deletion_summed"
                         if excluded and proof is not None:
-                            proof.clear()
                             proof[proof_key] = (optimistic, band_bound, tolerance)
                         if not excluded and ws.blocks >= 2:
                             # Coupled 2-block Lagrangian dual + R_b > K pigeonhole bound (A20-03): tightens
@@ -4632,6 +4934,8 @@ def count_pass(
 
     with _window_lease(getattr(engine, "workspace", None), counts[0]):
         if len(survivors) > 1:
+            distinct_surv = list(dict.fromkeys(tie_rules.panel_key(state["result"].rows) for state in survivors))
+            switch_cache.update(_switches_many(engine, distinct_surv, budget, "founder_refinement survivor switches"))
             switches = [
                 _terminal_switches(tie_rules.panel_key(state["result"].rows), state["result"].rows)
                 for state in survivors

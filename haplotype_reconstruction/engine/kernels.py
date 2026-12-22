@@ -14,6 +14,7 @@ import fcntl
 import functools
 import hashlib
 import io
+import json
 import logging
 import os
 import pickle
@@ -70,6 +71,7 @@ KERNEL_SCRATCH_FREE_BYTES = 4 << 30
 KERNEL_CACHE_BYTES = 2 << 30
 _CACHE_MARKER = ".haplotype-reconstruction-kernel-cache"
 _SNAPSHOT = "cache.tar"
+_SNAPSHOT_INDEX = "cache.listing.json"
 _MANIFEST = "manifest.pkl"
 _PACKAGE = "haplotype_reconstruction"
 _INDEX_SUFFIX = f".py{sys.version_info[0]}{sys.version_info[1]}{getattr(sys, 'abiflags', '')}.nbi"
@@ -193,7 +195,7 @@ def _prune(root: Path, keep: str) -> None:
             os.close(descriptor)  # releases the exclusive lock
 
 
-_RACY_STAT_NS = 10_000_000  # 10 ms guard against same-tick equal-length edits on coarse filesystems
+_RACY_STAT_NS = 2_000_000_000  # 2 s guard against same-tick equal-length edits on 1 s-granularity filesystems (Lustre/NFS)
 _PACKAGE_DIGEST_CACHE: dict[Path, tuple[tuple, str]] = {}
 _FIXED_PACKAGE_DIGEST: dict[Path, str] = {}
 _PACKAGE_MODULES_CACHE: dict[Path, tuple[tuple, frozenset[str]]] = {}
@@ -1024,6 +1026,61 @@ def publish(state: CacheState | None) -> None:
         _LOG.warning("could not publish kernel cache to %s (%s: %s)", state.store, type(error).__name__, error)
 
 
+def _read_snapshot_listing(
+    snapshot: Path, index_path: Path
+) -> tuple[int, int, int | None, dict[str, tuple[int, int]]] | None:
+    """Return ``(size, mtime_ns, ino, {relpath: (size, mtime_ns)})`` for ``snapshot`` if it still matches stat()."""
+    try:
+        st = snapshot.stat()
+        meta = json.loads(index_path.read_bytes().decode())
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    if meta.get("size") != st.st_size or meta.get("mtime_ns") != st.st_mtime_ns:
+        return None
+    saved_ino = meta.get("ino")
+    if saved_ino is not None and saved_ino != st.st_ino:
+        return None
+    raw_files = meta.get("files")
+    if not isinstance(raw_files, list):
+        return None
+    try:
+        listing = {str(name): (int(sz), int(mt)) for name, sz, mt in raw_files}
+    except (ValueError, TypeError):
+        return None
+    return st.st_size, st.st_mtime_ns, (int(saved_ino) if saved_ino is not None else None), listing
+
+
+def _copy_fd_range(src_fd: int, dst_fd: int, offset: int, length: int) -> None:
+    """Copy ``length`` bytes from ``src_fd`` at ``offset`` into ``dst_fd`` using copy_file_range when available."""
+    remaining = length
+    pos = offset
+    copy_range = getattr(os, "copy_file_range", None)
+    if copy_range is not None:
+        while remaining > 0:
+            try:
+                copied = copy_range(src_fd, dst_fd, remaining, offset_src=pos)
+            except OSError:
+                break
+            if copied == 0:
+                raise OSError("unexpected EOF copying kernel snapshot")
+            pos += copied
+            remaining -= copied
+        if remaining == 0:
+            return
+    while remaining > 0:
+        chunk = os.pread(src_fd, min(1 << 20, remaining), pos)
+        if not chunk:
+            raise OSError("unexpected EOF copying kernel snapshot")
+        view = memoryview(chunk)
+        written = 0
+        while written < len(view):
+            written += os.write(dst_fd, view[written:])
+        pos += len(chunk)
+        remaining -= len(chunk)
+
+
 def _publish(state: CacheState) -> None:
     from numba.core.serialize import dumps
 
@@ -1033,12 +1090,20 @@ def _publish(state: CacheState) -> None:
     changed = bool(files) and not (state.published and files == state.baseline)
     if not (changed or state.stale):
         return
-    overloads = _cached_overloads(cache_directory)
+    directory = store / key
+    snapshot = directory / _SNAPSHOT
+    index_path = directory / _SNAPSHOT_INDEX
+    manifest_path = directory / _MANIFEST
+    saved_meta = _read_snapshot_listing(snapshot, index_path) if changed else None
+    saved_listing = saved_meta[3] if saved_meta is not None else None
+    if changed and saved_listing is not None and saved_listing == files:
+        # Existing published archive already holds the exact cache listing; skip full 254 MB rewrite (F229).
+        changed = False
+        if not state.stale and manifest_path.exists():
+            return
     store.mkdir(parents=True, exist_ok=True)
     if changed:
-        directory = store / key
         directory.mkdir(parents=True, exist_ok=True)
-        snapshot = directory / _SNAPSHOT
         fd, tmp_name = tempfile.mkstemp(prefix=f".{_SNAPSHOT}.", suffix=".tmp", dir=directory)
         temporary = Path(tmp_name)
         functions: dict[tuple[str, str], list[str]] = {}
@@ -1050,6 +1115,26 @@ def _publish(state: CacheState) -> None:
                 functions.setdefault((parts[0], base), []).append(parts[1])
             else:
                 others.append(name)
+        changed_funcs: set[tuple[str, str]] | None = None
+        if saved_listing is not None and snapshot.exists():
+            changed_funcs = set()
+            for (subdir, base), listed_names in functions.items():
+                if any(saved_listing.get(f"{subdir}/{fname}") != files.get(f"{subdir}/{fname}") for fname in listed_names):
+                    changed_funcs.add((subdir, base))
+            # Also detect removed members belonging to any remaining function.
+            for prev_name in saved_listing:
+                if prev_name not in files:
+                    parts = Path(prev_name).parts
+                    base = _cache_function_base(parts[1]) if len(parts) == 2 else None
+                    if base is not None and (parts[0], base) in functions:
+                        changed_funcs.add((parts[0], base))
+        incremental = (
+            saved_meta is not None
+            and changed_funcs is not None
+            and len(functions) > 0
+            and len(changed_funcs) * 2 < len(functions)
+            and all(saved_listing.get(name) == files.get(name) for name in others)
+        )
         try:
             import numba
             from numba.core.compiler_lock import global_compiler_lock
@@ -1060,68 +1145,172 @@ def _publish(state: CacheState) -> None:
                 info.size = len(data)
                 archive.addfile(info, io.BytesIO(data))
 
-            with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w") as archive:
-                for (subdir, base), listed_names in sorted(functions.items()):
-                    subdir_path = cache_directory / subdir
-                    index_name = f"{base}.nbi"
-                    index = subdir_path / index_name
-                    with global_compiler_lock, _compile_lock(f"{index}.lock"):
-                        try:
-                            index_bytes = index.read_bytes()
-                        except FileNotFoundError:
-                            continue
-                        names_set = {index_name}
-                        parsed = False
-                        try:
-                            # Read this function's .nbi inside its exclusive lock so a concurrent compile
-                            # cannot leave the archived index referencing an omitted .nbc without rescanning
-                            # the entire cache subdirectory per function.
-                            buf = io.BytesIO(index_bytes)
-                            if pickle.load(buf) == numba.__version__:
-                                _, idx_map = pickle.loads(buf.read())
-                                if isinstance(idx_map, dict):
-                                    names_set.update(v for v in idx_map.values() if isinstance(v, str))
-                                    parsed = True
-                        except Exception:
-                            pass
-                        extra_names: set[str] = set()
-                        if parsed:
-                            extra_names = set(listed_names) - names_set
+            def add_file(archive: tarfile.TarFile, member_name: str, source_path: Path) -> None:
+                st = source_path.stat()
+                info = tarfile.TarInfo(name=member_name)
+                info.size = st.st_size
+                with source_path.open("rb") as src_handle:
+                    archive.addfile(info, src_handle)
+
+            archived_members: set[str] = set()
+            with os.fdopen(fd, "wb") as raw:
+                preserved_members: set[str] = set()
+                if incremental:
+                    assert saved_meta is not None and changed_funcs is not None
+                    saved_size, saved_mtime_ns, saved_ino, _ = saved_meta
+                    src_fd: int | None = None
+                    try:
+                        # Open snapshot once by fd and verify fstat matches saved_meta to prevent TOCTOU (HIGH-9).
+                        src_fd = os.open(snapshot, os.O_RDONLY)
+                        src_st = os.fstat(src_fd)
+                        if (
+                            src_st.st_size != saved_size
+                            or src_st.st_mtime_ns != saved_mtime_ns
+                            or (saved_ino is not None and src_st.st_ino != saved_ino)
+                        ):
+                            incremental = False
                         else:
-                            names_set.update(
-                                entry.name
-                                for entry in os.scandir(subdir_path)
-                                if entry.is_file() and _cache_function_base(entry.name) == base
-                            )
-                        entries: list[tuple[str, bytes]] = []
-                        try:
-                            for fname in sorted(names_set | extra_names):
-                                member = f"{subdir}/{fname}"
-                                if fname == index_name:
-                                    entries.append((member, index_bytes))
-                                elif fname in extra_names:
+                            dup_fd = os.dup(src_fd)
+                            try:
+                                old_fh = os.fdopen(dup_fd, "rb")
+                            except BaseException:
+                                os.close(dup_fd)
+                                raise
+                            with old_fh, tarfile.open(fileobj=old_fh, mode="r:") as old_archive:
+                                members = old_archive.getmembers()
+                            old_names = {member.name for member in members}
+                            # Repack any function missing a listed file from the old archive (prevents permanent omission).
+                            for (subdir, base), listed_names in functions.items():
+                                if (subdir, base) not in changed_funcs and not all(
+                                    f"{subdir}/{fname}" in old_names for fname in listed_names
+                                ):
+                                    changed_funcs.add((subdir, base))
+                            spans: list[tuple[int, int]] = []
+                            for member in members:
+                                mname = member.name
+                                if mname not in files:
+                                    continue
+                                parts = Path(mname).parts
+                                base = _cache_function_base(parts[1]) if len(parts) == 2 else None
+                                if base is not None and (parts[0], base) in changed_funcs:
+                                    continue
+                                end_off = member.offset_data + ((member.size + 511) & ~511)
+                                if spans and spans[-1][1] == member.offset:
+                                    spans[-1] = (spans[-1][0], end_off)
+                                else:
+                                    spans.append((member.offset, end_off))
+                                preserved_members.add(mname)
+                            raw.flush()
+                            dst_fd = raw.fileno()
+                            for start_off, end_off in spans:
+                                _copy_fd_range(src_fd, dst_fd, start_off, end_off - start_off)
+                            raw.seek(0, os.SEEK_END)
+                            archived_members.update(preserved_members)
+                    except (OSError, tarfile.TarError):
+                        raw.seek(0)
+                        raw.truncate(0)
+                        preserved_members.clear()
+                        archived_members.clear()
+                        incremental = False
+                    finally:
+                        if src_fd is not None:
+                            os.close(src_fd)
+                with tarfile.open(fileobj=raw, mode="w", copybufsize=1 << 20) as archive:
+                    funcs_to_pack = sorted(changed_funcs) if incremental and changed_funcs is not None else sorted(functions)
+                    for subdir, base in funcs_to_pack:
+                        listed_names = functions[(subdir, base)]
+                        subdir_path = cache_directory / subdir
+                        index_name = f"{base}.nbi"
+                        index = subdir_path / index_name
+                        with global_compiler_lock, _compile_lock(f"{index}.lock"):
+                            try:
+                                index_bytes = index.read_bytes()
+                            except FileNotFoundError:
+                                continue
+                            names_set = {index_name}
+                            parsed = False
+                            try:
+                                # Read this function's .nbi inside its exclusive lock so a concurrent compile
+                                # cannot leave the archived index referencing an omitted .nbc without rescanning
+                                # the entire cache subdirectory per function.
+                                buf = io.BytesIO(index_bytes)
+                                if pickle.load(buf) == numba.__version__:
+                                    _, idx_map = pickle.loads(buf.read())
+                                    if isinstance(idx_map, dict):
+                                        names_set.update(v for v in idx_map.values() if isinstance(v, str))
+                                        parsed = True
+                            except Exception:
+                                pass
+                            extra_names: set[str] = set()
+                            if parsed:
+                                extra_names = set(listed_names) - names_set
+                            else:
+                                names_set.update(
+                                    entry.name
+                                    for entry in os.scandir(subdir_path)
+                                    if entry.is_file() and _cache_function_base(entry.name) == base
+                                )
+                            planned: list[tuple[str, bytes | Path]] = []
+                            try:
+                                for fname in sorted(names_set | extra_names):
+                                    member = f"{subdir}/{fname}"
+                                    if fname == index_name:
+                                        planned.append((member, index_bytes))
+                                    elif fname in extra_names:
+                                        src = subdir_path / fname
+                                        if src.exists():
+                                            planned.append((member, src))
+                                    else:
+                                        src = subdir_path / fname
+                                        if not src.exists():
+                                            raise FileNotFoundError(src)
+                                        planned.append((member, src))
+                            except FileNotFoundError:
+                                continue
+                            for member, item in planned:
+                                if isinstance(item, bytes):
+                                    add_bytes(archive, member, item)
+                                    archived_members.add(member)
+                                else:
                                     try:
-                                        entries.append((member, (subdir_path / fname).read_bytes()))
+                                        add_file(archive, member, item)
+                                        archived_members.add(member)
                                     except FileNotFoundError:
                                         continue
-                                else:
-                                    entries.append((member, (subdir_path / fname).read_bytes()))
+                    for name in others:
+                        if name in preserved_members:
+                            continue
+                        try:
+                            add_file(archive, name, cache_directory / name)
+                            archived_members.add(name)
                         except FileNotFoundError:
                             continue
-                        for member, data in entries:
-                            add_bytes(archive, member, data)
-                for name in others:
-                    try:
-                        data = (cache_directory / name).read_bytes()
-                    except FileNotFoundError:
-                        continue
-                    add_bytes(archive, name, data)
+                raw.flush()
+                snap_st = os.fstat(raw.fileno())
             os.replace(temporary, snapshot)
+            try:
+                _write_atomically(
+                    index_path,
+                    json.dumps(
+                        {
+                            "size": snap_st.st_size,
+                            "mtime_ns": snap_st.st_mtime_ns,
+                            "ino": snap_st.st_ino,
+                            "files": [
+                                [n, sz, mt] for n, (sz, mt) in sorted(files.items()) if n in archived_members
+                            ],
+                        },
+                        separators=(",", ":"),
+                    ).encode(),
+                )
+            except OSError:
+                pass
         finally:
             temporary.unlink(missing_ok=True)
-    (store / key).mkdir(parents=True, exist_ok=True)
+    overloads = _cached_overloads(cache_directory)
+    directory.mkdir(parents=True, exist_ok=True)
     _write_atomically(
-        store / key / _MANIFEST,
+        manifest_path,
         dumps(
             dict(
                 overloads={name: tuple(sigs) for name, sigs in overloads.items()},

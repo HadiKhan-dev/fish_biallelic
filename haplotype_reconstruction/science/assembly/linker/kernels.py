@@ -25,12 +25,6 @@ from haplotype_reconstruction.core.kernels import kernel
 
 from ..parameters import LINKER_EDGE_PRODUCT_FOUNDERS as _EDGE_PRODUCT_FOUNDERS
 
-# Bound on the total exponent spread of a diploid product (not of each factor alone).
-from ..parameters import LINKER_MAX_PRODUCT_LOG_RANGE as _MAX_PRODUCT_LOG_RANGE
-
-# Haplotype counts from which propagation (16) and edge counts (12) use matrix products.
-from ..parameters import LINKER_PROPAGATION_PRODUCT_FOUNDERS as _PROPAGATION_PRODUCT_FOUNDERS
-
 
 @kernel(overloads="f64[2]", cache=True, nogil=True)
 def entrywise_log(probabilities: np.ndarray) -> np.ndarray:
@@ -58,14 +52,21 @@ def log_matmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         for j in range(b.shape[1]):
             peak = -np.inf
             for k in range(a.shape[1]):
-                peak = max(peak, a[i, k] + b[k, j])
+                v = a[i, k] + b[k, j]
+                if v > peak:
+                    peak = v
             if not np.isfinite(peak):
                 continue
             total = 0.0
             for k in range(a.shape[1]):
-                total += math.exp(a[i, k] + b[k, j] - peak)
+                dv = a[i, k] + b[k, j] - peak
+                if dv > -38.0:
+                    total += 1.0 if dv == 0.0 else math.exp(dv)
             out[i, j] = peak + math.log(total)
     return out
+
+
+_SAFE_LINEAR_FLOOR = 1e-270
 
 
 @kernel(overloads="f64[2], f64[2]", cache=True, parallel=True, nogil=True)
@@ -81,49 +82,102 @@ def _log_propagation(scores, log_transition):
                 largest = -np.inf
                 for a in range(n_left):
                     value = scores[sample, a * n_left + b] + log_transition[a, c]
-                    largest = max(largest, value)
+                    if value > largest:
+                        largest = value
                 if largest == -np.inf:
                     intermediate[c, b] = -np.inf
                 else:
                     total = 0.0
                     for a in range(n_left):
-                        total += np.exp(scores[sample, a * n_left + b] + log_transition[a, c] - largest)
-                    intermediate[c, b] = largest + np.log(total)
+                        dv = scores[sample, a * n_left + b] + log_transition[a, c] - largest
+                        if dv > -38.0:
+                            total += 1.0 if dv == 0.0 else math.exp(dv)
+                    intermediate[c, b] = largest + math.log(total)
         for c in range(n_right):
             for d in range(n_right):
                 largest = -np.inf
                 for b in range(n_left):
-                    largest = max(largest, intermediate[c, b] + log_transition[b, d])
+                    v = intermediate[c, b] + log_transition[b, d]
+                    if v > largest:
+                        largest = v
                 if largest == -np.inf:
                     result[sample, c * n_right + d] = -np.inf
                 else:
                     total = 0.0
                     for b in range(n_left):
-                        total += np.exp(intermediate[c, b] + log_transition[b, d] - largest)
-                    result[sample, c * n_right + d] = largest + np.log(total)
+                        dv = intermediate[c, b] + log_transition[b, d] - largest
+                        if dv > -38.0:
+                            total += 1.0 if dv == 0.0 else math.exp(dv)
+                    result[sample, c * n_right + d] = largest + math.log(total)
     return result
 
 
 @kernel(overloads="f64[2], f64[2]", cache=True, parallel=True, nogil=True)
 def _scaled_propagation(scores, log_transition):
-    """The same contraction with max-scaled matrix products where the exponent spread is safe."""
+    """Exact contraction log(T^T exp(scores[s]) T) using max-scaled BLAS with per-cell underflow repair.
+
+    Because every entry of ``exp(a - top_a)`` and ``t = exp(log_transition - top_t)`` lies in ``[0, 1]``
+    (with ``-inf`` transitions mapped to exact ``0.0``), total subnormal underflow loss into any output cell
+    is bounded by ``K^2 * 2.225e-308 < 1e-304``; every cell with ``product[c, d] >= 1e-270`` is therefore exact
+    to full float64 precision (relative error ``< 1e-34 << eps_mach``). Only cells below ``1e-270`` invoke
+    the log-domain contraction (F062).
+    """
     n_samples = scores.shape[0]
     left, right = log_transition.shape
-    result = np.empty((n_samples, right * right))
+    result = np.full((n_samples, right * right), -np.inf)
     top_t = np.max(log_transition)
-    t_range = top_t - np.min(log_transition)
-    t = np.exp(log_transition - top_t)
+    if not np.isfinite(top_t):
+        return result
+    t = np.empty((left, right), dtype=np.float64)
+    for i in range(left):
+        for j in range(right):
+            lt = log_transition[i, j]
+            t[i, j] = math.exp(lt - top_t) if np.isfinite(lt) else 0.0
     for sample in prange(n_samples):
         a = scores[sample].reshape((left, left))
         top_a = np.max(a)
-        spread = top_a - np.min(a) + 2.0 * t_range
-        if np.isfinite(spread) and spread <= _MAX_PRODUCT_LOG_RANGE:
-            # BLAS stays single-threaded; samples own Numba parallelism.
-            product = t.T @ (np.exp(a - top_a) @ t)
-            result[sample] = (np.log(product) + top_a + 2.0 * top_t).reshape(right * right)
-        else:
-            result[sample] = log_matmul(log_matmul(log_transition.T, a), log_transition).reshape(right * right)
+        if not np.isfinite(top_a):
+            continue
+        aa = np.empty((left, left), dtype=np.float64)
+        for i in range(left):
+            for j in range(left):
+                va = a[i, j]
+                aa[i, j] = math.exp(va - top_a) if np.isfinite(va) else 0.0
+        # BLAS stays single-threaded; samples own Numba parallelism.
+        product = t.T @ (aa @ t)
+        offset = top_a + 2.0 * top_t
+        need_log = False
+        for c in range(right):
+            for d in range(right):
+                pv = product[c, d]
+                if pv >= _SAFE_LINEAR_FLOOR:
+                    result[sample, c * right + d] = math.log(pv) + offset
+                else:
+                    need_log = True
+        if need_log:
+            mid_log = log_matmul(log_transition.T, a)
+            for c in range(right):
+                for d in range(right):
+                    if product[c, d] < _SAFE_LINEAR_FLOOR:
+                        peak = -np.inf
+                        for b_idx in range(left):
+                            v = mid_log[c, b_idx] + log_transition[b_idx, d]
+                            if v > peak:
+                                peak = v
+                        if np.isfinite(peak):
+                            tot = 0.0
+                            for b_idx in range(left):
+                                dv = mid_log[c, b_idx] + log_transition[b_idx, d] - peak
+                                if dv > -38.0:
+                                    tot += 1.0 if dv == 0.0 else math.exp(dv)
+                            result[sample, c * right + d] = peak + math.log(tot)
+                        else:
+                            result[sample, c * right + d] = -np.inf
     return result
+
+
+# Minimum founder count for max-scaled BLAS propagation (safe linear check + per-cell log repair).
+_PROPAGATION_BLAS_MIN_FOUNDERS = 4
 
 
 @kernel(overloads="f64[2], f64[2]", cache=True, nogil=True)
@@ -134,7 +188,7 @@ def propagate_pair_priors(scores: np.ndarray, log_transition: np.ndarray) -> np.
     Exact dense O(S (K_l^2 K_r + K_l K_r^2)) propagation with quadratic workspace; neither same-copy nor
     diagonal pair states get a special transition.
     """
-    if max(log_transition.shape) < _PROPAGATION_PRODUCT_FOUNDERS:
+    if max(log_transition.shape) < _PROPAGATION_BLAS_MIN_FOUNDERS:
         return _log_propagation(scores, log_transition)
     return _scaled_propagation(scores, log_transition)
 
@@ -271,6 +325,114 @@ def _probability_sample_counts(a, b, log_t, t, top_t):
     return out
 
 
+@kernel(overloads="f64[2]*4, f64, f64[2]", cache=True, nogil=True)
+def _probability_sample_counts_safe(a, b, log_t, t, top_t, out):
+    """Exact max-scaled cubic edge counts into ``out``; returns False only if ``z`` or a finite edge drops below ``1e-270``."""
+    left, right = log_t.shape
+    top_a = np.max(a)
+    top_b = np.max(b)
+    if not (np.isfinite(top_a) and np.isfinite(top_b)):
+        for i in range(left):
+            for j in range(right):
+                out[i, j] = -np.inf
+        return True
+    sym_a = _is_symmetric(a)
+    sym_b = _is_symmetric(b)
+    both_sym = sym_a and sym_b
+    aa = np.empty((left, left), dtype=np.float64)
+    for i in range(left):
+        for j in range(left):
+            va = a[i, j]
+            aa[i, j] = math.exp(va - top_a) if np.isfinite(va) else 0.0
+    bb = np.empty((right, right), dtype=np.float64)
+    for i in range(right):
+        for j in range(right):
+            vb = b[i, j]
+            bb[i, j] = math.exp(vb - top_b) if np.isfinite(vb) else 0.0
+    if both_sym:
+        if max(left, right) >= _EDGE_PRODUCT_FOUNDERS:
+            at = aa @ t
+            w1 = at @ bb
+        else:
+            at = np.zeros((left, right))
+            for i in range(left):
+                for k in range(left):
+                    aik = aa[i, k]
+                    for j in range(right):
+                        at[i, j] += aik * t[k, j]
+            w1 = np.zeros((left, right))
+            for i in range(left):
+                for j in range(right):
+                    acc = 0.0
+                    for k in range(right):
+                        acc += at[i, k] * bb[j, k]
+                    w1[i, j] = acc
+        z = 0.0
+        for i in range(left):
+            for j in range(right):
+                z += t[i, j] * w1[i, j]
+        if not (z >= _SAFE_LINEAR_FLOOR and math.isfinite(z)):
+            return False
+        log_z = math.log(z)
+        for i in range(left):
+            for j in range(right):
+                lt = log_t[i, j]
+                if np.isfinite(lt):
+                    wv = 2.0 * w1[i, j]
+                    if wv < _SAFE_LINEAR_FLOOR:
+                        return False
+                    out[i, j] = (math.log(wv) - log_z) + (lt - top_t)
+                else:
+                    out[i, j] = -np.inf
+        return True
+    if max(left, right) >= _EDGE_PRODUCT_FOUNDERS:
+        at = aa @ t
+        att = at if sym_a else aa.T @ t
+        w1 = at @ bb if sym_b else at @ bb.T
+        w2 = att @ bb
+    else:
+        at = np.zeros((left, right))
+        if sym_a:
+            for i in range(left):
+                for k in range(left):
+                    aik = aa[i, k]
+                    for j in range(right):
+                        at[i, j] += aik * t[k, j]
+            att = at
+        else:
+            att = np.zeros((left, right))
+            for i in range(left):
+                for k in range(left):
+                    for j in range(right):
+                        at[i, j] += aa[i, k] * t[k, j]
+                        att[i, j] += aa[k, i] * t[k, j]
+        w1 = np.zeros((left, right))
+        w2 = np.zeros((left, right))
+        for i in range(left):
+            for j in range(right):
+                for k in range(right):
+                    w1[i, j] += at[i, k] * bb[j, k]
+                    w2[i, j] += att[i, k] * bb[k, j]
+    z = 0.0
+    for i in range(left):
+        for j in range(right):
+            z += t[i, j] * w1[i, j]
+    if not (z >= _SAFE_LINEAR_FLOOR and math.isfinite(z)):
+        return False
+    log_z = math.log(z)
+    for i in range(left):
+        for j in range(right):
+            lt = log_t[i, j]
+            if np.isfinite(lt):
+                wv = w1[i, j] + w2[i, j]
+                if wv < _SAFE_LINEAR_FLOOR:
+                    return False
+                out[i, j] = (math.log(wv) - log_z) + (lt - top_t)
+            else:
+                out[i, j] = -np.inf
+    return True
+
+
 @kernel(overloads="f64[2]*3", cache=True, parallel=True, nogil=True)
 def edge_log_counts(s: np.ndarray, r: np.ndarray, log_t: np.ndarray) -> np.ndarray:
     """float64[K_l, K_r] log posterior homologue edge counts of one boundary, summed over samples.
@@ -283,30 +445,35 @@ def edge_log_counts(s: np.ndarray, r: np.ndarray, log_t: np.ndarray) -> np.ndarr
     """
     samples = s.shape[0]
     left, right = log_t.shape
-    per_sample = np.empty((samples, left, right))
+    per_sample = np.full((samples, left, right), -np.inf)
     top_t = np.max(log_t)
-    t_range = top_t - np.min(log_t)
-    # This scale and transition matrix are common to all samples on the edge.
-    t = np.exp(log_t - top_t) if np.isfinite(t_range) else np.empty((0, 0))
+    if not np.isfinite(top_t):
+        return np.full((left, right), -np.inf)
+    t = np.empty((left, right), dtype=np.float64)
+    for i in range(left):
+        for j in range(right):
+            lt = log_t[i, j]
+            t[i, j] = math.exp(lt - top_t) if np.isfinite(lt) else 0.0
     for sample in prange(samples):
         a = s[sample].reshape((left, left))
         b = r[sample].reshape((right, right))
-        spread = np.max(a) - np.min(a) + np.max(b) - np.min(b) + 2.0 * t_range
-        if np.isfinite(spread) and spread <= _MAX_PRODUCT_LOG_RANGE:
-            per_sample[sample] = _probability_sample_counts(a, b, log_t, t, top_t)
-        else:
+        if not _probability_sample_counts_safe(a, b, log_t, t, top_t, per_sample[sample]):
             per_sample[sample] = _log_sample_counts(a, b, log_t)
     result = np.full((left, right), -np.inf)
     for edge in prange(left * right):
         i, j = edge // right, edge % right
         peak = -np.inf
         for sample in range(samples):
-            peak = max(peak, per_sample[sample, i, j])
+            v = per_sample[sample, i, j]
+            if v > peak:
+                peak = v
         if not np.isfinite(peak):
             continue
         total = 0.0
         for sample in range(samples):
-            total += math.exp(per_sample[sample, i, j] - peak)
+            dv = per_sample[sample, i, j] - peak
+            if dv > -38.0:
+                total += 1.0 if dv == 0.0 else math.exp(dv)
         result[i, j] = peak + math.log(total)
     return result
 

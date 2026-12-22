@@ -16,7 +16,10 @@ from .likelihoods import (
     _WIDTH_ATTR,
     CodedLikelihoods,
     _axis_indices,
+    _coded_counts,
+    _coded_counts_serial,
     _coded_flags,
+    _coded_flags_serial,
     _columns,
     _gather_row_runs,
     _prepare_window_columns,
@@ -35,22 +38,32 @@ def gather_pairs(source: Any, dense: Any, kind: ObservationKind, samples: Any, c
     columns = _columns(columns, source.sites)
     shape = (len(selected), len(columns)) + ((2,) if kind == "counts" else ())
     result: np.ndarray = np.empty(shape, dtype=np.int32 if kind == "counts" else np.bool_)
+    if not len(selected) or not len(columns):
+        return result
     if (
-        kind == "observed"
-        and len(selected) * len(columns) >= PARALLEL_GATHER_CELLS
-        and isinstance(dense, np.ndarray)
+        isinstance(dense, np.ndarray)
         and isinstance(source.pairs, np.ndarray)
         and resident_coded(source)
     ):
-        _coded_flags(
+        parallel = len(selected) * len(columns) >= PARALLEL_GATHER_CELLS
+        if kind == "observed":
+            fn = _coded_flags if parallel else _coded_flags_serial
+            fn(
+                *coded_arguments(source, "pairs"),
+                readonly(dense, np.bool_),
+                readonly(selected, np.int64),
+                readonly(columns, np.int64),
+                result,
+            )
+            return result
+        fn_cnt = _coded_counts if parallel else _coded_counts_serial
+        fn_cnt(
             *coded_arguments(source, "pairs"),
-            readonly(dense, np.bool_),
+            readonly(dense, np.int32),
             readonly(selected, np.int64),
             readonly(columns, np.int64),
             result,
         )
-        return result
-    if not len(selected) or not len(columns):
         return result
     by_width: dict[int, list[tuple[int, int, int]]] = {}
     for target, sample in enumerate(selected.tolist()):

@@ -7,11 +7,11 @@ stretch. Figures retain the conditional rates and effective-meiosis staircase.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 import csv
 from dataclasses import fields
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ...contracts.recombination import Recombination, RecombinationMap
@@ -21,7 +21,9 @@ import numpy as np
 
 from ...core.errors import InvariantError
 from ...core.files import atomic_path
-from .tables import contig_part, record_mapping, write_contig_tables
+from .tables import contig_part, record_mapping, reuse_names, table_filename, write_contig_tables
+
+RECOMBINATION_TABLES = ("map", "crossovers", "meioses", "coverage", "junctions", "junction_members", "summary")
 
 SPAN_COLUMNS = ("parent", "child", "parent_slot", "left_bp", "right_bp", "component_id")
 """Columns in published order.
@@ -150,25 +152,69 @@ def map_figure(contig: str, curve: RecombinationMap):
     return figure
 
 
-def contig_recombination(output: str | Path, results: Results, contig: str, *, elapsed_seconds: float | None = None):
+def contig_recombination(
+    output: str | Path,
+    results: Results,
+    contig: str,
+    *,
+    elapsed_seconds: float | None = None,
+    reuse: Collection[str] = frozenset(),
+    recombination_identity: str | None = None,
+):
     """Collect one checked chromosome's cells in parallel with the other chromosomes."""
-    import pandas as pd
+    reused = reuse_names(reuse, "recombination")
+    missing_tables = frozenset(name for name in RECOMBINATION_TABLES if table_filename(name) not in reused)
+    need_pdf = "maps.pdf" not in reused
+    if not missing_tables and not need_pdf:
+        return (contig, {}), None
 
-    product = results.recombination(contig)
+    need_map = ("map" in missing_tables) or need_pdf
+    need_meioses = bool(missing_tables & {"crossovers", "meioses", "coverage"})
+    need_junctions = bool(missing_tables & {"junctions", "junction_members"})
+    need_summary = "summary" in missing_tables
+
+    if hasattr(results, "_recombination_report_fields") and (
+        recombination_identity is not None or not (need_map and need_meioses and need_junctions and need_summary)
+    ):
+        product = results._recombination_report_fields(
+            contig,
+            identity=recombination_identity,
+            need_map=need_map,
+            need_meioses=need_meioses,
+            need_junctions=need_junctions,
+            need_summary=need_summary,
+        )
+    else:
+        product = results.recombination(contig)
     if product is None:
         raise InvariantError(f"{contig}: recombination report requires a published recombination product")
-    crossovers, coverage, meioses = meiosis_tables(product)
-    junctions, members = junction_tables(product.junctions)
-    frames = {
-        "map": pd.DataFrame(map_table(product.map)),
-        "crossovers": pd.DataFrame(crossovers, columns=CROSSOVER_COLUMNS),
-        "meioses": pd.DataFrame(meioses, columns=MEIOSIS_COLUMNS),
-        "coverage": pd.DataFrame(coverage, columns=SPAN_COLUMNS),
-        "junctions": pd.DataFrame(junctions, columns=JUNCTION_COLUMNS),
-        "junction_members": pd.DataFrame(members, columns=JUNCTION_MEMBER_COLUMNS),
-        "summary": pd.DataFrame([{**record_mapping(product.summary), "elapsed_seconds": elapsed_seconds}]),
-    }
-    return contig_part(output, "recombination", contig, frames), product.map
+
+    curve = product.map if need_pdf else None
+    if not missing_tables:
+        return (contig, {}), curve
+
+    import pandas as pd
+
+    frames: dict[str, Any] = {}
+    if "map" in missing_tables:
+        frames["map"] = pd.DataFrame(map_table(product.map))
+    if need_meioses:
+        crossovers, coverage, meioses = meiosis_tables(product)
+        if "crossovers" in missing_tables:
+            frames["crossovers"] = pd.DataFrame(crossovers, columns=CROSSOVER_COLUMNS)
+        if "meioses" in missing_tables:
+            frames["meioses"] = pd.DataFrame(meioses, columns=MEIOSIS_COLUMNS)
+        if "coverage" in missing_tables:
+            frames["coverage"] = pd.DataFrame(coverage, columns=SPAN_COLUMNS)
+    if need_junctions:
+        junctions, members = junction_tables(product.junctions)
+        if "junctions" in missing_tables:
+            frames["junctions"] = pd.DataFrame(junctions, columns=JUNCTION_COLUMNS)
+        if "junction_members" in missing_tables:
+            frames["junction_members"] = pd.DataFrame(members, columns=JUNCTION_MEMBER_COLUMNS)
+    if need_summary:
+        frames["summary"] = pd.DataFrame([{**record_mapping(product.summary), "elapsed_seconds": elapsed_seconds}])
+    return contig_part(output, "recombination", contig, frames), curve
 
 
 def _patch_summary_elapsed(summary_path: Path, elapsed_seconds: Mapping[str, float]) -> None:
@@ -194,17 +240,34 @@ def _patch_summary_elapsed(summary_path: Path, elapsed_seconds: Mapping[str, flo
         writer.writerows(rows)
 
 
-def write_recombination(output, parts, *, elapsed_seconds: Mapping[str, float] | None = None) -> list[Path]:
+def write_recombination(
+    output,
+    parts,
+    *,
+    elapsed_seconds: Mapping[str, float] | None = None,
+    reuse: Collection[str] = frozenset(),
+) -> list[Path]:
     """Publish seven run-level CSVs and one PDF page per contig, in configured order."""
-    from matplotlib.backends.backend_pdf import PdfPages
-
-    written = write_contig_tables(output, "recombination", [part for part, _ in parts])
-    if elapsed_seconds:
+    if not parts:
+        return []
+    reused = reuse_names(reuse, "recombination")
+    written = write_contig_tables(
+        output,
+        "recombination",
+        [part for part, _ in parts],
+        reuse=reuse,
+        table_names=RECOMBINATION_TABLES,
+    )
+    if elapsed_seconds and "summary.csv" not in reused:
         summary_path = Path(output) / "recombination" / "summary.csv"
         if summary_path in written and summary_path.is_file():
             _patch_summary_elapsed(summary_path, elapsed_seconds)
-    if parts:
-        path = Path(output) / "recombination" / "maps.pdf"
+    path = Path(output) / "recombination" / "maps.pdf"
+    if "maps.pdf" in reused:
+        written.append(path)
+    else:
+        from matplotlib.backends.backend_pdf import PdfPages
+
         with atomic_path(path) as temporary:
             with PdfPages(temporary, metadata={"CreationDate": None}) as pages:
                 for (contig, _), curve in parts:

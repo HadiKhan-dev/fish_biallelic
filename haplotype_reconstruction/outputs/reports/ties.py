@@ -18,16 +18,17 @@ decoding only the summary entries of the records; it never feeds back into infer
 
 from __future__ import annotations
 
+import csv
 import math
 import re
 import statistics
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from ...core.ties import TieCounts
-from .tables import write_json, write_rows
+from .tables import reuse_names, write_json, write_rows
 
 FIELDS = ("decisions", "inside_tie", "wide", "boundary")
 STAGE_ORDER = ("evidence", "discovery", "local_selection", "assembly", "painting", "pedigree")
@@ -163,28 +164,82 @@ def _rows(contig, group, stage, events) -> list[dict]:
     ]
 
 
-def _contig(results, contig: str):
+def _single_identity(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping) and value:
+        values = set(value.values())
+        if len(values) == 1:
+            return next(iter(values))
+    return None
+
+
+def _read_decisions_rows(path: Path) -> list[dict]:
+    """Read intact ``ties/decisions.csv`` rows back with integer counter fields for summary aggregation."""
+    rows: list[dict] = []
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            rows.append(
+                {
+                    "contig": row["contig"],
+                    "stage": row["stage"],
+                    "records": row["records"],
+                    "kind": row["kind"],
+                    **{name: int(row[name]) for name in FIELDS},
+                }
+            )
+    return rows
+
+
+def _contig(
+    results,
+    contig: str,
+    *,
+    need_counters: bool = True,
+    need_ambiguity: bool = True,
+    painting_identity: str | None = None,
+):
     """Read only the original record groups, retaining their counter attribution."""
+    if not need_counters and not need_ambiguity:
+        return [], _Ambiguity()
     groups: dict = {}
     ambiguity = _Ambiguity()
-    for source in results.tie_sources(contig):
+    if need_counters and need_ambiguity and painting_identity is None:
+        sources = results.tie_sources(contig)
+    elif hasattr(results, "_tie_sources_subset"):
+        sources = results._tie_sources_subset(
+            contig,
+            need_counters=need_counters,
+            need_ambiguity=need_ambiguity,
+            painting_identity=painting_identity,
+        )
+    else:
+        sources = results.tie_sources(contig)
+    for source in sources:
         key = source.record_group
         found = _group_of(key)
         if found is None:
-            if key == FINAL_ASSEMBLY:
+            if need_ambiguity and key == FINAL_ASSEMBLY:
                 ambiguity.final_calls(source.count_calls)
             continue
         group, stage = found
-        sink = groups.setdefault((stage, group), {})
-        for counters in source.counters:
-            add_events(counters, sink)
-        if stage == "discovery":
-            ambiguity.discovery(source.discovery)
-        elif group.startswith("assembly/") and group.endswith("/refine"):
-            ambiguity.refinement(source.refinement_agreement)
+        if need_counters:
+            sink = groups.setdefault((stage, group), {})
+            for counters in source.counters:
+                add_events(counters, sink)
+        if need_ambiguity:
+            if stage == "discovery":
+                ambiguity.discovery(source.discovery)
+            elif group.startswith("assembly/") and group.endswith("/refine"):
+                ambiguity.refinement(source.refinement_agreement)
     rows = []
-    for (stage, group), events in sorted(groups.items(), key=lambda item: (STAGE_ORDER.index(item[0][0]), item[0][1])):
-        rows += _rows(contig, group, stage, events)
+    if need_counters:
+        for (stage, group), events in sorted(
+            groups.items(), key=lambda item: (STAGE_ORDER.index(item[0][0]), item[0][1])
+        ):
+            rows += _rows(contig, group, stage, events)
     return rows, ambiguity
 
 
@@ -235,9 +290,27 @@ def stage_totals(kinds: dict) -> dict:
     return out
 
 
-def contig_ties(results, contig: str):
+def contig_ties(results, contig: str, *, reuse: Collection[str] = frozenset(), painting_identity: Any = None):
     """One contig's (rows, ambiguity): its record groups read on their own (the report's per-contig task)."""
-    return _contig(results, contig)
+    reused = reuse_names(reuse, "ties")
+    need_counters = "decisions.csv" not in reused
+    need_ambiguity = "summary.json" not in reused
+    return _contig(
+        results,
+        contig,
+        need_counters=need_counters,
+        need_ambiguity=need_ambiguity,
+        painting_identity=_single_identity(painting_identity),
+    )
+
+
+def _pedigree_tie_events(results, pedigree_events: TieCounts | None, pedigree_identity: Any) -> TieCounts | None:
+    if pedigree_events is not None:
+        return pedigree_events
+    ident = _single_identity(pedigree_identity)
+    if ident is not None and hasattr(results, "_pedigree_ties_by_identity"):
+        return results._pedigree_ties_by_identity(ident)
+    return results.pedigree_ties()
 
 
 def write_ties(
@@ -248,15 +321,70 @@ def write_ties(
     *,
     reverse_conventions: bool = False,
     collected=None,
+    reuse: Collection[str] = frozenset(),
+    pedigree_identity: Any = None,
 ) -> list[Path]:
     """Publish completed-run counters with the resolved explicit convention setting."""
-    rows, ambiguity = collect(results, contigs, pedigree_events, collected)
-    kinds = totals(rows)
     directory = Path(output) / "ties"
-    written = [write_rows(directory / "decisions.csv", rows, columns=DECISION_COLUMNS)]
+    decisions_path = directory / "decisions.csv"
+    summary_path = directory / "summary.json"
+    reused = reuse_names(reuse, "ties")
+    reuse_decisions = "decisions.csv" in reused and decisions_path.is_file()
+    reuse_summary = "summary.json" in reused and summary_path.is_file()
+    if reuse_decisions and reuse_summary:
+        return [decisions_path, summary_path]
+
+    if reuse_decisions:
+        ambiguity_acc = _Ambiguity()
+        parts = (
+            [_contig(results, contig, need_counters=False, need_ambiguity=True) for contig in contigs]
+            if collected is None
+            else collected
+        )
+        if len(parts) != len(contigs):
+            raise ValueError("ties: one collected result per contig is required")
+        for _, contig_ambiguity in parts:
+            ambiguity_acc.merge(contig_ambiguity)
+        rows = _read_decisions_rows(decisions_path)
+        kinds = totals(rows)
+        write_json(
+            summary_path,
+            dict(
+                conventions="docs/methods/ties.md",
+                reverse_conventions=reverse_conventions,
+                contigs=list(contigs),
+                stages=stage_totals(kinds),
+                kinds=kinds,
+                ambiguity=ambiguity_acc.record(),
+            ),
+        )
+        return [decisions_path, summary_path]
+
+    ped_events = _pedigree_tie_events(results, pedigree_events, pedigree_identity)
+    if reuse_summary:
+        parts = (
+            [_contig(results, contig, need_counters=True, need_ambiguity=False) for contig in contigs]
+            if collected is None
+            else collected
+        )
+        if len(parts) != len(contigs):
+            raise ValueError("ties: one collected result per contig is required")
+        rows = []
+        for contig_rows, _ in parts:
+            rows.extend(contig_rows)
+        if ped_events is not None:
+            sink: dict = {}
+            add_events(ped_events, sink)
+            rows += _rows("run", PEDIGREE, "pedigree", sink)
+        write_rows(decisions_path, rows, columns=DECISION_COLUMNS)
+        return [decisions_path, summary_path]
+
+    rows, ambiguity = collect(results, contigs, ped_events, collected)
+    kinds = totals(rows)
+    written = [write_rows(decisions_path, rows, columns=DECISION_COLUMNS)]
     written.append(
         write_json(
-            directory / "summary.json",
+            summary_path,
             dict(
                 conventions="docs/methods/ties.md",
                 reverse_conventions=reverse_conventions,

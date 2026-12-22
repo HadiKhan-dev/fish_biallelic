@@ -84,7 +84,7 @@ class RefinementTeam:
         # its deterministic first-index semantics. Other errors abort this worker.
         failed: dict[int, WindowWorkLimit] = {}
         limit = _numba_cap()
-        if len(items) <= 1 or limit <= 1 or self.cores <= 1:
+        if len(items) <= 1 or limit <= 1 or (not self.live and self.cores <= 1):
             with thread_team(1):
                 for index, item in enumerate(items):
                     try:
@@ -111,9 +111,14 @@ class RefinementTeam:
                     fut.set_exception(error)
 
             try:
+                poll_seconds = min(SHARE_POLL_SECONDS, 0.005)
+                last_allowed = 0
                 with self._holding(lambda: len(running)):
                     while pending or running:
                         allowed = max(1, min(self.cores, limit))
+                        if allowed != last_allowed:
+                            poll_seconds = min(SHARE_POLL_SECONDS, 0.005)
+                            last_allowed = allowed
                         while pending and len(running) < allowed and not fatal:
                             index, item = pending.pop()
                             fut: Future[Any] = Future()
@@ -127,13 +132,18 @@ class RefinementTeam:
                             threads.append(thread)
                         if fatal:
                             raise fatal[0]
-                        done, _ = wait(tuple(running), timeout=SHARE_POLL_SECONDS, return_when=FIRST_COMPLETED)
-                        for fut in done:
-                            index = running.pop(fut)
-                            try:
-                                outcomes[index] = fut.result()
-                            except WindowWorkLimit as error:
-                                failed[index] = error
+                        timeout = poll_seconds if (pending and len(running) < limit) else SHARE_POLL_SECONDS
+                        done, _ = wait(tuple(running), timeout=timeout, return_when=FIRST_COMPLETED)
+                        if done:
+                            poll_seconds = min(SHARE_POLL_SECONDS, 0.005)
+                            for fut in done:
+                                index = running.pop(fut)
+                                try:
+                                    outcomes[index] = fut.result()
+                                except WindowWorkLimit as error:
+                                    failed[index] = error
+                        elif pending and len(running) < limit:
+                            poll_seconds = min(SHARE_POLL_SECONDS, poll_seconds * 2.0)
             finally:
                 if not fatal:
                     for thread in threads:
@@ -163,7 +173,7 @@ class RefinementTeam:
         if not functions:
             return
         limit = _numba_cap()
-        if len(functions) == 1 or limit <= 1 or self.cores <= 1:
+        if len(functions) == 1 or limit <= 1 or (not self.live and self.cores <= 1):
             for index, function in enumerate(functions):
                 with self.scope():
                     value = function(self)

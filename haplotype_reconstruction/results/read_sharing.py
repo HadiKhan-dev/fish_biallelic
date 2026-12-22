@@ -7,6 +7,7 @@ import struct
 import tempfile
 import threading
 from collections import OrderedDict, defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -168,6 +169,81 @@ def _finalize_sharing_scan(
         approximate_conditional_p=(1 + exceedances) / (1 + MULTIPLIER_DRAWS),
     )
     return row
+
+
+def _finalize_many_sharing_scans(
+    sample_ids: Sequence[str],
+    seed: int,
+    entries: list[tuple[tuple[int, ...], list[str], _LibraryAccumulator, dict[str, float | None]]],
+) -> list[dict[str, Any]]:
+    """Finalize all libraries together, generating each sample's 9,999 sign draws once (F248).
+
+    Produces exact identical per-sample sign streams, matrix products, and exceedance counts to
+    calling ``_finalize_sharing_scan`` per library independently.
+    """
+    from ..core.random import bootstrap_seed
+
+    draw_seed = int(seed)
+    rows: list[dict[str, Any]] = []
+    active_jobs: list[tuple[int, np.ndarray, np.ndarray, float]] = []
+    used_samples: set[int] = set()
+    for job_idx, (members, used_contigs, acc, leave_one_out) in enumerate(entries):
+        row: dict[str, Any] = dict(
+            samples=len(members),
+            active_samples=0,
+            contigs=len(used_contigs),
+            used_contigs=used_contigs,
+            draw_seed=draw_seed,
+            T=None,
+            approximate_conditional_p=None,
+            winning_length_bp=None,
+            leave_one_contig_out_T=leave_one_out,
+        )
+        rows.append(row)
+        if not used_contigs or acc.grid is None or acc.score is None or acc.contributions is None or acc.active is None:
+            continue
+        row["active_samples"] = int(acc.active.sum())
+        statistic, winner, usable, scale = _template_maximum(acc.score, acc.contributions)
+        if winner is None:
+            continue
+        raw_scale = np.sqrt(np.einsum("ij,ij->j", acc.contributions, acc.contributions))
+        shrink = raw_scale[usable] / (scale[usable] * scale[usable])
+        standardized = acc.contributions[:, usable] * shrink
+        row["T"] = statistic
+        row["winning_length_bp"] = float(acc.grid[winner])
+        member_arr = np.asarray(members, dtype=np.intp)
+        active_jobs.append((job_idx, member_arr, standardized, statistic))
+        used_samples.update(members)
+
+    if not active_jobs:
+        return rows
+
+    ordered_samples = sorted(used_samples)
+    remap = {s: i for i, s in enumerate(ordered_samples)}
+    streams = [
+        np.random.default_rng(bootstrap_seed(("read sharing", draw_seed, sample_ids[s])))
+        for s in ordered_samples
+    ]
+    remapped_jobs = [
+        (job_idx, np.asarray([remap[int(m)] for m in member_arr], dtype=np.intp), standardized, statistic)
+        for job_idx, member_arr, standardized, statistic in active_jobs
+    ]
+    exceedances = [0] * len(remapped_jobs)
+    n_used = len(ordered_samples)
+    for start in range(0, MULTIPLIER_DRAWS, 256):
+        size = min(256, MULTIPLIER_DRAWS - start)
+        signs = np.empty((size, n_used), dtype=np.float64, order="F")
+        for i, stream in enumerate(streams):
+            signs[:, i] = stream.integers(0, 2, size=size)
+        signs *= 2
+        signs -= 1
+        for k, (_job_idx, local_idx, standardized, statistic) in enumerate(remapped_jobs):
+            sub_signs = signs if len(local_idx) == n_used and np.array_equal(local_idx, np.arange(n_used)) else signs[:, local_idx]
+            maxima = (sub_signs @ standardized).max(axis=1)
+            exceedances[k] += int(np.count_nonzero(maxima >= statistic))
+    for k, (job_idx, _local_idx, _std, _stat) in enumerate(remapped_jobs):
+        rows[job_idx]["approximate_conditional_p"] = (1 + exceedances[k]) / (1 + MULTIPLIER_DRAWS)
+    return rows
 
 
 def pooled_sharing_scan(projections, sample_ids, seed):
@@ -454,24 +530,22 @@ def scan_libraries(
                 spill_file.close()
             except OSError:
                 pass
-    rows = []
-    for index, (members, acc) in enumerate(zip(memberships, accum, strict=True)):
-        ids = tuple(sample_ids[i] for i in members)
-        used_contigs = [c for c, ok in zip(contigs, acc.used_mask, strict=True) if ok]
-        leave_one_out = {c: acc.loo[c_idx] for c_idx, (c, ok) in enumerate(zip(contigs, acc.used_mask, strict=True)) if ok}
-        row = _finalize_sharing_scan(
-            ids,
-            seed,
-            used_contigs=used_contigs,
-            grid=acc.grid,
-            score=acc.score,
-            contributions=acc.contributions,
-            active=acc.active,
-            leave_one_out=leave_one_out,
+    finalize_entries = [
+        (
+            members,
+            [c for c, ok in zip(contigs, acc.used_mask, strict=True) if ok],
+            acc,
+            {c: acc.loo[c_idx] for c_idx, (c, ok) in enumerate(zip(contigs, acc.used_mask, strict=True)) if ok},
         )
-        row.update(library="all" if index == 0 else f"split-{index}", member_indices=list(members),
-                   published_at=[dict(contig=c, library=k) for c, k in origins.get(members, ())])
-        rows.append(row)
+        for members, acc in zip(memberships, accum, strict=True)
+    ]
+    rows = _finalize_many_sharing_scans(sample_ids, seed, finalize_entries)
+    for index, (members, row) in enumerate(zip(memberships, rows, strict=True)):
+        row.update(
+            library="all" if index == 0 else f"split-{index}",
+            member_indices=list(members),
+            published_at=[dict(contig=c, library=k) for c, k in origins.get(members, ())],
+        )
     return dict(schema=SCHEMA, label="read sharing (diagnostic)", interpretation=CAVEAT, run_seed=seed,
                 multiplier_draws=MULTIPLIER_DRAWS, sample_ids=list(sample_ids), analysed_contigs=list(contigs),
                 libraries=rows)
@@ -510,17 +584,27 @@ def diagnostic(store, manifest, calibration, *, map_work=threaded_each):
             counts_win = arrays["counts"]
             n_samples, n_sites = counts_win.shape[:2]
             out = np.empty((n_samples, n_sites), dtype=np.int32)
-            chunk = max(1, 1048576 // (counts_win.dtype.itemsize * 2))
-            for sample in range(n_samples):
+            cell_bytes = counts_win.dtype.itemsize * 2
+            max_tile_rows = 64
+            sample_tiles = getattr(counts_win, "sample_tiles", None)
+            tiles = (
+                sample_tiles(slice(0, n_samples), max_tile_rows)
+                if callable(sample_tiles)
+                else (slice(r0, min(n_samples, r0 + max_tile_rows)) for r0 in range(0, n_samples, max_tile_rows))
+            )
+            for tile in tiles:
+                tile_rows = tile.stop - tile.start
+                chunk = max(1, (8 << 20) // max(1, tile_rows * cell_bytes))
                 for left in range(0, n_sites, chunk):
                     right = min(n_sites, left + chunk)
-                    block = counts_win.gather(slice(sample, sample + 1), slice(left, right))[0]
+                    block = counts_win.gather(tile, slice(left, right))
                     # Keep ``out`` natively int32 (matching library_groups / read_sharing) instead of copying
                     # the full matrix to int64; validate the small chunk in int64 to refuse silent wraparound.
-                    total = np.add(block[:, 0], block[:, 1], dtype=np.int64)
+                    total = np.add(block[:, :, 0], block[:, :, 1], dtype=np.int64)
                     if total.size and (int(total.max()) > 0x7FFFFFFF or int(total.min()) < -0x80000000):
-                        raise OverflowError(f"{contig}: sample {sample} read depth exceeds int32 range")
-                    out[sample, left:right] = total
+                        bad_row = tile.start + int(np.flatnonzero((total > 0x7FFFFFFF).any(axis=1) | (total < -0x80000000).any(axis=1))[0])
+                        raise OverflowError(f"{contig}: sample {bad_row} read depth exceeds int32 range")
+                    out[tile, left:right] = total
         return out, positions
 
     return scan_libraries(

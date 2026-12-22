@@ -19,6 +19,8 @@ a small header, then one payload; they are replaced atomically and durably.
 
 from __future__ import annotations
 
+import ctypes
+import io
 import math
 import os
 import pickle
@@ -30,6 +32,7 @@ import threading
 import zlib
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from threading import RLock
 
 import numpy as np
@@ -51,8 +54,9 @@ _U64 = struct.Struct("<Q")
 _BUFFER_DESC = struct.Struct("<QB")
 _CHUNK_DESC = struct.Struct("<QQI")
 _BUFFER_ALIGNMENT = 64
-_DIRECT_BUFFER_BYTES = 16 << 20
-_GROUP_BYTES = 128 << 20
+_DIRECT_BUFFER_BYTES = 256 << 10
+_GROUP_BYTES = 256 << 10
+_PIPELINE_BYTES = 16 << 20
 _CHUNK_BYTES = 1 << 30
 _METADATA_SPOOL_BYTES = 64 << 20
 
@@ -60,6 +64,7 @@ _METADATA_SPOOL_BYTES = 64 << 20
 _PARALLEL_READ_LOCK = RLock()
 _BLOSC_LOCK = threading.Lock()
 _BLOSC = None
+_BLOSC_SLICE_FNS = None  # False when unavailable, else (getitem_fn, metainfo_fn)
 
 
 def _blosc():
@@ -80,9 +85,14 @@ def _blosc():
 
 def cpu_threads(nthreads) -> int:
     """A positive thread count bounded by CPU affinity; re-read live task budgets at each codec call."""
+    if nthreads == 1:
+        return 1
     if hasattr(nthreads, "threads"):
         nthreads = nthreads.threads()
-    return min(max(1, int(nthreads)), _affinity_cpus())
+    n = int(nthreads)
+    if n <= 1:
+        return 1
+    return min(n, _affinity_cpus())
 
 
 def thread_setting(nthreads):
@@ -149,6 +159,9 @@ def _compress(raw, nthreads, clevel, *, borrow=True, typesize=1):
     )
 
 
+_DPARAMS_CACHE: dict[int, dict[str, int]] = {}
+
+
 def _decompress_into(blob, destination, nthreads, context, *, borrow=True):
     blosc2 = _blosc()
 
@@ -163,14 +176,136 @@ def _decompress_into(blob, destination, nthreads, context, *, borrow=True):
             f"(frame raw/compressed={destination_size}/{len(blob)}, "
             f"Blosc raw/compressed={raw_size}/{compressed_size})"
         )
+    nt = _codec_threads(nthreads, destination_size, borrow=borrow)
+    dparams = _DPARAMS_CACHE.get(nt)
+    if dparams is None:
+        dparams = {"nthreads": nt}
+        _DPARAMS_CACHE[nt] = dparams
     try:
         blosc2.decompress2(
             blob,
             dst=destination,
-            dparams=blosc2.DParams(nthreads=_codec_threads(nthreads, destination_size, borrow=borrow)),
+            dparams=dparams,
         )
     except Exception as error:
         raise ValueError(f"corrupt checkpoint: cannot decompress {context}") from error
+
+
+def _blosc_slice_fns():
+    """Return ``(blosc2_getitem, blosc1_cbuffer_metainfo)`` C callables or ``False`` if unavailable."""
+    global _BLOSC_SLICE_FNS
+    if _BLOSC_SLICE_FNS is None:
+        with _BLOSC_LOCK:
+            if _BLOSC_SLICE_FNS is None:
+                try:
+                    _blosc()
+                    import blosc2.blosc2_ext as ext
+
+                    lib = ctypes.CDLL(ext.__file__)
+                    getitem = lib.blosc2_getitem
+                    getitem.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_int32,
+                        ctypes.c_int32,
+                        ctypes.c_int32,
+                        ctypes.c_void_p,
+                        ctypes.c_int32,
+                    ]
+                    getitem.restype = ctypes.c_int32
+                    metainfo = lib.blosc1_cbuffer_metainfo
+                    metainfo.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.POINTER(ctypes.c_int),
+                    ]
+                    metainfo.restype = None
+                    _BLOSC_SLICE_FNS = (getitem, metainfo)
+                except Exception:
+                    _BLOSC_SLICE_FNS = False
+    return _BLOSC_SLICE_FNS
+
+
+def _has_decompress_slice() -> bool:
+    return bool(_blosc_slice_fns())
+
+
+def _decompress_slice(blob, byte_offset: int, byte_length: int, destination, context: str) -> None:
+    """Decompress only the Blosc2 blocks overlapping ``[byte_offset, byte_offset + byte_length)`` into ``destination``."""
+    if byte_length == 0:
+        return
+    fns = _blosc_slice_fns()
+    blosc2 = _blosc()
+    try:
+        raw_size, compressed_size, _block_size = blosc2.get_cbuffer_sizes(blob)
+    except Exception as error:
+        raise ValueError(f"corrupt checkpoint: invalid {context} header") from error
+    if compressed_size != len(blob) or byte_offset < 0 or byte_offset + byte_length > raw_size:
+        raise ValueError(f"corrupt checkpoint: {context} slice out of bounds")
+    if not fns or raw_size >= (1 << 31):
+        full = np.empty(raw_size, dtype=np.uint8)
+        _decompress_into(blob, full, 1, context, borrow=False)
+        memoryview(destination).cast("B")[:byte_length] = full[byte_offset : byte_offset + byte_length]
+        return
+    getitem, metainfo = fns
+    src_arr = np.frombuffer(blob, dtype=np.uint8)
+    ts_c = ctypes.c_size_t(0)
+    flags_c = ctypes.c_int(0)
+    metainfo(src_arr.ctypes.data, ctypes.byref(ts_c), ctypes.byref(flags_c))
+    ts = int(ts_c.value)
+    if ts <= 0 or raw_size % ts != 0:
+        full = np.empty(raw_size, dtype=np.uint8)
+        _decompress_into(blob, full, 1, context, borrow=False)
+        memoryview(destination).cast("B")[:byte_length] = full[byte_offset : byte_offset + byte_length]
+        return
+    item_start = byte_offset // ts
+    item_end = (byte_offset + byte_length + ts - 1) // ts
+    nitems = item_end - item_start
+    span_bytes = nitems * ts
+    if byte_offset % ts == 0 and byte_length % ts == 0:
+        dst_arr = np.frombuffer(destination, dtype=np.uint8)
+        if dst_arr.nbytes >= byte_length and dst_arr.flags.c_contiguous and dst_arr.flags.writeable:
+            rc = getitem(src_arr.ctypes.data, compressed_size, item_start, nitems, dst_arr.ctypes.data, byte_length)
+            if rc != byte_length:
+                raise ValueError(f"corrupt checkpoint: cannot decompress {context} slice (rc={rc})")
+            return
+    tmp = np.empty(span_bytes, dtype=np.uint8)
+    rc = getitem(src_arr.ctypes.data, compressed_size, item_start, nitems, tmp.ctypes.data, span_bytes)
+    if rc != span_bytes:
+        raise ValueError(f"corrupt checkpoint: cannot decompress {context} slice (rc={rc})")
+    lead = byte_offset - item_start * ts
+    memoryview(destination).cast("B")[:byte_length] = tmp[lead : lead + byte_length]
+
+
+def _transpose_tiled(src_c: np.ndarray, dst_c: np.ndarray) -> None:
+    """Cache-blocked 3-stage L1 tiled transpose from C-order ``(R, C)`` to C-order ``(C, R)``."""
+    rows, cols = src_c.shape
+    block = 128 if src_c.dtype.itemsize <= 4 else 64
+    s_buf = np.empty((block, block), dtype=src_c.dtype)
+    t_buf = np.empty((block, block), dtype=src_c.dtype)
+    for r in range(0, rows, block):
+        r1 = min(r + block, rows)
+        rb = r1 - r
+        xr = src_c[r:r1]
+        for c in range(0, cols, block):
+            c1 = min(c + block, cols)
+            cb = c1 - c
+            s = s_buf[:rb, :cb]
+            t = t_buf[:cb, :rb]
+            s[:] = xr[:, c:c1]
+            t[:] = s.T
+            dst_c[c:c1, r:r1] = t
+
+
+def _copy_into(target: np.ndarray, source: np.ndarray) -> None:
+    """Copy ``source`` into ``target``, avoiding power-of-2 cache-set thrashing on large 2D C<->F copies."""
+    if source.ndim == 2 and source.nbytes >= (256 << 10) and source.dtype == target.dtype:
+        if source.flags.c_contiguous and target.flags.f_contiguous:
+            _transpose_tiled(source, target.T)
+            return
+        if source.flags.f_contiguous and target.flags.c_contiguous:
+            _transpose_tiled(source.T, target)
+            return
+    np.copyto(target, source, casting="no")
 
 
 class _ArrayPickler(pickle.Pickler):
@@ -184,7 +319,7 @@ class _ArrayPickler(pickle.Pickler):
         ):
             # A previous large materialised copy may still back asynchronous chunks. Drain it before allocating
             # another; small grouped arrays keep their normal packing and do not force serialisation.
-            if obj.nbytes >= _DIRECT_BUFFER_BYTES:
+            if obj.nbytes >= max(_DIRECT_BUFFER_BYTES, _PIPELINE_BYTES):
                 writer = getattr(self, "_buffer_writer", None)
                 if writer is not None and writer.pipeline is not None:
                     writer.pipeline.finish()
@@ -366,7 +501,7 @@ class _BufferWriter:
             if release is not None:
                 self._release(release)
 
-        if self.nthreads > 1 and (self.pipeline is not None or raw.nbytes >= _DIRECT_BUFFER_BYTES):
+        if self.nthreads > 1 and (self.pipeline is not None or raw.nbytes >= max(_DIRECT_BUFFER_BYTES, _PIPELINE_BYTES)):
             if self.pipeline is None:
                 self.pipeline = _ChunkPipeline(self.nthreads, ordered=True)
             # Blosc output is bounded by raw bytes plus its small frame overhead.
@@ -508,8 +643,12 @@ def _create_unique(base_path):
     raise FileExistsError(f"could not create a unique temporary file for {base}")
 
 
-def write_payload(path, obj, *, nthreads=1, clevel=CLEVEL) -> int:
-    """Write a standalone payload file atomically and durably; return its size in bytes."""
+def write_payload(path, obj, *, nthreads=1, clevel=CLEVEL, backup=None) -> int:
+    """Write a standalone payload file atomically and durably; return its size in bytes.
+
+    When ``backup`` is given and ``path`` already exists, rotate ``path`` to ``backup`` right before
+    promoting the new file so the prior valid generation survives corruption or truncation of ``path``.
+    """
     nthreads = cpu_threads(nthreads)
     tmp, handle = _create_unique(path)
     try:
@@ -521,6 +660,11 @@ def write_payload(path, obj, *, nthreads=1, clevel=CLEVEL) -> int:
             handle.write(_HEADER.pack(_MAGIC, metadata_offset, n_buffers))
             handle.flush()
             os.fsync(handle.fileno())
+        if backup is not None:
+            try:
+                os.replace(path, backup)
+            except FileNotFoundError:
+                pass
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -681,6 +825,44 @@ def _spool_metadata(handle, end, nthreads, metadata):
     metadata.seek(0)
 
 
+@contextmanager
+def _open_metadata(handle, end, nthreads):
+    """Decode the payload's pickle metadata into an in-memory BytesIO (common single-chunk case) or spooled file."""
+    (metadata_size,) = _U64.unpack(_read_exact(handle, _U64.size, "metadata size"))
+    (n_chunks,) = _U32.unpack(_read_exact(handle, _U32.size, "metadata chunk count"))
+    if metadata_size > sys.maxsize:
+        raise ValueError("corrupt checkpoint: metadata is too large")
+    if n_chunks == 1 and 0 < metadata_size <= _METADATA_SPOOL_BYTES:
+        raw_size, compressed_size, checksum = _CHUNK_DESC.unpack(
+            _read_exact(handle, _CHUNK_DESC.size, "metadata chunk header")
+        )
+        if raw_size == 0 or raw_size > _CHUNK_BYTES:
+            raise ValueError("corrupt checkpoint: invalid metadata chunk size")
+        if raw_size != metadata_size:
+            raise ValueError(
+                "corrupt checkpoint: oversized metadata chunks"
+                if raw_size > metadata_size
+                else "corrupt checkpoint: incomplete metadata chunks"
+            )
+        if compressed_size > end - handle.tell():
+            raise ValueError("corrupt checkpoint: truncated metadata chunk")
+        compressed = _read_exact(handle, compressed_size, "metadata chunk 0 payload")
+        if handle.tell() != end:
+            raise ValueError("corrupt checkpoint: trailing data")
+        if zlib.crc32(compressed) != checksum:
+            raise ValueError("corrupt checkpoint: metadata chunk 0 checksum mismatch")
+        raw = bytearray(raw_size)
+        _decompress_into(compressed, raw, nthreads, "metadata chunk 0")
+        yield io.BytesIO(raw)
+        return
+    with tempfile.SpooledTemporaryFile(max_size=_METADATA_SPOOL_BYTES, mode="w+b") as metadata:
+        _read_chunks_to_file(handle, metadata_size, n_chunks, end, nthreads, "metadata", metadata)
+        if handle.tell() != end:
+            raise ValueError("corrupt checkpoint: trailing data")
+        metadata.seek(0)
+        yield metadata
+
+
 class _BufRef:
     """Zero-allocation placeholder for an out-of-band NumPy array during metadata/partial unpickling."""
 
@@ -728,7 +910,51 @@ class _PlaceholderArray(np.ndarray):
         self.readonly = getattr(obj, "readonly", True)
 
 
-_PLACEHOLDER_TYPES = (_BufRef, _PlaceholderArray)
+class _MetadataArraySentinel:
+    """Singleton placeholder for out-of-band arrays during metadata-only selective reads."""
+
+    __slots__ = ()
+
+
+_METADATA_ARRAY_SENTINEL = _MetadataArraySentinel()
+_PLACEHOLDER_TYPES = (_BufRef, _PlaceholderArray, _MetadataArraySentinel)
+_REAL_FROMBUFFER = None
+
+
+def _get_numpy_frombuffer():
+    global _REAL_FROMBUFFER
+    if _REAL_FROMBUFFER is None:
+        try:
+            from numpy._core.numeric import _frombuffer
+        except ImportError:
+            from numpy.core.numeric import _frombuffer
+        _REAL_FROMBUFFER = _frombuffer
+    return _REAL_FROMBUFFER
+
+
+def _skip_frombuffer(_buf, _dtype, _shape, _order):
+    return _METADATA_ARRAY_SENTINEL
+
+
+class _MetadataOnlyUnpickler(pickle.Unpickler):
+    """Fast metadata-only unpickler replacing every out-of-band array with a shared sentinel."""
+
+    def __init__(self, file, expected_buffers: int):
+        super().__init__(file, buffers=[b""] * expected_buffers)
+
+    def find_class(self, module: str, name: str):
+        if name == "_frombuffer" and module in ("numpy._core.numeric", "numpy.core.numeric"):
+            return _skip_frombuffer
+        return super().find_class(module, name)
+
+
+class _MetadataOnlyBuffers:
+    """Marker passed to ``_unpickle`` to select the zero-allocation metadata-only unpickler."""
+
+    __slots__ = ("count",)
+
+    def __init__(self, count: int) -> None:
+        self.count = count
 
 
 class _PlaceholderBuffers:
@@ -755,32 +981,44 @@ class _SelectiveUnpickler(pickle.Unpickler):
     def __init__(self, file, placeholders: _PlaceholderBuffers):
         self._id_to_index = placeholders.id_to_index
         self._use_ndarray = placeholders.use_ndarray
+        self._frombuffer_fn = None
         super().__init__(file, buffers=placeholders.buffers_list())
 
     def find_class(self, module: str, name: str):
         if name == "_frombuffer" and module in ("numpy._core.numeric", "numpy.core.numeric"):
-            real_frombuffer = super().find_class(module, name)
-            id_map = self._id_to_index
-            use_ndarray = self._use_ndarray
+            fn = self._frombuffer_fn
+            if fn is None:
+                real_frombuffer = _get_numpy_frombuffer()
+                id_map = self._id_to_index
+                use_ndarray = self._use_ndarray
 
-            def _frombuffer_or_ref(buf, dtype, shape, order):
-                obj = buf.obj if isinstance(buf, memoryview) else buf
-                index = id_map.get(id(obj))
-                if index is not None:
-                    ro = isinstance(buf, memoryview) and buf.readonly
-                    shape_t = (shape,) if isinstance(shape, int) else tuple(shape)
-                    if use_ndarray:
-                        return _PlaceholderArray(index, np.dtype(dtype), shape_t, order, ro)
-                    return _BufRef(index, np.dtype(dtype), shape_t, order, ro)
-                return real_frombuffer(buf, dtype, shape, order)
+                def _frombuffer_or_ref(buf, dtype, shape, order):
+                    obj = buf.obj if type(buf) is memoryview else buf
+                    index = id_map.get(id(obj))
+                    if index is not None:
+                        ro = type(buf) is memoryview and buf.readonly
+                        shape_t = (shape,) if type(shape) is int else tuple(shape)
+                        dt = dtype if type(dtype) is np.dtype else np.dtype(dtype)
+                        if use_ndarray:
+                            return _PlaceholderArray(index, dt, shape_t, order, ro)
+                        return _BufRef(index, dt, shape_t, order, ro)
+                    return real_frombuffer(buf, dtype, shape, order)
 
-            return _frombuffer_or_ref
+                self._frombuffer_fn = fn = _frombuffer_or_ref
+            return fn
         return super().find_class(module, name)
 
 
 def _unpickle(metadata, buffers):
     metadata.seek(0)
     try:
+        if isinstance(buffers, _MetadataOnlyBuffers):
+            try:
+                return _MetadataOnlyUnpickler(metadata, buffers.count).load()
+            except (TypeError, AttributeError):
+                placeholders = _PlaceholderBuffers(buffers.count, use_ndarray=True)
+                metadata.seek(0)
+                return _SelectiveUnpickler(metadata, placeholders).load()
         if isinstance(buffers, _PlaceholderBuffers):
             try:
                 return _SelectiveUnpickler(metadata, buffers).load()
@@ -843,7 +1081,11 @@ def decode(handle, start, end, metadata_offset, expected_buffers, nthreads):
     """
     nthreads = cpu_threads(nthreads)
     handle.seek(start)
-    reader = _ChunkReader(handle, nthreads) if nthreads > 1 and end - start >= _DIRECT_BUFFER_BYTES else None
+    reader = (
+        _ChunkReader(handle, nthreads)
+        if nthreads > 1 and end - start >= max(_DIRECT_BUFFER_BYTES, _PIPELINE_BYTES)
+        else None
+    )
     buffers = []
     try:
         _read_buffer_groups(handle, metadata_offset, expected_buffers, nthreads, buffers, reader)
@@ -852,8 +1094,7 @@ def decode(handle, start, end, metadata_offset, expected_buffers, nthreads):
     finally:
         if reader is not None:
             reader.close()
-    with tempfile.SpooledTemporaryFile(max_size=_METADATA_SPOOL_BYTES, mode="w+b") as metadata:
-        _spool_metadata(handle, end, nthreads, metadata)
+    with _open_metadata(handle, end, nthreads) as metadata:
         return _unpickle(metadata, buffers)
 
 
@@ -896,8 +1137,7 @@ def item_shapes(
     """Return ``{key: shape}`` for selected entries without scanning or decoding any buffer group."""
     nthreads = cpu_threads(nthreads)
     handle.seek(metadata_offset)
-    with tempfile.SpooledTemporaryFile(max_size=_METADATA_SPOOL_BYTES, mode="w+b") as metadata:
-        _spool_metadata(handle, end, nthreads, metadata)
+    with _open_metadata(handle, end, nthreads) as metadata:
         record = _unpickle(metadata, _PlaceholderBuffers(expected_buffers))
         if check is not None:
             check(record)
@@ -953,8 +1193,7 @@ def decode_items(
     out = {} if out is None else out
     nthreads = cpu_threads(nthreads)
     handle.seek(metadata_offset)
-    with tempfile.SpooledTemporaryFile(max_size=_METADATA_SPOOL_BYTES, mode="w+b") as metadata:
-        _spool_metadata(handle, end, nthreads, metadata)
+    with _open_metadata(handle, end, nthreads) as metadata:
 
         def selected(buffers, first=False):
             record = _unpickle(metadata, buffers)
@@ -965,12 +1204,14 @@ def decode_items(
                 raise TypeError(f"{context}: selective reads need a dict payload")
             return {key: payload[key] for key in keys if key in payload}
 
-        placeholders = _PlaceholderBuffers(expected_buffers)
-        items = selected(placeholders, first=True)
         if metadata_only:
+            items = selected(_MetadataOnlyBuffers(expected_buffers), first=True)
             if out or _plain_arrays(items):
                 raise TypeError(f"{context}: status metadata cannot contain arrays or output buffers")
             return items
+
+        placeholders = _PlaceholderBuffers(expected_buffers)
+        items = selected(placeholders, first=True)
         selected_arrays = _plain_arrays(items)
         if not out and not selected_arrays:
             return items
@@ -1017,6 +1258,7 @@ def decode_items(
         if needed:
             handle.seek(start)
             needed_groups = []
+            max_needed = max(needed)
             first = 0
             for descriptors, offsets, total, n_chunks in _buffer_group_headers(
                 handle, metadata_offset, expected_buffers
@@ -1027,6 +1269,8 @@ def decode_items(
                 _chunk_layout(handle, total, n_chunks, metadata_offset, "buffer group")
                 if not needed.isdisjoint(indices):
                     needed_groups.append((indices, descriptors, offsets, total, n_chunks, chunk_list))
+                if first > max_needed:
+                    break
 
             def _extract_group(indices, descriptors, offsets, buf, *, detach):
                 backing = memoryview(buf)
@@ -1048,12 +1292,12 @@ def decode_items(
             needed_bytes = sum(total for _i, _d, _o, total, _nc, _cl in needed_groups)
             use_reader = (
                 nthreads > 1
-                and needed_bytes >= _DIRECT_BUFFER_BYTES
+                and needed_bytes >= max(_DIRECT_BUFFER_BYTES, _PIPELINE_BYTES)
                 and (len(needed_groups) > 1 or any(nc > 1 for _i, _d, _o, _t, nc, _cl in needed_groups))
             )
             reader = _ChunkReader(handle, nthreads) if use_reader else None
             in_flight_transient = 0
-            transient_limit = max(1, 2 * _GROUP_BYTES)
+            transient_limit = max(1, 2 * max(_GROUP_BYTES, _PIPELINE_BYTES))
             try:
                 for indices, descriptors, offsets, total, n_chunks, chunk_list in needed_groups:
                     # Detach selected buffers from a multi-buffer packed group immediately after the group finishes
@@ -1064,6 +1308,36 @@ def decode_items(
                     selected_bytes = sum(
                         size for index, (size, _readonly) in zip(indices, descriptors, strict=False) if index in needed
                     )
+                    if (
+                        len(descriptors) > 1
+                        and n_chunks == 1
+                        and total >= (1 << 20)
+                        and selected_bytes * 2 < total
+                        and _has_decompress_slice()
+                    ):
+                        # Legacy large packed group: verify the compressed chunk once and decompress
+                        # only the Blosc2 blocks covering requested buffers (avoids 128 MiB amplification,
+                        # both single-threaded and multi-threaded).
+                        handle.seek(chunk_list)
+                        chunks = _chunk_layout(handle, total, n_chunks, metadata_offset, "buffer group")
+                        _raw_size, compressed_size, checksum, payload_offset = chunks[0]
+                        handle.seek(payload_offset)
+                        compressed = _read_exact(handle, compressed_size, "buffer group chunk 0 payload")
+                        if zlib.crc32(compressed) != checksum:
+                            raise ValueError("corrupt checkpoint: buffer group chunk 0 checksum mismatch")
+                        for index, (size, readonly), offset in zip(indices, descriptors, offsets, strict=False):
+                            if index not in needed:
+                                continue
+                            if index in destinations:
+                                dest = destinations[index]
+                                _decompress_slice(compressed, offset, size, dest, "buffer group chunk 0")
+                                view = dest
+                            else:
+                                copy = _aligned_buffer(size)
+                                _decompress_slice(compressed, offset, size, copy, "buffer group chunk 0")
+                                view = memoryview(copy)
+                            real_buffers[index] = view.toreadonly() if readonly else view
+                        continue
                     detach = len(descriptors) > 1 and selected_bytes < group_bytes
                     has_packed_dest = len(descriptors) > 1 and any(
                         index in destinations for index in indices if index in needed
@@ -1132,7 +1406,7 @@ def decode_items(
         )
         for key, target in out.items():
             if not np.shares_memory(result[key], target):
-                np.copyto(target, result[key], casting="no")
+                _copy_into(target, result[key])
             result[key] = target
         return result
 

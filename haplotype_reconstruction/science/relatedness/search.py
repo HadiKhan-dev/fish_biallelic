@@ -651,19 +651,131 @@ def _agglomerate_loop(part: _Partition, gain: _PairGains, update_merged) -> None
         _change_offers(tree, state, pairs, ranks, bits, added, True)
 
 
+@kernel(overloads="f64[1], f64, f64[1], i64[1], i64[1], i64[1]", cache=True, nogil=True)
+def _screen_heap_build(ub_arr, min_ub, h_ub, h_idx, h_ver, h_state):
+    """Build a binary max-heap over all pairs with ``ub_arr[idx] > min_ub`` in O(len(ub_arr))."""
+    size = np.int64(0)
+    for idx in range(ub_arr.shape[0]):
+        u = ub_arr[idx]
+        if u > min_ub:
+            h_ub[size] = u
+            h_idx[size] = idx
+            h_ver[size] = 0
+            size += 1
+    h_state[0] = size
+    for start in range((size >> 1) - 1, -1, -1):
+        i = start
+        u = h_ub[i]
+        e = h_idx[i]
+        v = h_ver[i]
+        while True:
+            left = (i << 1) + 1
+            if left >= size:
+                break
+            best = left
+            right = left + 1
+            if right < size and h_ub[right] > h_ub[left]:
+                best = right
+            if h_ub[best] <= u:
+                break
+            h_ub[i] = h_ub[best]
+            h_idx[i] = h_idx[best]
+            h_ver[i] = h_ver[best]
+            i = best
+        h_ub[i] = u
+        h_idx[i] = e
+        h_ver[i] = v
+
+
+@kernel(overloads="i64[1], f64[1], i64[1], f64, f64[1], i64[1], i64[1], i64[1]", cache=True, nogil=True)
+def _screen_heap_push(edge_idx, ub_arr, pair_ver, min_ub, h_ub, h_idx, h_ver, h_state):
+    """Increment ``pair_ver`` for every updated edge and push those with ``ub > min_ub``."""
+    size = h_state[0]
+    for j in range(edge_idx.shape[0]):
+        e = edge_idx[j]
+        v = pair_ver[e] + 1
+        pair_ver[e] = v
+        u = ub_arr[j]
+        if u > min_ub:
+            i = size
+            size += 1
+            while i > 0:
+                parent = (i - 1) >> 1
+                if h_ub[parent] >= u:
+                    break
+                h_ub[i] = h_ub[parent]
+                h_idx[i] = h_idx[parent]
+                h_ver[i] = h_ver[parent]
+                i = parent
+            h_ub[i] = u
+            h_idx[i] = e
+            h_ver[i] = v
+    h_state[0] = size
+
+
+@kernel(
+    overloads="f64[1], i64[1], i64[1], i64[1], i64[2], b[1], i64[1], f64, i64, i64[1]",
+    cache=True, nogil=True,
+)
+def _screen_heap_pop(h_ub, h_idx, h_ver, h_state, pairs, alive, pair_ver, cutoff, max_pop, out_idx):
+    """Pop up to ``max_pop`` live, current edges with ``ub >= cutoff``, discarding stale entries lazily."""
+    size = h_state[0]
+    count = np.int64(0)
+    while size > 0 and count < max_pop:
+        u = h_ub[0]
+        e = h_idx[0]
+        v = h_ver[0]
+        is_live = alive[pairs[e, 0]] and alive[pairs[e, 1]] and (pair_ver[e] == v)
+        if is_live and u < cutoff:
+            break
+        size -= 1
+        if size > 0:
+            lu = h_ub[size]
+            le = h_idx[size]
+            lv = h_ver[size]
+            i = np.int64(0)
+            while True:
+                left = (i << 1) + 1
+                if left >= size:
+                    break
+                best = left
+                right = left + 1
+                if right < size and h_ub[right] > h_ub[left]:
+                    best = right
+                if h_ub[best] <= lu:
+                    break
+                h_ub[i] = h_ub[best]
+                h_idx[i] = h_idx[best]
+                h_ver[i] = h_ver[best]
+                i = best
+            h_ub[i] = lu
+            h_idx[i] = le
+            h_ver[i] = lv
+        if is_live:
+            out_idx[count] = e
+            count += 1
+    h_state[0] = size
+    return count
+
+
 def _agglomerate(part: _Partition):
     """Latent full-sib families from one-member families: repeatedly merge the pair with the largest full-sib gain,
     when positive and larger than its half-sib link gain.
 
-    Only such gains are candidates, so the gain matrix keeps those (else -inf), and each row's maximum is kept and
-    updated with the entries a merge changes. A screen (family_kernels.screen_all, screen_one: the full-sib gain in the
-    linear domain, in float32) sets aside the pairs whose gain is below 0 by more than its error bound; only the
-    others are evaluated exactly (_agglomeration_entries)."""
+    Uses lazy branch-and-bound over the float32 linear-domain screen upper bounds (``estimate + merge_error``):
+    exact full-sib and half-sib likelihoods (``_agglomeration_entries``) are evaluated only for pairs whose screen
+    upper bound can reach within ``gain_tolerance`` of the best exact candidate found so far, avoiding O(N^2) exact
+    evaluations inside large sibships while preserving exact merge order, tie-breaking, and non-merging proofs.
+    """
     if part.class_prior is not None:
         return _agglomerate_classes(part)
     N, M = part.N, part.M
     part.singletons()
     gain = _PairGains(N)
+    n_pairs = len(gain.values)
+    if n_pairs == 0:
+        part._agglom_latent = {int(f): int(part.version[f]) for f in part.live()}
+        return
     W = np.ascontiguousarray((part.logpi[:, :, None] + part.logpi[:, None, :]).reshape(M, 9))
     W2 = W / 2
     budget = max(1, int(_rel_params.ANCESTRY_CHUNK_BYTES))
@@ -709,42 +821,124 @@ def _agglomerate(part: _Partition):
         screen_shapes(part.S, part.everyone, W2, part.logpi, m, A, y, Y)
         full_base = m.sum(axis=1) - part.ll[:N]
         screen = dict(pi=np.exp(part.logpi), y=y, Y=Y, half_base=y.sum(axis=1) - part.ll[:N])
-        # The screen writes directly into the packed table. Replace each bounded batch by exact gains (or -inf)
-        # before the search starts; batching changes storage only, never arithmetic or candidate selection.
         thread_count(part.threads)
         screen_all(part.S, W, m, A, full_base, N, part.parameters.screen_tile, gain.values)
-    for lo in range(0, len(gain.values), part.parameters.pair_batch):
+
+    # Convert screen estimates in-place to rigorous upper bounds (est + merge_error) and build the lazy max-heap.
+    for lo in range(0, n_pairs, part.parameters.pair_batch):
+        hi = min(n_pairs, lo + part.parameters.pair_batch)
+        p_chunk = pair_indices(N, lo, hi)
+        est = gain.values[lo:hi]
+        gain.values[lo:hi] = est + part.merge_error(p_chunk[:, 0], p_chunk[:, 1], est)
+    n_pos = int(np.count_nonzero(gain.values > 0.0))
+    if n_pos == 0:
+        part._agglom_latent = {int(f): int(part.version[f]) for f in part.live()}
+        return
+    h_cap = max(64, n_pos + 2 * N)
+    h_ub = np.empty(h_cap, dtype=np.float64)
+    h_idx = np.empty(h_cap, dtype=np.int64)
+    h_ver = np.empty(h_cap, dtype=np.int64)
+    h_state = np.zeros(1, dtype=np.int64)
+    _screen_heap_build(gain.values, 0.0, h_ub, h_idx, h_ver, h_state)
+    gain.values[:] = -np.inf
+
+    tol = part.parameters.gain_tolerance
+    live = list(map(int, part.live()))
+    alive = np.zeros(N, dtype=np.bool_)
+    alive[live] = True
+    pairs = pair_indices(N, 0, n_pairs)
+    pair_ver = np.zeros(n_pairs, dtype=np.int64)
+    keys = {i: part.key(i) for i in live}
+    order = sorted(set(keys.values()))
+    index = {key: i for i, key in enumerate(order)}
+    ranks = np.zeros(N, dtype=np.int64)
+    for i in live:
+        ranks[i] = index[keys[i]]
+    tree = np.empty((n_pairs, 5), dtype=np.int64)
+    state = np.array([-1, 0, -1, 0], dtype=np.int64)
+    bits = gain.values.view(np.int64)
+    pop_buf = np.empty(4096, dtype=np.int64)
+
+    while True:
+        fail_batch = 1
+        while h_state[0] > 0:
+            if state[3] > 0:
+                root = state[0]
+                top_idx = ~root if root < 0 else tree[root, 2]
+                cutoff = float(gain.values[top_idx]) - tol
+                max_pop = 256
+            else:
+                cutoff = 0.0
+                max_pop = fail_batch
+            cnt = int(
+                _screen_heap_pop(h_ub, h_idx, h_ver, h_state, pairs, alive, pair_ver, cutoff, max_pop, pop_buf)
+            )
+            if cnt == 0:
+                break
+            batch = np.ascontiguousarray(pop_buf[:cnt], dtype=np.int64)
+            thread_count(part.threads)
+            _agglomeration_entries(part, pairs[batch, 0], pairs[batch, 1], gain, screen)
+            added = batch[gain.values[batch] > tol]
+            if len(added):
+                _change_offers(tree, state, pairs, ranks, bits, added, True)
+                fail_batch = 1
+            elif state[3] == 0:
+                fail_batch = min(4096, fail_batch * 4)
+        if not state[3]:
+            break
+        winner = _winning_offer(tree, state, pairs, ranks, gain.values, tol)
+        f, g = map(int, pairs[winner])
+        others = np.asarray([h for h in live if h != f and h != g], dtype=np.int64)
+        low, high = np.minimum(others, f), np.maximum(others, f)
+        f_edges = gain.offset[low] + high - low - 1
+        small, large = np.minimum(others, g), np.maximum(others, g)
+        g_edges = gain.offset[small] + large - small - 1
+        incident = np.concatenate((f_edges, g_edges, [winner]))
+        removed = incident[gain.values[incident] > tol]
+        if len(removed):
+            _change_offers(tree, state, pairs, ranks, bits, removed, False)
         thread_count(part.threads)
-        hi = min(len(gain.values), lo + part.parameters.pair_batch)
-        pairs = pair_indices(N, lo, hi)
-        first, second = pairs[:, 0], pairs[:, 1]
-        estimate = gain.values[lo:hi]
-        keep = estimate > -part.merge_error(first, second, estimate)
-        first, second = first[keep], second[keep]
-        gain.values[lo:hi] = -np.inf
-        _agglomeration_entries(part, first, second, gain, screen)
-
-    if chunked:
-        def _update_screened(f, others, low, high):
-            # Exact full-sib/half-sib evaluation on the merged row avoids retaining 64 N M screen arrays or
-            # recomputing 18 exp()/site screen_shapes for every other family on each merge (same O(|others| M)).
-            gain.put(low, high, -np.inf)
+        part.merge(f, g, np.array([-1, -1]))
+        gain.values[incident] = -np.inf
+        alive[g] = False
+        if not len(others):
+            break
+        live.remove(g)
+        del keys[g]
+        keys[f] = part.key(f)
+        key = keys[f]
+        below = max((int(ranks[h]) for h in others if keys[h] < key), default=-1)
+        equal = next((h for h in others if keys[h] == key), None)
+        if equal is None:
+            ranks[ranks > below] += 1
+            ranks[f] = below + 1
+        else:
+            ranks[f] = ranks[equal]
+        if chunked:
+            pair_ver[f_edges] += 1
             _agglomeration_entries(part, low, high, gain, None)
-    else:
-        assert m is not None and A is not None and y is not None and Y is not None and full_base is not None
-
-        def _update_screened(f, others, low, high):
+            added = f_edges[gain.values[f_edges] > tol]
+            if len(added):
+                _change_offers(tree, state, pairs, ranks, bits, added, True)
+        else:
+            assert m is not None and A is not None and y is not None and Y is not None and full_base is not None
             screen_shapes(part.S, np.asarray([f], dtype=np.int64), W2, part.logpi, m, A, y, Y)
             full_base[f] = m[f].sum() - part.ll[f]
             screen["half_base"][f] = y[f].sum() - part.ll[f]
             estimate = np.empty(len(others))
             screen_one(part.S, W, m, A, full_base, f, others, estimate)
-            gain.put(low, high, -np.inf)
-            candidates = estimate > -part.merge_error(low, high, estimate)
-            _agglomeration_entries(part, low[candidates], high[candidates], gain, screen)
+            ub_new = np.ascontiguousarray(estimate + part.merge_error(low, high, estimate), dtype=np.float64)
+            need = int(h_state[0]) + len(f_edges)
+            if need > len(h_ub):
+                new_cap = max(need, len(h_ub) * 2)
+                h_ub = np.resize(h_ub, new_cap)
+                h_idx = np.resize(h_idx, new_cap)
+                h_ver = np.resize(h_ver, new_cap)
+            _screen_heap_push(
+                np.ascontiguousarray(f_edges, dtype=np.int64), ub_new, pair_ver, 0.0, h_ub, h_idx, h_ver, h_state
+            )
 
-    _agglomerate_loop(part, gain, _update_screened)
-    # Every remaining live latent pair was proven non-merging (full <= tol or full <= half) above;
+    # Every remaining live latent pair was proven non-merging (ub <= 0, full <= tol, or full <= half) above;
     # recording each family's post-agglomeration version lets _merge_one skip untouched latent pairs.
     part._agglom_latent = {int(f): int(part.version[f]) for f in part.live()}
 
@@ -1226,7 +1420,10 @@ def _moves(part: _Partition) -> int:
                         top_v = -nv
                         break
                     top_u[s] = top_v
-                top_ex[s] = clean_exact_top(s, own_s)
+                if exact_band[s] is not None or exact_heap[s]:
+                    top_ex[s] = clean_exact_top(s, own_s)
+                else:
+                    top_ex[s] = -np.inf
 
         low = np.maximum(solo, np.maximum(top_ex, top_u - error))
         upper = leave + np.maximum(solo, np.maximum(top_ex, top_u + error))

@@ -1000,6 +1000,229 @@ def painting_both(layout, rows, penalty, tensor_budget_mb, claim) -> tuple[np.nd
     return post, post, False
 
 
+@kernel(overloads="f64[1], i64[1]*3, i64[2], f64[1], i64", cache=True, parallel=True, nogil=True)
+def copy_forward_tables(flat, block_start, block_haps, block_bins, rows, penalties, samples):
+    """Exact per-copy forward maxima ``copy_V[s, t]`` and per-founder maxima ``copy_R[s, t, x]``."""
+    k = rows.shape[0]
+    first, second = pair_lists(np.ones(k, np.bool_))
+    n = len(first)
+    widest = widest_block(block_bins)
+    total = 0
+    for block in range(len(block_bins)):
+        total += block_bins[block]
+    copy_v = np.full((samples, total), -np.inf, dtype=np.float64)
+    copy_r = np.full((samples, total, k), -np.inf, dtype=np.float64)
+    if total == 0 or k == 0 or samples == 0:
+        return copy_v, copy_r
+    for sample in prange(samples):
+        scores = np.empty(n, np.float64)
+        R = np.empty(k, np.float64)
+        Rn = np.empty(k, np.float64)
+        gathered = np.empty((widest, n), np.float64)
+        t = 0
+        for block in range(len(block_start)):
+            haps, bins = block_haps[block], block_bins[block]
+            base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
+            _gather_states(flat, base, haps, bins, rows, first, second, block, gathered)
+            for marker in range(bins):
+                if t == 0:
+                    _start(scores, n, gathered, marker)
+                    founder_maxima(scores, R)
+                else:
+                    _advance_copies(scores, gathered, marker, penalties[t], R, Rn)
+                    R, Rn = Rn, R
+                copy_v[sample, t] = max_range(R, 0, k, -np.inf)
+                for x in range(k):
+                    copy_r[sample, t, x] = R[x]
+                t += 1
+    return copy_v, copy_r
+
+
+@kernel(overloads="f64[1], i64[1]*3, i64[2], f64[1], i64", cache=True, parallel=True, nogil=True)
+def copy_backward_tables(flat, block_start, block_haps, block_bins, rows, penalties, samples):
+    """Exact per-copy backward maxima ``bwd_V[s, t]`` and per-founder maxima ``bwd_R[s, t, x]``."""
+    k = rows.shape[0]
+    first, second = pair_lists(np.ones(k, np.bool_))
+    n = len(first)
+    widest = widest_block(block_bins)
+    total = 0
+    for block in range(len(block_bins)):
+        total += block_bins[block]
+    bwd_v = np.full((samples, total), -np.inf, dtype=np.float64)
+    bwd_r = np.full((samples, total, k), -np.inf, dtype=np.float64)
+    if total == 0 or k == 0 or samples == 0:
+        return bwd_v, bwd_r
+    n_blocks = len(block_start)
+    for sample in prange(samples):
+        scores = np.empty(n, np.float64)
+        R = np.empty(k, np.float64)
+        Rn = np.empty(k, np.float64)
+        gathered = np.empty((widest, n), np.float64)
+        t = total - 1
+        for rev_b in range(n_blocks):
+            block = n_blocks - 1 - rev_b
+            haps, bins = block_haps[block], block_bins[block]
+            base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
+            _gather_states(flat, base, haps, bins, rows, first, second, block, gathered)
+            for rev_m in range(bins):
+                marker = bins - 1 - rev_m
+                if t == total - 1:
+                    _start(scores, n, gathered, marker)
+                    founder_maxima(scores, R)
+                else:
+                    _advance_copies(scores, gathered, marker, penalties[t + 1], R, Rn)
+                    R, Rn = Rn, R
+                bwd_v[sample, t] = max_range(R, 0, k, -np.inf)
+                for x in range(k):
+                    bwd_r[sample, t, x] = R[x]
+                t -= 1
+    return bwd_v, bwd_r
+
+
+@kernel(overloads="f64[1], i64[1]*3, i64[2], f64[1], i64[1]", cache=True, parallel=True, nogil=True)
+def scores_and_uses_samples(flat, block_start, block_haps, block_bins, rows, penalties, sample_ids):
+    """Exact (V_s, uses) matching ``scores_and_uses`` restricted to ``sample_ids``."""
+    k = rows.shape[0]
+    first, second = pair_lists(np.ones(k, np.bool_))
+    n_states = len(first)
+    total = 0
+    for block in range(len(block_bins)):
+        total += block_bins[block]
+    m = len(sample_ids)
+    result = np.full(m, -np.inf)
+    uses = np.zeros((m, k), dtype=np.bool_)
+    if total == 0 or k == 0 or m == 0:
+        return result, uses
+    if k <= 64:
+        for pos in prange(m):
+            sample = sample_ids[pos]
+            offsets = np.empty(n_states, np.int64)
+            scores = np.empty(n_states, np.float64)
+            mask = np.empty(n_states, np.uint64)
+            R = np.empty(k, np.float64)
+            R_mask = np.empty(k, np.uint64)
+            R_idx = np.empty(k, np.int64)
+            Rn = np.empty(k, np.float64)
+            Rn_mask = np.empty(k, np.uint64)
+            Rn_idx = np.empty(k, np.int64)
+            t = 0
+            for block in range(len(block_start)):
+                haps, bins = block_haps[block], block_bins[block]
+                base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
+                for z in range(n_states):
+                    offsets[z] = base + pair_index(rows[first[z], block], rows[second[z], block]) * bins
+                for marker in range(bins):
+                    if t == 0:
+                        for x in range(k):
+                            R[x] = -np.inf
+                            R_mask[x] = np.uint64(0)
+                            R_idx[x] = -1
+                        q = 0
+                        for a in range(k):
+                            bit_a = np.uint64(1) << np.uint64(a)
+                            for d in range(k - a):
+                                z = q + d
+                                b = a + d
+                                val = flat[offsets[z] + marker]
+                                m_val = bit_a | (np.uint64(1) << np.uint64(b))
+                                scores[z] = val
+                                mask[z] = m_val
+                                if R_idx[a] < 0 or val > R[a]:
+                                    R[a] = val
+                                    R_mask[a] = m_val
+                                    R_idx[a] = z
+                                if d > 0 and (R_idx[b] < 0 or val > R[b]):
+                                    R[b] = val
+                                    R_mask[b] = m_val
+                                    R_idx[b] = z
+                            q += k - a
+                    else:
+                        G = -np.inf
+                        G_mask = np.uint64(0)
+                        G_idx = n_states
+                        for x in range(k):
+                            rx = R[x]
+                            if rx > G or (rx == G and R_idx[x] < G_idx):
+                                G = rx
+                                G_mask = R_mask[x]
+                                G_idx = R_idx[x]
+                        cost = penalties[t]
+                        both = G - 2.0 * cost
+                        for x in range(k):
+                            Rn[x] = -np.inf
+                            Rn_mask[x] = np.uint64(0)
+                            Rn_idx[x] = -1
+                        q = 0
+                        for a in range(k):
+                            ra = R[a]
+                            rma = R_mask[a]
+                            ria = R_idx[a]
+                            bit_a = np.uint64(1) << np.uint64(a)
+                            for d in range(k - a):
+                                z = q + d
+                                b = a + d
+                                stay = scores[z]
+                                rb = R[b]
+                                held = ra if ra >= rb else rb
+                                one = held - cost
+                                top = stay
+                                if one > top:
+                                    top = one
+                                if both > top:
+                                    top = both
+                                if stay >= top:
+                                    pm = mask[z]
+                                elif one >= top:
+                                    if ra > rb:
+                                        pm = rma
+                                    elif rb > ra:
+                                        pm = R_mask[b]
+                                    else:
+                                        pm = rma if ria <= R_idx[b] else R_mask[b]
+                                else:
+                                    pm = G_mask
+                                val = top + flat[offsets[z] + marker]
+                                m_val = pm | bit_a | (np.uint64(1) << np.uint64(b))
+                                scores[z] = val
+                                mask[z] = m_val
+                                if Rn_idx[a] < 0 or val > Rn[a]:
+                                    Rn[a] = val
+                                    Rn_mask[a] = m_val
+                                    Rn_idx[a] = z
+                                if d > 0 and (Rn_idx[b] < 0 or val > Rn[b]):
+                                    Rn[b] = val
+                                    Rn_mask[b] = m_val
+                                    Rn_idx[b] = z
+                            q += k - a
+                        R, Rn = Rn, R
+                        R_mask, Rn_mask = Rn_mask, R_mask
+                        R_idx, Rn_idx = Rn_idx, R_idx
+                    t += 1
+            best = -np.inf
+            best_mask = np.uint64(0)
+            best_idx = n_states
+            for x in range(k):
+                rx = R[x]
+                if rx > best or (rx == best and R_idx[x] < best_idx):
+                    best = rx
+                    best_mask = R_mask[x]
+                    best_idx = R_idx[x]
+            result[pos] = best
+            for x in range(k):
+                if (best_mask >> np.uint64(x)) & np.uint64(1):
+                    uses[pos, x] = True
+        return result, uses
+
+    # K > 64 fallback: run scores_and_uses on full sample range and slice.
+    full_s, full_u = scores_and_uses(flat, block_start, block_haps, block_bins, rows, penalties, int(np.max(sample_ids)) + 1)
+    for pos in range(m):
+        s_i = sample_ids[pos]
+        result[pos] = full_s[s_i]
+        for x in range(k):
+            uses[pos, x] = full_u[s_i, x]
+    return result, uses
+
+
 @kernel(overloads=overloads_for(__name__, "minimum_switches"), cache=True, parallel=True, nogil=True)
 def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalties, samples):
     """Minimum number of copy changes among score-optimal paths, per sample (D06-11).
@@ -1008,7 +1231,8 @@ def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalties,
     per copy change (well above float64 ULP noise, far below the join_ll quantum) so +/- 1 ULP
     rounding drift never flips the reported switch count while genuine score differences always win.
     """
-    first, second = pair_lists(np.ones(len(rows), np.bool_))
+    k = len(rows)
+    first, second = pair_lists(np.ones(k, np.bool_))
     n = len(first)
     widest = widest_block(block_bins)
     total_bins = 0
@@ -1017,11 +1241,15 @@ def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalties,
     result = np.zeros(samples, np.int64)
     if total_bins == 0 or n == 0:
         return result
+    inf_cnt = np.iinfo(np.int64).max
     for sample in prange(samples):
-        best_of, fewest_of = np.empty(len(rows)), np.empty(len(rows), np.int64)
-        values = np.zeros(n)
-        counts = np.zeros(n, np.int64)
-        gathered = np.empty((widest, n))
+        best_of = np.empty(k, np.float64)
+        fewest_of = np.empty(k, np.int64)
+        next_best_of = np.empty(k, np.float64)
+        next_fewest_of = np.empty(k, np.int64)
+        values = np.empty(n, np.float64)
+        counts = np.empty(n, np.int64)
+        gathered = np.empty((widest, n), np.float64)
         raw_best = score_sample(
             flat, block_start, block_haps, block_bins, rows, first, second, penalties, sample, gathered
         )
@@ -1031,6 +1259,8 @@ def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalties,
         scale = 1.0 if abs(raw_best) < 1.0 else abs(raw_best)
         # 2^-38 (~3.64e-12): ~16,000 float64 ULPs above rounding noise, far below join_ll quantum.
         eps = (2.0**-38) * scale
+        best = -np.inf
+        fewest = inf_cnt
         t = 0
         for block in range(len(block_start)):
             haps, bins = block_haps[block], block_bins[block]
@@ -1047,39 +1277,95 @@ def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalties,
             )
             for marker in range(bins):
                 if t == 0:
-                    for state in range(n):
-                        values[state] = gathered[marker, state]
+                    for x in range(k):
+                        best_of[x] = -np.inf
+                        fewest_of[x] = inf_cnt
+                    best = -np.inf
+                    fewest = inf_cnt
+                    q = 0
+                    for a in range(k):
+                        ba = -np.inf
+                        for d in range(k - a):
+                            z = q + d
+                            b = a + d
+                            v = gathered[marker, z]
+                            values[z] = v
+                            counts[z] = 0
+                            if v > ba:
+                                ba = v
+                            if d > 0 and v > best_of[b]:
+                                best_of[b] = v
+                                fewest_of[b] = 0
+                        if ba > best_of[a]:
+                            best_of[a] = ba
+                            fewest_of[a] = 0
+                        if best_of[a] > best:
+                            best = best_of[a]
+                            fewest = 0
+                        q += k - a
                 else:
                     charge = penalties[t] + eps
-                    best, fewest = values[0], counts[0]
-                    best_of[:], fewest_of[:] = -np.inf, np.iinfo(np.int64).max
-                    for state in range(n):
-                        f, s, value, count = first[state], second[state], values[state], counts[state]
-                        if value >= best_of[f] and (value > best_of[f] or count < fewest_of[f]):
-                            best_of[f], fewest_of[f] = value, count
-                        if value >= best_of[s] and (value > best_of[s] or count < fewest_of[s]):
-                            best_of[s], fewest_of[s] = value, count
-                        if value >= best and (value > best or count < fewest):
-                            best, fewest = value, count
-                    best_of -= charge
-                    fewest_of += 1
-                    best, fewest = best - 2.0 * charge, fewest + 2
-                    for state in range(n):
-                        f, s, value, count = first[state], second[state], values[state], counts[state]
-                        if best_of[f] >= value and (best_of[f] > value or fewest_of[f] < count):
-                            value, count = best_of[f], fewest_of[f]
-                        if best_of[s] >= value and (best_of[s] > value or fewest_of[s] < count):
-                            value, count = best_of[s], fewest_of[s]
-                        if best >= value and (best > value or fewest < count):
-                            value, count = best, fewest
-                        values[state], counts[state] = value + gathered[marker, state], count
+                    both_v = best - 2.0 * charge
+                    both_c = fewest + 2
+                    for x in range(k):
+                        best_of[x] -= charge
+                        fewest_of[x] += 1
+                        next_best_of[x] = -np.inf
+                        next_fewest_of[x] = inf_cnt
+                    next_best = -np.inf
+                    next_fewest = inf_cnt
+                    q = 0
+                    for a in range(k):
+                        ba_in = best_of[a]
+                        fa_in = fewest_of[a]
+                        nba = next_best_of[a]
+                        nfa = next_fewest_of[a]
+                        for d in range(k - a):
+                            z = q + d
+                            b = a + d
+                            val = values[z]
+                            cnt = counts[z]
+                            if ba_in >= val and (ba_in > val or fa_in < cnt):
+                                val = ba_in
+                                cnt = fa_in
+                            if d > 0:
+                                bb_in = best_of[b]
+                                fb_in = fewest_of[b]
+                                if bb_in >= val and (bb_in > val or fb_in < cnt):
+                                    val = bb_in
+                                    cnt = fb_in
+                            if both_v >= val and (both_v > val or both_c < cnt):
+                                val = both_v
+                                cnt = both_c
+                            val += gathered[marker, z]
+                            values[z] = val
+                            counts[z] = cnt
+                            if val >= nba and (val > nba or cnt < nfa):
+                                nba = val
+                                nfa = cnt
+                            if d > 0:
+                                nbb = next_best_of[b]
+                                if val >= nbb and (val > nbb or cnt < next_fewest_of[b]):
+                                    next_best_of[b] = val
+                                    next_fewest_of[b] = cnt
+                        next_best_of[a] = nba
+                        next_fewest_of[a] = nfa
+                        if nba >= next_best and (nba > next_best or nfa < next_fewest):
+                            next_best = nba
+                            next_fewest = nfa
+                        q += k - a
+                    best_of, next_best_of = next_best_of, best_of
+                    fewest_of, next_fewest_of = next_fewest_of, fewest_of
+                    best = next_best
+                    fewest = next_fewest
                 t += 1
-        best = np.max(values)
         tol = 0.5 * eps
-        minimum = np.iinfo(np.int64).max
+        minimum = inf_cnt
         for state in range(n):
             if values[state] >= best - tol:
-                minimum = min(minimum, counts[state])
+                c_st = counts[state]
+                if c_st < minimum:
+                    minimum = c_st
         result[sample] = minimum
     return result
 

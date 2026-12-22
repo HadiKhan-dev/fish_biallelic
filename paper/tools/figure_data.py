@@ -35,7 +35,7 @@ import json
 import math
 import re
 import tomllib
-from collections import Counter, defaultdict
+from collections import defaultdict
 from pathlib import Path
 
 PAPER = Path(__file__).resolve().parents[1]
@@ -296,15 +296,27 @@ def vcf_digest(path, target_header=None):
             while block := handle.read(1024 * 1024):
                 digest.update(block)
         else:
+            import operator
+
             original = header.rstrip().split(b'\t')
             target = target_header.rstrip().split(b'\t')
             if original[:9] != target[:9] or set(original[9:]) != set(target[9:]):
                 return 'different-column-identities'
-            order = [original.index(name) for name in target[9:]]
-            digest.update(target_header)
+            pos = {name: i for i, name in enumerate(original)}
+            full_order = tuple(range(9)) + tuple(pos[name] for name in target[9:])
+            getter = operator.itemgetter(*full_order)
+            join = b'\t'.join
+            update = digest.update
+            update(target_header)
+            batch = []
+            append = batch.append
             for line in handle:
-                fields = line.rstrip(b'\n').split(b'\t')
-                digest.update(b'\t'.join(fields[:9] + [fields[i] for i in order]) + b'\n')
+                append(join(getter(line[:-1].split(b'\t') if line.endswith(b'\n') else line.split(b'\t'))))
+                if len(batch) >= 1024:
+                    update(b'\n'.join(batch) + b'\n')
+                    batch.clear()
+            if batch:
+                update(b'\n'.join(batch) + b'\n')
     return digest.hexdigest()
 
 

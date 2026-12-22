@@ -46,6 +46,9 @@ from haplotype_reconstruction.science.assembly.exchange import (
     exchange_pass,
     offers_site_exchange,
     site_exchange_pass,
+    window_build_checkpoints,
+    window_score_interval_edit,
+    window_score_suffix_swaps,
 )
 from haplotype_reconstruction.science.assembly.parameters import EXCHANGE_COMPONENT_MAX_PASSES
 from haplotype_reconstruction.science.assembly.prepared import scoring_alleles
@@ -346,6 +349,18 @@ def _panel_digest(panel) -> bytes:
     return digest.digest()
 
 
+def _panel_row_order_digest(panel) -> bytes:
+    """32-byte BLAKE2b digest of a panel's exact row-ordered entries (preserves row indices for v_idx)."""
+    arr = np.ascontiguousarray(panel, dtype="<i8")
+    digest = hashlib.blake2b(digest_size=32)
+    digest.update(struct.pack("<Q", arr.ndim))
+    for dim in arr.shape:
+        digest.update(struct.pack("<Q", dim))
+    if arr.size:
+        digest.update(memoryview(arr).cast("B"))
+    return digest.digest()
+
+
 class _ExchangeScorer:
     """Exact per-sample scorer for both exchange passes without surrogate emissions or a window solver."""
 
@@ -381,6 +396,7 @@ class _ExchangeScorer:
         self._windows = windows
         self._normalisers = normalisers
         self._scores: dict[bytes, np.ndarray] = {}
+        self._interval_ckpts: dict[bytes, tuple[np.ndarray, int, np.ndarray, np.ndarray, np.ndarray | None]] = {}
 
     def _materialize_alleles(self, panel_i64: np.ndarray) -> np.ndarray:
         owner = self._owner
@@ -445,6 +461,81 @@ class _ExchangeScorer:
         scores = scores + self._normalisers(k, budget)
         self._scores[key] = scores
         return scores
+
+    def _window_view_for(self, k: int, budget):
+        if not self._windows.resident:
+            lock = self._leaves_lock
+            if lock is not None:
+                with lock:
+                    owner = self._owner
+                    same_base = owner is not None and self._windows is owner._base_windows
+            else:
+                owner = self._owner
+                same_base = owner is not None and self._windows is owner._base_windows
+            if same_base and owner is not None:
+                owner._ensure_lease(k, windows=self._windows)
+        with budget.scope(sample_threads(self._samples, budget)):
+            return self._windows.view(k, False)
+
+    def per_sample_swaps(self, panel, swaps: Sequence[tuple[int, int, int]], budget) -> np.ndarray:
+        """Exact per-sample scores ``float64[samples, len(swaps)]`` for suffix swaps ``(a, b, site)`` on ``self._windows``."""
+        n_swaps = len(swaps)
+        if n_swaps == 0:
+            return np.empty((self._samples, 0), np.float64)
+        k = len(panel)
+        with budget.scope(sample_threads(self._samples, budget)):
+            alleles = self._materialize_alleles(np.ascontiguousarray(panel, np.int64))
+        window = self._window_view_for(k, budget)
+        # Group swap requests by unique ascending physical cut site, then map back to caller order.
+        by_cut: dict[int, list[tuple[int, int, int]]] = {}
+        for pos, (a_i, b_i, site_i) in enumerate(swaps):
+            a_p, b_p = (int(a_i), int(b_i)) if a_i < b_i else (int(b_i), int(a_i))
+            by_cut.setdefault(int(site_i), []).append((a_p, b_p, pos))
+        cuts_list = sorted(by_cut)
+        offsets_list = [0]
+        trials_list: list[int] = []
+        dest_order: list[int] = []
+        for cut in cuts_list:
+            for a_p, b_p, pos in by_cut[cut]:
+                pair_id = a_p * (2 * k - a_p - 1) // 2 + (b_p - a_p - 1)
+                trials_list.append(pair_id)
+                dest_order.append(pos)
+            offsets_list.append(len(trials_list))
+        cuts_arr = np.asarray(cuts_list, np.int64)
+        offsets_arr = np.asarray(offsets_list, np.int64)
+        trials_arr = np.asarray(trials_list, np.int64)
+        with budget.scope(sample_threads(self._samples, budget)):
+            raw = window_score_suffix_swaps(alleles, window, self._samples, cuts_arr, offsets_arr, trials_arr)
+        norm = np.asarray(self._normalisers(k, budget), np.float64)
+        if norm.ndim == 0:
+            raw = raw + float(norm)
+        else:
+            raw = raw + norm[:, None]
+        out = np.empty_like(raw)
+        out[:, np.asarray(dest_order, np.intp)] = raw
+        return out
+
+    def verify_interval(self, base_panel, v_idx: int, left: int, right: int, edit_codes: np.ndarray, budget) -> np.ndarray:
+        """Exact per-sample score for replacing founder ``v_idx`` on ``[left, right)`` using cached window checkpoints."""
+        k = len(base_panel)
+        key = _panel_row_order_digest(base_panel)
+        window = self._window_view_for(k, budget)
+        cached = self._interval_ckpts.get(key)
+        if cached is None:
+            self._interval_ckpts.clear()
+            with budget.scope(sample_threads(self._samples, budget)):
+                alleles = self._materialize_alleles(np.ascontiguousarray(base_panel, np.int64))
+                ck_step, fwd_ck, bwd_ck, base_dos = window_build_checkpoints(alleles, window, self._samples)
+            cached = (alleles, ck_step, fwd_ck, bwd_ck, base_dos)
+            self._interval_ckpts[key] = cached
+        alleles, ck_step, fwd_ck, bwd_ck, base_dos = cached
+        with budget.scope(sample_threads(self._samples, budget)):
+            scores = window_score_interval_edit(
+                alleles, int(v_idx), int(left), int(right),
+                np.ascontiguousarray(edit_codes, np.int16),
+                window, self._samples, ck_step, fwd_ck, bwd_ck, base_dos,
+            )
+        return scores + self._normalisers(k, budget)
 
 
 class _ExchangeBuilder:

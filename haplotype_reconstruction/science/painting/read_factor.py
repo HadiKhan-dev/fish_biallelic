@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from numba import prange
 
@@ -56,10 +58,30 @@ def _compute_pair_representatives(alt, bin_starts, bin_stops, first_label, secon
         low = bin_starts[b]
         high = bin_stops[b]
         group = np.empty(n_labels, dtype=np.int64)
+        # O(K * blen) deterministic fingerprint avoids O(K^2 * blen) prefix rescans when profiles differ late.
+        hashes = np.empty(n_labels, dtype=np.uint64)
+        for x in range(n_labels):
+            hx = np.uint64(0x9E3779B97F4A7C15)
+            for site in range(low, high):
+                v = alt[x, site]
+                if v == 0.0:
+                    b_val = np.uint64(0)
+                elif v == 1.0:
+                    b_val = np.uint64(1)
+                elif math.isfinite(v):
+                    m_f, e_f = math.frexp(v)
+                    b_val = np.uint64(np.int64(m_f * 4503599627370496.0)) ^ (
+                        np.uint64(e_f + 2048) << np.uint64(52)
+                    )
+                else:
+                    b_val = np.uint64(0x5555555555555555)
+                hx = (hx ^ b_val) * np.uint64(0xBF58476D1CE4E5B9)
+            hashes[x] = hx
         for x in range(n_labels):
             group[x] = x
+            hx = hashes[x]
             for y in range(x):
-                if group[y] != y:
+                if group[y] != y or hashes[y] != hx:
                     continue
                 equal = True
                 for site in range(low, high):

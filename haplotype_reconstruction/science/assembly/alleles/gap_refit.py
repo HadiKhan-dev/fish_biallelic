@@ -61,19 +61,24 @@ from ....core.kernels import kernel, ro_view
 from ...shared.alleles import complement_calls
 from ...shared.misfit import cohort_law
 from ..parameters import GAP_REFIT_RESCUE_HURT_MASS_RATIO, GAP_REFIT_RESCUE_SITE_FLIP_FLOOR, GapRefitParameters
+from . import cavity as _cavity
 from .cavity import (
     _RESCUE_REDUCTION_BYTES,
     _ZERO_RUN_SLAB_BYTES,
     CavitySubbins,
     _build_active_block_classes,
     _carrier_weights,
+    _cavity_block_stats_bins,
     _cavity_span_lanes,
     _ceil_snap,
     _copy_blocks,
     _emission_grid,
     _emission_grid_blocks,
     _emission_grid_with_code2_pair,
+    _inc_cavity_init_kernel,
+    _inc_cavity_update_kernel,
     _prepare_hmm_params,
+    _wb_relapse_from_cached_lanes,
     _wb_rescue_engine_lanes,
     block_recombination_probability,
     build_cavity_subbins,
@@ -573,6 +578,10 @@ def _cavity_block_stats(
     )
 
 
+_default_cavity_block_stats = _cavity_block_stats
+_default_carrier_weights = _carrier_weights
+
+
 def _run_wb_rescue(
     log_em: np.ndarray,
     em_full: np.ndarray,
@@ -706,11 +715,82 @@ def _whole_block_relapse_eval(
     sub_stops: np.ndarray,
     eval_flip_mask: np.ndarray,
     site_flip_floor: float,
+    *,
+    cached_inc: tuple[object, ...] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Single-pass whole-block cavity relapse stats ``(cm_wb, do_wb, dm_wb, pos_flip_excess)`` on
-    ``active_blocks`` without mutating ``log_em`` or allocating a third 4D tensor."""
+    ``active_blocks`` without mutating ``log_em`` or allocating a third 4D tensor.
+
+    When ``cached_inc`` supplies the already-refreshed ``(fwd_pred, bwd_msg, cav_cur, is_log, flip_cache, dirty_sub)``
+    from the incremental cavity engine, evaluates active blocks directly from cached boundaries (zero full-chain HMM)
+    and reuses unchanged blocks' site-flip opposition across relapse rounds (F076).
+    """
     k = max(0, log_em.shape[2] - 1)
-    dummy_cid = np.full((k, len(blk_sub_starts)), -1, dtype=np.int64)
+    n_blk = len(blk_sub_starts)
+    if cached_inc is not None:
+        fwd_pred, bwd_msg, cav_cur, is_log, flip_cache, dirty_sub = cached_inc
+        lanes = min(int(cav_cur.shape[0]), max(1, int(get_num_threads())))
+        prev_unm = flip_cache.get("unm_sub")
+        prev_still = flip_cache.get("still")
+        prev_active = flip_cache.get("active")
+        prev_floor = flip_cache.get("site_flip_floor")
+        prev_cm = flip_cache.get("cm")
+        prev_do = flip_cache.get("do")
+        prev_dm = flip_cache.get("dm")
+        prev_pf = flip_cache.get("pf")
+        recomp_blocks = active_blocks.copy()
+        reuse_blocks = np.zeros(n_blk, dtype=np.bool_)
+        if (
+            prev_unm is not None
+            and prev_still is not None
+            and prev_active is not None
+            and prev_floor == float(site_flip_floor)
+            and prev_pf is not None
+        ):
+            for b in np.flatnonzero(active_blocks):
+                b_i = int(b)
+                s0, s1 = int(blk_sub_starts[b_i]), int(blk_sub_stops[b_i])
+                if (
+                    bool(prev_active[b_i])
+                    and not bool(np.any(dirty_sub[s0:s1]))
+                    and np.array_equal(partner_unmasked_sub[:, s0:s1], prev_unm[:, s0:s1])
+                    and not bool(np.any(eval_flip_mask[:, b_i] & ~prev_still[:, b_i]))
+                ):
+                    recomp_blocks[b_i] = False
+                    reuse_blocks[b_i] = True
+        if np.any(recomp_blocks):
+            eval_sub_mask = np.ascontiguousarray(eval_flip_mask & recomp_blocks[None, :], dtype=np.bool_)
+            out_cm, out_do, out_dm, out_pf = _wb_relapse_from_cached_lanes(
+                fwd_pred, bwd_msg, cav_cur, em_full, is_log, em_unc, em_self_c2, em_c2_c2,
+                _require_cw(partner_unmasked_sub, np.bool_),
+                _require_cw(sub_recomb, np.float64), _require_cw(sub_weights, np.float64),
+                _require_cw(intervals_morgans, np.float64), float(rate), float(background_mass),
+                _require_cw(blk_sub_starts, np.int64), _require_cw(blk_sub_stops, np.int64),
+                _require_cw(recomp_blocks, np.bool_), _require_cw(h_inf, np.int8),
+                _require_cw(gl, np.float64), _require_cw(observed, np.bool_), _require_cw(law, np.float64),
+                _require_cw(sub_starts, np.int64), _require_cw(sub_stops, np.int64),
+                eval_sub_mask, float(site_flip_floor), lanes,
+            )
+        else:
+            out_cm = np.zeros((k, n_blk), dtype=np.float64)
+            out_do = np.zeros((k, n_blk), dtype=np.float64)
+            out_dm = np.zeros((k, n_blk), dtype=np.float64)
+            out_pf = np.zeros((k, n_blk), dtype=np.float64)
+        if np.any(reuse_blocks):
+            out_cm[:, reuse_blocks] = prev_cm[:, reuse_blocks]
+            out_do[:, reuse_blocks] = prev_do[:, reuse_blocks]
+            out_dm[:, reuse_blocks] = prev_dm[:, reuse_blocks]
+            out_pf[:, reuse_blocks] = np.where(eval_flip_mask[:, reuse_blocks], prev_pf[:, reuse_blocks], 0.0)
+        flip_cache["unm_sub"] = partner_unmasked_sub.copy()
+        flip_cache["still"] = eval_flip_mask.copy()
+        flip_cache["active"] = active_blocks.copy()
+        flip_cache["site_flip_floor"] = float(site_flip_floor)
+        flip_cache["cm"] = out_cm
+        flip_cache["do"] = out_do
+        flip_cache["dm"] = out_dm
+        flip_cache["pf"] = out_pf
+        return out_cm, out_do, out_dm, out_pf
+    dummy_cid = np.full((k, n_blk), -1, dtype=np.int64)
     _l, _r, _c, out_cm, out_do, out_dm, out_pos_flip = _run_wb_rescue(
         log_em, em_full, em_unc, em_self_c2, sub_recomb, intervals_morgans, rate, background_mass,
         blk_sub_starts, blk_sub_stops, active_blocks, dummy_cid, eval_all_rows=True,
@@ -719,6 +799,20 @@ def _whole_block_relapse_eval(
         eval_flip_mask=eval_flip_mask, site_flip_floor=site_flip_floor,
     )
     return out_cm, out_do, out_dm, out_pos_flip
+
+
+def _accepts_kwarg(fn: object, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    p = params.get(name)
+    if p is not None and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
+_INC_CAVITY_CACHE_BYTES = 256 << 20
 
 
 _DIRTY_EM_CACHE_BYTES = 64 << 20
@@ -1088,6 +1182,9 @@ def _fill_masked_emissions(
             if dirty_cache_budget[0] + sub_bytes <= limit:
                 dirty_cache[b_int] = (col_key, out[:, b_int].copy())
                 dirty_cache_budget[0] += sub_bytes
+
+
+_default_fill_masked_emissions = _fill_masked_emissions
 
 
 def _stream_cavity_subbins(
@@ -1479,9 +1576,65 @@ def cavity_zipper_unmask(
         cav = np.empty_like(em_full)
         cav_em_sub: np.ndarray | None = None
         dirty_cache_budget = [0, min(_DIRTY_EM_CACHE_BYTES, int(em_full.nbytes))]
+        inc_limit = _INC_CAVITY_CACHE_BYTES if stream_budget_bytes is None else budget_bytes
+        has_zero_runs = (
+            n > 0 and _cavity._zero_run_plan(sub_intervals_cw, float(rate), float(unknown_mass), k + 1, n_sub) is not None
+        )
+        use_inc = (
+            (n_sub >= 4)
+            and (5 * int(em_full.nbytes) <= inc_limit)
+            and not has_zero_runs
+            and (_carrier_weights is _default_carrier_weights)
+            and (_fill_masked_emissions is _default_fill_masked_emissions)
+        )
+        log_em_cur: np.ndarray | None = None
+        fwd_pred_inc: np.ndarray | None = None
+        bwd_msg_inc: np.ndarray | None = None
+        is_log_inc: np.ndarray | None = None
+        slots_inc: np.ndarray | None = None
+        dirty_lo_inc: np.ndarray | None = None
+        dirty_hi_inc: np.ndarray | None = None
+        inc_inited = False
+        inc_unm_sub: np.ndarray | None = None
+        last_dirty_sub = np.ones(n_sub, dtype=np.bool_)
+        stats_cm_buf = np.zeros((k, n_sub), dtype=np.float64)
+        stats_do_buf = np.zeros((k, n_sub), dtype=np.float64)
+        stats_dm_buf = np.zeros((k, n_sub), dtype=np.float64)
+        stats_valid = False
+        stats_pm_prev: np.ndarray | None = None
+        relapse_flip_cache: dict[str, object] = {}
+        if use_inc:
+            log_em_cur = em_full.copy()
+            fwd_pred_inc = np.empty_like(em_full)
+            bwd_msg_inc = np.empty_like(em_full)
+            is_log_inc = np.zeros(n, dtype=np.bool_)
+            slots_inc = np.empty((n, n_sub), dtype=np.int8)
+            dirty_lo_inc = np.empty(n, dtype=np.int64)
+            dirty_hi_inc = np.empty(n, dtype=np.int64)
 
         def _eval_stats(unm_sub: np.ndarray, *, partner_mask: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            nonlocal stats_valid, stats_pm_prev
             assert cav is not None
+            if use_inc and _cavity_block_stats is _default_cavity_block_stats:
+                if (not stats_valid) or (partner_mask != (stats_pm_prev is not None)):
+                    need_bins = np.arange(n_sub, dtype=np.int64)
+                else:
+                    need_mask = last_dirty_sub.copy()
+                    if partner_mask and stats_pm_prev is not None:
+                        need_mask |= np.any(unm_sub != stats_pm_prev, axis=0)
+                    need_bins = np.flatnonzero(need_mask).astype(np.int64)
+                if len(need_bins):
+                    _claim(len(need_bins))
+                    _cavity_block_stats_bins(
+                        cav, em_full, em_unc, em_self_c2, sub_recomb, need_bins,
+                        stats_cm_buf, stats_do_buf, stats_dm_buf,
+                        unmasked_sub=unm_sub if partner_mask else None,
+                        em_c2_c2=em_c2_c2 if partner_mask else None,
+                    )
+                stats_valid = True
+                stats_pm_prev = unm_sub.copy() if partner_mask else None
+                last_dirty_sub[:] = False
+                return _finalize_stats(stats_cm_buf.copy(), stats_do_buf.copy(), stats_dm_buf.copy())
             _claim(n_sub)
             cm_s, do_s, dm_s = _cavity_block_stats(
                 cav,
@@ -1520,9 +1673,71 @@ def cavity_zipper_unmask(
             )
             cav_em_sub = unm_sub
 
+        def _update_log_em_inc(unm_sub: np.ndarray) -> np.ndarray:
+            """Update ONLY changed sub-bins in persistent ``log_em_cur`` and return sorted changed indices."""
+            assert log_em_cur is not None
+            if not inc_inited or inc_unm_sub is None:
+                changed = np.flatnonzero(np.any(unm_sub, axis=0)).astype(np.int64)
+            else:
+                changed = np.flatnonzero(np.any(unm_sub != inc_unm_sub, axis=0)).astype(np.int64)
+            if not len(changed):
+                return changed
+            is_masked_ch = np.any(unm_sub[:, changed], axis=0)
+            clean_ch = changed[~is_masked_ch]
+            masked_ch = changed[is_masked_ch]
+            if len(clean_ch):
+                _copy_blocks(em_full, log_em_cur, np.ascontiguousarray(clean_ch, dtype=np.int64))
+            if len(masked_ch):
+                if not h_work_state:
+                    h_work_state.append((h_inf.copy(), np.zeros((k, n_sub), dtype=np.bool_)))
+                hw, hwm = h_work_state[0]
+                for b_i in masked_ch:
+                    b_int = int(b_i)
+                    diff = unm_sub[:, b_int] != hwm[:, b_int]
+                    if np.any(diff):
+                        lo, hi = int(sub_starts[b_int]), int(sub_stops[b_int])
+                        for r in np.flatnonzero(diff):
+                            hw[r, lo:hi] = -1 if unm_sub[r, b_int] else h_inf[r, lo:hi]
+                        hwm[diff, b_int] = unm_sub[diff, b_int]
+                _claim(n)
+                _emission_grid_blocks(
+                    hw, gl, observed, law, sub_starts, sub_stops,
+                    np.ascontiguousarray(masked_ch, dtype=np.int64), log_em_cur,
+                )
+            return changed
+
         def _refresh_cavity(unm_sub: np.ndarray, *, fill: bool = True) -> np.ndarray:
-            nonlocal cav_em_sub
+            nonlocal cav_em_sub, inc_inited, inc_unm_sub
             assert cav is not None
+            if use_inc:
+                assert log_em_cur is not None and fwd_pred_inc is not None and bwd_msg_inc is not None
+                assert is_log_inc is not None and slots_inc is not None
+                assert dirty_lo_inc is not None and dirty_hi_inc is not None
+                exp_arr = np.empty((0, 0), dtype=np.float64) if expected_sub is None else expected_sub
+                changed = _update_log_em_inc(unm_sub)
+                _claim(n)
+                lanes = min(int(n), max(1, int(get_num_threads())))
+                if not inc_inited:
+                    _inc_cavity_init_kernel(
+                        log_em_cur, ro_view(sub_intervals_cw), float(rate), float(unknown_mass), count_band,
+                        lanes, fwd_pred_inc, bwd_msg_inc, cav, slots_inc, is_log_inc, exp_arr,
+                    )
+                    inc_inited = True
+                    inc_unm_sub = unm_sub.copy()
+                    last_dirty_sub[:] = True
+                elif len(changed):
+                    c_lo, c_hi = int(changed[0]), int(changed[-1])
+                    _inc_cavity_update_kernel(
+                        log_em_cur, ro_view(sub_intervals_cw), float(rate), float(unknown_mass), count_band,
+                        c_lo, c_hi, lanes, fwd_pred_inc, bwd_msg_inc, cav, slots_inc, is_log_inc, exp_arr,
+                        dirty_lo_inc, dirty_hi_inc,
+                    )
+                    inc_unm_sub = unm_sub.copy()
+                    b_lo = int(dirty_lo_inc.min()) if n > 0 else 0
+                    b_hi = int(dirty_hi_inc.max()) if n > 0 else -1
+                    if b_lo <= b_hi:
+                        last_dirty_sub[b_lo : b_hi + 1] = True
+                return slots_inc
             if fill:
                 _fill_cav(unm_sub)
             _claim(n)
@@ -1554,18 +1769,39 @@ def cavity_zipper_unmask(
         ):
             nonlocal cav_mask_key
             assert cav is not None
+            trial_em_tmp: np.ndarray | None = None
             if np.any(trial):
-                # Invalidate cav_mask_key before overwriting cav with trial emissions so the final
-                # sync block always restores cav/slots_sub/stats for the returned mask if nothing rescues.
-                cav_mask_key = None
-                _fill_cav(trial_sub)
-                rescue_log_em = cav
+                if use_inc:
+                    # Preserve persistent cav / fwd_pred / bwd_msg / log_em_cur for the subsequent relapse loop.
+                    trial_em_tmp = em_full.copy()
+                    masked_t = np.flatnonzero(np.any(trial_sub, axis=0)).astype(np.int64)
+                    if len(masked_t):
+                        if not h_work_state:
+                            h_work_state.append((h_inf.copy(), np.zeros((k, n_sub), dtype=np.bool_)))
+                        hw, hwm = h_work_state[0]
+                        for b_i in masked_t:
+                            b_int = int(b_i)
+                            diff = trial_sub[:, b_int] != hwm[:, b_int]
+                            if np.any(diff):
+                                lo, hi = int(sub_starts[b_int]), int(sub_stops[b_int])
+                                for r in np.flatnonzero(diff):
+                                    hw[r, lo:hi] = -1 if trial_sub[r, b_int] else h_inf[r, lo:hi]
+                                hwm[diff, b_int] = trial_sub[diff, b_int]
+                        _claim(n)
+                        _emission_grid_blocks(hw, gl, observed, law, sub_starts, sub_stops, masked_t, trial_em_tmp)
+                    rescue_log_em = trial_em_tmp
+                else:
+                    # Invalidate cav_mask_key before overwriting cav with trial emissions so the final
+                    # sync block always restores cav/slots_sub/stats for the returned mask if nothing rescues.
+                    cav_mask_key = None
+                    _fill_cav(trial_sub)
+                    rescue_log_em = cav
             else:
                 # Empty trial mask equals unmasked baseline emissions: read em_full directly so cav
                 # and cav_mask_key remain valid and no redundant 4D copy or final rebuild is needed.
                 rescue_log_em = em_full
             _claim(n)
-            return _cavity_block_rescue(
+            res_r = _cavity_block_rescue(
                 rescue_log_em,
                 em_full,
                 em_unc,
@@ -1590,6 +1826,8 @@ def cavity_zipper_unmask(
                 eval_flip_mask=eval_flip_mask,
                 site_flip_floor=site_flip_floor,
             )
+            del trial_em_tmp
+            return res_r
 
         def _run_relapse_step(
             unm_sub: np.ndarray,
@@ -1602,12 +1840,52 @@ def cavity_zipper_unmask(
             nonlocal slots_sub, cav_mask_key, stats_partner_masked
             del unm_mask
             assert cav is not None
-            _fill_cav(unm_sub, cache=True)
+            if use_inc and _accepts_kwarg(_whole_block_relapse_eval, "cached_inc"):
+                assert log_em_cur is not None and fwd_pred_inc is not None and bwd_msg_inc is not None and is_log_inc is not None
+                slots_sub = _refresh_cavity(unm_sub)
+                cav_mask_key = key_v
+                rel_dirty = last_dirty_sub.copy()
+                _claim(n)
+                cm_w, do_w, dm_w, pos_flip_v = _whole_block_relapse_eval(
+                    log_em_cur,
+                    em_full,
+                    em_unc,
+                    em_self_c2,
+                    em_c2_c2,
+                    unm_sub,
+                    sub_recomb,
+                    sub_weights,
+                    sub_intervals_cw,
+                    float(rate),
+                    float(unknown_mass),
+                    blk_sub_starts_cw,
+                    blk_sub_stops_cw,
+                    act_res,
+                    h_inf,
+                    gl,
+                    observed,
+                    law,
+                    sub_starts,
+                    sub_stops,
+                    still_res,
+                    site_flip_floor,
+                    cached_inc=(fwd_pred_inc, bwd_msg_inc, cav, is_log_inc, relapse_flip_cache, rel_dirty),
+                )
+                stats_out = _eval_stats(unm_sub, partner_mask=True)
+                stats_partner_masked = True
+                return cm_w, do_w, dm_w, pos_flip_v, stats_out
+            if use_inc:
+                assert log_em_cur is not None
+                _update_log_em_inc(unm_sub)
+                em_for_rel = log_em_cur
+            else:
+                _fill_cav(unm_sub, cache=True)
+                em_for_rel = cav
             # Evaluate exact whole-block cavity relapse stats + site-flip opposition directly on
-            # cav's masked log emissions BEFORE _carrier_weights overwrites cav in place (zero 3rd 4D tensor).
+            # masked log emissions BEFORE _carrier_weights overwrites cav in place (zero 3rd 4D tensor).
             _claim(n)
             cm_w, do_w, dm_w, pos_flip_v = _whole_block_relapse_eval(
-                cav,
+                em_for_rel,
                 em_full,
                 em_unc,
                 em_self_c2,
@@ -1637,7 +1915,7 @@ def cavity_zipper_unmask(
             return cm_w, do_w, dm_w, pos_flip_v, stats_out
 
         def _sync_final_mask(final_unmasked: np.ndarray, final_key: bytes) -> None:
-            nonlocal slots_sub, cm_sub, car_mass, delta_own
+            nonlocal slots_sub, cm_sub, car_mass, delta_own, log_em_cur, fwd_pred_inc, bwd_msg_inc
             need_cav = cav_mask_key != final_key
             if need_cav or ((not stats_partner_masked) and np.any(final_unmasked)):
                 unm_sub = _expand_mask(final_unmasked)
@@ -1645,6 +1923,10 @@ def cavity_zipper_unmask(
                     slots_sub = _refresh_cavity(unm_sub)
                 cm_sub, car_mass, delta_own, _delta_mix = _eval_stats(unm_sub, partner_mask=True)
             dirty_cache.clear()
+            relapse_flip_cache.clear()
+            log_em_cur = None
+            fwd_pred_inc = None
+            bwd_msg_inc = None
     else:
         def _chunk_eval(
             unm_sub: np.ndarray,

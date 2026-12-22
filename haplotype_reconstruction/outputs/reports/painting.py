@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 from bisect import bisect_left, bisect_right
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,11 +40,35 @@ import numpy as np
 from ...contracts.painting import segment_rows
 from ...core.errors import InvariantError
 from ...core.kernels import kernel
-from .tables import contig_part, write_contig_tables
+from .tables import contig_part, reuse_names, table_filename, write_contig_tables
 
 WINDOW_SITES = 200
 SUPPORT_BASIS = "released named painting ancestry AND positive depth; correlated samples"
 TABLES = ("founder_support", "founder_support_windows", "assembly_search", "sample_switches", "founder_counts")
+PAINTING_TABLES = (
+    "founder_support",
+    "founder_support_windows",
+    "assembly_search",
+    "sample_switches",
+    "founder_counts",
+    "assembly_search_shadow_alternatives",
+    "assembly_search_items",
+    "sample_segments",
+    "label_continuity",
+    "painting_model",
+)
+
+
+def _single_identity(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping) and value:
+        values = set(value.values())
+        if len(values) == 1:
+            return next(iter(values))
+    return None
 
 
 # ------------------------------------------------------------------------------------- assembly searches
@@ -212,7 +236,25 @@ def _count_calls(searches, first: int, last: int):
     return (cycles, undecided, ambiguous) if recorded else (None, None, None)
 
 
-def assembly_search_tables(rows):
+def _fast_json_item(item: Any, dumps=json.dumps) -> str:
+    """Fast sorted-key JSON serialization matching ``json.dumps(item, sort_keys=True)`` for common scalars."""
+    t = type(item)
+    if t is int:
+        return str(item)
+    if item is None:
+        return "null"
+    if t is bool:
+        return "true" if item else "false"
+    return dumps(item, sort_keys=True)
+
+
+def assembly_search_tables(
+    rows,
+    *,
+    need_parents: bool = True,
+    need_alternatives: bool = True,
+    need_items: bool = True,
+):
     """Separate alternatives without changing records or the other event fields.
 
     A span/level can occur more than once, so the contig-local row ordinal is the
@@ -221,36 +263,88 @@ def assembly_search_tables(rows):
     shadow_combinations budget bound its internal arrays (see the output guide).
     """
     parents, alternatives, items = [], [], []
+    if not need_parents and not need_alternatives and not need_items:
+        return parents, alternatives, items
+    dumps = json.dumps
+    fast_json = _fast_json_item
+    alt_append = alternatives.append
+    item_extend = items.extend
+    parent_append = parents.append
+    id_json_cache: dict[int, tuple[Any, str]] = {}
     for index, original in enumerate(rows):
-        row = {name: original[name] for name in ("Level", "FirstVariant1Based", "LastVariant1Based")}
-        row["assembly_search_row"] = index
-        row.update(original)
-        values = row.get("shadow_alternatives")
-        if values is not None:
-            row["shadow_alternatives"] = len(values)
-            for alternative, value in enumerate(values):
-                alternatives.append(
-                    dict(
-                        assembly_search_row=index,
-                        Level=row["Level"],
-                        FirstVariant1Based=row["FirstVariant1Based"],
-                        LastVariant1Based=row["LastVariant1Based"],
-                        alternative=alternative,
-                        value=value,
-                    )
-                )
-        for column in SEARCH_COLLECTION_FIELDS:
-            value = row.get(column)
-            if isinstance(value, (list, tuple)):
-                # observed_panels is a scalar census in some events and a list
-                # in others. The fixed-size descriptor keeps that distinction,
-                # including for an empty list with no item rows.
-                row[column] = {"items": len(value)}
-                items.extend(
-                    dict(assembly_search_row=index, column=column, item=i, value=json.dumps(item, sort_keys=True))
-                    for i, item in enumerate(value)
-                )
-        parents.append(row)
+        row = None
+        if need_parents:
+            level = original["Level"]
+            first_v = original["FirstVariant1Based"]
+            last_v = original["LastVariant1Based"]
+            row = {
+                "Level": level,
+                "FirstVariant1Based": first_v,
+                "LastVariant1Based": last_v,
+                "assembly_search_row": index,
+            }
+            row.update(original)
+        if need_parents or need_alternatives:
+            values = original.get("shadow_alternatives")
+            if values is not None:
+                if row is not None:
+                    row["shadow_alternatives"] = len(values)
+                if need_alternatives:
+                    level = original["Level"]
+                    first_v = original["FirstVariant1Based"]
+                    last_v = original["LastVariant1Based"]
+                    for alternative, value in enumerate(values):
+                        alt_append(
+                            {
+                                "assembly_search_row": index,
+                                "Level": level,
+                                "FirstVariant1Based": first_v,
+                                "LastVariant1Based": last_v,
+                                "alternative": alternative,
+                                "value": value,
+                            }
+                        )
+        if need_parents or need_items:
+            for column in SEARCH_COLLECTION_FIELDS:
+                value = original.get(column)
+                if isinstance(value, (list, tuple)):
+                    # observed_panels is a scalar census in some events and a list
+                    # in others. The fixed-size descriptor keeps that distinction,
+                    # including for an empty list with no item rows.
+                    if row is not None:
+                        row[column] = {"items": len(value)}
+                    if not need_items or not value:
+                        continue
+                    emitted = []
+                    emit_append = emitted.append
+                    for i, item in enumerate(value):
+                        t = type(item)
+                        if t is int:
+                            encoded = str(item)
+                        elif item is None:
+                            encoded = "null"
+                        elif t is bool:
+                            encoded = "true" if item else "false"
+                        else:
+                            obj_id = id(item)
+                            cached = id_json_cache.get(obj_id)
+                            if cached is not None and cached[0] is item:
+                                encoded = cached[1]
+                            else:
+                                encoded = fast_json(item, dumps)
+                                if len(id_json_cache) < 4096:
+                                    id_json_cache[obj_id] = (item, encoded)
+                        emit_append(
+                            {
+                                "assembly_search_row": index,
+                                "column": column,
+                                "item": i,
+                                "value": encoded,
+                            }
+                        )
+                    item_extend(emitted)
+        if row is not None:
+            parent_append(row)
     return parents, alternatives, items
 
 
@@ -572,62 +666,172 @@ def sample_switch_table(painting, input_ids=None):
     return frame
 
 
-def contig_painting(output: str | Path, results: Results, contig: str):
+def contig_painting(
+    output: str | Path,
+    results: Results,
+    contig: str,
+    *,
+    reuse: Collection[str] = frozenset(),
+    painting_identity: Any = None,
+):
     """Publish all painting tables from the typed results report view: the published calls (at the shared release
     posterior, Painting.published), not the evidence release later stages read."""
-    view = results.painting_report(contig)
+    reused = reuse_names(reuse, "painting")
+    missing = frozenset(name for name in PAINTING_TABLES if table_filename(name) not in reused)
+    if not missing:
+        return contig, {}
+
+    need_support = bool(missing & {"founder_support", "founder_support_windows"})
+    need_search_tables = bool(
+        missing & {"assembly_search", "assembly_search_shadow_alternatives", "assembly_search_items"}
+    )
+    need_counts = "founder_counts" in missing
+    need_switches = "sample_switches" in missing
+    need_segments = "sample_segments" in missing
+    need_continuity = "label_continuity" in missing
+    need_model = "painting_model" in missing
+
+    need_panels = need_support or need_counts
+    need_painting = need_panels or need_switches or need_segments or need_continuity or need_model
+    need_only_continuity = need_continuity and not (need_panels or need_switches or need_segments or need_model)
+    need_observed = need_support
+    need_searches = need_search_tables or need_counts
+    need_feedback = need_counts
+
+    ident = _single_identity(painting_identity)
+    if len(missing) == len(PAINTING_TABLES) and ident is None:
+        view = results.painting_report(contig)
+    elif hasattr(results, "_painting_report_subset"):
+        view = results._painting_report_subset(
+            contig,
+            need_painting=need_painting,
+            need_panels=need_panels,
+            need_only_continuity=need_only_continuity,
+            need_observed=need_observed,
+            need_searches=need_searches,
+            need_feedback=need_feedback,
+            painting_identity=ident,
+        )
+    else:
+        view = results.painting_report(contig)
     if view is None:
         raise InvariantError(f"{contig}: painting report requires a published painting product")
+    painting_obj = view.painting
+    if painting_obj is not None and (need_support or need_segments) and hasattr(painting_obj, "published"):
+        painting_obj = painting_obj.published()
     return contig_part(
         output,
         "painting",
         contig,
         painting_frames(
-            view.painting.published(),
+            painting_obj,
             view.positions,
             view.observed,
             view.searches,
             view.feedback_searches,
             results.input_sample_ids,
+            tables=missing,
         ),
     )
 
 
-def painting_frames(painting, positions, observed, searches=(), feedback=(), input_ids=None):
+def painting_frames(
+    painting,
+    positions,
+    observed,
+    searches=(),
+    feedback=(),
+    input_ids=None,
+    *,
+    tables: Collection[str] | None = None,
+):
     """Format painting tables, including the run calibration estimates; inputs are recorded views."""
     import pandas as pd
 
-    support, windows, search_rows = founder_support_tables(painting, positions, observed, searches)
-    switches = sample_switch_table(painting, input_ids)
-    counts = founder_count_table(painting, searches, feedback)
-    search_rows, alternatives, search_items = assembly_search_tables(search_rows)
-    frames = dict(
-        zip(
-            TABLES,
-            (
-                pd.DataFrame(support, columns=None if support else FOUNDER_SUPPORT_COLUMNS),
-                pd.DataFrame(windows, columns=None if windows else FOUNDER_SUPPORT_WINDOW_COLUMNS),
-                pd.DataFrame(search_rows, columns=None if search_rows else ASSEMBLY_SEARCH_PREFIX_COLUMNS),
-                switches,
-                pd.DataFrame(counts, columns=None if counts else FOUNDER_COUNT_COLUMNS),
-            ),
-            strict=True,
-        )
+    wanted = frozenset(PAINTING_TABLES) if tables is None else frozenset(tables)
+    need_support = bool(wanted & {"founder_support", "founder_support_windows"})
+    need_search_tables = bool(
+        wanted & {"assembly_search", "assembly_search_shadow_alternatives", "assembly_search_items"}
     )
-    frames["assembly_search_shadow_alternatives"] = pd.DataFrame(alternatives, columns=SHADOW_ALTERNATIVE_COLUMNS)
-    frames["assembly_search_items"] = pd.DataFrame(search_items, columns=SEARCH_ITEM_COLUMNS)
-    frames["sample_segments"] = pd.DataFrame(segment_rows(painting, input_ids), columns=SEGMENT_COLUMNS)
-    frames["label_continuity"] = pd.DataFrame(label_continuity_rows(painting), columns=CONTINUITY_COLUMNS)
-    frames["painting_model"] = pd.DataFrame(painting_model_rows(painting), columns=MODEL_COLUMNS)
+
+    support = windows = search_rows = None
+    if need_support:
+        support, windows, search_rows = founder_support_tables(
+            painting, positions, observed, searches if need_search_tables else ()
+        )
+    elif need_search_tables:
+        search_rows = [
+            dict(Level=level, FirstVariant1Based=first, LastVariant1Based=last, **record)
+            for level, first, last, summary in searches
+            for record in summary.records()
+        ]
+
+    search_parents = alternatives = search_items = None
+    if need_search_tables:
+        search_parents, alternatives, search_items = assembly_search_tables(
+            search_rows,
+            need_parents="assembly_search" in wanted,
+            need_alternatives="assembly_search_shadow_alternatives" in wanted,
+            need_items="assembly_search_items" in wanted,
+        )
+
+    frames: dict[str, Any] = {}
+    if "founder_support" in wanted:
+        frames["founder_support"] = pd.DataFrame(support, columns=None if support else FOUNDER_SUPPORT_COLUMNS)
+    if "founder_support_windows" in wanted:
+        frames["founder_support_windows"] = pd.DataFrame(
+            windows, columns=None if windows else FOUNDER_SUPPORT_WINDOW_COLUMNS
+        )
+    if "assembly_search" in wanted:
+        frames["assembly_search"] = pd.DataFrame(
+            search_parents, columns=None if search_parents else ASSEMBLY_SEARCH_PREFIX_COLUMNS
+        )
+    if "sample_switches" in wanted:
+        frames["sample_switches"] = sample_switch_table(painting, input_ids)
+    if "founder_counts" in wanted:
+        counts = founder_count_table(painting, searches, feedback)
+        frames["founder_counts"] = pd.DataFrame(counts, columns=None if counts else FOUNDER_COUNT_COLUMNS)
+    if "assembly_search_shadow_alternatives" in wanted:
+        frames["assembly_search_shadow_alternatives"] = pd.DataFrame(alternatives, columns=SHADOW_ALTERNATIVE_COLUMNS)
+    if "assembly_search_items" in wanted:
+        frames["assembly_search_items"] = pd.DataFrame(search_items, columns=SEARCH_ITEM_COLUMNS)
+    if "sample_segments" in wanted:
+        frames["sample_segments"] = pd.DataFrame(segment_rows(painting, input_ids), columns=SEGMENT_COLUMNS)
+    if "label_continuity" in wanted:
+        frames["label_continuity"] = pd.DataFrame(label_continuity_rows(painting), columns=CONTINUITY_COLUMNS)
+    if "painting_model" in wanted:
+        frames["painting_model"] = pd.DataFrame(painting_model_rows(painting), columns=MODEL_COLUMNS)
     return frames
 
 
-def write_painting(output, parts, *, results=None) -> list[Path]:
+def write_painting(
+    output,
+    parts,
+    *,
+    results=None,
+    reuse: Collection[str] = frozenset(),
+    contamination: Any = None,
+) -> list[Path]:
     """Publish all run-level painting tables in configured contig order. With ``results`` and a published contamination
     decision, sample_switches.csv gains each library's contamination tier (4.22 QC A: the owner's tier policy marks the
     library and its downstream calls; quality/contamination.csv)."""
-    paths = write_contig_tables(output, "painting", parts)
-    decision = None if results is None else results.contamination()
+    reused = reuse_names(reuse, "painting")
+    paths = write_contig_tables(
+        output,
+        "painting",
+        parts,
+        reuse=reuse,
+        table_names=PAINTING_TABLES if parts else None,
+    )
+    if "sample_switches.csv" in reused:
+        return paths
+    ident = _single_identity(contamination)
+    if results is None:
+        decision = None
+    elif ident is not None and hasattr(results, "_contamination_by_identity"):
+        decision = results._contamination_by_identity(ident)
+    else:
+        decision = results.contamination()
     if decision is not None:
         import csv
 
@@ -987,41 +1191,56 @@ def _diagnostic_summary(record: Path, diagnostic: Mapping[str, Any]) -> dict[str
     )
 
 
-def write_calibration(output, results):
+def write_calibration(output, results, *, reuse: Collection[str] = frozenset()):
     """Publish pooled and per-contig calibration objectives, estimates and measured task seconds."""
     import pandas as pd
 
     from ...results.read_sharing import calibration_report_inputs
     from .tables import write_frame, write_json
 
+    directory = Path(output) / "painting"
+    reused = reuse_names(reuse, "painting")
+    cal_path = directory / "calibration.json"
+    diag_path = directory / "read_sharing_diagnostic.json"
+    div_path = directory / "calibration_divisor.csv"
+    if {"calibration.json", "read_sharing_diagnostic.json", "calibration_divisor.csv"} <= reused:
+        return [cal_path, diag_path, div_path]
     inputs = calibration_report_inputs(results)
     if inputs is None:
         return []
     value, identity, compute = inputs
-    directory = Path(output) / "painting"
     divisor, path = value["confidence_divisor"], value["path_divisor"]
-    divisors = [
-        (c["contig"], d, f, score, path_score, cells, d == divisor, d == path)
-        for c in value["divisor_contigs"]
-        for d, f, score, cells, path_score in c["rows"]
-    ]
-    divisors.extend(
-        ("RUN", d, -1, score, path_score, cells, d == divisor, d == path)
-        for d, score, cells, path_score in value["divisor_pooled"]
-    )
-    record, diagnostic = _sharing_diagnostic(directory, identity, compute)
-    written = [
-        write_json(
-            directory / "calibration.json",
-            {**value, diagnostic["label"]: _diagnostic_summary(record, diagnostic)},
-        ),
-        record,
-    ]
-    if divisors:
-        written.append(
-            write_frame(
-                directory / "calibration_divisor.csv",
-                pd.DataFrame(divisors, columns=CALIBRATION_DIVISOR_COLUMNS),
+    has_divisors = any(c["rows"] for c in value["divisor_contigs"]) or bool(value["divisor_pooled"])
+    if "calibration.json" in reused and "read_sharing_diagnostic.json" in reused:
+        written = [cal_path, diag_path]
+    else:
+        record, diagnostic = _sharing_diagnostic(directory, identity, compute)
+        written = [
+            cal_path
+            if "calibration.json" in reused
+            else write_json(
+                cal_path,
+                {**value, diagnostic["label"]: _diagnostic_summary(record, diagnostic)},
+            ),
+            record,
+        ]
+    if has_divisors:
+        if "calibration_divisor.csv" in reused:
+            written.append(div_path)
+        else:
+            divisors = [
+                (c["contig"], d, f, score, path_score, cells, d == divisor, d == path)
+                for c in value["divisor_contigs"]
+                for d, f, score, cells, path_score in c["rows"]
+            ]
+            divisors.extend(
+                ("RUN", d, -1, score, path_score, cells, d == divisor, d == path)
+                for d, score, cells, path_score in value["divisor_pooled"]
             )
-        )
+            written.append(
+                write_frame(
+                    div_path,
+                    pd.DataFrame(divisors, columns=CALIBRATION_DIVISOR_COLUMNS),
+                )
+            )
     return written
