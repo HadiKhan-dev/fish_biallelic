@@ -22,6 +22,7 @@ from ...engine.records import record_diagnostic
 from ...engine.runtime import memory_pressure
 from ...science.painting import calibration as science
 from ...science.painting import observation_fit
+from ...science.painting.parameters import READ_STATE_BATCH_BYTES
 from ...science.shared.cohort import GenotypePredictions
 from ...store.container import CheckpointFile
 from ...store.protocol import claim, publish, read_items, resume
@@ -49,6 +50,14 @@ PRODUCTS = dict(
 # (4.24 paper longbc, 27 Nov). The fold's kernels run over an eight-sample batch on eight CPUs, so a node holds at
 # most cores / 8 fold views at once.
 DIVISOR_FOLD_CORES = 8
+
+
+def _reference_batch_limit(states, bins, requested):
+    """Keep the sample tiles stable across EM iterations, within this worker's share of memory."""
+    from .headroom import _decoder_bytes, _read_headroom
+
+    available = min(READ_STATE_BATCH_BYTES, _read_headroom(requested))
+    return max(1, min(requested, available // _decoder_bytes(states, bins.n_bins)))
 
 
 def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, **options):
@@ -89,14 +98,16 @@ def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, *
         payload["payload_identity"],
         np.asarray(payload["loo_frequencies"], dtype=np.float32),
     )
-    builder = partial(
-        _at_batch_boundary,
-        partial(windowed_emissions, sample_tile=batch, cohort=source.loo_frequencies, allele_misread=allele_misread),
-        batch,
-    )
+    builder = partial(windowed_emissions, sample_tile=batch, cohort=source.loo_frequencies, allele_misread=allele_misread)
     if function in (science.divisor_unit, science.divisor_scores):
         options["allele_misread"] = allele_misread
+        builder = partial(_at_batch_boundary, builder, batch)
     if function is science.reference_fold:
+        from ...engine.cpu import claim_threads
+
+        # Claim outside the emissions cache so that later iterations can also use freed CPUs.
+        options["batch_limit"] = _reference_batch_limit
+        options["before_batch"] = lambda width: claim_threads(max_threads=width)
         sharing = evidence_records.load_read_sharing(file, ev.identity)
         options["read_sharing_reach_bp"] = 0 if sharing is None else int(sharing.consumer_curve()[2])
     # Initial BACKGROUND mass for per-component MAP-EM refinement in every model fit: discovery's contig
@@ -362,7 +373,7 @@ def _load_or_publish_divisor_strengths(store, manifest, config, contigs):
     return result
 
 
-def _reference_fold(root, contig, resolved, maps, ties, fold, divisor, *, team=1):
+def _reference_fold(root, contig, resolved, maps, ties, fold, divisor, *, capacity):
     from ..observation import records as observation_records
 
     reader, store = task_inputs(root)
@@ -374,7 +385,7 @@ def _reference_fold(root, contig, resolved, maps, ties, fold, divisor, *, team=1
         cpu = process_time()
         epsilon = observation_records.outlier_rate_blocks(reader, store)
         (sites, own), seconds = _fit(
-            root, contig, resolved, maps, team, science.reference_fold, epsilon=epsilon,
+            root, contig, resolved, maps, capacity, science.reference_fold, epsilon=epsilon,
             fold=fold, folds=resolved.parameters.painting.observation_fit_folds, reverse=ties.reverse,
             divisor=divisor,
         )
@@ -628,13 +639,16 @@ def _reference_expansion(root, contig, resolved, maps, ties, cores):
             divisor, _, _ = _load_or_publish_divisor_strengths(store, manifest, config, contigs)
     folds = range(config.observation_fit_folds)
     team = min(DIVISOR_FOLD_CORES, max(1, cores // len(folds)))
-    # A23-P6 / A35-06: size fold_team to fill the node when total (contigs * folds) < cores instead of pinning 1t.
+    # Keep the old admission floor to bound concurrent fold views. A remaining fold may grow to one CPU per sample.
     small_team = max(1, min(DIVISOR_FOLD_CORES, cores // max(1, len(contigs) * len(folds))))
-    fold_team = small_team if len(manifest["sample_ids"]) <= 128 else team
+    samples = len(manifest["sample_ids"])
+    capacity = max(1, min(cores, samples))
+    fold_team = min(capacity, small_team if samples <= 128 else team)
     tasks = tuple(Task(
         TaskKey("calibration_reference", "fold", contig, str(fold)), _reference_fold,
-        (root, contig, resolved, maps, ties, fold, divisor), resources=ResourceRequest(fold_team, fold_team),
-        thread_argument="team", outputs=(RecordKey(contig, records.reference_fold_key(fold)),),
+        (root, contig, resolved, maps, ties, fold, divisor), kwargs={"capacity": capacity},
+        resources=ResourceRequest(fold_team, capacity, width=capacity),
+        outputs=(RecordKey(contig, records.reference_fold_key(fold)),),
     ) for fold in folds)
     # A23-P6: gather is mostly I/O + single-contig collect_cells; keep ResourceRequest elastic instead of fixed (team, team).
     gather_cap = max(1, min(4, team))

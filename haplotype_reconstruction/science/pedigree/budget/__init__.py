@@ -18,10 +18,12 @@ from .graph_release import (
     exposure_from_tables,
     paths,
 )
+from .lineage import refine
 from .nonpair_scoring import COLUMNS as SECONDARY_COLUMNS  # noqa: F401
 from .nonpair_scoring import PREDICTOR_NAMES as TRANSMIT_NAMES  # noqa: F401
 from .pair_scoring import NAMES as PAIR_NAMES  # noqa: F401
 from .parameters import (
+    BUDGET_CONSTANTS,
     ER_COVERAGE,
     KIND_PAIR,
     KIND_PARTIAL,
@@ -188,4 +190,9 @@ def predict(raw, sizes, n_contigs, evidence, *, curves, model):
         (p_edge_final, pair_probs),
     )
     pairs = _resolve_directions(raw, ends, evidence, res_kind, res_edges, second)
+    refine(
+        x, stats[0], stats[1], n_contigs, b, (pair_broken, single_broken, part_broken),
+        res_kind, res_edges, res_risk, second, pairs,
+        BUDGET_CONSTANTS.qualified_pair_risk, BUDGET_CONSTANTS.qualified_partial_risk,
+    )
     return Claims(*result[:5], second, risk, bins=b, search_counts=counts, undirected_pairs=pairs)

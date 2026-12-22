@@ -57,6 +57,7 @@ from haplotype_reconstruction.science.refit import run as refit_run
 from haplotype_reconstruction.science.refit import yield_loss as refit_yl
 from haplotype_reconstruction.science.refit.parameters import RefitParameters
 from haplotype_reconstruction.stages.painting import compute as painting_compute
+from haplotype_reconstruction.stages.painting import headroom
 from haplotype_reconstruction.stages.painting.contamination import CorrectedLikelihoods
 
 
@@ -446,12 +447,12 @@ def test_b071_atomic_read_headroom_coordination(tmp_path, monkeypatch):
     """Concurrent tasks reserve headroom atomically without double-allocating and release cleanly on exit."""
     ledger_base = tmp_path / "gov_ledger"
     fake_gov = SimpleNamespace(handle=str(ledger_base), limit=100 << 30, pressure_sample=lambda: (20 << 30, 100 << 30))
-    monkeypatch.setattr(painting_compute, "current_governor", lambda: fake_gov)
-    monkeypatch.setattr(painting_compute, "memory_pressure", lambda: (20 << 30, 100 << 30, 80 << 30))
-    monkeypatch.setattr(painting_compute, "affinity_cpus", lambda: 64)
-    monkeypatch.setattr(painting_compute, "thread_budget", lambda: SimpleNamespace(threads=lambda: 16))
+    monkeypatch.setattr(headroom, "current_governor", lambda: fake_gov)
+    monkeypatch.setattr(headroom, "memory_pressure", lambda: (20 << 30, 100 << 30, 80 << 30))
+    monkeypatch.setattr(headroom, "affinity_cpus", lambda: 64)
+    monkeypatch.setattr(headroom, "thread_budget", lambda: SimpleNamespace(threads=lambda: 16))
     # Freeze RSS delta to 0 so reservations remain unmaterialized during concurrent planning.
-    monkeypatch.setattr(painting_compute, "_process_rss_bytes", lambda pid: 100 << 20)
+    monkeypatch.setattr(headroom, "_process_rss_bytes", lambda pid: 100 << 20)
 
     # Mock minimal builder, states, bins for _read_batches.
     builder = SimpleNamespace(
@@ -465,7 +466,7 @@ def test_b071_atomic_read_headroom_coordination(tmp_path, monkeypatch):
     bins = SimpleNamespace(n_bins=100)
     selected = np.arange(1000, dtype=np.int64)
 
-    leases = [painting_compute._HeadroomLease() for _ in range(4)]
+    leases = [headroom._HeadroomLease() for _ in range(4)]
     try:
         # Four 16-core tasks run concurrently on a 64-core node with 70 GiB soft headroom.
         def reserve_one(lease):
@@ -475,7 +476,7 @@ def test_b071_atomic_read_headroom_coordination(tmp_path, monkeypatch):
             results = list(pool.map(reserve_one, leases))
         assert all(lease.active for lease in leases)
         # All 4 leases recorded in the shared ledger file; remaining headroom reflects their sum.
-        rem = painting_compute._read_headroom(16)
+        rem = headroom._read_headroom(16)
         full = 70 << 30
         assert rem < full
         assert all(r[0] >= 1 and r[1] >= 1 for r in results)
@@ -483,7 +484,7 @@ def test_b071_atomic_read_headroom_coordination(tmp_path, monkeypatch):
         for lease in leases:
             lease.release()
     # After releasing all leases, full 16/64 share is restored.
-    assert painting_compute._read_headroom(16) == (70 << 30) * 16 // 64
+    assert headroom._read_headroom(16) == (70 << 30) * 16 // 64
 
 
 def test_b071_headroom_sidecar_cleanup_short_write_and_safe_release(tmp_path, monkeypatch):
@@ -504,7 +505,7 @@ def test_b071_headroom_sidecar_cleanup_short_write_and_safe_release(tmp_path, mo
     # 2. commit_file completes cleanly under short os.write returns (7 bytes per call).
     short_ledger = tmp_path / "short_gov"
     fake_gov = SimpleNamespace(handle=str(short_ledger), limit=100 << 30, pressure_sample=lambda: (20 << 30, 100 << 30))
-    monkeypatch.setattr(painting_compute, "current_governor", lambda: fake_gov)
+    monkeypatch.setattr(headroom, "current_governor", lambda: fake_gov)
     real_write = os.write
     write_calls = 0
 
@@ -513,23 +514,23 @@ def test_b071_headroom_sidecar_cleanup_short_write_and_safe_release(tmp_path, mo
         write_calls += 1
         return real_write(fd, bytes(data)[:7])
 
-    monkeypatch.setattr(painting_compute.os, "write", short_write)
+    monkeypatch.setattr(headroom.os, "write", short_write)
     expected_payload = {"tok1": {"pid": os.getpid(), "started": 1, "bytes": 123456, "rss": 654321, "cores": 4}}
-    with painting_compute._locked_headroom_state() as (_, commit):
+    with headroom._locked_headroom_state() as (_, commit):
         commit(expected_payload)
     assert write_calls > 1
-    with painting_compute._locked_headroom_state() as (loaded, _):
+    with headroom._locked_headroom_state() as (loaded, _):
         assert loaded == expected_payload
 
     # 3. _HeadroomLease.release() catches OSError from commit and always resets lease.active = False.
-    lease = painting_compute._HeadroomLease()
+    lease = headroom._HeadroomLease()
     lease.token = "tok1"
     lease.active = True
 
     def failing_write(fd, data):
         raise OSError("simulated transient filesystem error")
 
-    monkeypatch.setattr(painting_compute.os, "write", failing_write)
+    monkeypatch.setattr(headroom.os, "write", failing_write)
     lease.release()  # must not raise
     assert lease.active is False
 
@@ -548,29 +549,29 @@ def test_b071_headroom_sidecar_cleanup_short_write_and_safe_release(tmp_path, mo
         closed_fds.append(fd)
         return real_close(fd)
 
-    monkeypatch.setattr(painting_compute.os, "open", track_open)
-    monkeypatch.setattr(painting_compute.os, "close", track_close)
+    monkeypatch.setattr(headroom.os, "open", track_open)
+    monkeypatch.setattr(headroom.os, "close", track_close)
 
     def interrupt_flock(fd, op):
         raise KeyboardInterrupt("simulated interrupt in flock")
 
-    monkeypatch.setattr(painting_compute.fcntl, "flock", interrupt_flock)
+    monkeypatch.setattr(headroom.fcntl, "flock", interrupt_flock)
     with pytest.raises(KeyboardInterrupt, match="flock"):
-        with painting_compute._locked_headroom_state():
+        with headroom._locked_headroom_state():
             pass
     assert len(opened_fds) == 1 and closed_fds == opened_fds
 
     monkeypatch.undo()
-    monkeypatch.setattr(painting_compute, "current_governor", lambda: fake_gov)
-    monkeypatch.setattr(painting_compute.os, "open", track_open)
-    monkeypatch.setattr(painting_compute.os, "close", track_close)
+    monkeypatch.setattr(headroom, "current_governor", lambda: fake_gov)
+    monkeypatch.setattr(headroom.os, "open", track_open)
+    monkeypatch.setattr(headroom.os, "close", track_close)
 
     def interrupt_read(fd, n):
         raise KeyboardInterrupt("simulated interrupt in read")
 
-    monkeypatch.setattr(painting_compute.os, "read", interrupt_read)
+    monkeypatch.setattr(headroom.os, "read", interrupt_read)
     with pytest.raises(KeyboardInterrupt, match="read"):
-        with painting_compute._locked_headroom_state():
+        with headroom._locked_headroom_state():
             pass
     assert len(opened_fds) == 2 and closed_fds == opened_fds
 

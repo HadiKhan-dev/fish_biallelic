@@ -160,6 +160,7 @@ def test_budget_module_inventory_and_parameters_immutability():
             "cluster",
             "directional",
             "graph_release",
+            "lineage",
             "nonpair_scoring",
             "pair_scoring",
             "parameters",

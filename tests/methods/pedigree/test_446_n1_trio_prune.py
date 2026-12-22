@@ -2,7 +2,7 @@
 
 Covers:
 - Parameter & Numba overload hygiene: ``TRIO_SCAN_CANDIDATE_CAP == 128`` (plain ``int``,
-  ``BudgetConstants`` field count unchanged at 14), ``scan.scan``
+  ``BudgetConstants`` field inventory), ``scan.scan``
   declares ``omit(128)|i64`` with zero duplicates or undeclared compiles under
   ``install_signature_guard()``, and all ``overloads=()`` inline helpers emit zero standalone signatures.
 - Parity with exhaustive scanning whenever ``N - 1 <= candidate_cap``
@@ -137,7 +137,8 @@ def _meiosis(rng: np.random.Generator, raw: np.ndarray, parent: int, ends: np.nd
 def test_parameter_and_overload_hygiene():
     assert TRIO_SCAN_CANDIDATE_CAP == 128
     assert type(TRIO_SCAN_CANDIDATE_CAP) is int
-    assert len(dataclasses.fields(parameters.BudgetConstants)) == 15
+    # The exhaustive scan cap is independent of the 22 transmission checks and risk settings.
+    assert len(dataclasses.fields(parameters.BudgetConstants)) == 37
     assert {k for k in ped_budget_kernels.OVERLOADS if k.startswith("scan.")} == {
         "scan.direction_conflicts", "scan.metrics", "scan.observed", "scan.popcount", "scan.scan", "scan.whole_score",
     }

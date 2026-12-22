@@ -291,7 +291,7 @@ Source: [haplotype_reconstruction/science/assembly/refinement/parameters.py](../
 | `reset_rate` | `DEFAULT_RESET_RATE` | See model | Ancestry-reset opportunities per Morgan per homologue; multiplies each physical-edge map distance. |
 | `map_probability_floor` | `MAP_PROBABILITY_FLOOR` | See model | Per-edge reset probability floor; keeps equal-map-position switch costs finite. |
 | `polish` | `True` | See model | Boolean post-count fixed-K polish switch; offers extra move families without changing K. |
-| `deletion_screen_cap` | `DEFAULT_DELETION_SCREEN_CAP` | candidates | Maximum unrefitted-F0-screened deletion candidates refitted per round (plus the refine_F tie class at the cut capped at <= 2 * deletion_screen_cap in deterministic mirror-symmetric canonical order, and the optional cached self-gate tie class capped to the same limit); 6 gives 0/2,444 total-margin flips across the 9-arm v4.45.0 scan after c=4 flipped chr13 l2/00006 r0 in the 13-row TroMau gate replay. |
+| `deletion_screen_cap` | `DEFAULT_DELETION_SCREEN_CAP` | candidates | Maximum unrefitted-F0-screened deletion candidates refitted per round (plus the refine_F tie class at the cut capped at <= 2 * deletion_screen_cap in deterministic mirror-symmetric canonical order). Cached self-gate rejections and low-distinctness candidates are independently capped at the same limit before taking the union. When only one eligible candidate remains and the full set fits the doubled cap, refit that candidate too. The original screen with cap 6 gave 0/2,444 total-margin flips across the 9-arm v4.45.0 scan after c=4 flipped chr13 l2/00006 r0 in the 13-row TroMau gate replay. |
 | `deletion_gallop_start` | `DEFAULT_DELETION_GALLOP_START` | rounds | Consecutive accepted single-founder drops before switching to refitted galloping and binary search on K; 2 preserves the step=1 trajectory when K_drop <= 1 (99.7% of components). |
 ## science.assembly.refinement.parameters
 
@@ -823,6 +823,28 @@ Source: [haplotype_reconstruction/science/pedigree/budget/parameters.py](../../h
 | `flat_reference_samples` | `16.0` | samples | PD18; reference cohort size mapping mean donor flatness to N-invariant effective flat mass. |
 | `diffuse_scale` | `0.25` | dimensionless | PD18; Herfindahl dominance concentration scale in postgraph link scoring. |
 | `name_conflict_weight` | `300.0` | per unit of single-donor conflict | PD18. Inflate the calibrated singleton risk for observed conflict with the named donor. |
+| `trio_contigs` | `12` | contigs | PD18. Lower boundary of the long-panel trio qualification experiments. |
+| `transmission_bins` | `512` | bins | PD18. Require a substantial marker panel as well as multiple contigs. |
+| `partial_contigs` | `20` | contigs | PD18. Require more segregation evidence for an open count than for a joint trio. |
+| `transmission_coverage` | `0.5` | fraction of bins | PD18. Require callable evidence across at least half the panel for each comparison used as an anchor. |
+| `transmission_conflict` | `0.001` | fraction of callable evidence | PD18. Upper mismatch rate in a near-complete transmission. Distinct from the error budget. |
+| `trio_separation` | `0.02` | fraction of callable evidence | PD18. Minimum trio advantage, reverse incompatibility and separation of its two donors. |
+| `donor_exchanges` | `0.05` | forced switches per contig | PD18. Require evidence of transmission from both homologues of each named donor. |
+| `exposed_copy` | `0.05` | fraction of evidence | PD18. Require child material outside the nominated donor, relative to bins for trios and callable mass for open counts. |
+| `trio_heterozygosity` | `0.25` | fraction of bins | PD18. Each donor must carry distinguishable copies on a substantial part of the panel. |
+| `partial_heterozygosity` | `0.5` | fraction of callable evidence | PD18. Distinguishable donor copies when a second parent is unavailable. |
+| `partial_novelty` | `0.1` | changes per contig | PD18. Minimum excess of child over donor genotype changes, separately from forced switches. |
+| `alternate_conflict` | `0.005` | fraction of callable evidence | PD18. Minimum conflict needed to distinguish another donor from a near-complete transmission. |
+| `ancestor_conflict` | `0.05` | fraction of callable evidence | PD18. Each of the proposed donor's two parents must be inconsistent as a direct parent. |
+| `relative_identity` | `0.5` | fraction of callable evidence | PD18. Withhold when a close match over at least half the evidence contradicts the donor. |
+| `additional_donors` | `2` | other candidate donors | PD18. Require transmissions through multiple distinct relatives of a marginal donor. |
+| `substantial_conflict` | `0.01` | fraction of callable evidence | PD18. Check for a skipped generation when one donor has substantial dyad conflict. |
+| `clean_peer_trios` | `2` | other children | PD18. Require replicated low trio mismatch elsewhere before interpreting a local conflict. This protects panels where painting error raises conflict throughout. |
+| `conflict_multiple` | `3.0` | dimensionless | PD18. Required pair advantage relative to its less compatible donor in that check. |
+| `qualified_pair_risk` | `6e-05` | probability | PD18. Rounded upper family error estimate among qualifying trios, covering both established and added pairs. |
+| `qualified_partial_risk` | `0.0004` | probability | PD18. Rounded upper family error estimate among added open-count donor statements. |
+| `later_pair_risk` | `0.0005` | probability | PD18. Family error allowance for newly named pairs that depend on earlier pair additions. |
+| `regraded_pair_risk` | `0.0001` | probability | PD18. Separate family error allowance for existing pairs supported by earlier additions. |
 ## science.pedigree.budget.parameters
 
 Source: [haplotype_reconstruction/science/pedigree/budget/parameters.py](../../haplotype_reconstruction/science/pedigree/budget/parameters.py).

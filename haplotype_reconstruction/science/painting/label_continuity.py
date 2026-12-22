@@ -760,6 +760,7 @@ def relabel_component(
     emission_builder: evidence_windows.EmissionBuilder | None = None,
     emission_cache_bytes: int = 0,
     read_batch_size: Callable[[], int] | None = None,
+    before_batch: Callable[[int], None] | None = None,
 ) -> tuple[ComponentPanel, LabelContinuity]:
     """Return (painted panel, outcome): the relabelled panel after a verified likelihood gain.
 
@@ -814,6 +815,7 @@ def relabel_component(
         emission_builder=emission_builder,
         emission_cache_bytes=emission_cache_bytes,
         read_batch_size=read_batch_size,
+        before_batch=before_batch,
     )
 
 
@@ -980,6 +982,7 @@ def _relabel_linked(
     emission_builder=None,
     emission_cache_bytes: int = 0,
     read_batch_size: Callable[[], int] | None = None,
+    before_batch: Callable[[int], None] | None = None,
 ):
     """The relabelling search of a component with link points and movable rows (relabel_component), over
     contiguous batches of ``batch`` samples (every sample at once when ``batch`` covers them). The part emissions do
@@ -1082,6 +1085,14 @@ def _relabel_linked(
     # holds (relabelled, expanded and message arrays per sample); the same per-sample values in fewer, wider calls.
     wide_bytes = 8 * n_bins * (3 * n_states**2 + (2 * n_states - 1) ** 2 + 2)
     decode_width = min(n_samples, size + samples.spare_bytes // max(1, wide_bytes))
+
+    def decode_units():
+        # Cached part emissions can serve many decoding passes without calling the builder again.
+        for start, stop, parts in samples.units(decode_width):
+            if before_batch is not None:
+                before_batch(stop - start)
+            yield start, stop, parts
+
     # The label-level copying process of the component's model (the screen) and the full chain (every decision).
     transitions = copying_transitions(edge_morgans(bins.centers, genetic_map), n_states, model.rate, mass=model.mass)
     capable = np.concatenate((np.asarray(states.anchored, dtype=np.int64), np.zeros(1, dtype=np.int64)))
@@ -1357,7 +1368,7 @@ def _relabel_linked(
 
         changes = [np.zeros_like(current_ll) for _ in trials]
         stacked_bytes = 8 * n_bins * (n_states**2 + (2 * n_states - 1) ** 2 + 2)
-        for start, stop, parts in samples.units(decode_width):
+        for start, stop, parts in decode_units():
             rows = np.arange(stop - start, dtype=np.int64)
             count = stop - start
             group = max(1, min(len(trials), map_cap, 1 + samples.spare_bytes // max(1, count * stacked_bytes)))
@@ -1395,7 +1406,7 @@ def _relabel_linked(
             return read_switches(permuted_alt(trial)) - current
         trial_map = _state_maps(trial, n_states)
         out = np.zeros_like(current)
-        for start, stop, parts in samples.units(decode_width):
+        for start, stop, parts in decode_units():
             rows = np.arange(stop - start, dtype=np.int64)
             out[start:stop] = switches(start, stop, rows, trial_map, parts) - current[start:stop]
         return out
@@ -1407,7 +1418,7 @@ def _relabel_linked(
     switches_before = None
     ll_before = None
     if not use_reads:
-        for start, stop, parts in samples.units(decode_width):
+        for start, stop, parts in decode_units():
             rows = np.arange(stop - start, dtype=np.int64)
             current_ll[start:stop] = sample_log_likelihoods(start, stop, rows, maps, parts)
             current[start:stop] = switches(start, stop, rows, maps, parts)
@@ -1425,7 +1436,7 @@ def _relabel_linked(
     while True:
         # Summed gains: each batch adds its samples in sample order (the same sums as one pass).
         total = np.zeros((len(links), len(pairs)))
-        for start, stop, parts in samples.units(decode_width):
+        for start, stop, parts in decode_units():
             accumulate_link_gains(total, start, stop, maps, parts)
         # Screen candidates generously above 0.5 * minimum_gain * unit; exact acceptance is decided by
         # continuous full-HMM marginal log-likelihood gain and continuous loss-to-gain mass ratio (D08-04).

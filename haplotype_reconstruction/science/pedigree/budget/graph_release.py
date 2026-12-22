@@ -14,6 +14,7 @@ from .nonpair_scoring import _nonpair_core, combine, evidence0, odds, predictors
 from .nonpair_scoring import evidence as single_evidence
 from .pair_scoring import _spread_soft, components, pair_evidence, ranks
 from .parameters import (
+    BUDGET_CONSTANTS,
     CO_CALLABLE,
     CO_RESIDUAL,
     CORROB_SCALE,
@@ -32,6 +33,7 @@ from .parameters import (
     KIND_UNRESOLVED,
     KIND_ZERO,
     REUSE_SCALE,
+    TRIO_SCAN_CANDIDATE_CAP,
     X_COPARENT_CONFLICT,
     X_COPARENT_LINK,
     X_COPARENT_VOTE,
@@ -83,6 +85,13 @@ SHARING_SCALE = 0.14
 DEPTH_SCALE = 0.05
 OPPORTUNITY_SCALE = 7.0
 PAIR_LOAD = 2.5
+
+_TRIO_CONTIGS = BUDGET_CONSTANTS.trio_contigs
+_TRANSMISSION_BINS = BUDGET_CONSTANTS.transmission_bins
+_SUBSTANTIAL_CONFLICT = BUDGET_CONSTANTS.substantial_conflict
+_CLEAN_PEER_TRIOS = BUDGET_CONSTANTS.clean_peer_trios
+_TRANSMISSION_CONFLICT = BUDGET_CONSTANTS.transmission_conflict
+_CONFLICT_MULTIPLE = BUDGET_CONSTANTS.conflict_multiple
 MARGINAL_LOAD = 0.5
 EXCLUSION_WEIGHT = 30.0
 COMPLEMENT_WEIGHT = 12.0
@@ -1017,6 +1026,35 @@ def _single_scores(a, base, trees, raw, ends, evidence, x, h, b, edges, p_edge=N
     return out, cached_spread
 
 
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _exclude_weak_pairs(x, p, d, h, b, kind, edges, pair_broken):
+    """A weak pair can represent grandparents when the intervening generation is absent."""
+    if h < _TRIO_CONTIGS or b < _TRANSMISSION_BINS or len(kind) - 1 > TRIO_SCAN_CANDIDATE_CAP:
+        return
+    # Measure the background once, before simultaneous exclusions. Siblings
+    # can replicate low noise but need not be statistically independent.
+    clean = 0
+    for j in range(len(kind)):
+        if kind[j] == KIND_PAIR and x[j, X_PAIR_ERROR] <= _TRANSMISSION_CONFLICT:
+            clean += 1
+    for child in range(len(kind)):
+        if kind[child] != KIND_PAIR:
+            continue
+        if clean - int(x[child, X_PAIR_ERROR] <= _TRANSMISSION_CONFLICT) < _CLEAN_PEER_TRIOS:
+            continue
+        worst = 0.0
+        for side in range(2):
+            parent = p[child, side]
+            mass = d[child, parent, D_KNOWN]
+            if mass > 0.0:
+                worst = max(worst, d[child, parent, D_INCOMPATIBLE] / mass)
+        if worst >= _SUBSTANTIAL_CONFLICT and x[child, X_PAIR_GAP] < _CONFLICT_MULTIPLE * worst:
+            kind[child] = KIND_UNRESOLVED
+            edges[child, 0] = -1
+            edges[child, 1] = -1
+            pair_broken[child] = True
+
+
 @kernel(overloads=OVERLOADS["graph_release._assessment_core"], cache=True, nogil=True)
 def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model, lp, er, sig, exp):
     old, base, trees, extras = model
@@ -1176,6 +1214,9 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, evidence, curves, model
             kind[i] = KIND_UNRESOLVED
             edges[i, 0] = -1
             edges[i, 1] = -1
+    # Keep pre_edges intact. The ordinary wave revisits dependent singles,
+    # partials and zeros before scoring any sets of possible second parents.
+    _exclude_weak_pairs(x, p, d, h, b, kind, edges, pair_broken)
     any_withdrawn = False
     for i in range(n):
         if pre_edges[i, 0] >= 0 and edges[i, 0] < 0:

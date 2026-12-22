@@ -312,6 +312,13 @@ with `k % observation_fit_folds == f` (`k % 3 == f`). The reference fits use the
 painting, the pilot outlier rate, zero allele-misread rate and the exact evidence leave-one-out law. The confidence
 divisor is set by the read-state configuration or selected on the scalar route before the reference folds run. The
 predictions from the three folds cover every selected marker.
+
+Each fold runs as an independent task. Its initial CPU reservation limits the number of simultaneous fold views.
+For each component, the worker sizes sample batches to the cohort, CPU ceiling and available decoder memory.
+It keeps those sample ranges fixed for emission reuse and updates its thread count between batches, including
+cached model and label-continuity passes. As other folds finish, the remaining folds can use the free cores.
+The worker writes predictions in sample order regardless of the number of threads.
+
 Each prediction averages the genotype laws of the founder label pairs over their held-out
 posterior masses, including the background label for error tracks. A pair's genotype law is the one its site emission
 uses: the two homologues of one class share one allele, also where the class is uncalled.

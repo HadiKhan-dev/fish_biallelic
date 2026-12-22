@@ -43,6 +43,52 @@ class BudgetConstants:
         "provenance": "PD18; Herfindahl dominance concentration scale in postgraph link scoring."})
     name_conflict_weight: float = field(default=300.0, metadata={"units": "per unit of single-donor conflict",
         "provenance": "PD18. Inflate the calibrated singleton risk for observed conflict with the named donor."})
+    trio_contigs: int = field(default=12, metadata={"units": "contigs", "provenance": (
+        "PD18. Lower boundary of the long-panel trio qualification experiments.")})
+    transmission_bins: int = field(default=512, metadata={"units": "bins", "provenance": (
+        "PD18. Require a substantial marker panel as well as multiple contigs.")})
+    partial_contigs: int = field(default=20, metadata={"units": "contigs", "provenance": (
+        "PD18. Require more segregation evidence for an open count than for a joint trio.")})
+    transmission_coverage: float = field(default=0.5, metadata={"units": "fraction of bins", "provenance": (
+        "PD18. Require callable evidence across at least half the panel for each comparison used as an anchor.")})
+    transmission_conflict: float = field(default=0.001, metadata={"units": "fraction of callable evidence",
+        "provenance": "PD18. Upper mismatch rate in a near-complete transmission. Distinct from the error budget."})
+    trio_separation: float = field(default=0.02, metadata={"units": "fraction of callable evidence",
+        "provenance": "PD18. Minimum trio advantage, reverse incompatibility and separation of its two donors."})
+    donor_exchanges: float = field(default=0.05, metadata={"units": "forced switches per contig",
+        "provenance": "PD18. Require evidence of transmission from both homologues of each named donor."})
+    exposed_copy: float = field(default=0.05, metadata={"units": "fraction of evidence",
+        "provenance": "PD18. Require child material outside the nominated donor, relative to bins for trios and "
+        "callable mass for open counts."})
+    trio_heterozygosity: float = field(default=0.25, metadata={"units": "fraction of bins",
+        "provenance": "PD18. Each donor must carry distinguishable copies on a substantial part of the panel."})
+    partial_heterozygosity: float = field(default=0.5, metadata={"units": "fraction of callable evidence",
+        "provenance": "PD18. Distinguishable donor copies when a second parent is unavailable."})
+    partial_novelty: float = field(default=0.1, metadata={"units": "changes per contig",
+        "provenance": "PD18. Minimum excess of child over donor genotype changes, separately from forced switches."})
+    alternate_conflict: float = field(default=0.005, metadata={"units": "fraction of callable evidence",
+        "provenance": "PD18. Minimum conflict needed to distinguish another donor from a near-complete transmission."})
+    ancestor_conflict: float = field(default=0.05, metadata={"units": "fraction of callable evidence",
+        "provenance": "PD18. Each of the proposed donor's two parents must be inconsistent as a direct parent."})
+    relative_identity: float = field(default=0.5, metadata={"units": "fraction of callable evidence",
+        "provenance": "PD18. Withhold when a close match over at least half the evidence contradicts the donor."})
+    additional_donors: int = field(default=2, metadata={"units": "other candidate donors",
+        "provenance": "PD18. Require transmissions through multiple distinct relatives of a marginal donor."})
+    substantial_conflict: float = field(default=0.01, metadata={"units": "fraction of callable evidence",
+        "provenance": "PD18. Check for a skipped generation when one donor has substantial dyad conflict."})
+    clean_peer_trios: int = field(default=2, metadata={"units": "other children", "provenance": (
+        "PD18. Require replicated low trio mismatch elsewhere before interpreting a local conflict. "
+        "This protects panels where painting error raises conflict throughout.")})
+    conflict_multiple: float = field(default=3.0, metadata={"units": "dimensionless",
+        "provenance": "PD18. Required pair advantage relative to its less compatible donor in that check."})
+    qualified_pair_risk: float = field(default=6e-05, metadata={"units": "probability", "provenance": (
+        "PD18. Rounded upper family error estimate among qualifying trios, covering both established and added pairs.")})
+    qualified_partial_risk: float = field(default=0.0004, metadata={"units": "probability", "provenance": (
+        "PD18. Rounded upper family error estimate among added open-count donor statements.")})
+    later_pair_risk: float = field(default=0.0005, metadata={"units": "probability", "provenance": (
+        "PD18. Family error allowance for newly named pairs that depend on earlier pair additions.")})
+    regraded_pair_risk: float = field(default=0.0001, metadata={"units": "probability", "provenance": (
+        "PD18. Separate family error allowance for existing pairs supported by earlier additions.")})
 
 
 BUDGET_CONSTANTS = BudgetConstants()

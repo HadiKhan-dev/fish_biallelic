@@ -78,6 +78,7 @@ from haplotype_reconstruction.stages.painting import (
     calibration_records,
     calibration_tasks,
     evidence_windows,
+    headroom as painting_headroom,
     read_library_records,
     repaint_records,
 )
@@ -483,12 +484,12 @@ def test_a22_p2_unobserved_run_precomposition_exact_equivalence():
 
 def test_a23_b2_headroom_fallback_and_table_cache_accounting(monkeypatch):
     """A23-B2: pressure-less fallback covers cache+batch+table and table_bytes shrinks planned cache growth."""
-    monkeypatch.setattr(painting_compute, "memory_pressure", lambda: None)
-    monkeypatch.setattr(painting_compute, "current_governor", lambda: None)
-    monkeypatch.setattr(painting_compute, "thread_budget", lambda: None)
-    monkeypatch.setattr(painting_compute, "current_settings", lambda: None)
+    monkeypatch.setattr(painting_headroom, "memory_pressure", lambda: None)
+    monkeypatch.setattr(painting_headroom, "current_governor", lambda: None)
+    monkeypatch.setattr(painting_headroom, "thread_budget", lambda: None)
+    monkeypatch.setattr(painting_headroom, "current_settings", lambda: None)
 
-    headroom, _ = painting_compute._compute_headroom(8, 0, 0, 0)
+    headroom, _ = painting_headroom._compute_headroom(8, 0, 0, 0)
     assert headroom == READ_STATE_CACHE_BYTES + READ_STATE_BATCH_BYTES + READ_TABLE_CACHE_BYTES
 
     # With parts >= 16 GiB, headroom must NOT collapse to 0 (fit_batch > 1).

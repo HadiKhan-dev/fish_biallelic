@@ -157,8 +157,11 @@ class RefinementParameters:
         decisions. Work exhaustion keeps the count panel unpolished and is recorded.
     deletion_screen_cap: maximum unrefitted-F0-screened deletion candidates refitted
         per count round (plus members sharing the cap-th candidate's refine_F tie class
-        up to ``2 * deletion_screen_cap`` total, and the optional cached self-gate tie
-        class capped to the same limit); keeps each round strictly O(N L K^3).
+        up to ``2 * deletion_screen_cap`` total). Cached self-gate rejections and
+        low-distinctness candidates each have their own doubled cap. The union
+        can exceed that cap. Include the last eligible deletion when
+        it alone remains outside the union and the result fits the doubled cap.
+        This keeps each round O(N L K^3).
     deletion_gallop_start: consecutive accepted single-founder deletions required
         before switching from step=1 probes to refitted galloping and binary search on
         K; keeps K_drop <= 1 on the step=1 fast path and bounds rounds to O(log K).
@@ -190,8 +193,11 @@ class RefinementParameters:
         "units": "candidates",
         "provenance": (
             "Maximum unrefitted-F0-screened deletion candidates refitted per round (plus the refine_F tie class "
-            "at the cut capped at <= 2 * deletion_screen_cap in deterministic mirror-symmetric canonical order, "
-            "and the optional cached self-gate tie class capped to the same limit); 6 gives 0/2,444 total-margin "
+            "at the cut capped at <= 2 * deletion_screen_cap in deterministic mirror-symmetric canonical order). "
+            "Cached self-gate rejections and low-distinctness candidates are independently capped at the same "
+            "limit before taking the union. When only one eligible "
+            "candidate remains and the full set fits the doubled cap, refit that candidate too. "
+            "The original screen with cap 6 gave 0/2,444 total-margin "
             "flips across the 9-arm v4.45.0 scan after c=4 flipped chr13 l2/00006 r0 in the 13-row TroMau gate replay."),
     })
     deletion_gallop_start: int = field(default=DEFAULT_DELETION_GALLOP_START, metadata={

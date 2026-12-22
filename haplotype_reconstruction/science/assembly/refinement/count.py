@@ -36,10 +36,12 @@ Switch savings alone never justify a founder.
 Pass: X_K = C(start); deletion rounds screen eligible candidates (founders without a private
 cell when present, otherwise every founder). When more than ``deletion_screen_cap`` candidates
 are eligible, each candidate's unrefitted score F0(X \\ d) is evaluated via the shared score
-ledger and only the top ``deletion_screen_cap`` candidates plus members sharing the cap-th
+ledger. Retain the top ``deletion_screen_cap`` candidates plus members sharing the cap-th
 candidate's ``refine_F`` tie class (capped at ``2 * deletion_screen_cap`` total in deterministic
 mirror-symmetric canonical order, together with the explicit round-local self-gate ``argmin G_free`` or
-prescreen-rejected tie class when failing C_K, capped to the same limit at zero extra Viterbi cost) are refitted. The
+prescreen-rejected tie class when failing C_K, capped to the same limit at zero extra Viterbi cost).
+Include low-distinctness candidates. If only one eligible deletion remains outside
+this union and the union is below twice the screen cap, refit it too. The
 best-F refit is decided; a rejection ends step-1 deletions; K >= 2. Once
 ``deletion_gallop_start`` consecutive single-founder drops are accepted, deletion closure
 switches to refitted galloping and binary search on K using twin-proof K - step starts
@@ -2185,7 +2187,9 @@ def _screen_deletion_candidates(
     """Keep top ``screen_cap`` candidates by descending unrefitted F0(X \\ d) plus the refine_F tie class
     at the cut up to ``2 * screen_cap`` total (truncated in deterministic mirror-symmetric canonical order,
     recording truncation in ``engine.census`` when present), plus explicit round-local self-gate rejections
-    and low-distinctness candidates (D07-14) capped to ``2 * screen_cap``."""
+    and low-distinctness candidates (D07-14) capped to ``2 * screen_cap``.
+    Complete a nearly exhaustive screen within the same doubled cap.
+    """
     if len(chosen) <= screen_cap:
         return list(chosen)
     scored = _scores_many(
@@ -2223,6 +2227,11 @@ def _screen_deletion_candidates(
         if len(extras) > cut_cap:
             extras = sorted(extras, key=lambda d: _symmetric_path_key(X[d], reverse=rev))[:cut_cap]
         kept.update(extras)
+    # The score before fitting can rank the best converged deletion last.
+    # Complete the search when this costs one refit and leaves the limit
+    # on a truncated tie class intact. Preserve the original proposal order.
+    if len(kept) + 1 == len(chosen) and len(kept) < cut_cap:
+        return list(chosen)
     return [d for d in chosen if d in kept]
 
 
@@ -4044,7 +4053,7 @@ def _count_pass_point(
         return [panel_objective(vec) for vec in scored]
 
     def _probe_best_fit(X, scores, target, label_prefix, *, fixing_probe_cap: int = 0):
-        """Fit <= screen_cap candidate starts of size ``target`` from ``X`` and return the best-F (fit, scores)."""
+        """Fit screened starts of size ``target`` from ``X`` and return the best-F (fit, scores)."""
         K = len(X)
         F = panel_objective(scores)
         step_g = K - target

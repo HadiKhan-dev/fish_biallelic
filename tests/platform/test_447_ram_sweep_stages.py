@@ -137,6 +137,17 @@ def _setup_gather_store(tmp_path: Path, name: str, rng: np.random.Generator, n_s
 # ---------------------------------------------------------------------------
 
 
+def test_reference_fold_sample_tiles_respect_memory_and_requested_width(monkeypatch):
+    from haplotype_reconstruction.stages.painting import headroom
+
+    states = SimpleNamespace(n_states=31, anchored=np.ones(30, dtype=bool), n_sites=5000)
+    bins = SimpleNamespace(n_bins=250)
+    per_sample = headroom._decoder_bytes(states, bins.n_bins)
+    for available, expected in [(0, 1), (5 * per_sample - 1, 4), (120 * per_sample, 76)]:
+        monkeypatch.setattr(headroom, "_read_headroom", lambda requested: available)
+        assert calibration_tasks._reference_batch_limit(states, bins, 76) == expected
+
+
 def test_calibration_reference_sharding_roundtrip_fit_and_phase_loader(tmp_path: Path, monkeypatch):
     """Sharded painting/calibration/reference (chunk_bytes=4096) matches monolithic fit, _calibrated_reference, and streaming."""
     rng_a = np.random.default_rng(44701)

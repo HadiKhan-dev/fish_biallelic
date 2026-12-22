@@ -36,6 +36,32 @@ def test_changing_held_out_values_cannot_change_their_predicted_genotype_laws():
     assert_allclose(original, after, atol=1e-7)  # float32 law publication
 
 
+def test_reference_fold_refreshes_team_on_cached_passes_without_changing_predictions():
+    case = builders.simulated_component(620, n_samples=7, n_sites=24, n_founders=2, depth=7.0)
+    cfg = builders.config(
+        max_bin_morgans=0.01, max_bin_sites=4, reference_window_morgans=0.02, reference_window_max_bp=500_000,
+        reference_window_max_sites=8, reference_window_min_sites=1, calibration_folds=2,
+        calibration_fold_max_bp=60_000, calibration_fold_min_bp=60_000, calibration_fold_min_sites=1,
+        calibration_fold_max_morgans=1.0,
+    )
+    inputs = ((case.panel,), builders.evidence(case.likelihoods, case.observed, case.cohort), cfg, builders.genetic_map())
+    options = dict(fold=1, folds=2, reverse=False, divisor=2.0, copy_mass=builders.COPY_MASS)
+    sites, laws = reference_fold(
+        *inputs, 0.01, batch_samples=1, emission_builder=builders.builder(case.cohort), **options
+    )
+    widths = []
+    build = Mock(wraps=builders.builder(case.cohort))
+    actual_sites, actual_laws = reference_fold(
+        *inputs, 0.01, batch_samples=7, emission_builder=build, batch_limit=lambda states, bins, n: min(3, n),
+        before_batch=widths.append, **options,
+    )
+    assert widths[:3] == [3, 3, 1]
+    assert len(widths) > build.call_count > 0
+    assert_array_equal(sites, actual_sites)
+    # Allow float32 rounding in the published law when the samples are grouped differently.
+    assert_allclose(laws, actual_laws, atol=1e-7)
+
+
 @pytest.mark.parametrize("fold", [0, 1])
 def test_single_divisor_replay_and_shared_fold_score_the_same_observed_cells(fold):
     case = builders.simulated_component(609, n_samples=4, n_sites=16, n_founders=2, depth=6.0)

@@ -272,7 +272,7 @@ def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emissi
 
 
 def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
-                  *, copy_mass, law=None, drop_held=False):
+                  *, copy_mass, law=None, drop_held=False, before_batch=None):
     """(predictive log density, path score, observed cells) of one fold view's hidden sites at one divisor: the
     model fit, the label-continuity search, one forward-backward and decode per sample batch, and the scores.
     ``copy_mass``: the contig's discovery estimate of the unexplained copy's mass, used as the initial BACKGROUND
@@ -280,7 +280,13 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
 
     ``law`` float32[N, H, 2]: filled with every sample's predicted genotype law at the hidden sites instead of
     scoring."""
-    masked, shared, hidden_sites, site_bin, hidden_columns, held = view
+    masked, cached, hidden_sites, site_bin, hidden_columns, held = view
+
+    def shared(likelihoods, observed, sites, samples, *args, **kwargs):
+        if before_batch is not None:
+            before_batch(samples.stop - samples.start)
+        return cached(likelihoods, observed, sites, samples, *args, **kwargs)
+
     r = correlation(divisor)
     model = component_model(
         panel,
@@ -310,6 +316,7 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
         reverse=reverse,
         emission_cache_bytes=EMISSION_CACHE_MAX_BYTES,
         emission_builder=shared,
+        before_batch=before_batch,
     )
     # P8-09 / D08-04: refit copying model on accepted relabelling with smooth C1 blend across the acceptance seam.
     if continuity.accepted:
@@ -377,7 +384,7 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
 
 
 def reference_fold(panels, evidence, config, genetic_map, epsilon, *, fold, folds, batch_samples, reverse,
-                   emission_builder, divisor, copy_mass, read_sharing_reach_bp=0):
+                   emission_builder, divisor, copy_mass, read_sharing_reach_bp=0, batch_limit=None, before_batch=None):
     """Predict every sample's genotype law at the columns of one read-independent Job B calibration fold:
     (contig columns int64[H], laws float32[N, H, 2])."""
     reference = replace(config, reference_grid=True)
@@ -396,8 +403,11 @@ def reference_fold(panels, evidence, config, genetic_map, epsilon, *, fold, fold
             read_sharing_reach_bp=int(read_sharing_reach_bp),
             folds=int(folds),
         )
+        width = min(n_samples, batch_samples)
+        if batch_limit is not None:
+            width = batch_limit(states, bins, width)
         view = _fold_view(
-            states, bins, columns, evidence, fold, folds, batch_samples, emission_builder,
+            states, bins, columns, evidence, fold, folds, width, emission_builder,
             collect_scores=False, fold_blocks=fold_blocks,
         )
         held_columns = view[4]
@@ -405,8 +415,8 @@ def reference_fold(panels, evidence, config, genetic_map, epsilon, *, fold, fold
             continue
         law = np.empty((n_samples, len(held_columns), 2), dtype=np.float32)
         _divisor_unit(
-            panel, evidence, columns, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
-            copy_mass=copy_mass, law=law,
+            panel, evidence, columns, reference, genetic_map, epsilon, width, reverse, view, divisor,
+            copy_mass=copy_mass, law=law, before_batch=before_batch,
         )
         del view
         sites.append(held_columns)

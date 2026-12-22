@@ -1,5 +1,45 @@
 # Changelog
 
+## 4.57.0 (22 December 2026)
+
+### Pedigree
+
+- On long panels with exhaustive donor search, use evidence for transmission
+  of both copies to recover well-separated parent pairs. Either donor can
+  have zero, one or two sampled parents. Revisit later generations when
+  both donors gain supported parent counts in the same pass. A weak pair
+  can be withdrawn before dependent decisions are made.
+- Name one parent while leaving the second parent's sampling status open
+  when the transmissions, donor ancestry, competing relatives and related
+  families support that conclusion. Check each group of proposals for cycles.
+  The fitted forests and 0.1% statement error target are unchanged.
+- Document independent simulation results, including cases where a
+  grandparent can resemble a parent when an intermediate generation is
+  missing. The aggregate error estimate does not guarantee the same rate
+  for every cross.
+
+### Founder refinement
+
+- When screening leaves just one eligible founder deletion untested and
+  there is room within the existing doubled cap, refit that candidate too.
+  A poor score before refitting can hide the best converged solution.
+  This can change founder sequences and downstream results. In one
+  structured simulation, fewer sites had the wrong phase but two more
+  long phase switches remained. Continuity through shared stretches of
+  sequence can still be ambiguous.
+
+### Reference calibration
+
+- Let running folds share CPUs as other folds finish. Refresh thread
+  grants at sample batch boundaries, including cached passes, and size
+  batches to the available decoder memory. Fold membership and the
+  prediction model are unchanged.
+
+### Compilation
+
+- Include the double-precision likelihood signature used by the phase
+  cancellation regression in parallel kernel preparation.
+
 ## 4.56.0 (22 December 2026)
 
 ### Expensive-fallback elimination across the pipeline

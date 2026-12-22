@@ -341,6 +341,119 @@ def test_r1_screen_top_c_short_circuit_and_full_cut_tie_class():
     assert count._screen_deletion_candidates(eng_all, X, 1000.0, list(range(6)), 3, team) == list(range(6))
 
 
+@pytest.mark.parametrize("founders", [7, 30])
+def test_nearly_exhaustive_screen_refits_last_eligible_row_in_proposal_order(founders):
+    # A private path can make the eligible subset smaller than the panel.
+    X = np.column_stack((np.arange(founders), np.arange(founders)[::-1]))
+    eligible = [2, 5, 4, 1, 6, 0, 3]
+    for mirrored in (False, True):
+        panel = X[:, ::-1].copy() if mirrored else X
+        for order in (eligible, eligible[::-1]):
+            def score(rows):
+                missing, = set(range(founders)) - set(rows[:, int(mirrored)])
+                return np.full(8, (1000 - missing) / 8)
+
+            engine = _StubEngine(score, samples=8, rows_per_block=founders, reverse=mirrored)
+            chosen = count._screen_deletion_candidates(engine, panel, 1000.0, order, 6, B.team(1))
+            assert chosen == order
+            assert engine.score_calls == 7
+            short = count._screen_deletion_candidates(engine, panel, 1000.0, order, 5, B.team(1))
+            assert short == [d for d in order if d < 5]
+            extra = count._screen_deletion_candidates(
+                engine, panel, 1000.0, order, 5, B.team(1), extra_candidates=(5,),
+            )
+            assert extra == order
+            assert engine.score_calls == 7  # Reuse the score ledger across the three screens.
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "tie", "guard"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_last_deletion_refit_reaches_count_and_adjacent_guard(monkeypatch, mode, reverse):
+    # Seven distinct rows. Deleting row 6 ranks last before refitting, but
+    # enables a path change that rescues the six-row fit. In the batch case
+    # the good six-row fit must veto a plausible jump from seven to five.
+    samples = 20
+    _disable_option_bounds(monkeypatch, samples)
+    panels = _make_panels(2, 12, sites=12, seed=457)
+    cost = founder_code([12, 12])
+    c6 = cost.at(6, include_start=False).threshold
+    c7 = cost.at(7, include_start=False).threshold
+    extra = 2 if mode == "guard" else 0
+    original = [(i, i + 1) for i in range(7 + extra)]
+    rescued = [(i, i + 1) for i in range(5)] + [(5, 10)]
+    alternative = [(i, i + 1) for i in range(5)] + [(5, 11)]
+
+    def orient(rows):
+        arr = np.asarray(rows, dtype=np.int64)
+        return arr[:, ::-1].copy() if reverse else arr
+
+    def converge(rows):
+        if len(rows) == 6:
+            ids = set(orient(rows)[:, 0])
+            if ids == set(range(6)):
+                return orient(rescued)
+            if mode == "tie" and ids == set(range(1, 7)):
+                return orient(alternative)
+        return rows
+
+    def score(rows):
+        k = len(rows)
+        paths = orient(rows)
+        ids = set(paths[:, 0])
+        if len(ids) != k or len(set(paths[:, 1])) != k:
+            # A shadow replaces the private cells by rows already present.
+            # Penalise that lost sequence independently of the panel size.
+            loss = 4000.0
+        elif k >= 7:
+            # The first two rounds discard the surplus rows.
+            loss = 100.0 * len(set(range(7)) - ids) + (8 in ids)
+        elif k == 6 and np.max(paths[:, 1]) >= 10:
+            loss = 1.5 * c7 if mode == "tie" else 0.0
+        elif k == 6:
+            loss = 4 * c7 + min(set(range(7)) - ids)
+        elif k == 5 and mode == "guard":
+            loss = 1.4 * c6
+        else:
+            loss = (7 - k) * 200.0
+        return np.full(samples, (10000.0 - loss) / samples)
+
+    class DistinctEvidence:
+        # Equal objective scores need not give equal carrier evidence for
+        # the seventh row after the other six have been relinked.
+        def bound_skips(self, larger, threshold):
+            return False
+
+        def admits(self, larger, row, stage, threshold, smaller):
+            return len(larger) != 7 or 10 not in orient(smaller)[:, 1]
+
+    engine = _StubEngine(score, samples=samples, rows_per_block=12, converge_fn=converge, reverse=reverse)
+    geom = RowGeometry.from_panels(panels[::-1] if reverse else panels)
+    rows = orient(original[::-1] if reverse else original)
+    result = count.count_pass(
+        engine, geom, rows, cost, CountRuleParameters(shadow_combinations=8), B.team(1), ("last-refit", 457),
+        gate=DistinctEvidence() if mode == "tie" else None,
+    )
+    assert tie_rules.panel_key(result.rows) == tie_rules.panel_key(orient(rescued))
+    if mode == "guard":
+        assert any(
+            sa.get("overshoot_guarded") for d in result.decisions if d.founders == 7
+            for sa in (d.shadow_alternatives or ())
+        )
+    if mode == "tie":
+        first = result.decisions[0]
+        assert first.ambiguous and not first.tie_decisions_agree
+        assert set(first.unresolved_panels) == {tie_rules.panel_key(rows), tie_rules.panel_key(orient(rescued))}
+    else:
+        assert not result.ambiguous
+
+
+def test_last_candidate_cannot_expand_a_truncated_tie_class():
+    X = np.repeat(np.arange(7)[:, None], 2, axis=1)
+    engine = _StubEngine(lambda rows: np.ones(8), samples=8)
+    kept = count._screen_deletion_candidates(engine, X, 8.0, list(range(7)), 3, B.team(1))
+    assert len(kept) == 6
+
+
 def test_r1_screen_reuses_score_ledger_on_real_engine(monkeypatch):
     syn = B.make_component(44601, founders=7, blocks=2, sites=5, samples=12)
     ws = B.workspace(syn)

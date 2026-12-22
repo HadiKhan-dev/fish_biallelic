@@ -8,7 +8,7 @@ import pytest
 from haplotype_reconstruction.contracts.payload import to_payload
 from haplotype_reconstruction.engine import cpu
 from haplotype_reconstruction.science.painting import states
-from haplotype_reconstruction.stages.painting import compute, evidence_windows
+from haplotype_reconstruction.stages.painting import compute, evidence_windows, headroom
 from tests.methods.painting import _builders as pb
 
 pytestmark = pytest.mark.method_unit("pr14")
@@ -33,14 +33,15 @@ def _fake_admission(monkeypatch, grants, *, limit=128 << 30):
         yield dict(reservations), commit
 
     monkeypatch.setattr(compute, "thread_budget", lambda: SimpleNamespace(threads=threads))
-    monkeypatch.setattr(compute, "affinity_cpus", lambda: 32)
-    monkeypatch.setattr(compute, "current_settings", lambda: SimpleNamespace(cores=32))
-    monkeypatch.setattr(compute, "current_governor", lambda: None)
-    monkeypatch.setattr(compute, "memory_pressure", lambda: (0, limit, limit))
-    monkeypatch.setattr(compute, "_locked_headroom_state", fake_ledger)
-    monkeypatch.setattr(compute, "process_alive", lambda *args: True)
+    monkeypatch.setattr(headroom, "thread_budget", compute.thread_budget)
+    monkeypatch.setattr(headroom, "affinity_cpus", lambda: 32)
+    monkeypatch.setattr(headroom, "current_settings", lambda: SimpleNamespace(cores=32))
+    monkeypatch.setattr(headroom, "current_governor", lambda: None)
+    monkeypatch.setattr(headroom, "memory_pressure", lambda: (0, limit, limit))
+    monkeypatch.setattr(headroom, "_locked_headroom_state", fake_ledger)
+    monkeypatch.setattr(headroom, "process_alive", lambda *args: True)
     monkeypatch.setattr(compute, "process_start_ticks", lambda pid: 1)
-    monkeypatch.setattr(compute, "_process_rss_bytes", lambda pid: 0)
+    monkeypatch.setattr(headroom, "_process_rss_bytes", lambda pid: 0)
     return reservations, observed
 
 
@@ -85,7 +86,7 @@ def test_painting_restored_model_uses_current_grant(monkeypatch, dispatch, grant
         assert reservation["cores"] == grants[-1]
         # Physical memory can still narrow the request. A stale grant must
         # not be able to claim more workspace than this fresh snapshot.
-        assert reservation["bytes"] <= int(compute.MEMORY_SOFT_FRACTION * (128 << 30)) * grants[-1] // 32
+        assert reservation["bytes"] <= int(headroom.MEMORY_SOFT_FRACTION * (128 << 30)) * grants[-1] // 32
         raise ReachedContinuity
 
     monkeypatch.setattr(compute, "relabel_component", continuity)
@@ -114,7 +115,7 @@ def test_painting_memory_can_limit_new_grant(monkeypatch):
         assert observed == [16]
         assert 1 <= fit < planned == 16
         assert 1 <= decode < planned
-        assert reservations[lease.token]["bytes"] <= int(compute.MEMORY_SOFT_FRACTION * (1 << 30)) // 2
+        assert reservations[lease.token]["bytes"] <= int(headroom.MEMORY_SOFT_FRACTION * (1 << 30)) // 2
     finally:
         lease.release()
     assert not reservations

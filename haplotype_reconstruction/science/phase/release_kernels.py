@@ -91,7 +91,11 @@ _OVERLOADS = overload_table(
         "forward_from": "f64[3], f64[4], f64[2], f64[2], f64[3], i64, i64",
         "backward_to": "f64[3], f64[4], f64[2], f64[2], f64[3], i64, i64, b[2]",
         "_flip_pair": "f64*12, f64[2], i64, f64*3, b",
-        "site_posteriors": "f64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64",
+        "site_posteriors": (
+            "f64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64",
+            # The tiny-flip cancellation check uses double precision likelihoods with C-order alleles.
+            "f64[3], i64[1], i8[2], f64[2], f64[2], f64, f64[2], i64[2], f64[2], f64",
+        ),
         "_site_calls_kernel": "f64[2], f64[2], f64, f64, i8[2], b[1], f32[2]|f32[2]:A, b",
         "label_pairs": "f64[3], i64[2], i64[2], i64",
         "_median_inplace": "f64[1], i64",

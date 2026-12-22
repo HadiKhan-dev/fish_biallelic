@@ -197,7 +197,23 @@ Cost and scope: O(N L R_b^2 x (R_b if constrained)). These terms describe the un
 <a id="rc11"></a>
 ## rc11 Natural-domain admission and refit choice
 
-Consider founders without a private cell when present, otherwise every founder. Above the deletion screen cap, rank unrefitted deletion scores, retain the configured shortlist with a bounded cutoff class and include eligible self-gate rejections. Compare refitted endpoint F on the incumbent’s scale and resolve the best class using the shared comparison stream.
+Consider founders without a private cell when present, otherwise every founder.
+Above the deletion screen cap, rank unrefitted deletion scores, retain the configured
+shortlist with a bounded cutoff class and include eligible self-gate rejections
+and low-distinctness candidates. A weak initial score can improve as the remaining
+rows refit. If just one eligible deletion is still missing and the complete set
+fits within twice the screen cap, refit it as well. This costs at most one
+additional fit per screen. Compare refitted endpoint F on the incumbent’s scale
+and resolve the best class using the shared comparison stream.
+
+The extra fit can improve the choice of founder rows while leaving uncertainty
+about how they connect along the chromosome. Where two rows copy the same local
+sequence, the observations may support different continuations on the far side.
+The model counts switches per inherited copy. Collapsing repeated switches
+into one event would assume shared ancestry at that junction. Independent
+transmissions can also produce the same pattern. In simulations a shared
+charge repaired some exchanges and introduced others. Compare founder errors
+after matching whole rows as well as local errors and phase switches.
 
 Implementation: [science/assembly/refinement/count.py](../../haplotype_reconstruction/science/assembly/refinement/count.py).
 
