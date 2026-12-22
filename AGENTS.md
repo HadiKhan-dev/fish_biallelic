@@ -55,8 +55,8 @@ the active item's own work, never by opening another front.
 16. The owner's question comes first: answer it at once, on its own, then resume (§4.1).
 17. One front at a time (the cardinal rule above: a second only while the first awaits another agent's review), from
     one ordered queue, first item first (§4.10).
-18. Parallel by default, tests and lab scripts included [26 Nov]; size each submission to the free cores before
-    submitting (§5.4); a serial section needs recorded evidence (§4.6).
+18. Parallel by default, including compilation, tests and lab scripts [22 Dec]. Size jobs to useful parallelism,
+    measure busy cores at startup and keep a 10-minute campaign heartbeat (§5.4). Record serial evidence (§4.6).
 19. Test an estimator's criterion against truth before building its machinery. Every option offered to the owner states
     its cost, its falsifying check and its fallback (§2.6, §4.1).
 
@@ -581,8 +581,27 @@ not ask again and insert no separate benchmark unless a new material risk appear
 - Fan out independent units, never loop over them in one task [29 Oct]: one task per chromosome, component, sample,
   replicate or parameter value (or small batch), so the slowest unit sets the wall time; lab scripts take the unit as an
   argument and write per-unit outputs plus a merge step. A task uses every core it declares (a process pool over its
-  units) or declares only what it uses. Within minutes of submitting, compare busy and declared cores in `nodeq status`:
-  long tasks on few busy cores while nodes idle are under-decomposed: cancel and fan out.
+  units) or declares only what it uses.
+- **Prevent serial warm-up on full nodes [22 Dec].** Before submitting a suite, replay, benchmark or lab script,
+  check the cache for the actual code, signatures, environment and host. On a miss, the launcher must run the
+  existing parallel kernel builder with the granted cores before entering the workload. Use the same cache in
+  the workers. Record hits, compilations and elapsed time. Refuse a full-node launch that would compile a backlog
+  on first use in one process. Share warmed kernels across compatible units and separate warm-up from fit timings.
+  Check for first-use compilation after warm-up too. Numba kernels with `overloads=()` and unexpected array
+  layouts can still compile on demand. If a pilot exposes repeated misses, use the observed signatures or seed
+  compatible workers from its completed cache before scaling out. Match the package cache key and CPU target,
+  keep the parallel builder for misses and verify reuse in worker logs.
+- **Measure actual use [22 Dec].** Within the first minute of each full-node launch and at the transition to
+  computation, sample CPU seconds across the task and its descendants over a wall-clock interval. Follow
+  verified child processes even when the engine or test suite starts a new session. A process group alone
+  can miss those workers. Check unexpected zero readings against progress and fix incomplete measurements
+  before acting. Compare busy cores with the grant and affinity. A nodeq reservation or pool size alone proves
+  nothing about CPU use. If one core is busy, check progress and sample again promptly. Distinguish a short
+  dependency tail from sustained serial compilation or an unsplit workload. Record the cause and duration.
+  For avoidable sustained underuse, stop dispatching the affected launcher, verify and cancel only your affected
+  nodeq tasks (§7.2), confirm the old writers have exited, and resubmit only unfinished units after fixing the
+  launcher. Verify CPU use again. Preserve results, workers, runners and allocations (§6.1). A measured serial
+  dependency follows §4.6. The full-node minimum for whole genomes still applies (§6.5).
 - Size every submission to the free cores [16 Nov]: before submitting, read `nodeq status` (idle workers, free cores
   per node, pending tasks) and shape the work to it: split independent units into as many tasks as the free nodes can
   take. On an idle node a task declares the whole node (`--cores all`) and its script uses it (a process pool over its
@@ -594,7 +613,10 @@ not ask again and insert no separate benchmark unless a new material risk appear
   (`haplotypes evidence --contig`, `reconstruct --contig` around `calibrate`, `phase --contig` on the same run folder;
   docs/user/workflow.md, "Several nodes, one checkpoint root"); run-wide steps cannot be split. Keep a run on one node
   only when its elapsed time is the measurement, and say so in the progress file.
-- Every 30 minutes during a campaign, and when workers start or exit, a canary finishes, a stage or batch ends, a
+- **Keep a 10-minute campaign heartbeat [22 Dec].** Record the time, progress, active and idle workers, measured
+  versus granted cores, pending work, failures and next action on shared RDS. Keep the more frequent task
+  heartbeats and startup checks in §5.3. Use nodeq and task records within the Slurm traffic limits (§6.6).
+  Every 10 minutes during a campaign, and when workers start or exit, a canary finishes, a stage or batch ends, a
   straggler tail begins or you regain control: one cheap pass over every allocation (heartbeats, claimed and pending
   tasks, host load, at most one `squeue`), one status line, the same pass serving the stall checks (§5.3). Measure
   against the verified affinity (§6.8).
