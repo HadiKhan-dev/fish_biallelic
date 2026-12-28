@@ -33,6 +33,8 @@ the active item's own work, never by opening another front.
 2. Never stop processes through a user-wide selection: only processes you started, or their verified descendants
    (§7.2).
 3. Git history is the owner's. Read-only Git only, unless the owner says otherwise (§4.8).
+   **Use the owner's shared checkout** for development, validation and authorized releases. Do not create or use
+   an isolated clone, worktree or source copy for that work unless the owner explicitly requests it.
 4. Never delete checkpoints, results or other files without explicit approval, except the provisional outputs of your
    own authorized attempt. Never overwrite accepted results (§5.1, §7.3).
 5. Never test on real AulStu (astcal) data (§3.1).
@@ -456,6 +458,10 @@ run `git diff --check` and confirm unrelated changes are intact. Fix every known
 launching. Keep it proportionate: passing means no launch-blocking defect was found, not that the code is bug-free.
 
 ### 4.8 Git
+
+Work in the shared checkout (§1, rule 3). Preserve unrelated edits and untracked files. If they conflict with
+the requested work, report the specific paths to the owner. After an authorized release push, verify that the
+shared checkout's `HEAD` and remote `main` both point to the released commit before reporting completion.
 
 Read-only Git is allowed for every agent, delegated agents included [10 Nov]: `git status`, `log`, `show` (including
 `git show REV:path`), `diff`, `blame`, `grep`, `ls-files`. Everything that changes the working tree, index, refs or
