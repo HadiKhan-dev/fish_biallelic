@@ -14,7 +14,7 @@ import numpy as np
 from numba import literally, njit
 
 from .local_sweep import _add, _log, _mul
-from .path_cycle import _classes, _incident, _rank, _scores, _signature, _tiles
+from .path_cycle import _classes, _incident, _rank, _scores, _signature, _tile_width
 from .path_search import _SCORE_TOLERANCE, _continuity, _row_code
 from .path_sum import _LOG_TINY, _advance, _pack, _transfer
 
@@ -37,7 +37,7 @@ class Splits:
     narrower: Splits | None = None
 
 
-@njit(cache=True, nogil=True)
+@njit
 def _flanks(transfer, offsets, labels, p, left, right, b, reset):
     """Meet halfway across the edge. Two half redraws compose to reset."""
     n, m = len(left), len(p)
@@ -125,26 +125,32 @@ def _joint(x, y, i, u, v, scores, endpoints, weights, linear):
             scores[j, h] += _log(total, linear)
 
 
+@njit
 def _leaders(scores, slot, tol, moves, rows):
     """Keep co-winners together, even when only their count and rows fit."""
     peak = scores.max()
     if peak == -np.inf:
         return peak, 0
     k = len(scores)
-    a, h = np.nonzero(scores >= peak-tol)
-    rows[a] = rows[h] = True
     if slot != k:
         rows[slot] = True
-    n = min(len(a), k)
-    moves[:n, 0] = a[:n] if slot == k else slot
-    moves[:n, 1], moves[:n, 2] = a[:n], h[:n]
-    return peak, len(a)
+    count = 0
+    for a in range(k):
+        for h in range(k):
+            if scores[a, h] >= peak-tol:
+                rows[a] = rows[h] = True
+                if count < k:
+                    moves[count, 0] = a if slot == k else slot
+                    moves[count, 1], moves[count, 2] = a, h
+                count += 1
+    return peak, count
 
 
-@njit(cache=True, nogil=True)
-def _splits(i, state, weights, lw):
+@njit
+def _splits(i, state, weights_and_logs):
     """All partners of i for one sample slice, including both endpoint rows."""
     front, back, linear, base = state
+    weights, lw = weights_and_logs
     k = len(weights)-1
     u, v = np.empty(k), np.empty(k)
     result = np.full((k+2, k), -base)
@@ -157,8 +163,13 @@ def _splits(i, state, weights, lw):
     return result
 
 
-def _nominate(states, p, forward, reverse, costs, charge, tol, map_work):
+@njit(cache=True, nogil=True)
+def _nominate(transfer, offsets, labels, p, left, right, b, reset, forward, reverse, costs, charge, tol):
+    """Complete a cut before publishing any birth, replacement or split."""
     k = len(p)-1
+    step = _tile_width(k)
+    states = [_flanks(transfer[a:a+step], offsets, labels, p, left[a:a+step],
+                      right[a:a+step], b, reset) for a in range(0, len(transfer), step)]
     births = np.full((k, k), -np.inf)
     gains, counts = np.empty(k+1), np.empty(k+1, np.int64)
     moves = np.empty((k+1, k, 3), np.int64)
@@ -168,12 +179,18 @@ def _nominate(states, p, forward, reverse, costs, charge, tol, map_work):
     endpoints = np.empty((2, k, k))
     # Charge the shared transition and birth terms once, after summing
     # every observation. Only the complete scores can resolve a tie.
-    for i, terms in _scores(map_work, states, k, _splits, weights, np.log(weights)):
-        endpoints[0, i] = np.where(reverse[:, i], terms[k] + (costs[i,i] - costs[:,i]), -np.inf)
-        endpoints[1, i] = np.where(forward[i], terms[k+1] + (costs[i,i] - costs[i]), -np.inf)
-        scores = terms[:k] + charge + costs[i,i] - costs[i,:,None] - costs[None,:,i]
-        births[i] = np.where(forward[:,i] & reverse[:,i], scores[i], -np.inf)
-        scores[~(forward[i,:,None] & reverse[:,i])] = -np.inf
+    lw = np.log(weights)
+    for i in range(k):
+        terms = _scores(states, i, _splits, (weights, lw))
+        scores = terms[:k]
+        for j in range(k):
+            endpoints[0, i, j] = terms[k, j] + (costs[i,i] - costs[j,i]) if reverse[j,i] else -np.inf
+            endpoints[1, i, j] = terms[k+1, j] + (costs[i,i] - costs[i,j]) if forward[i,j] else -np.inf
+            for h in range(k):
+                value = scores[j,h] + charge + costs[i,i] - costs[i,j] - costs[h,i]
+                if j == i and forward[h,i] and reverse[h,i]:
+                    births[i,h] = value
+                scores[j,h] = value if forward[i,j] and reverse[h,i] else -np.inf
         gains[i], counts[i] = _leaders(scores, i, tol, moves[i], rows[i])
     gains[k], counts[k] = _leaders(births, k, tol, moves[k], rows[k])
     return moves, gains, counts, rows, endpoints
@@ -213,7 +230,7 @@ def split_moves(grid, panel, *, messages, limit=None, next_limit=0):
 
     Rank a repeated panel by its strongest cut. Keep at most K complete
     proposals, withholding ties that cannot fit in full. Work O(B N K³),
-    storage O(B N K²) with one pair of prepared orientations per cut.
+    private storage O(N K²) per active cut. Return only O(K²) values.
     When requested, also select the next budget from the same complete
     ranking. A tie crossing that budget can change the affected rows.
     """
@@ -230,29 +247,18 @@ def split_moves(grid, panel, *, messages, limit=None, next_limit=0):
     charge = log(k+1) + stay - _row_code(grid)
     tol = _SCORE_TOLERANCE
 
-    total = 0
-    active = {}
-    for b in range(bins-1, 0, -1):
-        forward, reverse, fresh = _eligible(prefix, suffix, b, paths[b-1])
-        total += fresh
-        if reset[b-1] != 1. and forward.any():
-            active[b] = forward, reverse, []
-
-    def prepare(job):
-        b, part = job
-        return b, _flanks(transfer[part], offsets, labels, p, messages.left[part],
-                          messages.right[part], b, reset[b-1])
-
-    slices = _tiles(len(transfer), k)
-    for b, state in grid.map_work(prepare, ((b, part) for b in active for part in slices)):
-        active[b][2].append(state)
-
     def probe(b):
-        forward, reverse, states = active.pop(b)
+        forward, reverse, fresh = _eligible(prefix, suffix, b, paths[b-1])
+        if reset[b-1] == 1. or not forward.any():
+            return b, fresh, None
         splice = (cost[b-1, :, None] + (cost[-1]-cost[b])
                   + penalty[b-1]*(paths[b-1, :, None] != paths[b]))
-        moves, gains, counts, rows, endpoints = _nominate(
-            states, p, forward, reverse, splice, charge, tol, grid.map_work)
+        result = _nominate(transfer, offsets, labels, p, messages.left, messages.right, b, reset[b-1],
+                           forward, reverse, splice, charge, tol)
+        return b, fresh, result
+
+    def condense(b, result):
+        moves, gains, counts, rows, endpoints = result
         # Distinct at this cut. The (K+1)th score bounds the global Kth
         # even when many cuts elsewhere produce the same proposal.
         order = np.argsort(-gains)
@@ -277,12 +283,14 @@ def split_moves(grid, panel, *, messages, limit=None, next_limit=0):
     floor = -np.inf
     following = np.full((k, k), bins, np.int64)
     # As cuts move left, only the next mismatch for each pair changes.
-    for b in range(bins-1, 0, -1):
+    total = 0
+    for b, fresh, result in grid.map_work(probe, range(bins-1, 0, -1)):
+        total += fresh
         row = paths[b]
         following[row[:, None] != row] = b
-        if b not in active:
+        if result is None:
             continue
-        edits, record, bound, ends = probe(b)
+        edits, record, bound, ends = condense(b, result)
         floor = max(floor, bound)
         if record:
             tied.append(record)

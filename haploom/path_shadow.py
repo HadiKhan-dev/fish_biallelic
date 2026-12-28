@@ -13,7 +13,7 @@ from math import fsum
 
 import numpy as np
 
-from . import path_novelty, path_revision, path_search
+from . import path_revision, path_search
 
 
 @dataclass(frozen=True)
@@ -71,7 +71,7 @@ def _coverage(high, low, bins, gaps):
     return covered
 
 
-def _project(grid, blocks, data, gaps, high, low):
+def _project(grid, blocks, data, gaps, high, low, owners):
     """Preserve every available word. Complete missing tracts coherently.
 
     One donor history per transmitted slot proposes the previously
@@ -85,12 +85,8 @@ def _project(grid, blocks, data, gaps, high, low):
     if covered.all():
         return high, 0, 0
 
-    pooled, _, emitted, _ = path_novelty.conditional(data, blocks, grid, high)
-    donors, groups = path_novelty.descriptors(blocks, grid, low.paths)
-    rates = -np.expm1(-path_search.REDRAWS_PER_MORGAN * gaps)
-    owners, _, _ = path_novelty.histories(
-        (pooled, None, emitted, None), donors, groups, rates, grid.map_work)
-    del pooled, donors, groups, emitted
+    # Use the same ordered high-to-low history as the mapped trial.
+    # Only the shadow restores the high name wherever it is available.
     words = low.paths[bins[:, None], owners]
     del owners
     original = high.paths[bins]
@@ -112,20 +108,20 @@ def _project(grid, blocks, data, gaps, high, low):
     return path_search.fit(view, high.paths, high.frequency), changed, slots
 
 
-def compare(grid, blocks, data, gaps, high, low):
+def compare(grid, blocks, data, gaps, high, low, owners):
     """Compare two ordinary fitted candidates of different widths on one span.
 
     Gaps are in concatenated site order. The comparison is independent
     of the incumbent. A multi-row change pays the successive unordered
     row charges once for the group. No one-row veto is applied to the
-    entire group. Work is O(N L m²) for m transmitted rows, using the
-    existing donor and two-channel revision workspaces in succession.
+    entire group. Owners[L,m] maps each high slot to its lower source.
+    Work is O(N L m²) for m transmitted rows.
     """
     m, k = len(high.frequency), len(low.frequency)
     if not 0 < k < m:
         raise ValueError("expected the wider fitted panel first")
     code = fsum(path_search._row_charge(grid, j, multiplicity=j) for j in range(k+1, m+1))
-    shadow, sites, slots = _project(grid, blocks, data, gaps, high, low)
+    shadow, sites, slots = _project(grid, blocks, data, gaps, high, low, owners)
     common = Counter(path_search._signature(high.paths)) & Counter(path_search._signature(low.paths))
     return Comparison(float(high.score - low.score), float(high.score - shadow.score - code), code,
                       high.log_likelihood - low.log_likelihood,

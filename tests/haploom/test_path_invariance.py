@@ -145,6 +145,32 @@ def _fit(kind, change="", *, exchange=False, rounds=0, failure=0.):
     return h, component, blocks
 
 
+@pytest.mark.parametrize("skew", [False, True])
+@pytest.mark.parametrize("change", ["", "samples", "combined"])
+def test_ordered_prefix_requires_distinct_admissions(monkeypatch, skew, change):
+    # Three whole words, two outer names and a shared middle. In the
+    # balanced cross the second and third words are exchangeable. A
+    # unique full roster does not identify either narrower subset.
+    a, b = LEFT[:2]
+    middle = np.tile(MIDDLE[0], 2)
+    h = np.stack([np.r_[a, middle, a], np.r_[a, middle, b], np.r_[b, middle, a]])
+    pairs = np.repeat(list(combinations_with_replacement(range(3), 2)), 8, axis=0)
+    if skew:
+        pairs = np.vstack((pairs, np.tile([1, 1], (4, 1))))
+    depth = np.full((len(pairs), h.shape[1]), 10)
+    monkeypatch.setitem(globals(), "_cross", lambda kind: (h, pairs, depth))
+    _, component, _ = _fit("common", change)
+    parent, = [r for r in component.history if r["operation"] == "parent search"]
+    assert parent["proposed"] == 3
+    assert any(e["operation"] == "count" and e["accepted"] and e["count"] == 2 for e in parent["edits"])
+
+    def offered(events):
+        return any(e.get("prefix", False) for e in events)
+
+    assert not offered(component.history)
+    assert offered(parent["edits"]) == skew
+
+
 @pytest.mark.parametrize("linked", [True, False])
 def test_three_founders_across_four_identical_middle_blocks(linked):
     truth, fit, blocks = _fit("common" if linked else "unlinked", "combined", rounds=2)

@@ -5,6 +5,7 @@ import os
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from operator import call
@@ -82,7 +83,7 @@ def _dispatch(pool, team, fn, data, *args):
 
 
 @contextmanager
-def _operators(budget, timeout_s, directory, cells, workspace):
+def _operators(budget, timeout_s, directory, cells, workspace, *, dispatch=_dispatch, max_jobs=None):
     """Only move work across processes when there is time and RAM to repay it.
 
     The pilot measured one interpreter startup per ~6,000 active cells.
@@ -90,6 +91,8 @@ def _operators(budget, timeout_s, directory, cells, workspace):
     Both schedules invoke the very same three numerical operations.
     """
     width = min(budget.cpus, cells // 6000, (budget.capacity - workspace) // _INTERPRETER)
+    if max_jobs is not None:
+        width = min(width, max_jobs)
     with _workload(budget, budget.cpus, budget.capacity, timeout_s) as team:
         with team.file_capacity() as free:
             # Three executor pipes and the first tracker and forkserver.
@@ -101,7 +104,7 @@ def _operators(budget, timeout_s, directory, cells, workspace):
                 with _workers(team, ProcessPoolExecutor(
                         width, mp_context=mp.get_context("forkserver"), initializer=_start_worker,
                         initargs=(directory, os.sched_getaffinity(0)))) as pool:
-                    yield partial(_dispatch, pool, team)
+                    yield partial(dispatch, pool, team)
             finally:
                 team.starting = 0
                 team.retired(width * _INTERPRETER)
@@ -131,6 +134,18 @@ def _drain(client, futures):
         raise TimeoutError("worker still active, discard this process")
 
 
+_block = ContextVar("active_block", default=None)
+
+
+def _advance(client):
+    """A completed sample wave renews its own block's deadline only."""
+    active = _block.get()
+    if active is not None:
+        deadlines, i = active
+        deadlines[i] = monotonic() + client.timeout
+        client.node.record_progress()
+
+
 def _ordered_blocks(pool, client, space, work, items, *, width):
     """Lend the owner's slot to a worker and refill on any completion.
 
@@ -146,8 +161,28 @@ def _ordered_blocks(pool, client, space, work, items, *, width):
     first = 0
     owner = True
 
+    deadlines = {}
+
+    def run(i):
+        with _block.set((deadlines, i)):
+            return work(items[i])
+
+    def earliest():
+        # Only live jobs own timers. Finished jobs may still wait behind
+        # an earlier reply for ordered publication.
+        now = monotonic()
+        until = now + client.timeout
+        for i, due in deadlines.items():
+            if due <= now:
+                if i in pending and not pending[i].done():
+                    raise TimeoutError(f"block {i} made no progress")
+            else:
+                until = min(until, due)
+        return until
+
     def submit(i):
-        pending[i] = pool.submit(work, items[i])
+        deadlines[i] = monotonic() + client.timeout
+        pending[i] = pool.submit(run, i)
         pending[i].add_done_callback(lambda task: done.put((i, task)))
 
     try:
@@ -156,7 +191,6 @@ def _ordered_blocks(pool, client, space, work, items, *, width):
         for _ in range(n):
             if owner and first + len(pending) < n:
                 submit(next(i for i in original if i >= first and i not in pending))
-            deadline = monotonic() + client.timeout
             while first + len(pending) < n and len(borrowed)+1 < client.maximum and done.empty():
                 while large[0] < first or large[0] in pending:
                     large.popleft()
@@ -166,12 +200,17 @@ def _ordered_blocks(pool, client, space, work, items, *, width):
                     borrowed[i] = charge
                     submit(i)
                 else:
-                    client.wait(deadline)
+                    client.wait(earliest())
             client.clear_request()
-            try:
-                i, finished = done.get(timeout=max(0., deadline - monotonic()))
-            except Empty:
-                raise TimeoutError("discovery block exceeded the work deadline") from None
+            while True:
+                try:
+                    i, finished = done.get(timeout=max(0., earliest() - monotonic()))
+                    break
+                except Empty:
+                    # A running block can have completed a sample wave
+                    # during this wait. Check each deadline again.
+                    continue
+            del deadlines[i]
             # Errors must surface even when an earlier block still runs.
             finished.result()
             owner = i not in borrowed
@@ -219,6 +258,8 @@ def _samples(client, pool, scratch, fn, starts):
         except BaseException:
             _drain(client, children)
             raise
+    if len(starts):
+        _advance(client)
     return ()
 
 

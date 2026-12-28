@@ -6,7 +6,7 @@ weights move with suffix labels. Re-evaluate with stationary frequencies
 before accepting a change. A tied proposal is not a fitted alternative.
 """
 
-from collections import Counter, deque
+from collections import Counter
 from dataclasses import dataclass
 from heapq import nsmallest
 from math import exp, log, log1p
@@ -16,7 +16,7 @@ from numba import njit
 from scipy.optimize import linear_sum_assignment
 
 from .local_sweep import _add, _log, _mul
-from .path_search import _SCORE_TOLERANCE, _through
+from .path_search import _SCORE_TOLERANCE
 from .path_sum import _LOG_TINY, _LOG_TWO, _unchanged
 
 
@@ -105,35 +105,22 @@ def _rotation(a, b, c, x, y, total, rest, neither, linear):
     return _log(mass, linear)
 
 
-def _tiles(n, k):
-    """About 4 MiB per slice for four float64 ordered-pair arrays."""
-    step = max(1, (1 << 17) // (k+1)**2)
-    return [slice(i, min(n, i+step)) for i in range(0, n, step)]
+@njit
+def _tile_width(k):
+    """Keep the same sample grouping on every worker grant."""
+    return max(1, (1 << 17) // (k+1)**2)
 
 
-def _scores(map_work, states, height, kernel, *args):
-    """One complete K×K score at a time, summed before any ranking.
-
-    Every sample contributes once to each leading label. A later label
-    can run ahead in the caller's bounded map. Neither workers nor the
-    owner accumulate a cubic table of partial scores.
-    """
-    def score(job):
-        i, state = job
-        return kernel(i, state, *args)
-
-    jobs = ((i, state) for i in range(height) for state in states)
-    for j, partial in enumerate(map_work(score, jobs)):
-        i, t = divmod(j, len(states))
-        if t == 0:
-            total = partial
-        else:
-            total += partial
-        if t+1 == len(states):
-            yield i, total
+@njit(inline="always")
+def _scores(states, i, kernel, args):
+    """Reduce one leading row in sample order before comparing any scores."""
+    total = kernel(i, states[0], args)
+    for j in range(1, len(states)):
+        total += kernel(i, states[j], args)
+    return total
 
 
-@njit(cache=True, nogil=True)
+@njit
 def _state(front, back, assignment):
     """A disjoint slice of the two private cut matrices. Scale once."""
     n, m, _ = front.shape
@@ -170,7 +157,7 @@ def _state(front, back, assignment):
     return front, back, total, rest, linear, base, large
 
 
-@njit(cache=True, nogil=True)
+@njit
 def _rotations(a, state, eligible):
     """Both orientations with first moved label a, on one sample slice."""
     front, back, total, rest, linear, base, _ = state
@@ -198,15 +185,16 @@ def _rotations(a, state, eligible):
     return scores
 
 
-def _cut(front, back, eligible, assignment, tolerance, map_work):
-    """Combine sample slices, then count every eligible three-cycle once."""
+@njit(cache=True, nogil=True)
+def _cut(front, back, eligible, assignment, tolerance):
+    """Contract a whole cut. One worker owns all its sample slices."""
     k = len(eligible)
-
-    def prepare(part):
-        return _state(front[part], back[part], assignment)
-
-    states = list(map_work(prepare, _tiles(len(front), k)))
-    large = sum(s[-1]-s[-2] for s in states)
+    step = _tile_width(k)
+    states = [_state(front[a:a+step], back[a:a+step], assignment)
+              for a in range(0, len(front), step)]
+    large = 0.
+    for state in states:
+        large += state[-1] - state[-2]
     winners = np.empty((k, 3), np.int64)
     gains = np.empty(k)
     # A new leader discards the previous row marks in constant time.
@@ -216,65 +204,119 @@ def _cut(front, back, eligible, assignment, tolerance, map_work):
     nominal = np.zeros(k, np.bool_)
     best = 0.
     count = seen = equal = 0
-    for a, scores in _scores(map_work, states, k-2, _rotations, eligible):
-        pairs = eligible & eligible[a, :, None] & eligible[a, None, :]
-        pairs[:a+1, :] = pairs[:, :a+1] = False
-        for b, c in np.argwhere(pairs & (scores >= -tolerance)):
-            gain = scores[b, c]
-            seen += 1
-            if gain <= tolerance:
-                equal += 1
-                nominal[a] = nominal[b] = nominal[c] = True
-            if gain > best + tolerance:
-                count, best = 0, gain
-                generation = seen
-            if gain >= best - tolerance:
-                marks[a] = marks[b] = marks[c] = generation
-                if count < k:
-                    winners[count] = a, b, c
-                    gains[count] = gain
-                count += 1
+    for a in range(k-2):
+        scores = _scores(states, a, _rotations, eligible)
+        # The two orientations enter in the same row-major order.
+        for b in range(a+1, k):
+            if not eligible[a, b]:
+                continue
+            for c in range(a+1, k):
+                if not (eligible[a, c] and eligible[b, c] and scores[b, c] >= -tolerance):
+                    continue
+                gain = scores[b, c]
+                seen += 1
+                if gain <= tolerance:
+                    equal += 1
+                    nominal[a] = nominal[b] = nominal[c] = True
+                if gain > best + tolerance:
+                    count, best = 0, gain
+                    generation = seen
+                if gain >= best - tolerance:
+                    marks[a] = marks[b] = marks[c] = generation
+                    if count < k:
+                        winners[count] = a, b, c
+                        gains[count] = gain
+                    count += 1
     return winners, gains, count, seen, marks == generation, equal, nominal, best, large
 
 
-def _assignment(front, back):
-    """Project the diploid criterion onto a single larger bijection.
+@njit
+def _features(x, peaks, rows):
+    """Scale diagonal, two unknown arms and off-diagonal mass separately."""
+    k = len(x)-1
+    peaks.fill(-np.inf)
+    for i in range(k):
+        peaks[0] = max(peaks[0], x[i, i])
+        peaks[1] = max(peaks[1], x[i, k])
+        peaks[2] = max(peaks[2], x[k, i])
+        for j in range(k):
+            if i != j:
+                peaks[3] = max(peaks[3], x[i, j])
+    rows.fill(0.)
+    for i in range(k):
+        if peaks[0] > -np.inf:
+            rows[i, 0] = exp(x[i, i]-peaks[0])
+        if peaks[1] > -np.inf:
+            rows[i, 1] = exp(x[i, k]-peaks[1])
+        if peaks[2] > -np.inf:
+            rows[i, 2] = exp(x[k, i]-peaks[2])
+        if peaks[3] > -np.inf:
+            for j in range(k):
+                if j != i:
+                    value = exp(x[i, j]-peaks[3])
+                    rows[i, 3] += value
+                    rows[j, 4] += value
 
-    Condition a uniform permutation on i→j. A directed pair wholly
-    outside i then has (K−1)(K−2) possible images. A pair incident to
-    i has K−1. Keep the two orders apart, both for the unknown partner
-    and for the other named partners. Drop row and column constants
-    and linearize each sample log at its mean permutation mass. The
-    whole ordered contraction still scores the resulting nomination.
+
+@njit(cache=True, nogil=True)
+def _prepare(transfer, offsets, paths, rows, left, right, t):
+    """Join directed flanks and project the same diploid score onto one bijection.
+
+    Under a uniform permutation a diagonal or unknown arm has K images,
+    a named off-diagonal has K(K-1). Normalizing each direction and
+    multiplying its mass back in cancels, so accumulate unnormalized
+    outer products with one common denominator per sample. Only the
+    four channel scales and the unknown pair need log-domain balancing.
     """
-    k = front.shape[1]-1
-    if k < 4:  # All smaller cycles are already tested exactly.
+    n, k = len(transfer), paths.shape[1]
+    front = np.empty((n, k+1, k+1))
+    back = np.empty_like(front)
+    coupling = np.zeros((k, k))
+    x, y = np.empty((k, 5)), np.empty((k, 5))
+    a, b, w = np.empty(4), np.empty(4), np.empty(4)
+    labels = np.empty(k+1, np.int64)
+    labels[:k] = paths[t]
+    labels[k] = rows[t]
+    width = rows[t]+1
+    for h in range(n):
+        for i, u in enumerate(labels):
+            for j, v in enumerate(labels):
+                f = offsets[t] + u*width+v
+                r = offsets[t] + v*width+u
+                front[h, i, j] = np.logaddexp(left[h,t,i,j]+transfer[h,f,0], left[h,t,j,i]+transfer[h,r,1])
+                back[h, i, j] = right[h,t,i,j]
+        if k < 4:
+            continue
+        _features(front[h], a, x)
+        _features(back[h], b, y)
+        unknown = front[h,k,k]+back[h,k,k]
+        peak = unknown
+        for c in range(4):
+            peak = max(peak, a[c]+b[c])
+        norm = exp(unknown-peak)
+        for c in range(4):
+            sx = sy = 0.
+            for i in range(k):
+                sx += x[i,c]
+                sy += y[i,c]
+            w[c] = exp(a[c]+b[c]-peak)/k
+            norm += w[c]*sx*sy/(k-1 if c == 3 else 1)
+        # For an assigned endpoint there are K-1 images of its
+        # incident pairs and (K-1)(K-2) images of all remaining pairs.
+        for i in range(k):
+            for j in range(k):
+                single = w[0]*x[i,0]*y[j,0] + w[1]*x[i,1]*y[j,1] + w[2]*x[i,2]*y[j,2]
+                both = (x[i,3]+x[i,4])*(y[j,3]+y[j,4])/(k-2)
+                pair = x[i,3]*y[j,3] + x[i,4]*y[j,4] + both
+                coupling[i,j] += (single + w[3]*pair/k)/norm
+    return front, back, coupling
+
+
+def _assignment(coupling, samples):
+    """One larger nomination, rescored by the whole ordered contraction."""
+    k = len(coupling)
+    if k < 4:
         return np.empty(0, np.int64)
-
-    def groups(x):
-        named = x[:, :k, :k].copy()
-        index = np.arange(k)
-        diag = named[:, index, index]
-        named[:, index, index] = -np.inf
-        outgoing = np.logaddexp.reduce(named, axis=2)
-        incoming = np.logaddexp.reduce(named, axis=1)
-        both = np.logaddexp(outgoing, incoming) - _LOG_TWO
-        values = np.stack((diag, x[:, :k, k], x[:, k, :k], outgoing, incoming, both), axis=1)
-        scale = np.logaddexp.reduce(values, axis=2)
-        values -= np.where(np.isfinite(scale), scale, 0.)[:, :, None]
-        return np.exp(values), scale
-
-    x, left = groups(front)
-    y, right = groups(back)
-    # The last three summaries describe the same off-diagonal mass.
-    # Count it once in the normalizer. For symmetric flanks their
-    # coefficients sum to 2(K−1)/(K−2).
-    weight = left + right - np.log([k, k, k, k*(k-1), k*(k-1), k*(k-1)])
-    average = np.logaddexp(np.logaddexp.reduce(weight[:, :4], axis=1), front[:, k, k] + back[:, k, k])
-    weight = np.exp(weight - average[:, None])
-    weight[:, 3:] *= (k-1)/k
-    weight[:, 5] *= 4/(k-2)
-    coupling = (x * weight[:, :, None]).reshape(-1, k).T @ y.reshape(-1, k)
     row, order = linear_sum_assignment(coupling, maximize=True)
     if np.count_nonzero(row != order) < 4:
         return np.empty(0, np.int64)
@@ -289,7 +331,7 @@ def _assignment(front, back):
     np.fill_diagonal(round_trip, np.inf)
     # Summation roundoff for k bounded dot products of length N, plus
     # paths with up to k edges in the assignment comparison.
-    ambiguous = round_trip.min(axis=1) <= np.finfo(float).eps * len(front) * k*k
+    ambiguous = round_trip.min(axis=1) <= np.finfo(float).eps * samples * k*k
     if ambiguous.any():
         for _ in range(k):
             ambiguous |= ambiguous[order]
@@ -363,9 +405,8 @@ def cycles(grid, panel, *, messages):
     per cut in the O(BK) sparse result. If the entire tie class cannot fit,
     expose it as unresolved rather than selecting by display order.
 
-    The shared map prepares cuts, then divides additive scores within
-    each cut. Work O(B N K³) plus ranking. Two private orientations per
-    cut use O(B N K²) space. Only the current cut holds pair products.
+    Each independent cut costs O(N K³) work and O(N K²) private space.
+    Only its compact winners and ties reach the ordered reduction.
     """
     paths = panel.paths
     bins, k = paths.shape
@@ -373,6 +414,7 @@ def cycles(grid, panel, *, messages):
         return Cycles(k, (), 0, (), ())
     if messages.left is None or messages.right is None:
         raise ValueError("joint permutations need messages with flanks=True")
+    paths = np.ascontiguousarray(paths, np.int64)
     prefix = _classes(paths)
     suffix = _classes(paths[::-1])[::-1]
     tolerance = _SCORE_TOLERANCE
@@ -387,30 +429,22 @@ def cycles(grid, panel, *, messages):
         a, b = prefix[cut], suffix[cut]
         eligible = ((a[:, None] != a) & (b[:, None] != b)
                     & representative[:, None] & representative)
-        t = cut-1
-        labels = np.append(paths[t], grid.rows[t])
-        pos = grid.offsets[t] + labels[:, None]*(grid.rows[t]+1) + labels
-        front = np.ascontiguousarray(_through(messages.left[:, t], grid.transfer[:, pos]))
-        back = messages.right[:, t].copy()
-        order = _assignment(front, back)
-        return cut, (front, back, eligible, order)
+        front, back, coupling = _prepare(grid.transfer, grid.offsets, paths, grid.rows,
+                                         messages.left, messages.right, cut-1)
+        order = _assignment(coupling, len(front))
+        return cut, (order, _cut(front, back, eligible, order, tolerance))
 
     ranks, ties, affected = {}, [], set()
     omitted = 0
     following = np.full((k, k), bins, np.int64)
     # The descending sweep needs just the next difference for each pair.
-    # Drain the first map before requesting slots for the inner reduction.
-    pending = deque(grid.map_work(probe, range(bins-1, 0, -1)))
-    while pending:
-        cut, prepared = pending.popleft()
+    for cut, prepared in grid.map_work(probe, range(bins-1, 0, -1)):
         row = paths[cut]
         following[row[:, None] != row] = cut
         if prepared is None:
             continue
-        order = prepared[-1]
-        winners, gains, count, seen, active, equal, neutral, best, large = _cut(
-            *prepared, tolerance, grid.map_work)
-        del prepared
+        order, result = prepared
+        winners, gains, count, seen, active, equal, neutral, best, large = result
         keep = count if count <= k else 0
         omitted += seen - keep
         if count > 1 or equal or seen > keep:

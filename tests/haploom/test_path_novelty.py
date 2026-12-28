@@ -260,17 +260,44 @@ def test_donor_descriptors_need_only_the_local_rows_and_bin_geometry():
     np.testing.assert_array_equal(signs, groups[:, order])
 
 
+def test_substitution_after_contracting_a_large_dictionary():
+    from dataclasses import replace
+
+    data, blocks, _, panel, gaps = _fixture(impossible=True, signed=True)
+    # At the second block some unused pure REF rows have zero likelihood.
+    # The fitted rows have positive mass, including a shared local name.
+    names = np.array([17, 2, 29])
+    for block in blocks:
+        rel = block.selected
+        p = np.zeros((30, 2))
+        p[names[:len(rel.calls)]] = np.clip(rel.alt_probability, .04, .96)
+        rel.alt_probability = p
+        rel.row_orientation = np.broadcast_to(rel.row_orientation[0], p.shape)
+        rel.orientation_groups = np.zeros_like(p, dtype=np.int64)
+        rel.calls = np.full_like(p, -1)
+    panel = replace(panel, paths=names[panel.paths])
+    grid = prepare(data, blocks, np.cumsum(np.r_[0., gaps]), .07, map)
+    args = data, blocks, grid, panel, gaps
+    contrast, support = _enumerate(*args)
+    for targets in (1, 3):
+        result = novelty(*args, targets=targets)
+        _close(result.contrast, contrast[:targets])
+        _close(result.support, support[:, :targets])
+
+
 def test_private_support_is_reported_on_the_current_axis():
     from haploom.path_search import _private_support
 
     data, blocks, grid, panel, gaps = _fixture((1, 2, 0), signed=True)
     expected, support = _enumerate(data, blocks, grid, panel, gaps)
     record = _private_support(grid, blocks, data, gaps, panel)
-    # The right label is unique in each word. Excluding a row
-    # leaves two donors, so the third right name gets mass 1/7.
-    # Excluding the unique left label also gives that name mass 1/6.
-    left_mass = np.where(panel.paths[0] == 1, 1./6., .5)
-    price = np.log(2./(left_mass/7.))
+    # An independent word has probability 1/(2*3). Two copies of left
+    # label zero diverge. Only forward inheritance without either redraw
+    # rules this out, with mass .5 (direction) * .5 (shared) * stay**2.
+    # Removing the singleton leaves that same divergence on both sides.
+    stay = 1.-grid.reset[0]
+    relative = np.where(panel.paths[0] == 0, 1.-.25*stay**2, 1.)
+    price = np.log(12./relative)  # count cost (3+1)/(3-1) times six labels
     _close(record["row_costs"], price)
     _close(record["private_margin"], (expected-price).min())
     _close(record["critical_multiplier"], (expected/price).min())
@@ -516,25 +543,52 @@ def test_long_role_run_agrees_with_exact_partition_of_plateau(persistence):
 
 
 def test_connection_price_conserves_probability_under_reflection_and_unused_names():
-    from haploom.path_search import _word_price
+    from haploom.path_search import _private_prices
 
     donors = np.array([[0, 1, 1, 2, 1], [1, 0, 1, 1, 2]])
-    # For the absent 0→0 link, both labels occur once among five
-    # donors. A pair of independent donor draws matches it with mass
-    # 1/25. A uniform dictionary alone would assign it 1/9.
-    for r in (3, 4):
-        grid = SimpleNamespace(rows=np.array([3, r]), spans=np.array([[0, 1], [1, 2]]))
-        reverse = SimpleNamespace(rows=grid.rows[::-1], spans=grid.spans)
-        probability = np.zeros((3, r))
-        for a, b in np.ndindex(3, r):
-            h = np.array([a, b])
-            price = _word_price(grid, h, donors)
-            _close(price, _word_price(reverse, h[::-1], donors[::-1, ::-1]))
+    for width in (3, 4):
+        grid = SimpleNamespace(rows=np.array([3, width]), spans=np.array([[0, 1], [1, 2]]),
+                               reset=np.zeros(1))
+        reverse = SimpleNamespace(rows=grid.rows[::-1], spans=grid.spans, reset=grid.reset)
+        probability = np.zeros((3, width))
+        for a, b in np.ndindex(probability.shape):
+            paths = np.column_stack((donors, [a, b]))
+            price = _private_prices(grid, paths)[-1]
+            _close(price, _private_prices(reverse, paths[::-1, ::-1])[0])
             probability[a, b] = np.exp(np.log(7./5.)-price)
         _close(probability.sum(), 1.)
-        _close(probability[0, 0], 1./25.)
-        if r == 4:
-            _close(probability[:, 3], 1./42.)
+        # On a plateau, 0→0 conflicts with a singleton continuation
+        # whichever side is first. Only the independent half remains.
+        _close(probability[0, 0], .5/(3*width))
+        if width == 4:
+            # A new right label has no peers in reverse. Forward,
+            # left names 0 and 2 contradict their sole peer, while
+            # the mixed group at 1 already requires independence.
+            _close(probability[:, 3], np.array([.75, 1., .75])/12.)
+
+
+def test_private_word_prices_marginalize_internal_redraws_and_repeated_names():
+    from haploom import path_search as search
+
+    grid = SimpleNamespace(rows=np.array([2, 3, 3, 2]), spans=np.array([[0, 1], [1, 3], [3, 4]]),
+                           reset=np.array([0., .19, .31]))
+    peers = np.array([[0, 0, 0, 1], [0, 0, 1, 2], [0, 1, 2, 0], [1, 0, 0, 1]])
+    k = peers.shape[1]+1
+    count_cost = np.log((k+1)/(k-1))
+
+    def prior(x):
+        return search._path_prior(grid, x) + search._shared_labels(grid, x)[0]
+
+    total = 0.
+    for word in product(*(range(n) for n in grid.rows)):
+        paths = np.column_stack((peers, word))
+        price = search._private_prices(grid, paths)[-1]
+        total += np.exp(count_cost-price)
+        # Include duplicates in the probability sum. Only distinct
+        # complete words admit all k! permutations of an unordered set.
+        if not np.any(np.all(peers == paths[:, -1:], axis=0)):
+            _close(price, prior(peers)-prior(paths)+np.log(k)+count_cost)
+    _close(total, 1.)
 
 
 @pytest.mark.parametrize("novel", [False, True])
@@ -562,10 +616,23 @@ def test_count_prices_the_represented_link_and_a_real_new_word(novel):
     small = path_search.fit(grid, paths[:, :-1].copy())
     margin, private = path_search._separation(grid, blocks, data, np.diff(morgans), big, small)
     prices = path_search._private_prices(grid, paths)
-    _close(margin, min(big.score-small.score, private-prices[-1]))
-    # The same two libraries cannot distinguish simple shared inheritance
-    # from an extra founder, but can reveal an unused sequence.
-    assert margin > 1. if novel else margin < -.1
+    # The ordinary evidence is measured on the same shared-label
+    # prior for both arrangements. The private comparison is separate.
+    sharing = path_search._shared_labels
+    total = big.score-small.score + sharing(grid, paths)[0]-sharing(grid, paths[:, :-1])[0]
+    _close(margin, min(total, private-prices[-1]))
+    if novel:
+        assert margin > 1.
+    else:
+        # Under an inherited redraw, exactly one of five donors supplies
+        # each side of 0→0. The high-information contrast tends to log(25).
+        # As an independent path this conflicts with one peer in either
+        # direction, ruling out joint survival of those two copies.
+        survive = 1.-grid.reset[0]
+        probability = (1.-.5*survive**2)/9.
+        _close(prices[-1], np.log((7./5.)/probability))
+        _close(margin, np.log(25.*probability/(7./5.)))
+        assert margin < -path_search._SCORE_TOLERANCE
     diagnostic = path_search._private_support(grid, blocks, data, np.diff(morgans), big)
     _close(diagnostic["row_costs"], prices)
     delta = np.array(diagnostic["row_contrasts"])-prices
@@ -573,14 +640,41 @@ def test_count_prices_the_represented_link_and_a_real_new_word(novel):
     assert diagnostic["opposed_rows"] == np.flatnonzero(delta < -1.e-7).tolist()
 
 
-@pytest.mark.parametrize("roles", [1, 2, 5, 30])
-def test_conditional_link_gain_marginalizes_the_restored_role(roles):
-    from haploom.path_search import _link_evidence
+@pytest.mark.parametrize("reverse,extra", [(False, False), (True, False), (False, True), (True, True)])
+def test_private_sequence_is_priced_against_the_other_repaired_words(reverse, extra):
+    from haploom import chromosome, path_search as search
 
-    for d, gain in product((-176., -2., 0., .5, 18., 300.), (-19., .1, 242.)):
-        mixture = np.log((1.+np.exp(d))/2.)
-        expected = (d+gain+(roles-1)*mixture)/roles
-        _close(_link_evidence(d, gain, roles), expected)
-    assert np.isneginf(_link_evidence(-np.inf, 57., roles))
-    assert np.isposinf(_link_evidence(np.inf, -57., roles))
-    _close(_link_evidence(-1.e300, 0., roles), -1.e300/roles)
+    # The smaller panel loses the original link at two cuts. A word in
+    # the completed panel is not allowed to donate to its own challenge.
+    x = np.array([[0, 0, 1, 2], [1, 2, 0, 0], [3, 0, 1, 2], [1, 2, 3, 0]])
+    broken = x[:, :3].copy()
+    broken[2:, [0, 1]] = broken[2:, [1, 0]]
+    if extra:
+        broken[1:, [1, 2]] = broken[1:, [2, 1]]
+    if reverse:
+        x, broken = x[::-1, ::-1].copy(), broken[::-1, ::-1].copy()
+    labels = np.repeat(np.eye(4, dtype=np.int8), 2, axis=1)
+    blocks = []
+    for i in range(4):
+        row = chromosome._Selected(labels, labels.astype(float), np.ones_like(labels, float),
+                                    np.broadcast_to(np.arange(4)[:, None], labels.shape), np.zeros(8))
+        blocks.append(LocalResult(8*i, 8*i+8, 8*i+np.arange(8), None, row))
+    dosage = 2*np.repeat(np.hstack([labels[indices] for indices in x]), 5, axis=0)
+    gl = np.where(dosage[..., None] == np.arange(3), 0., -8.)
+    seen = np.ones_like(dosage, bool)
+    axis = np.repeat(np.arange(4)*.005, 8)
+    d = prepare_data(gl, np.broadcast_to([.25,.5,.25],gl.shape), seen, 1+np.arange(32),
+                     depth=16*seen, outlier=.001, gaps=np.diff(axis))
+    g = prepare(d, blocks, axis, .005, map)
+    full, damaged = search.fit(g, x), search.fit(g, broken)
+    observed = novelty(d, blocks, g, full, np.diff(axis))
+    private = observed.contrast-search._private_prices(g, x)
+    absent = [i for i, word in enumerate(x.T) if not np.any(np.all(broken == word[:, None], axis=0))]
+    assert len(absent) > 1
+    gain = search._roster_score(g, full)-search._roster_score(g, damaged)
+    margin = min(gain, private[absent].min())
+    assert margin > 1.
+    for prior in (None, observed):
+        actual, contrast = search._separation(g, blocks, d, np.diff(axis), full, damaged, prior)
+        _close(actual, margin)
+        assert any(np.isclose(contrast, observed.contrast[i], rtol=1.e-8, atol=1.e-9) for i in absent)

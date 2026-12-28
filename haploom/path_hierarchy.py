@@ -13,13 +13,12 @@ from math import prod
 
 import numpy as np
 
-from . import path_beam, path_levels, path_mesh, path_roster, path_search as search
+from . import path_beam, path_donor, path_levels, path_mesh, path_roster, path_search as search
 from .local import LargerPanel
 
 # Search histories per endpoint. Widen at repeated endpoints and
 # recheck stalled panels on the larger archive. A change on the last
 # ordinary sweep earns the extended search, always exposing exhaustion.
-_FIRST = 16
 _ORDINARY = 256
 _LAST = 1024
 
@@ -30,6 +29,31 @@ class Child:
     hi: int
     paths: np.ndarray
     frequency: np.ndarray
+
+
+@dataclass(frozen=True)
+class Level:
+    """One immutable set of children, read by independent parent joins."""
+
+    grid: search.Grid
+    blocks: tuple
+    data: object
+    axis: np.ndarray
+    centers: np.ndarray
+    children: list
+    level: int
+    plan: path_levels.Plan
+    earlier: list
+    work: object
+    room: int | None
+
+    def __call__(self, bounds):
+        i, j = bounds
+        try:
+            return _merge(self.grid, self.blocks, self.data, self.axis, self.centers, self.children[i:j],
+                          self.level, self.plan.samples(i, j), self.earlier, self.work, self.room)
+        except (LargerPanel, path_mesh.LargerMesh) as exc:
+            return type(exc)(*exc.args)
 
 
 def _leaves(grid):
@@ -43,8 +67,12 @@ def _section(grid, lo, hi, work, retrieved):
     """A contiguous batch on original local indices, retaining the complete sample axis."""
     a, b = grid.spans[lo, 0], grid.spans[hi-1, 1]
     pos = slice(grid.offsets[a], grid.offsets[b])
-    # The sweep and edit kernels consume contiguous sample rows.
-    basis = grid.basis if a == 0 and b == len(grid.rows) else None
+    # Only the N by local-bin shifts need packing. Their absolute
+    # pair offsets address the same owner table in every sibling.
+    basis = None
+    if grid.basis is not None:
+        values, shifts, absolute = grid.basis
+        basis = values, np.ascontiguousarray(shifts[:, a:b]), absolute[a:b+1]
     # L1 entries are disjoint and ordered. Visit a past span only in its own parent.
     left = bisect_left(retrieved, (a,))
     right = bisect_left(retrieved, (b,), lo=left)
@@ -65,7 +93,7 @@ def _nominations(grid, local, children, centers, level, samples, room):
     """Retain the strongest complete candidate while the endpoint archive grows."""
     widths = [len(child.frequency) for child in children]
     work = local.map_work
-    quota = _FIRST
+    quota = path_beam.OPENING
     overrides = {}
     path_mesh.require(grid, widths, quota, overrides)
     evidence, edges, horizon, details = path_mesh.mesh(grid, children, centers, level, samples, work)
@@ -89,7 +117,7 @@ def _nominations(grid, local, children, centers, level, samples, room):
         offered = priced[key]
         improve = peak is None or offered.score > peak.score + search._SCORE_TOLERANCE
         if improve:
-            peak = offered
+            peak = replace(offered, prefix_limit=detail["prefix"])
         saturated = detail["saturated"]
         pressure = {(c,r):m for c,r,m in detail["pressure"] if m > 1}
         tested.append(dict(quota=quota, tested=tested_paths, cutoff_ties=tied, expanded=len(overrides),
@@ -126,6 +154,10 @@ def _merge(grid, blocks, data, axis, centers, children, level, samples, earlier,
     lo, hi = children[0].lo, children[-1].hi
     cell = _section(grid, lo, hi, work, earlier)
     nominal, detail = _nominations(grid, cell, children, centers, level, samples, room)
+    # Hand the scheduler the actual proposed word cells, never a
+    # fitting threshold. Later arrivals can use the pooled slots too.
+    if notice := getattr(work, "record_size", None):
+        notice(nominal.paths.size)
     a, b = grid.spans[lo, 0], grid.spans[hi-1, 1]
     first = grid.starts[a]
     end = grid.starts[b] if b < len(grid.starts) else len(axis)
@@ -169,15 +201,8 @@ def assemble(grid, blocks, data, morgans, room):
         else:
             work, outer = grid.map_work, map
 
-        def process(bounds):
-            i, j = bounds
-            try:
-                return _merge(grid, blocks, data, axis, centers, children[i:j], level,
-                              plan.samples(i, j), earlier, work, room)
-            except (LargerPanel, path_mesh.LargerMesh) as exc:
-                return type(exc)(*exc.args)
-
-        results = list(outer(process, jobs))
+        merge = Level(grid, blocks, data, axis, centers, children, level, plan, earlier, work, room)
+        results = list(outer(merge, jobs))
         for kind in (LargerPanel, path_mesh.LargerMesh):
             pending = [int(v.args[0]) for v in results if isinstance(v, kind)]
             if pending:
@@ -208,6 +233,13 @@ def assemble(grid, blocks, data, morgans, room):
             grid = replace(grid, reset=reset)
         terminal = search.solve(grid, blocks, data, np.diff(axis), None, room)
     (panel, history, rivals), completion = terminal
+    # Resolve shared arms once for every emitted biological component.
+    # Child histories remain proposals until all flanks are present.
+    panel = path_donor.handover(grid, panel, history, rivals)
+    # Private support is reported only for the issued component. A
+    # nonterminal merge passes its words on, never this diagnostic.
+    if len(panel.frequency) > 1:
+        history.append(search._private_support(grid, blocks, data, np.diff(axis), panel))
     if unresolved:
         pending = set(panel.untested)
         pending.update((i, int(j)) for i in range(len(panel.frequency)) for j in unresolved)

@@ -216,11 +216,14 @@ def _sample(packet, linear):
     linear = literally(linear)
     (ratio, background, skew, rho, sites, alleles, groups, failure, labels,
      head, tail, outside, pairs, pooled, support, prefix, work, peak, floor) = packet
-    mass, diagonal, scores = work
+    mass, diagonal, scores, marker, skip, emissions, source_row = work
+    source_row.fill(-1)
     k = len(labels)-1
     targets = pooled.shape[1]
     unit = 1. if linear else 0.
     zero = 0. if linear else -np.inf
+    # The inner sweep advances along markers for one or two active rows.
+    mass.fill(zero)
     cells = []
     for t, s in enumerate(sites):
         gl, q, mark = ratio[s], background[s], skew[s]
@@ -233,8 +236,11 @@ def _sample(packet, linear):
         obs = gl[0]-shift, gl[1]-shift, gl[2]-shift
         source = path_data.site_evidence(obs, q, redraw_share(failure[t], alleles.shape[1]), mark, linear)
         challenge = path_data.site_evidence(obs, q, redraw_share(failure[t], k), mark, linear)
-        cells.append((t, source, challenge, path_data.exchange(rho[s], linear), flat))
-        mass[t].fill(zero)
+        idx = len(cells)
+        marker[idx] = t
+        skip[idx] = flat
+        prefix[idx, 2], prefix[idx, 3] = path_data.exchange(rho[s], linear)
+        cells.append((source, challenge))
 
     # Only partners of the tested rows need conditional alleles.
     # The carrier posterior and the outside mass always use all pairs.
@@ -255,6 +261,14 @@ def _sample(packet, linear):
             if j < k and pairs[i, j] < floor:
                 continue
             c = -1 if j == k else labels[j]
+            # Only the two local names enter the fitted emission. The
+            # ordered chromosome slots keep their own flanks and weights.
+            if source_row[c] != a:
+                source_row[c] = a
+                for idx in range(len(cells)):
+                    t = marker[idx]
+                    f, r = path_data.pair_terms(cells[idx][0], alleles[t], groups[t], a, c, linear)
+                    emissions[c, idx, 0], emissions[c, idx, 1] = f, r
             # The prefix excludes the focal emission and includes its
             # incoming edge. Even a repeated local alias can occupy
             # distinct chromosome slots. A true diagonal starts once.
@@ -262,17 +276,19 @@ def _sample(packet, linear):
             if i == j:
                 v = zero
             for idx in range(len(cells)):
-                t, source, _, (stay, flip), _ = cells[idx]
+                stay, flip = prefix[idx, 2], prefix[idx, 3]
                 x, y = path_data.transfer_step(u, v, stay, flip, unit, unit, linear)
-                f, r = path_data.pair_terms(source, alleles[t], groups[t], a, c, linear)
-                prefix[t, 0], prefix[t, 1], prefix[t, 2], prefix[t, 3] = x, y, f, r
+                f, r = emissions[c, idx, 0], emissions[c, idx, 1]
+                prefix[idx, 0], prefix[idx, 1] = x, y
                 u, v = _scale(_mul(x, f, linear), _mul(y, r, linear), idx, linear)
             u, v = _initial(tail, i, j, linear)
             weight = exp(pairs[i, j]-peak) if linear else 0.
             for idx in range(len(cells)-1, -1, -1):
-                t, _, challenge, (stay, flip), flat = cells[idx]
-                x, y, f, r = prefix[t, 0], prefix[t, 1], prefix[t, 2], prefix[t, 3]
-                if not flat:
+                t = marker[idx]
+                stay, flip = prefix[idx, 2], prefix[idx, 3]
+                x, y = prefix[idx, 0], prefix[idx, 1]
+                f, r = emissions[c, idx, 0], emissions[c, idx, 1]
+                if not skip[idx]:
                     w, z = _mul(x, u, linear), _mul(y, v, linear)
                     if linear:
                         # Restoring the fitted emission gives the known
@@ -286,13 +302,13 @@ def _sample(packet, linear):
                         # Distinct chromosome slots are challenged as free
                         # even when they shared one local allele in the fit.
                         shared = groups[t, a] == groups[t, c] and alleles[t, a, 1] < 1.
-                        _partner_weights(mass[t, i, int(shared)], alleles[t, c], shared, w, z, linear)
+                        _partner_weights(mass[i, t, int(shared)], alleles[t, c], shared, w, z, linear)
                         if j < targets:
-                            _partner_weights(mass[t, j, int(shared)], alleles[t, a], shared, z, w, linear)
+                            _partner_weights(mass[j, t, int(shared)], alleles[t, a], shared, z, w, linear)
                     else:
                         # All partners of i have now contributed, including
                         # earlier rows where i occupied the second slot.
-                        support[i] += _trials(mass[t, i], unaffected, diagonal[t], w, z, challenge,
+                        support[i] += _trials(mass[i, t], unaffected, diagonal[t], w, z, cells[idx][1],
                                               alleles[t, a, 1], pooled[t, i], scores, linear)
                 x, y = path_data.transfer_step(_mul(u, f, linear), _mul(v, r, linear),
                                                 stay, flip, unit, unit, linear)
@@ -308,18 +324,23 @@ def _cells(ratio, background, skew, rho, sites, b, alleles, groups, failure, tra
     outside, starts, ends = np.empty(m), np.empty(m), np.empty(m)
     pairs = np.empty((m, m))
     prefix = np.empty((width, 4))
-    work = np.empty((width, pooled.shape[1], 2, 4)), np.empty(width), np.empty((2, 3))
+    work = (np.empty((pooled.shape[1], width, 2, 4)), np.empty(width), np.empty((2, 3)),
+            np.empty(width, np.int64), np.empty(width, np.bool_),
+            np.empty((alleles.shape[1]+1, width, 2)), np.empty(alleles.shape[1]+1, np.int64))
     support = np.zeros((stop-first, pooled.shape[1]))
     for n in range(first, stop):
         head, tail = left[n, b], right[n, b]
         terms = transfer[n, offsets[b]:offsets[b+1]]
-        # Each unordered pair has at least one order and one exit.
-        # Bound the spread using each row's stronger exit. The same
-        # lower bound applies to every nonempty outside sum.
-        high = low = max(terms[0, 0], terms[0, 1])
-        for t in range(1, len(terms)):
-            v = max(terms[t, 0], terms[t, 1])
-            high, low = max(high, v), min(low, v)
+        # Only the ordered pairs read by _pairs can affect the spread.
+        # Bound both orders by each row's stronger exit, including the
+        # unexplained pair. Repeated aliases leave the extrema unchanged.
+        stride = labels[-1]+1
+        high = low = max(terms[-1, 0], terms[-1, 1])
+        for a in labels:
+            for c in labels:
+                t = a*stride + c
+                v = max(terms[t, 0], terms[t, 1])
+                high, low = max(high, v), min(low, v)
         center = head.max() + tail.max() + high
         if center - (head.min() + tail.min() + low) <= path_data._ROOM:
             peak, off = _pairs(head, tail, terms, labels, outside, starts, ends, pairs, False, center)

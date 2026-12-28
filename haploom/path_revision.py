@@ -42,7 +42,7 @@ def _edits(blocks, grid, panel, update, changed):
     return labels, flip
 
 
-def _compose(data, blocks, grid, panel, edits, scratch, previous=None, *, spelling=None):
+def _compose(data, blocks, grid, panel, edits, scratch=None, previous=None, *, spelling=None):
     """Recompose each edited bin. Its signed role persists across sites.
 
     A change may leave all one-site marginal likelihoods unchanged and
@@ -63,6 +63,10 @@ def _compose(data, blocks, grid, panel, edits, scratch, previous=None, *, spelli
         # read interval. Preserve that entire interval's two channels.
         changed |= np.any(spelling != np.repeat(panel.paths, widths, axis=0), axis=1)
     touched = np.logical_or.reduceat(changed, grid.starts)
+    if scratch is None:
+        if not touched.any():
+            return grid
+        scratch = np.empty((len(grid.pair), len(grid.rows), k+1, k+1, 2))
     write = True if previous is None else np.logical_or.reduceat((labels != previous).any(axis=0), grid.starts)
     keep = np.flatnonzero(write & ~touched)
     bins = np.flatnonzero(write & touched)
@@ -109,19 +113,21 @@ def _compose(data, blocks, grid, panel, edits, scratch, previous=None, *, spelli
               + labels[:, None, :])
     args = (_view(data.log_ratio, np.float64), data.background, _view(data.heterozygote_skew, np.float64),
             _view(data.persistence, np.float64),
-            _view(sites, np.int64), _view(cuts, np.int64), _view(bins, np.int64),
+            _view(sites, np.int64), _view(cuts, np.int64), _view(bins*(k+1)**2, np.int64),
             _view(alleles, np.float64), _view(groups, np.int64), _view(shares, np.float64),
             _view(owner, np.int64))
 
+    transfer = scratch.reshape(len(scratch), -1, 2)
+
     def revise(n):
         scratch[n, keep] = grid.transfer[n, lookup]
-        _scores(*args, n, n+1, scratch)
+        _scores(*args, n, n+1, transfer)
 
     for _ in grid.map_work(revise, range(len(scratch))):
         pass
     offsets = np.arange(len(grid.rows)+1)*(k+1)**2
     return _Revised(grid.pair, offsets, grid.rows, grid.reset, grid.spans, grid.starts,
-                    grid.mass, scratch.reshape(len(scratch), -1, 2), grid.map_work)
+                    grid.mass, transfer, grid.map_work)
 
 
 def _responses(view, panel, messages, bins):
@@ -139,7 +145,7 @@ def _responses(view, panel, messages, bins):
     return np.asarray(list(view.map_work(contract, bins)))
 
 
-def _competition(data, blocks, grid, panel, calls, proposals, gains):
+def _competition(data, blocks, grid, panel, calls, proposals, gains, base):
     """Refit each distinct change once. Keep at most one edited transfer table.
 
     If several bins reverse existing calls, each can hide the gain of
@@ -149,7 +155,6 @@ def _competition(data, blocks, grid, panel, calls, proposals, gains):
     """
     width = 1 + len(panel.frequency)
     scratch = np.empty((len(grid.pair), len(grid.rows), width, width, 2))
-    base = path_search.fit(grid, panel.paths)
     gains["source"] = 0.
     blank = bytes(calls.size)
     fits = {blank: base}
@@ -210,7 +215,7 @@ def _take(result, proposal, use):
         getattr(result, field)[use] = getattr(proposal, field)[use]
 
 
-def compare(data, blocks, grid, panel, ordinary, joint, span):
+def compare(data, blocks, grid, panel, ordinary, joint, span, *, base=None):
     """Price every proposed completion by the same whole-chromosome fit.
 
     A large gain filling a hole can otherwise hide a damaging replacement.
@@ -240,10 +245,12 @@ def compare(data, blocks, grid, panel, ordinary, joint, span):
         change = (proposed.calls >= 0) & (proposed.calls != calls)
         if change.any():
             proposals.append((name, proposed, change))
+    if base is None:
+        base = path_search.fit(grid, panel.paths)
     if not proposals:
-        return ordinary, record, path_search.fit(grid, panel.paths)
+        return ordinary, record, base
 
-    options, fitted = _competition(data, blocks, grid, panel, calls, proposals, record["gains"])
+    options, fitted = _competition(data, blocks, grid, panel, calls, proposals, record["gains"], base)
     top = max(record["gains"].values())
     winners = [key for key, gain in record["gains"].items() if top-gain <= path_search._SCORE_TOLERANCE]
     record["winners"] = winners

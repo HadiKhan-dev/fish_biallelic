@@ -145,9 +145,12 @@ def _greedy(likelihoods, archive, costs, limit, work):
     winners = np.flatnonzero(np.asarray(values) >= best-_SCORE_TOLERANCE)
     size = int(winners[0])+1
     chosen = np.asarray(order[:size], np.int64)
+    # A full set can include both members of an earlier tie. The
+    # narrower order is certified only up to the first tied admission.
+    prefix = min(size-1, int(first_tie.min())-1)
     first_tie[chosen] = limit+1
     ties = int((first_tie <= size).sum()) + len(winners)-1
-    return chosen, values[size-1], ties, len(order), reason
+    return chosen, values[size-1], ties, len(order), reason, prefix
 
 
 def roster(likelihoods, archive, *, work=map, room=None):
@@ -166,8 +169,8 @@ def roster(likelihoods, archive, *, work=map, room=None):
     # Spend at most one expansion per available local label. A budget
     # stop is recorded as such, not a conclusion that the search closed.
     limit = min(sum(widths), count)
-    chosen, value, ties, examined, reason = _greedy(likelihoods, archive, costs, limit, work)
-    options = {tuple(sorted(chosen)): (value, chosen, ties)}
+    chosen, value, ties, examined, reason, prefix = _greedy(likelihoods, archive, costs, limit, work)
+    options = {tuple(sorted(chosen)): (value, chosen, ties, prefix)}
     # Every child can anchor a complete starting panel. Keep the first
     # beam word for each of its local names, then compare the entire set.
     for column in paths.T:
@@ -178,10 +181,10 @@ def roster(likelihoods, archive, *, work=map, room=None):
         key = tuple(first)
         if key not in options:
             ll, _ = _panel(likelihoods, paths[first])
-            options[key] = ll-costs[len(first)-1], first, split
+            options[key] = ll-costs[len(first)-1], first, split, 0
     peak = max(row[0] for row in options.values())
     leaders = [row for row in options.values() if row[0] >= peak-_SCORE_TOLERANCE]
-    score, chosen, ties = min(leaders, key=lambda row: (len(row[1]), tuple(sorted(row[1]))))
+    score, chosen, ties, prefix = min(leaders, key=lambda row: (len(row[1]), tuple(sorted(row[1]))))
     if room is not None and len(chosen) > room:
         from .local import LargerPanel
         raise LargerPanel(len(chosen))
@@ -197,7 +200,9 @@ def roster(likelihoods, archive, *, work=map, room=None):
         if used and (c.tied or used >= c.quota or len(chosen) == count):
             widen[key] = max(widen.get(key, 0), max(2*c.quota, used))
     ties += len(leaders)-1
-    detail = dict(paths=count, examined=examined, count=len(chosen), starts=len(options),
+    if ties or (saturated and archive.ties):
+        prefix = 0
+    detail = dict(paths=count, examined=examined, count=len(chosen), starts=len(options), prefix=prefix,
                   score=float(score), gain=float(score-value), unique=not ties, ties=ties,
                   omitted=count-examined if reason == "work" else 0, reason=reason,
                   saturated=bool(saturated), widen=bool(widen),

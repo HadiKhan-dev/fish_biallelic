@@ -8,17 +8,72 @@ below are proposal information only. Full stationary evidence and the
 path prior decide acceptance in path_search.
 """
 
+from math import exp, log
+
 import numpy as np
+from numba import njit
 
 from .path_edit import _changes
-from .path_search import _SCORE_TOLERANCE, _carrier, _through
-from .path_sum import analyze
+from .path_search import _SCORE_TOLERANCE, _through
+from .path_sum import _advance, _unbind, analyze
 
 
 def _prior(p):
     with np.errstate(divide="ignore"):
         lp = np.log(p)
     return lp[:, None] + lp
+
+
+@njit(cache=True, nogil=True)
+def _locate(transfer, gather, left, right, prior, p, distance, spans):
+    """Scan one person's two directional losses without materializing B pair grids."""
+    m = len(p)
+    posterior = np.empty((m, m))
+    mass = np.empty((3, m))
+    result = (0, 0, 0.)
+    for lo, hi in spans:
+        head, first = -np.inf, 0
+        for b in range(lo, hi):
+            peak = -np.inf
+            for i in range(m):
+                for j in range(m):
+                    x = left[b,i,j] + transfer[gather[b,i,j], 0]
+                    y = left[b,j,i] + transfer[gather[b,j,i], 1]
+                    value = np.logaddexp(x, y) + right[b,i,j]
+                    posterior[i,j] = value
+                    peak = max(peak, value)
+            # One random copy. Independent of read direction, each
+            # ordered state contributes half to each of its two names.
+            mass.fill(0.)
+            total = 0.
+            for i in range(m):
+                for j in range(m):
+                    f = .5*exp(left[b,i,j])
+                    r = .5*exp(right[b,i,j] + prior[i,j])
+                    q = exp(posterior[i,j] - peak)
+                    total += q
+                    mass[0,i] += f
+                    mass[0,j] += f
+                    mass[1,i] += r
+                    mass[1,j] += r
+                    mass[2,i] += .5*q
+                    mass[2,j] += .5*q
+            entry = exit_loss = 0.
+            for i in range(m-1):
+                floor = max(p[i], mass[2,i]/total)
+                if mass[0,i] > floor:
+                    entry = max(entry, mass[0,i]*log(mass[0,i]/floor))
+                if mass[1,i] > floor:
+                    exit_loss = max(exit_loss, mass[1,i]*log(mass[1,i]/floor))
+            # Query before insertion so the two exterior peaks cannot
+            # nominate a single bin. Strict improvement keeps the first.
+            if exit_loss > 0. and head > -np.inf:
+                score = exp(head + (log(exit_loss)-distance[b]))
+                if score > result[2]:
+                    result = (first, b+1, score)
+            if entry > 0. and log(entry)+distance[b] > head:
+                head, first = log(entry)+distance[b], b
+    return result
 
 
 def bracket(grid, panel, messages=None):
@@ -52,34 +107,11 @@ def bracket(grid, panel, messages=None):
     steps = np.log1p(-np.where(reset == 1., 0., reset))
     distance = np.r_[0., -np.cumsum(steps)]
 
+    intervals = np.asarray(spans, dtype=np.int64)
+
     def locate(n):
-        left, right = messages.left[n], messages.right[n]
-        posterior = _through(left, grid.transfer[n, gather])
-        posterior += right
-        posterior -= posterior.max(axis=(1, 2), keepdims=True)
-        np.exp(posterior, out=posterior)
-        marginal = _carrier(posterior)
-        marginal /= marginal.sum(axis=1, keepdims=True)
-        floor = np.maximum(marginal, p)
-
-        def loss(prediction):
-            ratio = np.divide(prediction, floor, out=np.ones_like(floor), where=prediction > floor)
-            return (prediction * np.log(ratio))[:, :-1].max(axis=1)
-
-        with np.errstate(divide="ignore"):
-            first = np.log(loss(_carrier(np.exp(left)))) + distance
-            last = np.log(loss(_carrier(np.exp(right + prior)))) - distance
-        best = empty
-        for lo, hi in spans:
-            # For a fixed right end only the strongest previous start can
-            # win. Exclude a one-bin proposal already covered by changes().
-            head = first[lo:hi-1]
-            value = np.maximum.accumulate(head) + last[lo+1:hi]
-            j = int(value.argmax())
-            support = float(np.exp(value[j]))
-            if support > best[2]:
-                best = int(lo + head[:j+1].argmax()), int(lo + j+2), support
-        return best, n
+        return _locate(grid.transfer[n], gather, messages.left[n], messages.right[n],
+                       prior, p, distance, intervals), n
 
     (start, stop, strength), sample = max(
         grid.map_work(locate, range(len(grid.pair))), key=lambda item: item[0][2], default=(empty, None))
@@ -106,32 +138,54 @@ def bracket(grid, panel, messages=None):
     return start, stop, strength
 
 
-def _clamps(messages, start, stop, p, order, reset, samples, *, choose=False, map_work=map):
-    """Use the chromosome kernel on the two exterior factors and neutral bins.
-
-    The first observation divides out the stationary pair law already
-    present in the prefix prediction. The suffix is already a likelihood.
-    One shared neutral row per omitted bin avoids a second dense grid.
-    """
+def _exterior_swaps(messages, start, stop, p, gap, map_work):
+    """Test the two clamps around one neutral bin on the original sample team."""
     m = len(p)
     prior = _prior(p)
-    left = messages.left[samples, start]
-    right = messages.right[samples, stop-1]
-    bins = len(reset)+1
-    labels = np.zeros((bins, m), np.int64)
+    left = messages.left[:, start]
+    right = messages.right[:, stop-1]
+    labels = np.zeros((3, m), np.int64)
     labels[0] = labels[-1] = np.arange(m)
-    widths = np.ones(bins, np.int64)
-    widths[0] = widths[-1] = m*m
-    offsets = np.r_[0, np.cumsum(widths)]
-    # This nomination omits all target reads. No representative read
-    # connects its exterior anchors. The anchors preserve their own
-    # ordering, each neutral interior row averages the two orientations.
+    offsets = np.array([0, m*m, m*m+1, 2*m*m+1])
     pair = np.full((len(left), offsets[-1], 2), -np.log(2.))
     pair[:, :m*m, 1] = pair[:, -m*m:, 1] = -np.inf
     pair[:, :m*m, 0] = 0.
     np.subtract(left, prior, out=pair[:, :m*m, 0].reshape(left.shape), where=np.isfinite(prior))
-    pair[:, -m*m:, 0] = right[:, order[:, None], order].reshape(len(left), m*m)
-    return analyze(pair, offsets, labels, p, reset, flanks=not choose, swaps=choose, map_work=map_work)
+    pair[:, -m*m:, 0] = right.reshape(len(left), m*m)
+    return analyze(pair, offsets, labels, p, np.array([gap, 0.]), swaps=True, map_work=map_work).swaps[-1]
+
+
+@njit(cache=True, nogil=True)
+def _erased(left, right, lp, order, edges):
+    """Propagate the two clamps through the absence of observations.
+
+    The first missing site averages the two read orders. Further
+    neutral sites cannot change this symmetry. Keep the directed
+    prediction at either endpoint and only propagate the flanks.
+    Per-bin scales cancel in every single-edit ratio.
+    """
+    m = len(lp)
+    head = np.empty((1, len(edges)+1, m, m))
+    tail = np.empty_like(head)
+    for i in range(m):
+        for j in range(m):
+            prior = lp[i] + lp[j]
+            head[0,0,i,j] = left[i,j]-prior if np.isfinite(prior) else 0.
+            tail[0,-1,i,j] = right[order[i], order[j]]
+    x, y = np.empty((m, m)), np.empty((m, m))
+    _unbind(head[0,0], x, False)
+    _unbind(tail[0,-1], y, False)
+    row, col = np.empty(m), np.empty(m)
+    for b in range(len(edges)):
+        _advance(x, lp, edges[b], x, row, col)
+        _advance(y, lp, edges[-b-1], y, row, col)
+        head[0,b+1] = x
+        tail[0,-b-2] = y
+    for b in range(len(edges)+1):
+        for i in range(m):
+            for j in range(m):
+                head[0,b,i,j] += lp[i]+lp[j]
+    return head, tail
 
 
 def interiors(grid, paths, history):
@@ -180,10 +234,9 @@ def moves(grid, panel, messages, history):
     # Withhold all observations in the tract. Composition of copying
     # transitions has retention equal to the product of the retentions.
     gap = -np.expm1(np.log1p(-edges).sum())
-    outside = _clamps(messages, start, stop, p, order, np.array([gap, 0.]), slice(None),
-                      choose=True, map_work=grid.map_work)
+    outside = _exterior_swaps(messages, start, stop, p, gap, grid.map_work)
     pairs = np.triu_indices(k, 1)
-    gain = outside.swaps[-1][pairs]
+    gain = outside[pairs]
     best = float(gain.max(initial=0.))
     if best > _SCORE_TOLERANCE:
         winners = np.flatnonzero(gain >= best - _SCORE_TOLERANCE)
@@ -197,17 +250,21 @@ def moves(grid, panel, messages, history):
     paths = np.ascontiguousarray(panel.paths[start:stop], np.int64)
     rows = grid.rows[start:stop]
     offsets = grid.offsets[start:stop+1]
-    reset = np.r_[0., edges, 0.]
+    with np.errstate(divide="ignore"):
+        lp = np.log(p)
     shape = (len(paths), k, rows.max())
+    from .path_sum import _tables
+    values, shifts, cuts = _tables(grid.transfer, grid.offsets, grid.basis, True)
 
     def predict(n):
         # One sample per task bounds the two directional arrays by the
         # tract length. Its flanks include no observation in the target.
         sample = slice(n, n+1)
-        missing = _clamps(messages, start, stop, p, order, reset, sample)
+        left, right = _erased(messages.left[n, start], messages.right[n, stop-1], lp, order, edges)
         result = np.full(shape, -np.inf)
         _changes(0, len(paths), grid.transfer[sample], offsets, paths, rows,
-                 missing.left[:, 1:-1], missing.right[:, 1:-1], result)
+                 left, right, result,
+                 values[sample], shifts[sample, start:stop], cuts[start:stop+1])
         return result
 
     gains = np.zeros(shape)

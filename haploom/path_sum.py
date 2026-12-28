@@ -276,23 +276,20 @@ def _swap_gain(front, back, log_mass, retained, total, scaled):
             back = np.exp(back - bmax)
             log_mass -= amax + bmax
     _unchanged(front, back, retained, scaled)
-    terms = np.empty(4*m - 3)
+    # Visit each touched entry once. Both changed rows include the
+    # two-by-two intersection, so skip those rows in the column sum.
     for a in range(m - 1):
         for b in range(a + 1, m - 1):
-            terms[0] = retained[a, b]
-            terms[1] = _mul(front[a, a], back[b, b], scaled)
-            terms[2] = _mul(front[b, b], back[a, a], scaled)
-            terms[3] = _mul(front[a, b], back[b, a], scaled)
-            terms[4] = _mul(front[b, a], back[a, b], scaled)
-            pos = 5
+            rows = retained[a, b]
+            cols = 0. if scaled else -np.inf
             for i in range(m):
-                if i != a and i != b:
-                    terms[pos] = _mul(front[a, i], back[b, i], scaled)
-                    terms[pos + 1] = _mul(front[b, i], back[a, i], scaled)
-                    terms[pos + 2] = _mul(front[i, a], back[i, b], scaled)
-                    terms[pos + 3] = _mul(front[i, b], back[i, a], scaled)
-                    pos += 4
-            value = log(terms.sum()) if scaled else _sum_log(terms)
+                j = b if i == a else a if i == b else i
+                rows = _add(rows, _mul(front[a, i], back[b, j], scaled), scaled)
+                rows = _add(rows, _mul(front[b, i], back[a, j], scaled), scaled)
+                if i == j:
+                    cols = _add(cols, _mul(front[i, a], back[i, b], scaled), scaled)
+                    cols = _add(cols, _mul(front[i, b], back[i, a], scaled), scaled)
+            value = _log(_add(rows, cols, scaled), scaled)
             total[a, b] += value - log_mass
             total[b, a] = total[a, b]
 
@@ -312,6 +309,7 @@ class _Packed:
     linear: bool | None = None
     log_floor: float | None = None
     groups: int = 0
+    shared: bool = False
 
 
 def _log_floor(pair, offsets, reset, map_work):
@@ -375,7 +373,16 @@ def centered(pair, offsets, map_work):
 
     for _ in map_work(encode, range(len(offsets)-1)):
         pass
-    return values, shifts
+    # Keep absolute offsets with the values. A regional search can
+    # borrow the whole contiguous table and only its own bin metadata.
+    return values, shifts, np.ascontiguousarray(offsets, np.int64)
+
+
+def _tables(pair, offsets, basis, linear):
+    """Address the original local logs or the shared centered table."""
+    if linear and basis is not None:
+        return basis
+    return pair, np.empty((0, 0)), offsets
 
 
 def fit_cache(samples, bins, founders):
@@ -428,6 +435,27 @@ def _unbind(source, destination, linear):
 
 
 @njit
+def _apply_centered(x, pair, offset, labels, y, forward):
+    """Apply both centered channels to the active names without expanding the table.
+
+    For i,j the two ordered states use the same four scalar values
+    from the two orientations. The reverse sweep applies their adjoint.
+    """
+    forward = literally(forward)
+    width = labels[-1]+1
+    for i in range(len(labels)):
+        slot = offset + labels[i]*width
+        a, b = pair[slot+labels[i]]
+        y[i,i] = x[i,i]*a + x[i,i]*b
+        for j in range(i):
+            a, b = pair[slot+labels[j]]
+            c, d = pair[offset+labels[j]*width+labels[i]]
+            u, v = x[i,j], x[j,i]
+            y[i,j] = u*a + v*(d if forward else b)
+            y[j,i] = v*c + u*(b if forward else d)
+
+
+@njit
 def _pass(inputs, scratch, outputs, n, forward, linear):
     """One direction of a single sample's chromosome.
 
@@ -464,11 +492,26 @@ def _pass(inputs, scratch, outputs, n, forward, linear):
     span = len(spans)-1
     bounds = guards[n] if guards.size else spans
     bridges = _bridges(spans, bounds, reset) if not forward and guards.size else np.empty((0, 2))
+    # Lay out just the cells needing active centering in visitation
+    # order. The reverse scan traverses this same compact sequence.
+    index = -1
+    if not forward and cache.size and centers.size:
+        index = 0
+        for b in range(bins):
+            if not np.isfinite(centers[n, cuts[b]]):
+                index += 1
     for h in range(bins):
         b = h if forward else bins-1-h
-        terms = cache[n, b] if cache.size else work[0]
-        if ready or (cache.size and not forward):
-            shift = shifts[n, b]
+        origin = cuts[b]
+        centered = centers.size and np.isfinite(centers[n, origin])
+        terms = work[0]
+        if cache.size and not centered:
+            index = index + (1 if forward else -1) if centers.size else b
+            terms = cache[n, index]
+        if centered:
+            shift = centers[n, origin]
+        elif ready or (cache.size and not forward):
+            shift = shifts[n, index]
         else:
             # A zero genetic edge preserves both physical labels. Each
             # local dictionary still supplies its own read-role operator.
@@ -476,11 +519,8 @@ def _pass(inputs, scratch, outputs, n, forward, linear):
             # can make a previously negligible pair essential.
             start, stop = cuts[b], cuts[b+1]
             labels = aliases[start]
-            cached = centers.size and np.isfinite(centers[n, start])
             shift = _pack(pair[n], offsets[start], labels, labels[-1]+1, terms,
-                          not cached and linear and stop == start+1)
-            if cached:
-                shift = centers[n, start]
+                          linear and stop == start+1)
             for t in range(start+1, stop):
                 labels = aliases[t]
                 _pack(pair[n], offsets[t], labels, labels[-1]+1, work[1], False)
@@ -488,10 +528,10 @@ def _pass(inputs, scratch, outputs, n, forward, linear):
             if linear and stop > start+1:
                 shift = _scale(terms, terms.max())
             if cache.size:
-                shifts[n, b] = shift
+                shifts[n, index] = shift
 
         if forward:
-            if history.size:
+            if spans.size:
                 history[b] = state
         else:
             # Erase all evidence and read identity within physical guards.
@@ -507,13 +547,26 @@ def _pass(inputs, scratch, outputs, n, forward, linear):
                 _omit_span(start, stop, temp, y, cavity[n], lp, reset, row, col)
                 span -= 1
             if changes.size and b+1 < bins:
-                _transfer(history[b], terms, y, True, linear)
+                prefix = history[b]
+                if spans.size:
+                    if centered:
+                        _apply_centered(prefix, pair[n], offsets[origin], aliases[origin], temp, True)
+                    else:
+                        _transfer(prefix, terms, temp, True, linear)
+                    prefix = temp
                 for i in range(m):
                     for j in range(m):
-                        y[i, j] = _mul(_mul(p[i], p[j], linear), y[i, j], linear)
+                        y[i, j] = _mul(_mul(p[i], p[j], linear), prefix[i, j], linear)
                 _swap_gain(y, state, _log(norms[b], linear), retained, changes[b], linear)
 
-        _transfer(state, terms, y, forward, linear)
+        if centered:
+            _apply_centered(state, pair[n], offsets[origin], aliases[origin], y, forward)
+        else:
+            _transfer(state, terms, y, forward, linear)
+        if forward and changes.size and not spans.size:
+            # Only a cavity needs the predictive state. For swaps retain
+            # its emitted value instead of applying this bin again.
+            history[b] = y
         if fixed and h+1 == bins and cuts[-1] < len(aliases):
             # The unchanged suffix is a directed likelihood, not a new draw.
             for i in range(m):
@@ -625,7 +678,7 @@ def scratch_bytes(bins, m, *, details=True, swaps=False):
 
 
 def _run(pair, offsets, aliases, p, reset, spans, guards, details, swaps, flanks, posterior, map_work,
-         packed=None, reference=None, full_floor=None, basis=None):
+         packed=None, reference=None, full_floor=None, basis=None, save_scales=False):
     # Callers can borrow read-only emissions and views of multi-bin paths.
     pair = np.asarray(pair)
     offsets = np.ascontiguousarray(offsets, np.int64)
@@ -664,16 +717,15 @@ def _run(pair, offsets, aliases, p, reset, spans, guards, details, swaps, flanks
             packed.log_floor = floor
     minimum = p.min()
     linear = bool(minimum > 0. and log(minimum) >= floor)
-    centers = np.empty((0, 0))
     # Merged zero-gap runs need the original log operators until composition.
-    if basis is not None and linear and len(cuts) == bins+1:
-        pair, centers = basis
-    if packed is None:
+    pair, centers, offsets = _tables(pair, offsets, basis, linear and len(cuts) == bins+1)
+    if packed is None or (not centers.size and packed.transfer.shape[1] < len(cuts)-1):
         cache = np.empty((0, 0, 0, 0, 0))
         shifts = np.empty((0, 0))
         ready = False
     else:
-        cache, shifts, ready = packed.transfer, packed.shifts, packed.linear == linear
+        cache, shifts = packed.transfer, packed.shifts
+        ready = packed.linear == linear and packed.shared == bool(centers.size)
     if spans is None:
         spans = np.empty((0, 2), dtype=np.int64)
     else:
@@ -698,7 +750,8 @@ def _run(pair, offsets, aliases, p, reset, spans, guards, details, swaps, flanks
     cavity = output(len(spans))
     if reference is None:
         left, right = output(flanks), output(flanks)
-        scales = np.empty((n, bins, 2) if flanks and swaps else (0, 0, 0))
+        save_scales = flanks and (swaps or save_scales)
+        scales = np.empty((n, bins, 2) if save_scales else (0, 0, 0))
     else:
         original, messages = reference
         changed = np.flatnonzero((aliases[:, :-1] != original).any(axis=1))
@@ -729,11 +782,12 @@ def _run(pair, offsets, aliases, p, reset, spans, guards, details, swaps, flanks
         changes += deltas
     if packed is not None:
         packed.linear = linear
+        packed.shared = bool(centers.size)
     if not details:
         return likelihood
     return Messages(likelihood, draws, cavity if len(spans) else None, changes if swaps else None,
                     left if flanks else None, right if flanks else None, smooth if posterior else None,
-                    scales if flanks and swaps else None)
+                    scales if save_scales else None)
 
 
 def score(pair, offsets, aliases, p, reset, *, map_work=map, reference=None, basis=None):
@@ -749,14 +803,14 @@ def score(pair, offsets, aliases, p, reset, *, map_work=map, reference=None, bas
     read-only. map_work is the caller's ordered, bounded shared-memory map.
     basis can supply centered values for this same immutable grid.
     For fixed-p proposals only, reference supplies the previous named paths
-    and their joint flanks and swaps on these same transfers and frequencies.
+    and their flanks and scales on these same transfers and frequencies.
     """
     return _run(pair, offsets, aliases, p, reset, None, None, False, False, False, False, map_work,
                 reference=reference, basis=basis)
 
 
 def analyze(pair, offsets, aliases, p, reset, *, spans=None, guards=None, swaps=False,
-            flanks=False, posterior=False, map_work=map, packed=None, full_floor=None, basis=None):
+            flanks=False, scales=False, posterior=False, map_work=map, packed=None, full_floor=None, basis=None):
     """Score and smooth with score() inputs. See Messages for outputs.
 
     spans[H,2] partitions bins into contiguous half-open intervals to
@@ -765,7 +819,8 @@ def analyze(pair, offsets, aliases, p, reset, *, spans=None, guards=None, swaps=
     rebinds the read role across the gap. Use physical guards when reads
     could span the target, or this becomes an approximation. Both endpoints
     must be nondecreasing. The output still covers each bin exactly once.
-    The sweep is O(N B M²), plus O(N B M³) for all swaps.
+    The sweep is O(N B M²), plus O(N B M³) for all swaps. With flanks,
+    request scales for interval rescoring. Swaps already include them.
     For repeated frequencies on the same fixed paths, packed can hold one
     fit_cache. It stores two channels per active pair and one shift per
     sample and bin. Never reuse it across path or observation edits.
@@ -773,4 +828,4 @@ def analyze(pair, offsets, aliases, p, reset, *, spans=None, guards=None, swaps=
     for this same immutable grid.
     """
     return _run(pair, offsets, aliases, p, reset, spans, guards, True, swaps, flanks, posterior, map_work,
-                packed, full_floor=full_floor, basis=basis)
+                packed, full_floor=full_floor, basis=basis, save_scales=scales)

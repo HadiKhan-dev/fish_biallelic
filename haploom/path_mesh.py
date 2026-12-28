@@ -12,7 +12,7 @@ from math import ceil, exp, fsum, log, prod
 
 import numpy as np
 
-from . import path_search, path_sum
+from . import path_beam, path_search, path_sum
 
 # Half an expected redraw across skipped children. Let the final
 # distance fade continuously rather than turning off a complete edge.
@@ -55,11 +55,9 @@ def _flank(grid, part, rows, a, p, facing_right, linear):
     entry = transfer[:, positions]
     incoming = backward = 0.
     if b-a > 1:
-        centers = np.empty((0, 0))
-        if linear and grid.basis is not None:
-            transfer = grid.basis[0][part]
-            centers = np.ascontiguousarray(grid.basis[1][part, a:b])
-        incoming = path_sum.terminal(transfer, grid.offsets[a:b+1], rows, p, grid.reset[a:b-1],
+        raw, shifts, offsets = path_sum._tables(grid.transfer, grid.offsets, grid.basis, linear)
+        centers = np.ascontiguousarray(shifts[part, a:b])
+        incoming = path_sum.terminal(raw[part], offsets[a:b+1], rows, p, grid.reset[a:b-1],
                                      np.empty(len(entry)), left=facing_right, linear=linear, centers=centers)
         if facing_right:
             # The forward recursion includes the stationary pair at
@@ -249,7 +247,7 @@ def _frontier(widths, quota, overrides):
     return min(max(limits), prod(map(int, widths)))
 
 
-def workspace(samples, widths, quota=16, overrides=None, *, paths=None):
+def workspace(samples, widths, quota=path_beam.OPENING, overrides=None, *, paths=None):
     """Peak extra bytes before the beam or, given its actual size, the roster.
 
     Includes child evidence, link matrices and archive metadata. The
@@ -281,11 +279,11 @@ def initial(samples, children, room):
     if d < 2:
         return 0
     widths = (room,)*d
-    paths = min(room**d, 2*(d+1)*16*room)
+    paths = min(room**d, 2*(d+1)*path_beam.OPENING*room)
     return max(workspace(samples, widths), workspace(samples, widths, paths=paths))
 
 
-def require(grid, widths, quota=16, overrides=None, *, paths=None):
+def require(grid, widths, quota=path_beam.OPENING, overrides=None, *, paths=None):
     """Check the next allocation before creating it. An outer team must drain first."""
     if grid.mesh_limit is not None:
         needed = workspace(len(grid.pair), widths, quota, overrides, paths=paths)

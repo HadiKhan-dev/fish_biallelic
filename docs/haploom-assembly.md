@@ -90,33 +90,54 @@ separate from the rate used to trace ancestry in offspring. A composite
 score can favor the wrong count when different inherited segments
 recur in the same families.
 
-The [chromosome search](../haploom/path_search.py) nominates a
-deletion by the smallest margin between support for a private sequence
-and the cost of specifying it. Multiple founders can use the same local
-row. A candidate needs to explain an entire
-sequence of local names. Among R available names and M other paths,
-each unused name gets the Jeffreys predictive mass 1/(2M+R). Divide the
-remainder equally among occupied names. Write p for one such probability
-and n for the number of donor paths bearing that name. The fraction of
-its draws that can agree with a random donor is at most min(1, n/(Mp)).
+Assembly groups the starting dictionaries into disjoint spans. Each
+span becomes a child at the next level, continuing until one component
+remains or the evidence no longer supports a join. A shared sequence
+can serve more than one parent. A local row can also go unused.
+The [mesh](../haploom/path_mesh.py) uses the likelihood at each child's
+genetic midpoint, retaining its markers and the two possible read
+orders. It estimates links along chains at different spacings.
+Both search directions initially keep up to 32 histories per endpoint.
+This is the number of histories competing to reach a local name, not
+an estimate or ceiling on the number of founders. A heavily reused name
+can receive more space as the search widens. Overlapping links nominate
+sequences only.
 
-At a junction between represented names that never occur together among
-the donors, weight the proposed connection by the product of these
-fractions. Return the remaining probability to observed continuations
-in proportion to their counts. This leaves unused names possible and
-normalizes each conditional choice. Average forward and reverse
-probabilities once per whole word. The cost includes the count prior.
-The complete roster retains its own permutation and continuity terms.
+The mesh panel and the panel nominated by carrier profiles each get
+the same fixed-count repair before any proposed deletion. A sample
+can carry a recombinant, so an observed complete word does not
+automatically enlarge the starting panel. The signed chromosome
+likelihood evaluates each new arrangement on the original observations.
+No join inherits a smaller span's score as additional evidence.
 
-Restore a proposed extra sequence to the smaller roster and fit it.
-Let D be its contrast against inheritance from the other paths. Let G
-be the larger panel’s score minus that of the restored panel. If r roles
-changed, give one role the joint contrast D+G. Each of the other r−1
-roles can inherit the restored sequence or supply its own, with equal
-prior probability. Its contrast after averaging those explanations is
-log((1+exp(D))/2). Use the mean of the r log contrasts as a conservative
-approximation to the individual sequence evidence. Both the whole-panel
-comparison and the private comparison must favor a count increase.
+The [chromosome search](../haploom/path_search.py) uses one probability
+law for a complete set of paths and for specifying one path given the
+others. At a boundary between local dictionaries, group the paths with
+the same incoming label. The label can reflect temporary coincidence or
+common inheritance, with equal probability. In the first case each path
+draws a destination uniformly. In the second, the group draws one uniform
+destination, then each member independently redraws with the map's
+redraw probability. This allows two paths to continue sharing while a
+third leaves. A singleton or a full redraw gives uniform destinations.
+
+Within each dictionary a path keeps its label or redraws uniformly.
+Average the two directions once for the whole panel. Removing a specified
+path leaves the same law on its peers, because summing over that path's
+draws leaves each common destination unchanged. The probability of its
+sequence given the other paths is therefore the joint probability divided
+by the probability of the remaining paths. This prediction allows a path
+to coincide with another. A proposed duplicate does not establish a
+distinct founder.
+
+For K distinct paths the whole panel has K! equivalent orders. A
+specified path has one position. Its cost in nats is the negative log
+conditional probability plus log((K+1)/(K−1)), the cost of moving from
+K−1 to K under the count prior. The search nominates a deletion by the
+smallest margin between private sequence support and this cost. Each
+new sequence competes against one inherited mosaic of its peers in the
+larger panel. The complete comparison uses both fitted panels. A count
+increase requires support in both comparisons. The contrasts use the
+same reads, so the search takes the smaller margin.
 
 The search tries removing a weak continuation. When a simple removal would stop the search,
 it can compare an alternative that changes which row to leave out
@@ -143,16 +164,9 @@ origins of a set before assigning a founder identity. Each individual
 contributes once to that set's likelihood. The conditional origin score
 measures support and has no interpretation as a calibrated probability.
 
-At this fixed count, a shared local sequence can reflect common inheritance
-or a temporary coincidence. Give those possibilities equal prior weight.
-For n founders using the same label, a shared label persists with probability
-0.5 times the probability that none redraw across the gap. Otherwise each
-makes its own uniform draw from the next dictionary. Average the two
-traversal directions once over the whole chromosome. Full resets and
-singletons are neutral. Even on a map plateau a temporary match can end.
-This changes support for competing assignments of the same founder count.
-Origin records keep the underlying fitted scores and the separate log
-prior ratios in omitted-row order.
+For origin comparisons the same grouping law applies to the proposed
+biological paths. The records keep the underlying fitted scores and
+the separate log prior ratios in omitted-row order.
 
 Before assigning identities, test whether an interrupted shared tract
 can stay together. Matching stretches must have distinct flanks on both
@@ -188,20 +202,23 @@ A wider omission without a witness cannot cancel a witnessed allele
 elsewhere. An unresolved shared label in the ordinary block comparison
 or conflicting supported calls still leads to withholding.
 
-When a set wins, omit each row in turn and fit the K remaining founders.
-Let pᵢ be the normalized weights of those fits and Dᵢ the private sequence
-contrast of the omitted row against an inherited explanation. Allocate one
-unit of unresolved support across the competing assignments according to
-pᵢ. The inherited explanation for row i contributes exp(−Dᵢ). Multiply
-their sum by the sharing prior of that subset. This distributes the same
-two possibilities used to compare transmitted sets. It gives no second
-vote to any read. The best assignment keeps the set score. Other assignments
-retain the differences in log support. In the search table an
-`origin` event records the index of the transmitted alternative, the
-omitted row, all tied omissions and the within-set scores. An `origin tie`
-means that competing sets remain unresolved. The growth and count
-history remains available. A transmitted path can itself be recombinant
-in the founders, so the omitted label alone cannot establish ancestry.
+For a winning transmission set, challenge each possible omission.
+Let Dᵢ be the private sequence contrast of row i against a mosaic of
+its peers. Its omission has log support Sᵢ − Dᵢ, where Sᵢ is the
+sharing adjustment of the remaining founders. Normalize the sum over
+omissions against the competing origins, including the possibility that
+every row is independent. The direct fits of the subsets are recorded
+separately. Report all ties in the `origin` event. An `origin tie`
+identifies other transmitted sets that remain unresolved.
+
+If a unique omission would replace the incoming founders, compare both
+assignments using the same pool of transmitted histories. Keep each
+proposal’s K founders intact. Allow one shared descendant to copy a
+mosaic of those founders. Estimate the frequencies again for each
+distinct rendering and compare with the intact fit. The extra path pays
+for its donor history once, relative to its rendered emissions. Select
+one complete explanation, keeping its alternatives and their relative
+gaps. A repeated nomination supplies no extra evidence.
 
 A unique biological assignment can still have the wrong phase. Holding
 its local labels and their multiplicities fixed, test reciprocal tail
@@ -212,6 +229,26 @@ with identical effects. An exchange outside the first or last distinguishing
 bin only renames the rows. A zero-length map has no new junction.
 Reconnecting the assigned founders cannot raise the score of the
 transmitted set. Ties and unchecked joins remain visible.
+
+A shared tract can also hide an error on both arms of two founders.
+Before the final allele refit, [the donor search](../haploom/path_donor.py)
+tests the same whole-component repair on every identified set of owners.
+Between two runs where the founders differ, propose exchanging one
+of the runs and extending one donor across the other. Both changes
+read the incoming sequences. In the overlap both rows change together.
+The signed likelihood scores that interval once, with the unchanged
+exterior included. A complete redraw separates independent regions.
+
+The search gives priority to tracts with more shared bins. It considers
+both ends and both directions together. Reach grows logarithmically
+with K. A histogram limits the number of bin visits without splitting
+an equal-priority group. Each ordered pair can nominate its best moves
+for up to K full frequency refits across the panel. A losing estimate
+at the old frequencies can still win after refitting. Acceptance uses
+the whole signed score plus the sharing adjustment, at fixed K.
+The `shared arms` event reports the search limits, edits and conditional
+gain. The transmitted-set score remains unchanged. Tied histories
+still reach the identity checks.
 
 The refit uses evidence from outside an omitted interval to predict
 carriers, then examines the reads inside it. A proposal can fill withheld

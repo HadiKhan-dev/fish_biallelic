@@ -7,10 +7,10 @@ through this span. Keep the incumbent mass of all other histories. This is
 a nomination score. The normal parent comparison reprices every history.
 """
 
-from math import log1p
+from math import exp, log, log1p
 
 import numpy as np
-from numba import njit
+from numba import literally, njit
 
 from .path_cycle import _rank
 from .path_data import _compose
@@ -20,15 +20,18 @@ from .path_sum import _margins, _move, _pack, _sum_log, _transfer
 from .read_dependence import _view
 
 
-@njit(cache=True, nogil=True)
-def _gains(transfer, offsets, reset, start, words, labels, lp, left, right):
+@njit
+def _gains(transfer, offsets, reset, start, words, labels, p, left, right, linear):
     """One person. Preserve both read orders even when ancestry stays fixed."""
+    linear = literally(linear)
     m, w = len(labels), words.shape[1]  # includes the unexplained partner
     piece = np.empty((w, w, 2))
     whole = np.empty_like(piece)
     active = np.empty((m, m, 2))
     row, col = np.empty(m), np.empty(m)
-    stable, redrawn = right.copy(), np.full((m, m), -np.inf)
+    stable = np.exp(right) if linear else right.copy()
+    redrawn = np.full((m, m), 0. if linear else -np.inf)
+    shift = survival = 0.
     stay, other = np.empty_like(left), np.empty_like(left)
     for j in range(len(words)-1, -1, -1):
         b = start+j
@@ -41,24 +44,53 @@ def _gains(transfer, offsets, reset, start, words, labels, lp, left, right):
         # Split the suffix into two positive terms. On this edge, a
         # new redraw can precede either kind of suffix. Without a new
         # draw only the already redrawn suffix contributes to 'other'.
-        _pack(transfer, offsets[b], words[j, labels], width, active, False)
-        _transfer(stable, active, stay, False, False)
-        _transfer(redrawn, active, other, False, False)
+        shift += _pack(transfer, offsets[b], words[j, labels], width, active, linear)
+        _transfer(stable, active, stay, False, linear)
+        _transfer(redrawn, active, other, False, linear)
         if j:
             r = reset[b-1]
-            total = _margins(np.logaddexp(stay, other), lp, row, col, False)
-            _move(other, row, col, total, 0., r, redrawn, False)
-            stable[:] = stay + 2.*log1p(-r)
+            survival += 2.*log1p(-r)
+            # The two terms add to the ordinary suffix. Use its single
+            # normalizer. Never subtract nearly equal likelihoods.
+            combined = stay + other if linear else np.logaddexp(stay, other)
+            total = _margins(combined, p, row, col, linear)
+            _move(other, row, col, total, total if linear else 0., r, redrawn, linear)
+            if linear:
+                shift += log(total)
+                stable[:] = stay * ((1.-r)**2 / total)
+            else:
+                stable[:] = stay + 2.*log1p(-r)
 
     # The prior probability of no redraw is unchanged by an edit.
     # The single-bin kernel computes the conditional log ratio for
     # this event, including two occurrences of the same named row.
     work = np.empty(m), np.empty(m), np.empty(m), np.empty((m, 4)), np.empty(4*m+1)
     gain = np.zeros((m-1, w-1))
-    _edits(left, right, whole.reshape(w*w, 2), labels, work, gain, False)
-    a = _sum_log((left+stay).ravel())
-    b = _sum_log((left+other).ravel())
+    # An uninterrupted path can be tiny in an otherwise well scaled
+    # suffix. Its log mass is already the denominator of the edits.
+    a = _edits(left, right, whole.reshape(w*w, 2), labels, work, gain, False) + survival
+    if linear:
+        mass = 0.
+        for i in range(m):
+            for j in range(m):
+                mass += exp(left[i,j])*other[i,j]
+        b = log(mass) + shift
+    else:
+        b = _sum_log((left+other).ravel())
     return np.logaddexp(a+gain, b) - np.logaddexp(a, b)
+
+
+@njit(cache=True, nogil=True)
+def _tile(transfer, offsets, reset, start, words, labels, p, left, right, lo, hi, linear):
+    """Contract a contiguous slice of samples under a single worker lease."""
+    end = start + len(words) - 1
+    total = np.zeros((len(labels)-1, words.shape[1]-1))
+    for i in range(lo, hi):
+        if linear:
+            total += _gains(transfer[i], offsets, reset, start, words, labels, p, left[i, start], right[i, end], True)
+        else:
+            total += _gains(transfer[i], offsets, reset, start, words, labels, p, left[i, start], right[i, end], False)
+    return total
 
 
 def _changes(grid, panel, messages, archive):
@@ -66,8 +98,13 @@ def _changes(grid, panel, messages, archive):
     paths = panel.paths
     n, k = len(grid.transfer), paths.shape[1]
     p = np.r_[(1.-grid.mass)*panel.frequency, grid.mass]
+    # Use the same range certificate as the ordered chromosome pass.
+    # On a positive edge even an unchanged copy may redraw into itself.
+    # The redrawn mass therefore includes at least r*min(p) of the sum.
+    # When all gaps vanish it is exactly zero.
+    linear = bool(p.min() > 0. and log(p.min()) >= grid.log_floor)
     with np.errstate(divide="ignore"):
-        lp = _view(np.log(p), np.float64)
+        law = _view(p if linear else np.log(p), np.float64)
     offsets, reset = _view(grid.offsets, np.int64), _view(grid.reset, np.float64)
     _, cost = _continuity(grid)
     batch = []
@@ -84,16 +121,15 @@ def _changes(grid, panel, messages, archive):
     # Each lane contracts one sample tile. A long final interval can
     # use the full grant without building a sample-by-span score table.
     lanes = getattr(grid.map_work, "workers", 1)
-    step = max(1, min(n, (n*len(batch)+lanes-1)//lanes))
+    # Reserve several tiles per lane to balance unequal child lengths.
+    tiles = 4*lanes
+    step = max(1, min(n, (n*len(batch)+tiles-1)//tiles))
 
     def tile(job):
         index, low = job
-        first, stop, words, labels = batch[index]
-        gain = np.zeros((k, words.shape[1]-1))
-        for i in range(low, min(low+step, n)):
-            gain += _gains(_view(grid.transfer[i], np.float64), offsets, reset, first,
-                           words, labels, lp, _view(messages.left[i, first], np.float64),
-                           _view(messages.right[i, stop-1], np.float64))
+        first, _, words, labels = batch[index]
+        gain = _tile(grid.transfer, offsets, reset, first, words, labels, law,
+                     messages.left, messages.right, low, min(low+step, n), linear)
         return index, gain
 
     jobs = ((i, low) for i in range(len(batch)) for low in range(0, n, step))

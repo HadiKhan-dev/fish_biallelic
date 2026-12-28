@@ -129,6 +129,87 @@ def prepare_data(log_gl, background, observed, bp, *, depth, sharing=None, outli
     return PathData(ratio, signed, rho, raw, positions, reach, swapped, outlier)
 
 
+@njit(cache=True, nogil=True)
+def _donor_cuts(gaps, probability, keep, groups, failure, tolerance, mark):
+    """Offer cuts where a row is better predicted by a single donor redraw.
+
+    For each probe, exclude it from the donor pool. Conditional on the
+    marker, z is twice the probability of an allele match minus one.
+    One group reversal leaves a match unchanged. Either bit failing
+    makes the match fair. Include that same uncertainty in the Jeffreys
+    prediction from all other rows plus one fair pseudo-observation.
+
+    Marginalize uniform donors independently on each side, including
+    redraws to the same donor. Compare the integrated one-event Poisson
+    mass to intact copying plus the unrelated prediction. Only the cut
+    locations survive. Never add this proposal score to the read fit.
+    Use the whole discovery span so narrow initial bins cannot hide
+    the flanks. Gaps are integrated redraw intensities. O(K² L) work, O(L) scratch.
+    """
+    k, n = probability.shape
+    span = gaps.sum()
+    if k < 3 or span <= 0.:
+        return
+    cost = math.log(k-1)
+    left, right = np.empty(n), np.empty(n)
+    terms, predictive = np.empty(n), np.empty(n)
+    for i in range(k):
+        left[:] = right[:] = -np.inf
+        predictive[:] = 0.
+        for j in range(k):
+            if i == j:
+                continue
+            total = 0.
+            for t in range(n):
+                z = (2.*probability[i,t]-1.) * (2.*probability[j,t]-1.)
+                if groups[i,t] != groups[j,t]:
+                    z *= (2.*keep[i,t]-1.) * (2.*keep[j,t]-1.)
+                z *= 1. - 2.*failure[t]/k
+                predictive[t] += z
+                terms[t] = math.log1p(z)
+                total += terms[t]
+                left[t] = np.logaddexp(left[t], total)
+            total = 0.
+            for t in range(n-1, -1, -1):
+                total += terms[t]
+                right[t] = np.logaddexp(right[t], total)
+
+        background = 0.
+        bridge = -np.inf
+        for t in range(n):
+            background += math.log1p(predictive[t]/k)
+            if t:
+                terms[t] = left[t-1] + right[t] + math.log(gaps[t-1])
+                bridge = np.logaddexp(bridge, terms[t])
+        intact = left[-1] - cost - span
+        if bridge - 2.*cost - span <= np.logaddexp(intact, background) + tolerance:
+            continue
+        # On a split median offer both ends. Positive mass alone
+        # may place a cut, so zero-distance groups stay together.
+        for direction in (1, -1):
+            mass = 0.
+            for offset in range(n-1):
+                t = 1+offset if direction > 0 else n-1-offset
+                mass += math.exp(terms[t]-bridge)
+                if mass >= .5 - 1.e-10:
+                    mark[t] = True
+                    break
+
+
+def donor_cuts(gaps, bounds, release, tolerance):
+    """Freeze the union over the original tied leaders before choosing one."""
+    gaps = _view(gaps, np.float64)
+    failure = _view(release.failure_probability, np.float64)
+    leaders = getattr(release, "tied_evidence", ()) or (
+        (release.alt_probability, release.row_orientation, release.orientation_groups),)
+    mark = np.zeros(len(gaps)+2, bool)
+    mark[bounds] = True
+    for p, keep, groups in leaders:
+        _donor_cuts(gaps, _view(p, np.float64), _view(keep, np.float64),
+                    _view(groups, np.int64), failure, tolerance, mark)
+    return np.flatnonzero(mark)
+
+
 def site_alleles(release):
     """Raw conditional probabilities before one possible named-row redraw."""
     failure = _view(release.failure_probability, np.float64)
@@ -277,7 +358,7 @@ def _stop(gl, skew, sites, start, stop):
 
 
 @njit(cache=True, nogil=True)
-def _scores(gl, background, skew, rho, sites, cuts, bin_indices, alleles, groups,
+def _scores(gl, background, skew, rho, sites, cuts, offsets, alleles, groups,
             shares, owner, first, stop, result):
     """Recompute the entire transfer for each requested bin, including revisions."""
     packet = gl, background, skew, rho, sites, alleles, groups, shares, owner
@@ -285,7 +366,8 @@ def _scores(gl, background, skew, rho, sites, cuts, bin_indices, alleles, groups
     matrix = np.empty((width, width, 2))
     for n in range(first, stop):
         for b in range(len(cuts)-1):
-            out = result[n, bin_indices[b]]
+            pos = offsets[b]
+            out = result[n, pos:pos+width*width].reshape((width, width, 2))
             start, stop_t = cuts[b], cuts[b+1]
             while start < stop_t:
                 end = _stop(gl[n], skew[n], sites, start, stop_t)
@@ -316,8 +398,15 @@ def block_scores(data, release, sites, cuts, *, map_work=map):
     the unexplained state. The result uses 16 N B R² bytes for B bins.
     Each worker uses 16 R² bytes of scratch plus fixed-size local tuples.
     """
+    n, bins, width = len(data.observed), len(cuts)-1, len(release.alt_probability)+1
+    offsets = np.arange(bins+1)*width**2
+    output = np.empty((n, bins*width**2, 2))
+    pack_scores(data, [(release, sites, cuts, offsets)], output, map_work)
+    return output.reshape(n, bins, width, width, 2)
+
+
+def _packet(release, sites, cuts, offsets, length):
     sites, cuts = _view(sites, np.int64), _view(cuts, np.int64)
-    n, length = data.observed.shape
     if (not len(cuts) or cuts[0] != 0 or cuts[-1] != len(sites) or np.any(np.diff(cuts) <= 0)
             or len(sites) and (sites[0] < 0 or sites[-1] >= length or np.any(np.diff(sites) <= 0))):
         raise ValueError("expected a partition of increasing retained indices")
@@ -325,20 +414,43 @@ def block_scores(data, release, sites, cuts, *, map_work=map):
     if groups.shape != (len(sites), alleles.shape[1]) or failure.shape != (len(sites),):
         raise ValueError("selected panel and retained indices differ")
     width = alleles.shape[1]+1
-    indices = _view(np.arange(len(cuts)-1), np.int64)
+    indices = _view(offsets[:-1], np.int64)
     shares = _view(redraw_share(failure, max(1, width-1)), np.float64)
     owner = _view(np.empty((0, 0)), np.int64)  # Original local rows have distinct owners.
-    result = np.empty((n, len(indices), width, width, 2))
-    ratio = _view(data.log_ratio, np.float64)
-    skew = _view(data.heterozygote_skew, np.float64)
-    persistence = _view(data.persistence, np.float64)
+    return sites, cuts, indices, alleles, groups, shares, owner
 
-    def score(first):
-        _scores(ratio, data.background, skew, persistence, sites, cuts, indices,
-                alleles, groups, shares, owner, first, min(first+step, n), result)
 
-    # Amortize dispatch on short blocks. Samples remain independent.
-    step = max(1, 4096 // max(1, len(sites)*width**2))
-    for _ in map_work(score, range(0, n, step)):
+def pack_scores(data, plans, transfer, map_work, *, pair=None):
+    """Write disjoint sample and block slices on one ordered map.
+
+    The packet is shared by all sample tiles of a block. A target of
+    four tiles per worker, weighted by site-pair work, keeps short and
+    long chromosomes on the same path. Each marginal projection owns
+    only its assigned cells, bounded together by one packed grid.
+    """
+    n, length = data.observed.shape
+    common = (_view(data.log_ratio, np.float64), data.background,
+              _view(data.heterozygote_skew, np.float64), _view(data.persistence, np.float64))
+    costs = [max(1, len(sites)*(1+len(row.alt_probability))**2) for row, sites, _, _ in plans]
+    tiles = 4*getattr(map_work, "workers", 1)
+    target = max(4096, -(-n*sum(costs) // tiles))
+
+    def tasks():
+        for plan, cost in zip(plans, costs, strict=True):
+            packet = _packet(*plan, length)
+            offsets = plan[3]
+            columns = slice(offsets[0], offsets[-1])
+            step = max(1, target // cost)
+            for start in range(0, n, step):
+                yield packet, columns, start, min(start+step, n)
+
+    def score(task):
+        packet, columns, first, stop = task
+        _scores(*common, *packet, first, stop, transfer)
+        if pair is not None:
+            width = packet[3].shape[1]+1
+            view = transfer[first:stop, columns].reshape(stop-first, -1, width, width, 2)
+            pair[first:stop, columns] = marginal_scores(view).reshape(stop-first, -1)
+
+    for _ in map_work(score, tasks()):
         pass
-    return result

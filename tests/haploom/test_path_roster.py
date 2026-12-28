@@ -59,7 +59,7 @@ def test_all_greedy_steps_against_rebuilt_diploid_mixtures():
         order.append(choices[int(np.argmax(candidates))])
         scores.append(max(candidates)-costs[len(order)-1])
     winner = int(np.argmax(scores))
-    selected, score, _, _, _ = _greedy(tables, pool, costs, len(pool.paths), map)
+    selected, score, *_ = _greedy(tables, pool, costs, len(pool.paths), map)
     np.testing.assert_array_equal(selected, order[:winner+1])
     _close(score, scores[winner])
     for k in (1, 3, len(pool.paths)):

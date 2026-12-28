@@ -70,7 +70,7 @@ def _cover(bounds, bins):
     return sorted(cuts), prefer_high
 
 
-def _histories(paths, rival):
+def _histories(paths, rival, omissions=()):
     """Minimal intervals on which one whole-row permutation cannot suffice.
 
     Row i has at least t copies of its [l,b] string iff the t-th smallest
@@ -88,8 +88,13 @@ def _histories(paths, rival):
     whole = np.ones((k, k + rival.shape[1]), bool)
     for x, y in zip(paths, rival, strict=True):
         whole &= x[:, None] == np.concatenate((x, y))
-    missing = whole[:, :k].sum(axis=1) > whole[:, k:].sum(axis=1)
-    cross = np.full((k, rival.shape[1]), -1)
+    # The least multiplicity across supported K-subsets loses one copy
+    # exactly when a possible omission carries this word.
+    copies = whole[:, k:].sum(axis=1)
+    if omissions:
+        copies -= whole[:, k:][:, omissions].any(axis=1)
+    missing = whole[:, :k].sum(axis=1) > copies
+    cross = np.full((k, rival.shape[1] - bool(omissions)), -1)
     within = np.full((k, k), -1)
     previous = np.full(k, -1)
     disputed = []
@@ -98,10 +103,18 @@ def _histories(paths, rival):
         if len(x) != len(y) or np.any(np.sort(x) != np.sort(y)):
             # Keep local disagreement separate. Challenge the connection
             # of the remaining flanks without the disputed observation.
-            lost = (x[:, None] == x).sum(axis=1) > (x[:, None] == y).sum(axis=1)
+            matches = x[:, None] == y
+            copies = matches.sum(axis=1)
+            if omissions:
+                copies -= matches[:, omissions].any(axis=1)
+            lost = (x[:, None] == x).sum(axis=1) > copies
             if lost.any():
                 yield "content", b, b, tuple(map(int, np.flatnonzero(lost & missing)))
                 continue
+        if omissions:
+            # Every supported deletion leaves the same multiset here,
+            # so all eligible slots agree on every retained flank.
+            y = np.delete(y, omissions[0])
         cross[x[:, None] != y] = b
         within[x[:, None] != x] = b
         # A tied transmission can have one extra path. Only a loss
@@ -223,12 +236,14 @@ def identity(grid, panel, rivals, indices):
              **panel.frequency_trace())
     from .path_search import _signature
 
-    origins = dict(panel.tied_origins)
+    origins = {i: (gap, drops) for i, gap, drops in panel.tied_origins}
     selected = _signature(paths)
     for index, rival in enumerate(rivals):
         size = rival.paths.shape[1]
+        drops = ()
         if index in origins:
-            gap, evidence = float(origins[index]), "tied transmission"
+            gap, drops = origins[index]
+            evidence = "tied transmission"
         elif size != k:
             note("count", 0, bins-1, all_rows, float(panel.score-rival.score), "other width",
                  index, count=size, **rival.frequency_trace())
@@ -242,8 +257,15 @@ def identity(grid, panel, rivals, indices):
         note("tested", 0, bins-1, all_rows, gap, evidence, index, count=size, **rival.frequency_trace())
         if gap > _SCORE_TOLERANCE:
             continue
-        for kind, a, b, rows in _histories(paths, rival.paths):
-            note(kind, a, b, rows, gap, evidence, index)
+        for kind, a, b, rows in _histories(paths, rival.paths, drops):
+            detail = {}
+            if drops and kind == "content":
+                # A surplus label can supply a conflicting bit unless
+                # every allowed projection removes that same label.
+                labels = rival.paths[a, drops]
+                if np.all(labels == labels[0]):
+                    detail["omitted_label"] = int(labels[0])
+            note(kind, a, b, rows, gap, evidence, index, **detail)
 
     # Warnings alone never force a segment break. Each interval contributes
     # once even when several cuts would represent the same connection.

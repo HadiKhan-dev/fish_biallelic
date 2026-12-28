@@ -497,6 +497,10 @@ def _ordered(pool, client, work, items, scratch, *, owner_bytes=None):
             del future
             if pending or not owner:
                 client.release(scratch)
+            else:
+                # An unassisted owner keeps its lease. Count completed
+                # work even without the progress recorded by a release.
+                client.node.record_progress()
             deadline = monotonic() + client.timeout
         elif not exhausted:
             client.wait(deadline)

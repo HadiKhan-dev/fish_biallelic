@@ -172,30 +172,39 @@ def _requirements():
                   vector.copy(readonly=True), integer, integer, matrix, matrix, cube, matrix)
     plane = real[:, :, :, ::1]
     return {
+        "path-swap-choice": ("path_search", "_swap_choices", None, (cube, counts, vector, real)),
+        "path-labels": ("path_search", "_label_direction", None, (
+            counts.copy(readonly=True), bp, bp, floats, t.boolean)),
+        "path-direction-tile": ("path_directed", "_tile", None, (
+            integer, t.boolean, integer, integer, t.boolean,
+            t.Tuple((cube, matrix, ids, vector, matrix, matrix, vector, t.boolean, plane)),
+            t.Tuple((cube, cube, ids, ids)), matrix)),
+        "path-direction-choice": ("path_directed", "_choose", None, (
+            integer, t.boolean, counts, ids, vector, cube, counts, counts, counts, counts, prefix, cube)),
         "path-projection": ("path_projection", "_terms", None, (
             integer, integer, integer, integer, real, t.boolean, matrix.copy(readonly=True),
             bp, counts.copy(readonly=True), floats)),
-        "path-cycle-state": ("path_cycle", "_state", None, (cube, cube, ids)),
-        "path-cycle": ("path_cycle", "_rotations", None, (
-            integer, t.Tuple((cube, cube, cube, cube, t.boolean[::1], real, real)), t.boolean[:, ::1])),
-        "path-split-state": ("path_split", "_flanks", None, (
-            cube, ids, counts, vector, plane, plane, integer, real)),
-        "path-split": ("path_split", "_splits", None, (
-            integer, t.Tuple((cube, cube, t.boolean[::1], real)), vector, vector)),
+        "path-cycle": ("path_cycle", "_cut", None, (cube, cube, t.boolean[:, ::1], ids, real)),
+        "path-cycle-join": ("path_cycle", "_prepare", None, (cube, ids, counts, ids, plane, plane, integer)),
+        "path-split": ("path_split", "_nominate", None, (
+            cube, ids, counts, vector, plane, plane, integer, real,
+            t.boolean[:, ::1], t.boolean[:, ::1], matrix, real, real)),
         "path-edits": ("path_edit", "_changes", None, (
-            integer, integer, cube, ids, counts, ids, plane, plane, cube)),
-        "path-coarse": ("path_coarse", "_gains", None, (
-            matrix.copy(readonly=True), bp, floats, integer, counts.copy(readonly=True),
-            bp, floats, matrix.copy(readonly=True), matrix.copy(readonly=True),
+            integer, integer, cube, ids, counts, ids, plane, plane, cube, cube, matrix, ids)),
+        "path-coarse": ("path_coarse", "_tile", None, (
+            cube, bp, floats, integer, counts.copy(readonly=True), bp, floats, plane, plane, integer, integer, t.boolean,
         )),
         "path-novelty-data": ("path_novelty", "_cells", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), matrix.copy(readonly=True),
             matrix.copy(readonly=True), bp, integer, cube.copy(readonly=True), counts.copy(readonly=True),
             floats, cube.copy(readonly=True), bp, counts.copy(readonly=True), plane.copy(readonly=True),
             plane.copy(readonly=True), integer, integer, cube)),
+        "path-tract-locate": ("path_tract", "_locate", None, (
+            matrix, t.int64[:, :, ::1], cube, cube, matrix, vector, vector, counts)),
         "path-history": ("path_novelty", "_history", None, (
             cube.copy(readonly=True), counts.copy(readonly=True), cube.copy(readonly=True),
             counts.copy(readonly=True), floats, counts, integer)),
+        "path-tract-erased": ("path_tract", "_erased", None, (matrix, matrix, vector, ids, vector)),
         "path-novelty": ("path_novelty", "_donor", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), counts.copy(readonly=True), floats, integer)),
         "path-refit-pairs": ("path_refit", "_owner_pairs", None, (
@@ -208,10 +217,17 @@ def _requirements():
         "path-forecast": ("path_calibration", "_forecast", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), flags, cube.copy(readonly=True),
             bp, bp, cube.copy(readonly=True), counts.copy(readonly=True), floats, matrix)),
+        "path-donor-cuts": ("path_data", "_donor_cuts", None, (
+            floats, matrix.copy(readonly=True), matrix.copy(readonly=True), counts.copy(readonly=True),
+            floats, real, t.boolean[::1])),
+        "path-donor-forks": ("path_donor", "_forks", None, (ids, counts, counts)),
+        "path-donor-branches": ("path_donor", "_branches", None, (
+            integer, integer, t.Tuple((ids, counts, counts, t.boolean[::1], integer)),
+            cube, ids, counts, vector, vector, matrix, plane, plane, cube, vector, t.boolean)),
         "path-data": ("path_data", "_scores", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), matrix.copy(readonly=True),
             matrix.copy(readonly=True), bp, bp, bp, cube.copy(readonly=True), counts.copy(readonly=True),
-            floats, counts.copy(readonly=True), integer, integer, real[:, :, :, :, ::1])),
+            floats, counts.copy(readonly=True), integer, integer, cube)),
         "path-sum": ("path_sum", "_sweep", None, (
             integer, integer, cube, ids, ids, counts, vector, vector, counts, prefix, t.boolean, t.boolean,
             vector, plane, plane, plane, plane, real[:, :, :, :, ::1], matrix, t.boolean, t.boolean, cube, matrix)),

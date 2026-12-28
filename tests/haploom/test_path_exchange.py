@@ -159,13 +159,19 @@ def test_only_a_supported_return_repairs_the_missing_split(mode, anchors, rounds
         assert np.all(result.origin[row, old[1] != repair[1]] & chromosome.REPLACED)
         event, = [e for e in result.history if e["operation"] == "revision"]
         assert event["span"] == (1, 3) and event["gains"]["tract"] > 50.
-        # A fifth stitched path fits the damaged sequence better, but
-        # the four-owner correction explains it without the extra path.
-        contest, = [e for e in result.history if e["operation"] == "parent comparison"]
-        assert contest["unedited"] > 40 and contest["count_margin"] < -5
-        assert not contest["accepted"]
-        # Full gains and the reported sensitivity are on the revised scale.
-        np.testing.assert_allclose(contest["total_gain"], contest["gain"], rtol=1e-8, atol=1e-8)
+        # The two starts converge at four owners. Check the actual 5→4
+        # decision and the reverse challenge, before revising any bits.
+        parent, = [e for e in result.history if e["operation"] == "parent search"]
+        assert parent["proposed"] == 5
+        drop, = [e for e in parent["edits"] if e["operation"] == "count" and e["accepted"]]
+        assert drop["count"] == 4 and drop["total_gain"] > 40
+        assert drop["count_margin"] < -.1 and drop["novelty"] > 6
+        growth = [e for e in result.history if e["operation"] == "split" and "count_margin" in e]
+        assert growth and all(e["count"] == 5 and not e["accepted"] for e in growth)
+        assert all(e["total_gain"] > 10 and e["count_margin"] < -.9 for e in growth)
+        # A shared emitted history remains supported without a fifth owner.
+        origin, = [e for e in result.history if e["operation"] == "origin"]
+        assert origin["count"] == 4 and origin["gain"] > 40 and not origin["changed"]
 
 
 @pytest.mark.parametrize("mode", ["clean", "site", "return", "suffix"])

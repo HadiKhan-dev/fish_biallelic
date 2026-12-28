@@ -169,6 +169,26 @@ def test_interruption_after_component_preserves_recovered_calls(discovery, monke
     _check_grant(smaller)
 
 
+@pytest.mark.parametrize("slots", [1, 2])
+def test_long_single_parent_reports_finished_tiles_without_extra_memory(slots):
+    from time import sleep
+
+    # Even with a spare core the second tile cannot fit on this grant.
+    unit = 1 << 20
+    node = NodeBudget(slots, unit, resident_bytes=0)
+    with (_workload(node, slots, node.capacity, .3) as client,
+          client.setup(workspace=unit), ThreadPoolExecutor(slots) as tiles,
+          ThreadPoolExecutor(1) as contigs):
+        def parent(_):
+            return list(path_stage._ordered(tiles, client, sleep, [.05]*10,
+                                            scratch=unit, owner_bytes=unit))
+
+        result = path_stage._collect(contigs, parent, ["x"], client.timeout, node)
+        assert result["x"] == [None]*10
+        assert (client.cpus, client.held) == (1, unit)
+    _check_grant(node)
+
+
 def test_writer_collision_does_not_block_an_unrelated_contig_on_one_lane():
     visits = []
 
@@ -366,7 +386,7 @@ def test_parent_growth_uses_the_actual_grant_and_releases_the_old_grid(discovery
 
 def test_measure_the_unique_mesh_archive_before_pricing_it():
     from types import SimpleNamespace
-    from haploom import path_mesh
+    from haploom import path_beam, path_mesh
 
     widths = [30]*10
     n = 2500
@@ -376,7 +396,9 @@ def test_measure_the_unique_mesh_archive_before_pricing_it():
     dense = path_mesh.workspace(n, widths, 1024, paths=22*1024*30)
     assert opening < largest < dense
     assert compact < largest
-    assert path_mesh.workspace(n, widths, 16, {(2, 1): 32}) > opening
+    assert path_beam.OPENING == 32
+    assert path_mesh.workspace(n, widths, 32, {(2, 1): 64}) > opening
+    assert path_mesh.initial(n, 10, 30) == max(opening, path_mesh.workspace(n, widths, paths=22*32*30))
     grid = SimpleNamespace(pair=range(n), mesh_limit=largest)
     path_mesh.require(grid, widths, 1024)
     path_mesh.require(grid, widths, 1024, paths=900)
@@ -413,7 +435,7 @@ def test_wider_beam_keeps_the_writer_prefix_and_physical_width(tmp_path, monkeyp
     require, assemble = path_mesh.require, chromosome.assemble
     attempts, limits, prior = [], [], []
 
-    def check(grid, widths, quota=16, overrides=None, *, paths=None):
+    def check(grid, widths, quota=32, overrides=None, *, paths=None):
         # The second island has a multiple-child merge. Simulate the
         # demand a larger observed archive would report, after the beam.
         if paths is not None:
@@ -427,7 +449,19 @@ def test_wider_beam_keeps_the_writer_prefix_and_physical_width(tmp_path, monkeyp
         prior.append(ref(gl))
         jobs, writer = kw["map_work"], kw["progress"]
         assert jobs.batches.workers == jobs.workers == 2
-        assert jobs.batches.keywords["scratch"] == jobs.keywords["scratch"] + writer.mesh_limit
+        # Observe both leases at once, including the live retry allowance.
+        from threading import Barrier
+        ready = Barrier(2, timeout=5)
+        baseline = budget.snapshot().active_bytes
+
+        def occupied(_):
+            ready.wait()
+            charge = budget.snapshot().active_bytes - baseline
+            ready.wait()
+            return charge
+
+        expected = jobs.keywords["scratch"] + writer.mesh_limit
+        assert list(jobs.batches(occupied, range(2))) == [expected, expected]
         attempts.append((id(writer), kw["row_room"], writer.snapshot.components, writer.mesh_limit))
         return assemble(gl, *args, **kw)
 
@@ -470,3 +504,79 @@ def test_mesh_siblings_share_sample_lanes_and_release_them(slots, maximum):
         assert max(used) == maximum
         assert (client.cpus, client.held) == (1, 2*unit)
     _check_grant(node)
+
+
+@pytest.mark.parametrize("cores, capacity, stalled", [(1, 2, False), (2, 2, False), (2, 4, True)])
+def test_parent_timeout_observes_own_sample_progress(cores, capacity, stalled):
+    from time import sleep
+
+    # One slow parent outlives the timeout while completing sample work.
+    # With sleep alone it must expire despite short siblings completing.
+    unit = 1 << 20
+    node = NodeBudget(cores, capacity*unit, resident_bytes=0)
+    with (_workload(node, cores, node.capacity, .4) as client,
+          client.setup(workspace=2*unit), ThreadPoolExecutor(cores) as samples,
+          ThreadPoolExecutor(cores) as blocks):
+        work = path_stage._batches(samples, blocks if cores > 1 else None, client, unit, unit)
+
+        def merge(i):
+            if i:
+                sleep(.05)
+            elif stalled:
+                sleep(.6)
+            else:
+                list(work.samples(sleep, [.05]*12))
+            return i
+
+        if stalled:
+            with pytest.raises(TimeoutError, match="block 0 made no progress"):
+                list(work(merge, range(15)))
+        else:
+            assert list(work(merge, range(2))) == [0, 1]
+        assert (client.cpus, client.held) == (1, 2*unit)
+    _check_grant(node)
+
+
+def test_parallel_join_slots_and_paths_agree_with_an_inline_parent(tmp_path):
+    from dataclasses import replace
+    from haploom import path_data, path_hierarchy, path_levels, path_search, path_sum, path_workers
+
+    # Three independent siblings use exactly one cohort and the same
+    # stationary likelihood. This is large enough to amortize interpreter
+    # setup. The two process seats must be reused for the last sibling.
+    sizes = (26, 20, 24)
+    n, length, sites = sizes
+    words = np.repeat(np.eye(3, dtype=np.int8), sites//3, axis=1)
+    seen = np.ones((n, length*sites), bool)
+    axis = np.repeat(np.arange(length)*.003, sites)
+    dosage = 2*np.tile(words[np.arange(n)%3], length)
+    gl = np.where(dosage[..., None] == np.arange(3), 0., -8.)
+    d = path_data.prepare_data(gl, np.broadcast_to([.25,.5,.25],gl.shape), seen,
+                               1+np.arange(len(axis)), depth=16*seen, outlier=.001, gaps=np.diff(axis))
+    row = chromosome._Selected(words, words.astype(float), np.ones_like(words, float),
+                                np.broadcast_to(np.arange(3)[:, None], words.shape), np.zeros(sites))
+    blocks = tuple(local.LocalResult(i*sites, (i+1)*sites, i*sites+np.arange(sites), None, row)
+                   for i in range(length))
+    grid = path_search.prepare(d, blocks, axis, .005, map)
+    grid = replace(grid, basis=path_sum.centered(grid.transfer, grid.offsets, map))
+    centers = axis[grid.starts]
+    leaves = list(path_hierarchy._leaves(grid))
+    plan = path_levels.batches(grid, leaves, 1)
+    level = path_hierarchy.Level(grid, blocks, d, axis, centers, leaves, 1, plan, [], map, None)
+    jobs = [(0, 6), (6, 13), (13, length)]
+    expected = list(map(level, jobs))
+    node = NodeBudget(2, 2 << 30, resident_bytes=0, scratch=tmp_path)
+    unit = 32 << 20
+    with _workload(node, 2, node.capacity, 90.) as client, client.setup(workspace=2*unit):
+        found = path_workers.parents(level, jobs, client, unit, unit)
+        assert found is not None
+        assert client.cpus == 1 and client.held == 2*unit
+        assert not list(tmp_path.iterdir())
+    _check_grant(node)
+    for (child, record, archive, _), (ref, prior, stored, _) in zip(found, expected, strict=True):
+        np.testing.assert_array_equal(child.paths, ref.paths)
+        np.testing.assert_array_equal(archive[1], stored[1])
+        _close(child.frequency, ref.frequency)
+        _close(record["final"], prior["final"])
+        for name in ("first", "stop", "count", "converged", "count_ambiguous", "untested"):
+            assert record[name] == prior[name]

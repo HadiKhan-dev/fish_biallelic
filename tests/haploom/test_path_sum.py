@@ -163,6 +163,47 @@ def test_search_center_works_when_the_strongest_local_pair_is_absent():
     _check(score(*args), expected.log_likelihood)
 
 
+@pytest.mark.parametrize("plateau", [False, True])
+def test_centered_signed_aliases_keep_both_messages_and_all_subintervals(plateau):
+    from haploom.path_sum import centered
+
+    raw, offsets, rows, p, reset = _fixture()
+    if not plateau:
+        reset[0] = .01
+    # The order channels and the transposed pair differ. Every bin
+    # participates in the direct operator except the last, where an
+    # unused local row dominates and requires centering on active names.
+    terms = _independent(raw)
+    terms += np.random.default_rng(760).normal(size=terms.shape)
+    rows[-1, :-1] = 1
+    terms[:, offsets[-2], 0] += 2000.
+    basis = centered(terms, offsets, map)
+    assert np.isfinite(basis[1][:, :-1]).all()
+    assert np.isneginf(basis[1][:, -1]).all()
+    spans = np.column_stack((np.arange(len(rows)), np.arange(1, len(rows)+1)))
+    args = terms, offsets, rows, p, reset
+    full = analyze(*args, swaps=True, flanks=True, spans=spans, posterior=True)
+    # Reuse the same projected cache across layouts. The direct layout
+    # leaves already centered cells out of that cache.
+    cache = fit_cache(len(terms), len(rows), len(p)-1)
+    for layout in (basis, None, basis):
+        fitted = analyze(*args, packed=cache, basis=layout)
+        _check(fitted.log_likelihood, full.log_likelihood)
+        _check(fitted.draws, full.draws)
+    for erased in (None, spans):
+        trial = analyze(*args, swaps=True, flanks=True, spans=erased, posterior=True, basis=basis)
+        for name in ("log_likelihood", "draws", "left", "right", "posterior", "swaps", "scales"):
+            _check(getattr(trial, name), getattr(full, name))
+        if erased is not None:
+            _check(trial.cavity, full.cavity)
+    for start in range(len(rows)):
+        for stop in range(start+1, len(rows)+1):
+            proposal = rows.copy()
+            proposal[start:stop, :2] = rows[start:stop, 1::-1]
+            inputs = terms, offsets, proposal, p, reset
+            _check(score(*inputs, reference=(rows[:, :-1], trial), basis=basis), score(*inputs))
+
+
 def _mesh():
     rng = np.random.default_rng(341)
     bins, m = 5, 6

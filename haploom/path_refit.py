@@ -1027,7 +1027,7 @@ def challenge(data, blocks, grid, panel, *, map_work=map):
     return _complete(data, blocks, grid, panel, map_work, proposal)
 
 
-def _complete(data, blocks, grid, panel, map_work, proposal):
+def _complete(data, blocks, grid, panel, map_work, proposal, *, base=None):
     """Compare ordinary and tract-wide revisions for selection and release.
 
     If both flanks point away from an inferred detour, omitting just one
@@ -1046,4 +1046,4 @@ def _complete(data, blocks, grid, panel, map_work, proposal):
             span = int(grid.spans[lo,0]), int(grid.spans[hi-1,1])
             partition = np.vstack((grid.spans[:lo], span, grid.spans[hi:]))
             joint = _proposal(data, blocks, replace(grid, spans=partition), panel, map_work, span)
-    return compare(data, blocks, grid, panel, ordinary, joint, span)
+    return compare(data, blocks, grid, panel, ordinary, joint, span, base=base)

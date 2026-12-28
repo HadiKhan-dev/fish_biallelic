@@ -8,10 +8,10 @@ share sample and block pools. A blocked publisher holds no slots while waiting.
 
 from bisect import bisect_right
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from itertools import batched
-from operator import length_hint
+from operator import call, length_hint
 from time import monotonic, sleep
 
 import numpy as np
@@ -47,7 +47,7 @@ def _founder_view(fit, reader, width, jobs):
 
 
 @contextmanager
-def _inputs(client, row, working, panels_path, local_key, n, span, progress, rows, feedback, mesh):
+def _inputs(client, row, working, panels_path, local_key, n, span, progress, rows, feedback, mesh, jobs):
     """Size the component calculation using the actual panel cardinalities.
 
     A compact panel can correspond to a large diploid grid. Keep the first
@@ -61,16 +61,23 @@ def _inputs(client, row, working, panels_path, local_key, n, span, progress, row
         index, samples, length = records.index_plan(row[0])
         if samples != n:
             raise ValueError("missing or incompatible assembly observations")
+        # At most one int64 bin start per site. Array headers, the final
+        # stop and map entries fit the existing 64 KiB per local block.
         base = (index + quality.resident(n, length, span) + 100*length +
-                local_stage._workspace(panels_path, local_key))
+                local_stage._workspace(panels_path, local_key) + 8*length)
+
+    lane = 2 << 20
 
     def load():
         fit, gaps = local_stage._evidence(row, working)
-        with client.expand(client.maximum, 2 << 20) as threads:
+        with client.expand(client.maximum, lane) as threads:
             panels = local_store.read_panels(panels_path, local_key, threads=threads)
-        return fit, gaps, panels
+        cuts = chromosome.partition(panels, gaps, map_work=jobs(lane))
+        return fit, gaps, panels, cuts
 
-    with client.setup(workspace=base, retain=base):
+    # Decode and partition in succession. On a pressure reload the
+    # already admitted observation tile also covers this first lane.
+    with client.setup(workspace=base + lane, retain=base):
         loaded = load()
         size = len(loaded[0].kept)
         count = len(loaded[2].blocks)
@@ -83,7 +90,8 @@ def _inputs(client, row, working, panels_path, local_key, n, span, progress, row
 
         def estimate(room):
             shared, scratch, longest, reuse = chromosome.workspace(
-                loaded[2], n, size, loaded[1], row_room=room if feedback else None, path_room=room)
+                loaded[2], n, size, loaded[1], row_room=room if feedback else None, path_room=room,
+                partitioning=loaded[3])
             selection = local_stage._space(n, longest, room) if longest else (0, 0)
             active = shared + max(scratch, selection[0])
             work = max(tile, active + max(0, mesh-reuse))
@@ -133,20 +141,13 @@ def _assist(samples, client, scratch, running, fn, items):
     Charge before materializing a wave. Preserve input order and discard
     its outputs before advancing the source of the next wave.
     """
-    if client.cpus >= client.maximum:
-        yield from map(fn, items)
-        return
-    # Share lanes across active parent jobs. As siblings finish, their
-    # share goes to the remaining jobs on their next pass.
+    # Only the scheduling share changes when peers start or finish.
+    # A serial pass still reports each completed wave to the caller.
     share = -(-client.maximum // len(running))
     width = min(length_hint(items, share), share)
-    if width < 2:
-        yield from map(fn, items)
-        return
-    with client.expand(width, scratch) as lanes:
-        if lanes == 1:
-            yield from map(fn, items)
-            return
+    borrow = samples is not None and width > 1 and client.cpus < client.maximum
+    lease = client.expand(width, scratch) if borrow else nullcontext(1)
+    with lease as lanes:
         for group in batched(items, lanes):
             pending = []
             try:
@@ -158,6 +159,7 @@ def _assist(samples, client, scratch, running, fn, items):
                 local_stage._drain(client, pending)
                 raise
             del pending, group
+            local_stage._advance(client)
 
 
 def _batches(samples, blocks, client, scratch, limit):
@@ -167,6 +169,13 @@ def _batches(samples, blocks, client, scratch, limit):
     running = set()
 
     def outer(fn, items):
+        from . import path_hierarchy, path_workers
+
+        if isinstance(fn, path_hierarchy.Level):
+            results = path_workers.parents(fn, items, client, scratch, limit)
+            if results is not None:
+                return results
+
         def merge(item):
             key = object()
             running.add(key)
@@ -181,34 +190,48 @@ def _batches(samples, blocks, client, scratch, limit):
                                            merge, items, width=lambda item: cost)
 
     outer.workers = client.maximum
-    if blocks is not None:
-        outer.samples = partial(_assist, samples, client, scratch, running)
-        outer.samples.workers = client.maximum
+    extra = samples if blocks is not None else None
+    outer.samples = partial(_assist, extra, client, scratch, running)
+    outer.samples.workers = client.maximum if extra is not None else 1
     return outer
+
+
+@contextmanager
+def selection_team(client, teams, selection, blocks, n, rows):
+    """Use the charged block slots through all live rounds in a component.
+
+    One block lends its turn to a local interpreter or uses the shared
+    sample lanes in its own process. The same local release receives the
+    same observations and starts in either placement.
+    """
+    samples, pool = teams
+    owner, inner = selection
+    cells = n*sum(len(block.indices) for block in blocks)
+    with local_stage._operators(client.node, client.timeout, None, cells, owner,
+                                dispatch=local_stage._submit, max_jobs=len(blocks)) as execute:
+        select = partial(local_stage._ordered_blocks, pool, client, partial(local_stage._space, n, rows=rows),
+                         width=lambda item: len(item[1].indices))
+        sample = partial(local_stage._samples, client, samples, inner) if execute is call else map
+        yield select, sample, execute
 
 
 def _fit(client, teams, progress, row, working, local_input, span, n, outlier, options, *, rows, mesh=0):
     """One fully charged attempt. Only the outer writer survives a replan."""
     rounds = options["feedback_rounds"]
     prior = progress.snapshot
-    with _inputs(client, row, working, *local_input, n, span, progress, rows, rounds, mesh) as loaded:
-        fit, gaps, panels, index, width, tile, scratch, room, (_, inner), limit = loaded
+    samples, blocks = teams
+
+    def jobs(size):
+        work = partial(_ordered, samples, client, scratch=size, owner_bytes=size)
+        # An upper bound for splitting work. _ordered admits each
+        # extra worker under the same live CPU and memory grant.
+        work.workers = client.maximum
+        return work
+
+    with _inputs(client, row, working, *local_input, n, span, progress, rows, rounds, mesh, jobs) as loaded:
+        fit, gaps, panels, cuts, index, width, tile, scratch, room, selection, limit = loaded
         progress.mesh_limit = limit
-        samples, blocks = teams
-
-        def jobs(size):
-            work = partial(_ordered, samples, client, scratch=size, owner_bytes=size)
-            # An upper bound for splitting work. _ordered admits each
-            # extra worker under the same live CPU and memory grant.
-            work.workers = client.maximum
-            return work
-
-        selection_maps = None
-        if blocks is not None:
-            selection_maps = (
-                partial(local_stage._ordered_blocks, blocks, client, partial(local_stage._space, n, rows=room),
-                        width=lambda item: len(item[1].indices)),
-                partial(local_stage._samples, client, samples, inner))
+        selection_maps = partial(selection_team, client, teams, selection) if blocks is not None else None
 
         # A disjoint span owns one mesh and one slot. Its inner
         # work can borrow sample slots on the independent pool.
@@ -222,7 +245,7 @@ def _fit(client, teams, progress, row, working, local_input, span, n, outlier, o
                 heterozygote_skew=skew, swapped=swapped,
                 sharing=fit.sharing if options["read_classes"] > 1 else None,
                 feedback_rounds=rounds, map_work=work, progress=progress, row_room=room,
-                selection_maps=selection_maps)
+                selection_maps=selection_maps, partitioning=cuts)
         except local.LargerPanel as need:
             # Local selection and parent joins drain the entire mapped
             # level first. Preserve one writer and release the attempt

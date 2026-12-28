@@ -232,6 +232,7 @@ def test_sample_tile_reordering_and_row_permutations_at_thirty_founders():
         return _marginal(data, _release(p), sites, cuts, map_work=task_map)
 
     expected = score(p, map)
-    other = score(p[::-1], lambda fn, work: map(fn, reversed(work)))
+    # The map accepts any iterable, including streamed tiles. Reverse all of them.
+    other = score(p[::-1], lambda fn, work: map(fn, reversed(tuple(work))))
     order = np.r_[np.arange(29, -1, -1), 30]
     _close(other, expected[:, :, order, :][:, :, :, order])

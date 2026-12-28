@@ -31,16 +31,21 @@ def _edits(left, right, transfer, labels, work, gain, linear):
         for v in range(width-1):
             if v == labels[i]:
                 continue
+            mass = outside[i]
             for j in range(m):
                 partner = v if i == j else labels[j]
-                t = 4*j
-                terms[t], terms[t+1], terms[t+2], terms[t+3] = _ordered_terms(
-                    flank[j], transfer, width, v, partner, linear)
-            gain[i, v] += (log(terms.sum()) if linear else _sum_log(terms)) - baseline
+                a, b, c, d = _ordered_terms(flank[j], transfer, width, v, partner, linear)
+                if linear:
+                    mass += (a + b) + (c + d)
+                else:
+                    t = 4*j
+                    terms[t], terms[t+1], terms[t+2], terms[t+3] = a, b, c, d
+            gain[i, v] += (log(mass) if linear else _sum_log(terms)) - baseline
+    return baseline
 
 
 @njit(cache=True, nogil=True)
-def _changes(lo, hi, pair, offsets, paths, rows, left, right, gain):
+def _changes(lo, hi, pair, offsets, paths, rows, left, right, gain, values, shifts, cuts):
     """Contract each directed pair once for every possible replacement.
 
     Every term contains one left, right and transfer factor. The three
@@ -57,20 +62,29 @@ def _changes(lo, hi, pair, offsets, paths, rows, left, right, gain):
         labels[:-1] = paths[b]
         labels[-1] = count
         gain[b, :, :count] = 0.
+        if count == 1:
+            continue
         transfer = np.empty(((count+1)**2, 2))
         for n in range(len(pair)):
             a, z = left[n, b], right[n, b]
-            observed = pair[n, offsets[b]:offsets[b + 1]]
-            x, y, e = a.max(), z.max(), observed.max()
-            bound = (a[-1, -1]-x) + (z[-1, -1]-y) + (max(observed[-1, 0], observed[-1, 1])-e)
-            # Keep half the exponent range as headroom for negligible tails.
-            if bound > .5*_LOG_TINY:
-                _rescale(a, x, head)
-                _rescale(z, y, tail)
-                _rescale(observed, e, transfer)
-                _edits(head, tail, transfer, labels, work, gain[b], True)
+            x, y = a.max(), z.max()
+            outside = (a[-1, -1]-x) + (z[-1, -1]-y)
+            # A centered entry retains the unknown pair at or above
+            # tiny**(1/8). Both flanks cover the remaining 3/8 of the
+            # same original bound. A local slice can borrow global cells.
+            if shifts.size and np.isfinite(shifts[n, b]) and outside > .375*_LOG_TINY:
+                terms = values[n, cuts[b]:cuts[b+1]]
             else:
-                _edits(a, z, observed, labels, work, gain[b], False)
+                observed = pair[n, offsets[b]:offsets[b + 1]]
+                e = observed.max()
+                if outside + (max(observed[-1, 0], observed[-1, 1])-e) <= .5*_LOG_TINY:
+                    _edits(a, z, observed, labels, work, gain[b], False)
+                    continue
+                _rescale(observed, e, transfer)
+                terms = transfer
+            _rescale(a, x, head)
+            _rescale(z, y, tail)
+            _edits(head, tail, terms, labels, work, gain[b], True)
 
 
 def changes(grid, panel, *, messages=None):
@@ -95,8 +109,12 @@ def changes(grid, panel, *, messages=None):
     bins, k = paths.shape
     gain = np.full((bins, k, grid.rows.max()), -np.inf)
 
+    from .path_sum import _tables
+
+    tables = _tables(grid.transfer, grid.offsets, grid.basis, True)
+
     def run(b):
-        _changes(b, b + 1, grid.transfer, grid.offsets, paths, grid.rows, messages.left, messages.right, gain)
+        _changes(b, b + 1, grid.transfer, grid.offsets, paths, grid.rows, messages.left, messages.right, gain, *tables)
 
     for _ in grid.map_work(run, range(bins)):
         pass

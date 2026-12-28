@@ -4,7 +4,7 @@ from math import log
 import numpy as np
 import pytest
 
-from haploom import chromosome, path_data, path_search, path_shadow
+from haploom import chromosome, path_data, path_profile, path_search, path_shadow
 from haploom.local import LocalResult
 
 
@@ -37,6 +37,10 @@ def _pair(extra, carriers, *, gap=.002, reverse=False):
     return grid, blocks, data, gaps, path_search.fit(grid, paths), path_search.fit(grid, low.copy())
 
 
+def _shadow(*inputs):
+    return path_shadow.compare(*inputs, path_profile._owners(*inputs))
+
+
 def _close(actual, expected):
     # Regrouped likelihoods and variational updates can differ by roundoff.
     np.testing.assert_allclose(actual, expected, atol=1e-7, rtol=1e-8)
@@ -45,7 +49,7 @@ def _close(actual, expected):
 @pytest.mark.parametrize("carriers", [4, 16])
 def test_transmitted_reciprocals_do_not_pay_for_two_independent_founders(carriers):
     inputs = _pair(((0, 1), (1, 0)), carriers)
-    evidence = path_shadow.compare(*inputs)
+    evidence = _shadow(*inputs)
     assert evidence.total > 1. and evidence.sequence < -1.
     assert evidence.ambiguous and evidence.conflict
     assert evidence.reused_slots == 2 and evidence.changed_slots == evidence.changed_sites == 0
@@ -60,7 +64,7 @@ def test_transmitted_reciprocals_do_not_pay_for_two_independent_founders(carrier
 def test_new_private_sequence_compares_to_the_actual_lower_donors():
     inputs = _pair(((2, 1),), 2)
     grid, _, _, _, high, _ = inputs
-    evidence = path_shadow.compare(*inputs)
+    evidence = _shadow(*inputs)
     assert evidence.total > 1. and evidence.sequence > 1. and not evidence.conflict
     assert evidence.changed_sites == 9 and evidence.changed_slots == 1 and not evidence.reused_slots
     # The nearest donor can keep 11 throughout. Recompute that actual
@@ -70,20 +74,20 @@ def test_new_private_sequence_compares_to_the_actual_lower_donors():
     other = path_search.fit(grid, expected, high.frequency)
     _close(evidence.sequence_delta, high.log_likelihood - other.log_likelihood)
     _close(evidence.sequence + evidence.code, high.score - other.score)
-    reflected = path_shadow.compare(*_pair(((2, 1),), 2, reverse=True))
+    reflected = _shadow(*_pair(((2, 1),), 2, reverse=True))
     _close(reflected.margin, evidence.margin)
     _close(reflected.sequence_delta, evidence.sequence_delta)
     _close(reflected.total_delta, evidence.total_delta)
 
 
 def test_one_unbroken_plateau_cannot_hide_a_required_switch():
-    result = path_shadow.compare(*_pair(((0, 1),), 6, gap=0.))
+    result = _shadow(*_pair(((0, 1),), 6, gap=0.))
     assert result.changed_slots == 1 and result.changed_sites == 9
     assert result.sequence > 1. and result.margin > 1.
 
 
 def test_single_carrier_omission_can_change_count_support():
-    result = path_shadow.compare(*_pair(((2, 1),), 1))
+    result = _shadow(*_pair(((2, 1),), 1))
     assert result.margin > 1.
     lo, hi = result.omission_range
     assert lo < 0 < hi and result.ambiguous

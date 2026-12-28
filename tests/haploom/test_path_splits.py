@@ -57,7 +57,7 @@ def test_native_labels_have_one_prepared_layout_after_reordering(order):
     masses = np.array([.16, .54, .30])
     grid, moves = _scan(paths, masses, _terms(2), .09, .07)
     labels = grid.args(paths, masses)[2]
-    assert typeof(labels) == kernels._requirements()["path-split-state"][-1][2]
+    assert typeof(labels) == kernels._requirements()["path-split"][-1][2]
     np.testing.assert_array_equal(labels[:, :-1], paths)
     np.testing.assert_array_equal(labels[:, -1], grid.rows)
     assert moves.ranked
@@ -217,12 +217,29 @@ def test_repeated_split_preserves_each_rival_after_an_accepted_reattachment():
     target = [(0, 1), (1, 1), (2, 2), (3, 3)]
     args = _endpoint_case(target, [14, 13, 12, 11])
     history, rivals = [], []
+    from haploom import path_resolution
+
+    original = path_resolution._restore
+    repairs = {}
+
+    def trace(grid, candidate, *rest):
+        key = search._signature(candidate.paths)
+        assert key not in repairs
+        before = fits.call_count
+        result = original(grid, candidate, *rest)
+        repairs[key] = fits.call_count-before
+        return result
+
     with (patch.object(path_split, "split_moves", wraps=path_split.split_moves) as scans,
+          patch.object(path_resolution, "_restore", trace),
           patch.object(search, "fit", wraps=search.fit) as fits):
         winner = search._extend(*args, history, rivals, None)
     assert sorted(map(tuple, winner.paths.T)) == target
     # The second round reconsiders two of the same four splits.
-    assert scans.call_count == 2 and fits.call_count == 8
+    # Four original endpoint fits and four distinct split fits. Restoring
+    # a leader now explores additional arrangements in both splice families.
+    assert scans.call_count == 2 and fits.call_count-sum(repairs.values()) == 8
+    assert len(repairs) == 2
     assert len(rivals) == len({id(r) for r in rivals}) == 10
     assert sum(e["operation"] == "split" for e in history) == 6
     for r in rivals[-2:]:

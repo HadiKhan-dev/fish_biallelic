@@ -8,6 +8,28 @@ from haploom import chromosome
 from haploom.local import LocalResult
 
 
+def test_carrier_trace_follows_repeated_names_through_uneven_children():
+    from types import SimpleNamespace
+    from haploom.path_search import seed
+
+    # Three homozygous carriers have a different pair of identical names
+    # at the two narrow dictionaries. Each block spans one or more bins.
+    labels = np.array([[0, 1, 0], [2, 0, 1], [1, 1, 0], [1, 2, 0], [2, 1, 0]])
+    bins = np.array([2, 1, 3, 2, 1])
+    rows = np.repeat(1+labels.max(axis=1), bins)
+    offsets = np.r_[0, np.cumsum((rows+1)**2)]
+    stops = bins.cumsum()
+    evidence = np.full((3, offsets[-1]), -12.)
+    for first, width, names in zip(offsets[:-1], rows, np.repeat(labels, bins, axis=0)):
+        evidence[np.arange(3), first + names*(width+2)] = 0.
+    grid = SimpleNamespace(pair=evidence, offsets=offsets, rows=rows,
+                           spans=np.column_stack((stops-bins, stops)))
+    expected = np.repeat(labels[:, np.argsort(labels[-1])], bins, axis=0)
+    paths = seed(grid)
+    assert paths.flags.c_contiguous and paths.flags.writeable
+    np.testing.assert_array_equal(paths, expected)
+
+
 def staggered(*, carriers, seed=791, reverse=False, recode=False):
     # Each adjacent pair of founders shares a different local sequence.
     # No block has more than three distinct rows. All four whole paths
@@ -99,6 +121,7 @@ def test_parent_selects_its_own_paths_across_uneven_local_dictionaries(k):
     level, = [v for v in result.history if v["operation"] == "assembly level"]
     assert (level["level"], level["inputs"], level["outputs"]) == (1, len(widths), 1)
     join, = level["batches"]
+    assert join["passes"][0]["quota"] == 32
     assert join["edges"] == len(widths)*(len(widths)-1)//2
     assert join["count"] == k
     for b, donors in enumerate(labels):
@@ -236,34 +259,36 @@ def test_origin_comparison_bounded_allocation():
 
 
 @pytest.mark.parametrize("reset", [0., .23, 1.])
-def test_shared_label_prior_against_all_outgoing_assignments(reset):
+@pytest.mark.parametrize("rows,width", [([1, 1, 0], 3), ([1, 1, 1], 4)])
+def test_shared_label_prior_against_all_outgoing_assignments(reset, rows, width):
     from itertools import product
     from types import SimpleNamespace
     from haploom.path_search import _shared_labels
 
-    def direction(x, y, width):
-        probability = 1.
+    def direction(x, y, size):
+        ratio = 1.
         for label in set(x):
             dest = y[x == label]
-            keep = .5*(1.-reset)**len(dest)
-            uniform = width**(-len(dest))
-            probability *= ((1.-keep)*uniform + keep*int(np.ptp(dest) == 0)/width)/uniform
-        return probability
+            # Explicitly integrate the common target. Conditional on it
+            # each peer independently keeps that target or redraws.
+            same = sum(np.prod(reset/size+(1.-reset)*(dest == j))
+                       for j in range(size))/size
+            ratio *= .5 + .5*same*size**len(dest)
+        return ratio
 
-    grid = SimpleNamespace(spans=np.array([[0, 1], [1, 2]]), rows=np.array([2, 3]),
+    grid = SimpleNamespace(spans=np.array([[0, 1], [1, 2]]), rows=np.array([2, width]),
                            reset=np.array([reset]))
-    rows = np.array([1, 1, 0])
     total = 0.
-    for targets in product(range(3), repeat=len(rows)):
+    for targets in product(range(width), repeat=len(rows)):
         paths = np.stack((rows, targets))
         expected = []
         for drop in range(-1, len(rows)):
             left, right = paths[:, np.arange(len(rows)) != drop]
-            forward = direction(left, right, 3)
+            forward = direction(left, right, width)
             reverse = direction(right, left, 2)
             expected.append(np.log(.5*(forward+reverse)))
-        total += direction(*paths, 3)/3**len(rows)
-        # Integer grouping versus explicit multiplication of probabilities.
+        total += direction(*paths, width)/width**len(rows)
+        # Grouped logs and direct products use different reduction orders.
         np.testing.assert_allclose(_shared_labels(grid, paths), expected, rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(total, 1., rtol=1e-9, atol=1e-10)
 
@@ -418,35 +443,55 @@ def test_nominations_resolve_only_material_differences(lead, expected):
     assert (cut, i, j) == (expected, 0, 1)
 
 
-def test_simultaneous_rethreading_counts_multiplicity_and_reuse():
-    from haploom.path_search import _roles
+def test_joint_rethreading_has_one_price_for_every_row_order():
+    from types import SimpleNamespace
+    from haploom import path_search as search
 
+    grid = SimpleNamespace(spans=np.column_stack([np.arange(7), 1+np.arange(7)]),
+                           reset=np.full(6, .03), rows=np.full(7, 4))
     owners = np.tile(np.arange(4), (7, 1))
     upper = np.column_stack((owners, owners[:, 0]))
-    assert _roles(upper, owners, 1) == 1
     upper[2:, [1, 2]] = upper[2:, [2, 1]]
     upper[5:, [0, 3]] = upper[5:, [3, 0]]
-    # Two disjoint transpositions each lose two links above the excess.
-    assert _roles(upper, owners, 4) == 3
-    assert _roles(upper[::-1, ::-1], owners[::-1, ::-1], 4) == 3
     upper[2:5, [0, 3]] = upper[2:5, [3, 0]]
-    # The repeated zero label still supplies one of the original links.
-    assert _roles(upper, owners, 4) == 4
+    # The same shared stretches are charged once, regardless of the
+    # order of owners or the orientation of the chromosome.
+    def score(paths):
+        p = SimpleNamespace(paths=paths, score=search._path_prior(grid, paths))
+        return search._roster_score(grid, p)
+
+    for ordered in (upper[:, ::-1], upper[::-1], upper[::-1, ::-1]):
+        # Opposite reductions of exactly the same structural log terms.
+        np.testing.assert_allclose(score(ordered), score(upper), rtol=1.e-8, atol=1.e-9)
 
 
-def test_tied_complements_make_one_consistent_search_nomination():
-    from types import SimpleNamespace
-    from haploom import path_search
+def test_indistinguishable_complements_share_the_first_mesh_nomination():
+    from haploom import path_beam, path_roster, path_search
 
-    # Two local labels explain the same evidence to within much less
-    # than the log-score resolution. This is only a proposed start.
-    x = np.zeros((9, 3, 3))
+    # Two homozygotes differ by less than the log-score tolerance
+    # across all observations. Neither ordering should gain a vote.
+    x = np.zeros((9, 2, 2))
     x[:, 0, 1] = x[:, 1, 0] = -8.
-    args = dict(rows=np.array([2]), offsets=np.array([0, 9]), spans=np.array([[0, 1]]))
+    pool = path_beam.beam([2, 1], {}, 2)
+    costs = path_roster._charges([2, 1], len(pool.paths), len(x))
     outputs = []
     for sign in (-1., 1.):
         x[:, 1, 1] = sign * path_search._SCORE_TOLERANCE / 20
-        grid = SimpleNamespace(pair=x.reshape(len(x), -1), **args)
-        outputs.append(path_search._cover(grid, None))
+        tables = [np.exp(x), np.ones((len(x), 1, 1))]
+        ids, _, ties, *_ = path_roster._greedy(tables, pool, costs, 1, map)
+        assert ties == 1
+        outputs.append(pool.paths[ids])
     np.testing.assert_array_equal(outputs[0], outputs[1])
-    assert outputs[0].shape == (1, 1)
+
+
+def test_repair_precedes_count_for_both_nominations():
+    # A shared local row is used by different complete chromosomes.
+    # The actual mesh delivers a wider panel than the direct start.
+    truth, result = staggered(carriers="mixed")
+    parent, = [e for e in result.history if e["operation"] == "parent search"]
+    for events in (result.history, parent["edits"]):
+        operations = [e["operation"] for e in events]
+        initial = operations.index("initial")
+        assert operations[initial+1] == "initial refinement"
+        assert operations.index("count") > initial+1
+    assert len(result.frequency) == len(truth)

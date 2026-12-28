@@ -12,6 +12,10 @@ import numpy as np
 
 from .path_search import _SCORE_TOLERANCE
 
+# Histories per endpoint on the first pass, independent of the
+# inferred founder count. One source for search and admission.
+OPENING = 32
+
 
 @dataclass(frozen=True)
 class Cut:
@@ -193,7 +197,7 @@ def _walk(widths, mesh, limits, direction, cuts):
     return _unique(np.vstack(saved))
 
 
-def beam(widths, edges, quota=16, *, overrides=None, horizon=None):
+def beam(widths, edges, quota=OPENING, *, overrides=None, horizon=None):
     """Search a bounded batch of components and return the deduplicated archive.
 
     edges[i,j] contains a log transition matrix with the lower component

@@ -1,0 +1,317 @@
+"""Shared local words, live end-to-end joins and owner comparisons."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from haploom import path_data, path_directed, path_donor, path_resolution, path_sum
+from haploom import path_search as search
+
+
+def component(mass):
+    # Two changes of alias membership within the first and last shared
+    # stretches. The zero gap separates two different local dictionaries.
+    rows = np.array([3, 3, 2, 4, 4, 4, 2, 3])
+    paths = np.array(
+        [[0, 0, 1, 2], [0, 0, 1, 2], [0, 1, 1, 0], [1, 1, 3, 2], [1, 1, 3, 2], [1, 1, 3, 2], [1, 0, 1, 0], [0, 1, 2, 2]]
+    )
+    gaps = np.array([0.01, 0.04, 0.0, 0.03, 0.02, 0.07, 0.01])
+    offsets = np.r_[0, np.cumsum((rows + 1) ** 2)]
+    spans = np.array([[0, 2], [2, 3], [3, 6], [6, 7], [7, 8]])
+    rng = np.random.default_rng(324100)
+    transfer = rng.normal(-0.4, 1.0, (19, offsets[-1], 2))
+    scores = []
+    for lo, hi, w in zip(offsets[:-1], offsets[1:], rows, strict=True):
+        block = transfer[:, lo:hi].reshape(len(transfer), w + 1, w + 1, 2)
+        scores.append(path_data.marginal_scores(block).reshape(len(transfer), -1))
+    grid = search.Grid(np.hstack(scores), offsets, rows, gaps, spans, np.arange(len(rows)), mass, transfer)
+    return grid, paths
+
+
+@pytest.mark.parametrize("mass", [0.0, 0.025])
+def test_ordered_tract_substitutions_equal_full_recomputation(mass):
+    g, x = component(mass)
+    p = search.fit(g, x)
+    price = search._path_prior(g, x)
+
+    def key(trial):
+        return tuple(map(tuple, trial))
+
+    seen = {}
+    for cell in (g, replace(g, basis=path_sum.centered(g.transfer, g.offsets, map))):
+        m = cell.messages(p, flanks=True, scales=True)
+        full = cell.messages(p, flanks=True, swaps=True)
+        assert m.swaps is None and m.scales is not None and full.swaps is not None
+        # Scale bookkeeping may differ by round-off across equivalent reductions.
+        np.testing.assert_allclose(m.scales, full.scales, atol=1.0e-8, rtol=1.0e-9)
+        options, gains, info = path_donor.scan(cell, p, m)
+        assert info["tested"] == info["eligible"] and info["visits"] <= info["budget"]
+        direct = {}
+        for (i, j, start, stop), recorded in zip(options, gains, strict=True):
+            other = x.copy()
+            other[start:stop, i] = x[start:stop, j]
+            assert key(other) not in direct
+            # The displaced local name remains represented.
+            assert np.all((x[start:stop] == x[start:stop, i, None]).sum(axis=1) > 1)
+            exact = search._fixed_gain(g, p, other, price)
+            # Regrouping samples and conditioning on the exterior flanks
+            # need only agree well below the scientific decision tolerance.
+            np.testing.assert_allclose(recorded, exact, atol=1.0e-8, rtol=1.0e-9)
+            direct[key(other)] = exact
+        assert min(direct.values()) < 0.0 < max(direct.values())
+        if seen:
+            assert direct.keys() == seen.keys()
+        seen = direct
+        limited, _, cut = path_donor.scan(cell, p, m, budget=len(x))
+        assert cut["omitted"] and cut["tested"] == len(limited)
+        assert cut["visits"] <= len(x) and cut["eligible"] == len(options)
+        assert cut["visits"] + cut["omitted_visits"] == info["visits"]
+
+
+@pytest.mark.parametrize("mass", [0.0, 0.025])
+def test_shared_donor_prefixes_end_branch_and_repeat(mass):
+    grid, paths = component(mass)
+    # The first trial ends at a branch. The second spells the same
+    # single-bin edit after trimming. Two siblings continue differently.
+    moves = [(0, 1, 0, 3), (0, 1, 2, 3), (0, 2, 2, 7), (0, 1, 0, 8),
+             (0, 1, 0, 2), (0, 1, 2, 7), (2, 3, 4, 8)]
+    base = search.fit(grid, paths)
+    expected = []
+    for i, j, a, b in moves:
+        trial = paths.copy()
+        trial[a:b, i] = paths[a:b, j]
+        likelihood = path_sum.score(*grid.args(trial, base.frequency))
+        expected.append((likelihood-base.log_likelihood).sum())
+    for cell in (grid, replace(grid, basis=path_sum.centered(grid.transfer, grid.offsets, map))):
+        msg = cell.messages(base, flanks=True, scales=True)
+        for options, target in ((moves, expected), (moves[::-1], expected[::-1])):
+            visits = sum(b-a for _, _, a, b in options)
+            scores = path_donor._score(cell, base, msg, options, visits)
+            # Common prefixes and fresh complete likelihoods use different reductions.
+            np.testing.assert_allclose(scores, target, atol=1.e-8, rtol=1.e-9)
+
+
+@pytest.mark.parametrize("mass", [0.0, 0.025])
+def test_both_directional_choices_telescope_to_one_signed_score(mass):
+    g, x = component(mass)
+    f = np.full(x.shape[1], 1.0 / x.shape[1])
+    p = search.Panel(x, f, 0.0, np.empty(0), False, 0)
+    state = g.messages(p, flanks=True)
+    p = replace(p, log_likelihood=state.log_likelihood)
+    prob = g.args(x, f)[3]
+    cost = search._path_prior(g, x)
+    expected = []
+    for view in (g, replace(g, basis=path_sum.centered(g.transfer, g.offsets, map))):
+        changes = path_directed.scan(view, x, prob, state)
+        assert len(changes) == 2
+        for i, (trial, events) in enumerate(changes):
+            direct = search._fixed_gain(g, p, trial, cost)
+            # Different reductions of both read orders accumulate over bins.
+            np.testing.assert_allclose(events[:, [0, 3]].sum(), direct, atol=1.0e-8, rtol=1.0e-9)
+            if view is g:
+                expected.append(trial)
+            else:
+                np.testing.assert_array_equal(trial, expected[i])
+
+
+@pytest.mark.parametrize("mass", [0.0, 0.025])
+def test_whole_panel_challenge_matches_fitted_flank_reuse(mass):
+    grid, paths = component(mass)
+    start = search.fit(grid, paths)
+    history, reference = [], []
+    actual = search._polish(grid, start, history, [], (path_directed.moves,))
+    expected = search._polish(grid, start, reference, [], (path_directed.moves,), swaps=True)
+    np.testing.assert_array_equal(actual.paths, expected.paths)
+    decisions = ("operation", "accepted", "reverse", "tied", "distinct", "reason")
+    assert [tuple(e.get(k) for k in decisions) for e in history] == [
+        tuple(e.get(k) for k in decisions) for e in reference
+    ]
+    # Comparing recomputed scores to conditioned flanks includes the zero gap.
+    np.testing.assert_allclose(actual.score, expected.score, atol=1.0e-8, rtol=1.0e-9)
+    np.testing.assert_allclose(
+        [e["fixed_gain"] for e in history if "fixed_gain" in e],
+        [e["fixed_gain"] for e in reference if "fixed_gain" in e],
+        atol=1.0e-8, rtol=1.0e-9,
+    )
+
+
+@pytest.mark.parametrize("mass", [0.0, 0.025])
+def test_noninitial_child_borrows_the_correct_pair_range(mass):
+    from haploom import path_hierarchy, path_mesh
+
+    grid, paths = component(mass)
+    grid = replace(grid, basis=path_sum.centered(grid.transfer, grid.offsets, map))
+    block = path_hierarchy._section(grid, 1, 4, map, [])
+    direct = replace(block, basis=None)
+    a, b = grid.spans[1, 0], grid.spans[3, 1]
+    assert block.basis[0] is grid.basis[0] and block.basis[1].flags.c_contiguous
+    np.testing.assert_array_equal(block.basis[2], grid.offsets[a:b+1])
+    panel = search.fit(direct, paths[a:b])
+    left, right = [cell.messages(panel, flanks=True, swaps=True) for cell in (direct, block)]
+    # Identical signed contractions grouped on local or absolute table offsets.
+    for field in ("log_likelihood", "draws", "left", "right", "scales", "swaps"):
+        np.testing.assert_allclose(getattr(left, field), getattr(right, field), atol=1.e-8, rtol=1.e-9)
+    raw = path_donor.scan(direct, panel, left)
+    reused = path_donor.scan(block, panel, right)
+    assert raw[0] == reused[0]
+    np.testing.assert_allclose(raw[1], reused[1], atol=1.e-8, rtol=1.e-9)
+    child = path_hierarchy.Child(0, len(block.spans), panel.paths, panel.frequency)
+    axis = np.arange(len(block.rows), dtype=float)
+    np.testing.assert_allclose(path_mesh.proxy(block, child, axis), path_mesh.proxy(direct, child, axis),
+                               atol=1.e-8, rtol=1.e-9)
+
+
+@pytest.mark.parametrize("mass", [0.0, 0.025])
+def test_paired_donor_uses_one_observation_and_both_path_priors(mass):
+    grid, x = component(mass)
+    # Moving row 2's private labels at [3,6) onto the redundant row 0
+    # connects its formerly free runs [2,3) and [6,8). The final bin
+    # contains four markers, so the three lengths in sites are 9, 1, 5.
+    head = (0, 2, 3, 6)
+    sites = 11
+    axis = np.r_[grid.starts, sites]
+    ranked, n = path_donor._openings(x, axis, [head], np.array([-1.]))
+    assert n == len(ranked) == 1 and ranked[0][:3] == (0, 2, 8)
+    np.testing.assert_allclose(ranked[0][3], -sites**2 / (9**2-1**2-5**2), atol=1.e-9)
+    mirrored, _ = path_donor._openings(x[::-1], sites-axis[::-1], [(0, 2, 2, 5)], np.array([-1.]))
+    assert mirrored[0][:3] == (0, 0, 6)
+    np.testing.assert_allclose(mirrored[0][3], ranked[0][3], atol=1.e-9)
+
+    panel = search.fit(grid, x)
+    base = search._path_prior(grid, x)
+    outer = [(2, h, 2, 8) for h in (0, 1, 3)]
+    openings = [head]*len(outer)
+    _, penalty = search._continuity(grid)
+    for cell in (grid, replace(grid, basis=path_sum.centered(grid.transfer, grid.offsets, map))):
+        msg = cell.messages(panel, flanks=True, scales=True)
+        gains = path_donor._score(cell, panel, msg, outer, 18, openings)
+        for edits in (openings, outer):
+            gains += path_donor._prior(x, penalty, *np.asarray(edits).T)
+        for (_, h, a, b), estimate in zip(outer, gains, strict=True):
+            changed = x.copy()
+            changed[3:6, 0] = x[3:6, 2]
+            changed[a:b, 2] = x[a:b, h]
+            assert all(set(u) == set(v) for u, v in zip(x, changed, strict=True))
+            # Both edits use the incumbent's original rows, including a reciprocal change.
+            exact = search._fixed_gain(cell, panel, changed, base)
+            np.testing.assert_allclose(estimate, exact, rtol=1.e-9, atol=1.e-8)
+        single = x.copy()
+        single[3:6, 0] = x[3:6, 2]
+        initial = np.array([search._fixed_gain(cell, panel, single, base)])
+        offers, info = path_donor.relays(cell, panel, msg, [head], initial, sites, 18)
+        assert info["visits"] == 18 and info["tested"] == 3
+        np.testing.assert_allclose(info["best"], gains.max(), rtol=1.e-9, atol=1.e-8)
+        for _, changed, report in offers:
+            np.testing.assert_allclose(report["proposed_gain"], search._fixed_gain(cell, panel, changed, base),
+                                       rtol=1.e-9, atol=1.e-8)
+        rejected, info = path_donor.relays(cell, panel, msg, [head], initial, sites, 17)
+        assert not rejected and info["omitted"] == 1 and info["visits"] == 0
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shared_arm_transfer_treats_two_end_changes_as_one_history(reverse):
+    """A transferred middle and an exchanged tail restore two real founder rows."""
+    from itertools import combinations_with_replacement
+    from haploom import chromosome
+    from haploom.local import LocalResult
+
+    start = np.array([[0, 0, 0, 0, 0], [1, 0, 1, 0, 1], [2, 2, 0, 2, 2]]).T
+    truth = np.array([[0, 0, 1, 0, 1], [1, 0, 1, 0, 0], [2, 2, 0, 2, 2]]).T
+    if reverse:
+        start = start[::-1, ::-1].copy()
+        truth = truth[::-1, ::-1].copy()
+    rows = np.repeat(np.eye(3, dtype=np.int8), 3, axis=1)
+    panel = chromosome._Selected(rows, rows.astype(float), np.ones_like(rows, float),
+                                 np.broadcast_to(np.arange(3)[:, None], rows.shape), np.zeros(9))
+    blocks = [LocalResult(t, t+9, t+np.arange(9), None, panel) for t in range(0, 45, 9)]
+    haplotypes = np.hstack([rows[words] for words in truth])
+    a, b = np.array(list(combinations_with_replacement(range(3), 2))*4).T
+    dose = haplotypes[a]+haplotypes[b]
+    observed = np.ones_like(dose, bool)
+    gl = np.where(dose[..., None] == np.arange(3), 0., -8.)
+    data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), observed,
+                                  1+np.arange(len(gl[0])), depth=observed*14, outlier=.001)
+    g = search.prepare(data, blocks, np.repeat(np.arange(5)*.002, 9), .005, map)
+    baseline = search.fit(g, start)
+    events, rivals = [], []
+    result = path_donor.handover(g, baseline, events, rivals)
+    assert search._signature(result.paths) == search._signature(truth)
+    event, = events
+    assert event["accepted"] and event["gain"] > 1.
+    assert event["visits"] <= event["budget"] and 0 < event["refits"] <= 3
+    # Exterior flanks and full recomputation use different reduction orders.
+    exact = search._fixed_gain(g, baseline, result.paths, search._path_prior(g, start))
+    np.testing.assert_allclose(event["fixed_gain"], exact, atol=1.e-7, rtol=1.e-8)
+    delta = search._roster_score(g, search.fit(g, result.paths, baseline.frequency))
+    delta -= search._roster_score(g, baseline)
+    np.testing.assert_allclose(event["gain"], delta, atol=1.e-7, rtol=1.e-8)
+    assert any(search._signature(q.paths) == search._signature(start) for q in rivals)
+    assert all(q.score < result.score for q in rivals)
+    # The clean solution and a genuine unresolved owner both stay put.
+    assert path_donor.handover(g, result, [], rivals.copy()) is result
+    withheld = replace(baseline, tied_origins=((0, 0., (0,)),))
+    assert path_donor.handover(g, withheld, [], []) is withheld
+
+
+def test_disagreement_cut_by_independent_redraw_preserves_each_local_opportunity():
+    # One continuous disagreement at 2, 3 and 4 has a full reset in it.
+    # The neighboring tracts are still candidates on their own side.
+    x = np.column_stack((np.zeros(7, int), [1, 0, 1, 1, 1, 0, 1]))
+    rates = np.array([.01, .02, 1., 0., .01, .02])
+    choices, count, _ = path_donor._brackets(x, rates)
+    assert count == len(choices) == 8
+    assert set(map(tuple, choices[:, 2:4])) == {(0, 3), (3, 7)}
+    assert np.all((choices[:, 3] <= 3) | (choices[:, 2] >= 3))
+    intact, _, _ = path_donor._brackets(x, np.zeros_like(rates))
+    assert (0, 7) in set(map(tuple, intact[:, 2:4]))
+
+
+def test_whole_arm_screen_keeps_complete_contact_classes():
+    # A repetitive shared tract exercises the clipped visit allowance.
+    rng = np.random.default_rng(89406)
+    x = rng.integers(0, 4, (191, 30))
+    reset = np.full(len(x)-1, .01)
+    choices, eligible, budget = path_donor._brackets(x, reset)
+    assert eligible > len(choices) > 0
+    assert (choices[:, 3]-choices[:, 2]).sum() <= budget
+    reverse, total, _ = path_donor._brackets(x[::-1, ::-1], reset[::-1])
+    assert total == eligible
+    mirrored = {(29-i, 29-j, 191-b, 191-a, 191-d, 191-c) for i, j, a, b, c, d in choices}
+    assert mirrored == set(map(tuple, reverse))
+
+
+def test_contested_donor_ties_cannot_select_the_first_intersecting_word():
+    paths = np.array([[0, 1, 2], [0, 1, 2], [0, 1, 2], [0, 1, 2]])
+    history = []
+    options = [(0, 1, 1, 3), (0, 2, 1, 3)]
+    assert not list(path_donor.moves(paths, options, np.array([2.0, 2.0 + 1.0e-9]), history))
+    assert history[0]["omitted"] == 2
+    assert set(history[0]["affected"]) == {(0, 1), (0, 3)}
+
+
+def test_unchanged_observations_do_not_vote_twice_for_the_same_roster():
+    # With neutral evidence only the transition of shared group membership
+    # distinguishes these two arrangements. Both have three distinct paths.
+    size = 3
+    rows = np.full(size, 2)
+    terms = np.full((4, 9 * size, 2), -np.log(2.0))
+    grid = search.Grid(
+        np.zeros(terms.shape[:2]),
+        9 * np.arange(size + 1),
+        rows,
+        np.full(size - 1, 0.015),
+        np.column_stack((np.arange(size), np.arange(1, size + 1))),
+        np.arange(size),
+        0.01,
+        terms,
+    )
+    lasting = search.fit(grid, np.array([[0, 0, 1], [0, 0, 1], [0, 1, 1]]))
+    transient = search.fit(grid, np.array([[0, 0, 1], [0, 1, 0], [0, 1, 1]]))
+    for candidates in ((lasting, transient), (transient, lasting, transient)):
+        history = []
+        rivals = []
+        selected = path_resolution._representative(grid, candidates, history, rivals)
+        assert len(rivals) == 1
+        np.testing.assert_array_equal(selected.paths, lasting.paths)
+        assert np.ptp(history[0]["scores"]) > search._SCORE_TOLERANCE
