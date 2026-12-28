@@ -10,7 +10,7 @@ from threading import Barrier
 import numpy as np
 import pytest
 
-from haploom import kernels, observation_report, records
+from haploom import kernels, observation_report, records, runs
 from haploom.observation_report import report
 from haploom.records import ObservationReader, observation_reader, observation_writer
 from haploom.resources import NodeBudget, _workload
@@ -111,7 +111,7 @@ def test_preserve_unowned_collisions(tmp_path, name):
     saved = _stamp(unrelated)
     with pytest.raises(FileExistsError, match="report"):
         report(products, output, _budget())
-    assert list(output.iterdir()) == [unrelated]
+    assert set(output.iterdir()) == {unrelated, output / runs._LOCK}
     assert _stamp(unrelated) == saved
 
 
@@ -158,7 +158,7 @@ def test_metadata_waits_for_admission_then_succeeds_with_room(tmp_path, monkeypa
         assert sibling.reserve(parked)
         with pytest.raises(TimeoutError):
             report(products, output, budget, timeout_s=.05)
-        assert not reads and not list(output.iterdir())
+        assert not reads and set(output.iterdir()) == {output / runs._LOCK}
         assert budget.snapshot().reserved_bytes == baseline.reserved_bytes + parked
         sibling.retired(parked)
     assert report(products, output, budget, timeout_s=5)["written"] == 3
@@ -350,4 +350,4 @@ def test_grant_too_small_is_reported_before_output_publication(tmp_path):
     budget = NodeBudget(1, 500, resident_bytes=0)
     with pytest.raises(MemoryError, match="insufficient"):
         report(products, output, budget)
-    assert not budget.snapshot().cpus and not list(output.iterdir())
+    assert not budget.snapshot().cpus and set(output.iterdir()) == {output / runs._LOCK}

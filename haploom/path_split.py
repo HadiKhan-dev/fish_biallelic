@@ -34,6 +34,7 @@ class Splits:
     affected: tuple[tuple[int, int], ...]
     endpoints: tuple = ()
     ends_omitted: int = 0
+    narrower: Splits | None = None
 
 
 @njit(cache=True, nogil=True)
@@ -207,12 +208,14 @@ def _eligible(prefix, suffix, b, row):
     return forward, reverse, total
 
 
-def split_moves(grid, panel, *, messages, limit=None):
+def split_moves(grid, panel, *, messages, limit=None, next_limit=0):
     """Rank one best split per slot and one best simple addition per cut.
 
     Rank a repeated panel by its strongest cut. Keep at most K complete
     proposals, withholding ties that cannot fit in full. Work O(B N K³),
     storage O(B N K²) with one pair of prepared orientations per cut.
+    When requested, also select the next budget from the same complete
+    ranking. A tie crossing that budget can change the affected rows.
     """
     paths = panel.paths
     bins, k = paths.shape
@@ -270,7 +273,7 @@ def split_moves(grid, panel, *, messages, limit=None):
                 for side, i, j in np.argwhere(endpoints > tol)]
         return edits, record, bound, ends
 
-    ranks, replacements, tied, affected = {}, {}, [], set()
+    ranks, replacements, tied, tied_rows = {}, {}, [], set()
     floor = -np.inf
     following = np.full((k, k), bins, np.int64)
     # As cuts move left, only the next mismatch for each pair changes.
@@ -283,7 +286,7 @@ def split_moves(grid, panel, *, messages, limit=None):
         floor = max(floor, bound)
         if record:
             tied.append(record)
-            affected.update((a, b) for a in record["rows"])
+            tied_rows.update((a, b) for a in record["rows"])
         for edit in ends:
             _, i, j, side, gain = edit
             # _signature removes the left source of a splice. For a
@@ -303,15 +306,20 @@ def split_moves(grid, panel, *, messages, limit=None):
             key = tuple(sorted((word, n) for word, n in changes.items() if n))
             if key not in ranks or gain > ranks[key][-1]+tol:
                 ranks[key] = edit
-    ranked, floor = _rank(ranks, limit, floor, tol)
-    ends, cutoff = _rank(replacements, limit, -np.inf, tol)
-    if len(ranked) < limit:
-        for b, i, j, h, gain in ranks.values():
-            if abs(gain-floor) <= tol:
-                affected.update(((i, b), (j, b), (h, b)))
-    if len(ends) < limit:
-        for b, i, j, _, gain in replacements.values():
-            if abs(gain-cutoff) <= tol:
-                affected.update(((i, b), (j, b)))
-    unresolved = tuple(sorted(affected))
-    return Splits(ranked, total-len(ranked), tuple(tied), unresolved, ends, len(replacements)-len(ends))
+
+    def select(limit, narrower=None):
+        affected = tied_rows.copy()
+        ranked, threshold = _rank(ranks, limit, floor, tol)
+        ends, cutoff = _rank(replacements, limit, -np.inf, tol)
+        if len(ranked) < limit:
+            for b, i, j, h, gain in ranks.values():
+                if abs(gain-threshold) <= tol:
+                    affected.update(((i, b), (j, b), (h, b)))
+        if len(ends) < limit:
+            for b, i, j, _, gain in replacements.values():
+                if abs(gain-cutoff) <= tol:
+                    affected.update(((i, b), (j, b)))
+        unresolved = tuple(sorted(affected))
+        return Splits(ranked, total-len(ranked), tuple(tied), unresolved, ends, len(replacements)-len(ends), narrower)
+
+    return select(limit, select(next_limit) if next_limit else None)

@@ -168,6 +168,73 @@ def test_marker_prediction_marginalizes_aliases_and_the_unknown_partner():
     _close(actual, np.where(seen.T, np.log(expected), 0.))
 
 
+def test_erasure_uses_the_exterior_once_and_preserves_unknown_link_limits():
+    from haploom.path_calibration import _erasure
+
+    prior = np.array([[.25, .25], [.25, .25]])
+    pair = np.array([prior, [[.25, .5], [0., .25]], [[1., 0.], [0., 0.]], [[.5, 0.], [0., .5]]])
+    ratio = np.log(np.array([[.003, 12., .3, 1.7], [9., .02, 8., .4]]))
+    original = ratio.copy()
+    w = _erasure(ratio, pair, prior)
+    # The resolved pair differs from the prior with probability 3/4
+    # under both couplings. For the last row 1/2 versus 3/4 differ.
+    _close(w, [0., 0., 1., 2./3])
+    # Dividing by the response at unit detachment removes a constant
+    # independent of the rate. Compare the complete factors at once.
+    for e in (0., .08, .52, 1.):
+        x = np.exp(original)
+        factor = (1.-e*w)*x + e*w
+        _close(((1.-e)*np.exp(ratio)+e) * ((1.-w)*x+w), factor)
+    other = np.array([[-np.inf, -np.inf, -np.inf, -np.inf]])
+    _erasure(other, pair, prior)
+    _close(other, [[0., 0., -np.inf, -np.inf]])
+
+
+def test_chance_disagreement_preserves_near_certain_pairs():
+    from haploom.path_calibration import _erasure
+
+    # One small absolute variation can separate distributions by
+    # almost all their potential disagreement. Retain both weights
+    # even when the normalized exposure rounds to one.
+    for p in (1.e-5, 1.e-8, 1.e-12):
+        prior = np.outer([1.-p, p], [1.-p, p])
+        rare = p*p
+        law = np.outer([1.-rare, rare], [1.-rare, rare])
+        pair = np.stack((prior, law, [[1., 0.], [0., 0.]]))
+        values = np.array([[-2.]*3, [75.]*3])
+        w = _erasure(values, pair, prior)
+        # Unordered two-allele laws with tail k = 2p - p².
+        # Only the dominant homozygote gains probability.
+        tail, left = (2.-p)*p, (2.-rare)*rare
+        moved = tail-left
+        slack = (1.-tail)*left + 2.*rare*(1.-rare)*(1.-2.*p*(1.-p)) + rare*rare*(1.-p*p)
+        _close(w, [0., moved/(moved+slack), 1.])
+        _close(values[:, 0], np.zeros(2))
+        _close(values[:, 2], [-2., 75.])
+        _close(values[:, 1], np.log((moved+slack)/(slack+moved*np.exp([2., -75.]))))
+
+
+def test_discovered_homozygous_block_without_flanks_keeps_its_rows():
+    from haploom import chromosome, local
+    from haploom.dosages import cohort
+
+    bits = np.array([0, 1, 0, 0, 1, 1, 1, 0])
+    dosage = 2*np.repeat([bits, 1-bits], 8, axis=0)
+    reads = 6*dosage
+    p = np.array([.005, .5, .995])
+    gl = reads[..., None]*np.log(p) + (12-reads)[..., None]*np.log1p(-p)
+    seen = np.ones_like(dosage, bool)
+    _, q = cohort(gl, seen, leave_one_out=True)
+    bp = np.arange(8)*170 + 100
+    gaps = np.full(7, 1.e-5)
+    options = dict(depth=12*seen, outlier=.002)
+    panels = local.discover(gl, q, seen, gaps, np.ones(8, bool), np.ones(8), bp=bp, **options)
+    component, = chromosome.assemble(gl, q, seen, bp, gaps, panels, feedback_rounds=2, **options).components
+    assert sorted(component.calls.tolist()) == sorted([bits.tolist(), (1-bits).tolist()])
+    event, = [item for item in component.history if item["operation"] == "marker calibration"]
+    _close(event["mean_extra"], 0.)
+
+
 def test_feedback_estimates_once_and_uses_one_ordered_observation_law():
     from haploom import chromosome, local, path_calibration, path_data, path_search
 

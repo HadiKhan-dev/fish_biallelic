@@ -104,7 +104,7 @@ def _emissions(data, blocks, panel):
     return out
 
 
-def _enumerate(data, blocks, grid, panel, gaps, *, copies=1):
+def _enumerate(data, blocks, grid, panel, gaps, *, copies=1, physical=None):
     """Replace a site and score all ordered diploid histories *from scratch*."""
     k, n = 3, len(data.observed)
     p = np.r_[(1-grid.mass)*panel.frequency, grid.mass]
@@ -175,6 +175,8 @@ def _enumerate(data, blocks, grid, panel, gaps, *, copies=1):
                 joint = np.prod(scores, axis=1)**copies
                 for j in range(k):
                     total[j] += weight*(joint[[1, 0, 2]] if same[j] and flip else joint)
+            if physical is not None:
+                physical[t, f] = total[f]
             alleles[t] = np.maximum(total[:, :2], total[:, 2:])
         # All map distance lies at the central gap. Conditional on
         # at least one redraw the two donors are independent there,
@@ -214,6 +216,48 @@ def test_focal_substitution_against_every_donor_history(impossible, signed):
     other = novelty(*renamed, messages=msg)
     _close(other.contrast, expected[order])
     _close(other.support, support[:, order])
+
+
+@pytest.mark.parametrize("signed", [False, True])
+def test_a_supplied_donor_cannot_replace_a_bit_by_loss_of_the_copy(signed):
+    from haploom.path_novelty import conditional
+
+    args = _fixture(signed=signed)
+    expected = np.empty((4, 3, 3))
+    _enumerate(*args, physical=expected)
+    evidence = conditional(*args[:4])[0]
+    measured = np.exp(evidence[:, :, [3, 4, 2]])
+    # The centered implementation removes a common normalizer. Recover
+    # the physical probabilities up to that scalar and verify a cell
+    # on which loss would substitute a different value for a real bit.
+    _close(measured/measured.sum(-1, keepdims=True), expected/expected.sum(-1, keepdims=True))
+    assert np.any(expected[:, :, 2:] > 1.01*expected[:, :, :2])
+
+
+def test_donor_descriptors_need_only_the_local_rows_and_bin_geometry():
+    from dataclasses import replace
+    from haploom.path_novelty import conditional, descriptors
+
+    data, blocks, _, panel, _ = _fixture(signed=True, independent=True)
+    grid = prepare(data, blocks, np.array([0., .01, .02, .02]), .07, map)
+    paths = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 2]])
+    # Reassign a row within block one, then keep both sites of block two together.
+    geometry = SimpleNamespace(starts=grid.starts, spans=grid.spans)
+    values, groups = descriptors(blocks, geometry, paths)
+    _, pooled_values, pooled_groups, _ = conditional(data, blocks, grid, replace(panel, paths=paths), targets=1)
+    _close(values, pooled_values)
+    np.testing.assert_array_equal(groups, pooled_groups)
+    for site, rows in enumerate(paths[[0, 1, 2, 2]]):
+        release = blocks[site//2].selected
+        p = release.alt_probability[rows, site%2]
+        keep = release.row_orientation[rows, site%2]
+        alt = keep*p + (1.-keep)*(1.-p)
+        _close(values[site], np.column_stack((1.-alt, alt, p)))
+        np.testing.assert_array_equal(groups[site], release.orientation_groups[rows, site%2])
+    order = np.arange(30) % 3
+    expanded, signs = descriptors(blocks, geometry, paths[:, order])
+    _close(expanded, values[:, order])
+    np.testing.assert_array_equal(signs, groups[:, order])
 
 
 def test_private_support_is_reported_on_the_current_axis():

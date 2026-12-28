@@ -57,8 +57,16 @@ The copying frequencies are fitted from expected path starts and
 redraws. After the first update a bounded secant step uses the last
 two updates to speed convergence. The method checks the original
 fixed-point residual at every step and keeps the best observed panel
-score. The convergence flag describes that retained point. A later
-point can be closer to convergence yet score worse.
+score. If the final point converges and ties the best score within the
+existing comparison tolerance, the final point wins. An earlier
+point with a higher score beyond that tolerance remains selected.
+In the selection, search and decision records, `updates` is the one-based
+sweep selected for its score and `converged` describes that point.
+`sweeps` counts all evaluations of that fit and `terminal_converged`
+reports whether the final one met the same tolerance. A false terminal
+flag means the 16-sweep allowance was exhausted. A recorded panel
+without stopping diagnostics has null values for these two fields.
+Verification still uses the retained point and the existing omission check.
 
 At a site, the refit evaluates joint allele assignments within two
 changes of a proposed configuration and its complement. It also
@@ -284,11 +292,27 @@ variable-length component table so status can check the prefix before
 reserving memory for the evidence and history. A final commit distinguishes
 a completed empty chromosome from an interrupted run.
 
-On interruption the writer can discard bytes beyond the last committed
-frame. It reuses committed components and recomputes an unfinished one. The reader reports incompatible keys and
-malformed committed data. A different CPU grant does not change the
-scientific settings. Keep the original workspace until the copy and its
-status have been checked.
+The writer can discard bytes beyond the last committed frame. Within an
+unfinished component it saves progress after a completed feedback round
+and after the full panel search. The minimum interval is five minutes.
+Set `execution.progress_minutes` or `--progress-minutes` to zero to save at
+every eligible boundary. The interval and CPU grant are execution settings.
+
+The two provisional files `assembled.progress` and `assembled.previous`
+hold changed local selections by round and, when available, the winner
+and its competitors. The writer retires them after committing that
+component. On resume it restores the latest usable snapshot, rebuilds
+the grids and computes marker calibration from the first round's dictionary.
+It warns about damaged snapshots and recomputes the component if neither
+survives. Incompatible or damaged committed products still raise an error.
+
+Status reports provisional bytes separately. A copy keeps matching
+snapshots still available at transfer time. The assembly receipt records
+`feedback_reused`, `panels_reused` and `progress_bytes_written` on a fit.
+In `assembly_search.tsv` each selection's `changes` lists the original block
+ID and the first difference in the comparison. Reasons are `ties`,
+`candidate`, `count`, `calls`, `orientation` and `probability`.
+Keep the original workspace until the copy and its status have been checked.
 
 ## Interpreting the reports
 

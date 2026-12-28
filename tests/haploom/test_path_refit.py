@@ -376,3 +376,86 @@ def test_feedback_uses_physical_reach_and_withholds_without_an_outside_block():
     only = feedback(data, blocks[1:2], grid, panel)
     assert not only.witness.any()
     assert np.all(only.calls == -1)
+
+
+def test_identity_transmission_leaves_the_guarded_proposal_unchanged():
+    from haploom.path_refit import _proposal
+
+    for reach in (0, 200):
+        data, blocks, grid, panel = _feedback_fixture(reach=reach)
+        assignment = np.broadcast_to([0, 1], (5, 2))
+        a = feedback(data, blocks, grid, panel)
+        b = _proposal(data, blocks, grid, panel, map, transmission=(panel, assignment))
+        for key in ("calls", "witness", "split", "disputed"):
+            np.testing.assert_array_equal(getattr(a, key), getattr(b, key))
+        for key in ("alt_probability", "support"):
+            np.testing.assert_allclose(getattr(a, key), getattr(b, key), atol=1e-10, rtol=1e-9)
+
+
+def test_transmission_reassigns_the_same_emitted_pair_inside_a_bin(monkeypatch):
+    from dataclasses import replace
+    from haploom import path_refit, path_revision
+
+    data, blocks, grid, panel = _feedback_fixture()
+    # Physical indices 2, 3 and 4 are positions 1, 2 and 3 in the packed
+    # arrays. Two slots share a donor, then swap with the third. Finally
+    # all three copy one owner, so the other has no witness.
+    data = replace(data, log_ratio=data.log_ratio[:, [0, 1, 2, 2, 2, 5, 6]])
+    blocks[1].selected.failure_probability[:] = 0.
+    slots = np.array([0, 1, 0, 2])  # Last is the unexplained state.
+    # The original transfer uses a three by three table per bin.
+    lookup = grid.offsets[:-1, None, None]+3*slots[:, None]+slots[None, :]
+    emitted = replace(panel, paths=panel.paths[:, slots[:-1]], frequency=np.array([.3, .5, .2]))
+    rendered = path_revision._Revised(
+        grid.pair, np.arange(4)*len(slots)**2, grid.rows, grid.reset, grid.spans, grid.starts, grid.mass,
+        np.ascontiguousarray(grid.transfer[:, lookup.ravel()]))
+    h = np.array([[0, 1, 0], [0, 1, 0], [1, 0, 1], [0, 0, 0], [0, 1, 0]], np.int32)
+    original = path_refit._owner_pairs
+    chunks = []
+
+    def record(q, address, k):
+        chunks.append(q.shape)
+        result = original(q, address, k)
+        transform = np.eye(k+1)[np.r_[address, k]]
+        np.testing.assert_allclose(result, transform.T@q@transform, atol=1e-10, rtol=1e-9)
+        return result
+
+    monkeypatch.setattr(path_refit, "_owner_pairs", record)
+    out = path_refit._proposal(data, blocks, rendered, panel, map, (1, 2), transmission=(emitted, h))
+    np.testing.assert_array_equal(out.calls[:, 1:3], [[0, 1], [1, 0]])
+    assert out.split[:, 1:3].all()
+    assert out.calls[1, 3] == -1 and not out.witness[1, 3]
+    assert not out.witness[:, [0, 4]].any()
+    # The four ordered sample pairs and their neutral law, once per run.
+    assert chunks == [(5, 4, 4)]*3
+    chunks.clear()
+    h[2] = h[1]
+    path_refit._proposal(data, blocks, rendered, panel, map, (1, 2), transmission=(emitted, h))
+    assert chunks == [(5, 4, 4)]*2
+    # Removing both flanks leaves only the emitted neutral mass. Its
+    # projection for a single occupied owner differs from Q's two-row
+    # draw, but the dosage cannot become its own external witness.
+    h[:] = 0
+    data = replace(data, reach_bp=np.full(4, 200),
+                   log_ratio=np.broadcast_to(data.log_ratio[0], data.log_ratio.shape))
+    guarded = path_refit._proposal(data, blocks, rendered, panel, map, (1, 2), transmission=(emitted, h))
+    assert not guarded.witness.any()
+    assert (guarded.calls < 0).all()
+
+
+
+def test_ordinary_shares_one_sweep_at_the_original_frequencies():
+    from haploom.path_refit import _ordinary
+
+    for reach in (0, 200):
+        data, blocks, grid, panel = _feedback_fixture(reach=reach)
+        expected = feedback(data, blocks, grid, panel)
+        direct = grid.messages(panel, flanks=True)
+        (got, _, _), flanks = _ordinary(data, blocks, grid, panel, map, donors=True)
+        assert flanks.cavity is None
+        for field in ("calls", "split", "witness", "disputed"):
+            np.testing.assert_array_equal(getattr(got, field), getattr(expected, field))
+        # The omitted block must leave the separate signed flanks unchanged.
+        for a, b in ((got.alt_probability, expected.alt_probability), (got.support, expected.support),
+                     (flanks.left, direct.left), (flanks.right, direct.right)):
+            np.testing.assert_allclose(a, b, rtol=1.e-9, atol=1.e-9, equal_nan=False)

@@ -159,6 +159,13 @@ def test_only_a_supported_return_repairs_the_missing_split(mode, anchors, rounds
         assert np.all(result.origin[row, old[1] != repair[1]] & chromosome.REPLACED)
         event, = [e for e in result.history if e["operation"] == "revision"]
         assert event["span"] == (1, 3) and event["gains"]["tract"] > 50.
+        # A fifth stitched path fits the damaged sequence better, but
+        # the four-owner correction explains it without the extra path.
+        contest, = [e for e in result.history if e["operation"] == "parent comparison"]
+        assert contest["unedited"] > 40 and contest["count_margin"] < -5
+        assert not contest["accepted"]
+        # Full gains and the reported sensitivity are on the revised scale.
+        np.testing.assert_allclose(contest["total_gain"], contest["gain"], rtol=1e-8, atol=1e-8)
 
 
 @pytest.mark.parametrize("mode", ["clean", "site", "return", "suffix"])
@@ -264,7 +271,7 @@ def test_filling_one_label_cannot_split_a_different_unchanged_label(failure):
     view = path_revision._compose(data, blocks, grid, panel, edits, scratch)
     trial = path_search.fit(view, panel.paths)
     np.testing.assert_allclose(trial.log_likelihood, panel.log_likelihood, rtol=1e-8, atol=1e-8)
-    _, event = path_revision.compare(data, blocks, grid, panel, proposal, None, None)
+    _, event, _ = path_revision.compare(data, blocks, grid, panel, proposal, None, None)
     assert abs(event["gains"]["block fills"]) < 1e-8
     assert event["gains"]["block"] > 10.
 

@@ -914,37 +914,74 @@ def _refresh(q, log_ratio, background, observed, owners, exterior, failure):
     return proposal, split, disputed
 
 
-def _proposal(data, blocks, grid, panel, map_work, interval=None):
-    """Use one conditional law for any disjoint partition of the bins."""
+@njit(cache=True, nogil=True)
+def _owner_pairs(pairs, assignment, k):
+    """Push ordered pairs onto owners. The unexplained state remains last."""
+    address = np.empty(len(assignment)+1, np.int64)
+    address[:-1] = assignment
+    address[-1] = k
+    out = np.zeros((len(pairs), k+1, k+1))
+    for n in range(len(pairs)):
+        for i, a in enumerate(address):
+            for j, b in enumerate(address):
+                out[n, a, b] += pairs[n, i, j]
+    return out
+
+
+def _proposal(data, blocks, grid, panel, map_work, interval=None, *, transmission=None):
+    return _omissions(data, blocks, grid, panel, map_work, interval, transmission, False)[0]
+
+
+def _omissions(data, blocks, grid, panel, map_work, interval, transmission, flanks):
+    """Refit owner alleles using the ordered pairs outside each omitted span.
+
+    A transmitted row can copy different owners within one bin. Its path
+    determines the cavity, while the assigned owners share the allele.
+    Assignments use concatenated retained-site order, as do the results.
+    """
     indices = np.concatenate([b.indices for b in blocks])
     k = len(panel.frequency)
     shape = k, len(indices)
     result = Refreshed(np.full(shape, -1, np.int8), np.full(shape, .5), np.zeros(shape),
                        np.zeros(shape, bool), np.zeros(shape, bool), np.zeros(shape, bool))
+    emitted, assignment = (panel, None) if transmission is None else transmission
     if len(blocks) == 1:
-        return result  # No independent flank on either side.
+        # No independent witness, but donor scoring still needs both exterior messages.
+        return result, grid.messages(emitted, flanks=True) if flanks else None
     guards = _guards(data.bp[indices], data.reach_bp, grid)
     exterior = _outside_labels(panel.paths, grid.spans, guards)
     block_id = np.repeat(np.arange(len(grid.spans)), np.diff(grid.spans).ravel())
-    cavity = grid.messages(panel, spans=grid.spans, guards=guards).cavity
+    messages = grid.messages(emitted, spans=grid.spans, guards=guards, flanks=flanks)
+    cavity = messages.cavity
     failure = np.concatenate([b.selected.failure_probability for b in blocks])
-    p = np.r_[(1.-grid.mass)*panel.frequency, grid.mass]
+    p = np.r_[(1.-grid.mass)*emitted.frequency, grid.mass]
     neutral = np.outer(p, p)
     stops = np.r_[grid.starts[1:], len(indices)]
-    # The ordered caller map bounds outstanding bins. Tiles of one bin
-    # share the same contiguous pair buffer, including on the last contig.
+    # The ordered caller map bounds outstanding bins. All tiles up to
+    # the next assignment change share one N × (K+1)² pair buffer.
     step = _tile_sites(len(cavity), k)
-
     targets = range(len(stops)) if interval is None else range(*interval)
 
     def tiles():
         for b in targets:
             first, stop = grid.starts[b], stops[b]
-            q = _view(cavity[:, b], np.float64)
-            anchored = np.max(np.abs(q-neutral), axis=(1, 2)) > _ROUNDING
-            if anchored.any():
-                for start in range(first, stop, step):
-                    yield q, anchored, b, slice(start, min(stop, start+step))
+            # Push the neutral draw through the identical assignment.
+            source = _view(np.concatenate((cavity[:, b], neutral[None])), np.float64)
+            ends = (stop,)
+            if assignment is not None:
+                rows = assignment[first:stop]
+                changes = np.any(rows[1:] != rows[:-1], axis=1)
+                ends = np.r_[first+1+np.flatnonzero(changes), stop]
+            for end in ends:
+                pairs = source
+                if assignment is not None:
+                    pairs = _owner_pairs(source, _view(assignment[first], np.int64), k)
+                q = pairs[:-1]
+                anchored = np.max(np.abs(q-pairs[-1]), axis=(1, 2)) > _ROUNDING
+                if anchored.any():
+                    for start in range(first, end, step):
+                        yield q, anchored, b, slice(start, min(end, start+step))
+                first = end
 
     def refresh(tile):
         q, anchored, b, out = tile
@@ -961,7 +998,7 @@ def _proposal(data, blocks, grid, panel, map_work, interval=None):
 
     for _ in map_work(refresh, tiles()):
         pass
-    return result
+    return result, replace(messages, cavity=None) if flanks else None
 
 
 def feedback(data, blocks, grid, panel, *, map_work=map):
@@ -976,7 +1013,21 @@ def feedback(data, blocks, grid, panel, *, map_work=map):
     return _proposal(data, blocks, grid, panel, map_work)
 
 
+def _ordinary(data, blocks, grid, panel, map_work, *, donors=False):
+    """One sweep at the fitted frequencies for all requests on the original bins."""
+    from .path_tract import bracket
+
+    ordinary, messages = _omissions(data, blocks, grid, panel, map_work, None, None, donors or len(blocks) > 2)
+    first, stop, _ = bracket(grid, panel, messages) if len(blocks) > 2 else (0, 0, 0.)
+    return (ordinary, first, stop), messages
+
+
 def challenge(data, blocks, grid, panel, *, map_work=map):
+    proposal = _ordinary(data, blocks, grid, panel, map_work)[0]
+    return _complete(data, blocks, grid, panel, map_work, proposal)
+
+
+def _complete(data, blocks, grid, panel, map_work, proposal):
     """Compare ordinary and tract-wide revisions for selection and release.
 
     If both flanks point away from an inferred detour, omitting just one
@@ -985,10 +1036,8 @@ def challenge(data, blocks, grid, panel, *, map_work=map):
     for scoring, including all physical within-block source transitions.
     """
     from .path_revision import compare
-    from .path_tract import bracket
 
-    first, stop, _ = bracket(grid, panel) if len(blocks) > 2 else (0, 0, 0.)
-    ordinary = _proposal(data, blocks, grid, panel, map_work)
+    ordinary, first, stop = proposal
     span = joint = None
     if stop:
         lo = np.searchsorted(grid.spans[:,1], first, side="right")

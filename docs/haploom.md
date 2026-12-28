@@ -529,8 +529,9 @@ excluded from diploid scoring. Missed variants and zero coverage stay in scope.
   grants can change. `seed = "random"` reuses the recorded value on restart.
   Identical source files can move because their roles and contents identify
   them. The sibling `.draw.simulating` holds chromosome checkpoints until
-  publication. Leave it in place and use one writer per output. The filesystem
-  needs advisory locks, same-filesystem renames and hard links.
+  publication. Leave it in place and use one writer per output. The writer
+  locks the original `plan.json` file through publication. The filesystem
+  needs coherent file locks across hosts, same-filesystem renames and hard links.
 - Copying verifies the package and preserves every chromosome. Explicit
   `--reuse` checks the generating design and available input contents and
   allows new working maps or analysis settings. Use the same `--replicate`
@@ -1308,10 +1309,11 @@ Mismatches, damaged checked data and incomplete default reads raise
 `ValueError`. Filesystem errors propagate.
 
 Use a filesystem supporting coherent advisory locks, same-directory
-rename and durable file and directory sync. By default one writer locks
-the directory for the call. A competing exclusive writer raises
-`BlockingIOError`. With `cooperative=True` on all writers, Linux open
-file description locks protect individual sample ranges. The filesystem
+rename and durable file and directory sync. Keep the empty `.haploom.lock`
+in this directory across calls. Each writer takes an exclusive lock on
+this file by default. A conflicting writer raises `BlockingIOError`.
+With `cooperative=True` on all writers, the file lock is shared and
+Linux open file description locks protect individual sample ranges. The filesystem
 must provide coherent advisory and range locking across hosts. Each writer
 can continue elsewhere while a peer owns a range and returns the count
 of rows it wrote itself. A timeout never transfers a live claim. Each writer

@@ -14,6 +14,7 @@ import numpy as np
 
 from .ancestry import Ancestry
 from .execution import _run
+from .locking import _claim, _lock
 
 # This version binds the file layout AND the conditional calculation.
 # Bump it when either changes. All stored numerics are little-endian.
@@ -100,7 +101,7 @@ def _create(path, header, n, timeout):
         deadline = monotonic() + timeout
         while True:
             try:
-                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _lock(file)
                 break
             except BlockingIOError:
                 if monotonic() >= deadline:
@@ -310,7 +311,6 @@ def paint_to_directory(chromosomes, directory, *, cpus, batch_size, workspace_by
         raise ValueError("writing ancestry checkpoints requires a little-endian host")
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
-    directory_fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
     products, counts = {}, {}
     claims = _Claims(products) if cooperative else None
 
@@ -362,15 +362,18 @@ def paint_to_directory(chromosomes, directory, *, cpus, batch_size, workspace_by
                 for first, _ in rows:
                     claims.release((name, first))
 
-    try:
-        mode = fcntl.LOCK_SH if cooperative else fcntl.LOCK_EX
-        fcntl.flock(directory_fd, mode | fcntl.LOCK_NB)
-        _run(chromosomes, save, cpus, batch_size, workspace_bytes, available_bytes, timeout_s, budget, plan, claims)
-        return counts
-    finally:
-        os.close(directory_fd)
-        if claims is not None:
-            claims.close()
+    with _claim(root) as marker:
+        _lock(marker, shared=cooperative)
+        # Only fsync uses the directory itself. Keep the file claim
+        # until every sample range is released, including on failure.
+        directory_fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            _run(chromosomes, save, cpus, batch_size, workspace_bytes, available_bytes, timeout_s, budget, plan, claims)
+            return counts
+        finally:
+            os.close(directory_fd)
+            if claims is not None:
+                claims.close()
 
 
 def painting_status(directory, name):

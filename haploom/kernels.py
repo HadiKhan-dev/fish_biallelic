@@ -184,17 +184,27 @@ def _requirements():
             integer, t.Tuple((cube, cube, t.boolean[::1], real)), vector, vector)),
         "path-edits": ("path_edit", "_changes", None, (
             integer, integer, cube, ids, counts, ids, plane, plane, cube)),
+        "path-coarse": ("path_coarse", "_gains", None, (
+            matrix.copy(readonly=True), bp, floats, integer, counts.copy(readonly=True),
+            bp, floats, matrix.copy(readonly=True), matrix.copy(readonly=True),
+        )),
         "path-novelty-data": ("path_novelty", "_cells", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), matrix.copy(readonly=True),
-            matrix.copy(readonly=True), bp, bp, cube.copy(readonly=True), counts.copy(readonly=True),
+            matrix.copy(readonly=True), bp, integer, cube.copy(readonly=True), counts.copy(readonly=True),
             floats, cube.copy(readonly=True), bp, counts.copy(readonly=True), plane.copy(readonly=True),
-            plane.copy(readonly=True), integer, integer, cube, cube)),
+            plane.copy(readonly=True), integer, integer, cube)),
+        "path-history": ("path_novelty", "_history", None, (
+            cube.copy(readonly=True), counts.copy(readonly=True), cube.copy(readonly=True),
+            counts.copy(readonly=True), floats, counts, integer)),
         "path-novelty": ("path_novelty", "_donor", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), counts.copy(readonly=True), floats, integer)),
+        "path-refit-pairs": ("path_refit", "_owner_pairs", None, (
+            cube.copy(readonly=True), bp, integer)),
         "path-refit": ("path_refit", "_refit", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), cube.copy(readonly=True), flags,
             counts.copy(readonly=True), integer, integer, pair, matrix, matrix, t.boolean[:, ::1])),
         "path-calibration": ("path_calibration", "_integrate", None, (matrix, vector, real)),
+        "path-exposure": ("path_calibration", "_erasure", None, (matrix, cube.copy(readonly=True), matrix)),
         "path-forecast": ("path_calibration", "_forecast", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), flags, cube.copy(readonly=True),
             bp, bp, cube.copy(readonly=True), counts.copy(readonly=True), floats, matrix)),

@@ -215,10 +215,10 @@ def _run_commands(commands):
             task.add_argument("--memory-limit", help="total bytes or a binary size, such as 4GiB")
         if command in ("run", "init", "evidence", "assembly"):
             task.add_argument("--scratch", type=Path, help="directory for temporary mapped chromosome buffers")
+            task.add_argument("--progress-minutes", type=float)
         if command in ("run", "init", "evidence"):
             task.add_argument("--checkpoints", type=Path)
             task.add_argument("--exclude", action=_Names, nargs="*", help="analysis exclusions, empty to restore all")
-            task.add_argument("--progress-minutes", type=float)
         if command in ("run", "init", "evidence", "quality", "relatedness", "discovery", "assembly"):
             task.add_argument("--profile", action=argparse.BooleanOptionalAction, default=None)
             task.add_argument("--lanes", type=int, help="maximum open chromosome writers")
@@ -277,7 +277,8 @@ def _managed(args):
                 sys.stdout.write(f"Discovery {name} {row['state']} {row.get('error', '')}\n")
         for name, row in result.get("assembly", {}).items():
             if row["state"] != "missing":
-                sys.stdout.write(f"Assembly {name} {row['state']} {row.get('error', '')}\n")
+                progress = f", {row['progress_bytes']} bytes of saved progress" if row.get("progress_bytes") else ""
+                sys.stdout.write(f"Assembly {name} {row['state']}{progress} {row.get('error', '')}\n")
         if recent := result.get("latest"):
             sys.stdout.write(f"Last recorded invocation {recent['command']} {recent['state']} {recent['updated']}\n")
         return None

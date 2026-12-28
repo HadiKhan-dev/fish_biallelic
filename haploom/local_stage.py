@@ -1,6 +1,5 @@
 """Bind trained QC, family estimates and local panels under one node budget."""
 
-import fcntl
 import multiprocessing as mp
 import os
 from collections import deque
@@ -345,17 +344,6 @@ def _team_space(cpus, n, width, rows):
 
 
 @contextmanager
-def _try_exclusive(root):
-    """Acquire the exclusive directory lock without blocking, or raise BlockingIOError."""
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-    finally:
-        os.close(fd)
-
-
-@contextmanager
 def _jobs(client, shared, samples, width, rows=_INITIAL_ROWS, *, block_pool=None, sample_pool=None):
     space = partial(_space, samples, rows=rows)
     workspace, scratch = space(width)
@@ -542,7 +530,7 @@ def _publish(home, state, names, target, *, budget, timeout_s, note=None, lanes=
             raise ValueError("unexpected local report link")
         lock = folder if reading else path.parent
         lock.mkdir(parents=True, exist_ok=True)
-        with _try_exclusive(lock):
+        with runs._exclusive(lock):
             lock_wait = 0.0 if wait_started is None else monotonic() - wait_started
             with _workload(budget, budget.cpus, budget.capacity, timeout_s) as client:
                 start = monotonic()

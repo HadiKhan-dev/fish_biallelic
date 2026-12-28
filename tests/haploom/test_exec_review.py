@@ -2,6 +2,7 @@
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Barrier, Event
 
@@ -510,3 +511,37 @@ def test_completed_run_verifies_once_and_does_not_skip_excluded_requests(tmp_pat
     with pytest.raises(ValueError, match="damaged checkpoint"):
         runs.run(root, cores=1, stop_after="evidence", contigs=["y"])
     assert runs.run(root, cores=1, contigs=["x"])["state"] == "complete"
+
+
+def test_writer_claim_survives_retry_and_shards_share_only_their_revision(tmp_path):
+    root = tmp_path / "study"
+    root.mkdir()
+    marker = root / runs._LOCK
+    with runs._exclusive(root):
+        assert marker.is_file() and not marker.stat().st_size
+        inode = marker.stat().st_ino
+        with pytest.raises(BlockingIOError), runs._exclusive(root):
+            pytest.fail("competing writer entered")
+    home = runs._start(root, None, 1)
+    assert marker.stat().st_ino == inode
+    runs._publish(home / "run.json", {"code": {}})
+    with ExitStack() as first:
+        runs._record_code(home, "assembly", "first", 1, first)
+        with ExitStack() as second:
+            runs._record_code(home, "assembly", "first", 1, second)
+            first.close()
+            with pytest.raises(ValueError, match="earlier writer"), ExitStack() as other:
+                runs._record_code(home, "assembly", "later", 1, other)
+            with pytest.raises(BlockingIOError), runs._exclusive(home / "assembly"):
+                pytest.fail("exclusive claim while a shard is active")
+    with ExitStack() as writer:
+        runs._record_code(home, "assembly", "later", 1, writer)
+    assert runs._state(home)["pending_assembly"] == "later"
+
+
+def test_writer_claim_does_not_hide_unrelated_files(tmp_path):
+    (tmp_path / "notes").write_text("observations")
+    with pytest.raises(FileExistsError, match="new or empty"):
+        runs._start(tmp_path, None, 1)
+    assert (tmp_path / "notes").read_text() == "observations"
+    assert not (tmp_path / "storage.json").exists()

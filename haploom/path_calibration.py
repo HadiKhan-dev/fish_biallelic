@@ -1,9 +1,11 @@
-"""Conditional mark of discordance shared by the libraries at one site.
+"""Conditional discordance of flanking information shared at one site.
 
 Condition on a pilot of physical labels. For a library with predictive
-likelihood ratio x to its cohort, an additional background probability e
-changes the ratio to (1-e)x+e. At a site use either e=0 or a common
-arcsine-distributed e. Fit the mixture incidence once over the component.
+likelihood ratio x to its cohort, let w be the fraction of the unordered
+pair law changed by evidence beyond this block and read reach,
+relative to the natural variation of these pairs. A common discordance at rate e erases that supporting fraction
+with probability w e. The ratio becomes (1-w e)x+w e. At a site use
+either e=0 or a common arcsine-distributed e. Fit the incidence once.
 Each prediction omits the library's own factor from that site's update.
 
 The pilot and the incidence are fitted on this cohort. This is a
@@ -235,7 +237,59 @@ def _forecast(ratio, background, observed, cavity, labels, sites, alleles, group
             result[t, n] = np.logaddexp(np.logaddexp(homo, log(het)+h), log(q[k, k]))
 
 
-def _predictions(data, blocks, grid, sites):
+@njit(cache=True, nogil=True)
+def _erasure(values, pair, prior):
+    """Condition the existing two-component integral on an observable link.
+
+    The minimum probability of different pairs under a coupling is
+    their total variation. Divide by disagreement on independent draws
+    from the same two laws. This measures the fraction of chance
+    disagreement attributable to their different distributions. A
+    resolved pair has full exposure even when it was common before.
+    A pure order flip exposes no dosage information. If neither law
+    can disagree there is no information about an erased link.
+
+    Dividing by (1-w)x+w, the response at e=1, gives the original
+    integrator an affine likelihood with endpoints x/((1-w)x+w), 1.
+    A neutral exterior contributes a constant even at an unsupported
+    dosage. The exposure remains a conditional approximation.
+    """
+    # Independent disagreement is moved mass m plus common slack
+    # sum min(u,b)(1-max(u,b)) for the two unordered laws. Compute
+    # both terms directly. Near a point prior, recover the difference
+    # for the modal homozygote by conservation of the other categories.
+    k = len(prior)
+    d = np.argmax(prior)//k  # modal row of the product prior
+    exposure = np.empty(len(pair))
+    for n, q in enumerate(pair):
+        up = down = common = tail = reference = 0.
+        for i in range(k):
+            for j in range(i+1):
+                if i == j == d:
+                    continue
+                u = q[i, j] if i == j else q[i, j] + q[j, i]
+                b = prior[i, j] if i == j else 2.*prior[i, j]
+                up += max(u-b, 0.)
+                down += max(b-u, 0.)
+                common += min(u, b)*(1.-max(u, b))
+                tail += u
+                reference += b
+        common += min(q[d, d], prior[d, d])*min(tail, reference)
+        moved = max(up, down)
+        if moved <= 0.:
+            exposure[n] = 0.
+            values[:, n] = 0.
+            continue
+        exposure[n] = moved/(moved+common)
+        # Keep both log weights even when exposure rounds to one.
+        a, b = log(moved), log(common)
+        normal = np.logaddexp(a, b)
+        for t in range(len(values)):
+            values[t, n] = normal-np.logaddexp(a-values[t, n], b)
+    return exposure
+
+
+def _link_rates(data, blocks, grid, sites):
     """O(N L K²) work. Each worker retains only one block's allele table."""
     from .path_refit import _guards
 
@@ -246,6 +300,9 @@ def _predictions(data, blocks, grid, sites):
     bg = _view(data.background, np.float64)
     seen = _view(data.observed, np.bool_)
     values = np.empty((len(sites), len(bg)))
+    draw = grid.args(panel.paths, panel.frequency)[3]
+    prior = np.outer(draw, draw)
+    exposure = np.empty((len(grid.starts), len(bg)))
 
     def tasks():
         for block, (a, b) in zip(blocks, grid.spans, strict=True):
@@ -259,19 +316,32 @@ def _predictions(data, blocks, grid, sites):
 
     def predict(job):
         j, part, p, groups, failure = job
-        _forecast(ratio, bg, seen, _view(cavity[:, j], np.float64),
+        pair = _view(cavity[:, j], np.float64)
+        _forecast(ratio, bg, seen, pair,
                   _view(panel.paths[j], np.int64), _view(sites[part], np.int64),
                   p, groups, failure, values[part])
+        exposure[j] = _erasure(values[part], pair, prior)
 
     for _ in grid.map_work(predict, tasks()):
         pass
-    return values
+    del cavity
+    incidence, rates = _rates(values, grid.map_work)
+    ends = np.r_[grid.starts[1:], len(sites)]
+
+    def scale(j):
+        part = slice(grid.starts[j], ends[j])
+        rates[part] *= exposure[j]
+        rates[part] *= seen[:, sites[part]].T
+
+    for _ in grid.map_work(scale, range(len(ends))):
+        pass
+    return incidence, rates
 
 
 def calibrate(data, blocks, grid, sites):
     """Fit once after re-selection has had a chance to repair the proposals."""
     work = grid.map_work
-    incidence, extra = _rates(_predictions(data, blocks, grid, sites), work)
+    incidence, extra = _link_rates(data, blocks, grid, sites)
     summary = dict(operation="marker calibration", incidence=float(incidence), sites=len(sites),
                    mean_extra=float(extra.mean()), max_extra=float(extra.max()))
     if incidence <= 0.:
@@ -285,7 +355,7 @@ def calibrate(data, blocks, grid, sites):
     def apply(first):
         tile = slice(first, first+step)
         index = sites[tile]
-        rate = np.where(data.observed[:, index], extra[tile].T, 0.)
+        rate = extra[tile].T
         # Redrawing from the same cohort leaves its marginal unchanged.
         # On the centered scale that log likelihood is already zero.
         ratio, skew = local._redraw(data.log_ratio[:, index], 0., rate, data.heterozygote_skew[:, index])

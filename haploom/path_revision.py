@@ -42,18 +42,31 @@ def _edits(blocks, grid, panel, update, changed):
     return labels, flip
 
 
-def _compose(data, blocks, grid, panel, edits, scratch):
+def _compose(data, blocks, grid, panel, edits, scratch, previous=None, *, spelling=None):
     """Recompose each edited bin. Its signed role persists across sites.
 
     A change may leave all one-site marginal likelihoods unchanged and
     still alter both end messages. Unedited bins reuse the two original
     transfer channels for each physical path pair, including its aliases.
+
+    With a previous label array the same buffer already represents those
+    edits on this panel and spelling. Only bins with a changed physical
+    owner need any writes. Returning to the original aliases restores
+    the original signed channels directly.
     """
     k = len(panel.frequency)
     labels, reversed_bits = edits
-    touched = np.logical_or.reduceat(labels.any(axis=0), grid.starts)
-    bins = np.flatnonzero(touched)
     widths = np.diff(np.r_[grid.starts, labels.shape[1]])
+    changed = labels.any(axis=0)
+    if spelling is not None:
+        # An inherited junction may change a label inside the original
+        # read interval. Preserve that entire interval's two channels.
+        changed |= np.any(spelling != np.repeat(panel.paths, widths, axis=0), axis=1)
+    touched = np.logical_or.reduceat(changed, grid.starts)
+    write = True if previous is None else np.logical_or.reduceat((labels != previous).any(axis=0), grid.starts)
+    keep = np.flatnonzero(write & ~touched)
+    bins = np.flatnonzero(write & touched)
+    touched &= write
     axis = np.flatnonzero(np.repeat(touched, widths))
     cuts = np.r_[0, np.cumsum(widths[bins])]
     source = np.repeat(bins, widths[bins])
@@ -62,7 +75,7 @@ def _compose(data, blocks, grid, panel, edits, scratch):
     alleles = np.empty((*shape, 4))
     groups = np.empty(shape, np.int64)
     failure = np.empty(len(axis))
-    rows = panel.paths[source]
+    rows = panel.paths[source] if spelling is None else spelling[axis]
     at = 0
     for block, (a, z) in zip(blocks, grid.spans, strict=True):
         stop = at + widths[a:z][touched[a:z]].sum()
@@ -75,6 +88,8 @@ def _compose(data, blocks, grid, panel, edits, scratch):
         groups[part] = group[col[:, None], rows[part]]
         failure[part] = fail[col]
         sites[part] = block.indices[col]
+        # Only the gathered slots are needed during the rest of the revision.
+        del values, group, fail, col
         at = stop
 
     flip = reversed_bits[:, axis].T
@@ -89,7 +104,6 @@ def _compose(data, blocks, grid, panel, edits, scratch):
     # dictionary and retain their share of this marker's redraw event.
     count = grid.rows[source] + distinct(owner) - distinct(rows)
     shares = redraw_share(failure, count)
-    keep = np.flatnonzero(~touched)
     labels = np.column_stack((panel.paths[keep], grid.rows[keep]))
     lookup = (grid.offsets[keep, None, None] + labels[:, :, None]*(grid.rows[keep]+1)[:, None, None]
               + labels[:, None, :])
@@ -140,15 +154,18 @@ def _competition(data, blocks, grid, panel, calls, proposals, gains):
     blank = bytes(calls.size)
     fits = {blank: base}
     choices = []
+    previous = None
 
     def prepare(proposal, change, need_transfer=False):
+        nonlocal previous
         edits = _edits(blocks, grid, panel, proposal, change)
         key = edits[0].tobytes()
         if key == blank:
             return key, grid
         view = None
         if need_transfer or key not in fits:
-            view = _compose(data, blocks, grid, panel, edits, scratch)
+            view = _compose(data, blocks, grid, panel, edits, scratch, previous)
+            previous = edits[0]
         return key, view
 
     def price(name, proposal, change, key, view):
@@ -184,7 +201,7 @@ def _competition(data, blocks, grid, panel, calls, proposals, gains):
                 take[bins] = keep
                 mask = fills | (change & np.repeat(take, np.diff(np.r_[grid.starts, calls.shape[1]])))
                 price(name+" conditional", proposal, mask, *prepare(proposal, mask))
-    return choices
+    return choices, max(fits.values(), key=lambda p: p.score)
 
 
 def _take(result, proposal, use):
@@ -199,11 +216,13 @@ def compare(data, blocks, grid, panel, ordinary, joint, span):
     A large gain filling a hole can otherwise hide a damaging replacement.
     Include the fills by themselves when both kinds of edits are present.
     On equal scores an abstention cannot contradict a witnessed bit.
+    Return the full winning fit for count sensitivity. Its absolute
+    value comes from the same fresh frequency fit as the source.
     """
     from .chromosome import _content
     from .path_refit import _splits
 
-    calls, _ = _content(blocks, grid, panel.paths)
+    calls = _content(blocks, grid, panel.paths)[0]
     record = dict(operation="revision", span=span, gains={}, winners=["source"])
     if joint is not None:
         # The longer omission changes the witness inside its own span.
@@ -222,9 +241,9 @@ def compare(data, blocks, grid, panel, ordinary, joint, span):
         if change.any():
             proposals.append((name, proposed, change))
     if not proposals:
-        return ordinary, record
+        return ordinary, record, path_search.fit(grid, panel.paths)
 
-    options = _competition(data, blocks, grid, panel, calls, proposals, record["gains"])
+    options, fitted = _competition(data, blocks, grid, panel, calls, proposals, record["gains"])
     top = max(record["gains"].values())
     winners = [key for key, gain in record["gains"].items() if top-gain <= path_search._SCORE_TOLERANCE]
     record["winners"] = winners
@@ -266,4 +285,4 @@ def compare(data, blocks, grid, panel, ordinary, joint, span):
         if result.split[:, out].any():
             _, group = np.unique(panel.paths[b], return_inverse=True)
             result.split[:, out] = _splits(group, result.calls[:, out]) & ~rejected[:, out]
-    return result, record
+    return result, record, fitted

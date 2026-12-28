@@ -95,12 +95,32 @@ def test_tied_three_cycle_is_invisible_to_single_transpositions():
     sites = np.array([17, 90])
     simple = identity(grid, base, [renamed], sites)
     assert not simple.flags and not simple.breaks
+    assert simple.margin is None
     assert len(_records(simple, "weakest")) == 3
     joint = identity(grid, base, [renamed, rival], sites)
     assert joint.breaks == (90,)
     conflict, = _records(joint, "history")
     assert conflict["alternative"] == 1 and conflict["rows"] == (0, 1, 2)
     _check(conflict["gap"], 0)
+    _check(joint.margin, 0.)
+
+    # The same alternative can have a raw score and then a controlled
+    # comparison after projection. Only the latter can bind. Its archive
+    # position is untouched by the earlier comparison or the relabelling.
+    from dataclasses import replace
+
+    settled = replace(base, first_rival=1)
+    stronger = replace(rival, score=base.score+8.)
+    lower = replace(rival, score=base.score-3.)
+    decision = identity(grid, settled, [stronger, renamed, lower], sites)
+    assert not decision.flags and not decision.breaks
+    _check(decision.margin, 3.)
+    assert [e["alternative"] for e in _records(decision, "tested")] == [2]
+    assert [e["alternative"] for e in _records(decision, "nomination")] == [0, 1]
+    tied = identity(grid, settled, [stronger, renamed, rival], sites)
+    assert tied.breaks == joint.breaks and tied.flags == joint.flags
+    _check(tied.margin, 0.)
+    assert _records(tied, "history")[0]["alternative"] == 2
 
 
 def test_partner_change_count_and_content_do_not_assert_a_global_break():
@@ -161,6 +181,45 @@ def test_joint_competitor_preserves_a_whole_row_even_when_its_prefix_is_duplicat
         ("history", 1, 1, (1, 2)),
         ("history", 2, 2, (1, 2)),
     ]
+
+
+@pytest.mark.parametrize("duplicates", [False, True])
+def test_content_tie_preserves_complete_words_but_not_a_missing_copy(duplicates):
+    from types import SimpleNamespace
+    from haploom.chromosome import _disputed_sites
+
+    # Only 101 loses a copy. With two identical copies, either is
+    # eligible. The intact 000 shares the middle label throughout.
+    paths = np.array([[0, 1, 1], [0, 0, 0], [0, 1, 1]])[:, :3 if duplicates else 2]
+    rival = paths.copy()
+    rival[1, 1] = 1
+    grid = _grid([np.ones((2, 3, 3))]*3, [.03, .03])
+    sites = np.arange(3)
+    labels = SimpleNamespace(calls=np.array([[0, 0, 0], [1, 1, 1]], dtype=np.int8))
+    block = SimpleNamespace(indices=sites, selected=labels)
+    for nominal, other in ((paths, rival[:, ::-1]), (paths[:, ::-1], rival)):
+        p, q = _panel(grid, nominal), _panel(grid, other)
+        _check(p.score, q.score)
+        decision = identity(grid, p, [q], sites)
+        record, = _records(decision, "content")
+        missing = nominal[0] == 1
+        assert record["rows"] == tuple(np.flatnonzero(missing))
+        calls = nominal.T.astype(np.int8)
+        mask = _disputed_sites([block], grid, nominal, [q], decision.intervals, calls)
+        np.testing.assert_array_equal(mask, missing[:, None] & (sites == 1))
+
+
+def test_content_and_flank_disputes_retain_their_distinct_exposed_rows():
+    x = np.array([[0, 1, 2, 3], [0, 0, 0, 0], [0, 1, 2, 3]])
+    y = np.array([[0, 1, 2, 3], [0, 1, 0, 0], [0, 1, 3, 2]])
+    # The intact 000 is present in both. The 101 row loses a label,
+    # while 202 and 303 also disagree on the linkage of their flanks.
+    expected = [("content", 1, 1, (1, 2, 3)), ("history", 1, 2, (2, 3))]
+    assert list(_histories(x, y)) == expected
+    assert list(_histories(x[::-1], y[::-1])) == expected
+    # A tied transmission with one extra copy can restore this label.
+    extra = np.column_stack((y, x[:, 1]))
+    assert not any(kind == "content" for kind, *_ in _histories(x, extra))
 
 
 def test_all_equally_supported_weak_cuts_survive_roundoff_and_reverse():

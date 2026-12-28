@@ -2,12 +2,17 @@
 
 import json
 import os
+import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
+from time import monotonic
 
 from . import chromosome, local_stage, local_store, records, runs
+from .local import LargerPanel
+from .local_release import _archive_room
+from .path_search import Panel
 from .quality_store import _metadata
 
 _VERSION = b"HLPTH005"
@@ -106,18 +111,138 @@ def read(path, key=None, *, threads=1):
         return chromosome.release(tuple(_components(file, entries, distribute)))
 
 
+def _slots(path):
+    return path.with_name(path.name + ".progress"), path.with_name(path.name + ".previous")
+
+
+def pending(path):
+    """Size just the descriptors of the two replaceable generations."""
+    result = {}
+    for slot in _slots(path):
+        try:
+            with slot.open("rb") as file:
+                stat = os.fstat(file.fileno())
+                try:
+                    frame = next(records._frames(file, records._PAYLOAD), None)
+                except ValueError:
+                    frame = None  # Report damage under the writer claim.
+                table = frame[1][1] if frame and frame[0] == stat.st_size else 0
+                result[slot] = stat.st_ino, stat.st_size, 32*table
+        except FileNotFoundError:
+            continue
+    return result
+
+
+def _pending_index(file, snapshot, *, verify=False):
+    """Matching fit and next component. A copy checks chunks without expanding arrays."""
+    fd = file.fileno()
+
+    def check(entry):
+        if "array" in entry:
+            for chunk in entry["array"][-1]:
+                records._checked(fd, chunk)
+        return entry
+
+    header, body = records._payload_index(file, visit=check if verify else None)["tuple"]
+    key, component, room = records._load(header, fd, map)
+    if key != snapshot.key or component != snapshot.components:
+        raise ValueError("assembly progress belongs to a different fit or component")
+    return room, body
+
+
+def _saved_rows(rounds, search):
+    """Size restored arrays independently of slack in the old grant.
+
+    The admission plan charges the source blocks and progress descriptors
+    separately. Retained ties can occupy more than the displayed width.
+    """
+    needed = 0
+    for _, changes in rounds:
+        for row in changes.values():
+            needed = max(needed, len(row.calls))
+            if row.search.candidates:
+                needed = max(needed, _archive_room(row.search, row.calls.shape[1]),
+                             max(len(c.panel) for c in row.search.candidates))
+    if search is not None:
+        winner, _, rivals = search
+        needed = max(needed, len(winner.frequency),
+                     max((len(r.frequency) for r in rivals), default=0))
+    return needed
+
+
 class _Writer:
-    def __init__(self, file, snapshot, entries, distribute):
+    def __init__(self, file, snapshot, entries, distribute, path, minutes):
+        self.path = path
+        self.pending = pending(path)
+        self.interval = 60*minutes
+        self.last = monotonic()
+        self.latest_valid = False
+        self.stats = dict(feedback_reused=0, panels_reused=0, progress_bytes_written=0)
         self.file = file
         self.snapshot = snapshot
         self.entries = entries
         self.distribute = distribute
+        self.required_rows = 0  # Live replan only. Saved generations carry their own capacity.
 
     def reload(self):
         """Recover the completed prefix while retaining the same writer claim."""
         self.snapshot, self.entries = _snapshot(self.file, self.snapshot.key)
         self.file.seek(self.snapshot.bytes)
         self.__dict__.pop("components", None)
+        self.pending = pending(self.path)
+        self.latest_valid = False
+
+    @property
+    def buffer(self):
+        return sum(size for _, _, size in self.pending.values())
+
+    def resume(self, room):
+        """Reopen after admission. Both rounds of local arrays and the
+        retained panel search already fit in chromosome.workspace.
+        """
+        for slot in self.pending:
+            try:
+                with slot.open("rb") as file:
+                    needed, body = _pending_index(file, self.snapshot)
+                    if room is not None and needed > room:
+                        raise LargerPanel(needed)
+                    raw = records._load(body, file.fileno(), self.distribute)
+            except ValueError as error:
+                warnings.warn(f"Ignoring unusable assembly progress at {slot} ({error})")
+                continue
+            rounds, search = _metadata(raw, writing=False)
+            rounds = [(row, {i: local_store._release(r) for i, r in delta.items()})
+                      for row, delta in rounds]
+            if search is not None:
+                winner, events, rivals = search
+                search = Panel(*winner), events, [Panel(*r) for r in rivals]
+            self.latest_valid = slot == _slots(self.path)[0]
+            self.stats.update(resumed_component=self.snapshot.components,
+                              feedback_reused=len(rounds), panels_reused=int(search is not None))
+            return rounds, search
+        if self.pending:
+            warnings.warn(f"Restarting assembly component {self.snapshot.components} at {self.path}")
+        return [], None
+
+    def save(self, rounds, search):
+        if monotonic()-self.last < self.interval:
+            return
+        latest, previous = _slots(self.path)
+        # On recovery from the previous generation, never rotate a damaged
+        # latest file onto the sole usable copy.
+        key = self.snapshot.key, self.snapshot.components, _saved_rows(rounds, search)
+        value = key, _metadata((rounds, search), writing=True)
+        self.stats["progress_bytes_written"] += records.write_payload(
+            latest, value, backup=previous if self.latest_valid else None)
+        self.latest_valid = True
+        self.last = monotonic()
+
+    def _retire(self):
+        if self.latest_valid or self.pending:
+            for slot in _slots(self.path):
+                slot.unlink(missing_ok=True)
+            self.pending.clear()
+            self.latest_valid = False
 
     @cached_property
     def components(self):
@@ -140,6 +265,8 @@ class _Writer:
         records._publish(self.file, start, [arrays, tables, pointer])
         self.snapshot = Progress(self.snapshot.key, False, self.snapshot.components+1, self.file.tell(),
                                  arrays, tables)
+        self._retire()
+        self.last = monotonic()
 
     def finish(self, assembly):
         if self.snapshot.complete or len(assembly.components) != self.snapshot.components:
@@ -147,14 +274,15 @@ class _Writer:
         start = records._begin(self.file, _VERSION)
         records._publish(self.file, start, [self.snapshot.arrays, self.snapshot.table_bytes, None])
         self.snapshot = replace(self.snapshot, complete=True, bytes=self.file.tell())
+        self._retire()
 
 
 @contextmanager
-def writing(path, key, *, threads=1):
+def writing(path, key, *, threads=1, progress_minutes=5):
     """Acquire the publication claim before inspecting the recoverable prefix."""
     path = Path(path)
     path.parent.mkdir(exist_ok=True, parents=True)
-    with local_stage._try_exclusive(path.parent), records._team(threads) as distribute:
+    with runs._exclusive(path.parent), records._team(threads) as distribute:
         with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o666), "r+b") as file:
             snapshot, entries = _snapshot(file, key)
             file.seek(snapshot.bytes)
@@ -165,15 +293,25 @@ def writing(path, key, *, threads=1):
                 records._publish(file, start, key)
                 records._sync_parent(path)
                 snapshot = Progress(key, bytes=file.tell())
-            yield _Writer(file, snapshot, entries, distribute)
+            yield _Writer(file, snapshot, entries, distribute, path, progress_minutes)
 
 
-def verify(path, key, *, threads=1):
+def verify(path, key, *, threads=1, provisional=None):
     """Read every committed island, including a prefix copied during a run."""
     with Path(path).open("rb", buffering=0) as file, records._team(threads) as distribute:
         snapshot, entries = _snapshot(file, key)
         for component in _components(file, entries, distribute):
             del component
+    for source, (inode, length, _) in (provisional or {}).items():
+        dest = path.with_name(source.name)
+        if not runs._copy_bytes(source, dest, length, inode=inode):
+            continue  # A live writer advanced beyond the requested cut.
+        try:
+            with dest.open("rb") as file:
+                _pending_index(file, snapshot, verify=True)
+        except ValueError as error:
+            warnings.warn(f"Skipping unusable assembly progress at {source} ({error})")
+            dest.unlink()
     return snapshot
 
 

@@ -21,6 +21,7 @@ from numba import literally, njit
 from . import path_data
 from .local_sweep import _LANES, _add, _log, _mix_orders, _mul, _outside
 from .local_release import redraw_share
+from .path_sum import _sum_log
 from .read_dependence import _view
 
 
@@ -299,25 +300,16 @@ def _sample(packet, linear):
 
 
 @njit(cache=True, nogil=True)
-def _cells(ratio, background, skew, rho, sites, bins, alleles, groups, failure, transfer, offsets, aliases,
-           left, right, first, stop, pooled, donors):
+def _cells(ratio, background, skew, rho, sites, b, alleles, groups, failure, transfer, offsets, aliases,
+           left, right, first, stop, pooled):
     """One sample batch over a whole bin. Keep the two sign totals separate."""
-    b = bins[0]
     labels = aliases[b]
-    width, k, m = len(sites), len(labels)-1, len(labels)
+    width, m = len(sites), len(labels)
     outside, starts, ends = np.empty(m), np.empty(m), np.empty(m)
     pairs = np.empty((m, m))
     prefix = np.empty((width, 4))
     work = np.empty((width, pooled.shape[1], 2, 4)), np.empty(width), np.empty((2, 3))
     support = np.zeros((stop-first, pooled.shape[1]))
-    if first == 0:
-        # All sample batches share these donor descriptors. Write them once.
-        for t in range(width):
-            for i in range(k):
-                a = labels[i]
-                donors[t, i, 0] = alleles[t, a, 2]
-                donors[t, i, 1] = alleles[t, a, 3]
-                donors[t, i, 2] = alleles[t, a, 0]
     for n in range(first, stop):
         head, tail = left[n, b], right[n, b]
         terms = transfer[n, offsets[b]:offsets[b+1]]
@@ -352,6 +344,17 @@ def _cells(ratio, background, skew, rho, sites, bins, alleles, groups, failure, 
 _RATES, _WEIGHTS = np.polynomial.laguerre.laggauss(16)
 _LOG_MASS = np.log(_WEIGHTS) - _RATES
 _POSITIVE = log(_WEIGHTS @ -np.expm1(-_RATES))
+
+
+@njit(inline="always")
+def _emission(x, donor, shared):
+    """A correlated sign uses the conditional bit. Otherwise marginalize the sign."""
+    if shared:
+        alt = donor[2]
+        ref, source = 1.-alt, 3
+    else:
+        ref, alt, source = donor[0], donor[1], 0
+    return np.logaddexp(log(ref) + x[source], log(alt) + x[source+1])
 
 
 @njit(cache=True, nogil=True)
@@ -395,12 +398,7 @@ def _ancestral(pooled, alleles, groups, fractions, focal, linear):
         for j in range(k):
             if j == focal:
                 continue
-            if groups[t, j] == groups[t, focal]:
-                alt = alleles[t, j, 2]
-                ref, source = 1.-alt, 3
-            else:
-                ref, alt, source = alleles[t, j, 0], alleles[t, j, 1], 0
-            emission[j] += np.logaddexp(log(ref) + x[source], log(alt) + x[source+1])
+            emission[j] += _emission(x, alleles[t, j], groups[t, j] == groups[t, focal])
             peak = max(peak, emission[j])
 
         # A plateau is one assignment. Only shift after accumulating
@@ -451,23 +449,52 @@ def _fractions(gaps):
     return gaps/span if span else np.zeros_like(gaps)
 
 
-def novelty(data, blocks, grid, panel, gaps, *, messages=None, targets=None):
-    """Test leading named rows against a mosaic of all their other donors.
+def _descriptor_arrays(blocks, paths):
+    shape = sum(len(block.indices) for block in blocks), paths.shape[1]
+    return np.empty((*shape, 3)), np.empty(shape, np.int64)
 
-    Supply the same informative blocks and fitted panel as grid, the
-    marker-to-marker gaps in Morgans in concatenated block order,
-    and optionally grid.messages(panel, flanks=True). Inputs are borrowed.
-    The caller's ordered map divides bins by sample and then by donor row.
-    Work O(N L K²). Besides shared pair messages and local
-    data, O(LK + NK) space and O(K² + NK + WK) per active worker for a
-    W-marker bin. Each worker handles one bin at a time.
+
+def _donor_bins(blocks, grid, paths, donors, groups):
+    """Write each bin's donor descriptors once and yield its inputs for carrier scoring."""
+    for block, (a, z) in zip(blocks, grid.spans, strict=True):
+        origin = grid.starts[a]
+        alleles, group, failure = path_data.site_alleles(block.selected)
+        indices = _view(block.indices, np.int64)
+        for b in range(a, z):
+            stop = grid.starts[b+1] if b+1 < z else origin + len(indices)
+            axis = slice(grid.starts[b], stop)
+            local = slice(grid.starts[b]-origin, stop-origin)
+            rows = paths[b]
+            # Marginal REF, marginal ALT and conditional ALT, in emitted order.
+            for column, source in enumerate((2, 3, 0)):
+                donors[axis, :, column] = alleles[local, rows, source]
+            groups[axis] = group[local, rows]
+            part = indices[local], b, alleles[local], group[local], failure[local]
+            yield axis, block.selected.row_orientation, rows, local, part
+
+
+def descriptors(blocks, grid, paths):
+    """Return donor probabilities [L,K,3] and orientation groups [L,K] without sample messages."""
+    blocks = tuple(blocks)
+    donors, groups = _descriptor_arrays(blocks, paths)
+    for _ in _donor_bins(blocks, grid, paths, donors, groups):
+        pass
+    return _view(donors, np.float64), _view(groups, np.int64)
+
+
+def conditional(data, blocks, grid, panel, *, messages=None, targets=None):
+    """Pool the six conditional log responses over carriers once per emitted role.
+
+    Return an owned [L,M,6] array of physical bit scores and a
+    distinct loss score in channel 2, donor descriptors [L,K,3]
+    (marginal REF, marginal ALT, conditional ALT), orientation groups
+    [L,K] and absolute sample influence [N,M]. M is the number of
+    leading roles challenged. A supplied bit must explain the reads
+    in its own right when selecting its donor history.
     """
     blocks = tuple(blocks)
-    k = len(panel.frequency)
-    sites = sum(len(block.indices) for block in blocks)
-    if k < 2 or gaps.shape != (sites-1,) or not np.all(np.isfinite(gaps) & (gaps >= 0.)):
-        raise ValueError("need at least two paths and finite nonnegative marker gaps")
-    fractions = _view(_fractions(gaps), np.float64)
+    donors, groups = _descriptor_arrays(blocks, panel.paths)
+    sites, k = groups.shape
     if messages is None:
         messages = grid.messages(panel, flanks=True)
     ratio = _view(data.log_ratio, np.float64)
@@ -480,37 +507,23 @@ def novelty(data, blocks, grid, panel, gaps, *, messages=None, targets=None):
     left, right = _view(messages.left, np.float64), _view(messages.right, np.float64)
     targets = k if targets is None else targets
     pooled = np.zeros((sites, targets, 6))
-    donors = np.empty((sites, k, 3))
-    groups = np.empty((sites, k), np.int64)
     support = np.zeros((len(ratio), targets))
-    bins = _view(np.repeat(np.arange(len(grid.starts)), np.diff(np.r_[grid.starts, sites])), np.int64)
-
     phase = []
 
     def tasks():
-        for block, (a, z) in zip(blocks, grid.spans, strict=True):
-            origin = grid.starts[a]
-            alleles, group, failure = path_data.site_alleles(block.selected)
-            indices = _view(block.indices, np.int64)
-            for b in range(a, z):
-                start = grid.starts[b] - origin
-                stop = grid.starts[b+1] - origin if b+1 < z else len(indices)
-                axis, local = slice(grid.starts[b], origin+stop), slice(start, stop)
-                rows = labels[b, :-1]
-                groups[axis] = group[local, rows]
-                phase.append((axis, block.selected.row_orientation, rows[:targets], local))
-                part = indices[local], bins[axis], alleles[local], group[local], failure[local]
-                # Amortize dispatch over roughly a million marker-pair
-                # terms while keeping each sample trajectory intact.
-                step = max(1, min(_LANES, (1 << 20) // ((stop-start)*(k+1)*(targets+1))))
-                for first in range(0, len(ratio), step):
-                    yield part, axis, slice(first, min(first+step, len(ratio)))
+        for axis, orientation, rows, local, part in _donor_bins(blocks, grid, panel.paths, donors, groups):
+            phase.append((axis, orientation, rows[:targets], local))
+            # Amortize dispatch over roughly a million marker-pair
+            # terms while keeping each sample trajectory intact.
+            step = max(1, min(_LANES, (1 << 20) // (len(part[0])*(k+1)*(targets+1))))
+            for first in range(0, len(ratio), step):
+                yield part, axis, slice(first, min(first+step, len(ratio)))
 
     def pool(job):
         part, axis, samples = job
         partial = np.zeros((len(part[0]), targets, 6))
         influence = _cells(ratio, background, skew, rho, *part, transfer, offsets, labels, left, right,
-                           samples.start, samples.stop, partial, donors[axis])
+                           samples.start, samples.stop, partial)
         return axis, samples, partial, influence
 
     for axis, samples, partial, influence in grid.map_work(pool, tasks()):
@@ -530,19 +543,135 @@ def novelty(data, blocks, grid, panel, gaps, *, messages=None, targets=None):
             flip = values[:, :, 3:] + np.log1p(-keep)[:, :, None]
         np.logaddexp(same, flip, out=values[:, :, :3])
         np.logaddexp(same[:, :, :2], flip[:, :, 1::-1], out=values[:, :, 3:5])
-        for offset in (0, 3):
-            bits = values[:, :, offset:offset+2]
-            np.maximum(bits, values[:, :, 2:3], out=bits)
 
     for _ in grid.map_work(combine, phase):
         pass
-    evidence = _view(pooled, np.float64)
-    groups = _view(groups, np.int64)
-    donors = _view(donors, np.float64)
+    return pooled, _view(donors, np.float64), _view(groups, np.int64), support
+
+
+def novelty(data, blocks, grid, panel, gaps, *, messages=None, targets=None):
+    """Test leading named rows against a mosaic of all their other donors.
+
+    Supply the same informative blocks and fitted panel as grid, the
+    marker-to-marker gaps in Morgans in concatenated block order,
+    and optionally grid.messages(panel, flanks=True). Inputs are borrowed.
+    The caller's ordered map divides bins by sample and then by donor row.
+    Work O(N L K²). Besides shared pair messages and local
+    data, O(LK + NK) space and O(K² + NK + WK) per active worker for a
+    W-marker bin. Each worker handles one bin at a time.
+    """
+    blocks = tuple(blocks)
+    sites = sum(len(block.indices) for block in blocks)
+    if len(panel.frequency) < 2 or gaps.shape != (sites-1,) or not np.all(np.isfinite(gaps) & (gaps >= 0.)):
+        raise ValueError("need at least two paths and finite nonnegative marker gaps")
+    evidence, donors, groups, support = conditional(data, blocks, grid, panel, messages=messages, targets=targets)
+    # Only the count comparison allows loss of the challenged copy.
+    # Profile it once across carriers for both the focal bit and all
+    # alternative words. A rendered donor cannot use this explanation.
+    for offset in (0, 3):
+        bits = evidence[:, :, offset:offset+2]
+        np.maximum(bits, evidence[:, :, 2:3], out=bits)
+    evidence = _view(evidence, np.float64)
+    fractions = _view(_fractions(gaps), np.float64)
+
     def compare(i):
         return _donor(evidence, donors, groups, fractions, i)
 
-    contrast = np.fromiter(grid.map_work(compare, range(targets)), float)
+    contrast = np.fromiter(grid.map_work(compare, range(evidence.shape[1])), float)
     total = support.sum(axis=0)
     fraction = np.divide(support.max(axis=0), total, out=np.zeros_like(total), where=total > 0.)
     return Novelty(contrast, support, fraction, fraction > .5)
+
+
+@njit(cache=True, nogil=True)
+def _history(pooled, emitted, owners, groups, rates, paths, i):
+    """One mapped forward sum and best path, sharing each site emission.
+
+    Keep the log forward, maximum and its emission-only anchor relative
+    to the same running log normalizer. Subtracting any common reference
+    emission would cancel. A redraw can return to the same owner.
+    """
+    n, k = owners.shape[:2]
+    start = -log(k)
+    forward = np.full(k, start)
+    # An intact anchor uses only the same forward sum. Allocate no
+    # trajectory or predecessor bits when no trace was requested.
+    tracing = paths.size != 0
+    best = forward[:k if tracing else 0].copy()
+    anchor = np.zeros(len(best))
+    jump = np.zeros((len(paths), (k+7)//8), np.uint8)
+    diagonal = 0.
+    for t in range(n):
+        r = rates[t-1] if t else 0.
+        fresh = log(r) + start
+        persist = log1p(-r)
+        if tracing:
+            stay = log((1.-r) + r/k)
+            # Every changed predecessor is the previous leader. Retain a
+            # continuation on equality and use first index for a tied leader.
+            leader = np.argmax(best)
+            paths[t, i] = leader
+            changed = best[leader] + fresh
+            prior = anchor[leader]
+        x = pooled[t, i]
+        own = 0.
+        for j in range(k):
+            value = _emission(x, owners[t, j], emitted[t, i] == groups[t, j])
+            if j == i:
+                own = value
+            forward[j] = np.logaddexp(forward[j] + persist, fresh) + value
+            if tracing:
+                best[j] += stay
+                if best[j] < changed:
+                    best[j] = changed
+                    anchor[j] = prior
+                    jump[t, j//8] |= np.uint8(1 << (j % 8))
+                best[j] += value
+                anchor[j] += value
+        shift = _sum_log(forward)
+        if shift == -np.inf:
+            raise ValueError("no donor history has positive conditional likelihood")
+        for j in range(k):
+            forward[j] -= shift
+        for j in range(len(best)):
+            best[j] -= shift
+            anchor[j] -= shift
+        diagonal += shift-own
+
+    if not tracing:
+        return 0., diagonal
+    j = np.argmax(best)
+    adjustment = -anchor[j]
+    for t in range(n-1, -1, -1):
+        leader = paths[t, i]
+        paths[t, i] = j
+        if jump[t, j//8] & (1 << (j % 8)):
+            j = leader
+    return adjustment, diagonal if paths.shape[1] == k else 0.
+
+
+def histories(evidence, owners, groups, rates, work, *, trace=True):
+    """Render each emitted slot from the K proposed donors on the marker map.
+
+    Owners [L,K,3] and groups [L,K] use the same allele and orientation
+    axes as conditional(). Rates [L-1] are redraw probabilities. Return
+    owner indices [L,M], log integrals relative to the selected emissions
+    and, for equal widths only, relative to an intact same-index donor.
+    The integral includes all histories. A displayed path can be tied.
+    Each lane needs L ceil(K/8) traceback bytes and three K-vectors.
+    For just the intact self correction, trace=False uses a single
+    K-vector. The path output then has zero rows.
+    """
+    pooled, _, emitted, _ = evidence
+    args = (_view(pooled, np.float64), _view(emitted, np.int64), _view(owners, np.float64),
+            _view(groups, np.int64), _view(rates, np.float64))
+    length, slots = pooled.shape[:2]
+    paths = np.empty((length if trace else 0, slots), np.int64)
+    adjustment, diagonal = np.empty(slots), np.empty(slots)
+
+    def update(i):
+        adjustment[i], diagonal[i] = _history(*args, paths, i)
+
+    for _ in work(update, range(slots)):
+        pass
+    return paths, adjustment, diagonal

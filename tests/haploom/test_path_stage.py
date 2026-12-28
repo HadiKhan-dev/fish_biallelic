@@ -291,3 +291,182 @@ def test_feedback_expansion_drains_blocks_and_keeps_the_committed_prefix(tmp_pat
         assert a.breaks == b.breaks and a.identity_flags == b.identity_flags
         assert [(x["operation"], x.get("accepted")) for x in a.history] == [
             (x["operation"], x.get("accepted")) for x in b.history]
+
+
+def test_parent_growth_uses_the_actual_grant_and_releases_the_old_grid(discovery, tmp_path, monkeypatch):
+    """The next parent can fit even when doubling its planned width cannot."""
+    from haploom import path_search
+
+    _, home, state, node = discovery
+    name = "chr2"
+    settings, _, paths, _ = family_stage._inputs(home, state, None)
+    with family_stage._saved(home, node, 30, state=state) as (fit, family):
+        working = fit.rate.working_map(runs._map(settings))
+    key = path_store.key(state, name, family, OPTIONS)
+    source = local_stage._path(home, state, name)/"panels", local_stage._key(state, name, family)
+    budget = NodeBudget(2, 1 << 30, resident_bytes=0)
+    attempts, grids = [], []
+    assemble, search = chromosome.assemble, path_search.reconstruct
+
+    def trace(*args, **kw):
+        assert all(grid() is None for grid in grids)
+        assert kw["map_work"].workers == budget.cpus
+        used = budget.snapshot()
+        assert used.cpus == 1 and used.reserved_bytes <= budget.capacity
+        attempts.append((kw["row_room"], id(kw["progress"]), used.reserved_bytes))
+        return assemble(*args, **kw)
+
+    def expand(grid, blocks, data, morgans, room):
+        if room < 33:
+            # A join reports the selected count after returning every
+            # borrowed lane. Its incoming likelihood grid was already live.
+            assert len(grid.initial.frequency)
+            grids.append(ref(grid))
+            raise local.LargerPanel(33)
+        return search(grid, blocks, data, morgans, room)
+
+    def run(path):
+        try:
+            with _workload(budget, 2, budget.capacity, 10) as client, ThreadPoolExecutor(2) as pool:
+                path_stage._assemble(client, (pool, None), (path, key), paths[name], working, source,
+                                     state["bounds"][name], len(state["samples"]), family[1], OPTIONS)
+        finally:
+            _check_grant(budget)
+        return path_store.read(path, key)
+
+    monkeypatch.setattr(chromosome, "assemble", trace)
+    monkeypatch.setattr(path_search, "reconstruct", expand)
+    monkeypatch.setattr(local_stage, "_INITIAL_ROWS", 33)
+    reference = run(tmp_path/"ample"/"assembled")
+    assert len(attempts) == 1 and reference.components
+    required = attempts[0][2]
+
+    monkeypatch.setattr(local_stage, "_INITIAL_ROWS", 32)
+    target = tmp_path/"tight"/"assembled"
+    budget = NodeBudget(2, required-1, resident_bytes=0)
+    attempts.clear()
+    with pytest.raises(MemoryError, match="setup"):
+        run(target)
+    assert [a[0] for a in attempts] == [32]
+    assert not path_store.committed(target, key)
+
+    budget = NodeBudget(2, required, resident_bytes=0)
+    attempts.clear()
+    recovered = run(target)
+    assert [a[0] for a in attempts] == [32, 33] and attempts[0][1] == attempts[1][1]
+    assert attempts[1][2] == required
+    for a, b in zip(reference.components, recovered.components, strict=True):
+        for field in ("paths", "calls", "withheld", "indices"):
+            np.testing.assert_array_equal(getattr(a, field), getattr(b, field))
+        _close(a.alt_probability, b.alt_probability)
+        _close(a.frequency, b.frequency)
+        assert a.breaks == b.breaks and a.identity_flags == b.identity_flags
+
+
+
+def test_measure_the_unique_mesh_archive_before_pricing_it():
+    from types import SimpleNamespace
+    from haploom import path_mesh
+
+    widths = [30]*10
+    n = 2500
+    opening = path_mesh.workspace(n, widths)
+    largest = path_mesh.workspace(n, widths, 1024)
+    compact = path_mesh.workspace(n, widths, 1024, paths=900)
+    dense = path_mesh.workspace(n, widths, 1024, paths=22*1024*30)
+    assert opening < largest < dense
+    assert compact < largest
+    assert path_mesh.workspace(n, widths, 16, {(2, 1): 32}) > opening
+    grid = SimpleNamespace(pair=range(n), mesh_limit=largest)
+    path_mesh.require(grid, widths, 1024)
+    path_mesh.require(grid, widths, 1024, paths=900)
+    with pytest.raises(path_mesh.LargerMesh) as need:
+        path_mesh.require(grid, widths, 1024, paths=22*1024*30)
+    assert need.value.args == (dense,)
+
+
+def test_wider_beam_keeps_the_writer_prefix_and_physical_width(tmp_path, monkeypatch):
+    from haploom import path_mesh
+
+    node = NodeBudget.application(2, "2GiB")
+    root = _islands(tmp_path, node)
+    home = runs._location(root)
+    state = runs._state(home)
+    state["code"]["assembly"] = runs._current_code(state["frozen"])["assembly"]
+    name = "x"
+    settings, _, paths, _ = family_stage._inputs(home, state, None)
+    with family_stage._saved(home, node, 30, state=state) as (fit, family):
+        working = fit.rate.working_map(runs._map(settings))
+    key = path_store.key(state, name, family, OPTIONS)
+    source = local_stage._path(home, state, name)/"panels", local_stage._key(state, name, family)
+    budget = NodeBudget(2, 1 << 30, resident_bytes=0)
+
+    def run(path):
+        with _workload(budget, 2, budget.capacity, 15) as client, ThreadPoolExecutor(2) as pool:
+            result = path_stage._assemble(client, (pool, None), (path, key), paths[name], working, source,
+                                          state["bounds"][name], len(state["samples"]), family[1], OPTIONS)
+        _check_grant(budget)
+        return result, path_store.read(path, key)
+
+    _, reference = run(tmp_path/"direct"/"assembled")
+    assert len(reference.components) == 2
+    require, assemble = path_mesh.require, chromosome.assemble
+    attempts, limits, prior = [], [], []
+
+    def check(grid, widths, quota=16, overrides=None, *, paths=None):
+        # The second island has a multiple-child merge. Simulate the
+        # demand a larger observed archive would report, after the beam.
+        if paths is not None:
+            limits.append(grid.mesh_limit)
+            if len(limits) == 1:
+                raise path_mesh.LargerMesh(grid.mesh_limit + (2 << 20))
+        require(grid, widths, quota, overrides, paths=paths)
+
+    def observe(gl, *args, **kw):
+        assert all(obj() is None for obj in prior)
+        prior.append(ref(gl))
+        jobs, writer = kw["map_work"], kw["progress"]
+        assert jobs.batches.workers == jobs.workers == 2
+        assert jobs.batches.keywords["scratch"] == jobs.keywords["scratch"] + writer.mesh_limit
+        attempts.append((id(writer), kw["row_room"], writer.snapshot.components, writer.mesh_limit))
+        return assemble(gl, *args, **kw)
+
+    monkeypatch.setattr(path_mesh, "require", check)
+    monkeypatch.setattr(chromosome, "assemble", observe)
+    status, grown = run(tmp_path/"widen"/"assembled")
+    assert len(attempts) == 2 and attempts[0][:2] == attempts[1][:2]
+    assert [a[2] for a in attempts] == [0, 1] and status["components_reused"] == 1
+    assert limits[0] == attempts[0][3] and limits[1] == attempts[1][3] >= limits[0] + (2 << 20)
+    for a, b in zip(reference.components, grown.components, strict=True):
+        for field in ("paths", "calls", "withheld", "indices"):
+            np.testing.assert_array_equal(getattr(a, field), getattr(b, field))
+        _close(a.alt_probability, b.alt_probability)
+        _close(a.frequency, b.frequency)
+
+
+@pytest.mark.parametrize("slots,maximum", [(1, 1), (4, 1), (4, 4)])
+def test_mesh_siblings_share_sample_lanes_and_release_them(slots, maximum):
+    unit = 1 << 20
+    node = NodeBudget(slots, 2*maximum*unit, resident_bytes=0)
+    used = []
+    with (_workload(node, slots, node.capacity, 15) as client,
+          client.setup(workspace=2*unit), ThreadPoolExecutor(slots) as samples,
+          ThreadPoolExecutor(slots) as blocks):
+        parents = path_stage._batches(samples, blocks, client, unit, unit)
+
+        def sibling(i):
+            def tile(j):
+                state = node.snapshot()
+                used.append(state.cpus)
+                assert state.reserved_bytes <= node.capacity
+                return i+j
+            return list(parents.samples(tile, (j for j in range(13))))
+
+        items = [1, 2, 3, 4, 5]
+        assert list(parents(sibling, items)) == [list(range(i, i+13)) for i in items]
+        assert max(used) <= maximum
+        used.clear()
+        assert list(parents(sibling, [7])) == [list(range(7, 20))]
+        assert max(used) == maximum
+        assert (client.cpus, client.held) == (1, 2*unit)
+    _check_grant(node)

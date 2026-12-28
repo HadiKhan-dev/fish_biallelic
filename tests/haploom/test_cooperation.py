@@ -3,6 +3,7 @@
 import fcntl
 import multiprocessing as mp
 import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from time import sleep
@@ -10,7 +11,7 @@ from time import sleep
 import numpy as np
 import pytest
 
-from haploom import checkpoints, execution
+from haploom import checkpoints, execution, locking
 from haploom.ancestry import paint
 from haploom.checkpoints import paint_to_directory, painting_status, read_painting
 from haploom.resources import NodeBudget
@@ -149,7 +150,7 @@ def test_older_narrow_plan_recognizes_interior_rows_of_wider_publications(tmp_pa
             release.set()
         assert narrow.result(timeout=5) == {"c": 0}
     assert calculated == reads == [(0, 4), (4, 6)]
-    assert len(list(tmp_path.iterdir())) == 1
+    assert set(tmp_path.iterdir()) == {checkpoints._path(tmp_path, "c"), tmp_path / locking._LOCK}
     _check(tmp_path)
 
 
@@ -223,3 +224,55 @@ def test_mismatched_or_corrupt_product_is_not_recomputed(tmp_path):
         _save(tmp_path, 1)
     with pytest.raises(ValueError, match="damaged ancestry batch"):
         list(read_painting(tmp_path, "c"))
+
+
+@pytest.mark.parametrize("cooperative", [False, True])
+def test_regular_claim_survives_sync_and_range_cleanup(tmp_path, monkeypatch, cooperative):
+    marker = tmp_path / locking._LOCK
+    sync, close = os.fsync, checkpoints._Claims.close
+    stages = []
+
+    def held(stage):
+        stages.append(stage)
+        with marker.open("r+b") as peer:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if cooperative:
+                fcntl.flock(peer, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            else:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(peer, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+    def synced(fd):
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode) and info.st_ino == tmp_path.stat().st_ino:
+            held("directory")
+        sync(fd)
+
+    def stop(*args):
+        held("publish")
+        raise InterruptedError("stop with pending samples")
+
+    def drain(claims):
+        assert claims.held
+        held("ranges")
+        close(claims)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", synced)
+        patch.setattr(checkpoints, "_publish", stop)
+        patch.setattr(checkpoints._Claims, "close", drain)
+        with pytest.raises(InterruptedError, match="pending samples"):
+            _save(tmp_path, 2, cooperative=cooperative)
+    assert stages == ["directory", "publish"] + (["ranges"] if cooperative else [])
+    assert not painting_status(tmp_path, "c").any()
+    previous = marker.stat()
+    assert stat.S_ISREG(previous.st_mode) and previous.st_size == 0
+    # The gate and any OFD claims must both have been released.
+    with marker.open("r+b") as peer:
+        fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            _save(tmp_path, 1, cooperative=cooperative)
+    assert _save(tmp_path, 1, timeout_s=1) == {"c": 6}
+    assert marker.stat().st_ino == previous.st_ino
+    _check(tmp_path)

@@ -1,5 +1,6 @@
 """A resumed experiment, its portable blind inputs and its bound private truth."""
 
+import fcntl
 import json
 import os
 import subprocess
@@ -9,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from haploom import simulator
 from haploom.experiment import Experiment
 from haploom.genetic_map import load_map
 from haploom.observations import read_inference, write_observations
@@ -60,12 +62,18 @@ def _read(directory):
     return list(read_variants(public["input"]["vcf"], genetic_map=working))
 
 
-def test_interrupted_draw_preserves_seed_and_only_generates_missing_chromosomes(tmp_path):
+def test_interrupted_draw_preserves_seed_and_only_generates_missing_chromosomes(tmp_path, monkeypatch):
     config = _design(tmp_path, "random")
     target = tmp_path / "result"
     saved = []
+    plan_file = simulator._work(target) / "plan.json"
+
+    def check_owner():
+        with plan_file.open("r+b") as peer, pytest.raises(BlockingIOError):
+            fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def interrupt(name):
+        check_owner()
         saved.append(name)
         raise RuntimeError("deliberate interruption after a durable save")
 
@@ -92,9 +100,26 @@ def test_interrupted_draw_preserves_seed_and_only_generates_missing_chromosomes(
         path.write_bytes(original)
         assert simulation_status(target)["completed"] == saved
 
+    # The initial owner stopped. A second holder blocks a real resume
+    # without changing any already published chromosome or seed.
+    with plan_file.open("r+b") as peer:
+        fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            simulate_to_directory(config, target, cpus=1, replicate=3, resume=True)
+    assert simulation_status(target) == state
+    retire = simulator._retire
+
+    def check_retirement(workspace, parts):
+        assert simulation_status(target)["state"] == "complete"
+        check_owner()
+        retire(workspace, parts)
+
     resumed = []
     grant = min(2, len(os.sched_getaffinity(0)))
-    published = simulate_to_directory(config, target, cpus=grant, replicate=3, resume=True, progress=resumed.append)
+    with monkeypatch.context() as patch:
+        patch.setattr(simulator, "_retire", check_retirement)
+        published = simulate_to_directory(config, target, cpus=grant, replicate=3, resume=True, progress=resumed.append)
+    assert not plan_file.parent.exists()
     assert published == target
     assert len(resumed) == 1 and set(saved + resumed) == {"z", "a"}
     done = simulation_status(target)

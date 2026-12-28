@@ -6,6 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from haploom import chromosome, local, path_data, path_report, path_search, path_store
 
@@ -45,6 +46,31 @@ def _save(tmp_path, fitted):
         stream.append(fitted)
         stream.finish(chromosome.release((fitted,)))
     return path_store.read(target, "trial").components[0]
+
+
+def test_a_wholly_unreported_owner_cannot_be_resolved(tmp_path):
+    # One isolated dictionary, so no exterior evidence is available to
+    # fill an unissued bit. Missing part of a row is different from losing
+    # its entire identity. Reopened reports must follow the released calls.
+    for known in (0, 1, 6):
+        words = np.zeros((1, 6), np.int8)
+        data = _observations(words)
+        words[:, known:] = -1
+        block = local.LocalResult(0, 6, np.arange(6), None, _rows(words))
+        component = chromosome._assemble(data, [block], [0], np.zeros(6), .01, map, 0)
+        path = tmp_path/str(known)
+        path.mkdir()
+        saved = _save(path, component)
+        assert np.count_nonzero(saved.calls >= 0) == known
+        decision = saved.history[-1]
+        assert decision["unissued_rows"] == ([] if known else [0])
+        assert bool(decision["unresolved"]) == (known == 0)
+        path_report.write_tables(path/"report", [("c", chromosome.release((saved,)))])
+        with (path/"report"/"assembly_counts.tsv").open() as stream:
+            row, = csv.DictReader(stream, dialect="excel-tab")
+        assert int(row["unresolved"]) == (known == 0)
+        assert int(row["verified"]) == int(saved.verified)
+        _close(float(row["score"]), decision["score"])
 
 
 def test_residual_founder_absent_from_both_feedback_starts():
@@ -222,7 +248,7 @@ def test_origin_distinguishes_split_replacement_fill_and_withholding(tmp_path, m
     def propose(grid, *args):
         paths = np.array([[0, 1], [0, 0], [0, 1]])
         panel = path_search.fit(grid, paths)
-        return panel, [path_search._record(panel, "initial", True)], []
+        return (panel, [path_search._record(panel, "initial", True)], []), None
 
     # Fix only the proposed links. Use the actual outside messages,
     # posterior, support, conflict checks and release masks.
@@ -331,9 +357,100 @@ def test_selection_keeps_the_incumbent_before_and_after_a_feedback_round(monkeyp
         grid = path_search.prepare(data, [block], np.linspace(0., .002, width), .01, map)
         panel = SimpleNamespace(paths=np.zeros((len(grid.starts), 1), int))
         update = SimpleNamespace(calls=winner[:1])
-        result, count = chromosome._reselect(data, [block], grid, panel, update,
-                                             row_room=None, scored=[block])
-        assert count == 0 and result[0] is block
+        result, changes = chromosome._reselect(data, [block], grid, panel, update,
+                                               row_room=None, scored=[block])
+        assert not changes and result[0] is block
         template, incumbent = active[-1]
         np.testing.assert_array_equal(template, winner[:1])
         np.testing.assert_array_equal(incumbent, winner)
+
+
+def test_resume_charges_the_stored_rosters_including_rivals(tmp_path):
+    # The writer could have doubled a 32-row reservation to 64. The
+    # 33-row rival sets the new requirement, even with a 32-row winner.
+    def panel(width):
+        names = np.arange(width, dtype=np.int64)[None, :]
+        return path_search.Panel(names, np.full(width, 1./width), -10., np.zeros(40), True, 1)
+
+    path = tmp_path/"assembled"
+    with path_store.writing(path, "key", progress_minutes=0) as writer:
+        writer.save([], (panel(32), [], [panel(33)]))
+    with path_store.writing(path, "key", progress_minutes=0) as writer:
+        with pytest.raises(local.LargerPanel) as short:
+            writer.resume(32)
+        assert short.value.args == (33,)
+        writer.reload()
+        history, (winner, _, (rival,)) = writer.resume(33)
+    assert not history
+    np.testing.assert_array_equal(winner.paths, panel(32).paths)
+    np.testing.assert_array_equal(rival.paths, panel(33).paths)
+
+
+def test_replay_every_feedback_and_panel_boundary_once(tmp_path, monkeypatch):
+    # A softened two-word dictionary changes only its probabilities.
+    # Source ID 7 deliberately differs from the within-component index.
+    data = _observations(np.array([[0, 1]*2, [1, 0]*2], np.int8), length=0.)
+    sites = np.arange(4)
+    raw = local._release(data.block(sites, map, None), None, 0., .01)
+    softened = .2 + .6*raw.alt_probability
+    initial = replace(raw, alt_probability=softened, calibrated_alt_probability=softened)
+    blocks = [local.LocalResult(0, 4, sites, None, initial)]
+
+    def fit(writer, room=32):
+        return chromosome._assemble(data, blocks, [7], np.zeros(4), .01, map, 2,
+                                    row_room=room, progress=writer)
+
+    expected = fit(None)
+    rounds = [r["changes"] for r in expected.history if r["operation"] == "selection"]
+    assert rounds == [((7, "probability"),), ()]
+    path = tmp_path/"part"
+    save = path_store._Writer.save
+    stops = []
+
+    def interrupt(writer, completed, searched):
+        save(writer, completed, searched)
+        stops.append((len(completed), searched is not None))
+        raise InterruptedError("checkpoint cut")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(path_store._Writer, "save", interrupt)
+        for reused in (0, 1, 2):
+            with path_store.writing(path, "key", progress_minutes=0) as writer:
+                with pytest.raises(InterruptedError, match="checkpoint cut"):
+                    fit(writer)
+                assert writer.stats["feedback_reused"] == reused
+                assert writer.stats["progress_bytes_written"] > 0
+    assert stops == [(1, False), (2, False), (2, True)]
+    assert not path_store.info(path).complete
+
+    def repeated(*args, **kwargs):
+        pytest.fail("reran an already recovered decision")
+
+    monkeypatch.setattr(chromosome, "_reselect", repeated)
+    monkeypatch.setattr(path_search, "reconstruct", repeated)
+    with path_store.writing(path, "key", progress_minutes=0) as writer:
+        # The actual retained two-row data still fit on a smaller grant.
+        actual = fit(writer, room=16)
+        writer.append(actual)
+        writer.finish(chromosome.release((actual,)))
+        assert writer.stats["panels_reused"] == 1 and writer.stats["feedback_reused"] == 2
+    assert not path_store.pending(path)
+    actual, = path_store.read(path, "key").components
+    assert [r["changes"] for r in actual.history if r["operation"] == "selection"] == rounds
+    assert actual.verified == expected.verified
+    folder = tmp_path/"reported"
+    path_report.write_tables(folder, [("x", chromosome.release((actual,)))])
+    with (folder/"assembly_search.tsv").open() as stream:
+        rows = list(csv.DictReader(stream, dialect="excel-tab"))
+    for event, row in zip(expected.history, rows, strict=True):
+        if event["operation"] in ("selection", "initial", "decision"):
+            fields = json.loads(row["details"])
+            assert 1 <= fields["updates"] <= fields["sweeps"]
+            assert isinstance(fields["terminal_converged"], bool)
+            for name in ("updates", "converged", "sweeps", "terminal_converged"):
+                assert fields[name] == event[name]
+    assert actual.reselections[0].block == 7
+    np.testing.assert_array_equal(actual.paths, expected.paths)
+    np.testing.assert_array_equal(actual.calls, expected.calls)
+    _close(actual.frequency, expected.frequency)
+    _close(actual.alt_probability, expected.alt_probability)

@@ -676,7 +676,7 @@ def _conditional(case):
 def _release(case, monkeypatch, rivals=()):
     """Fix just the proposal set. Recompute evidence, content, identity and public release."""
     def proposals(grid, blocks, data, morgans, room=None):
-        return case.panel, [path_search._record(case.panel, "initial", True)], list(rivals)
+        return (case.panel, [path_search._record(case.panel, "initial", True)], list(rivals)), None
 
     with monkeypatch.context() as patch:
         patch.setattr(path_search, "reconstruct", proposals)

@@ -356,8 +356,8 @@ def centered(pair, offsets, map_work):
 
     Every candidate includes the unexplained pair. Its larger channel
     bounds the active maximum from below even when the local maximum
-    is absent. Require this bound to be at least tiny**(1/8) in every
-    sample and bin, reserving the remaining range for the recurrence.
+    is absent. Keep the original logs wherever this bound falls below
+    tiny**(1/8), reserving the remaining range for the recurrence.
     """
     values = np.empty_like(pair)
     shifts = np.empty((len(pair), len(offsets)-1))
@@ -369,10 +369,13 @@ def centered(pair, offsets, map_work):
         shifts[:, b] = peak
         np.subtract(x, peak[:, None, None], out=y)
         np.exp(y, out=y)
-        return (x[:, -1].max(axis=1) - peak).min(initial=0.)
+        keep_logs = x[:, -1].max(axis=1) - peak < _LOG_TINY/8
+        y[keep_logs] = x[keep_logs]
+        shifts[keep_logs, b] = -np.inf
 
-    floor = min(map_work(encode, range(len(offsets)-1)))
-    return (values, shifts) if floor >= _LOG_TINY/8 else None
+    for _ in map_work(encode, range(len(offsets)-1)):
+        pass
+    return values, shifts
 
 
 def fit_cache(samples, bins, founders):
@@ -439,6 +442,9 @@ def _pass(inputs, scratch, outputs, n, forward, linear):
     pair, offsets, cuts, aliases, p, lp, reset, spans, guards, cache, shifts, ready, scales, fixed, centers = inputs
     state, y, temp, retained, work, row, col, fresh, history, margin, norms = scratch
     draws, changes, cavity, left, right, posterior = outputs
+    # A terminal request has exactly one output flank. Normal one-bin
+    # flanks still request both and have the usual bin axis.
+    terminal = bool(left.size) != bool(right.size)
     bins, m = len(cuts)-1, aliases.shape[1]
     unit = 1. if linear else 0.
     state.fill(unit)
@@ -470,9 +476,10 @@ def _pass(inputs, scratch, outputs, n, forward, linear):
             # can make a previously negligible pair essential.
             start, stop = cuts[b], cuts[b+1]
             labels = aliases[start]
+            cached = centers.size and np.isfinite(centers[n, start])
             shift = _pack(pair[n], offsets[start], labels, labels[-1]+1, terms,
-                          not centers.size and linear and stop == start+1)
-            if centers.size:
+                          not cached and linear and stop == start+1)
+            if cached:
                 shift = centers[n, start]
             for t in range(start+1, stop):
                 labels = aliases[t]
@@ -526,18 +533,20 @@ def _pass(inputs, scratch, outputs, n, forward, linear):
                 # stationary mean divided out of the exported suffix.
                 scales[n, b, 1] = scales[n, -1, 0] - scales[n, b, 0] + _log(density, linear)
         z = norms[b]
-        emit = not fixed and (left.size or right.size or posterior.size)
+        flank = left.size if forward else right.size
+        emit = not fixed and (posterior.size or (flank and (not terminal or h+1 == bins)))
+        target = 0 if terminal else b
         for i in range(m if emit else 0):
             for j in range(m):
                 if forward:
                     if left.size:
-                        left[n, b, i, j] = lp[i]+lp[j]+_log(state[i, j], linear)
+                        left[n, target, i, j] = lp[i]+lp[j]+_log(state[i, j], linear)
                     if posterior.size:
                         posterior[n, b, i, j] = _mul(_mul(p[i], p[j], linear), state[i, j], linear)
                 else:
                     f = y[i, j]
                     if right.size:
-                        right[n, b, i, j] = _log(state[i, j], linear) - _log(density, linear)
+                        right[n, target, i, j] = _log(state[i, j], linear) - _log(density, linear)
                     if posterior.size:
                         joint = _mul(posterior[n, b, i, j], f, linear)
                         posterior[n, b, i, j] = _prob(joint, z, linear)
@@ -583,6 +592,24 @@ def _sweep(lo, hi, pair, offsets, cuts, aliases, p, reset, spans, guards, detail
             if details:
                 _pass(inputs, scratch, outputs, n, False, False)
     return draws, changes
+
+
+def terminal(pair, offsets, aliases, p, reset, likelihood, *, left, linear, centers):
+    """One sample tile's facing log flank and ordinary chromosome likelihood.
+
+    Offsets address the full borrowed grid. The single output is the
+    forward prediction at the last bin or the suffix at the first.
+    Reverse work also needs the forward normalizers.
+    """
+    n = len(pair)
+    b, m = aliases.shape
+    flank = np.empty((n, 1, m, m))
+    empty = np.empty((0, 0, 0, 0))
+    _sweep(0, n, pair, offsets, np.arange(b+1), aliases, p, reset, np.empty((0, 2), np.int64),
+           np.empty((0, 0, 2), np.int64), not left, False, likelihood, empty,
+           flank if left else empty, empty if left else flank, empty, np.empty((0, 0, 0, 0, 0)),
+           np.empty((0, 0)), False, linear, np.empty((0, 0, 0)), centers)
+    return flank[:, 0]
 
 
 def scratch_bytes(bins, m, *, details=True, swaps=False):

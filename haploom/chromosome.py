@@ -378,7 +378,7 @@ def _content(blocks, grid, paths, *, origin=None):
     return calls, alt
 
 
-def _unchanged(left, right):
+def _change(left, right):
     """Stop only when the observations will meet the same scoring inputs.
 
     Use the project's probability tolerance for rounding in equivalent
@@ -390,17 +390,24 @@ def _unchanged(left, right):
 
     before, after = _leaders(left), _leaders(right)
     if len(before) != len(after):
-        return False
+        return "ties"
     for i, (x, y) in enumerate(zip(before, after)):
         p, keep, group = left.tied_evidence[i]
         q, orient, other = right.tied_evidence[i]
-        if not (np.array_equal(x.panel, y.panel) and np.array_equal(group, other)
-                and close(x.frequency, y.frequency) and close(p, q) and close(keep, orient)):
-            return False
-    return (np.array_equal(left.calls, right.calls)
-            and np.array_equal(left.orientation_groups, right.orientation_groups)
-            and all(close(getattr(left, field), getattr(right, field))
-                    for field in ("alt_probability", "row_orientation", "failure_probability")))
+        if not np.array_equal(x.panel, y.panel):
+            return "candidate"
+        if not np.array_equal(group, other):
+            return "orientation"
+        if not (close(x.frequency, y.frequency) and close(p, q) and close(keep, orient)):
+            return "probability"
+    if not np.array_equal(left.calls, right.calls):
+        return "count" if len(left.calls) != len(right.calls) else "calls"
+    if not np.array_equal(left.orientation_groups, right.orientation_groups):
+        return "orientation"
+    for field in ("alt_probability", "row_orientation", "failure_probability"):
+        if not close(getattr(left, field), getattr(right, field)):
+            return "probability"
+    return None
 
 
 def _reselect(data, blocks, grid, panel, update, *, row_room, scored, selection_maps=None):
@@ -442,20 +449,21 @@ def _reselect(data, blocks, grid, panel, update, *, row_room, scored, selection_
             # tile finishes. Do not release the shared inputs any earlier.
             return need.args[0]
         if raw is None:
-            return block
+            return block, None
         failure = block.selected.failure_probability
         row = replace(raw, calibrated_alt_probability=_calibrated(raw.alt_probability, failure),
                       failure_probability=failure)
-        if _unchanged(block.selected, row):
-            return block
-        return LocalResult(block.start,block.stop,sites,block.initial,row)
+        reason = _change(block.selected, row)
+        if reason is None:
+            return block, None
+        return LocalResult(block.start,block.stop,sites,block.initial,row), reason
 
     revised = list(block_map(select, list(enumerate(blocks))))
     needed = max((size for size in revised if isinstance(size,int)), default=0)
     if needed:
         raise LargerPanel(needed)
-    changes = sum(a is not b for a,b in zip(blocks,revised,strict=True))
-    return revised, changes
+    changes = tuple((i, reason) for i, (_, reason) in enumerate(revised) if reason)
+    return [block for block, _ in revised], changes
 
 
 def _disputed_sites(blocks, grid, paths, rivals, intervals, calls):
@@ -484,7 +492,8 @@ def _disputed_sites(blocks, grid, paths, rivals, intervals, calls):
     return conflict
 
 
-def _assemble(data, blocks, source, morgans, mass, map_work, rounds, *, row_room=None, selection_maps=None):
+def _assemble(data, blocks, source, morgans, mass, map_work, rounds, *, row_room=None, selection_maps=None,
+              progress=None):
     from . import path_calibration, path_identity, path_refit
 
     indices = np.concatenate([b.indices for b in blocks])
@@ -494,43 +503,69 @@ def _assemble(data, blocks, source, morgans, mass, map_work, rounds, *, row_room
     def prepare():
         current, leaders = _condition(data, proposals, source, morgans, mass, map_work)
         grid = path_search.prepare(data, current, morgans, mass, map_work)
+        limit = getattr(progress, "mesh_limit", None)
+        if limit is not None:
+            grid = replace(grid, mesh_limit=limit)
         return current, leaders, grid
 
     # First repair the input before estimating discordance. Otherwise
     # an incorrect incoming word can discredit its own replacement.
     # Every further selection and the final fit use that one estimate.
+    # An interrupted fit replays sparse changes in order. In particular
+    # calibration sees the dictionary after the first pass, even when
+    # a subsequent pass changed the same block a second time.
+    saved, searched = progress.resume(row_room) if progress is not None else ([], None)
     current, leaders, grid = prepare()
     iteration = 0
     while iteration < rounds:
-        guide = path_refit.feedback(data, current, grid, grid.initial, map_work=map_work)
-        selected, changes = _reselect(data, proposals, grid, grid.initial, guide,
-                                      row_room=row_room, scored=current,
-                                      selection_maps=selection_maps)
-        del guide
-        trace.append(dict(operation="selection", iteration=iteration, changed=changes,
-                          proposed_count=len(grid.initial.frequency), converged=grid.initial.converged))
-        if changes:
+        if iteration < len(saved):
+            event, updated = saved[iteration]
+            selected = [replace(b, selected=updated[j]) if j in updated else b
+                        for j, b in zip(source, proposals, strict=True)]
+        else:
+            guide = path_refit.feedback(data, current, grid, grid.initial, map_work=map_work)
+            selected, changes = _reselect(data, proposals, grid, grid.initial, guide,
+                                          row_room=row_room, scored=current, selection_maps=selection_maps)
+            del guide
+            event = dict(operation="selection", iteration=iteration, changed=len(changes),
+                         changes=tuple((int(source[i]), reason) for i, reason in changes),
+                         proposed_count=len(grid.initial.frequency), **grid.initial.frequency_trace())
+            if progress is not None:
+                saved.append((event, {int(source[i]): selected[i].selected for i, _ in changes}))
+                progress.save(saved, None)
+        trace.append(event)
+        if event["changed"]:
             trace.extend(dict(row, iteration=iteration) for row in leaders)
             proposals = selected
             del grid, current
             current, leaders, grid = prepare()
         iteration += 1
         if iteration == 1:
-            adjusted, event = path_calibration.calibrate(data, current, grid, indices)
-            trace.append(dict(event, iteration=iteration))
+            adjusted, calibration = path_calibration.calibrate(data, current, grid, indices)
+            trace.append(dict(calibration, iteration=iteration))
             if adjusted is not data:
                 data = adjusted
                 del grid, current
                 current, leaders, grid = prepare()
                 continue
-        if not changes:
+        if not event["changed"]:
             break
 
-    # Always search the final dictionary, including after convergence.
-    panel, events, rivals = path_search.reconstruct(grid, current, data, morgans, row_room)
+    # One full search on the final dictionary, including after convergence.
+    # Keep the allele proposal in memory only. Rebuild it from the
+    # selected paths on resume or after a change in ownership.
+    completion = None
+    if searched is None:
+        searched, completion = path_search.reconstruct(grid, current, data, morgans, row_room)
+        if progress is not None:
+            progress.save(saved, searched)
+    panel, events, rivals = searched
+    del saved
     events.extend(leaders)
     trace.extend(dict(row, iteration=iteration) for row in events)
-    revised, comparison = path_refit.challenge(data, current, grid, panel, map_work=map_work)
+    if completion is None:
+        completion = path_refit.challenge(data, current, grid, panel, map_work=map_work)
+    revised, comparison, _ = completion
     trace.append(dict(comparison, iteration=iteration))
     paths = panel.paths
     origin = np.zeros_like(revised.calls, dtype=np.uint8)
@@ -568,16 +603,16 @@ def _assemble(data, blocks, source, morgans, mass, map_work, rounds, *, row_room
                          if scored is not old)
     bins = np.repeat(source, np.diff(grid.spans).ravel())
     alternatives = tuple(Alternative(p.paths.T.copy(), p.frequency, p.score) for p in rivals)
-    gaps = [panel.score-r.score for r in rivals if r.paths.shape == paths.shape]
-    gaps.extend(gap for _, gap in panel.tied_origins)
-    margin = min(gaps, default=None)
+    margin = link.margin
     count_tie = any(h.get("count_margin") is not None and
                     abs(h["count_margin"]) <= path_search._SCORE_TOLERANCE for h in events)
-    count_tie |= any(row["count_ambiguous"] for row in leaders)
+    count_tie |= any(h.get("count_ambiguous", False) for h in events)
     omissions = path_search.omissions(events)
     verified = panel.converged and not omissions
-    trace.append(dict(operation="decision", margin=margin, count_ambiguous=count_tie,
-                      omissions=omissions, unresolved=not verified or count_tie or bool(link.flags)))
+    unissued = np.flatnonzero(~np.any(calls >= 0, axis=1)).tolist()
+    trace.append(dict(operation="decision", score=panel.score, margin=margin, count_ambiguous=count_tie,
+                      omissions=omissions, unissued_rows=unissued, **panel.frequency_trace(),
+                      unresolved=not verified or count_tie or bool(link.flags or unissued)))
     return Component(indices,bins,grid.starts,paths.T.copy(),panel.frequency,calls,alt,
                      withheld,link.breaks,alternatives,tuple(trace),verified,link.flags,
                      reselections, origin)
@@ -614,7 +649,7 @@ def assemble(log_gl, background, observed, bp, gaps, panels, *, depth, outlier,
     for group in groups[len(prior):]:
         blocks = [panels.blocks[j] for j in group]
         result = _assemble(data, blocks, group, morgans, panels.mass, map_work, rounds,
-                           row_room=row_room, selection_maps=selection_maps)
+                           row_room=row_room, selection_maps=selection_maps, progress=progress)
         if progress is not None:
             progress.append(result)
         components.append(result)
@@ -622,7 +657,7 @@ def assemble(log_gl, background, observed, bp, gaps, panels, *, depth, outlier,
 
 
 def workspace(panels, samples, sites, gaps, *, row_room=None, path_room=0):
-    """Return shared bytes, ordinary lane bytes and peak reselection sites.
+    """Return shared and lane bytes, peak reselection sites and reusable mesh bytes.
 
     Account for packed emissions, simultaneous predictions from both
     directions, a transient local tile, observation evidence, records
@@ -630,9 +665,10 @@ def workspace(panels, samples, sites, gaps, *, row_room=None, path_room=0):
     """
     from .local import ARCHIVE_BYTES
     from .path_sum import scratch_bytes
+    from .path_levels import _FAN_IN
 
     pos = np.r_[0., np.cumsum(gaps, dtype=np.float64)]
-    retained = peak = scratch = longest = 0
+    retained = peak = scratch = longest = mesh_base = 0
     for group in _islands(panels.blocks):
         bins = pairs = largest = width = length = leader_bytes = span = 0
         for index in group:
@@ -664,9 +700,16 @@ def workspace(panels, samples, sites, gaps, *, row_room=None, path_room=0):
         # Two additional log scales stay with the active ordered flanks.
         # During nomination the packed fit is gone. Its two pair planes
         # instead hold the private left and right matrices across cuts.
-        # Per-slice contractions are included in cut scratch below.
+        # Disjoint siblings partition the fit planes. During nomination
+        # reuse the space of the inactive fit and keep the centered grid,
+        # its shift, one copy of centers and the information masks live.
         # The search alone retains a centered copy of both channels
-        # and a shift per sample and bin. It ends before allele revision.
+        # and a shift per sample and bin. During revision the same four
+        # pair planes cover a two-channel edit plus a fit or two flanks.
+        # One 20-byte per site and path revision can stay live within the
+        # active component's 64-byte output reserve until selection.
+        # Four further site vectors per row cover the two marker owner
+        # assignments, the rendered labels and their gathered indices.
         state = samples*(3*pairs + max(6*largest, 2*pairs + bins*(4*width**2 + 4)))
         # The final local fit stays with each completed component. One
         # preceding pass can coexist while feedback runs. Count two
@@ -675,16 +718,32 @@ def workspace(panels, samples, sites, gaps, *, row_room=None, path_room=0):
         if row_room:
             archive = ARCHIVE_BYTES*length*row_room**2 + len(group)*(2*samples + 8*(2*samples+1))
             retained += archive
-        peak = max(peak, archive + leader_bytes
-                   + 8*(state + 16*length*width + 6*samples*width**2 + 8*bins*width**2))
+        base = archive + leader_bytes + 8*(20*length*width + 6*samples*width**2 + 8*bins*width**2)
+        # Keep the L1 joined/refined words and tied coarse nominations
+        # before the interval records and released alternatives are built.
+        if len(group) > 2:
+            base += 64*bins*width + 512*bins*width**2
+            # Nonterminal disjoint sections borrow the local projection
+            # and keep only their two contiguous signed channels. The
+            # complete span reuses the original basis and transfer.
+            base += 16*samples*pairs
+        peak = max(peak, base + 8*state)
+        mesh_base = max(mesh_base, base + 8*samples*(5*pairs + 3*bins))
         # Directed incoming and outgoing pair mass, gathered transfer,
         # temporary contraction and per-sample cycle products.
-        cut = 8*(8*samples*width**2 + 16*samples*width + 8*width**2)
+        # A mesh chain holds its interior forward messages plus one
+        # reverse message and two contractions. Coarse edits may combine
+        # two archived alphabets and the current one in the same tile.
+        planes = max(8, min(_FAN_IN, len(group))+1)
+        cut = 8*(planes*samples*width**2 + 16*samples*width + 8*width**2)
+        scratch = max(scratch, 8*(64*width**2 + 16*width))
         # Eight directional partner sums and six partial log values
         # per named row. The extra slot covers the one diagonal vector.
         novelty = 8*(span*(14*width + 64) + samples*width + width**2 + 3*width)
         tract = 8*((6*bins+12)*width**2 + 8*bins*width)
-        scratch = max(scratch, cut, tract, novelty, scratch_bytes(bins, width, swaps=True) + 32*samples*width)
+        traceback = length*((width+6)//8) + 24*width
+        scratch = max(scratch, cut, tract, novelty, traceback,
+                      scratch_bytes(bins, width, swaps=True) + 32*samples*width)
     # Keep the original normalized evidence for the next island.
     # Calibration can also hold a corrected response, its marker rate
     # and one site-by-library array for estimates across the component.
@@ -694,7 +753,7 @@ def workspace(panels, samples, sites, gaps, *, row_room=None, path_room=0):
         cell_bytes += 48
         scratch = max(scratch, max(8192, samples)*256)
     return (peak + retained + samples*sites*cell_bytes + (8 << 20),
-            max(scratch, sites*512, 2 << 20), longest)
+            max(scratch, sites*512, 2 << 20), longest, peak-mesh_base)
 
 
 def release(components):

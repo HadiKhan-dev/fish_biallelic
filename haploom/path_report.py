@@ -113,18 +113,16 @@ def _archive(folder, name, result, bp):
 
 def _events(name, i, component, search):
     """Preserve the complete ordered record, including rejected decisions."""
-    score = private_margin = conflicts = None
+    private_margin = conflicts = None
     fields = ("operation", "count", "score", "accepted")
     for ordinal, row in enumerate(component.history):
         values = [_cell(row.get(key)) for key in fields]
         details = {k: _plain(v) for k, v in row.items() if k not in fields}
         search.writerow((name, i, ordinal, *values, json.dumps(details, allow_nan=False)))
-        if row.get("accepted") and "score" in row:
-            score = _cell(row["score"])
         if row["operation"] == "private support":
             private_margin = _cell(row["private_margin"])
             conflicts = len(row["opposed_rows"])
-    return score, private_margin, conflicts
+    return private_margin, conflicts
 
 
 def _totals():
@@ -142,10 +140,11 @@ def _contig(name, result, bp, tables, counts, search, alternatives, total):
     ties = summary["ties"]
     margins = array("d")
     for i, component in enumerate(result.components):
-        score, private_margin, conflicts = _events(name, i, component, search)
+        private_margin, conflicts = _events(name, i, component, search)
         decision = component.history[-1]
         if decision["operation"] != "decision":
             raise ValueError("assembly report needs the final component decision")
+        score = _cell(decision["score"])
         margin = _cell(decision["margin"])
         tied = margin is not None and abs(margin) <= path_search._SCORE_TOLERANCE
         if margin is not None:
@@ -259,9 +258,12 @@ def write_tables(folder, items, *, include_haplotypes=True, positions_bp=None):
                 "local call and external marks a supplied local witness. Refit uses target observations "
                 "with flank assignments, including replacements, fills and splits when indicated.",
         scores="Conditional scores in nats. A stronger alternative can be ineligible on sequence evidence. "
-               "An origin event names the transmitted alternative and its omitted row, with the separate "
-               "biological scores and sharing log ratios in omission order. Their sum ranks the "
-               "assignments. The highest has the set score and the others retain their relative gaps.",
+               "An origin names the transmitted set and the nominated deletion. Sharing log ratios "
+               "minus derived contrasts rank the omissions. Biological scores show direct fits only. "
+               "If the nomination competes with an incoming assignment, assignment_scores compares "
+               "the incoming and proposed owners on the same transmissions. Its gap applies within the set. "
+               "The final margin covers distinct alternatives tested on the selected scale. Earlier "
+               "nominations remain in the archive with their own scores, outside that margin.",
         support="Private margin tests the weakest displayed row against a mosaic of other rows. "
                 "A conflict alone cannot identify a smaller founder count. The omission range and "
                 "weight SD apply only to total gains with the fitted panels and correction held fixed.",

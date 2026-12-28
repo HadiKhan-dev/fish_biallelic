@@ -157,7 +157,9 @@ def test_search_center_works_when_the_strongest_local_pair_is_absent():
     reset[0] = .01
     # A much larger unused coefficient would exhaust the common scale.
     terms[:, offsets[-2], 0] += 4500.
-    assert centered(terms, offsets, map) is None
+    mixed = centered(terms, offsets, map)
+    assert np.isneginf(mixed[1][:, -1]).all()
+    _check(score(*args, basis=mixed), expected.log_likelihood)
     _check(score(*args), expected.log_likelihood)
 
 

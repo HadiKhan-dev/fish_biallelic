@@ -67,8 +67,12 @@ def test_revision_prices_a_change_in_order_with_unchanged_dosage(split_bins, int
     _close(np.exp(revised.log_likelihood), after)
     if not split_bins:
         _close(np.exp(scratch[:, 0, 0, 1]).sum(axis=-1), 1.-d*rho)
-    result, event = path_revision.compare(data, blocks, grid, panel, proposal, None, None)
+    result, event, fitted = path_revision.compare(data, blocks, grid, panel, proposal, None, None)
     _close(event["gains"]["block"], 2.*np.log(after/before))
+    # The winning score and person terms must describe the same fit.
+    best = panel if intact else revised
+    _close(fitted.score, best.score)
+    _close(fitted.log_likelihood, best.log_likelihood)
     assert event["winners"] == (["source"] if intact else ["block"])
     np.testing.assert_array_equal(result.calls, np.full_like(proposed, -1) if intact else proposed)
     np.testing.assert_array_equal(grid.transfer, saved)  # No mutation of the borrowed array.
@@ -143,7 +147,8 @@ def test_equal_edits_share_a_fit_without_losing_distinct_witnesses(monkeypatch):
     # omission. The other row has no witness in either fit.
     tract.disputed[:, 0] = True
     ordinary.disputed[1, 0] = True
-    result, event = path_revision.compare(data, blocks, grid, panel, ordinary, tract, (0, 1))
+    result, event, fitted = path_revision.compare(data, blocks, grid, panel, ordinary, tract, (0, 1))
+    _close(fitted.score-panel.score, event["gains"]["tract"])
     assert len(fits) == 1
     assert event["winners"] == ["block", "tract"]
     _close(event["gains"]["block fills"], 0.)
@@ -168,9 +173,10 @@ def test_replacements_compete_with_their_own_fills(middle):
     witnessed = np.ones_like(calls, bool)
     proposal = path_refit.Refreshed(calls, np.full_like(calls, .98, float), 2.*witnessed,
                                    witnessed, ~witnessed, ~witnessed)
-    result, event = path_revision.compare(data, blocks, grid, panel, proposal, None, None)
+    result, event, fitted = path_revision.compare(data, blocks, grid, panel, proposal, None, None)
     expected = [[1, -1, 1]] if middle > 0. else [[1, 1, 1]]
     np.testing.assert_array_equal(result.calls, expected)
+    _close(fitted.score-panel.score, max(event["gains"].values()))
     np.testing.assert_array_equal(result.witness, result.calls >= 0)
     assert event["winners"] == (["block conditional"] if middle > 0. else ["block"])
     # With one founder each site uses the same physical allele twice.
@@ -210,3 +216,28 @@ def test_bin_responses_match_whole_recomputation_with_physical_aliases():
         # frequency and both read orders, including at the map plateau.
         direct = view.messages(panel).log_likelihood-messages.log_likelihood
         _close(gain, direct)
+
+def test_successive_inherited_revisions_reuse_changing_bins_and_restore_the_source():
+    # Two private words alias in the first bin. The inheritance junction
+    # is inside a signed bin, not at a discovery boundary. Keep two
+    # unchanged, one reverted and one newly edited bin across calls.
+    data = _data(np.array([[.6, -.7, .4, .8, -.5, -.2, .4, .2],
+                           [-.8, .4, -.3, -.6, .6, .5, .2, -.6]]), .72)
+    p = np.array([[.13, .95, .84, .06, .11, .89, .52, .01],
+                  [.72, .80, .19, .75, .14, .72, .91, .09]])
+    blocks = [_block(np.arange(8), p, keep=.86, failure=.32)]
+    grid = path_search.prepare(data, blocks, np.repeat(np.arange(4)*.002, 2), .04, map)
+    panel = path_search.fit(grid, np.tile([0, 1], (4, 1)))
+    words = np.repeat(panel.paths, 2, axis=0)
+    words[1, 1] = 0
+    scratch = np.empty((2, 4, 3, 3, 2))
+    previous = None
+    for flipped in ((), (0, 3), (0, 6), (3,), ()):
+        bits = np.zeros((2, 8), bool)
+        bits[0, list(flipped)] = True
+        edits = (3*bits.astype(np.int8), bits)
+        actual = path_revision._compose(data, blocks, grid, panel, edits, scratch, previous, spelling=words)
+        fresh = path_revision._compose(data, blocks, grid, panel, edits, np.empty_like(scratch), spelling=words)
+        _close(actual.transfer, fresh.transfer)
+        _close(path_search.fit(actual, panel.paths).log_likelihood, path_search.fit(fresh, panel.paths).log_likelihood)
+        previous = edits[0]

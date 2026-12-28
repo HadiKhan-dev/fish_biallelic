@@ -22,9 +22,10 @@ def _component(start, margin, *, unresolved=False, ambiguous=False, omissions=0)
         rivals.append(chromosome.Alternative(paths[:, ::-1], p, 11.-margin))
     history = (
         dict(operation="initial", count=2, score=7., accepted=True),
-        dict(operation="suffix", count=2, score=11., accepted=True, cut=1, rows=(0, 1)),
+        dict(operation="suffix", count=2, score=9., accepted=True, cut=1, rows=(0, 1)),
         dict(operation="count", count=1, score=19., accepted=False, dropped=[1], direct=-np.inf),
-        dict(operation="decision", margin=margin, count_ambiguous=ambiguous,
+        # The final selected score includes a subsequent ownership adjustment.
+        dict(operation="decision", score=11., margin=margin, count_ambiguous=ambiguous,
              omissions=omissions, unresolved=unresolved),
     )
     return chromosome.Component(

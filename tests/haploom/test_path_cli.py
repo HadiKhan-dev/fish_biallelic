@@ -423,3 +423,91 @@ print(json.dumps([first["reused"], second["reused"], key]))
         rows = csv.DictReader(stream, dialect="excel-tab")
         assert sum(r["operation"] == "selection" for r in rows) == len(events)
     assert runs._stamp(saved) == before
+
+
+def test_interrupted_component_copy_and_progress_loss(complete, node, tmp_path, monkeypatch):
+    from haploom import chromosome, path_search
+
+    source = tmp_path/"during"
+    runs.copy_run(complete, source, through="discovery", budget=node)
+    expected = []
+
+    def before_commit(writer, component):
+        expected.append(component)
+        raise InterruptedError("before component commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(path_store._Writer, "append", before_commit)
+        with pytest.raises(InterruptedError, match="before component"):
+            runs.assembly(source, contigs=["chr2"], budget=node, feedback_rounds=2, progress_minutes=0)
+    original, = expected
+    rounds = sum(row["operation"] == "selection" for row in original.history)
+    partial = runs.status(source)["assembly"]["chr2"]
+    assert partial["components"] == 0 and partial["progress_bytes"] > 0
+    with pytest.raises(ValueError, match="feedback"):
+        runs.assembly(source, contigs=["chr2"], budget=node, feedback_rounds=0)
+
+    smaller = NodeBudget.application(1, "1GiB")
+    select, reconstruct = chromosome._reselect, path_search.reconstruct
+    attempts = []
+
+    def counted(function):
+        def call(*args, **kwargs):
+            attempts.append(function)
+            return function(*args, **kwargs)
+        return call
+
+    monkeypatch.setattr(chromosome, "_reselect", counted(select))
+    monkeypatch.setattr(path_search, "reconstruct", counted(reconstruct))
+    for lost in (0, 1, 2):
+        copied = tmp_path/f"recover-{lost}"
+        runs.copy_run(source, copied, budget=node)
+        home = runs._location(copied)
+        path = path_store.path(home, runs._state(home), "chr2")
+        slots = list(path_store.pending(path))
+        assert len(slots) == 2
+        for slot in slots[:lost]:
+            with slot.open("r+b") as file:
+                file.truncate(12)
+
+        def resume():
+            return runs.assembly(copied, contigs=["chr2"], budget=smaller, progress_minutes=0)["chr2"]
+
+        if lost == 1:
+            # Interrupt again after recovering the older fit. Saving the
+            # new winner must preserve that generation, even on a second
+            # loss during the subsequent release.
+            previous = runs._stamp(slots[1])
+            with monkeypatch.context() as patch:
+                patch.setattr(path_store._Writer, "append", before_commit)
+                with pytest.warns(UserWarning, match="Ignoring unusable assembly progress"):
+                    with pytest.raises(InterruptedError, match="before component"):
+                        resume()
+            assert runs._stamp(slots[1]) == previous
+            with slots[0].open("r+b") as file:
+                # Preserve a complete header and index but spoil a data chunk.
+                first = len(records._PAYLOAD) + 1 + records._HEADER.size + records._CRC.size
+                file.seek(first)
+                value, = file.read(1)
+                file.seek(first)
+                file.write(bytes([value ^ 1]))
+        attempts.clear()
+        if lost:
+            with pytest.warns(UserWarning, match="assembly progress|Restarting assembly component"):
+                result = resume()
+        else:
+            result = resume()
+        assert result["feedback_reused"] == (0 if lost == 2 else rounds)
+        assert result["panels_reused"] == int(lost == 0)
+        assert attempts == ([select]*rounds if lost == 2 else []) + ([reconstruct] if lost else [])
+        assert not path_store.pending(path)
+        saved, = path_store.read(path).components
+        for field in ("paths", "calls", "origin", "withheld"):
+            np.testing.assert_array_equal(getattr(saved, field), getattr(original, field))
+        assert saved.breaks == original.breaks and saved.identity_flags == original.identity_flags
+        # A different grant can change the summation order below reporting precision.
+        np.testing.assert_allclose(saved.alt_probability, original.alt_probability, rtol=1e-9, atol=1e-10)
+        attempts.clear()
+        assert resume()["reused"] and not attempts
+        assert smaller.snapshot().cpus == 0
+    assert runs.status(source)["assembly"]["chr2"] == partial

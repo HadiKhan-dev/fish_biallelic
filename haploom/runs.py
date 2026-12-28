@@ -7,7 +7,6 @@ simulation package. An invocation's resource ceilings never select results.
 """
 
 import csv
-import fcntl
 import hashlib
 import json
 import math
@@ -16,10 +15,12 @@ import shutil
 import warnings
 from array import array
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
+from .locking import _LOCK, _claim, _lock
 from .resources import NodeBudget, _workload
 
 # Record each stage independently of machine location and invocation logs.
@@ -29,7 +30,8 @@ RUN_STOPS = ("init", "evidence", "quality", "relatedness", "discovery", "assembl
 
 _ASSEMBLY = ("chromosome", "path_data", "path_calibration", "path_sum", "path_search", "path_edit",
              "path_cycle", "path_split", "path_novelty", "path_refit", "path_revision", "path_tract",
-             "path_identity", "path_projection", "path_stage", "path_store")
+             "path_identity", "path_projection", "path_mesh", "path_beam", "path_roster", "path_levels",
+             "path_hierarchy", "path_coarse", "path_shadow", "path_profile", "path_stage", "path_store")
 _ASSEMBLY_REPORT = ("path_report", "path_store")
 
 
@@ -127,7 +129,7 @@ def _publish_assembly_dir(folder, home, state, names, family, options, budget, t
         return {row["contig"]: row for row in summary["contigs"]}, dict(summary["totals"], n_contigs=len(jobs))
 
 
-def _assemble(home, root, state, names, options, code, budget, timeout_s, lanes, note):
+def _assemble(home, root, state, names, options, code, budget, timeout_s, lanes, note, progress_minutes):
     """Publish disjoint contigs together. Excluded manual shards stay separate."""
     from . import path_stage, records
 
@@ -145,7 +147,7 @@ def _assemble(home, root, state, names, options, code, budget, timeout_s, lanes,
             if saved != _read(home/"run.json"):
                 _publish(home/"run.json", saved)
         result = path_stage.publish(home, state, names, options=options, budget=budget,
-                                    timeout_s=timeout_s, lanes=lanes, note=note)
+                                    timeout_s=timeout_s, lanes=lanes, note=note, progress_minutes=progress_minutes)
     family = records.payload_info(home/"relatedness"/"families")[0]
     included = set(state["included"])
     requested = [n for n in names if n in included]
@@ -404,22 +406,21 @@ def _publish(path, value):
 
 
 @contextmanager
-def _exclusive(root, timeout):
-    # A live writer cannot lose ownership on timeout.
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-    try:
+def _exclusive(root, timeout=None):
+    """Block for a bounded time or defer immediately when no timeout was given."""
+    with _claim(root) as fd:
         start = monotonic()
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _lock(fd)
                 break
             except BlockingIOError:
+                if timeout is None:
+                    raise
                 if monotonic() - start >= timeout:
                     raise TimeoutError(f"another writer still owns {root}") from None
                 sleep(.05)
         yield monotonic() - start
-    finally:
-        os.close(fd)
 
 
 def _location(directory):
@@ -444,7 +445,7 @@ def _start(root, checkpoints, timeout):
         # On retry only the path leading to the checkpoint may exist.
         directory = root
         while directory != home and directory.is_dir():
-            entries = list(directory.iterdir())
+            entries = [p for p in directory.iterdir() if p != root / _LOCK]
             if not entries:
                 break
             if len(entries) != 1 or (entries[0] != home and entries[0] not in home.parents):
@@ -456,8 +457,9 @@ def _start(root, checkpoints, timeout):
             # Only resume that exact setup, never another run's checkpoint.
             layout = home / "layout.json"
             initial = {"format": 1, "owner_inode": root.stat().st_ino}
-            if any(home.iterdir()):
-                if set(home.iterdir()) != {layout} or _read(layout) != initial:
+            entries = set(home.iterdir()) - {home / _LOCK}
+            if entries:
+                if entries != {layout} or _read(layout) != initial:
                     raise FileExistsError(f"checkpoint destination is occupied: {home}")
             else:
                 _publish(layout, initial)
@@ -697,11 +699,11 @@ def _current_code(frozen):
 def _share(claim):
     """Under the run lock, join the writers and detect earlier live shards."""
     try:
-        fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _lock(claim)
         active = False
     except BlockingIOError:
         active = True
-    fcntl.flock(claim, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    _lock(claim, shared=True)
     return active
 
 
@@ -723,9 +725,7 @@ def _record_code(home, stage, code, timeout, writers=None):
         if writers is not None:
             folder = home / stage
             folder.mkdir(exist_ok=True)
-            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
-            writers.callback(os.close, fd)
-            active = _share(fd)
+            active = _share(writers.enter_context(_claim(folder)))
         state = _state(home)
         _intent(state, stage, code, active)
         if state != _read(home / "run.json"):
@@ -755,7 +755,7 @@ def _initialize(home, source, settings, budget, note, request, contigs, excluded
     with _workload(budget, budget.cpus, budget.capacity, timeout) as client, _exclusive(home, timeout) as delay:
         note.event("init", lock_wait_seconds=delay, state="admitted")
         with client.setup():
-            # The directory lock serializes admission. The shared lock
+            # The run lock serializes admission. The shared lock
             # spans actual work, so a new revision can replace an empty
             # intent only after all earlier shards have left.
             active = claim is not None and _share(claim)
@@ -1040,6 +1040,8 @@ def status(directory, *, contigs=None, checkpoints=None):
                         assembled[n] = dict(state="complete" if snapshot.complete else "partial",
                                             complete=snapshot.complete, bytes=snapshot.bytes,
                                             components=snapshot.components, key=key if snapshot.complete else None)
+                        if not snapshot.complete and (slots := path_store.pending(path)):
+                            assembled[n]["progress_bytes"] = sum(size for _, size, _ in slots.values())
                 except (OSError, ValueError) as exc:
                     if n in requested:
                         assembled[n] = dict(state="error", error=str(exc), complete=False)
@@ -1420,7 +1422,11 @@ def _copy_plan(target, home, state, chosen, through, family, panels, assembled=N
             for c, (path, info) in assembled.items():
                 key = path_store.key(state, c, actual, options)
                 largest = max(largest, (4 << 20) + info.decoded_bytes)
-                payloads.append((path, info.bytes, key, path_store.verify))
+                progress = {} if info.complete else path_store.pending(path)
+                for _, size, buffer in progress.values():
+                    needed += size
+                    largest = max(largest, buffer)
+                payloads.append((path, info.bytes, key, partial(path_store.verify, provisional=progress)))
     needed += sum(size for _, size, _, _ in payloads)
     if needed > shutil.disk_usage(target.parent).free:
         raise MemoryError(f"copy requires at least {needed} bytes at {target.parent}")
@@ -1436,9 +1442,20 @@ def _copy_plan(target, home, state, chosen, through, family, panels, assembled=N
     return plan, payloads, scope, largest
 
 
-def _copy_bytes(path, dest, length):
-    """Copy only the planned bytes before checking the staged result."""
-    with path.open("rb") as stream, dest.open("xb") as new:
+def _copy_bytes(path, dest, length, *, inode=None):
+    """Pin a replaceable progress file or copy the committed prefix of a stream."""
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        if inode is None:
+            raise
+        return False
+    with stream, ExitStack() as stack:
+        if inode is not None:
+            current = os.fstat(stream.fileno())
+            if (current.st_ino, current.st_size) != (inode, length):
+                return False
+        new = stack.enter_context(dest.open("xb"))
         while length:
             data = stream.read(min(length, 1 << 20))
             if not data:
@@ -1447,6 +1464,7 @@ def _copy_bytes(path, dest, length):
             length -= len(data)
         new.flush()
         os.fsync(new.fileno())
+    return True
 
 
 def _transfer(source, target, home, state, plan, payloads, scope, *, threads=1):
@@ -1652,7 +1670,7 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
                         result.update(stage="discovery", discovery=panels, discovery_ambiguity=ambiguity)
                         if stop_after == "assembly":
                             per, summary = _assemble(home, root, state, names, assembly_options,
-                                                     code, budget, timeout_s, lanes, note)
+                                                     code, budget, timeout_s, lanes, note, progress_minutes)
                             publish_ties = summary is not None
                             result.update(stage="assembly", assembly=per, assembly_summary=summary)
                 if publish_ties:
@@ -1681,9 +1699,9 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
 
 def assembly(source, *, output=None, contigs=None, cores=None, memory_limit=None, lanes=None,
              scratch=None, timeout_s=600, reuse_records=None, outlier_rate=None,
-             feedback_rounds=None, budget=None):
+             feedback_rounds=None, progress_minutes=None, budget=None):
     """Assemble chromosome-scale founder haplotypes on an initialized run or source."""
     return run(source, output=output, contigs=contigs, cores=cores, memory_limit=memory_limit,
                lanes=lanes, scratch=scratch, timeout_s=timeout_s, reuse_records=reuse_records,
                outlier_rate=outlier_rate, feedback_rounds=feedback_rounds, budget=budget,
-               stop_after="assembly", _command="assembly")["assembly"]
+               progress_minutes=progress_minutes, stop_after="assembly", _command="assembly")["assembly"]

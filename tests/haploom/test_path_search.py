@@ -96,6 +96,11 @@ def test_parent_selects_its_own_paths_across_uneven_local_dictionaries(k):
                                   1+np.arange(len(m)), depth=observed*16, outlier=.001)
     result = chromosome._assemble(data, blocks, tuple(range(len(blocks))), m, .005, map, 0)
     assert sorted(map(tuple, result.calls)) == sorted(map(tuple, target))
+    level, = [v for v in result.history if v["operation"] == "assembly level"]
+    assert (level["level"], level["inputs"], level["outputs"]) == (1, len(widths), 1)
+    join, = level["batches"]
+    assert join["edges"] == len(widths)*(len(widths)-1)//2
+    assert join["count"] == k
     for b, donors in enumerate(labels):
         assert sorted(result.paths[:, b]) == sorted(donors)
 
@@ -155,9 +160,46 @@ def test_frequency_convergence_belongs_to_the_retained_solution():
     later = path_search.fit(grid, paths, np.array([.749, .251]))
     assert early.updates == 1 and not early.converged
     assert later.converged and later.updates > 1
+    assert early.sweeps > early.updates and early.terminal_converged
+    assert later.sweeps == later.updates and later.terminal_converged
+
+    # Add 63 uninformative samples. The residual contracts by at most
+    # 4/129 of its magnitude per sweep, including the bounded secant.
+    slow = np.zeros((64, 1, 3, 3, 2))
+    slow[..., 1] = -np.inf
+    slow[:1] = transfer
+    other = path_search.Grid(path_data.marginal_scores(slow).reshape(64, 9),
+                             grid.offsets, grid.rows, grid.reset, grid.spans, grid.starts,
+                             grid.mass, slow.reshape(64, 9, 2))
+    limited = path_search.fit(other, paths, early.frequency)
+    assert limited.sweeps == path_search._FREQUENCY_UPDATES
+    assert limited.terminal_converged is False and not limited.converged
+    assert early.updates == limited.updates == 1
+    np.testing.assert_allclose(limited.frequency, early.frequency, rtol=1e-9, atol=1e-10)
     # The fitted residual threshold allows O(1e-6) frequency error.
     np.testing.assert_allclose(early.frequency, [.751, .249], rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(later.frequency, [.75, .25], rtol=1e-9, atol=2e-6)
+
+
+def test_frequency_tie_retains_the_actual_converged_sweep():
+    from haploom import path_data, path_search
+
+    # Two unambiguous copies of each label. The literal log frequency
+    # term cancels its subtraction in the integrated-draw bound for
+    # every positive start, but only equal frequencies are stationary.
+    transfer = np.full((2, 1, 3, 3, 2), -np.inf)
+    transfer[0, 0, 0, 0, 0] = transfer[1, 0, 1, 1, 0] = 0.
+    grid = path_search.Grid(path_data.marginal_scores(transfer).reshape(2, 9),
+                            np.array([0, 9]), np.array([2]), np.empty(0),
+                            np.array([[0, 1]]), np.array([0]), 0., transfer.reshape(2, 9, 2))
+    for order in (np.arange(2), np.array([1, 0])):
+        fit = path_search.fit(grid, order[None], np.array([.6, .4])[order])
+        assert fit.converged and fit.terminal_converged
+        assert fit.updates == fit.sweeps == 2
+        np.testing.assert_allclose(fit.frequency, .5, rtol=1e-9, atol=1e-10)
+        # The retained likelihood and reported convergence must refer
+        # to the same evaluation, including after a change of slot order.
+        np.testing.assert_allclose(fit.log_likelihood, 2*np.log(.5), rtol=1e-9, atol=1e-10)
 
 
 def test_frequency_step_remains_inside_ascent_region():
@@ -267,15 +309,26 @@ def test_one_transmitted_set_supplying_different_founder_assignments(reverse):
     # direction loses the coupled term of the orientation mixture.
     correction = np.full(3, np.log(1.-.25*(1.-grid.reset[0])**2))
     correction[correct] = 0.
-    # Each possible inherited origin has its own weight in addition
-    # to the one unit shared among unresolved origin hypotheses.
+    # The class probability already accounts for retaining all three.
+    # Within the class only the inherited words have omission weights.
     from haploom.path_novelty import novelty
-    normalized = np.exp(costs-np.max(costs))
     contrast = novelty(data, blocks, grid, transmitted, np.diff(m)).contrast
-    adjusted = np.log(normalized/normalized.sum()+np.exp(-contrast)) + correction
-    gaps = sorted(winner.score-p.score for p in rivals if len(p.frequency)==2)
-    np.testing.assert_allclose(gaps, sorted(max(adjusted)-v for i,v in enumerate(adjusted) if i!=correct),
-                               rtol=1.e-8, atol=1.e-7)
+    adjusted = correction-contrast
+    expected = adjusted.max()-adjusted
+    relative = np.asarray(event["conditional_support"])
+    np.testing.assert_allclose(relative.max()-relative, expected, rtol=1.e-8, atol=1.e-7)
+    assert int(adjusted.argmax()) == correct
+    # The incoming roster itself competes on exactly the three common
+    # transmissions. Its measured deficit replaces its nomination gap.
+    assert event["assignment_gain"] > 1.
+    incoming = search._signature(owner.paths)
+    gaps = {search._signature(p.paths):winner.score-p.score for p in rivals if len(p.frequency)==2}
+    assert len(gaps) == 2
+    for i in range(3):
+        if i != correct:
+            key = search._signature(np.delete(transmitted.paths, i, axis=1))
+            margin = event["assignment_gain"] if key == incoming else expected[i]
+            np.testing.assert_allclose(gaps[key], margin, rtol=1.e-8, atol=1.e-7)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -363,6 +416,22 @@ def test_nominations_resolve_only_material_differences(lead, expected):
     values[:, 0, 1] = [0., -1., lead]
     (_, cut, i, j), = _best_swaps(values, paths)
     assert (cut, i, j) == (expected, 0, 1)
+
+
+def test_simultaneous_rethreading_counts_multiplicity_and_reuse():
+    from haploom.path_search import _roles
+
+    owners = np.tile(np.arange(4), (7, 1))
+    upper = np.column_stack((owners, owners[:, 0]))
+    assert _roles(upper, owners, 1) == 1
+    upper[2:, [1, 2]] = upper[2:, [2, 1]]
+    upper[5:, [0, 3]] = upper[5:, [3, 0]]
+    # Two disjoint transpositions each lose two links above the excess.
+    assert _roles(upper, owners, 4) == 3
+    assert _roles(upper[::-1, ::-1], owners[::-1, ::-1], 4) == 3
+    upper[2:5, [0, 3]] = upper[2:5, [3, 0]]
+    # The repeated zero label still supplies one of the original links.
+    assert _roles(upper, owners, 4) == 4
 
 
 def test_tied_complements_make_one_consistent_search_nomination():

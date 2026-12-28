@@ -1,7 +1,6 @@
 """Recoverable simulation and portable observation packages, independent of inference."""
 
 import csv
-import fcntl
 import hashlib
 import json
 import os
@@ -14,6 +13,7 @@ import numpy as np
 
 from .drawing import draw_contigs
 from .experiment import Experiment
+from .locking import _lock
 from .observations import join_parts, write_inference, write_part
 from .resources import NodeBudget, _workload, resolve_cpus
 from .scenario import read_scenario
@@ -298,11 +298,12 @@ def simulate_to_directory(config, directory, *, replicate=0, cpus=None, memory_b
 
 
 def _draw_package(root, workspace, plan, settings, record, client, progress, peak):
-    # One writer owns a run. A process exit releases the lock automatically.
-    descriptor = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # The immutable plan names this draw until the package has been
+    # published. A peer may have opened the plan just before retirement.
+    with (workspace / "plan.json").open("r+b") as marker:
+        _lock(marker)
         with client.setup():
+            _unused(root)
             parts = {name: workspace / str(i) for i, name in enumerate(plan.contigs)}
             missing = []
             for name, part in parts.items():
@@ -342,8 +343,6 @@ def _draw_package(root, workspace, plan, settings, record, client, progress, pea
         with client.setup(client.maximum) as slots:
             _publish(root, plan, settings, record, parts, slots)
             _retire(workspace, parts)
-    finally:
-        os.close(descriptor)
     return root
 
 

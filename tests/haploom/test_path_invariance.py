@@ -176,7 +176,11 @@ def test_identifiable_chromosome_keeps_one_global_correspondence(change):
     assert not fit.breaks and not fit.identity_flags and not fit.withheld.any()
     restored = np.hstack([blocks[b].selected.calls[fit.paths[order, t]] for t, b in enumerate(fit.blocks)])
     np.testing.assert_array_equal(restored, truth)
-    _close(fit.history[0]["score"], original.history[0]["score"])
+    # The level summaries precede the full fits. Compare the first
+    # actual full-span hypothesis and the final issued arrangement.
+    def initial(result):
+        return next(r["score"] for r in result.history if r["operation"] == "initial")
+    _close(initial(fit), initial(original))
     _close(fit.frequency[order], original.frequency[ref])
     alt = fit.alt_probability[order]
     if change in ("alleles", "combined"):

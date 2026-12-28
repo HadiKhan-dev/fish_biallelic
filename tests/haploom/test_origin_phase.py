@@ -61,24 +61,26 @@ def test_owner_linkage_after_omitting_a_shared_word(case, relabel):
     # linkage of the winning label counts. If the two paths coincide
     # on just one side, only one direction loses the coupling term.
     linked = search.fit(grid, words[:2].T.copy())
-    # The class partitions unresolved mass over the K stationary
-    # supports, with inherited mass supplied once by each specific word.
+    # Conditional on this transmitted set being inherited, compare
+    # its omissions directly, without assigning them the intact mass.
     from haploom.path_novelty import novelty
 
-    keys, biological, sharing = [], [], []
+    keys, sharing = [], []
     for i in range(3):
         paths = np.delete(emitted.paths, i, axis=1)
         same = paths[:, 0] == paths[:, 1]
         keys.append(search._signature(paths))
-        biological.append(search.fit(grid, paths).score)
         sharing.append(1.-.25*(1.-grid.reset[0])**2 if same.any() else 1.)
-    masses = np.exp(biological - np.max(biological))
     contrast = novelty(data, blocks, grid, emitted, np.diff(m)).contrast
-    weight = (masses/masses.sum() + np.exp(-contrast))*sharing
-    expected = dict(zip(keys, np.log(weight.max()/weight), strict=True))
+    weight = np.log(sharing)-contrast
+    expected = dict(zip(keys, weight.max()-weight, strict=True))
     # With one pair, one informative cut and no within-bin distance,
     # the two possible phase states have equal prior mass. Their
     # conditional choice cannot strengthen the earlier omission decision.
+    # The incoming roster has the winning projected symbols already.
+    # Reconstructing phase can neither change its assignment nor
+    # introduce a second latent cost for the same junction.
+    assert "assignment_scores" not in origin
     peak = max(crossed.score, linked.score)
     expected[search._signature(linked.paths)] = peak-linked.score
     expected[search._signature(crossed.paths)] = peak-crossed.score

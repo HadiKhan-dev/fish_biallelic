@@ -21,8 +21,8 @@ SIMULATOR = BASE / "docs/examples/simulator.toml"
 
 def _await_writer(child, target):
     # Our exclusive lock keeps the writer at publication until signalled.
-    # Check its open file/directory descriptor instead of estimating startup time.
-    resolved = Path(target).resolve()
+    # Wait for the same regular file used by the publisher.
+    resolved = Path(target).resolve() / runs._LOCK
     deadline = monotonic() + 60
     while child.poll() is None:
         for fd in Path(f"/proc/{child.pid}/fd").glob("*"):
@@ -46,8 +46,8 @@ def _assert_unlocked(paths):
     for path in paths:
         if not path.exists():
             continue
-        flags = os.O_RDONLY | os.O_DIRECTORY if path.is_dir() else os.O_RDWR
-        fd = os.open(path, flags)
+        claim = path / runs._LOCK if path.is_dir() else path
+        fd = os.open(claim, os.O_RDWR)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -281,7 +281,7 @@ def test_signals_interrupt_discovery_mid_stage_and_resume_on_one_cpu(tmp_path, _
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
 def test_signals_interrupt_assembly_mid_stage_and_resume_on_one_cpu(tmp_path, _m7_baseline, signum):
-    """Real interrupts preserve the committed chromosome prefix and release directory locks."""
+    """Real interrupts preserve the committed chromosome prefix and release writer claims."""
     contigs = _m7_baseline["contigs"]
     root = tmp_path.resolve() / f"asm_mid_{signum.name.lower()}"
     scratch = tmp_path.resolve() / f"scratch_mid_{signum.name.lower()}"

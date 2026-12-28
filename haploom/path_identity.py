@@ -33,6 +33,11 @@ class Identity:
     flags: tuple[tuple[int, int], ...]
     intervals: tuple[dict, ...]
 
+    @property
+    def margin(self):
+        """Nearest distinct roster on the same scale as the winner."""
+        return min((r["gap"] for r in self.intervals if r["kind"] == "tested"), default=None)
+
 
 def _cover(bounds, bins):
     """Minimum set of cuts meeting every inclusive uncertainty interval.
@@ -77,6 +82,13 @@ def _histories(paths, rival):
     tested rival, O(K²) working space and at most O(BK) disputed rows.
     """
     k = paths.shape[1]
+    # First pair complete words, even when a bin shared by several
+    # of them is disputed. If a word loses a copy, no particular one
+    # of its identical occurrences can be preferred to another.
+    whole = np.ones((k, k + rival.shape[1]), bool)
+    for x, y in zip(paths, rival, strict=True):
+        whole &= x[:, None] == np.concatenate((x, y))
+    missing = whole[:, :k].sum(axis=1) > whole[:, k:].sum(axis=1)
     cross = np.full((k, rival.shape[1]), -1)
     within = np.full((k, k), -1)
     previous = np.full(k, -1)
@@ -88,7 +100,7 @@ def _histories(paths, rival):
             # of the remaining flanks without the disputed observation.
             lost = (x[:, None] == x).sum(axis=1) > (x[:, None] == y).sum(axis=1)
             if lost.any():
-                yield "content", b, b, tuple(map(int, np.flatnonzero(lost)))
+                yield "content", b, b, tuple(map(int, np.flatnonzero(lost & missing)))
                 continue
         cross[x[:, None] != y] = b
         within[x[:, None] != x] = b
@@ -104,7 +116,7 @@ def _histories(paths, rival):
     # A scarce local string can include a row whose *entire* path is
     # present in both panels. Pair such rows across the full projection
     # first. They contribute equally to every subinterval's multiplicity.
-    scarce = (within < 0).sum(axis=1) > (cross < 0).sum(axis=1)
+    scarce = missing & ((within < 0).sum(axis=1) > (cross < 0).sum(axis=1))
     for a, b, rows in disputed:
         rows = rows[scarce[rows]]
         if rows.size:
@@ -183,7 +195,7 @@ def identity(grid, panel, rivals, indices):
     all_rows = tuple(range(k))
 
     def note(kind, a, b, rows, gap, evidence, alternative=None, **extra):
-        whole = kind in ("count", "content", "search", "tested")
+        whole = kind in ("count", "content", "search", "tested", "nomination")
         last = indices[grid.starts[b+1]-1] if whole and b+1 < bins else (indices[-1] if whole else sites[b])
         record = dict(kind=kind, first=int(sites[a]), last=int(last), rows=rows, gap=gap,
                       evidence=evidence, alternative=alternative, cut=None, **extra)
@@ -207,16 +219,28 @@ def identity(grid, panel, rivals, indices):
     for b, row, before, after in _different_partners(paths):
         note("partner", b, b, (row,), None, "duplicate partners", before=before, after=after)
     if not panel.converged:
-        note("search", 0, bins-1, all_rows, None, "frequency iteration incomplete")
+        note("search", 0, bins-1, all_rows, None, "retained frequency residual above tolerance",
+             **panel.frequency_trace())
+    from .path_search import _signature
+
     origins = dict(panel.tied_origins)
+    selected = _signature(paths)
     for index, rival in enumerate(rivals):
-        gap = float(origins.get(index, panel.score - rival.score))
         size = rival.paths.shape[1]
-        evidence = "tied transmission" if index in origins else "joint score"
-        comparable = size == k or index in origins
-        note("tested" if comparable else "count", 0, bins-1, all_rows, gap, evidence, index,
-             count=size, converged=bool(rival.converged))
-        if not comparable or gap > _SCORE_TOLERANCE:
+        if index in origins:
+            gap, evidence = float(origins[index]), "tied transmission"
+        elif size != k:
+            note("count", 0, bins-1, all_rows, float(panel.score-rival.score), "other width",
+                 index, count=size, **rival.frequency_trace())
+            continue
+        elif index < panel.first_rival or _signature(rival.paths) == selected:
+            note("nomination", 0, bins-1, all_rows, None, "earlier score or same roster",
+                 index, count=size, **rival.frequency_trace())
+            continue
+        else:
+            gap, evidence = float(panel.score-rival.score), "joint score"
+        note("tested", 0, bins-1, all_rows, gap, evidence, index, count=size, **rival.frequency_trace())
+        if gap > _SCORE_TOLERANCE:
             continue
         for kind, a, b, rows in _histories(paths, rival.paths):
             note(kind, a, b, rows, gap, evidence, index)

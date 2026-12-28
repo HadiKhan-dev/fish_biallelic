@@ -1,19 +1,21 @@
 """Direct ordered-pair sums and full-word enumeration for count proposals."""
 
 from itertools import combinations, product
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 from scipy.special import logsumexp
 
+from haploom import chromosome, path_data, path_split
+from haploom import path_search as search
+from haploom.local import LocalResult
 from haploom.path_cycle import _classes
 from haploom.path_search import Grid, Panel, _path_prior
 from haploom.path_split import _eligible, split_moves
 
 
 def test_two_disjoint_joins_keep_their_common_transmission_and_whole_ties():
-    from haploom import path_search as search
-
     # Six distinct transmissions. Joining disjoint pairs gives two
     # five-path panels with only two common complete words.
     transmitted = np.vstack((np.arange(6), np.arange(6)))
@@ -185,3 +187,64 @@ def test_no_arbitrary_truncation_of_numerical_ties_or_unlinked_cuts():
     assert sum(n for _, _, n in tied.tied[0]["groups"]) == 18
     _, disconnected = _scan(paths, freq, terms, 1., .06)
     assert not disconnected.ranked and disconnected.omitted == 18
+
+
+def _endpoint_case(target, repeats, *, work=map):
+    target = np.array(target)
+    k = int(target.max()) + 1
+    source = np.repeat(np.eye(k, dtype=np.int8), 3, axis=1)
+    n = source.shape[1]
+    calls = np.hstack([source[t] for t in target.T])
+    people = np.repeat(np.arange(len(target)), repeats)
+    dosage = 2 * calls[people]
+    gl = np.where(dosage[..., None] == np.arange(3), 0., -7.)
+    seen = np.ones_like(dosage, bool)
+    sites = np.arange(calls.shape[1])
+    data = path_data.prepare_data(gl, np.broadcast_to([.3, .4, .3], gl.shape), seen,
+                                  sites+1, depth=12*seen, outlier=.001)
+    blocks = []
+    for start in sites[::n]:
+        selected = chromosome._Selected(source, source.astype(float), np.ones_like(source, float),
+                                        np.broadcast_to(np.arange(k)[:, None], source.shape), np.zeros(n))
+        blocks.append(LocalResult(start, start+n, start+np.arange(n), None, selected))
+    m = np.repeat(np.arange(target.shape[1]) * .01, n)
+    g = search.prepare(data, blocks, m, .005, work)
+    initial = search.fit(g, np.tile(np.arange(k), (target.shape[1], 1)))
+    return g, blocks, data, np.diff(m), initial
+
+
+def test_repeated_split_preserves_each_rival_after_an_accepted_reattachment():
+    target = [(0, 1), (1, 1), (2, 2), (3, 3)]
+    args = _endpoint_case(target, [14, 13, 12, 11])
+    history, rivals = [], []
+    with (patch.object(path_split, "split_moves", wraps=path_split.split_moves) as scans,
+          patch.object(search, "fit", wraps=search.fit) as fits):
+        winner = search._extend(*args, history, rivals, None)
+    assert sorted(map(tuple, winner.paths.T)) == target
+    # The second round reconsiders two of the same four splits.
+    assert scans.call_count == 2 and fits.call_count == 8
+    assert len(rivals) == len({id(r) for r in rivals}) == 10
+    assert sum(e["operation"] == "split" for e in history) == 6
+    for r in rivals[-2:]:
+        reference = search.fit(args[0], r.paths)
+        assert reference.updates == r.updates and reference.converged == r.converged
+        # Refits share an iterative stopping tolerance and may round differently.
+        np.testing.assert_allclose(reference.score, r.score, rtol=1.e-9, atol=1.e-9)
+        np.testing.assert_allclose(reference.frequency, r.frequency, rtol=1.e-9, atol=1.e-9)
+
+
+def test_smaller_budget_cannot_select_half_of_a_tied_pair():
+    # The two labels coincide in every transfer, giving two equally
+    # good single-ended and two equally good two-ended nominations.
+    raw = np.random.default_rng(1).normal(size=(7, 3, 4, 4, 2))
+    raw[:, :, 0] = raw[:, :, 1]
+    raw[:, :, :, 0] = raw[:, :, :, 1]
+    packed = raw.reshape(7, -1, 2)
+    grid = search.Grid(np.logaddexp.reduce(packed, axis=-1), np.arange(4)*16, np.full(3, 3),
+                       np.full(2, .03), np.array([(0, 1), (1, 2), (2, 3)]), np.arange(3), .02, packed)
+    panel = search.Panel(np.tile(np.arange(3), (3, 1)), np.full(3, 1./3), 0., np.zeros(7), True, 1)
+    scan = path_split.split_moves(grid, panel, messages=grid.messages(panel, flanks=True), next_limit=1)
+    child = scan.narrower
+    assert len(scan.ranked) == len(scan.endpoints) == 2
+    assert not child.ranked and not child.endpoints and child.affected
+    assert child.omitted == scan.omitted+2 and child.ends_omitted == scan.ends_omitted+2

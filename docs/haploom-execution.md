@@ -493,6 +493,12 @@ bin/haploom report subset --contigs y --output subset-tables --cores 1
 bin/haploom run subset --cores 2
 ```
 
+A managed run uses an empty `.haploom.lock` file in each directory it
+claims for writing. Keep these files in place even after an interruption.
+Ownership lasts only while the corresponding file lock is held. A lock
+file can exist before any product is published. Shared storage must
+coordinate advisory locks on the same regular file across all hosts.
+
 Initialization is serialized and chooses the seed once. The two evidence
 commands can run concurrently with separate grants. They publish only
 their own complete ranges. A final `run` resumes missing work and gathers
