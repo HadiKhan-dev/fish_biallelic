@@ -1,0 +1,13 @@
+# bin/haploom run docs/examples/observed.toml --output observations
+[input]
+kind = "vcf"
+vcf = "observed.vcf"
+contigs = ["chr2", "chr1"]
+
+[genetic_map]
+file = "cross-map.tsv"
+rate_cm_per_mb = 2.5
+
+[execution]
+cores = 2
+memory_limit = "2GiB"

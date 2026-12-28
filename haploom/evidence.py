@@ -1,0 +1,220 @@
+"""Dosage evidence and original, retained and discovery marker coordinates.
+
+An assessment stores the low-dimensional fit. A consumer requests only the
+likelihood tile it needs, on the same raw observations. Library flags only
+act through founder weights. The original sample axis never changes.
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.special import logsumexp, xlogy
+
+from .dosages import cohort
+from .emissions import ReadFit, emissions
+from .read_dependence import ReadDependence
+from .sample_quality import SampleQuality
+from .site_quality import SiteQuality
+
+# Require five observed reads for discovery, as in the 4.58 support rule.
+# This is independent of sample count. Lower depths stay on the kept axis.
+_MINIMUM_READS = 5
+
+
+@dataclass(frozen=True)
+class EvidenceTile:
+    """Evidence at retained markers, in sample and requested site order.
+
+    original indexes the pre-QC marker axis. AD has signed REF and ALT
+    components. observed marks complete positive depth. The log likelihoods
+    have a third axis in ALT dosage order 0,1,2. The founder view omits
+    zero-weight rows by making them neutral. Background is the sample's
+    leave-one-out nuisance dosage law, not a second observation.
+    With ordered=True, heterozygote_skew gives s per cell. For one
+    representative read from the first copy, the ordered 01 (REF, ALT)
+    and 10 likelihoods are the founder heterozygote likelihood times
+    1+s and 1-s respectively, before genotype outliers.
+    """
+    original: np.ndarray
+    ad: np.ndarray
+    observed: np.ndarray
+    log_likelihoods: np.ndarray
+    founder: np.ndarray
+    background: np.ndarray
+    coding: np.ndarray  # Ordered bases and index of the omitted calibration stretch.
+    heterozygote_skew: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class Assessment:
+    """One chromosome's fitted evidence.
+
+    positions_bp, site decisions and export totals use the original axis.
+    kept contains increasing zero-based indices into that axis. discovery,
+    depth, observed_samples, information (nats per active sample), frequencies and physical
+    positions selected by kept align with the retained markers. Gaps in
+    Morgans and fallback bp have one fewer element. A common allele is
+    available only for r5-only strict majorities, with -1 otherwise.
+    """
+    input_id: str
+    contig: str
+    samples: tuple[str, ...]
+    positions_bp: np.ndarray
+    sites: SiteQuality
+    libraries: SampleQuality | None
+    sharing: ReadDependence | None
+    fit: ReadFit
+    kept: np.ndarray
+    intervals_morgans: np.ndarray
+    fallback_bp: np.ndarray
+    discovery: np.ndarray
+    depth: np.ndarray
+    observed_samples: np.ndarray
+    information: np.ndarray
+    frequencies: np.ndarray
+    common: np.ndarray
+    ref_total: np.ndarray
+    alt_total: np.ndarray
+    source: np.ndarray
+
+    @property
+    def clean(self):
+        return clean_weights(self.libraries, len(self.samples))
+
+    def tile(self, reader, start, stop, *, ordered=False):
+        """Read [start,stop) on the kept axis. Cost is bounded by tile width.
+
+        Supply this assessment's open observation reader. The result owns
+        its data and may outlive that reader. Raw cell likelihoods use no
+        sign estimate borrowed from the scored sample or its neighbours.
+        """
+        if not 0 <= start <= stop <= len(self.kept):
+            raise IndexError("invalid retained interval")
+        return self._tile(reader, self.kept[start:stop].copy(), ordered)
+
+    def gather(self, reader, indices, *, ordered=False):
+        """Read a vector of zero-based retained markers, preserving order and repeats.
+
+        The caller bounds the length of the request. One sparse read visits
+        each touched checkpoint chunk once, regardless of marker spacing.
+        """
+        at = np.asarray(indices)
+        if at.ndim != 1 or at.size and (at.dtype.kind not in "iu" or at.min() < 0 or at.max() >= len(self.kept)):
+            raise IndexError("invalid retained site indices")
+        return self._tile(reader, self.kept[at.astype(np.intp, copy=False)], ordered)
+
+    def _tile(self, reader, original, ordered):
+        if reader.input_id != self.input_id or reader.contig != self.contig or reader.samples != self.samples:
+            raise ValueError("observation source differs from the fitted evidence")
+        ad = reader.read("ad", sites=original)
+        coding = self.fit.coding(reader.read("ref", sites=original), reader.read("alt", sites=original),
+                                 self.positions_bp[original])
+        skew = np.empty(ad.shape[:2]) if ordered else None
+        log_gl, seen, founder, _, loo = _laws(ad, self.fit, self.clean, exclude=True, coding=coding, skew_out=skew)
+        return EvidenceTile(original, ad, seen, log_gl, founder, loo, coding, skew)
+
+    def predict(self, ad, *, coding=None):
+        """Log probabilities of ALT dosage for each individual at supplied sites.
+
+        Pass tile.coding with the counts when labels are available. Predict each
+        row separately, removing its own effect from both the background
+        and evidence on heterozygote orientation. A missing observation
+        returns the background. Predictions share peer data and must never
+        be multiplied to fit a joint genotype or founder configuration.
+        """
+        _, _, _, _, prior = _laws(ad, self.fit, self.clean, exclude=True, coding=coding)
+        conditional, _ = emissions(ad, self.fit, coding=coding)
+        conditional += np.log(prior)
+        return conditional - logsumexp(conditional, axis=2, keepdims=True)
+
+    def restore(self, values, *, missing):
+        """Restore an array ending in the kept site axis with explicit missing values."""
+        values = np.asarray(values)
+        if not values.ndim or values.shape[-1] != len(self.kept):
+            raise ValueError("the final axis must match the retained sites")
+        dtype = np.result_type(values.dtype, np.asarray(missing).dtype)
+        out = np.full((*values.shape[:-1], len(self.positions_bp)), missing, dtype=dtype)
+        out[..., self.kept] = values
+        return out
+
+
+def clean_weights(libraries, samples):
+    return np.ones(samples) if libraries is None else libraries.clean_weight
+
+
+def _laws(ad, fit, clean, *, exclude, coding=None, skew_out=None):
+    # An estimated sign from other libraries is useful for a single-cell
+    # prediction. Multiplying those conditional scores reuses the same AD,
+    # and an estimated background can contain the omitted row indirectly.
+    log_gl, seen = emissions(ad, fit, independent=True, coding=coding, skew_out=skew_out)
+    founder = log_gl
+    down = clean < 1
+    if np.any(down):
+        founder = log_gl.copy()
+        w = clean[down, None, None]
+        selected = log_gl[down]
+        normalized = selected - logsumexp(selected, axis=2, keepdims=True)
+        # Clean support mixes the normalized likelihood with the neutral
+        # law. The r5 recount uses fractional case weights separately.
+        with np.errstate(divide="ignore", under="ignore"):
+            own = np.log(w) + normalized
+            mixed = np.logaddexp(own, np.log((1 - w) / 3))
+            if skew_out is not None:
+                # Only the clean part carries information about the first copy.
+                skew_out[down] *= np.exp(own[..., 1] - mixed[..., 1])
+        founder[down] = mixed - mixed.max(axis=2, keepdims=True)
+    frequencies, loo = cohort(founder, seen, leave_one_out=exclude)
+    return log_gl, seen, founder, frequencies, loo
+
+
+def site_support(ad, fit, clean, active_weight, *, coding=None):
+    """Return depth, repeatable information, cohort frequencies and coverage.
+
+    Draw one active person by clean weight, then two independent dosages
+    from that person's posterior. Their joint law is a weighted mean of
+    outer products. A missing observation contributes the cohort mean to
+    both draws, hence no covariance. Perfect dosage resolution gives the
+    full genotype entropy. Identical posteriors give zero information.
+    """
+    gl, seen, _, q, _ = _laws(ad, fit, clean, exclude=False, coding=coding)
+    depth = np.sum(ad, axis=(0, 2), dtype=np.int64, where=seen[:, :, None])
+    w = seen*clean[:, None] / (active_weight or 1.)
+    with np.errstate(under="ignore"):
+        np.exp(gl, out=gl)
+        gl *= q
+        gl /= gl.sum(axis=2, keepdims=True)
+        total = w.sum(axis=0)
+        mean = np.einsum("ij,ijk->jk", w, gl)
+        mean /= np.where(total > 0, total, 1.)[:, None]
+        joint = np.einsum("ij,ijk,ijl->jkl", w, gl, gl)
+        missing = np.maximum(0., 1.-total)
+        joint += (missing[:, None]*mean)[:, :, None]*mean[:, None, :]
+        info = xlogy(joint, joint).sum(axis=(1,2)) - 2*xlogy(mean, mean).sum(axis=1)
+    # Entropy cancellation near zero has absolute error below this scale.
+    info[(info < 1e-12) | (np.count_nonzero(w, axis=0) < 2)] = 0.
+    return depth, info, q, seen.sum(axis=0, dtype=np.int64)
+
+
+def discovery_support(depth, information):
+    """The depth ramp interpolates the first threshold-width of eligible sites."""
+    discovery = depth >= _MINIMUM_READS
+    t = np.clip((depth - (_MINIMUM_READS - 1)) / _MINIMUM_READS, 0., 1.)
+    return discovery, information * (t*t*(3-2*t))
+
+
+def export_counts(sites, positions, count):
+    """Strict majority of evidence on r5-only removals in the founder view.
+
+    These counts belong to export. A tie stays unresolved. Source carries
+    the distinction between read totals, called alleles and no request.
+    """
+    ref, alt = np.zeros((2, len(positions)), np.int64)
+    common = np.full(len(positions), -1, np.int8)
+    source = np.full(len(positions), "", dtype="U2")
+    if "r5" in sites.applied_rules:
+        only = sites.rule_bits == (1 << 5)
+        if only.any():
+            ref[only], alt[only], source[only] = count(positions[only])
+            common[ref > alt] = 0
+            common[alt > ref] = 1
+    return common, ref, alt, source

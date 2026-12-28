@@ -1,0 +1,21 @@
+{
+  "seed": 780206,
+  "replicate": 5,
+  "contig": "chr1",
+  "positions_bp": [1, 176, 351, 60001, 120001],
+  "intervals_morgans": [0, 0, 0.01, 0.03],
+  "founders": {
+    "one": [[0, 1], [0, 0], [0, 1], [0, 1], [1, 0]],
+    "two": [[0, 0], [0, 1], [1, 1], [1, 1], [0, 1]]
+  },
+  "offspring": [["child", "one", "two"]],
+  "observed": [
+    ["child", "lake-7", [
+      {"depth": 2, "read_bp": 150, "fragment_bp": 500},
+      {"depth": 3, "read_bp": 120000}
+    ]],
+    ["one", "lake-4", [{"depth": 6, "read_bp": 150, "fragment_bp": 500}]],
+    ["two", "lake-9", [{"depth": 4, "read_bp": 120000}]]
+  ],
+  "error_rate": 0.01
+}

@@ -1,0 +1,43 @@
+# Three diploid founders and three successive cohorts at mean depth 5.
+# Run with bin/haploom simulate CONFIG.toml --output NEW_DIR
+# Use this file as CONFIG.toml and choose a new output directory.
+
+[input]
+kind = "simulation"
+contigs = ["x", "y"]
+
+[execution]
+cores = 2
+memory_limit = 2_147_483_648  # bytes, 2 GiB
+
+[simulation]
+seed = 400
+depth = 5.0
+cohorts = [20, 30, 30]
+founders = { base = 3 }
+
+[simulation.genome]
+contigs = ["x", "y"]
+length_bp = 1000000
+
+[simulation.sites]
+count = 1000  # distinct markers on each contig
+
+[simulation.source]
+kind = "coalescent"
+reference_population = "ancestral"
+
+[simulation.source.populations.ancestral]
+size = 500.0  # diploid effective population size
+
+[simulation.stocks.base]
+population = "ancestral"
+founders = 3
+size = 3
+generations = 0
+
+[simulation.reads]
+read_length_bp = 150  # length of each mate in a paired fragment
+fragment_mean_bp = 375.0
+fragment_sd_bp = 150.0
+error_rate = 0.01

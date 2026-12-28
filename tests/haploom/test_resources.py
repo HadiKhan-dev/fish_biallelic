@@ -1,0 +1,341 @@
+"""Joint admission for a tiny cross and a supplied painting panel in one process."""
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import Event
+
+import numpy as np
+import pytest
+
+from haploom import checkpoints, execution, resources
+from haploom.ancestry import paint
+from haploom.checkpoints import paint_to_directory, painting_status, read_painting
+from haploom.execution import paint_chromosomes
+from haploom.replicates import run_replicates
+from haploom.resources import NodeBudget
+from haploom.simulation import simulate_cross
+
+_RESIDENT = 512 << 20  # Shared interpreter, inputs, conversions and retained results.
+_WORKER = 1 << 20  # Increment for one inline draw. Neither tiny case needs JIT.
+_CPUS = min(2, len(os.sched_getaffinity(0)))
+_CROSS = dict(
+    seed=23, contig="a", positions_bp=[1, 2], intervals_morgans=[.25],
+    founders={"p": [[0, 1], [0, 1]], "q": [[1, 0], [0, 1]]},
+    offspring=[("c", "p", "q")], observed=[("c", "sample", 5)], error_rate=.01,
+)
+_PANEL = dict(panel=[[0, 0], [1, 1]], intervals_morgans=[.25], weights=[1, 3], rate_per_morgan=2,
+              log_likelihoods=[[[0, -np.inf, -np.inf], [-1, 0, -3]], [[-3, -1, 0], [-10, -7, 0]]], sites=[1])
+_TINY = dict(panel=[[1]], intervals_morgans=[], weights=[1], rate_per_morgan=1, log_likelihoods=[[[0, 0, 0]]])
+_PAINT = dict(cpus=1, workspace_bytes=4096, batch_size=2, timeout_s=2)
+
+
+def _observe(obs):
+    return tuple(obs.ad.flat)
+
+
+def _score(counts, truth):
+    return counts, tuple(truth.origins.flat)
+
+
+def _simulate(budget, emit, ids=(17,), *, cpus=1, timeout_s=2):
+    return run_replicates(_CROSS, ids, analyze=_observe, score=_score, emit=emit,
+                          cpus=cpus, worker_bytes=_WORKER, memory_bytes=2 * _WORKER, timeout_s=timeout_s, budget=budget)
+
+
+def _idle(budget):
+    state = budget.snapshot()
+    assert (state.cpus, state.reserved_bytes, state.active_bytes) == (0, _RESIDENT, 0)
+
+
+def _check_paint(result, data):
+    expected = paint(**data)
+    for field, reference in vars(expected).items():
+        values = getattr(result, field)
+        assert values.shape == reference.shape
+        # Allow rounding well below a meaningful change in marginal probability.
+        np.testing.assert_allclose(values, reference, rtol=1e-9, atol=1e-10)
+        if field != "log_likelihood":
+            np.testing.assert_array_equal(values > 0, reference > 0)
+            np.testing.assert_array_equal(values >= .99, reference >= .99)
+    np.testing.assert_array_equal(result.genotype_probability.argmax(-1), expected.genotype_probability.argmax(-1))
+
+
+@contextmanager
+def _during_delivery(budget, *, cpus=1):
+    """Hold one CPU and one draw through emit while the other caller requests work."""
+    entered, release = Event(), Event()
+    rows = []
+
+    def hold(replicate, summary):
+        rows.append((replicate, summary))
+        entered.set()
+        assert release.wait(4)
+
+    with ThreadPoolExecutor(1) as caller:
+        run = caller.submit(_simulate, budget, hold, cpus=cpus)
+        try:
+            assert entered.wait(2)
+            state = budget.snapshot()
+            assert (state.cpus, state.reserved_bytes, state.active_bytes) == (1, _RESIDENT + _WORKER, _WORKER)
+            yield release
+        finally:
+            release.set()
+            assert run.result(timeout=2) == 1
+    obs, truth = simulate_cross(**_CROSS, replicate=17)
+    assert rows == [(17, _score(_observe(obs), truth))]  # Integer counts and origins.
+    _idle(budget)
+
+
+@pytest.mark.skipif(_CPUS < 2, reason="simultaneous deliveries require two CPUs")
+@pytest.mark.parametrize("space,headroom", [(160, _WORKER), (_WORKER, 160)])
+def test_other_caller_can_use_a_smaller_batch_then_reclaimed_memory(space, headroom):
+    # The tiny batch needs 145 bytes. The large result alone needs 192.
+    cap = _RESIDENT + _WORKER + space
+    budget = NodeBudget(2, cap, resident_bytes=_RESIDENT, available_bytes=lambda: _WORKER + headroom)
+    data = {"large": _PANEL, "tiny": _TINY}
+    seen = []
+
+    def check(name, first, result):
+        state = budget.snapshot()
+        assert state.reserved_bytes <= cap
+        assert state.active_bytes <= state.headroom_bytes <= _WORKER + headroom
+        if not seen:
+            assert name == "tiny" and state.cpus == 2
+            assert state.active_bytes > _WORKER and state.reserved_bytes > _RESIDENT + _WORKER
+            release.set()
+        else:
+            assert state.cpus == 1 and 0 < state.active_bytes < _WORKER
+        seen.append((name, first, result))
+
+    with _during_delivery(budget) as release:
+        assert paint_chromosomes(data, emit=check, budget=budget, **_PAINT) == 3
+    assert [(name, first) for name, first, _ in seen] == [("tiny", 0), ("large", 0)]
+    for name, _, result in seen:
+        _check_paint(result, data[name])
+
+
+def _unexpected(*args):
+    pytest.fail("unexpected delivery")
+
+
+@pytest.mark.parametrize("cpus,painters,room,live", [
+    (1, 1, 2 * _WORKER, False), (2, 1, _WORKER, False), (3, 2, _WORKER, False), (3, 2, _WORKER, True),
+])
+def test_waiting_draw_gets_the_grant_before_painting_refills(monkeypatch, cpus, painters, room, live):
+    if cpus > len(os.sched_getaffinity(0)):
+        pytest.skip("this handoff requires more CPUs than the current affinity")
+    # With a spare CPU the draw still needs every paint batch to return its bytes.
+    budget = NodeBudget(cpus, _RESIDENT + room, resident_bytes=_RESIDENT)
+    if live:
+        # The operating system already sees occupied pages. Only a full
+        # drain can restore the measured space the waiting draw needs.
+        monkeypatch.setattr(resources, "_headroom", lambda limits: _RESIDENT + room - budget.snapshot().active_bytes)
+    logs = _PANEL["log_likelihoods"]
+    data = _PANEL | dict(log_likelihoods=logs + logs[:painters - 1])
+    charge = execution._workspace(execution._inputs(**data), 1)
+    entered, queued = Event(), Event()
+    order = []
+    wait = resources._Client.wait
+
+    def notice_wait(client, deadline):
+        queued.set()
+        return wait(client, deadline)
+
+    def painted(name, first, result):
+        order.append((name, budget.snapshot().active_bytes))
+        if len(order) == 1:
+            entered.set()
+            assert queued.wait(2)  # Hold the first result until the draw is waiting.
+
+    def drawn(replicate, summary):
+        order.append((replicate, budget.snapshot().active_bytes))
+
+    monkeypatch.setattr(resources._Client, "wait", notice_wait)
+    with ThreadPoolExecutor(1) as caller:
+        job = caller.submit(paint_chromosomes, {"a": data}, emit=painted, budget=budget,
+                            **(_PAINT | dict(cpus=painters, batch_size=1)))
+        assert entered.wait(2)
+        assert _simulate(budget, drawn) == 1
+        assert job.result(timeout=2) == painters + 1
+    draining = [("a", n * charge) for n in range(painters, 0, -1)]
+    assert order == [*draining, (17, _WORKER), ("a", charge)]
+    _idle(budget)
+
+
+def test_one_sample_can_proceed_when_two_do_not_fit():
+    logs = _PANEL["log_likelihoods"] + [[[0, -2, -1], [-1, 0, -3]]]
+    covered = []
+    # Two tracts take 354 bytes of scratch plus 96 bytes of output per sample.
+    budget = NodeBudget(1, _RESIDENT + _WORKER, resident_bytes=_RESIDENT,
+                        available_bytes=lambda: 4096 if covered else 512)
+
+    def receive(name, first, result):
+        size = len(result.log_likelihood)
+        assert name == "c" and 1 <= size <= 2
+        if not covered:
+            assert size == 1 and budget.snapshot().active_bytes <= 512
+        covered.extend(range(first, first + size))
+        _check_paint(result, _PANEL | dict(log_likelihoods=logs[first:first + size]))
+
+    data = {"c": _PANEL | dict(log_likelihoods=logs)}
+    assert paint_chromosomes(data, emit=receive, budget=budget, **(_PAINT | dict(timeout_s=.2))) == 3
+    assert sorted(covered) == [0, 1, 2]
+    _idle(budget)
+
+
+def test_preparation_waits_for_headroom_and_borrows_extra_cpus_only_for_verification(tmp_path, monkeypatch):
+    visits = []
+    pause_after = None
+
+    def available():
+        return 0 if len(visits) == pause_after else 4096
+
+    budget = NodeBudget(_CPUS, _RESIDENT + _WORKER, resident_bytes=_RESIDENT, available_bytes=available)
+    limits = _PAINT | dict(cpus=_CPUS, budget=budget)
+    data = {"a": _PANEL, "b": _TINY}
+    assert paint_to_directory(data, tmp_path, **limits) == {"a": 2, "b": 1}
+    inputs, verify = execution._inputs, checkpoints._verify
+
+    def convert(**options):
+        visits.append(("convert", budget.snapshot().cpus))
+        return inputs(**options)
+
+    def check(*args):
+        visits.append(("verify", budget.snapshot().cpus))
+        return verify(*args)
+
+    monkeypatch.setattr(execution, "_inputs", convert)
+    monkeypatch.setattr(checkpoints, "_verify", check)
+    # Lose headroom first before conversion, then just before verification.
+    for pause_after in (0, len(data)):
+        with pytest.raises(TimeoutError):
+            paint_to_directory(data, tmp_path, **(limits | dict(timeout_s=.01)))
+        assert visits == [("convert", 1)] * pause_after
+        _idle(budget)
+    visits.clear()
+    pause_after = None
+    assert paint_to_directory(data, tmp_path, **limits) == {"a": 0, "b": 0}
+    assert visits == [("convert", 1)] * 2 + [("verify", _CPUS)] * 2
+    _idle(budget)
+
+
+def test_single_cpu_limits_even_verification_of_completed_checkpoints(tmp_path):
+    budget = NodeBudget(1, _RESIDENT + 2 * _WORKER, resident_bytes=_RESIDENT)
+    data = {"c": _PANEL}
+    assert paint_to_directory(data, tmp_path, budget=budget, **_PAINT) == {"c": 2}
+    brief = _PAINT | dict(cpus=_CPUS, timeout_s=.01)
+    with _during_delivery(budget, cpus=_CPUS):
+        with pytest.raises(TimeoutError):
+            paint_chromosomes(data, emit=_unexpected, budget=budget, **brief)
+        with pytest.raises(TimeoutError):
+            paint_to_directory(data, tmp_path, budget=budget, **brief)
+    assert paint_to_directory(data, tmp_path, budget=budget, **_PAINT) == {"c": 0}
+    np.testing.assert_array_equal(painting_status(tmp_path, "c"), [True, True])
+    [(first, result)] = read_painting(tmp_path, "c")
+    assert first == 0
+    _check_paint(result, _PANEL)
+    _idle(budget)
+
+
+def test_failed_source_worker_and_consumer_leave_the_shared_grant_reusable():
+    budget = NodeBudget(_CPUS, _RESIDENT + _WORKER, resident_bytes=_RESIDENT)
+    limits = _PAINT | dict(cpus=_CPUS, budget=budget)
+
+    def ids():
+        yield 17
+        raise OSError("ID stream failed")
+
+    def fail(*args):
+        raise OSError("consumer failed")
+
+    rows = {}
+    with pytest.raises(OSError, match="ID stream"):
+        _simulate(budget, rows.__setitem__, ids())
+    assert list(rows) == [17]
+    _idle(budget)
+    impossible = _TINY | dict(log_likelihoods=[[[0, -np.inf, -np.inf]]])
+    with pytest.raises(ValueError, match="impossible"):
+        paint_chromosomes({"c": impossible}, emit=_unexpected, **limits)
+    _idle(budget)
+    with pytest.raises(OSError, match="consumer"):
+        paint_chromosomes({"c": _PANEL}, emit=fail, **limits)
+    _idle(budget)
+    retry = {}
+    assert _simulate(budget, retry.__setitem__) == 1
+    assert retry == rows  # Integer counts and origins.
+    _idle(budget)
+
+
+@pytest.mark.parametrize("room,available,error", [(1, _WORKER, MemoryError), (_WORKER, 0, TimeoutError)])
+def test_static_oversize_and_temporary_pressure_have_distinct_failures(room, available, error):
+    budget = NodeBudget(1, _RESIDENT + room, resident_bytes=_RESIDENT, available_bytes=lambda: available)
+    with pytest.raises(error):
+        paint_chromosomes({"c": _PANEL}, emit=_unexpected, budget=budget, **(_PAINT | dict(timeout_s=.01)))
+    _idle(budget)
+    with pytest.raises(error):
+        _simulate(budget, _unexpected, timeout_s=.01)
+    _idle(budget)
+
+
+@pytest.mark.parametrize("override", [dict(cpus=0), dict(cpus=len(os.sched_getaffinity(0)) + 1),
+                                      dict(memory_bytes=0), dict(resident_bytes=-1)])
+def test_invalid_node_grants(override):
+    with pytest.raises(ValueError):
+        NodeBudget(**(dict(cpus=1, memory_bytes=_WORKER, resident_bytes=0) | override))
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 4, reason="four slots for a widening team")
+@pytest.mark.parametrize("request_bytes", [41, 50])
+def test_parked_chromosome_can_widen_while_peer_cannot_fit_after_readers_drain(request_bytes):
+    node = NodeBudget(4, 100, resident_bytes=0)
+    with resources._workload(node, 4, 100, 1) as owner, resources._workload(node, 4, 100, 1) as peer:
+        assert owner.take(60)
+        owner.release(60, keep=True)
+        assert not peer.take(request_bytes)
+        assert owner.take(5, reuse=True)
+        for _ in range(3):
+            assert owner.take(5)
+        assert node.snapshot().reserved_bytes == 75
+        owner.release(5, reused=True)
+        for _ in range(3):
+            owner.release(5)
+        owner.retired(60)
+        assert peer.take(request_bytes)
+        peer.release(request_bytes)
+        assert node.snapshot().reserved_bytes == 0
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="concurrent calls")
+def test_index_reserve_checks_workspace_and_preserves_fairness_for_feasible_waiter():
+    node = NodeBudget(2, 100, resident_bytes=0)
+    with resources._workload(node, 2, 100, 1) as owner, resources._workload(node, 2, 100, 1) as peer:
+        assert not owner.reserve(60, workspace=41)
+        assert node.snapshot().reserved_bytes == 0
+        assert owner.reserve(60, workspace=40)
+        assert node.snapshot().cpus == 0 and node.snapshot().reserved_bytes == 60
+        assert owner.take(20)
+        assert not peer.take(30)
+        assert not owner.take(5)  # This peer fits once the active batch returns.
+        owner.release(20)
+        assert peer.take(30)
+        peer.release(30)
+        owner.retired(60)
+        assert node.snapshot().reserved_bytes == 0
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 4, reason="partial four-slot grant")
+def test_fixed_team_relinquishes_failed_extra_request_before_first_worker_parks():
+    node = NodeBudget(4, 100, resident_bytes=0)
+    with resources._workload(node, 4, 100, 1) as team, resources._workload(node, 4, 100, 1) as peer:
+        assert peer.take() and peer.take()
+        assert team.take(20) and team.take(20)
+        assert not team.take(20)
+        team.clear_request()
+        team.release(20, keep=True)
+        assert peer.take()
+        assert node.snapshot().cpus == 4 and node.snapshot().reserved_bytes == 40
+        team.release(20, keep=True)
+        team.retired(40)
+        for _ in range(3):
+            peer.release(0)

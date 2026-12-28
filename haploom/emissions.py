@@ -1,0 +1,1034 @@
+"""Read counts conditional on depth. Alleles are exchangeable before a sign is known.
+
+Use signed AD[sample, site, (REF, ALT)] with -1 for each missing component.
+Genotype is ALT dosage. Return natural log likelihoods, not posterior odds.
+A zero triple carries no evidence. Counts, names and ordering stay unchanged.
+"""
+
+import math
+from dataclasses import dataclass, replace
+from functools import cache
+
+import numpy as np
+from scipy.special import expit
+
+from ._arrays import check_entries, marker_positions, real_array
+
+
+@dataclass(frozen=True)
+class ReadLaw:
+    """One sample vector per parameter. Dispersion is intraclass correlation."""
+
+    name: str
+    error: np.ndarray
+    balance: np.ndarray
+    dispersion: float
+    heterozygosity: np.ndarray
+    direction: np.ndarray | None = None  # Log odds by held window and unordered nucleotide pair.
+
+    def odds(self, coding, sites):
+        if coding is None or self.direction is None:
+            return np.zeros(sites)
+        return np.sign(coding)*self.direction[np.abs(coding)-1]
+
+
+@dataclass(frozen=True)
+class ReadFit:
+    """Mixture of fitted laws. Parameter summaries are means, never a replacement law."""
+
+    models: tuple[ReadLaw, ...]
+    weights: np.ndarray
+    shared_sign: np.ndarray
+    diagnostics: dict
+
+    def __post_init__(self):
+        # Index only occupied stretches, once per fitted or restored law.
+        # A sparse gather can visit any of them in any order.
+        d = self.diagnostics
+        if "fold_bp" in d:
+            windows = {(bp-d["origin_bp"])//d["fold_bp"]: j
+                       for j, bp in enumerate(d["held_starts"], 1)}
+            object.__setattr__(self, "_held", windows)
+
+    def coding(self, ref, alt, positions_bp=None):
+        """Signed nucleotide pair, with the target calibration window removed.
+
+        Omit positions only for new, disjoint observations. Direction is
+        unidentified for bare counts lacking physical nucleotide labels.
+        """
+        code = _base_pairs((ref, alt))
+        if positions_bp is not None and self.models[0].direction is not None:
+            d = self.diagnostics
+            window = (np.asarray(positions_bp) - d["origin_bp"])//d["fold_bp"]
+            group = np.fromiter((self._held.get(w, 0) for w in window.flat), np.int64, window.size)
+            code = _exclude(code, group.reshape(window.shape))
+        return code
+
+    @property
+    def error(self):
+        return sum(w * fit.error for w, fit in zip(self.weights, self.models, strict=True))
+
+    @property
+    def balance(self):
+        return sum(w * fit.balance for w, fit in zip(self.weights, self.models, strict=True))
+
+    @property
+    def dispersion(self):
+        return float(sum(w * fit.dispersion for w, fit in zip(self.weights, self.models, strict=True)))
+
+
+def _counts(ad):
+    check_entries(ad)
+    x = np.asarray(ad)
+    if x.ndim != 3 or x.shape[-1] != 2 or x.dtype.kind not in "iu":
+        raise ValueError("expected integer AD[sample, site, REF/ALT]")
+    if x.size and (x.max() > np.iinfo(np.int32).max or x.dtype.kind == "i" and x.min() < -1):
+        raise ValueError("AD requires nonnegative int32 counts or -1 for missing")
+    return x
+
+
+def _vector(name, x, n):
+    data = real_array(x, name, probability=True)
+    if data.shape not in ((), (n,)):
+        raise ValueError(f"{name} needs a scalar or one value per sample")
+    return np.broadcast_to(data, (n,))
+
+
+# 3 channels × 2 float64 accumulators × 4097 values fit within
+# 193 KiB per evaluating thread. Above that the same sums are computed
+# by a log-gamma difference. Neither fitting nor emission filters depth.
+_PREFIX = 4096
+
+
+def _stirling(x):
+    """Log-gamma and digamma corrections to their leading terms at x >= 12."""
+    inv = 1/x
+    u = inv*inv
+    return (
+        inv*(1/12 + u*(-1/360 + u*(1/1260 + u*(-1/1680 + u/1188)))),
+        -.5*inv + u*(-1/12 + u*(1/120 + u*(-1/252 + u*(1/240 - u/132)))),
+    )
+
+
+def _tail(n, p, inv):
+    """Sum log(p+j/kappa) and its p-derivative, j=0..n-1, inv=1/kappa."""
+    # Move the two gamma arguments into Stirling's range with at most
+    # 12 leading terms. The next correction is under 4e-15 at 12.
+    shift = min(n, 12) if p < 12*inv else 0
+    value = grad = 0.
+    for j in range(shift):
+        t = p+j*inv
+        value += math.log(t)
+        grad += 1/t
+    if shift < n:
+        n -= shift
+        p += shift*inv
+        start = p/inv
+        end = start+n
+        low, dl = _stirling(start)
+        high, dh = _stirling(end)
+        ratio = math.log1p(n/start)
+        value += n*math.log(p) + ((end-.5)*ratio-n) + (high-low)
+        grad += (ratio + (dh-dl))/inv
+    return value, grad
+
+
+def _component_rows(r, a, ends, e, q, rho, derivatives):
+    """Two homozygotes and both signs of a heterozygote. Sites are grouped by person."""
+    values = np.empty((8 if derivatives else 4, len(r)))
+    # A subnormal intraclass correlation has a nonrepresentable
+    # reciprocal concentration. Evaluate its binomial limit.
+    inv = 0. if rho <= np.finfo(np.float64).tiny else rho / (1-rho)
+    limit = 0
+    if inv:
+        for j in range(len(r)):
+            limit = max(limit, min(_PREFIX, r[j]+a[j]))
+    table = np.zeros((3, limit+1, 2))
+    first = 0
+    for i in range(len(ends)):
+        stop = ends[i]
+        le, correct = math.log(e[i]), math.log1p(-e[i])
+        b = q[i]
+        lq, lref = math.log(b), math.log1p(-b)
+        if inv:
+            end = 0
+            for j in range(first, stop):
+                end = max(end, min(limit, r[j]+a[j]))
+            for k in range(3):
+                p = b if k == 0 else 1-b if k == 1 else 1.
+                for j in range(end):
+                    factor = p+j*inv
+                    table[k,j+1,0] = table[k,j,0]+math.log(factor)
+                    table[k,j+1,1] = table[k,j,1]+1/factor
+        for j in range(first, stop):
+            x, y = a[j], r[j]
+            values[0,j] = x*le+y*correct
+            values[3,j] = y*le+x*correct
+            if not inv:
+                values[1,j] = x*lq+y*lref
+                values[2,j] = y*lq+x*lref
+                if derivatives:
+                    values[4,j] = x/b-y/(1-b)
+                    values[5,j] = y/b-x/(1-b)
+                    values[6,j] = values[7,j] = 0.
+                continue
+            if x+y <= limit:
+                sx, dx = table[0,x,0], table[0,x,1]
+                sy, dy = table[0,y,0], table[0,y,1]
+                tx, ex = table[1,x,0], table[1,x,1]
+                ty, ey = table[1,y,0], table[1,y,1]
+                den, dt = table[2,x+y,0], table[2,x+y,1]
+            else:
+                sx, dx = _tail(x, b, inv)
+                sy, dy = _tail(y, b, inv)
+                tx, ex = _tail(x, 1-b, inv)
+                ty, ey = _tail(y, 1-b, inv)
+                den, dt = _tail(x+y, 1., inv)
+            values[1,j], values[2,j] = sx+ty-den, sy+tx-den
+            if derivatives:
+                values[4,j], values[5,j] = dx-ey, dy-ex
+                # d/d log kappa of one rising term is p*d/dp - count.
+                # The -count terms cancel against the denominator.
+                values[6,j] = b*dx+(1-b)*ey-dt
+                values[7,j] = b*dy+(1-b)*ex-dt
+        first = stop
+    return values
+
+
+@cache
+def _kernel():
+    from numba import njit
+    from numba.extending import register_jitable
+
+    register_jitable(_stirling)
+    register_jitable(_tail)
+    return njit(cache=True, nogil=True)(_component_rows)
+
+
+def _components(r, a, ends, e, q, rho, derivatives):
+    inputs = (r.ravel(), a.ravel(), ends, np.require(e, requirements=["C","W"]),
+              np.require(q, requirements=["C","W"]))
+    return _kernel()(*inputs, float(rho), derivatives)
+
+
+def _observed(ad):
+    first, second = ad[..., 0], ad[..., 1]
+    return (first >= 0) & (second >= 0) & ((first > 0) | (second > 0))
+
+
+def _emit(ad, models, weights, shared_sign, coding=None, skew_out=None):
+    seen = _observed(ad)
+    # 64-bit arithmetic before summing the counts. When even one component
+    # is unavailable the total depth is unknown. Preserve that in the mask.
+    r = np.where(seen, ad[..., 0], 0).astype(np.int64)
+    a = np.where(seen, ad[..., 1], 0).astype(np.int64)
+    contrast = .5*(r-a)/np.maximum(1, r+a) if skew_out is not None else None
+    result = None
+    with np.errstate(under="ignore"):
+        for law, w, shared in zip(models, weights, shared_sign, strict=True):
+            if not w:
+                continue
+            if law.error.shape != (len(ad),):
+                raise ValueError("read fit and AD sample axes differ")
+            prior = law.odds(coding, ad.shape[1])
+            h0, folded, common, h2, skew = _sign_laws(r, a, law, shared, prior, contrast)
+            het = common if shared == 1 else folded
+            if 0 < shared < 1:
+                het = np.logaddexp(common + np.log(shared), folded + np.log1p(-shared))
+            values = np.stack((h0, het, h2), axis=-1)
+            values += np.log(w)
+            if skew_out is not None:
+                # Mix conditional on the heterozygous count. Both unscaled
+                # likelihoods can underflow at high depth.
+                if result is not None:
+                    fraction = expit(values[..., 1] - result[..., 1])
+                    skew = (1-fraction)*skew_out + fraction*skew
+                skew_out[:] = skew
+            if result is None:
+                result = values
+            else:
+                np.logaddexp(result, values, out=result)
+    result -= np.maximum(np.maximum(result[...,0], result[...,2]), result[...,1])[...,None]
+    result[~seen] = 0.
+    if skew_out is not None:
+        skew_out[~seen] = 0.
+    return result, seen
+
+
+def cell_log_likelihood(ad, *, error=.02, balance=.5, dispersion=0.):
+    """Maximum-zero log GLs [sample, site, dosage] for a given read law.
+
+    Error and balance may be scalar or sample vectors, 0 < error < 1/2,
+    0 < balance < 1. Balance is a heterozygote fraction up to exchange
+    of the alleles. Scalar dispersion in [0, 1) gives beta-binomial
+    correlation. A complete pair at zero depth and every incomplete
+    count pair give three zero log likelihoods.
+    """
+    ad = _counts(ad)
+    e, b = _vector("error", error, len(ad)), _vector("balance", balance, len(ad))
+    if not np.all((e > 0) & (e < .5)) or not np.all((b > 0) & (b < 1)):
+        raise ValueError("require 0 < error < 0.5 and 0 < balance < 1")
+    if not np.isscalar(dispersion) or not 0 <= dispersion < 1:
+        raise ValueError("dispersion must lie in [0, 1)")
+    law = ReadLaw("supplied", e, np.minimum(b, 1-b), float(dispersion), np.empty(0))
+    return _emit(ad, (law,), (1.,), (0.,))[0]
+
+
+def _fixed(n):
+    return ReadLaw("fixed", np.full(n, .02), np.full(n, .5), 0., np.zeros(n))
+
+
+def emissions(ad, fit=None, *, independent=False, coding=None, skew_out=None):
+    """Return maximum-zero log GLs and the complete positive-depth mask.
+
+    Pass a ReadFit for the same ordered samples. Omit it for the fixed
+    0.02-error binomial. Supply all rows at a site. A common latent sign
+    gives single-sample likelihoods conditional on other samples. For
+    products across samples use independent=True to avoid reusing the
+    same observations. Use fit.coding(ref, alt, bp) on labelled sites.
+    Without physical allele labels the direction integrates to equal
+    probabilities. With independent signs, skew_out can receive the
+    representative-read contrast in a float64 array [sample, site].
+    Work and space scale with cells at any depth.
+    """
+    ad = _counts(ad)
+    if skew_out is not None and not independent:
+        raise ValueError("ordered founder evidence requires independent signs")
+    if fit is None:
+        return _emit(ad, (_fixed(len(ad)),), (1.,), (0.,), skew_out=skew_out)
+    shared = np.zeros_like(fit.shared_sign) if independent else fit.shared_sign
+    return _emit(ad, fit.models, fit.weights, shared, coding, skew_out)
+
+
+# A row of triangular counts through 32 reads needs 289 int64 counters,
+# about 2.3 KiB. All other pairs use the same keyed counts, stored sparsely.
+_DENSE_DEPTH = 32
+_DENSE_D = np.arange(_DENSE_DEPTH+1, dtype=np.int64)
+_DENSE_D = np.repeat(_DENSE_D, _DENSE_D//2+1)
+_DENSE_A = np.arange(len(_DENSE_D)) - (_DENSE_D+1)**2//4
+_DENSE_KEY = (_DENSE_D.astype(np.uint64)<<np.uint64(32)) | _DENSE_A.astype(np.uint64)
+
+
+def _rare_counts(depth, minor, high):
+    """Exact folded counts for one library with at least one high-depth cell."""
+    code = (depth[high].astype(np.uint64)<<np.uint64(32)) | minor[high].astype(np.uint64)
+    code.sort(kind="stable")  # Fixed-width integer radix sort, also on whole rows.
+    starts = np.r_[0, 1 + np.flatnonzero(code[1:] != code[:-1])]
+    return code[starts], np.diff(starts, append=len(code))
+
+
+def sparse_bound(samples, length):
+    """Peak histogram scratch when every count pair is distinct and deep."""
+    return _pair_storage(samples * length)
+
+
+def _pair_storage(entries):
+    # Allow 176 B per Counter key, value and table slot including slack,
+    # plus 80 B during packing. Later fit arrays use 96 B per entry.
+    return 256 * entries
+
+
+def sparse_workspace(ad, passing):
+    """Bytes above the dense fit allowance for these full sample rows.
+
+    Count each distinct high-depth training pair at most once per library.
+    Passing sites also include the later validation fold and sites that
+    might be removed at recount, so this bounds the fitted histogram.
+    """
+    entries = 0
+    for row in ad:
+        d = row[:,0].astype(np.int64) + row[:,1]
+        minor = np.minimum(row[:,0], row[:,1])
+        high = passing & (minor >= 0) & (d > _DENSE_DEPTH)
+        if high.any():
+            entries += len(_rare_counts(d, minor, high)[0])
+    return _pair_storage(entries)
+
+
+class _Training:
+    """Folded sufficient statistics, one histogram per sample across all tiles."""
+
+    def __init__(self,n):
+        from collections import Counter
+
+        self.common = np.zeros((n,len(_DENSE_D)), np.int64)
+        self.rare = [Counter() for _ in range(n)]
+
+    def add(self, counts):
+        # Entry zero has no likelihood and absorbs neutral cells.
+        d = counts.sum(axis=2,dtype=np.int64)
+        a = np.minimum(counts[...,0],counts[...,1]).astype(np.int64)
+        # A single read contributes exactly log(1/2) to the training
+        # objective for every parameter under either dosage class.
+        d[(a < 0) | (d == 1)] = 0
+        high = d > _DENSE_DEPTH
+        if high.any():
+            for i in np.flatnonzero(high.any(axis=1)):
+                key, freq = _rare_counts(d[i], a[i], high[i])
+                self.rare[i].update(dict(zip(key.tolist(),freq.tolist(),strict=True)))
+        d[high] = 0
+        bins = (d+1)**2//4 + a
+        bins[d == 0] = 0
+        bins += len(_DENSE_D)*np.arange(len(d))[:,None]
+        self.common += np.bincount(bins.ravel(),minlength=self.common.size).reshape(self.common.shape)
+
+    def histogram(self):
+        from hashlib import blake2b
+
+        # A changed coordinate order can send a numerical line search to
+        # a different mode. Sort folded sufficient statistics, never IDs.
+        # Two fixed-size numeric sort keys allow stable radix sorting.
+        self.common[:,0] = 0
+        keys, weights = [], []
+        tags = np.empty((2,len(self.common)),np.uint64)
+        for i,row in enumerate(self.common):
+            cols = np.flatnonzero(row)
+            key, count = _DENSE_KEY[cols], row[cols]
+            if self.rare[i]:
+                tail = np.fromiter(self.rare[i], np.uint64)
+                order = tail.argsort(kind="stable")
+                key = np.concatenate((key,tail[order]))
+                count = np.concatenate((count,np.fromiter(self.rare[i].values(),np.int64)[order]))
+            keys.append(key)
+            weights.append(count)
+            digest = blake2b(key.astype("<u8",copy=False),digest_size=16)
+            digest.update(count.astype("<i8",copy=False))
+            tags[:,i] = np.frombuffer(digest.digest(),"<u8")
+        order = tags[1].argsort(kind="stable")
+        order = order[tags[0,order].argsort(kind="stable")]
+        sizes = np.fromiter(map(len,keys),np.int64,count=len(keys))[order]
+        trained = sizes>0
+        order = np.r_[order[trained],order[~trained]]
+        active = int(np.count_nonzero(trained))
+        sample = np.repeat(np.arange(active), sizes[trained])
+        key = np.concatenate([keys[i] for i in order])
+        depth = (key >> np.uint64(32)).astype(np.int64)
+        a = (key & np.uint64(0xffffffff)).astype(np.int64)
+        return order,active,(sample,depth-a,a,np.concatenate([weights[i] for i in order]))
+
+
+def _split(left, right):
+    """Log total and left-hand responsibility in one pass."""
+    factor = math.exp(-abs(left - right))
+    total = max(left, right) + math.log1p(factor)
+    return total, (1. if left >= right else factor) / (1. + factor)
+
+
+def _gradient(terms, r, a, ends, counts, e, h):
+    """Aggregate training scores and gradients in one pass per person.
+
+    Rows share the parameter vector when len(e)==1. Grouping the
+    contributions here avoids materializing cell-sized intermediate
+    responsibilities and repeated maps from sample to histogram entries.
+    """
+    he = np.zeros(len(e))
+    hb = np.zeros(len(e))
+    ht = np.zeros(len(h))
+    mass = dk = 0.
+    begin = 0
+    for i in range(len(h)):
+        group = i if len(e)>1 else 0
+        p = e[group]
+        log_h = math.log(h[i])
+        log_hom = math.log1p(-h[i])
+        err = bal = prevalence = scale = value = 0.
+        for j in range(begin,ends[i]):
+            hom, opposite = _split(terms[3,j],terms[0,j])
+            het, sign = _split(terms[1,j],terms[2,j])
+            log_p, z = _split(het + log_h, hom + log_hom)
+            w = counts[j]
+            value += w * (log_p - math.log(2.))
+            err += w * (1-z) * (a[j]+(r[j]-a[j])*opposite - (r[j]+a[j])*p)
+            bal += w * z * (sign*terms[4,j] + (1-sign)*terms[5,j])
+            scale += w * z * (sign*terms[6,j] + (1-sign)*terms[7,j])
+            prevalence += w * (z - h[i])
+        he[group] += err / (p * (1-p))
+        hb[group] += bal
+        ht[i] = prevalence
+        mass += value
+        dk += scale
+        begin = ends[i]
+    return mass,he,hb,ht,dk
+
+
+@cache
+def _reducer():
+    from numba import njit
+    from numba.extending import register_jitable
+
+    register_jitable(_split)
+    return njit(cache=True,nogil=True)(_gradient)
+
+
+def _model_name(individual, spread, fair):
+    level = "sample" if individual else "shared"
+    family = "beta" if spread else "binomial"
+    return f"{level}_{family}" + ("_fair" if fair else "")
+
+
+def _candidate(hist, initial, individual, spread, fair):
+    """Profile the dosage mixture for each sample alongside the observation parameters.
+
+    At each complete depth use two exchangeable allele orientations. In
+    a homozygote the minority probability is e. A heterozygote's minority
+    probability q = e + (1/2-e)b is between that and fairness. The nuisance
+    h is the training probability of a heterozygote, without HWE.
+    """
+    from scipy.optimize import minimize
+    from scipy.special import logit
+
+    s, r, a, counts = hist
+    n = len(initial.error)
+    width = n if individual else 1
+    e0, q0 = initial.error[:width], initial.balance[:width]
+    # Start inside the folded family. At exact balance the two sign
+    # derivatives cancel even if the observations support imbalance.
+    b = np.ones(width) if fair else np.minimum(.9, (q0-e0)/(.5-e0))
+    start = np.r_[logit(2*e0), b, logit(initial.heterozygosity)]
+    if spread:
+        # Initially double heterozygote variance at the mean positive depth.
+        k0 = max(1., np.average(a+r, weights=counts)-2.)
+        start = np.append(start, np.log(k0))
+    total = float(counts.sum())
+    per_person = np.bincount(s,minlength=n).cumsum()
+    ends = per_person if individual else np.array([len(s)],np.int64)
+
+    def decode(x):
+        error = .5*expit(x[:width])
+        bias = x[width:2*width]
+        balance = error + (.5-error)*bias
+        h = expit(x[2*width:2*width+n])
+        rho = float(expit(-x[-1])) if spread else 0.
+        return error, balance, bias, h, rho
+
+    def objective(x):
+        e, q, b, h, rho = decode(x)
+        terms = _components(r,a,ends,e,q,rho,True)
+        mass,he,hb,ht,dk = _reducer()(terms,r,a,per_person,counts,e,h)
+        # At low depth the folded mixture can assign virtually every wrong
+        # read to a heterozygote. Use half a wrong read per library with
+        # nominal frequency 0.02 and half a cell per genotype class.
+        pseudo = n/width
+        prior = pseudo*np.sum(.5*np.log(e) + 24.5*np.log1p(-e))
+        prior += .5*np.sum(np.log(h) + np.log1p(-h))
+        he += pseudo*(.5/e - 24.5/(1-e))
+        ht += .5-h
+        grad = np.r_[(he+(1-b)*hb)*e*(1-2*e), (.5-e)*hb, ht]
+        if spread:
+            grad = np.append(grad, dk)
+        return -(mass + prior)/total, -grad/total
+
+    limit = -np.log(np.finfo(float).eps)
+    bounds = [(-limit,limit)]*width + [(float(fair),1.)]*width + [(-limit,limit)]*(n+int(spread))
+    # Average objective is in nats per occupied cell. Keep numerical
+    # termination well below sampling error even on a long chromosome.
+    result = minimize(objective, start, jac=True, method="L-BFGS-B", bounds=bounds,
+                      options=dict(ftol=1e-11, gtol=1e-8/len(initial.error), maxiter=600))
+    if not result.success or not np.isfinite(result.fun):
+        raise RuntimeError(str(result.message))
+    e, q, _, h, rho = decode(result.x)
+    model = _model_name(individual, spread, fair)
+    return ReadLaw(model, np.broadcast_to(e,(n,)), np.broadcast_to(q,(n,)), rho, h), int(result.nit)
+
+
+def _sign_laws(r, a, law, shared, prior, contrast):
+    """Conditional heterozygote emissions under independent and shared signs."""
+    ends = np.arange(1,len(r)+1,dtype=np.int64) * r.shape[1]
+    terms = _components(r, a, ends, law.error, law.balance, law.dispersion, False)
+    h0, plus, minus, h2 = terms.reshape((4, *r.shape))
+    skew = None
+    if contrast is not None:
+        # Designate one read. At sign p=q or 1-q, its ALT probability
+        # is p ± (q-e) for an ALT or REF first copy. Keep the other reads
+        # conditional on this base. By exchangeability its ALT probability
+        # given the count is a/D, even under beta dispersion. The 01 factor
+        # is 1+(q-e)(p-a/D)/(p(1-p)). Average under both posterior signs.
+        q = law.balance[:, None]
+        sign = np.tanh(.5*((plus-minus) + prior))
+        skew = (q-law.error[:, None])/(q*(1-q)) * (contrast - (.5-q)*sign)
+    if np.all(law.balance == .5):
+        # Both orientations are identical, so peers supply no sign information.
+        return h0, plus, plus, h2, skew
+    def oriented(odds):
+        return np.logaddexp(plus-np.logaddexp(0., -odds), minus-np.logaddexp(0., odds))
+
+    folded = oriented(prior)
+    if not shared:
+        return h0, folded, folded, h2, skew
+    # Each person supplies sign odds under the fitted nuisance mixture.
+    # Remove the focal person's odds before orienting their observation.
+    h = law.heterozygosity[:, None]
+    hom = np.logaddexp(h0, h2) - np.log(2.) + np.log1p(-h)
+    ln_h = np.log(h)
+    log_ratio = np.logaddexp(hom, plus+ln_h) - np.logaddexp(hom, minus+ln_h)
+    other = log_ratio.sum(axis=0) - log_ratio
+    return h0, folded, oriented(prior + other), h2, skew
+
+
+def _held_pairs(ad):
+    """Index complete positive counts once per tile for all candidate laws.
+
+    Reuse each ordinary folded pair within a library. A negative index
+    exchanges its two orientations. High counts use their own slots, so
+    workspace depends on tile size only, even at maximum int32 depth.
+    """
+    n, sites = ad.shape[:2]
+    index = np.zeros((n, sites), np.int64)
+    r, a = np.empty(n*sites, np.int64), np.empty(n*sites, np.int64)
+    ends = np.empty(n, np.int64)
+    table = np.zeros(len(_DENSE_D), np.int64)
+    used = 0
+    for i in range(n):
+        start = used
+        for t in range(sites):
+            x, y = ad[i,t,0], ad[i,t,1]
+            d = np.int64(x)+y
+            if x < 0 or y < 0 or not d:
+                continue
+            slot = (d+1)**2//4 + min(x,y) if d <= _DENSE_DEPTH else 0
+            code = table[slot] if slot else 0
+            if code <= start:
+                r[used], a[used] = max(x,y), min(x,y)
+                used += 1
+                table[slot] = code = used
+            index[i,t] = code if x >= y else -code
+        ends[i] = used
+    return r[:used], a[:used], ends, index
+
+
+def _predict(terms, ends, index, h, prior):
+    """Held log predictive densities by marker, omitting binomial coefficients.
+
+    Reuse component scratch for the folded and two sign-specific log
+    densities after integrating dosage. At each site sum the log sign
+    ratios. Removing the focal term from that sum conditions only on peers.
+    """
+    n, sites = index.shape
+    first = 0
+    fair = True
+    for i in range(n):
+        lh, lm = math.log(h[i]), math.log1p(-h[i])-math.log(2.)
+        for j in range(first, ends[i]):
+            hom = np.logaddexp(terms[0,j], terms[3,j]) + lm
+            u = np.logaddexp(hom, terms[1,j] + lh)
+            v = np.logaddexp(hom, terms[2,j] + lh)
+            if u != v:
+                fair = False
+            terms[0,j] = u if u == v else np.logaddexp(u,v)-math.log(2.)
+            terms[1,j], terms[2,j] = u, v
+        first = ends[i]
+    out = np.zeros((3, sites))
+    for t in range(sites):
+        folded = independent = 0.
+        # Both sign hypotheses start with the same out-of-stretch evidence.
+        ratio = prior[t]
+        positive = -np.logaddexp(0., -ratio)
+        negative = -np.logaddexp(0., ratio)
+        for i in range(n):
+            k = index[i,t]
+            if k:
+                j = abs(k)-1
+                folded += terms[0,j]
+                u, v = terms[1,j], terms[2,j]
+                if k < 0:
+                    u, v = v, u
+                ratio += u-v
+                if prior[t] and not fair:
+                    independent += np.logaddexp(u+positive, v+negative)
+        out[0,t] = folded
+        out[1,t] = independent if prior[t] and not fair else folded
+        if fair:
+            out[2,t] = folded
+            continue
+        # In the orientation favoured by the total S, the conditional
+        # score is u + log(1+exp(-S)) - log(1+exp(-(S-(u-v)))).
+        # Taking S >= 0 avoids subtracting large common terms.
+        correction = math.log1p(math.exp(-abs(ratio)))
+        total = 0.
+        for i in range(n):
+            k = index[i,t]
+            if k:
+                j = abs(k)-1
+                u, v = terms[1,j], terms[2,j]
+                if u == v:
+                    total += u
+                else:
+                    if (ratio >= 0) != (k > 0):
+                        u, v = v, u
+                    other = abs(ratio)-(u-v)
+                    total += u + correction - np.logaddexp(0., -other)
+        out[2,t] = total
+    return out
+
+
+@cache
+def _indexer():
+    from numba import njit
+
+    return njit(cache=True, nogil=True)(_held_pairs)
+
+
+@cache
+def _predictor():
+    from numba import njit
+
+    return njit(cache=True, nogil=True)(_predict)
+
+
+def _held_scores(pairs, model, coding=None):
+    r, a, ends, index = pairs
+    terms = _components(r, a, ends, model.error, model.balance, model.dispersion, False)
+    return _predictor()(terms, ends, index, model.heterozygosity, model.odds(coding, index.shape[1]))
+
+
+def _exclude(code, group):
+    return code + np.sign(code)*6*group
+
+
+def _base_pairs(alleles):
+    """Six unordered SNP pairs, signed by the current REF to ALT order."""
+    first, second = np.searchsorted(np.array(list("ACGT"), "S1"), np.asarray(alleles, "S1"))
+    lo, hi = np.minimum(first, second), np.maximum(first, second)
+    return np.sign(second-first) * (1 + lo + hi*(hi-1)//2)
+
+
+def _moments(ad, model, code, index, dest):
+    """Factorial contrasts for the sign and the nuisance error of each base pair.
+
+    For latent ALT fraction p, v estimates p(1-p) and fourth its square.
+    x and y remove either homozygote at the fitted error, while z cancels
+    either heterozygote. Use j, k and c to estimate the contribution
+    of a small pair-specific change in homozygote error. The projection
+    is approximate since c also counts heterozygous cells.
+    """
+    r, a = np.moveaxis(ad.astype(float), 2, 0)
+    d = r+a
+    valid = (d >= 3) & (r >= 0) & (a >= 0)
+    four = valid & (d >= 4)
+    e = (model.error*(1-model.error))[:, None]
+    q, rho = model.balance[:, None], model.dispersion
+    pair = q*(1-q)*(1-rho)
+    b = pair-e
+    m = (1-2*q)*(pair*(1-rho)/(1+rho)-e)
+    # Var[p(1-p)] + b² for a beta-binomial heterozygote.
+    c = b*b + pair*rho*(1-pair*(4+2*rho))/((1+rho)*(1+2*rho))
+    u = np.sign(code)*(r-a)/np.where(valid, d, np.inf)
+    v = r*a/np.where(valid, d*(d-1), np.inf)
+    fourth = v*(r-1)*(a-1)/np.where(four, (d-2)*(d-3), np.inf)
+    j, k = b*b*m*u, b*m*m*valid
+    x = j*(v*d/np.where(valid, d-2, np.inf)-e)
+    y = k*(v-e)
+    z = four*(c*(v-e)-b*(fourth-2*e*v+e*e))
+    values = (x, y, z, x*x, x*y, x*z, y*y, y*z, z*z, c*four, j, k, (b*m)**2*valid)
+    for field, value in zip(dest, values, strict=True):
+        np.add.at(field, (index, np.abs(code)-1), value.sum(axis=0))
+
+
+def _direction(stats):
+    """Cross-fit the log odds of underrepresenting the later nucleotide.
+
+    Use a shared nuisance estimate to reduce sensitivity to error shifts.
+    With no fourth moment, orientation and error cannot be separated.
+    Standardize the estimating equation at each possible sign probability
+    using physical-window variation plus one cell-based degree of freedom.
+    """
+    def omit(x):
+        full = x.sum(axis=0, keepdims=True)
+        return np.concatenate((full, full-x), axis=0)
+
+    # Row 0 uses all stretches. Later rows omit exactly one. Never
+    # materialize a window-by-window matrix or retain individual cells.
+    v = np.moveaxis(stats[:3], 0, -1)
+    w = stats[-1]
+    total = omit(v)
+    weight = omit(w)
+    scale = np.where(weight > 0, weight, 1.)
+    center = total/scale[..., None]
+    weighted = omit(w[..., None]*v)
+    cells = np.moveaxis(omit(np.moveaxis(stats[3:9], 0, 1)), 1, -1)
+    cross = cells[..., [[0,1,2],[1,3,4],[2,4,5]]]
+
+    def outer(a, b):
+        return a[..., :, None]*b[..., None, :]
+
+    cov = omit(outer(v, v)) - outer(center, weighted) - outer(weighted, center)
+    cov += (omit(w*w)/scale**2)[..., None, None]*(outer(total, total)+cross)
+    c, j, k = (omit(term) for term in stats[9:12])
+    x, y, z = np.moveaxis(total, -1, 0)
+    x, y = c*x-j*z, c*y-k*z
+    # Jeffreys sign prior. Equal-weight quadrature in cos(angle).
+    t = np.cos((np.arange(256)+.5)*(np.pi/256))
+    odds = np.zeros_like(y)
+    for i, h in zip(*np.nonzero((weight > 0) & (c > 0) & (y > 0)), strict=True):
+        # A(t) = (c, -t*c, t*k-j). Project the covariance as well as
+        # the means so a noisy pair correction cannot act as known truth.
+        a = np.stack((np.full_like(t,c[i,h]), -t*c[i,h], t*k[i,h]-j[i,h]))
+        var = (a * (cov[i,h] @ a)).sum(axis=0)
+        loss = np.divide((x[i,h]-t*y[i,h])**2, var, out=np.zeros_like(t), where=var>0)
+        density = np.exp(-.5*(loss-loss.min()))
+        odds[i,h] = np.log(density @ (1+t)) - np.log(density @ (1-t))
+    return odds.ravel()
+
+
+def _combine(models, scores, diagnostics):
+    """Choose magnitude on unordered count pairs and orient within each law."""
+    from scipy.special import softmax
+
+    unordered, matrix = scores[:, 0], scores[:, 1:]
+    # Only the unordered likelihood is available for every downstream
+    # product. A good prediction given other samples must never select
+    # an imbalance that requires those same samples to be used again.
+    weights = softmax(unordered.sum(axis=-1))
+    signs = softmax(matrix.sum(axis=-1), axis=1)
+    gaps = matrix - matrix[weights.argmax(), 0]
+    # Independent held stretches would give these paired standard errors.
+    # The conditional scores for a common sign form a composite likelihood.
+    # This is a predictive blend, not a calibrated model posterior.
+    n = matrix.shape[-1]
+    se = (np.sqrt(n) * gaps.std(axis=-1, ddof=1)).tolist() if n > 1 else None
+    pair = weights[:, None]*signs
+    diagnostics.update(status="fitted", models=[m.name for m in models],
+                       unordered=unordered.tolist(), scores=matrix.tolist(),
+                       gains=gaps.sum(axis=-1).tolist(), gain_se=se, sign_weights=pair.tolist())
+    return ReadFit(tuple(models), weights, signs[:, 1], diagnostics)
+
+
+def _blocks(batches,n,origin,width):
+    """Enumerate only occupied physical windows, retaining ownership across tile cuts."""
+    previous = last_window = group = -1
+    for raw,positions in batches():
+        ad = _counts(raw)
+        if len(ad) != n or np.shape(positions) != (ad.shape[1],):
+            raise ValueError("read tile must match sample and site axes")
+        if not ad.shape[1]:
+            continue
+        bp = marker_positions(positions)
+        if bp[0] <= previous or bp[0] < origin:
+            raise ValueError("read tiles must increase in genomic order within span")
+        windows = (bp-origin)//width
+        changes = np.r_[windows[0]!=last_window, windows[1:]!=windows[:-1]]
+        groups = group + np.cumsum(changes)
+        previous, last_window, group = bp[-1], windows[-1], groups[-1]
+        yield ad, bp, groups, changes
+
+
+def _span(batches):
+    first = last = None
+    for _,pos in batches():
+        if len(pos):
+            if first is None:
+                first = int(pos[0])
+            last = int(pos[-1])
+    return (first,last) if first is not None else (1,1)
+
+
+def _fit_candidates(hist, active, n, max_depth, report, map_fits):
+    """Fit in model order until the first success supplies the common start."""
+    initial = ReadLaw("initial", np.full(active,.02), np.full(active,.45), 0., np.full(active,.5))
+    first = None
+
+    def solve(spec):
+        try:
+            return _candidate(hist, initial if first is None else first, *spec)
+        except (RuntimeError, FloatingPointError) as exc:
+            return None, str(exc)
+
+    names, results = {}, {}
+    pending = []
+    for spread, fair in ((False, True), (False, False), (True, True), (True, False)):
+        for individual in (False, True):
+            if individual and active == 1:
+                continue
+            spec = individual, spread, fair
+            names[spec] = _model_name(*spec)
+            if max_depth < 4 + 2*(spread + (not fair)):
+                results[spec] = None, "insufficient folded moments"
+            elif first is None:
+                results[spec] = solve(spec)
+                first = results[spec][0]
+            else:
+                pending.append(spec)
+
+    if pending:
+        # Each additional fit shares the histogram and start. Charge 2 MiB
+        # for prefix tables and overhead, 96 B per occupied pair for terms
+        # and temporaries, and 4 KiB per sample for L-BFGS-B and vectors.
+        additional_bytes = (2 << 20) + 96*len(hist[0]) + 4096*n
+        fits = map(solve, pending) if map_fits is None else map_fits(solve, pending, additional_bytes)
+        results.update(zip(pending, fits, strict=True))
+
+    models = []
+    for spec, name in names.items():
+        model, steps = results[spec]
+        if model is None:
+            report["failures"][name] = steps
+        else:
+            models.append(model)
+            report["iterations"][name] = steps
+    return models
+
+
+def fit_read_tiles(batches, samples, *, read_calibration=True, fold_bp=1_000_000, span=None, map_fits=None,
+                   alleles=None):
+    """Fit one contig from a callable yielding (AD, positions_bp) in order.
+
+    Each tile must contain all samples in the same order. samples is their
+    number. Supply span=(first_bp,last_bp) on the retained axis to avoid
+    a preliminary scan. Labelled sites need a direction pass between
+    magnitude fitting and predictive scoring. Never store validation cells.
+    Keep sufficient statistics for distinct training count pairs and scores
+    by physical stretch. Return a ReadFit. No sample names or priors enter
+    the input. Report the fixed law if the fit cannot be identified.
+    The optional map_fits(fn, specifications, additional_bytes) returns
+    fn(spec) in specification order under a caller-managed worker budget.
+    Direct calls use the same fits sequentially.
+    """
+    if not isinstance(fold_bp,(int,np.integer)) or fold_bp <= 0:
+        raise ValueError("fold_bp must be a positive physical length")
+    if not isinstance(samples,(int,np.integer)) or samples < 0:
+        raise ValueError("samples must be a nonnegative count")
+    n = int(samples)
+    if span is None:
+        span = _span(batches) if read_calibration else (1,1)
+    first,last = map(int,span)
+    width = min(int(fold_bp),max(1,(last-first+4)//4))
+    report = dict(missing=0,partial=0,observed=0,zero=0,failures={},iterations={})
+    train = _Training(n) if read_calibration else None
+    exposure, starts = [], []
+    covered = np.zeros(n, bool)
+    sites = 0
+    for ad,bp,group,changes in _blocks(batches,n,first,width):
+        if read_calibration and ((sites==0 and bp[0]!=first) or bp[-1]>last):
+            raise ValueError("span must match first and last retained positions")
+        sites += len(bp)
+        valid = _observed(ad)
+        covered |= valid.any(axis=1)
+        both = np.count_nonzero((ad[...,0]<0)&(ad[...,1]<0))
+        partial = np.count_nonzero(ad<0)-2*both
+        occupied = int(valid.sum())
+        report["missing"] += both
+        report["partial"] += partial
+        report["observed"] += occupied
+        report["zero"] += valid.size-both-partial-occupied
+        if read_calibration:
+            end = bp[-1]
+            held = group%2==1
+            train.add(ad[:,~held])
+            if held.any():
+                starts.extend(bp[held & changes].tolist())
+                if len(exposure) < len(starts):
+                    exposure.extend([0]*(len(starts)-len(exposure)))
+                idx = group[held]//2
+                local = np.bincount(idx-idx[0],weights=valid[:,held].sum(axis=0))
+                for k,x in enumerate(local,int(idx[0])):
+                    exposure[k] += int(x)
+
+    # Tile-level evidence needs the total exposure across the retained
+    # chromosome. Reuse the count scan even when calibration is disabled.
+    report["covered_samples"] = covered.tolist()
+
+    def fixed(reason):
+        report.update(status="fixed", reason=reason)
+        return ReadFit((_fixed(n),), np.ones(1), np.zeros(1), report)
+
+    if not read_calibration:
+        return fixed("calibration disabled")
+    if not sites or not n:
+        return fixed("no held-out physical stretch")
+    if end != last:
+        raise ValueError("span must match first and last retained positions")
+    report.update(origin_bp=first,fold_bp=width,train=report["observed"]-sum(exposure),held=sum(exposure),
+                  exposure=exposure,held_starts=starts)
+    if not report["train"] or not report["held"]:
+        return fixed("no complete positive cells in one fold")
+    order,active,hist = train.histogram()
+    del train
+    restore = np.empty_like(order)
+    restore[order] = np.arange(n)
+    report["untrained"] = order[active:].tolist()
+    # Both folds have positive support. A one-read pair was omitted from
+    # the objective, but contributes to the observed training maximum.
+    max_depth = int((hist[1]+hist[2]).max(initial=1))
+    report["max_training_depth"] = max_depth
+    # Folded binomial counts through d identify at most floor(d/2)
+    # moments. Estimating error and h needs two. Freeing balance and
+    # dispersion each require another. This is necessary, not sufficient.
+    if max_depth < 4:
+        return fixed("insufficient folded moments")
+    models = _fit_candidates(hist, active, n, max_depth, report, map_fits)
+    if not models:
+        return fixed("no converged finite candidates")
+    if active < n:
+        # Rows without informative training pairs cannot set a sample
+        # effect or contribute a pseudo-observation. For their predictions
+        # use the mean of the fitted population, retaining all raw AD.
+        def pooled(x):
+            return np.r_[x, np.full(n-active, x.mean())]
+
+        models = [replace(m, error=pooled(m.error), balance=pooled(m.balance),
+                          heterozygosity=pooled(m.heterozygosity)) for m in models]
+
+    codes = _base_pairs(alleles) if alleles is not None else None
+
+    def validation():
+        cursor = 0
+        for ad, _, group, _ in _blocks(batches, n, first, width):
+            cursor += len(group)
+            held = group%2 == 1
+            if held.any():
+                code = None if codes is None else codes[cursor-len(group):cursor][held]
+                yield np.ascontiguousarray(ad[np.ix_(order,held)], dtype=np.int32), group[held]//2, code
+
+    if codes is not None:
+        moments = np.zeros((len(models), 13, len(starts), 6))
+        for counts, idx, code in validation():
+            for model, stats in zip(models, moments, strict=True):
+                if np.any(model.balance != .5):
+                    _moments(counts, model, code, idx, stats)
+        models = [replace(m, direction=_direction(s)) for m, s in zip(models, moments, strict=True)]
+        del moments
+
+    # Cross-fit the orientation before scoring shared versus independent
+    # signs. The unordered score remains the common magnitude criterion.
+    scores = np.zeros((len(models), 3, len(starts)))
+    for counts, idx, code in validation():
+        pairs = _indexer()(counts)
+        coding = None if code is None else _exclude(code, idx+1)
+        for model, tally in zip(models, scores, strict=True):
+            for row, site_scores in zip(tally, _held_scores(pairs, model, coding), strict=True):
+                np.add.at(row, idx, site_scores)
+        del pairs
+    finite = np.isfinite(scores).all(axis=(1,2))
+    restored = []
+    for model,ok in zip(models,finite,strict=True):
+        if not ok:
+            report["failures"][model.name] = "nonfinite held-out density"
+        else:
+            restored.append(replace(model,error=model.error[restore],balance=model.balance[restore],
+                                    heterozygosity=model.heterozygosity[restore]))
+    if not restored:
+        return fixed("no finite predictive scores")
+    return _combine(restored,scores[finite][:,:,np.asarray(exposure)>0],report)
+
+
+def fit_reads(ad, positions_bp, *, read_calibration=True, fold_bp=1_000_000, alleles=None):
+    """Calibrate one contig of kept AD. Positions are increasing one-based int64 bp.
+
+    Alternate occupied physical stretches for training and prediction, using
+    quarters on short contigs. A caller may increase the nominal Mb width
+    for long supported sharing ranges. No depth ceiling applies to fitting.
+    """
+    ad = _counts(ad)
+    n,length = ad.shape[:2]
+    if np.shape(positions_bp) != (length,):
+        raise ValueError("positions_bp must match AD sites")
+    bp = marker_positions(positions_bp) if length else np.empty(0,np.int64)
+    span = (bp[0],bp[-1]) if length else (1,1)
+
+    def batches():
+        # Aim for ~2 MiB of input and bounded temporary validation scores.
+        step = max(1,(1<<18)//max(1,n))
+        for start in range(0,length,step):
+            yield ad[:,start:start+step],bp[start:start+step]
+
+    return fit_read_tiles(batches,n,read_calibration=read_calibration,fold_bp=fold_bp,span=span,alleles=alleles)

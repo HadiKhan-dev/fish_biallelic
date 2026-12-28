@@ -1,0 +1,17 @@
+##fileformat=VCFv4.3
+##contig=<ID=chr1,length=1000>
+##contig=<ID=chr2>
+##FILTER=<ID=low,Description="Example flag">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allele depths">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	s03	s01	s02
+chr1	10	.	A	G	.	PASS	.	GT:AD	0/1:0,0	0/0:4,.	1/1:.,5
+chr1	20	.	C	T	.	low	.	GT:AD	0/1:2,3	./.:.	1/1:0,5
+chr1	30	.	T	C	.	PASS	.	AD	2,1	0,0	3,4
+chr1	30	.	T	G	.	PASS	.	AD	2,0	1,1	2,0
+chr1	50	.	AT	A	.	PASS	.	GT	0/0	0/1	1/1
+chr1	100	.	C	A,G	.	PASS	.	GT	0/0	0/1	1/2
+chr1	250	.	G	A	.	PASS	.	GT	0/1	./1	0/0
+chr1	850	.	G	T	.	PASS	.	AD	3,0	1,2	.,.
+chr2	5	.	T	A	.	PASS	.	AD	1,0	3,2	0,0
+chr2	105	.	T	C	.	PASS	.	AD	1,0	2,0	0,1

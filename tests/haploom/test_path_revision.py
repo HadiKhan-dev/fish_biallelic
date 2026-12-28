@@ -1,0 +1,212 @@
+"""Whole-bin comparisons for graded and read-linked founder revisions."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from haploom import chromosome, local, path_data, path_refit, path_revision, path_search
+
+
+def _close(observed, expected):
+    # Leave ample room for different orders of summation and rounding,
+    # well below the scale of a scored allele change.
+    np.testing.assert_allclose(observed, expected, rtol=1e-9, atol=1e-10)
+
+
+def _data(s, rho, *, missing=None):
+    """One read per observation with error (1−|s|)/2 and observed sign."""
+    seen = np.ones(s.shape, bool)
+    if missing is not None:
+        seen[missing] = False
+    gl = np.log(.5*np.stack((1.+s, np.ones_like(s), 1.-s), axis=-1))
+    bp = np.arange(s.shape[1])
+    q = np.broadcast_to([.25, .5, .25], gl.shape)
+    sharing = SimpleNamespace(upper_bp=np.array([len(bp)]), weights=np.full((len(s), 1), rho),
+                              reach_bp=np.full(len(s), len(bp)))
+    return path_data.prepare_data(gl, q, seen, bp, depth=seen*1, sharing=sharing,
+                                  outlier=0., heterozygote_skew=s)
+
+
+def _block(sites, p, keep=1., failure=0.):
+    # If the shared sign reverses, every conditional probability reverses.
+    release = chromosome._Selected((p > .5).astype(np.int8), p, np.full(p.shape, keep),
+                                   np.zeros(p.shape, np.int64), np.full(len(sites), failure))
+    return local.LocalResult(sites[0], sites[-1]+1, sites, None, release)
+
+
+@pytest.mark.parametrize("split_bins", [False, True])
+@pytest.mark.parametrize("intact", [True, False])
+def test_revision_prices_a_change_in_order_with_unchanged_dosage(split_bins, intact):
+    # The second sample is the allele complement of the first. Uniform
+    # frequencies are thus a fixed point. No ancestry switch on the plateau.
+    rho = .8
+    data = _data(np.array([[.8, .9], [-.8, -.9]]), rho)
+    bit = int(intact)
+    source = np.array([[0., 1.-bit], [1., bit]])
+    sites = [np.array([0]), np.array([1])] if split_bins else [np.arange(2)]
+    blocks = [_block(at, source[:, at]) for at in sites]
+    grid = path_search.prepare(data, blocks, np.zeros(2), 0., map)
+    panel = path_search.fit(grid, np.tile([0, 1], (len(sites), 1)))
+    saved = grid.transfer.copy()
+
+    proposed = np.array([[-1, bit], [-1, 1-bit]], np.int8)
+    apply = proposed >= 0
+    proposal = path_refit.Refreshed(proposed, np.where(apply, proposed, .5), 2.*apply, apply,
+                                    np.zeros_like(apply), np.zeros_like(apply))
+    scratch = np.empty((2, len(sites), 3, 3, 2))
+    edits = path_revision._edits(blocks, grid, panel, proposal, apply)
+    view = path_revision._compose(data, blocks, grid, panel, edits, scratch)
+    revised = path_search.fit(view, panel.paths)
+
+    # At fixed 01 the two consecutive read factors give mean 1 ± .8*.9*rho.
+    # At 00 and 11 the mean is 1 ± .8*.9. Each class has prior mass 1/2.
+    d = (2*bit-1)*.8*.9
+    before, after = 1.+.5*d*(1.+rho), 1.-.5*d*(1.+rho)
+    _close(np.exp(panel.log_likelihood), before)
+    _close(np.exp(revised.log_likelihood), after)
+    if not split_bins:
+        _close(np.exp(scratch[:, 0, 0, 1]).sum(axis=-1), 1.-d*rho)
+    result, event = path_revision.compare(data, blocks, grid, panel, proposal, None, None)
+    _close(event["gains"]["block"], 2.*np.log(after/before))
+    assert event["winners"] == (["source"] if intact else ["block"])
+    np.testing.assert_array_equal(result.calls, np.full_like(proposed, -1) if intact else proposed)
+    np.testing.assert_array_equal(grid.transfer, saved)  # No mutation of the borrowed array.
+
+
+def test_discontiguous_edits_recompose_the_same_transfer_as_a_complete_fit():
+    # Two edited bins, a shared unedited middle row, a marker omitted
+    # from discovery, one missing observation and an unused local name.
+    sites = np.array([0, 1, 3, 4, 5, 6])
+    positions = np.array([0., 0., .001, .002, .002, .004, .004])
+    s = np.array([[.6, .7, 0., .8, -.5, -.2, .4], [-.8, .4, 0., .6, -.4, .7, .6]])
+    data = _data(s, .72, missing=([0, 1, 1], [2, 2, 4]))
+    p = np.array([[.13, .95, .84, .06, .11, .89],
+                  [.72, .80, .19, .75, .14, .72],
+                  [.93, .10, .06, .88, .94, .09]])
+
+    def build(graded):
+        blocks = [_block(sites, graded, keep=.86, failure=.32)]
+        return blocks, path_search.prepare(data, blocks, positions, .04, map)
+
+    blocks, grid = build(p)
+    paths = np.array([[2, 0], [2, 2], [0, 2]])
+    panel = path_search.fit(grid, paths)
+    scratch = np.empty((2, 3, 3, 3, 2))
+    calls = np.full((2, 6), -1, np.int8)
+    calls[0, 1], calls[1, 4] = 1, 0
+    update = SimpleNamespace(calls=calls, split=np.zeros_like(calls, bool))
+    edits = path_revision._edits(blocks, grid, panel, update, calls >= 0)
+    view = path_revision._compose(data, blocks, grid, panel, edits, scratch)
+    revised = path_search.fit(view, panel.paths)
+
+    direct = p.copy()
+    direct[2, [1, 4]] = 1. - direct[2, [1, 4]]
+    _, expected = build(direct)
+    exact = path_search.fit(expected, paths)
+    lookup = np.column_stack((paths, [3, 3, 3]))
+    transfer = expected.transfer.reshape(2, 3, 4, 4, 2)
+    _close(scratch, transfer[:, np.arange(3)[:, None, None], lookup[:, :, None], lookup[:, None, :]])
+    _close(revised.score, exact.score)
+    _close(revised.log_likelihood, exact.log_likelihood)
+    _close(revised.frequency, exact.frequency)
+
+
+def test_equal_edits_share_a_fit_without_losing_distinct_witnesses(monkeypatch):
+    data = _data(np.array([[.8, .9], [-.8, -.9]]), .8)
+    blocks = [_block(np.arange(2), np.array([[0., 1.], [1., 0.]]))]
+    blocks[0].selected.calls[0, 0] = -1
+    grid = path_search.prepare(data, blocks, np.zeros(2), 0., map)
+    panel = path_search.fit(grid, np.array([[0, 1]]))
+
+    def propose(first, confidence):
+        calls = np.array([[first, 0], [-1, 1]], np.int8)
+        seen = calls >= 0
+        p = np.where(seen, np.where(calls, confidence, 1.-confidence), .5)
+        return path_refit.Refreshed(calls, p, 2.*seen, seen, np.zeros_like(seen), np.zeros_like(seen))
+
+    # The ordinary fill agrees with the conditional bit and changes
+    # no likelihood. Both witnesses reverse the same second column.
+    # The tract has less certain support and omits the first column.
+    fits = []
+    compose = path_revision._compose
+
+    def count(*args):
+        fits.append(1)
+        return compose(*args)
+
+    monkeypatch.setattr(path_revision, "_compose", count)
+    ordinary = propose(0, .99)
+    tract = propose(-1, .95)
+    # The longer omission has no witness in the first column. Its
+    # abstention must not overrule a supported fill from the ordinary
+    # omission. The other row has no witness in either fit.
+    tract.disputed[:, 0] = True
+    ordinary.disputed[1, 0] = True
+    result, event = path_revision.compare(data, blocks, grid, panel, ordinary, tract, (0, 1))
+    assert len(fits) == 1
+    assert event["winners"] == ["block", "tract"]
+    _close(event["gains"]["block fills"], 0.)
+    _close(event["gains"]["tract"], event["gains"]["block"])
+    np.testing.assert_array_equal(result.calls, ordinary.calls)
+    _close(result.alt_probability[:, 1], tract.alt_probability[:, 1])
+    assert result.witness[0, 0]
+    np.testing.assert_array_equal(result.disputed[:, 0], [False, True])
+
+
+@pytest.mark.parametrize("middle", [.96, -.96])
+def test_replacements_compete_with_their_own_fills(middle):
+    # The first and last bins favor ALT. The middle bin can either
+    # reverse the gain of the first or corroborate it. A withheld
+    # final site is never counted as an opposing observation.
+    data = _data(np.array([[-.8, middle, -.6]]), .7)
+    blocks = [_block(np.array([i]), np.array([[.08]])) for i in range(3)]
+    blocks[-1].selected.calls[0, 0] = -1
+    grid = path_search.prepare(data, blocks, np.zeros(3), 0., map)
+    panel = path_search.fit(grid, np.zeros((3, 1), np.int64))
+    calls = np.ones((1, 3), np.int8)
+    witnessed = np.ones_like(calls, bool)
+    proposal = path_refit.Refreshed(calls, np.full_like(calls, .98, float), 2.*witnessed,
+                                   witnessed, ~witnessed, ~witnessed)
+    result, event = path_revision.compare(data, blocks, grid, panel, proposal, None, None)
+    expected = [[1, -1, 1]] if middle > 0. else [[1, 1, 1]]
+    np.testing.assert_array_equal(result.calls, expected)
+    np.testing.assert_array_equal(result.witness, result.calls >= 0)
+    assert event["winners"] == (["block conditional"] if middle > 0. else ["block"])
+    # With one founder each site uses the same physical allele twice.
+    # Marginalizing that bit gives 1 +/- .84*s relative to the cohort.
+    gains = np.log((1.-.84*np.array([-.8, middle, -.6]))/(1.+.84*np.array([-.8, middle, -.6])))
+    _close(event["gains"]["block"], gains.sum())
+    _close(event["gains"]["block fills"], gains[-1])
+    if middle > 0.:
+        _close(event["gains"]["block conditional"], gains[0]+gains[-1])
+
+
+def test_bin_responses_match_whole_recomputation_with_physical_aliases():
+    s = np.array([[.5, -.8, .7, -.5], [-.8, .4, -.5, .35], [.2, -.3, .65, .4]])
+    data = _data(s, .8, missing=([0, 2], [2, 1]))
+    sites = np.arange(4)
+    p = np.array([[.07, .72, .26, .91], [.93, .32, .2, .18]])
+    blocks = [_block(sites[i:i+1], p[:, i:i+1], keep=.92, failure=.05) for i in sites]
+    grid = path_search.prepare(data, blocks, np.array([0., .001, .001, .003]), .02, map)
+    paths = np.array([[0, 1], [0, 0], [1, 0], [1, 0]])
+    panel = path_search.fit(grid, paths)
+    calls = np.array([[1, 0, -1, 1], [-1, 1, -1, -1]], np.int8)
+    split = np.zeros_like(calls, bool)
+    split[:, 1] = True
+    update = SimpleNamespace(calls=calls, split=split)
+    scratch = np.empty((3, 4, 3, 3, 2))
+    messages = grid.messages(panel, flanks=True)
+    selected = np.array([0, 1, 3])
+    baseline = path_revision._responses(grid, panel, messages, selected)
+    edits = path_revision._edits(blocks, grid, panel, update, calls >= 0)
+    trial = path_revision._compose(data, blocks, grid, panel, edits, scratch)
+    gains = path_revision._responses(trial, panel, messages, selected)-baseline
+    for b, gain in zip(selected, gains, strict=True):
+        use = (calls >= 0) & (sites == b)
+        edits = path_revision._edits(blocks, grid, panel, update, use)
+        view = path_revision._compose(data, blocks, grid, panel, edits, scratch)
+        # A new sweep with exactly this one bin replaced keeps the same
+        # frequency and both read orders, including at the map plateau.
+        direct = view.messages(panel).log_likelihood-messages.log_likelihood
+        _close(gain, direct)
