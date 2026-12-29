@@ -336,8 +336,8 @@ def test_one_transmitted_set_supplying_different_founder_assignments(reverse):
     correction[correct] = 0.
     # The class probability already accounts for retaining all three.
     # Within the class only the inherited words have omission weights.
-    from haploom.path_novelty import novelty
-    contrast = novelty(data, blocks, grid, transmitted, np.diff(m)).contrast
+    from haploom.path_novelty import origin_contrasts
+    contrast = origin_contrasts(data, blocks, grid, transmitted, np.diff(m))
     adjusted = correction-contrast
     expected = adjusted.max()-adjusted
     relative = np.asarray(event["conditional_support"])

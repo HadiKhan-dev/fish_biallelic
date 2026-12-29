@@ -2,7 +2,7 @@
 
 Condition on the fitted panel. Replacing a focal bit affects both copies
 when it occurs twice and leaves non-carriers unchanged. Pool over samples
-before profiling a shared loss or integrating a common donor allele.
+before marginalizing a shared loss or a common donor allele.
 
 Compare each proposed sequence with a mosaic drawn from a competing
 set of fitted rows, using the map to locate shared junctions. Charge
@@ -570,8 +570,31 @@ def conditional(data, blocks, grid, panel, *, messages=None, targets=None):
     return pooled, _view(donors, np.float64), _view(groups, np.int64), support
 
 
+def _contrasts(grid, gaps, evidence, donors, groups):
+    """One redraw-conditioned donor calculation for all tested copies."""
+    if donors.shape[1] < 2 or gaps.shape != (len(evidence)-1,) or not np.all(np.isfinite(gaps) & (gaps >= 0.)):
+        raise ValueError("need at least two paths and finite nonnegative marker gaps")
+    evidence = _view(evidence, np.float64)
+    fractions = _view(_fractions(gaps), np.float64)
+
+    def compare(i):
+        return _donor(evidence, donors, groups, fractions, i)
+
+    return np.fromiter(grid.map_work(compare, range(evidence.shape[1])), float)
+
+
+def origin_contrasts(data, blocks, grid, panel, gaps):
+    """Compare origins of intact transmitted words on their physical bits.
+
+    A mosaic changes who supplies the focal copy. The copy is still
+    present, so its partner cannot replace its allele by being read twice.
+    """
+    evidence, donors, groups, _ = conditional(data, blocks, grid, panel)
+    return _contrasts(grid, gaps, evidence, donors, groups)
+
+
 def novelty(data, blocks, grid, panel, gaps, *, messages=None, targets=None):
-    """Test leading named rows against a mosaic of all their other donors.
+    """Test whether private sequence requires another founder despite possible copy loss.
 
     Supply the same informative blocks and fitted panel as grid, the
     marker-to-marker gaps in Morgans in concatenated block order,
@@ -581,24 +604,16 @@ def novelty(data, blocks, grid, panel, gaps, *, messages=None, targets=None):
     data, O(LK + NK) space and O(K² + NK + WK) per active worker for a
     W-marker bin. Each worker handles one bin at a time.
     """
-    blocks = tuple(blocks)
-    sites = sum(len(block.indices) for block in blocks)
-    if len(panel.frequency) < 2 or gaps.shape != (sites-1,) or not np.all(np.isfinite(gaps) & (gaps >= 0.)):
-        raise ValueError("need at least two paths and finite nonnegative marker gaps")
     evidence, donors, groups, support = conditional(data, blocks, grid, panel, messages=messages, targets=targets)
-    # Only the count comparison allows loss of the challenged copy.
-    # Profile it once across carriers for both the focal bit and all
-    # alternative words. A rendered donor cannot use this explanation.
+    # Give shared loss at a particular marker odds of one in L against
+    # the intact bit. This spends one unit of prior odds over the span,
+    # even when all carriers have the same partner. The common normalizer
+    # cancels in the ratio. Pool carriers before integrating the loss.
+    loss = evidence[:, :, 2:3] - log(len(evidence))
     for offset in (0, 3):
         bits = evidence[:, :, offset:offset+2]
-        np.maximum(bits, evidence[:, :, 2:3], out=bits)
-    evidence = _view(evidence, np.float64)
-    fractions = _view(_fractions(gaps), np.float64)
-
-    def compare(i):
-        return _donor(evidence, donors, groups, fractions, i)
-
-    contrast = np.fromiter(grid.map_work(compare, range(evidence.shape[1])), float)
+        np.logaddexp(bits, loss, out=bits)
+    contrast = _contrasts(grid, gaps, evidence, donors, groups)
     total = support.sum(axis=0)
     fraction = np.divide(support.max(axis=0), total, out=np.zeros_like(total), where=total > 0.)
     return Novelty(contrast, support, fraction, fraction > .5)

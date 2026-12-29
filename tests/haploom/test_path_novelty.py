@@ -104,7 +104,7 @@ def _emissions(data, blocks, panel):
     return out
 
 
-def _enumerate(data, blocks, grid, panel, gaps, *, copies=1, physical=None):
+def _enumerate(data, blocks, grid, panel, gaps, *, copies=1, physical=None, allow_loss=True):
     """Replace a site and score all ordered diploid histories *from scratch*."""
     k, n = 3, len(data.observed)
     p = np.r_[(1-grid.mass)*panel.frequency, grid.mass]
@@ -177,7 +177,9 @@ def _enumerate(data, blocks, grid, panel, gaps, *, copies=1, physical=None):
                     total[j] += weight*(joint[[1, 0, 2]] if same[j] and flip else joint)
             if physical is not None:
                 physical[t, f] = total[f]
-            alleles[t] = np.maximum(total[:, :2], total[:, 2:])
+            # Independent calculation on the likelihood scale. One
+            # shared loss competes with the physical bit at odds 1/L.
+            alleles[t] = total[:, :2] + total[:, 2:]/len(alleles) if allow_loss else total[:, :2]
         # All map distance lies at the central gap. Conditional on
         # at least one redraw the two donors are independent there,
         # including the possibility that they are the same donor.
@@ -220,11 +222,12 @@ def test_focal_substitution_against_every_donor_history(impossible, signed):
 
 @pytest.mark.parametrize("signed", [False, True])
 def test_a_supplied_donor_cannot_replace_a_bit_by_loss_of_the_copy(signed):
-    from haploom.path_novelty import conditional
+    from haploom.path_novelty import conditional, origin_contrasts
 
     args = _fixture(signed=signed)
     expected = np.empty((4, 3, 3))
-    _enumerate(*args, physical=expected)
+    raw, _ = _enumerate(*args, physical=expected, allow_loss=False)
+    _close(origin_contrasts(*args), raw)
     evidence = conditional(*args[:4])[0]
     measured = np.exp(evidence[:, :, [3, 4, 2]])
     # The centered implementation removes a common normalizer. Recover
@@ -232,6 +235,39 @@ def test_a_supplied_donor_cannot_replace_a_bit_by_loss_of_the_copy(signed):
     # on which loss would substitute a different value for a real bit.
     _close(measured/measured.sum(-1, keepdims=True), expected/expected.sum(-1, keepdims=True))
     assert np.any(expected[:, :, 2:] > 1.01*expected[:, :, :2])
+
+
+def test_shared_loss_exposes_different_surviving_partners_on_a_flat_map():
+    from haploom import chromosome
+    from haploom.path_novelty import conditional, origin_contrasts
+    from haploom.path_search import fit
+
+    sites = np.arange(21)
+    words = np.array([sites*0, sites*0+1, sites % 2], dtype=np.int8)
+    # Founder zero is absent at the middle site. Its two partners have
+    # opposite alleles there. No single replacement bit explains both.
+    partners = np.repeat([1, 2], 4)
+    dosage = words[0]+words[partners]
+    dosage[:,10] = 2*words[partners,10]
+    gl = np.where(dosage[...,None] == np.arange(3), 0., -7.)
+    data = prepare_data(gl, np.broadcast_to([.25,.5,.25],gl.shape), dosage >= 0,
+                        sites+1, depth=np.full_like(dosage,12), outlier=.001)
+    release = chromosome._Selected(words, words.astype(float), np.ones_like(words,float),
+                                   np.broadcast_to(np.arange(3)[:,None],words.shape), np.zeros(len(sites)))
+    blocks = [LocalResult(0,len(sites),sites,None,release)]
+    grid = prepare(data,blocks,np.zeros(len(sites)),.005,map)
+    panel = fit(grid,np.arange(3)[None,:])
+    gaps = np.zeros(len(sites)-1)
+    scores = conditional(data,blocks,grid,panel)[0][:,0]
+    assert scores[10,2] > scores[10,:2].max()+1.
+    # Only two intact donor histories on a plateau, equally likely.
+    def ratio(cells):
+        support = cells[sites,words].sum(axis=1)
+        return support[0] - np.logaddexp(*support[1:]) + np.log(2.)
+
+    args = data,blocks,grid,panel,gaps
+    _close(novelty(*args).contrast[0], ratio(np.logaddexp(scores[:,:2], scores[:,2:3]-np.log(len(sites)))))
+    _close(origin_contrasts(*args)[0], ratio(scores[:,:2]))
 
 
 def test_donor_descriptors_need_only_the_local_rows_and_bin_geometry():
@@ -620,9 +656,20 @@ def test_count_prices_the_represented_link_and_a_real_new_word(novel):
     # prior for both arrangements. The private comparison is separate.
     sharing = path_search._shared_labels
     total = big.score-small.score + sharing(grid, paths)[0]-sharing(grid, paths[:, :-1])[0]
-    _close(margin, min(total, private-prices[-1]))
+    # Price each omission independently by rebuilding its unordered
+    # prior. The explicitly proposed word has a separate named price.
+    def prior(x):
+        n = x.shape[1]
+        return path_search._path_prior(grid, x) + sharing(grid, x)[0] - np.log(n*(n+1))
+
+    contrast = novelty(data, blocks, grid, big, np.diff(morgans)).contrast
+    odds = [np.exp(prior(np.delete(paths, h, axis=1))-prior(paths)-v)
+            for h, v in enumerate(contrast)]
+    collective = -np.log(sum(odds))
+    specified = min(total, private-prices[-1])
+    _close(margin, min(collective, specified))
     if novel:
-        assert margin > 1.
+        assert specified > 1. and margin > path_search._SCORE_TOLERANCE
     else:
         # Under an inherited redraw, exactly one of five donors supplies
         # each side of 0→0. The high-information contrast tends to log(25).
@@ -631,7 +678,7 @@ def test_count_prices_the_represented_link_and_a_real_new_word(novel):
         survive = 1.-grid.reset[0]
         probability = (1.-.5*survive**2)/9.
         _close(prices[-1], np.log((7./5.)/probability))
-        _close(margin, np.log(25.*probability/(7./5.)))
+        _close(specified, np.log(25.*probability/(7./5.)))
         assert margin < -path_search._SCORE_TOLERANCE
     diagnostic = path_search._private_support(grid, blocks, data, np.diff(morgans), big)
     _close(diagnostic["row_costs"], prices)

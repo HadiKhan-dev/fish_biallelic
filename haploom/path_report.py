@@ -261,7 +261,7 @@ def write_tables(folder, items, *, include_haplotypes=True, positions_bp=None):
                "An origin names the transmitted set and the nominated deletion. Sharing log ratios "
                "minus derived contrasts rank the omissions. Biological scores show direct fits only. "
                "If the nomination competes with an incoming assignment, assignment_scores compares "
-               "the incoming and proposed owners on the same transmissions. Its gap applies within the set. "
+               "both owner sets on the same nominated transmission. Its gap applies within the set. "
                "The final margin covers distinct alternatives tested on the selected scale. Earlier "
                "nominations remain in the archive with their own scores, outside that margin.",
         support="Private margin tests the weakest displayed row against a mosaic of other rows. "

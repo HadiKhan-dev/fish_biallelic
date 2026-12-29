@@ -63,7 +63,7 @@ def test_owner_linkage_after_omitting_a_shared_word(case, relabel):
     linked = search.fit(grid, words[:2].T.copy())
     # Conditional on this transmitted set being inherited, compare
     # its omissions directly, without assigning them the intact mass.
-    from haploom.path_novelty import novelty
+    from haploom.path_novelty import origin_contrasts
 
     keys, sharing = [], []
     for i in range(3):
@@ -71,7 +71,7 @@ def test_owner_linkage_after_omitting_a_shared_word(case, relabel):
         same = paths[:, 0] == paths[:, 1]
         keys.append(search._signature(paths))
         sharing.append(1.-.25*(1.-grid.reset[0])**2 if same.any() else 1.)
-    contrast = novelty(data, blocks, grid, emitted, np.diff(m)).contrast
+    contrast = origin_contrasts(data, blocks, grid, emitted, np.diff(m))
     weight = np.log(sharing)-contrast
     expected = dict(zip(keys, weight.max()-weight, strict=True))
     # With one pair, one informative cut and no within-bin distance,
@@ -108,6 +108,66 @@ def test_owner_linkage_after_omitting_a_shared_word(case, relabel):
         assert set(winner.untested) == {(0, 1), (1, 1)}
     assert decision.breaks == (() if case == "linked" else (8,))
     assert decision.flags == (() if case == "linked" else ((0, 8), (1, 8)))
+
+@pytest.mark.parametrize("same_partner", [True, False])
+def test_inherited_copy_retains_its_emission_from_either_founder_start(same_partner):
+    """An alternating founder and one inherited crossover have the same donors."""
+    from itertools import product
+    from math import comb, fsum
+    from scipy.special import beta
+    from haploom.path_novelty import novelty, origin_contrasts
+
+    t = np.arange(12)
+    words = np.stack((np.zeros_like(t), np.ones_like(t), t % 2, t >= 6))
+    # Every alternating copy has the same partner, or half have the
+    # opposite one. In either case the copies are physically present.
+    first, second = np.repeat([[0,0],[1,1],[0,1],[3,0],[3,1],[2,1],[2,0]],
+                              [6,6,4,4,4,6,0] if same_partner else [6,6,4,4,4,3,3], axis=0).T
+    dosage = np.repeat(words[first]+words[second], 8, axis=1)
+    gl = np.where(dosage[...,None] == np.arange(3), 0., -7.)
+    m = np.repeat(.01*t, 8)
+    gaps = np.diff(m)
+    data = path_data.prepare_data(gl, np.broadcast_to([.25,.5,.25],gl.shape), dosage >= 0,
+                                  1+np.arange(len(m)), depth=np.full_like(dosage,12), outlier=.001)
+    bits = np.repeat(np.arange(2, dtype=np.int8)[:,None], 8, axis=1)
+    local = chromosome._Selected(bits, bits.astype(float), np.ones_like(bits,float),
+                                 bits.astype(np.int64), np.zeros(8))
+    blocks = [LocalResult(i,i+8,i+np.arange(8),None,local) for i in range(0,len(m),8)]
+    grid = search.prepare(data, blocks, m, .005, map)
+    sent = search.fit(grid,words.T.copy())
+    physical = origin_contrasts(data, blocks, grid, sent, gaps)
+    profiled = novelty(data, blocks, grid, sent, gaps).contrast
+
+    def exact(h):
+        # n equal positive gaps and x=exp(-rate/n), rate ~ Exp(1).
+        # A matching history with s stays has mass
+        # (1+2x)^s (1-x)^(n-s) / 3^(n+1). Integrate against n*x^(n-1).
+        # Neither target is an intact donor, so condition on a redraw
+        # by dividing by P(at least one redraw) = 1/2.
+        n = len(t)-1
+        donors = np.delete(words,h,axis=0)
+        matches = [np.flatnonzero(column == bit) for column,bit in zip(donors.T,words[h],strict=True)]
+        total = []
+        for path in product(*matches):
+            s = n-int(np.count_nonzero(np.diff(path)))
+            total.extend(comb(s,i)*2**i*beta(n+i, n-s+1) for i in range(s+1))
+        return -np.log(2*n*fsum(total)/3**(n+1))
+
+    # High-information limit versus finite emissions and rate quadrature.
+    np.testing.assert_allclose(physical[2:], [exact(2),exact(3)], rtol=1.e-8, atol=1.e-5)
+    # At eight markers per word, substituting exposed partners for
+    # every private bit no longer has appreciable prior probability.
+    assert profiled[2] > profiled[3] + 1.
+
+    for third in (2, 3):
+        history, rivals = [], [sent]
+        initial = search.fit(grid, words[[0,1,third]].T.copy())
+        winner = search._ownership(grid,blocks,data,gaps,initial,history,rivals)
+        event, = [item for item in history if item["operation"] == "origin"]
+        emission = rivals[event["transmitted"]]
+        np.testing.assert_array_equal(emission.paths[:,event["omitted_row"]], words[3])
+        assert search._signature(winner.paths) == search._signature(words[:3].T)
+
 
 def test_marginal_phase_prior_preserves_the_mass_of_all_cuts():
     from collections import defaultdict

@@ -94,3 +94,21 @@ def test_single_carrier_omission_can_change_count_support():
     independent = [min(result.total - a, result.sequence - b)
                    for a, b in zip(result.total_delta, result.sequence_delta, strict=True)]
     _close([lo, hi], [min([result.margin, *independent]), max([result.margin, *independent])])
+
+
+@pytest.mark.parametrize("extra, expected", [((0, 1), 3), ((0, 2), 4)])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_intermediate_private_founder_survives_an_unsupported_addition(extra, expected, reverse):
+    # The first additional path has private left sequence. The next
+    # either copies the two original donors or has a private right end.
+    g, b, d, gaps, high, low = _pair(((2, 1), extra), 6)
+    middle = path_search.fit(g, high.paths[:, :3].copy())
+    renamed = path_search.fit(g, middle.paths[:, ::-1].copy())
+    endpoints = (high, low) if reverse else (low, high)
+    history = []
+    winner, _ = path_profile.compare(g, b, d, gaps, *endpoints, history, [renamed, middle])
+    target = middle if expected == 3 else high
+    assert path_search._signature(winner.paths) == path_search._signature(target.paths)
+    assert [e["count"] for e in history] == [3, 4]
+    assert history[0]["count_margin"] > 1.
+    assert history[1]["accepted"] == (expected == 4)

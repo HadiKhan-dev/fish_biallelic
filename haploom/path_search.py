@@ -351,10 +351,10 @@ def _separation(grid, blocks, data, gaps, larger, smaller, check=None):
     """Is a larger set supported as distinct founders?
 
     Price both complete panels under the same local sharing law. For
-    each introduced word, compare its sequence against a single shared
-    mosaic of the other words in the proposed arrangement. Using the
-    old damaged paths as donors can put a copy of the target on both
-    sides of this comparison. Both contrasts use the same markers.
+    each word, compare its sequence against a single shared mosaic
+    of the other words in the proposed arrangement. A splice can
+    expose a previously intact-looking word as a mosaic. Both
+    contrasts use the same markers.
     Require support from each without adding their evidence.
     """
     from .path_novelty import novelty
@@ -364,14 +364,20 @@ def _separation(grid, blocks, data, gaps, larger, smaller, check=None):
     if gain < -_SCORE_TOLERANCE:
         return gain, None
     evidence = check if check is not None else novelty(data, blocks, grid, larger, gaps)
-    known = set(_signature(smaller.paths))
     prices = _private_prices(grid, larger.paths, sharing)
     contrast = evidence.contrast
-    eligible = [i for i, word in enumerate(larger.paths.T) if word.tobytes() not in known]
-    if not eligible:
-        return -_row_charge(grid, len(larger.frequency)), 0.
-    weakest = min(eligible, key=lambda i: contrast[i]-prices[i])
-    return min(gain, contrast[weakest]-prices[weakest]), float(contrast[weakest])
+    # An introduced word is specified by the proposed change. But
+    # repairing old words can also expose any member as a shared
+    # transmission. In that unordered comparison every possible
+    # omission replaces m! arrangements by (m-1)!, hence the mean.
+    known = set(_signature(smaller.paths))
+    new = [i for i, word in enumerate(larger.paths.T) if word.tobytes() not in known]
+    if not new:
+        return -_row_charge(grid, len(contrast)), 0.
+    margins = contrast-prices
+    weakest = min(new, key=margins.__getitem__)
+    joint = log(len(margins)) - np.logaddexp.reduce(-margins)
+    return min(gain, joint, margins[weakest]), float(contrast[weakest])
 
 
 def _frequency_step(frequency, update, previous):
@@ -1273,7 +1279,7 @@ def _ownership(grid, blocks, data, gaps, panel, history, rivals):
     representative only. Other tied transmissions constrain identity
     wherever no omission can reproduce a displayed path.
     """
-    from .path_novelty import novelty
+    from .path_novelty import origin_contrasts
 
     m = len(panel.frequency) + 1
     charge = _row_charge(grid, m, multiplicity=m)
@@ -1292,7 +1298,7 @@ def _ownership(grid, blocks, data, gaps, panel, history, rivals):
             return None
         contrast = None
         if len(key) == m:
-            contrast = novelty(data, blocks, grid, trial, gaps).contrast
+            contrast = origin_contrasts(data, blocks, grid, trial, gaps)
             score = _origin_score(trial.score, charge, contrast, prior[1:])
             if index is None:
                 index = len(rivals)
@@ -1428,7 +1434,7 @@ def _ownership(grid, blocks, data, gaps, panel, history, rivals):
     elif choices[drop] is not panel:
         from .path_profile import assignments
 
-        scores = assignments(grid, blocks, data, gaps, source, (panel, selected))
+        scores = assignments(grid, blocks, data, gaps, source, (panel, selected), drop)
         delta = scores[1]-scores[0]
         retain = delta < -_SCORE_TOLERANCE
         rejected = selected if retain else panel

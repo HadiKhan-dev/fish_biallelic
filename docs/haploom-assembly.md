@@ -110,6 +110,13 @@ automatically enlarge the starting panel. The signed chromosome
 likelihood evaluates each new arrangement on the original observations.
 No join inherits a smaller span's score as additional evidence.
 
+If the two searches finish at different counts, assembly also considers
+the strongest distinct fit already visited at each intervening count.
+It proceeds from smaller to larger panels. Each increase must beat the
+currently supported panel on both whole-panel and private evidence.
+A rejected increase cannot erase an earlier successful repair. Ties
+between distinct intermediate arrangements remain unresolved.
+
 The [chromosome search](../haploom/path_search.py) uses one probability
 law for a complete set of paths and for specifying one path given the
 others. At a boundary between local dictionaries, group the paths with
@@ -133,11 +140,17 @@ For K distinct paths the whole panel has K! equivalent orders. A
 specified path has one position. Its cost in nats is the negative log
 conditional probability plus log((K+1)/(K−1)), the cost of moving from
 K−1 to K under the count prior. The search nominates a deletion by the
-smallest margin between private sequence support and this cost. Each
-new sequence competes against one inherited mosaic of its peers in the
-larger panel. The complete comparison uses both fitted panels. A count
-increase requires support in both comparisons. The contrasts use the
-same reads, so the search takes the smaller margin.
+smallest margin between private sequence support and this cost. Every
+sequence in the larger panel competes against a single inherited mosaic
+of its peers. A repair can reveal that a previously retained sequence
+was itself a crossover. An explicitly introduced sequence pays its
+named price. A different comparison asks whether **any** of the K
+words could be a shared transmission. Each such proposal leaves
+(K−1)! orderings instead of K!, so the combined odds are the mean
+of the K individual odds. Replacing this mean with the largest odds
+can reject a valid addition simply because it had more opponents.
+A count increase also requires a better complete fit. These checks
+share the same reads, so the search takes the smallest margin.
 
 The search tries removing a weak continuation. When a simple removal would stop the search,
 it can compare an alternative that changes which row to leave out
@@ -204,7 +217,15 @@ or conflicting supported calls still leads to withholding.
 
 For a winning transmission set, challenge each possible omission.
 Let Dᵢ be the private sequence contrast of row i against a mosaic of
-its peers. Its omission has log support Sᵢ − Dᵢ, where Sᵢ is the
+its peers. The transmitted copy is present whichever founder supplied
+it. Its partner cannot account for both copies. When testing the number
+of distinct founders, a genuine loss of a copy can instead mimic a new
+sequence. In this test, pool carriers first and give loss at any
+particular marker prior odds of 1/L relative to an intact bit, for L
+markers in the span. This distributes one unit of prior odds over
+the span. It is a nuisance model for marker exposure. It cannot
+identify the length or number of physical deletions.
+The log support for omission is Sᵢ − Dᵢ, where Sᵢ is the
 sharing adjustment of the remaining founders. Normalize the sum over
 omissions against the competing origins, including the possibility that
 every row is independent. The direct fits of the subsets are recorded
@@ -212,13 +233,12 @@ separately. Report all ties in the `origin` event. An `origin tie`
 identifies other transmitted sets that remain unresolved.
 
 If a unique omission would replace the incoming founders, compare both
-assignments using the same pool of transmitted histories. Keep each
-proposal’s K founders intact. Allow one shared descendant to copy a
-mosaic of those founders. Estimate the frequencies again for each
-distinct rendering and compare with the intact fit. The extra path pays
-for its donor history once, relative to its rendered emissions. Select
-one complete explanation, keeping its alternatives and their relative
-gaps. A repeated nomination supplies no extra evidence.
+assignments on the same nominated descendant. Each keeps its K
+founders intact and may explain that descendant by a mosaic of those
+founders. Estimate the frequencies again and compare with the intact
+fit. The extra path pays for its donor history once, relative to its
+rendered emissions. Neither proposal gets to choose a different
+descendant according to how many sequences its founders replaced.
 
 A unique biological assignment can still have the wrong phase. Holding
 its local labels and their multiplicities fixed, test reciprocal tail
