@@ -32,7 +32,7 @@ _ASSEMBLY = ("chromosome", "path_data", "path_calibration", "path_sum", "path_se
              "path_cycle", "path_split", "path_novelty", "path_refit", "path_revision", "path_tract",
              "path_identity", "path_projection", "path_mesh", "path_beam", "path_roster", "path_levels",
              "path_hierarchy", "path_coarse", "path_shadow", "path_profile", "path_donor", "path_directed",
-             "path_resolution", "path_stage", "path_workers", "path_store")
+             "path_resolution", "path_transmission", "path_stage", "path_workers", "path_store")
 _ASSEMBLY_REPORT = ("path_report", "path_store")
 
 

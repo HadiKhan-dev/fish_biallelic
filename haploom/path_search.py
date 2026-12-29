@@ -719,7 +719,15 @@ def _challenge(grid, panel, proposals, history, rivals, visited, messages, skipp
     return panel
 
 
-def polish(grid, panel, history, rivals, *, fixed_labels=False, settled=None):
+@dataclass
+class Sweep:
+    """Search state. A cap on accepted changes is not local convergence."""
+
+    improving: bool = False
+    reusable: int | None = None
+
+
+def polish(grid, panel, history, rivals, *, fixed_labels=False, progress=None):
     """Use the same stationary chromosome likelihood for all proposals.
 
     Reach a local optimum, then challenge it with joint permutations.
@@ -736,10 +744,10 @@ def polish(grid, panel, history, rivals, *, fixed_labels=False, settled=None):
 
     repair = (coarse,) if grid.archive else ()
     operators = (_exchanges, _joint) if fixed_labels else (_moves, *repair, tract, _joint)
-    return _polish(grid, panel, history, rivals, operators, swaps=True, settled=settled)
+    return _polish(grid, panel, history, rivals, operators, swaps=True, progress=progress)
 
 
-def _polish(grid, panel, history, rivals, operators, *, swaps=False, settled=None):
+def _polish(grid, panel, history, rivals, operators, *, swaps=False, progress=None):
     """Price distinct changes with one likelihood and one fixed-width allowance.
 
     Local moves need fitted flanks and suffix gains. Whole-path proposals
@@ -752,23 +760,25 @@ def _polish(grid, panel, history, rivals, operators, *, swaps=False, settled=Non
         # A new visit to these same paths would start with a fresh
         # allowance. It could revisit an opponent ruled out earlier
         # under different frequencies. Track just this obstruction.
-        if settled is not None:
+        if progress is not None:
             previous = visited - {_signature(panel.paths)}
-        skipped = set() if settled is not None else None
+        skipped = set() if progress is not None else None
         for propose in operators:
             proposals = propose(grid, panel, messages, history)
             choice = _challenge(grid, panel, proposals, history, rivals, visited, messages, skipped)
             if choice is not panel:
                 break
         if choice is None or choice is panel:
-            if choice is panel and settled is not None and previous.isdisjoint(skipped):
-                settled.append(omissions(history[start:]))
+            if choice is panel and progress is not None and previous.isdisjoint(skipped):
+                progress.reusable = omissions(history[start:])
             # Only this final sweep speaks about these rows. Earlier
             # nominations can refer to paths which no longer exist.
             affected = tuple(pair for event in history[start:] for pair in event.get("affected", ()))
             return replace(panel, untested=affected) if affected else panel
         panel = choice
         del messages
+    if progress is not None:
+        progress.improving = True
     history.append(dict(operation="stop", reason="proposal limit"))
     return panel
 
@@ -873,14 +883,46 @@ def _counts(grid, panel, blocks, data, gaps, history, rivals):
     return panel, list(finalists.values())
 
 
-def _search(grid, start, blocks, data, gaps, events, rivals, polished):
+def _search(grid, start, blocks, data, gaps, events, polished):
+    """Nominate counts at both ends of an unfinished linkage sweep.
+
+    Deleting a row and repairing a junction need not commute. When the
+    first sweep uses its last move, let its continuation also propose
+    a width. Both points enter the same count search. Reuse a completed
+    sweep when the width comparison leaves its input unchanged.
+    """
     events.append(_record(start, "initial", True))
-    # A good fragment on the wrong background looks disposable. Let
-    # each starting panel repair those joins before testing any deletion.
-    edits = []
-    prepared = _unique(grid, polish(grid, start, edits, rivals), edits)
+    edits, rivals = [], []
+    state = Sweep()
+    first = polish(grid, start, edits, rivals, progress=state)
+    prepared = _unique(grid, first, edits)
     events.append(_record(prepared, "initial refinement", True, initial=start.score,
                           edits=edits, omitted=omissions(edits)))
+
+    known = (first, ()) if state.reusable is not None else None
+    continuation = []
+    if state.improving:
+        more, opponents = [], []
+        advanced = polish(grid, first, more, opponents)
+        other = _unique(grid, advanced, more)
+        if _signature(other.paths) != _signature(prepared.paths):
+            known = advanced, opponents
+            reuse = (advanced, ()) if other is advanced else None
+            continuation.append((other, more, opponents, reuse))
+        else:
+            known = advanced, ()
+            rivals.extend(opponents)
+
+    primary = prepared, events, rivals, known if prepared is first else None
+    for current, trace, others, reused in (primary, *continuation):
+        trial = _refine_width(grid, start, current, blocks, data, gaps, trace, others, polished, reused)
+        yield trial, trace, others
+    if state.improving:
+        events.append(dict(operation="continued linkage", count=len(advanced.frequency),
+                           score=advanced.score, initial=first.score, edits=more, omitted=omissions(more)))
+
+
+def _refine_width(grid, start, prepared, blocks, data, gaps, events, rivals, polished, reused):
     panel, finalists = _counts(grid, prepared, blocks, data, gaps, events, rivals)
     # An unrefined arrangement can conceal a better connection. Compare
     # the distinct starts at the selected width after the same search.
@@ -895,7 +937,11 @@ def _search(grid, start, blocks, data, gaps, events, rivals, polished):
         if all(_signature(other.paths) != key for other in finalists):
             prefix = fit(grid, words)
             finalists.append(prefix)
-    winner = polish(grid, panel, events, rivals)
+    if panel is prepared and reused is not None:
+        winner, previous = reused
+        rivals.extend(previous)
+    else:
+        winner = polish(grid, panel, events, rivals)
     for candidate in finalists:
         if candidate is panel:
             continue
@@ -1017,6 +1063,54 @@ def _split_trials(grid, panel, history, rivals, room, scan, known, fitted):
     return trials
 
 
+def _admit(grid, blocks, data, gaps, panel, trials, history):
+    """Best supported membership at one proposed count.
+
+    A higher scoring inherited word can hide a different, private
+    founder. Optimize phase within each multiset of local copies.
+    Compare the distinct memberships in whole-score order until no
+    remaining one can beat a supported proposal. Retain the full
+    transmission alternatives even when their count is rejected.
+    """
+    classes = {}
+    base = _roster_score(grid, panel)
+    unique = {}
+    for trial, event in trials:
+        signature = _signature(trial.paths)
+        if len(set(signature)) != len(signature):
+            continue
+        if signature not in unique or trial.score > unique[signature][0].score:
+            unique[signature] = trial, event
+    for trial, event in unique.values():
+        key = np.sort(trial.paths, axis=1).tobytes()
+        classes.setdefault(key, []).append((_roster_score(grid, trial), trial, event))
+    leaders = []
+    for group in classes.values():
+        peak = max(t[0] for t in group)
+        if peak < base-_SCORE_TOLERANCE:
+            continue
+        best = [t for t in group if peak-t[0] <= _SCORE_TOLERANCE]
+        if len(best) == 1:
+            leaders.append(best[0])
+        else:
+            history.append(dict(operation="count tie", count_margin=0., tied=len(best)))
+    best = []
+    peak = base
+    for value, trial, event in sorted(leaders, key=lambda t: -t[0]):
+        if peak-value > _SCORE_TOLERANCE:
+            break
+        margin, private = _separation(grid, blocks, data, gaps, trial, panel)
+        event.update(_count_evidence(trial, panel, margin, private, gain=value-base))
+        if margin > _SCORE_TOLERANCE:
+            best.append((trial, event))
+            peak = max(peak, value)
+    if len(best) != 1:
+        if best:
+            history.append(dict(operation="count tie", count_margin=0., tied=len(best)))
+        return None
+    return best[0]
+
+
 def _split(grid, blocks, data, gaps, panel, history, rivals, room, scan, fitted, work):
     """Only a supported new independent founder can increase the count."""
     from . import path_resolution
@@ -1033,39 +1127,10 @@ def _split(grid, blocks, data, gaps, panel, history, rivals, room, scan, fitted,
         history.append(event)
         rivals.append(trial)
         trials.append((trial, event))
-    # Competing linkages can be rearrangements of the same local copies.
-    # Profile the ordering for each proposed set of copies once. Keep all
-    # transmissions for the later ambiguity and owner comparison.
-    classes = {}
-    base = _roster_score(grid, panel)
-    for trial, event in trials:
-        key = np.sort(trial.paths, axis=1).tobytes()
-        classes.setdefault(key, []).append((_roster_score(grid, trial), trial, event))
-    leaders = []
-    for group in classes.values():
-        peak = max(t[0] for t in group)
-        if peak < base-_SCORE_TOLERANCE:
-            continue
-        best = [t for t in group if peak-t[0] <= _SCORE_TOLERANCE]
-        if len(best) == 1:
-            leaders.append(best[0])
-        else:
-            history.append(dict(operation="split tie", count_margin=0., tied=len(best)))
-    best = []
-    peak = base
-    for value, trial, event in sorted(leaders, key=lambda t: -t[0]):
-        if peak-value > _SCORE_TOLERANCE:
-            break
-        margin, private = _separation(grid, blocks, data, gaps, trial, panel)
-        event.update(_count_evidence(trial, panel, margin, private, gain=value-base))
-        if margin > _SCORE_TOLERANCE:
-            best.append((trial, event))
-            peak = max(peak, value)
-    if len(best) != 1:
-        if best:
-            history.append(dict(operation="split tie", count_margin=0., tied=len(best)))
+    choice = _admit(grid, blocks, data, gaps, panel, trials, history)
+    if choice is None:
         return panel
-    winner, decision = best[0]
+    winner, decision = choice
     decision["accepted"] = True
     rivals[:] = [t for t in rivals if t is not winner]
     rivals.append(panel)
@@ -1112,14 +1177,14 @@ def _transmissions(grid, panel, polished, history, rivals, room):
 
 
 def _finalists(grid, blocks, data, gaps, panel, history, rivals):
-    """Resolve a revisited count against its strongest scored arrangement.
+    """Revisit the stronger memberships at a count on the same lower evidence.
 
     Deleting and regrowing a row can leave a better panel of the same
     width in the history. The alternative needs its own private-sequence
     evidence. Compare it to the strongest stored smaller panel or its
     coherent projection, whichever fits better. Keep unresolved ties
-    in the identity comparison. One projection and one full separation
-    add at most cubic work in the largest panel width.
+    in the identity comparison. Project the leader once and use the
+    same lower benchmark for all stronger candidates.
     """
     from .path_projection import project
 
@@ -1130,7 +1195,8 @@ def _finalists(grid, blocks, data, gaps, panel, history, rivals):
     prices = {i: _roster_score(grid, rivals[i]) for i in same}
     index = max(same, key=prices.get)
     best = rivals[index]
-    if prices[index] <= _roster_score(grid, panel) + _SCORE_TOLERANCE:
+    base = _roster_score(grid, panel)
+    if prices[index] <= base + _SCORE_TOLERANCE:
         return panel
     leader = _signature(best.paths)
     if any(prices[i] >= prices[index] - _SCORE_TOLERANCE and _signature(rivals[i].paths) != leader
@@ -1143,15 +1209,19 @@ def _finalists(grid, blocks, data, gaps, panel, history, rivals):
         lower.append(fit(grid, projected))
         rivals.append(lower[-1])
     other = max(lower, key=lambda r: _roster_score(grid, r))
-    margin, private = _separation(grid, blocks, data, gaps, best, other)
-    accept = margin > _SCORE_TOLERANCE
-    history.append(_record(best, "contest", accept, gain=best.score-panel.score, lower=other.score,
-                           **_count_evidence(best, other, margin, private,
-                                            gain=_roster_score(grid, best)-_roster_score(grid, other))))
-    if accept:
-        rivals[index] = panel
-        return best
-    return panel
+    trials = [(rivals[i], {}) for i in same if prices[i] > base + _SCORE_TOLERANCE]
+    choice = _admit(grid, blocks, data, gaps, other, trials, history)
+    if choice is None:
+        evidence = next((e for p, e in trials if p is best), {})
+        history.append(_record(best, "contest", False, gain=best.score-panel.score,
+                               lower=other.score, **evidence))
+        return panel
+    winner, evidence = choice
+    history.append(_record(winner, "contest", True, gain=winner.score-panel.score,
+                           lower=other.score, **evidence))
+    rivals[:] = [p for p in rivals if p is not winner]
+    rivals.append(panel)
+    return winner
 
 
 def _origin_score(whole, charge, contrast, sharing):
@@ -1190,94 +1260,13 @@ def _interior(grid, panel, history):
     return [(fit(grid, paths), dict(info, proposed_gain=peak))]
 
 
-def _junction_measure(paths, starts, gaps):
-    """Genetic measure of unchanged and distinct reciprocal connections.
+def _origins(grid, blocks, data, gaps, panel, history, rivals):
+    """Profile all competing transmissions at one biological count.
 
-    A single exchange can move anywhere between the nearest unequal
-    bins on each side without changing its two words. A point outside
-    their first and last distinguishing centers only changes names.
-    Equal prior odds of zero and one event follow by conditioning a
-    Poisson(1) opportunity on at most one. Measure time in Morgans,
-    summed over unordered pairs, leaving the normalization implicit.
-    """
-    coordinate = np.r_[0., np.cumsum(gaps)]
-    center = .5*(coordinate[starts] + coordinate[np.r_[starts[1:], len(coordinate)]-1])
-    k = paths.shape[1]
-    length = coordinate[-1]
-    unchanged = length * (k*(k-1)//2)
-    for i in range(k):
-        for j in range(i):
-            diff = np.flatnonzero(paths[:, i] != paths[:, j])
-            span = center[diff[-1]] - center[diff[0]] if len(diff) else 0.
-            unchanged += length-span
-    return unchanged, center
-
-
-def _owner_phase(grid, gaps, selected, history, rivals):
-    """Can the surviving owners be reconnected after omitting one transmission?
-
-    Hold the selected symbols and biological count fixed. Reuse the
-    ordinary bounded suffix nominations and whole fit. Only the phase
-    comparison pays for a latent junction in the displayed K-subset.
-    Its best score cannot increase the K+1 class score.
-    """
-    paths = selected.paths
-    unchanged, center = _junction_measure(paths, grid.starts, gaps)
-    if unchanged <= 0.:
-        return selected
-    start = fit(grid, paths, selected.frequency)
-    base = start.score + _shared_labels(grid, paths)[0]
-    messages = grid.messages(start, swaps=True)
-    edits = []
-    options = [(0., selected, None)]
-    for _, proposal, info in _exchanges(grid, start, messages, edits):
-        if len(set(_signature(proposal))) != len(selected.frequency):
-            continue
-        i, j = info["rows"]
-        diff = np.flatnonzero(paths[:, i] != paths[:, j])
-        p = np.searchsorted(diff, info["cut"])
-        mass = center[diff[p]] - center[diff[p-1]]
-        if mass <= 0.:
-            continue
-        log_odds = log(mass) - log(unchanged)
-        other = fit(grid, proposal, start.frequency)
-        gain = other.score + _shared_labels(grid, proposal)[0] + log_odds - base
-        options.append((gain, other, dict(**info, log_odds=log_odds)))
-
-    peak = max(gain for gain, _, _ in options)
-    leaders = [(trial, detail) for gain, trial, detail in options if peak-gain <= _SCORE_TOLERANCE]
-    winner, detail = leaders[0]
-    if len(options) > 1 or edits:
-        history.append(_record(winner, "biological exchange", winner is not selected,
-                               gain=peak, tested=len(options)-1, tied=len(leaders),
-                               junction=detail, omitted=omissions(edits), edits=edits))
-    # An unresolved link at the exchange point touches both new rows.
-    # On either side, carry the original row with the corresponding arm.
-    pending = set(selected.untested)
-    for event in edits:
-        pending.update(event.get("affected", ()))
-    if detail:
-        cut = detail["cut"]
-        i, j = detail["rows"]
-        swap = {i: j, j: i}
-        pending = {(h, b) for h, b in pending if b <= cut} | {
-            (swap.get(h, h), b) for h, b in pending if b >= cut}
-    if detail or len(leaders) > 1:
-        for gain, other, _ in options:
-            if other is not winner:
-                rivals.append(replace(other, score=selected.score+(gain-peak)))
-    return replace(winner, score=selected.score, untested=tuple(sorted(pending)))
-
-
-def _ownership(grid, blocks, data, gaps, panel, history, rivals):
-    """Select a transmission and assign its K biological founders.
-
-    A split or a reattachment can introduce a new set after the earlier
-    fixed-width search. Refine with all carriers present. Give every
-    stationary co-winner the same origin comparison. Its raw score alone
-    cannot prove a tie or resolve one. Profile K omissions on one
-    representative only. Other tied transmissions constrain identity
-    wherever no omission can reproduce a displayed path.
+    A split or a reattachment can introduce an arrangement that needs
+    refinement with all carriers present. Give stationary co-winners
+    the same origin comparison. Prices here are relative to the label
+    adjustment for this proposed biological panel.
     """
     from .path_novelty import origin_contrasts
 
@@ -1367,7 +1356,39 @@ def _ownership(grid, blocks, data, gaps, panel, history, rivals):
             shown = replace(trial, score=value) if len(trial.frequency) < m else trial
             history.append(_record(shown, operation, accepted, gain=value-start, adjusted=value, **details))
 
-    (best, source, index, sharing, contrast), *ties = leaders()
+    intact = [(value, other) for value, other, index, _, _ in scored.values() if index is None]
+    return leaders(), intact
+
+
+def _ownership(grid, blocks, data, gaps, panel, history, rivals, *, lower=None):
+    """Compare origins before assigning the surviving founders.
+
+    A reduction competes against the full explanation of the current
+    count, including its best inherited word. Put both profiles on
+    the same scale by restoring the label adjustment each removed.
+    """
+    leading, intact = _origins(grid, blocks, data, gaps, panel, history, rivals)
+    if lower is not None:
+        # The current founders can also be a transmission of the smaller set.
+        if not any(p.paths is panel.paths for p in rivals):
+            rivals.append(panel)
+        lower = replace(lower, first_rival=len(rivals))
+        alternatives, smaller = _origins(grid, blocks, data, gaps, lower, history, rivals)
+        current = leading[0][0] + _shared_labels(grid, panel.paths)[0]
+        reduced = alternatives[0][0] + _shared_labels(grid, lower.paths)[0]
+        delta = reduced-current
+        accepted = delta > _SCORE_TOLERANCE
+        history.append(_record(lower, "origin comparison", accepted, gain=delta,
+                               profiles=(current, reduced), count_ambiguous=abs(delta) <= _SCORE_TOLERANCE))
+        if accepted:
+            panel = lower
+            leading, intact = alternatives, smaller
+        else:
+            rivals.append(lower)
+
+    (best, source, index, sharing, contrast), *ties = leading
+    original = _signature(panel.paths)
+    m = len(panel.frequency) + 1
 
     def omission_support(prior, evidence):
         # Conditional on an inherited word, the same terms as in
@@ -1396,8 +1417,8 @@ def _ownership(grid, blocks, data, gaps, panel, history, rivals):
     if index is None:
         if _signature(source.paths) != original:
             source = replace(source, first_rival=len(rivals))
-        for price, other, j, _, _ in scored.values():
-            if j is None and other is not source:
+        for price, other in intact:
+            if other is not source:
                 rivals.append(replace(other, score=price))
         return projected(source)
 
@@ -1446,15 +1467,10 @@ def _ownership(grid, blocks, data, gaps, panel, history, rivals):
                         for other in alternatives if _signature(other.paths) != original]
         alternatives.append(replace(rejected, score=best-abs(delta)))
         event.update(assignment_scores=scores, assignment_gain=delta, changed=not retain)
-        unresolved = abs(delta) <= _SCORE_TOLERANCE
     # Earlier same-width fits supplied nominations on another scale.
     # Keep their positions for the history and any tied transmissions.
     first = len(rivals)
     rivals.extend(alternatives)
-    # Phase the retained owner set once. A re-phased word is not
-    # another emitted copy to project back into the original set.
-    if not unresolved:
-        selected = _owner_phase(grid, gaps, selected, history, rivals)
     return replace(selected, first_rival=first)
 
 
@@ -1494,43 +1510,32 @@ def solve(grid, blocks, data, gaps, joined, room):
     The carrier profile is a second nomination on this same grid.
     Growth, ownership and all comparisons use the signed observations.
     """
-    history, rivals = [], []
-    start = grid.initial
-    polished = {}
-    # Each start goes through the same count and linkage search. Resolve
-    # revisited counts within it before the two settled arrangements meet.
-    from . import path_resolution
+    from . import path_profile, path_resolution
 
-    settled = {}
+    history, rivals, retained, groups = [], [], [], []
+    start = grid.initial
+    polished, settled = {}, {}
 
     def explore(offer, events):
-        alternatives = []
-        candidate = _search(grid, offer, blocks, data, gaps, events, alternatives, polished)
-        key = _signature(candidate.paths)
-        if key not in settled:
-            capacity = len(start.frequency) + max(len(offer.frequency), len(candidate.frequency))
-            current, work = path_resolution.settle(grid, candidate, events, alternatives, capacity, len(gaps)+1)
-            trial = _extend(grid, blocks, data, gaps, current, events, alternatives, room, work)
-            settled[key] = _finalists(grid, blocks, data, gaps, trial, events, alternatives)
-        rivals.extend(alternatives)
-        return settled[key]
+        for candidate, trace, alternatives in _search(grid, offer, blocks, data, gaps, events, polished):
+            key = _signature(candidate.paths)
+            if key not in settled:
+                retained.append(candidate.paths)
+                capacity = len(start.frequency) + max(len(offer.frequency), len(candidate.frequency))
+                current, work = path_resolution.settle(grid, candidate, trace, alternatives, capacity, len(gaps)+1)
+                trial = _extend(grid, blocks, data, gaps, current, trace, alternatives, room, work)
+                settled[key] = _finalists(grid, blocks, data, gaps, trial, trace, alternatives)
+            groups.append(alternatives)
+            rivals.extend(alternatives)
 
-    panel = explore(start, history)
-    completion = None
+    explore(start, history)
     if joined is not None and _signature(joined.paths) != _signature(start.paths):
         edits = []
-        other = explore(joined, edits)
-        event = dict(operation="parent search", proposed=len(joined.frequency), edits=edits,
-                     omitted=omissions(edits))
-        history.append(event)
-        if _signature(panel.paths) != _signature(other.paths):
-            from . import path_profile
-
-            panel, completion = path_profile.compare(grid, blocks, data, gaps, panel, other, history, rivals)
+        explore(joined, edits)
+        history.append(dict(operation="parent search", proposed=len(joined.frequency),
+                            edits=edits, omitted=omissions(edits)))
+    panel = path_profile.compare(grid, blocks, data, gaps, settled.values(), history, rivals)
     _transmissions(grid, panel, polished, history, rivals, room)
-    selected = _ownership(grid, blocks, data, gaps, panel, history, rivals)
-    # Ownership may have changed a word or its fitted weight. A changed
-    # score alone does not affect the conditional allele proposals.
-    if selected.paths is not panel.paths or selected.frequency is not panel.frequency:
-        completion = None
-    return (selected, history, rivals), completion
+    lower = path_resolution.narrower(grid, panel, history, rivals, groups)
+    selected = _ownership(grid, blocks, data, gaps, panel, history, rivals, lower=lower)
+    return (selected, history, rivals), retained

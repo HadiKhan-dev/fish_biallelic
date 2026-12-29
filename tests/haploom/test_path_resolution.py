@@ -5,7 +5,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from haploom import path_data, path_directed, path_donor, path_resolution, path_sum
+from haploom import path_data, path_directed, path_donor, path_resolution, path_sum, path_transmission
 from haploom import path_search as search
 
 
@@ -209,18 +209,11 @@ def test_paired_donor_uses_one_observation_and_both_path_priors(mass):
         assert not rejected and info["omitted"] == 1 and info["visits"] == 0
 
 
-@pytest.mark.parametrize("reverse", [False, True])
-def test_shared_arm_transfer_treats_two_end_changes_as_one_history(reverse):
-    """A transferred middle and an exchanged tail restore two real founder rows."""
+def _three_founders(truth):
     from itertools import combinations_with_replacement
     from haploom import chromosome
     from haploom.local import LocalResult
 
-    start = np.array([[0, 0, 0, 0, 0], [1, 0, 1, 0, 1], [2, 2, 0, 2, 2]]).T
-    truth = np.array([[0, 0, 1, 0, 1], [1, 0, 1, 0, 0], [2, 2, 0, 2, 2]]).T
-    if reverse:
-        start = start[::-1, ::-1].copy()
-        truth = truth[::-1, ::-1].copy()
     rows = np.repeat(np.eye(3, dtype=np.int8), 3, axis=1)
     panel = chromosome._Selected(rows, rows.astype(float), np.ones_like(rows, float),
                                  np.broadcast_to(np.arange(3)[:, None], rows.shape), np.zeros(9))
@@ -233,25 +226,172 @@ def test_shared_arm_transfer_treats_two_end_changes_as_one_history(reverse):
     data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), observed,
                                   1+np.arange(len(gl[0])), depth=observed*14, outlier=.001)
     g = search.prepare(data, blocks, np.repeat(np.arange(5)*.002, 9), .005, map)
+    gaps = np.diff(np.repeat(np.arange(5)*.002, 9))
+    return g, blocks, data, gaps
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_an_earlier_panel_can_restore_a_lost_end_without_reusing_its_other_rows(reverse):
+    # The last two labels of the first founder have been replaced
+    # by shared ones. No current row has that true end. One rejected
+    # arrangement preserved it but missed another founder altogether.
+    truth = np.tile(np.arange(3), (5, 1))
+    damaged = truth.copy()
+    damaged[3:, 0] = [1, 2]
+    earlier = truth[:, :2]
+    if reverse:
+        truth = truth[::-1, ::-1].copy()
+        damaged = damaged[::-1, ::-1].copy()
+        earlier = earlier[::-1, ::-1].copy()
+    g, blocks, data, gaps = _three_founders(truth)
+    fit = search.fit(g, damaged)
+    target = search._signature(truth)
+    proposed = list(path_transmission._replacements(damaged, (earlier, earlier[:, ::-1]), dict(omitted=0)))
+    assert len(proposed) == 1 and search._signature(proposed[0][0]) == target
+    history = []
+    chosen = path_transmission.resolve(g, blocks, data, gaps, fit, history, [], earlier=(earlier,))
+    assert search._signature(chosen.paths) == target
+    assert any(e.get("move") == "retained path" and e["accepted"] for e in history)
+    # The reverse edit must fail on observations favoring the intact panel.
+    intact = search.fit(g, truth)
+    kept = path_transmission.resolve(g, blocks, data, gaps, intact, [], [], earlier=(damaged,))
+    assert search._signature(kept.paths) == target
+
+
+def test_earlier_word_tie_does_not_choose_an_owner_by_column_order():
+    paths = np.array([[0, 1], [0, 1]])
+    tied = np.array([[0], [1]])
+    for order in (paths, paths[:, ::-1]):
+        record = dict(omitted=0)
+        assert not list(path_transmission._replacements(order, (tied,), record))
+        assert record["omitted"] == 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shared_arm_transfer_treats_two_end_changes_as_one_history(reverse):
+    """A transferred middle and an exchanged tail restore two real founder rows."""
+    start = np.array([[0, 0, 0, 0, 0], [1, 0, 1, 0, 1], [2, 2, 0, 2, 2]]).T
+    truth = np.array([[0, 0, 1, 0, 1], [1, 0, 1, 0, 0], [2, 2, 0, 2, 2]]).T
+    if reverse:
+        start = start[::-1, ::-1].copy()
+        truth = truth[::-1, ::-1].copy()
+    g, blocks, data, gaps = _three_founders(truth)
     baseline = search.fit(g, start)
     events, rivals = [], []
-    result = path_donor.handover(g, baseline, events, rivals)
+    entry = dict(omitted=0)
+    messages = g.messages(baseline, flanks=True, scales=True)
+    nominations = list(path_donor.arms(g, baseline, messages, entry))
+    assert 0 < len(nominations) <= 3 and entry["arm_visits"] <= entry["arm_budget"]
+    for proposed, info in nominations:
+        # The fixed-weight local contraction must agree with a full pass.
+        exact = search._fixed_gain(g, baseline, proposed, search._path_prior(g, start))
+        np.testing.assert_allclose(info["fixed_gain"], exact, atol=1.e-7, rtol=1.e-8)
+    assert any(search._signature(x) == search._signature(truth) for x, _ in nominations)
+    result = path_transmission.resolve(g, blocks, data, gaps, baseline, events, rivals)
     assert search._signature(result.paths) == search._signature(truth)
-    event, = events
-    assert event["accepted"] and event["gain"] > 1.
-    assert event["visits"] <= event["budget"] and 0 < event["refits"] <= 3
-    # Exterior flanks and full recomputation use different reduction orders.
-    exact = search._fixed_gain(g, baseline, result.paths, search._path_prior(g, start))
-    np.testing.assert_allclose(event["fixed_gain"], exact, atol=1.e-7, rtol=1.e-8)
-    delta = search._roster_score(g, search.fit(g, result.paths, baseline.frequency))
-    delta -= search._roster_score(g, baseline)
-    np.testing.assert_allclose(event["gain"], delta, atol=1.e-7, rtol=1.e-8)
+    accepted = [e for e in events if e.get("accepted")]
+    assert len(accepted) == 1 and accepted[0]["gain"] > 1.
     assert any(search._signature(q.paths) == search._signature(start) for q in rivals)
     assert all(q.score < result.score for q in rivals)
-    # The clean solution and a genuine unresolved owner both stay put.
-    assert path_donor.handover(g, result, [], rivals.copy()) is result
+    # The same comparison handles the clean panel. A previous unresolved
+    # transmission cannot assign a new identity to either arm.
+    assert path_transmission.resolve(g, blocks, data, gaps, result, [], rivals.copy()) is result
     withheld = replace(baseline, tied_origins=((0, 0., (0,)),))
-    assert path_donor.handover(g, withheld, [], []) is withheld
+    assert path_transmission.resolve(g, blocks, data, gaps, withheld, [], []) is withheld
+
+
+@pytest.mark.parametrize("mass", [0., .025])
+def test_directed_changes_against_all_four_copy_labels(mass):
+    grid, paths = component(mass)
+    rates = grid.reset.copy()
+    rates[-1] = 1.
+    grid = replace(grid, reset=rates)
+    panel = search.fit(grid, paths)
+    msg = grid.messages(panel, flanks=True)
+    transfer, offsets, names, p, reset = grid.args(paths, panel.frequency)
+    directed = path_transmission._flows(grid, panel, msg)
+
+    def channel(t):
+        row = names[t]
+        return np.exp(transfer[:, offsets[t]+row[:, None]*(row[-1]+1)+row])
+
+    for cut, r in enumerate(reset, start=1):
+        a, b = channel(cut-1), channel(cut)
+        x = np.exp(msg.left[:, cut-1])
+        y = np.exp(msg.right[:, cut])
+        prefix = x*a[..., 0]+(x*a[..., 1]).swapaxes(1, 2)
+        suffix = y*b[..., 0]+y.swapaxes(1, 2)*b[..., 1]
+        move = (1.-r)*np.eye(len(p))+r*p
+        full = np.einsum("sih,ij,ht,sjt->sihjt", prefix, move, move, suffix)
+        full /= full.sum((1, 2, 3, 4), keepdims=True)
+        expected = full.sum((0, 2, 4))+full.sum((0, 1, 3))
+        result = path_transmission._cross(transfer, offsets, names, p, msg.left, msg.right, cut, r)
+        # Linear enumeration and log contraction use different reduction orders.
+        np.testing.assert_allclose(result, expected, rtol=1.e-9, atol=1.e-8)
+        np.testing.assert_allclose(directed[cut-1], expected[:-1, :-1], rtol=1.e-9, atol=1.e-8)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shared_middle_returns_both_arms_through_a_third_owner(reverse):
+    words = np.tile(np.arange(3), (8, 1))
+    words[3:5, 1] = 0
+    flows = np.zeros((7, 3, 3))
+    flows[2:5, 0, 1] = [4., 5., 3.]
+    flows[1, 1, 2] = 11.
+    flows[5, 2, 0] = 10.
+    expected = words.copy()
+    expected[3:, 0] = words[3:, 1]
+    expected[2:6, 1] = words[2:6, 2]
+    expected[6:, 1] = words[6:, 0]
+    if reverse:
+        words, expected = words[::-1, ::-1], expected[::-1, ::-1]
+        flows = flows[::-1, ::-1, ::-1].transpose(0, 2, 1)
+
+    def choices(reset):
+        proposals = set()
+        for updates, _ in path_transmission.contacts(words, flows, reset, {"omitted": 0}):
+            trial = words.copy()
+            for row, sequence in updates.items():
+                trial[:, row] = sequence
+            proposals.add(search._signature(trial))
+        return proposals
+
+    rate = np.full(7, .01)
+    assert search._signature(expected) in choices(rate)
+    rate[3] = 1.
+    assert search._signature(expected) not in choices(rate)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_two_directed_arms_can_remain_shared_to_either_end(reverse):
+    # 0 meets 1 on the right and 1 meets 2 on the left. There is
+    # no third crossover forcing either copy to return to its donor.
+    paths = np.tile(np.arange(3), (9, 1))
+    flows = np.zeros((8, 3, 3))
+    flows[6, 0, 1] = 11.
+    flows[1, 1, 2] = 7.
+    left = np.r_[paths[:7, 0], paths[7:, 1]]
+    right = np.r_[paths[:2, 1], paths[2:, 2]]
+    targets = [np.column_stack([left, right, paths[:, 2]]),
+               np.column_stack([paths[:, 0], left, right])]
+    if reverse:
+        targets = [x[::-1] for x in targets]
+        paths = paths[::-1, ::-1]
+        flows = flows[::-1, ::-1, ::-1].transpose(0, 2, 1)
+
+    rate = np.full(8, .01)
+    expected = {search._signature(x) for x in targets}
+    for independent in (False, True):
+        if independent:
+            rate[4] = 1.
+        seen = set()
+        for edits, info in path_transmission.contacts(paths, flows, rate, {"omitted": 0}):
+            if info["move"] == "chain":
+                trial = paths.copy()
+                for row, word in edits.items():
+                    trial[:, row] = word
+                seen.add(search._signature(trial))
+        assert seen == (set() if independent else expected)
 
 
 def test_disagreement_cut_by_independent_redraw_preserves_each_local_opportunity():

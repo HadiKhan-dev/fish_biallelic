@@ -4,16 +4,17 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from haploom import chromosome, path_data, path_identity, path_search as search
+from haploom import chromosome, path_data, path_identity, path_profile, path_search as search, path_transmission
 from haploom.local import LocalResult
 
 
-def _cross(tied, relabel):
+def _cross(tied, relabel, *, counts=None):
     # Homozygous diploids carry the four possible pairs of block labels.
     # Joining 00 and 11 explains more intact copies than joining 01 and
     # 10 in the first design. The symmetric design removes that evidence.
     words = np.array([[0, 0], [1, 1], [0, 1], [1, 0]])
-    counts = [6, 2, 6, 2] if tied else [10, 2, 4, 4]
+    if counts is None:
+        counts = [6, 2, 6, 2] if tied else [10, 2, 4, 4]
     dosage = 2 * np.repeat(np.repeat(words, counts, axis=0), 8, axis=1)
     gl = np.where(dosage[..., None] == np.arange(3), 0., -7.)
     seen = np.ones_like(dosage, bool)
@@ -74,16 +75,9 @@ def test_owner_linkage_after_omitting_a_shared_word(case, relabel):
     contrast = origin_contrasts(data, blocks, grid, emitted, np.diff(m))
     weight = np.log(sharing)-contrast
     expected = dict(zip(keys, weight.max()-weight, strict=True))
-    # With one pair, one informative cut and no within-bin distance,
-    # the two possible phase states have equal prior mass. Their
-    # conditional choice cannot strengthen the earlier omission decision.
-    # The incoming roster has the winning projected symbols already.
-    # Reconstructing phase can neither change its assignment nor
-    # introduce a second latent cost for the same junction.
+    # The origin comparison ends before resolving owner phase.
     assert "assignment_scores" not in origin
-    peak = max(crossed.score, linked.score)
-    expected[search._signature(linked.paths)] = peak-linked.score
-    expected[search._signature(crossed.paths)] = peak-crossed.score
+    assert search._signature(winner.paths) == search._signature(crossed.paths)
     # Frequency refits have different initial values. Only roundoff and
     # convergence noise well below the decisive likelihood gaps are allowed.
     np.testing.assert_allclose(winner.score, origin["score"], rtol=1.e-9, atol=1.e-7)
@@ -96,18 +90,38 @@ def test_owner_linkage_after_omitting_a_shared_word(case, relabel):
             remaining.remove(key)
     assert not remaining
 
+    # A mesh needs the best carrier representation of the same K
+    # labels. It does not add that preliminary score to the phase odds.
+    from haploom.path_hierarchy import _proxy
+    projected = _proxy(grid, winner, history)
+    if case == "symmetric":
+        assert projected is winner
+    else:
+        assert search._signature(projected.paths) == search._signature(linked.paths)
+        np.testing.assert_array_equal(np.sort(projected.paths, axis=1), np.sort(winner.paths, axis=1))
+        assert any(e["operation"] == "proxy exchange" and e["gain"] > 1. for e in history)
+    # The original owner assignment stays available to the full comparison.
+    assert search._signature(winner.paths) == search._signature(crossed.paths)
+
+    winner = path_transmission.resolve(grid, blocks, data, np.diff(m), winner, history, rivals)
     decision = path_identity.identity(grid, winner, rivals, np.arange(len(m)))
     if case == "symmetric":
         # Flipping all right labels permutes the observations exactly.
         np.testing.assert_allclose(linked.score, crossed.score, rtol=1.e-9, atol=1.e-7)
         assert any(e["kind"] == "history" for e in decision.intervals)
+        assert decision.breaks == (8,)
+        assert decision.flags == ((0, 8), (1, 8))
     else:
+        # The independent-copy calculation confidently selects 00/11.
+        # With all four transmissions supported at a tiny map distance
+        # the shared term is common, leaving effectively even odds.
         assert linked.score > crossed.score + 1.
-        assert search._signature(winner.paths) == search._signature(linked.paths)
+        _, template, size = path_transmission._union(grid, linked, crossed, None)
+        left, right = path_profile.contrast(grid, blocks, data, np.diff(m), template, linked, crossed, size)
+        assert abs(left-right) < 1.e-4
     if case == "untested":
-        assert set(winner.untested) == {(0, 1), (1, 1)}
-    assert decision.breaks == (() if case == "linked" else (8,))
-    assert decision.flags == (() if case == "linked" else ((0, 8), (1, 8)))
+        assert (int(relabel), 1) in set(winner.untested)
+
 
 @pytest.mark.parametrize("same_partner", [True, False])
 def test_inherited_copy_retains_its_emission_from_either_founder_start(same_partner):
@@ -169,34 +183,69 @@ def test_inherited_copy_retains_its_emission_from_either_founder_start(same_part
         assert search._signature(winner.paths) == search._signature(words[:3].T)
 
 
-def test_marginal_phase_prior_preserves_the_mass_of_all_cuts():
-    from collections import defaultdict
+@pytest.mark.parametrize("relabel", [False, True])
+@pytest.mark.parametrize("copies", [8, 40, 160])
+def test_repeated_direction_is_charged_as_a_single_transmission(copies, relabel):
+    """Additional copies of 01 cannot create independent support for 10."""
+    data, blocks, g, m, words = _cross(False, relabel, counts=[4, 4, copies, 0])
+    intact, alternate = [search.fit(g, p.T.copy()) for p in (words[:2], words[2:])]
+    assert alternate.score > intact.score
+    gaps = np.diff(m)
+    def compare(a, b):
+        _, template, size = path_transmission._union(g, a, b, None)
+        return path_profile.contrast(g, blocks, data, gaps, template, a, b, size)
+    score = compare(intact, alternate)
+    assert score[0] > score[1] + 1.
+    # Both directions may fit the same alphabet in a different column order.
+    np.testing.assert_allclose(compare(alternate, intact)[::-1], score, rtol=1.e-9, atol=1.e-7)
+    kept = path_transmission.resolve(g, blocks, data, gaps, intact, [], [])
+    assert search._signature(kept.paths) == search._signature(intact.paths)
+
+
+@pytest.mark.parametrize("relabel", [False, True])
+def test_strong_reciprocal_link_and_untested_both_follow_the_arms(relabel):
+    data, blocks, g, m, words = _cross(False, relabel, counts=[40, 40, 1, 1])
+    linked = search.fit(g, words[:2].T.copy())
+    crossed = search.fit(g, words[2:].T.copy())
+    for held in (False, True):
+        initial = replace(crossed, untested=((0, 1),)) if held else crossed
+        history, rivals = [], []
+        winner = path_transmission.resolve(g, blocks, data, np.diff(m), initial, history, rivals)
+        assert search._signature(winner.paths) == search._signature(linked.paths)
+        assert any(e.get("accepted") and e["gain"] > 1. for e in history)
+        assert set(winner.untested) == ({(0, 1), (1, 1)} if held else set())
+        decision = path_identity.identity(g, winner, rivals, np.arange(len(m)))
+        assert decision.breaks == ((8,) if held else ())
+        assert decision.flags == (((0, 8), (1, 8)) if held else ())
+
+
+def test_transmission_score_sums_every_subset_and_charges_biological_count_once():
     from itertools import combinations
+    from math import log
+    from scipy.special import logsumexp
 
-    # Five unequal-width bins include a flat gap, interchangeable
-    # internal labels and silent exchanges in both terminal intervals.
-    paths = np.array([[0,0,1,1], [0,1,0,1], [1,1,1,1], [0,1,1,0], [1,1,0,0]])
-    starts = np.array([0, 2, 3, 6, 8])
-    gaps = np.array([.05, .01, 0., .02, .03, .1, 0., .04, .002])
-    base = search._signature(paths)
-    for spacing in (gaps, np.zeros_like(gaps)):
-        null, center = search._junction_measure(paths, starts, spacing)
-        expected = defaultdict(float)
-        expected[base] = 6*sum(spacing)
-        got = {base: null}
-        for i, j in combinations(range(4), 2):
-            for t, length in enumerate(spacing):
-                a, b = np.searchsorted(starts, [t, t+1], side="right")
-                # Each within-bin gap contributes half to each edge.
-                cuts = (a-1, a) if a == b else (a,)
-                for cut in cuts:
-                    key = search._signature(search._relabel(paths, cut, i, j))
-                    expected[key] += length/len(cuts)
-            diff = np.flatnonzero(paths[:, i] != paths[:, j])
-            for a, b in zip(diff[:-1], diff[1:]):
-                key = search._signature(search._relabel(paths, b, i, j))
-                got[key] = center[b]-center[a]
-        assert got.keys() == expected.keys()
-        # Center differences and direct integration differ by roundoff.
-        np.testing.assert_allclose([got[k] for k in expected], list(expected.values()), rtol=1e-9, atol=1e-10)
-
+    data, blocks, g, m, words = _cross(False, False)
+    gaps = np.diff(m)
+    a, b = [search.fit(g, p.T.copy()) for p in (words[:2], words[2:])]
+    rank, template, size = path_transmission._union(g, a, b, None)
+    assert size == 2
+    # Two independent draws, conditional on distinct representatives.
+    w = template.frequency
+    np.testing.assert_allclose(rank, log(w[2]*w[3]/(w[0]*w[1])), rtol=1.e-9, atol=1.e-9)
+    scores = path_profile.contrast(g, blocks, data, gaps, template, a, b, size)
+    # At this depth each transmitted bit is effectively known. A particular
+    # recombinant draws its first donor at 1/2 then the other at reset/2.
+    # Enumerate all four latent carrier panels, each priced only once.
+    for index, owner in enumerate((a, b)):
+        subset = words[2:] if index == 0 else words[:2]
+        terms = []
+        for n in range(3):
+            for optional in combinations(subset, n):
+                x = np.column_stack([owner.paths, *optional])
+                panel = search.fit(g, x)
+                width = 2+n
+                terms.append(panel.score-search._path_prior(g, x)+log(width*(width+1)/6.)
+                             +n*log(g.reset[0]/4.))
+        prior = search._path_prior(g, owner.paths)+search._shared_labels(g, owner.paths)[0]
+        # Allow small finite-depth effects and frequency-fit convergence noise.
+        np.testing.assert_allclose(scores[index], prior+logsumexp(terms)-log(len(terms)), rtol=1.e-8, atol=1.e-5)

@@ -498,81 +498,40 @@ def _brackets(paths, reset):
     return np.array(retained, np.int64).reshape(-1, 6), eligible, budget
 
 
-def handover(grid, panel, history, rivals):
-    """Resolve both arms of a shared tract before the final allele refit.
+def arms(grid, panel, messages, record):
+    """Nominate both changes of a shared tract from the same incoming words.
 
-    Swap a run of disagreement while copying the donor back through
-    an adjacent arm. Every bin in the union is scored once. Profile
-    both frequencies together even if the fixed-frequency change loses.
+    Exchange one disagreement and copy the donor along the adjacent arm.
+    A bin in the overlap is scored once. The rank at fixed frequencies
+    nominates a whole assignment for the ordinary owner comparison.
     """
-    from dataclasses import replace
-    from . import path_search as search
     from .path_cycle import _rank
 
     paths = panel.paths
-    _, k = paths.shape
+    k = paths.shape[1]
     moves, eligible, budget = _brackets(paths, grid.reset)
-    if not eligible:
-        return panel
-    record = dict(operation="shared arms", count=k, budget=budget, tested=len(moves),
-                  omitted=eligible-len(moves), accepted=False)
-    history.append(record)
-    # Only an identified assignment can stand for the two owners.
-    if not len(moves) or panel.tied_origins or any(
-        len(q.frequency) == k and q.score >= panel.score-_SCORE_TOLERANCE
-        and _signature(q.paths) != _signature(paths) for q in rivals[panel.first_rival:]
-    ):
-        record.update(omitted=eligible, tested=0)
-        return panel
-
+    record.update(arm_visits=0, arm_budget=budget)
+    record["omitted"] += eligible-len(moves)
+    if not len(moves):
+        return
     i, j, a, b, c, d = moves.T
     visits = int((b-a).sum())
-    base = search.fit(grid, paths)
-    messages = grid.messages(base, flanks=True, scales=True)
     inner = np.column_stack((j, i, c, d))
-    gain = _score(grid, base, messages, moves[:, :4], visits, inner)
-    del messages
+    gain = _score(grid, panel, messages, moves[:, :4], visits, inner)
     cost = _continuity(grid)[1]
     gain += _prior(paths, cost, i, j, a, b) + _prior(paths, cost, j, i, c, d)
     peak = np.full((k, k), -np.inf)
     np.maximum.at(peak, (i, j), gain)
     leaders = np.flatnonzero(gain >= peak[i, j]-_SCORE_TOLERANCE)
     chosen, _ = _rank({q: (q, float(gain[q])) for q in leaders}, k, -np.inf, _SCORE_TOLERANCE)
-    record.update(visits=visits, leaders=len(leaders), refits=0)
+    record.update(arm_visits=visits, arm_leaders=len(leaders))
     record["omitted"] += len(leaders)-len(chosen)
-    price = search._roster_score(grid, base)
-    seen = {_signature(paths)}
-    options = [(0., panel, {})]
     for q, fixed in chosen:
         h, t, lo, hi, u, v = map(int, moves[q])
         trial = paths.copy()
         trial[lo:hi, h] = paths[lo:hi, t]
         trial[u:v, t] = paths[u:v, h]
-        key = _signature(trial)
-        if key in seen or len(set(key)) != k:
-            continue
-        seen.add(key)
-        other = search.fit(grid, trial, base.frequency)
-        delta = search._roster_score(grid, other)-price
-        options.append((delta, other, dict(rows=(h, t), transfer=(lo, hi), exchange=(u, v), fixed_gain=fixed)))
-    best = max(delta for delta, _, _ in options)
-    top = [(p, args) for delta, p, args in options if best-delta <= _SCORE_TOLERANCE]
-    winner, detail = top[0]
-    record.update(detail, gain=best, accepted=winner is not panel, tied=len(top), refits=len(options)-1)
-    # Conditional gaps belong to this assignment. Carry its class
-    # score unchanged and expose all tied histories to identity().
-    for delta, p, _ in options:
-        if p is not winner:
-            rivals.append(replace(p, score=panel.score+(delta-best)))
-    if winner is panel:
-        return panel
-    pending = set(panel.untested)
-    h, t = detail["rows"]
-    lo, hi = detail["transfer"]
-    for row, cut in panel.untested:
-        if row in (h, t) and lo <= cut <= hi:
-            pending.update(((h, cut), (t, cut)))
-    return replace(winner, score=panel.score, first_rival=panel.first_rival, untested=tuple(sorted(pending)))
+        yield trial, dict(move="shared arms", rows=(h, t), transfer=(lo, hi), exchange=(u, v), fixed_gain=fixed)
 
 
 def moves(paths, options, gain, history):

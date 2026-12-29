@@ -19,7 +19,7 @@ import numpy as np
 from numba import literally, njit
 
 from .local_sweep import _add, _log, _mul
-from .path_search import _nominate
+from .path_search import _SCORE_TOLERANCE
 from .path_sum import _LOG_TINY, _leave_one_out, _pair, _sum_log, _unchanged
 from .read_dependence import _view
 
@@ -146,22 +146,33 @@ def _terms(lo, hi, u, v, rate, locked, pair, offsets, labels, lp):
 
 
 def _trace(factors, blocks, count):
-    """Optimize the first-order proposal, one omitted slot per block."""
+    """Nominate the best supported omission chain with fewest changes on a tie.
+
+    Equal adjacent evidence cannot justify an extra pivot. Carry the
+    chosen prefix's actual score into the next step. This secondary
+    ordering applies only to search work, never to a fitted score.
+    """
     score = factors[0].diagonal().copy()
     previous = []
     slots = np.arange(len(score))
-    # Every update depends on the preceding best prefix. Missing blocks
-    # have no factor. Carry a representative through each neutral span.
+    changes = np.zeros_like(slots)
+    pivot = slots[:, None] != slots
+
+    def least_change(values, steps):
+        worse = values < values.max(axis=0) - _SCORE_TOLERANCE
+        return np.argmin(np.where(worse, count, steps), axis=0)
+
     for t in range(1, len(blocks)):
         if blocks[t] == blocks[t-1]:
             score += factors[t].diagonal()
         else:
             choices = score[:, None] + factors[t]
-            # Carry the chosen prefix score, including numerical ties.
-            link = _nominate(choices.T)
+            steps = changes[:, None] + pivot
+            link = least_change(choices, steps)
             previous.append((blocks[t-1], link))
             score = choices[link, slots]
-    drop = np.full(count, _nominate(score))
+            changes = steps[link, slots]
+    drop = np.full(count, least_change(score, changes))
     end = blocks[-1]
     for start, source in reversed(previous):
         drop[start:end] = source[drop[end]]
@@ -183,19 +194,13 @@ def _connect(paths, spans, drop):
     return result
 
 
-def project(grid, panel):
-    """Return a proposed [B,K−1] reduction and its [B,K] rearrangement.
+def _factors(grid, paths):
+    """Neighbor evidence after every directed change of omitted slot.
 
-    Supply the initial panel with K≥2 and its scoring grid. The retained
-    named slots share the named mass equally for this proposal. Refit
-    both outputs on the full data before interpreting either. Tied
-    representatives do not imply identifiable connections.
-
-    For B bins and H local blocks the one initial challenge costs
-    O(N B K² + N H K³), O(B K²) state and O(K²) per active worker.
-    Independent sample tiles and edges share the grid's ordered map.
+    Retained names share equal weight. A full fit will estimate their
+    frequencies. For B bins and H local blocks this costs O(N B K² +
+    N H K³) work, O(B K²) state and O(K²) scratch per worker.
     """
-    paths = np.asarray(panel.paths, dtype=np.int64)
     bins, k = paths.shape
     if k < 2:
         raise ValueError("a reduction requires at least two named paths")
@@ -211,7 +216,7 @@ def project(grid, panel):
 
     active = np.flatnonzero(list(grid.map_work(informative, range(bins))))
     if not len(active):
-        return paths[:, :-1].copy(), paths.copy()
+        return np.empty((0, k, k)), active
     blocks = np.repeat(np.arange(len(grid.spans)), np.diff(grid.spans).ravel())[active]
     # Retention over an unobserved interval is the product of retentions.
     # There is no edge before the first observation or after the last.
@@ -237,6 +242,63 @@ def project(grid, panel):
 
     for t, partial in grid.map_work(run, range(len(active)*batches)):
         terms[t] += partial
-    chosen = _trace(terms, blocks, len(grid.spans))
-    arranged = _connect(paths, grid.spans, chosen)
+    return terms, blocks
+
+
+def _pivots(terms, blocks, limit):
+    """Best single change for each ordered pair, before fitting whole paths.
+
+    The left and right diagonals price holding a slot out. At their
+    meeting edge use the directed term once. Keep the same bin on the
+    same side throughout a dictionary. Only complete score classes
+    fit into the allowance for full re-evaluations.
+    """
+    from .path_cycle import _rank
+
+    edges = np.flatnonzero(np.diff(blocks)) + 1
+    if not len(edges):
+        return ()
+    diagonal = terms.diagonal(axis1=1, axis2=2)
+    prefix = np.cumsum(diagonal, axis=0)
+    suffix = np.vstack((np.cumsum(diagonal[::-1], axis=0)[::-1], np.zeros(terms.shape[1])))
+    best = np.full(terms.shape[1:], -np.inf)
+    pivot = np.zeros_like(best, dtype=np.int64)
+    for t in edges:
+        value = prefix[t-1, :, None] + terms[t] + suffix[t+1]
+        take = value > best + _SCORE_TOLERANCE
+        best[take] = value[take]
+        pivot[take] = blocks[t]
+    i, j = np.nonzero(pivot)
+    pairs = {(a, b): (a, b, pivot[a, b], best[a, b]) for a, b in zip(i, j) if a != b}
+    return _rank(pairs, limit, -np.inf, _SCORE_TOLERANCE)[0]
+
+
+def _arrange(paths, spans, terms, blocks):
+    if not len(blocks):
+        return paths.copy()
+    return _connect(paths, spans, _trace(terms, blocks, len(spans)))
+
+
+def reductions(grid, panel):
+    """Nominate omissions with zero, one and unrestricted changes of slot.
+
+    These are nested restrictions of the same chain. In particular a
+    single pivot preserves both arms of a rare word that direct deletion
+    would lose. A full signed fit is required for every nomination.
+    """
+    paths = panel.paths
+    k = paths.shape[1]
+    for i in range(k):
+        yield np.delete(paths, i, axis=1)
+    terms, blocks = _factors(grid, paths)
+    sequence = np.arange(len(grid.spans))
+    for i, j, cut, _ in _pivots(terms, blocks, k):
+        yield _connect(paths, grid.spans, np.where(sequence < cut, i, j))[:, :-1].copy()
+    yield _arrange(paths, grid.spans, terms, blocks)[:, :-1].copy()
+
+
+def project(grid, panel):
+    """Return the unrestricted reduction and its full rearrangement."""
+    terms, blocks = _factors(grid, panel.paths)
+    arranged = _arrange(panel.paths, grid.spans, terms, blocks)
     return arranged[:, :-1].copy(), arranged

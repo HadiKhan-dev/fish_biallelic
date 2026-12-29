@@ -571,21 +571,16 @@ def _assemble(data, blocks, source, morgans, mass, map_work, rounds, *, row_room
             if not event["changed"]:
                 break
 
-    # One full search on the final dictionary, including after convergence.
-    # Keep the allele proposal in memory only. Rebuild it from the
-    # selected paths on resume or after a change in ownership.
-    completion = None
+    # Both fresh and resumed fits refit alleles once on the selected paths.
     if searched is None:
-        searched, completion = path_search.reconstruct(grid, current, data, morgans, row_room)
+        searched = path_search.reconstruct(grid, current, data, morgans, row_room)
         if progress is not None:
             progress.save(saved, searched)
     panel, events, rivals = searched
     del saved
     events.extend(leaders)
     trace.extend(dict(row, iteration=iteration) for row in events)
-    if completion is None:
-        completion = path_refit.challenge(data, current, grid, panel, map_work=map_work)
-    revised, comparison, _ = completion
+    revised, comparison, _ = path_refit.challenge(data, current, grid, panel, map_work=map_work)
     trace.append(dict(comparison, iteration=iteration))
     paths = panel.paths
     origin = np.zeros_like(revised.calls, dtype=np.uint8)

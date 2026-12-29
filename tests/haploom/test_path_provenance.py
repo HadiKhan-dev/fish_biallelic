@@ -248,7 +248,7 @@ def test_origin_distinguishes_split_replacement_fill_and_withholding(tmp_path, m
     def propose(grid, *args):
         paths = np.array([[0, 1], [0, 0], [0, 1]])
         panel = path_search.fit(grid, paths)
-        return (panel, [path_search._record(panel, "initial", True)], []), None
+        return panel, [path_search._record(panel, "initial", True)], []
 
     # Fix only the proposed links. Use the actual outside messages,
     # posterior, support, conflict checks and release masks.

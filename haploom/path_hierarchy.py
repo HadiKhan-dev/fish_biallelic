@@ -7,13 +7,14 @@ proposals, never an extra likelihood. Only the winning chromosome
 retains the full search history and the allele refit.
 """
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
-from math import prod
+from math import isqrt, prod
 
 import numpy as np
 
-from . import path_beam, path_donor, path_levels, path_mesh, path_roster, path_search as search
+from . import path_beam, path_levels, path_mesh, path_profile, path_roster, path_search as search
+from . import path_transmission
 from .local import LargerPanel
 
 # Search histories per endpoint. Widen at repeated endpoints and
@@ -89,10 +90,28 @@ def _spell(children, paths):
     return np.ascontiguousarray(np.vstack([child.paths[:, col] for child, col in zip(children, paths.T, strict=True)]))
 
 
+def _pricing_room(bins, room):
+    """Temporary proposals need only the two packed transfer channels.
+
+    A full search reserves those channels and both flanks. Widen a
+    temporary price within the same four pair planes and the same
+    per-lane scratch. Both widths include the unnamed partner.
+    """
+    from .path_sum import scratch_bytes
+
+    if room is None:
+        return None
+    width = room + 1
+    sizes = range(width + 1, isqrt(2 * width**2) + 1)
+    reserved = scratch_bytes(bins, width, swaps=True)
+    return room + bisect_right(sizes, reserved, key=lambda k: scratch_bytes(bins, k))
+
+
 def _nominations(grid, local, children, centers, level, samples, room):
     """Retain the strongest complete candidate while the endpoint archive grows."""
     widths = [len(child.frequency) for child in children]
     work = local.map_work
+    capacity = _pricing_room(len(local.rows), room)
     quota = path_beam.OPENING
     overrides = {}
     path_mesh.require(grid, widths, quota, overrides)
@@ -105,7 +124,7 @@ def _nominations(grid, local, children, centers, level, samples, room):
         path_mesh.require(grid, widths, quota, overrides)
         bank = path_beam.beam(widths, edges, quota, overrides=overrides, horizon=horizon)
         path_mesh.require(grid, widths, quota, overrides, paths=len(bank.paths))
-        ids, initial, detail = path_roster.roster(evidence, bank, work=work, room=room)
+        ids, initial, detail = path_roster.roster(evidence, bank, work=work, room=capacity)
         words = bank.paths[ids]
         tested_paths, tied = bank.tested, len(bank.ties)
         encountered = len(bank.paths)
@@ -138,6 +157,9 @@ def _nominations(grid, local, children, centers, level, samples, room):
             break
         quota *= 2
         overrides = {}
+    # The selected panel now needs the full search, including flanks.
+    if room is not None and len(peak.frequency) > room:
+        raise LargerPanel(len(peak.frequency))
     details.update(passes=tested, emitted=len(peak.frequency),
                    exhausted=bool(quota == _LAST and improve and saturated))
     return peak, details
@@ -148,6 +170,33 @@ def _archive(current, earlier):
     combined = np.column_stack((current, earlier))
     _, first = np.unique(combined, axis=1, return_index=True)
     return np.ascontiguousarray(combined[:, np.sort(first)])
+
+
+def _proxy(grid, panel, history):
+    """Compress the joined span for the next mesh at its chosen width.
+
+    After projection the surviving arms need not be the best templates
+    for the carriers. Hold every local multiplicity fixed. Only the words
+    and frequencies of the strongest representation enter the next mesh.
+    An unprojected panel already had this sweep in the transmission fit.
+    """
+    if not any(row["operation"] == "origin" for row in history):
+        return panel
+    messages = grid.messages(panel, swaps=True)
+    options = list(search._exchanges(grid, panel, messages, history))
+    if not options:
+        return panel
+    base = search.fit(grid, panel.paths, panel.frequency)
+    offers = [base]
+    for _, paths, _ in options:
+        if len(set(search._signature(paths))) == len(panel.frequency):
+            offers.append(search.fit(grid, paths, panel.frequency))
+    nominee = path_profile.leader(grid, offers, [])
+    if nominee is None or nominee is base:
+        return panel
+    history.append(dict(operation="proxy exchange", gain=search._roster_score(grid, nominee)
+                        - search._roster_score(grid, base)))
+    return nominee
 
 
 def _merge(grid, blocks, data, axis, centers, children, level, samples, earlier, work, room):
@@ -161,16 +210,18 @@ def _merge(grid, blocks, data, axis, centers, children, level, samples, earlier,
     a, b = grid.spans[lo, 0], grid.spans[hi-1, 1]
     first = grid.starts[a]
     end = grid.starts[b] if b < len(grid.starts) else len(axis)
-    fit, completion = search.solve(cell, blocks[lo:hi], data, np.diff(axis[first:end]), nominal, room)
+    fit, retained = search.solve(cell, blocks[lo:hi], data, np.diff(axis[first:end]), nominal, room)
     chosen, history, rivals = fit
+    final = lo == 0 and hi == len(blocks)
+    proxy = chosen if final else _proxy(cell, chosen, history)
     detail.update(first=lo, stop=hi, bins=int(b-a), children=len(children), count=len(chosen.frequency),
                   initial=nominal.score, final=chosen.score, converged=bool(chosen.converged),
                   untested=search.omissions(history),
                   count_ambiguous=any(t.get("count_ambiguous", False) for t in history))
-    child = Child(lo, hi, chosen.paths, chosen.frequency)
-    final = lo == 0 and hi == len(blocks)
-    saved = (int(a), _archive(chosen.paths, nominal.paths)) if level == 1 and not final else None
-    return child, detail, saved, (fit, completion) if final else None
+    detail["proxy_exchange"] = proxy is not chosen
+    child = Child(lo, hi, proxy.paths, proxy.frequency)
+    saved = (int(a), _archive(proxy.paths, nominal.paths)) if level == 1 and not final else None
+    return child, detail, saved, (fit, retained) if final else None
 
 
 def assemble(grid, blocks, data, morgans, room):
@@ -232,10 +283,11 @@ def assemble(grid, blocks, data, morgans, room):
             reset[np.asarray(sorted(unresolved))-1] = 1.
             grid = replace(grid, reset=reset)
         terminal = search.solve(grid, blocks, data, np.diff(axis), None, room)
-    (panel, history, rivals), completion = terminal
-    # Resolve shared arms once for every emitted biological component.
-    # Child histories remain proposals until all flanks are present.
-    panel = path_donor.handover(grid, panel, history, rivals)
+    (panel, history, rivals), retained = terminal
+    # The full set of flanks is now available. Local representatives
+    # provided proposals, never additional copies of the observations.
+    panel = path_transmission.resolve(grid, blocks, data, np.diff(axis), panel, history, rivals, room,
+                                      earlier=retained)
     # Private support is reported only for the issued component. A
     # nonterminal merge passes its words on, never this diagnostic.
     if len(panel.frequency) > 1:
@@ -245,4 +297,4 @@ def assemble(grid, blocks, data, morgans, room):
         pending.update((i, int(j)) for i in range(len(panel.frequency)) for j in unresolved)
         panel = replace(panel, untested=tuple(sorted(pending)))
         events.append(dict(operation="separate spans", cuts=sorted(unresolved)))
-    return (panel, events+history, rivals), completion
+    return panel, events+history, rivals

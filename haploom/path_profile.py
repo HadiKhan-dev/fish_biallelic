@@ -1,11 +1,13 @@
 """Compare whole founder panels on their original local evidence.
 
-One shared recombinant can be transmitted many times. It occupies a
-single additional slot. Keep each proposed founder intact while testing
+A recombinant can be transmitted many times. Each distinct inherited
+word occupies a single additional slot. Keep each proposed founder intact while testing
 that shared history, including a junction inside a bin.
 """
 
 from dataclasses import replace
+from itertools import combinations
+from math import fsum, log
 
 import numpy as np
 
@@ -24,117 +26,189 @@ def _owners(grid, blocks, data, gaps, high, low):
     return _histories(grid, blocks, low, evidence, rates)[0]
 
 
-def assignments(grid, blocks, data, gaps, source, candidates, focal):
-    """Compare intact founder rosters against the same shared transmission.
+def _score(grid, blocks, data, gaps, owner, evidence):
+    """Profile one or two optional shared transmissions of the K owners.
 
-    The origin comparison already selected which transmitted sequence
-    may be inherited. A different founder roster can change its donors,
-    but cannot claim another carrier group as the shared event. For
-    each roster profile the intact fit and that single rendering.
+    At most two words are changed in an owner move. Integrate over all
+    subsets, with the same prior odds of absence and presence for each
+    nominated transmission. An intact copy already in the panel supplies
+    no extra word. Collapse identical renderings before forming subsets.
     """
+    k = len(owner.frequency)
     rates = -np.expm1(-path_search.REDRAWS_PER_MORGAN*gaps)
-    # Pool only the focal response. Its partners and flanking messages
-    # still include every transmission, including two copies of itself.
+    bins = np.repeat(np.arange(len(grid.rows)), np.diff(np.r_[grid.starts, len(gaps)+1]))
+    donors, correction, _ = _histories(grid, blocks, owner, evidence, rates)
+    words = owner.paths[bins]
+    shared = owner.paths[bins[:, None], donors]
+    known = set(path_search._signature(words))
+    distinct = {}
+    for i, word in enumerate(shared.T):
+        key = word.tobytes()
+        if key not in known:
+            distinct.setdefault(key, []).append(i)
+    intact = path_search._roster_score(grid, owner)
+    if not distinct:
+        return intact
+    # Equivalent physical renderings have one carrier group. Average
+    # over the possible descriptions instead of rewarding duplication.
+    columns = [ids[0] for ids in distinct.values()]
+    adjustment = [np.logaddexp.reduce(correction[ids])-log(len(ids)) for ids in distinct.values()]
+    price = intact
+    prior = path_search._path_prior(grid, owner.paths) + (intact-owner.score)
+    for size in range(1, len(columns)+1):
+        for group in combinations(range(len(columns)), size):
+            rendered = np.column_stack((words, shared[:, [columns[i] for i in group]]))
+            paths = rendered[grid.starts]
+            width = k+size
+            empty = np.zeros((width, len(bins)), np.int8)
+            panel = replace(owner, paths=paths, frequency=np.full(width, 1./width))
+            view = path_revision._compose(data, blocks, grid, panel, (empty, empty.view(bool)), spelling=rendered)
+            fitted = path_search.fit(view, paths)
+            del view
+            # The bound includes the count and path priors for width.
+            # Only the K owners are founders. Each extra word pays for
+            # its donor history once, relative to its rendered emissions.
+            read = fitted.score-path_search._path_prior(grid, paths)
+            read += log(width*(width+1)/(k*(k+1)))
+            term = read + prior + fsum(adjustment[i] for i in group)
+            price = np.logaddexp(price, term)
+    # A rendering can duplicate a founder on just one side. Average
+    # over the actual distinct choices on each side before comparing.
+    return float(price-len(columns)*log(2.))
+
+
+def assignments(grid, blocks, data, gaps, source, candidates, focal):
+    """Compare both assignments on the already nominated transmitted word."""
     order = np.arange(source.paths.shape[1])
     order[0], order[focal] = focal, 0
     template = path_search.fit(grid, source.paths[:, order])
     evidence = path_novelty.conditional(data, blocks, grid, template, targets=1)
-    bins = np.repeat(np.arange(len(grid.rows)), np.diff(np.r_[grid.starts, len(gaps)+1]))
-    empty = np.zeros((len(template.frequency), len(bins)), np.int8)
-
-    def score(roster):
-        intact = path_search.fit(grid, roster.paths)
-        best = path_search._roster_score(grid, intact)
-        assignment, mass, _ = _histories(grid, blocks, roster, evidence, rates)
-        words = roster.paths[bins]
-        extra = roster.paths[bins, assignment[:, 0]]
-        if np.any(np.all(words == extra[:, None], axis=0)):
-            return float(best)
-        paths = np.column_stack((roster.paths, extra[grid.starts]))
-        candidate = replace(template, paths=paths)
-        view = path_revision._compose(data, blocks, grid, candidate, (empty, empty.view(bool)),
-                                       spelling=np.column_stack((words, extra)))
-        fitted = path_search.fit(view, paths)
-        # The extra sequence has one shared donor history. Replace its
-        # independent founder code with that history relative to the
-        # rendered emissions, keeping the roster's own sharing prior.
-        read = fitted.score - path_search._path_prior(grid, paths)
-        prior = path_search._path_prior(grid, roster.paths) + path_search._shared_labels(grid, roster.paths)[0]
-        return float(max(best, read + prior + mass[0]))
-
-    return [score(p) for p in candidates]
+    return [_score(grid, blocks, data, gaps, path_search.fit(grid, p.paths), evidence) for p in candidates]
 
 
-def _contenders(grid, lower, upper, rivals, history):
-    """Best complete arrangement at each intervening count, on the same grid.
+def contrast(grid, blocks, data, gaps, template, first, second, size):
+    """Two assignments of a common set of observed transmission candidates.
 
-    A loss at the largest count says nothing about the arrangements
-    already visited at smaller counts. Do not promote a tied intermediate
-    by ordering, or let another visit to the same paths create a tie.
+    The two groups at the head of the template are the respective
+    private words. All common words still participate as partners.
     """
-    lo, hi = len(lower.frequency), len(upper.frequency)
-    visited = {}
-    for p in rivals:
-        k = len(p.frequency)
-        if lo < k < hi:
-            key = path_search._signature(p.paths)
-            if len(set(key)) == k:
-                visited.setdefault(k, []).append((path_search._roster_score(grid, p), key, p))
-    for k in sorted(visited):
-        options = visited[k]
-        peak = max(score for score, _, _ in options)
-        leaders = {key: p for score, key, p in options if peak-score <= path_search._SCORE_TOLERANCE}
-        if len(leaders) == 1:
-            yield next(iter(leaders.values()))
+    pooled, donors, groups, support = path_novelty.conditional(data, blocks, grid, template, targets=2*size)
+
+    def price(owner, start):
+        roles = slice(start, start+size)
+        evidence = pooled[:, roles], donors[:, roles], groups[:, roles], support[:, roles]
+        return _score(grid, blocks, data, gaps, owner, evidence)
+
+    return price(first, size), price(second, 0)
+
+
+def leader(grid, panels, history):
+    """Return a uniquely leading complete arrangement among raw fitted offers.
+
+    Different visits to the same words are one proposal. The runner-up
+    must be a different arrangement. A tied nomination cannot settle a
+    count or choose which two arms to transfer.
+    """
+    top = -np.inf
+    offered = {}
+    for panel in panels:
+        key = path_search._signature(panel.paths)
+        if len(set(key)) != len(key):
+            continue
+        value = path_search._roster_score(grid, panel)
+        if key not in offered or offered[key][0] < value:
+            offered[key] = value, panel
+        top = max(top, value)
+    tied = [p for score, p in offered.values() if top-score <= path_search._SCORE_TOLERANCE]
+    if len(tied) == 1:
+        return tied[0]
+    if tied:
+        history.append(dict(operation="count proposals", counts=sorted({len(q.frequency) for q in tied}),
+                            omitted=len(tied), count_ambiguous=True))
+    return None
+
+
+def compare(grid, blocks, data, gaps, nominees, history, rivals):
+    """Admit distinct memberships at every count between the finalists.
+
+    A rejected transmission cannot suppress a supported nomination
+    of the same size. Keep every distinct settled proposal available
+    for the subsequent origin comparison. A repeated search has no vote.
+    """
+    choices = {}
+    for panel in nominees:
+        choices.setdefault(path_search._signature(panel.paths), panel)
+    if len(choices) == 1:
+        return next(iter(choices.values()))
+
+    groups = {}
+    for panel in choices.values():
+        groups.setdefault(len(panel.frequency), []).append(panel)
+    low, high = min(groups), max(groups)
+    for panel in rivals:
+        k = len(panel.frequency)
+        if low < k < high:
+            groups.setdefault(k, []).append(panel)
+
+    def first(group):
+        scores = np.array([path_search._roster_score(grid, p) for p in group])
+        return group[path_search._nominate(scores)]
+
+    winner = first(groups.pop(low))
+    for k in sorted(groups):
+        trials = [(p, {}) for p in groups[k]]
+        choice = path_search._admit(grid, blocks, data, gaps, winner, trials, history)
+        if choice is None and k < high:
+            history.append(dict(operation="count proposals", count=k, accepted=False,
+                                tested=sum(bool(e) for _, e in trials)))
+            continue
+        # Always report the sensitivity at the outermost challenge,
+        # including a rejected or tied proposal.
+        if choice is None:
+            trial = first(groups[k])
+            evidence = next(e for p, e in trials if p is trial)
         else:
-            history.append(dict(operation="count proposals", count=k, omitted=len(leaders), count_ambiguous=True))
-    yield upper
+            trial, evidence = choice
+        _comparison(grid, blocks, data, gaps, winner, trial, evidence, choice is not None, history)
+        if choice is not None:
+            winner = trial
 
+    # A rejected membership can still explain a transmitted sequence.
+    # Its raw fit is not a comparison of biological identities. Put
+    # all such nominations before the boundary, even on a first visit.
+    peers = []
+    for other in choices.values():
+        if other.paths is winner.paths:
+            continue
+        if len(other.frequency) == len(winner.frequency) == low:
+            peers.append(other)
+        elif not any(other.paths is p.paths for p in rivals):
+            rivals.append(other)
 
-def compare(grid, blocks, data, gaps, first, second, history, rivals):
-    """Compare the settled starts and their intermediate counts in ascending order.
-
-    Every challenger gets the same count and sequence comparison.
-    Refit alleles only after the competition, so all panels see the
-    same observations. At most one comparison per intermediate count
-    adds cubic work in the largest width and one fit at a time.
-    """
-    winner, upper = sorted((first, second), key=lambda p: len(p.frequency))
-    for trial in _contenders(grid, winner, upper, rivals, history):
-        winner = _compare(grid, blocks, data, gaps, winner, trial, history, rivals)
-    return winner, None
-
-
-def _compare(grid, blocks, data, gaps, first, second, history, rivals):
-    tolerance = path_search._SCORE_TOLERANCE
-    same = len(first.frequency) == len(second.frequency)
-    evidence = {}
-    gain = path_search._roster_score(grid, second) - path_search._roster_score(grid, first)
-    if not same:
-        from .path_shadow import compare as contrast
-
-        low, high = first, second
-        margin, private = path_search._separation(grid, blocks, data, gaps, high, low)
-        total, gain = gain, margin
-        evidence = path_search._count_evidence(high, low, margin, private, gain=total)
-        # Preserve the independent decomposition of count and sequence
-        # evidence. It can disclose ambiguity but contributes no extra vote.
-        result = contrast(grid, blocks, data, gaps, high, low, _owners(grid, blocks, data, gaps, high, low))
-        evidence.update(sequence_margin=result.sequence, stationary_margin=result.total,
-                        code=result.code, sequence_conflict=result.conflict,
-                        count_ambiguous=result.ambiguous or abs(margin) <= tolerance,
-                        changed_sites=result.changed_sites, changed_slots=result.changed_slots,
-                        reused_slots=result.reused_slots, joint_omission_range=result.omission_range,
-                        same_width_converged=result.converged)
-    accepted = gain > tolerance
-    history.append(path_search._record(second, "parent comparison", accepted, gain=gain,
-                                        unedited=second.score-first.score, **evidence))
-    winner, other = (second, first) if accepted else (first, second)
-    # Preserve raw fits for a different-width transmission. Only peers
-    # at this same count share the final comparison's score scale.
     winner = replace(winner, first_rival=len(rivals))
-    if same:
-        other = replace(other, score=winner.score-abs(gain))
-    if same or not any(other.paths is p.paths for p in rivals):
-        rivals.append(other)
+    price = path_search._roster_score(grid, winner)
+    for other in peers:
+        delta = path_search._roster_score(grid, other) - price
+        history.append(path_search._record(other, "parent comparison", False, gain=delta,
+                                           unedited=other.score-winner.score))
+        rivals.append(replace(other, score=winner.score+delta))
     return winner
+
+
+def _comparison(grid, blocks, data, gaps, low, high, evidence, accepted, history):
+    """Sensitivity diagnostics for a count decision made by the shared admission rule."""
+    from .path_shadow import compare as contrast
+
+    if not evidence:
+        gain = path_search._roster_score(grid, high) - path_search._roster_score(grid, low)
+        margin, private = path_search._separation(grid, blocks, data, gaps, high, low)
+        evidence = path_search._count_evidence(high, low, margin, private, gain=gain)
+    margin = evidence["count_margin"]
+    result = contrast(grid, blocks, data, gaps, high, low, _owners(grid, blocks, data, gaps, high, low))
+    history.append(path_search._record(
+        high, "parent comparison", accepted, gain=margin, unedited=high.score-low.score,
+        sequence_margin=result.sequence, stationary_margin=result.total,
+        code=result.code, sequence_conflict=result.conflict,
+        count_ambiguous=result.ambiguous or (not accepted and margin >= -path_search._SCORE_TOLERANCE),
+        changed_sites=result.changed_sites, changed_slots=result.changed_slots, reused_slots=result.reused_slots,
+        joint_omission_range=result.omission_range, same_width_converged=result.converged, **evidence))

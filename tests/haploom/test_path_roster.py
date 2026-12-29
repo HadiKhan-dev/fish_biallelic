@@ -135,3 +135,52 @@ def test_thirty_distinct_chromosomes_through_one_shared_label():
     assert detail["examined"] <= sum(widths)
     assert detail["reason"] == "bound" and not detail["omitted"]
     assert not detail["widen"] and not detail["saturated"]
+
+
+@pytest.mark.parametrize("room", [1, 4, 8, 30, 32, 64])
+@pytest.mark.parametrize("bins", [1, 7, 137, 293, 2048])
+def test_provisional_width_fits_the_granted_pair_planes_and_lane(room, bins):
+    from haploom import path_hierarchy, path_sum
+
+    limit = path_hierarchy._pricing_room(bins, room)
+    scratch = path_sum.scratch_bytes(bins, room+1, swaps=True)
+
+    def fits(k):
+        return 2*(k+1)**2 <= 4*(room+1)**2 and path_sum.scratch_bytes(bins, k+1) <= scratch
+
+    assert limit >= room and fits(limit) and not fits(limit+1)
+    if bins == 293 and room == 32:
+        # One real parent considered 39 words but only selected 30.
+        assert limit >= 39
+
+
+def test_full_search_must_still_reserve_the_winning_width():
+    from haploom import path_hierarchy as hierarchy, path_search
+
+    # All six complete words are observed as homozygotes. The
+    # widened price fits, but the true winner needs a larger grant.
+    words = np.asarray([(i, j) for i in range(3) for j in range(3) if i != j])
+    truth = np.repeat(words, 12, axis=0)
+    counts = np.full(40, 3)
+    bins = len(counts)
+    axis = np.arange(bins)*1.e-5
+    terms = []
+    for t, k in enumerate(counts):
+        mismatch = (truth[:, t//20, None] != np.arange(k+1)).astype(float)
+        terms.append(-2.*(mismatch[:, :, None]+mismatch[:, None, :]).reshape(len(truth), -1))
+    pairs = np.column_stack(terms)
+    transfer = np.repeat(pairs[..., None]-np.log(2.), 2, axis=2)
+    grid = path_search.Grid(pairs, np.r_[0, np.cumsum((counts+1)**2)], counts,
+                            -np.expm1(-2.*np.diff(axis)), np.array([[0, 20], [20, bins]]),
+                            np.arange(bins), .005, transfer)
+    children = list(hierarchy._leaves(grid))
+    assert hierarchy._pricing_room(bins, 5) >= 6
+
+    def nominate(room):
+        return hierarchy._nominations(grid, grid, children, axis, 1, np.arange(len(truth)), room)[0]
+
+    with pytest.raises(LargerPanel) as need:
+        nominate(5)
+    assert need.value.args[0] == 6
+    expected = np.repeat(words, 20, axis=1)
+    assert path_search._signature(nominate(6).paths) == path_search._signature(expected.T)

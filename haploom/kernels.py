@@ -186,6 +186,8 @@ def _requirements():
             bp, counts.copy(readonly=True), floats)),
         "path-cycle": ("path_cycle", "_cut", None, (cube, cube, t.boolean[:, ::1], ids, real)),
         "path-cycle-join": ("path_cycle", "_prepare", None, (cube, ids, counts, ids, plane, plane, integer)),
+        "path-transmission": ("path_transmission", "_cross", None, (
+            cube, ids, counts, vector, plane, plane, integer, real)),
         "path-split": ("path_split", "_nominate", None, (
             cube, ids, counts, vector, plane, plane, integer, real,
             t.boolean[:, ::1], t.boolean[:, ::1], matrix, real, real)),

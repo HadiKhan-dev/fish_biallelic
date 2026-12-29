@@ -44,34 +44,28 @@ class _Work:
 
 
 def _reduce(grid, panel):
-    """Fit every omission and the collective reassignment on the same grid.
+    """Fit whole omissions and changed correspondences on the same signed grid.
 
     Fit one at a time with the whole available sample team. Keeping a
     cache per omitted path would require cubic, rather than quadratic,
     temporary storage.
     """
-    def options():
-        for i in range(len(panel.frequency)):
-            yield np.delete(panel.paths, i, axis=1)
-        yield path_projection.project(grid, panel)[0]
-
     # Streaming best and runner-up. A projection duplicating an omission
     # is the same nomination. A genuine tie cannot choose a descent by row order.
-    best, runner = None, -np.inf
+    best, peak, runner = None, -np.inf, -np.inf
     seen = set()
-    for paths in options():
+    for paths in path_projection.reductions(grid, panel):
         key = search._signature(paths)
         if key in seen or len(set(key)) != len(key):
             continue
         seen.add(key)
         trial = search.fit(grid, paths)
-        if best is None or trial.score > best.score:
-            if best is not None:
-                runner = best.score
-            best = trial
+        score = search._roster_score(grid, trial)
+        if score > peak:
+            best, peak, runner = trial, score, peak
         else:
-            runner = max(runner, trial.score)
-    return best if best.score > runner + TOL else None
+            runner = max(runner, score)
+    return best if peak > runner + TOL else None
 
 
 def _restore(grid, panel, work, events):
@@ -79,7 +73,7 @@ def _restore(grid, panel, work, events):
     k = len(panel.frequency)
     width = max(k, int(grid.rows.max()))
     charge = width**3 * (1 + width.bit_length())
-    settled = []
+    state = search.Sweep()
     while work.repairs >= charge and work.visits >= k * k:
         work.repairs -= charge
         before = panel
@@ -96,14 +90,17 @@ def _restore(grid, panel, work, events):
         del proposals, messages, intervals, gain, transfers
         if chosen is not None:
             panel = chosen
-        if panel is before and settled:
+        if panel is before and state.reusable is not None:
             # This donor scan changed neither the state nor any input
             # to the preceding completed local sweep. Its untested
             # nominations stay untested in this round too.
-            events.append(dict(operation="repeat sweep", reused=True, omitted=settled[0]))
+            events.append(dict(operation="repeat sweep", reused=True, omitted=state.reusable))
             return panel
-        settled.clear()
-        panel = search._unique(grid, search.polish(grid, panel, events, [], settled=settled), events)
+        state = search.Sweep()
+        refined = search.polish(grid, panel, events, [], progress=state)
+        panel = search._unique(grid, refined, events)
+        if panel is not refined:
+            state.reusable = None
         if len(panel.frequency) != k or panel.score <= before.score + TOL:
             return panel
     events.append(dict(operation="stop", reason="shared-tract work", count=k))
@@ -135,6 +132,18 @@ def repair(grid, panel, work, events, options):
             events.append(dict(operation="split leaders", new_words=role, omitted=len(leaders)))
 
 
+def _step(grid, current, events, remaining):
+    """One width change, including the cost of all complete refits."""
+    k = len(current.frequency)
+    if remaining < k**3:
+        events.append(dict(operation="stop", reason="width projection", count=k))
+        return None, remaining
+    trial = _reduce(grid, current)
+    if trial is None:
+        events.append(dict(operation="stop", reason="tied width projection", count=k))
+    return trial, remaining-k**3
+
+
 def _projected(grid, upper, width, events, work):
     """Keep a complete trajectory even if an intermediate reduction scores worse."""
     yield upper
@@ -144,14 +153,8 @@ def _projected(grid, upper, width, events, work):
     cell = replace(grid, archive=())
     current = upper
     while len(current.frequency) > width:
-        k = len(current.frequency)
-        if work.descend < k**3:
-            events.append(dict(operation="stop", reason="width projection", count=k))
-            break
-        work.descend -= k**3
-        reduced = _reduce(cell, current)
+        reduced, work.descend = _step(cell, current, events, work.descend)
         if reduced is None:
-            events.append(dict(operation="stop", reason="tied width projection", count=k))
             break
         current = search._unique(cell, search.polish(cell, reduced, [], []), events)
         events.append(search._record(current, "width projection", False, initial=reduced.score))
@@ -205,3 +208,46 @@ def settle(grid, panel, events, rivals, capacity, sites):
     work = _Work.for_join(len(grid.rows), capacity, sites)
     paths = _projected(grid, panel, width, events, work)
     return _representative(grid, paths, events, rivals), work
+
+
+def narrower(grid, panel, history, rivals, groups=()):
+    """A better wide fit can expose a misplaced arm after an earlier split.
+
+    Nominate the strongest wider proposal from each explored background
+    and from the pooled transmissions. A raw winner may be worse after
+    reduction. Let distinct projections compete at their actual width.
+    """
+    from .path_profile import leader
+
+    k = len(panel.frequency)
+    if k < 2:
+        return None
+    base = search._roster_score(grid, panel)
+    starts = {}
+    for group in (*groups, rivals):
+        larger = leader(grid, (p for p in group if len(p.frequency) > k), history)
+        if larger is not None and search._roster_score(grid, larger) > base + TOL:
+            starts.setdefault(search._signature(larger.paths), larger)
+
+    proposals = []
+    for larger in starts.values():
+        # Charge cubic work at each visited width. A lower scoring
+        # intermediate can carry both arms of a rare sequence.
+        m = len(larger.frequency)
+        remaining = m**3 * m.bit_length()
+        path = []
+        candidate = larger
+        while len(candidate.frequency) >= k:
+            candidate, remaining = _step(grid, candidate, history, remaining)
+            if candidate is None:
+                break
+            path.append(candidate)
+        if candidate is None:
+            continue
+        gain = search._roster_score(grid, candidate) - base
+        history.append(search._record(candidate, "projection proposal", gain > TOL, gain=gain,
+                                      transmitted=m, count_ambiguous=abs(gain) <= TOL))
+        if gain > TOL:
+            rivals.extend(path[:-1])
+            proposals.append(candidate)
+    return leader(grid, proposals, history)

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from scipy.special import logsumexp
 
-from haploom.path_projection import _terms, _trace, project
+from haploom.path_projection import _pivots, _terms, _trace, project
 from haploom.path_search import Grid
 from haploom.path_sum import score
 
@@ -139,3 +139,93 @@ def test_restore_private_content_split_across_slots(rate):
     blank, representative = project(*_example(paths, np.full(3,rate), slice(None)))
     np.testing.assert_array_equal(representative, paths)
     np.testing.assert_array_equal(blank, paths[:,:-1])
+
+
+def test_tied_omission_evidence_does_not_create_a_pivot():
+    # Either end of either interval can be suppressed. The last bin
+    # uniquely needs slot two omitted. Propagate that same omission
+    # through both preceding ties without favoring slot zero.
+    blocks = np.arange(3)
+    factors = np.zeros((3, 3, 3))
+    factors[-1, :, 2] = 1.
+    factors[1, 1, 0] = 1.e-9
+    np.testing.assert_array_equal(_trace(factors, blocks, 3), [2, 2, 2])
+    # A supported change still wins by its score.
+    factors[1, 1, 0] = .1
+    np.testing.assert_array_equal(_trace(factors, blocks, 3), [1, 0, 2])
+
+
+def test_single_change_nominations_match_enumerated_paths():
+    # The second dictionary is blank. There is no pivot between two
+    # bins of the same dictionary, even when its edge has a high score.
+    blocks = np.array([0, 0, 2, 3, 4, 4])
+    terms = np.random.default_rng(1723).normal(size=(len(blocks), 4, 4))
+    terms[1, 0, 1] = 50.
+    expected = {}
+    for i, j in product(range(4), repeat=2):
+        if i == j:
+            continue
+        options = []
+        for c in np.unique(blocks)[1:]:
+            absent = np.where(blocks < c, i, j)
+            v = terms[0, i, i] + terms[np.arange(1, len(blocks)), absent[:-1], absent[1:]].sum()
+            options.append((v, c))
+        expected[i, j] = max(options)
+    ranked = _pivots(terms, blocks, 4)
+    assert [(i, j) for i, j, _, _ in ranked] == sorted(expected, key=expected.get, reverse=True)[:4]
+    for i, j, cut, value in ranked:
+        score, change = expected[i, j]
+        assert cut == change
+        _close(value, score)
+
+    # A class too large for the complete fit allowance cannot be
+    # resolved by row order or an insignificant perturbation.
+    tied = np.zeros_like(terms)
+    tied[2, 0, 1] = 1.e-9
+    assert not _pivots(tied, blocks, 4)
+    assert not _pivots(terms[:2], blocks[:2], 4)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_pivot_rejoins_the_observed_arms_before_losing_a_row(reverse):
+    from haploom import path_resolution, path_search
+
+    # Two names each carry a different end of row 2. All three
+    # homozygotes distinguish all names in every bin.
+    paths = np.array([[0, 1, 2, 1], [0, 1, 2, 1], [0, 1, 0, 2], [0, 1, 0, 2]])
+    if reverse:
+        paths = paths[::-1, [1, 3, 2, 0]]
+    grid, seed = _example(paths, np.full(3, .002))
+    fitted = path_search.fit(grid, seed.paths)
+    result = path_resolution._reduce(grid, fitted)
+    truth = np.tile(np.arange(3), (4, 1))
+    assert path_search._signature(result.paths) == path_search._signature(truth)
+    np.testing.assert_array_equal(seed.paths, fitted.paths)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_late_reduction_needs_a_stronger_whole_fit(reverse):
+    from haploom import path_resolution, path_search
+
+    # The four-row result lacks the third homozygote. The five-row
+    # proposal retains both of its arms on different words. Reopening
+    # must actually recover all three, independent of row order.
+    raw = np.array([[0, 1, 2, 1, 2], [0, 1, 2, 1, 0], [0, 1, 0, 2, 1],
+                    [0, 1, 0, 2, 0], [0, 1, 0, 2, 0]])
+    broken = np.array([[0, 1, 0, 1], [0, 1, 1, 0], [0, 1, 1, 0],
+                       [0, 1, 0, 1], [0, 1, 0, 1]])
+    rate = np.array([.01, .001, .02, .003])
+    if reverse:
+        raw, broken, rate = raw[::-1, ::-1], broken[::-1, ::-1], rate[::-1]
+    g, _ = _example(raw, rate)
+    start = path_search.fit(g, broken)
+    large = path_search.fit(g, raw)
+    truth = path_search.fit(g, np.tile(np.arange(3), (5, 1)))
+    history = []
+    recovered = path_resolution.narrower(g, start, history, [large, large])
+    assert recovered is not None
+    assert path_search._signature(recovered.paths) == path_search._signature(truth.paths)
+    assert history[-1]["gain"] > 1.
+    # A correct arrangement already covers all three. No earlier
+    # proposal can justify removing a real sequence here.
+    assert path_resolution.narrower(g, truth, [], [large, start]) is None
