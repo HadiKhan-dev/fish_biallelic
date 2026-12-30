@@ -115,6 +115,10 @@ def test_scatter_terminal_command_and_saved_options(complete, node, tmp_path):
         with view.assembly("chr1"):
             pytest.fail("opened an absent shard")
     _check_tables(root, ["chr2"])
+    # An included but unfinished shard cannot inherit the other shard's decisions.
+    subset = runs.run(root, stop_after="quality", contigs=["chr1"], budget=node)
+    assert "assembly" not in subset["ties"]["stages"]
+    _check_tables(root, ["chr2"])
     key = view.product_identity("assembly", "chr2")
     second = _execute(BIN, "assembly", root, "--contigs", "chr1", "--cores", "1", "--memory-limit", "1GiB")
     assert list(second) == ["chr1"] and not second["chr1"]["reused"]
@@ -311,6 +315,158 @@ def products(complete, node, tmp_path):
     home = view.checkpoint_root
     state = runs._state(home)
     return view, {c: path_store.path(home, state, c) for c in NAMES}
+
+
+def test_managed_ties_use_the_current_selection_under_the_producer_claim(products, node, monkeypatch):
+    view, _ = products
+    root = view.directory
+    runs.assembly(root, budget=node)
+    full = _check_tables(root, NAMES)
+    family = runs._read(root/"ties"/"summary.json")["stages"]["relatedness"]
+
+    # An init command can also change the persistent exclusions. It must
+    # observe the same live writer as a competing assembly invocation.
+    with (view.checkpoint_root/"layout.json").open("rb") as writer:
+        runs._lock(writer, shared=True)
+        with pytest.raises(ValueError, match="writer is active"):
+            runs.run(root, stop_after="init", exclude=["chr1"], budget=node)
+    assert view.status()["included"] == NAMES
+
+    def check(target, name):
+        stages = runs._read(target/"ties"/"summary.json")["stages"]
+        assert stages["relatedness"] == family  # unchanged saved family denominator
+        row = next(r for r in full["contigs"] if r["contig"] == name)
+        assert stages["assembly"] == {k: row[k] for k in full["totals"]}  # same stored scalars
+        with (target/"ties"/"decisions.tsv").open(newline="") as stream:
+            rows = csv.DictReader(stream, dialect="excel-tab")
+            assert [r["contig"] for r in rows if r["stage"] == "assembly"] == [name, ""]
+
+    # The earlier stop only reads the cumulative assembly. Challenge the
+    # producer claim at the receipt and at both data reads, without sleeps.
+    opened = set()
+    original = Path.open
+
+    def probe(path, *args, **kwargs):
+        if path.parent == root/"assembly":
+            opened.add(path.name)
+            with pytest.raises(BlockingIOError):
+                with runs._exclusive(path.parent):
+                    pass
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", probe)
+        selected = runs.run(root, stop_after="discovery", exclude=["chr1"], budget=node)
+    assert {"tables.json", "assembly_summary.json", "assembly_counts.tsv"} <= opened
+    check(Path(selected["output"]), "chr2")
+    check(root, "chr2")
+    runs.run(root, stop_after="quality", exclude=[], budget=node)
+    _check_tables(root, NAMES)
+    subset = runs.run(root, stop_after="quality", contigs=["chr1"], budget=node)
+    check(Path(subset["output"]), "chr1")
+    _check_tables(root, NAMES)
+
+
+def test_earlier_stop_rejects_unfinished_or_damaged_assembly_tables(products, node, monkeypatch):
+    view, _ = products
+    root = view.directory
+    folder = root/"assembly"
+    publish = runs._publish
+
+    def interrupt(path, data):
+        if path == folder/"tables.json" and data.get("key"):
+            raise OSError("interrupted final receipt")
+        publish(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runs, "_publish", interrupt)
+        with pytest.raises(OSError, match="final receipt"):
+            runs.assembly(root, budget=node)
+    with pytest.raises(ValueError, match="incomplete assembly tables"):
+        runs.run(root, stop_after="quality", budget=node)
+    runs.assembly(root, budget=node)
+    _check_tables(root, NAMES)
+    with (folder/"assembly_counts.tsv").open("a") as stream:
+        stream.write("truncated row\n")
+    with pytest.raises(ValueError, match="stale assembly tables"):
+        runs.run(root, stop_after="quality", contigs=["chr2"], budget=node)
+
+
+def test_first_assembly_commit_is_independent_of_later_index_damage(complete, node, tmp_path, monkeypatch):
+    root = tmp_path/"fresh"
+    runs.copy_run(complete, root, through="discovery", budget=node)
+    view = api.open_results(root, budget=node)
+    home = view.checkpoint_root
+    path = path_store.path(home, runs._state(home), "chr2")
+    publish = records._publish
+
+    def stop_before_binding(file, start, metadata):
+        # The assembly writer publishes its binding as a single string.
+        if start == 0 and isinstance(metadata, str) and path.is_file():
+            raise OSError("before first commit")
+        publish(file, start, metadata)
+
+    def fit():
+        runs.assembly(root, contigs=["chr2"], budget=node, feedback_rounds=0)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(records, "_publish", stop_before_binding)
+        with pytest.raises(OSError, match="before first commit"):
+            fit()
+    pending = view.status()
+    assert "assembly" not in pending["code"]
+    assert pending["assembly"]["chr2"]["state"] == "partial"
+    assert pending["assembly"]["chr2"]["bytes"] == 0
+    fit()
+    assert "pending_assembly" in runs._read(home/"run.json")
+    with path.open("r+b") as stream:
+        stream.seek(-1, 2)
+        last = stream.read(1)[0]
+        stream.seek(-1, 2)
+        stream.write(bytes([last ^ 1]))
+    damaged = runs._stamp(path)
+    assert view.status()["assembly"]["chr2"]["state"] == "error"
+    with pytest.raises(ValueError, match="damaged checkpoint"):
+        with view.assembly("chr2"):
+            pytest.fail("opened a damaged committed index")
+    assert view.status(contigs=["chr1"])["state"] == "complete"
+    with view.discovery("chr1") as panels:
+        assert panels.blocks
+    rescue = runs.copy_run(root, tmp_path/"rescue", through="discovery", budget=node)
+    assert rescue["discovery"] == NAMES and not rescue["assembly"]
+    assert runs._stamp(path) == damaged
+
+
+@pytest.mark.parametrize("parent", ["partial", "missing"])
+def test_assembly_requires_complete_local_dictionary(products, node, tmp_path, parent):
+    from haploom import local_stage, local_store
+
+    view, _ = products
+    home = view.checkpoint_root
+    path = local_stage._path(home, runs._state(home), "chr2")/"panels"
+    if parent == "partial":
+        # A valid prefix with every selected block, just before calibration.
+        with path.open("r+b") as stream:
+            frames = list(records._frames(stream, local_store._VERSION))
+            stream.truncate(frames[-2][0])
+    else:
+        path.rename(tmp_path/"offline")
+    status = view.status()
+    assert status["discovery"]["chr2"]["state"] == parent
+    assert status["assembly"]["chr2"]["state"] == "error"
+    assert status["assembly"]["chr1"]["complete"]
+    for flags in (False, True):
+        with pytest.raises(ValueError, match="complete local panels"):
+            with view.assembly("chr2", flags_only=flags):
+                pytest.fail("opened an assembly without its local dictionary")
+    with pytest.raises(ValueError, match="complete local panels"):
+        runs.report(view.directory, tmp_path/"tables", stage="assembly", budget=node)
+    assert not (tmp_path/"tables"/"assembly"/"assembly_summary.json").exists()
+    with pytest.raises(ValueError, match="complete local panels"):
+        runs.copy_run(view.directory, tmp_path/"bad", through="assembly", budget=node)
+    assert not (tmp_path/"bad").exists()
+    runs.copy_run(view.directory, tmp_path/"earlier", through="discovery", budget=node)
+    assert runs.status(tmp_path/"earlier")["discovery"]["chr2"]["state"] == parent
 
 
 def test_other_contig_binding_is_isolated_and_cannot_publish(products, node, tmp_path):

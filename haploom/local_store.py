@@ -14,14 +14,15 @@ from array import array
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from io import StringIO
 from itertools import repeat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from . import records
-from .local import ContigPanels, LocalResult
+from . import records, runs
+from .local import ContigPanels, LargerPanel, LocalResult, archive_rows
 from .local_release import Calibration, CalibrationTerms, LocalRelease
 from .local_search import LocalCandidate, PanelSearch, _tie
 from .observation_law import CopySupport, PilotScores
@@ -30,21 +31,21 @@ from .quality_store import _metadata, _named
 
 # One binding, B discoveries, B selections and a final calibration. Each
 # uses the records codec's payload header and data-before-commit sync.
-_VERSION = b"HLLOC002"
+_VERSION = b"HLLOC005"
 
 
-def has_commit(path) -> bool:
+def has_commit(path, version=_VERSION) -> bool:
     """The first published frame owns this revision. Validate data on use."""
     try:
         with Path(path).open("rb", buffering=0) as file:
-            return file.read(len(_VERSION)+1) == _VERSION + records._DONE
+            return file.read(len(version)+1) == version + records._DONE
     except FileNotFoundError:
         return False
 
 
 @dataclass(frozen=True)
 class ProgressInfo:
-    """Committed prefix. arrays counts uncompressed numerical bytes."""
+    """Counts of committed frames. The saved block ordinals may have gaps."""
     key: object = None
     blocks: int = 0
     initial: int = 0
@@ -59,7 +60,10 @@ def _index(file, entry):
 
 
 def _decode(file, entry, distribute):
-    _, packed = _index(file, entry)
+    return _unpack(file, _index(file, entry)[1], distribute)
+
+
+def _unpack(file, packed, distribute):
     return _metadata(records._load(packed, file.fileno(), distribute), writing=False)
 
 
@@ -99,7 +103,11 @@ def verify_progress(path, key, *, threads=1) -> ProgressInfo:
         if not info.bytes:
             raise ValueError("incomplete local panel checkpoint")
         for _, entry in frames:
-            _decode(file, entry, distribute)
+            _, packed, *fold = _index(file, entry)
+            _unpack(file, packed, distribute)
+            if fold:
+                for item in fold[0][-2:]:
+                    _unpack(file, item, distribute)
         return info
 
 
@@ -129,61 +137,116 @@ class _Writer:
         self._file, self._map, self._spans = file, distribute, spans
         self.bytes, self.arrays, self.complete = info.bytes, info.arrays, info.complete
 
-    def _append(self, value):
+    def _append(self, value, *, fold=None):
         payload = _metadata(value, writing=True)
         arrays = self.arrays + _array_bytes(payload)
         start = records._begin(self._file, _VERSION)
         index = records._store(payload, self._file, self._map)
-        records._publish(self._file, start, [arrays, index])
+        extra = []
+        if fold is not None:
+            # The pilot reopens only scores. Discovery reopens only
+            # nominations for a single requested block. One commit binds both.
+            name, at, gaps, data = fold
+            payload = _metadata(data, writing=True)
+            size = _array_bytes(payload)
+            arrays += gaps.nbytes + size
+            # Charge this fold alone. An unrelated large block may have
+            # enlarged its worker's reservation during the pilot.
+            room = max(max(map(len, data[0])), archive_rows(size, len(at)))
+            distances = records._store(gaps, self._file, self._map)
+            packed = records._store(payload, self._file, self._map)
+            extra.append((name, int(at[0]), int(at[-1]), room, distances, packed))
+        records._publish(self._file, start, [arrays, index, *extra])
         self.arrays, self.bytes = arrays, self._file.tell()
 
 
 class _Pilot(_Writer):
     def __init__(self, file, distribute, info, jobs, frames):
         super().__init__(file, distribute, info, jobs)
-        self.scores = []
+        self.scores = {}
         for _, entry in frames:
-            value = _decode(file, entry, distribute)
-            self.scores.append(None if value is None else PilotScores(*value))
+            job, value = _decode(file, entry, distribute)
+            self.scores[job] = None if value is None else PilotScores(*value)
 
-    def append(self, part):
-        self._append(part)
-        self.scores.append(part)
+    def append(self, entry):
+        job, (score, fold) = entry
+        if job in self.scores:
+            raise ValueError("duplicate pilot block")
+        self._append((job, score), fold=fold)
+        self.scores[job] = score
+
+
+def _terms(values):
+    return tuple(CalibrationTerms(*t) for t in values)
+
+
+@contextmanager
+def pilot_folds(path, key):
+    """Reopen exact disjoint training fits, keyed by their retained-site endpoints.
+
+    The pilot binding fixes the input, sample order, QC mask and configuration.
+    Endpoints then specify every discovery site, even if other blocks moved.
+    Only the projected distances can change after fitting the working map.
+    """
+    with Path(path).open("rb") as file:
+        _, _, frames = _snapshot(file, key)
+        lookup = {}
+        for _, entry in frames:
+            _, _, *fold = _index(file, entry)
+            if fold:
+                name, first, last = fold[0][:3]
+                lookup[name, first, last] = entry
+
+        def read(name, at, data):
+            if not len(at):
+                return None
+            cached = lookup.get((name, at[0], at[-1]))
+            if cached is None:
+                return None
+            room, distances, packed = _index(file, cached)[2][-3:]
+            gaps = _unpack(file, distances, map)
+            # Byte equality identifies inputs to a cache, never a scientific tie.
+            if gaps.tobytes() != data.gaps.tobytes():
+                return None
+            if room > data.rows:
+                raise LargerPanel(room)
+            return _unpack(file, packed, map)
+
+        yield read
 
 
 class _Progress(_Writer):
     def __init__(self, file, distribute, info, spans, frames):
         super().__init__(file, distribute, info, spans)
-        self.initial, self.selected = [], []
+        self.initial, self.selected = {}, {}
         for _, entry in frames[:info.initial]:
-            at, fit = _decode(file, entry, distribute)
-            self.initial.append((at, _release(fit)))
-        for i, (_, entry) in enumerate(frames[info.initial:info.initial+info.selected]):
-            fit, terms = _decode(file, entry, distribute)
-            block = LocalResult(*spans[i], *self.initial[i], _release(fit))
-            self.selected.append((block, tuple(CalibrationTerms(*t) for t in terms)))
+            i, at, fit, terms = _decode(file, entry, distribute)
+            self.initial[i] = at, _release(fit), _terms(terms)
+        for _, entry in frames[info.initial:info.initial+info.selected]:
+            i, fit = _decode(file, entry, distribute)
+            at, first, _ = self.initial[i]
+            self.selected[i] = LocalResult(*spans[i], at, first, _release(fit))
 
-    def append_initial(self, item):
-        """Commit (absolute retained indices, initial release) in block order."""
-        i = len(self.initial)
-        at, fit = item
-        if i >= len(self._spans) or (len(at) and not self._spans[i][0] <= at[0] <= at[-1] < self._spans[i][1]):
-            raise ValueError("expected the next initial block")
-        self._append((at, fit))
-        self.initial.append(item)
+    def append_initial(self, entry):
+        """Commit one completed block immediately, carrying its planned ordinal."""
+        i, (at, fit, terms) = entry
+        if (i in self.initial or not 0 <= i < len(self._spans)
+                or (len(at) and not self._spans[i][0] <= at[0] <= at[-1] < self._spans[i][1])):
+            raise ValueError("unexpected initial block")
+        self._append((i, at, fit, terms))
+        self.initial[i] = at, fit, terms
 
-    def append_selected(self, item):
-        """Commit (LocalResult, calibration terms) without repeating the initial fit."""
-        i = len(self.selected)
-        block, terms = item
-        if (len(self.initial) != len(self._spans) or i >= len(self._spans)
+    def append_selected(self, entry):
+        """The selection references its initial release by the same ordinal."""
+        i, block = entry
+        if (len(self.initial) != len(self._spans) or i not in self.initial or i in self.selected
                 or self._spans[i] != (block.start, block.stop)):
-            raise ValueError("expected the next selection after all initial blocks")
+            raise ValueError("expected a new selection after all initial blocks")
         fit = block.selected
         if fit is not None:
             fit = replace(fit, calibrated_alt_probability=None, failure_probability=None)
-        self._append((fit, terms))
-        self.selected.append(item)
+        self._append((i, fit))
+        self.selected[i] = block
 
     def finish(self, result: ContigPanels):
         """Publish only the derived fields and the pooled fit, exactly once."""
@@ -234,7 +297,8 @@ def read_panels(path, key, *, threads=1) -> ContigPanels:
         stream = _Progress(file, distribute, info, spans, frames)
         unknown, exposure, mass, calibration, derived = _decode(file, frames[-1][1], distribute)
     blocks = []
-    for (block, _), fields in zip(stream.selected, derived, strict=True):
+    for i, fields in enumerate(derived):
+        block = stream.selected[i]
         if fields is not None:
             fit = replace(block.selected, calibrated_alt_probability=fields[0], failure_probability=fields[1])
             block = replace(block, selected=fit)
@@ -249,10 +313,10 @@ def write_panels(path, key, result: ContigPanels, *, threads=1) -> int:
     with TemporaryDirectory(dir=path.parent) as folder:
         target = Path(folder)/"panels"
         with panel_progress(target, key, spans, threads=threads) as stream:
-            for block in result.blocks:
-                stream.append_initial((block.indices, block.initial))
-            for block in result.blocks:
-                stream.append_selected((block, ()))
+            for i, block in enumerate(result.blocks):
+                stream.append_initial((i, (block.indices, block.initial, ())))
+            for i, block in enumerate(result.blocks):
+                stream.append_selected((i, block))
             stream.finish(result)
         os.replace(target, path)
         records._sync_parent(path)
@@ -264,10 +328,27 @@ _STAGES = ("initial", "selected")
 
 def _groups():
     return {stage: dict(uncovered=0, searched=0, unresolved=0, ambiguous=0, count_ambiguous=0,
-                        competing_candidates=0, tied_alternatives=0, founder_cells=0, without_agreement=0,
+                        competing_candidates=0, rejected_candidates=0, rejected_leaders=0,
+                        tied_alternatives=0, founder_rows=0, rows_without_calls=0,
+                        founder_cells=0, without_agreement=0,
                         with_omissions=0, omissions=Counter(), stop_reasons=Counter(),
                         margin_nats=array("d"), count_margin_nats=array("d"))
             for stage in _STAGES}
+
+
+def _excluded_leader(search):
+    """Best rejected profile strictly ahead of the admissible winner on intact score."""
+    if not search.candidates:
+        return None
+    winner = search.candidates[0]
+    best = max(search.candidates, key=lambda c: c.intact)
+    if not best.distinguishable and best.intact > winner.objective + _tie(winner.objective):
+        return best
+    return None
+
+
+def _without_calls(fit):
+    return int(np.count_nonzero(~np.any(fit.calls >= 0, axis=1)))
 
 
 def ambiguity_counts(result: ContigPanels):
@@ -287,13 +368,18 @@ def ambiguity_counts(result: ContigPanels):
             search = fit.search
             group["searched"] += 1
             group["unresolved"] += not search.candidates
-            group["competing_candidates"] += max(0, len(search.candidates)-1)
+            rejected = sum(not c.distinguishable for c in search.candidates)
+            group["competing_candidates"] += max(0, len(search.candidates)-rejected-1)
+            group["rejected_candidates"] += rejected
+            group["rejected_leaders"] += int(_excluded_leader(search) is not None)
             if search.tied > 1:
                 group["ambiguous"] += 1
                 group["tied_alternatives"] += int(search.tied)-1
                 k = len(search.candidates[0].panel)
                 group["count_ambiguous"] += any(len(c.panel) != k for c in search.candidates[1:search.tied])
             cells = int(fit.agreement.size)
+            group["founder_rows"] += len(fit.calls)
+            group["rows_without_calls"] += _without_calls(fit)
             group["founder_cells"] += cells
             group["without_agreement"] += cells - int(np.count_nonzero(fit.agreement))
             group["with_omissions"] += bool(search.omitted)
@@ -317,11 +403,7 @@ def ambiguity_summary(parts):
                 group[name] += value
     for group in totals.values():
         for name in ("margin_nats", "count_margin_nats"):
-            scores = np.frombuffer(group[name], dtype=np.float64)
-            # One nat is the descriptive 4.58 margin bin. It never affects a call.
-            group[name] = dict(finite=len(scores), below_one=int(np.count_nonzero(scores < 1.)),
-                               minimum=float(scores.min()) if len(scores) else None,
-                               median=float(np.median(scores, overwrite_input=True)) if len(scores) else None)
+            group[name] = runs._margin_stats(group[name])
     return totals
 
 
@@ -340,12 +422,16 @@ def _summary(result, counts):
                     order="Descending objective, then panel bytes in canonical allele and site order. "
                           "Reported sites and alleles use input coordinates.",
                     tie="The objective band includes its boundary below the leader. Competing candidates "
-                        "and tied alternatives exclude the leader. Count ambiguity requires distinct tied counts.",
-                    scope="Uncovered blocks had no search. Omission counts are specific to each search "
+                        "and tied alternatives exclude the leader and rejected panels. Rejected leaders are "
+                        "blocks where a rejected intact score beats the published winner beyond the tie band. "
+                        "Count ambiguity requires distinct tied counts.",
+                    scope="Founder rows include rows without any released allele. "
+                          "Uncovered blocks had no search. Omission counts are specific to each search "
                           "operation. Absence of a recorded omission does not certify a global optimum."),
                 interpretation="Candidate zero is the representative. Scores rank visited hypotheses. "
                                "A missing call is -1. Conditional ALT probabilities refer to the printed "
-                               "orientation. A reversal changes the rows in one orientation group together.")
+                               "orientation and assume the representative panel and row identity. "
+                               "A reversal changes the rows in one orientation group together.")
 
 
 def _bits(row):
@@ -353,90 +439,111 @@ def _bits(row):
     return (np.asarray(row, np.uint8) + ord("0")).tobytes().decode("ascii")
 
 
-def write_tables(folder, result: ContigPanels, *, counts=None) -> list[str]:
-    """Render a fresh or reopened result into the caller's empty directory.
+_DECISIONS = ("active_samples founders rows_without_calls called withheld unexplained_copies exposed_copies "
+              "candidates tied count_limit margin_nats count_margin_nats evaluations stop_reason "
+              "objective_tie_band_nats rejected_leader_separation_nats")
+_HEADERS = {
+    "blocks.tsv": "block stage start stop projected status " + _DECISIONS,
+    "sites.tsv": ("block column retained_index initial_orientation_probability "
+                  "selected_orientation_probability selected_failure_probability"),
+    "candidates.tsv": ("block stage candidate tied founders origin converged "
+                       "log_likelihood_nats count_prior_nats sequence_prior_nats frequency_prior_nats "
+                       "separation_nats distinguishable objective_nats"),
+    "rows.tsv": "block stage candidate founder frequency latent_bits loss_ambiguous_bits",
+    "alleles.tsv": ("block stage founder column call conditional_alt calibrated_conditional_alt "
+                    "marginal_alt calibrated_marginal_alt supporters carrier_mass unseen agreement "
+                    "witness orientation_probability orientation_group"),
+    "samples.tsv": "block stage sample_index has_depth unknown_slots",
+    "omissions.tsv": "block stage reason omitted",
+}
+_ABSENT = (None,) * len(_DECISIONS.split())
 
-    One writer streams each table in block order. Stage names refer to
-    initial discovery and selected local panels. A blank numeric field is
-    unavailable, including an unbounded margin without a competitor.
-    """
+
+def _writers(streams):
+    return tuple(csv.writer(stream, dialect="excel-tab") for stream in streams)
+
+
+def _rows(writers, i, block):
+    blocks, sites, candidates, rows, alleles, samples, omissions = writers
+    width = len(block.indices)
+    initial, selected = block.initial, block.selected
+    sites.writerows(zip(repeat(i, width), range(width), block.indices.tolist(),
+                        initial.orientation_probability.tolist() if initial else repeat(None, width),
+                        selected.orientation_probability.tolist() if selected else repeat(None, width),
+                        selected.failure_probability.tolist() if selected else repeat(None, width),
+                        strict=True))
+    for stage in _STAGES:
+        fit = getattr(block, stage)
+        span = (i, stage, block.start, block.stop, width)
+        if fit is None:
+            blocks.writerow((*span, "uncovered", *_ABSENT))
+            continue
+        search = fit.search
+        called = np.count_nonzero(fit.calls >= 0)
+        status = "fitted" if search.candidates else "unresolved"
+        # Show the actual search band. Membership always comes
+        # from search.tied, never from thresholding a report cell.
+        band = _tie(search.candidates[0].objective) if search.candidates else None
+        excluded = _excluded_leader(search)
+        blocks.writerow((*span, status, np.count_nonzero(fit.has_depth), len(fit.calls),
+                         _without_calls(fit), called, fit.calls.size-called, fit.unknown_copies, fit.copies,
+                         len(search.candidates), search.tied, len(search.by_count)-1,
+                         _cell(fit.margin), _cell(fit.count_margin), search.evaluations, search.stop,
+                         _cell(band), _cell(excluded.separation) if excluded is not None else None))
+        omissions.writerows((i, stage, cause, count) for cause, count in search.omitted)
+        for j, c in enumerate(search.candidates):
+            candidates.writerow((i, stage, j, int(j < search.tied), len(c.panel), c.origin,
+                                 int(c.converged), _cell(c.log_likelihood), _cell(c.count_prior),
+                                 _cell(c.sequence_prior), _cell(c.frequency_prior),
+                                 _cell(c.separation),
+                                 int(c.distinguishable), _cell(c.objective)))
+            rows.writerows((i, stage, j, k, c.frequency[k], _bits(row),
+                            None if c.loss_ambiguous is None else _bits(c.loss_ambiguous[k]))
+                           for k, row in enumerate(c.panel))
+        n = len(fit.has_depth)
+        samples.writerows(zip(repeat(i, n), repeat(stage, n), range(n),
+                              fit.has_depth.astype(np.uint8).tolist(),
+                              fit.unknown_slots.tolist(), strict=True))
+        fields = (fit.calls, fit.alt_probability, fit.calibrated_alt_probability,
+                  fit.marginal_alt(calibrated=False), fit.marginal_alt(),
+                  fit.supporters, fit.carrier_mass, fit.unseen.astype(np.uint8),
+                  fit.agreement.astype(np.uint8), fit.witness.astype(np.uint8),
+                  fit.row_orientation, fit.orientation_groups)
+        for k in range(len(fit.calls)):
+            alleles.writerows(zip(repeat(i, width), repeat(stage, width), repeat(k, width),
+                                  range(width), *(a[k].tolist() for a in fields), strict=True))
+
+
+def _encode(item):
+    """A format worker has no publication authority or file handles."""
+    streams = [StringIO(newline="") for _ in _HEADERS]
+    _rows(_writers(streams), *item)
+    return tuple(stream.getvalue() for stream in streams)
+
+
+def write_tables(folder, result: ContigPanels, *, counts=None, distribute=None) -> list[str]:
+    """Publish in ordinal order, using the same serializer for streaming or pooled work."""
     folder = Path(folder)
     folder.mkdir(exist_ok=True)
     if any(folder.iterdir()):
         raise FileExistsError(f"local output directory is not empty: {folder}")
-    names = []
-    with ExitStack() as streams:
-        def table(name, columns):
-            stream = streams.enter_context((folder/name).open("x", encoding="utf-8", newline=""))
-            writer = csv.writer(stream, dialect="excel-tab")
+    with ExitStack() as stack:
+        streams = [stack.enter_context((folder/name).open("x", encoding="utf-8", newline=""))
+                   for name in _HEADERS]
+        writers = _writers(streams)
+        for writer, columns in zip(writers, _HEADERS.values(), strict=True):
             writer.writerow(columns.split())
-            names.append(name)
-            return writer
-
-        decisions = ("active_samples founders called withheld unexplained_copies exposed_copies "
-                     "candidates tied count_limit margin_nats count_margin_nats evaluations stop_reason "
-                     "objective_tie_band_nats")
-        blocks = table("blocks.tsv", "block stage start stop projected status " + decisions)
-        absent = (None,)*len(decisions.split())
-        sites = table("sites.tsv", "block column retained_index initial_orientation_probability "
-                      "selected_orientation_probability selected_failure_probability")
-        candidates = table("candidates.tsv", "block stage candidate tied founders origin converged "
-                           "log_likelihood_nats count_prior_nats sequence_prior_nats frequency_prior_nats "
-                           "objective_nats")
-        rows = table("rows.tsv", "block stage candidate founder frequency latent_bits loss_ambiguous_bits")
-        alleles = table("alleles.tsv", "block stage founder column call conditional_alt "
-                        "calibrated_conditional_alt marginal_alt calibrated_marginal_alt "
-                        "supporters carrier_mass unseen agreement witness orientation_probability orientation_group")
-        samples = table("samples.tsv", "block stage sample_index has_depth unknown_slots")
-        omissions = table("omissions.tsv", "block stage reason omitted")
-        for i, block in enumerate(result.blocks):
-            width = len(block.indices)
-            initial, selected = block.initial, block.selected
-            sites.writerows(zip(repeat(i, width), range(width), block.indices.tolist(),
-                                initial.orientation_probability.tolist() if initial else repeat(None, width),
-                                selected.orientation_probability.tolist() if selected else repeat(None, width),
-                                selected.failure_probability.tolist() if selected else repeat(None, width),
-                                strict=True))
-            for stage in _STAGES:
-                fit = getattr(block, stage)
-                span = (i, stage, block.start, block.stop, width)
-                if fit is None:
-                    blocks.writerow((*span, "uncovered", *absent))
-                    continue
-                search = fit.search
-                called = np.count_nonzero(fit.calls >= 0)
-                status = "fitted" if search.candidates else "unresolved"
-                # Show the actual search band. Membership always comes
-                # from search.tied, never from thresholding a report cell.
-                band = _tie(search.candidates[0].objective) if search.candidates else None
-                blocks.writerow((*span, status, np.count_nonzero(fit.has_depth), len(fit.calls),
-                                 called, fit.calls.size-called, fit.unknown_copies, fit.copies,
-                                 len(search.candidates), search.tied, len(search.by_count)-1,
-                                 _cell(fit.margin), _cell(fit.count_margin), search.evaluations, search.stop,
-                                 _cell(band)))
-                omissions.writerows((i, stage, cause, count) for cause, count in search.omitted)
-                for j, c in enumerate(search.candidates):
-                    candidates.writerow((i, stage, j, int(j < search.tied), len(c.panel), c.origin,
-                                         int(c.converged), _cell(c.log_likelihood), _cell(c.count_prior),
-                                         _cell(c.sequence_prior), _cell(c.frequency_prior), _cell(c.objective)))
-                    rows.writerows((i, stage, j, k, c.frequency[k], _bits(row),
-                                    None if c.loss_ambiguous is None else _bits(c.loss_ambiguous[k]))
-                                   for k, row in enumerate(c.panel))
-                n = len(fit.has_depth)
-                samples.writerows(zip(repeat(i, n), repeat(stage, n), range(n),
-                                      fit.has_depth.astype(np.uint8).tolist(),
-                                      fit.unknown_slots.tolist(), strict=True))
-                fields = (fit.calls, fit.alt_probability, fit.calibrated_alt_probability,
-                          fit.marginal_alt(calibrated=False), fit.marginal_alt(),
-                          fit.supporters, fit.carrier_mass, fit.unseen.astype(np.uint8),
-                          fit.agreement.astype(np.uint8), fit.witness.astype(np.uint8),
-                          fit.row_orientation, fit.orientation_groups)
-                for k in range(len(fit.calls)):
-                    alleles.writerows(zip(repeat(i, width), repeat(stage, width), repeat(k, width),
-                                          range(width), *(a[k].tolist() for a in fields), strict=True))
+        items = enumerate(result.blocks)
+        if distribute is None:
+            for item in items:
+                _rows(writers, *item)
+        else:
+            for chunk in distribute(_encode, items):
+                for stream, text in zip(streams, chunk, strict=True):
+                    stream.write(text)
     if counts is None:
         counts = ambiguity_counts(result)
     with (folder/"summary.json").open("x", encoding="utf-8") as stream:
         json.dump(_summary(result, counts), stream, allow_nan=False, indent=2)
         stream.write("\n")
-    return [*names, "summary.json"]
+    return [*_HEADERS, "summary.json"]

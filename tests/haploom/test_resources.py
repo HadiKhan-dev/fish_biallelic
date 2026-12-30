@@ -307,6 +307,61 @@ def test_parked_chromosome_can_widen_while_peer_cannot_fit_after_readers_drain(r
 
 
 @pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="concurrent calls")
+def test_lazy_pool_reserves_only_memory_while_a_peer_uses_all_cpus():
+    node = NodeBudget(2, 100, resident_bytes=0)
+    with resources._workload(node, 2, 100, 1) as owner, resources._workload(node, 2, 100, 1) as peer:
+        with peer.setup(2, workspace=30):
+            assert not owner.reserve_pool(2, 20, 31)
+            assert owner.reserve_pool(2, 20, 30)
+            snap = node.snapshot()
+            assert snap.cpus == 2 and snap.reserved_bytes == 70
+            assert not owner.take(1)
+        assert node.snapshot().cpus == 0 and node.snapshot().reserved_bytes == 40
+        assert owner.take(60)
+        owner.release(60)
+        owner.worker_ready(1)
+        owner.worker_ready(2)
+        owner.retired(40)
+    assert node.snapshot().reserved_bytes == 0
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="concurrent calls")
+def test_lazy_worker_startup_uses_live_headroom_until_its_reply():
+    node = NodeBudget(2, 200, resident_bytes=0, available_bytes=lambda: 100)
+    with resources._workload(node, 2, 200, 1) as owner, resources._workload(node, 2, 200, 1) as peer:
+        with peer.setup(2, workspace=30):
+            assert not owner.reserve_pool(2, 20, 31)
+            assert owner.reserve_pool(2, 20, 30)
+        assert not owner.take(61)
+        owner.worker_ready(1)
+        assert owner.starting == 20 and owner.take(61)
+        owner.release(61)
+        owner.worker_ready(2)
+        owner.retired(40)
+    assert node.snapshot().reserved_bytes == 0
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="concurrent calls")
+def test_earlier_feasible_peer_precedes_a_lazy_team_on_a_busy_node():
+    node = NodeBudget(2, 100, resident_bytes=0)
+    with (resources._workload(node, 2, 100, 1) as holder,
+          resources._workload(node, 2, 100, 1) as peer,
+          resources._workload(node, 2, 100, 1) as owner):
+        with holder.setup(2, workspace=30):
+            assert not peer.take(50)
+            assert not owner.reserve_pool(2, 20, 10)
+            assert owner.waiting and not owner.short
+        assert peer.take(50)
+        assert owner.reserve_pool(2, 20, 10)
+        assert node.snapshot().cpus == 1 and node.snapshot().reserved_bytes == 90
+        peer.release(50)
+        owner.worker_ready(1)
+        owner.worker_ready(2)
+        owner.retired(40)
+    assert node.snapshot().reserved_bytes == 0
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="concurrent calls")
 def test_index_reserve_checks_workspace_and_preserves_fairness_for_feasible_waiter():
     node = NodeBudget(2, 100, resident_bytes=0)
     with resources._workload(node, 2, 100, 1) as owner, resources._workload(node, 2, 100, 1) as peer:
@@ -339,3 +394,60 @@ def test_fixed_team_relinquishes_failed_extra_request_before_first_worker_parks(
         team.retired(40)
         for _ in range(3):
             peer.release(0)
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 4, reason="expand a team within a four-core grant")
+def test_uniform_expansion_uses_one_fresh_measurement_and_returns_every_byte():
+    samples = []
+    free = 8*_WORKER
+
+    def available():
+        samples.append(free)
+        return free
+
+    node = NodeBudget(4, 8*_WORKER, resident_bytes=0, available_bytes=available)
+    with resources._workload(node, 4, node.capacity, 2) as client, client.setup(workspace=_WORKER):
+        for extra, slots in ((3, 4), (1, 2), (0, 1), (2, 3)):
+            free = (extra+1)*_WORKER
+            samples.clear()
+            with pytest.raises(InterruptedError):
+                with client.expand(4, _WORKER) as size:
+                    assert size == slots
+                    assert samples == [free]
+                    usage = node.snapshot()
+                    assert usage.cpus == size
+                    assert usage.reserved_bytes == usage.active_bytes == size*_WORKER
+                    raise InterruptedError
+            assert (client.cpus, client.held, client.active) == (1, _WORKER, _WORKER)
+    assert node.snapshot().cpus == node.snapshot().reserved_bytes == 0
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 4, reason="two teams require a four-core grant")
+def test_waiting_peer_precedes_a_multi_slot_expansion():
+    node = NodeBudget(4, 8*_WORKER, resident_bytes=0)
+    with (resources._workload(node, 4, node.capacity, 2) as first, first.setup(),
+          resources._workload(node, 4, node.capacity, 2) as second, second.setup()):
+        with first.expand(3, _WORKER) as n:
+            assert n == 3 and second.take(_WORKER) is None
+        with first.expand(4, _WORKER) as n:
+            assert n == 1 and node.snapshot().cpus == 2
+        with second.expand(4, _WORKER) as n:
+            assert n == 3 and node.snapshot().active_bytes == 2*_WORKER
+    assert node.snapshot().cpus == node.snapshot().reserved_bytes == 0
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 4, reason="three spare CPUs and an active peer")
+def test_smaller_team_can_only_catch_up_to_a_peer_with_an_earlier_turn():
+    node = NodeBudget(4, 8*_WORKER, resident_bytes=0)
+    with (resources._workload(node, 4, node.capacity, 2) as batch,
+          resources._workload(node, 4, node.capacity, 2) as peer, peer.setup(workspace=_WORKER)):
+        assert batch.take(_WORKER, width=3) == 3
+        assert peer.take(_WORKER) is None and peer.waiting
+        batch.release(3*_WORKER, slots=3)
+        # Three CPUs are free, but taking any more than one would pass
+        # the earlier request. Verify a new loan before that peer clears.
+        assert batch.take(_WORKER, width=3) == 1
+        assert node.snapshot().cpus == 2 and peer.take(_WORKER)
+        peer.release(_WORKER)
+        batch.release(_WORKER)
+    assert node.snapshot().cpus == node.snapshot().reserved_bytes == 0

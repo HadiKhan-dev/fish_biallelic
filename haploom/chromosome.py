@@ -472,38 +472,52 @@ def _reselect(data, blocks, grid, panel, update, *, row_room, scored, selection_
     return [block for block, _ in revised], changes
 
 
-def _disputed_sites(blocks, grid, paths, rivals, intervals, calls):
-    """Withhold only actual content disagreements among tied assignments.
+def _projection(blocks, grid, paths, revised):
+    """Project each assignment's witnessed edits onto its own local rows."""
+    from .local import WITHHOLD
 
-    A change in multiplicity identifies the affected aliases. The rows
-    present only on the other side are the possible replacements. A
-    column shared by all replacements is unaffected by the choice.
-    """
-    conflict = np.zeros_like(calls, dtype=bool)
-    bins = np.repeat(np.arange(len(blocks)), np.diff(grid.spans).ravel())
-    axis = np.concatenate([b.indices for b in blocks])
-    for event in intervals:
-        if event["kind"] != "content":
-            continue
-        a = np.searchsorted(axis, event["first"])
-        b = np.searchsorted(axis, event["last"], side="right")
-        t = np.searchsorted(grid.starts, a)
-        x, y = paths[t], rivals[event["alternative"]].paths[t]
-        copies = np.bincount(y, minlength=grid.rows[t])
-        if "omitted_label" in event:
-            copies[event["omitted_label"]] -= 1
-        more = copies > np.bincount(x, minlength=grid.rows[t])
-        block = bins[t]
-        first = a-grid.starts[grid.spans[block,0]]
-        replacement = blocks[block].selected.calls[more,first:first+b-a]
-        for row in event["rows"]:
-            conflict[row,a:b] |= (replacement != calls[row,a:b]).any(axis=0)
-    return conflict
+    origin = np.zeros_like(revised.calls, dtype=np.uint8)
+    calls, alt = _content(blocks, grid, paths, origin=origin)
+    supported = revised.calls >= 0
+    changed = supported & (calls != revised.calls)
+    origin[calls >= 0] |= LOCAL
+    origin[supported] |= REFIT
+    origin[changed & (calls < 0)] = REFIT | FILLED
+    origin[changed & (calls >= 0)] = REFIT | REPLACED
+    origin[supported & revised.split] |= SPLIT
+    calls[supported] = revised.calls[supported]
+    alt[supported] = revised.alt_probability[supported]
+    withheld = (calls < 0).astype(np.uint8)
+    # A shared local placeholder cannot supply a bit to a path whose
+    # own carrier evidence remains ambiguous after conditioning.
+    withheld[revised.disputed] |= 4
+    alt[revised.disputed] = revised.alt_probability[revised.disputed]
+    calls[revised.disputed] = -1
+    if revised.conditioned is not None:
+        # Only a surviving claim can be challenged by the whole signed
+        # likelihood. At either endpoint of a convex weighting of the
+        # same-data estimates, the proposed direction must beat abstention.
+        # Keep the weaker support and neutralize conflicting signs.
+        tested = np.isfinite(revised.conditioned)
+        p = revised.conditioned[tested]
+        bit = calls[tested] == 1
+        prior = alt[tested]
+        value = np.where(bit, np.maximum(.5, np.minimum(prior, p)),
+                         np.minimum(.5, np.maximum(prior, p)))
+        alt[tested] = value
+        origin[tested] |= REFIT
+        weak = tested.copy()
+        weak[tested] = np.maximum(value, 1.-value) < 1.-WITHHOLD
+        withheld[weak] |= 4
+        calls[weak] = -1
+        origin[weak] = 0
+        changed |= weak
+    return calls, alt, withheld, origin, (changed | revised.disputed).any(axis=0)
 
 
 def _assemble(data, blocks, source, morgans, mass, map_work, rounds, *, row_room=None, selection_maps=None,
               progress=None, cuts=None):
-    from . import path_calibration, path_identity, path_refit
+    from . import path_calibration, path_hierarchy, path_identity, path_refit
 
     # Origin, replacement and competing leaders need identical marker
     # partitions. Freeze before conditioning and replay any edits on it.
@@ -571,63 +585,57 @@ def _assemble(data, blocks, source, morgans, mass, map_work, rounds, *, row_room
             if not event["changed"]:
                 break
 
-    # Both fresh and resumed fits refit alleles once on the selected paths.
-    if searched is None:
-        searched = path_search.reconstruct(grid, current, data, morgans, row_room)
+    # Both fresh and resumed fits use the same search and conditional release.
+    if searched is None or isinstance(searched, path_hierarchy.Continuation):
+        levels = getattr(progress, "levels", None)
+        with (levels(saved, searched) if levels else nullcontext({})) as options:
+            searched = path_search.reconstruct(grid, current, data, morgans, row_room, **options)
+        del options
         if progress is not None:
             progress.save(saved, searched)
     panel, events, rivals = searched
     del saved
     events.extend(leaders)
     trace.extend(dict(row, iteration=iteration) for row in events)
-    revised, comparison, _ = path_refit.challenge(data, current, grid, panel, map_work=map_work)
-    trace.append(dict(comparison, iteration=iteration))
+    revised, comparison, best_fit = path_refit.challenge(data, current, grid, panel, map_work=map_work)
+    trace.append(dict(comparison, iteration=iteration, best_fit=best_fit.frequency_trace()))
     paths = panel.paths
-    origin = np.zeros_like(revised.calls, dtype=np.uint8)
-    calls, alt = _content(current, grid, paths, origin=origin)
-    # The original individual releases remain in the discovery product.
-    # Only carrier-supported updates can supply an allele in this product.
-    supported = revised.calls >= 0
-    changed = supported & (calls != revised.calls)
-    filled = changed & (calls < 0)
-    replaced = changed & (calls >= 0)
-    origin[calls >= 0] |= LOCAL
-    origin[supported] |= REFIT
-    origin[filled] = REFIT | FILLED
-    origin[replaced] = REFIT | REPLACED
-    origin[supported & revised.split] |= SPLIT
-    trace.append(dict(operation="refit", observed=int(supported.sum()),
-                      filled=int(filled.sum()), replaced=int(replaced.sum()),
-                      split=int(revised.split.sum())))
-    calls[supported] = revised.calls[supported]
-    alt[supported] = revised.alt_probability[supported]
-    link = path_identity.identity(grid, panel, rivals, indices)
+    calls, alt, withheld, origin, edits = _projection(current, grid, paths, revised)
+    trace.append(dict(operation="refit", observed=int(np.count_nonzero(origin & REFIT)),
+                      filled=int(np.count_nonzero(origin & FILLED)),
+                      replaced=int(np.count_nonzero(origin & REPLACED)),
+                      split=int(np.count_nonzero(origin & SPLIT))))
+    del revised
+
+    def project(other):
+        revision, _, _ = path_refit.challenge(data, current, grid, other, map_work=map_work)
+        words, _, _, _, changed = _projection(current, grid, other.paths, revision)
+        return words, changed
+
+    link = path_identity.identity(grid, panel, rivals, indices, released=(calls, edits), project=project)
     trace.append(dict(operation="identity", intervals=link.intervals))
-    withheld = (calls < 0).astype(np.uint8)
-    conflict = _disputed_sites(current, grid, paths, rivals, link.intervals, calls)
-    withheld[conflict] |= 2
-    # A shared local placeholder cannot supply a bit to a path whose
-    # own carrier evidence remains ambiguous after conditioning.
-    withheld[revised.disputed] |= 4
-    alt[revised.disputed] = revised.alt_probability[revised.disputed]
-    alt[conflict] = .5
+    withheld[link.conflict] |= 2
+    alt[link.conflict] = .5
     calls[withheld != 0] = -1
     origin[withheld != 0] = 0
     reselections = tuple(_local_rows(index, old.selected, proposed.selected, scored.selected)
                          for index, old, proposed, scored in zip(source, blocks, proposals, current, strict=True)
                          if scored is not old)
     bins = np.repeat(source, np.diff(grid.spans).ravel())
-    alternatives = tuple(Alternative(p.paths.T.copy(), p.frequency, p.score) for p in rivals)
+    prices = panel.comparisons(rivals)
+    alternatives = tuple(Alternative(p.paths.T.copy(), p.frequency, prices.get(i, p.score))
+                         for i, p in enumerate(rivals))
     margin = link.margin
-    count_tie = any(h.get("count_margin") is not None and
-                    abs(h["count_margin"]) <= path_search._SCORE_TOLERANCE for h in events)
-    count_tie |= any(h.get("count_ambiguous", False) for h in events)
-    omissions = path_search.omissions(events)
-    verified = panel.converged and not omissions
+    # A full-span batch already appears as detailed terminal events.
+    # Earlier joins supply proposals, not votes against the selected fit.
+    child_omissions = sum(batch["untested"] for event in events if event["operation"] == "assembly level"
+                          for batch in event["batches"] if not batch["terminal"])
+    status = path_search.diagnostics(panel, events)
+    verified = panel.converged and not status["omissions"]
     unissued = np.flatnonzero(~np.any(calls >= 0, axis=1)).tolist()
-    trace.append(dict(operation="decision", score=panel.score, margin=margin, count_ambiguous=count_tie,
-                      omissions=omissions, unissued_rows=unissued, **panel.frequency_trace(),
-                      unresolved=not verified or count_tie or bool(link.flags or unissued)))
+    trace.append(dict(operation="decision", score=panel.score, margin=margin, **status,
+                      child_omissions=child_omissions, unissued_rows=unissued,
+                      unresolved=not verified or status["count_ambiguous"] or bool(link.flags or unissued)))
     return Component(indices,bins,grid.starts,paths.T.copy(),panel.frequency,calls,alt,
                      withheld,link.breaks,alternatives,tuple(trace),verified,link.flags,
                      reselections, origin)
@@ -689,6 +697,7 @@ def workspace(panels, samples, sites, gaps, *, row_room=None, path_room=0, parti
     """
     from .local import ARCHIVE_BYTES
     from .path_sum import scratch_bytes
+    from .path_refit import scratch_bytes as refit_bytes
     from .path_levels import _FAN_IN
 
     if partitioning is None:
@@ -730,7 +739,7 @@ def workspace(panels, samples, sites, gaps, *, row_room=None, path_room=0, parti
         # The search alone retains a centered copy of both channels
         # and a shift per sample and bin. During revision the same four
         # pair planes cover a two-channel edit plus a fit or two flanks.
-        # One 20-byte per site and path revision can stay live within the
+        # One 21-byte per site and path revision can stay live within the
         # active component's 64-byte output reserve until selection.
         # Four further site vectors per row cover the two marker owner
         # assignments, the rendered labels and their gathered indices.
@@ -742,12 +751,23 @@ def workspace(panels, samples, sites, gaps, *, row_room=None, path_room=0, parti
         if row_room:
             archive = ARCHIVE_BYTES*length*row_room**2 + len(group)*(2*samples + 8*(2*samples+1))
             retained += archive
-        base = archive + leader_bytes + 8*(20*length*width + 6*samples*width**2 + 8*bins*width**2)
+        # One block mask per library, plus the fit's selected indices
+        # and temporary coverage reduction on disjoint sibling spans.
+        presence = samples*(len(group)+9*bins+length)
+        base = archive + leader_bytes + presence + 8*(20*length*width + 6*samples*width**2 + 8*bins*width**2)
+        # One depth-first stack at a time. Candidate words use int32,
+        # including an old and a doubled buffer during growth. Across
+        # simultaneous roles and both assignments their actual counts
+        # sum to at most the shared number of complete scores.
+        k = int(width)-1
+        scores = 2*k*k.bit_length()**2
+        base += 8*(length*(6*width + 5) + 4*scores) + 12*length*scores
         # Disjoint intervals per ordered donor pair in three families.
         # Include candidate tuples, priority arrays, prefix costs and
         # the screened frontier. Per-lane labels fit the tract scratch.
         if len(group) > 1:
             base += 1024*bins*width**2
+            scratch = max(scratch, refit_bytes(samples, k, span))
         # Keep the L1 joined/refined words and tied coarse nominations
         # before the interval records and released alternatives are built.
         if len(group) > 2:

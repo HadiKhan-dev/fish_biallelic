@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cached_property
 from hashlib import blake2b
+from math import isqrt
 from operator import call
 from typing import TYPE_CHECKING
 
@@ -24,6 +25,7 @@ from .observation_law import (
     pilot_scores,
     starting_copy_mass,
 )
+from .scenario import DEFAULT_DISCOVERY_CM, discovery_morgans
 
 if TYPE_CHECKING:
     from .local_release import Calibration, LocalRelease
@@ -33,9 +35,15 @@ if TYPE_CHECKING:
 # same loss tradeoff when challenging an apparent private allele.
 WITHHOLD = .1
 
-# One retained local fit per projected site and squared reservation width.
-# The release measures actual use before materializing tied predictions.
-ARCHIVE_BYTES = 32
+# Start with space for two one-byte arrays per squared row and site.
+# These cover a candidate's binary word and its loss mask. The release
+# measures all arrays and asks for more space before materializing ties.
+ARCHIVE_BYTES = 2
+
+
+def archive_rows(size, width):
+    """Least row reservation covering the array bytes for a projection."""
+    return 1 + isqrt((size-1) // (ARCHIVE_BYTES*width))
 
 
 @dataclass(frozen=True)
@@ -112,8 +120,9 @@ class ContigPanels:
 
 def kernel_tasks():
     return (
-        "local-cuts", "local-emissions", "local-copy",
-        "local-birth-cells", "local-birth", "local-flow", "local-swap", "local-phase",
+        "local-cuts", "local-roles", "local-emissions", "local-copy",
+        "local-intervals", "local-separation", "local-birth-cells", "local-birth",
+        "local-flow", "local-swap", "local-phase", "local-paired-edits", "local-children", "local-mates",
         "dosage-frequencies", "pilot-pairs",
     )
 
@@ -144,6 +153,16 @@ def _holdout(depth, observed):
     return rows[stop:], rows[:stop]
 
 
+def _libraries(block, rows):
+    """Keep the full map and reorder every library-indexed observation together."""
+    def take(values):
+        return None if values is None else values[rows]
+
+    return replace(block, log_gl=block.log_gl[rows], observed=block.observed[rows],
+                   background=np.broadcast_to(block.background, block.log_gl.shape)[rows],
+                   heterozygote_skew=take(block.heterozygote_skew), persistence=take(block.persistence))
+
+
 def _split(data):
     """Train the panel and nuisance law without the validation rows.
 
@@ -156,17 +175,10 @@ def _split(data):
         return None
     train, test = rows
 
-    def subset(rows):
-        def take(x):
-            return None if x is None else x[rows]
-
-        return replace(raw, log_gl=raw.log_gl[rows], observed=raw.observed[rows],
-                       heterozygote_skew=take(raw.heterozygote_skew), persistence=take(raw.persistence))
-
-    training = subset(train)
+    training = _libraries(raw, train)
     full, background = cohort(training.log_gl, training.observed, leave_one_out=True)
     return (replace(training, background=background),
-            replace(subset(test), background=np.broadcast_to(full, (len(test), *full.shape))), test)
+            replace(_libraries(raw, test), background=np.broadcast_to(full, (len(test), *full.shape))), test)
 
 
 def _redraw(gl, background, rate, skew):
@@ -196,16 +208,13 @@ def _mixed(block, rate):
     return replace(block, log_gl=mixed, heterozygote_skew=skew)
 
 
-def _fit_panel(block, swapped, rate, mass, *, starts=(), context=None, discovery=None, feedback=False):
+def _fit_panel(block, swapped, rate, mass, *, starts, context, initial, feedback):
     """Search in canonical coordinates and return every candidate in input coding."""
     from .local_blocks import _ROUNDING, prepare_block
     from .local_search import search_panel
 
     view, axis = prepare_block(block, swapped=swapped)
-    n = int(axis.active.sum())
-    length = len(axis.site_index)
-    if not n:
-        return None
+    n, length = view.observed.shape
 
     def bits(x):
         # An unresolved start nominates the same physical allele under
@@ -222,11 +231,9 @@ def _fit_panel(block, swapped, rate, mass, *, starts=(), context=None, discovery
     # At most two sampled copies per active individual and one row per
     # distinct binary string. Avoid a giant power on a long block.
     limit = min(2*n, 1 << min(length, (2*n).bit_length()))
-    if discovery is not None:
-        discovery = tuple(bits(x) for x in _frontier(discovery))
     search = search_panel(_mixed(view, rate), max_founders=limit, mass=mass,
                           starts=tuple(bits(x) for x in starts), context=context,
-                          discovery=discovery, feedback=feedback)
+                          initial=initial, feedback=feedback)
 
     def restore(candidate):
         return replace(candidate, panel=axis.alleles(candidate.panel))
@@ -234,20 +241,82 @@ def _fit_panel(block, swapped, rate, mass, *, starts=(), context=None, discovery
     return replace(search, candidates=tuple(map(restore, search.candidates))), axis.sites(axis.unoriented)
 
 
-def _release(block, swapped, outlier, mass, *, starts=(), context=None, discovery=None, feedback=False):
+def _release(block, swapped, outlier, mass, *, starts=(), context=None, initial=False, feedback=False):
     from .local_release import release
 
-    result = _fit_panel(block, swapped, outlier, mass, starts=starts, context=context,
-                        discovery=discovery, feedback=feedback)
-    if result is None:
+    # A library with no observations contributes probability one for
+    # every panel. Exclude it before pricing the absent copy, ordering
+    # the evidence and nominating rows. Restore only the public axes.
+    active = block.observed.any(axis=1)
+    n = int(active.sum())
+    if not n:
         return None
-    search, unoriented = result
-    return release(_mixed(block, outlier), search, mass, context=context, unoriented=unoriented)
+    if n < len(active):
+        block = _libraries(block, active)
+    if mass is None:
+        mass = starting_copy_mass(n)
+    search, unoriented = _fit_panel(block, swapped, outlier, mass, starts=starts, context=context,
+                                    initial=initial, feedback=feedback)
+    result = release(_mixed(block, outlier), search, mass, context=context, unoriented=unoriented)
+    if n == len(active):
+        return result
+    slots = np.full(len(active), 2, result.unknown_slots.dtype)
+    slots[active] = result.unknown_slots
+    return replace(result, has_depth=active, unknown_slots=slots)
 
 
-def _discover(data, outlier):
-    block = data.block
-    return _release(block, data.swapped, outlier, starting_copy_mass(len(block.observed)))
+@dataclass(frozen=True)
+class _Validation:
+    """A single fit on the training libraries, independent of pooled estimates.
+
+    The pilot learns the outlier rate from strict predictions. Conditional
+    on that rate, calibration compares a shared founder error to ordinary
+    observation error. Only binary nominations pass into the full search.
+    """
+    data: Projected
+
+    @cached_property
+    def split(self):
+        return _split(self.data)
+
+    @cached_property
+    def mass(self):
+        return starting_copy_mass(len(self.split[0].observed))
+
+    @cached_property
+    def training(self):
+        return _release(self.split[0], self.data.swapped, STRICT_RATE, self.mass)
+
+    @cached_property
+    def conditioned(self):
+        return _mixed(self.split[1], STRICT_RATE)
+
+    def nominations(self):
+        from .local_release import forecasts
+
+        if self.split is None:
+            return (), ()
+        return _frontier(self.training.search), forecasts(self.training)
+
+    def validate(self, previous, outlier):
+        from .local_release import heldout
+
+        starts, forecast = self.nominations() if previous is None else previous
+        if not forecast:
+            return starts, ()
+        test = _mixed(self.split[1], outlier)
+        return starts, (heldout(forecast, test, self.mass),)
+
+
+def _discover(data, outlier, previous=None):
+    """Profile nominations on all libraries before pooling chromosome exposure.
+
+    Without a nonempty validation fold the data themselves must supply
+    the first proposals. Such a block contributes no calibration terms.
+    """
+    starts, terms = _Validation(data).validate(previous, outlier)
+    fit = _release(data.block, data.swapped, outlier, None, starts=starts, initial=bool(starts))
+    return fit, terms
 
 
 # Keep nearby alternatives within ten nats as well as every count's
@@ -263,27 +332,11 @@ def _frontier(search):
 
 
 def _select(data, initial, outlier, mass, context=None):
-    """Challenge discovery's nominations with the independent training leaders.
-
-    Train without any all-sample start. Only after scoring the held-out
-    observations can training rows go forward as alternative starts.
-    No training score or frequency enters the full-cohort comparison.
-    """
-    from .local_release import heldout
-
+    """Grow and repair under the pooled copy mass with every observed library."""
     if initial is None:
-        return None, ()
-    terms = starts = ()
-    split = _split(data)
-    if split is not None:
-        train, test, _ = split
-        training = _release(train, data.swapped, outlier, mass, context=context)
-        terms = (heldout(training, _mixed(test, outlier), mass),)
-        starts = tuple(c.panel for c in training.search.candidates[:training.tied])
-        del training, train, test, split
-    selected = _release(data.block, data.swapped, outlier, mass, starts=starts,
-                        discovery=initial.search, context=context)
-    return selected, terms
+        return None
+    return _release(data.block, data.swapped, outlier, mass,
+                    starts=_frontier(initial.search), context=context)
 
 
 def _linked_marks(marked, rho):
@@ -303,29 +356,14 @@ def _linked_marks(marked, rho):
     return live
 
 
-def _linked(block, depth, bp, curve, samples=None):
-    """Rebind incoming edges between consecutive observations under this mask.
+def _linked(block, depth, bp, curve):
+    """Bind the physical edges between successive observations of this projection."""
+    from .read_overlap import roles
 
-    A missing site passes the role through. Between observed sites use the
-    fitted overlap for their full physical separation times the fraction
-    of the deeper read pool that can be paired with the shallower one.
-    """
     if curve is None:
         return block
-    upper, weights = curve
-    seen = block.observed
-    rho = np.ones(seen.shape)
-    rho[:, :1] = 0.
-    rho[seen] = 0.
-    row, site = np.nonzero(seen)
-    source = row if samples is None else samples[row]
-    d = depth[source, site]
-    lag = np.searchsorted(upper, np.abs(np.diff(bp[site])))
-    valid = (row[:-1] == row[1:]) & (lag < len(upper))
-    a, b = d[:-1][valid], d[1:][valid]
-    overlap = weights[source[1:][valid], lag[valid]]
-    rho[row[1:][valid], site[1:][valid]] = overlap * (np.minimum(a, b) / np.maximum(a, b))
-    return replace(block, heterozygote_skew=np.where(seen, block.heterozygote_skew, 0.), persistence=rho)
+    rho = roles(block.observed, depth, bp, curve)
+    return replace(block, heterozygote_skew=np.where(block.observed, block.heterozygote_skew, 0.), persistence=rho)
 
 
 def _projected(block, depth, bp, swapped, sharing, reach_bp=None):
@@ -341,11 +379,11 @@ def _projected(block, depth, bp, swapped, sharing, reach_bp=None):
 
 
 def _inputs(log_gl, background, observed, gaps, discovery, information, depth, bp, swapped,
-            heterozygote_skew=None, sharing=None, reach_bp=None):
+            heterozygote_skew=None, sharing=None, reach_bp=None, *, target_cm=DEFAULT_DISCOVERY_CM):
     """In-memory numerical interface. The managed reader supplies one tile at a time."""
     from .local_blocks import partition, project
 
-    spans = partition(gaps, discovery, information)
+    spans = partition(gaps, discovery, information, target_morgans=discovery_morgans(target_cm))
 
     def load(i):
         start, stop = spans[i]
@@ -360,52 +398,58 @@ def _inputs(log_gl, background, observed, gaps, discovery, information, depth, b
 
 def discover(log_gl, background, observed, gaps, discovery, information, *, outlier,
              depth, bp, swapped=None, contexts=None, map_blocks=map, heterozygote_skew=None,
-             sharing=None) -> ContigPanels:
+             sharing=None, target_cm=DEFAULT_DISCOVERY_CM) -> ContigPanels:
     """Infer one bounded chromosome on fixed upstream evidence, with no truth inputs.
 
     Axes are QC-retained positions. Contexts, if supplied, are external
     predictions keyed by block number on the projected input coordinates.
     Supply the ordered founder contrast and fitted read sharing together
-    with raw per-cell depth. The managed runner reads one bounded tile.
+    with raw per-cell depth. Use -1 when either AD entry is missing.
+    The managed runner reads one bounded tile.
     """
     spans, load = _inputs(log_gl, background, observed, gaps, discovery, information, depth, bp, swapped,
-                          heterozygote_skew, sharing)
+                          heterozygote_skew, sharing, target_cm=target_cm)
 
     return _contig(spans, load, outlier, contexts, map_blocks)
 
 
-def _contig(spans, load, outlier, contexts, map_blocks, progress=None, execute=call):
+def _contig(spans, load, outlier, contexts, map_blocks, progress=None, execute=call, previous=None):
     from .local_release import calibrate, fit_calibration
+
+    def collect(work, stage):
+        # Completion order decides when the owner can save a block.
+        # Genomic order alone determines every reduction and handoff.
+        if progress is None:
+            return list(map_blocks(work, range(len(spans))))
+        saved = getattr(progress, stage)
+        missing = [i for i in range(len(spans)) if i not in saved]
+        save = getattr(progress, "append_" + stage)
+        for _ in map_blocks(work, missing, commit=save):
+            pass
+        return [saved[i] for i in range(len(spans))]
 
     def first(i):
         at, data = load(i)
-        return at, execute(_discover, data, outlier)
+        saved = previous(at, data) if previous is not None else None
+        return at, *execute(_discover, data, outlier, saved)
 
-    # Resume prefixes belong to the publication owner. Compute new units
-    # with the same fit and the same ordered reduction.
-    fitted = progress.initial if progress is not None else []
-    push = progress.append_initial if progress is not None else fitted.append
-    for item in map_blocks(first, range(len(fitted), len(spans))):
-        push(item)
-    support = CopySupport.pool(fit.exposure for _, fit in fitted if fit is not None)
+    fitted = collect(first, "initial")
+    support = CopySupport.pool(fit.exposure for _, fit, _ in fitted if fit is not None)
 
     def select(i):
-        at, initial = fitted[i]
+        at, initial, _ = fitted[i]
         ctx = None if contexts is None else contexts.get(i)
-        selected, terms = execute(_select, load(i)[1], initial, outlier, support.mass, ctx)
-        return LocalResult(*spans[i], at, initial, selected), terms
+        selected = execute(_select, load(i)[1], initial, outlier, support.mass, ctx)
+        return LocalResult(*spans[i], at, initial, selected)
 
-    chosen = progress.selected if progress is not None else []
-    push = progress.append_selected if progress is not None else chosen.append
-    for item in map_blocks(select, range(len(chosen), len(spans))):
-        push(item)
-    calibration = fit_calibration(terms for _, terms in chosen)
+    chosen = collect(select, "selected")
+    calibration = fit_calibration(terms for _, _, terms in fitted)
     blocks = tuple(b if b.selected is None else replace(b, selected=calibrate(b.selected, terms, calibration))
-                   for b, terms in chosen)
+                   for b, (_, _, terms) in zip(chosen, fitted, strict=True))
     return ContigPanels(blocks, support.unexplained, support.copies, support.mass, calibration)
 
 
-def _pilot_prediction(data):
+def _pilot_prediction(fold):
     """Strict prediction on disjoint individuals and stretches of each chromosome.
 
     Condition on the chromosome's QC and block layout. A held-out individual's
@@ -417,44 +461,53 @@ def _pilot_prediction(data):
     from .local_copy import copying
     from .local_release import predictions
 
-    split = _split(data)
-    if split is None:
+    if fold.split is None:
         return None
-    train, test, indices = split
-    mass = starting_copy_mass(len(train.observed))
-    training = _release(train, data.swapped, STRICT_RATE, mass)
+    data = fold.data
+    _, test, indices = fold.split
     known = np.zeros_like(test.log_gl)
     absent = np.zeros_like(known)
-    support = test.observed
+    eligible = np.zeros_like(test.observed)
+    depth = data.depth[indices]
+    curve = None if data.curve is None else (data.curve[0], data.curve[1][indices])
     # Hold an exactly symmetric centre so reversing the input cannot move
-    # a boundary. An empty flank supplies only the fitted frequency prior.
+    # a boundary. A population prior without independent flanks cannot
+    # distinguish dictionary absence from systematic observation error.
     width = len(data.bp)
     rank = np.arange(width)
     centre = np.minimum(rank, width-1-rank) >= width//4
-    conditioned = _mixed(test, STRICT_RATE)
-    ties = tuple(predictions(training))
+    ties = None
     for target in (centre, ~centre):
         if not target.any():
             continue
-        context = support & ~target
+        allowed = np.broadcast_to(~target, test.observed.shape)
         if data.reach_bp is not None:
             bp = data.bp
             pos = np.sort(bp[target])
             around = np.searchsorted(pos, bp)
             distance = np.minimum(abs(bp - pos[np.maximum(0, around-1)]),
                                   abs(bp - pos[np.minimum(around, len(pos)-1)]))
-            context &= distance > data.reach_bp[indices, None]
-        block = _linked(replace(conditioned, observed=context), data.depth, data.bp, data.curve, indices)
+            allowed = allowed & (distance > data.reach_bp[indices, None])
+        context = test.observed & allowed
+        eligible[:, target] = context.any(axis=1)[:, None]
+        if not (eligible[:, target] & test.observed[:, target]).any():
+            # The scored mask is empty. Supply a normalized, uninformative
+            # prediction and skip fitting the dictionary until it is needed.
+            absent[:, target] = test.background[:, target]
+            continue
+        if ties is None:
+            ties = tuple(predictions(fold.training))
+        block = _linked(replace(fold.conditioned, observed=context), depth, data.bp, curve)
         for candidate, probability, orientation, groups in ties:
-            fit = copying(block, candidate.panel, candidate.frequency, mass, details=True,
+            fit = copying(block, candidate.panel, candidate.frequency, fold.mass, details=True,
                           probability=probability, orientation=orientation, groups=groups)
             known[:, target] += fit.soft_known[:, target] / len(ties)
             absent[:, target] += fit.soft_unexplained[:, target] / len(ties)
-    return test, support, known, absent, indices
+    return test, test.observed & eligible, known, absent, indices
 
 
-def _strict_fit(data):
-    prediction = _pilot_prediction(data)
+def _strict_fit(fold):
+    prediction = _pilot_prediction(fold)
     if prediction is None:
         return None
     test, support, known, absent, _ = prediction
@@ -488,10 +541,10 @@ def _single_pilot(spans, bp, contig=""):
 
 def pilot(log_gl, background, observed, gaps, discovery, information, *,
           depth, bp, swapped=None, contig="", reach_bp=None, map_blocks=map,
-          heterozygote_skew=None, sharing=None):
+          heterozygote_skew=None, sharing=None, target_cm=DEFAULT_DISCOVERY_CM):
     """Use the same contig key and physical read reach as a managed single-contig fit."""
     spans, load = _inputs(log_gl, background, observed, gaps, discovery, information, depth, bp, swapped,
-                          heterozygote_skew, sharing, reach_bp)
+                          heterozygote_skew, sharing, reach_bp, target_cm=target_cm)
     selected = _single_pilot(spans, bp, contig)
-    results = map_blocks(lambda i: _strict_fit(load(i)[1]), selected)
+    results = map_blocks(lambda i: _strict_fit(_Validation(load(i)[1])), selected)
     return estimate_outliers(x for x in results if x is not None)

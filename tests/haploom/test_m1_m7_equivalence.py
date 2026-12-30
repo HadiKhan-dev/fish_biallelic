@@ -688,6 +688,54 @@ def _release(case, monkeypatch, rivals=()):
     return component
 
 
+@pytest.mark.parametrize("mode, call", [
+    ("hole", -1), ("plus-alt", 1), ("plus-ref", 0), ("untagged", 1), ("adjacent", -1)])
+def test_conditional_release_prices_the_other_carriers_and_their_read_roles(monkeypatch, mode, call):
+    w = 12
+    site = 2*w-1
+    h = np.repeat(np.arange(2, dtype=np.int8)[:, None], 3*w, axis=1)
+    seen = np.ones((8, 3*w), bool)
+    seen[6:, :w] = seen[6:, 2*w:] = False
+    depth = np.full_like(seen, 2, int)
+    if mode in ("plus-alt", "plus-ref"):
+        depth[4 if mode == "plus-alt" else 6, site] += 1
+    if mode == "untagged":
+        seen[6:, w:site] = False
+    if mode == "adjacent":
+        # Only the other end of the same fragment identifies this slot.
+        # It must not witness a call but belongs in the signed likelihood.
+        depth[:] = 1
+        h[:, site-1] = 0
+        seen[6:, w:site] = False
+        seen[6:, site-2] = True
+    gl = _dosage_gl([(0, 0)]*4 + [(1, 1)]*4, h, depth=depth)
+    gl[6:, site] = gl[6:, site, ::-1]
+    h[1, site] = 0 if mode in ("plus-alt", "plus-ref") else -1
+    case = _problem(np.split(h, 3, axis=1), gl, [[0]*3, [1]*3], observed=seen, depth=depth, mass=.0001)
+    if mode == "adjacent":
+        weights = np.zeros((8, 2))
+        weights[6:, 1] = 1.
+        sharing = SimpleNamespace(upper_bp=np.array([20, 40]), weights=weights,
+                                  reach_bp=(40*weights[:, 1]).astype(np.int64))
+        skew = .98*np.sign(gl[..., 0]-gl[..., 2])
+        case.data = path_data.prepare_data(gl, case.data.background, seen, case.data.bp, depth=depth*seen,
+                                           sharing=sharing, outlier=0., heterozygote_skew=skew,
+                                           gaps=np.diff(case.morgans))
+    component = _release(case, monkeypatch)
+    assert component.calls[1, site] == call
+    p = component.alt_probability[1, site]
+    if mode == "hole":
+        assert .49 < p < .51
+    elif mode == "adjacent":
+        assert .8 < p < .89
+    elif mode == "plus-ref":
+        assert .005 < p < .03
+    elif mode == "plus-alt":
+        assert .98 < p < .999
+    else:
+        assert p > .99
+
+
 def test_rec24_removing_sole_independent_flanking_witness_withholds_call(monkeypatch) -> None:
     """Remove only the flank that identifies the two disputed slots."""
     w = 6
@@ -702,6 +750,12 @@ def test_rec24_removing_sole_independent_flanking_witness_withholds_call(monkeyp
     fitted = _conditional(complete)
     np.testing.assert_array_equal(fitted.calls[:, complete.target], target)
     assert fitted.split[:, complete.target].all()
+    # Before the middle is repaired, an exterior reversal appears to
+    # improve the score. After repair it loses more than 27 nats. Verify
+    # that restoring the outer tags keeps both identifiable intervals.
+    repaired = _release(complete, monkeypatch)
+    np.testing.assert_array_equal(repaired.calls[:, :w], b0)
+    np.testing.assert_array_equal(repaired.calls[:, complete.target], target)
 
     seen = np.ones(gl.shape[:2], bool)
     seen[3:, :w] = False

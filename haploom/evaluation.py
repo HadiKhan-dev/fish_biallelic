@@ -8,7 +8,7 @@ import csv
 import json
 import shutil
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -201,10 +201,12 @@ def _labels(row, at, truth):
     return window[starts[use]], errors[:, use] < best[use] + _WINDOW_LABEL_MARGIN
 
 
-def _coverage(windows, labels, gaps, marks=None):
+def _coverage(windows, labels, gaps, marks=None, *, endpoints=None):
     """A single row must support the founder through every intervening label.
 
     Each possible pair ends at a truth window with a single known predecessor.
+    The endpoints may have to be unique. Intervening sets must
+    still include this founder, even if other founders also match.
     Only the last three labelled windows can reach it. A component split
     starts a fresh row, so two fragments can never cover a missing join.
     """
@@ -212,6 +214,8 @@ def _coverage(windows, labels, gaps, marks=None):
     for step in range(1, min(_WINDOW_MAX_GAP+1, len(windows))):
         ends = windows[step:]
         same = gaps[:, ends] == ends - windows[:-step]
+        if endpoints is not None:
+            same &= endpoints[step:] & endpoints[:-step]
         for i in range(step+1):
             same &= labels[:, i:i+len(ends)]
         source, j = np.nonzero(same)
@@ -245,15 +249,15 @@ def _score_unit_windows(calls, at, truth, wtruth, *, flags=None, map_work=map):
             count[f"window_set_{kind}_wrong"] = int(np.count_nonzero(use & ~shared))
 
         chosen = sizes == 1
-        unique, labels = windows[chosen], labels[:, chosen]
+        unique = windows[chosen]
         count["window_labelled_cells"] = len(unique)
-        marks = np.searchsorted(flags.get(r, ()), wtruth["centres"][unique], side="right")
-        covered, clean = _coverage(unique, labels, wtruth["pair_gap"], marks)
+        marks = np.searchsorted(flags.get(r, ()), wtruth["centres"][windows], side="right")
+        covered, clean = _coverage(windows, labels, wtruth["pair_gap"], marks, endpoints=chosen)
         departure, arrival = unique[:-1], unique[1:]
-        founder = labels.argmax(axis=0)
+        founder = labels[:, chosen].argmax(axis=0)
         right = founder[:-1] == founder[1:]
         adjacent = arrival - departure == 1
-        flagged = np.diff(marks) > 0
+        flagged = np.diff(marks[chosen]) > 0
         classes = wtruth["window_class"]
         left = classes[founder[:-1], departure]
         next_class = classes[founder[:-1], arrival]
@@ -538,7 +542,7 @@ def evaluate(directory, output, *, truth=None, stages=None, contigs=None, budget
     if target.exists() or target.is_relative_to(home):
         raise FileExistsError("choose a new evaluation directory outside the checkpoints")
     node = budget or NodeBudget.application()
-    with _workload(node, node.cpus, node.capacity, timeout_s) as owner, ExitStack() as stack:
+    with _workload(node, node.cpus, node.capacity, timeout_s, cancelled=Future()) as owner, ExitStack() as stack:
         with owner.setup(workspace=8 << 20):
             state = runs._state(home)
             wanted = set(runs._named(contigs, state["included"], "included contigs"))
@@ -587,6 +591,8 @@ def evaluate(directory, output, *, truth=None, stages=None, contigs=None, budget
                     token = path_store.key(state, c, identity, asm_opts)
                     any_asm_present |= part.is_file()
                     if path_store.committed(part, token):
+                        if not check_local:
+                            path_store.require_panels(home, state, c, identity)
                         asm_spec = part, token
                 if explicit_asm and asm_spec is None:
                     raise ValueError(f"missing or unfinished assembly on {c}")
@@ -637,7 +643,7 @@ def evaluate(directory, output, *, truth=None, stages=None, contigs=None, budget
         ):
             def score(idx):
                 c, path, key, asm_spec, qc = jobs[idx]
-                with _workload(node, node.cpus, node.capacity, timeout_s) as client:
+                with _workload(node, node.cpus, node.capacity, timeout_s, cancelled=owner.cancelled) as client:
                     return local_stage._sized(
                         _score_chromosome, client, shared_team, c, by_contig[c], path, key,
                         asm_spec, package, qc, parts[idx],

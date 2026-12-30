@@ -5,7 +5,7 @@ likelihood tile it needs, on the same raw observations. Library flags only
 act through founder weights. The original sample axis never changes.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.special import logsumexp, xlogy
@@ -43,6 +43,38 @@ class EvidenceTile:
     background: np.ndarray
     coding: np.ndarray  # Ordered bases and index of the omitted calibration stretch.
     heterozygote_skew: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class _TileReads:
+    """Owned inputs to one likelihood calculation, independent of the open reader."""
+
+    original: np.ndarray
+    ad: np.ndarray
+    coding: np.ndarray
+    fit: ReadFit
+    clean: np.ndarray
+    extra: np.ndarray | None
+
+    def compact(self):
+        # Each direction table is indexed by omitted genomic window and
+        # base pair. Move only the requested entries across a process pipe.
+        # Keep the REF/ALT sign, including for repeated or reordered sites.
+        code = self.coding
+        models = self.fit.models
+        if any(m.direction is not None for m in models):
+            keys = np.abs(code) - 1
+            models = tuple(replace(m, direction=m.direction[keys]) if m.direction is not None else m
+                           for m in models)
+            code = np.sign(code)*np.arange(1, len(code)+1)
+        fit = replace(self.fit, models=models, diagnostics={})
+        return replace(self, coding=code, fit=fit)
+
+    def emit(self, ordered):
+        skew = np.empty(self.ad.shape[:2]) if ordered else None
+        log_gl, seen, founder, _, loo = _laws(self.ad, self.fit, self.clean, exclude=True,
+                                              coding=self.coding, skew_out=skew, extra_weight=self.extra)
+        return EvidenceTile(self.original, self.ad, seen, log_gl, founder, loo, self.coding, skew)
 
 
 @dataclass(frozen=True)
@@ -90,7 +122,7 @@ class Assessment:
         """
         if not 0 <= start <= stop <= len(self.kept):
             raise IndexError("invalid retained interval")
-        return self._tile(reader, self.kept[start:stop].copy(), ordered)
+        return self._read(reader, self.kept[start:stop].copy()).emit(ordered)
 
     def gather(self, reader, indices, *, ordered=False):
         """Read a vector of zero-based retained markers, preserving order and repeats.
@@ -101,29 +133,30 @@ class Assessment:
         at = np.asarray(indices)
         if at.ndim != 1 or at.size and (at.dtype.kind not in "iu" or at.min() < 0 or at.max() >= len(self.kept)):
             raise IndexError("invalid retained site indices")
-        return self._tile(reader, self.kept[at.astype(np.intp, copy=False)], ordered)
+        return self._read(reader, self.kept[at.astype(np.intp, copy=False)]).emit(ordered)
 
-    def _tile(self, reader, original, ordered):
+    def _read(self, reader, original):
         if reader.input_id != self.input_id or reader.contig != self.contig or reader.samples != self.samples:
             raise ValueError("observation source differs from the fitted evidence")
         ad = reader.read("ad", sites=original)
         coding = self.fit.coding(reader.read("ref", sites=original), reader.read("alt", sites=original),
                                  self.positions_bp[original])
-        skew = np.empty(ad.shape[:2]) if ordered else None
-        log_gl, seen, founder, _, loo = _laws(ad, self.fit, self.clean, exclude=True, coding=coding, skew_out=skew)
-        return EvidenceTile(original, ad, seen, log_gl, founder, loo, coding, skew)
+        return _TileReads(original, ad, coding, self.fit, self.clean, self.sites.weights(original))
 
-    def predict(self, ad, *, coding=None):
+    def predict(self, ad, *, coding=None, original=None):
         """Log probabilities of ALT dosage for each individual at supplied sites.
 
-        Pass tile.coding with the counts when labels are available. Predict each
+        Pass tile.coding and tile.original to use calibrated directions
+        and regional weights at known sites. For new unlocated sites
+        there is no neighbourhood evidence from this chromosome. Predict each
         row separately, removing its own effect from both the background
         and evidence on heterozygote orientation. A missing observation
         returns the background. Predictions share peer data and must never
         be multiplied to fit a joint genotype or founder configuration.
         """
-        _, _, _, _, prior = _laws(ad, self.fit, self.clean, exclude=True, coding=coding)
-        conditional, _ = emissions(ad, self.fit, coding=coding)
+        weight = self.sites.weights(original) if original is not None else None
+        _, _, _, _, prior = _laws(ad, self.fit, self.clean, exclude=True, coding=coding, extra_weight=weight)
+        conditional, _ = emissions(ad, self.fit, coding=coding, extra_weight=weight)
         conditional += np.log(prior)
         return conditional - logsumexp(conditional, axis=2, keepdims=True)
 
@@ -142,11 +175,12 @@ def clean_weights(libraries, samples):
     return np.ones(samples) if libraries is None else libraries.clean_weight
 
 
-def _laws(ad, fit, clean, *, exclude, coding=None, skew_out=None):
+def _laws(ad, fit, clean, *, exclude, coding=None, skew_out=None, extra_weight=None):
     # An estimated sign from other libraries is useful for a single-cell
     # prediction. Multiplying those conditional scores reuses the same AD,
     # and an estimated background can contain the omitted row indirectly.
-    log_gl, seen = emissions(ad, fit, independent=True, coding=coding, skew_out=skew_out)
+    log_gl, seen = emissions(ad, fit, independent=True, coding=coding, skew_out=skew_out,
+                             extra_weight=extra_weight)
     founder = log_gl
     down = clean < 1
     if np.any(down):
@@ -167,7 +201,7 @@ def _laws(ad, fit, clean, *, exclude, coding=None, skew_out=None):
     return log_gl, seen, founder, frequencies, loo
 
 
-def site_support(ad, fit, clean, active_weight, *, coding=None):
+def site_support(ad, fit, clean, active_weight, *, coding=None, extra_weight=None):
     """Return depth, repeatable information, cohort frequencies and coverage.
 
     Draw one active person by clean weight, then two independent dosages
@@ -176,7 +210,7 @@ def site_support(ad, fit, clean, active_weight, *, coding=None):
     both draws, hence no covariance. Perfect dosage resolution gives the
     full genotype entropy. Identical posteriors give zero information.
     """
-    gl, seen, _, q, _ = _laws(ad, fit, clean, exclude=False, coding=coding)
+    gl, seen, _, q, _ = _laws(ad, fit, clean, exclude=False, coding=coding, extra_weight=extra_weight)
     depth = np.sum(ad, axis=(0, 2), dtype=np.int64, where=seen[:, :, None])
     w = seen*clean[:, None] / (active_weight or 1.)
     with np.errstate(under="ignore"):

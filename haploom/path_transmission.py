@@ -284,70 +284,122 @@ def resolve(grid, blocks, data, gaps, panel, history, rivals, room=None, *, earl
     Never compare two gains measured against different emitted sets.
     """
     k = len(panel.frequency)
-    if k < 2 or len(grid.rows) < 2 or panel.tied_origins:
+    if k < 2 or len(grid.rows) < 2 or panel.tied_origins or panel.unpriced:
         return panel
-    key = search._signature(panel.paths)
-    if any(len(other.frequency) == k and other.score >= panel.score-TOL
-           and search._signature(other.paths) != key for other in rivals[panel.first_rival:]):
+    if next(panel.co_winners(rivals), None) is not None:
         return panel
 
     base = search.fit(grid, panel.paths)
     candidates, pending, record = _candidates(grid, base, history, earlier)
     pending.update(panel.untested)
-    ranked = []
-    for trial, info, _ in candidates:
+    offers = {}
+    for rank, (trial, info, _) in enumerate(candidates):
         priority, template, size = _union(grid, base, trial, room)
         if priority >= -TOL:
             rows = tuple(map(int, np.flatnonzero((base.paths != trial.paths).any(axis=0))))
-            ranked.append((priority, rows, trial, info, template, size))
-    ranked.sort(key=lambda entry: -entry[0])
-    record["nominated"] = len(ranked)
+            offers[rank] = rows, trial, info, template, size, priority
+    # Within a sampling tie retain the preceding intact-fit rank.
+    # Last-bit shifts must not decide who spends the shared allowance.
+    ranked, _ = _rank(offers, k, -np.inf, TOL)
+    # One complete rendering score comprises the intact option and at
+    # most three nonempty subsets. Share the old per-side allowances
+    # across the actual nominations, reserving both sides of each later
+    # contest. Rejected and superseded fits still consume their slots.
+    limit = 2*len(ranked)*k.bit_length()**2
+    record.update(nominated=len(ranked), rendering_limit=limit, renderings_used=0)
     current = base
-    first = panel.first_rival
-    used = set()
+    prices = panel.comparisons(rivals)
+    first = len(rivals)
+    used, waiting = set(), set()
+    deferred = []
 
-    for i, (priority, rows, trial, info, template, size) in enumerate(ranked):
-        if used.intersection(rows):
-            continue
-        # Never choose one of two equally ranked overlapping suggestions
-        # by row order. Their physical contacts remain untested.
-        if any(j != i and abs(priority-other[0]) <= TOL and set(rows).intersection(other[1])
-               for j, other in enumerate(ranked)):
-            record["omitted"] += 1
-            continue
+    def compare(entry, reserve, *, verify=False):
+        rows, trial, info, template, size, priority = entry
         if current is not base:
             paths = current.paths.copy()
             paths[:, rows] = trial.paths[:, rows]
             words = search._signature(paths)
             if len(set(words)) < k or words == search._signature(current.paths):
-                continue
+                return None
             trial = search.fit(grid, paths)
             priority, template, size = _union(grid, current, trial, room)
             if priority < -TOL:
-                continue
+                return None
 
-        old, proposed = path_profile.contrast(grid, blocks, data, gaps, template, current, trial, size)
+        detail = []
+        operation = "owner verification" if verify else "owner comparison"
+        available = max(0, limit-record["renderings_used"]-reserve)
+        try:
+            old, proposed = path_profile.contrast(grid, blocks, data, gaps, template, current, trial,
+                                                   size, detail, allowance=available)
+        except path_profile.Unpriced as exc:
+            history.append(dict(operation=operation, **info, omitted=1, sampling=priority,
+                                donor_renderings_at_least=exc.args[0], available=available))
+            return trial, None
+        record["renderings_used"] += sum(q["renderings"] for q in detail)
         gain = proposed-old
-        accepted = gain > TOL
-        event = search._record(trial, "owner comparison", accepted, **info, sampling=priority,
-                               profiles=(old, proposed), gain=gain, transmitted=k+size,
-                               union=template.frequency_trace())
-        history.append(event)
-        if accepted:
+        history.append(search._record(
+            trial, operation, not verify and gain > TOL, **info, sampling=priority, gain=gain,
+            profiles=(old, proposed), donor_profiles=detail, transmitted=k+size, union=template.frequency_trace()))
+        return trial, gain
+
+    for i, entry in enumerate(ranked):
+        rows, priority = entry[0], entry[-1]
+        if used.intersection(rows):
+            continue
+        # Never choose one of two equally ranked overlapping suggestions
+        # by row order. Their physical contacts remain untested.
+        if any(j != i and abs(priority-other[-1]) <= TOL and set(rows).intersection(other[0])
+               for j, other in enumerate(ranked)):
+            record["omitted"] += 1
+            continue
+        if waiting.intersection(rows):
+            # No vote on a row whose earlier assignment is unresolved.
+            # Keep its other actual nominations available for release.
+            record["omitted"] += 1
+            deferred.append((entry, None, None, None))
+            continue
+        result = compare(entry, 2*(len(ranked)-i-1))
+        if result is None:
+            continue
+        trial, gain = result
+        # A tied assignment constrains only its own rows.
+        # Keep the measured gap only on this background.
+        if gain is None or abs(gain) <= TOL:
+            deferred.append((entry, current, trial, gain))
+            waiting.update(rows)
+            continue
+        if gain > TOL:
+            prices.clear()
             first = len(rivals)
-        # Keep the transmission-class score unchanged. Earlier proposals
-        # have their own records, only current comparisons give a gap.
-        rivals.append(replace(current if accepted else trial, score=panel.score-abs(gain)))
-        if abs(gain) <= TOL:
-            break
-        if accepted:
+            rivals.append(replace(current, score=panel.score-gain))
             used.update(rows)
             for row, cut in tuple(pending):
                 if row in rows:
                     pending.update((h, cut) for h in rows)
             current = trial
+        else:
+            rivals.append(replace(trial, score=panel.score+gain))
 
-    if current is base and pending == set(panel.untested):
+    # Every change of the roster invalidates the old union, even on
+    # disjoint rows. Verify stale rivals once against the final words.
+    # A measured tie or stronger rival binds identity, without starting
+    # another voting pass. Never invent a gap for unfinished comparisons.
+    unpriced = []
+    for entry, against, trial, gain in deferred:
+        if against is not current:
+            checked = compare(entry, 0, verify=True)
+            if checked is None:
+                continue
+            trial, gain = checked
+        if gain is None:
+            unpriced.append(len(rivals))
+            rivals.append(trial)
+        else:
+            rivals.append(replace(trial, score=panel.score+gain))
+
+    if current is base and first == len(rivals) and pending == set(panel.untested):
         return panel
+    prices.update((i, rivals[i].score) for i in range(first, len(rivals)) if i not in unpriced)
     return replace(panel if current is base else current, score=panel.score,
-                   first_rival=first, untested=tuple(sorted(pending)))
+                   prices=tuple(prices.items()), untested=tuple(sorted(pending)), unpriced=tuple(unpriced))

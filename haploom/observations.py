@@ -234,6 +234,8 @@ def write_inference(directory, settings, *, qc=None, variant_name="observations.
     precedence. Resolve auto filters for simulation before switching to VCF.
     All paths in inference.toml are relative to the published directory.
     """
+    from .scenario import discovery_target
+
     root = Path(directory)
     sections = {key: dict(settings[key]) for key in (
         "input", "quality", "genetic_map", "assembly", "painting", "family_phase", "recombination", "export", "run"
@@ -241,6 +243,7 @@ def write_inference(directory, settings, *, qc=None, variant_name="observations.
     sections.setdefault("input", {}).update(kind="vcf", vcf=variant_name)
     sections["quality"] = _quality_settings(settings, qc)
     sections["genetic_map"] = working_map_settings(settings)
+    sections["discovery"] = dict(target_cm=discovery_target(settings))
     sections.setdefault("run", {}).update(output="", checkpoints="", stop_after="")
     files = {}
     for name, key, filename in _TABLES:

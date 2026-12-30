@@ -90,6 +90,49 @@ def test_optimal_cuts_against_exhaustive_partitions(mirror, n):
     assert imbalance(actual) == min(map(imbalance, equivalent))
 
 
+def test_informative_uniform_map_targets_one_quarter_centimorgan():
+    # Four well-supported spans over one cM. The end markers lie half
+    # a spacing inside their boundaries. No resources enter the choice.
+    n = 1000
+    spans = partition(np.full(n-1, 1.e-5), np.ones(n, bool), np.full(n, .5))
+    assert tuple(b-a for a, b in spans) == (250,)*4
+
+
+@pytest.mark.parametrize("target_cm, expected", [(None, 4), (.1, 10), (.25, 4)])
+def test_discovery_and_strict_pilot_use_the_same_block_target(target_cm, expected):
+    from haploom import local
+    from haploom.scenario import discovery_morgans
+
+    m = 1000
+    samples = 3
+    gaps = np.full(m-1, 1.e-5)
+    active = np.ones(m, bool)
+    info = np.full(m, .5)
+    seen = np.ones((samples, m), bool)
+    gl = np.zeros((samples, m, 3))
+    inputs = gl, np.full_like(gl, 1./3), seen, gaps, active, info
+    geometry = dict(depth=seen.astype(int), bp=np.arange(1, m+1))
+    if target_cm is not None:
+        geometry.update(target_cm=target_cm)
+    visited = []
+
+    def observe(fn, indices):
+        visited.extend(indices)
+        return map(fn, indices)
+
+    local.pilot(*inputs, **geometry, map_blocks=observe)
+    assert sorted(visited) == list(range(expected))
+    called = local.discover(*inputs, outlier=.01, **geometry)
+    assert [len(x.indices) for x in called.blocks] == [m//expected]*expected
+    # Uninformative gaps and a plateau must respect the same site bounds.
+    for distance in (.1, 0.):
+        length = 1616
+        blocks = partition(np.full(length-1, distance), np.ones(length, bool),
+                           np.ones(length), target_morgans=discovery_morgans(target_cm or .25))
+        assert all(4 <= b-a <= 800 for a, b in blocks)
+        assert sum(b-a for a, b in blocks) == length
+
+
 def test_marker_density_alone_does_not_split_a_supported_span():
     # One pitch with complete dosage support. Doubling marker density
     # while keeping the map and total information fixed used to create

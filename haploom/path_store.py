@@ -6,13 +6,16 @@ import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import cached_property
+from itertools import chain
 from pathlib import Path
 from time import monotonic
 
 from . import chromosome, local_stage, local_store, records, runs
 from .local import LargerPanel
 from .local_release import _archive_room
-from .path_search import Panel
+from .path_hierarchy import Child, Continuation
+from .path_mesh import LargerMesh
+from .path_search import FirstStart, Panel
 from .quality_store import _metadata
 
 _VERSION = b"HLPTH005"
@@ -25,6 +28,19 @@ def path(home, state, contig):
 def key(state, contig, family, options):
     revision = state["code"].get("assembly", state.get("pending_assembly"))
     return runs._key([local_stage._key(state, contig, family), revision, sorted(options.items())])
+
+
+def require_panels(home, state, contig, family, *, complete=None):
+    """Even a committed prefix can index unchanged rows of the final dictionary.
+
+    Status and copy must use their captured parent cut. A later calibration
+    cannot authorize an earlier prefix. Other readers check the bound index.
+    """
+    if complete is None:
+        path = local_stage._path(home, state, contig) / "panels"
+        complete = local_store.progress_info(path, local_stage._key(state, contig, family)).complete
+    if not complete:
+        raise ValueError(f"assembly requires complete local panels for {contig!r}")
 
 
 @dataclass(frozen=True)
@@ -150,6 +166,38 @@ def _pending_index(file, snapshot, *, verify=False):
     return room, body
 
 
+def _start_record(start):
+    """Preserve path identity used to recognize an already offered rival.
+
+    Keep a shared fit once, including its sample likelihood vector. Distinct
+    fits can also share words. Equal arrays from independent fits stay distinct.
+    """
+    fits, paths = {}, {}
+
+    def number(table, value):
+        return table.setdefault(id(value), (len(table), value))[0]
+
+    def group(rows):
+        return tuple(number(fits, p) for p in rows)
+
+    settled, polished, groups = group(start.settled), group(start.polished), tuple(map(group, start.groups))
+    panels = [replace(p, paths=number(paths, p.paths)) for _, p in fits.values()]
+    retained = tuple(number(paths, p) for p in start.retained)
+    words = [p for _, p in paths.values()]
+    return (start.history, retained, settled, polished, groups, panels, words), max(p.shape[1] for p in words)
+
+
+def _start(record):
+    history, retained, settled, polished, groups, rows, words = record
+    panels = [Panel(words[i], *values) for i, *values in rows]
+
+    def group(ids):
+        return tuple(panels[i] for i in ids)
+
+    return FirstStart(history, tuple(words[i] for i in retained), group(settled), group(polished),
+                      tuple(map(group, groups)))
+
+
 def _saved_rows(rounds, search):
     """Size restored arrays independently of slack in the old grant.
 
@@ -163,7 +211,15 @@ def _saved_rows(rounds, search):
             if row.search.candidates:
                 needed = max(needed, _archive_room(row.search, row.calls.shape[1]),
                              max(len(c.panel) for c in row.search.candidates))
-    if search is not None:
+    if isinstance(search, Continuation):
+        for child in chain(search.children, (c for c, _, _ in search.completed)):
+            needed = max(needed, len(child.frequency), *(p.shape[1] for p in child.family))
+        # Each L1 archive fits two rosters (nominal and proxy), even
+        # when a narrower upper level has replaced those children.
+        saved = (entry for _, _, entry in search.completed if entry is not None)
+        for _, words in chain(search.earlier, saved):
+            needed = max(needed, (words.shape[1]+1)//2)
+    elif search is not None:
         winner, _, rivals = search
         needed = max(needed, len(winner.frequency),
                      max((len(r.frequency) for r in rivals), default=0))
@@ -177,7 +233,8 @@ class _Writer:
         self.interval = 60*minutes
         self.last = monotonic()
         self.latest_valid = False
-        self.stats = dict(feedback_reused=0, panels_reused=0, progress_bytes_written=0)
+        self.stats = dict(feedback_reused=0, levels_reused=0, root_start_reused=0,
+                          panels_reused=0, progress_bytes_written=0)
         self.file = file
         self.snapshot = snapshot
         self.entries = entries
@@ -213,24 +270,61 @@ class _Writer:
             rounds, search = _metadata(raw, writing=False)
             rounds = [(row, {i: local_store._release(r) for i, r in delta.items()})
                       for row, delta in rounds]
-            if search is not None:
+            if isinstance(search, dict):
+                search["children"] = [Child(*row) for row in search["children"]]
+                search["completed"] = tuple((Child(*child), row, saved)
+                                            for child, row, saved in search["completed"])
+                if search["root"] is not None:
+                    search["root"] = _start(search["root"])
+                    self.stats["root_start_reused"] = 1
+                search = Continuation(**search)
+                self.stats["levels_reused"] = len(search.events)
+            elif search is not None:
                 winner, events, rivals = search
                 search = Panel(*winner), events, [Panel(*r) for r in rivals]
             self.latest_valid = slot == _slots(self.path)[0]
             self.stats.update(resumed_component=self.snapshot.components,
-                              feedback_reused=len(rounds), panels_reused=int(search is not None))
+                              feedback_reused=len(rounds), panels_reused=int(isinstance(search, tuple)))
             return rounds, search
         if self.pending:
             warnings.warn(f"Restarting assembly component {self.snapshot.components} at {self.path}")
         return [], None
 
+    @contextmanager
+    def levels(self, rounds, resume):
+        """Use the clock normally. Before readmission, release no unsaved level."""
+        unsaved = None
+
+        def checkpoint(state):
+            nonlocal unsaved
+            unsaved = None if self.save(rounds, state) else state
+
+        try:
+            yield dict(resume=resume, checkpoint=checkpoint)
+        except (LargerPanel, LargerMesh):
+            if unsaved is not None:
+                self._publish(rounds, unsaved)
+            raise
+
     def save(self, rounds, search):
         if monotonic()-self.last < self.interval:
-            return
+            return False
+        self._publish(rounds, search)
+        return True
+
+    def _publish(self, rounds, search):
         latest, previous = _slots(self.path)
         # On recovery from the previous generation, never rotate a damaged
         # latest file onto the sole usable copy.
-        key = self.snapshot.key, self.snapshot.components, _saved_rows(rounds, search)
+        rows = _saved_rows(rounds, search)
+        # A named level record distinguishes a continuation from the
+        # complete (winner, events, rivals) tuple in the same two slots.
+        if isinstance(search, Continuation):
+            search = vars(search).copy()
+            if search["root"] is not None:
+                search["root"], width = _start_record(search["root"])
+                rows = max(rows, width)
+        key = self.snapshot.key, self.snapshot.components, rows
         value = key, _metadata((rounds, search), writing=True)
         self.stats["progress_bytes_written"] += records.write_payload(
             latest, value, backup=previous if self.latest_valid else None)

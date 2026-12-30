@@ -19,6 +19,7 @@ import numpy as np
 from numba import njit
 
 from .local import LocalBlock, _linked_marks
+from .scenario import DEFAULT_DISCOVERY_CM, discovery_morgans
 
 # A 0.25 cM pitch gives about 1% chance of a redraw on either homologue
 # at two redraws per Morgan per copy. Keep the reference information goal
@@ -26,7 +27,7 @@ from .local import LocalBlock, _linked_marks
 # fixed across resource grants and between pilot and reconstruction.
 MAX_SITES = 800
 _MIN_SITES = 4
-_TARGET_MORGANS = .0025
+_TARGET_MORGANS = discovery_morgans(DEFAULT_DISCOVERY_CM)
 _TARGET_NATS = 25.
 # Weight Poisson redraw pairs a distance t apart in target units by
 # (1+t²)^(-3/2). Integrating (u-t) times that weight from 0 to span u

@@ -7,7 +7,7 @@ import pytest
 
 from haploom.local import LocalBlock
 from haploom.local_copy import copying
-from haploom.local_release import _row_models, heldout, release
+from haploom.local_release import _row_models, forecasts, heldout, release
 from haploom.local_search import LocalCandidate, PanelSearch
 
 
@@ -71,7 +71,7 @@ def test_missing_training_column_cannot_identify_an_extra_fair_draw(k, count):
         search = PanelSearch((candidate,), np.r_[np.full(k, -np.inf), 0.], 1, (), 1, "fixed")
         result = release(_block(train), search, 0.)
         _check(result.alt_probability[:, 0], .5)
-        _check(heldout(result, test, 0.).failure_log_ratio[0], 0.)
+        _check(heldout(forecasts(result), test, 0.).failure_log_ratio[0], 0.)
 
 
 @pytest.mark.parametrize("split", [False, True])

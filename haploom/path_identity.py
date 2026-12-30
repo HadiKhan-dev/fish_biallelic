@@ -32,6 +32,7 @@ class Identity:
     breaks: tuple[int, ...]
     flags: tuple[tuple[int, int], ...]
     intervals: tuple[dict, ...]
+    conflict: np.ndarray | None = None  # disputed calls on the selected K × marker axes
 
     @property
     def margin(self):
@@ -70,7 +71,53 @@ def _cover(bounds, bins):
     return sorted(cuts), prefer_high
 
 
-def _histories(paths, rival, omissions=()):
+def _matches(x, y):
+    return x[:, None] == np.concatenate((x, y))
+
+
+def _lost(matches, omissions):
+    """Compare multiplicities under every allowed one-copy omission."""
+    k = len(matches)
+    other = matches[:, k:]
+    copies = other.sum(axis=1)
+    if omissions:
+        copies -= other[:, omissions].any(axis=1)
+    return matches[:, :k].sum(axis=1) > copies
+
+
+def _conserved(labels, k, omissions):
+    """Names with the same multiplicity after every allowed projection."""
+    names, index = np.unique(labels, return_inverse=True)
+    balance = np.bincount(index[k:], minlength=len(names)) - np.bincount(index[:k], minlength=len(names))
+    if omissions:
+        removed = index[k:][list(omissions)]
+        # A label that can be either removed or kept is never invariant.
+        if np.all(removed == removed[0]):
+            balance[removed[0]] -= 1
+        else:
+            balance[removed] = -1
+    return balance[index] == 0
+
+
+def _anchors(x, y, omissions, coded):
+    """Preserve each conserved name, pooling just the disputed copies.
+
+    The residual of a conserved physical label is conserved too. All
+    remaining deficits and surpluses share one anonymous residual. Thus
+    any eligible omission gives the same projected column multiset.
+    """
+    labels = np.concatenate((x, y), dtype=np.int64)
+    shared = _conserved(labels, len(x), omissions)
+    if shared.all():
+        return labels
+    if coded:
+        physical = labels//3
+        coupled = _conserved(physical, len(x), omissions)
+        return np.where(shared, labels, np.where(coupled, -2-physical, -1))
+    return np.where(shared, labels, -1)
+
+
+def _histories(paths, rival, omissions=(), *, release=None):
     """Minimal intervals on which one whole-row permutation cannot suffice.
 
     Row i has at least t copies of its [l,b] string iff the t-th smallest
@@ -82,38 +129,41 @@ def _histories(paths, rival, omissions=()):
     tested rival, O(K²) working space and at most O(BK) disputed rows.
     """
     k = paths.shape[1]
-    # First pair complete words, even when a bin shared by several
-    # of them is disputed. If a word loses a copy, no particular one
-    # of its identical occurrences can be preferred to another.
+    # Pair complete words before comparing partial words. Count anchor
+    # differences once so a disputed site can be tested conditional on
+    # all the OTHER sites without rescanning either flank.
     whole = np.ones((k, k + rival.shape[1]), bool)
+    physical = np.ones_like(whole) if release is not None else None
+    differences = np.zeros(whole.shape, int)
     for x, y in zip(paths, rival, strict=True):
-        whole &= x[:, None] == np.concatenate((x, y))
-    # The least multiplicity across supported K-subsets loses one copy
-    # exactly when a possible omission carries this word.
-    copies = whole[:, k:].sum(axis=1)
-    if omissions:
-        copies -= whole[:, k:][:, omissions].any(axis=1)
-    missing = whole[:, :k].sum(axis=1) > copies
+        whole &= _matches(x, y)
+        if release is not None:
+            physical &= _matches(x//3, y//3)
+        labels = _anchors(x, y, omissions, release is not None)
+        differences += labels[:k, None] != labels
+    missing = _lost(whole, omissions)
     cross = np.full((k, rival.shape[1] - bool(omissions)), -1)
     within = np.full((k, k), -1)
     previous = np.full(k, -1)
     disputed = []
     # Last mismatches depend on every preceding comparable bin.
     for b, (x, y) in enumerate(zip(paths, rival, strict=True)):
-        if len(x) != len(y) or np.any(np.sort(x) != np.sort(y)):
-            # Keep local disagreement separate. Challenge the connection
-            # of the remaining flanks without the disputed observation.
-            matches = x[:, None] == y
-            copies = matches.sum(axis=1)
-            if omissions:
-                copies -= matches[:, omissions].any(axis=1)
-            lost = (x[:, None] == x).sum(axis=1) > copies
-            if lost.any():
-                yield "content", b, b, tuple(map(int, np.flatnonzero(lost & missing)))
-                continue
+        labels = _anchors(x, y, omissions, release is not None)
+        local = _matches(x, y)
+        if _lost(local, omissions).any():
+            scope = differences == (labels[:k, None] != labels)
+            # Where the other anchors themselves lack a common matching,
+            # history will mark the broken connection. Do not condition
+            # the remaining content on an impossible assignment there.
+            scope[_lost(scope, omissions)] = True
+            lost = missing & _lost(scope & local, omissions)
+            if release is not None:
+                lost &= _lost(local & physical, omissions)
+                _dispute(release, b, lost, scope, x, y, omissions)
+            yield "content", b, b, tuple(map(int, np.flatnonzero(lost)))
+        x, y = labels[:k], labels[k:]
         if omissions:
-            # Every supported deletion leaves the same multiset here,
-            # so all eligible slots agree on every retained flank.
+            # The possible drops all have the same projected name.
             y = np.delete(y, omissions[0])
         cross[x[:, None] != y] = b
         within[x[:, None] != x] = b
@@ -143,6 +193,9 @@ def _probes(grid, paths):
     either flank missing then contributes zero. Between consecutive bins
     where paths i,j differ, all cuts give exactly the same two whole paths.
     Exchanging a coincident prefix or suffix is only a renaming.
+    "weakest" reports the smallest positive gap beyond numerical
+    tolerance for a pair. Even that contrast can be arbitrarily weak.
+    Keeping a link makes no calibrated statement about its error rate.
     """
     k = paths.shape[1]
     if k < 2 or len(paths) < 2:
@@ -191,7 +244,55 @@ def _different_partners(paths):
             map(int, np.flatnonzero(equal[b+1, i])))
 
 
-def identity(grid, panel, rivals, indices):
+def _labels(bin_starts, paths, rival, released, other):
+    """Name an occurrence by its physical row and its released bit or absence.
+
+    Unedited stretches need one symbol per bin. Within a bin only sites
+    that distinguish copies of a single physical name can constrain a
+    permutation further. Keep such sites singly, including a disputed
+    fill on a row that was not edited on the other side.
+    """
+    starts = bin_starts
+    (calls, changed), (compared, revised) = released, other
+    at = np.flatnonzero(changed | revised)
+    if len(at):
+        bins = np.searchsorted(starts, at, side="right")-1
+        names = np.column_stack((paths[bins], rival[bins]))
+        bits = np.column_stack((calls[:, at].T, compared[:, at].T))
+        order = np.argsort(names, axis=1)
+        same = np.diff(np.take_along_axis(names, order, axis=1), axis=1) == 0
+        differs = np.diff(np.take_along_axis(bits, order, axis=1), axis=1) != 0
+        at = at[(same & differs).any(axis=1)]
+        starts = np.union1d(starts, np.r_[at, at[at+1 < calls.shape[1]]+1])
+    bins = np.searchsorted(bin_starts, starts, side="right")-1
+    return starts, 3*paths[bins]+calls[:, starts].T+1, 3*rival[bins]+compared[:, starts].T+1
+
+
+def _dispute(release, b, lost, scope, x, y, drops):
+    """Compare only surplus replacements in the same correspondence class.
+
+    Classes are disjoint apart from the single unrestricted pool for a
+    broken anchor. The comparisons after grouping cost quadratic work,
+    including all drops.
+    """
+    conflict, starts, left, right = release
+    span = slice(starts[b], starts[b+1] if b+1 < len(starts) else None)
+    active = np.flatnonzero(lost)
+    classes, group = np.unique(scope[active], axis=0, return_inverse=True)
+    for i, eligible in enumerate(classes):
+        rows = active[group.ravel() == i]
+        before, after = eligible[:len(x)], eligible[len(x):]
+        candidates = y[after]
+        count = (candidates[:, None] == candidates).sum(axis=1)
+        if drops and after[list(drops)].all():
+            count -= (candidates[:, None] == y[list(drops)]).all(axis=1)
+        more = count > (candidates[:, None] == x[before]).sum(axis=1)
+        replacements = right[np.flatnonzero(after)[more], span]
+        for row in rows:
+            conflict[row, span] |= (replacements != left[row, span]).any(axis=0)
+
+
+def identity(grid, panel, rivals, indices, *, released=None, project=None):
     """Resolve identity at fixed content and expose the tested scope.
 
     Supply the component grid, fitted Panel, ordered alternative Panels,
@@ -200,23 +301,30 @@ def identity(grid, panel, rivals, indices):
     A strictly opposed auxiliary contrast flags a challenge but cannot
     overrule the fitted chromosome model. Keep unaffected rows linked.
     A full reset or loss of all row identities requires a segment break.
+
+    At release, supply the selected calls and edited columns as released
+    and the same conditional projection for a competing panel as project.
+    Revisions can expose uncertainty inside a bin. They supply no second
+    vote on a parent score, a count, or which transmission was omitted.
     """
     paths = panel.paths
     bins, k = paths.shape
-    sites = indices[grid.starts]
+    conflict = None if released is None else np.zeros_like(released[0], dtype=bool)
     records, hard, warning = [], [], []
     all_rows = tuple(range(k))
 
-    def note(kind, a, b, rows, gap, evidence, alternative=None, **extra):
+    def note(kind, a, b, rows, gap, evidence, alternative=None, *, starts=grid.starts, **extra):
         whole = kind in ("count", "content", "search", "tested", "nomination")
-        last = indices[grid.starts[b+1]-1] if whole and b+1 < bins else (indices[-1] if whole else sites[b])
-        record = dict(kind=kind, first=int(sites[a]), last=int(last), rows=rows, gap=gap,
+        first, last = starts[a], starts[b]
+        if whole:
+            last = starts[b+1]-1 if b+1 < len(starts) else len(indices)-1
+        record = dict(kind=kind, first=int(indices[first]), last=int(indices[last]), rows=rows, gap=gap,
                       evidence=evidence, alternative=alternative, cut=None, **extra)
         records.append(record)
         if kind in ("reset", "tie", "history", "untested"):
-            hard.append((a, b, record))
+            hard.append((first, last, record))
         if kind in ("partner", "opposed"):
-            warning.append((a, b, record))
+            warning.append((first, last, record))
 
     # If a co-winning rotation did not fit the search budget, do not
     # resolve its junction by the arbitrary order of the nominations.
@@ -236,11 +344,30 @@ def identity(grid, panel, rivals, indices):
              **panel.frequency_trace())
     from .path_search import _signature
 
+    def compare(index, rival, gap, evidence, drops):
+        # Stream one tested assignment, including all its possible
+        # omissions, on its own fitted carrier distribution.
+        starts, x, y = grid.starts, paths, rival.paths
+        release = None
+        if released is not None:
+            other = project(rival)
+            starts, x, y = _labels(starts, x, y, released, other)
+            release = conflict, starts, released[0], other[0]
+        for kind, a, b, rows in _histories(x, y, drops, release=release):
+            note(kind, a, b, rows, gap, evidence, index, starts=starts)
+
     origins = {i: (gap, drops) for i, gap, drops in panel.tied_origins}
+    prices = panel.comparisons(rivals)
+    binding = {i for i, _ in panel.co_winners(rivals)}
     selected = _signature(paths)
     for index, rival in enumerate(rivals):
         size = rival.paths.shape[1]
         drops = ()
+        if index in panel.unpriced:
+            evidence = "unpriced donor renderings"
+            note("nomination", 0, bins-1, all_rows, None, evidence, index, count=size)
+            compare(index, rival, None, evidence, ())
+            continue
         if index in origins:
             gap, drops = origins[index]
             evidence = "tied transmission"
@@ -248,43 +375,41 @@ def identity(grid, panel, rivals, indices):
             note("count", 0, bins-1, all_rows, float(panel.score-rival.score), "other width",
                  index, count=size, **rival.frequency_trace())
             continue
-        elif index < panel.first_rival or _signature(rival.paths) == selected:
+        elif index not in prices or _signature(rival.paths) == selected:
             note("nomination", 0, bins-1, all_rows, None, "earlier score or same roster",
                  index, count=size, **rival.frequency_trace())
             continue
         else:
-            gap, evidence = float(panel.score-rival.score), "joint score"
+            gap, evidence = float(panel.score-prices[index]), "joint score"
         note("tested", 0, bins-1, all_rows, gap, evidence, index, count=size, **rival.frequency_trace())
-        if gap > _SCORE_TOLERANCE:
-            continue
-        for kind, a, b, rows in _histories(paths, rival.paths, drops):
-            detail = {}
-            if drops and kind == "content":
-                # A surplus label can supply a conflicting bit unless
-                # every allowed projection removes that same label.
-                labels = rival.paths[a, drops]
-                if np.all(labels == labels[0]):
-                    detail["omitted_label"] = int(labels[0])
-            note(kind, a, b, rows, gap, evidence, index, **detail)
+        if index in binding or index in origins:
+            compare(index, rival, gap, evidence, drops)
 
     # Warnings alone never force a segment break. Each interval contributes
     # once even when several cuts would represent the same connection.
     mandatory = {}
     flags = set()
     for issues in (hard, warning):
-        cuts, high = _cover(((a, b) for a, b, _ in issues), bins)
-        for a, b, record in issues:
+        if not issues:
+            continue
+        # Keep the original set of admissible cuts except where tied
+        # assignments resolve one of its intervals down to marker level.
+        limits = np.array([(a, b) for a, b, _ in issues])
+        axis = np.union1d(grid.starts, limits)
+        bounds = np.searchsorted(axis, limits)
+        cuts, high = _cover(map(tuple, bounds), len(axis))
+        for (a, b), (_, _, record) in zip(bounds, issues, strict=True):
             mid = (a+b)/2
             t = bisect_left(cuts, mid)
             nearby = (c for c in cuts[max(0, t-1):t+1] if a <= c <= b)
             cut = min(nearby, key=lambda c: (abs(c-mid), -c if high else c))
-            site = int(sites[cut])
+            site = int(indices[axis[cut]])
             record["cut"] = site
             flags.update((row, site) for row in record["rows"])
             if issues is hard:
                 mandatory.setdefault(site, set()).update(record["rows"])
     breaks = tuple(sorted(site for site, rows in mandatory.items() if len(rows) == k))
-    return Identity(breaks, tuple(sorted(flags)), tuple(records))
+    return Identity(breaks, tuple(sorted(flags)), tuple(records), conflict)
 
 
 def _aligned_names(blocks, grid, paths):

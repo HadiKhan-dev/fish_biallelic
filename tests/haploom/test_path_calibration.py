@@ -131,15 +131,17 @@ def test_marker_prediction_marginalizes_aliases_and_the_unknown_partner():
     likelihood = rng.uniform(.02, 2., (n, width, 3))
     likelihood /= (likelihood*background).sum(axis=-1, keepdims=True)
     seen = rng.random((n, width)) > .2
-    actual = np.empty((width, n))
+    draw = rng.dirichlet(np.ones(5))
+    prior = np.outer(draw, draw)
+    actual, baseline = np.empty((width, n)), np.empty((n, width))
     _forecast(_view(np.log(likelihood), float), _view(background, float), _view(seen, bool),
-              _view(q, float), _view(labels, np.int64), _view(np.arange(width), np.int64),
-              *path_data.site_alleles(row), actual)
+              _view(q, float), _view(prior, float), _view(labels, np.int64), _view(np.arange(width), np.int64),
+              *path_data.site_alleles(row), actual, baseline)
 
     # Enumerate a correlated orientation, three *physical* bits, one
     # possible redraw and two ordered carriers. A repeated name cannot
     # turn into a heterozygote even across two chromosome slots.
-    expected = np.zeros_like(actual)
+    linked, neutral = np.zeros_like(actual), np.zeros_like(actual)
     for t in range(width):
         for signs in product((0, 1), repeat=2):
             polarity = np.array(signs)
@@ -164,54 +166,89 @@ def test_marker_prediction_marginalizes_aliases_and_the_unknown_partner():
                             value = (1.-alt)*calls[:, present[0]] + alt*calls[:, present[0]+1]
                         else:
                             value = np.ones(n)
-                        expected[t] += weight*q[:, i, j]*value
-    _close(actual, np.where(seen.T, np.log(expected), 0.))
+                        linked[t] += weight*q[:, i, j]*value
+                        neutral[t] += weight*prior[i, j]*value
+    _close(actual, np.where(seen.T, np.log(linked/neutral), 0.))
+    _close(baseline, np.where(seen, np.log(neutral.T), -np.inf))
 
 
-def test_erasure_uses_the_exterior_once_and_preserves_unknown_link_limits():
-    from haploom.path_calibration import _erasure
+@pytest.mark.parametrize("mass", [0., 1.e-12, 1.e-8, .005])
+def test_changing_slots_on_a_single_ref_row_cannot_explain_alt_reads(mass):
+    from haploom import chromosome, path_data
+    from haploom.path_calibration import _forecast
+    from haploom.read_dependence import _view
 
-    prior = np.array([[.25, .25], [.25, .25]])
-    pair = np.array([prior, [[.25, .5], [0., .25]], [[1., 0.], [0., 0.]], [[.5, 0.], [0., .5]]])
-    ratio = np.log(np.array([[.003, 12., .3, 1.7], [9., .02, 8., .4]]))
-    original = ratio.copy()
-    w = _erasure(ratio, pair, prior)
-    # The resolved pair differs from the prior with probability 3/4
-    # under both couplings. For the last row 1/2 versus 3/4 differ.
-    _close(w, [0., 0., 1., 2./3])
-    # Dividing by the response at unit detachment removes a constant
-    # independent of the rate. Compare the complete factors at once.
-    for e in (0., .08, .52, 1.):
-        x = np.exp(original)
-        factor = (1.-e*w)*x + e*w
-        _close(((1.-e)*np.exp(ratio)+e) * ((1.-w)*x+w), factor)
-    other = np.array([[-np.inf, -np.inf, -np.inf, -np.inf]])
-    _erasure(other, pair, prior)
-    _close(other, [[0., 0., -np.inf, -np.inf]])
+    a = .5*(1.-mass)
+    prior = np.outer([a, a, mass], [a, a, mass])
+    pair = np.stack((prior, prior, np.diag([0., 1., 0.])))
+    # Move all named copies to slot 1, keeping both unknown margins.
+    pair[1] = np.outer([0., 1.-mass, mass], [0., 1.-mass, mass])
+    row = np.zeros((1, 1), np.int8)
+    release = chromosome._Selected(row, row.astype(float), np.ones_like(row), row, np.zeros(1))
+    bg = np.broadcast_to([.81, .18, .01], (3, 1, 3))
+    raw = np.exp([-8., -4., 0.])
+    cohort = bg[0, 0] @ raw
+    gl = np.broadcast_to(np.log(raw/cohort), bg.shape)
+    observed = np.ones((3, 1), bool)
+    actual, baseline = np.empty((1, 3)), np.empty((3, 1))
+    _forecast(_view(gl, float), _view(bg, float), _view(observed, bool), _view(pair, float),
+              _view(prior, float), _view([0, 0], np.int64), _view([0], np.int64),
+              *path_data.site_alleles(release), actual, baseline)
+
+    # Only the chance of an unexplained copy can rescue the mismatch.
+    one = .9*raw[0] + .1*raw[1]
+    neutral = (1.-mass)**2*raw[0] + 2.*mass*(1.-mass)*one + mass**2*cohort
+    _close(baseline, np.full((3, 1), np.log(neutral/cohort)))
+    _close(actual, [[0., 0., np.log(raw[0]/neutral)]])
 
 
-def test_chance_disagreement_preserves_near_certain_pairs():
-    from haploom.path_calibration import _erasure
+def test_normalized_erasure_matches_the_signed_stationary_draw():
+    from haploom import chromosome, local, path_calibration, path_data, path_search
 
-    # One small absolute variation can separate distributions by
-    # almost all their potential disagreement. Retain both weights
-    # even when the normalized exposure rounds to one.
-    for p in (1.e-5, 1.e-8, 1.e-12):
-        prior = np.outer([1.-p, p], [1.-p, p])
-        rare = p*p
-        law = np.outer([1.-rare, rare], [1.-rare, rare])
-        pair = np.stack((prior, law, [[1., 0.], [0., 0.]]))
-        values = np.array([[-2.]*3, [75.]*3])
-        w = _erasure(values, pair, prior)
-        # Unordered two-allele laws with tail k = 2p - p².
-        # Only the dominant homozygote gains probability.
-        tail, left = (2.-p)*p, (2.-rare)*rare
-        moved = tail-left
-        slack = (1.-tail)*left + 2.*rare*(1.-rare)*(1.-2.*p*(1.-p)) + rare*rare*(1.-p*p)
-        _close(w, [0., moved/(moved+slack), 1.])
-        _close(values[:, 0], np.zeros(2))
-        _close(values[:, 2], [-2., 75.])
-        _close(values[:, 1], np.log((moved+slack)/(slack+moved*np.exp([2., -75.]))))
+    # Four libraries and two alleles. One damaged observation in each
+    # library makes incidence interior. Use an asymmetric cohort so a
+    # stationary replacement cannot be mistaken for a cohort replacement.
+    dose = np.repeat([[0], [0], [2], [2]], 12, axis=1)
+    dose[:, 5] = 2-dose[:, 5]
+    gl = np.where(dose[..., None] == np.arange(3), 0., -8.)
+    observed = np.ones_like(dose, bool)
+    bg = np.broadcast_to([.5, .35, .15], gl.shape)
+    sites = np.arange(12)
+    data = path_data.prepare_data(gl, bg, observed, sites+1, depth=8*observed, outlier=.01,
+                                  heterozygote_skew=.4*observed, gaps=np.zeros(11))
+    bit = np.repeat(np.array([[0], [1]], np.int8), 4, axis=1)
+    row = chromosome._Selected(bit, bit.astype(float), np.ones_like(bit), bit, np.zeros(4))
+    blocks = [local.LocalResult(t, t+4, sites[t:t+4], None, row) for t in (0, 4, 8)]
+    grid = path_search.prepare(data, blocks, np.zeros(12), .005, map)
+    panel = grid.initial
+    pair = grid.messages(panel, spans=grid.spans).cavity
+    p = np.r_[(1.-grid.mass)*panel.frequency, grid.mass]
+    raw = np.exp(data.log_ratio)
+    neutral = np.empty_like(dose, float)
+    first = np.empty_like(neutral)
+    for t in sites:
+        order = panel.paths[t//4]
+        # The independent pair contraction includes a single unknown
+        # partner with ALT marginal .325 and a full cohort draw for two.
+        joint = raw[:, t, order[:, None]+order[None, :]]
+        one = .675*raw[:, t, order] + .325*raw[:, t, order+1]
+        matrix = np.ones((len(dose), 3, 3))
+        matrix[:, :2, :2] = joint
+        matrix[:, :2, 2] = matrix[:, 2, :2] = one
+        first[:, t] = (pair[:, t//4]*matrix).sum(axis=(1, 2))
+        neutral[:, t] = p @ matrix @ p
+
+    incidence, e = _direct((first/neutral).T)
+    updated, event = path_calibration.calibrate(data, blocks, grid, sites)
+    _close(event["incidence"], incidence)
+    scale = 1.-e.T + e.T*neutral
+    _close(updated.marker_rate, e.T*neutral/scale)
+    _close(np.exp(updated.log_ratio)*scale[..., None],
+           (1.-e.T[..., None])*raw + (e.T*neutral)[..., None])
+    for sign in (-1., 1.):
+        actual = np.exp(updated.log_ratio[..., 1])*(1.+sign*updated.heterozygote_skew)
+        signed = raw[..., 1]*(1.+sign*data.heterozygote_skew)
+        _close(actual*scale, (1.-e.T)*signed + e.T*neutral)
 
 
 def test_discovered_homozygous_block_without_flanks_keeps_its_rows():
@@ -258,6 +295,7 @@ def test_feedback_estimates_once_and_uses_one_ordered_observation_law():
     assert 0. < event["incidence"] < 1.
     assert result.marker_rate[:-1, 5].min() > .75
     assert result.marker_rate[:, 4].max() < .05
+    _close(result.marker_rate[-1, 5], 0.)
     _close(data.log_ratio, initial)
     # The two independent redraw opportunities have one joint survival
     # probability. An outlier has no signed read preference.

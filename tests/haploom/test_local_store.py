@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from haploom.local import ContigPanels, LocalBlock, LocalResult, discover
-from haploom.local_release import calibrate, fit_calibration, heldout, predictions, release
+from haploom.local_release import calibrate, fit_calibration, forecasts, heldout, predictions, release
 from haploom.local_search import LocalCandidate, PanelSearch
 from haploom.local_store import (ambiguity_counts, ambiguity_summary, panel_progress, progress_info,
                                  read_panels, verify_progress, write_panels, write_tables)
@@ -43,7 +43,7 @@ def _fixture():
                          (("tied edit", 3), ("unvisited counts", 1)), 3, "no distinct residual")
     initial = release(block, search, .01, unoriented=np.array([False, True, False, True]))
     validation = _evidence([[0, 1, 2, 2], [2, 1, 0, 0], [2, 1, 2, -1]])
-    terms = (heldout(initial, validation, .01),)
+    terms = (heldout(forecasts(initial), validation, .01),)
     calibration = fit_calibration([terms])
     selected = calibrate(initial, terms, calibration)
     empty = PanelSearch((), np.full(2, -np.inf), 0, (), 0, "unresolved")
@@ -112,7 +112,7 @@ def test_reopening_tied_phase_preserves_predictions_separately_from_calls(tmp_pa
                     for h in (a, b))
     search = PanelSearch(leaders, np.array([-np.inf, -np.inf, -6.]), 2, (), 2, "fixed")
     initial = release(train, search, .01)
-    terms = (heldout(initial, _evidence([[1]*4]*4), .01),)
+    terms = (heldout(forecasts(initial), _evidence([[1]*4]*4), .01),)
     fit = fit_calibration([terms])
     selected = calibrate(initial, terms, fit)
     block = LocalResult(0, 4, np.arange(4), initial, selected)
@@ -137,7 +137,8 @@ def test_report_join_keys_withholding_and_ordered_ties(tmp_path):
     saved = read_panels(path, "one")
     a, b = tmp_path/"original", tmp_path/"reopened"
     names = write_tables(a, original)
-    assert names == write_tables(b, saved)
+    # The same rows can also arrive as individually formatted chunks.
+    assert names == write_tables(b, saved, distribute=map)
     assert set(names) == {p.name for p in b.iterdir()}
     for name in names:
         assert (a/name).read_bytes() == (b/name).read_bytes()
@@ -178,6 +179,7 @@ def test_report_join_keys_withholding_and_ordered_ties(tmp_path):
     np.testing.assert_allclose([float(r["selected_orientation_probability"]) for r in sites[:4]],
                                fit.orientation_probability, rtol=1e-9, atol=1e-9)
     summary = json.loads((b/"summary.json").read_text())
+    assert "representative panel and row identity" in summary["interpretation"]
     assert (summary["retained"], summary["projected"], summary["exposed_copies"]) == (13, 8, 16)
     assert all(summary["conventions"][key] for key in ("order", "tie", "scope"))
     for stage in ("initial", "selected"):
@@ -224,6 +226,41 @@ def test_managed_repair_reuses_checkpoint_and_preserves_empty_chromosome(tmp_pat
     damaged.write_bytes(b"partial")
     assert render() and damaged.read_bytes() == content
     assert [p.stat().st_mtime_ns for p in unchanged] == times
+
+
+def test_report_separates_latent_rows_from_rows_with_calls(tmp_path):
+    result, _ = _fixture()
+    first, *rest = result.blocks
+    # Only a single observation backs the second allele pattern.
+    block = _evidence([[0, 0, 2, 0]]*8 + [[2, 2, 0, 2]])
+    fit = release(block, first.initial.search, .01)
+    assert np.any(fit.calls[0] >= 0) and np.all(fit.calls[1] < 0)
+    result = replace(result, blocks=(replace(first, initial=fit), *rest))
+    summary = ambiguity_counts(result)["initial"]
+    assert summary["founder_rows"] == 2 and summary["rows_without_calls"] == 1
+    write_tables(tmp_path, result)
+    rows = _rows(tmp_path, "blocks.tsv")
+    assert rows[0]["founders"] == "2" and rows[0]["rows_without_calls"] == "1"
+    assert rows[2]["rows_without_calls"] == "" and rows[-1]["rows_without_calls"] == "0"
+
+
+def test_report_surfaces_excluded_leader_without_inflating_competition(tmp_path):
+    result, _ = _fixture()
+    b, *rest = result.blocks
+    initial = b.initial
+    s = initial.search
+    extra = replace(s.candidates[0], log_likelihood=-.5, objective=-np.inf,
+                    separation=-.2, unsupported=(1,))
+    revised = replace(initial, search=replace(s, candidates=(*s.candidates, extra)))
+    result = replace(result, blocks=(replace(b, initial=revised), *rest))
+    summary = ambiguity_counts(result)
+    assert summary["initial"]["rejected_candidates"] == summary["initial"]["rejected_leaders"] == 1
+    assert summary["selected"]["rejected_leaders"] == 0
+    assert summary["initial"]["competing_candidates"] == len(s.candidates)-1
+    write_tables(tmp_path, result)
+    a, b, *_ = _rows(tmp_path, "blocks.tsv")
+    assert a["rejected_leader_separation_nats"] == "-0.2"  # serialized fixture input
+    assert b["rejected_leader_separation_nats"] == ""
 
 
 def test_scope_pools_finite_margins_across_blocks_and_distinguishes_count_ties():
@@ -291,12 +328,11 @@ def test_reversing_and_recoding_public_evidence_preserves_ambiguity_reports(tmp_
         assert a == b
 
 
-def test_checkpoint_recovers_only_consecutive_commits_and_validates_active_copy(tmp_path, monkeypatch):
+def test_checkpoint_recovers_out_of_order_commits_and_validates_active_copy(tmp_path, monkeypatch):
     data, terms = _fixture()
     spans = [(b.start, b.stop) for b in data.blocks]
-    first = [(b.indices, b.initial) for b in data.blocks]
-    second = [(replace(b, selected=b.initial), terms if i == 0 else ())
-              for i, b in enumerate(data.blocks)]
+    first = [(b.indices, b.initial, terms if i == 0 else ()) for i, b in enumerate(data.blocks)]
+    second = [replace(b, selected=b.initial) for b in data.blocks]
     path, key = tmp_path/"panels", "one-map"
     assert not progress_info(path).bytes
     with panel_progress(path, key, spans) as stream:
@@ -304,13 +340,13 @@ def test_checkpoint_recovers_only_consecutive_commits_and_validates_active_copy(
         with pytest.raises(BlockingIOError):
             with panel_progress(path, key, spans):
                 pytest.fail("two simultaneous publication owners")
-        stream.append_initial(first[0])
+        stream.append_initial((2, first[2]))
         snap = progress_info(path, key)
         assert (snap.blocks, snap.initial, snap.selected, snap.complete) == (3, 1, 0, False)
         assert snap.arrays > 0 and stream.bytes == snap.bytes
         with pytest.raises(ValueError, match="selection"):
-            stream.append_selected(second[0])
-        stream.append_initial(first[1])
+            stream.append_selected((0, second[0]))
+        stream.append_initial((0, first[0]))
         # A reader chose its extent before the writer committed another
         # block. Only the recorded bytes belong to that read-only copy.
         copied = tmp_path/"copy"
@@ -329,15 +365,15 @@ def test_checkpoint_recovers_only_consecutive_commits_and_validates_active_copy(
     with pytest.raises(OSError, match="interrupted"):
         with panel_progress(path, key, spans, threads=_THREADS) as stream:
             assert len(stream.initial) == 2
-            stream.append_initial(first[2])
+            stream.append_initial((1, first[1]))
             with pytest.raises(ValueError, match="selection"):
-                stream.append_selected(second[1])
-            stream.append_selected(second[0])
+                stream.append_selected((0, second[1]))
+            stream.append_selected((0, second[0]))
             stable = progress_info(path)
             assert (stable.initial, stable.selected) == (3, 1)
             with monkeypatch.context() as fault:
                 fault.setattr(os, "fdatasync", lost_write)
-                stream.append_selected(second[1])
+                stream.append_selected((1, second[1]))
     assert path.stat().st_size > stable.bytes
     assert progress_info(path) == verify_progress(path, key) == stable
     with pytest.raises(ValueError, match="incomplete"):
@@ -347,17 +383,74 @@ def test_checkpoint_recovers_only_consecutive_commits_and_validates_active_copy(
         assert path.stat().st_size == stable.bytes
         assert len(stream.selected) == 1
         _equal(stream.selected[0], second[0])
-        assert stream.selected[0][0].initial is stream.initial[0][1]
+        assert stream.selected[0].initial is stream.initial[0][1]
+        _equal(stream.initial[0][2], terms)
         with pytest.raises(ValueError, match="calibration"):
             stream.finish(data)
-        for item in second[1:]:
-            stream.append_selected(item)
+        for i in (2, 1):
+            stream.append_selected((i, second[i]))
     assert not progress_info(path).complete
     with panel_progress(path, key, spans) as stream:
-        for actual, expected in zip(stream.selected, second, strict=True):
-            _equal(actual, expected)
+        for i, expected in enumerate(second):
+            _equal(stream.selected[i], expected)
         stream.finish(data)
         assert stream.complete
     assert path.read_bytes()[:stable.bytes] == prefix
     assert verify_progress(path, key).complete
     _equal(read_panels(path, key, threads=_THREADS), data)
+
+
+def test_pilot_archive_reuses_the_same_fold_only_on_unchanged_projection(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from haploom import local, local_stage, local_store
+
+    block = _evidence([[0, 0, 1, 1], [1, 1, 1, 1], [2, 2, 1, 1]]*9)
+    depth = np.arange(1, block.observed.size+1).reshape(block.observed.shape)
+    data = local.Projected(block, depth, np.arange(1, 5), None)
+    at = np.array([7, 8, 10, 12])
+    press = SimpleNamespace(rows=32, gaps=block.gaps)
+    path, key = tmp_path/"pilot", ("axes", None, "included")
+    jobs = (("chr1", 1), ("chr1", 3))
+    calls = []
+    original = local._release
+
+    def record(current, *args, **kwargs):
+        calls.append(len(current.observed))
+        return original(current, *args, **kwargs)
+
+    monkeypatch.setattr(local, "_release", record)
+    score, nominations = local_stage._pilot_block(data)
+    assert score.observed and len(calls) == 1 and calls[0] < len(depth)
+    with local_store.pilot_progress(path, key, jobs) as stream:
+        stream.append((jobs[1], (score, ("chr1", at, block.gaps, nominations))))
+    with local_store.pilot_progress(path, key, jobs) as stream:
+        _equal(stream.scores[jobs[1]], score)
+        stream.append((jobs[0], (None, None)))
+    assert verify_progress(path, key).initial == len(jobs)
+    with local_store.pilot_folds(path, key) as read:
+        assert read("chr2", at, press) is None
+        assert read("chr1", at[:-1], press) is None
+        assert read("chr1", at, SimpleNamespace(rows=32, gaps=np.array([0., .001, 0.]))) is None
+        # A cache miss must not request the old projection's memory.
+        assert read("chr1", at, SimpleNamespace(rows=1, gaps=np.full(3, .0001))) is None
+        with pytest.raises(local.LargerPanel) as need:
+            read("chr1", at, SimpleNamespace(rows=1, gaps=block.gaps))
+        assert 1 < need.value.args[0] < press.rows
+        restored = read("chr1", at, press)
+        _equal(restored, nominations)
+        calls.clear()
+        reused, terms = local._discover(data, .003, restored)
+        assert calls == [len(depth)]
+        assert len(terms) == 1
+    calls.clear()
+    fresh, new_terms = local._discover(data, .003)
+    assert len(calls) == 2 and calls[0] < calls[1] == len(depth)
+    np.testing.assert_array_equal(reused.calls, fresh.calls)
+    # Independently recomputed conditional probabilities and contrasts.
+    np.testing.assert_allclose(reused.alt_probability, fresh.alt_probability, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(terms[0].failure_log_ratio, new_terms[0].failure_log_ratio,
+                               rtol=1e-9, atol=1e-10)
+    with pytest.raises(ValueError, match="identity"):
+        with local_store.pilot_folds(path, ("axes", None, "excluded")):
+            pytest.fail("wrong population reused")

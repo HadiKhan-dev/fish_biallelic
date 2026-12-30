@@ -15,9 +15,9 @@ from numba import njit
 from numba.extending import register_jitable
 from scipy.special import expit, logsumexp
 
-from .local import ARCHIVE_BYTES, WITHHOLD, LargerPanel, LocalBlock
+from .local import WITHHOLD, LargerPanel, LocalBlock, archive_rows
 from .local_copy import REDRAWS_PER_MORGAN, _component_gains, copying
-from .local_search import PanelSearch, _CohortPrior, _loss_mask, _word_mass, component_odds, prior_odds
+from .local_search import PanelSearch, _loss_mask, _word_mass, component_odds, prior_odds
 from .observation_law import CopySupport, copy_support
 
 # Keep round-off near zero out of discrete carrier and polarity decisions.
@@ -93,18 +93,14 @@ class LocalContext:
         return _word_mass(panel, *self._donors)
 
     def log_overlap(self, alt):
-        """Log overlap with the equally weighted empirical profiles.
+        """Log normalizer of the outside templates times one cohort law.
 
-        Each pair contributes a product of (1−p)(1−q) + p q. Offsets
-        already contain every (1−q). Stream templates in O(T N L) time.
+        For each donor the sum over sequences factors over sites. Offsets
+        include every donor REF probability and the donor's mixture mass.
         """
         odds, offsets = self._donors
-        profiles = np.atleast_2d(alt)
-        overlap = np.empty(len(odds))
-        for j, row in enumerate(odds):
-            terms = (1. - profiles) + profiles * np.exp(row)
-            overlap[j] = logsumexp(np.log(terms).sum(axis=1))
-        return float(logsumexp(offsets + overlap) - math.log(len(profiles)))
+        overlap = np.log((1.-alt) + alt*np.exp(odds)).sum(axis=1)
+        return float(logsumexp(offsets + overlap))
 
     def flip_log_mass(self, panel):
         """Log F after each one-bit change."""
@@ -143,7 +139,9 @@ def _phase_tree(log_odds, panel, exposed):
 
     For two likelihoods the fraction of the larger that distinguishes
     them is 1−exp(−|d|). Attribute to a pair only the response shared
-    by both rows, accumulating signed changes before comparing strength.
+    by both rows. Normalize the signed overlap by the geometric mean
+    of the two response totals. This keeps a strong independent anchor
+    from swallowing a whole cluster on a single equal-strength bridge.
     Edge weights rank challenges. Actual support comes from copying.
     """
     n, length, k = log_odds.shape
@@ -159,15 +157,17 @@ def _phase_tree(log_odds, panel, exposed):
     for t in range(length):
         weight = np.zeros((k, k))
         response = np.empty(k)
+        marginal = np.zeros(k)
         for sample in range(n):
             d = log_odds[sample, t]
             for i in range(k):
                 response[i] = -math.expm1(-abs(d[i]))
+                marginal[i] += response[i]
                 for j in range(i):
                     common = min(response[i], response[j])
                     if common > 0.:
-                        weight[i, j] += d[i] * (common / response[i])
-                        weight[j, i] += d[j] * (common / response[j])
+                        weight[i, j] += math.copysign(common, d[i])
+                        weight[j, i] += math.copysign(common, d[j])
 
         # Prim's maximum spanning tree preserves the components at
         # every positive level of the complete graph. Collapse ties
@@ -181,6 +181,12 @@ def _phase_tree(log_odds, panel, exposed):
             best[i] = -2.
             for j in range(k):
                 w = min(abs(weight[i, j]), abs(weight[j, i]))
+                # w is bounded by either marginal. Discard numerical
+                # cancellation before dividing by a small total.
+                if w > _ROUNDING:
+                    w /= math.sqrt(marginal[i])*math.sqrt(marginal[j])
+                else:
+                    w = 0.
                 if best[j] >= -1. and w > best[j]:
                     nearest[j], best[j] = i, w
             i = np.argmax(best)
@@ -237,7 +243,12 @@ def _polarity(block, candidate, mass, log_odds, exposed, context):
     groups = np.broadcast_to(np.arange(len(h), dtype=np.int32)[:, None], h.shape).copy()
     best = np.full(h.shape, np.inf)
     if active.any():
-        gain = _component_gains(block, h, candidate.frequency, mass, tree)
+        # The ordering of a read within one molecule does not name
+        # the two copies across independent molecules. A joint sign
+        # needs a dosage anchor or independent outside evidence. Keep
+        # the ordered likelihood for estimating the individual bits.
+        anchor = replace(block, heterozygote_skew=None, persistence=None)
+        gain = _component_gains(anchor, h, candidate.frequency, mass, tree)
         odds = component_odds(h, members, context) - gain.sum(axis=0)
         for i in range(len(h)-1):
             rows = members[:, i].T
@@ -345,7 +356,7 @@ def _archive_room(search, width):
     The controller already charges the per-sample flags and per-count
     scores separately, even when only one site is available.
     Only multiple tied leaders need additional predictive arrays.
-    The controller reserves 32 bytes per squared row and projected site
+    The controller reserves ARCHIVE_BYTES per squared row and projected site
     for each pass. Its capacity can grow beyond the biological count.
     """
     size = 8*width
@@ -356,7 +367,7 @@ def _archive_room(search, width):
             size += c.panel.size  # One boolean loss mask per leader.
             if search.tied > 1:
                 size += 20 * c.panel.size
-    return 1 + math.isqrt((size - 1) // (ARCHIVE_BYTES*width))
+    return archive_rows(size, width)
 
 
 def release(block: LocalBlock, search: PanelSearch, mass, *, context=None, unoriented=None):
@@ -385,7 +396,6 @@ def release(block: LocalBlock, search: PanelSearch, mass, *, context=None, unori
         needed = _archive_room(search, length)
         if needed > block.row_room:
             raise LargerPanel(needed)
-    prior = _CohortPrior(block, context)
     groups, size, unmatched = _classes(ties)
     shape = size, length
     lower, upper = np.ones(shape), np.zeros(shape)
@@ -412,7 +422,9 @@ def release(block: LocalBlock, search: PanelSearch, mass, *, context=None, unori
         unobserved = ~np.any(informative, axis=0)
         external = (context.support(h) > .5 + _ROUNDING if context is not None
                     else np.zeros(h.shape, bool))
-        p = expit(d.sum(axis=0) + prior_odds(h, prior))
+        # The cohort helped choose the dictionary. Counting that same
+        # frequency as a witness can release an allele on nearly flat AD.
+        p = expit(d.sum(axis=0) + prior_odds(h, context))
         p[unobserved & ~external] = .5
         keep, components = _polarity(block, candidate, mass, fit.log_odds,
                                      np.any(~unobserved | external, axis=0), context)
@@ -548,19 +560,24 @@ def _row_models(logs, probability, orientation):
             logsumexp(fair, axis=1) - math.log(2*len(probability)))
 
 
-def heldout(training: LocalRelease, test: LocalBlock, mass) -> CalibrationTerms:
+def forecasts(training: LocalRelease):
+    """Only the conditional predictions needed to validate each tied leader."""
+    return tuple((c.panel, c.frequency, p, keep, groups) for c, p, keep, groups in predictions(training))
+
+
+def heldout(forecast, test: LocalBlock, mass) -> CalibrationTerms:
     """Evaluate a single uncertain row against the same concrete contexts.
 
     The event redraws a bit once for all carriers. Likelihoods, not
     ratios, are averaged across tied panels before the contrast.
     """
     length = test.observed.shape[1]
-    if not training.tied or not test.observed.any():
+    if not forecast or not test.observed.any():
         return CalibrationTerms(np.zeros(length), 0)
     panel = np.full(length, -math.inf)
     fair = np.full(length, -math.inf)
-    for candidate, p, orientation, groups in predictions(training):
-        fit = copying(test, candidate.panel, candidate.frequency, mass, details=True,
+    for word, frequency, p, orientation, groups in forecast:
+        fit = copying(test, word, frequency, mass, details=True,
                       probability=p, orientation=orientation, groups=groups, calibration=True)
         first, second = _row_models(fit.row_log_likelihood, p, orientation)
         panel = np.logaddexp(panel, first)
@@ -591,8 +608,10 @@ def _failure_rate(ratios):
     return (lo + hi) / 2.
 
 
-def _failure_terms(terms, rate):
-    ratio = sum(term.failure_log_ratio for term in terms)
+def _failure_terms(terms, rate, width):
+    # A block without a validation fold supplies no local evidence either
+    # way. It retains the chromosome incidence, just like zero log odds.
+    ratio = sum((term.failure_log_ratio for term in terms), start=np.zeros(width))
     if rate == 0. or rate == 1.:
         return np.full_like(ratio, rate)
     return expit(ratio + math.log(rate) - math.log1p(-rate))
@@ -617,6 +636,6 @@ def calibrate(raw: LocalRelease, terms, fit: Calibration) -> LocalRelease:
     The full panel can have a different number of rows. Shared signs
     remain conditional on their original probabilities.
     """
-    failure = _failure_terms(terms, fit.failure_rate) if terms else np.zeros(raw.calls.shape[1])
+    failure = _failure_terms(terms, fit.failure_rate, raw.calls.shape[1])
     return replace(raw, calibrated_alt_probability=_calibrated(raw.alt_probability, failure),
                    failure_probability=failure)

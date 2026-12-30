@@ -11,7 +11,7 @@ from haploom.observations import write_observations
 from haploom.quality_stage import assessment
 from haploom.resources import NodeBudget
 from haploom.simulation import Observations
-from haploom.site_quality import expected_carriers
+from haploom.site_quality import classification_error, expected_carriers, survey
 
 # Allow fitted and replayed likelihoods to differ below a meaningful score change.
 TOL = dict(rtol=1e-8, atol=1e-8)
@@ -107,9 +107,10 @@ def test_fitted_weights_preserve_all_family_observations(tmp_path):
 
     # Both pass the technical screens and would pass r5 at unit weights.
     cells = block.ad[:, :2]
+    rate = classification_error(survey(block.ad)[1])
     assert qc.sites.passing[:2].all()
-    assert np.all(expected_carriers(cells, np.ones(len(qc.clean))) > 2.1)
-    assert_allclose(qc.sites.carriers[:2], expected_carriers(cells, qc.clean), **TOL)
+    assert np.all(expected_carriers(cells, np.ones(len(qc.clean)), rate) > 2.1)
+    assert_allclose(qc.sites.carriers[:2], expected_carriers(cells, qc.clean, rate), **TOL)
     assert_array_equal(qc.sites.kept[:2], [False, True])
 
     original = qc.kept[panel.indices]

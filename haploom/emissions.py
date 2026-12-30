@@ -14,6 +14,10 @@ from scipy.special import expit
 
 from ._arrays import check_entries, marker_positions, real_array
 
+# One nominal wrong-read half count at a 2% rate. The preliminary QC
+# classifier and the conditional read fit use the same weak reference.
+_ERROR_PRIOR = (.5, 24.5)
+
 
 @dataclass(frozen=True)
 class ReadLaw:
@@ -216,13 +220,23 @@ def _observed(ad):
     return (first >= 0) & (second >= 0) & ((first > 0) | (second > 0))
 
 
-def _emit(ad, models, weights, shared_sign, coding=None, skew_out=None):
+def _emit(ad, models, weights, shared_sign, coding=None, skew_out=None, extra_weight=None):
     seen = _observed(ad)
     # 64-bit arithmetic before summing the counts. When even one component
     # is unavailable the total depth is unknown. Preserve that in the mask.
     r = np.where(seen, ad[..., 0], 0).astype(np.int64)
     a = np.where(seen, ad[..., 1], 0).astype(np.int64)
     contrast = .5*(r-a)/np.maximum(1, r+a) if skew_out is not None else None
+    # Unaffected columns have exactly zero mixture weight. Do not
+    # materialize a second likelihood table for the rest of the tile.
+    extra = None
+    if extra_weight is not None:
+        weight = np.asarray(extra_weight, dtype=float)
+        if weight.shape != (ad.shape[1],) or not np.all((weight >= 0.) & (weight <= 1.)):
+            raise ValueError("one extra-copy weight in [0,1] required per marker")
+        ix = np.flatnonzero(weight)
+        if len(ix):
+            extra = ix, weight[ix]
     result = None
     with np.errstate(under="ignore"):
         for law, w, shared in zip(models, weights, shared_sign, strict=True):
@@ -231,7 +245,7 @@ def _emit(ad, models, weights, shared_sign, coding=None, skew_out=None):
             if law.error.shape != (len(ad),):
                 raise ValueError("read fit and AD sample axes differ")
             prior = law.odds(coding, ad.shape[1])
-            h0, folded, common, h2, skew = _sign_laws(r, a, law, shared, prior, contrast)
+            h0, folded, common, h2, skew = _sign_laws(r, a, law, shared, prior, contrast, extra)
             het = common if shared == 1 else folded
             if 0 < shared < 1:
                 het = np.logaddexp(common + np.log(shared), folded + np.log1p(-shared))
@@ -278,7 +292,7 @@ def _fixed(n):
     return ReadLaw("fixed", np.full(n, .02), np.full(n, .5), 0., np.zeros(n))
 
 
-def emissions(ad, fit=None, *, independent=False, coding=None, skew_out=None):
+def emissions(ad, fit=None, *, independent=False, coding=None, skew_out=None, extra_weight=None):
     """Return maximum-zero log GLs and the complete positive-depth mask.
 
     Pass a ReadFit for the same ordered samples. Omit it for the fixed
@@ -289,15 +303,18 @@ def emissions(ad, fit=None, *, independent=False, coding=None, skew_out=None):
     Without physical allele labels the direction integrates to equal
     probabilities. With independent signs, skew_out can receive the
     representative-read contrast in a float64 array [sample, site].
+    extra_weight[site] is a fixed regional sensitivity to reads from a
+    third copy. Its allele and presence are marginalized in the cell
+    likelihood. This approximation does not resolve a shared paralog.
     Work and space scale with cells at any depth.
     """
     ad = _counts(ad)
     if skew_out is not None and not independent:
         raise ValueError("ordered founder evidence requires independent signs")
     if fit is None:
-        return _emit(ad, (_fixed(len(ad)),), (1.,), (0.,), skew_out=skew_out)
+        return _emit(ad, (_fixed(len(ad)),), (1.,), (0.,), skew_out=skew_out, extra_weight=extra_weight)
     shared = np.zeros_like(fit.shared_sign) if independent else fit.shared_sign
-    return _emit(ad, fit.models, fit.weights, shared, coding, skew_out)
+    return _emit(ad, fit.models, fit.weights, shared, coding, skew_out, extra_weight)
 
 
 # A row of triangular counts through 32 reads needs 289 int64 counters,
@@ -509,9 +526,10 @@ def _candidate(hist, initial, individual, spread, fair):
         # read to a heterozygote. Use half a wrong read per library with
         # nominal frequency 0.02 and half a cell per genotype class.
         pseudo = n/width
-        prior = pseudo*np.sum(.5*np.log(e) + 24.5*np.log1p(-e))
+        wrong, right = _ERROR_PRIOR
+        prior = pseudo*np.sum(wrong*np.log(e) + right*np.log1p(-e))
         prior += .5*np.sum(np.log(h) + np.log1p(-h))
-        he += pseudo*(.5/e - 24.5/(1-e))
+        he += pseudo*(wrong/e - right/(1-e))
         ht += .5-h
         grad = np.r_[(he+(1-b)*hb)*e*(1-2*e), (.5-e)*hb, ht]
         if spread:
@@ -531,28 +549,58 @@ def _candidate(hist, initial, individual, spread, fair):
     return ReadLaw(model, np.broadcast_to(e,(n,)), np.broadcast_to(q,(n,)), rho, h), int(result.nit)
 
 
-def _sign_laws(r, a, law, shared, prior, contrast):
-    """Conditional heterozygote emissions under independent and shared signs."""
-    ends = np.arange(1,len(r)+1,dtype=np.int64) * r.shape[1]
+def _orientation(q, error, plus, minus, prior, contrast):
+    """Contrast for a designated read from the first rather than second copy.
+
+    At a given sign with ALT fraction p, conditioning on the identity of
+    the target homologue changes its ALT probability by ±(q−error).
+    Exchangeability gives P(ALT | count) = a/D even under dispersion.
+    Average the two resulting factors over the posterior sign.
+    """
+    sign = np.tanh(.5*(plus - minus + prior))
+    return (q - error)/(q*(1 - q)) * (contrast - (.5 - q)*sign)
+
+
+def _oriented(plus, minus, odds):
+    return np.logaddexp(plus - np.logaddexp(0., -odds), minus - np.logaddexp(0., odds))
+
+
+def _sign_laws(r, a, law, shared, prior, contrast, extra=None):
+    """Integrate extra-copy uncertainty before learning orientation from peers."""
+    ends = np.arange(1, len(r)+1, dtype=np.int64)*r.shape[1]
     terms = _components(r, a, ends, law.error, law.balance, law.dispersion, False)
     h0, plus, minus, h2 = terms.reshape((4, *r.shape))
     skew = None
     if contrast is not None:
-        # Designate one read. At sign p=q or 1-q, its ALT probability
-        # is p ± (q-e) for an ALT or REF first copy. Keep the other reads
-        # conditional on this base. By exchangeability its ALT probability
-        # given the count is a/D, even under beta dispersion. The 01 factor
-        # is 1+(q-e)(p-a/D)/(p(1-p)). Average under both posterior signs.
-        q = law.balance[:, None]
-        sign = np.tanh(.5*((plus-minus) + prior))
-        skew = (q-law.error[:, None])/(q*(1-q)) * (contrast - (.5-q)*sign)
+        skew = _orientation(law.balance[:, None], law.error[:, None], plus, minus, prior, contrast)
+    if extra is not None:
+        # One equally sampled, unassigned copy has a fair allele. The
+        # target genotype still has dosage 0, 1 or 2. A singleton ALT
+        # among three copies yields q = (1-e+2e)/3. Its ordered shift
+        # (1-2e)/3 is q-e, so the designated-read calculation is shared.
+        ix, weight = extra
+        q = (1. + law.error)/3.
+        block = _components(r[:, ix], a[:, ix], np.arange(1, len(r)+1, dtype=np.int64)*len(ix),
+                            law.error, q, law.dispersion, False)
+        _, low, high, _ = block.reshape((4, len(r), len(ix)))
+        mixed = np.logaddexp(low, high) - math.log(2.)
+        with np.errstate(divide="ignore"):
+            tagged = mixed + np.log(weight)
+            keep = np.log1p(-weight)
+            if skew is not None:
+                own = _oriented(plus[:, ix], minus[:, ix], prior[ix])
+                fraction = expit(tagged - keep - own)
+                other = _orientation(q[:, None], law.error[:, None], low, high, 0., contrast[:, ix])
+                skew[:, ix] += fraction*(other - skew[:, ix])
+            for homo, singleton in ((h0, low), (h2, high)):
+                homo[:, ix] = np.logaddexp(np.log1p(-.5*weight) + homo[:, ix],
+                                            np.log(.5*weight) + singleton)
+            for signed in (plus, minus):
+                signed[:, ix] = np.logaddexp(keep + signed[:, ix], tagged)
     if np.all(law.balance == .5):
         # Both orientations are identical, so peers supply no sign information.
         return h0, plus, plus, h2, skew
-    def oriented(odds):
-        return np.logaddexp(plus-np.logaddexp(0., -odds), minus-np.logaddexp(0., odds))
-
-    folded = oriented(prior)
+    folded = _oriented(plus, minus, prior)
     if not shared:
         return h0, folded, folded, h2, skew
     # Each person supplies sign odds under the fitted nuisance mixture.
@@ -562,7 +610,7 @@ def _sign_laws(r, a, law, shared, prior, contrast):
     ln_h = np.log(h)
     log_ratio = np.logaddexp(hom, plus+ln_h) - np.logaddexp(hom, minus+ln_h)
     other = log_ratio.sum(axis=0) - log_ratio
-    return h0, folded, oriented(prior + other), h2, skew
+    return h0, folded, _oriented(plus, minus, prior + other), h2, skew
 
 
 def _held_pairs(ad):

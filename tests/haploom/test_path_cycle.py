@@ -92,6 +92,42 @@ def test_both_rotations_tie_even_with_independent_additional_rows(k):
     assert scan.tied[0]["equal_rows"] == (0, 1, 2)
 
 
+@pytest.mark.parametrize("k", [5, 7])
+def test_rotation_band_is_relative_to_the_actual_maximum_under_relabelling(k):
+    from haploom.path_search import _SCORE_TOLERANCE
+
+    # Left homozygote tags select the diagonal, so a right suffix
+    # permutation has log gain sum_i h[i,perm[i]] to negligible error.
+    # The leaders are separated by 0.8 and 0.7 tolerances. Six tied
+    # rotations overflow the five-slot case. Both seven-slot leaders fit.
+    h = np.full((k, k), 1. if k == 5 else -10.)
+    np.fill_diagonal(h, 0.)
+    for i in range(1, k, 2):
+        h[0, i] = h[i, i+1] = h[i+1, 0] = 1.
+    h[0, k-4] += .8*_SCORE_TOLERANCE
+    h[0, k-2] += 1.5*_SCORE_TOLERANCE
+    left = np.full((k, k+1, k+1), -100.)
+    right = np.zeros_like(left)
+    ids = np.arange(k)
+    left[ids, ids, ids] = 0.
+    right[:, ids, ids] = h
+    triples = {p: h[ids, p].sum() for p in permutations(range(k)) if np.count_nonzero(p != ids) == 3}
+    peak = max(triples.values())
+    expected = {p for p, value in triples.items() if value >= peak - _SCORE_TOLERANCE}
+    assert len(expected) == (6 if k == 5 else 2)
+    for order in (ids, np.r_[0, ids[1:][::-1]]):
+        _, _, _, scan = _case((left, right), [0.], np.tile(order, (2, 1)), mass=0.)
+        event, = scan.tied
+        _check(event["gain"], peak)
+        assert event["count"] == len(expected)
+        kept = {tuple(order[p][np.argsort(order)]) for _, p, _ in scan.moves if np.count_nonzero(p != ids) == 3}
+        if len(expected) > k:
+            assert not kept and event["omitted_best"] == len(expected)
+            assert scan.affected == tuple((i, 1) for i in ids)
+        else:
+            assert kept == expected
+
+
 def test_joint_budget_cannot_split_a_tie_across_distinct_cuts():
     # Both rotations fit at each boundary. The six indistinguishable
     # complete proposals cannot fit together in the three-row budget.
@@ -103,6 +139,22 @@ def test_joint_budget_cannot_split_a_tie_across_distinct_cuts():
         assert not scan.ranked and scan.omitted == 6
         assert scan.affected == tuple((i, cut) for i in range(3) for cut in range(1, 4))
         assert [event["equal"] for event in scan.tied] == [2, 2, 2]
+
+
+def test_ambiguous_cuts_stay_in_row_order_across_long_tied_runs():
+    from haploom.path_split import split_moves
+
+    # Equidistant words and balanced REF/ALT observations distinguish
+    # homozygotes from heterozygotes without identifying phase.
+    h = np.array([[0, 0, 0], [0, 1, 1], [1, 0, 1], [1, 1, 0]])
+    terms = np.empty((4, 5, 5))
+    terms[:, :4, :4] = np.log([.0099, .25, .0099])[h[:, None]+h].sum(axis=-1)
+    terms[:, 4, :4] = terms[:, :4, 4] = np.logaddexp.reduce(terms[:, :4, :4], axis=1)-np.log(4.)
+    terms[:, 4, 4] = np.logaddexp.reduce(terms[:, 4, :4], axis=1)-np.log(4.)
+    grid, panel, messages, scan = _case([terms]*16, [.003]*15)
+    expected = tuple((i, b) for i in range(4) for b in range(1, 16))
+    assert scan.affected == expected
+    assert split_moves(grid, panel, messages=messages).affected == expected
 
 
 def test_rotation_decision_uses_all_carriers_across_sample_slices():
@@ -170,6 +222,9 @@ def test_rejected_orders_share_one_refinement_allowance():
     assert len(rivals) == 9
     assert history[-1]["operation"] == "stop" and history[-1]["omitted"] == 14
     assert search.omissions(history) == 15  # Unfinished search plus every untested proposal.
+    status = search.diagnostics(panel, history)
+    assert status["stops_by_reason"] == {"distinct refit limit": 1}
+    assert status["skipped_by_operation"] == {"stop": 14}
 
 
 @pytest.mark.parametrize("tilt", [-1.e-11, 0., 1.e-11])
@@ -279,21 +334,197 @@ def test_log_range_nonuniform_transport_and_duplicate_shared_cuts():
     fresh = score(*grid.args(moved, panel.frequency))
     _check(gain, (fresh-panel.log_likelihood).sum())
     assert gain > 8000
-    # With unequal p the right-hand redraw law travels with the labels.
-    p = np.array([.13, .25, .62])
-    a, b = x, y
-    _, _, _, unequal = _case((a, b), [.17], frequency=p, mass=0.)
-    full = np.r_[p, 0.]
-    t = .83*np.eye(4) + .17*full
-    prior = np.exp(a)*np.outer(full, full)
+    # The three junction laws must remain finite even with a vanishing
+    # overlap. Compare each coherent cohort likelihood in log units.
+    from scipy.special import logsumexp
 
-    # In the old suffix coordinates the permutation applies to the
-    # prefix before the transition, including its unequal weights.
-    (_, order, value), = unequal.moves
-    inv = np.argsort(np.r_[order, 3])
-    alternative = t.T @ prior[:, inv][:, :, inv] @ t
-    reference = np.log(((t.T@prior@t)*np.exp(b)).sum(axis=(1, 2))).sum()
-    _check(value, np.log((alternative*np.exp(b)).sum(axis=(1, 2))).sum()-reference)
+    p = np.array([1., 1.e-180, 4.e-190])
+    _, _, _, unequal = _case((x, y), [0.], frequency=p, mass=0.)
+    (_, order, gain), = unequal.moves
+    np.testing.assert_array_equal(order, [1, 2, 0])
+
+    def direct(perm):
+        # At zero redraw the two ordered copies persist. Sum only
+        # positive-mass named states, with no product of tiny priors.
+        left, right = np.log(p), np.log(p[perm])
+        middle = .5*(left+right)
+        joined = x[:, :3, :3]+y[:, perm][:, :, perm]
+        return max(logsumexp(joined+lp[:, None]+lp, axis=(1, 2)).sum()
+                   for lp in (left, right, middle-logsumexp(middle)))
+
+    _check(gain, direct(order)-direct(n))
+
+
+@pytest.mark.parametrize("mass", [0., .09])
+@pytest.mark.parametrize("reset", [0., .17])
+def test_unequal_signed_midpoint_is_adjoint_for_triples_and_a_four_cycle(mass, reset):
+    from dataclasses import replace
+
+    k, m = 4, 5
+    p = np.array([.08, .19, .3, .43])
+    names = np.arange(k)
+    ring = (names+1) % k
+    # Signed transfer channels are different even on the same pair.
+    # A dominant diagonal identifies the four-cycle. Residual random
+    # terms exercise both roles and both unknown arms.
+    rng = np.random.default_rng(31270)
+    data = rng.uniform(.001, .008, (k, 2, m, m, 2))
+    data[names, 0, names, names] += [.6, .4]
+    data[names, 1, ring, ring] += [.3, .7]
+    reverse = data[:, ::-1].copy()
+    reverse[..., 1] = data[:, ::-1, :, :, 1].transpose(0, 1, 3, 2)
+
+    def scan(terms):
+        grid, panel, _, _ = _case(np.zeros((2, k, m, m)), [reset], frequency=p, mass=mass)
+        transfer = np.log(terms.reshape(k, 2*m*m, 2))
+        grid = replace(grid, transfer=transfer, pair=np.logaddexp.reduce(transfer, axis=-1))
+        messages = grid.messages(panel, flanks=True)
+        result = cycles(grid, panel, messages=messages)
+        return {tuple(order): value for _, order, value in result.moves}
+
+    # Literal posterior-predictive contraction on the two physical
+    # halves of one interval. Keep the unknown probability fixed.
+    full = np.r_[(1.-mass)*p, mass]
+    h = np.sqrt(1.-reset)
+    half = h*np.eye(m)+(1.-h)*full
+    left = half@(data[:, 0, :, :, 0]+data[:, 0, :, :, 1].transpose(0, 2, 1))@half.T
+    right = half@data[:, 1].sum(axis=-1)@half.T
+
+    def direct(order):
+        ids = np.r_[order, k]
+        root = np.sqrt(p)*np.sqrt(p[order])
+        joined = left*right[:, ids][:, :, ids]
+        laws = (full, full[ids], np.r_[(1.-mass)*root/root.sum(), mass])
+        return max(np.log((joined*np.outer(q, q)).sum(axis=(1, 2))).sum() for q in laws)
+
+    base = direct(names)
+    direct_gains = {perm: direct(np.asarray(perm))-base for perm in permutations(range(k))
+                    if np.sum(np.asarray(perm) != names) == 3}
+    forward, backward = scan(data), scan(reverse)
+    assert tuple(ring) in forward
+    assert {tuple(np.argsort(order)) for order in forward} == backward.keys()
+    if max(direct_gains.values()) > 0.:
+        assert max(direct_gains, key=direct_gains.get) in forward
+    for order, gain in forward.items():
+        _check(gain, direct(np.asarray(order))-base)
+        _check(gain, backward[tuple(np.argsort(order))])
+
+
+def _physical_junction(left, right):
+    """Two one-hot dictionaries and conditionally independent dosage GLs."""
+    from haploom import chromosome, local, path_data, path_search
+
+    n, k = left.shape
+    words = np.eye(k, dtype=np.int8)
+    release = chromosome._Selected(words, words.astype(float), np.ones_like(words, float),
+                                   np.broadcast_to(np.arange(k)[:, None], words.shape), np.zeros(k))
+    blocks = [local.LocalResult(t, t+k, np.arange(t, t+k), None, release) for t in (0, k)]
+    # Each column contributes the stated log contrast to a homozygote
+    # carrying its ALT tag and half of it to a heterozygote.
+    contrast = np.hstack((left, right))
+    gl = contrast[..., None]*np.array([0., .5, 1.])
+    observed = contrast != 0.
+    axis = np.arange(2*k)
+    data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), observed,
+                                  axis+1, depth=observed*32, outlier=0., gaps=np.zeros(2*k-1))
+    grid = path_search.prepare(data, blocks, np.zeros(2*k), 0., map)
+    return grid, path_search.fit(grid, np.tile(np.arange(k), (2, 1)))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_endpoint_tie_outranks_a_better_midpoint_with_a_losing_complete_fit(reverse):
+    from haploom import path_search as search
+
+    # Two cycles sharing label zero. The first preserves every library
+    # likelihood and frequency. The second loses .2 nats, but its smaller
+    # frequency shift costs less at the geometric midpoint.
+    counts = np.array([4, 1, 1, 4, 3])
+    k = len(counts)
+    tag = np.repeat(np.arange(k), counts)
+    h = np.full((k, k), -20.)
+    np.fill_diagonal(h, 0.)
+    h[0, 1] = h[1, 2] = h[2, 0] = h[3, 4] = h[4, 0] = 0.
+    h[0, 3] = -.2
+    left = np.full((len(tag), k), -200.)
+    left[np.arange(len(tag)), tag] = 0.
+    rows = np.arange(k)
+    right = h[tag]/counts[tag, None]
+    parts = (right, left) if reverse else (left, right)
+    grid, base = _physical_junction(*parts)
+    _check(base.frequency, np.array([17, 5, 5, 17, 13])/57)
+    first, second = np.array([1, 2, 0, 3, 4]), np.array([3, 1, 2, 4, 0])
+
+    def middle(order):
+        q = np.sqrt(base.frequency*base.frequency[order])
+        return h[rows, order].sum() + 2*counts @ np.log(q/q.sum()/base.frequency)
+
+    assert middle(first) < middle(second) < -.1
+    if reverse:
+        first, second = np.argsort(first), np.argsort(second)
+    _check(search.fit(grid, np.vstack((rows, first))).score-base.score, 0.)
+    _check(search.fit(grid, np.vstack((rows, second))).score-base.score, -.2)
+    messages = grid.messages(base, flanks=True, swaps=True)
+    offered = cycles(grid, base, messages=messages)
+    (cut, rotation, gain), = offered.moves
+    assert cut == 1
+    np.testing.assert_array_equal(rotation, first)
+    _check(gain, 0.)
+    rivals, events = [], []
+    winner = search._challenge(grid, base, search._joint(grid, base, messages, events),
+                               events, rivals, {search._signature(base.paths)}, messages)
+    assert winner is base and len(rivals) == 1
+    _check(rivals[0].score, base.score)
+
+
+def test_midpoint_can_recover_a_joint_improvement_rejected_by_both_endpoints():
+    from haploom import path_search as search
+
+    # The old assignment has four observations of the first owner. The
+    # rotation spreads those observations evenly without a label prior
+    # change. Each intersection identifies exactly one homozygote.
+    before = np.array([0, 0, 0, 0, 1, 2])
+    after = np.array([0, 0, 1, 2, 1, 2])
+    labels = np.arange(len(before))
+    rotation = np.array([1, 2, 0])
+    left = np.full((6, 3), -200.)
+    right = left.copy()
+    left[labels, before] = left[labels, after] = 0.
+    right[labels, before] = right[labels, rotation[after]] = 0.
+    right[0, 1] = 4.
+    grid, base = _physical_junction(left, right)
+    _check(base.frequency, np.array([17, 5, 5])/27)
+    endpoint = 4.-4.*np.log(17/5)
+    middle = endpoint-12.*np.log((2*np.sqrt(85.)+5.)/27)
+    assert endpoint < -.8 and middle > .7
+    messages = grid.messages(base, flanks=True, swaps=True)
+    (_, actual, gain), = cycles(grid, base, messages=messages).moves
+    np.testing.assert_array_equal(actual, rotation)
+    _check(gain, middle)
+    final = search.fit(grid, np.vstack((np.arange(3), rotation)))
+    # Integrate the two sets of draw counts under Jeffreys' prior.
+    _check(final.score-base.score, 4.+np.log((2.5*3.5)**2/(4.5*5.5*6.5*7.5)))
+
+
+def test_missing_libraries_cannot_choose_the_larger_assignment():
+    from dataclasses import replace
+
+    x, y = _ring(4)
+    grid, panel, msg, original = _case((x, y), [.003], frequency=np.array([.12, .18, .31, .39]))
+    # Keep a wholly unseen prefix of the cohort in the returned arrays.
+    # Its transition prior alone cannot alter a directional nomination.
+    extra = 63
+    blank = np.zeros((extra, grid.pair.shape[1]))
+    transfer = np.repeat(blank[..., None]-np.log(2.), 2, axis=2)
+    present = np.arange(extra+len(x)) >= extra
+    padded = replace(grid, pair=np.vstack((blank, grid.pair)), transfer=np.vstack((transfer, grid.transfer)),
+                     observed=np.broadcast_to(present, (2, len(present))))
+    other = padded.messages(panel, flanks=True, swaps=True, posterior=True)
+    _check(other.posterior[:extra].sum(axis=(2, 3)), 1.)
+    _check(other.swaps, msg.swaps)
+    replay = cycles(padded, panel, messages=other)
+    assert any(len(edges) == 4 for _, edges, _ in original.ranked)
+    assert [entry[:2] for entry in original.ranked] == [entry[:2] for entry in replay.ranked]
+    _check([x[-1] for x in original.ranked], [x[-1] for x in replay.ranked])
 
 
 def test_completely_uninformative_tie_class_and_full_reset():
@@ -340,23 +571,22 @@ def test_complete_search_against_every_joint_assignment(k, strict):
     winner = polish(grid, initial, history, rivals)
     np.testing.assert_array_equal(initial.paths, original)
     # All six ways of connecting these three rows. The two independent
-    # rows of the five-path case are anchored separately. Compare scores
-    # from the same incumbent frequencies as the search. A cold fit visits
-    # different points on the bound, but must identify the same winners.
-    expected, cold = {}, {}
+    # rows of the five-path case are anchored separately. Every
+    # nominated ordering must have the same score in a fresh fit.
+    expected = {}
     for order in permutations(range(3)):
         paths = original.copy()
         paths[1,:3] = order
-        expected[order] = fit(grid, paths, initial.frequency).score
-        cold[order] = fit(grid, paths).score
+        expected[order] = fit(grid, paths).score
 
-    def optimal(values):
-        best = max(values.values())
-        return {order for order, value in values.items() if best-value < 1.e-7}
-
-    _check(winner.score, max(expected.values()))
-    tied = optimal(expected)
-    assert tied == optimal(cold)
+    for rival in rivals:
+        fresh = fit(grid, rival.paths)
+        _check(rival.score, fresh.score)
+        _check(rival.frequency, fresh.frequency)
+        assert rival.frequency_trace() == fresh.frequency_trace()
+    peak = max(expected.values())
+    _check(winner.score, peak)
+    tied = {order for order, value in expected.items() if peak-value < 1.e-7}
     assert tuple(winner.paths[1,:3]) in tied
     link = identity(grid, winner, rivals, grid.starts)
     if strict:

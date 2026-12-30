@@ -35,6 +35,68 @@ def _block(sites, p, keep=1., failure=0.):
     return local.LocalResult(sites[0], sites[-1]+1, sites, None, release)
 
 
+@pytest.mark.parametrize("case", ["confirmed", "changed", "opposite", "rejected", "singleton"])
+def test_alias_claim_follows_the_scored_direction_and_its_own_carriers(case):
+    # Flanking rows are distinct and the middle blocks share a local
+    # placeholder. Refit with the actual dosage likelihoods on both
+    # sides of the revision decision. For a lone heterozygote the
+    # partner has two independent homozygous observations.
+    dosage = np.zeros((4, 4), int)
+    dosage[:2] = [2, 0 if case == "confirmed" else 2, 0, 2]
+    visible = np.ones_like(dosage, bool)
+    if case == "singleton":
+        dosage[0] = [1, 1, 0, 1]
+        visible[1, 1:3] = False
+    penalty = np.array([12., 12., 5., 5.])
+    gl = np.where(dosage[:, :, None] == np.arange(3), 0., -penalty[:, None, None])
+    bg = np.broadcast_to([.25, .5, .25], gl.shape)
+    data = path_data.prepare_data(gl, bg, visible, np.arange(4), depth=visible*5, outlier=0.)
+    blocks = [_block(np.array([i]), np.array([[.998], [.002]]) if i in (0, 3) else np.array([[.002]]))
+              for i in range(4)]
+    grid = path_search.prepare(data, blocks, np.zeros(4), 0., map)
+    panel = path_search.fit(grid, np.array([[0, 1], [0, 0], [0, 0], [0, 1]]))
+
+    def propose(narrow):
+        mask = visible.copy()
+        mask[:, [0, 3]] = False
+        rows = np.array([0, 0, 1, 1])
+        if narrow:
+            if case != "rejected":
+                mask[:2] = False
+            if case in ("opposite", "rejected"):
+                rows = 1-rows
+        q = np.zeros((4, 3, 3))
+        q[np.arange(4), rows, rows] = 1.
+        if case == "singleton":
+            q[0, 0, 0], q[0, 0, 1] = 0., 1.
+        free, split, disputed = path_refit._refresh(q, data.log_ratio, bg, mask,
+                                                   np.zeros(2, int), np.arange(2), np.zeros(4))
+        return path_refit.Refreshed(**vars(free), split=split, disputed=disputed)
+
+    ordinary = propose(True)
+    wide = None if case == "rejected" else propose(False)
+    result, event, _ = path_revision.compare(data, blocks, grid, panel, ordinary, wide, ((1, 3),))
+    issued, probability, _, _, _ = chromosome._projection(blocks, grid, panel.paths, result)
+    if case == "rejected":
+        assert event["winners"] == ["source"]
+        assert ordinary.calls[1, 1] == 1
+        assert result.disputed[1, 1] and issued[1, 1] < 0
+        assert ordinary.alt_probability[1, 1] > .99
+        _close(probability[1, 1], .5)
+    elif case == "singleton":
+        assert wide.witness[0, 1] and not wide.replicated[0, 1]
+        assert result.disputed[0, 1] and issued[0, 1] < 0
+    else:
+        assert wide.replicated[0, 1:3].all()
+        if case == "opposite":
+            assert ordinary.calls[0, 1] == 0
+            assert event["winners"] == ["tract"]
+        expected = int(case != "confirmed")
+        np.testing.assert_array_equal(issued[0, 1:3], [expected, 0])
+        assert not result.disputed[0, 1:3].any()
+        assert bool(result.split[0, 1]) == bool(expected)
+
+
 @pytest.mark.parametrize("split_bins", [False, True])
 @pytest.mark.parametrize("intact", [True, False])
 def test_revision_prices_a_change_in_order_with_unchanged_dosage(split_bins, intact):
@@ -52,8 +114,8 @@ def test_revision_prices_a_change_in_order_with_unchanged_dosage(split_bins, int
 
     proposed = np.array([[-1, bit], [-1, 1-bit]], np.int8)
     apply = proposed >= 0
-    proposal = path_refit.Refreshed(proposed, np.where(apply, proposed, .5), 2.*apply, apply,
-                                    np.zeros_like(apply), np.zeros_like(apply))
+    proposal = path_refit.Refreshed(proposed, np.where(apply, proposed, .5), 2.*apply, apply, apply,
+                                    np.zeros(2, int), np.zeros(2), np.zeros_like(apply), np.zeros_like(apply))
     scratch = np.empty((2, len(sites), 3, 3, 2))
     edits = path_revision._edits(blocks, grid, panel, proposal, apply)
     view = path_revision._compose(data, blocks, grid, panel, edits, scratch)
@@ -127,7 +189,8 @@ def test_equal_edits_share_a_fit_without_losing_distinct_witnesses(monkeypatch):
         calls = np.array([[first, 0], [-1, 1]], np.int8)
         seen = calls >= 0
         p = np.where(seen, np.where(calls, confidence, 1.-confidence), .5)
-        return path_refit.Refreshed(calls, p, 2.*seen, seen, np.zeros_like(seen), np.zeros_like(seen))
+        return path_refit.Refreshed(calls, p, 2.*seen, seen, seen, np.zeros(2, int), np.zeros(2),
+                                    np.zeros_like(seen), np.zeros_like(seen))
 
     # The ordinary fill agrees with the conditional bit and changes
     # no likelihood. Both witnesses reverse the same second column.
@@ -147,7 +210,7 @@ def test_equal_edits_share_a_fit_without_losing_distinct_witnesses(monkeypatch):
     # omission. The other row has no witness in either fit.
     tract.disputed[:, 0] = True
     ordinary.disputed[1, 0] = True
-    result, event, fitted = path_revision.compare(data, blocks, grid, panel, ordinary, tract, (0, 1))
+    result, event, fitted = path_revision.compare(data, blocks, grid, panel, ordinary, tract, ((0, 1),))
     _close(fitted.score-panel.score, event["gains"]["tract"])
     assert len(fits) == 1
     assert event["winners"] == ["block", "tract"]
@@ -172,7 +235,7 @@ def test_replacements_compete_with_their_own_fills(middle):
     calls = np.ones((1, 3), np.int8)
     witnessed = np.ones_like(calls, bool)
     proposal = path_refit.Refreshed(calls, np.full_like(calls, .98, float), 2.*witnessed,
-                                   witnessed, ~witnessed, ~witnessed)
+                                   witnessed, witnessed, np.zeros(3, int), np.zeros(3), ~witnessed, ~witnessed)
     result, event, fitted = path_revision.compare(data, blocks, grid, panel, proposal, None, None)
     expected = [[1, -1, 1]] if middle > 0. else [[1, 1, 1]]
     np.testing.assert_array_equal(result.calls, expected)
@@ -188,13 +251,75 @@ def test_replacements_compete_with_their_own_fills(middle):
         _close(event["gains"]["block conditional"], gains[0]+gains[-1])
 
 
-def test_bin_responses_match_whole_recomputation_with_physical_aliases():
+def test_guarding_all_flanks_withholds_shared_local_labels_only():
+    data = _data(np.array([[.8, .8, .8], [-.8, -.8, -.8]]), .8)
+    blocks = [_block(np.array([i]), np.array([[.02], [.98]]) if i != 1 else np.array([[.02]]))
+              for i in range(3)]
+    grid = path_search.prepare(data, blocks, np.zeros(3), 0., map)
+    panel = path_search.fit(grid, np.array([[0, 1], [0, 0], [0, 1]]))
+    # The reach covers every bin. A local call can describe one named
+    # row, but it gives no evidence about splitting the middle label.
+    result, _, _ = path_refit.challenge(data, blocks, grid, panel)
+    calls, p, held, _, _ = chromosome._projection(blocks, grid, panel.paths, result)
+    np.testing.assert_array_equal(calls, [[0, -1, 0], [1, -1, 1]])
+    np.testing.assert_array_equal((held & 4) != 0, calls < 0)
+    _close(p[:, 1], .5)
+
+
+def _witnessed(calls):
+    calls = np.array([calls], np.int8)
+    visible = calls >= 0
+    length = calls.shape[1]
+    return path_refit.Refreshed(calls, np.where(visible, .98, .5), 2.*visible, visible, visible,
+                                np.zeros(length, int), np.zeros(length), np.zeros_like(visible), np.zeros_like(visible))
+
+
+@pytest.mark.parametrize("first", [-.8, .8])
+def test_independent_fills_survive_a_rejected_fill(first):
+    data = _data(np.array([[first, .96, -.5]]), .7)
+    blocks = [_block(np.array([i]), np.array([[p]])) for i, p in enumerate((.08, .08, .92))]
+    for block in blocks:
+        block.selected.calls[:] = -1
+    grid = path_search.prepare(data, blocks, np.zeros(3), 0., map)
+    panel = path_search.fit(grid, np.zeros((3, 1), np.int64))
+    result, event, best = path_revision.compare(data, blocks, grid, panel, _witnessed([1, 1, 1]), None, ())
+    assert event["gains"]["block"] < -.5
+    # Only the first two fills reverse a conditional direction. The
+    # third costs nothing even if neither reversal survives.
+    gain = np.log((1.-.84*first)/(1.+.84*first))
+    _close(best.score-panel.score, max(0., gain))
+    np.testing.assert_array_equal(result.calls, [[1 if first < 0 else -1, -1, 1]])
+
+
+def test_ordinary_and_tract_replacements_compete_together():
+    data = _data(np.array([[-.5, -.9, -.6]]), .7)
+    blocks = [_block(np.array([i]), np.array([[.08]])) for i in range(3)]
+    grid = path_search.prepare(data, blocks, np.zeros(3), 0., map)
+    panel = path_search.fit(grid, np.zeros((3, 1), np.int64))
+    narrow = _witnessed([1, -1, -1])
+    wide = _witnessed([-1, 1, 1])
+    result, event, best = path_revision.compare(data, blocks, grid, panel, narrow, wide, ((1, 3),))
+    _close(best.score-panel.score, np.log((1.+.84*np.array([.5, .9, .6]))/(1.-.84*np.array([.5, .9, .6]))).sum())
+    # The intact tract has only the two interior replacements. The
+    # conditional comparison adds the supported exterior replacement.
+    assert event["winners"] == ["tract conditional"]
+    assert event["gains"]["tract conditional"] > event["gains"]["tract"] > 0.
+    np.testing.assert_array_equal(result.calls, [[1, 1, 1]])
+
+
+@pytest.mark.parametrize("workers", [1, 7])
+def test_bin_responses_match_whole_recomputation_with_physical_aliases(workers):
+    # Seven slots split a three-sample response, including the short tail.
+    def ordered(fn, items):
+        return map(fn, items)
+
+    ordered.workers = workers
     s = np.array([[.5, -.8, .7, -.5], [-.8, .4, -.5, .35], [.2, -.3, .65, .4]])
     data = _data(s, .8, missing=([0, 2], [2, 1]))
     sites = np.arange(4)
     p = np.array([[.07, .72, .26, .91], [.93, .32, .2, .18]])
     blocks = [_block(sites[i:i+1], p[:, i:i+1], keep=.92, failure=.05) for i in sites]
-    grid = path_search.prepare(data, blocks, np.array([0., .001, .001, .003]), .02, map)
+    grid = path_search.prepare(data, blocks, np.array([0., .001, .001, .003]), .02, ordered)
     paths = np.array([[0, 1], [0, 0], [1, 0], [1, 0]])
     panel = path_search.fit(grid, paths)
     calls = np.array([[1, 0, -1, 1], [-1, 1, -1, -1]], np.int8)
@@ -216,6 +341,49 @@ def test_bin_responses_match_whole_recomputation_with_physical_aliases():
         # frequency and both read orders, including at the map plateau.
         direct = view.messages(panel).log_likelihood-messages.log_likelihood
         _close(gain, direct)
+
+@pytest.mark.parametrize("workers", [1, 7])
+def test_signed_conditional_estimates_match_fully_forced_physical_names(workers):
+    # One label has two aliases, then splits at the second marker.
+    # Check the other, unsplit interventions on both sides of this
+    # change. The incoming role crosses a bin edge inside a shared read.
+    def ordered(fn, items):
+        return map(fn, items)
+
+    ordered.workers = workers
+    signals = np.array([[.5, -.6, .85, -.55, -.7, .4, .6, -.8, .7, -.6],
+                        [-.7, .56, .8, .53, -.4, .7, .3, .75, -.6, .3],
+                        [.3, -.8, .41, -.7, .5, -.5, .8, -.35, .4, .8]])
+    data = _data(signals, .82, missing=([0, 1], [3, 7]))
+    p = np.array([[.07, .9, .26, .91, .15, .8, .6, .34, .9, .2],
+                  [.93, .2, .12, .64, .74, .2, .17, .7, .12, .65]])
+    positions = np.repeat([0., .002], 5)
+    paths = np.array([[0, 1, 0], [1, 0, 1]])
+    labels = np.zeros((3, 10), np.int8)
+    labels[2, 1] = 1
+    edits = labels, labels != 0
+
+    def build(row=None, t=None, bit=None):
+        block = _block(np.arange(10), p.copy(), keep=.81, failure=.1)
+        if row is not None:
+            block.selected.alt_probability[row, t] = bit
+            block.selected.row_orientation[row, t] = 1.
+            block.selected.orientation_groups[row, t] = 1
+        blocks = [block]
+        grid = path_search.prepare(data, blocks, positions, .025, ordered, (np.array([0, 5, 10]),))
+        base = path_search.fit(grid, paths)
+        return blocks, path_revision._compose(data, blocks, grid, base, edits)
+
+    blocks, view = build()
+    best = path_search.fit(view, paths)
+    estimated = path_revision._profile(data, blocks, view, best, edits)
+    for t in (0, 2, 4, 5, 8, 9):
+        rows = paths[t//5]
+        for row in (0, 1):
+            score = [build(row, t, bit)[1].messages(best).log_likelihood for bit in (0., 1.)]
+            expected = np.exp(-np.logaddexp(0., (score[0]-score[1]).sum()))
+            _close(estimated[rows == row, t], expected)
+
 
 def test_successive_inherited_revisions_reuse_changing_bins_and_restore_the_source():
     # Two private words alias in the first bin. The inheritance junction

@@ -21,6 +21,7 @@ from numba import literally, njit
 from . import path_data
 from .local_sweep import _LANES, _add, _log, _mix_orders, _mul, _outside
 from .local_release import redraw_share
+from .path_search import _SCORE_TOLERANCE
 from .path_sum import _sum_log
 from .read_dependence import _view
 
@@ -619,6 +620,17 @@ def novelty(data, blocks, grid, panel, gaps, *, messages=None, targets=None):
     return Novelty(contrast, support, fraction, fraction > .5)
 
 
+@njit
+def _ambiguous(best, tied, leader):
+    # Multiple histories can already have merged at the leading donor.
+    if tied[leader]:
+        return True
+    for j in range(len(best)):
+        if j != leader and best[leader]-best[j] <= _SCORE_TOLERANCE:
+            return True
+    return False
+
+
 @njit(cache=True, nogil=True)
 def _history(pooled, emitted, owners, groups, rates, paths, i):
     """One mapped forward sum and best path, sharing each site emission.
@@ -635,6 +647,7 @@ def _history(pooled, emitted, owners, groups, rates, paths, i):
     tracing = paths.size != 0
     best = forward[:k if tracing else 0].copy()
     anchor = np.zeros(len(best))
+    tied = np.zeros(len(best), np.bool_)
     jump = np.zeros((len(paths), (k+7)//8), np.uint8)
     diagonal = 0.
     for t in range(n):
@@ -643,9 +656,10 @@ def _history(pooled, emitted, owners, groups, rates, paths, i):
         persist = log1p(-r)
         if tracing:
             stay = log((1.-r) + r/k)
-            # Every changed predecessor is the previous leader. Retain a
-            # continuation on equality and use first index for a tied leader.
+            # A predecessor can itself have more than one optimal
+            # history. Propagate this even after the states coalesce.
             leader = np.argmax(best)
+            multiple = _ambiguous(best, tied, leader)
             paths[t, i] = leader
             changed = best[leader] + fresh
             prior = anchor[leader]
@@ -658,10 +672,13 @@ def _history(pooled, emitted, owners, groups, rates, paths, i):
             forward[j] = np.logaddexp(forward[j] + persist, fresh) + value
             if tracing:
                 best[j] += stay
+                equally_good = abs(best[j]-changed) <= _SCORE_TOLERANCE
                 if best[j] < changed:
+                    tied[j] = multiple
                     best[j] = changed
                     anchor[j] = prior
                     jump[t, j//8] |= np.uint8(1 << (j % 8))
+                tied[j] |= equally_good
                 best[j] += value
                 anchor[j] += value
         shift = _sum_log(forward)
@@ -675,18 +692,19 @@ def _history(pooled, emitted, owners, groups, rates, paths, i):
         diagonal += shift-own
 
     if not tracing:
-        return 0., diagonal
+        return 0., diagonal, False
     j = np.argmax(best)
+    multiple = _ambiguous(best, tied, j)
     adjustment = -anchor[j]
     for t in range(n-1, -1, -1):
         leader = paths[t, i]
         paths[t, i] = j
         if jump[t, j//8] & (1 << (j % 8)):
             j = leader
-    return adjustment, diagonal if paths.shape[1] == k else 0.
+    return adjustment, diagonal if paths.shape[1] == k else 0., multiple
 
 
-def histories(evidence, owners, groups, rates, work, *, trace=True):
+def histories(evidence, owners, groups, rates, work, *, trace=True, ties=None):
     """Render each emitted slot from the K proposed donors on the marker map.
 
     Owners [L,K,3] and groups [L,K] use the same allele and orientation
@@ -694,7 +712,9 @@ def histories(evidence, owners, groups, rates, work, *, trace=True):
     owner indices [L,M], log integrals relative to the selected emissions
     and, for equal widths only, relative to an intact same-index donor.
     The integral includes all histories. A displayed path can be tied.
-    Each lane needs L ceil(K/8) traceback bytes and three K-vectors.
+    A supplied [M] ties vector identifies histories requiring a
+    physical comparison. Each lane needs L ceil(K/8) traceback
+    bytes, three K-vectors and one Boolean per donor.
     For just the intact self correction, trace=False uses a single
     K-vector. The path output then has zero rows.
     """
@@ -706,8 +726,128 @@ def histories(evidence, owners, groups, rates, work, *, trace=True):
     adjustment, diagonal = np.empty(slots), np.empty(slots)
 
     def update(i):
-        adjustment[i], diagonal[i] = _history(*args, paths, i)
+        adjustment[i], diagonal[i], multiple = _history(*args, paths, i)
+        if ties is not None:
+            ties[i] = multiple
 
     for _ in work(update, range(slots)):
         pass
     return paths, adjustment, diagonal
+
+
+@njit(cache=True, nogil=True)
+def _renderings(pooled, emitted, owners, groups, rates, labels, covered, trace, i, capacity):
+    """Resolve a tied donor history into physical words, retaining aliases once.
+
+    The best suffix certifies every surviving prefix has a complete
+    optimum. Distinct physical prefixes can never coalesce again. Stop
+    on excess before pricing *any* subset. In parallel with the maximum,
+    sum the mass of every donor trajectory spelling each prefix.
+    """
+    n, k = labels.shape
+    suffix = np.zeros((n, k))
+    shift = np.empty(n)
+    response = np.empty(k)
+    start = -log(k)
+    for t in range(n-1, -1, -1):
+        r = rates[t-1] if t else 0.
+        peak = -np.inf
+        for j in range(k):
+            x = _emission(pooled[t, i], owners[t, j], emitted[t, i] == groups[t, j])
+            response[j] = x + suffix[t, j]
+            peak = max(peak, response[j])
+        shift[t] = peak + log((1.-r) + r/k)
+        if t:
+            changed = log(r) + start - log((1.-r) + r/k)
+            for j in range(k):
+                suffix[t-1, j] = max(response[j]-peak, changed)
+
+    # Depth first. Keep a maximum and a mass per donor only along the
+    # active prefix, not one K-vector per possible spelling. Each node
+    # is entered once and has at least one optimal complete descendant.
+    # At most capacity prefixes survive at any depth.
+    maxima = np.empty_like(suffix)
+    mass = np.empty_like(suffix)
+    choices = np.empty((n, k), np.int64)
+    left = np.zeros(n, np.int64)
+    seen = np.full(labels.max()+1, -1, np.int64)
+    path = np.empty(n, np.int64)
+    correction = np.zeros(n+1)
+    delta, weight = np.empty(capacity), np.empty(capacity)
+    # Every physical row indexes a materialized square double array.
+    # Such an index fits int32 even on a 64-bit address space.
+    words = np.empty((1, n), np.int32)
+    t = count = visit = 0
+    required = 1
+    enter = True
+    while t >= 0:
+        restore = covered.size > 0 and covered[t, i]
+        if enter:
+            visit += 1
+            if t:
+                # Restrict the preceding vector to the chosen letter.
+                # Keep all hidden trajectories spelling this same prefix.
+                masked = covered.size > 0 and covered[t-1, i]
+                high = total = -np.inf
+                for j in range(k):
+                    if masked or labels[t-1, j] == path[t-1]:
+                        high = max(high, maxima[t-1, j])
+                        total = np.logaddexp(total, mass[t-1, j])
+                r = rates[t-1]
+                fresh = log(r)+start
+                persist, stay = log1p(-r), log((1.-r) + r/k)
+            size = 0
+            for j in range(k):
+                value = _emission(pooled[t, i], owners[t, j], emitted[t, i] == groups[t, j])-shift[t]
+                best = summed = 0.
+                if t:
+                    best, summed = high+fresh, total+fresh
+                    if masked or labels[t-1, j] == path[t-1]:
+                        best = max(best, maxima[t-1, j]+stay)
+                        summed = np.logaddexp(summed, mass[t-1, j]+persist)
+                maxima[t, j] = best+value
+                mass[t, j] = summed+value
+                label = 0 if restore else labels[t, j]
+                if maxima[t, j]+suffix[t, j] >= -_SCORE_TOLERANCE and seen[label] != visit:
+                    choices[t, size] = j
+                    seen[label] = visit
+                    size += 1
+            required += size-1
+            if not size:
+                raise ArithmeticError("a retained donor prefix lost every optimal continuation")
+            if required > capacity:
+                return words[:0], delta[:0], weight[:0]
+            left[t] = size
+
+        if not left[t]:
+            t -= 1
+            enter = False
+            continue
+        left[t] -= 1
+        j = choices[t, left[t]]
+        path[t] = 0 if restore else labels[t, j]
+        own = trace[t, i]
+        reference = _emission(pooled[t, i], owners[t, own], emitted[t, i] == groups[t, own])
+        selected = _emission(pooled[t, i], owners[t, j], emitted[t, i] == groups[t, j])
+        correction[t+1] = correction[t] + (reference-selected)
+        if t < n-1:
+            t += 1
+            enter = True
+            continue
+
+        # Amortized linear in the number of complete words. Unused
+        # allowance never incurs an L × capacity allocation or copy.
+        if count == len(words):
+            larger = np.empty((min(capacity, 2*count), n), np.int32)
+            larger[:count] = words
+            words = larger
+        words[count] = path
+        delta[count] = correction[n]
+        value = -np.inf
+        for j in range(k):
+            if restore or labels[t, j] == path[t]:
+                value = np.logaddexp(value, mass[t, j])
+        weight[count] = value
+        count += 1
+        enter = False
+    return words[:count], delta[:count], weight[:count]

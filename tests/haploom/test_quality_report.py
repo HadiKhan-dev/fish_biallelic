@@ -94,11 +94,11 @@ def _read(tmp_path, a):
 def _sites(report_only=False):
     # Sampled statistics have a wide empirical center plus two isolated
     # extremes. Use the actual empirical tail and carrier decisions.
-    stats = np.zeros((1024, 16))
+    stats = np.zeros((1024, 18))
     stats[:, 0] = stats[:, 1] = np.linspace(-1., 1., len(stats))
     stats[2, 0] = stats[3, 1] = 100.
-    stats[:, 6] = 2.
-    stats[[1, 2, 6, 7], 6] = [1., 1., 0., 1.]
+    stats[:, 4] = 2.
+    stats[[1, 2, 6, 7], 4] = [1., 1., 0., 1.]
     return fit_sites(stats, drop_uninformative=not report_only)
 
 
@@ -141,6 +141,30 @@ def test_retained_and_excluded_axes_flags_and_exact_export_counts(tmp_path, repo
     assert float(rules["r2"]["tail_median"]) == sites.fits["r2"].tail_quartiles[1]
     assert {k: int(r["flagged"]) for k, r in rules.items()} == sites.flagged
     assert {k: int(r["removed_alone"]) for k, r in rules.items() if r["removed_alone"]} == sites.removed_only_by
+
+
+def test_fitted_depth_context_reaches_retained_and_excluded_original_sites(tmp_path):
+    # The core is displaced above the cutoff. Without centering, even
+    # the quiet far end of the chromosome would supply upper-tail votes.
+    rng = np.random.default_rng(775535)
+    stats = np.zeros((1600, 18))
+    stats[:, :2] = rng.normal(size=(len(stats), 2))
+    stats[:, 0] += 12.
+    stats[330:360, 0] = 20.
+    stats[345, 0] = 12.
+    stats[:, 4] = 4.
+    sites = fit_sites(stats)
+    tail = sites.fits["r1"]
+    assert tail.center > tail.context_cut > 0.
+    assert not sites.kept[344] and sites.kept[345]
+    assert sites.extra_weight[345] > .9 and sites.extra_weight[890] < .01
+    tables = _read(tmp_path/"regional", _assessment(sites))
+    rules = {r["rule"]: r for r in tables["rules"]}
+    markers = tables["markers"]
+    # Verify values at the original indices, including a removed site.
+    np.testing.assert_allclose(float(rules["r1"]["context_cut"]), tail.context_cut, atol=1e-9, rtol=1e-8)
+    np.testing.assert_allclose([float(m["extra_copy_weight"]) for m in markers],
+                    sites.extra_weight, atol=1e-9, rtol=1e-8)
 
 
 def test_sample_power_weights_and_segments_follow_the_final_sample_records(tmp_path):

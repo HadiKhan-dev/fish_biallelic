@@ -12,6 +12,14 @@ from haploom.scenario import read_scenario, write_example
 ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.parametrize("value", [True, 0, -.1, "0.25", float("nan"), float("inf")])
+def test_discovery_target_requires_a_positive_distance(value):
+    from haploom.scenario import validate_controls
+
+    with pytest.raises(ValueError, match="discovery.target_cm"):
+        validate_controls(dict(discovery=dict(target_cm=value)))
+
+
 def _plan(settings):
     return Experiment(settings["simulation"], contigs=settings["input"]["contigs"])
 

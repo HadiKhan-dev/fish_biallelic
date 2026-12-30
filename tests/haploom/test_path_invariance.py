@@ -275,7 +275,9 @@ def test_consensus_redraw_uses_the_selected_count_across_ties():
     search = local_search._Search(block, MASS, 3, None)
     search.offer((MIDDLE[:2], MIDDLE))
     fit = search.finish("fixed proposals")
-    leaders = tuple(sorted(fit.candidates, key=lambda c: len(c.panel)))
+    # Later replacement proposals are outside the two-panel tie under test.
+    leaders = tuple(sorted((c for c in fit.candidates if c.origin == "supplied"), key=lambda c: len(c.panel)))
+    assert [len(c.panel) for c in leaders] == [2, 3]
     release = local_release.release(block, replace(fit, candidates=leaders, tied=2), MASS)
     terms = (local_release.CalibrationTerms(np.zeros(WIDTH), 0),)
     selected = local_release.calibrate(release, terms, local_release.Calibration(.6, 0, 0))

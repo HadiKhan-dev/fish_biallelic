@@ -249,3 +249,91 @@ def test_transmission_score_sums_every_subset_and_charges_biological_count_once(
         prior = search._path_prior(g, owner.paths)+search._shared_labels(g, owner.paths)[0]
         # Allow small finite-depth effects and frequency-fit convergence noise.
         np.testing.assert_allclose(scores[index], prior+logsumexp(terms)-log(len(terms)), rtol=1.e-8, atol=1.e-5)
+
+
+@pytest.mark.parametrize("internal", [True, False])
+@pytest.mark.parametrize("counts", [(6, 6, 6, 6), (6, 6, 1), (24, 24, 1)])
+def test_owner_omission_on_the_same_physical_reads(internal, counts):
+    """Move the dictionary edge without changing a read or the one positive gap."""
+    m = len(counts)
+    words = np.array([[0, 0], [1, 1], [0, 1], [1, 0]])[:m]
+    alt = 12*np.repeat(np.repeat(words, counts, axis=0), 8, axis=1)[..., None]
+    p = np.array([.01, .5, .99])
+    gl = alt*np.log(p) + (12-alt)*np.log1p(-p)
+    gl -= gl.max(axis=2, keepdims=True)
+    axis = np.repeat([0., .005], 8)
+    gaps = np.diff(axis)
+    seen = np.ones(gl.shape[:2], bool)
+    data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), seen,
+                                  1+np.arange(16), depth=12*seen, outlier=.001, gaps=gaps)
+    width = 16 if internal else 8
+    bits = np.repeat(np.arange(2, dtype=np.int8)[:, None], width, axis=1)
+    panel = chromosome._Selected(bits, bits.astype(float), np.ones_like(bits, float),
+                                 bits.astype(np.int64), np.zeros(width))
+    blocks = [LocalResult(i, i+width, i+np.arange(width), None, panel) for i in range(0, 16, width)]
+    grid = search.prepare(data, blocks, axis, .005, map)
+    np.testing.assert_array_equal(grid.starts, [0, 8])
+    emitted = search.fit(grid, words.T.copy())
+    owner = search.fit(grid, words[:-1].T.copy())
+    events = []
+    selected = search._ownership(grid, blocks, data, gaps, owner, events, [emitted])
+
+    # One dictionary has one uniform start and a stay or redraw.
+    # With two, a pair splitting at a common source has coupling
+    # ratio 1-(1-r)^2/2. For m=4 every remaining triple has one
+    # split per direction. For m=3 dropping 00 or 11 leaves one
+    # split in just one direction. The incoming roster omits the last.
+    r = -np.expm1(-2*.005)
+    sharing = np.zeros(m)
+    if internal:
+        probability = .5*np.where(words[:, 0] == words[:, 1], 1.-r/2, r/2)
+    else:
+        probability = np.full(m, .25)
+        if m == 3:
+            sharing[:2] = np.log(1.-(1.-r)**2/4)
+    refund = np.log((m+1)/((m-1)*m*probability)) + sharing
+
+    # Conditional on a redraw the two donors are independent. Each end
+    # has one match among m-1 donors, except the two impossible m=3
+    # omissions. These high-depth limits give weights 1/13 and 1/5
+    # after including the independent class. Allow finite emissions and
+    # numerical reduction error below the ordinary score resolution.
+    shift = np.log(np.exp(refund).sum()/13.) if m == 4 else refund[2]-np.log(5.)
+    gain = emitted.score-owner.score+shift
+    origins = [e for e in events if e["operation"] == "origin"]
+    if counts[0] == 24:
+        assert gain < -search._SCORE_TOLERANCE and not origins
+        assert search._signature(selected.paths) == search._signature(owner.paths)
+        return
+    assert gain > search._SCORE_TOLERANCE
+    origin, = origins
+    assert origin["tied_rows"] == ([2] if m == 3 else [2, 3] if internal else [0, 1, 2, 3])
+    np.testing.assert_allclose(selected.score-owner.score, gain, rtol=1.e-9, atol=1.e-7)
+    np.testing.assert_allclose(origin["sharing_log_ratios"], sharing, rtol=1.e-9, atol=1.e-9)
+    np.testing.assert_allclose(origin["omission_refunds"], refund, rtol=1.e-9, atol=1.e-9)
+    support = refund-np.asarray(origin["derived_contrasts"])
+    np.testing.assert_allclose(origin["conditional_support"], support, rtol=1.e-9, atol=1.e-9)
+
+
+@pytest.mark.parametrize("m", [20, 21, 30])
+def test_omission_prices_agree_with_full_prior_after_each_removal(m):
+    from types import SimpleNamespace
+
+    # Distinct binary words sharing names within and across dictionaries.
+    paths = (np.arange(m)[None, :] >> np.arange(5)[:, None]) & 1
+    grid = SimpleNamespace(rows=np.full(5, 2), spans=np.array([[0, 2], [2, 3], [3, 5]]),
+                           reset=np.array([.05, .11, .05, .17]))
+
+    def prior(x):
+        k = x.shape[1]
+        return search._path_prior(grid, x)+search._shared_labels(grid, x)[0]-np.log(k*(k+1))
+
+    shared = search._shared_labels(grid, paths)
+    full = prior(paths)
+    expected = [prior(np.delete(paths, h, axis=1))-full for h in range(m)]
+    refund = search._omission_refunds(grid, paths, shared[1:]-shared[0])
+    # Independent sums over all remaining words lose more roundoff than
+    # the analytic one-word change, still far below the decision scale.
+    np.testing.assert_allclose(refund, expected, rtol=1.e-9, atol=1.e-9)
+    np.testing.assert_allclose(search._private_prices(grid, paths), np.add(expected, np.log(m)),
+                               rtol=1.e-9, atol=1.e-9)

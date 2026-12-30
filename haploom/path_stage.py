@@ -7,16 +7,19 @@ share sample and block pools. A blocked publisher holds no slots while waiting.
 """
 
 from bisect import bisect_right
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from itertools import batched
-from operator import call, length_hint
-from time import monotonic, sleep
+from operator import length_hint
+from queue import Empty, SimpleQueue
+from time import monotonic
 
 import numpy as np
 
 from . import chromosome, family_stage, kernels, local, local_stage, local_store, path_store, quality, records, runs
+from .read_overlap import cell_depth
 from .resources import _ordered, _workers, _workload
 
 
@@ -39,7 +42,7 @@ def _founder_view(fit, reader, width, jobs):
         log_gl[:, start:stop] = tile.founder
         background[:, start:stop] = tile.background
         observed[:, start:stop] = tile.observed & active
-        tile.ad.sum(axis=2, dtype=np.int64, out=depth[:, start:stop])
+        depth[:, start:stop] = cell_depth(tile.ad)
 
     for _ in jobs(fill, range(0, length, width)):
         pass
@@ -149,14 +152,15 @@ def _assist(samples, client, scratch, running, fn, items):
     lease = client.expand(width, scratch) if borrow else nullcontext(1)
     with lease as lanes:
         for group in batched(items, lanes):
+            client.check()
             pending = []
             try:
                 for j in range(1, len(group)):
                     pending.append(samples.submit(fn, group[j]))
                 yield fn(group[0])
-                yield from (future.result(timeout=client.timeout) for future in pending)
-            except BaseException:
-                local_stage._drain(client, pending)
+                yield from (client.result(future) for future in pending)
+            except BaseException as error:
+                client.drain(pending, error)
                 raise
             del pending, group
             local_stage._advance(client)
@@ -206,12 +210,12 @@ def selection_team(client, teams, selection, blocks, n, rows):
     """
     samples, pool = teams
     owner, inner = selection
-    cells = n*sum(len(block.indices) for block in blocks)
-    with local_stage._operators(client.node, client.timeout, None, cells, owner,
-                                dispatch=local_stage._submit, max_jobs=len(blocks)) as execute:
+    widths = [len(b.indices) for b in blocks]
+    with local_stage._operators(client.node, client.timeout, None, n, widths, owner,
+                                rows=rows, cancelled=client.cancelled) as execute:
         select = partial(local_stage._ordered_blocks, pool, client, partial(local_stage._space, n, rows=rows),
                          width=lambda item: len(item[1].indices))
-        sample = partial(local_stage._samples, client, samples, inner) if execute is call else map
+        sample = partial(local_stage._samples, client, samples, inner)
         yield select, sample, execute
 
 
@@ -253,6 +257,7 @@ def _fit(client, teams, progress, row, working, local_input, span, n, outlier, o
             progress.required_rows = need.args[0]
             progress.reload()
             raise
+        client.check()
         progress.finish(result)
         return dict(_summary(result, False, prior.components), **progress.stats)
 
@@ -295,32 +300,44 @@ def _assemble(client, teams, job, row, working, local_input, span, n, outlier, o
 
 
 def _collect(pool, work, names, timeout, budget):
-    """A writer collision defers only its chromosome, including on one lane."""
-    active = {pool.submit(work, name): name for name in names}
-    blocked, deadlines, results = [], {}, {}
-    while active or blocked:
-        pause = .05 if blocked else timeout
-        if active:
-            done, _ = wait(active, timeout=pause, return_when=FIRST_COMPLETED)
-            if not done and budget.progress_snapshot()[1] >= timeout:
+    """Consume each completion once and defer only a contested writer."""
+    done, blocked, results = SimpleQueue(), deque(), {}
+
+    def submit(name, deadline=None):
+        def completed(job):
+            done.put((name, deadline, job))
+        pool.submit(work, name).add_done_callback(completed)
+
+    for name in names:
+        submit(name)
+    remaining = len(names)
+    while remaining:
+        pause = timeout
+        if blocked:
+            due, name, deadline = blocked[0]
+            now = monotonic()
+            if now >= due:
+                if now >= deadline:
+                    raise TimeoutError(f"another writer still owns assembly for {name!r}")
+                blocked.popleft()
+                submit(name, deadline)
+                continue
+            pause = due - now
+        try:
+            name, deadline, job = done.get(timeout=pause)
+        except Empty:
+            if remaining > len(blocked) and budget.progress_snapshot()[1] >= timeout:
                 raise TimeoutError("assembly worker made no progress")
+            continue
+        summary = job.result()
+        if summary is None:
+            now = monotonic()
+            # Equal spacing keeps the retry queue ordered. Completion
+            # of unrelated contigs must not trigger extra lock probes.
+            blocked.append((now + min(.05, timeout), name, deadline or now + timeout))
         else:
-            sleep(min(pause, timeout))
-            done = ()
-        now = monotonic()
-        for name in blocked:
-            if now >= deadlines[name]:
-                raise TimeoutError(f"another writer still owns assembly for {name!r}")
-            active[pool.submit(work, name)] = name
-        blocked.clear()
-        for future in done:
-            name = active.pop(future)
-            summary = future.result()
-            if summary is None:
-                deadlines.setdefault(name, now + timeout)
-                blocked.append(name)
-            else:
-                results[name] = summary
+            results[name] = summary
+            remaining -= 1
     return results
 
 
@@ -336,7 +353,7 @@ def publish(home, state, names, *, budget, options, timeout_s=600, note=None, la
     with family_stage._saved(home, budget, timeout_s, state=state) as (fit, family):
         rate = fit.rate
     del fit
-    with _workload(budget, budget.cpus, budget.capacity, timeout_s) as owner:
+    with _workload(budget, budget.cpus, budget.capacity, timeout_s, cancelled=Future()) as owner:
         with owner.setup():
             settings, _, paths, _ = family_stage._inputs(home, state, None)
             jobs = {c: (path_store.path(home, state, c), path_store.key(state, c, family, options))
@@ -359,14 +376,12 @@ def publish(home, state, names, *, budget, options, timeout_s=600, note=None, la
             if runs._map_settings(settings)[0]:
                 tasks += ("map",)
             kernels.prepare(tasks, budget, timeout_s=timeout_s)
-            with owner.setup():
-                retained, loading = runs._map_bytes(settings)
-            with owner.setup(workspace=loading, retain=retained):
-                working = rate.working_map(runs._map(settings))
+            working = local_stage._working_map(owner, rate, settings)
 
         def one(name):
             start = monotonic()
-            with _workload(budget, budget.cpus, budget.capacity-owner.held, timeout_s) as client:
+            with _workload(budget, budget.cpus, budget.capacity-owner.held, timeout_s,
+                           cancelled=owner.cancelled) as client:
                 result = _assemble(client, teams, jobs[name], paths[name], working, local_input[name],
                                    state["bounds"][name], len(state["samples"]), family[1], options, progress_minutes)
             if note is not None and result is not None:

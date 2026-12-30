@@ -24,8 +24,9 @@ from .site_quality import (
     fit_sites,
     inactive_screen,
     recount,
-    sample_depth,
+    classification_error,
     site_statistics,
+    survey,
 )
 from .variants import depth_totals
 
@@ -129,11 +130,16 @@ def _screen(reader, bp, tiles, rows, options, client):
     site = inactive_screen(len(bp), enabled=options["site_filter"])
     if site is None:
         totals = np.zeros((n, 2), np.int64)
-        for _, part in tiles(lambda span, ad: sample_depth(ad)):
+        stats = np.empty((len(bp), 18))
+        for span, (part, moments) in tiles(lambda span, ad: survey(ad)):
             totals += part
-        stats = [part for _, part in tiles(lambda span, ad: site_statistics(ad, totals))]
+            stats[span, 9:] = moments
         with client.setup():
-            site = fit_sites(np.concatenate(stats))
+            error = classification_error(stats[:, 9:])
+        for span, values in tiles(lambda span, ad: site_statistics(ad, totals, error)):
+            stats[span, :9] = values
+        with client.setup():
+            site = fit_sites(stats, classifier_error=error)
         del stats
     passing = site.passing
     sharing, extra = None, 0
@@ -156,7 +162,7 @@ def _screen(reader, bp, tiles, rows, options, client):
             libraries = summarize_samples(reports, error=site.error, balance=site.balance, sites=private)
         if np.any(libraries.clean_weight < 1):
             carriers = np.empty(len(bp))
-            for span, part in tiles(lambda span, ad: expected_carriers(ad, libraries.clean_weight)):
+            for span, part in tiles(lambda span, ad: expected_carriers(ad, libraries.clean_weight, error)):
                 carriers[span] = part
             with client.setup():
                 site = recount(site, carriers)
@@ -255,7 +261,7 @@ def _sign_windows(length, span):
 def resident(samples, length, span):
     """Charge the saved summaries and assay metadata, excluding fit workspace."""
     # Eight laws × six signed pairs, plus the physical window index.
-    return 200 * length + 512 * _sign_windows(length, span) + samples * (8192 + 512 * len(_edges(span)))
+    return 208 * length + 512 * _sign_windows(length, span) + samples * (8192 + 512 * len(_edges(span)))
 
 
 def workspace(samples, length, span, room, options):
@@ -364,7 +370,8 @@ def analyze(reader, client, options, count, *, pool=None):
             frequencies = np.empty((len(kept), 3))
 
         def support(span, ad):
-            return site_support(ad, fit, clean, active_weight, coding=coding[span])
+            return site_support(ad, fit, clean, active_weight, coding=coding[span],
+                                extra_weight=site.weights(kept[span]))
 
         for where, result in tiles(support, kept):
             depth[where], information[where], frequencies[where], observed_samples[where] = result

@@ -69,7 +69,11 @@ def test_only_positive_gaps_can_resolve_a_median_tie():
         np.testing.assert_array_equal(cuts, expected)
 
 
-def test_tied_pilot_reselection_and_capacity_share_one_partition():
+@pytest.mark.parametrize(("spacing", "ordinary"), [
+    (.00002, [0]),       # Entire block fits within one 0.1 cM bin.
+    (.00004, [0, 24]),   # The old fixture now spans two ordinary bins.
+])
+def test_tied_pilot_reselection_and_capacity_share_one_partition(spacing, ordinary):
     n = 48
     p = _switch(n, 19)
     panel = _panel(p[:2])
@@ -79,10 +83,11 @@ def test_tied_pilot_reselection_and_capacity_share_one_partition():
     panel.tied_evidence = evidence(p[:2]), evidence(p)
     b = _block(panel)
     panels = SimpleNamespace(blocks=(b,))
-    x = np.arange(n)*.00004
+    x = np.arange(n)*spacing
     gaps = np.diff(x)
     mapping = chromosome.partition(panels, gaps)
-    np.testing.assert_array_equal(mapping[0], [0, 19, n])
+    starts = sorted([*ordinary, 19])
+    np.testing.assert_array_equal(mapping[0], [*starts, n])
     panel.tied_evidence = panel.tied_evidence[::-1]
     np.testing.assert_array_equal(chromosome.partition(panels, gaps)[0], mapping[0])
     reserved = chromosome.workspace(panels, 2, n, gaps, partitioning=mapping)
@@ -98,15 +103,16 @@ def test_tied_pilot_reselection_and_capacity_share_one_partition():
                                   seen, np.arange(1, n+1), depth=2*seen, outlier=.003,
                                   heterozygote_skew=np.full(seen.shape, .2))
     pilot, outside = chromosome._exterior(data, [b], [0], x, .01, map, (mapping[0],))
-    np.testing.assert_array_equal(pilot, [[0, 2]])
-    assert outside.shape[1] == 2
+    np.testing.assert_array_equal(pilot, [[0, len(starts)]])
+    assert outside.shape[1] == len(starts)
     fine = path_search.prepare(data, [current], x, .01, map, (mapping[0],))
     coarse = path_search.prepare(data, [current], x, .01, map)
-    np.testing.assert_array_equal(fine.starts, [0, 19])
-    np.testing.assert_array_equal(coarse.starts, [0])
+    np.testing.assert_array_equal(fine.starts, starts)
+    np.testing.assert_array_equal(coarse.starts, ordinary)
     # A new cut with no redraw is just a factorization of the original
     # signed transfer. Allow roundoff far below a read or a score tie.
     fine = replace(fine, reset=np.zeros_like(fine.reset))
+    coarse = replace(coarse, reset=np.zeros_like(coarse.reset))
     p = np.array([.3, .7])
     def score(grid):
         paths = np.broadcast_to([0, 1], (len(grid.starts), 2))

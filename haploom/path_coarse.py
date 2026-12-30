@@ -7,6 +7,7 @@ through this span. Keep the incumbent mass of all other histories. This is
 a nomination score. The normal parent comparison reprices every history.
 """
 
+from collections import Counter
 from math import exp, log, log1p
 
 import numpy as np
@@ -15,7 +16,8 @@ from numba import literally, njit
 from .path_cycle import _rank
 from .path_data import _compose
 from .path_edit import _edits
-from .path_search import _SCORE_TOLERANCE, _continuity
+from .path_levels import _FAN_IN
+from .path_search import _SCORE_TOLERANCE, _continuity, _marked_cuts, _span_cuts
 from .path_sum import _margins, _move, _pack, _sum_log, _transfer
 from .read_dependence import _view
 
@@ -150,6 +152,63 @@ def _changes(grid, panel, messages, archive):
         yield first, words, current, gain
 
 
+def _alignment(current, words):
+    """First prefix identifying every distinct role in use. Other roles may be absent."""
+    same = np.ones((current.shape[1], words.shape[1]), bool)
+    for x, y in zip(current, words, strict=True):
+        same &= x[:, None] == y
+        count = same.sum(axis=1)
+        if not count.all():
+            break
+        if count.max() == 1:
+            order = same.argmax(axis=1)
+            if len(np.unique(order)) == len(order):
+                return order
+            break
+    return None
+
+
+def _continuations(paths, families, history):
+    """A whole child alternative can require two cuts at the parent.
+
+    Attach a roster from either end to the distinct words actually in
+    use. Every use of a shared role takes its continuation together.
+    A missing role needs no placement. The ordinary challenge prices
+    whole offers and refits them. Bounded fan-in and O(K) child rivals
+    give O(K) offers, O(B K²) labels and O(B K³) alignment work.
+    """
+    for first, family in families:
+        stop = first + len(family[0])
+        current = paths[first:stop]
+        roles, uses = np.unique(current, axis=1, return_inverse=True)
+        uses = uses.ravel()
+        omitted = 0
+        for words in family:
+            mapped = False
+            # A stalled terminal search can span arbitrarily many
+            # disconnected children. Never pay a full fit per island.
+            if len(families) <= _FAN_IN:
+                for step in (1, -1):
+                    order = _alignment(roles[::step], words[::step])
+                    if order is None:
+                        continue
+                    mapped = True
+                    alternative = words[:, order[uses]]
+                    changed = np.flatnonzero((current != alternative).any(axis=0))
+                    if changed.size:
+                        proposal = paths.copy()
+                        proposal[first:stop] = alternative
+                        yield "child continuation", proposal, dict(child_span=(first, stop),
+                                                                   rows=tuple(map(int, changed)))
+            omitted += int(not mapped)
+        if omitted:
+            # An unchanged word shared by all rosters has no disputed link.
+            copies = Counter(key for words in family for key in {row.tobytes() for row in words.T})
+            rows = [i for i, row in enumerate(current.T) if 0 < copies[row.tobytes()] < len(family)]
+            history.append(dict(operation="child proposals", omitted=omitted,
+                                affected=tuple(_span_cuts(paths, (first, stop), rows))))
+
+
 def moves(grid, panel, messages, history, archive):
     """One best substitution per child span, with complete tie classes.
 
@@ -179,12 +238,16 @@ def moves(grid, panel, messages, history, archive):
                 entries[key] = first, int(i), words[:,v], float(gain[i,v])
     chosen, floor = _rank(entries, k, -np.inf, _SCORE_TOLERANCE)
     if len(chosen) < len(entries):
-        affected = {(i, cut) for a, i, word, g in entries.values()
-                    if len(chosen) < k and abs(g-floor) <= _SCORE_TOLERANCE
-                    for cut in (a, a+len(word)) if 0 < cut < len(paths)}
+        affected = np.zeros((k, len(paths)+1), bool)
+        if len(chosen) < k:
+            for a, i, word, g in entries.values():
+                if abs(g-floor) <= _SCORE_TOLERANCE:
+                    affected[i, a] = affected[i, a+len(word)] = True
+        affected[:, 0] = affected[:, -1] = False
         history.append(dict(operation="coarse proposals", examined=len(chosen),
-                            omitted=len(entries)-len(chosen), affected=tuple(sorted(affected))))
+                            omitted=len(entries)-len(chosen), affected=_marked_cuts(affected)))
     for a, i, word, gain in chosen:
         proposal = paths.copy()
         proposal[a:a+len(word),i] = word
         yield "coarse", proposal, dict(start=a, stop=a+len(word), rows=(i,), proposed_gain=gain)
+    yield from _continuations(paths, grid.families, history)

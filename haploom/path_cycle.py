@@ -1,23 +1,24 @@
 """Joint chromosome connections missed by individual transpositions.
 
 Compare every genuine three-cycle and one larger assignment per cut.
-The alternatives all use the same diploid sum. As for swaps, suffix
-weights move with suffix labels. Re-evaluate with stationary frequencies
-before accepting a change. A tied proposal is not a fitted alternative.
+Use the same three cohort-wide junction laws as transpositions.
+Only the complete stationary chromosome refit can accept a proposal.
 """
 
 from collections import Counter
 from dataclasses import dataclass
 from heapq import nsmallest
-from math import exp, log, log1p
+from math import exp, log1p
 
 import numpy as np
 from numba import njit
 from scipy.optimize import linear_sum_assignment
 
 from .local_sweep import _add, _log, _mul
-from .path_search import _SCORE_TOLERANCE
-from .path_sum import _LOG_TINY, _LOG_TWO, _unchanged
+from .path_search import _SCORE_TOLERANCE, _marked_cuts
+from .path_sum import (_LOG_TWO, _incident, _junction, _junction_scale, _junction_shift,
+                       _leave_one_out, _midpoint, _permutation, _ratios,
+                       _record_laws, _unchanged)
 
 
 @dataclass(frozen=True)
@@ -46,15 +47,9 @@ class Cycles:
             yield cut, order, gain
 
 
-@njit(inline="always")
-def _incident(x, y, i, j, t, linear):
-    """Moving label i to j affects the row and the column independently."""
-    return _add(_mul(x[i, t], y[j, t], linear), _mul(x[t, i], y[t, j], linear), linear)
-
-
 @njit
 def _products(x, y, total, rest, linear):
-    """For each directed move i→j sum both orders outside i and j.
+    """For i→j sum both orders with a named partner outside i and j.
 
     Keep the sum excluding its largest contributor as well. Any third
     deletion can then use a subtraction of at most half the total.
@@ -65,7 +60,7 @@ def _products(x, y, total, rest, linear):
             if i == j:
                 continue
             peak = other = 0. if linear else -np.inf
-            for t in range(k+1):
+            for t in range(k):
                 if t != i and t != j:
                     term = _incident(x, y, i, j, t, linear)
                     if term > peak:
@@ -87,22 +82,23 @@ def _outside(i, j, t, x, y, total, rest, linear):
 
 
 @njit(inline="always")
-def _rotation(a, b, c, x, y, total, rest, neither, linear):
-    """a→b→c→a. Partition ordered pairs by zero, one or both copies moved."""
+def _leg(a, b, c, x, y, total, rest, linear):
+    """Move a to b. The opposite pair comprises b and c in either order."""
     single = _outside(a, b, c, x, y, total, rest, linear)
-    single = _add(single, _outside(b, c, a, x, y, total, rest, linear), linear)
-    single = _add(single, _outside(c, a, b, x, y, total, rest, linear), linear)
-    off = _mul(x[a, b], y[b, c], linear)
-    off = _add(off, _mul(x[b, c], y[c, a], linear), linear)
-    off = _add(off, _mul(x[c, a], y[a, b], linear), linear)
-    off = _add(off, _mul(x[b, a], y[c, b], linear), linear)
-    off = _add(off, _mul(x[c, b], y[a, c], linear), linear)
-    off = _add(off, _mul(x[a, c], y[b, a], linear), linear)
-    mass = _add(neither, _add(single, off, linear), linear)
-    mass = _add(mass, _mul(x[a, a], y[b, b], linear), linear)
-    mass = _add(mass, _mul(x[b, b], y[c, c], linear), linear)
-    mass = _add(mass, _mul(x[c, c], y[a, a], linear), linear)
-    return _log(mass, linear)
+    diagonal = _mul(x[a, a], y[b, b], linear)
+    opposite = _add(_mul(x[b, c], y[c, a], linear), _mul(x[c, b], y[a, c], linear), linear)
+    arm = _incident(x, y, a, b, len(total), linear)
+    return a, b, single, diagonal, opposite, arm
+
+
+@njit(inline="always")
+def _rotation(out, root, a, b, c, x, y, total, rest, neither, arms, shift, linear):
+    """Reuse each pair contraction in all three sums for a→b→c→a."""
+    moves = (_leg(a, b, c, x, y, total, rest, linear),
+             _leg(b, c, a, x, y, total, rest, linear),
+             _leg(c, a, b, x, y, total, rest, linear))
+    unknown = _mul(x[-1, -1], y[-1, -1], linear)
+    _permutation(out, root, moves, neither, arms, unknown, shift, 0., linear)
 
 
 @njit
@@ -121,7 +117,7 @@ def _scores(states, i, kernel, args):
 
 
 @njit
-def _state(front, back, assignment):
+def _state(front, back, assignment, shift, safety, root, laws):
     """A disjoint slice of the two private cut matrices. Scale once."""
     n, m, _ = front.shape
     k = m-1
@@ -129,105 +125,159 @@ def _state(front, back, assignment):
     total = np.empty((n, k, k))
     rest = np.empty_like(total)
     base = 0.
-    large = 0.
+    large = np.zeros(laws)
+    ratios = np.empty((k, 2))
     for s in range(n):
         x, y = front[s], back[s]
         hx, hy = x.max(), y.max()
-        # A permutation pairs a unit entry on either side with at least
-        # the other side's minimum, exactly as for a two-row swap.
-        scaled = min(hx - x.min(), hy - y.min()) <= -_LOG_TINY - 2*log(m)
+        scaled = _junction_scale(x, y, hx, hy, safety)
         linear[s] = scaled
         if scaled:
             for i in range(m):
                 for j in range(m):
                     x[i, j] = exp(x[i, j] - hx)
                     y[i, j] = exp(y[i, j] - hy)
-        old = new = 0. if scaled else -np.inf
+        old = named = arms = 0. if scaled else -np.inf
         for i in range(m):
             for j in range(m):
                 old = _add(old, _mul(x[i, j], y[i, j], scaled), scaled)
-                if len(assignment):
-                    moved = y[assignment[i], assignment[j]]
-                    new = _add(new, _mul(x[i, j], moved, scaled), scaled)
         base += _log(old, scaled)
         if len(assignment):
-            large += _log(new, scaled)
+            valid = True
+            for i in range(k):
+                u, v, ok = _ratios(root, i, assignment[i], scaled)
+                ratios[i, 0], ratios[i, 1] = u, v
+                valid = valid and ok
+            left = right = arms
+            for i in range(k):
+                arm = _incident(x, y, i, assignment[i], k, scaled)
+                arms = _add(arms, arm, scaled)
+                a = b = arm
+                for j in range(k):
+                    term = _mul(x[i, j], y[assignment[i], assignment[j]], scaled)
+                    named = _add(named, term, scaled)
+                    if laws > 1:
+                        a = _add(a, _mul(term, ratios[j, 0], scaled), scaled)
+                        b = _add(b, _mul(term, ratios[j, 1], scaled), scaled)
+                if laws > 1:
+                    left = _add(left, _mul(a, ratios[i, 0], scaled), scaled)
+                    right = _add(right, _mul(b, ratios[i, 1], scaled), scaled)
+            unknown = _mul(x[k, k], y[k, k], scaled)
+            _record_laws(large, named, arms, unknown, shift, left, right, valid, _log(old, scaled), scaled)
         _products(x, y, total[s], rest[s], scaled)
 
     return front, back, total, rest, linear, base, large
 
 
 @njit
-def _rotations(a, state, eligible):
+def _rotations(a, state, args):
     """Both orientations with first moved label a, on one sample slice."""
     front, back, total, rest, linear, base, _ = state
+    eligible, shift, root, laws = args
     k = len(eligible)
-    scores = np.full((k, k), -base)
+    scores = np.full((k, k, laws), -base)
     masked = np.empty((k+1, k+1))
     untouched = np.empty_like(masked)
+    arms, outside = np.empty(k), np.empty(k)
     for s in range(len(front)):
         x, y = front[s], back[s]
         scaled = linear[s]
-        # Several labels can be evaluated against the same flanks.
-        # Mask the omitted row and column in private scratch only.
+        # Exclude the unknown partner from named contractions. For
+        # each b a linear pass also supplies every third exclusion
+        # from the arms with one unknown, without subtracting peaks.
+        zero = 0. if scaled else -np.inf
         masked[:] = x
         for i in range(k+1):
-            masked[a, i] = masked[i, a] = 0. if scaled else -np.inf
-        _unchanged(masked, y, untouched, scaled)
+            masked[a, i] = masked[i, a] = zero
+        _unchanged(masked, y, untouched, scaled, True)
+        for i in range(k):
+            arms[i] = zero if i == a else _incident(x, y, i, i, k, scaled)
         for b in range(a+1, k-1):
             if not eligible[a, b]:
                 continue
+            keep = arms[b]
+            arms[b] = zero
+            _leave_one_out(arms, outside, scaled)
+            arms[b] = keep
             for c in range(b+1, k):
                 if eligible[a, c] and eligible[b, c]:
-                    same = untouched[b, c]
-                    scores[b, c] += _rotation(a, b, c, x, y, total[s], rest[s], same, scaled)
-                    scores[c, b] += _rotation(a, c, b, x, y, total[s], rest[s], same, scaled)
+                    stay, one, z = untouched[b, c], outside[c], shift[b, c]
+                    _rotation(scores[b, c], root, a, b, c, x, y, total[s], rest[s], stay, one, z, scaled)
+                    _rotation(scores[c, b], root, a, c, b, x, y, total[s], rest[s], stay, one, z, scaled)
     return scores
 
 
 @njit(cache=True, nogil=True)
-def _cut(front, back, eligible, assignment, tolerance):
+def _cut(front, back, eligible, assignment, tolerance, p):
     """Contract a whole cut. One worker owns all its sample slices."""
     k = len(eligible)
     step = _tile_width(k)
-    states = [_state(front[a:a+step], back[a:a+step], assignment)
+    root, interval, safety = _junction(p)
+    total = interval[0, k]
+    overlap = 0.
+    if len(assignment):
+        for i in range(k):
+            overlap += root[i]*root[assignment[i]]
+    shift = _junction_shift(total, overlap)
+    laws = 3
+    states = [_state(front[a:a+step], back[a:a+step], assignment, shift, safety, root, laws)
               for a in range(0, len(front), step)]
-    large = 0.
+    # A library may never choose its own transport. Sum all three
+    # contrasts over the cohort before maximizing for each order.
+    prices = np.zeros(laws)
     for state in states:
-        large += state[-1] - state[-2]
+        prices += state[-1]
+    large = prices.max()
     winners = np.empty((k, 3), np.int64)
     gains = np.empty(k)
-    # A new leader discards the previous row marks in constant time.
-    # Clearing a vector at every improved triple could add a fourth loop.
-    generation = 0
-    marks = np.full(k, -1, np.int64)
     nominal = np.zeros(k, np.bool_)
+    row_peak = np.full(k, -np.inf)
     best = 0.
-    count = seen = equal = 0
-    for a in range(k-2):
-        scores = _scores(states, a, _rotations, eligible)
-        # The two orientations enter in the same row-major order.
-        for b in range(a+1, k):
-            if not eligible[a, b]:
-                continue
-            for c in range(a+1, k):
-                if not (eligible[a, c] and eligible[b, c] and scores[b, c] >= -tolerance):
+    shifts = np.empty((k, k))
+    # The maximum always advances, even within a numerical tie. Track
+    # the lowest provisional winner. A rising cutoff can evict it even
+    # without a full reset. Only then replay with the known final peak,
+    # including overflow ties, without retaining a cubic list of scores.
+    for _ in range(2):
+        count = seen = equal = 0
+        low = np.inf
+        for a in range(k-2):
+            for b in range(a+1, k-1):
+                for c in range(b+1, k):
+                    outside = interval[0, a]+interval[a+1, b]+interval[b+1, c]+interval[c+1, k]
+                    inside = root[a]*root[b]+root[b]*root[c]+root[c]*root[a]
+                    shifts[b, c] = _junction_shift(total, outside+inside)
+            scores = (_scores(states, a, _rotations, (eligible, shifts, root, laws))
+                      if len(states) else np.zeros((k, k, laws)))
+            # The two orientations enter in the same row-major order.
+            for b in range(a+1, k):
+                if not eligible[a, b]:
                     continue
-                gain = scores[b, c]
-                seen += 1
-                if gain <= tolerance:
-                    equal += 1
-                    nominal[a] = nominal[b] = nominal[c] = True
-                if gain > best + tolerance:
-                    count, best = 0, gain
-                    generation = seen
-                if gain >= best - tolerance:
-                    marks[a] = marks[b] = marks[c] = generation
-                    if count < k:
-                        winners[count] = a, b, c
-                        gains[count] = gain
-                    count += 1
-    return winners, gains, count, seen, marks == generation, equal, nominal, best, large
+                for c in range(a+1, k):
+                    if not (eligible[a, c] and eligible[b, c]):
+                        continue
+                    gain = scores[b, c].max()
+                    if gain < -tolerance:
+                        continue
+                    seen += 1
+                    if gain <= tolerance:
+                        equal += 1
+                        nominal[a] = nominal[b] = nominal[c] = True
+                    if gain > best + tolerance:
+                        count = 0
+                        low = np.inf
+                    best = max(best, gain)
+                    if gain >= best - tolerance:
+                        low = min(low, gain)
+                        for row in (a, b, c):
+                            row_peak[row] = max(row_peak[row], gain)
+                        if count < k:
+                            winners[count] = a, b, c
+                            gains[count] = gain
+                        count += 1
+        if low >= best - tolerance:
+            break
+    return winners, gains, count, seen, row_peak >= best - tolerance, equal, nominal, best, large
 
 
 @njit
@@ -259,8 +309,14 @@ def _features(x, peaks, rows):
 
 
 @njit(cache=True, nogil=True)
-def _prepare(transfer, offsets, paths, rows, left, right, t):
-    """Join directed flanks and project the same diploid score onto one bijection.
+def _prepare(transfer, offsets, paths, rows, left, right, t, p, reset, members):
+    """Bring both ordered flanks to the midpoint before proposing an assignment.
+
+    A pure permutation of the square-root weighted flanks projects
+    their overlap. Reversal transposes the proposal matrix. The full
+    contraction in _cut tests the two coherent endpoint weights and
+    the normalized geometric law. The proposal matrix itself uses only
+    the symmetric features of observed libraries.
 
     Under a uniform permutation a diagonal or unknown arm has K images,
     a named off-diagonal has K(K-1). Normalizing each direction and
@@ -268,23 +324,33 @@ def _prepare(transfer, offsets, paths, rows, left, right, t):
     outer products with one common denominator per sample. Only the
     four channel scales and the unknown pair need log-domain balancing.
     """
-    n, k = len(transfer), paths.shape[1]
+    n, k = len(members), paths.shape[1]
     front = np.empty((n, k+1, k+1))
     back = np.empty_like(front)
     coupling = np.zeros((k, k))
     x, y = np.empty((k, 5)), np.empty((k, 5))
     a, b, w = np.empty(4), np.empty(4), np.empty(4)
-    labels = np.empty(k+1, np.int64)
-    labels[:k] = paths[t]
-    labels[k] = rows[t]
+    labels = np.empty((2, k+1), np.int64)
+    labels[:, :k] = paths[t:t+2]
+    labels[:, k] = rows[t:t+2]
     width = rows[t]+1
-    for h in range(n):
-        for i, u in enumerate(labels):
-            for j, v in enumerate(labels):
+    lp = np.log(p)
+    row, col = np.empty(k+1), np.empty(k+1)
+    for h, sample in enumerate(members):
+        # left includes the stationary pair mass. right is a likelihood.
+        # Apply adjacent bins in opposite directions before the half
+        # transitions. Neither side already includes this redraw.
+        for i, u in enumerate(labels[0]):
+            for j, v in enumerate(labels[0]):
                 f = offsets[t] + u*width+v
                 r = offsets[t] + v*width+u
-                front[h, i, j] = np.logaddexp(left[h,t,i,j]+transfer[h,f,0], left[h,t,j,i]+transfer[h,r,1])
-                back[h, i, j] = right[h,t,i,j]
+                prior = lp[i]+lp[j]
+                joint = np.logaddexp(left[sample,t,i,j]+transfer[sample,f,0], left[sample,t,j,i]+transfer[sample,r,1])
+                front[h, i, j] = joint-prior if np.isfinite(prior) else -np.inf
+                g = offsets[t+1] + labels[1, i]*(rows[t+1]+1)+labels[1, j]
+                back[h, i, j] = np.logaddexp(right[sample,t+1,i,j]+transfer[sample,g,0], right[sample,t+1,j,i]+transfer[sample,g,1])
+        _midpoint(front[h], lp, reset, row, col, False)
+        _midpoint(back[h], lp, reset, row, col, False)
         if k < 4:
             continue
         _features(front[h], a, x)
@@ -418,10 +484,13 @@ def cycles(grid, panel, *, messages):
     prefix = _classes(paths)
     suffix = _classes(paths[::-1])[::-1]
     tolerance = _SCORE_TOLERANCE
+    p = np.append((1.-grid.mass)*panel.frequency, grid.mass)
     # A repeated complete row carries no new assignment at equal weight.
     _, reps = np.unique(np.column_stack((prefix[-1], panel.frequency)), axis=0, return_index=True)
     representative = np.zeros(k, bool)
     representative[reps] = True
+
+    members = grid.fitting_samples
 
     def probe(cut):
         if grid.reset[cut-1] == 1.:
@@ -430,11 +499,13 @@ def cycles(grid, panel, *, messages):
         eligible = ((a[:, None] != a) & (b[:, None] != b)
                     & representative[:, None] & representative)
         front, back, coupling = _prepare(grid.transfer, grid.offsets, paths, grid.rows,
-                                         messages.left, messages.right, cut-1)
+                                         messages.left, messages.right, cut-1, p, grid.reset[cut-1],
+                                         members)
         order = _assignment(coupling, len(front))
-        return cut, (order, _cut(front, back, eligible, order, tolerance))
+        return cut, (order, _cut(front, back, eligible, order, tolerance, p))
 
-    ranks, ties, affected = {}, [], set()
+    ranks, ties = {}, []
+    affected = np.zeros((k, bins), bool)
     omitted = 0
     following = np.full((k, k), bins, np.int64)
     # The descending sweep needs just the next difference for each pair.
@@ -453,15 +524,17 @@ def cycles(grid, panel, *, messages):
             ties.append(dict(cut=cut, gain=best, count=count, rows=rows, omitted=seen-keep,
                              omitted_best=count-keep, equal=equal, equal_rows=nominal))
             if count > keep:
-                affected.update((i, cut) for i in rows)
+                affected[active, cut] = True
             if best > tolerance:
-                affected.update((i, cut) for i in nominal)
+                affected[neutral, cut] = True
 
         def add(edges, gain, minimum, boundary=cut):
             sig = _signature(edges, boundary, prefix, suffix, following)
             if sum(max(0, delta) for _, delta in sig) < minimum:
                 return
-            if sig not in ranks or gain > ranks[sig][2] + tolerance:
+            # Rank a physical splice by its maximum over equivalent
+            # cuts. The tolerance only groups distinct competitors.
+            if sig not in ranks or gain > ranks[sig][2]:
                 ranks[sig] = boundary, edges, float(gain)
 
         for t in range(keep):
@@ -476,6 +549,7 @@ def cycles(grid, panel, *, messages):
             if (cut, edges) in kept:
                 continue
             if gain <= tolerance or (len(ranked) < k and gain >= floor-tolerance):
-                affected.update((i, cut) for i, _ in edges)
+                for i, _ in edges:
+                    affected[i, cut] = True
         omitted += len(ranks)-len(ranked)
-    return Cycles(k, ranked, omitted, tuple(ties), tuple(sorted(affected)))
+    return Cycles(k, ranked, omitted, tuple(ties), _marked_cuts(affected))

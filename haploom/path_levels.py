@@ -3,8 +3,10 @@
 from dataclasses import dataclass
 
 import numpy as np
+from numba import njit
 
 from .local_release import _ROUNDING
+from .read_dependence import _view
 
 # Full within-batch pair mesh. Above this width retain the child rows
 # and reconsider their boundaries in the next parent context.
@@ -48,31 +50,143 @@ class Plan:
         return np.flatnonzero(self._seen[lo:hi].sum(axis=0) >= needed)
 
 
-def informative(grid):
-    """Cache once per grid. One bit per original block and library.
-
-    Local row discrimination must come from the named rows, not a
-    contrast with the unexplained copy alone. A flat bin contributes
-    nothing, including a constant shift of the centered likelihood.
-    """
+def sample_tiles(grid, count):
+    """Expose sample slices if the available blocks cannot fill the grant."""
     n = len(grid.pair)
-    seen = np.zeros((len(grid.spans), n), bool)
+    lanes = getattr(grid.map_work, "workers", 1)
+    step = max(1, -(-n*count // lanes))
+    for i in range(count):
+        for lo in range(0, n, step):
+            yield i, lo, min(n, lo+step)
 
-    def inspect(i):
-        a, b = grid.spans[i]
-        for j in range(a, b):
-            lo, hi = grid.offsets[j:j+2]
-            side = grid.rows[j] + 1
-            # Keep the ordered channels separate. Marginalization can
-            # hide a read-order contrast even when both marginals tie.
-            transfer = grid.transfer[:, lo:hi].reshape(n, side, side, 2)[:, :-1, :-1]
-            upper = transfer.max(axis=(1, 2))
-            lower = transfer.min(axis=(1, 2))
-            seen[i] |= (upper > lower+_ROUNDING).any(axis=1)
 
-    for _ in grid.map_work(inspect, range(len(seen))):
+@njit(cache=True, nogil=True)
+def _offered(transfer, offsets, rows, first, stop, lo, hi, out):
+    names = np.arange(rows[first:stop].max()+1)
+    lower = np.empty((4, 2))
+    upper = np.empty_like(lower)
+    for n in range(lo, hi):
+        out[n] = False
+        for b in range(first, stop):
+            terms = transfer[n, offsets[b]:offsets[b+1]]
+            if _changes(terms, names[:rows[b]+1], False, False, lower, upper):
+                out[n] = True
+                break
+
+
+def informative(grid):
+    """One contrast between offered named pairs suffices for the mesh."""
+    transfer = _view(grid.transfer, np.float64)
+    offsets = _view(grid.offsets, np.int64)
+    rows = _view(grid.rows, np.int64)
+    seen = np.empty((len(grid.spans), len(grid.pair)), bool)
+
+    def inspect(task):
+        i, lo, hi = task
+        first, stop = grid.spans[i]
+        _offered(transfer, offsets, rows, first, stop, lo, hi, seen[i])
+
+    for _ in grid.map_work(inspect, sample_tiles(grid, len(seen))):
         pass
     return seen
+
+
+@njit
+def _changes(terms, names, unknown, assigned, lower, upper):
+    """Check each read direction independently, stopping at the first contrast.
+
+    The mesh compares all named pairs. For a fitted assignment compare
+    only pairs related by simultaneous permutation. A heterozygote can
+    distinguish different slots from equal ones without orienting either.
+    Alias lookup follows the comparison of slot identities.
+    """
+    lower.fill(np.inf)
+    upper.fill(-np.inf)
+    k, width = len(names)-1, names[-1]+1
+    end = k+int(unknown)
+    for i in range(end):
+        # An unexplained pair has no named slot to permute.
+        for j in range(end-int(i == k)):
+            group = 2 if i == k else 3 if j == k else int(assigned and i != j)
+            index = width*names[i]+names[j]
+            for channel in range(2):
+                x = terms[index, channel]
+                lower[group, channel] = min(lower[group, channel], x)
+                upper[group, channel] = max(upper[group, channel], x)
+                if upper[group, channel] > lower[group, channel]+_ROUNDING:
+                    return True
+    return False
+
+
+@njit(cache=True, nogil=True)
+def _contacts(transfer, offsets, labels, unknown, first, stop, out):
+    lower = np.empty((4, 2))
+    upper = np.empty_like(lower)
+    for b in range(first, stop):
+        names = labels[b]
+        if (names[:-1] == names[0]).all():
+            out[b].fill(False)
+            continue
+        for n in range(len(transfer)):
+            terms = transfer[n, offsets[b]:offsets[b+1]]
+            out[b, n] = _changes(terms, names, unknown, True, lower, upper)
+
+
+def incidence(grid, paths):
+    """One scan on the fitted paths, at most O(N K²) per bin.
+
+    Full permutation symmetry suffices to exclude an observation
+    from the contact graph. A remaining contact can still be invariant
+    under some exchanges. The identity probes and rivals still apply.
+    """
+    transfer = _view(grid.transfer, np.float64)
+    offsets = _view(grid.offsets, np.int64)
+    labels = _view(np.column_stack((paths, grid.rows)), np.int64)
+    seen = np.empty((len(paths), len(transfer)), bool)
+
+    def inspect(i):
+        first, stop = grid.spans[i]
+        _contacts(transfer, offsets, labels, grid.mass > 0., first, stop, seen)
+
+    for _ in grid.map_work(inspect, range(len(grid.spans))):
+        pass
+    return _seams(seen, grid.reset)
+
+
+def _seams(seen, reset):
+    """Which informative bins cannot have a common row assignment?
+
+    At equal named frequencies a component of the bin-library graph
+    can be permuted as a unit. Each library sees just one such component
+    between full redraws. A library spanning a different component can
+    therefore connect both flanks without orienting the middle.
+    """
+    seams = []
+    bounds = np.r_[0, np.flatnonzero(reset >= 1.)+1, len(seen)]
+    for lo, hi in zip(bounds, bounds[1:], strict=False):
+        part = seen[lo:hi]
+        remaining = part.any(axis=1)
+        active = np.flatnonzero(remaining)
+        root = np.full(len(part), -1)
+        used = np.zeros(part.shape[1], bool)
+        # The next frontier depends on the previous one. Expand each
+        # bin and each library once, O(bins * libraries) including scans
+        # over the masks. Empty bins have no orientation of their own.
+        while remaining.any():
+            seed = remaining.argmax()
+            bins = np.array([seed])
+            while len(bins):
+                root[bins] = seed
+                remaining[bins] = False
+                samples = part[bins].any(axis=0) & ~used
+                used |= samples
+                bins = np.flatnonzero(part[:, samples].any(axis=1) & remaining)
+        for j in np.flatnonzero(np.diff(root[active])):
+            a, b = active[j:j+2]
+            # Retain both sides of a flat stretch and the component
+            # anchors. The same anchor can reappear beyond another.
+            seams.append((int(lo+a+1), int(lo+b), int(lo+root[a]), int(lo+root[b])))
+    return seams
 
 
 def _bridges(seen):
@@ -106,7 +220,7 @@ def _supported(seen):
 
 
 def _pack(lo, hi, legal, adjacent):
-    """Fewest batches, then balanced sizes, then prefer the weaker cut.
+    """Minimize batches outside the center, then imbalance and cut weight.
 
     Work from both ends toward one centered interval so equal optima
     reflect exactly. For even lengths a blocked center can be empty.

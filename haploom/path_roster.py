@@ -49,18 +49,14 @@ def _column(likelihoods, paths, chosen, out):
 
 
 def _panel(likelihoods, paths):
-    """Raw log likelihood and one posterior frequency update, conditional on named draws."""
+    """Nomination log likelihood with one extra unnamed draw option."""
     total, arm, column = _initial(likelihoods, paths)
     total += arm.sum(axis=0)
     for row in paths:
         _column(likelihoods, paths, row, column)
         arm += column
     total += arm.sum(axis=0)
-    arm /= total
-    # Jeffreys counts as in the ordinary frequency fit. The extra
-    # unnamed draw is integrated here and is not a new founder.
-    counts = .5 + 2.*arm.sum(axis=1)
-    return float(np.log(total).sum()) - 2*len(total)*log(len(paths)+1), counts/counts.sum()
+    return float(np.log(total).sum()) - 2*len(total)*log(len(paths)+1)
 
 
 def _charges(widths, count, n):
@@ -154,7 +150,7 @@ def _greedy(likelihoods, archive, costs, limit, work):
 
 
 def roster(likelihoods, archive, *, work=map, room=None):
-    """Return proposed archive indices, starting weights and nomination diagnostics.
+    """Return proposed archive indices and nomination diagnostics.
 
     Each likelihood is a symmetric nonnegative [sample,row,row] array
     with maximum one per sample. Archive paths are distinct, in beam
@@ -180,7 +176,7 @@ def roster(likelihoods, archive, *, work=map, room=None):
         first.sort()
         key = tuple(first)
         if key not in options:
-            ll, _ = _panel(likelihoods, paths[first])
+            ll = _panel(likelihoods, paths[first])
             options[key] = ll-costs[len(first)-1], first, split, 0
     peak = max(row[0] for row in options.values())
     leaders = [row for row in options.values() if row[0] >= peak-_SCORE_TOLERANCE]
@@ -188,7 +184,6 @@ def roster(likelihoods, archive, *, work=map, room=None):
     if room is not None and len(chosen) > room:
         from .local import LargerPanel
         raise LargerPanel(len(chosen))
-    _, weights = _panel(likelihoods, paths[chosen])
     # Opposite walks can jointly retain every word even after a
     # truncated intermediate endpoint. Widening cannot add one then.
     saturated = archive.truncated and count < prod(widths)
@@ -208,4 +203,4 @@ def roster(likelihoods, archive, *, work=map, room=None):
                   saturated=bool(saturated), widen=bool(widen),
                   pressure=[(a,b,n) for (a,b),n in sorted(pressure.items())],
                   overrides=[(a,b,n) for (a,b),n in sorted(widen.items())])
-    return chosen, weights, detail
+    return chosen, detail

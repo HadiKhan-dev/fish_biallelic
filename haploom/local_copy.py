@@ -17,7 +17,7 @@ from numba import njit
 
 from .ancestry import _edges
 from .local import _linked_marks
-from .local_sweep import _LANES, _pass
+from .local_sweep import _LANES, _copy_batch
 from .observation_law import UNEXPLAINED, copy_dosage
 
 # Two generations of meiosis from founder to an F2 homologue provide a
@@ -38,6 +38,8 @@ class Copying:
     ratios [N,L,K] for replacing one shared bit. Sum the latter over
     samples to compare the two alternative panels at fixed frequencies.
     loss [N,L,K] compares deletion of each named row with keeping it.
+    library_loss [N,L] compares one surviving homologue with both.
+    Each is a conditional log likelihood ratio for that marker only.
     With a phase tree, component_gain [N,L,K−1] compares each joint
     reversal to the current assignment. Background stays fixed.
 
@@ -69,6 +71,8 @@ class Copying:
     soft_unexplained: np.ndarray | None = None
     component_gain: np.ndarray | None = None
     row_log_likelihood: np.ndarray | None = None
+    library_loss: np.ndarray | None = None
+    row_loss: np.ndarray | None = None  # [K,L] summed over libraries for the count comparison
 
 
 # Dispatch whole sample vectors, including within the last active block.
@@ -204,69 +208,6 @@ def _pack(table, bg, bounds, transitions, active, ordered):
     return table, bg, edges, packed, base, ordered, active, room
 
 
-@njit(cache=True, nogil=True)
-def _copy_batch(rows, prepared, prior, first, stop, scores, draws, output,
-                probability, groups, endpoint):
-    """One sample vector using one ordered recurrence in either numeric range."""
-    table, bg, edges, single, base, ordered, active, room = prepared
-    g = first // _LANES
-    length, s = rows.shape
-    details = output[0].size > 0 or output[9].size > 0
-    pairs = s*s if ordered[g] else s*(s+1)//2
-    history = np.empty((length if details else 0, pairs, _LANES))
-    roles = 1 + int(ordered[g])
-    reset = np.empty((length if draws.size and not endpoint else 0, roles, s, _LANES))
-    inverse = np.empty((length, _LANES))
-    result = np.zeros((s, _LANES))
-    log_prior = np.log(prior)
-    linear = room[g] + 8.*np.min(log_prior) > 0.
-    evidence = np.zeros(_LANES if linear else stop-first)
-    pi = prior if linear else log_prior
-    if linear:
-        gl = single[g]
-    else:
-        gl = np.empty((length, 11, _LANES))
-        for t in range(length):
-            for b in range(stop-first):
-                for d in range(11):
-                    gl[t, d, b] = table[first+b, t, 12+d]
-    for b in range(stop-first):
-        evidence[b] = base[first+b]
-    data = rows, gl, edges, pi, history, result, reset, inverse, evidence, ordered[g]
-    if details:
-        weights = np.empty((_LANES, s if groups.size else 0, s))
-        partners = np.empty((s, 7, _LANES))
-        scans = np.empty((3, s, _LANES))
-        sums = np.empty((12, _LANES))
-        packed = weights, partners, scans[0], scans[1], scans[2], sums
-        work = np.empty((2*s-3 if output[9].size else 0, 7))
-        width = s if output[10].size else 0
-        matrices = np.empty((3, width, width))
-        row_work = np.empty((11, width))
-        context = (table, bg, output, first, stop-first, packed, probability, groups,
-                   work, matrices, row_work)
-        if linear:
-            _pass(data, True, True, True, None)
-            _pass(data, False, True, True, context)
-        else:
-            _pass(data, True, False, True, None)
-            _pass(data, False, False, True, context)
-    elif linear:
-        _pass(data, True, True, False, None)
-        if not endpoint:
-            _pass(data, False, True, False, None)
-    else:
-        _pass(data, True, False, False, None)
-        if not endpoint:
-            _pass(data, False, False, False, None)
-    for b in range(stop-first):
-        n = first+b
-        scores[n] = evidence[b]
-        if draws.size:
-            for i in range(s-1):
-                draws[n, i] = result[i, b] if active[n] else 0.
-
-
 def copy_workspace(length, founders):
     """Numeric workspace per worker for a full sweep and grouped contrasts."""
     s = founders+1
@@ -276,13 +217,13 @@ def copy_workspace(length, founders):
     return 8*(_LANES*lanes + 3*s*s + 32*s + 64)
 
 
-def _run_slice(rows, prepared, prior, scores, draws, output, probability, groups, endpoint, start):
+def _run_slice(rows, prepared, prior, scores, draws, output, probability, groups, endpoint, memo, start):
     _copy_batch(rows, prepared, prior, start, min(len(scores), start+_BATCH),
-                scores, draws, output, probability, groups, endpoint)
+                scores, draws, output, probability, groups, endpoint, memo)
 
 
 def _evaluate(block, panel, mass, frequency, details, fit, probability=None, orientation=None,
-              groups=None, calibration=False, tree=None, diagnostic=True):
+              groups=None, calibration=False, tree=None, diagnostic=True, separation=False):
     n, length = block.observed.shape
     panel = np.asarray(panel)
     if (panel.ndim != 2 or not len(panel) or panel.shape[1] != length
@@ -342,31 +283,45 @@ def _evaluate(block, panel, mass, frequency, details, fit, probability=None, ori
     scores, draws = np.empty(n), np.empty((n if diagnostic or endpoint else 0, k))
     none = (np.empty((0, 0, 0)),) * 11
     prepared = block.copying
+    # With no redraw opportunity, the two terminal labels count every
+    # initial draw exactly, even when the read order changes en route.
+    # Only detailed requests need the backward sweep in that case.
+    edges = prepared[2]
+    terminal_counts = endpoint or not np.any(np.isfinite(edges[:, 3]))
+    # Between two redraws the ordered observation product is independent
+    # of the frequencies. When the entire interval is such a stretch,
+    # keep its prefix for this fit only. Each sample batch owns one slab.
+    slots = (n+_BATCH-1)//_BATCH if fit and terminal_counts and k > 1 and length > 1 else 0
+    memo = np.empty((slots, k+1, k+1, _LANES)), np.zeros(slots, np.int8)
 
-    def evaluate(outputs, f_cur):
+    def evaluate(outputs, f_cur, count=draws):
         prior = np.r_[(1. - mass)*f_cur, mass]
-        worker = partial(_run_slice, rows, prepared, prior, scores, draws, outputs, p, labels, endpoint)
+        worker = partial(_run_slice, rows, prepared, prior, scores, count, outputs, p, labels,
+                         terminal_counts and outputs is none, memo)
         # Disjoint writes. Reduce in the same order for every grant.
         for _ in block.map_work(worker, range(0, n, _BATCH)):
             pass
-        return draws.sum(axis=0) if draws.size else None
+        return count.sum(axis=0) if count.size else None
 
     if endpoint:
         counts = evaluate(none, f)
-        return math.fsum(scores), counts
+        return scores, counts
 
-    converged = True
+    def update(counts):
+        weights = counts + PSEUDOCOUNT
+        return weights / weights.sum()
+
+    def objective(point):
+        return math.fsum(scores) + PSEUDOCOUNT * float(np.log(point).sum())
+
     iterations = 0
     expected = None
     if fit:
-        converged = False
         while iterations < _STEPS:
             d0 = evaluate(none, f)
-            f1 = d0 + PSEUDOCOUNT
-            f1 /= f1.sum()
             iterations += 1
-            if float(np.max(np.abs(f1 - f))) <= _TOL:
-                converged = True
+            f1 = update(d0)
+            if np.max(np.abs(f1-f)) <= _TOL:
                 expected = d0
                 break
             if iterations >= _STEPS:
@@ -374,51 +329,39 @@ def _evaluate(block, panel, mass, frequency, details, fit, probability=None, ori
                 break
             d1 = evaluate(none, f1)
             iterations += 1
-            q1 = math.fsum(scores) + PSEUDOCOUNT * float(np.log(f1).sum())
-            f2 = d1 + PSEUDOCOUNT
-            f2 /= f2.sum()
-            if float(np.max(np.abs(f2 - f1))) <= _TOL:
-                converged = True
-                f = f1
-                expected = d1
+            f2 = update(d1)
+            if np.max(np.abs(f2-f1)) <= _TOL:
+                f, expected = f1, d1
                 break
-            if iterations >= _STEPS:
-                f = f2
-                break
-            # Safeguarded Varadhan-Roland SQUAREM (S3) on penalized MAP objective.
+            # SQUAREM S3. At unit step the quadratic returns the
+            # strictly positive second EM iterate. Move toward it
+            # until the trial lies in the open probability simplex.
             r = f1 - f
-            v = (f2 - f1) - r
-            rr = float(np.dot(r, r))
-            vv = float(np.dot(v, v))
-            if vv > 1.e-30 and rr > vv:
-                alpha = max(-16., -math.sqrt(rr / vv))
-                f_ext = f - 2. * alpha * r + (alpha * alpha) * v
-                if np.all(np.isfinite(f_ext)):
-                    if not np.all(f_ext > 1.e-12):
-                        alpha = .5 * (alpha - 1.)
-                        f_ext = f - 2. * alpha * r + (alpha * alpha) * v
-                    if not np.all(f_ext > 1.e-12):
-                        f_ext = np.maximum(f_ext, 1.e-12)
-                    f_ext /= f_ext.sum()
-                    d3 = evaluate(none, f_ext)
+            v = (f2-f1) - r
+            rr, vv = r @ r, v @ v
+            if iterations < _STEPS and rr > vv > np.finfo(float).eps**2:
+                step = math.sqrt(rr/vv)
+                trial = f + step*(2*r + step*v)
+                while np.any(trial <= 0.) and step > 1.:
+                    step = .5*(step+1.)
+                    trial = f + step*(2*r + step*v)
+                if step > 1.:
+                    trial /= trial.sum()
+                    q1 = objective(f1)
+                    d3 = evaluate(none, trial)
                     iterations += 1
-                    q3 = math.fsum(scores) + PSEUDOCOUNT * float(np.log(f_ext).sum())
-                    if q3 >= q1 - 1.e-12:
-                        f3 = d3 + PSEUDOCOUNT
-                        f3 /= f3.sum()
-                        if float(np.max(np.abs(f3 - f_ext))) <= _TOL:
-                            converged = True
-                            f = f_ext
-                            expected = d3
+                    if objective(trial) >= q1 - 1.e-12:
+                        f = update(d3)
+                        if np.max(np.abs(f-trial)) <= _TOL:
+                            f, expected = trial, d3
                             break
-                        f = f3
                         continue
             f = f2
     size = 3 if p.size else 0
     component = k-1 if tree is not None else 0
     # Pre-fit inspection has no use for dosage or deletion diagnostics.
     dose = 3 if diagnostic else 0
-    widths = (k+1, k, dose, k, dose, dose, k if diagnostic else 0, size, size, component)
+    widths = (k+1, k, dose, k, dose, dose, k+1 if diagnostic else 0, size, size, component)
     # A second pass for nested phase reversals consumes only their gains.
     if tree is not None and not diagnostic:
         widths = (0,)*9 + (component,)
@@ -427,17 +370,36 @@ def _evaluate(block, panel, mass, frequency, details, fit, probability=None, ori
         batches = (n+_BATCH-1)//_BATCH if calibration else 0
         totals = np.zeros((batches, length, 4*k))
         outputs = tuple(np.empty((n, length, m)) for m in widths) + (totals,)
-    if details or expected is None:
+    elif separation and k > 1:
+        batches = (n+_BATCH-1)//_BATCH
+        outputs = (*none[:6], np.zeros((batches, length, k)), *none[7:])
+    if expected is None:
         expected = evaluate(outputs, f)
+    elif outputs is not none:
+        # The last EM evaluation already counted the draws at this f.
+        # The final pass needs the same cavities, without the tally arrays.
+        evaluate(outputs, f, draws[:0])
+    # At the iteration limit the last update can still have reached
+    # its fixed point. Report the residual at the returned frequencies.
+    converged = not fit or np.max(np.abs(update(expected)-f)) <= _TOL
     arrays = [a if a.size else None for a in outputs[:10]]
     rows_log = outputs[10].sum(0).reshape(length, k, 2, 2) if calibration else None
-    return Copying(f, math.fsum(scores), scores, expected, iterations, bool(converged), *arrays, rows_log)
+    loss = arrays[6]
+    library = pooled = None
+    if loss is not None:
+        if details:
+            arrays[6], library = loss[:, :, :k], loss[:, :, k]
+        else:
+            arrays[6], pooled = None, np.ascontiguousarray(loss.sum(0).T)
+    return Copying(f, math.fsum(scores), scores, expected, iterations, bool(converged),
+                   *arrays, rows_log, library, pooled)
 
 
-def _endpoint(block, panel, mass):
-    """Exact path evidence and occupancy at the last canonical marker."""
-    return _evaluate(block, panel, float(mass), np.full(len(panel), 1./len(panel)),
-                     False, False, diagnostic=False)
+def _endpoint(block, panel, mass, frequency=None):
+    """Per-sample path evidence and pooled occupancy at the last canonical marker."""
+    if frequency is None:
+        frequency = np.full(len(panel), 1./len(panel))
+    return _evaluate(block, panel, float(mass), frequency, False, False, diagnostic=False)
 
 
 def _inspect(block, panel, frequency, mass):
@@ -472,14 +434,16 @@ def copying(block, panel, frequency, mass, *, details=False, probability=None, o
                      probability, orientation, groups, calibration, tree)
 
 
-def fit_frequency(block, panel, mass, *, frequency=None, details=False):
+def fit_frequency(block, panel, mass, *, frequency=None, details=False, separation=False):
     """Fit conditional row frequencies at a fixed absent mass.
 
     Each EM iteration maximizes expected complete log likelihood plus
     half a count per named row. A safeguarded SQUAREM proposal can
     reach a different stationary point from plain EM on ambiguous
     diplotypes. No optimum is guaranteed. Flat samples supply no draws.
+    For separation alone, pool erasure contrasts within each sample
+    batch. A single named row needs no comparison.
     """
     if frequency is None:
         frequency = np.full(len(panel), 1. / len(panel))
-    return _evaluate(block, panel, float(mass), frequency, details, True)
+    return _evaluate(block, panel, float(mass), frequency, details, True, separation=separation)

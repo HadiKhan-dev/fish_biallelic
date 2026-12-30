@@ -26,6 +26,7 @@ _ORIGINS = dict(local=chromosome.LOCAL, refit=chromosome.REFIT, replaced=chromos
 _COLUMNS = {
     "counts": "contig component sites bins selected_k score margin_nats alternatives inside_tie "
               "count_ambiguous unresolved omissions verified private_margin_nats private_conflicts "
+              "child_omissions search_stops untested_row_cuts converged sweeps "
               + " ".join(f"{name}_cells" for name in _ORIGINS),
     "reselections": "contig component block local_row original_row sites called_alleles leader candidate_row",
     "search": "contig component event operation count score accepted details",
@@ -128,11 +129,44 @@ def _events(name, i, component, search):
 def _totals():
     return dict(components=0, segments=0, sites=0, called_alleles=0, withheld_alleles=0,
                 breaks=0, identity_flags=0, alternatives=0, reselected_blocks=0,
-                count_ambiguous=0, verified_components=0,
+                count_ambiguous=0, verified_components=0, child_omissions=0, search_stops=0,
+                untested_row_cuts=0,
                 ties=dict(decisions=0, inside_tie=0, unresolved=0, omissions=0))
 
 
-def _contig(name, result, bp, tables, counts, search, alternatives, total):
+def _pooled(summaries, margins):
+    """Add counts and pool actual component margins, including signed ones."""
+    total = _totals()
+    for row in summaries:
+        for key in total["ties"]:
+            total["ties"][key] += row["ties"][key]
+        for key in total:
+            if key != "ties":
+                total[key] += row[key]
+    total["ties"]["margin_nats"] = runs._margin_stats(margins)
+    return total
+
+
+def selected_summary(folder, names):
+    """Read a claimed report in publication order, restricted to this analysis."""
+    doc = runs._read(folder/"assembly_summary.json")
+    wanted = set(names)
+    selected = [row for row in doc["contigs"] if row["contig"] in wanted]
+    if not selected:
+        return None
+    if len(selected) != len(doc["contigs"]):
+        # A strict subset needs its own median, unavailable from the
+        # per-chromosome medians. Read the signed scores written by _contig.
+        margins = array("d")
+        with (folder/"assembly_counts.tsv").open(encoding="utf-8", newline="") as stream:
+            for row in csv.DictReader(stream, dialect="excel-tab"):
+                if row["contig"] in wanted and (value := runs._parse_finite(row["margin_nats"])) is not None:
+                    margins.append(value)
+        doc.update(contigs=selected, totals=_pooled(selected, margins))
+    return doc
+
+
+def _contig(name, result, bp, tables, counts, search, alternatives, prior_alternatives):
     def position(index):
         return None if bp is None else bp[index]
 
@@ -151,13 +185,17 @@ def _contig(name, result, bp, tables, counts, search, alternatives, total):
             margins.append(margin)
         ambiguous = int(decision["count_ambiguous"])
         unresolved, omitted = int(decision["unresolved"]), int(decision["omissions"])
+        child = decision["child_omissions"]
+        stops = sum(decision["stops_by_reason"].values())
+        pending = decision["untested_row_cuts"]
         origins = [None if component.origin is None else np.count_nonzero(component.origin & bit)
                    for bit in _ORIGINS.values()]
         counts.writerow((name, i, len(component.indices), len(component.blocks), len(component.frequency),
                          score, margin, len(component.alternatives), int(tied), ambiguous,
-                         unresolved, omitted, int(component.verified), private_margin, conflicts, *origins))
+                         unresolved, omitted, int(component.verified), private_margin, conflicts,
+                         child, stops, pending, int(decision["converged"]), decision["sweeps"], *origins))
         for j, other in enumerate(component.alternatives):
-            if total["alternatives"] + summary["alternatives"]:
+            if prior_alternatives or summary["alternatives"]:
                 alternatives.write(",\n")
             json.dump(dict(contig=name, component=i, alternative=j, score=_plain(other.score),
                            frequency=other.frequency.tolist(), paths=other.paths.tolist()),
@@ -167,6 +205,9 @@ def _contig(name, result, bp, tables, counts, search, alternatives, total):
         summary["reselected_blocks"] += len(component.reselections)
         summary["verified_components"] += int(component.verified)
         summary["count_ambiguous"] += ambiguous
+        summary["child_omissions"] += child
+        summary["search_stops"] += stops
+        summary["untested_row_cuts"] += pending
         summary["breaks"] += len(component.breaks)
         summary["identity_flags"] += len(component.identity_flags)
         ties["decisions"] += 1
@@ -203,11 +244,6 @@ def _contig(name, result, bp, tables, counts, search, alternatives, total):
                     writer.writerows((name, i, rows.block, j, old, rows.calls.shape[1], called[j],
                                       rows.leader, chosen)
                                      for j, (old, chosen) in enumerate(zip(rows.original, rows.order, strict=True)))
-    for key, count in ties.items():
-        total["ties"][key] += count
-    for key, value in summary.items():
-        if key != "ties":
-            total[key] += value
     ties["margin_nats"] = runs._margin_stats(margins)
     return summary, margins
 
@@ -230,13 +266,15 @@ def write_tables(folder, items, *, include_haplotypes=True, positions_bp=None):
     rivals = folder/"assembly_alternatives.json"
     report = folder/"assembly_summary.json"
     files = [path.name for path in (*tables.values(), rivals, report)]
-    summaries, total, pooled = [], _totals(), array("d")
+    summaries, pooled = [], array("d")
+    prior_alternatives = 0
     with (_table(tables["counts"], "a") as counts, _table(tables["search"], "a") as search,
           rivals.open("x", encoding="utf-8") as alternatives):
         alternatives.write("[")
         for name, result in items:
             bp = None if positions_bp is None else positions_bp(name)
-            row, margins = _contig(name, result, bp, tables, counts, search, alternatives, total)
+            row, margins = _contig(name, result, bp, tables, counts, search, alternatives, prior_alternatives)
+            prior_alternatives += row["alternatives"]
             archive = _archive(folder, name, result, bp) if include_haplotypes else None
             if archive:
                 files.append(archive)
@@ -244,7 +282,7 @@ def write_tables(folder, items, *, include_haplotypes=True, positions_bp=None):
             pooled.extend(margins)
             del result, bp
         alternatives.write("]\n")
-    total["ties"]["margin_nats"] = runs._margin_stats(pooled)
+    total = _pooled(summaries, pooled)
     conventions = dict(
         coordinates="Zero-based retained indices. First and last are inclusive. Positions in bp are one-based.",
         calls="A call of −1 is withheld. Component slots do not imply correspondence across segments.",
@@ -257,9 +295,14 @@ def write_tables(folder, items, *, include_haplotypes=True, positions_bp=None):
         origins="Zero marks a withheld call. Flags and their counts may overlap. Local means a retained "
                 "local call and external marks a supplied local witness. Refit uses target observations "
                 "with flank assignments, including replacements, fills and splits when indicated.",
+        boundary_updates="Each assembly level gives new or changed boundary rows keyed by cut. "
+                         "Apply updates before reading that level, then remove cuts strictly inside "
+                         "each completed batch (first < cut < stop). Start empty for each component.",
         scores="Conditional scores in nats. A stronger alternative can be ineligible on sequence evidence. "
-               "An origin names the transmitted set and the nominated deletion. Sharing log ratios "
-               "minus derived contrasts rank the omissions. Biological scores show direct fits only. "
+               "An origin names the transmitted set and the nominated deletion. Omission refunds "
+               "include the count, ordering, path and sharing change relative to the incoming fit. "
+               "Sharing log ratios give the sharing term alone. Subtract derived contrasts from "
+               "refunds to rank omissions. Biological scores show direct fits only. "
                "If the nomination competes with an incoming assignment, assignment_scores compares "
                "both owner sets on the same nominated transmission. Its gap applies within the set. "
                "The final margin covers distinct alternatives tested on the selected scale. Earlier "
@@ -269,7 +312,12 @@ def write_tables(folder, items, *, include_haplotypes=True, positions_bp=None):
                 "weight SD apply only to total gains with the fitted panels and correction held fixed.",
         ties="One decision per component. Numeric ties include both boundaries of the eligible signed margin band.",
         tolerance_nats=path_search._SCORE_TOLERANCE,
-        omissions="Counts recorded search omissions. Absence of omissions does not certify exhaustive search.",
+        omissions="Terminal search only. Each skipped nomination and each stop counts once per attempt. "
+                  "A stop may leave several nominations untested. Child omissions cover nonterminal joins "
+                  "separately. Counts do not measure probability or certify exhaustive search.",
+        verified="The selected frequency fit converged and no terminal omissions were recorded. "
+                 "Unresolved also includes count conflict, identity flags or a wholly unissued row. "
+                 "Untested row cuts count distinct pending founder and boundary pairs on the selected panel.",
         unavailable="JSON null or an empty numeric table cell denotes an unavailable or unbounded quantity.")
     with report.open("x", encoding="utf-8") as stream:
         json.dump(dict(format=1, contigs=summaries, totals=total, conventions=conventions),

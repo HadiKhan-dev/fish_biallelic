@@ -112,6 +112,10 @@ def test_dense_depth_and_sparse_expansion_bound():
             p = levels.batches(g, children, level, information=usable)
             widths = [j-i for i, j in p]
             assert widths == widths[::-1] and max(widths) <= 10
+            if level == 1 and n == 20:
+                # The central slot participates in balance but does
+                # not add to the count of exterior batches.
+                assert widths == [7, 6, 7]
             if level == 1 and n == 11:
                 assert widths == [4, 3, 4]
             if level == 1 and n <= 10:
@@ -162,3 +166,45 @@ def test_cut_indices_follow_real_bins_and_noncontiguous_spans_are_separate():
     p = levels.batches(f, _start(3), 1)
     assert p.ranges == ((0, 2), (2, 3))
     assert p.unresolved == (3,) and p.boundaries[1].cut == 2
+
+
+def test_noncontiguous_evidence_can_bridge_both_ends_but_skip_a_distinct_group():
+    # Library 0 returns at bin 5. The uninformative bins cannot confer
+    # identity on bins 2 and 3. The same exposure inside one discovery
+    # block is still subject to the physical redraw boundaries.
+    x = np.zeros((6, 3), bool)
+    x[[0, 5], 0] = x[[2, 3], 1] = True
+    g = _grid(x)
+    combined = Grid(g.pair, g.offsets, g.rows, g.reset, np.array([[0, 3], [3, 6]]),
+                    g.starts, g.mass, g.transfer)
+    def separate(grid):
+        return levels.incidence(grid, np.tile([0, 1], (len(grid.rows), 1)))
+
+    block = levels.informative(combined)
+    np.testing.assert_array_equal(block, [[True, True, False], [True, True, False]])
+    assert separate(combined) == [(1, 2, 0, 2), (4, 5, 2, 0)]
+
+    # A third library connects the two groups transitively. No single
+    # library observes all four informative bins.
+    x[[0, 2], 2] = True
+    assert not separate(_grid(x))
+    g.reset[2] = 1.
+    assert separate(_grid(x, g.reset)) == [(4, 5, 3, 5)]
+    assert not separate(_grid(x[:1]))
+    assert not separate(_grid(np.zeros_like(x)))
+
+
+def test_off_diagonal_evidence_depends_on_fitted_aliases():
+    # The only crossing library distinguishes heterozygous pairs,
+    # with no information about the order of the two alleles.
+    g = _grid(np.array([[1, 0], [0, 1], [1, 0]], bool))
+    g.transfer[0, [9+1, 9+3], :] = 1.
+    names = np.tile([0, 1], (3, 1))
+    assert levels.incidence(g, names) == [(1, 1, 0, 1), (2, 2, 1, 0)]
+    # Distinct slots 0 and 2 now share a label in the middle. The
+    # ordered off-diagonal pairs can emit both homo- and heterozygotes.
+    aliases = np.column_stack((names, [1, 0, 1]))
+    assert not levels.incidence(g, aliases)
+    # The same two names in different read orders carry a contrast.
+    g.transfer[0, 9+3] = [0., 1.]
+    assert not levels.incidence(g, names)

@@ -16,7 +16,7 @@ the bin transfer has to be transposed on the reverse pass.
 """
 
 from dataclasses import dataclass
-from math import exp, expm1, log, log1p
+from math import exp, expm1, log, log1p, sqrt
 
 import numpy as np
 from numba import literally, njit
@@ -33,7 +33,9 @@ class Messages:
     """Optional arrays are absent unless requested. M includes unexplained.
 
     log_likelihood[N] is in nats. draws[M] sums posterior initial draws
-    and redraws over both copies and all samples, including same-label draws.
+    and redraws over both copies, including same-label draws. A frequency
+    fit sums over its observed libraries. Full posterior and cavity queries
+    keep the entire sample axis, including each missing library’s prior.
     cavity[N,B,M,M] is the pair distribution at each bin after erasing
     every observation in its span and guards, with paths and p held fixed.
     Rebinding across an omitted interval removes role information.
@@ -42,10 +44,10 @@ class Messages:
     left and right exclude just this bin and preserve the directed order.
     left is log predictive probability before the bin. right is log
     suffix likelihood after the bin, normalized to mean one under p⊗p.
-    swaps[B-1,M-1,M-1] sums log score changes for transpositions after
-    each bin. The suffix frequencies move with their rows. These scores
-    are exact at fixed p for equal-weight transpositions only. Re-evaluate
-    unequal-weight proposals with score() before using their gain.
+    swaps[B-1,M-1,M-1] maximizes a whole-cohort log contrast at each
+    junction over the normalized geometric and both endpoint weights.
+    Unexplained mass is unchanged. These contrasts nominate complete
+    paths for a stationary refit. No per-library choice of weights.
     """
 
     log_likelihood: np.ndarray
@@ -216,20 +218,21 @@ def _leave_one_out(x, result, scaled=False):
 
 
 @njit
-def _unchanged(front, back, retained, scaled=False):
+def _unchanged(front, back, retained, scaled=False, named_only=False):
     """All contractions untouched by swapping rows a<b, in O(M²).
 
     Charge both directions of each unordered pair to its larger index j.
     For j<b we need only remove a. For j>b sum first by smaller index,
     omitting b, then remove a. The column j=b never contributes.
     """
-    m = front.shape[0]
+    k = front.shape[0]-1
+    m = k if named_only else k+1
     zero = 0. if scaled else -np.inf
     before = np.full(m, zero)
     after = np.full(m, zero)
     col = np.empty(m)
     other = np.empty(m)
-    for b in range(m - 1):
+    for b in range(k):
         for a in range(b):
             retained[a, b] = before[a]
         col.fill(zero)
@@ -242,7 +245,7 @@ def _unchanged(front, back, retained, scaled=False):
             if a != b:
                 before[a] = _add(before[a], other[a], scaled)
     for b in range(m - 1, -1, -1):
-        if b < m - 1:
+        if b < k:
             old = after[b]
             after[b] = zero
             _leave_one_out(after, other, scaled)
@@ -257,41 +260,176 @@ def _unchanged(front, back, retained, scaled=False):
 
 
 @njit
-def _swap_gain(front, back, log_mass, retained, total, scaled):
-    """Contract the two changed rows/columns in O(M) per transposition.
+def _midpoint(density, p, reset, row, col, linear):
+    """Apply half the ordinary redraw to each copy and split the prior.
 
-    Scale each matrix by its own peak when representable. Every permutation
-    pairs a unit entry with at least the other matrix's minimum. Require
-    that lower bound to cover even M² terms lost at the underflow limit.
+    The input density is relative to p⊗p. Use the same half transition
+    J on either flank, J² = R. Rationalize 1−sqrt(1−r) for tiny gaps.
+    The two weighted densities then contract by ordinary multiplication.
     """
-    m = front.shape[0]
-    # Both the lower bound L on each suffix and the largest active
-    # coefficient are at least tiny**(1/8). The incoming mass z is
-    # at least tiny**(1/4), so each transposition retains L z or more.
+    linear = literally(linear)
+    if reset > 0.:
+        half = reset / (1. + sqrt(1.-reset))
+        mass = _margins(density, p, row, col, linear)
+        _move(density, row, col, mass, 1. if linear else 0., half, density, linear)
+    for i in range(len(p)):
+        row[i] = sqrt(p[i]) if linear else .5*p[i]
+    for i in range(len(p)):
+        for j in range(len(p)):
+            density[i, j] = _mul(density[i, j], _mul(row[i], row[j], linear), linear)
+
+
+@njit
+def _junction(p):
+    """Positive sums of named masses over [i,j). Exclude the unknown.
+
+    Each exchange replaces only the moved terms by their geometric
+    means. O(K²) per tile gives O(1) normalization per swap or triple,
+    even when subtracting the moved masses would erase the remainder.
+    """
+    k = len(p)-1
+    root = np.sqrt(p[:k])
+    interval = np.zeros((k+1, k+1))
+    for i in range(k):
+        for j in range(i, k):
+            interval[i, j+1] = interval[i, j] + p[j]
+    safety = np.inf
+    if k and p[:k].min() > 0.:
+        safety = log(p[:k].max()) - log(p[:k].min())
+    return root, interval, safety
+
+
+@njit(inline="always")
+def _junction_scale(front, back, amax, bmax, safety):
+    """Retain logs if normalization could amplify underflow.
+
+    Pairing a unit peak with the other flank's minimum bounds the
+    rescaled total below. Each named weight correction is at most
+    max(p)/min(p). Cover both copies and every contracted cell.
+    """
+    spread = min(amax-front.min(), bmax-back.min())
+    return spread + 2.*safety <= -_LOG_TINY - 2.*log(len(front))
+
+
+@njit(inline="always")
+def _junction_shift(total, overlap):
+    """Log correction per named copy. Disjoint supports cannot be normalized."""
+    if total == 0.:
+        return 0.
+    return log(total) - log(overlap) if overlap > 0. else -np.inf
+
+
+@njit(inline="always")
+def _junction_score(named, one, unknown, shift, linear):
+    """Sum positive contributions with two, one or zero named copies."""
+    if shift == -np.inf:
+        return -np.inf
+    if linear:
+        factor = exp(shift)
+        return log((named*factor + one)*factor + unknown)
+    return np.logaddexp(np.logaddexp(named+shift, one)+shift, unknown)
+
+
+@njit(inline="always")
+def _incident(x, y, i, j, t, linear):
+    """Both orders when label i moves to j alongside an unchanged t."""
+    return _add(_mul(x[i, t], y[j, t], linear), _mul(x[t, i], y[t, j], linear), linear)
+
+
+@njit(inline="always")
+def _ratios(root, i, j, linear):
+    """Convert sqrt(p_i p_j) into p_i or p_j without forming p_i/p_j.
+
+    A zero-to-positive edge has no density on the common support.
+    Neither endpoint transport is available for that permutation.
+    Zero-to-zero edges and unchanged labels need no adjustment.
+    """
+    if not (root[i] > 0. and root[j] > 0.):
+        # Only two structurally absent labels share the same support.
+        unit = 1. if linear else 0.
+        return unit, unit, not (root[i] > 0. or root[j] > 0.)
+    r = root[i]/root[j]
+    if linear:
+        return r, 1./r, True
+    value = log(r)
+    return value, -value, True
+
+
+@njit(inline="always")
+def _record_laws(out, named, one, unknown, shift, left, right, valid, base, linear):
+    out[0] += _junction_score(named, one, unknown, shift, linear) - base
+    if len(out) > 1:
+        if valid:
+            out[1] += _log(_add(left, unknown, linear), linear) - base
+            out[2] += _log(_add(right, unknown, linear), linear) - base
+        else:
+            out[1] = out[2] = -np.inf
+
+
+@njit(inline="always")
+def _permutation(out, root, moves, still, arms, unknown, shift, base, linear):
+    """Accumulate one library on the three common junction laws.
+
+    The product of the ratios around a cycle is one. For a triple,
+    the other two moved labels therefore carry the reciprocal ratio.
+    For a swap their shared pair needs no correction and is in still.
+    Only the normalized geometric law changes unmoved named masses.
+    """
+    named, one = still, arms
+    left = right = _add(still, arms, linear)
+    valid = True
+    for i, j, single, diagonal, opposite, arm in moves:
+        named = _add(named, _add(single, _add(diagonal, opposite, linear), linear), linear)
+        one = _add(one, arm, linear)
+        if len(out) > 1:
+            r, s, ok = _ratios(root, i, j, linear)
+            valid = valid and ok
+            both = _add(single, arm, linear)
+            a = _mul(r, _add(both, _mul(r, diagonal, linear), linear), linear)
+            b = _mul(s, _add(both, _mul(s, diagonal, linear), linear), linear)
+            left = _add(left, _add(a, _mul(s, opposite, linear), linear), linear)
+            right = _add(right, _add(b, _mul(r, opposite, linear), linear), linear)
+    _record_laws(out, named, one, unknown, shift, left, right, valid, base, linear)
+
+
+@njit
+def _swap_gain(front, back, retained, total, scaled, junction):
+    """One strict triangle of cohort partials. O(M) per transposition."""
+    k = len(front)-1
+    root, interval, safety = junction
     if not scaled:
         amax, bmax = front.max(), back.max()
-        scaled = min(amax - front.min(), bmax - back.min()) <= -_LOG_TINY - 2 * log(m)
+        scaled = _junction_scale(front, back, amax, bmax, safety)
         if scaled:
             front = np.exp(front - amax)
             back = np.exp(back - bmax)
-            log_mass -= amax + bmax
-    _unchanged(front, back, retained, scaled)
-    # Visit each touched entry once. Both changed rows include the
-    # two-by-two intersection, so skip those rows in the column sum.
-    for a in range(m - 1):
-        for b in range(a + 1, m - 1):
-            rows = retained[a, b]
-            cols = 0. if scaled else -np.inf
-            for i in range(m):
-                j = b if i == a else a if i == b else i
-                rows = _add(rows, _mul(front[a, i], back[b, j], scaled), scaled)
-                rows = _add(rows, _mul(front[b, i], back[a, j], scaled), scaled)
-                if i == j:
-                    cols = _add(cols, _mul(front[i, a], back[i, b], scaled), scaled)
-                    cols = _add(cols, _mul(front[i, b], back[i, a], scaled), scaled)
-            value = _log(_add(rows, cols, scaled), scaled)
-            total[a, b] += value - log_mass
-            total[b, a] = total[a, b]
+    zero = 0. if scaled else -np.inf
+    mass = zero
+    for i in range(k+1):
+        for j in range(k+1):
+            mass = _add(mass, _mul(front[i, j], back[i, j], scaled), scaled)
+    log_mass = _log(mass, scaled)
+    unknown = _mul(front[k, k], back[k, k], scaled)
+    _unchanged(front, back, retained, scaled, True)
+    index = 0
+    for a in range(k):
+        for b in range(a+1, k):
+            outside = interval[0, a] + interval[a+1, b] + interval[b+1, k]
+            shift = _junction_shift(interval[0, k], outside + 2.*root[a]*root[b])
+            still = _add(retained[a, b], _mul(front[a, b], back[b, a], scaled), scaled)
+            still = _add(still, _mul(front[b, a], back[a, b], scaled), scaled)
+            x = y = arms = zero
+            for i in range(k):
+                if i != a and i != b:
+                    x = _add(x, _incident(front, back, a, b, i, scaled), scaled)
+                    y = _add(y, _incident(front, back, b, a, i, scaled), scaled)
+                    arms = _add(arms, _incident(front, back, i, i, k, scaled), scaled)
+            u = _mul(front[a, a], back[b, b], scaled)
+            v = _mul(front[b, b], back[a, a], scaled)
+            moves = ((a, b, x, u, zero, _incident(front, back, a, b, k, scaled)),
+                     (b, a, y, v, zero, _incident(front, back, b, a, k, scaled)))
+            _permutation(total[index], root, moves, still, arms, unknown, shift, log_mass, scaled)
+            index += 1
 
 
 @njit
@@ -304,6 +442,7 @@ def _pair(x, offset, indices, width, message, result):
 
 @dataclass
 class _Packed:
+    members: np.ndarray
     transfer: np.ndarray
     shifts: np.ndarray
     linear: bool | None = None
@@ -385,10 +524,12 @@ def _tables(pair, offsets, basis, linear):
     return pair, np.empty((0, 0)), offsets
 
 
-def fit_cache(samples, bins, founders):
+def fit_cache(samples, bins, founders, *, members=None):
     """One active frequency fit only. Any path or observation edit invalidates it."""
     m = founders + 1
-    return _Packed(np.empty((samples, bins, m, m, 2)), np.empty((samples, bins)))
+    if members is None:
+        members = np.arange(samples)
+    return _Packed(members, np.empty((samples, bins, m, m, 2)), np.empty((samples, bins)))
 
 
 @njit
@@ -467,7 +608,8 @@ def _pass(inputs, scratch, outputs, n, forward, linear):
     """
     forward = literally(forward)
     linear = literally(linear)
-    pair, offsets, cuts, aliases, p, lp, reset, spans, guards, cache, shifts, ready, scales, fixed, centers = inputs
+    (pair, offsets, cuts, aliases, p, lp, reset, spans, guards, cache, shifts, ready,
+     scales, fixed, centers, junction) = inputs
     state, y, temp, retained, work, row, col, fresh, history, margin, norms = scratch
     draws, changes, cavity, left, right, posterior = outputs
     # A terminal request has exactly one output flank. Normal one-bin
@@ -546,7 +688,7 @@ def _pass(inputs, scratch, outputs, n, forward, linear):
                     _advance(y, lp, bridges[span, 1], y, row, col)
                 _omit_span(start, stop, temp, y, cavity[n], lp, reset, row, col)
                 span -= 1
-            if changes.size and b+1 < bins:
+            if changes.size and b+1 < bins and reset[b] < 1.:
                 prefix = history[b]
                 if spans.size:
                     if centered:
@@ -554,10 +696,11 @@ def _pass(inputs, scratch, outputs, n, forward, linear):
                     else:
                         _transfer(prefix, terms, temp, True, linear)
                     prefix = temp
-                for i in range(m):
-                    for j in range(m):
-                        y[i, j] = _mul(_mul(p[i], p[j], linear), prefix[i, j], linear)
-                _swap_gain(y, state, _log(norms[b], linear), retained, changes[b], linear)
+                # The two emissions meet before either crosses the edge.
+                # These are the last uses of both unweighted densities.
+                _midpoint(prefix, p, reset[b], row, col, linear)
+                _midpoint(retained, p, reset[b], row, col, linear)
+                _swap_gain(prefix, retained, y, changes[b], linear, junction)
 
         if centered:
             _apply_centered(state, pair[n], offsets[origin], aliases[origin], y, forward)
@@ -615,27 +758,32 @@ def _pass(inputs, scratch, outputs, n, forward, linear):
             break
         r = reset[b if forward else b-1]
         _move(y, row, col, mass, z, r, state, linear, (p, margin, b+1) if forward else None)
+        if not forward and changes.size and r < 1.:
+            # Carry one pre-redraw suffix to the next exchange. A full
+            # reset disconnects the flanks and leaves zero contrast.
+            retained[:] = y
     return value
 
 
 @njit(cache=True, nogil=True)
-def _sweep(lo, hi, pair, offsets, cuts, aliases, p, reset, spans, guards, details, swaps,
+def _sweep(members, pair, offsets, cuts, aliases, p, reset, spans, guards, details, swaps,
            likelihood, cavity, left, right, posterior, cache, shifts, ready, linear, scales, centers):
     """Each invocation owns a disjoint sample tile. Bins form a serial chain."""
     bins, m = len(cuts)-1, aliases.shape[1]
     draws = np.zeros(m)
-    changes = np.zeros((bins-1 if swaps else 0, m-1, m-1))
+    changes = np.zeros((bins-1 if swaps else 0, (m-1)*(m-2)//2, 3 if swaps else 1))
     history = np.empty((bins if swaps or cavity.size else 0, m, m))
     scratch = (np.empty((m, m)), np.empty((m, m)), np.empty((m, m)), np.empty((m, m)),
                np.empty((1 + int(bins < len(aliases)), m, m, 2)), np.empty(m), np.empty(m), np.empty(m), history,
                np.empty((bins, m, 2)), np.empty(bins))
+    junction = _junction(p) if swaps else (np.empty(0), np.empty((0, 0)), 0.)
     lp = np.log(p)
     if not linear:
         p = lp
     inputs = (pair, offsets, cuts, aliases, p, lp, reset, spans, guards, cache, shifts, ready,
-              scales, not details and scales.size != 0, centers)
+              scales, not details and scales.size != 0, centers, junction)
     outputs = draws, changes, cavity, left, right, posterior
-    for n in range(lo, hi):
+    for n in members:
         if linear:
             likelihood[n] = _pass(inputs, scratch, outputs, n, True, True)
             if details:
@@ -658,7 +806,7 @@ def terminal(pair, offsets, aliases, p, reset, likelihood, *, left, linear, cent
     b, m = aliases.shape
     flank = np.empty((n, 1, m, m))
     empty = np.empty((0, 0, 0, 0))
-    _sweep(0, n, pair, offsets, np.arange(b+1), aliases, p, reset, np.empty((0, 2), np.int64),
+    _sweep(np.arange(n), pair, offsets, np.arange(b+1), aliases, p, reset, np.empty((0, 2), np.int64),
            np.empty((0, 0, 2), np.int64), not left, False, likelihood, empty,
            flank if left else empty, empty if left else flank, empty, np.empty((0, 0, 0, 0, 0)),
            np.empty((0, 0)), False, linear, np.empty((0, 0, 0)), centers)
@@ -672,13 +820,14 @@ def scratch_bytes(bins, m, *, details=True, swaps=False):
     samples. Count the shared inputs and each explicitly requested output
     once separately.
     """
-    changes = (bins - 1) * (m - 1)**2 if swaps else 0
+    # Three directions share a packed strict triangle per cut.
+    changes = 3*(bins-1)*(m-1)*(m-2)//2 + m*m + m if swaps else 0
     history = bins*m*m if details else 0
     return 8 * (history + 9*m*m + 16*m + changes + bins*(2*m + 4))
 
 
 def _run(pair, offsets, aliases, p, reset, spans, guards, details, swaps, flanks, posterior, map_work,
-         packed=None, reference=None, full_floor=None, basis=None, save_scales=False):
+         packed=None, reference=None, full_floor=None, basis=None, save_scales=False, swap_members=None):
     # Callers can borrow read-only emissions and views of multi-bin paths.
     pair = np.asarray(pair)
     offsets = np.ascontiguousarray(offsets, np.int64)
@@ -746,7 +895,10 @@ def _run(pair, offsets, aliases, p, reset, spans, guards, details, swaps, flanks
     def output(needed):
         return np.empty((n, bins, m, m) if needed else (0, 0, 0, 0))
 
-    likelihood = np.empty(n)
+    # Unseen libraries contribute log(1) and no latent draws to the
+    # frequency bound. Leave their original slots in the returned vector.
+    likelihood = np.zeros(n)
+    members = packed.members if packed is not None else np.arange(n)
     cavity = output(len(spans))
     if reference is None:
         left, right = output(flanks), output(flanks)
@@ -765,7 +917,7 @@ def _run(pair, offsets, aliases, p, reset, spans, guards, details, swaps, flanks
         left, right, scales = messages.left, messages.right, messages.scales
     smooth = output(posterior)
     draws = np.zeros(m)
-    changes = np.zeros((bins - 1 if swaps else 0, m - 1, m - 1))
+    changes = np.zeros((bins-1 if swaps else 0, (m-1)*(m-2)//2, 3 if swaps else 1))
 
     # A worker reuses the same scratch across its requested samples.
     # Group up to 16 samples per dispatch on short chromosomes. Long
@@ -773,19 +925,38 @@ def _run(pair, offsets, aliases, p, reset, spans, guards, details, swaps, flanks
     # per task, measured in path pairs actually visited after aliasing.
     tile = min(16, max(1, (1 << 18) // (bins*m*m)))
 
-    def run_tile(lo):
-        return _sweep(lo, min(lo + tile, n), pair, offsets, cuts, aliases, p, reset, spans, guards, details, swaps,
+    # Preserve the complete axis for posterior queries. A wholly
+    # unobserved library has no junction evidence in any direction.
+    teams = ((members, swaps),)
+    if swaps and swap_members is not None and len(swap_members) < n:
+        present = np.zeros(n, bool)
+        present[swap_members] = True
+        live = present[members]
+        teams = ((members[live], True), (members[~live], False))
+
+    def run_tile(task):
+        selected, price = task
+        return _sweep(selected, pair, offsets, cuts, aliases, p, reset, spans, guards, details, price,
                       likelihood, cavity, left, right, smooth, cache, shifts, ready, linear, scales, centers)
 
-    for counts, deltas in map_work(run_tile, range(0, n, tile)):
+    jobs = ((group[lo:lo+tile], price) for group, price in teams for lo in range(0, len(group), tile))
+    for counts, deltas in map_work(run_tile, jobs):
         draws += counts
-        changes += deltas
+        if deltas.size:
+            changes += deltas
+    gains = None
+    if swaps:
+        # Choose a law once per cut and unordered pair, only after
+        # summing all samples across all tiles. Publish both triangles.
+        gains = np.zeros((bins-1, m-1, m-1))
+        i, j = np.triu_indices(m-1, 1)
+        gains[:, i, j] = gains[:, j, i] = changes.max(axis=2)
     if packed is not None:
         packed.linear = linear
         packed.shared = bool(centers.size)
     if not details:
         return likelihood
-    return Messages(likelihood, draws, cavity if len(spans) else None, changes if swaps else None,
+    return Messages(likelihood, draws, cavity if len(spans) else None, gains,
                     left if flanks else None, right if flanks else None, smooth if posterior else None,
                     scales if save_scales else None)
 
@@ -810,7 +981,7 @@ def score(pair, offsets, aliases, p, reset, *, map_work=map, reference=None, bas
 
 
 def analyze(pair, offsets, aliases, p, reset, *, spans=None, guards=None, swaps=False,
-            flanks=False, scales=False, posterior=False, map_work=map, packed=None, full_floor=None, basis=None):
+            flanks=False, scales=False, posterior=False, map_work=map, packed=None, full_floor=None, basis=None, swap_members=None):
     """Score and smooth with score() inputs. See Messages for outputs.
 
     spans[H,2] partitions bins into contiguous half-open intervals to
@@ -819,6 +990,7 @@ def analyze(pair, offsets, aliases, p, reset, *, spans=None, guards=None, swaps=
     rebinds the read role across the gap. Use physical guards when reads
     could span the target, or this becomes an approximation. Both endpoints
     must be nondecreasing. The output still covers each bin exactly once.
+    Optional swap_members indexes observed libraries for nomination only.
     The sweep is O(N B M²), plus O(N B M³) for all swaps. With flanks,
     request scales for interval rescoring. Swaps already include them.
     For repeated frequencies on the same fixed paths, packed can hold one
@@ -828,4 +1000,4 @@ def analyze(pair, offsets, aliases, p, reset, *, spans=None, guards=None, swaps=
     for this same immutable grid.
     """
     return _run(pair, offsets, aliases, p, reset, spans, guards, True, swaps, flanks, posterior, map_work,
-                packed, full_floor=full_floor, basis=basis, save_scales=scales)
+                packed, full_floor=full_floor, basis=basis, save_scales=scales, swap_members=swap_members)

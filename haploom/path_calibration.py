@@ -1,12 +1,12 @@
 """Conditional discordance of flanking information shared at one site.
 
-Condition on a pilot of physical labels. For a library with predictive
-likelihood ratio x to its cohort, let w be the fraction of the unordered
-pair law changed by evidence beyond this block and read reach,
-relative to the natural variation of these pairs. A common discordance at rate e erases that supporting fraction
-with probability w e. The ratio becomes (1-w e)x+w e. At a site use
-either e=0 or a common arcsine-distributed e. Fit the incidence once.
-Each prediction omits the library's own factor from that site's update.
+Condition on one fitted pilot. Compare its isolated dosage prediction
+with and without evidence beyond the block and physical read reach.
+Call these likelihoods M and M₀. Erasing the link with probability e
+gives (1−e) M + e M₀. Both terms use exactly the same alleles and
+unknown-copy law. At a site use either e=0 or a common arcsine-
+distributed e. Fit the incidence once. Omit each library's own
+factor from the update for its site.
 
 The pilot and the incidence are fitted on this cohort. This is a
 conditional calibration of the copying score. It supplies no independent
@@ -187,14 +187,44 @@ def _rates(log_ratio, map_work=map):
     return incidence, log_ratio
 
 
-@njit(cache=True, nogil=True)
-def _forecast(ratio, background, observed, cavity, labels, sites, alleles, groups, failure, result):
-    """Predict each isolated dosage with both read orders marginalized.
+@njit
+def _dosage(q, basis, single):
+    """Contract a pair law once, leaving the library-specific partner open."""
+    k = len(single)
+    ref = alt = het = only_ref = only_alt = 0.
+    for i in range(k):
+        z = q[k, i] + q[i, k]
+        only_ref += z*(1.-single[i])
+        only_alt += z*single[i]
+        for j in range(i+1):
+            p = q[i, j] if i == j else q[i, j] + q[j, i]
+            ref += p*basis[i, j, 0]
+            het += p*basis[i, j, 1]
+            alt += p*basis[i, j, 2]
+    return ref, het, alt, only_ref, only_alt, q[k, k]
 
-    A surviving label can be used by several slots. Project each named
-    label pair through the same transfer law as the chromosome fit.
-    The three basis responses give nonnegative probabilities even for
-    a nearly certain dosage. The unknown partner is library-specific.
+
+@njit
+def _predict(weights, background, ratio):
+    """Both unknown copies give unit likelihood on the cohort scale."""
+    ref, het, alt, only_ref, only_alt, unknown = weights
+    x, y, z = background
+    r, a = x+.5*y, z+.5*y
+    ref += only_ref*r
+    alt += only_alt*a
+    het += only_ref*a + only_alt*r
+    f, h, u = ratio
+    homo = np.logaddexp(log(ref)+f, log(alt)+u)
+    return np.logaddexp(np.logaddexp(homo, log(het)+h), log(unknown))
+
+
+@njit(cache=True, nogil=True)
+def _forecast(ratio, background, observed, cavity, prior, labels, sites,
+              alleles, groups, failure, result, baseline):
+    """Log M/M₀ on the component and log M₀/cohort on the original axis.
+
+    Project both pair laws through the same local rows, including
+    repeated labels. Marginalize read order at the isolated site.
     """
     k = len(labels)
     basis = np.empty((k, k, 3))
@@ -212,81 +242,19 @@ def _forecast(ratio, background, observed, cavity, labels, sites, alleles, group
         for i in range(k):
             single[i] = (1.-share)*alleles[t, labels[i], 3] + .5*share
 
+        stationary = _dosage(prior, basis, single)
         for n in range(len(cavity)):
             if not observed[n, site]:
                 result[t, n] = 0.
+                baseline[n, site] = -np.inf  # no adjustment to a missing cell
                 continue
-            q = cavity[n]
-            ref = alt = het = only_ref = only_alt = 0.
-            for i in range(k):
-                z = q[k, i] + q[i, k]
-                only_ref += z*(1.-single[i])
-                only_alt += z*single[i]
-                for j in range(i+1):
-                    p = q[i, j] if i == j else q[i, j] + q[j, i]
-                    ref += p*basis[i, j, 0]
-                    het += p*basis[i, j, 1]
-                    alt += p*basis[i, j, 2]
-            x, y, z = background[n, site]
-            r, a = x+.5*y, z+.5*y
-            ref += only_ref*r
-            alt += only_alt*a
-            het += only_ref*a + only_alt*r
-            f, h, u = ratio[n, site]
-            homo = np.logaddexp(log(ref)+f, log(alt)+u)
-            result[t, n] = np.logaddexp(np.logaddexp(homo, log(het)+h), log(q[k, k]))
-
-
-@njit(cache=True, nogil=True)
-def _erasure(values, pair, prior):
-    """Condition the existing two-component integral on an observable link.
-
-    The minimum probability of different pairs under a coupling is
-    their total variation. Divide by disagreement on independent draws
-    from the same two laws. This measures the fraction of chance
-    disagreement attributable to their different distributions. A
-    resolved pair has full exposure even when it was common before.
-    A pure order flip exposes no dosage information. If neither law
-    can disagree there is no information about an erased link.
-
-    Dividing by (1-w)x+w, the response at e=1, gives the original
-    integrator an affine likelihood with endpoints x/((1-w)x+w), 1.
-    A neutral exterior contributes a constant even at an unsupported
-    dosage. The exposure remains a conditional approximation.
-    """
-    # Independent disagreement is moved mass m plus common slack
-    # sum min(u,b)(1-max(u,b)) for the two unordered laws. Compute
-    # both terms directly. Near a point prior, recover the difference
-    # for the modal homozygote by conservation of the other categories.
-    k = len(prior)
-    d = np.argmax(prior)//k  # modal row of the product prior
-    exposure = np.empty(len(pair))
-    for n, q in enumerate(pair):
-        up = down = common = tail = reference = 0.
-        for i in range(k):
-            for j in range(i+1):
-                if i == j == d:
-                    continue
-                u = q[i, j] if i == j else q[i, j] + q[j, i]
-                b = prior[i, j] if i == j else 2.*prior[i, j]
-                up += max(u-b, 0.)
-                down += max(b-u, 0.)
-                common += min(u, b)*(1.-max(u, b))
-                tail += u
-                reference += b
-        common += min(q[d, d], prior[d, d])*min(tail, reference)
-        moved = max(up, down)
-        if moved <= 0.:
-            exposure[n] = 0.
-            values[:, n] = 0.
-            continue
-        exposure[n] = moved/(moved+common)
-        # Keep both log weights even when exposure rounds to one.
-        a, b = log(moved), log(common)
-        normal = np.logaddexp(a, b)
-        for t in range(len(values)):
-            values[t, n] = normal-np.logaddexp(a-values[t, n], b)
-    return exposure
+            bg, gl = background[n, site], ratio[n, site]
+            base = _predict(stationary, bg, gl)
+            linked = _predict(_dosage(cavity[n], basis, single), bg, gl)
+            baseline[n, site] = base
+            # A positive unexplained mass m gives M₀/cohort ≥ m².
+            # At zero mass an impossible pilot can support neither law.
+            result[t, n] = linked-base if base > -np.inf else 0.
 
 
 def _link_rates(data, blocks, grid, sites):
@@ -301,8 +269,10 @@ def _link_rates(data, blocks, grid, sites):
     seen = _view(data.observed, np.bool_)
     values = np.empty((len(sites), len(bg)))
     draw = grid.args(panel.paths, panel.frequency)[3]
-    prior = np.outer(draw, draw)
-    exposure = np.empty((len(grid.starts), len(bg)))
+    prior = _view(np.outer(draw, draw), np.float64)
+    # Only this component's sites are written. Reuse the final rate
+    # buffer to retain log M₀/cohort until the integrated fit finishes.
+    baseline = data.adjusted.marker_rate
 
     def tasks():
         for block, (a, b) in zip(blocks, grid.spans, strict=True):
@@ -317,23 +287,30 @@ def _link_rates(data, blocks, grid, sites):
     def predict(job):
         j, part, p, groups, failure = job
         pair = _view(cavity[:, j], np.float64)
-        _forecast(ratio, bg, seen, pair,
+        _forecast(ratio, bg, seen, pair, prior,
                   _view(panel.paths[j], np.int64), _view(sites[part], np.int64),
-                  p, groups, failure, values[part])
-        exposure[j] = _erasure(values[part], pair, prior)
+                  p, groups, failure, values[part], baseline)
 
     for _ in grid.map_work(predict, tasks()):
         pass
     del cavity
     incidence, rates = _rates(values, grid.map_work)
-    ends = np.r_[grid.starts[1:], len(sites)]
+    step = max(1, 8192//len(bg))
 
-    def scale(j):
-        part = slice(grid.starts[j], ends[j])
-        rates[part] *= exposure[j]
-        rates[part] *= seen[:, sites[part]].T
+    def scale(start):
+        # In cohort-centered units let a = M₀/cohort. Divide the marked
+        # likelihood by 1-e+e a, common to every candidate and read order.
+        # The resulting coefficient r = e a/(1-e+e a) works in the same
+        # centered redraw as the ordinary outlier. Only e is a fitted rate.
+        part = slice(start, start+step)
+        e = rates[part]
+        index = sites[part]
+        with np.errstate(divide="ignore"):
+            redraw = np.log(e) + baseline[:, index].T
+            e[:] = np.exp(redraw - np.logaddexp(np.log1p(-e), redraw))
+        baseline[:, index] = e.T
 
-    for _ in grid.map_work(scale, range(len(ends))):
+    for _ in grid.map_work(scale, range(0, len(sites), step)):
         pass
     return incidence, rates
 
@@ -356,10 +333,7 @@ def calibrate(data, blocks, grid, sites):
         tile = slice(first, first+step)
         index = sites[tile]
         rate = extra[tile].T
-        # Redrawing from the same cohort leaves its marginal unchanged.
-        # On the centered scale that log likelihood is already zero.
         ratio, skew = local._redraw(data.log_ratio[:, index], 0., rate, data.heterozygote_skew[:, index])
-        adjusted.marker_rate[:, index] = rate
         adjusted.log_ratio[:, index] = ratio
         adjusted.heterozygote_skew[:, index] = skew
 

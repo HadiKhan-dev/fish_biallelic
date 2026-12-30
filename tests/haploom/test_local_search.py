@@ -1,9 +1,10 @@
 """Independent checks on finite alternatives and the bounded dictionary search."""
 
 import math
-from itertools import combinations, permutations, product
+from itertools import combinations, product
 
 import numpy as np
+import pytest
 from scipy.optimize import minimize_scalar
 
 from haploom.dosages import cohort
@@ -15,6 +16,10 @@ from haploom.local_search import (
     PanelSearch,
     _CohortPrior,
     _Search,
+    _intervals,
+    _erasure_gains,
+    _score,
+    _split_panels,
     component_odds,
     prior_odds,
     search_panel,
@@ -28,19 +33,11 @@ def _check(observed, expected):
     np.testing.assert_allclose(observed, expected, rtol=1.e-9, atol=1.e-9)
 
 
-def _mass(panel, context, *, base=None):
-    """Explicitly draw every ordered source, target and mutation count."""
+def _mass(panel, context):
+    """Sum probabilities over all orderings of the distinct rows."""
     k, length = panel.shape
-    if base is None:
-        base = np.exp(context.log_mass(panel)) if context is not None else np.full(k, 2. ** -length)
-    mass = math.prod(base)
-    if k > 1:
-        switched = 0.
-        for donor, target in permutations(range(k), 2):
-            d = np.count_nonzero(panel[donor] != panel[target])
-            switched += math.prod(np.delete(base, target)) / (length+1) / math.comb(length, d)
-        mass = .5 * (mass + switched / (k*(k-1)))
-    return math.log(math.factorial(k) * mass)
+    prob = np.exp(context.log_mass(panel)) if context is not None else np.full(k, 2. ** -length)
+    return math.log(math.factorial(k) * math.prod(prob))
 
 
 class _BiasedRows:
@@ -51,7 +48,7 @@ class _BiasedRows:
         return self.log_mass(panel)[:, None] + (1. - 2. * panel) * math.log(.25)
 
 
-def test_row_and_flip_prior_against_all_ordered_copy_events():
+def test_unordered_row_law_and_all_single_allele_changes():
     rows = np.array([[0, 0, 1, 1], [0, 0, 1, 0], [1, 1, 0, 1], [0, 1, 0, 1]], np.uint8)
     for k in (1, 2, 4):
         for context in (None, _BiasedRows()):
@@ -65,6 +62,42 @@ def test_row_and_flip_prior_against_all_ordered_copy_events():
                 changed[i, j] ^= 1
                 expected = (_mass(changed, context) - truth) * (1. - 2. * panel[i, j])
                 _check(odds[i, j], expected)
+
+
+def test_extra_row_pays_for_every_site_regardless_of_distance_to_a_peer():
+    # The only difference is one vs many flips relative to the first row.
+    # A fair cohort charges both sequences equally before reading the data.
+    rng = np.random.default_rng(819331)
+    original = rng.integers(0, 2, (9, 627), dtype=np.int8)
+    close = original[0].copy()
+    close[0] ^= 1
+    far = 1-original[0]
+    prior = _CohortPrior(_block(np.tile(2*original[:3], (2, 1))))
+    for new in (close, far):
+        cost = sequence_prior(original, prior) - sequence_prior(np.vstack((original, new)), prior)
+        _check(cost, original.shape[1]*math.log(2.) - math.log(10.))
+
+
+def test_rare_word_is_charged_once_even_when_offspring_are_unrepresentative():
+    length = 379
+    block = _block(np.zeros((12, length), dtype=int))
+    p = np.full(length, .01)
+    bg = np.stack(((1.-p)**2, 2.*p*(1.-p), p*p), axis=1)
+    prior = _CohortPrior(LocalBlock(block.log_gl, bg, block.observed, block.gaps))
+    rows = np.zeros((3, length), np.int8)
+    rows[1, :length//2] = 1
+    rows[2] = 1
+    # Sum both complete products independently on the log scale. These
+    # include a sequence whose cohort probability underflows to zero.
+    cohort = np.where(rows, np.log(p), np.log1p(-p)).sum(axis=1)
+    fair = -length*math.log(2.)
+    _check(prior.log_mass(rows), np.logaddexp(cohort, fair) - math.log(2.))
+    assert np.all(prior.log_mass(rows) >= np.maximum(cohort, fair) - math.log(2.) - 1.e-8)
+    # The sequence price does not depend on the other inferred words.
+    for i in (0, 2):
+        pair = rows[[i, 1]]
+        _check(sequence_prior(pair, prior) - sequence_prior(pair[:1], prior),
+               math.log(2.) + prior.log_mass(rows)[1])
 
 
 def test_component_flip_uses_only_the_independent_outside_template():
@@ -99,7 +132,7 @@ def _blind(dose, recode):
 def test_loss_survives_a_closer_irrelevant_donor_and_respects_a_counterwitness():
     a = np.zeros(16, np.int8)
     b = 1-a
-    for length, extra in ((4, True), (10, False), (10, True)):
+    for length, extra in ((4, False), (4, True), (10, False), (10, True)):
         r = a.copy()
         tract = slice(3, 3+length)
         r[tract] = 1
@@ -185,9 +218,13 @@ def test_inspection_preserves_proposal_moments_and_leaves_loss_to_release(monkey
         _check(getattr(moments, field), getattr(full, field))
     for field in ("draws", "known", "unexplained", "loss", "unknown_probability"):
         assert getattr(moments, field) is None
-    # Only release needs another detailed fit after the proposal.
-    def extra_inspection(*args, **kwargs):
-        raise AssertionError("standalone search repeated finalist inspection")
+    # Search can inspect a reduced neighbour for repairs. Only release
+    # needs another detailed fit of the original two-row finalist.
+    inspect = search.inspect
+
+    def extra_inspection(candidate):
+        assert len(candidate.panel) < len(panel)
+        return inspect(candidate)
 
     monkeypatch.setattr(search, "inspect", extra_inspection)
     result = search.finish("supplied")
@@ -205,7 +242,7 @@ def test_first_step_stays_with_its_model_and_matches_direct_fit():
         search = _Search(block, .005, 2, None)
         search.evaluate(panel, "seed")
         first = search.finish("fixture")
-        second = search_panel(block, max_founders=2, mass=.11, discovery=(panel,))
+        second = search_panel(block, max_founders=2, mass=.11, starts=(panel,))
         for result, mass in ((first, .005), (second, .11)):
             winner = result.candidates[0]
             ref = fit_frequency(block, panel, mass)
@@ -214,28 +251,73 @@ def test_first_step_stays_with_its_model_and_matches_direct_fit():
             assert winner.converged == ref.converged
 
 
-def _enumerate(block, panel, absent):
+def _intact(candidate):
+    return (candidate.log_likelihood + candidate.count_prior
+            + candidate.sequence_prior + candidate.frequency_prior)
+
+
+def test_erasure_compares_only_discriminating_markers_in_each_direction():
+    rows = np.array([[0, 0, 0], [1, 0, 0], [1, 0, 1]], np.int8)
+    # An impossible loss in the common middle must contribute nothing.
+    contrasts = np.array([[3., -np.inf, -4.], [-2., -np.inf, 5.], [7., -np.inf, -np.inf]])
+    expected = [[-np.inf, 3., -1.], [-2., -np.inf, 5.], [-np.inf, -np.inf, -np.inf]]
+    _check(_erasure_gains(rows, contrasts), expected)
+
+
+def _interval_oracle(ratios):
+    # Give the intact explanation as much mass as all altered ones.
+    changes = [(row, i, j, float(np.prod(ratios[row, i:j])))
+               for row in range(len(ratios)) for i in range(ratios.shape[1])
+               for j in range(i+1, ratios.shape[1]+1)]
+    weight = len(changes) + sum(x[3] for x in changes)
+    occupied = np.zeros_like(ratios)
+    for row, i, j, value in changes:
+        occupied[row, i:j] += value/weight
+    return occupied
+
+
+def test_interval_score_competes_across_units_and_spans():
+    cases = [np.ones((2, 1)), np.array([[0., 4., .125, 7.], [6., 3., 0., 9.], [.1, .25, 18., .2]])]
+    for ratios in cases:
+        cover = _interval_oracle(ratios)
+        with np.errstate(divide="ignore"):
+            log = np.log(ratios)
+        for stop in range(len(log)+1):
+            support = _intervals(log, stop)
+            _check(np.exp(support), cover[:stop])
+    # In log space an extreme interval may have essentially all the
+    # weight. Two competing rows cannot each take that same weight.
+    support = _intervals(np.tile([800., 900.], (2, 1)), 2)
+    _check(np.exp(support), .5)
+
+
+def _enumerate(block, panel, absent, fitted=None):
     # On a plateau all samples draw one pair. Enumerate its two labels and
     # every unknown allele. Optimize the single free frequency directly.
     k, length = panel.shape
     lookup = np.exp(block.log_gl)
-    # These two-site crosses have background frequencies 1/4, 1/2, 1/4
-    # and an excess of REF homozygotes. Enumerate the source individual
-    # and preserve half REF in expectation by thinning REF copies.
-    g0, g1, g2 = np.moveaxis(lookup, -1, 0)
-    ref = (g0+g1)/(g0+2*g1+g2)
-    assert (ref.mean(axis=0) > .5).all()
-    linked = .25 + .25*ref/ref.mean(axis=0)
-    base = np.array([np.mean(np.prod(np.where(row, 1.-linked, linked), axis=1)) for row in panel])
-    code = _mass(panel, None, base=base)
+    # The two-site cross has a fixed 1/4, 1/2, 1/4 background. Each
+    # ordered row therefore has probability 1/4 independently of the AD.
+    code = math.log(math.factorial(k)) - k*length*math.log(2.)
     evidence = np.empty((len(lookup), k+1, k+1))
+    alternative = np.zeros((k, length, *evidence.shape))
     for i, j in product(range(k+1), repeat=2):
-        probability = np.ones(len(lookup))
         for t in range(length):
             a = (0, 1) if i == k else (panel[i, t],)
             b = (0, 1) if j == k else (panel[j, t],)
-            probability *= np.mean([lookup[:, t, x+y] for x, y in product(a, b)], axis=0)
-        evidence[:, i, j] = probability
+            ordinary = np.mean([lookup[:, t, x+y] for x, y in product(a, b)], axis=0)
+            if t == 0:
+                evidence[:, i, j] = ordinary
+            else:
+                evidence[:, i, j] *= ordinary
+            left = np.mean([lookup[:, t, 2*x] for x in a], axis=0)
+            right = np.mean([lookup[:, t, 2*y] for y in b], axis=0)
+            for h in range(k):
+                if h == i == j:
+                    changed = np.where(block.observed[:, t], 0., ordinary)
+                else:
+                    changed = right if i == h else left if j == h else ordinary
+                alternative[h, t, :, i, j] = changed/ordinary
 
     def objective(x):
         f = np.ones(1) if k == 1 else np.array([x, 1-x])
@@ -243,9 +325,32 @@ def _enumerate(block, panel, absent):
         ll = np.log(evidence @ pi @ pi).sum()
         return ll + .5 * np.log(k*f).sum() - math.log(k*(k+1)) + code
 
-    if k == 1:
-        return objective(1.)
-    return -minimize_scalar(lambda x: -objective(x), bounds=(0., 1.), method="bounded").fun
+    # The intact pair fit fixes frequencies before the conditional
+    # comparison. Enumerate the altered cell under each ordered pair.
+    opt = 1. if k == 1 else minimize_scalar(lambda x: -objective(x), bounds=(0., 1.),
+                                            method="bounded", options={"xatol": 1e-11}).x
+    f = np.ones(1) if k == 1 else np.array([opt, 1.-opt])
+    if fitted is not None:
+        # The optimization concerns the intact model. Its log score
+        # is stationary at the optimum but the conditional contrast
+        # need not be. Test that contrast at the returned frequencies.
+        intact = _intact(fitted)
+        np.testing.assert_allclose(intact, objective(opt), rtol=1.e-9, atol=1.e-9)
+        f = fitted.frequency
+    pi = np.r_[(1.-absent)*f, absent]
+    post = evidence*pi[:, None]*pi[None, :]
+    post /= post.sum(axis=(1, 2), keepdims=True)
+    contrast = (alternative*post).sum(axis=(-2, -1))
+    events = np.prod(contrast, axis=-1)
+    # Compare erasing each row with every alternate word by direct
+    # probability products. A one-word dictionary has no split.
+    odds = max((np.prod(events[i, panel[i] != panel[j]])
+                for i, j in product(range(k), repeat=2) if i != j), default=0.)
+    margin = -math.log(odds) if odds > 0. else math.inf
+    if fitted is not None:
+        _check(fitted.separation, margin)
+        assert fitted.distinguishable == (margin >= -math.sqrt(np.finfo(float).eps))
+    return objective(opt) if margin >= -math.sqrt(np.finfo(float).eps) else -math.inf
 
 
 def test_blind_optimum_against_every_panel_on_two_sites():
@@ -278,19 +383,39 @@ def test_full_fit_of_contrary_starts_despite_disjoint_evidence():
         p = .3792957558165322 + delta
         gl[240:-3, 1] = [1.-p, .5, p]
         block = LocalBlock(np.log(gl), bg, gl.max(axis=2) < 1, np.zeros(1))
-        result = search_panel(block, max_founders=3, mass=.005, discovery=(first, second))
-        assert all(c.converged for c in result.candidates)
-        assert len(result.candidates) == 2
+        result = search_panel(block, max_founders=3, mass=.005, starts=(first, second))
+        # The bank now also proposes a third three-row alternative.
+        # Compare the crossing between the two supplied panels only,
+        # then check the winner against every fitted alternative.
+        offered = [c for c in result.candidates if c.origin == "supplied"]
+        assert all(c.converged for c in (*offered, result.candidates[0]))
+        assert {c.panel.tobytes() for c in offered} == {
+            a.astype(np.int8).tobytes() for a in (first, second)}
+        assert any(len(c.panel) < 3 for c in result.candidates)
+        # Check the crossing among the original contenders, independently
+        # of the newly reachable two-row model. The 4e-9 optimizer error
+        # is below the search's absolute score resolution.
+        # The independent crossing is for the intact frequency fit.
+        intact = [_intact(c) for c in offered]
+        gap = abs(intact[0]-intact[1])
         if leader is None:
-            assert result.tied == 2
+            assert abs(gap) < 1.5e-8
         else:
-            assert result.tied == 1
-            np.testing.assert_array_equal(result.candidates[0].panel, leader)
+            assert gap > 1.5e-8
+            np.testing.assert_array_equal(offered[int(np.argmax(intact))].panel, leader)
+        # Verify the smaller winner by summing every pair of states,
+        # independently optimizing its frequency and comparing all counts.
+        pair = np.array([[0, 0], [1, 1]])
+        score = _enumerate(block, pair, .005)
+        assert all(score > c.objective + 1.e-6 for c in result.candidates[1:])
+        assert result.tied == 1
+        np.testing.assert_array_equal(result.candidates[0].panel, pair)
+        np.testing.assert_allclose(result.candidates[0].objective, score, rtol=1.e-8, atol=1.e-7)
         # Either candidate could also have arisen internally. Even if
         # another panel wins, both offered alternatives must survive.
         found = search_panel(block, max_founders=3, mass=.005, starts=(second, first))
         scores = {c.panel.tobytes(): c.objective for c in found.candidates}
-        for c in result.candidates:
+        for c in offered:
             _check(scores[c.panel.tobytes()], c.objective)
 
 
@@ -299,11 +424,59 @@ def test_equal_phase_explanations_retained_and_duplicate_collapsed():
     a = np.array([[0, 0, 0, 0], [1, 1, 1, 1]])
     b = np.array([[0, 1, 0, 1], [1, 0, 1, 0]])
     result = search_panel(block, max_founders=2, mass=.01, starts=(a, b, a[[1, 0, 1]]))
-    assert result.tied == 2
-    assert {tuple(map(tuple, c.panel)) for c in result.candidates[:2]} == {
-        tuple(map(tuple, a)), tuple(map(tuple, b))}
-    _check(result.candidates[1].objective, result.by_count[2])
+    # Additional complementary phases can be discovered independently.
+    # Every one must be a distinct, equally good explanation. Neither
+    # the repeated input nor an internally repeated seed deserves a vote.
+    top = result.candidates[:result.tied]
+    panels = {tuple(map(tuple, c.panel)) for c in top}
+    assert {tuple(map(tuple, a)), tuple(map(tuple, b))} <= panels
+    assert len(panels) == result.tied
+    for c in top:
+        np.testing.assert_array_equal(c.panel.sum(axis=0), np.ones(4, int))
+        _check(c.objective, result.by_count[2])
     assert any("tied" in cause for cause, _ in result.omitted)
+
+
+def test_missing_stretch_across_partners_and_a_real_extra_row():
+    from haploom.local import _release, starting_copy_mass
+
+    # Four rows, each paired with several other rows. In one version
+    # row 0 is absent at the five middle markers in every carrier.
+    h = np.random.default_rng(933716).integers(0, 2, (4, 15), dtype=np.int8)
+    left = np.repeat(np.arange(4), 4)
+    right = np.tile(np.arange(4), 4)
+    right[:4] = [1, 2, 3, 1]
+    normal = h[left]+h[right]
+    lost = normal.copy()
+    cut = slice(5, 10)
+    lost[left == 0, cut] = 2*h[right[left == 0], cut]
+    lost[right == 0, cut] = 2*h[left[right == 0], cut]
+
+    def fit(dose):
+        gl = np.log(np.where(dose[..., None] == np.arange(3), 1., .02))
+        bg = np.broadcast_to([.25, .5, .25], gl.shape)
+        x = LocalBlock(gl, bg, np.ones_like(dose, bool), np.zeros(14))
+        return _release(x, None, .002, starting_copy_mass(len(gl)))
+
+    result = fit(lost)
+    # The intact evidence instead fits part of each different partner
+    # as another row. The separating contrast excludes this split
+    # without losing its fitted parameters or hiding the rejection.
+    best = max(result.search.candidates, key=_intact)
+    assert len(best.panel) > 4
+    assert not best.distinguishable and best.separation < -.01
+    assert np.isneginf(best.objective)
+    assert result.search.candidates[0].distinguishable
+    target = h.copy()
+    target[0, cut] = -1
+    assert sorted(map(tuple, result.calls)) == sorted(map(tuple, target))
+    assert sorted(map(tuple, fit(normal).calls)) == sorted(map(tuple, h))
+    # An additional word that differs on precisely the same stretch
+    # must still be discoverable from consistent, intact transmissions.
+    extra = h[0].copy()
+    extra[cut] ^= 1
+    normal[:2] = h[right[:2]]+extra
+    assert sorted(map(tuple, fit(normal).calls)) == sorted(map(tuple, np.vstack((h, extra))))
 
 
 def test_disputed_carrier_loss_and_a_heterozygous_witness():
@@ -422,13 +595,15 @@ def test_complementary_mosaics_can_exchange_tracts_and_merge():
     _check(full.candidates[0].objective, best.objective)
 
 
-def test_one_private_site_can_require_splitting_an_existing_row():
+@pytest.mark.parametrize("position", [0, 5, 15])
+@pytest.mark.parametrize("imbalance", [0, 1])
+def test_one_private_site_can_require_splitting_an_existing_row(position, imbalance):
     first = np.zeros(16, np.int8)
     second = 1 - first
-    second[5] = 0
+    second[position] = 0
     carrier = second.copy()
-    carrier[5] = 1
-    dosage = np.repeat([2*first, 2*second, first+second, carrier], [11, 11, 8, 7], axis=0)
+    carrier[position] = 1
+    dosage = np.repeat([2*first, 2*second, first+second, carrier], [11, 11+imbalance, 8, 7], axis=0)
     block = _block(dosage)
     search = _Search(block, .01, 4, None)
     old = search.evaluate(np.stack((first, second)), "supplied")
@@ -436,9 +611,16 @@ def test_one_private_site_can_require_splitting_an_existing_row():
     result = search.finish("fixture")
     assert result.candidates[0].objective > old.objective
     assert len(result.candidates[0].panel) == 3
-    assert result.tied == 2
-    for c in result.candidates[:result.tied]:
-        assert np.any((c.panel[:, None] + c.panel == carrier).all(axis=2))
+    assert result.tied == (1 if imbalance else 2)
+    alternatives = {tuple(np.where(np.arange(len(x)) == position, 1, x)) for x in (first, second)}
+    roots = {tuple(first), tuple(second)}
+    found = set()
+    for c in result.candidates:
+        rows = set(map(tuple, c.panel))
+        if len(rows) == 3 and roots <= rows and rows - roots <= alternatives:
+            assert np.any((c.panel[:, None] + c.panel == carrier).all(axis=2))
+            found.update(rows - roots)
+    assert found == alternatives
 
 
 def test_joint_allele_repair_and_missing_cells_in_original_axes():
@@ -583,13 +765,52 @@ def test_binary_row_order_and_residuals_computed_only_in_growth(monkeypatch):
     assert len(calls) == 1
 
 
+def test_tied_removals_keep_the_uncertainty_of_both_supported_panels():
+    a = np.zeros(12, np.int8)
+    b = 1 - a
+    b[5] = 0
+    x, y = a.copy(), b.copy()
+    x[5] = y[5] = 1
+    heterozygote = a + b
+    heterozygote[5] = 1
+    block = _block(np.repeat([2*a, 2*b, a+b, heterozygote], [9, 9, 10, 8], axis=0))
+    fit = search_panel(block, max_founders=4, mass=.01, starts=(np.stack((a, b, x, y)),))
+    leaders = {frozenset(map(tuple, c.panel)) for c in fit.candidates[:fit.tied]}
+    assert leaders == {frozenset(map(tuple, (a, b, r))) for r in (x, y)}
+    out = release(block, fit, .01)
+    novel = [tuple(row) not in {tuple(a), tuple(b)} for row in fit.candidates[0].panel]
+    assert (np.delete(out.calls[novel], 5, axis=1) == -1).all()
+
+
+def test_margin_includes_the_next_best_removal_when_both_beat_the_parent():
+    # A weak observation distinguishes two placements of one private bit.
+    a = np.zeros(12, np.int8)
+    b = 1 - a
+    b[5] = 0
+    x, y = a.copy(), b.copy()
+    x[5] = y[5] = 1
+    ab = a + b
+    ab[5] = 1
+    block = _block(np.repeat([2*a, 2*b, a+b, ab, 2*a], [9, 9, 10, 6, 1], axis=0))
+    block.log_gl[-1, 5] = [-1., 0., -6.]
+    fit = search_panel(block, max_founders=4, mass=.01, starts=(np.stack((a, b, x, y)),))
+    out = release(block, fit, .01)
+    leaders = {frozenset(map(tuple, c.panel)) for c in fit.candidates[:2]}
+    assert leaders == {frozenset(map(tuple, (a, b, r))) for r in (x, y)}
+    assert fit.tied == 1 and .4 < out.margin < .5
+    assert out.count_margin > 8.
+
+
 def test_profiled_replacement_allows_the_displaced_row_to_remain():
     # Only one earlier low-scoring proposal contains the missing word.
     # It must re-enter at the winner's fitted frequencies, with both
     # possible founder counts evaluated by the ordinary path likelihood.
     a = np.zeros(12, np.int8)
-    b = np.ones_like(a)
     c = np.tile(np.array([0, 1], np.int8), 6)
+    # Use a close competitor so a+b outranks the universal one-word
+    # proposal even when b is absent. This exercises BOTH K=2 and K=3.
+    b = c.copy()
+    b[:2] ^= 1
     for retain in (False, True):
         dose = 2*np.repeat(np.stack((a, b, c)), [30, 4*retain, 8], axis=0)
         block = _block(dose)
@@ -597,17 +818,30 @@ def test_profiled_replacement_allows_the_displaced_row_to_remain():
         search.evaluate(np.stack((a, b)), "seed")
         search.evaluate(c[None], "seed")
         fit = search.finish("fixture")
-        options = {"row replacement", "row addition"}
-        assert {x.origin for x in fit.candidates} >= options
-        assert fit.candidates[0].origin == ("row addition" if retain else "row replacement")
+        # The same addition can also arise as a split. An identical
+        # panel must be scored just once regardless of nomination order.
+        for rows in ((a, c), (a, b, c)):
+            target = np.unique(np.stack(rows), axis=0)
+            match, = [x for x in fit.candidates if np.array_equal(x.panel, target)]
+            assert math.isfinite(match.intact) and match.converged
+            if len(target) == 3:
+                # The third sequence should fail the loss check when
+                # the four carriers have been removed from the data.
+                assert match.distinguishable == retain
+        assert fit.candidates[0].distinguishable
+        assert any(np.array_equal(row, b) for row in fit.candidates[0].panel) == retain
         np.testing.assert_array_equal(fit.candidates[0].panel, np.unique(dose//2, axis=0))
         for k in (2, 3):
             _check(fit.by_count[k], max(v.objective for v in fit.candidates if len(v.panel) == k))
+        # Local selection receives all discoveries as nominations. A row
+        # absent from training may still complete the leading dictionary.
+        offered = search_panel(block, max_founders=4, mass=.005, starts=(np.stack([a, b]), c[None]))
+        np.testing.assert_array_equal(offered.candidates[0].panel, np.unique(dose//2, axis=0))
 
 
 def test_constant_pair_screen_matches_direct_likelihood_across_both_batch_axes():
     from haploom.local_copy import copying
-    from haploom.local_search import _replacement
+    from haploom.local_search import _replacements
 
     rng = np.random.default_rng(617)
     words = np.array(list(product(range(2), repeat=5)), np.int8)
@@ -615,7 +849,9 @@ def test_constant_pair_screen_matches_direct_likelihood_across_both_batch_axes()
     block = _block(rng.integers(0, 3, (13, 5)))
     pool = {row.tobytes() for row in words}
     for mass in (0., .11):
-        first = _Search(block, mass, 5, None).evaluate(panel, "seed")
+        search = _Search(block, mass, 5, None)
+        first = search.evaluate(panel, "seed")
+        prior = _BiasedRows()
         scores = []
         for i in range(len(panel)):
             for row in words:
@@ -623,11 +859,40 @@ def test_constant_pair_screen_matches_direct_likelihood_across_both_batch_axes()
                     candidate = panel.copy()
                     candidate[i] = row
                     value = copying(block, candidate, first.frequency, mass).log_likelihood
-                    scores.append((value, i, row.tobytes()))
+                    scores.append((value + sequence_prior(candidate, prior), i, row.tobytes()))
         scores.sort(reverse=True)
         assert scores[0][0] - scores[1][0] > .0001
-        i, row = _replacement(block.copying[0], first, mass, pool)
+        (i, row), = _replacements(block.copying[0], first, mass, pool, prior, search.omit)
         assert (i, row.tobytes()) == scores[0][1:]
+
+
+def test_tied_replacement_nominations_and_their_additions_reach_the_fit():
+    a = np.zeros(8, np.int8)
+    b = 1-a
+    x = np.tile([0, 1], 4).astype(np.int8)
+    y = 1-x
+    # Complementary competitors have the same likelihood and price.
+    block = _block(np.repeat([2*a, 2*b, 2*x, 2*y], [18, 18, 3, 3], axis=0))
+    starts = np.stack([a, b]), x[None], y[None]
+    # Challenge the two-row incumbent directly. Full growth can already
+    # have reached K=3 before this replacement screen is entered.
+    search = _Search(block, .01, 3, None)
+    search.offer(starts)
+    fit = search.finish("fixture")
+    panels = {frozenset(map(tuple, c.panel)) for c in fit.candidates}
+    for offered in (x, y):
+        assert frozenset(map(tuple, (a, b, offered))) in panels
+        assert any(frozenset(map(tuple, (row, offered))) in panels for row in (a, b))
+
+    # On the ordinary path the two supported completions must both
+    # survive, regardless of whether growth or replacement found them.
+    for offered in (starts, starts[::-1]):
+        fit = search_panel(block, max_founders=3, mass=.01, starts=offered)
+        winners = {frozenset(map(tuple, c.panel)) for c in fit.candidates[:fit.tied]}
+        assert winners == {frozenset(map(tuple, (a, b, row))) for row in (x, y)}
+        best = fit.candidates[0].panel
+        disputed = (best == x).all(1) | (best == y).all(1)
+        assert np.all(release(block, fit, .01).calls[disputed] == -1)
 
 
 def test_partner_omissions_count_only_untried_top_ties():
@@ -763,24 +1028,59 @@ def test_split_and_soft_births_recover_coalescent_and_low_depth_founders():
     assert set(map(tuple, recovered)) == set(map(tuple, truth))
 
 
-def test_symmetric_growth_keeps_count_support_without_scoring_every_split_at_every_count():
-    # Eight equal subfamilies each carry a split at the last position.
-    # Every split is real. Refitting all ties on every step would produce
-    # 8+7+...+1 distinct residual panels even before other proposal types.
+def _private_splits(extra):
     k = 8
     roots = np.pad(np.repeat(np.eye(k, dtype=np.int8), 4, axis=1), ((0, 0), (0, 1)))
     private = roots.copy()
     private[:, -1] = 1
     truth = np.vstack((roots, private))
-    dose = np.repeat(2 * truth, np.repeat([16, 8], k), axis=0)
+    copies = np.repeat([16, 8], k)
+    copies[-1] += extra
+    dose = np.repeat(2 * truth, copies, axis=0)
     gl = np.where(np.arange(3) == dose[..., None], 0., -10.)
     seen = np.ones_like(dose, bool)
     _, bg = cohort(gl, seen, leave_one_out=True)
     block = LocalBlock(gl, bg, seen, np.zeros(gl.shape[1] - 1))
-    # Deliberately supply a partial, competing frontier to isolate growth.
+    return block, roots, private
+
+
+@pytest.mark.parametrize("extra", (0, 4))
+def test_final_challenge_includes_all_ties_at_the_second_place(extra):
+    block, roots, private = _private_splits(extra)
+    k = len(roots)
+    # Only the final, one-off challenge can afford all the ties at
+    # the second slot. Each possible parent must get its own split.
     search = _Search(block, .01, 2*k, None)
+    fitted = _score(block, roots, .01, search.prior, "supplied")
+    proposals = list(_split_panels(search.split_evidence, fitted, .01, search.prior,
+                                   search.omit, growth=False))
+    assert len(proposals) == k
+    assert {frozenset(map(tuple, panel)) for panel in proposals} == {
+        frozenset(map(tuple, np.vstack((roots, extra)))) for extra in private
+    }
+    assert "tied split births" not in search.omitted
+
+    early = list(_split_panels(search.split_evidence, fitted, .01, search.prior,
+                               search.omit, growth=True))
+    assert len(early) == 2 and search.omitted["tied split births"] == k-2
+    if extra:
+        # The last parent's split is strictly ahead of seven tied
+        # runners-up. Truncating all but the top tie would miss six.
+        assert tuple(private[-1]) in set(map(tuple, proposals[0]))
+        assert tuple(private[-1]) in set(map(tuple, early[0]))
+
+
+def test_symmetric_growth_keeps_count_support_without_scoring_every_split_at_every_count():
+    # Eight equal subfamilies each carry a split at the last position.
+    # Every split is real. Refitting all ties on every step would produce
+    # 8+7+...+1 distinct residual panels even before other proposal types.
+    block, roots, private = _private_splits(0)
+    k = len(roots)
+    truth = np.vstack((roots, private))
+    search = _Search(block, .01, 2*k, None)
+    # Deliberately supply a partial, competing frontier to isolate growth.
     search.grow(tuple(roots[:i] for i in range(1, k + 1)))
-    raised = [x for x in search.visited.values() if x.origin == "residual" and len(x.panel) > k]
+    raised = [x for x in search.visited.values() if x.origin in ("residual", "split") and len(x.panel) > k]
     assert search.omitted["tied split births"] >= k - 2
     assert len(raised) < k * (k + 1) // 2
     winner = max(search.visited.values(), key=lambda x: x.objective)
@@ -829,20 +1129,50 @@ def test_frontier_and_run_wide_pilot_selection():
         assert selected == _pilot_selection(dict(reversed(mids.items())))
 
 
+def test_supplied_leader_can_drop_more_than_one_unneeded_row():
+    # Neither the pooled selection nor the original assembly feedback
+    # offered the true count. The two unsupported rows have no carriers.
+    supplied = np.array([[0, 0, 0, 0], [0, 1, 0, 1], [1, 0, 1, 0], [1, 1, 1, 1]])
+    block = _block(np.repeat([[0]*4, [2]*4], [22, 11], axis=0))
+    for proposal in (supplied, supplied[::-1]):
+        result = search_panel(block, max_founders=4, mass=.01, starts=(proposal,))
+        np.testing.assert_array_equal(result.candidates[0].panel, supplied[[0, 3]])
+        assert len({c.panel.tobytes() for c in result.candidates}) == result.evaluations
+        # A genuine third sequence competes on exactly the same path.
+        observed = _block(np.repeat(2*supplied[[0, 1, 3]], [22, 9, 11], axis=0))
+        fit = search_panel(observed, max_founders=4, mass=.01, starts=(proposal,))
+        np.testing.assert_array_equal(fit.candidates[0].panel, supplied[[0, 1, 3]])
+
+
+def test_repair_a_surviving_row_after_a_reduction():
+    # A single wrong marker in each supplied row. Every sample favours
+    # the same physical sequence, which is absent from both proposals.
+    block = _block(np.zeros((32, 4), dtype=int))
+    offered = np.array([[0, 0, 0, 1], [0, 1, 0, 0]])
+    result = search_panel(block, max_founders=2, mass=.01, starts=(offered,))
+    np.testing.assert_array_equal(result.candidates[0].panel, [[0, 0, 0, 0]])
+    assert any(len(c.panel) == 1 and c.panel.any() for c in result.candidates)
+
+
 def test_supplied_panels_do_not_cancel_unprofiled_nominations():
-    # This 1× cross visits alternatives during discovery, training and
-    # selection. A training start can enter the full fit without screening.
-    rng = np.random.default_rng(16)
-    h = rng.integers(0, 2, (3, 14), dtype=np.int8)
-    dose = h[rng.integers(3, size=(24, 2))].sum(axis=1)
-    depth = rng.poisson(1., dose.shape)
-    p = np.array([.01, .5, .99])
-    alt = rng.binomial(depth, p[dose])
-    gl = alt[..., None]*np.log(p) + (depth-alt)[..., None]*np.log1p(-p)
-    _, bg = cohort(gl, depth > 0, leave_one_out=True)
-    fit = discover(gl, bg, depth > 0, np.full(13, .0001), np.ones(14, bool), np.ones(14),
-                   outlier=.001, depth=depth, bp=np.arange(1, 15), swapped=np.zeros(14, bool))
-    assert dict(fit.blocks[0].selected.search.omitted)["nomination only"] == 1
+    # Offer a panel directly, then score three distinct one-row nominations.
+    # A weak nomination can still reach a full fit as a replacement.
+    # Report only proposals that never had their frequencies fitted.
+    block = _block(np.zeros((24, 8), dtype=int))
+    candidates = np.eye(8, dtype=np.int8)[[0, 1, 2]]
+    supplied = np.ones((1, 8), dtype=np.int8)
+    search = _Search(block, .01, 1, None)
+    search.offer((supplied,))
+    search.evaluate(np.zeros_like(supplied), "pooled")
+    for row in candidates:
+        search.evaluate(row[None], "split")
+    nominated = set(search.visited)
+    assert supplied.tobytes() not in nominated
+    fit = search.finish("fixture")
+    profiled = {x.panel.tobytes() for x in fit.candidates}
+    assert supplied.tobytes() in profiled
+    assert len(nominated - profiled) > 0
+    assert dict(fit.omitted)["nomination only"] == len(nominated - profiled)
 
 
 def test_training_panel_needs_full_data_refinement_and_one_common_score():
@@ -852,22 +1182,20 @@ def test_training_panel_needs_full_data_refinement_and_one_common_score():
     optimum = np.array([[0, 0], [1, 1]])
     for seed in (start, start[::-1]):
         result = search_panel(block, max_founders=2, mass=.03,
-                              discovery=(incumbent,), starts=(seed,))
+                              starts=(incumbent, seed))
         assert result.tied == 1
         np.testing.assert_array_equal(result.candidates[0].panel, optimum)
         # Neither supplied panel has the winning alleles. The training
         # nomination and the incumbent also get the ordinary full fit.
         by_panel = {tuple(map(tuple, c.panel)): c for c in result.candidates}
         for h in (incumbent, start, optimum):
-            actual = by_panel[tuple(map(tuple, h))].objective
-            # Independent scalar frequency optimizer as in the oracle above.
-            np.testing.assert_allclose(actual, _enumerate(block, h, .03), rtol=1.e-8, atol=1.e-7)
+            actual = by_panel[tuple(map(tuple, h))]
+            _check(actual.objective, _enumerate(block, h, .03, actual))
 
 
 def test_tied_training_leaders_compete_symmetrically_and_obey_admission():
     from dataclasses import replace
 
-    import pytest
 
     from haploom.local import LargerPanel
     from haploom.local_release import release
@@ -877,15 +1205,60 @@ def test_tied_training_leaders_compete_symmetrically_and_obey_admission():
     b = np.array([[0, 1, 0, 1], [1, 0, 1, 0]])
     c = np.array([[0, 0, 1, 1], [1, 1, 0, 0]])
     for starts in ((b, c), (c[::-1], b[::-1], a)):
-        fit = search_panel(block, max_founders=2, mass=.01, discovery=(a,), starts=starts)
+        fit = search_panel(block, max_founders=2, mass=.01, starts=(a, *starts))
         tied = {tuple(map(tuple, leader.panel)) for leader in fit.candidates[:fit.tied]}
         assert len(tied) == fit.tied
         assert {tuple(map(tuple, panel)) for panel in (a, b, c)} <= tied
         assert np.all(release(block, fit, .01).calls == -1)
     with pytest.raises(LargerPanel) as need:
         search_panel(replace(block, row_room=1), max_founders=2, mass=.01,
-                     discovery=(a[:1],), starts=(b, c))
+                     starts=(a[:1], b, c))
     assert need.value.args == (2,)
+
+
+def test_inactive_libraries_preserve_search_release_and_pooled_exposure():
+    from haploom import local
+
+    # In this sparse example the extra blank library used to change
+    # selection from four to three rows without supplying a single read.
+    n, length = 16, 48
+    rng = np.random.default_rng(1644718)
+    h = rng.integers(0, 2, (8, length), dtype=np.int8)
+    dosage = h[rng.integers(0, 8, (n, 2))].sum(1)
+    d = rng.poisson(.75, size=dosage.shape)
+    p = np.array([.01, .5, .99])
+    alt = rng.binomial(d, p[dosage])
+    gaps = np.full(length-1, .001/(length-1))
+
+    def infer(blank, one=False):
+        depth = np.pad(d, ((0, blank), (0, 0)))
+        a = np.pad(alt, ((0, blank), (0, 0)))
+        if one:
+            depth[-1, -1] = 1
+        seen = depth > 0
+        gl = a[..., None]*np.log(p) + (depth-a)[..., None]*np.log1p(-p)
+        gl -= gl.max(axis=2, keepdims=True)
+        _, bg = local.cohort(gl, seen, leave_one_out=True)
+        return local.discover(gl, bg, seen, gaps, np.ones(length, bool), np.ones(length),
+                              depth=depth, bp=np.arange(length)+1, outlier=.002)
+
+    ref = infer(0)
+    for number in (1, n):
+        fit = infer(number)
+        _check(fit.mass, ref.mass)
+        assert len(ref.blocks) == len(fit.blocks) == 1
+        for phase in ("initial", "selected"):
+            before, after = (getattr(t.blocks[0], phase) for t in (ref, fit))
+            np.testing.assert_array_equal(after.calls, before.calls)
+            np.testing.assert_array_equal(after.has_depth, np.arange(n+number) < n)
+            np.testing.assert_array_equal(after.unknown_slots[n:], 2)
+            np.testing.assert_array_equal(after.unknown_slots[:n], before.unknown_slots)
+            _check(after.marginal_alt(), before.marginal_alt())
+            _check(after.search.by_count, before.search.by_count)
+            _check(after.search.candidates[0].frequency, before.search.candidates[0].frequency)
+    partial = infer(1, one=True).blocks[0]
+    assert partial.initial.copies == 2*(n+1)
+    assert partial.selected.has_depth[-1] and partial.selected.calls.shape[1] == length
 
 
 def test_real_selection_reuses_one_blind_training_fit_and_handles_unsplittable_depth(monkeypatch):
@@ -910,21 +1283,30 @@ def test_real_selection_reuses_one_blind_training_fit_and_handles_unsplittable_d
         return fit
 
     monkeypatch.setattr(local, "_release", observe)
-    selected, terms = local._select(data, first, 0., .03)
+    initial, terms = local._discover(data, 0.)
     assert len(terms) == 1 and len(calls) == 2
     train, options, training = calls[0]
-    assert "discovery" not in options and "starts" not in options
+    assert not options
     expected, _, _ = local._split(data)
     _check(train.log_gl, expected.log_gl)
     _check(train.background, expected.background)
     full, options, _ = calls[1]
-    assert full is block and options["discovery"] is first.search
-    assert len(options["starts"]) == training.tied
-    for seed, leader in zip(options["starts"], training.search.candidates[:training.tied], strict=True):
-        np.testing.assert_array_equal(seed, leader.panel)
+    assert full is block and options["initial"]
+    for seed, leader in zip(options["starts"], local._frontier(training.search), strict=True):
+        np.testing.assert_array_equal(seed, leader)
+    assert initial.search.stop == "independent training nominations"
+    # Deliberately replace the nomination list with an incomplete one.
+    # All-sample growth must recover the second row with no extra training.
+    selected = local._select(data, first, 0., .03)
+    assert len(calls) == 3 and calls[-1][0] is block
     np.testing.assert_array_equal(np.unique(selected.calls, axis=0), [[0, 0], [1, 1]])
     calls.clear()
     # One repeated coverage profile cannot supply an independent fold.
-    alone, terms = local._select(replace(data, depth=np.ones_like(data.depth)), first, 0., .03)
+    repeated = replace(data, depth=np.ones_like(data.depth))
+    start, terms = local._discover(repeated, 0.)
     assert not terms and len(calls) == 1 and not calls[0][1]["starts"]
-    assert len(alone.calls) == 1
+    assert calls[0][0] is block and len(start.calls) == 2
+    alone = local._select(repeated, first, 0., .03)
+    assert len(calls) == 2 and calls[-1][0] is block
+    np.testing.assert_array_equal(alone.calls, [[0, 0], [1, 1]])
+    assert alone.count_margin > 1.

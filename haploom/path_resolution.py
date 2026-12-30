@@ -150,14 +150,20 @@ def _projected(grid, upper, width, events, work):
     # An archived child already supplied the proposals to both searches.
     # When redistributing a shared row use the original dictionaries and
     # the surviving neighbors. A discarded child must not fix its own name.
-    cell = replace(grid, archive=())
+    cell = replace(grid, archive=(), families=())
     current = upper
     while len(current.frequency) > width:
         reduced, work.descend = _step(cell, current, events, work.descend)
         if reduced is None:
             break
-        current = search._unique(cell, search.polish(cell, reduced, [], []), events)
-        events.append(search._record(current, "width projection", False, initial=reduced.score))
+        edits = []
+        current = search._unique(cell, search.polish(cell, reduced, edits, []), events)
+        # Preserve skipped work and stop reasons without retaining a second
+        # set of proposal arrays or rival panels at every visited width.
+        limits = [{k: row[k] for k in ("operation", "omitted", "reason") if k in row}
+                  for row in search._limits(edits)]
+        events.append(search._record(current, "width projection", False, initial=reduced.score,
+                                     edits=limits, omitted=search.omissions(limits)))
         yield current
 
     # A joint change depends on the labels accepted at preceding bins.

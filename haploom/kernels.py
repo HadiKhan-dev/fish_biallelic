@@ -181,11 +181,24 @@ def _requirements():
             t.Tuple((cube, cube, ids, ids)), matrix)),
         "path-direction-choice": ("path_directed", "_choose", None, (
             integer, t.boolean, counts, ids, vector, cube, counts, counts, counts, counts, prefix, cube)),
+        "path-profiles": ("path_revision", "_profiles", None, (
+            cube.copy(readonly=True), cube.copy(readonly=True), matrix.copy(readonly=True),
+            matrix.copy(readonly=True), bp, bp, bp, cube.copy(readonly=True), counts.copy(readonly=True),
+            floats, counts.copy(readonly=True), plane.copy(readonly=True), plane.copy(readonly=True),
+            integer, integer, integer)),
+        "path-response": ("path_revision", "_response", None, (
+            cube.copy(readonly=True), integer, bp, plane.copy(readonly=True), plane.copy(readonly=True),
+            integer, integer, integer, vector)),
+        "path-offered": ("path_levels", "_offered", None, (
+            cube.copy(readonly=True), bp, bp, integer, integer, integer, integer, t.boolean[::1])),
+        "path-contacts": ("path_levels", "_contacts", None, (
+            cube.copy(readonly=True), bp, counts.copy(readonly=True), t.boolean, integer, integer, t.boolean[:, ::1])),
         "path-projection": ("path_projection", "_terms", None, (
             integer, integer, integer, integer, real, t.boolean, matrix.copy(readonly=True),
             bp, counts.copy(readonly=True), floats)),
-        "path-cycle": ("path_cycle", "_cut", None, (cube, cube, t.boolean[:, ::1], ids, real)),
-        "path-cycle-join": ("path_cycle", "_prepare", None, (cube, ids, counts, ids, plane, plane, integer)),
+        "path-cycle": ("path_cycle", "_cut", None, (cube, cube, t.boolean[:, ::1], ids, real, vector)),
+        "path-cycle-join": ("path_cycle", "_prepare", None, (
+            cube, ids, counts, ids, plane, plane, integer, vector, real, ids)),
         "path-transmission": ("path_transmission", "_cross", None, (
             cube, ids, counts, vector, plane, plane, integer, real)),
         "path-split": ("path_split", "_nominate", None, (
@@ -202,26 +215,29 @@ def _requirements():
             floats, cube.copy(readonly=True), bp, counts.copy(readonly=True), plane.copy(readonly=True),
             plane.copy(readonly=True), integer, integer, cube)),
         "path-tract-locate": ("path_tract", "_locate", None, (
-            matrix, t.int64[:, :, ::1], cube, cube, matrix, vector, vector, counts)),
+            matrix, prefix, cube, cube, matrix, vector, vector, counts, ids)),
+        "path-tract-forced": ("path_tract", "_forced", None, (ids, integer[:, :, :, ::1], cube)),
         "path-history": ("path_novelty", "_history", None, (
             cube.copy(readonly=True), counts.copy(readonly=True), cube.copy(readonly=True),
             counts.copy(readonly=True), floats, counts, integer)),
+        "path-renderings": ("path_novelty", "_renderings", None, (
+            cube.copy(readonly=True), counts.copy(readonly=True), cube.copy(readonly=True),
+            counts.copy(readonly=True), floats, counts.copy(readonly=True), flags, counts, integer, integer)),
         "path-tract-erased": ("path_tract", "_erased", None, (matrix, matrix, vector, ids, vector)),
         "path-novelty": ("path_novelty", "_donor", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), counts.copy(readonly=True), floats, integer)),
-        "path-refit-pairs": ("path_refit", "_owner_pairs", None, (
-            cube.copy(readonly=True), bp, integer)),
         "path-refit": ("path_refit", "_refit", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), cube.copy(readonly=True), flags,
-            counts.copy(readonly=True), integer, integer, pair, matrix, matrix, t.boolean[:, ::1])),
+            counts.copy(readonly=True), integer, integer, pair, matrix, matrix, t.boolean[:, ::1], t.boolean[:, ::1])),
         "path-calibration": ("path_calibration", "_integrate", None, (matrix, vector, real)),
-        "path-exposure": ("path_calibration", "_erasure", None, (matrix, cube.copy(readonly=True), matrix)),
         "path-forecast": ("path_calibration", "_forecast", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), flags, cube.copy(readonly=True),
-            bp, bp, cube.copy(readonly=True), counts.copy(readonly=True), floats, matrix)),
+            matrix.copy(readonly=True), bp, bp, cube.copy(readonly=True), counts.copy(readonly=True),
+            floats, matrix, matrix)),
         "path-donor-cuts": ("path_data", "_donor_cuts", None, (
             floats, matrix.copy(readonly=True), matrix.copy(readonly=True), counts.copy(readonly=True),
             floats, real, t.boolean[::1])),
+        "path-donor-order": ("path_donor", "_gain_order", None, (vector,)),
         "path-donor-forks": ("path_donor", "_forks", None, (ids, counts, counts)),
         "path-donor-branches": ("path_donor", "_branches", None, (
             integer, integer, t.Tuple((ids, counts, counts, t.boolean[::1], integer)),
@@ -231,7 +247,7 @@ def _requirements():
             matrix.copy(readonly=True), bp, bp, bp, cube.copy(readonly=True), counts.copy(readonly=True),
             floats, counts.copy(readonly=True), integer, integer, cube)),
         "path-sum": ("path_sum", "_sweep", None, (
-            integer, integer, cube, ids, ids, counts, vector, vector, counts, prefix, t.boolean, t.boolean,
+            ids, cube, ids, ids, counts, vector, vector, counts, prefix, t.boolean, t.boolean,
             vector, plane, plane, plane, plane, real[:, :, :, :, ::1], matrix, t.boolean, t.boolean, cube, matrix)),
         "painting-threaded": ("ancestry", "_kernels", 1, painting),
         "painting": ("ancestry", "_kernels", 0, painting),
@@ -282,14 +298,23 @@ def _requirements():
         "sample-em": ("sample_quality", "_kernels", 0, (ids, ids, bases, vector, vector, vector, real, real)),
         "read-gradient": ("emissions", "_reducer", None, (matrix, ids, ids, ids, ids, vector, vector)),
         "local-cuts": ("local_blocks", "_cuts", None, (vector, vector, real, integer, integer, t.boolean)),
+        "local-roles": ("read_overlap", "_roles", None, (
+            flags, counts.copy(readonly=True), bp, bp, matrix.copy(readonly=True))),
         "local-emissions": ("local_copy", "_emissions", None, (cube, t.boolean[:, ::1], cube, matrix)),
-        "local-copy": ("local_copy", "_copy_batch", None, (
+        "local-copy": ("local_sweep", "_copy_batch", None, (
             pair, t.Tuple((cube, cube, matrix, real[:, :, :, ::1], vector, t.boolean[::1], t.boolean[::1], vector)),
-            vector, integer, integer, vector, matrix, t.UniTuple(cube, 11), matrix, counts, t.boolean)),
+            vector, integer, integer, vector, matrix, t.UniTuple(cube, 11), matrix, counts, t.boolean,
+            t.Tuple((real[:, :, :, ::1], t.int8[::1])))),
+        "local-intervals": ("local_search", "_intervals", None, (matrix, integer)),
+        "local-separation": ("local_search", "_erasure_gains", None, (pair, matrix)),
         "local-birth-cells": ("local_search", "_birth_cells", None, (cube,)),
         "local-birth": ("local_search", "_soft_birth_em", None, (
             t.Tuple((ids, ids, matrix)), pair, ids, vector, vector, vector, vector)),
         "local-flow": ("local_search", "_pair_flow", None, (cube,)),
+        "local-children": ("local_search", "_children", None, (
+            bases, vector, vector, matrix, matrix, matrix, matrix)),
+        "local-mates": ("local_search", "_mate_terms", None, (cube, pair, vector)),
+        "local-paired-edits": ("local_search", "_pair_edits", None, (pair, matrix, cube)),
         "local-swap": ("local_search", "_swap_gains", None, (pair, cube, cube, cube, cube, counts)),
         "local-phase": ("local_release", "_phase_tree", None, (cube, pair, t.boolean[::1])),
         "pilot-pairs": ("observation_law", "_pair_scores", None, (matrix, counts, integer)),
@@ -360,7 +385,7 @@ def _identity():
     from numba.core.registry import cpu_target
 
     # Include dependencies inlined by the read sampler and ordered copying.
-    modules = sorted({entry[0] for entry in _requirements().values()} | {"libraries", "local", "local_sweep"})
+    modules = sorted({entry[0] for entry in _requirements().values()} | {"libraries", "local"})
     digest = hashlib.sha256()
     for module in modules:
         digest.update(Path(__file__).with_name(module + ".py").read_bytes())

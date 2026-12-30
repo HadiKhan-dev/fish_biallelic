@@ -218,8 +218,8 @@ def pilot_blocks(midpoints_bp_by_contig, *, budget, minimum=1):
 
 
 # Shared reporting range for comparison with the strict discovery pilot.
-# Beyond the high edge report censoring. The strict rate is used only for
-# fitting the supplied predictions and as the explicit no-information value.
+# Report censoring at the upper edge. The strict rate is for fitting
+# the held-out predictions. With no information use the logit prior mode.
 STRICT_RATE = 1e-6
 _GRID = np.geomspace(1e-7, .3, 31)
 
@@ -426,43 +426,55 @@ def _mixture(parts):
                     _floor(sum(p.unit_cells for p in parts)))
 
 
-def estimate_outliers(parts) -> OutlierEstimate:
-    """Pool independent pilot_scores across configured-map blocks and contigs.
+def _profile_peak(x, values, slope):
+    """Compare both bounds and every stationary point in logit coordinates."""
+    from scipy.interpolate import CubicHermiteSpline
 
-    Marginalizing representation for a stretch can create multiple modes.
-    Interpolate the log score and its derivative in logit coordinates
-    and compare all stationary points and both endpoints. The separate
-    grid maximum, working floor and no-information result remain visible.
+    curve = CubicHermiteSpline(x, values, slope)
+    peaks = curve.derivative().roots(extrapolate=False)
+    interior = peaks[(peaks > x[0]) & (peaks < x[-1])]
+    knots = np.r_[x[0], interior, x[-1]]
+    best = int(curve(knots).argmax())
+    if best == 0:
+        return float(_GRID[0]), True, False
+    if best == len(knots)-1:
+        return float(_GRID[-1]), False, True
+    return float(expit(knots[best])), False, False
+
+
+def estimate_outliers(parts) -> OutlierEstimate:
+    """One logit-regularized pilot fit and its unpenalized diagnostics.
+
+    Marginalizing over representation of a stretch can give several
+    modes. The working prior matches the mean and variance of uniform
+    log odds over the grid range. The grid maximum, raw peak, one-sided
+    flags, half-cell scale and two-rate comparison describe data support.
     """
     parts = tuple(parts)
     observed = sum(p.observed for p in parts)
     informative = sum(p.informative for p in parts)
-    mass = math.fsum(p.known_mass for p in parts)
     grid = tuple(map(float, _GRID))
+    x = logit(_GRID)
+    centre = (x[0]+x[-1])/2
     if not informative:
-        return OutlierEstimate(STRICT_RATE, False, observed, 0, 0., grid, (0.,) * len(grid),
-                               None, None, None, False, False, None)
+        return OutlierEstimate(float(expit(centre)), False, observed, 0, 0., grid,
+                               (0.,) * len(grid), None, None, None, False, False, None)
+    mass = math.fsum(p.known_mass for p in parts)
     total = np.sum([p.profile for p in parts], axis=0)
     slope = np.sum([p.slope for p in parts], axis=0)
+    derivative = _GRID * (1.-_GRID) * slope
     if not np.any(total) and not np.any(slope):
         # Complete exp() underflow on every active stretch means g_n(r) < -745,
         # where strict concavity forces the objective strictly up to grid[-1].
         raw, grid_max, lower, upper = grid[-1], grid[-1], False, True
     else:
-        from scipy.interpolate import CubicHermiteSpline
-
-        x = logit(_GRID)
-        curve = CubicHermiteSpline(x, total, _GRID * (1.-_GRID) * slope)
-        peaks = curve.derivative().roots(extrapolate=False)
-        interior = peaks[(peaks > x[0]) & (peaks < x[-1])]
-        knots = np.r_[x[0], interior, x[-1]]
-        points = np.r_[grid[0], expit(interior), grid[-1]]
-        best = int(curve(knots).argmax())
-        lower, upper = best == 0, best == len(points)-1
-        raw = float(points[best])
+        raw, lower, upper = _profile_peak(x, total, derivative)
         grid_max = grid[int(total.argmax())]
-    diagnostic = _mixture(parts)
-    floor = _floor(informative)
-    return OutlierEstimate(max(raw, floor), True, observed, informative, mass, grid,
-                           tuple(map(float, total - total.max())), grid_max,
-                           raw, floor, lower, upper, diagnostic)
+
+    relative = total - total.max()
+    precision = 12./(x[-1]-x[0])**2
+    delta = x-centre
+    rate, _, _ = _profile_peak(x, relative - .5*precision*delta**2, derivative - precision*delta)
+    return OutlierEstimate(rate, True, observed, informative, mass, grid,
+                           tuple(map(float, relative)), grid_max, raw, _floor(informative),
+                           lower, upper, _mixture(parts))

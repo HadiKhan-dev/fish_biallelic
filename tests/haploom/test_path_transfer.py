@@ -68,10 +68,13 @@ def test_block_scores_match_all_role_histories_and_recompose_across_cuts():
     expected = np.zeros_like(whole)
     emission = [_site(data.log_ratio[0, t], q[0, t], data.heterozygote_skew[0, t], panel, t)
                 for t in sites]
+    # Given a tag at each end, one shared arrival competes with two
+    # private arrivals. Only half of depth two can match depth one.
+    paired = .8/(.8 + .2**2)
     for path in product((0, 1), repeat=4):
         value = np.ones((4, 4))
         previous = 0
-        for role, current, rho in zip(path, emission, [0., .8, .4, .4], strict=True):
+        for role, current, rho in zip(path, emission, [0., paired, paired/2, paired/2], strict=True):
             value *= .5*(1.+rho if previous == role else 1.-rho)
             value *= current.T if role else current
             previous = role

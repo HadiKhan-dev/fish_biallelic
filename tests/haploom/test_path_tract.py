@@ -9,7 +9,7 @@ import pytest
 from haploom.path_edit import changes
 from haploom.path_search import Grid, Panel
 from haploom.path_sum import score
-from haploom.path_tract import bracket, moves
+from haploom.path_tract import brackets, moves
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -113,7 +113,7 @@ def _case(kind, reverse=False, clean=False):
 def test_single_bracket_challenges_the_entire_tract_and_tail(kind, reverse):
     grid, panel, truth, a, z = _case(kind, reverse)
     stats = grid.messages(panel, flanks=True, swaps=True)
-    first, stop, pressure = bracket(grid, panel, stats)
+    (first, stop, pressure), = brackets(grid, panel, stats, [])
     assert (first, stop) == (a, z) and pressure > .1
     history = []
     (action, proposed, details), = moves(grid, panel, stats, history)
@@ -145,13 +145,82 @@ def test_clean_anchors_and_one_way_changes_do_not_trigger_repairs(kind):
     assert not list(moves(grid, panel, grid.messages(panel, flanks=True), []))
 
 
+@pytest.mark.parametrize("regions, accepted", [
+    ([(2,4), (2,4)], [(2,4)]),
+    ([(2,4), (8,10)], [(2,4), (8,10)]),
+    ([(4,7), (5,8)], [(4,7), (5,8)]),
+    ([(2,9), (3,10)], []),
+    ([(2+6*i,4+6*i) for i in range(5)], []),
+])
+def test_tied_tract_offers_are_complete_or_skipped_together(regions, accepted):
+    k, bins = 4, max(12, 6*len(regions))
+    reset = np.full(bins-1, .005)
+    if all(b-a == 2 for a,b in regions):
+        reset[5::6] = 1.
+    terms = np.full((len(regions), bins, k+1, k+1), -18.)
+    for i,(a,b) in enumerate(regions):
+        labels = np.zeros(bins, int)
+        labels[a:b] = 1
+        terms[i,np.arange(bins),labels,labels] = 0.
+    panel = Panel(np.tile(np.arange(k), (bins, 1)), np.full(k, 1./k), 0., np.zeros(len(regions)), True, 1)
+    for samples, reverse in ((False,False), (True,False), (False,True)):
+        oriented = terms[::-1] if samples else terms
+        pair = (oriented[:,::-1] if reverse else oriented).reshape(len(regions),-1).copy()
+        grid = Grid(pair, np.arange(bins+1)*(k+1)**2, np.full(bins,k), reset,
+                    np.column_stack((np.arange(bins),np.arange(1,bins+1))), np.arange(bins), 0.,
+                    np.repeat(pair[...,None],2,axis=2) - np.log(2.))
+        messages = grid.messages(panel, flanks=True)
+        history = []
+        trials = list(moves(grid, panel, messages, history))
+        offers = [(t["start"], t["stop"]) for _,_,t in trials]
+        if reverse:
+            offers = sorted((bins-b, bins-a) for a,b in offers)
+        assert offers == accepted
+        assert sum(entry["omitted"] for entry in history) == int(not accepted)
+
+
+def test_tied_partitions_keep_only_the_common_omission():
+    from haploom.path_tract import _forced
+
+    # Two short jumps and one long jump have equal pressure. Independent
+    # nominations of the same final jump cannot create another partition.
+    unit = np.arange(12)
+    pressure = np.zeros((2, len(unit), 2))
+    bounds = np.zeros((*pressure.shape, 3), np.int64)
+    for n, a, b, gain in ((0, 1, 3, 1.), (0, 5, 7, 1.), (1, 1, 7, 2.),
+                          (0, 9, 11, 1.), (1, 9, 11, 1.)):
+        bounds[n,b-1,0] = b, a, a
+        pressure[n,b-1,0] = gain
+    assert _forced(unit, bounds, pressure) == [(9, 11)]
+    pressure[1,6,0] = 1.5
+    assert _forced(unit, bounds, pressure) == [(1, 3), (5, 7), (9, 11)]
+
+
+def test_exterior_swap_centers_the_physical_gap():
+    from types import SimpleNamespace
+    from haploom.path_tract import _exterior_swaps
+
+    p = np.array([.10, .55, .30, .05])
+    prior = np.log(np.outer(p, p))
+    x, y = np.random.default_rng(387).normal(size=(2, 5, 1, 4, 4))
+    direct = SimpleNamespace(left=prior+x, right=y)
+    reverse = SimpleNamespace(left=prior+y, right=x)
+    # A read role is erased between the clamps. Multiplication
+    # orders differ while both sides span the same physical interval.
+    gains = _exterior_swaps(direct, 0, 1, p, .4, map)
+    reflected = _exterior_swaps(reverse, 0, 1, p, .4, map)
+    np.testing.assert_allclose(gains, reflected, rtol=1.e-9, atol=1.e-9)
+    reset = _exterior_swaps(direct, 0, 1, p, 1., map)
+    np.testing.assert_allclose(reset, 0., rtol=1.e-9, atol=1.e-9)
+
+
 def test_a_full_reset_cannot_support_a_joint_return():
     grid, panel, _, a, _ = _case("inversion")
     edges = grid.reset.copy()
     edges[a] = 1.
     disconnected = replace(grid, reset=edges)
-    first, stop, _ = bracket(disconnected, panel)
-    assert not (first <= a < stop-1)
+    for first, stop, _ in brackets(disconnected, panel, None, []):
+        assert not (first <= a < stop-1)
 
 
 @pytest.mark.parametrize("plateaus", [[], [3], [11], [3, 11]])
@@ -174,6 +243,6 @@ def test_peak_inside_an_inversion_does_not_omit_a_conflicting_edge(plateaus):
     stats = grid.messages(panel, flanks=True)
     # The two bins on a plateau have one smoothed posterior. Exactly
     # one of them disagrees with the corresponding outside prediction.
-    assert bracket(grid, panel, stats)[:2] == (4, 12)
+    assert [x[:2] for x in brackets(grid, panel, stats, [])] == [(4, 12)]
     (_, proposed, _), = moves(grid, panel, stats, [])
     np.testing.assert_array_equal(proposed, truth)

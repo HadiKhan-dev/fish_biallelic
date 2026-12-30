@@ -71,7 +71,7 @@ def test_new_private_sequence_compares_to_the_actual_lower_donors():
     # spelling with the original grid instead of a projected transfer.
     expected = high.paths.copy()
     expected[0, -1] = 1
-    other = path_search.fit(grid, expected, high.frequency)
+    other = path_search.fit(grid, expected)
     _close(evidence.sequence_delta, high.log_likelihood - other.log_likelihood)
     _close(evidence.sequence + evidence.code, high.score - other.score)
     reflected = _shadow(*_pair(((2, 1),), 2, reverse=True))
@@ -142,7 +142,8 @@ def test_frequent_shared_word_cannot_hide_a_distinct_private_founder(reverse, pr
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("repeat", [False, True])
-def test_rejected_recombinant_never_masks_a_private_founder_at_release(reverse, repeat):
+@pytest.mark.parametrize("settled", [False, True])
+def test_rejected_recombinant_never_masks_a_private_founder_at_release(reverse, repeat, settled):
     from haploom import path_identity, path_transmission
 
     g, blocks, data, gaps, four, two = _pair(((0, 1), (2, 1)), [4, 1], reverse=reverse)
@@ -155,15 +156,21 @@ def test_rejected_recombinant_never_masks_a_private_founder_at_release(reverse, 
     assert path_search._separation(g, blocks, data, gaps, shared, two)[0] < -1.
     history = []
     rivals = [shared] if repeat else []
-    chosen = path_profile.compare(g, blocks, data, gaps, [two, shared, distinct], history, rivals)
+    if settled:
+        rivals.append(shared)
+    nominees = [distinct] if settled else [two, shared, distinct]
+    chosen = path_profile.compare(g, blocks, data, gaps, nominees, history, rivals)
     owner = path_search._ownership(g, blocks, data, gaps, chosen, history, rivals)
     fitted = path_transmission.resolve(g, blocks, data, gaps, owner, history, rivals)
     assert path_search._signature(fitted.paths) == path_search._signature(distinct.paths)
     assert any(e["operation"] == "owner suggestions" for e in history)
     axis = np.concatenate([b.indices for b in blocks])
-    link = path_identity.identity(g, fitted, rivals, axis)
-    calls = chromosome._content(blocks, g, fitted.paths)[0]
-    assert not chromosome._disputed_sites(blocks, g, fitted.paths, rivals, link.intervals, calls).any()
+
+    def project(panel):
+        return chromosome._content(blocks, g, panel.paths)[0], np.zeros(len(axis), bool)
+
+    link = path_identity.identity(g, fitted, rivals, axis, released=project(fitted), project=project)
+    assert not link.conflict.any()
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -187,3 +194,79 @@ def test_late_comparison_profiles_the_same_origin_options(reverse, private):
     _close(event["gain"], prices[1] - prices[0])
     assert abs(event["gain"]) > 1.
     assert len(winner.frequency) == (3 if private else 2)
+
+
+def _paired_phases(linked, other, gap, *, mask=False, witness=False):
+    # Two common homozygotes and four carriers in which the other
+    # two words always occur together. Both phases give the same AD.
+    words = np.asarray(linked, dtype=int)
+    k = words.max()+1
+    markers = np.repeat(np.eye(k, dtype=np.int8), 3, axis=1)
+    width = markers.shape[1]
+    pairs = np.array([(0, 0)]*6 + [(1, 1)]*6 + [(2, 3)]*4 + [(2, 2), (3, 3)]*witness)
+
+    def dosage(phase):
+        return markers[phase[pairs]].sum(1).reshape(len(pairs), -1)
+
+    d = dosage(words)
+    np.testing.assert_array_equal(d[:16], dosage(np.asarray(other))[:16])
+    depth = np.full_like(d, 12, dtype=np.int64)
+    if mask:
+        depth[12:, np.tile((markers[2]+markers[3]) > 0, 2)] = 0
+    alt = (depth*d//2)[..., None]
+    p = np.array([.01, .5, .99])
+    gl = alt*np.log(p)+(depth[..., None]-alt)*np.log1p(-p)
+    gl -= gl.max(axis=2, keepdims=True)
+    axis = np.repeat([0., gap], width)
+    gaps = np.diff(axis)
+    data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), depth > 0,
+                                  np.arange(2*width)+1, depth=depth, gaps=gaps, outlier=.001)
+    labels = np.broadcast_to(np.arange(k)[:, None], markers.shape)
+    panel = chromosome._Selected(markers, markers.astype(float), np.ones_like(markers, float),
+                                 labels, np.zeros(width))
+    blocks = [LocalResult(i, i+width, i+np.arange(width), None, panel) for i in (0, width)]
+    grid = path_search.prepare(data, blocks, axis, .005, map)
+    fits = [path_search.fit(grid, np.asarray(w).T.copy()) for w in (words[:2], words, other)]
+    return (grid, blocks, data, gaps), fits
+
+
+@pytest.mark.parametrize("case", ["paired", "masked", "witness"])
+def test_tied_phases_preserve_only_supported_words_and_links(case):
+    from haploom import path_identity, path_transmission
+
+    common = [(0, 0), (1, 1)]
+    args, (low, a, b) = _paired_phases(common+[(2, 2), (3, 3)], common+[(2, 3), (3, 2)], .005,
+                                       mask=case == "masked", witness=case == "witness")
+    grid = args[0]
+    support = path_search._private_support(*args, a)
+    assert support["opposed_rows"] == ([2, 3] if case == "masked" else [])
+    assert path_search.diagnostics(a, [support])["count_ambiguous"] == (case == "masked")
+    for offered in ([a], [a, b], [b, a, b]):
+        history, rivals = [], []
+        selected = path_profile.compare(*args, [low, *offered], history, rivals)
+        owner = path_search._ownership(*args, selected, history, rivals)
+        final = path_transmission.resolve(*args, owner, history, rivals)
+        assert len(final.frequency) == (2 if case == "masked" else 4)
+        if case == "witness":
+            assert path_search._signature(final.paths) == path_search._signature(a.paths)
+        link = path_identity.identity(grid, final, rivals, np.arange(24))
+        flags = sorted((final.paths[0, row], site) for row, site in link.flags)
+        assert flags == ([(2, 12), (3, 12)] if case == "paired" else [])
+
+
+@pytest.mark.parametrize("gap,tied", [(1.e-10, True), (.005, False)])
+def test_only_best_phases_of_one_membership_can_establish_private_sequence(gap, tied):
+    common = [(0, 0), (1, 1)]
+    args, (low, a, b) = _paired_phases(common+[(2, 2), (0, 1)], common+[(2, 1), (0, 2)], gap)
+    # A has a shared recombinant. Only B has two private words.
+    # The small positive interval makes their whole scores indistinguishable.
+    # At ordinary distance A wins, so its unsupported word cannot be
+    # replaced by a lower-scoring phasing of the same local copies.
+    delta = path_search._roster_score(args[0], a)-path_search._roster_score(args[0], b)
+    assert abs(delta) < 1.e-8 if tied else delta > .01
+    assert path_search._separation(*args, a, low)[0] < -1.
+    assert path_search._separation(*args, b, low)[0] > 1.
+    expected = b if tied else low
+    for offers in ([a, b], [b, a, b]):
+        winner = path_profile.compare(*args, [low, *offers], [], [])
+        assert path_search._signature(winner.paths) == path_search._signature(expected.paths)

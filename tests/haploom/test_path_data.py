@@ -182,7 +182,8 @@ def test_retained_role_follows_observed_gaps_depth_and_mate_lobes():
                 lag = curve.upper_bp.searchsorted(bp[t]-bp[previous])
                 if lag < len(curve.upper_bp):
                     d = depth[n,[previous,t]]
-                    rho[n,t] = curve.weights[n,lag]*min(d)/max(d)
+                    s = curve.weights[n,lag]
+                    rho[n,t] = s/(s+(1.-s)**2)*min(d)/max(d)
             previous = t
     _close(data.persistence, rho)
     np.testing.assert_array_equal(data.reach_bp, curve.reach_bp)
@@ -205,13 +206,18 @@ def test_one_long_molecule_carries_its_allele_without_erasing_base_error():
     _close(scores[0,0,0,0]-scores[0,0,1,1], length*np.log(.98/.02))
 
 
-def test_large_depth_counts_and_skipped_markers_preserve_retention():
+def test_large_depth_uses_endpoint_exposure_under_complete_overlap():
     depth = np.array([[2*np.iinfo(np.int32).max, 0, 4, 50000]], np.int64)
     gl = np.broadcast_to([0., -2., -6.], (1, depth.size, 3))
     data = prepare_data(gl, np.full_like(gl, 1./3), depth>0, np.arange(depth.size),
                         depth=depth, sharing=_sharing([4], [[1.]]), outlier=0.,
                         heterozygote_skew=np.full(depth.shape,.9))
     _close(data.persistence, [[0., 1., 4./depth[0,0], 4./50000]])
+    depth[0, 1] = -1
+    missed = prepare_data(gl, np.full_like(gl, 1./3), depth>0, np.arange(depth.size),
+                          depth=depth, sharing=_sharing([4], [[1.]]), outlier=0.,
+                          heterozygote_skew=np.full(depth.shape,.9))
+    _close(missed.persistence, [[0., 1., 4./depth[0,0], 4./50000]])
 
 
 def test_sample_tile_reordering_and_row_permutations_at_thirty_founders():

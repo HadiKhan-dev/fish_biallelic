@@ -36,6 +36,9 @@ class Comparison:
     changed_slots: int
     reused_slots: int
     converged: bool
+    renderings: int
+    sequence_range: tuple[float, float]
+    omission_range: tuple[float, float]
 
     @property
     def margin(self):
@@ -43,14 +46,9 @@ class Comparison:
 
     @property
     def conflict(self):
-        return self.margin < -path_search._SCORE_TOLERANCE and (
-            max(self.total, self.sequence) > path_search._SCORE_TOLERANCE)
-
-    @property
-    def omission_range(self):
-        """Omit the same person from both sums. No posterior is refitted."""
-        removed = np.minimum(self.total - self.total_delta, self.sequence - self.sequence_delta)
-        return float(removed.min(initial=self.margin)), float(removed.max(initial=self.margin))
+        lo, hi = self.sequence_range
+        tol = path_search._SCORE_TOLERANCE
+        return min(self.total, lo) < -tol and max(self.total, hi) > tol
 
     @property
     def ambiguous(self):
@@ -71,24 +69,21 @@ def _coverage(high, low, bins, gaps):
     return covered
 
 
-def _project(grid, blocks, data, gaps, high, low, owners):
+def _project(grid, blocks, data, gaps, high, words, covered):
     """Preserve every available word. Complete missing tracts coherently.
 
     One donor history per transmitted slot proposes the previously
     unavailable labels. These physical histories allow changes at positive
-    map gaps even inside a bin. Donor probabilities and deletion profiles
-    add no evidence to the final read comparison.
+    map gaps even inside a bin. The mixing weights combine conflicting
+    renderings and supply no independent vote on founder count.
     """
     length = len(gaps) + 1
     bins = np.repeat(np.arange(len(grid.starts)), np.diff(np.r_[grid.starts, length]))
-    covered = _coverage(high.paths, low.paths, bins, gaps)
     if covered.all():
         return high, 0, 0
 
     # Use the same ordered high-to-low history as the mapped trial.
     # Only the shadow restores the high name wherever it is available.
-    words = low.paths[bins[:, None], owners]
-    del owners
     original = high.paths[bins]
     np.copyto(words, original, where=covered)
     differences = words != original
@@ -98,14 +93,13 @@ def _project(grid, blocks, data, gaps, high, low, owners):
     del differences, bins
 
     # The original paths and their entire prior stay fixed. Only the
-    # projected slot emissions change. Starting with the same frequencies
-    # includes the previous point in the ordinary bounded fit.
+    # projected slot emissions change. Refit from the common start.
     m = len(high.frequency)
     scratch = np.empty((len(grid.pair), len(grid.rows), m+1, m+1, 2))
     empty = np.zeros((m, length), np.int8)
     view = path_revision._compose(data, blocks, grid, high, (empty, empty.view(bool)), scratch,
                                   spelling=words)
-    return path_search.fit(view, high.paths, high.frequency), changed, slots
+    return path_search.fit(view, high.paths), changed, slots
 
 
 def compare(grid, blocks, data, gaps, high, low, owners):
@@ -114,16 +108,37 @@ def compare(grid, blocks, data, gaps, high, low, owners):
     Gaps are in concatenated site order. The comparison is independent
     of the incumbent. A multi-row change pays the successive unordered
     row charges once for the group. No one-row veto is applied to the
-    entire group. Owners[L,m] maps each high slot to its lower source.
-    Work is O(N L m²) for m transmitted rows.
+    entire group. Mix tied physical spellings in likelihood space.
+    Keep the range of individual challenges and their fixed-weight
+    sample omissions visible. Work per spelling is O(N L m²).
     """
     m, k = len(high.frequency), len(low.frequency)
     if not 0 < k < m:
         raise ValueError("expected the wider fitted panel first")
     code = fsum(path_search._row_charge(grid, j, multiplicity=j) for j in range(k+1, m+1))
-    shadow, sites, slots = _project(grid, blocks, data, gaps, high, low, owners)
+    covered, variants = owners
+    total = float(high.score-low.score)
+    delta = high.log_likelihood-low.log_likelihood
+    sequence = []
+    sites = slots = 0
+    converged = high.converged and low.converged
+    lo, hi = np.inf, -np.inf
+    price = -np.inf
+    omitted = np.full_like(delta, -np.inf)
+    for words, _, weight in variants:
+        shadow, changed, affected = _project(grid, blocks, data, gaps, high, words, covered)
+        sites, slots = max(sites, changed), max(slots, affected)
+        converged = converged and shadow.converged
+        value = float(high.score-shadow.score-code)
+        sequence.append(value)
+        difference = high.log_likelihood-shadow.log_likelihood
+        removed = np.minimum(total-delta, value-difference)
+        lo = min(lo, float(removed.min(initial=min(total, value))))
+        hi = max(hi, float(removed.max(initial=min(total, value))))
+        # The lower likelihood is the denominator of the contrast.
+        price = np.logaddexp(price, weight-value)
+        np.logaddexp(omitted, weight-value+difference, out=omitted)
     common = Counter(path_search._signature(high.paths)) & Counter(path_search._signature(low.paths))
-    return Comparison(float(high.score - low.score), float(high.score - shadow.score - code), code,
-                      high.log_likelihood - low.log_likelihood,
-                      high.log_likelihood - shadow.log_likelihood, sites, slots, m-common.total()-slots,
-                      bool(high.converged and low.converged and shadow.converged))
+    return Comparison(total, float(-price), code, delta, omitted-price,
+                      sites, slots, m-common.total()-slots, bool(converged), len(sequence),
+                      (min(sequence), max(sequence)), (lo, hi))

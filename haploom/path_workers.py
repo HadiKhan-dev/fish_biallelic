@@ -9,7 +9,6 @@ import mmap
 import multiprocessing as mp
 import os
 import pickle
-import shutil
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from dataclasses import replace
@@ -18,12 +17,16 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
 
+import numpy as np
+
 from . import kernels
 from .resources import _workers
 
 
 def _inputs(level):
-    """Export only the scored dictionary and evidence, never the local search."""
+    """Export one component, preserving every gap between its selected markers."""
+    first, stop = level.blocks[0].start, level.blocks[-1].stop
+
     def trim(block):
         r = block.selected
         selected = SimpleNamespace(
@@ -32,12 +35,15 @@ def _inputs(level):
             calibrated_alt_probability=r.calibrated_alt_probability,
             consensus_alt_probability=getattr(r, "consensus_alt_probability", None),
             witness=getattr(r, "witness", None))
-        return replace(block, initial=None, selected=selected)
+        return replace(block, start=block.start-first, stop=block.stop-first,
+                       indices=block.indices-first, initial=None, selected=selected)
 
-    # The chromosome fit has finished local re-selection. Only the
-    # presence mask and background are used from the original raw block.
-    raw = SimpleNamespace(background=level.data.background, observed=level.data.observed)
-    data = replace(level.data, raw=raw)
+    # Only novelty and signed revisions address the observation axis
+    # in a sibling. They read these four calibrated channels. Paths and
+    # return values already use component coordinates. The writer keeps
+    # the original absolute indices and physical map.
+    data = SimpleNamespace(**{key: getattr(level.data, key)[:, first:stop]
+                              for key in ("log_ratio", "background", "heterozygote_skew", "persistence")})
     grid = replace(level.grid, map_work=map)
     _ = grid.log_floor
     return replace(level, data=data, grid=grid, blocks=tuple(map(trim, level.blocks)), work=map)
@@ -48,15 +54,22 @@ def _buffers(level):
     spans, views = [], []
     size = 0
 
-    def place(buffer):
+    def place(view):
         nonlocal size
-        view = buffer.raw()
         offset = (size + 63) & -64
         size = offset + view.nbytes
         spans.append((offset, size))
         views.append(view)
 
-    header = pickle.dumps(_inputs(level), protocol=5, buffer_callback=place)
+    # Slicing across sample rows gives strided arrays. Ordinary pickle
+    # would copy these into every worker's header. Reserve the actual
+    # row bytes and write them straight into the same shared mapping.
+    level = _inputs(level)
+    columns = vars(level.data)
+    layout = {key: (x.shape, x.dtype, x.flags.writeable) for key, x in columns.items()}
+    header = pickle.dumps(replace(level, data=layout), protocol=5, buffer_callback=lambda b: place(b.raw()))
+    for x in columns.values():
+        place(x)
     return views, spans, header, size
 
 
@@ -71,7 +84,13 @@ def _start(path, length, counter, spare, cpus, timeout):
         view = memoryview(mmap.mmap(f.fileno(), length, access=mmap.ACCESS_COPY))
     # Private mappings preserve each array's original Numba mutability.
     # A worker and its one input level have the same lifetime.
-    _level = pickle.loads(header, buffers=(view[i:j] for i, j in offsets))
+    buffers = (view[i:j] for i, j in offsets)
+    level = pickle.loads(header, buffers=buffers)
+    data = {}
+    for key, (shape, dtype, writable) in level.data.items():
+        data[key] = np.ndarray(shape, dtype, buffer=next(buffers))
+        data[key].flags.writeable = writable
+    _level = replace(level, data=SimpleNamespace(**data))
     _progress = counter
     _spare = spare
     _timeout = timeout
@@ -142,6 +161,7 @@ def _map(pool, client, tasks, counter, seats, lanes, spare):
     def refill():
         nonlocal owners
         for _ in range(seats-len(pending)):
+            client.check()
             entry = next(next_job, None)
             if entry is None:
                 break
@@ -172,7 +192,9 @@ def _map(pool, client, tasks, counter, seats, lanes, spare):
 
     refill()
     while pending:
-        ready, _ = wait(pending, timeout=min(1., client.timeout/4), return_when=FIRST_COMPLETED)
+        ready, _ = wait(pending, timeout=client.pause(min(deadline[i] for i in pending.values())),
+                        return_when=FIRST_COMPLETED)
+        client.check()
         now = monotonic()
         for f in ready:
             i = pending.pop(f)
@@ -200,40 +222,42 @@ def parents(level, items, client, scratch, mesh):
         return None
     views, spans, header, size = _buffers(level)
     packed = size + len(header) + len(spans)*64 + (1 << 20)
-    if packed > shutil.disk_usage(node.scratch).free:
-        return None
     base = (256 << 20) + (16 << 10)*len(level.blocks) + len(header)
     with client.file_capacity() as free:
+        # Reserve the pending forkserver descriptors before another
+        # team can size itself against the same free handles.
         width = min(width, (free-12)//2, (client.limit-client.held-packed)//base)
-        if width < 2 or not client.reserve(packed):
+        if width < 2 or not client.reserve_pool(width, base, scratch+mesh, shared=packed):
             client.clear_request()
             return None
     try:
-        if not client.reserve_pool(width, base, scratch+mesh):
-            client.clear_request()
-            return None
-        try:
-            with client.expand(width, scratch+mesh) as seats:
-                if seats < 2:
+        with client.expand(width, scratch+mesh) as seats:
+            if seats < 2:
+                return None
+            with (client.expand(client.maximum-seats+1, scratch) as extra,
+                  TemporaryDirectory(dir=node.scratch) as tmp,
+                  node.mapped_files(Path(tmp), reserve=packed) as admitted):
+                if not admitted:
                     return None
-                with (client.expand(client.maximum-seats+1, scratch) as extra,
-                      TemporaryDirectory(dir=node.scratch) as tmp, node.mapped_files(Path(tmp))):
-                    path = Path(tmp)/"level"
-                    with path.open("xb") as f:
-                        for (offset, _), view in zip(spans, views, strict=True):
-                            f.seek(offset)
+                path = Path(tmp)/"level"
+                with path.open("xb") as f:
+                    for (offset, _), view in zip(spans, views, strict=True):
+                        client.check()
+                        f.seek(offset)
+                        if memoryview(view).c_contiguous:
                             f.write(view)
-                        f.seek(size)
-                        pickle.dump((header, spans), f, protocol=5)
-                    context = mp.get_context("forkserver")
-                    progress = context.RawArray("q", 3*len(items))
-                    spare = context.Semaphore(extra-1)
-                    args = path, size, progress, spare, os.sched_getaffinity(0), client.timeout
-                    pool = ProcessPoolExecutor(seats, mp_context=context, initializer=_start, initargs=args)
-                    with _workers(client, pool):
-                        return _map(pool, client, items, progress, seats, seats+extra-1, spare)
-        finally:
-            client.starting = 0
-            client.retired(width*base)
+                        else:
+                            for row in view:
+                                f.write(row)
+                    f.seek(size)
+                    pickle.dump((header, spans), f, protocol=5)
+                context = mp.get_context("forkserver")
+                progress = context.RawArray("q", 3*len(items))
+                spare = context.Semaphore(extra-1)
+                args = path, size, progress, spare, os.sched_getaffinity(0), client.timeout
+                pool = ProcessPoolExecutor(seats, mp_context=context, initializer=_start, initargs=args)
+                with _workers(client, pool):
+                    return _map(pool, client, items, progress, seats, seats+extra-1, spare)
     finally:
-        client.retired(packed)
+        client.starting = 0
+        client.retired(width*base + packed)

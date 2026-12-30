@@ -261,7 +261,7 @@ def _managed(args):
         result = runs.status(args.source, contigs=args.contigs, checkpoints=args.checkpoints)
         if args.json:
             return result
-        sys.stdout.write(f"Observation records {result['state']}\n")
+        sys.stdout.write(f"Run {result['state']} (stage {result.get('stage', 'init')})\n")
         for name, row in result.get("contigs", {}).items():
             sys.stdout.write(f"{name} {row['state']} {row.get('sites', 'unknown')} sites {row.get('error', '')}\n")
         if result.get("assessed"):

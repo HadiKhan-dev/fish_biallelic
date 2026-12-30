@@ -1,6 +1,6 @@
 """Execute relatedness under the same node grant as the observation stage."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from functools import partial
@@ -17,6 +17,7 @@ from .quality import _slices, resident
 from .quality_store import _metadata, _named, read_assessment
 from .relatedness import Relatedness, _fit_selected
 from .resources import NodeBudget, _ordered, _workers, _workload
+from .scenario import discovery_target
 from .working_rate import FamilyRate, WorkingRate
 
 _REPORT = ("quality_report", "family_report")
@@ -172,7 +173,9 @@ def _inputs(home, state, outlier):
     options = runs._family_settings(settings)
     paths = {c: quality_stage._locations(home, state, c, qc, code) for c in state["contigs"]}
     revision = state["code"].get("relatedness") or _revision()
-    base = runs._key([[(c, p[2]) for c, p in paths.items()], options, revision])
+    # The pilot's chosen ordinals refer to this partition. Even with a
+    # supplied outlier rate the block target binds downstream panels.
+    base = runs._key([[(c, p[2]) for c, p in paths.items()], options, discovery_target(settings), revision])
     return settings, options, paths, (base, None if outlier is None else float(outlier), runs._key(state["included"]))
 
 
@@ -259,7 +262,7 @@ def _fit(root, state, budget, outlier, assessed, timeout_s, note):
     home = runs._location(root)
     span = sum(row["span_morgans"] for row in assessed["contigs"].values())
 
-    with _workload(budget, budget.cpus, budget.capacity, timeout_s) as client:
+    with _workload(budget, budget.cpus, budget.capacity, timeout_s, cancelled=Future()) as client:
         with client.setup():
             names = state["contigs"]
             revision = state["code"].setdefault("relatedness", _revision())
@@ -294,6 +297,8 @@ def _fit(root, state, budget, outlier, assessed, timeout_s, note):
                             families=len(fit.members), converged=fit.converged,
                             working_rate_cm_per_mb=fit.rate.working_rate_cm_per_mb,
                             pilot_outlier=key[1], pilot_source=fit.pilot["source"],
+                            pilot_estimated=fit.pilot.get("estimated"),
+                            pilot_informative=fit.pilot.get("informative"),
                             reused=reuse, rendered=rendered)
 
             if reuse:
@@ -310,7 +315,7 @@ def _fit(root, state, budget, outlier, assessed, timeout_s, note):
                 warm = prepare(tasks, budget, timeout_s=timeout_s)
                 if outlier is None:
                     estimate, chosen, prefix = local_stage.strict_pilot(
-                        client, state, paths, warm["directory"], folder / "pilot", key)
+                        client, state, paths, warm["directory"], folder / "pilot", key, discovery_target(settings))
                     if note is not None:
                         note.event("pilot", state="complete", reused_blocks=prefix,
                                    blocks=sum(map(len, chosen.values())), rate=estimate.rate)

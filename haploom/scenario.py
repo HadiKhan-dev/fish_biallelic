@@ -10,12 +10,25 @@ from .resources import parse_memory
 
 _SECTIONS = {
     "simulation", "execution", "input", "run", "quality", "genetic_map",
-    "assembly", "painting", "family_phase", "recombination", "export",
+    "discovery", "assembly", "painting", "family_phase", "recombination", "export",
 }
 _SCHEMA_VERSION = 4  # The input schema used by the repository's synthetic designs.
 RUN_STOPS = ("init", "evidence", "quality", "relatedness", "discovery", "assembly")
 _VALID_READ_CLASSES = (1, 3, 5, 7, 9)
 DEFAULT_FEEDBACK_ROUNDS = 2
+DEFAULT_DISCOVERY_CM = 0.25
+
+
+def discovery_morgans(target_cm):
+    """Convert the public discovery target once at the numerical boundary."""
+    if type(target_cm) not in (int, float) or not 0. < target_cm / 100. < math.inf:
+        raise ValueError("discovery.target_cm must be a finite positive number of centimorgans")
+    return target_cm / 100.
+
+
+def discovery_target(settings):
+    """One choice shared by the strict pilot and the fitted chromosome."""
+    return settings.get("discovery", {}).get("target_cm", DEFAULT_DISCOVERY_CM)
 
 
 def _normalize_feedback_rounds(value):
@@ -76,6 +89,7 @@ def validate_controls(settings):
         ("input", "kind vcf contigs source_populations"),
         ("run", "output checkpoints exclude_contigs stop_after"),
         ("execution", "cores memory_limit contig_lanes scratch profile progress_minutes reuse_records"),
+        ("discovery", "target_cm"),
         ("assembly", "read_classes feedback_rounds"),
     ):
         extra = settings.get(section, {}).keys() - keys.split()
@@ -123,6 +137,7 @@ def validate_controls(settings):
             raise ValueError(f"expected positive execution.{key} or auto")
         execution[key] = value
 
+    discovery_morgans(discovery_target(settings))
     assembly = settings.get("assembly", {})
     if assembly:
         if "read_classes" in assembly:

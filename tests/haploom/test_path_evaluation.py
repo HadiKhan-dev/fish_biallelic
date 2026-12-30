@@ -92,6 +92,23 @@ def test_sets_retain_the_shared_tract_and_require_one_consistent_row():
     assert not unique and not sets
 
 
+@pytest.mark.parametrize("middle", [0, 1, -1])
+def test_unique_coverage_checks_shared_middle_labels(middle):
+    # The endpoints uniquely identify founder 0. A shared label in the
+    # middle can include {0,3}, exclude 0 via {1,2}, or be missing.
+    truth = np.repeat(np.array([[0, 0, 0], [1, 1, 1], [1, 1, 1], [1, 0, 1]], np.int8), 100, axis=1)
+    table = ev._window_truth_table(truth, np.ones_like(truth))
+    row = truth[:1].copy()
+    row[:, 100:200] = middle
+    counts, _, covered, clean, _ = ev._score_unit_windows(row, np.arange(300), truth, table)
+    expected = set() if middle == 1 else {(0, 2)}
+    assert covered == clean == expected
+    assert counts["window_set_direct_wrong"] == (2 if middle == 1 else 0)
+    # A flag can disqualify otherwise consistent evidence from clean coverage.
+    _, _, marked, clean, _ = ev._score_unit_windows(row, np.arange(300), truth, table, flags={0: [110]})
+    assert marked == expected and not clean
+
+
 def test_label_requirements_and_partial_tail():
     truth = np.zeros((2, 216), np.int8)
     truth[1, :2] = truth[1, 100:103] = truth[1, 200:] = 1

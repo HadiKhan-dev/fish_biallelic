@@ -33,10 +33,10 @@ def test_measured_minority_excludes_failed_zero_and_incomplete_sites():
 
 
 def test_final_r5_band_counts_one_comparison_even_with_other_flags():
-    stats = np.zeros((1000, 16))
+    stats = np.zeros((1000, 18))
     stats[:, 0] = np.linspace(-1., 1., len(stats))
     stats[0, 0] = 100.  # also fails the depth screen
-    stats[:, 6] = 2.
+    stats[:, 4] = 2.
     first = fit_sites(stats)
     assert first.carrier_ties == 1000
     # Inside the solver resolution of 4e-10 expected samples and well outside it.
@@ -49,8 +49,9 @@ def test_final_r5_band_counts_one_comparison_even_with_other_flags():
 
 def test_selected_decisions_reopen_mirror_and_repair_without_ad(tmp_path, monkeypatch):
     # Two deeply covered heterozygotes give two nonmodal genotypes. Four
-    # exceptions give zero, zero, three and three. Only the last three
-    # exceptions have equal positive AD totals. The first two need export.
+    # exceptions give zero, zero, three and three. The first also fails
+    # r1 because its total depth drops from 600 to zero. Only the second
+    # is an r5-only tie eligible for a common-allele export decision.
     samples = tuple(f"s{i}" for i in range(6))
     bp = np.arange(1, 1025) * 4000
     ad = np.empty((6, len(bp), 2), np.int32)
@@ -76,7 +77,10 @@ def test_selected_decisions_reopen_mirror_and_repair_without_ad(tmp_path, monkey
         if contig == "short":
             assert counts == ("", "", "")
         else:
-            assert counts == ("1023", "3", "1020") and row["common_tie"] == "2"
+            assert counts == ("1023", "3", "1020") and row["common_tie"] == "1"
+            empty, balanced = _rows(Path(result["contigs"][contig]["output"])/"markers.tsv")[:2]
+            assert int(empty["rule_bits"]) == (2 | 32) and not empty["source"]
+            assert int(balanced["rule_bits"]) == 32 and balanced["source"] == "AD"
 
     flags = Path(result["flagged_libraries"])
     decisions = flags.with_name("decisions.tsv")

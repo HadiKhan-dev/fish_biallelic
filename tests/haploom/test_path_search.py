@@ -163,66 +163,149 @@ def test_repeated_splits_recover_two_incorrect_connections(reverse):
     assert any(np.array_equal(p.paths, initial.paths) for p in rivals)
 
 
-def test_frequency_convergence_belongs_to_the_retained_solution():
+@pytest.mark.parametrize("length", [1, 2])
+def test_empty_libraries_cannot_change_a_count_decision(length):
     from haploom import path_data, path_search
 
-    # One read identifies label 0 on its designated copy. The other
-    # copy is unobserved. With p the frequency of label 0, its expected
-    # count is 1+p, so the EM map is (1.5+p)/3 with fixed point .75.
-    transfer = np.full((1, 1, 3, 3, 2), -np.inf)
-    transfer[0, 0, 0, :, 0] = 0.
-    transfer[0, 0, 2, :, 0] = -np.log(2.)
-    grid = path_search.Grid(path_data.marginal_scores(transfer).reshape(1, 9),
+    # Opposite homozygotes on a plateau support two founders weakly.
+    # A completely missing library integrates to 1 for every frequency.
+    sites = np.arange(length)
+    axis = np.zeros(length)
+    calls = np.repeat(np.arange(2, dtype=np.int8)[:, None], length, axis=1)
+    selected = chromosome._Selected(calls, calls.astype(float), np.ones_like(calls, float),
+                                    calls.astype(np.int64), np.zeros(length))
+    blocks = [LocalResult(0, length, sites, None, selected)]
+
+    def solve(count):
+        dosage = np.r_[0, 2, np.full(count, -1)]
+        seen = np.repeat(dosage[:, None] >= 0, length, axis=1)
+        gl = np.where(seen[..., None] & (dosage[:, None, None] != np.arange(3)), -6./length, 0.)
+        data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), seen, sites+1,
+                                      depth=12*seen, outlier=.001, gaps=np.diff(axis))
+        grid = path_search.prepare(data, blocks, axis, .005, map)
+        initial = grid.initial
+        result = chromosome._assemble(data, blocks, [0], axis, .005, map, 0)
+        return initial, result
+
+    small, base = solve(0)
+    padded, other = solve(63)
+    assert len(other.frequency) == len(base.frequency) == 2
+    np.testing.assert_array_equal(other.calls, base.calls)
+    np.testing.assert_array_equal(other.paths, base.paths)
+    # Well below the 1e-7 decision tolerance.
+    np.testing.assert_allclose(other.frequency, base.frequency, rtol=1.e-9, atol=1.e-10)
+    np.testing.assert_allclose(padded.score, small.score, rtol=1.e-9, atol=1.e-10)
+    np.testing.assert_allclose(padded.log_likelihood, np.r_[small.log_likelihood, np.zeros(63)],
+                               rtol=1.e-9, atol=1.e-10)
+
+
+def test_child_frequency_uses_its_own_observations_and_parent_keeps_partial_libraries():
+    from haploom import path_data, path_hierarchy, path_search
+
+    # A library seen only at the far side must participate in the parent.
+    # Give an excluded site high-depth observations in every library.
+    dose = np.array([[0, 1, -1], [2, 1, -1], [-1, 1, 0], [-1, 1, -1]])
+    observed = dose >= 0
+    gl = np.where(dose[..., None] == np.arange(3), 0., -10.)
+    m = .01*np.arange(3)
+    data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), observed,
+                                  1+np.arange(3), depth=12*observed, gaps=np.diff(m), outlier=.001)
+    h = np.arange(2, dtype=np.int8)[:, None]
+    selected = chromosome._Selected(h, h.astype(float), np.ones_like(h, float),
+                                    h.astype(np.int64), np.zeros(1))
+    blocks = [LocalResult(i, i+1, np.array([i]), None, selected) for i in (0, 2)]
+    grid = path_search.prepare(data, blocks, m, .005, map)
+    left = path_hierarchy._section(grid, 0, 1, map, ())
+    right = path_hierarchy._section(grid, 1, 2, map, ())
+    np.testing.assert_array_equal(left.fitting_samples, [0, 1])
+    np.testing.assert_array_equal(right.fitting_samples, [2])
+    np.testing.assert_array_equal(grid.fitting_samples, [0, 1, 2])
+    assert grid.initial.frequency[0] > .55
+    # A cavity is still required for every sample, including the empty one.
+    post = grid.messages(grid.initial, posterior=True).posterior
+    assert post.shape[:2] == (4, 2)
+    np.testing.assert_allclose(post.sum(axis=(2, 3)), 1., rtol=1.e-9, atol=1.e-10)
+
+
+def _one_read_grid(error, mass, n=1, missing=0):
+    from haploom import path_data, path_search
+
+    # One designated read per active library. The second copy has
+    # no observation. An unexplained first copy gives a fair read.
+    x = np.full((n+missing, 1, 3, 3, 2), -np.inf)
+    x[..., 0] = 0.
+    with np.errstate(divide="ignore"):
+        x[:n, 0, :, :, 0] = np.log([1.-error, error, .5])[:, None]
+    return path_search.Grid(path_data.marginal_scores(x).reshape(n+missing, 9),
                             np.array([0, 9]), np.array([2]), np.empty(0),
-                            np.array([[0, 1]]), np.array([0]), 0., transfer.reshape(1, 9, 2))
+                            np.array([[0, 1]]), np.array([0]), mass, x.reshape(n+missing, 9, 2),
+                            observed=np.arange(n+missing)[None, :] < n)
+
+
+@pytest.mark.parametrize("error,mass", [(0., 0.), (.01, .005), (.01, .23)])
+def test_frequency_fits_log_odds_then_scores_its_physical_posterior(error, mass):
+    from scipy.special import betaln
+    from haploom import path_search
+
+    # The physical likelihood is a*p+c. Maximizing its log plus
+    # .5*log(p*(1-p)) gives 4a*p²-(3a-2c)*p-c=0. With nonzero error
+    # a higher integrated bound can occur on an earlier, unconverged visit.
+    a = (1.-mass)*(1.-2*error)
+    c = (1.-mass)*error+.5*mass
+    b = 3*a-2*c
+    optimum = (b+np.sqrt(b*b+16*a*c))/(8*a)
     paths = np.array([[0, 1]])
-    # At .75 the derivative of the variational bound is positive.
-    # Starting just above, the first point wins even though the
-    # subsequent iteration approaches .75. Below, the fixed point wins.
-    early = path_search.fit(grid, paths, np.array([.751, .249]))
-    later = path_search.fit(grid, paths, np.array([.749, .251]))
-    assert early.updates == 1 and not early.converged
-    assert later.converged and later.updates > 1
-    assert early.sweeps > early.updates and early.terminal_converged
-    assert later.sweeps == later.updates and later.terminal_converged
-
-    # Add 63 uninformative samples. The residual contracts by at most
-    # 4/129 of its magnitude per sweep, including the bounded secant.
-    slow = np.zeros((64, 1, 3, 3, 2))
-    slow[..., 1] = -np.inf
-    slow[:1] = transfer
-    other = path_search.Grid(path_data.marginal_scores(slow).reshape(64, 9),
-                             grid.offsets, grid.rows, grid.reset, grid.spans, grid.starts,
-                             grid.mass, slow.reshape(64, 9, 2))
-    limited = path_search.fit(other, paths, early.frequency)
-    assert limited.sweeps == path_search._FREQUENCY_UPDATES
-    assert limited.terminal_converged is False and not limited.converged
-    assert early.updates == limited.updates == 1
-    np.testing.assert_allclose(limited.frequency, early.frequency, rtol=1e-9, atol=1e-10)
-    # The fitted residual threshold allows O(1e-6) frequency error.
-    np.testing.assert_allclose(early.frequency, [.751, .249], rtol=1e-9, atol=1e-10)
-    np.testing.assert_allclose(later.frequency, [.75, .25], rtol=1e-9, atol=2e-6)
+    panel = path_search.fit(_one_read_grid(error, mass), paths)
+    assert panel.converged
+    # Allow the 1e-6 EM residual in the frequency comparison. Score
+    # the actual fitted point more closely, allowing only reduction drift.
+    np.testing.assert_allclose(panel.frequency, [optimum, 1.-optimum], rtol=1.e-9, atol=2.e-6)
+    p = panel.frequency
+    likelihood = a*p[0]+c
+    d = (1.-mass)*p*(1.+np.array([1.-error, error])/likelihood)
+    correction = betaln(*(.5+d))-betaln(.5, .5)-d @ np.log(p)
+    # K prior 1/6 times the probability 2!/2² of these two unordered paths.
+    expected = np.log(likelihood)+correction-np.log(12.)
+    np.testing.assert_allclose(panel.score, expected, rtol=1.e-9, atol=1.e-9)
+    np.testing.assert_allclose(panel.log_likelihood, np.log(likelihood), rtol=1.e-9, atol=1.e-9)
+    padded = path_search.fit(_one_read_grid(error, mass, missing=63), paths)
+    assert padded.frequency_trace() == panel.frequency_trace()
+    np.testing.assert_allclose(padded.frequency, p, rtol=1.e-9, atol=1.e-10)
+    np.testing.assert_allclose(padded.score, panel.score, rtol=1.e-9, atol=1.e-10)
 
 
-def test_frequency_tie_retains_the_actual_converged_sweep():
+def test_frequency_cap_reports_the_last_evaluated_state():
+    from haploom import path_search
+
+    # Weak but informative emissions leave a visible residual at the cap.
+    grid = _one_read_grid(.48, 0., n=24)
+    panel = path_search.fit(grid, np.array([[0, 1]]))
+    assert panel.sweeps == path_search._FREQUENCY_UPDATES and not panel.converged
+    p = panel.frequency[0]
+    ll = .48+.04*p
+    target = (.5+24*p*(1.+.52/ll))/49
+    assert target-p > 1.e-4
+    # A proposal after the last sweep would disagree with this likelihood.
+    np.testing.assert_allclose(panel.log_likelihood, np.log(ll), rtol=1.e-9, atol=1.e-9)
+
+
+def test_identified_frequency_tie_and_label_exchange():
     from haploom import path_data, path_search
 
-    # Two unambiguous copies of each label. The literal log frequency
-    # term cancels its subtraction in the integrated-draw bound for
-    # every positive start, but only equal frequencies are stationary.
-    transfer = np.full((2, 1, 3, 3, 2), -np.inf)
-    transfer[0, 0, 0, 0, 0] = transfer[1, 0, 1, 1, 0] = 0.
-    grid = path_search.Grid(path_data.marginal_scores(transfer).reshape(2, 9),
+    # The integrated bound is constant because every draw is identified.
+    # Two copies vs four put the regularized optimum away from the start.
+    transfer = np.full((3, 1, 3, 3, 2), -np.inf)
+    transfer[0, 0, 0, 0, 0] = transfer[1:, 0, 1, 1, 0] = 0.
+    grid = path_search.Grid(path_data.marginal_scores(transfer).reshape(3, 9),
                             np.array([0, 9]), np.array([2]), np.empty(0),
-                            np.array([[0, 1]]), np.array([0]), 0., transfer.reshape(2, 9, 2))
+                            np.array([[0, 1]]), np.array([0]), 0., transfer.reshape(3, 9, 2))
+    p = np.array([2.5, 4.5])/7.
     for order in (np.arange(2), np.array([1, 0])):
-        fit = path_search.fit(grid, order[None], np.array([.6, .4])[order])
-        assert fit.converged and fit.terminal_converged
-        assert fit.updates == fit.sweeps == 2
-        np.testing.assert_allclose(fit.frequency, .5, rtol=1e-9, atol=1e-10)
-        # The retained likelihood and reported convergence must refer
-        # to the same evaluation, including after a change of slot order.
-        np.testing.assert_allclose(fit.log_likelihood, 2*np.log(.5), rtol=1e-9, atol=1e-10)
+        panel = path_search.fit(grid, order[None])
+        assert panel.converged and panel.sweeps == 2
+        # Both sums are fixed by integer observations, up to log arithmetic.
+        np.testing.assert_allclose(panel.frequency, p[order], rtol=1.e-9, atol=1.e-10)
+        np.testing.assert_allclose(panel.log_likelihood, 2*np.log(p[[0,1,1]]), rtol=1.e-9, atol=1.e-10)
 
 
 def test_frequency_step_remains_inside_ascent_region():
@@ -247,14 +330,14 @@ def test_origin_comparison_bounded_allocation():
     # possibility. The tolerance covers only log reduction order.
     differences = np.array([-1.3, 2.1, 3.2])
     relative = np.exp(-differences).sum()
-    score = search._origin_score(87., 4., differences, np.zeros(3))
+    score = search._origin_score(87., np.full(3, 4.), differences)
     np.testing.assert_allclose(score, 91.+np.log(relative/(1.+relative)), rtol=1e-9, atol=1e-9)
     prior = np.array([-.1, .3, .5])
     weighted = np.exp(prior-differences).sum()/(1.+relative)
-    score = search._origin_score(87., 4., differences, prior)
+    score = search._origin_score(87., 4.+prior, differences)
     np.testing.assert_allclose(score, 91.+np.log(weighted), rtol=1e-9, atol=1e-9)
     for d in (-5000., 5000.):
-        score = search._origin_score(87., 4., np.full(3,d), np.zeros(3))
+        score = search._origin_score(87., np.full(3, 4.), np.full(3, d))
         assert np.isfinite(score) and score <= 91. + 1.e-9
 
 
@@ -422,9 +505,11 @@ def test_revisited_width_keeps_the_supported_higher_scoring_panel(shift):
     regrown = path_search.fit(grid, changed)
     rivals, events = [lower, earlier], []
     winner = path_search._finalists(grid, blocks, data, np.diff(m), regrown, events, rivals)
-    assert winner is earlier
+    # Admission attaches the other eligible phases to this fitted panel.
+    np.testing.assert_array_equal(winner.paths, earlier.paths)
+    np.testing.assert_allclose(winner.score, earlier.score, rtol=1e-9, atol=1e-10)
     assert events[-1]["gain"] > 1. and events[-1]["count_margin"] > 1.
-    assert any(r is regrown for r in rivals) and all(r is not winner for r in rivals)
+    assert any(r is regrown for r in rivals) and all(r.paths is not earlier.paths for r in rivals)
     # No fresh comparison when the incumbent already leads.
     assert path_search._finalists(grid, blocks, data, np.diff(m), winner, events, rivals) is winner
     assert len(events) == 1

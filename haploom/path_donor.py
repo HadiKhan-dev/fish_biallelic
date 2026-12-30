@@ -7,7 +7,7 @@ from numba import literally, njit
 
 from . import path_sum
 from .local_sweep import _add, _log, _mul
-from .path_search import _SCORE_TOLERANCE, _continuity, _signature
+from .path_search import _SCORE_TOLERANCE, _continuity, _marked_cuts, _signature
 
 
 def _intervals(paths):
@@ -334,7 +334,7 @@ def scan(grid, panel, messages, *, budget=None):
         affected = np.zeros((k, bins + 1), bool)
         affected[i[~keep], a[~keep]] = affected[i[~keep], b[~keep]] = True
         affected[:, 0] = affected[:, bins] = False
-        details["affected"] = tuple(map(tuple, np.argwhere(affected).tolist()))
+        details["affected"] = _marked_cuts(affected)
         options = [options[q] for q in np.flatnonzero(keep)]
         gains, visits = gains[keep], visits[keep]
     charged = int(visits.sum())
@@ -534,6 +534,39 @@ def arms(grid, panel, messages, record):
         yield trial, dict(move="shared arms", rows=(h, t), transfer=(lo, hi), exchange=(u, v), fixed_gain=fixed)
 
 
+@njit(cache=True, nogil=True)
+def _gain_order(gain):
+    """Stable descending order before grouping close positive gains.
+
+    Positive float64 values have the order of their nonnegative bit
+    patterns. Scatter a byte at a time, least significant first, so
+    each pass preserves previous digits and input order on exact ties.
+    Sorting all scored islands by comparisons at every mesh level
+    would add a second logarithm in chromosome length.
+    """
+    order = np.flatnonzero(gain > _SCORE_TOLERANCE)
+    if len(order) < 2:
+        return order
+    bits = gain.view(np.int64)
+    other = np.empty_like(order)
+    starts = np.empty(256, np.int64)
+    for shift in range(0, 64, 8):
+        starts.fill(0)
+        for i in order:
+            starts[(bits[i] >> shift) & 255] += 1
+        end = 0
+        for d in range(255, -1, -1):
+            count = starts[d]
+            starts[d] = end
+            end += count
+        for i in order:
+            d = (bits[i] >> shift) & 255
+            other[starts[d]] = i
+            starts[d] += 1
+        order, other = other, order
+    return order
+
+
 def moves(paths, options, gain, history):
     """Select disjoint changes per recipient. Read every donor before any move.
 
@@ -541,12 +574,9 @@ def moves(paths, options, gain, history):
     receives the sum of its component gains. The whole batch and the strongest
     isolated change compete as complete arrangements under the usual fit.
     """
-    ranked = np.flatnonzero(gain > _SCORE_TOLERANCE)
-    if not len(ranked):
+    order = _gain_order(gain)
+    if not len(order):
         return
-    # Positive float64 values have the same order as their unsigned bit
-    # patterns. A stable integer sort avoids an extra log(length) factor.
-    order = ranked[np.argsort(~gain[ranked].view(np.uint64), kind="stable")]
     occupied = np.zeros_like(paths, bool)
     multiplicity = np.zeros_like(paths, np.int64)
     trial = paths.copy()
@@ -578,13 +608,14 @@ def moves(paths, options, gain, history):
                 taken.append((i, j, a, b))
         start = stop
     if conflicts:
-        history.append(
-            dict(
-                operation="donor tie",
-                omitted=len(conflicts),
-                affected=tuple(sorted({(i, t) for i, j, a, b in conflicts for t in (a, b) if 0 < t < len(paths)})),
-            )
-        )
+        affected = occupied.T
+        affected.fill(False)
+        for i, _, a, b in conflicts:
+            if a:
+                affected[i, a] = True
+            if b < len(paths):
+                affected[i, b] = True
+        history.append(dict(operation="donor tie", omitted=len(conflicts), affected=_marked_cuts(affected)))
     if taken and len(set(_signature(trial))) == paths.shape[1]:
         yield "donor tracts", trial, dict(tracts=len(taken))
     if len(taken) > 1 and (len(order) == 1 or gain[order[0]] > gain[order[1]] + _SCORE_TOLERANCE):

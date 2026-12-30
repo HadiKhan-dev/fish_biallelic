@@ -8,12 +8,56 @@ from numba import literally, njit
 
 # Independent samples share one panel and map. Contiguous vectors let
 # LLVM pack the two sweeps within each budgeted sample batch.
-_LANES = 64
+# A 32-sample tile reduced padding and working state on the measured
+# 116–320 sample blocks, retaining a multiple of the native vector size.
+_LANES = 32
+
+
+# When two log masses are this far apart the smaller contributes less
+# than machine epsilon of the larger. The two copy orders often match
+# to this precision on long plateaus. Avoid transcendental operations
+# at both limits, preserving impossible events exactly.
+_EPS = np.finfo(np.float64).eps
+_LOG_EPS = math.log(_EPS)
+_LOG_TWO = math.log(2.)
+
+
+def _log_tail():
+    """Taylor coefficients of g(x) = log(1 + exp(-x)) at eighths.
+
+    With p = -g' the recurrence p' = p² - p gives all ten derivatives.
+    On a disk of radius π/2, |p| ≤ 1 since Re(exp(z)) ≥ 0. For the
+    nearest knot |t| ≤ 1/16. Integrating the Cauchy tail bounds the
+    truncation by (1/16)r¹⁰/(11(1-r)) < 6e-17, r = 1/(8π).
+    """
+    x = np.arange(math.ceil(-8*_LOG_EPS) + 1, dtype=float) / 8
+    p = np.empty((len(x), 10))
+    p[:, 0] = 1. / (1. + np.exp(x))
+    for n in range(9):
+        square = np.sum(p[:, :n+1] * p[:, n::-1], axis=1)
+        p[:, n+1] = (square - p[:, n]) / (n+1)
+    return np.column_stack([np.log1p(np.exp(-x)), -p / np.arange(1, 11)])
+
+
+_LOG_TAIL = _log_tail()
 
 
 @njit(inline="always")
 def _add(a, b, linear):
-    return a + b if linear else np.logaddexp(a, b)
+    if linear:
+        return a + b
+    hi = max(a, b)
+    gap = hi - min(a, b)
+    if not math.isfinite(hi) or gap > -_LOG_EPS:
+        return hi
+    if gap <= _EPS:
+        return hi + _LOG_TWO
+    i = int(8*gap + .5)
+    t = gap - i/8
+    value = _LOG_TAIL[i, 10]
+    for j in range(9, -1, -1):
+        value = _LOG_TAIL[i, j] + t*value
+    return hi + value
 
 
 @njit(inline="always")
@@ -182,32 +226,57 @@ def _details(bits, gl, seen, bg, output, n, t, partners, outside, ends, starts, 
             missing[n, t, d] = _prob(by_missing[d], total, linear)
     # The last column covers every pair with an unassigned copy.
     # Its diagonal is the last row and must count a second time.
-    counts[n, t, k] = min(2., _prob(_add(starts[k], ends[k], linear), total, linear))
+    if counts.size:
+        counts[n, t, k] = min(2., _prob(_add(starts[k], ends[k], linear), total, linear))
+    elif not seen:
+        return cavity
 
     _outside(ends, starts, outside, k+1, linear)
     # Every bit and deletion contrast shares the same intact panel.
     current = _log(total, linear)
+    if loss.size and counts.size:
+        # Suppress one uniformly chosen homologue in this library.
+        # Each surviving allele emits a homozygote, including the
+        # marginal of an unassigned partner. The denominator retains
+        # both ordered read histories and the original likelihood.
+        half = .5 if linear else -_LOG_TWO
+        survivor = _mul(by_pair[6], gl[10], linear)
+        for bit in range(2):
+            single = gl[4*bit]
+            survivor = _add(survivor, _mul(by_pair[2*bit], single, linear), linear)
+            partner = _mul(_add(single, gl[10], linear), half, linear)
+            survivor = _add(survivor, _mul(by_pair[3+bit], partner, linear), linear)
+        mixed = _mul(_add(gl[0], gl[4], linear), half, linear)
+        survivor = _add(survivor, _mul(by_pair[1], mixed, linear), linear)
+        loss[n, t, k] = _log(survivor, linear) - current if seen else 0.
     for i in range(k):
         # One shared bit controls a repeated label. Deleting both
         # copies gives zero support to an observed cell.
+        if loss.size:
+            deleted = outside[i]
+            for tag in range(3):
+                weight = _add(partners[i, tag], partners[i, 3+tag], linear)
+                doubled = gl[10 if tag == 2 else 4*tag]
+                deleted = _add(deleted, _mul(weight, doubled, linear), linear)
+            gain = _log(deleted, linear) - current if seen else 0.
+            if not counts.size:
+                # A batch owns its slice in the count comparison. The
+                # per-library diagnostics are needed only at release.
+                loss[n//_LANES, t, i] += gain
+                continue
+            loss[n, t, i] = gain
         ref = _mul(partners[i, 6], gl[0], linear)
         alt = _mul(partners[i, 6], gl[4], linear)
-        deleted = outside[i]
         for tag in range(3):
             x, y = partners[i, tag], partners[i, 3+tag]
             ref = _add(ref, _add(_mul(x, gl[tag], linear), _mul(y, gl[3*tag], linear), linear), linear)
             alt = _add(alt, _add(_mul(x, gl[3+tag], linear), _mul(y, gl[3*tag+1], linear), linear), linear)
-            if loss.size:
-                doubled = gl[10 if tag == 2 else 4*tag]
-                deleted = _add(deleted, _mul(_add(x, y, linear), doubled, linear), linear)
         carrier, opposite = (ref, alt) if bits[i] == 0 else (alt, ref)
         same = _mul(partners[i, 6], gl[4*bits[i]], linear)
         counts[n, t, i] = min(2., _prob(_add(carrier, same, linear), total, linear))
         carriers[n, t, i] = min(1., _prob(carrier, total, linear))
         revised = _add(outside[i], opposite, linear)
         odds[n, t, i] = (1 - 2*bits[i])*(_log(revised, linear) - current) if seen else 0.
-        if loss.size:
-            loss[n, t, i] = _log(deleted, linear) - current if seen else 0.
     return cavity
 
 
@@ -375,7 +444,7 @@ def _emit_details(packet, linear):
     linear = literally(linear)
     (pairs, pi, bits, emission, table, bg, output, first, lanes, t, store,
      probability, groups, work, matrices, row_work) = packet
-    inspect = output[0].size != 0
+    inspect = output[0].size != 0 or output[6].size != 0
     data = pairs, pi, bits, emission, lanes, store, inspect, output[2].size != 0
     _reduce_pairs(data, linear)
     weights, partners, outside, ends, starts, sums = store
@@ -436,7 +505,7 @@ def _sweep(data, forward, linear, record, ordered, context):
     linear = literally(linear)
     record = literally(record)
     ordered = literally(ordered)
-    rows, gl, edges, pi, history, result, reset, inverse, evidence, _ = data
+    rows, gl, edges, pi, history, result, reset, inverse, evidence, prefix, reuse, _ = data
     width = _LANES if linear else len(evidence)
     length, s = rows.shape
     tally = reset.size > 0
@@ -448,7 +517,7 @@ def _sweep(data, forward, linear, record, ordered, context):
     state = np.full((sides, s, s, _LANES), zero)
     marginal = np.full((sides, s, _LANES), zero)
     shifts = np.empty_like(marginal)
-    draws = np.empty_like(marginal)
+    draws = np.full_like(marginal, zero)
     first, second = marginal[0], marginal[second_slot]
     left, right = shifts[0], shifts[second_slot]
     draw1, draw2 = draws[0], draws[second_slot]
@@ -459,11 +528,23 @@ def _sweep(data, forward, linear, record, ordered, context):
     other = np.empty(_LANES)
     both = np.empty(_LANES)
     cavity = np.empty((s if record and not forward else 0, s, _LANES))
+    # No stationary weights enter the prefix of a single plateau.
+    # Its normalizers are all one. Re-enter at the last observation
+    # to use the very same marginal sums and terminal draw counts.
+    begin = 0
+    if forward and not record and reuse:
+        begin = length-1
+        inverse[begin-1, :width] = unit
     # Sites depend on the preceding density. Samples are independent.
-    for step in range(length):
+    for step in range(begin, length):
         t = step if forward else length - 1 - step
         old = state[second_slot * (step % 2)]
         new = state[second_slot * (1 - step % 2)]
+        if forward and not record and prefix.size and step == length-1:
+            if reuse:
+                old = prefix
+            else:
+                prefix[:] = old
         # The open boundary replaces both copies, even for one site.
         a, r = zero, unit
         incoming = previous = t
@@ -472,6 +553,12 @@ def _sweep(data, forward, linear, record, ordered, context):
             previous = t - 1 if forward else t + 1
             a = edges[incoming - 1, 0 if linear else 2]
             r = edges[incoming - 1, 1 if linear else 3]
+        # Zero map intervals have a structural -inf log redraw. Never
+        # infer absence from an underflowed positive transition.
+        # A vector of multiplications by zero costs less than a branch
+        # in the inner density loop. Avoid the log reductions across a
+        # plateau, where each addition is a transcendental operation.
+        redraw = linear or not step or edges[incoming-1, 3] > -math.inf
         aa = _mul(a, a, linear)
         ar = _mul(a, r, linear)
         rr = _mul(_mul(r, r, linear), half, linear)
@@ -482,10 +569,13 @@ def _sweep(data, forward, linear, record, ordered, context):
             flip = h if linear else np.log(h)
             stay[b] = _mul(_mul(aa, scale, linear), keep, linear)
             swap[b] = _mul(_mul(aa, scale, linear), flip, linear)
-            one[b] = _mul(_mul(ar, scale, linear), keep, linear)
-            other[b] = _mul(_mul(ar, scale, linear), flip, linear)
-            both[b] = _mul(rr, _mul(total[b], scale, linear), linear)
-        for i in range(s):
+            if redraw:
+                one[b] = _mul(_mul(ar, scale, linear), keep, linear)
+                other[b] = _mul(_mul(ar, scale, linear), flip, linear)
+                both[b] = _mul(rr, _mul(total[b], scale, linear), linear)
+        # An incoming redraw consumes and clears the preceding reduction.
+        # When it is absent the marginal arrays are already zero.
+        for i in range(s if redraw else 0):
             p = pi[i]
             for b in range(width):
                 x, y = first[i, b], second[i, b]
@@ -496,20 +586,18 @@ def _sweep(data, forward, linear, record, ordered, context):
                     v = _add(_mix_orders(one[b], other[b], y, x, linear), both[b], linear)
                     right[i, b] = v
                     second[i, b] = zero
-                if tally:
-                    if forward:
-                        # A double redraw contributes once to each slot.
-                        reset[t, 0, i, b] = _mul(p, _add(u, both[b], linear), linear)
-                        if ordered:
-                            reset[t, 1, i, b] = _mul(p, _add(v, both[b], linear), linear)
-                    else:
-                        draw1[i, b] = draw2[i, b] = zero
+                if tally and forward:
+                    # A double redraw contributes once to each slot.
+                    reset[t, 0, i, b] = _mul(p, _add(u, both[b], linear), linear)
+                    if ordered:
+                        reset[t, 1, i, b] = _mul(p, _add(v, both[b], linear), linear)
         # Across an exact zero-redraw edge the state carries through,
         # possibly reversing order, but no marginal enters the next step.
         # Keep every site cavity. Normalize the whole run at its endpoint.
         edge = t if forward else t-1
         reduce = edge < 0 or edge == len(edges) or edges[edge, 3] > -math.inf
-        total.fill(zero)
+        if reduce:
+            total.fill(zero)
         slot = 0
         for i in range(s):
             pi_i = pi[i]
@@ -521,7 +609,7 @@ def _sweep(data, forward, linear, record, ordered, context):
                 for b in range(width):
                     x = (_mix_orders(stay[b], swap[b], old[i, j, b], old[j, i, b], linear)
                          if ordered else _mul(stay[b], old[i, j, b], linear))
-                    prior = _add(x, _add(left[i, b], right[j, b], linear), linear)
+                    prior = _add(x, _add(left[i, b], right[j, b], linear), linear) if redraw else x
                     if record:
                         if forward:
                             history[t, slot, b] = prior
@@ -545,8 +633,9 @@ def _sweep(data, forward, linear, record, ordered, context):
                         draw1[i, b] = _add(draw1[i, b], _mul(reset[t, second_slot, j, b], y, linear), linear)
                         if partner:
                             draw2[j, b] = _add(draw2[j, b], _mul(reset[t, 0, i, b], y, linear), linear)
-            for b in range(width):
-                total[b] = _add(total[b], _mul(pi_i, first[i, b], linear), linear)
+            if reduce:
+                for b in range(width):
+                    total[b] = _add(total[b], _mul(pi_i, first[i, b], linear), linear)
         if not reduce:
             if forward:
                 inverse[t, :width] = unit
@@ -561,6 +650,7 @@ def _sweep(data, forward, linear, record, ordered, context):
                 p = pi[i]
                 for b in range(width):
                     count = _add(draw1[i, b], draw2[i, b], linear)
+                    draw1[i, b] = draw2[i, b] = zero
                     d = _mul(_mul(p, inverse[t, b], linear), count, linear)
                     result[i, b] += d if linear else math.exp(d)
 
@@ -578,3 +668,78 @@ def _sweep(data, forward, linear, record, ordered, context):
             for b in range(width):
                 value = _add(first[i, b], second[i, b], linear)
                 result[i, b] = _prob(_mul(pi[i], value, linear), total[b], linear)
+
+
+# Keep the compiled entry and its sample layout in the same module.
+# A direct Numba caller invalidates disk cache entries by source file.
+@njit(cache=True, nogil=True)
+def _copy_batch(rows, prepared, prior, first, stop, scores, draws, output,
+                probability, groups, endpoint, memo):
+    """One sample vector using one ordered recurrence in either numeric range."""
+    table, bg, edges, single, base, ordered, active, room = prepared
+    g = first // _LANES
+    length, s = rows.shape
+    details = output[0].size > 0 or output[6].size > 0 or output[9].size > 0
+    pairs = s*s if ordered[g] else s*(s+1)//2
+    history = np.empty((length if details else 0, pairs, _LANES))
+    roles = 1 + int(ordered[g])
+    reset = np.empty((length if draws.size and not endpoint else 0, roles, s, _LANES))
+    inverse = np.empty((length, _LANES))
+    result = np.zeros((s, _LANES))
+    log_prior = np.log(prior)
+    linear = room[g] + 8.*np.min(log_prior) > 0.
+    evidence = np.zeros(_LANES if linear else stop-first)
+    pi = prior if linear else log_prior
+    prefix = table[:0]
+    reuse = False
+    cache, coordinate = memo
+    if endpoint and coordinate.size:
+        # An update can change the numerical range. Invalidate a prefix
+        # in the other coordinate system, including at zero prior mass.
+        kind = 1 if linear else -1
+        reuse = coordinate[g] == kind
+        prefix = cache[g]
+        coordinate[g] = kind
+    if linear:
+        gl = single[g]
+    else:
+        gl = np.empty((length, 11, _LANES))
+        for t in range(length-1 if reuse else 0, length):
+            for b in range(stop-first):
+                for d in range(11):
+                    gl[t, d, b] = table[first+b, t, 12+d]
+    for b in range(stop-first):
+        evidence[b] = base[first+b]
+    data = rows, gl, edges, pi, history, result, reset, inverse, evidence, prefix, reuse, ordered[g]
+    if details:
+        weights = np.empty((_LANES, s if groups.size else 0, s))
+        partners = np.empty((s, 7, _LANES))
+        scans = np.empty((3, s, _LANES))
+        sums = np.empty((12, _LANES))
+        packed = weights, partners, scans[0], scans[1], scans[2], sums
+        work = np.empty((2*s-3 if output[9].size else 0, 7))
+        width = s if output[10].size else 0
+        matrices = np.empty((3, width, width))
+        row_work = np.empty((11, width))
+        context = (table, bg, output, first, stop-first, packed, probability, groups,
+                   work, matrices, row_work)
+        if linear:
+            _pass(data, True, True, True, None)
+            _pass(data, False, True, True, context)
+        else:
+            _pass(data, True, False, True, None)
+            _pass(data, False, False, True, context)
+    elif linear:
+        _pass(data, True, True, False, None)
+        if not endpoint:
+            _pass(data, False, True, False, None)
+    else:
+        _pass(data, True, False, False, None)
+        if not endpoint:
+            _pass(data, False, False, False, None)
+    for b in range(stop-first):
+        n = first+b
+        scores[n] = evidence[b]
+        if draws.size:
+            for i in range(s-1):
+                draws[n, i] = result[i, b] if active[n] else 0.

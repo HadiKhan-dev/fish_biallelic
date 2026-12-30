@@ -421,6 +421,21 @@ def test_whole_arm_screen_keeps_complete_contact_classes():
     assert mirrored == set(map(tuple, reverse))
 
 
+def test_donor_gain_order_preserves_equal_scores_before_tolerance_groups():
+    # Exact ties, close scores within a tie class and several exponents.
+    # Compare indices, including the input order of exact ties.
+    rng = np.random.default_rng(440)
+    gain = np.ldexp(rng.uniform(.5, 1., 817), rng.integers(-12, 12, 817))
+    gain[1::7] = 1.
+    gain[2::7] = 1. + .25*search._SCORE_TOLERANCE
+    gain[3::7] = 1. - 3.*search._SCORE_TOLERANCE
+    gain[::7] *= -1.
+    for values in (gain, gain[:1], gain[1:2], gain[:0]):
+        eligible = np.flatnonzero(values > search._SCORE_TOLERANCE)
+        expected = sorted(eligible, key=lambda i: -values[i])
+        assert path_donor._gain_order(values).tolist() == expected
+
+
 def test_contested_donor_ties_cannot_select_the_first_intersecting_word():
     paths = np.array([[0, 1, 2], [0, 1, 2], [0, 1, 2], [0, 1, 2]])
     history = []
@@ -455,3 +470,11 @@ def test_unchanged_observations_do_not_vote_twice_for_the_same_roster():
         assert len(rivals) == 1
         np.testing.assert_array_equal(selected.paths, lasting.paths)
         assert np.ptp(history[0]["scores"]) > search._SCORE_TOLERANCE
+        from haploom import path_profile
+        for nominees, prior in (([selected], rivals), (candidates, [])):
+            chosen = path_profile.compare(grid, (), None, (), nominees, [], prior)
+            assert not list(chosen.co_winners(prior))
+            price, = chosen.comparisons(prior).values()
+            # One continuing pair contributes (1+a) rather than (1-a).
+            a = .5*(1.-.015)**2
+            np.testing.assert_allclose(chosen.score-price, np.log((1.+a)/(1.-a)), rtol=1e-9, atol=1e-10)

@@ -23,8 +23,7 @@ def _exact(tables, words):
             return t[:, x, y].reshape(len(t), -1).mean(axis=1)
         joint[:, i, j] = prod(entry(b, t) for b, t in enumerate(tables))
     total = joint.sum(axis=(1, 2))
-    counts = .5 + 2.*(joint[:, :-1].sum(axis=2)/total[:, None]).sum(axis=0)
-    return np.log(total/size**2).sum(), counts/counts.sum()
+    return np.log(total/size**2).sum()
 
 
 def _close(a, b):
@@ -55,7 +54,7 @@ def test_all_greedy_steps_against_rebuilt_diploid_mixtures():
     order, scores = [], []
     for _ in pool.paths:
         choices = [i for i in range(len(pool.paths)) if i not in order]
-        candidates = [_exact(tables, pool.paths[order+[i]])[0] for i in choices]
+        candidates = [_exact(tables, pool.paths[order+[i]]) for i in choices]
         order.append(choices[int(np.argmax(candidates))])
         scores.append(max(candidates)-costs[len(order)-1])
     winner = int(np.argmax(scores))
@@ -64,10 +63,7 @@ def test_all_greedy_steps_against_rebuilt_diploid_mixtures():
     _close(score, scores[winner])
     for k in (1, 3, len(pool.paths)):
         words = pool.paths[order[:k]]
-        ll, weights = _panel(tables, words)
-        expected, frequency = _exact(tables, words)
-        _close(ll, expected)
-        _close(weights, frequency)
+        _close(_panel(tables, words), _exact(tables, words))
 
 
 @pytest.mark.parametrize("damage", [False, True])
@@ -84,20 +80,19 @@ def test_can_reuse_shared_rows_and_leave_false_local_names_unused(damage):
     with pytest.raises(LargerPanel) as need:
         roster(tables, pool, room=3)
     assert need.value.args[0] == 4
-    ix, weights, detail = roster(tables, pool)
+    ix, detail = roster(tables, pool)
     assert sorted(map(tuple, pool.paths[ix])) == list(map(tuple, words))
-    assert detail["count"] == 4 and np.all(weights > 0.)
-    _close(weights, _exact(tables, pool.paths[ix])[1])
+    assert detail["count"] == 4
+    _close(_panel(tables, pool.paths[ix]), _exact(tables, pool.paths[ix]))
     reverse = beam(widths[::-1], {}, 32)
-    rx, rw, _ = roster(tables[::-1], reverse)
-    restored = reverse.paths[rx, ::-1]
-    reorder = [next(i for i, p in enumerate(restored) if np.array_equal(p,w)) for w in pool.paths[ix]]
-    _close(weights, rw[reorder])
+    rx, reverse_detail = roster(tables[::-1], reverse)
+    assert sorted(map(tuple, reverse.paths[rx, ::-1])) == list(map(tuple, words))
+    _close(detail["score"], reverse_detail["score"])
     # Apply independent local permutations, with duplicate middle rows.
     random = np.random.default_rng(90)
     order = [random.permutation(k) for k in widths]
     renamed = [t[:, u][:, :, u] for t, u in zip(tables, order, strict=True)]
-    ri, _, _ = roster(renamed, pool)
+    ri, _ = roster(renamed, pool)
     restored = np.stack([u[row] for u, row in zip(order, pool.paths[ri].T, strict=True)], axis=1)
     assert sorted(map(tuple, restored)) == list(map(tuple, words))
 
@@ -108,7 +103,7 @@ def test_heterozygotes_alone_can_bridge_an_uninformative_middle():
     pairs = np.tile([(i,j) for i in range(4) for j in range(i)], (12, 1))
     tables = _evidence(words, widths, pairs)
     pool = beam(widths, {}, 16)
-    ix, _, _ = roster(tables, pool)
+    ix, _ = roster(tables, pool)
     assert sorted(map(tuple, pool.paths[ix])) == list(map(tuple, words))
 
 
@@ -116,7 +111,7 @@ def test_tied_beam_cut_requests_more_paths_without_claiming_a_choice():
     widths = [3, 2, 3]
     pool = beam(widths, {}, 1)
     tables = [np.ones((4,k,k)) for k in widths]
-    _, _, detail = roster(tables, pool)
+    _, detail = roster(tables, pool)
     assert detail["ties"] and not detail["unique"]
     assert detail["saturated"] and detail["widen"] and detail["overrides"]
 
@@ -129,9 +124,9 @@ def test_thirty_distinct_chromosomes_through_one_shared_label():
     tables = _evidence(words, widths, pairs)
     pool = beam(widths, {}, k)
     assert len(pool.paths) == k*k
-    ix, weights, detail = roster(tables, pool)
+    ix, detail = roster(tables, pool)
     assert sorted(map(tuple, pool.paths[ix])) == list(map(tuple, words))
-    _close(weights, np.full(k, 1./k))
+    assert detail["count"] == k
     assert detail["examined"] <= sum(widths)
     assert detail["reason"] == "bound" and not detail["omitted"]
     assert not detail["widen"] and not detail["saturated"]

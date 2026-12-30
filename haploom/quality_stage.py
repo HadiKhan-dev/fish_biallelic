@@ -78,7 +78,9 @@ def _tables(folder, identity, render, *, modules=("quality_report",)):
             target = folder / name
             if target.is_symlink() or (target.exists() and name not in prior):
                 raise FileExistsError(f"unowned results file at {target}")
-        owned = sorted(prior.keys() | set(names))
+        # Preserve the first claim of each file in linear time. The
+        # current selection remains in the caller's publication order.
+        owned = list(prior | dict.fromkeys(names))
         if len(owned) != len(prior):
             # Claim the entire addition after checking all destinations,
             # before publishing any archive a restart needs to replace.

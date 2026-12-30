@@ -114,8 +114,8 @@ def test_committing_one_change_invalidates_the_old_flanks():
     assert first[b, i, v] > .1
     paths = panel.paths.copy()
     paths[b, i] = v
-    # The order of independent bin jobs cannot change any result.
-    reverse = replace(grid, map_work=lambda work, jobs: map(work, reversed(jobs)))
+    # Only the test collects these tiny iterators, to replay bins in reverse.
+    reverse = replace(grid, map_work=lambda work, jobs: map(work, reversed(tuple(jobs))))
     moved = replace(panel, paths=paths)
     after = changes(reverse, moved)
     _check(after[b, i, panel.paths[b, i]], -first[b, i, v])

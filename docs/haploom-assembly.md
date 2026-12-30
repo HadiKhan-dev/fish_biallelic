@@ -1,5 +1,12 @@
 # Chromosome assembly in the development build
 
+**Founder count.** The development target is reliable inference through
+20 distinct founder haplotypes. The search can return a larger panel.
+Treat results above 20 as exploratory. Even within the supported range,
+poorly represented or indistinguishable founders may remain unresolved.
+An estimated count below 21 does not prove that a cross had at most 20
+founder haplotypes. Inspect carrier support and unresolved joins as well.
+
 This page documents the current consumer of [selected local panels](haploom-discovery.md).
 Module 7 is still under development. The file and recovery checks below
 cover the interface. They do not establish chromosome-scale accuracy or
@@ -45,13 +52,24 @@ grant. See the [Python API](../haploom/api.py) and
 
 A sample observed on both sides of a gap can connect local panels. This
 allows a proposed connection but does not prove a common identity.
-The likelihood uses the raw conditional ALT probabilities and orientation
-groups of the scored local rows. The shared single-redraw probability
-contributes once at a site. With failure probability φ and K local rows,
-each row has a φ/K chance of being redrawn. Copies of the same row share
-that draw. A comparison that splits a local row recomputes the row count
-for the proposed partition. The same sign uncertainty can still affect
-both resulting rows.
+The copying likelihood uses the conditional ALT probabilities and
+orientation groups of the selected local rows. Within one sample and
+site it integrates the uncertain alleles, group orientations and at
+most one named-row redraw. With failure probability φ and R local
+rows each row has a φ/R chance of being redrawn. The two copies of
+a repeated row share its allele and redraw. Splitting a local row
+changes R for that partition. Both resulting rows can still have
+a common orientation.
+
+This is a per-sample projection. The path score multiplies those
+integrated likelihoods over samples. A single uncertain founder
+allele shared by several carriers would require multiplying their
+conditional likelihoods **before** averaging over the allele. The
+difference can affect which join wins. For instance, two carriers
+with opposing observations can each be explained by a different
+value of one uncertain allele. The shared target-site refit below
+pools their evidence conditional on paths. It cannot undo an earlier
+choice of paths.
 
 For a proposed set of K founder paths, the [forward calculation](../haploom/path_sum.py)
 sums the probabilities of the possible ordered diploid histories for
@@ -61,6 +79,13 @@ probability 1 − exp(−2d). The factor two is a working scale of two
 meioses for an F2 homologue. A redraw can select the same path. This
 model does not estimate a generation label or a crossover rate.
 
+The representative read role links consecutive observed sites.
+Unobserved sites pass the role through. This first-order model can
+lose phase information from separated mates. For example, an
+independent read between the mates may give zero overlap on both
+adjacent edges even if the outer observations can share a fragment.
+One uninterrupted long molecule does not have this gap.
+
 A complete panel comparison adds the sample log likelihoods, a frequency
 adjustment and the log prior for the unordered paths, including shared
 dictionary labels. Its founder count term is −log(K(K+1)). The prior
@@ -68,33 +93,101 @@ dictionary labels. Its founder count term is −log(K(K+1)). The prior
 and does not single out a particular cross size. The frequency adjustment
 uses Jeffreys' prior for the categorical redraw distribution, giving half
 a count to each named path. Its use with expected draw counts gives a
-variational bound. The fit sums over histories conditional on fitted
-frequencies. It does not integrate exactly over all frequencies, panels
-and pedigrees together.
+variational bound for this per-sample model. The fit sums over
+histories conditional on fitted frequencies. It does not integrate
+jointly over shared founder uncertainty, frequencies, panels and
+pedigrees.
 
-The copying frequencies are fitted from expected path starts and
-redraws. After the first update a bounded secant step uses the last
-two updates to speed convergence. The method checks the original
-fixed-point residual at every step and keeps the best observed panel
-score. If the final point converges and ties the best score within the
-existing comparison tolerance, the final point wins. An earlier
-point with a higher score beyond that tolerance remains selected.
-In the selection, search and decision records, `updates` is the one-based
-sweep selected for its score and `converged` describes that point.
-`sweeps` counts all evaluations of that fit and `terminal_converged`
-reports whether the final one met the same tolerance. A false terminal
-flag means the 16-sweep allowance was exhausted. A recorded panel
-without stopping diagnostics has null values for these two fields.
-Verification still uses the retained point and the existing omission check.
+Each panel starts with equal named frequencies, regardless of which
+search proposed it. Let Z(f) be the likelihood of all observations on
+the fitted span for frequencies f conditional on a named draw.
+In log odds relative to any one path, the transformation to frequencies
+has Jacobian determinant ∏ᵢ fᵢ. With the same Jeffreys prior the log
+posterior density in these coordinates is, up to a constant,
 
-At a site, the refit evaluates joint allele assignments within two
-changes of a proposed configuration and its complement. It also
-tests linked reversals. If a different configuration has uniquely
-stronger support, the refit expands the same neighborhood around it.
-Each assignment contributes once. With at most five distinct bits
-the initial neighborhoods cover all possibilities. Beyond that size
-unexamined assignments contribute through an approximation. Marginal
-confidence can be overstated when many alternatives have weak support.
+    M(f) = log Z(f) + ½ Σᵢ log fᵢ.
+
+At fixed f, sum the posterior expected starts and redraws into each
+named path, including redraws of the same label. Write d for those
+counts. A library without observations on this span integrates to one
+and contributes no draws. A partially observed library retains the
+whole span. The EM update normalizes d + ½. A bounded secant step can
+accelerate it while preserving ascent of M. The fit stops when the
+Euclidean distance from f to the unaccelerated update is at most
+10⁻⁶ or after 16 sweeps. The search and count records give the number
+of likelihood evaluations in `sweeps` and whether the last met the
+tolerance in `converged`. An exhausted fit remains unverified.
+
+Only this last evaluated state supplies the copying frequencies and
+sample likelihoods. To compare panels, hold this history distribution
+fixed and apply Jensen's inequality before integrating over frequencies.
+For αᵢ = ½ and the multivariate beta function B, the resulting lower
+bound on the log marginal likelihood is
+
+    log Z(f) + log B(α+d) − log B(α) − Σᵢ dᵢ log fᵢ.
+
+This bound can decrease as M increases. Choosing an earlier iterate for
+its bound could select frequencies that have yet to converge. Even a
+stationary fit need not be a global optimum. Symmetric data can support
+different frequency modes, and the fitted vector cannot describe all
+their uncertainty. Interpret it as a conditional point estimate.
+
+### Refitting a founder allele
+
+The [site calculation](../haploom/path_refit.py) conditions on the
+assembled paths and removes the target interval from the flanks. A
+sample contributes one likelihood averaged over its possible pairs
+of carriers. For a vector of founder bits x this is
+
+    Qₙ(x) = Σₐᵦ qₙ(a,b) Lₙ(xₐ+xᵦ).
+
+Here q is the flanking distribution of the two ordered copies and L
+is the likelihood for the observed dosage. Aliases share a bit.
+An unexplained copy uses the background allele frequency. Two
+unexplained copies use the full background dosage distribution.
+Each distinct bit starts with equal prior odds. The reported
+marginal sums the product of the Q terms over the other bits.
+
+For K distinct bits, the work allowance for one observation is
+K³ times the number of bits needed to represent K, with room for
+at least two assignments. If every word fits, its ALT count follows
+from the word itself. The implementation sums every assignment,
+reusing the same carrier weights across consecutive markers. The
+weights inside a subset, between the subset and its complement,
+and on a single named copy are positive sums. These supply the six
+dosage contributions without subtracting nearly equal totals.
+
+When the full table would exceed the allowance, the same likelihood
+is evaluated by retaining the total number of ALT bits and the bits
+still needed by later observations. The part of each carrier law
+common to every owner pair of a given kind depends only on the total.
+These kinds are a self pair, two distinct owners, and an owner with
+one unexplained copy. Take the minimum mass across each kind. The
+remaining carrier weights are nonnegative. Sum across totals, keeping
+two labels together while an observation needs their joint state.
+Ordered evaluation is a computational device. The likelihood uses all
+the observations once. Keep a complete tied group of interactions
+together when choosing which dependencies fit.
+
+If all residual dependencies fit, this procedure is exact for the
+given flanks. Otherwise, for a particular observation and total, let
+M be its average likelihood with no retained bit fixed. Each set of
+retained bits contributes its conditional likelihood divided by M.
+Multiply these ratios by M once. Sets within an observation are
+disjoint. Sets in different observations may overlap. In particular,
+two competing explanations of a shared segment still have to agree
+on each retained founder bit. Unrepresented dependencies can bias
+the marginals in either direction.
+
+The averages for omitted dependencies use pair messages. The
+calculation removes the target sample's projected contribution in
+one update. Loops can retain indirect evidence from that sample.
+The message iteration is bounded and can end before convergence.
+The messages guide these averages without adding a second observation
+to the final likelihood. A confident marginal remains conditional on
+the chosen founder paths and does not establish global identity.
+
+### Origins shared by several offspring
 
 A frequently transmitted recombinant can look like another founder.
 The [sequence comparison](../haploom/path_novelty.py) gives all its
@@ -125,6 +218,36 @@ Assembly groups the starting dictionaries into disjoint spans. Each
 span becomes a child at the next level, continuing until one component
 remains or the evidence no longer supports a join. A shared sequence
 can serve more than one parent. A local row can also go unused.
+A library can span more children than the mesh can join. The final fit
+still uses the original map, including every zero-distance interval.
+Assembly marks unresolved boundaries as breaks in the released identities.
+
+For identity, use the final fitted paths. A library can connect bins
+only where some simultaneous permutation of the named paths changes
+its evidence. For each read order, compare entries within four groups.
+These are equal named slots, distinct named slots and each order
+of one named and one unexplained copy. Omit the latter two when the
+unexplained mass is zero. Distinct slots can use the same local row.
+An unphased heterozygote can distinguish equal from different slots
+without distinguishing the two orders of a pair.
+
+If all entries within each group agree, the library cannot orient this
+bin. This check takes at most quadratic work in the number of paths
+per library and bin. It detects full permutation symmetry. A library
+can still be indifferent to some exchanges. Competing fits and the
+balanced identity probes remain necessary.
+
+A chain of different libraries can supply a connection.
+A full redraw starts a new graph. A flat bin has no direction of its
+own. A library can link both ends across a variable middle whose libraries
+see neither end. Permuting that middle as a unit leaves the balanced
+likelihood unchanged, even when exchanging just one end loses support.
+In this case keep the fitted paths and local alleles, and mark both
+boundaries of the disconnected middle. In a `separate spans` event,
+`incidence` lists the two limiting cuts and the first bin of each adjacent
+evidence group, all zero-based. The same group can recur beyond an
+intervening group. Membership permits a link but does not prove identity.
+
 The [mesh](../haploom/path_mesh.py) uses the likelihood at each child's
 genetic midpoint, retaining its markers and the two possible read
 orders. It estimates links along chains at different spacings.
@@ -133,6 +256,14 @@ This is the number of histories competing to reach a local name, not
 an estimate or ceiling on the number of founders. A heavily reused name
 can receive more space as the search widens. Overlapping links nominate
 sequences only.
+
+The carrier proposal merges balanced groups in physical order. For
+an odd number of children the right group receives the extra child.
+A local carrier association supplies a starting point only. Reflecting
+the marker order can change this starting point and, in ambiguous cases,
+the final count. The score of an initial arrangement alone does not
+measure how well its descendants will assemble. The search is finite
+and can lose a valid alternative before the final comparison.
 
 The mesh and the carrier profiles each propose a panel. Both get
 the same fixed-count repair before a proposed deletion. A deletion
@@ -242,9 +373,28 @@ halves the maximum number of fully scored proposals so that the total
 storage for these alternatives is quadratic in the number of paths.
 At fixed count K, each refinement start allows up to 2K+3 distinct
 full refits across its rounds. That covers one complete set of K suffix
-exchanges, K rotations, two local edits and a tract change. Later rounds
-share the unused allowance. A recorded stop leaves further arrangements
+exchanges, K rotations, two local edits and a tract change. Distinct
+equal-pressure tracts share the same slots. To bound search work, their
+number must fit K and their total length, including repeated overlap,
+must fit one pass over the bins. An oversized tied class is skipped
+together and counts as one omitted class. Later rounds share the unused
+allowance. A recorded stop leaves further arrangements
 untested. A rejected proposal does not change the incumbent's evidence.
+
+To rank a permutation of paths across a junction, split the ordinary
+redraw into two equal half-steps. For redraw probability r the half-step
+has retention `sqrt(1−r)`, so two steps recover the original transition.
+At their meeting point, give a named connection i→j weight proportional
+to `sqrt(p_i p_j)`. Normalize all named contributions to their former
+total mass and leave the unexplained mass fixed. Each copy crosses
+independently. Reversing the chromosome and inverting the permutation
+gives the same contrast. A full redraw supplies no linkage information.
+
+Equal named weights give the exact fixed-weight permutation. Unequal
+weights can change a nomination even with only one informative flank,
+because the midpoint weights can differ from the fit. The contrast
+ranks proposals only. The complete candidate faces the ordinary
+chromosome score and refit, and the identity probe uses equal weights.
 
 After a count is revisited, a higher scoring panel at that count must
 pass its own comparison with a smaller panel before displacing the
@@ -291,10 +441,27 @@ nominations, not the likelihood of more distant arrangements. The
 history records skipped starts. Every nominated set reaches the same
 comparison of origins.
 
-A proposed change can come from a single block or a longer tract.
-A wider omission without a witness cannot cancel a witnessed allele
-elsewhere. An unresolved shared label in the ordinary block comparison
-or conflicting supported calls still leads to withholding.
+A proposed change can come from an individual block or from several
+disjoint tracts. The same directional loss that nominates a path change
+pairs each entry with its strongest later exit and each exit with its
+strongest earlier entry in that library. We expand conflicting edges
+to whole discovery blocks. This shortlist can miss a competing pair
+when both its ends prefer stronger partners elsewhere.
+
+We maximize the sum of the proposed pressures with an intact block
+between tracts. Multiple nominations for one interval contribute only
+their maximum. Only intervals common to every best partition enter a
+single additional omission sweep. Each target retains its own guarded
+exterior. The original chromosome fit prices the combined proposal.
+First resolve the allele direction across the best whole-panel fits.
+If those fits disagree, withhold it. A shared local sequence cannot
+confirm itself when its own conditional evidence loses. A broader
+omission can still establish the bit if the individual founder has
+replicated carrier support for that direction. Pooling indistinguishable
+copies cannot give an individual founder this support. A lone
+heterozygote can change partner when a whole tract is hidden, so it
+cannot resolve a disputed assignment on its own. A wider omission
+without a witness cannot cancel a witnessed allele elsewhere.
 
 For a winning transmission set, challenge each possible omission.
 Let Dᵢ be the private sequence contrast of row i against a mosaic of
@@ -306,10 +473,18 @@ particular marker prior odds of 1/L relative to an intact bit, for L
 markers in the span. This distributes one unit of prior odds over
 the span. It is a nuisance model for marker exposure. It cannot
 identify the length or number of physical deletions.
-The log support for omission is Sᵢ − Dᵢ, where Sᵢ is the
-sharing adjustment of the remaining founders. Normalize the sum over
-omissions against the competing origins, including the possibility that
-every row is independent. The direct fits of the subsets are recorded
+
+For m transmitted words, the log support for omitting word i is
+Rᵢ − Dᵢ. The refund Rᵢ removes that entire word from the independent
+path and count prior. It restores the cost of its dictionary starts,
+stays and switches, and includes log((m+1)/(m−1)) − log m because the
+remaining m−1 owners have (m−1)! orders. Add the sharing adjustment
+of the remaining owners relative to the incoming panel. The result
+can be negative. The origin event reports this total in
+`omission_refunds` and its sharing term in `sharing_log_ratios`.
+For the class, add log(Σᵢ exp(Rᵢ − Dᵢ) / (1 + Σᵢ exp(−Dᵢ))) to the
+transmission fit. The denominator includes the possibility that every
+row is independent. The direct fits of the subsets are recorded
 separately. Report all ties in the `origin` event. An `origin tie`
 identifies other transmitted sets that remain unresolved.
 
@@ -382,9 +557,42 @@ prolific parent. Its value contributes no extra likelihood.
 For each challenge, pool the carrier evidence for the displaced
 sequences with both read orientations and all possible partners
 present. Use the marker map to sum over possible donor histories
-of each sequence. Use a most likely history to specify the actual
-emissions, including switches inside a bin. When two histories
-describe the same sequence, represent that sequence once.
+of each sequence. A most likely history specifies the physical
+emissions, including switches inside a bin. Two histories can tie
+while spelling different words. For instance, two unoriented
+alleles with the same marginal probability can carry opposite
+bits when paired with a known partner.
+
+Average the signed likelihoods of distinct co-optimal words. Weight
+each by the conditional mass of all donor histories spelling that
+word, normalized over the retained family. Each score already
+corrects for the corresponding conditional emissions. This is an
+approximation to integrating every possible physical sequence.
+The history records the number and score range of those renderings.
+In the diagnostic count comparison, preserve available labels
+before grouping and report conflicts across the resulting range.
+
+A backward maximum certifies which distinct prefixes can still
+attain the best score. Visit their continuations depth first and
+group aliases before pricing a word. The shadow and the initial
+assignment allow `bit_length(K)²` complete renderings per side
+for K donors. In the final owner search, A nominations share
+`2 A bit_length(K)²` rendering scores. Reserve one on each side
+of every later offer. Check both complete families before fitting
+either. Rejected and superseded scores count against the same total.
+Each score fits at most three nonempty subsets of displaced roles.
+
+If the complete comparison ties or exceeds the remaining allowance,
+leave its rows unresolved and continue on independent rows. Within
+a sampling tie keep the intact-fit ranking. Overlapping proposals
+with the same priority cannot win by their position in the list.
+A later accepted edit invalidates even a disjoint comparison.
+Rebuild deferred rivals once on the
+final words, check their nomination again and use only the remaining
+allowance. This verification challenges release without opening
+a second editing pass. A stronger or tied rival can dispute a link
+or call. Unpriced rivals have no numerical gap and also participate
+in disagreement checks.
 
 Given at most two distinct extra sequences, evaluate all subsets
 including the intact panel. Refit the copying frequencies for each.
@@ -422,6 +630,23 @@ the fills under one objective. A promising local change cannot on its
 own overturn a call. Keeping the entire set allows weak changes to support
 one another across bins.
 
+A tied assignment gets its own conditional allele comparison before
+release. Keep the original biological score and count decision. Compare
+the resulting allele and source row together at each affected marker.
+A shared row can separate into two supported parts without identifying
+their connection, even inside one bin. An identity flag or segment break
+can therefore occur inside a bin without changing the map or inferring
+a crossover. A disagreement about the allele itself withholds that call.
+A disagreement in one interval does not remove support in a second
+interval when every allowed alternative retains enough copies of the
+same physical path carrying that second allele.
+
+Only distinct final ties participate. Earlier nominations and rejected
+counts cannot veto an allele. For a tied transmission, condition on its
+emitted copies once. Check the smallest retained multiplicity of each
+word over all allowed omissions. This preserves an unchanged row while
+allowing any disputed owner to challenge a connection.
+
 For feedback, the initial chromosome paths predict carriers from outside
 each held block. These predictions and the reads in the block propose
 rows for local selection. Original discovery candidates and the previous
@@ -436,20 +661,35 @@ compares counts and links on the final set of local rows. See [the comparison](.
 
 ### Marker discordance during feedback
 
-After the first selection, predict each library’s genotype from the
-other blocks, excluding the read overlap around the target block.
-The prediction uses the selected sequences, shared labels, orientation
-uncertainty and local failure probabilities. Compare the observed reads
-under this prediction with their likelihood under the cohort background.
-A ratio x becomes (1−e)x + e when a fraction e follows the background.
+After the first selection, compare two predictions of each library’s
+reads at one marker. Both use the same pilot paths, local rows,
+orientation uncertainty and row failure probabilities. For M, use the
+copy probabilities inferred from outside the block and its read guard.
+For M₀, draw both copies independently from the pilot frequencies,
+including the unexplained mass. Both predictions average over read
+order and include the ordinary cohort outlier probability.
 
-At each site, e is zero or follows an arcsine distribution on [0,1].
-Fit the incidence of the second possibility across the component.
-[Marker calibration](../haploom/path_calibration.py) integrates over e
-and leaves each library’s own likelihood factor out when calculating
-its adjustment. The pilot and incidence still use the cohort. This
-conditional estimate measures discordance without identifying its
-cause. A genuine rare allele can also disagree with an incomplete pilot.
+With probability e the marker loses the link to its flanks, giving
+likelihood (1−e)M + eM₀. The [calibration](../haploom/path_calibration.py)
+uses M/M₀ as its clean factor. If the exterior changes only which
+aliases predict an identical dosage distribution, this factor is one,
+even when the reads disagree with the dictionary.
+
+At a site e is zero or has an arcsine distribution on [0,1]. Fit the
+incidence of the latter across the component. Calculate the posterior
+mean u of e leaving out each recipient’s factor at the site. The pilot
+and fitted incidence still depend on that recipient. An uninformative
+library can inherit a nonzero u from other observations. This conditional
+model measures discordance. It cannot identify the cause or distinguish
+a real rare allele absent from the pilot from a disrupted link.
+
+For cohort likelihood Q, write a = M₀/Q. The coefficient used by the
+existing cohort-centered observation channel is r = u a/(1−u+u a).
+Indeed, for either read order and genotype likelihood L, dividing
+(1−u)L + uM₀ by Q(1−u+u a) gives (1−r)L/Q + r. This common scale
+cancels across candidates evaluated on the same pilot and marker set.
+The recipient’s reads enter the normalization through a. The history
+summarizes the applied coefficient r, set to zero on missing cells.
 
 Fit the adjustment once. Any subsequent local selection, count comparison,
 phase assignment and refit use that same observation law. The calculation
@@ -475,26 +715,52 @@ The command-line option `--feedback-rounds` can set the choice on a fresh
 fit. A continuation keeps the committed choice. To change it, copy
 through discovery and start assembly on that copy.
 
+## Work sharing
+
+The node budget covers chromosomes, joins, sample batches and temporary
+storage together. During feedback, wide blocks can use shared sample
+lanes. Shorter searches can run on separate interpreter workers while
+there are enough blocks and memory. Both placements use the same
+local selection. A blocked chromosome writer waits outside the active
+fit. Work on unrelated chromosomes can continue.
+
+Independent joins in the same level run concurrently. A worker mapping
+covers its connected component, including intervening retained sites.
+The saved marker indices remain relative to the full chromosome.
+Sibling jobs can lend idle cores to a surviving join. A single final
+join can still split work over samples. Each new proposal depends on
+the outcome of the earlier comparison, so a grant of 76 cores need
+not yield 76 continuously active cores.
+
 ## Checkpoint and recovery
 
 The [store](../haploom/path_store.py) writes one `HLPTH005` record stream
 per chromosome under `checkpoints/assembly/<contig key>/assembled`.
 A single writer holds the publication claim. The first commit binds the
 upstream local result, assembly code identity and scientific settings.
-Each completed component has its own commit. Its directory locates the
+Each completed component has its own commit. Earlier stages keep their
+own records. Resuming assembly can reuse them without writing another
+copy of the observations or the original local panels. Its directory locates the
 variable-length component table so status can check the prefix before
 reserving memory for the evidence and history. A final commit distinguishes
 a completed empty chromosome from an interrupted run.
 
 The writer can discard bytes beyond the last committed frame. Within an
-unfinished component it saves progress after a completed feedback round
-and after the full panel search. The minimum interval is five minutes.
+unfinished component it can save after each feedback round, each
+nonterminal level, the first complete search start at the root and the
+final panel search. By default saves are at least five minutes apart.
+When a wider allocation is needed, the writer first saves any completed
+level or root start that would otherwise be lost.
 Set `execution.progress_minutes` or `--progress-minutes` to zero to save at
 every eligible boundary. The interval and CPU grant are execution settings.
 
 The two provisional files `assembled.progress` and `assembled.previous`
-hold changed local selections by round and, when available, the winner
-and its competitors. The writer retires them after committing that
+hold changes to local selection by round. An intermediate save retains
+the latest children, tied families, first-level words and search history.
+A completed root start also preserves the settled panels and ordered
+competitors, with one copy of shared paths. A completed search replaces
+that state with the winner and its competitors. No pair-likelihood grids
+are stored. The writer retires both snapshots after committing that
 component. On resume it restores the latest usable snapshot, rebuilds
 the grids and computes marker calibration from the first round's dictionary.
 It warns about damaged snapshots and recomputes the component if neither
@@ -502,11 +768,19 @@ survives. Incompatible or damaged committed products still raise an error.
 
 Status reports provisional bytes separately. A copy keeps matching
 snapshots still available at transfer time. The assembly receipt records
-`feedback_reused`, `panels_reused` and `progress_bytes_written` on a fit.
+`feedback_reused`, `levels_reused`, `root_start_reused`,
+`panels_reused` and `progress_bytes_written`. Level diagnostics use
+`boundary_updates` keyed by the original cut. Apply changed rows before
+each level, then retire cuts strictly inside each completed batch.
 In `assembly_search.tsv` each selection's `changes` lists the original block
 ID and the first difference in the comparison. Reasons are `ties`,
 `candidate`, `count`, `calls`, `orientation` and `probability`.
 Keep the original workspace until the copy and its status have been checked.
+
+A report requested after individual chromosomes finish can rewrite the
+combined tables and archives for the current selection. Grouping the
+desired chromosomes in one request avoids repeated rendering. Repeated
+reporting does not append the completed fits to the checkpoint again.
 
 ## Interpreting the reports
 
@@ -519,7 +793,7 @@ Unavailable numeric fields can be blank in TSV or null in JSON.
 
 | File | Information |
 |---|---|
-| `assembly_counts.tsv` | Selected count, score and margin in nats, retained alternatives, ties, count ambiguity, omissions, verification, private support and overlapping origin counts |
+| `assembly_counts.tsv` | Selected count, score and margin in nats, retained alternatives, ties, count ambiguity, convergence, sweeps, omissions, verification, private support and overlapping origin counts |
 | `assembly_reselections.tsv` | Final local rows, original matches, call counts and the scored local candidate and row |
 | `assembly_search.tsv` | Ordered decisions and rejected proposals, with operation-specific details in JSON |
 | `assembly_segments.tsv` | Released segment limits, source components, founder counts and called or withheld cells |
@@ -594,6 +868,24 @@ Search scores are conditional on the recorded model and alternatives.
 A higher-scoring competitor can fail a sequence evidence check. Read
 the final decision together with the margin, count ambiguity and omitted
 alternatives. A zero omission count does not certify exhaustive search.
+
+`omissions` counts skipped nominations plus stopped searches on the final
+component, once per attempt. A stop can leave several nominations untested.
+A later sweep can skip the same nomination again. The search table separates
+`skipped_by_operation` from `stops_by_reason`. The latter sums to `search_stops`
+for the component. The batch with `terminal=true` summarizes work already
+in the final history. Only earlier joins contribute to `child_omissions`.
+Their count conflicts and frequency fits describe local proposals.
+
+`verified` means the selected panel's frequencies converged and the final
+search recorded no omissions. Even a well-supported panel can fail this
+strict check when a split screen limits refits. `unresolved` also covers a
+count conflict, an identity flag or a wholly unissued row. Inspect those
+separately. `untested_row_cuts` counts distinct pending founder and boundary
+pairs on the selected panel. Neither search effort nor convergence measures
+statistical confidence. The revision event's `best_fit` describes the fresh
+frequency fit with the highest revision score, including the source option.
+Ties, carrier checks and masking still govern the released calls.
 
 ## Known-truth evaluation
 

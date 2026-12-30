@@ -52,19 +52,16 @@ def _assembly_options(settings=None, *, feedback_rounds=None, saved=None):
 
 
 def _margin_stats(values):
-    """Exact finite margin summary using the standard even-sample median."""
-    vals = sorted(float(v) for v in values if v is not None and math.isfinite(float(v)))
-    n = len(vals)
-    if not n:
-        return dict(finite=0, below_one=0, minimum=None, median=None)
-    mid = n // 2
-    med = 0.5 * (vals[mid - 1] + vals[mid]) if n % 2 == 0 else vals[mid]
-    return dict(
-        finite=n,
-        below_one=sum(1 for v in vals if v < 1.0),
-        minimum=vals[0],
-        median=med,
-    )
+    """Exact finite margin summary shared by local and chromosome reports."""
+    import numpy as np
+
+    scores = np.asarray(values, dtype=np.float64)
+    # Partition the finite copy in linear time. Never reorder a caller's
+    # per-contig measurements while computing the pooled median.
+    scores = scores[np.isfinite(scores)]
+    return dict(finite=len(scores), below_one=int(np.count_nonzero(scores < 1.)),
+                minimum=float(scores.min()) if len(scores) else None,
+                median=float(np.median(scores, overwrite_input=True)) if len(scores) else None)
 
 
 def _parse_finite(text):
@@ -101,6 +98,7 @@ def _publish_assembly_dir(folder, home, state, names, family, options, budget, t
                     if name in required:
                         raise ValueError(f"missing or incomplete assembly checkpoint for {name!r}")
                     continue
+                path_store.require_panels(home, state, name, family)
                 _, _, expected, source = quality_stage._locations(
                     home, state, name, quality, state["code"]["quality"])
                 fit = source/"assessment"
@@ -169,7 +167,7 @@ def _assemble(home, root, state, names, options, code, budget, timeout_s, lanes,
 
 
 def _publish_ties(folder, budget, timeout_s, *, quality_dirs=None, fam_dir=None, disc_dirs=None,
-                  asm_dir=None, mirror=None):
+                  asm_dir=None, asm_names=(), mirror=None):
     """Select committed inputs under one publication lock, then render both views once.
 
     A later shard must see the earlier shard's finished tables even when
@@ -184,6 +182,14 @@ def _publish_ties(folder, budget, timeout_s, *, quality_dirs=None, fam_dir=None,
         for target in destinations:
             target.mkdir(parents=True, exist_ok=True)
             stack.enter_context(_exclusive(target, timeout_s))
+
+        # The cumulative assembly changes membership in place. Take its
+        # producer claim after the destinations and before a CPU lease.
+        # Writers release it before asking for either ties destination.
+        if asm_dir is not None and (asm_dir/"tables.json").is_file():
+            stack.enter_context(_exclusive(asm_dir, timeout_s))
+        else:
+            asm_dir = None
 
         inputs = []
         def committed(group, name, parent, *files):
@@ -209,7 +215,11 @@ def _publish_ties(folder, budget, timeout_s, *, quality_dirs=None, fam_dir=None,
             family = fam_dir if committed("relatedness", "", fam_dir, "summary.json") else None
             discovery = {c: path for c, path in (disc_dirs or {}).items()
                          if committed("discovery", c, path, "summary.json", "blocks.tsv")}
-            assembly = asm_dir if committed("assembly", "", asm_dir, "assembly_summary.json") else None
+            if asm_dir is not None and not committed(
+                    "assembly", tuple(asm_names), asm_dir, "assembly_summary.json", "assembly_counts.tsv"):
+                # After the writer leaves, an ownership claim without a
+                # final receipt identifies an interrupted publication.
+                raise ValueError(f"incomplete assembly tables in {asm_dir}, regenerate the assembly report")
             if not inputs:
                 return None
             # TSV margins need two doubles per block and fit. Allow expansion
@@ -220,6 +230,10 @@ def _publish_ties(folder, budget, timeout_s, *, quality_dirs=None, fam_dir=None,
                 if len(stamps) > 1:
                     workspace += stamps[1][2]
         with client.setup(workspace=workspace):
+            assembly = None
+            if asm_dir is not None:
+                from . import path_report
+                assembly = path_report.selected_summary(asm_dir, asm_names)
             rows, doc = _tie_rows(quality, quality_dirs, family, discovery, assembly)
             def render(tmp):
                 cols = (
@@ -243,7 +257,7 @@ def _publish_ties(folder, budget, timeout_s, *, quality_dirs=None, fam_dir=None,
     return dict(output=str(folder), rendered=rendered, stages=list(doc["stages"]), totals=doc["totals"])
 
 
-def _tie_rows(quality, quality_dirs, fam_dir, disc_dirs, asm_dir):
+def _tie_rows(quality, quality_dirs, fam_dir, disc_dirs, assembly):
     """Keep each producer's decisions, denominators and finite margin samples."""
     from . import local_store
 
@@ -345,19 +359,18 @@ def _tie_rows(quality, quality_dirs, fam_dir, disc_dirs, asm_dir):
             totals["unresolved"] += group["unresolved"]
             totals["omissions"] += sum(group["omissions"].values())
 
-    if asm_dir is not None:
-        doc = _read(asm_dir/"assembly_summary.json")
-        for item in (*doc["contigs"], doc["totals"]):
+    if assembly is not None:
+        for item in (*assembly["contigs"], assembly["totals"]):
             group = item["ties"]
             name = item.get("contig", "")
             rows.append(_row("contig" if name else "selection", name, "assembly",
                              "component_assembly", "component_count_and_alternatives",
-                             "assembled components", doc["conventions"]["ties"],
+                             "assembled components", assembly["conventions"]["ties"],
                              group["decisions"], group["inside_tie"], group["unresolved"],
                              group["omissions"], group["margin_nats"]))
-        stages_summary["assembly"] = doc["totals"]
+        stages_summary["assembly"] = assembly["totals"]
         for field in totals:
-            totals[field] += doc["totals"]["ties"][field]
+            totals[field] += assembly["totals"]["ties"][field]
 
     return rows, dict(
         stages=stages_summary,
@@ -605,7 +618,7 @@ def _state(home):
             state["code"]["discovery"] = state.pop("pending_discovery")
     if "pending_assembly" in state:
         from . import path_store
-        if any(path_store.info(p).bytes for p in (home/"assembly").glob("*/assembled")):
+        if any(has_commit(p, path_store._VERSION) for p in (home/"assembly").glob("*/assembled")):
             state["code"]["assembly"] = state.pop("pending_assembly")
     return state
 
@@ -640,6 +653,7 @@ def _quality_options(settings):
 
 def _check_source(settings, package, frozen, names):
     from .observations import read_inference
+    from .scenario import discovery_target
     from .simulator import _design, _identity
 
     saved_settings = read_inference(package)
@@ -651,6 +665,9 @@ def _check_source(settings, package, frozen, names):
         raise ValueError("source population count or rate policy changed")
     if _map_key(settings) != _map_key(saved_settings):
         raise ValueError("working map or rate changed")
+    # Compare stored configuration values, never measured distances.
+    if discovery_target(settings) != discovery_target(saved_settings):
+        raise ValueError("discovery.target_cm changed. Use a new run for a different block target")
     if _assembly_options(settings) != _assembly_options(saved_settings):
         raise ValueError("assembly settings changed")
     if frozen:
@@ -759,7 +776,7 @@ def _initialize(home, source, settings, budget, note, request, contigs, excluded
             # The run lock serializes admission. The shared lock
             # spans actual work, so a new revision can replace an empty
             # intent only after all earlier shards have left.
-            active = claim is not None and _share(claim)
+            active = _share(claim)
             state = _state(home) if record.is_file() else None
             if settings:
                 inputs = settings["input"]
@@ -847,7 +864,7 @@ def _initialize(home, source, settings, budget, note, request, contigs, excluded
                 if progress_info(home / "relatedness" / "pilot").bytes:
                     raise ValueError("the saved discovery pilot binds the included chromosomes")
             state["included"] = included
-            if claim is not None and "evidence" not in state["code"]:
+            if through != "init" and "evidence" not in state["code"]:
                 _intent(state, "evidence", current["evidence"], active)
             if not record.exists() or state != _read(record):
                 _publish(record, state)
@@ -1033,11 +1050,11 @@ def status(directory, *, contigs=None, checkpoints=None):
                 try:
                     key = path_store.key(state, n, binding, options)
                     snapshot = path_store.info(path, key)
+                    if snapshot.bytes and n in requested:
+                        path_store.require_panels(home, state, n, binding, complete=local[n]["state"] == "complete")
                     if snapshot.complete and n in included:
                         current.append((n, key))
                     if n in requested:
-                        if snapshot.complete and local[n]["state"] != "complete":
-                            raise ValueError("assembly requires complete local panels")
                         assembled[n] = dict(state="complete" if snapshot.complete else "partial",
                                             complete=snapshot.complete, bytes=snapshot.bytes,
                                             components=snapshot.components, key=key if snapshot.complete else None)
@@ -1260,6 +1277,7 @@ def report(directory, output, *, budget, contigs=None, reuse_records=None, timeo
         ties_info = _publish_ties(
             target / "ties", budget, timeout_s,
             quality_dirs=ties_q, fam_dir=ties_f, disc_dirs=ties_d, asm_dir=ties_a,
+            asm_names=active.get("assembly", ()),
         )
         if ties_info is not None:
             result["ties"] = ties_info
@@ -1417,10 +1435,9 @@ def _copy_plan(target, home, state, chosen, through, family, panels, assembled=N
                 largest = max(largest, local_stage._decoded_space(info))
                 payloads.append((path, info.bytes, key, local_store.verify_progress))
         if assembled:
-            if not assembled.keys() <= panels.keys():
-                raise ValueError("assembly requires committed local panels")
             options = _assembly_options(saved=state["assembly_options"])
             for c, (path, info) in assembled.items():
+                path_store.require_panels(home, state, c, actual, complete=c in panels and panels[c][1].complete)
                 key = path_store.key(state, c, actual, options)
                 largest = max(largest, (4 << 20) + info.decoded_bytes)
                 progress = {} if info.complete else path_store.pending(path)
@@ -1599,8 +1616,7 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
                 progress_minutes=progress_minutes, timeout_s=timeout_s, lanes=lanes, profile=profile)
     with invocation(root, _command, budget, options=opts) as note, (home / "layout.json").open("rb") as claim:
         state, selected, code = _initialize(home, source, settings, budget, note, reuse_records, contigs,
-                                            exclude, timeout_s, claim if stop_after != "init" else None,
-                                            stop_after)
+                                            exclude, timeout_s, claim, stop_after)
         if stop_after == "assembly":
             asm_settings = settings if settings is not None else read_inference(home/"input")
             assembly_options = _assembly_options(asm_settings, feedback_rounds=feedback_rounds,
@@ -1685,7 +1701,7 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
                                       for c in report_names}
                     result["ties"] = _publish_ties(
                         target / "ties", budget, timeout_s, quality_dirs=q_dirs, fam_dir=family_dir,
-                        disc_dirs=discovery_dirs, asm_dir=root/"assembly",
+                        disc_dirs=discovery_dirs, asm_dir=root/"assembly", asm_names=report_names,
                         mirror=root / "ties" if report_names == state["included"] else None,
                     )
         if reuse_records is not None:

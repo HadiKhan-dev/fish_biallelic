@@ -158,7 +158,7 @@ def test_only_a_supported_return_repairs_the_missing_split(mode, anchors, rounds
     if not rounds and mode == "both":
         assert np.all(result.origin[row, old[1] != repair[1]] & chromosome.REPLACED)
         event, = [e for e in result.history if e["operation"] == "revision"]
-        assert event["span"] == (1, 3) and event["gains"]["tract"] > 50.
+        assert event["spans"] == ((1, 3),) and event["gains"]["tract"] > 50.
         # The two starts converge at four owners. Check the actual 5→4
         # decision and the reverse challenge, before revising any bits.
         parent, = [e for e in result.history if e["operation"] == "parent search"]
@@ -184,6 +184,30 @@ def test_exchange_keeps_clean_rows_and_repairs_only_the_supported_interval(mode,
     result, _ = _fit(old, dosage, rounds, graded=True)
     assert sorted(map(tuple, result.calls)) == sorted(map(tuple, truth))
     assert not result.breaks and not result.withheld.any()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_two_locked_returns_are_erased_in_one_partition(reverse):
+    # Each adjacent pair of damaged blocks can confirm its own inversion.
+    # One-site or one-block changes leave the other member in the flank.
+    public = np.tile(np.repeat(np.eye(4, dtype=np.int8), WIDTH//4, axis=1), 11)
+    truth = public.copy()
+    for a,b in ((2, 4), (7, 9)):
+        truth[:2, a*WIDTH:b*WIDTH] = public[1::-1, a*WIDTH:b*WIDTH]
+    pairs = list(combinations_with_replacement(range(4), 2))*4
+    dosage = truth[pairs, :].sum(axis=1)
+    if reverse:
+        public, truth, dosage = public[:,::-1], truth[:,::-1], dosage[::-1,::-1]
+    gl, bg, seen, bp, gaps, panels, depth = _inputs(public, dosage)
+    data = path_data.prepare_data(gl, bg, seen, bp, depth=depth, outlier=RATE)
+    grid = path_search.prepare(data, panels.blocks, np.r_[0., gaps.cumsum()], MASS, map)
+    panel = path_search.fit(grid, np.tile(np.arange(4), (len(grid.rows), 1)))
+    revision, record, best = path_refit.challenge(data, panels.blocks, grid, panel)
+    calls, _, _, origin, _ = chromosome._projection(panels.blocks, grid, panel.paths, revision)
+    assert record["spans"] == ((2, 4), (7, 9))
+    np.testing.assert_array_equal(calls, truth)
+    np.testing.assert_array_equal((origin & chromosome.REPLACED) != 0, truth != public)
+    assert best.score > panel.score
 
 
 def test_rejected_end_replacement_cannot_veto_independent_fill():

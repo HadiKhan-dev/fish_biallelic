@@ -198,7 +198,7 @@ the most frequent genotype. Two expected samples suffice. The comparison
 treats differences below the dosage solver’s resolution as equality. Library QC needs an applicable
 site screen. It combines private observations with a fitted error model
 and physical read overlap. Low support can leave a test unavailable.
-The r3 center is a wrong-read fraction. Reported power limits are
+The r3 center is the estimated wrong-read fraction at zero heterozygote exposure. Reported power limits are
 working forecasts for 80% detection with fitted nuisance parameters fixed.
 The tested amplitude includes the baseline wrong-read contribution.
 The corresponding read fraction is twice the tested amplitude for related
@@ -207,6 +207,111 @@ means no crossing of the power target on the tested grid.
 A flag marks an unusual library on this chromosome. It does not identify
 a donor, a parent or an inherited region. A continuous weight changes
 founder evidence and carrier support. All samples retain their raw counts.
+
+Rules 1 through 3 estimate ordinary variation from the same cluster
+of sites in total depth and between-library dispersion. The fit starts
+at the densest range on each noise scale and gives more weight to
+observations near the fitted center. Rule 1 checks both tails
+of total depth. Rule 2 checks high dispersion. Each uses its own
+marginal width, allowing for correlation in the fit. If many sites
+share a technical problem they may dominate that population. A broad
+loss in coverage may then go undetected. If the fit fails to converge,
+the report marks these three rules unavailable.
+
+### When several copies map to one region
+
+A site with unusually high total depth can signal reads from another
+genomic copy. Nearby sites can have ordinary depth and still include
+some of those reads. Otherwise a repeated ALT contribution can look
+like a new founder. Read the two summaries together.
+
+* In `rules.tsv`, `context_cut` for r1 is the absolute displacement
+  from the fitted center that defines the largest tail with at most
+  1% expected clean observations.
+  The removal threshold `cut` also limits the estimated number of
+  clean losses to one per chromosome. These are model estimates.
+  The bounds need not hold under a misspecified depth distribution.
+* In `markers.tsv`, `extra_copy_weight` measures local support for
+  additional reads. The fit counts upper-tail observations among up to
+  seven original markers on either side. It excludes the marker itself,
+  skips unavailable measurements and stops at the chromosome ends.
+  This short range limits the spread of a warning into adjacent clean
+  sequence. The physical distance varies with marker density.
+
+The [regional calculation](../haploom/site_quality.py) compares the
+ordinary chance of an upper-tail observation with a model that allows
+a local excess. The ordinary chance includes isolated spikes. Among
+markers with a depth measurement and no upper-tail neighbour, count
+the upper-tail markers and add half a count. Divide by the number
+examined plus one. This is the predictive proportion under a
+Beta(½,½) prior. Use the larger of this proportion and the fitted
+normal upper-tail probability. Otherwise a few isolated spikes can
+make ordinary coverage nearby look like a repeated copy.
+
+The local model averages over the unknown excess rate using a
+Beta(½,½) distribution and fits the prevalence of affected windows
+on the chromosome. The weight is the model's probability that at
+least one neighbouring high observation came from the excess process.
+No neighbouring high observation gives zero weight. A blank means
+that there was no supported regional correction. Windows overlap.
+High capture efficiency can mimic extra copies, and a rate estimated
+from depth alone cannot identify a duplication.
+
+The [read likelihood](../haploom/emissions.py) uses that weight to
+allow one unassigned copy with equal chances of REF and ALT alongside
+the two inherited copies. It averages the likelihoods before applying
+library weights and the genotype outlier model. A singleton ALT among
+three copies has read fraction (1+e)/3 for error rate e. A singleton
+REF gives the complementary fraction. Both use the fitted dispersion.
+The reported genotypes and the copying paths remain diploid.
+
+This is a sensitivity adjustment. It approximates library contributions
+separately, so an extra allele shared across many carriers or many
+markers can still look too convincing. It does not reconstruct the
+additional copy or determine whether it is shared. Treat the retained
+calls inside suspect regions cautiously, particularly on long reads.
+
+### Calibrating the read evidence
+
+For the initial dosage weights, Haploom estimates a single working error
+rate from second and fourth read-sign moments across the chromosome.
+Their ratio cancels the homozygote fraction under balanced heterozygotes
+and independent reads. Weak information shrinks the estimate toward the
+2% prior. Skew and correlated errors can bias this approximation. The
+carrier recount uses the same estimate after library weighting.
+The `classifier_error` in `summary.tsv` and `rules.tsv` records this working
+rate. The separate `site_error` uses the retained sites for library QC.
+
+Rule 3 pools both homozygote directions over at least 1,000 sites
+with expected depth of at least one in either homozygote. The depth
+fit supplies continuous weights for the baseline. Uncertain
+heterozygotes can contribute apparent errors.
+For each direction let x be the expected heterozygous read depth divided
+by the combined depth in heterozygotes and that homozygote. The square
+root of the expected error fraction changes linearly with x between the
+square roots of `center` and `leakage_limit`. The fit minimizes the weighted
+sum of √(1 + r²) − 1 where r is twice the difference between square roots
+of predicted and observed wrong counts. The weights come from the depth
+fit. The Jeffreys mean for zero errors at the median exposure sets the lower
+limit. This empirical adjustment has no claim to identify a physical
+sequencing error or the source of imbalance. The rule tests excess
+misreads separately in each homozygote and combines their positive
+binomial deviances into one site score. A one-sided normal tail with
+one exposed direction and its two-dimensional counterpart with both
+give a common scale. The null is approximate because the genotype
+weights come from the same observations. None of these
+flags identifies a biological cause by itself.
+
+The library screen needs an estimate of ordinary error and the range
+of heterozygote balance among retained sites. It averages products of
+read signs, +1 for one allele and −1 for the other, over distinct
+reads. A pair of disjoint triples can come from two libraries with
+three reads each or one library with six. Each pair of libraries
+receives the product of its depths as weight. This also gives a
+private heterozygote a chance to inform the fit. Correlated errors,
+heterogeneous library laws and within-site reversal of the direction of
+bias can distort these estimates. When the two dosage classes cannot
+be separated, the affected library tests remain unavailable.
 
 Error and heterozygote balance are continuous fits. For example, 1.99%
 is an admissible error rate. Weak regularization adds half an expected
@@ -261,7 +366,7 @@ from haploom.resources import NodeBudget
 budget = NodeBudget.application(2, "2GiB")
 with assessment("observations", "chr1", budget=budget) as (fit, reader):
     tile = fit.tile(reader, 0, len(fit.kept))
-    one_person_log_probabilities = fit.predict(tile.ad, coding=tile.coding)
+    one_person_log_probabilities = fit.predict(tile.ad, coding=tile.coding, original=tile.original)
     original_depth = fit.restore(fit.depth, missing=-1)
 
 with evidence_tiles("study", "x", budget=budget) as (fit, reader, tiles):
@@ -568,6 +673,9 @@ bin/haploom discovery divided-panels --contigs chr1 --cores 1 --memory-limit 2Gi
 bin/haploom status divided-panels --json
 ```
 
+Choose a block target under `[discovery]` in the original run TOML.
+The default `target_cm = 0.25` and the narrower `target_cm = 0.1` use
+[the same partitioning rules](haploom-discovery.md#choose-discovery-block-size).
 The first call uses chr2 for the pilot and discovery. Family inference
 includes chr2 and chr1. The second call fits chr1 with the same working
 parameters. Both discovery entries are now complete, while `included`
@@ -634,6 +742,15 @@ P × bit_length(E) queries per contig per staging attempt. On restart the
 remaining ranges start after the last committed scan. One owner publishes
 the packets in genomic order. Available file handles can limit the number
 of readers and open writers even when CPU and memory are plentiful.
+
+Discovery reserves space for its worker interpreters and a typical
+active block per worker before admitting additional chromosome archives.
+The controller grants actual block, sample and chromosome workspace
+from that same budget. Under memory pressure only one chromosome may
+be active while many of its blocks run in parallel. If a larger panel
+needs more workspace, admissions pause. Progress on each active
+sibling renews its own deadline. Completed blocks can still commit.
+A stall or an error interrupts the run.
 
 One invocation has one grant. To share one grant across overlapping
 operations within an interpreter use [NodeBudget](haploom.md#sharing-a-node-between-simulation-and-painting).

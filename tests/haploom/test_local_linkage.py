@@ -91,14 +91,19 @@ def test_sparse_projection_between_observations_uses_bp_and_unequal_depth():
                               weights=np.array([[.95, .8, .3], [.9, .6, .4], [.9, .8, .7]]))
     clean = np.array([1., 1., 0.])
 
-    def gather(reader, at, *, ordered):
-        assert ordered
+    def read(reader, original):
+        at = np.searchsorted(keep, original)
         d = depth[:, at]
-        return SimpleNamespace(original=keep[at], observed=d > 0, ad=np.stack((d, d*0), axis=2),
-                               founder=gl[:, at], background=bg[:, at], coding=np.ones(len(at)),
-                               heterozygote_skew=skew[:, at])
 
-    fit = SimpleNamespace(clean=clean, positions_bp=bp, discovery=discovery, sharing=sharing, gather=gather)
+        def emit(*, ordered):
+            assert ordered
+            return SimpleNamespace(observed=d > 0, ad=np.stack((d, d*0), axis=2),
+                                   founder=gl[:, at], background=bg[:, at], coding=np.ones(len(at)),
+                                   heterozygote_skew=skew[:, at])
+
+        return SimpleNamespace(clean=clean, emit=emit)
+
+    fit = SimpleNamespace(kept=keep, positions_bp=bp, discovery=discovery, sharing=sharing, _read=read)
     at, managed = local_stage._projection(fit, None, gaps, 0, 5, map, 16)
     seen = (depth > 0) & (clean[:, None] > 0)
     _, load = local._inputs(gl, bg, seen, gaps, discovery, np.ones(5), depth, bp[keep], None, skew, sharing)
@@ -110,8 +115,11 @@ def test_sparse_projection_between_observations_uses_bp_and_unequal_depth():
         np.testing.assert_allclose(sample.block.heterozygote_skew, .4 * seen[:, at], **_TOL)
         # Lag 64 across a missing cell lies outside support. Passing through
         # the missing site itself preserves the role, the next edge resets it.
-        np.testing.assert_allclose(sample.block.persistence, [[0., .4, 1., 0.],
-                                   [0., 0., .4*4/6, .9*4/5], [0., 1., 1., 1.]], **_TOL)
+        # One Poisson tag at each end, shared versus two private.
+        def common(s):
+            return s/(s+(1-s)**2)
+        np.testing.assert_allclose(sample.block.persistence, [[0., common(.8)*2/4, 1., 0.],
+                                   [0., 0., common(.4)*4/6, common(.9)*4/5], [0., 1., 1., 1.]], **_TOL)
 
 
 @pytest.mark.parametrize("rate", [0., .13, 1.])
@@ -144,6 +152,32 @@ def test_reverse_edges_swap_alleles_and_keep_only_joint_role_support():
     expected = np.where(seen, np.where(swap, -s, s), 0.)
     np.testing.assert_allclose(axis.samples(block.heterozygote_skew), expected[:, ::-1], **_TOL)
     np.testing.assert_allclose(axis.samples(block.persistence), np.c_[np.zeros(2), rho[:, :0:-1]], **_TOL)
+
+
+def test_partial_depth_is_unmeasured_even_when_the_sum_is_zero():
+    from haploom.read_overlap import cell_depth
+
+    x = np.array([[[-1, 1], [1, -1], [-1, -1], [0, 0], [3, 4]]], np.int32)
+    np.testing.assert_array_equal(cell_depth(x), [[-1, -1, -1, 0, 7]])
+
+
+def test_molecular_edges_depend_only_on_the_two_observed_ends():
+    positions = np.array([1, 176, 351])
+    d = np.array([[1, 0, 1], [1, -1, 1], [1, 0, 1]])
+    gl = np.zeros((*d.shape, 3))
+    raw = local.LocalBlock(gl, np.full_like(gl, 1/3), d>0, np.zeros(2), heterozygote_skew=.9*np.ones_like(d))
+    upper = np.array([175, 350])
+    weights = np.array([[2/3, 1/3], [2/3, 1/3], [0., .5]])
+    b = local._linked(raw, d, positions, (upper, weights))
+    # Losing the middle base cannot rule out a surviving molecule.
+    # A non-discovery marker is absent in the initial local projection
+    # and retained, unobserved, on the chromosome feedback axis.
+    np.testing.assert_allclose(b.persistence[:, -1], [3/7, 3/7, 2/3], **_TOL)
+    ends = raw.observed[:, ::2]
+    thin = local.LocalBlock(gl[:, ::2], raw.background[:, ::2], ends, np.zeros(1),
+                            heterozygote_skew=.9*np.ones_like(ends))
+    paired = local._linked(thin, d[:, ::2], positions[::2], (upper, weights))
+    np.testing.assert_allclose(paired.persistence[:, -1], b.persistence[:, -1], **_TOL)
 
 
 def test_pilot_rebuilds_edges_for_validation_rows_and_physical_guards(monkeypatch):
@@ -179,7 +213,8 @@ def test_pilot_rebuilds_edges_for_validation_rows_and_physical_guards(monkeypatc
         return original(block, *args, **kwargs)
 
     monkeypatch.setattr(local_copy, "copying", capture)
-    _, _, known, absent, _ = local._pilot_prediction(data)
+    _, live, known, absent, _ = local._pilot_prediction(local._Validation(data))
+    assert live.all()
     np.testing.assert_allclose((known+absent).sum(-1), 1., **_TOL)
     assert len(blocks) == 2
     for b, positions in zip(blocks, ([0, 1, 10, 11], [4, 5, 6, 7]), strict=True):
@@ -190,5 +225,19 @@ def test_pilot_rebuilds_edges_for_validation_rows_and_physical_guards(monkeypatc
         expected[:, [0, positions[0]]] = 0.
         for left, right in zip(positions, positions[1:]):
             weight = sharing.weights[test, 0] if right == left+1 else 0.
-            expected[:, right] = weight*depth[test, left]/depth[test, right]
+            expected[:, right] = weight/(weight+(1-weight)**2)*depth[test, left]/depth[test, right]
         np.testing.assert_allclose(b.persistence, expected, **_TOL)
+
+    # The guard erases every predictive flank for these samples, but
+    # the original AD, observation mask and training fit are unchanged.
+    empty = replace(data, reach_bp=np.full(n, bp[-1]))
+    mixed_reach = data.reach_bp.copy()
+    mixed_reach[test[0]] = bp[-1]
+    _, use, *_ = local._pilot_prediction(local._Validation(replace(data, reach_bp=mixed_reach)))
+    assert not use[0].any() and use[1:].all()
+    def unused(*args):
+        pytest.fail("training without any independent context")
+    monkeypatch.setattr(local, "_release", unused)
+    scores = local._strict_fit(local._Validation(empty))
+    assert scores.observed == scores.informative == 0
+    assert not local.estimate_outliers([scores]).estimated

@@ -17,6 +17,19 @@ def _check(actual, expected):
     np.testing.assert_allclose(actual, expected, rtol=1.e-9, atol=1.e-10, equal_nan=False)
 
 
+def test_log_mass_sums_cover_knot_boundaries_and_impossible_paths():
+    from haploom.local_sweep import _add
+
+    # Straddle every midpoint, including the far-tail cutoff.
+    boundaries = np.r_[np.arange(0, 37, 1/16), -np.log(np.finfo(float).eps)]
+    distances = (boundaries[:, None] + [-1.e-7, 0., 1.e-7]).ravel()
+    left = np.r_[np.zeros(len(distances)), -np.inf, -np.inf, -4000.]
+    right = np.r_[-distances, -np.inf, -4., -4001.]
+    expected = np.logaddexp(left, right)
+    for a, b in ((left, right), (right, left)):
+        _check([_add(x, y, False) for x, y in zip(a, b, strict=True)], expected)
+
+
 def _data():
     panel = np.array([[0, 0, 1], [1, 0, 0]])
     gl = np.array([[[.1, .6, .3], [.3, .2, .9], [.9, .8, .1]],
@@ -560,15 +573,18 @@ def _synthetic_block(seed, n, length, k, gaps, *, depth=4., near_dup=False):
 
 
 def test_plateau_matches_log_coordinates_and_invariances():
-    # L=620 with a 601-site plateau and a three-site one.
-    length = 620
+    # A 101-site plateau leaves enough range for a positive-coordinate
+    # sweep, independently checked against forced log arithmetic.
+    length = 120
     gaps = np.full(length - 1, 0.004, dtype=float)
-    gaps[10:610] = 0.0
+    gaps[10:110] = 0.0
     gaps[3:5] = 0.0
     block, panel, f = _synthetic_block(202601, 20, length, 5, gaps, depth=6.)
     mass = 0.05
 
-    # Compare summaries with the uncompressed log-coordinate calculation.
+    prior = np.r_[(1.-mass)*f, mass]
+    assert (block.copying[-1] + 8*np.log(prior).min() > 0.).all()
+    # Compare summaries with the log-coordinate calculation.
     fast = copying(block, panel, f, mass, details=False)
     ref = _site_by_site_reference(block, panel, f, mass, details=False)
     _check(fast.log_likelihood, ref.log_likelihood)
@@ -620,7 +636,8 @@ def test_plateau_matches_log_coordinates_and_invariances():
     _check(res_t.unexplained, fast_d.unexplained[s_perm][:, ::-1, ::-1])
     _check(res_t.loss, fast_d.loss[s_perm][:, ::-1, :][:, :, k_perm])
 
-    # Extreme positive gaps require logs, even with compressed neighbours.
+    # Extreme positive gaps require logs in both runs. Confirm finite
+    # behavior and equivalence to the explicitly requested coordinates.
     tiny_gaps = np.array([0., 0., 1.e-150, 0., 0., 1.e-150, 0.])
     tiny_blk, tiny_panel, tiny_f = _synthetic_block(202603, 6, 8, 3, tiny_gaps, depth=4.)
     for m_val in (0., 0.1, 1.):
@@ -648,8 +665,16 @@ def test_proposal_counts_are_the_last_pair_but_finalists_fit_all_redraws(flat, m
     signed = np.tanh(data.log_gl[..., 0]-data.log_gl[..., 2]) * .9
     block = replace(data, heterozygote_skew=signed,
                     persistence=np.broadcast_to(np.r_[0., np.full(width-1, .76)], signed.shape))
-    score, end = _endpoint(block, rows, mass)
+    per_sample, end = _endpoint(block, rows, mass)
+    score = per_sample.sum()
     complete = copying(block, rows, np.full(4, .25), mass, details=True)
+    brief = fit_frequency(block, rows, mass, separation=True)
+    full = fit_frequency(block, rows, mass, details=True)
+    _check(brief.row_loss, full.loss.sum(axis=0).T)
+    _check(brief.draws, full.draws)
+    _check(brief.frequency, full.frequency)
+    _check(brief.log_likelihood, full.log_likelihood)
+    assert brief.copies is None and brief.loss is None and brief.library_loss is None
     _check(score, complete.log_likelihood)
     _check(end, complete.copies[block.observed.any(1), -1, :-1].sum(0))
     if flat:
@@ -822,8 +847,82 @@ def test_fitted_frequency_can_select_a_different_diplotype_mode():
             + PSEUDOCOUNT*np.log(fit.frequency/other.frequency).sum()) > 1.
 
 
+@pytest.mark.parametrize("limit", range(1, 7))
+def test_frequency_exhaustion_reports_the_returned_point(monkeypatch, limit):
+    from haploom import local_copy as model
+
+    block, panel, _ = _synthetic_block(1468, 25, 32, 4, np.zeros(31), depth=1., near_dup=True)
+    monkeypatch.setattr(model, "_STEPS", limit)
+    for details in (True, False):
+        fit = fit_frequency(block, panel, .015, details=details)
+        exact = copying(block, panel, fit.frequency, .015, details=details)
+        assert fit.iterations <= limit
+        _check(fit.draws, exact.draws)
+        _check(fit.log_likelihood, exact.log_likelihood)
+        weights = exact.draws + PSEUDOCOUNT
+        assert fit.converged == (np.max(np.abs(weights/weights.sum()-fit.frequency)) <= model._TOL)
+
+
+@pytest.mark.parametrize("mass", [0., .015])
+@pytest.mark.parametrize("flat", [True, False])
+def test_frequency_updates_reuse_only_a_fixed_label_product(monkeypatch, mass, flat):
+    from dataclasses import replace
+    from haploom import local_copy
+
+    n, length = _LANES+3, 54
+    gaps = np.zeros(length-1)
+    if not flat:
+        gaps[-1] = .0002
+    block, panel, _ = _synthetic_block(1281, n, length, 5, gaps, depth=1.2)
+    # The first batch keeps a read order, the last has no persistence.
+    # A positive gap at the final step still affects the redraw counts.
+    rho = np.zeros((n, length))
+    rho[:_LANES, 1:] = .87
+    rho[:, 12] = 0.
+    block = replace(block, persistence=rho, heterozygote_skew=np.full_like(rho, .71))
+    fit = fit_frequency(block, panel, mass, separation=True)
+    assert fit.iterations > 1
+    run = local_copy._run_slice
+    touched = []
+    draws_on_diagnostic = []
+
+    def forget(*args):
+        if args[5][6].size:  # Final per-site erasure contrasts
+            draws_on_diagnostic.append(bool(args[4].size))
+        cache, code = args[-2]
+        if code.size:
+            assert flat
+            touched.append(code[args[-1]//_LANES] != 0)
+            code[args[-1]//_LANES] = 0
+        return run(*args)
+
+    monkeypatch.setattr(local_copy, "_run_slice", forget)
+    reference = fit_frequency(block, panel, mass, separation=True)
+    assert any(touched) == flat
+    assert draws_on_diagnostic and not any(draws_on_diagnostic)
+    assert fit.converged == reference.converged
+    for name in ("frequency", "draws", "sample_log_likelihood", "row_loss"):
+        _check(getattr(fit, name), getattr(reference, name))
+
+
+def test_long_plateau_is_log_only_and_remains_finite_after_reversal():
+    length = 620
+    gaps = np.full(length - 1, .004)
+    gaps[10:610] = 0.
+    block, panel, f = _synthetic_block(202601, 20, length, 5, gaps, depth=6.)
+    assert (block.copying[-1] < 0.).all()
+    a = copying(block, panel, f, .05, details=True)
+    reflected = LocalBlock(block.log_gl[:, ::-1], block.background[:, ::-1],
+                           block.observed[:, ::-1], gaps[::-1])
+    b = copying(reflected, panel[:, ::-1], f, .05, details=True)
+    _check(a.sample_log_likelihood, b.sample_log_likelihood)
+    _check(a.log_odds, b.log_odds[:, ::-1])
+    assert np.isfinite(a.loss).all()
+
+
 def test_plateau_deletion_preserves_a_tiny_but_nonzero_competing_pair():
-    # The all-REF pair dominates this sample. Deleting its row must
+    # This is a log-only stress case. The all-REF pair dominates.
+    # Deleting its row must
     # retain the very small likelihood of the strongest surviving pair.
     length = 100
     rows = np.array([[0]*length, [1]*length])

@@ -82,18 +82,26 @@ def _enumerate(block, panel, n, probability, keep):
         for sign, alt in enumerate((p, 1-p)):
             mix = (1-alt[:, None])*table[:, :, 0] + alt[:, None]*table[:, :, 1]
             calibration[:, i, sign] = np.log(mix/(leave.sum(axis=0)*gl.max(axis=1))[:, None])
+    # One surviving homologue is equally likely to be either copy.
+    # Sum the altered emission over the original ordered paths. All
+    # other markers still carry their signed molecular contrasts.
+    survivor = ((dose[..., 0]+.5*dose[..., 1])*gl[:, 0] +
+                (dose[..., 2]+.5*dose[..., 1])*gl[:, 2])
+    library = np.where(seen, np.log((leave*survivor).sum(axis=0)/total), 0.)
     gain = np.log(scores[site, 1-panel[0], 1-panel[1]]/total)
     return dict(sample_log_likelihood=np.log(total), draws=posterior @ draws[path],
                 copies=np.einsum("p,pti->ti", posterior, counts),
                 carrier=np.einsum("p,pti->ti", posterior, counts[..., :2] > 0),
                 unknown_probability=np.einsum("p,pti->ti", posterior, absent[..., None] == site),
                 known=(known*dose).sum(axis=0), unexplained=(other*dose).sum(axis=0),
-                log_odds=odds, loss=loss, component_gain=gain[:, None], soft_known=soft_known,
+                log_odds=odds, loss=loss, library_loss=library, component_gain=gain[:, None],
+                soft_known=soft_known,
                 soft_unexplained=soft_other, row_log_likelihood=calibration)
 
 
 @pytest.mark.parametrize("reverse,flat", [(False, False), (True, False), (False, True)])
-def test_copy_details_and_shared_sign_against_all_histories(reverse, flat):
+@pytest.mark.parametrize("force_log", [False, True])
+def test_copy_details_and_shared_sign_against_all_histories(reverse, flat, force_log):
     base, panel = _data()
     order = slice(None, None, -1 if reverse else 1)
     # The second individual has a masked cell between two observed ends.
@@ -108,6 +116,11 @@ def test_copy_details_and_shared_sign_against_all_histories(reverse, flat):
     panel = panel[:, order]
     p = np.array([[.17, .63, .82], [.94, .04, .28]])[:, order]
     keep = np.array([.35, .76, .41])[order]
+    if force_log:
+        # Exercise the ordered log recurrence against actual path sums,
+        # including survivor, erasure and calibration under missingness.
+        packed = block.copying
+        block.__dict__["copying"] = (*packed[:-1], np.full_like(packed[-1], -np.inf))
     args = block, panel, [.375, .625], .2
     tree = np.tile([0, 1], (3, 1, 1))
     fit = copying(*args, details=True, tree=tree)

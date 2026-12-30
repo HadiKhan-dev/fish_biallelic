@@ -429,6 +429,7 @@ def pack_scores(data, plans, transfer, map_work, *, pair=None):
     only its assigned cells, bounded together by one packed grid.
     """
     n, length = data.observed.shape
+    observed = np.empty((len(plans), n), bool) if pair is not None else None
     common = (_view(data.log_ratio, np.float64), data.background,
               _view(data.heterozygote_skew, np.float64), _view(data.persistence, np.float64))
     costs = [max(1, len(sites)*(1+len(row.alt_probability))**2) for row, sites, _, _ in plans]
@@ -436,21 +437,25 @@ def pack_scores(data, plans, transfer, map_work, *, pair=None):
     target = max(4096, -(-n*sum(costs) // tiles))
 
     def tasks():
-        for plan, cost in zip(plans, costs, strict=True):
+        for block, (plan, cost) in enumerate(zip(plans, costs, strict=True)):
             packet = _packet(*plan, length)
             offsets = plan[3]
             columns = slice(offsets[0], offsets[-1])
             step = max(1, target // cost)
             for start in range(0, n, step):
-                yield packet, columns, start, min(start+step, n)
+                yield block, packet, columns, start, min(start+step, n)
 
     def score(task):
-        packet, columns, first, stop = task
+        block, packet, columns, first, stop = task
         _scores(*common, *packet, first, stop, transfer)
         if pair is not None:
+            # Retain coverage on the actual fitted marker set. A lack of
+            # observed bases is independent of the proposed founder rows.
+            observed[block, first:stop] = data.observed[first:stop, packet[0]].any(axis=1)
             width = packet[3].shape[1]+1
             view = transfer[first:stop, columns].reshape(stop-first, -1, width, width, 2)
             pair[first:stop, columns] = marginal_scores(view).reshape(stop-first, -1)
 
     for _ in map_work(score, tasks()):
         pass
+    return observed

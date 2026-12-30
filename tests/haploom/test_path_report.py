@@ -6,7 +6,8 @@ import weakref
 
 import numpy as np
 
-from haploom import chromosome, path_report, path_search, path_store
+from haploom import chromosome, path_data, path_report, path_resolution, path_search, path_store
+from haploom.local import LocalResult
 
 
 def _component(start, margin, *, unresolved=False, ambiguous=False, omissions=0):
@@ -26,7 +27,8 @@ def _component(start, margin, *, unresolved=False, ambiguous=False, omissions=0)
         dict(operation="count", count=1, score=19., accepted=False, dropped=[1], direct=-np.inf),
         # The final selected score includes a subsequent ownership adjustment.
         dict(operation="decision", score=11., margin=margin, count_ambiguous=ambiguous,
-             omissions=omissions, unresolved=unresolved),
+             omissions=omissions, unresolved=unresolved, child_omissions=0, stops_by_reason={},
+             untested_row_cuts=0, converged=True, sweeps=1),
     )
     return chromosome.Component(
         indices=indices, blocks=np.array([0, 1]), starts=np.array([0, 2]), paths=paths, frequency=p,
@@ -159,6 +161,16 @@ def test_one_pass_order_and_pooled_numeric_ties_are_not_count_ambiguity(tmp_path
     assert ties["margin_nats"]["finite"] == 4 and ties["margin_nats"]["below_one"] == 2
     _close(ties["margin_nats"]["median"], (2.-band)/2)
 
+    # A strict subset has three finite margins on z and just one on a.
+    # Neither the whole report nor the median of the two medians is correct.
+    larger = tmp_path/"larger"
+    path_report.write_tables(larger, iter([("z", a), ("omitted", a), ("a", b)]), include_haplotypes=False)
+    selected = path_report.selected_summary(larger, ["a", "z"])
+    assert [row["contig"] for row in selected["contigs"]] == ["z", "a"]
+    subset = selected["totals"]["ties"]
+    assert subset["decisions"] == 5 and subset["margin_nats"]["finite"] == 4
+    _close(subset["margin_nats"]["median"], (2.-band)/2)
+
 
 def test_chromosome_lifetime_and_empty_release(tmp_path):
     prior = []
@@ -183,3 +195,84 @@ def test_chromosome_lifetime_and_empty_release(tmp_path):
     assert empty["ties"]["margin_nats"]["minimum"] is None
     with np.load(tmp_path/empty["archive"], allow_pickle=False) as archive:
         assert int(archive["n_components"]) == int(archive["n_segments"]) == 0
+
+
+def _bridge(observed):
+    # Five different local rows. Only row zero crosses the first child's
+    # third cut unless the complete control is requested.
+    patterns = np.repeat(np.eye(5, dtype=np.int8), 3, axis=1)
+    width = patterns.shape[1]
+    n = observed.shape[1] // width
+    dosage = 2*np.tile(np.repeat(patterns, 8, axis=0), n)
+    gl = np.where((dosage[..., None] == np.arange(3)) | ~observed[..., None], 0., -7.)
+    axis = np.repeat(np.arange(n)*.001, width)
+    data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), observed,
+                                  1+100*np.arange(len(axis)), depth=12*observed, outlier=.001,
+                                  gaps=np.diff(axis))
+    row = chromosome._Selected(patterns, patterns.astype(float), np.ones_like(patterns, float),
+                               np.broadcast_to(np.arange(5)[:, None], patterns.shape), np.zeros(width))
+    blocks = [LocalResult(a, a+width, a+np.arange(width), None, row) for a in range(0, len(axis), width)]
+    return data, blocks, axis
+
+
+def test_width_projection_keeps_skipped_swaps_and_rotations():
+    seen = np.ones((40, 60), bool)
+    for complete in (True, False):
+        if not complete:
+            seen[8::2, 45:] = False
+            seen[9::2, :45] = False
+        data, blocks, axis = _bridge(seen)
+        grid = path_search.prepare(data, blocks, axis, .005, map)
+        extra = np.column_stack((grid.initial.paths, [0, 0, 0, 1]))
+        events = []
+        selected, _ = path_resolution.settle(grid, path_search.fit(grid, extra), events, [], 11, len(axis))
+        projection, = [e for e in events if e["operation"] == "width projection"]
+        assert len(selected.frequency) == projection["count"] == 5
+        # Four unlinked rows admit six swaps and two directions for each
+        # of four triples. Account for this pass before any later restore.
+        assert projection["omitted"] == (0 if complete else 14)
+        assert path_search.omissions(projection["edits"]) == projection["omitted"]
+
+
+def test_distant_evidence_resolves_child_without_recounting_terminal_batch(tmp_path):
+    seen = np.ones((40, 180), bool)
+    seen[8::2, 45:90] = False
+    seen[9::2, :45] = False
+    data, blocks, axis = _bridge(seen)
+    c = chromosome._assemble(data, blocks, range(len(blocks)), axis, .005, map, 0)
+    joins = [b for e in c.history if e["operation"] == "assembly level" for b in e["batches"]]
+    parent, = [b for b in joins if b["terminal"]]
+    children = [b for b in joins if not b["terminal"]]
+    first = min(children, key=lambda b: b["first"])
+    assert first["untested_row_cuts"] == 4 and first["skipped_by_operation"]["rotations"] > 0
+    assert not c.identity_flags and not parent["untested_row_cuts"]
+    assert sorted(c.paths.tolist()) == [[i]*12 for i in range(5)]
+    end = c.history[-1]
+    assert end["child_omissions"] == sum(b["untested"] for b in children) > 0
+    assert end["omissions"] == sum(e.get("omitted", 0) + (e["operation"] == "stop") for e in c.history)
+    assert end["omissions"] == sum(end["skipped_by_operation"].values()) + sum(end["stops_by_reason"].values())
+    assert end["converged"] and end["unresolved"] and not c.verified
+    revision, = [e for e in c.history if e["operation"] == "revision"]
+    assert revision["best_fit"]["converged"]
+    path_report.write_tables(tmp_path, [("bridge", chromosome.release((c,)))])
+    row, = _table(tmp_path, "counts")
+    assert int(row["child_omissions"]) == end["child_omissions"]
+    assert int(row["omissions"]) == end["omissions"] and int(row["untested_row_cuts"]) == 0
+    assert int(row["converged"]) and not int(row["verified"])
+    assert int(row["sweeps"]) == end["sweeps"]
+
+
+def test_child_rotations_stay_unresolved_without_distant_evidence():
+    # Same first child as the preceding case. Remove only the distant
+    # observations that linked rows 1 through 4 to their left flanks.
+    seen = np.ones((40, 180), bool)
+    seen[8::2, 45:] = False
+    seen[9::2, :45] = False
+    data, blocks, axis = _bridge(seen)
+    c = chromosome._assemble(data, blocks, range(len(blocks)), axis, .005, map, 0)
+    joins = [b for e in c.history if e["operation"] == "assembly level" for b in e["batches"]]
+    first = next(b for b in joins if not b["terminal"] and b["first"] == 0)
+    assert first["untested_row_cuts"] == 4 and first["skipped_by_operation"]["rotations"] > 0
+    assert {(int(c.paths[i, 0]), site) for i, site in c.identity_flags} == {(j, 45) for j in range(1, 5)}
+    assert not c.breaks
+    assert c.history[-1]["untested_row_cuts"] == 4

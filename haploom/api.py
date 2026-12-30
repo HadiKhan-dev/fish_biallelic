@@ -146,6 +146,7 @@ class Results:
                 info = path_store.info(path, key)
                 if not info.complete:
                     raise ValueError(f"missing or incomplete assembly checkpoint for {contig!r}")
+                path_store.require_panels(home, state, contig, binding)
             charged = (4 << 20) + (info.index_bytes if flags_only else info.decoded_bytes)
             with client.setup(workspace=charged):
                 if flags_only:

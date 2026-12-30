@@ -9,7 +9,7 @@ import pytest
 from haploom.dosages import cohort
 from haploom.local import LargerPanel, LocalBlock, discover
 from haploom.local_copy import copying
-from haploom.local_release import LocalContext, calibrate, fit_calibration, heldout, predictions, release
+from haploom.local_release import LocalContext, calibrate, fit_calibration, forecasts, heldout, predictions, release
 from haploom.local_search import (
     LocalCandidate,
     PanelSearch,
@@ -50,15 +50,10 @@ def test_supported_conditional_bit_and_exposure_have_different_denominators():
     search = _tied([[0, 1, 1]])
     own = release(block, search, 0.)
     np.testing.assert_array_equal(own.calls, [[0, 1, -1]])
-    # A donor's two complementary sites co-vary. The likelihood ratio
-    # for changing either is .01, and the donor weights depend on the
-    # other site. The entirely unobserved sample is outside the mixture.
-    small = .02/1.03
-    ref = np.array([1.-small, 1.-small, small])
-    ref = .25 + .25*ref/ref.mean()
-    observed = np.mean(ref*ref)
-    reversed_bit = np.mean((1.-ref)*ref)
-    error = .01*reversed_bit/(observed + .01*reversed_bit)
+    # Two supporting libraries and one contradictory observation leave
+    # odds 100:1. The equal cohort frequencies contribute no orientation
+    # information. Missing cells and the other locus add no vote.
+    error = .01/1.01
     _check(own.alt_probability, [[error, 1.-error, .5]])
     np.testing.assert_array_equal(own.supporters, [[2, 2, 0]])
     _check(own.carrier_mass, [[2, 2, 0]])
@@ -120,14 +115,19 @@ def test_phase_ties_retain_conditional_dosage_and_heldout_support_in_either_orde
     for starts in ((a,), (a, b), (b, a)):
         search = search_panel(train, max_founders=2, mass=.01, starts=starts)
         result = release(train, search, .01)
-        assert result.tied == len(starts)
+        # Supplied phases are compulsory. The same search may nominate
+        # others. Check every phase's dosage and the number integrated.
+        tied = list(predictions(result))
+        assert len(tied) == result.tied
+        assert {p.tobytes() for p in starts} <= {c.panel.tobytes() for c, *_ in tied}
         assert np.all(result.calls == -1)
         _check(result.marginal_alt(), .5)
-        for candidate, p, keep, groups in predictions(result):
+        for candidate, p, keep, groups in tied:
+            np.testing.assert_array_equal(candidate.panel.sum(axis=0), np.ones(4, int))
             fit = copying(test, candidate.panel, candidate.frequency, .01, details=True,
                           probability=p, orientation=keep, groups=groups)
             _check(fit.soft_known[..., 1] / fit.soft_known.sum(axis=2), expected)
-        terms = heldout(result, test, .01)
+        terms = heldout(forecasts(result), test, .01)
         contrasts.append(terms.failure_log_ratio)
         assert np.all(terms.failure_log_ratio < -.5)
     _check(contrasts[1], contrasts[0])
@@ -139,11 +139,11 @@ def test_tied_prediction_storage_enlarges_the_grant_without_dropping_a_leader():
     block = _block(np.ones((6, 8)))
     search = _tied(a, b)
     # Two rows fit both candidates, but their combined retained arrays
-    # need 1,504 founder bytes. Two and three slots reserve 1,024 and 2,304.
+    # need 1,504 bytes. Nine and ten slots reserve 1,296 and 1,600.
     with pytest.raises(LargerPanel) as ask:
-        release(replace(block, row_room=2), search, .01)
-    assert ask.value.args == (3,)
-    resumed = release(replace(block, row_room=3), search, .01)
+        release(replace(block, row_room=9), search, .01)
+    assert ask.value.args == (10,)
+    resumed = release(replace(block, row_room=10), search, .01)
     direct = release(block, search, .01)
     np.testing.assert_array_equal(resumed.calls, direct.calls)
     assert resumed.tied == 2
@@ -183,25 +183,16 @@ def test_normalized_context_including_repeats_plateau_missing_witness_and_gap():
         _check(odds[i, j], (sequence_prior(other, context) - sequence_prior(h, context)) * (1 - 2*h[i, j]))
 
 
-def test_one_empirical_donor_preserves_marginals_and_links_coincident_alleles():
-    # Unphased 00 and 11 homozygotes, plus one missing call and one
-    # uniformly unobserved sample. The first two columns are linked.
+def test_marker_association_is_scored_only_once_in_the_block():
+    # Homozygotes agree at the first two markers. Holding the cohort
+    # marginals fixed, only the read likelihood can use that agreement.
     g = np.array([[0, 0, 0], [0, 0, -1], [2, 2, 1], [-1, -1, -1]])
     block = _block(g, error=.02)
     words = np.array(list(product(range(2), repeat=3)), np.int8)
-    # The cohort supplies exactly 1/2 at every site. Enumerate a donor
-    # and transfer just enough REF mass to retain the marginal at 1/2.
-    q = np.array([.04/1.06, .5, 1.-.04/1.06])
-    donor = np.where(g[:3] < 0, .5, q[g[:3]])
-    mean = donor.mean(axis=0)
-    matched = 1.-(1.-donor)*.5/(1.-mean)
-    p = .5*(matched+.5)
-    base = np.where(words[:, None], p, 1.-p).prod(2).mean(1)
-    _check(base @ words, np.full(3, .5))
-    assert base[-1] > .13
+    base = np.full(len(words), 1./len(words))
     _check(np.exp(_CohortPrior(block).log_mass(words)), base)
 
-    # Independent external witnesses enter once, outside the empirical sum.
+    # An independent external prediction can still link the markers.
     probs = np.array([[.12, .83, .35], [.85, .94, .61]])
     ctx = LocalContext((probs > .5).astype(np.int8), probs, np.ones_like(probs, bool),
                        np.array([.7, .3]), 0.)
@@ -223,19 +214,26 @@ def test_whole_row_external_evidence_is_normalized_against_a_skew_cohort():
     q = np.array([[.02, .95, .5], [.96, .97, .5]])
     context = LocalContext((q > .5).astype(np.int8), q, q != .5,
                            np.array([.3, .7]), np.log(2.)/2)
-    base = np.where(rows, b, 1. - b).prod(axis=1)
+    # The complete word receives one draw from the empirical product
+    # or one draw from the uniform law. Mix once across all three sites.
+    base = .5 * (np.where(rows, b, 1. - b).prod(axis=1) + 1./len(rows))
+    empirical = _CohortPrior(block)
+    _check(np.exp(empirical.log_mass(rows)), base)
     given = np.where(rows[:, None], q, 1. - q).prod(axis=-1)
-    product_mass = base * (.5 * (given @ context.weights) + .5/8)
-    expected = product_mass / product_mass.sum()
+    outside = .5 * (given @ context.weights) + .5/8
+    tilted = outside * np.where(rows, b, 1.-b).prod(1)
+    expected = .5*(outside + tilted/tilted.sum())
     law = _CohortPrior(block, context)
     _check(np.exp(law.log_mass(rows)), expected)
     index = np.arange(len(rows))[:, None] ^ np.array([4, 2, 1])
     _check(np.exp(law.flip_log_mass(rows)), expected[index])
-    # On a site with no outside witness, the original allele odds survive.
-    _check(expected[1::2] / expected[::2], b[2] / (1. - b[2]))
+    # A skewed empirical distribution cannot price out the independent
+    # outside law, even if only one of its templates agrees with it.
+    assert (expected >= .5*outside).all()
+    _check(expected.sum(), 1.)
 
 
-def test_one_bit_release_uses_the_search_law_across_the_abstention_threshold():
+def test_a_common_allele_can_win_the_search_without_enough_reads_to_release():
     gl = np.broadcast_to([0., -3., -14.], (12, 4, 3)).copy()
     gl[:, -1] = [0., -.02, -.16]
     seen = np.ones(gl.shape[:2], bool)
@@ -245,14 +243,12 @@ def test_one_bit_release_uses_the_search_law_across_the_abstention_threshold():
     search = search_panel(block, max_founders=1, mass=.01, starts=(ref, alt))
     fit = release(block, search, .01)
     best, other = search.candidates
-    # The same count and fixed frequencies cancel exactly. Pure read
-    # evidence alone gives only ~0.87 support. Conditioning on the block's
-    # empirical base puts the alternative below the 0.1 loss threshold.
-    p = (bg[:, -1, 2] + .5 * bg[:, -1, 1]).mean()
-    expected = 1. / (1. + (1.-p) / p * np.exp(best.log_likelihood - other.log_likelihood))
+    # The whole-word prior ranks alternatives. Only independent evidence
+    # can turn a weak within-cohort contrast into a confident call.
+    expected = 1. / (1. + np.exp(best.log_likelihood - other.log_likelihood))
     _check(fit.alt_probability[0, -1], expected)
-    _check(expected, 1. / (1. + np.exp(best.objective - other.objective)))
-    assert expected < .09 and fit.calls[0, -1] == 0
+    assert 1. / (1. + np.exp(best.objective - other.objective)) < .09
+    assert expected > .11 and fit.calls[0, -1] == -1
     assert fit.supporters[0, -1] == 12 and not fit.witness.any()
 
 
@@ -328,11 +324,11 @@ def test_shared_bit_prediction_uses_one_draw_across_opposing_observations():
     test = _block([[0], [2]], error=.005 / .99)
     # Whichever bit is chosen, both populations of carriers together
     # have likelihood .99*.005. Fresh per-carrier draws would differ.
-    _check(heldout(train, test, 0.).failure_log_ratio, 0.)
+    _check(heldout(forecasts(train), test, 0.).failure_log_ratio, 0.)
     same = _block([[2], [2]], error=.005/.99)
     law = .2*.99**2 + .8*.005**2
     fair = .5*(.99**2+.005**2)
-    _check(heldout(train, same, 0.).failure_log_ratio, np.log(fair/law))
+    _check(heldout(forecasts(train), same, 0.).failure_log_ratio, np.log(fair/law))
 
 
 def test_heldout_wrong_cells_shrink_confidence_without_changing_calls_or_row_count():
@@ -343,7 +339,7 @@ def test_heldout_wrong_cells_shrink_confidence_without_changing_calls_or_row_cou
     raw = release(_block(np.zeros((2, sites)), error=np.sqrt(.06/.94)), _tied(h), 0.)
     damaged = np.zeros((12, sites), int)
     damaged[:, :7] = 2
-    terms = (heldout(raw, _block(damaged, error=.0001), 0.),)
+    terms = (heldout(forecasts(raw), _block(damaged, error=.0001), 0.),)
     fit = fit_calibration([terms])
     _check(fit.failure_rate, .5)
     assert fit.observed == damaged.size and fit.sites == sites
@@ -372,7 +368,7 @@ def test_real_crossover_does_not_mimic_a_high_support_failed_site():
 
     def estimate(training, panel, test):
         raw = release(training, _tied(panel), .001)
-        terms = (heldout(raw, test, .001),)
+        terms = (heldout(forecasts(raw), test, .001),)
         fit = fit_calibration([terms])
         return calibrate(raw, terms, fit), fit
 
@@ -417,10 +413,76 @@ def test_real_crossover_does_not_mimic_a_high_support_failed_site():
 
 def test_uninformative_folds_supply_no_calibration_evidence():
     raw = release(_block([[0], [0]]), _tied([[0]]), .02)
-    terms = (heldout(raw, _block([[-1]]), .02),)
+    terms = (heldout(forecasts(raw), _block([[-1]]), .02),)
     fit = fit_calibration([terms, ()])
     assert fit.observed == fit.sites == 0
     _check(calibrate(raw, terms, fit).calibrated_alt_probability, raw.alt_probability)
+
+
+def test_no_independent_depth_split_retains_the_chromosome_incidence():
+    from haploom.local import Projected, _Validation
+    from haploom.local_release import CalibrationTerms
+
+    # Independent contrasts in the first block support nonzero incidence.
+    first = (CalibrationTerms(np.log([9., 1./9.]), 10),)
+    block = _block([[0], [0], [2], [2]])
+    flat = Projected(block, np.ones((4, 1), int), np.array([1]), None)
+    _, none = _Validation(flat).validate(None, .002)
+    assert not none
+    law = fit_calibration([first, none])
+    _check(law.failure_rate, .5)
+    raw = release(block, _tied([[0], [1]]), .02)
+    second = calibrate(raw, none, law)
+    neutral = calibrate(raw, (CalibrationTerms(np.zeros(1), 0),), law)
+    _check(second.failure_probability, [.5])
+    _check(second.marginal_alt(), neutral.marginal_alt())
+    np.testing.assert_array_equal(second.calls, raw.calls)
+
+
+def test_validation_uses_measured_outlier_rate_without_retraining():
+    from haploom import local
+
+    # Training is held fixed. A high-support validation discrepancy
+    # can come from the observation channel instead of a shared founder bit.
+    base = _block(np.repeat([[0]*4, [2]*4], 12, axis=0), error=.0001)
+    depth = np.broadcast_to(np.arange(1, 25)[:, None], (24, 4))
+    held = local._holdout(depth, base.observed)[1]
+    base.log_gl[held[0], 1] = np.log([.0001, .0001, 1.] if held[0] < 12 else [1., .0001, .0001])
+    data = local.Projected(base, depth, np.arange(4), None)
+    fold = local._Validation(data)
+    saved = fold.nominations()
+    _, strict = fold.validate(saved, local.STRICT_RATE)
+    _, observed = fold.validate(saved, .05)
+    check = heldout(forecasts(fold.training), local._mixed(fold.split[1], .05), fold.mass)
+    _check(observed[0].failure_log_ratio, check.failure_log_ratio)
+    assert abs(strict[0].failure_log_ratio[1] - observed[0].failure_log_ratio[1]) > .01
+
+
+def test_one_linked_pair_cannot_anchor_the_next_unlinked_pair():
+    # Four equivalent orderings of reads across two disjoint molecules.
+    # Flipping one bit destroys local linkage. Reversing the pair need
+    # not change any probability, so the join remains unresolved.
+    n = 18
+    gl = np.broadcast_to(np.log([.001, .998, .001]), (n, 4, 3)).copy()
+    u = np.where(np.arange(n) % 2, .9, -.9)
+    v = np.where(np.arange(n)//2 % 2, .9, -.9)
+    b = LocalBlock(gl, np.broadcast_to([.25, .5, .25], gl.shape), np.ones((n, 4), bool), np.zeros(3),
+                   heterozygote_skew=np.stack([u, u, v, v], axis=1),
+                   persistence=np.tile([0., 1., 0., 1.], (n, 1)))
+    a = np.array([[0]*4, [1]*4], np.int8)
+    other = np.array([[0, 0, 1, 1], [1, 1, 0, 0]], np.int8)
+    _check(copying(b, a, [.5, .5], .01).log_likelihood,
+           copying(b, other, [.5, .5], .01).log_likelihood)
+    for starts in ((a,), (other,), (a, other), ()):
+        found = search_panel(b, max_founders=2, mass=.01, starts=starts)
+        out = release(b, found, .01)
+        assert len(out.calls) == 2
+        assert (out.calls == -1).all()
+        _check(out.marginal_alt(), .5)
+    # Homozygous carriers spanning both molecules establish phase.
+    gl[:5] = np.log([.998, .001, .001])
+    anchored = release(b, search_panel(b, max_founders=2, mass=.01, starts=(a,)), .01)
+    np.testing.assert_array_equal(anchored.calls, a)
 
 
 def test_shared_orientation_preserves_heterozygosity_but_cannot_name_both_rows():
@@ -436,7 +498,7 @@ def test_shared_orientation_preserves_heterozygosity_but_cannot_name_both_rows()
     assert np.all(raw.calls == -1)
     # A fair *joint* reversal predicts a heterozygote in either direction.
     # Independent fair bits would predict heterozygosity only half the time.
-    terms = heldout(raw, _block(np.ones((5, 8))), 0.)
+    terms = heldout(forecasts(raw), _block(np.ones((5, 8))), 0.)
     assert np.all(terms.failure_log_ratio < -.5)
     _check(fit_calibration([(terms,)]).failure_rate, 0.)
 
@@ -570,6 +632,27 @@ def test_nested_reversal_cannot_orient_other_rows_without_evidence(reads):
         assert np.all(np.maximum(p, 1-p) <= 1/(1+(.255/.745)**reads) + 1.e-9)
 
 
+@pytest.mark.parametrize("link, expected", [(1.2, -1), (3., 1)])
+def test_one_anchor_cannot_lend_its_certainty_to_a_branch(link, expected):
+    # A is anchored by AA. B is observed with A, C and D. Neither
+    # leaf has an independent anchor. Only AB can name the direction
+    # of BCD. At equal strength the old tree merged A into BCD first.
+    h = np.random.default_rng(5656).integers(2, size=(4, 60), dtype=np.int8)
+    h[:, 0] = 0, 1, 0, 0
+    i, j = np.array([(0, 0)]*4 + [(0, 1), (1, 2), (1, 3)]).T
+    dosage = h[i] + h[j]
+    x = _block(dosage, .001)
+    strength = np.array([8.]*4 + [link, 1.2, 1.2])
+    x.log_gl[:, 0] = np.where(dosage[:, :1] == np.arange(3), 0., -strength[:, None])
+    for order in ([0, 1, 2, 3], [3, 0, 2, 1]):
+        fit = release(x, _tied(h[order]), 0.)
+        np.testing.assert_array_equal(fit.calls[np.argsort(order), 0], [0, expected, -1, -1])
+        # With known pair identities the exact posterior is expit(link).
+        # The joint-sign approximation retains conditional bit uncertainty.
+        p = fit.marginal_alt()[order.index(1), 0]
+        assert abs(p - 1./(1.+np.exp(-link))) < .02
+
+
 def test_conflicting_bridges_share_only_their_net_orientation_support():
     from haploom.local import _mixed
 
@@ -639,7 +722,7 @@ def test_tied_different_counts_mix_likelihoods_and_transfer_to_each_own_row_coun
             value = np.exp(data.row_log_likelihood[0, i, sign, bit]) * sign_weight
             panel += value * (p[i, 0] if bit != sign else 1-p[i, 0])
             fair += value * .5
-    terms = heldout(raw, test, .03)
+    terms = heldout(forecasts(raw), test, .03)
     _check(terms.failure_log_ratio, [np.log(fair/panel), 0.])
     fit = fit_calibration([(terms,)])
     adjusted = calibrate(raw, (terms,), fit)
@@ -658,7 +741,7 @@ def test_a_fair_training_bit_contributes_no_evidence_for_a_further_redraw():
         raw = release(train, _tied(h), 0.)
         _check(raw.alt_probability[:, 0], .5)
         dosage[::3, 0] = 2
-        result = heldout(raw, _block(dosage, .001), 0.)
+        result = heldout(forecasts(raw), _block(dosage, .001), 0.)
         _check(result.failure_log_ratio[0], 0.)
 
 

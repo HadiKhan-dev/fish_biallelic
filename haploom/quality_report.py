@@ -133,7 +133,8 @@ def _markers(a, removals, histogram, totals):
             totals[common] += 1
         yield (i, bp, k, d, x, mask, flags[mask], removed[mask], a.sites.carriers[i],
                info, *frequencies, source, a.ref_total[i] if source else None,
-               a.alt_total[i] if source else None, common, depth, observed, gap, fallback)
+               a.alt_total[i] if source else None, common, depth, observed, gap, fallback,
+               a.sites.weights(i))
 
 
 def _rules(sites, histogram):
@@ -145,7 +146,8 @@ def _rules(sites, histogram):
         overlap = sum(n for mask, n in histogram.items() if name in _FLAGS[mask] and len(_FLAGS[mask]) > 1)
         reason = fit.reason if fit else sites.reason
         fields = (fit.observations, fit.center, fit.scale, fit.cut, fit.expected_clean,
-                  fit.tail_fraction, *(fit.tail_quartiles or (None,) * 3)) if fit else (None,) * 9
+                  fit.tail_fraction, *(fit.tail_quartiles or (None,) * 3),
+                  fit.classifier_error, fit.leakage_limit, fit.context_cut) if fit else (None,) * 12
         status = "applied" if applied else "unavailable"
         if not sites.enabled:
             status = "off"
@@ -270,13 +272,14 @@ def write_tables(directory, assessment) -> list[str]:
     markers = table("markers.tsv",
                     "original_index position_bp kept_index discovery_index excluded_index rule_bits flags "
                     "removed_by expected_carriers information q0 q1 q2 source ref_total alt_total common depth "
-                    "observed_samples previous_kept_gap_morgans previous_kept_fallback_bp",
+                    "observed_samples previous_kept_gap_morgans previous_kept_fallback_bp extra_copy_weight",
                     _markers(a, removals, histogram, totals))
     sites, qc, d = a.sites, a.libraries, a.fit.diagnostics
     support = "missing partial zero observed fold_bp train held max_training_depth".split()
     summary = (len(a.samples), len(a.positions_bp), len(a.kept), np.count_nonzero(a.discovery),
                len(a.positions_bp) - len(a.kept), sites.enabled, sites.applied, sites.reason,
                sites.background_reason, sites.error, *(sites.balance or (None, None)),
+               sites.fits["r3"].classifier_error if "r3" in sites.fits else None,
                qc.applied if qc else None, qc.reason if qc else None,
                sum(r.score is not None for r in qc.libraries) if qc else None,
                np.count_nonzero(qc.flagged) if qc else None, len(qc.segments) if qc else None,
@@ -289,14 +292,14 @@ def write_tables(directory, assessment) -> list[str]:
     return [
         table("summary.tsv",
               "samples original kept discovery excluded site_enabled site_applied site_reason background_reason "
-              "site_error balance_low balance_high sample_applied sample_reason assessed flagged segments "
+              "site_error balance_low balance_high classifier_error sample_applied sample_reason assessed flagged segments "
               "lag_bins source_ad source_gt common_ref common_alt common_tie "
               "minor_sites minor_ties r5_ties read_status read_reason "
               + " ".join(support), (summary,)),
         markers,
         table("rules.tsv",
               "rule status reason flagged overlap removed_alone observations center scale cut expected_clean "
-              "tail_fraction tail_q25 tail_median tail_q75", _rules(sites, histogram)),
+              "tail_fraction tail_q25 tail_median tail_q75 classifier_error leakage_limit context_cut", _rules(sites, histogram)),
         table("libraries.tsv",
               "sample_index sample qc_status reason clean_weight flagged " + " ".join(_QC) +
               " converged amplitude_at_ceiling related_capped divergent_capped " +

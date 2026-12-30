@@ -15,10 +15,11 @@ from itertools import product
 
 import numpy as np
 from numba import njit
-from scipy.special import expit, gammaln, logsumexp, softmax
+from scipy.special import expit, logsumexp, softmax
 
 from .local import _FRONTIER_BAND, WITHHOLD, LargerPanel, LocalBlock
-from .local_copy import PSEUDOCOUNT, _endpoint, _inspect, fit_frequency
+from .local_copy import PSEUDOCOUNT, _STEPS, _TOL, _endpoint, _inspect, fit_frequency
+from .local_sweep import _add
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,9 @@ class LocalCandidate:
     Scores are in nats. frequency_prior is relative to the density at
     uniform frequency within this K. Release fills loss_ambiguous on
     each tied leader where the evidence admits loss of another sequence.
+    separation is the least support for keeping the differences between
+    two rows rather than erasing one at all their distinguishing sites.
+    Rejected profiles stay in the archive with an objective of −infinity.
     """
 
     panel: np.ndarray
@@ -40,13 +44,23 @@ class LocalCandidate:
     converged: bool
     origin: str
     loss_ambiguous: np.ndarray | None = None
+    separation: float = math.inf
+    unsupported: tuple[int, ...] = ()
+
+    @property
+    def distinguishable(self):
+        return not self.unsupported
+
+    @property
+    def intact(self):
+        return self.log_likelihood + self.count_prior + self.sequence_prior + self.frequency_prior
 
 
 @dataclass(frozen=True)
 class PanelSearch:
     """Candidates in objective order, ties first. No claim of global optimality.
 
-    by_count[k] is the largest fully fitted score at k or −inf if absent.
+    by_count[k] is the best eligible fitted score at k, or −inf if none qualifies.
     omitted counts recorded screening events. No exhaustive panel count is available.
     Stop describes the exploration, distinct from frequency convergence.
     """
@@ -72,63 +86,27 @@ def _without_each(joint):
     return logsumexp(kept, axis=-1)
 
 
-def _row_law(panel, context, flips=False):
-    """Log mass and, if requested, all one-bit conditional log odds.
+def sequence_prior(panel, context=None):
+    """Log probability of an unordered set of distinct binary rows.
 
-    Start with iid rows from the normalized block law F.
-    With equal prior odds, select one ordered pair uniformly and replace
-    its target by a copy of the source with an exchangeable edit mask.
-    Integrating iid edit probability over [0,1] gives mass
-    Q(d) = 1 / ((L+1) choose(L,d)) for a specified mask of size d.
-    Sum this mixture, including both pair orientations. The K! labelings
-    have equal probability for a distinct panel. Repeated rows are a
-    separate non-identifiable outcome and collapse before evaluation.
-
-    For a bit change in row i, only its incident pairs change. Prefix and
-    suffix sums exclude i without subtracting near-equal dominant terms.
-    All flips together take O(K² L) work and scratch.
+    Draw each sequence independently from the same normalized law. Every
+    ordering has the same probability. No row can subsidize another.
     """
     k, length = panel.shape
-    mass = np.full(k, -length * math.log(2)) if context is None else context.log_mass(panel)
-    base = math.lgamma(k + 1) + float(mass.sum())
-    if flips:
-        changed = mass[:, None] if context is None else context.flip_log_mass(panel)
-        delta = np.broadcast_to(changed - mass[:, None], panel.shape)
-    if k == 1:
-        return delta * (1. - 2. * panel) if flips else base
-
-    different = panel[:, None] != panel
-    dist = different.sum(axis=-1)
-    factorial = gammaln(np.arange(length + 1) + 1)
-    edit = factorial + factorial[::-1] - math.lgamma(length + 2)
-    directed = edit[dist] - mass[:, None]
-    np.fill_diagonal(directed, -np.inf)
-    pairs = math.log(k * (k - 1))
-    normalizer = np.logaddexp(pairs, logsumexp(directed))
-    if not flips:
-        return float(base + normalizer - pairs - math.log(2))
-
-    unchanged = np.logaddexp(pairs, _without_each(directed))
-    incident = edit[dist[..., None] + 1 - 2 * different]
-    incident += np.logaddexp(-changed[:, None, :], -mass[None, :, None])
-    incident[np.arange(k), np.arange(k)] = -np.inf
-    new = np.logaddexp(unchanged[:, None], logsumexp(incident, axis=1))
-    return (1. - 2. * panel) * (delta + new - normalizer)
-
-
-def sequence_prior(panel, context=None):
-    """Log sequence code for a distinct, binary K × L panel in nats."""
-    return _row_law(panel, context)
+    log_rows = -k*length*math.log(2.) if context is None else math.fsum(context.log_mass(panel))
+    return math.lgamma(k+1) + log_rows
 
 
 def prior_odds(panel, context=None):
-    """Conditional ALT vs REF log odds [K,L] at fixed row labels.
+    """Conditional ALT vs REF log odds for each bit at fixed row labels.
 
-    These are conditional bit comparisons, including hypothetical changes
-    that would make rows equal. A complete panel refit collapses duplicates
-    and also changes the count, frequency and label-order terms.
+    Only that row's probability changes. A full panel refit collapses
+    duplicate rows and accounts for any resulting count change.
     """
-    return _row_law(panel, context, flips=True)
+    if context is None:
+        return np.zeros(panel.shape)
+    delta = context.flip_log_mass(panel) - context.log_mass(panel)[:, None]
+    return (1. - 2.*panel)*delta
 
 
 def component_odds(panel, members, context=None):
@@ -180,7 +158,8 @@ def _propose(block, panel, mass, context, origin):
     heuristic for search only. Every finalist fits the actual redraws.
     """
     k = len(panel)
-    likelihood, end = _endpoint(block, panel, mass)
+    scores, end = _endpoint(block, panel, mass)
+    likelihood = math.fsum(scores)
     w = end + PSEUDOCOUNT
     f = w / w.sum()
     value = likelihood + float(w @ np.log(k*f)) + sum(_priors(panel, context))
@@ -191,9 +170,66 @@ def _contenders(candidates, by_count):
     """Keep each count's leaders, including ties, and close alternatives."""
     best = by_count.max()
     for c in candidates:
+        if not math.isfinite(c.objective):
+            continue
         peak = by_count[len(c.panel)]
         if best - c.objective <= _FRONTIER_BAND or peak - c.objective <= _tie(peak):
             yield c
+
+
+@njit(cache=True, nogil=True)
+def _intervals(contrasts, locate):
+    """Average over a single affected row or library and its two endpoints.
+
+    Each entry is the conditional log contrast for changing that marker.
+    The sum on an interval is a composite score, since the intact copying
+    histories used to condition neighbouring markers can overlap.
+    """
+    units, width = contrasts.shape
+    total = -np.inf
+    inside = np.empty((locate, width))
+    for i in range(units):
+        end = -np.inf
+        for t in range(width):
+            # Every interval ending here starts now or extends one
+            # ending immediately to the left, even after an impossible cell.
+            end = contrasts[i, t] + np.logaddexp(0., end)
+            total = np.logaddexp(total, end)
+            if i < locate:
+                inside[i, t] = end
+        if i < locate:
+            start = -np.inf
+            for t in range(width-1, -1, -1):
+                right = np.logaddexp(0., start)
+                inside[i, t] += right
+                start = contrasts[i, t] + right
+    # Equal total weight for intact and altered bounds the score loss
+    # against either class by log(2). Each possible interval enters once.
+    count = math.log(units*width*(width+1)/2)
+    norm = np.logaddexp(count, total)
+    return inside - norm
+
+
+@njit(cache=True, nogil=True)
+def _erasure_gains(panel, contrast):
+    """Gain from suppressing row i wherever it differs from j.
+
+    Erasure leaves only the partner allele. Homozygous observations
+    compatible with either mechanism cannot establish a new row on
+    their own. Sum over all carriers before comparing the two words.
+    Skip agreements so an impossible erasure there never gives 0 × −∞.
+    """
+    k, width = panel.shape
+    gain = np.full((k, k), -np.inf)
+    for i in range(k):
+        for j in range(i):
+            a, b = 0., 0.
+            for t in range(width):
+                if panel[i, t] != panel[j, t]:
+                    a += contrast[i, t]
+                    b += contrast[j, t]
+            gain[i, j], gain[j, i] = a, b
+    return gain
 
 
 def _score(block, panel, mass, context, origin):
@@ -205,12 +241,20 @@ def _score(block, panel, mass, context, origin):
     on a simplex of different dimension. This is a regularized likelihood.
     """
     k = len(panel)
-    fit = fit_frequency(block, panel, mass)
+    fit = fit_frequency(block, panel, mass, separation=True)
     frequency = PSEUDOCOUNT * float(np.log(k * fit.frequency).sum())
     count, sequence = _priors(panel, context)
-    value = fit.log_likelihood + count + sequence + frequency
+    # A new named row needs support against erasure wherever it differs
+    # from another row. A singleton has no such comparison.
+    separation, unsupported = math.inf, ()
+    if k > 1:
+        gains = _erasure_gains(np.require(panel, np.int8, ("C", "W")), fit.row_loss).max(axis=1)
+        separation = -float(gains.max())
+        unsupported = tuple(map(int, np.flatnonzero(gains > _ROUNDING)))
+    value = -math.inf if unsupported else fit.log_likelihood + count + sequence + frequency
     return LocalCandidate(panel, fit.frequency, fit.log_likelihood, count, sequence,
-                          frequency, value, fit.converged, origin)
+                          frequency, value, fit.converged, origin, separation=separation,
+                          unsupported=unsupported)
 
 
 def _distances(panel):
@@ -231,15 +275,16 @@ def _loss_mask(panel, detail):
     composite sensitivity diagnostic. It need not equal the likelihood
     of jointly erasing a physical tract along one shared copying path.
     """
-    if len(panel) == 1:
-        return np.zeros(panel.shape, bool)
-    contrast = detail.loss.sum(axis=0).T
+    rows = np.ascontiguousarray(detail.loss.sum(axis=0).T)
+    score = _erasure_gains(np.require(panel, np.int8, ("C", "W")), rows)
+    # Localize damage for abstention only. The same evidence cannot earn
+    # a second reward in the competition between founder counts.
+    interval = _intervals(np.vstack((rows, detail.library_loss)), len(rows))
     different = panel[:, None] != panel
-    score = np.where(different, contrast[:, None], 0.).sum(axis=-1)
     plausible = score >= math.log(WITHHOLD / (1 - WITHHOLD)) - _ROUNDING
     disputed = np.any(different & plausible[..., None], axis=1)
     responsive = np.any(np.abs(detail.log_odds) > _ROUNDING, axis=0).T
-    return responsive & disputed
+    return responsive & (disputed | (interval >= math.log(WITHHOLD) - _ROUNDING))
 
 
 # Only numerical ties in nats, at the scale of the quantities compared.
@@ -332,6 +377,9 @@ def _pooled_change(panel, copies):
 
 _FLOOR = math.log(np.finfo(float).tiny)
 _MAX_REFINE = 16
+# Both soft residuals and joint edits stop on stable words. Limit
+# the cost of these approximate nominations to six updates apiece.
+_PROPOSAL_PASSES = 6
 
 
 def _word_mass(panel, logits, offsets, *, flip=False):
@@ -352,66 +400,49 @@ def _word_mass(panel, logits, offsets, *, flip=False):
     return peak[:, None] + np.log(np.where(panel, weights @ (1. / odds), weights @ odds))
 
 
-def _profiles(block):
-    """Empirical ALT profiles for an unphased relative of each active sample.
-
-    Use posterior expected ALT on one copy and the cohort on the other.
-    First retain the cohort marginal at each marker. To move mean m to b
-    with minimum changes, keep a fraction b/m of ALT when m exceeds b,
-    or (1-b)/(1-m) of REF in the other direction. The resulting affine
-    map sends m to b. A random copy halves the centered contrasts.
-    """
-    gl, seen = block.log_gl, block.observed
-    bg = np.broadcast_to(block.background, gl.shape)
-    active = seen.any(axis=1)
-    if not active.any():
-        active[:] = True
-    p = bg[..., 2] + .5*bg[..., 1]
-    eps = np.spacing(.5)
-    base = np.clip(p[active].mean(axis=0), eps, 1. - eps)
-    # Unseen cells keep their background. The empirical model is a
-    # regularizer and never an independent orientation or release witness.
-    z, h, a = np.moveaxis(gl, -1, 0)
-    peak = np.maximum(np.maximum(z, a), h)
-    with np.errstate(under="ignore"):
-        likelihood = np.exp(gl - peak[..., None])
-        likelihood *= bg
-    z, h, a = np.moveaxis(likelihood, -1, 0)
-    total = (z+a) + h
-    np.divide(a + .5*h, total, out=p, where=seen & (total > 0.))
-    p = p[active]
-    mean = p.mean(axis=0)
-    scale = np.minimum(base/np.maximum(base, mean), (1.-base)/np.maximum(1.-base, 1.-mean))
-    return base, np.clip(base + .5*scale*(p-mean), eps, 1. - eps)
-
-
 class _CohortPrior:
-    """One empirical donor per row across ranking, edits and release.
+    """One normalized word law for every row, including rare founders.
 
-    B is the equal mixture of the sample profiles, retaining the
-    fitted one-site marginals. Use F(h) = B(h) C(h) / sum_x B(x) C(x)
-    for target-excluded context C. The denominator matters across K.
-    Only C supplies independent orientation evidence.
+    Offspring need not represent the founders in equal proportions. Pool
+    the cohort product C with the uninformative product U at word level.
+    Equal weights minimize the worst log penalty for using this mixture
+    instead of either component (at most log 2 per row). Neither component
+    inspects the other proposed rows. Condition each product on any
+    independent outside prediction F before mixing. Thus CF/sum(CF)
+    and F still have equal weight even when they strongly disagree.
     """
 
     def __init__(self, block, context=None):
-        base, p = _profiles(block)
+        bg = np.broadcast_to(block.background, block.log_gl.shape)
+        active = block.observed.any(axis=1)
+        # A completely unobserved block has no informative library.
+        peers = bg[active] if active.any() else bg
+        p = (peers[..., 2] + .5*peers[..., 1]).mean(axis=0)
+        eps = np.spacing(.5)
+        p = np.clip(p, eps, 1.-eps)
         ref = np.log1p(-p)
-        self.base_odds = np.log(base) - np.log1p(-base)
-        self.logits = np.log(p) - ref
-        self.offsets = ref.sum(axis=1) - math.log(len(p))
+        self.base_odds = np.log(p)-ref
+        self.offset = ref.sum()
+        self.uniform = -len(p)*math.log(2.)
         self.external = context if context is not None and context.covered else None
         if self.external is not None:
-            self.offsets -= self.external.log_overlap(p)
+            self.offset -= self.external.log_overlap(p)
+            self.uniform = 0.
+
+    def _base(self, panel, *, flip=False):
+        cohort = panel @ self.base_odds + self.offset
+        if flip:
+            cohort = cohort[:, None] + (1.-2.*panel)*self.base_odds
+        return np.logaddexp(cohort, self.uniform) - math.log(2.)
 
     def log_mass(self, panel):
-        mass = _word_mass(panel, self.logits, self.offsets)
+        mass = self._base(panel)
         if self.external is not None:
             mass += self.external.log_mass(panel)
         return mass
 
     def flip_log_mass(self, panel):
-        mass = _word_mass(panel, self.logits, self.offsets, flip=True)
+        mass = self._base(panel, flip=True)
         if self.external is not None:
             mass += self.external.flip_log_mass(panel)
         return mass
@@ -465,7 +496,7 @@ def _soft_birth_em(cells, words, index, frequency, evidence, seed_q, site_prior_
     answer = np.full(length, -1, np.int8)
     prior = -math.log(2*n)
     rival = math.log(2*n-1)
-    for iteration in range(6):
+    for iteration in range(_PROPOSAL_PASSES):
         floor = max(.002, .04 * .4**iteration)
         for t in range(length):
             dosage[t] = min(1. - floor, max(floor, dosage[t]))
@@ -491,21 +522,25 @@ def _soft_birth_em(cells, words, index, frequency, evidence, seed_q, site_prior_
             for g in range(u):
                 for j in range(k):
                     weight[j] += pair[g, words[g, j]]
-            aggregate = self_score
+            # One shifted sum gives the log evidence and every posterior
+            # weight. Include the repeated draw, then normalize against
+            # the rival in log space even if its support is much stronger.
+            peak = max(self_score, weight.max())
+            repeat = math.exp(self_score - peak)
+            named = 0.
             for j in range(k):
-                aggregate = np.logaddexp(aggregate, weight[j])
+                weight[j] = math.exp(weight[j] - peak)
+                named += weight[j]
+            aggregate = peak + math.log(repeat + named)
             gain += max(0., aggregate-evidence[i])
-            normalizer = np.logaddexp(aggregate, rival+evidence[i])
-            twice = math.exp(self_score-normalizer)
-            once = 0.
-            for j in range(k):
-                weight[j] = math.exp(weight[j]-normalizer)
-                once += weight[j]
+            scale = math.exp(peak - _add(aggregate, rival+evidence[i], False))
+            twice = repeat*scale
+            once = named*scale
             for g in range(u):
                 mass = 0.
                 for j in range(k):
                     mass += weight[j]*words[g, j]
-                alt[g] = mass
+                alt[g] = mass*scale
             for z in range(start, stop):
                 t = site[z]
                 mass = alt[index[t]]
@@ -523,71 +558,190 @@ def _soft_birth_em(cells, words, index, frequency, evidence, seed_q, site_prior_
     return answer, gain
 
 
-def _split_seeds(panel, detail):
-    """One screen for both growth and the final all-row challenge.
+@njit(cache=True, nogil=True)
+def _children(word, single, double, odds, het, alt, both):
+    """Split one label into two, with both sequences free to change.
 
-    At each site mix the current and reversed bit with equal probability
-    per sample. This proposes a possible split, never a second observation.
+    For one copy, odds is the ALT contrast averaged over its mate.
+    For two copies, the three assignments have probabilities (1-p)^2,
+    2p(1-p), p^2. Keep that joint event instead of counting the same
+    heterozygote as two independent votes. Missing observations have
+    zero contrast. This constant-pair fit only nominates a panel.
     """
-    for i, row in enumerate(panel):
-        di = detail.log_odds[:, :, i] * (1. - 2. * row)
-        gain = (np.logaddexp(0., di) - math.log(2.)).sum(axis=0)
-        top = float(gain.max())
-        if top > _ROUNDING:
-            yield i, di, np.flatnonzero(gain >= top - _tie(top))
+    n, width = odds.shape
+    log_two = math.log(2.)
+    gain = np.zeros(width)
+    field = np.zeros((3, width))
+    copies = 0.
+    for i in range(n):
+        copies += single[i]+2.*double[i]
+        for t in range(width):
+            change = (1-2*word[t])*odds[i, t]
+            once = _add(0., change, False) - log_two
+            gain[t] += single[i]*once + double[i]*(both[i, t]-alt[i, t]*word[t])
+            # The joint 11 vs 00 contrast is independent of how the
+            # copies were divided between the two children.
+            field[2, t] += single[i]*odds[i, t] + double[i]*alt[i, t]
+
+    # Start by splitting equally on the strongest site. At an
+    # indistinguishable pivot use canonical site order.
+    peak = gain.max()
+    pivot = 0
+    while gain[pivot] < peak-_ROUNDING:
+        pivot += 1
+    left, right = word.copy(), word.copy()
+    right[pivot] ^= 1
+    share = .5
+    terms = np.empty((n, 5))
+    for step in range(_PROPOSAL_PASSES+1):
+        # For fixed children the five complete sequence likelihoods do
+        # not depend on their share. Normalize single and double carriers
+        # separately. The largest term in each group then equals one.
+        ll = 0.
+        for i in range(n):
+            x = y = xx = xy = yy = 0.
+            for t in range(width):
+                u, v = left[t]-word[t], right[t]-word[t]
+                x += u*odds[i, t]
+                y += v*odds[i, t]
+                xx += u*alt[i, t]
+                yy += v*alt[i, t]
+                xy += het[i, t]-word[t]*alt[i, t] if u != v else u*alt[i, t]
+            one, two = max(x, y), max(xx, xy, yy)
+            ll += single[i]*one + double[i]*two
+            terms[i, 0], terms[i, 1] = math.exp(x-one), math.exp(y-one)
+            terms[i, 2] = math.exp(xx-two)
+            terms[i, 3] = 2.*math.exp(xy-two)
+            terms[i, 4] = math.exp(yy-two)
+
+        # Even with stable words a change in share can expose the next
+        # allele. Fit it before comparing the words or returning a rank.
+        # As in the full fit, charge a half count per label.
+        for _ in range(_STEPS):
+            a, b = 1.-share, share
+            count = PSEUDOCOUNT
+            for i in range(n):
+                x, y, xx, xy, yy = terms[i]
+                count += single[i]*b*y/(a*x+b*y)
+                count += double[i]*b*(a*xy+2.*b*yy)/(a*a*xx+a*b*xy+b*b*yy)
+            updated = count/(copies+2.*PSEUDOCOUNT)
+            difference = abs(updated-share)
+            share = updated
+            if difference <= _TOL:
+                break
+
+        a, b = 1.-share, share
+        field[:2].fill(0.)
+        for i in range(n):
+            x, y, xx, xy, yy = terms[i]
+            one, two = a*x+b*y, a*a*xx+a*b*xy+b*b*yy
+            ll += single[i]*math.log(one) + double[i]*math.log(two)
+            if step == _PROPOSAL_PASSES:
+                continue
+            wa, wb = single[i]*a*x/one, single[i]*b*y/one
+            aa = double[i]*a*a*xx/two
+            ab = double[i]*a*b*xy/two
+            bb = double[i]*b*b*yy/two
+            # Scores for 10, 01, 11 relative to 00 at each site.
+            for t in range(width):
+                cross = ab*het[i, t]
+                field[0, t] += wa*odds[i, t]+aa*alt[i, t]+cross
+                field[1, t] += wb*odds[i, t]+bb*alt[i, t]+cross
+        if step == _PROPOSAL_PASSES:
+            break
+        changed = False
+        for t in range(width):
+            old = left[t]+2*right[t]
+            best = 0
+            score = 0.
+            for j in range(3):
+                if field[j, t] > score+_ROUNDING:
+                    best, score = j+1, field[j, t]
+            if score > (field[old-1, t] if old else 0.) + _ROUNDING:
+                left[t], right[t] = best % 2, best // 2
+                changed = True
+        if not changed:
+            break
+    return left, right, ll
 
 
-def _split_births(panel, detail, omit):
-    """Rank multi-site extensions of the strongest split on each row."""
-    length = panel.shape[1]
-    existing = {row.tobytes() for row in panel}
-    scored = {}
-    for i, di, tied_t in _split_seeds(panel, detail):
-        active = np.any(np.abs(di) > _ROUNDING, axis=1)
-        if not active.any():
+def _split_evidence(table):
+    """Every parent sees the same dosage contrasts and balanced double draw."""
+    gl = np.maximum(table[..., :7], _FLOOR)
+    het = gl[..., 1]-gl[..., 0]
+    alt = gl[..., 2]-gl[..., 0]
+    log_two = math.log(2.)
+    both = np.logaddexp(np.logaddexp(0., alt), log_two+het)-2.*log_two
+    return gl, het, alt, both, alt-2.*het, gl[..., 4]-gl[..., 3]
+
+
+def _independent(map_work, count, evaluate):
+    """Score disjoint nominations on the same worker lanes as sample batches."""
+    results = [None]*count
+
+    def compute(i):
+        results[i] = evaluate(i)
+
+    for _ in map_work(compute, range(count)):
+        pass
+    return results
+
+
+def _split_panels(evidence, candidate, mass, prior, omit, *, growth, map_work=map):
+    """Separate the two descendants of each parent, ranked by expected improvement."""
+    panel = candidate.panel
+    k, width = panel.shape
+    gl, het, alt, both, bend, unknown = evidence
+    n = len(gl)
+    single = np.empty((k, n))
+    double = np.empty_like(single)
+    odds = np.empty((k, n, width))
+    ids = np.arange(k)
+    for take, pair in _responsibilities(gl, panel, candidate.frequency, mass):
+        double[:, take] = pair[:, ids, ids].T
+        pair[:, ids, ids] = 0.
+        named = pair[:, :k, :k]
+        total = named.sum(2)
+        unseen = pair[:, :k, k]
+        weight = total + unseen
+        single[:, take] = 2.*weight.T
+        # Normalize only conditional partner probabilities. A row with
+        # no single-copy assignment receives no single-copy weight.
+        term = total[..., None]*het[take, None, :] + (named @ panel)*bend[take, None, :]
+        term += unseen[..., None]*unknown[take, None, :]
+        np.divide(term, weight[..., None], out=term, where=weight[..., None] > 0.)
+        odds[:, take] = term.swapaxes(0, 1)
+
+    def split(i):
+        return _children(panel[i], single[i], double[i], odds[i], het, alt, both)
+
+    old = prior.log_mass(panel)
+    ranked = []
+    for i, (a, b, score) in enumerate(_independent(map_work, k, split)):
+        if np.array_equal(a, b):
             continue
-        seeds = (int(tied_t[0]), int(tied_t[-1])) if len(tied_t) > 1 else (int(tied_t[0]),)
-        covered = set()
-        for t0 in seeds:
-            if t0 in covered:
-                continue
-            mask = np.zeros(length, bool)
-            mask[t0] = True
-            alpha = 0.25
-            for _ in range(8):
-                s = di[:, mask].sum(axis=1)
-                w = expit(np.clip(s + math.log(alpha / (1.0 - alpha)), -40.0, 40.0))
-                w = np.where(active, w, 0.0)
-                score_t = w @ di
-                new_mask = score_t > _ROUNDING
-                if not new_mask.any() or np.array_equal(new_mask, mask):
-                    break
-                mask = new_mask
-                alpha = float(np.clip(w[active].mean(), 0.02, 0.5))
-            covered.update(int(x) for x in np.flatnonzero(mask))
-            s = di[:, mask].sum(axis=1)
-            mix_ll = float(np.logaddexp(math.log(1.0 - alpha), math.log(alpha) + s)[active].sum())
-            if mix_ll <= _ROUNDING:
-                continue
-            row = (panel[i] ^ mask.astype(np.int8)).astype(np.int8)
-            key = row.tobytes()
-            if key not in existing:
-                scored[key] = max(mix_ll, scored.get(key, -math.inf))
-
-    # Grow along at most two distinct alternatives (either homologue).
-    # Scoring all tied rows at every count is quartic in K. Break only
-    # proposal ties by canonical sequence, never ties in the fitted law.
-    # The final neighborhood separately challenges every row once.
-    ranked = sorted(scored, key=lambda key: (-scored[key], key))
-    if len(ranked) >= 2:
-        cutoff = scored[ranked[1]]
-        tied = [key for key in ranked if abs(scored[key] - cutoff) <= _tie(cutoff)]
-        strict = [key for key in ranked if scored[key] > cutoff + _tie(cutoff)]
-        chosen = strict + sorted(tied)[:2 - len(strict)]
-        omit("tied split births", len(strict) + len(tied) - len(chosen))
-        omit("lower split births", len(ranked) - len(strict) - len(tied))
-        ranked = chosen
-    return [np.frombuffer(key, dtype=np.int8) for key in ranked]
+        children = np.stack((a, b))
+        value = score + prior.log_mass(children).sum() - old[i]
+        ranked.append((value, i, children))
+    if not ranked:
+        return
+    # Keep the first two placements at either opportunity, including
+    # non-identical runners-up. A full tie can cost K fits. Challenge
+    # the whole tied set once at the fitted leader. Repeating that at
+    # every count would be quartic.
+    ranked.sort(key=lambda item: -item[0])
+    slots = min(2, len(ranked))
+    boundary = ranked[slots-1][0]
+    margin = _tie(boundary)
+    best = [x for x in ranked if x[0] > boundary+margin]
+    tied = [x for x in ranked if abs(x[0]-boundary) <= margin]
+    omit("lower split births", len(ranked)-len(best)-len(tied))
+    if growth:
+        tied.sort(key=lambda x: x[1])
+        omit("tied split births", len(tied)+len(best)-slots)
+        tied = tied[:slots-len(best)]
+    for _, i, children in best + tied:
+        yield np.vstack((np.delete(panel, i, axis=0), children))
 
 
 @njit(cache=True, nogil=True)
@@ -772,8 +926,8 @@ def _phase_rewire_candidates(panel, detail, table):
     return proposals
 
 
-def _proposals(table, observed, cells, candidate, detail, site_prior_odds, omit):
-    """Nominate residual rows via coalescent splits, soft-EM births, mosaics and disjoint pairs."""
+def _proposals(table, observed, cells, candidate, detail, site_prior_odds, omit, map_work):
+    """Nominate residual rows from soft assignments, mosaics and disjoint pairs."""
     panel, frequency = candidate.panel, candidate.frequency
     length = table.shape[1]
     seen = np.asarray(observed, dtype=bool)
@@ -791,11 +945,7 @@ def _proposals(table, observed, cells, candidate, detail, site_prior_odds, omit)
             seen_add.add(key)
             additions.append(row)
 
-    # 1. Multi-site EM row splits for close/coalescent missing founders.
-    for row in _split_births(panel, detail, omit):
-        push(row)
-
-    # 2. Soft-EM residual births from complementary unexplained focal signals.
+    # Soft-EM residual births from complementary unexplained focal signals.
     g = np.maximum(table[..., 3:5], _FLOOR)
     partner = _partner_scores(g[..., 0], g[..., 1], panel) + np.log(frequency)
     one_partner = logsumexp(partner, axis=1)
@@ -823,7 +973,7 @@ def _proposals(table, observed, cells, candidate, detail, site_prior_odds, omit)
     words, index = np.unique(panel.T, axis=0, return_inverse=True)
     words = np.ascontiguousarray(words)
     index = np.ascontiguousarray(index.reshape(-1), dtype=np.int64)
-    soft_scored = []
+    seeds = []
     for s in focals:
         ranked = np.argsort(-partner[s], kind="stable")
         top_p = float(partner[s, ranked[0]])
@@ -832,13 +982,17 @@ def _proposals(table, observed, cells, candidate, detail, site_prior_odds, omit)
         odds = np.diff(np.maximum(table[s, :, :3], _FLOOR), axis=1)
         for j in tied[:2]:
             q_sub = expit(np.clip(odds[np.arange(length), panel[j]], -40.0, 40.0))
-            row, gain_est = _soft_birth_em(cells, words, index, frequency, evidence, q_sub, site_prior_odds)
-            if row.tobytes() not in existing:
-                soft_scored.append((gain_est, row.tobytes(), row))
-        q_dos = (0.5 * e1[s] + e2[s]) / np.maximum(e0[s] + e1[s] + e2[s], 1.0e-300)
-        row_d, gain_d = _soft_birth_em(cells, words, index, frequency, evidence, q_dos, site_prior_odds)
-        if row_d.tobytes() not in existing:
-            soft_scored.append((gain_d, row_d.tobytes(), row_d))
+            seeds.append(q_sub)
+        seeds.append((0.5*e1[s] + e2[s]) / np.maximum(e0[s] + e1[s] + e2[s], 1.0e-300))
+
+    def birth(i):
+        return _soft_birth_em(cells, words, index, frequency, evidence, seeds[i], site_prior_odds)
+
+    soft_scored = []
+    for row, gain in _independent(map_work, len(seeds), birth):
+        key = row.tobytes()
+        if key not in existing:
+            soft_scored.append((gain, key, row))
 
     soft_scored.sort(key=lambda x: (-x[0], x[1]))
     if soft_scored:
@@ -852,12 +1006,12 @@ def _proposals(table, observed, cells, candidate, detail, site_prior_odds, omit)
             else:
                 break
 
-    # 3. Transmitted mosaic proposal from coordinated posterior switches.
+    # Transmitted mosaic proposal from coordinated posterior switches.
     mosaic, omitted_mc = _pooled_change(panel, detail.copies)
     if mosaic is not None:
         push(mosaic)
 
-    # 4. Disjoint unexplained pair: require both copies absent to beat any single partner.
+    # Disjoint unexplained pair: require both copies absent to beat any single partner.
     bg_pair = table[..., 6].sum(axis=1)
     pair_gain = np.where(active, bg_pair - evidence, -np.inf)
     elig = (pair_gain > _ROUNDING) & (bg_pair >= one_partner - _ROUNDING)
@@ -878,33 +1032,185 @@ def _proposals(table, observed, cells, candidate, detail, site_prior_odds, omit)
     return additions
 
 
-def _replacement(table, leader, mass, bank):
+@njit(cache=True, nogil=True)
+def _mate_terms(gl, panel, lp):
+    """Accumulate REF offsets and ALT increments together, without N×L temporaries."""
+    n, (k, width) = len(gl), panel.shape
+    delta = np.empty((n, k+1, width))
+    offset = np.empty((n, k+1))
+    for i in range(n):
+        for j in range(k+1):
+            total = 0.
+            for t in range(width):
+                first = panel[j, t] if j < k else 3
+                ref = gl[i, t, first]
+                delta[i, j, t] = gl[i, t, first+1] - ref
+                total += ref
+            offset[i, j] = total + lp[j]
+    return delta, offset
+
+
+def _constant_pairs(gl, panel, lp, delta, offset):
+    """Joint log weights of constant donor pairs, including one unseen label."""
+    k = len(panel)
+    joint = np.empty((len(gl), k+1, k+1))
+    joint[:, :, :k] = delta @ panel.T + offset[:, :, None] + lp[:k]
+    joint[:, :k, k] = joint[:, k, :k]
+    joint[:, k, k] = gl[:, :, 6].sum(1) + 2*lp[k]
+    return joint
+
+
+def _responsibilities(gl, panel, frequency, mass):
+    "Posterior weights of ordered label pairs, with bounded sample batches."
+    with np.errstate(divide="ignore"):
+        lp = np.log(np.r_[(1.-mass)*frequency, mass])
+    delta, offset = _mate_terms(gl, panel, lp)
+    width = panel.shape[1]
+    for start in range(0, len(gl), width):
+        take = slice(start, start+width)
+        joint = _constant_pairs(gl[take], panel, lp, delta[take], offset[take])
+        yield take, softmax(joint, axis=(1, 2))
+
+
+def _shared_residuals(table, leader, odds, evidence, omit):
+    """Pool samples with evidence of a common missing row.
+
+    Integrate the unassigned bit against the cohort frequency and the
+    other homologue against the fitted dictionary. For a focal sample,
+    repeat with its posterior bit probabilities in place of the prior.
+    This predicts *other* samples under shared vs independent residuals.
+    The conditional mate can differ across samples. Marginals across
+    sites are a proposal approximation only, never likelihood factors
+    in the panel score.
+    """
+    panel = leader.panel
+    n = len(table)
+    k = len(panel)
+    gl = np.maximum(table[..., :3], _FLOOR)
+    x, y, z = np.moveaxis(np.exp(gl), 2, 0)
+    first, second = gl[..., 1]-gl[..., 0], gl[..., 2]-gl[..., 1]
+    log_f = np.log(leader.frequency)
+
+    def partners(p):
+        ref = np.log((1.-p)*x + p*y)
+        alt = np.log((1.-p)*y + p*z)
+        return _partner_scores(ref, alt, panel) + log_f
+
+    scores = partners(expit(odds))
+    marginal = logsumexp(scores, axis=1)
+    gain = marginal - (evidence - table[..., 7].sum(1))
+    # At most one focal sample per named row in the work budget.
+    # Break nomination ties in canonical sample order.
+    limit = min(k, n)
+    cut = np.partition(gain, n-limit)[n-limit]
+    tolerance = _tie(cut)
+    certain = np.flatnonzero(gain > cut+tolerance)
+    tied = np.flatnonzero(np.abs(gain-cut) <= tolerance)
+    omit("tied residual carriers", len(certain)+len(tied)-limit)
+    anchors = np.r_[certain, tied[:limit-len(certain)]]
+    mate = softmax(scores[anchors], axis=1) @ panel
+    posterior = ((1.-mate)*expit(odds + first[anchors]) + mate*expit(odds + second[anchors]))
+    # One more sampled copy in 2N. Never count the focal sample again.
+    rival = math.log(2*n-1)
+    contrast = second-first
+    rows = set()
+    for i, own, p in zip(anchors, mate, posterior, strict=True):
+        joint = partners(p)
+        share = expit(logsumexp(joint, axis=1) - marginal - rival)
+        share[i] = 0.
+        partner = softmax(joint, axis=1) @ panel
+        delta = first[i] + own*contrast[i] + share @ (first + partner*contrast)
+        rows.add((delta + odds > _ROUNDING).astype(np.int8).tobytes())
+    return rows.difference(row.tobytes() for row in panel)
+
+
+@njit(cache=True, nogil=True)
+def _pair_edits(panel, field, interaction):
+    """At each marker choose the best positive single or joint change.
+
+    In the quadratic expectation a repeated label contributes its
+    diagonal once. Two different labels contribute in both orders.
+    """
+    k, length = panel.shape
+    gains = np.empty(k)
+    changed = False
+    for t in range(length):
+        for i in range(k):
+            slope = field[i, t] + interaction[i, i, t]
+            for j in range(k):
+                if i != j and panel[j, t]:
+                    slope += 2.*interaction[i, j, t]
+            gains[i] = (1 - 2*panel[i, t])*slope
+        best, a, b = 0., -1, -1
+        for i in range(k):
+            if gains[i] > best + _ROUNDING:
+                best, a, b = gains[i], i, i
+            for j in range(i+1, k):
+                sign = 1 if panel[i, t] == panel[j, t] else -1
+                gain = gains[i] + gains[j] + 2*sign*interaction[i, j, t]
+                if gain > best + _ROUNDING:
+                    best, a, b = gain, i, j
+        if a >= 0:
+            panel[a, t] ^= 1
+            if a != b:
+                panel[b, t] ^= 1
+            changed = True
+    return changed
+
+
+def _paired_word(table, leader, mass, prior):
+    """Propose a panel under constant latent pairs, averaged over diplotypes.
+
+    For binary u,v the log evidence is g0 + (g1-g0)(u+v)
+    + (g2-2g1+g0)uv. Average its coefficients under the current
+    responsibilities, including the unnamed mate. Change up to two
+    bits jointly at each site. The true fit reinstates map and read
+    transitions before this panel can compete.
+    """
+    panel = leader.panel.copy()
+    k, width = panel.shape
+    gl = np.maximum(table[..., :7], _FLOOR)
+    first = gl[..., 1]-gl[..., 0]
+    bend = gl[..., 2]-gl[..., 1]-first
+    unknown = gl[..., 4]-gl[..., 3]
+    frequency = leader.frequency
+    for _ in range(_PROPOSAL_PASSES):
+        field = np.ascontiguousarray(prior_odds(panel, prior))
+        interaction = np.zeros((k, k, width))
+        copies = np.full(k, PSEUDOCOUNT)
+        for take, pair in _responsibilities(gl, panel, frequency, mass):
+            named = pair[:, :k, :k]
+            field += 2*(named.sum(2).T @ first[take] + pair[:, :k, k].T @ unknown[take])
+            interaction += (named.reshape(len(pair), k*k).T @ bend[take]).reshape(k, k, width)
+            copies += 2*pair[:, :k].sum((0, 2))
+        if not _pair_edits(panel, field, interaction):
+            break
+        frequency = copies/copies.sum()
+    return panel
+
+
+def _replacements(table, leader, mass, bank, prior, omit):
     """Nominate a previously observed row in the best fully profiled panel.
 
     For this ranking only, integrate a constant copying pair at its
     fitted frequencies. Exclude the replaced slot from both partners.
     Include an absent partner and the event of drawing the new row
-    twice. The actual fit still uses the map and all regularizers.
+    twice. The row code changes by its exact amount. The count and
+    frequency terms cancel. The full fit restores the map and refits
+    the frequencies, also testing addition without displacement.
     """
     panel = leader.panel
     k, width = panel.shape
     keys = sorted(bank.difference(row.tobytes() for row in panel))
     if not keys:
-        return None
+        return ()
     rows = np.frombuffer(b"".join(keys), dtype=np.int8).reshape(-1, width)
     with np.errstate(divide="ignore"):
         lp = np.log(np.r_[(1.-mass)*leader.frequency, mass])
     # Only the screening contrasts use the same log floor as EM.
     gl = np.maximum(table[..., :7], _FLOOR)
     n = len(gl)
-    delta = np.empty((n, k+1, width))
-    offset = np.empty((n, k+1))
-    for j, row in enumerate(panel):
-        ref = np.where(row, gl[..., 1], gl[..., 0])
-        delta[:, j] = np.where(row, gl[..., 2], gl[..., 1]) - ref
-        offset[:, j] = ref.sum(1) + lp[j]
-    delta[:, k] = gl[..., 4] - gl[..., 3]
-    offset[:, k] = gl[..., 3].sum(1) + lp[k]
+    delta, offset = _mate_terms(gl, panel, lp)
 
     def pairs(words):
         return (delta.reshape(-1, width) @ words.T).reshape(n, k+1, -1) + offset[..., None]
@@ -914,18 +1220,19 @@ def _replacement(table, leader, mass, bank):
     intact = np.empty((k, n))
     for start in range(0, n, width):
         s = slice(start, start+width)
-        joint = np.empty((len(gl[s]), k+1, k+1))
-        joint[:, :, :k] = delta[s] @ panel.T + offset[s, :, None] + lp[:k]
-        joint[:, :k, k] = joint[:, k, :k]
-        joint[:, k, k] = gl[s, :, 6].sum(1) + 2*lp[k]
+        joint = _constant_pairs(gl[s], panel, lp, delta[s], offset[s])
         intact[:, s] = _without_each(joint)[:, :k].T
 
     # Batch the row bank. At most O(K²) rows survive the search, so
     # retain only O(K) of their likelihoods for each reference partner.
-    best, winner = -math.inf, None
+    # A fully symmetric screen can have O(K³) co-leaders. Allow two
+    # directions per displaced row across the entire tied band. Report any additional, untested nominees.
+    best, winners, tied = -math.inf, [], 0
+    old = prior.log_mass(panel)
     step = min(4*k, width)
     for start in range(0, len(rows), step):
         candidates = rows[start:start+step]
+        price = prior.log_mass(candidates)
         values = pairs(candidates)
         suffix = np.logaddexp.accumulate(values[:, ::-1], axis=1)[:, ::-1]
         twice = _partner_scores(gl[..., 0], gl[..., 2], candidates)
@@ -935,13 +1242,20 @@ def _replacement(table, leader, mass, bank):
             single = math.log(2.) + lp[i] + other
             changed = np.logaddexp(single, 2*lp[i] + twice)
             score = np.logaddexp(changed, intact[i, :, None]).sum(0)
+            score += price - old[i]
             top = float(score.max())
             if top > best + _tie(top):
-                j = np.flatnonzero(score >= top - _tie(top))[0]
-                best = top
-                winner = i, candidates[j]
+                winners.clear()
+                tied = 0
+            best = max(top, best)
+            if top >= best - _tie(best):
+                indices = np.flatnonzero(score >= best - _tie(best))
+                tied += len(indices)
+                for j in indices[:2*k-len(winners)]:
+                    winners.append((i, candidates[j]))
             np.logaddexp(prefix, values[:, i], out=prefix)
-    return winner
+    omit("tied replacements", tied - len(winners))
+    return winners
 
 
 class _Search:
@@ -963,6 +1277,14 @@ class _Search:
         self.inspected = self.details = None
         self.by_count = np.full(limit + 1, -np.inf)
         self.omitted = {}
+        # Every search can compete at K=1, including feedback starting
+        # from a larger panel with no local proof of distinctness.
+        self.evaluate((self.contrast.sum(axis=0) > 0)[None], "pooled")
+
+    @cached_property
+    def contrast(self):
+        table = self.block.copying[0]
+        return np.maximum(table[..., 2], _FLOOR) - np.maximum(table[..., 0], _FLOOR)
 
     def omit(self, cause, size):
         if size:
@@ -993,7 +1315,7 @@ class _Search:
             self.by_count[k] = max(self.by_count[k], result.objective)
         return self.visited[key]
 
-    def offer(self, starts, *, training=()):
+    def offer(self, starts):
         """Every supplied alternative reaches the full fit, even if rediscovered."""
         def add(panel, origin):
             panel = self._admit(panel)
@@ -1005,13 +1327,6 @@ class _Search:
             add(panel, "supplied")
         if self.context is not None and self.context.covered:
             add(self.context.starts, "context")
-        # Removing the validation samples can change several rows together.
-        # Give every tied training leader the same ordinary refinement on
-        # the full cohort. The training scores contribute no evidence.
-        for panel in training:
-            seed = add(panel, "training")
-            if seed is not None:
-                self.refine(self._rank(seed, "training"))
 
     def inspect(self, candidate):
         # Adjacent edit and exchange comparisons often inspect
@@ -1076,12 +1391,18 @@ class _Search:
         return candidate
 
     @cached_property
+    def split_evidence(self):
+        return _split_evidence(self.block.copying[0])
+
+    @cached_property
     def birth_cells(self):
         return _birth_cells(self.block.copying[0])
 
     def births(self, candidate):
+        # Use empirical site odds to seed the incomplete word. Every
+        # proposed complete row is ranked with the same whole-word law.
         return _proposals(self.block.copying[0], self.block.observed, self.birth_cells, candidate,
-                          self.inspect(candidate), self.prior.base_odds, self.omit)
+                          self.inspect(candidate), self.prior.base_odds, self.omit, self.block.map_work)
 
     def expand(self, candidate):
         """Nominate one generation of distinct residual sequences."""
@@ -1090,6 +1411,11 @@ class _Search:
             for row in self.births(candidate):
                 kind = "residual pair" if row.ndim == 2 else "residual"
                 trial = self.evaluate(np.vstack((candidate.panel, row)), kind)
+                if trial is not None:
+                    trials.append(trial)
+            for panel in _split_panels(self.split_evidence, candidate, self.mass, self.prior,
+                                       self.omit, growth=True, map_work=self.block.map_work):
+                trial = self.evaluate(panel, "split")
                 if trial is not None:
                     trials.append(trial)
         return trials
@@ -1113,9 +1439,8 @@ class _Search:
         # The pooled homozygote contrast and strongest single-sample
         # homozygote seed are complementary views of the same data.
         table = self.block.copying[0]
-        contrast = np.maximum(table[..., 2], _FLOOR) - np.maximum(table[..., 0], _FLOOR)
+        contrast = self.contrast
         strength = np.abs(contrast).sum(axis=1)
-        self.evaluate((contrast.sum(axis=0) > 0)[None], "pooled")
         self.evaluate((contrast[np.argmax(strength)] > 0)[None], "observed")
         active = self.block.observed.any(axis=1)
         if active.sum() >= 2:
@@ -1124,23 +1449,11 @@ class _Search:
         for panel, origin in self.offered.values():
             self._rank(panel, origin)
 
-        # When supplied starts already populate a contiguous frontier through a
-        # higher peak count, begin expansion one count below that peak rather than
-        # re-birthing every suboptimal lower count from scratch.
-        peak = float(self.by_count.max())
-        frontier_start = (
-            max(1, int(np.flatnonzero(self.by_count >= peak - _tie(peak))[0]) - 1)
-            if math.isfinite(peak)
-            else 1
-        )
-
         # A bad intermediate count is not a veto on a correlated pair of
         # births. Look through a second non-improving count, then expose
         # any further counts as unvisited rather than certifying them.
         stop = "count bound"
         for k in range(1, self.limit + 1):
-            if k < frontier_start and k + 1 <= self.limit and math.isfinite(float(self.by_count[k + 1])):
-                continue
             group = [x for x in self.visited.values() if len(x.panel) == k]
             if not group:
                 # A joint proposal can skip this count.
@@ -1158,11 +1471,9 @@ class _Search:
         return stop
 
     def neighbors(self):
-        """Compare deaths and nearest-row merges once.
+        """Pool evidence for a shared change or nearest-row merge.
 
-        A merge pools the conditional allele evidence of both rows.
-        Comparing a death separately allows the panel to keep either
-        sequence intact. All such proposals re-enter the same objective.
+        The fitted search handles direct removals within one neighborhood.
         """
         best = max(self.visited.values(), key=lambda x: x.objective)
         panel = best.panel
@@ -1178,7 +1489,6 @@ class _Search:
         distance = _distances(panel)
         for i in range(len(panel)):
             reduced = np.delete(panel, i, axis=0)
-            self.evaluate(reduced, "death")
             tied = np.flatnonzero(distance[i] == distance[i].min())
             self.omit("tied nearest merges", len(tied) - 1)
             j = tied[0]
@@ -1187,15 +1497,9 @@ class _Search:
             self.evaluate(reduced, "merge")
 
     def exchanges(self):
-        """Test split and phase alternatives on the resulting dictionary.
+        """Test phase exchanges on the resulting dictionary.
 
-        A whole-row change can be disfavored when only some carriers
-        require a different allele. For each row, nominate its strongest
-        positive site under a half intact, half toggled sample mixture.
-        The mixture is only a screen. Fit the proposed distinct extra
-        row and its frequency with the ordinary path likelihood.
-
-        A difference can also belong to the opposite homologue. Move
+        A difference can belong to the opposite homologue. Move
         the edits of a closest pair x,y to each other partner z.
         Minimizing squared dosage error between x+z and y+w gives
         w=clip(x+z−y,0,1). This simply takes x where x and y differ,
@@ -1203,12 +1507,6 @@ class _Search:
         """
         best = max(self.visited.values(), key=lambda x: x.objective)
         panel = best.panel
-        for i, _, tied in _split_seeds(panel, self.inspect(best)):
-            self.omit("tied split", len(tied) - 1)
-            row = panel[i].copy()
-            row[tied[0]] ^= 1
-            self.evaluate(np.vstack((panel, row)), "split")
-
         if len(panel) < 3:
             return
         distance = _distances(panel)
@@ -1224,52 +1522,159 @@ class _Search:
                 self.evaluate(changed, "exchange")
                 self.evaluate(np.delete(changed, z, axis=0), "exchange merge")
 
+    def profiles(self):
+        """Refit every distinct nomination on this cohort, including the pooled row."""
+        for x in _contenders(self.visited.values(), self.by_count):
+            self.offered.setdefault(x.panel.tobytes(), (x.panel, x.origin))
+        return {key: _score(self.block, panel, self.mass, self.prior, origin)
+                for key, (panel, origin) in self.offered.items()}
+
+    @staticmethod
+    def rank(candidate):
+        return -candidate.objective, candidate.panel.tobytes()
+
     def finish(self, stop):
-        for c in _contenders(self.visited.values(), self.by_count):
-            self.offered.setdefault(c.panel.tobytes(), (c.panel, c.origin))
-        screened = self.visited.keys() - self.offered.keys()
-        bank = {row.tobytes() for c in self.visited.values() for row in c.panel}
-        self.visited.clear()
-        self.inspected = self.details = None
-        self.by_count.fill(-np.inf)
-        ordered = []
+        """Challenge the fitted leaders with repairs, replacements and removals."""
+        fitted = self.profiles()
+        rank = self.rank
+        bank = {row.tobytes() for x in self.visited.values() for row in x.panel}
+        bank.update(row.tobytes() for x in fitted.values() for row in x.panel)
 
         def profile(panel, origin):
-            candidate = _score(self.block, panel, self.mass, self.prior, origin)
-            k = len(panel)
-            self.by_count[k] = max(self.by_count[k], candidate.objective)
-            ordered.append(candidate)
+            key = panel.tobytes()
+            if key not in fitted:
+                fitted[key] = _score(self.block, panel, self.mass, self.prior, origin)
+            return fitted[key]
 
-        for panel, origin in self.offered.values():
-            profile(panel, origin)
+        def edited(seed):
+            trial = self.refine(self._rank(seed.panel, seed.origin))
+            return profile(trial.panel, trial.origin)
 
-        # Revisit promising rows that never coexisted with the fitted
-        # winner. A new sequence can replace a row or coexist with it.
-        # Neither trial reuses the screening likelihood or starts a cycle.
-        def rank(candidate):
-            return -candidate.objective, candidate.panel.tobytes()
+        # A rejected nominee cannot lead the search. Before starting the
+        # single-drop descent, its unsupported rows can suggest repairs.
+        # Its intact profile bounds its own admissible score.
+        repaired = set()
 
-        leader = min(ordered, key=rank)
-        choice = _replacement(self.block.copying[0], leader, self.mass, bank)
-        if choice is not None:
-            i, row = choice
+        def compete():
+            remaining = max(len(c.panel) for c in fitted.values())
+            while True:
+                leader = min(fitted.values(), key=rank)
+                rejected = [c for key, c in fitted.items() if key not in repaired
+                            and not c.distinguishable and c.intact >= leader.objective - _tie(leader.objective)]
+                if not rejected:
+                    break
+                peak = max(c.intact for c in rejected)
+                tied = [c for c in rejected if peak - c.intact <= _tie(peak)]
+                work = sum(len(c.unsupported) for c in tied)
+                if work > remaining:
+                    self.omit("unexplored erasure repairs", work)
+                    break
+                remaining -= work
+                for c in tied:
+                    repaired.add(c.panel.tobytes())
+                    for idx in c.unsupported:
+                        edited(profile(np.delete(c.panel, idx, axis=0), "erasure repair"))
+            return min(fitted.values(), key=rank)
+
+        leader = compete()
+        table = self.block.copying[0]
+        # All edits of the fitted panel must start from the same rows.
+        # Selecting one carrier's addition first can hide an equally
+        # likely split on its opposite homologue.
+        for proposal in _split_panels(self.split_evidence, leader, self.mass, self.prior,
+                                      self.omit, growth=False, map_work=self.block.map_work):
+            trial = self._admit(proposal)
+            if trial is not None:
+                profile(trial, "split")
+        # Revisit residuals after fitting frequencies. The row bank can
+        # repair an existing word even when no new label can be admitted.
+        evidence, _ = _endpoint(self.block, leader.panel, self.mass, leader.frequency)
+        residual = _shared_residuals(table, leader, self.prior.base_odds, evidence, self.omit)
+        bank.update(residual)
+        for word in sorted(residual):
+            trial = self._admit(np.vstack((leader.panel, np.frombuffer(word, dtype=np.int8))))
+            if trial is not None:
+                profile(trial, "shared residual")
+        for i, row in _replacements(table, leader, self.mass, bank, self.prior, self.omit):
             changed = leader.panel.copy()
             changed[i] = row
             for alternative in (changed, np.vstack((leader.panel, row))):
                 panel = self._admit(alternative)
-                if panel is not None and panel.tobytes() not in self.offered:
-                    screened.discard(panel.tobytes())
+                if panel is not None:
                     profile(panel, "row replacement" if len(panel) == len(changed) else "row addition")
-        self.omit("nomination only", len(screened))
-        self.omit("unvisited counts", int(np.isneginf(self.by_count[1:]).sum()))
-        ordered.sort(key=rank)
+
+        # Include the original candidate and the best proposed change.
+        # The same full path fit judges every coordinated edit.
+        updated = compete()
+        for candidate in (leader,) if updated is leader else (leader, updated):
+            alternative = self._admit(_paired_word(table, candidate, self.mass, self.prior))
+            profile(alternative, "paired edit")
+        leader = compete()
+        # Score the whole single-drop neighborhood of the actual leader.
+        # Carry co-leaders together or stop before trying their children.
+        # At most one linear neighborhood per round, a linear number of
+        # retained repairs overall and logarithmically many rounds.
+        width = remaining = len(leader.panel)
+        for _ in range(width.bit_length()):
+            frontier = [c for c in fitted.values() if len(c.panel) > 1
+                        and leader.objective - c.objective <= _tie(leader.objective)]
+            work = sum(len(c.panel) for c in frontier)
+            if not work:
+                break
+            if work > width or not remaining:
+                self.omit("unexplored removal continuation", work)
+                break
+            drops = {}
+            for parent in frontier:
+                for i in range(len(parent.panel)):
+                    panel = np.delete(parent.panel, i, axis=0)
+                    key = panel.tobytes()
+                    if key not in drops:
+                        drops[key] = fitted.get(key) or _score(self.block, panel, self.mass, self.prior, "death")
+            eligible = sorted((x for x in drops.values() if x.distinguishable), key=rank)
+            if not eligible:
+                self.omit("unsupported removals", len(drops))
+                break
+            peak = eligible[0].objective
+            tied = [x for x in eligible if peak - x.objective <= _tie(peak)]
+            # A winning removal can displace the parent *and* its runner-up.
+            # Retain both leading scores for the margin. Only leaders
+            # receive refinement, and all numerical ties stay together.
+            retain = 2 if peak > leader.objective + _tie(leader.objective) else 1
+            finalists = eligible[:max(retain, len(tied))]
+            self.omit("other removal profiles", len(drops)-len(finalists))
+            for x in finalists:
+                fitted[x.panel.tobytes()] = x
+            if len(tied) > remaining:
+                self.omit("unexplored removal refinement", len(tied))
+                break
+            remaining -= len(tied)
+            for x in tied:
+                edited(x)
+            smaller = min(fitted.values(), key=rank)
+            if smaller.objective <= leader.objective + _tie(leader.objective):
+                break
+            leader = smaller
+        else:
+            self.omit("unexplored removal continuation", int(len(leader.panel) > 1))
+
+        return self.report(fitted, stop)
+
+    def report(self, fitted, stop):
+        self.omit("nomination only", len(self.visited.keys() - fitted.keys()))
+        self.by_count.fill(-np.inf)
+        ordered = sorted(fitted.values(), key=self.rank)
+        for c in ordered:
+            k = len(c.panel)
+            self.by_count[k] = max(self.by_count[k], c.objective)
+        self.omit("unvisited counts", self.limit - len({len(c.panel) for c in ordered}))
         top = ordered[0].objective
         tied = sum(top - x.objective <= _tie(top) for x in ordered)
         return PanelSearch(tuple(ordered), self.by_count, tied, tuple(self.omitted.items()), len(ordered), stop)
 
 
-def search_panel(block: LocalBlock, *, max_founders, mass, starts=(), context=None, discovery=None,
-                 feedback=False):
+def search_panel(block: LocalBlock, *, max_founders, mass, starts=(), context=None, feedback=False,
+                 initial=False):
     """Search one canonical, active discovery projection.
 
     starts are competing binary K × L panels including the incumbent.
@@ -1277,19 +1682,20 @@ def search_panel(block: LocalBlock, *, max_founders, mass, starts=(), context=No
     templates. The caller schedules independent blocks, and block.map_work
     divides the copying calculations into sample batches. One writer owns
     the archive. Evolving a panel depends on the preceding fit.
-    With discovery nominations, compare them under the pooled mass to
-    the training starts and their refinements in the same full fit.
+    The initial all-sample fit profiles independent nominations to
+    estimate copy exposure. Selection explores the full neighborhood
+    under the resulting pooled mass. Feedback brings external starts.
     """
     if max_founders < 1:
         raise ValueError("need a positive founder count bound")
     if not np.any(block.observed):
         raise ValueError("search requires observed cells on the active projection")
     search = _Search(block, mass, max_founders, context)
+    if initial:
+        search.offer(starts)
+        return search.report(search.profiles(), "independent training nominations")
     if feedback:
         stop = search.revisit(starts)
-    elif discovery is not None:
-        search.offer(discovery, training=starts)
-        stop = "discovery nominations"
     else:
         stop = search.grow(starts)
         search.neighbors()

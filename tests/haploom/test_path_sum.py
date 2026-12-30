@@ -239,26 +239,122 @@ def test_all_cuts_against_full_scores_after_acceptance_and_rejection(linked):
             _check(sweep.swaps[cut], 0)
 
 
-def test_unequal_weights_cut_moves_the_suffix_draw_law():
-    pair, offsets, rows, p, reset = _fixture()
-    message = analyze(_independent(pair), offsets, rows, p, reset, swaps=True)
-    # Split after bin 1. Independent dense transition matrices let the
-    # proposal carry the permuted weights on *every* suffix edge.
-    perm = np.array([1, 0, 2])
-    changed = rows.copy()
-    changed[2:] = rows[2:, perm]
-    state = np.broadcast_to(np.outer(p, p), (len(pair), 3, 3))
-    for b, labels in enumerate(changed):
+def _junction_joint(p, reset, i, j, law):
+    """Independent one-copy joint law at the two observed ends."""
+    order = np.arange(len(p))
+    order[i], order[j] = j, i
+    if law == "mid":
+        weights = np.sqrt(p)*np.sqrt(p[order])
+        weights[:-1] *= p[:-1].sum()/weights[:-1].sum()
+        weights[-1] = p[-1]
+    else:
+        weights = p if law == "left" else p[order]
+    joint = weights[:, None]*np.eye(len(p))[order]
+    stay = np.sqrt(1.-reset)
+    half = stay*np.eye(len(p)) + (1.-stay)*p
+    return half.T @ joint @ half
+
+
+def _dense_junction(terms, rows, p, reset, cut=None, i=0, j=1, law=None):
+    # Propagate both copies independently with directed read roles.
+    # At the nominated cut divide out the incoming stationary prior.
+    # The row totals of this reweighted transition can differ from one.
+    state = np.outer(p, p)
+    for b, labels in enumerate(rows):
         if b:
-            r = reset[b - 1]
-            t = (1 - r) * np.eye(3) + r * (p if b < 2 else p[perm])
+            r = reset[b-1]
+            t = (1.-r)*np.eye(len(p)) + r*p
+            if cut == b-1:
+                joint = _junction_joint(p, r, i, j, law)
+                t = np.divide(joint, p[:, None], out=np.eye(len(p)), where=p[:, None] > 0.)
             state = t.T @ state @ t
-        size = int(np.sqrt(offsets[b + 1] - offsets[b]))
-        state = state * np.exp(pair[:, offsets[b] + labels[:, None] * size + labels])
-    proposal = np.log(state.sum(axis=(1, 2)))
-    _check(message.swaps[1, 0, 1], (proposal - message.log_likelihood).sum())
-    fixed = score(_independent(pair), offsets, changed, p, reset)
-    assert np.max(np.abs(proposal - fixed)) > .1
+        table = np.exp(terms[:, b][:, labels[:, None], labels])
+        state = state*table[..., 0] + (state*table[..., 1]).swapaxes(1, 2)
+    return np.log(state.sum(axis=(1, 2)))
+
+
+def _dense_gain(terms, rows, p, reset, base, cut, i, j):
+    # The ordered flanks are densities on the supported labels. An
+    # endpoint transport cannot assign mass outside that support.
+    laws = ("mid", "left", "right") if (p[i] > 0.) == (p[j] > 0.) else ("mid",)
+    return max((_dense_junction(terms, rows, p, reset, cut, i, j, law)-base).sum() for law in laws)
+
+
+@pytest.mark.parametrize("absent", [False, True])
+def test_transport_swaps_against_dense_signed_transitions(absent):
+    _, offsets, rows, _, reset = _mesh()
+    p = np.array([.09, .16, .19, .26, .25, .05])
+    if absent:
+        p[0], p[1] = 0., .25
+    bins, m = rows.shape
+    terms = np.random.default_rng(811).normal(size=(5, bins, m, m, 2))
+    message = analyze(terms.reshape(len(terms), -1, 2), offsets, rows, p, reset, swaps=True)
+    base = _dense_junction(terms, rows, p, reset)
+    _check(message.log_likelihood, base)
+    for cut in range(bins-1):
+        for i, j in zip(*np.triu_indices(m-1, 1), strict=True):
+            _check(message.swaps[cut, i, j], _dense_gain(terms, rows, p, reset, base, cut, i, j))
+    # Reversal transposes the role-changing channel.
+    reflected = terms[:, ::-1].copy()
+    reflected[..., 1] = reflected[..., 1].swapaxes(2, 3)
+    reverse = analyze(reflected.reshape(len(terms), -1, 2), offsets, rows[::-1], p, reset[::-1], swaps=True)
+    _check(reverse.swaps[::-1], message.swaps)
+    _check(message.swaps[reset == 1.], 0.)
+
+
+def test_long_plateau_retains_every_junction_and_both_roles():
+    bins, m = 257, 5
+    rows = np.tile(np.arange(m), (bins, 1))
+    p = np.array([.06, .21, .42, .23, .08])
+    offsets = np.arange(bins+1)*m*m
+    reset = np.zeros(bins-1)
+    terms = np.random.default_rng(1209).normal(-np.log(2.), .35, (2, bins, m, m, 2))
+    result = analyze(terms.reshape(2, -1, 2), offsets, rows, p, reset, swaps=True)
+    base = _dense_junction(terms, rows, p, reset)
+    _check(result.log_likelihood, base)
+    for cut in (0, bins//2, bins-2):
+        _check(result.swaps[cut, 0, 2], _dense_gain(terms, rows, p, reset, base, cut, 0, 2))
+
+
+def test_transport_choice_is_shared_across_opposing_sample_tiles():
+    # Two 16-library tiles independently favor opposite transports.
+    # With 16 tagged homozygotes of each kind the common law is instead
+    # the balanced normalized geometric mean. Each gains one emission nat.
+    p = np.array([.8, .2, 0.])
+    i = np.repeat([0, 1], 16)
+    a = np.arange(len(i))
+    left = np.full((len(i), 3, 3), -100.)
+    right = left.copy()
+    left[a, i, i] = 0.
+    right[a, i, i] = -1.
+    right[a, 1-i, 1-i] = 0.
+    rows = np.tile(np.arange(3), (2, 1))
+    expected = len(i) + 2.*np.log(.5/p[i]).sum()
+    per_tile = len(i) + 2.*np.maximum(0., np.log(p[1-i]/p[i])).sum()
+    assert per_tile > expected + 20.
+    for order in (a, a.reshape(2, -1).T.ravel()):
+        raw = np.stack((left[order], right[order]), axis=1).reshape(len(i), -1)
+        result = analyze(_independent(raw), [0, 9, 18], rows, p, [0.], swaps=True)
+        _check(result.swaps[0, 0, 1], expected)
+
+
+def test_disjoint_and_vanishing_named_overlap():
+    # Swapping 0 and 1 leaves only row 2 in common. It carries all
+    # normalized mass despite a prior below sqrt(tiny).
+    rows = np.tile(np.arange(4), (2, 1))
+    x = np.full((2, 4, 4), -4500.)
+    x[:, 2, 2] = 0.
+    pair = _independent(x.reshape(1, -1))
+    p = np.array([1., 0., 1.e-240, 0.])
+    result = analyze(pair, [0, 16, 32], rows, p, [0.], swaps=True)
+    _check(result.swaps[0, 0, 1], -2*np.log(p[2]))
+    p = np.array([.75, 0., 0., .25])
+    result = analyze(pair, [0, 16, 32], rows, p, [0.], swaps=True)
+    assert np.isneginf(result.swaps[0, 0, 1])
+    disconnected = analyze(pair, [0, 16, 32], rows, p, [1.], swaps=True)
+    _check(disconnected.swaps, 0.)
+    unknown = analyze(pair, [0, 16, 32], rows, [0., 0., 0., 1.], [0.], swaps=True)
+    _check(unknown.swaps, 0.)
 
 
 @pytest.mark.parametrize("unknown", [0., .02])
@@ -286,7 +382,8 @@ def test_deep_plateau_and_both_copies_redrawing_at_tiny_rate(unknown):
         fitted = analyze(pair, offsets, rows, p, reset, packed=fit_cache(1, 2, 3))
         _check(fitted.log_likelihood, expected)
         _check(fitted.draws, out.draws)
-        _check(out.swaps[0, 0, 1], 2 * np.log(p[0]) - expected)
+        peak = max(_junction_joint(p, r, 0, 1, law)[0, 1] for law in ("mid", "left", "right"))
+        _check(out.swaps[0, 0, 1], 2 * np.log(peak) - expected)
 
 
 def test_labels_neutral_data_and_single_bin():

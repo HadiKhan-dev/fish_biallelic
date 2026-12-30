@@ -244,7 +244,7 @@ def test_repeated_split_preserves_each_rival_after_an_accepted_reattachment():
     assert sum(e["operation"] == "split" for e in history) == 6
     for r in rivals[-2:]:
         reference = search.fit(args[0], r.paths)
-        assert reference.updates == r.updates and reference.converged == r.converged
+        assert reference.sweeps == r.sweeps and reference.converged == r.converged
         # Refits share an iterative stopping tolerance and may round differently.
         np.testing.assert_allclose(reference.score, r.score, rtol=1.e-9, atol=1.e-9)
         np.testing.assert_allclose(reference.frequency, r.frequency, rtol=1.e-9, atol=1.e-9)

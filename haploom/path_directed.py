@@ -13,7 +13,7 @@ import numpy as np
 from numba import literally, njit
 
 from . import path_edit, path_sum
-from .local_sweep import _add, _log, _mul
+from .local_sweep import _mul
 from .path_search import _SCORE_TOLERANCE, _continuity, _signature
 
 
@@ -83,12 +83,18 @@ def _edits(lo, hi, b, reverse, raw, centers, offsets, labels, prior, lp, exterio
 
 
 @njit
-def _advance(lo, hi, b, reverse, raw, centers, offsets, labels, prior, p, reset, live, back, gain, linear):
+def _advance(lo, hi, b, reverse, raw, centers, offsets, labels, prob, reset, live, back, gain, linear):
     linear = literally(linear)
+    junction = path_sum._junction(prob)
+    p = prob if linear else np.log(prob)
     m = len(p)
     pair = np.empty((m, m, 2))
     emitted, retained = np.empty((m, m)), np.empty((m, m))
     predicted = np.empty((m, m))
+    # The directed sweep uses equal named probabilities. All three
+    # transport laws coincide, so one strict triangle suffices.
+    k = m-1
+    swaps = np.zeros((k*(k-1)//2, 1))
     row, col = np.empty(m), np.empty(m)
     for s in range(lo, hi):
         cached = centers.size and np.isfinite(centers[s, b])
@@ -99,14 +105,19 @@ def _advance(lo, hi, b, reverse, raw, centers, offsets, labels, prior, p, reset,
             path_sum._transfer(live[s], pair, emitted, True, linear)
         mass = path_sum._margins(emitted, p, row, col, linear)
         path_sum._move(emitted, row, col, mass, mass, reset, predicted, linear)
-        total = 0.0 if linear else -np.inf
-        for i in range(m):
-            for j in range(m):
-                x = _mul(emitted[i, j], prior[i, j], linear)
-                emitted[i, j] = x
-                total = _add(total, _mul(x, back[s, i, j], linear), linear)
-        path_sum._swap_gain(emitted, back[s], _log(total, linear), retained, gain, linear)
+        if reset < 1.:
+            # The opposite flank already contains the redraw. Equal
+            # named probabilities commute with a complete permutation,
+            # so the two half-steps can both remain on that side.
+            path_sum._midpoint(emitted, p, 0., row, col, linear)
+            path_sum._midpoint(back[s], p, 0., row, col, linear)
+            path_sum._swap_gain(emitted, back[s], retained, swaps, linear, junction)
         back[s] = predicted
+    index = 0
+    for i in range(k):
+        for j in range(i+1, k):
+            gain[i, j] = gain[j, i] = swaps[index, 0]
+            index += 1
 
 
 @njit(cache=True, nogil=True)
@@ -134,9 +145,9 @@ def _tile(t, edit, lo, hi, reverse, inputs, outputs, gain):
     if t < len(reset):
         r = reset[b - 1 if reverse else b]
         if linear:
-            _advance(lo, hi, b, reverse, raw, centers, offsets, labels, prior, p, r, live, back, gain[k:], True)
+            _advance(lo, hi, b, reverse, raw, centers, offsets, labels, p, r, live, back, gain[k:], True)
         else:
-            _advance(lo, hi, b, reverse, raw, centers, offsets, labels, prior, p, r, live, back, gain[k:], False)
+            _advance(lo, hi, b, reverse, raw, centers, offsets, labels, p, r, live, back, gain[k:], False)
 
 
 @njit(cache=True)
@@ -201,7 +212,7 @@ def scan(grid, paths, prob, flanks):
     linear = bool(prob.min() > 0.0 and log_p.min() >= grid.log_floor)
     prior = prob[:, None] * prob if linear else lp
     raw, centers, offsets = path_sum._tables(grid.transfer, grid.offsets, grid.basis, linear)
-    args = raw, centers, offsets, grid.reset, prior, lp, prob if linear else log_p, linear
+    args = raw, centers, offsets, grid.reset, prior, lp, prob, linear
     fixed = (args + (flanks.right,), args + (flanks.left,))
     _, cost = _continuity(grid)
     labels, previous = np.empty((2, m), np.int64), np.empty((2, k), np.int64)

@@ -1,8 +1,8 @@
 """The managed assembly worker uses the real evidence and selected panels."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from threading import get_ident
+from threading import Event, get_ident
 from weakref import ref
 
 import numpy as np
@@ -42,6 +42,12 @@ def _check_grant(node):
     assert used.cpus == 0 and used.active_bytes == 0 and used.reserved_bytes == node.resident_bytes
 
 
+def _expected_depth(tile):
+    # Both AD counts are required. Partial AD can have a positive sum
+    # and is just as unobserved as two missing counts.
+    return np.where((tile.ad >= 0).all(axis=2), tile.ad.sum(axis=2), -1)
+
+
 def test_retained_projection_adopted_map_and_resume_with_one_slot(discovery, monkeypatch):
     root, home, state, node = discovery
     with family_stage.families(root, budget=node) as family:
@@ -62,7 +68,7 @@ def test_retained_projection_adopted_map_and_resume_with_one_slot(discovery, mon
             _close(gl, tile.founder)
             _close(q, tile.background)
             np.testing.assert_array_equal(seen, tile.observed & (fit.clean[:, None] > 0.))
-            np.testing.assert_array_equal(depth, tile.ad.sum(axis=2))
+            np.testing.assert_array_equal(depth, _expected_depth(tile))
 
     active = []
     calculate = chromosome.assemble
@@ -78,7 +84,7 @@ def test_retained_projection_adopted_map_and_resume_with_one_slot(discovery, mon
         _close(kwargs["heterozygote_skew"], tile.heterozygote_skew)
         np.testing.assert_array_equal(kwargs["swapped"], tile.coding < 0)
         np.testing.assert_array_equal(observed, tile.observed & (clean[:, None] > 0.))
-        np.testing.assert_array_equal(kwargs["depth"], tile.ad.sum(axis=2))
+        np.testing.assert_array_equal(kwargs["depth"], _expected_depth(tile))
         if sharing is None:
             assert kwargs["sharing"] is None
         else:
@@ -99,6 +105,75 @@ def test_retained_projection_adopted_map_and_resume_with_one_slot(discovery, mon
     for name in names:
         for key in ("sites", "components", "segments"):
             assert second[name][key] == first[name][key]
+    _check_grant(node)
+
+
+def test_tile_failure_drains_the_shared_reader_before_releasing_its_grant(discovery, monkeypatch):
+    from time import sleep
+
+    _, home, state, node = discovery
+    original = path_stage._founder_view
+    started, during = Event(), []
+
+    def observe(fit, reader, width, jobs):
+        tile = type(fit).tile
+
+        def interrupted(self, source, start, stop, **kwargs):
+            if start == 0:
+                assert started.wait(2)
+                raise OSError("injected AD read failure")
+            started.set()
+            sleep(.1)
+            during.append((source._file.closed, node.snapshot()))
+            return tile(self, source, start, stop, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(fit), "tile", interrupted)
+            return original(fit, reader, 1, jobs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(path_stage, "_founder_view", observe)
+        with pytest.raises(OSError, match="injected AD read failure"):
+            path_stage.publish(home, state, ["chr2"], budget=node, options=OPTIONS)
+    (closed, usage), = during
+    assert not closed and usage.cpus == 2 and usage.active_bytes > 0
+    _check_grant(node)
+    result = path_stage.publish(home, state, ["chr2"], budget=node, options=OPTIONS)
+    assert not result["chr2"]["reused"]
+    _check_grant(node)
+
+
+def test_interruption_while_a_parent_is_computing_releases_its_writer(discovery, monkeypatch):
+    from time import sleep
+
+    _, home, state, node = discovery
+    active, stopped = Event(), Event()
+
+    def interrupt(pool, work, names, timeout, budget):
+        pool.submit(work, names[0])
+        assert active.wait(5)
+        raise KeyboardInterrupt
+
+    def assembling(*args, map_work, **kwargs):
+        def parent(item):
+            active.set()
+            # Long enough to exceed the join grace without cancellation.
+            list(map_work.batches.samples(sleep, [.02]*300))
+
+        try:
+            list(map_work.batches(parent, [0]))
+        finally:
+            stopped.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(path_stage, "_collect", interrupt)
+        patch.setattr(chromosome, "assemble", assembling)
+        with pytest.raises(KeyboardInterrupt):
+            path_stage.publish(home, state, ["chr2"], budget=node, options=OPTIONS)
+    assert stopped.is_set()
+    _check_grant(node)
+    receipt = path_stage.publish(home, state, ["chr2"], budget=node, options=OPTIONS)
+    assert not receipt["chr2"]["reused"]
     _check_grant(node)
 
 
@@ -189,6 +264,78 @@ def test_long_single_parent_reports_finished_tiles_without_extra_memory(slots):
     _check_grant(node)
 
 
+@pytest.mark.parametrize("capacity", [100, 200])
+def test_fit_workspace_cannot_drain_between_sample_batches(capacity):
+    # Test both the static ceiling and a live headroom limit.
+    node = NodeBudget(4, capacity, resident_bytes=0, available_bytes=lambda: 100)
+    with (_workload(node, 4, capacity, 1) as run, _workload(node, 4, capacity, 1) as peer,
+          run.setup(workspace=60)):
+        assert not peer.take(60)
+        with run.expand(4, 5) as slots:
+            assert slots == 4
+            assert node.snapshot().active_bytes == 75
+            assert not peer.take(40)
+        # This request *can* fit once the sample lanes drain.
+        assert not run.take(5)
+        assert peer.take(40)
+        peer.release(40)
+    _check_grant(node)
+
+
+def test_queued_chromosomes_can_outlive_their_own_admission_timeout():
+    from time import sleep
+
+    node = NodeBudget(4, 100, resident_bytes=0)
+    with ThreadPoolExecutor(3) as contigs, ThreadPoolExecutor(4) as tiles:
+        def one(name):
+            with _workload(node, 4, 100, .3) as client, client.setup(workspace=60):
+                # Only one fit fits. Each takes ten waves, longer than
+                # the timeout, but no single wave can hide a stalled fit.
+                list(path_stage._ordered(tiles, client, sleep, [.04]*40, 5, owner_bytes=5))
+                return name
+
+        names = ["one", "two", "three"]
+        got = path_stage._collect(contigs, one, names, .3, node)
+        assert got == {name: name for name in names}
+    _check_grant(node)
+
+
+@pytest.mark.parametrize("fault", ["source", "timeout", "close"])
+def test_ordered_work_drains_before_reuse_even_without_a_contig_owner(fault):
+    from time import sleep
+
+    started, finished = Event(), Event()
+
+    def items():
+        yield 0
+        assert started.wait(2)
+        if fault == "source":
+            raise OSError("source failed")
+        yield 1
+
+    def work(item):
+        if item == 0:
+            started.set()
+        if fault != "close" or item == 1:
+            sleep(.15)
+            finished.set()
+        return item
+
+    node = NodeBudget(2, 100, resident_bytes=0)
+    with _workload(node, 2, 100, .05 if fault == "timeout" else 2) as client, ThreadPoolExecutor(2) as pool:
+        rows = path_stage._ordered(pool, client, work, items(), 10)
+        if fault == "close":
+            assert next(rows) == 0
+            rows.close()
+        else:
+            with pytest.raises(TimeoutError if fault == "timeout" else OSError):
+                list(rows)
+            assert finished.is_set()
+        _check_grant(node)
+        assert list(path_stage._ordered(pool, client, abs, [-1, -2], 10)) == [1, 2]
+        _check_grant(node)
+
+
 def test_writer_collision_does_not_block_an_unrelated_contig_on_one_lane():
     visits = []
 
@@ -205,6 +352,27 @@ def test_writer_collision_does_not_block_an_unrelated_contig_on_one_lane():
         assert got == {"busy": "busy", "free": "free"}
         with pytest.raises(TimeoutError, match="writer"):
             path_stage._collect(pool, lambda _: None, ["unavailable"], .01, node)
+
+
+def test_contested_contigs_return_independently_and_never_repeat_a_success():
+    from collections import Counter
+
+    names = list(range(80))
+    claims = Counter()
+
+    def finish(i):
+        claims[i] += 1
+        # Only two independent products have an existing writer.
+        if claims[i] == 1 and i in (0, 19):
+            return None
+        return i
+
+    with ThreadPoolExecutor(3) as pool:
+        node = NodeBudget.application(3, "1GiB")
+        got = path_stage._collect(pool, finish, names, 3, node)
+    assert got == {i: i for i in names}
+    assert claims == Counter(names + [0, 19])
+    _check_grant(node)
 
 
 def _islands(tmp_path, node):
@@ -244,7 +412,11 @@ def test_feedback_expansion_drains_blocks_and_keeps_the_committed_prefix(tmp_pat
     runs.copy_run(root, copy, through="discovery", budget=node)
     with local_stage.panels(root, "x", budget=node) as panels:
         assert [len(b.indices) for b in panels.blocks] == [4, 4, 8]
-        initial = 1 + max(len(b.selected.calls) for b in panels.blocks)
+        # Start with room for the real release archive on the first
+        # island. Force both second-island requests beyond normal doubling.
+        initial = local_stage._INITIAL_ROWS
+        assert initial > max(len(b.selected.calls) for b in panels.blocks)
+        expanded = 2*initial + 8
 
     def fit(directory, budget):
         home = runs._location(directory)
@@ -279,7 +451,7 @@ def test_feedback_expansion_drains_blocks_and_keeps_the_committed_prefix(tmp_pat
         width = block.observed.shape[1]
         visits.append((first, width, block.row_room))
         if not first and block.row_room == initial:
-            raise local.LargerPanel(initial + width)
+            raise local.LargerPanel(2*initial + width)
         return release(block, swapped, rate, mass, **kwargs)
 
     def trace(gl, *args, **kwargs):
@@ -291,18 +463,17 @@ def test_feedback_expansion_drains_blocks_and_keeps_the_committed_prefix(tmp_pat
                          node.snapshot().active_bytes))
         return assemble(gl, *args, **kwargs)
 
-    monkeypatch.setattr(local_stage, "_INITIAL_ROWS", 1)
     monkeypatch.setattr(local_stage, "_samples", observe)
     monkeypatch.setattr(local, "_release", select)
     monkeypatch.setattr(chromosome, "assemble", trace)
     receipt, grown = fit(copy, node)
     usage, extra = borrowed[0]
     assert usage.cpus == 2 and usage.active_bytes == attempts[0][3] + extra <= node.capacity
-    assert [(a, b) for a, b, _, _ in attempts] == [(initial, 0), (initial+8, 1)]
+    assert [(a, b) for a, b, _, _ in attempts] == [(initial, 0), (expanded, 1)]
     assert attempts[0][2] == attempts[1][2] and attempts[0][3] < attempts[1][3]
     assert receipt["components_reused"] == 1
     assert sorted(visits) == sorted([(True, 4, initial), (False, 4, initial), (False, 8, initial),
-                                     (False, 4, initial+8), (False, 8, initial+8)])
+                                     (False, 4, expanded), (False, 8, expanded)])
     for a, b in zip(direct.components, grown.components, strict=True):
         for key in ("calls", "withheld", "paths", "indices"):
             np.testing.assert_array_equal(getattr(a, key), getattr(b, key))
@@ -336,14 +507,14 @@ def test_parent_growth_uses_the_actual_grant_and_releases_the_old_grid(discovery
         attempts.append((kw["row_room"], id(kw["progress"]), used.reserved_bytes))
         return assemble(*args, **kw)
 
-    def expand(grid, blocks, data, morgans, room):
+    def expand(grid, blocks, data, morgans, room, **options):
         if room < 33:
             # A join reports the selected count after returning every
             # borrowed lane. Its incoming likelihood grid was already live.
             assert len(grid.initial.frequency)
             grids.append(ref(grid))
             raise local.LargerPanel(33)
-        return search(grid, blocks, data, morgans, room)
+        return search(grid, blocks, data, morgans, room, **options)
 
     def run(path):
         try:
@@ -478,6 +649,121 @@ def test_wider_beam_keeps_the_writer_prefix_and_physical_width(tmp_path, monkeyp
         _close(a.frequency, b.frequency)
 
 
+@pytest.mark.parametrize("size,widths,inline", [
+    (1, (96, 96), True),
+    (2*local_stage._BATCH, (96, 96), True),
+    (2*local_stage._BATCH, (96, 96, 96), True),
+    (2*local_stage._BATCH, (256, 256, 256), True),
+    # Larger queues amortize interpreter startup at this grant.
+    (2*local_stage._BATCH, (96,) * 64, False),
+    (2*local_stage._BATCH, (256, 256), True),
+    # At two blocks a spare sample lane is useful to each caller.
+    (2*local_stage._BATCH, (256, 96), True),
+    (2*local_stage._BATCH, (96, 256), True),
+])
+def test_feedback_uses_the_independent_sample_lanes_that_fit(size, widths, inline):
+    from operator import call
+    from types import SimpleNamespace
+
+    blocks = [SimpleNamespace(indices=np.arange(w)) for w in widths]
+    space = local_stage._space(size, max(widths), 4)
+    node = NodeBudget(4, 2 << 30, resident_bytes=0)
+    with (_workload(node, 4, node.capacity, 4) as client, client.setup(workspace=space[0]),
+          ThreadPoolExecutor(4) as samples, ThreadPoolExecutor(4) as owners):
+        with path_stage.selection_team(client, (samples, owners), space, blocks, size, 4) as team:
+            select, sample, execute = team
+            assert (execute is call) == inline
+
+            def run(item):
+                seen = {}
+                owner = get_ident()
+
+                def record(i):
+                    seen[i] = get_ident()
+                    assert node.snapshot().cpus <= node.cpus
+
+                list(sample(record, range(0, size, local_stage._BATCH)))
+                assert seen[0] == owner
+                # Even when narrow jobs may use subprocesses, the
+                # local sample map is available to every in-process job.
+                if inline and len(widths)*len(seen) <= node.cpus:
+                    assert len(set(seen.values())) == len(seen)
+                return item[0]
+
+            assert list(select(run, list(enumerate(blocks)))) == list(range(len(blocks)))
+        assert (client.cpus, client.held) == (1, space[0])
+    _check_grant(node)
+
+
+def test_feedback_child_reports_progress_past_the_block_timeout(monkeypatch):
+    from threading import Barrier
+    from time import sleep
+    from types import SimpleNamespace
+
+    # Isolate the timeout from forkserver startup. Exercise the actual
+    # child packet, shared counters, wait and block deadlines.
+    def workers(width, *, mp_context, initializer, initargs):
+        # The worker initializer receives both the child-written progress
+        # and the parent-written number of separately charged helpers.
+        monkeypatch.setattr(local_stage, "_progress", initargs[-2], raising=False)
+        monkeypatch.setattr(local_stage, "_helpers", initargs[-1], raising=False)
+        return ThreadPoolExecutor(width)
+
+    monkeypatch.setattr(local_stage, "ProcessPoolExecutor", workers)
+    # Enough sample batches to require worker placement even on
+    # two cores. The barrier confirms that both children are live.
+    n, width = 128*local_stage._BATCH, 32
+    blocks = [SimpleNamespace(indices=range(width)) for _ in range(2)]
+    space = local_stage._space(n, width, 4)
+    node = NodeBudget(2, 2 << 30, resident_bytes=0)
+    active = Barrier(2, timeout=2)
+    with (_workload(node, 2, node.capacity, .3) as client, client.setup(workspace=space[0]),
+          ThreadPoolExecutor(2) as samples, ThreadPoolExecutor(2) as owners):
+        with path_stage.selection_team(client, (samples, owners), space, blocks, n, 4) as team:
+            select, sample, execute = team
+
+            def release(block):
+                list(block.map_work(sleep, [.04]*12))
+                return len(block.observed)
+
+            def run(item):
+                active.wait()
+                block = local.LocalBlock(None, None, np.ones((n, width), bool), None, map_work=sample)
+                return execute(release, block)
+
+            assert list(select(run, list(enumerate(blocks)))) == [n, n]
+            assert list(local_stage._progress) == [12, 12]
+    _check_grant(node)
+
+
+def test_wide_feedback_blocks_renew_their_own_deadlines_when_batches_outnumber_cpus():
+    from operator import call
+    from time import sleep
+    from types import SimpleNamespace
+
+    n, width = 2*local_stage._BATCH, 256
+    blocks = [SimpleNamespace(indices=range(width)) for _ in range(2)]
+    space = local_stage._space(n, width, 4)
+    node = NodeBudget(3, 2 << 30, resident_bytes=0)
+    with (_workload(node, 3, node.capacity, .3) as client, client.setup(workspace=space[0]),
+          ThreadPoolExecutor(3) as samples, ThreadPoolExecutor(3) as owners):
+        with path_stage.selection_team(client, (samples, owners), space, blocks, n, 4) as team:
+            select, sample, execute = team
+            assert execute is call
+
+            def release(block):
+                for _ in range(10):
+                    list(block.map_work(sleep, [.04, .04]))
+                return block.observed.shape
+
+            def run(item):
+                block = local.LocalBlock(None, None, np.ones((n, width), bool), None, map_work=sample)
+                return execute(release, block)
+
+            assert list(select(run, list(enumerate(blocks)))) == [(n, width)]*2
+    _check_grant(node)
+
+
 @pytest.mark.parametrize("slots,maximum", [(1, 1), (4, 1), (4, 4)])
 def test_mesh_siblings_share_sample_lanes_and_release_them(slots, maximum):
     unit = 1 << 20
@@ -537,8 +823,11 @@ def test_parent_timeout_observes_own_sample_progress(cores, capacity, stalled):
     _check_grant(node)
 
 
-def test_parallel_join_slots_and_paths_agree_with_an_inline_parent(tmp_path):
+def test_parallel_join_slots_and_paths_agree_with_an_inline_parent(tmp_path, monkeypatch):
     from dataclasses import replace
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from haploom import resources
     from haploom import path_data, path_hierarchy, path_levels, path_search, path_sum, path_workers
 
     # Three independent siblings use exactly one cohort and the same
@@ -547,27 +836,61 @@ def test_parallel_join_slots_and_paths_agree_with_an_inline_parent(tmp_path):
     sizes = (26, 20, 24)
     n, length, sites = sizes
     words = np.repeat(np.eye(3, dtype=np.int8), sites//3, axis=1)
-    seen = np.ones((n, length*sites), bool)
-    axis = np.repeat(np.arange(length)*.003, sites)
-    dosage = 2*np.tile(words[np.arange(n)%3], length)
+    # Embed the component away from the chromosome origin. Include
+    # unselected sites between blocks so packing cannot drop a gap.
+    full = np.repeat(np.arange(length+2)*.003, sites+1)
+    selected = np.arange(len(full)).reshape(length+2, sites+1)[1:-1, :-1]
+    axis = full[selected.ravel()]
+    dosage = np.full((n, len(full)), -1)
+    dosage[:, selected.ravel()] = 2*np.tile(words[np.arange(n)%3], length)
+    seen = dosage >= 0
     gl = np.where(dosage[..., None] == np.arange(3), 0., -8.)
     d = path_data.prepare_data(gl, np.broadcast_to([.25,.5,.25],gl.shape), seen,
-                               1+np.arange(len(axis)), depth=16*seen, outlier=.001, gaps=np.diff(axis))
+                               1+np.arange(len(full)), depth=16*seen, outlier=.001, gaps=np.diff(full))
     row = chromosome._Selected(words, words.astype(float), np.ones_like(words, float),
                                 np.broadcast_to(np.arange(3)[:, None], words.shape), np.zeros(sites))
-    blocks = tuple(local.LocalResult(i*sites, (i+1)*sites, i*sites+np.arange(sites), None, row)
-                   for i in range(length))
-    grid = path_search.prepare(d, blocks, axis, .005, map)
+    blocks = tuple(local.LocalResult(ix[0], ix[-1]+1, ix, None, row) for ix in selected)
+    grid = path_search.prepare(d, blocks, full, .005, map)
     grid = replace(grid, basis=path_sum.centered(grid.transfer, grid.offsets, map))
     centers = axis[grid.starts]
     leaves = list(path_hierarchy._leaves(grid))
     plan = path_levels.batches(grid, leaves, 1)
     level = path_hierarchy.Level(grid, blocks, d, axis, centers, leaves, 1, plan, [], map, None)
+    # The owner borrows these channels until admission. Only the
+    # component extent enters the out-of-band shared file.
+    views = path_workers._buffers(level)[0]
+    for source in (d.log_ratio, d.background, d.heterozygote_skew, d.persistence):
+        view, = (v for v in views if np.shares_memory(v, source))
+        assert view.nbytes == source[:, blocks[0].start:blocks[-1].stop].nbytes
     jobs = [(0, 6), (6, 13), (13, length)]
     expected = list(map(level, jobs))
     node = NodeBudget(2, 2 << 30, resident_bytes=0, scratch=tmp_path)
     unit = 32 << 20
-    with _workload(node, 2, node.capacity, 90.) as client, client.setup(workspace=2*unit):
+    with _workload(node, 2, node.capacity, 90., cancelled=Future()) as client, client.setup(workspace=2*unit):
+        # Before either write, two overlapping levels see the same free
+        # filesystem bytes. Exactly one reservation can fit.
+        _, spans, header, size = path_workers._buffers(level)
+        packed = size + len(header) + len(spans)*64 + (1 << 20)
+        with monkeypatch.context() as patch, TemporaryDirectory(dir=tmp_path) as first:
+            patch.setattr(resources.shutil, "disk_usage", lambda path: SimpleNamespace(free=packed*3//2))
+            with node.mapped_files(first, reserve=packed) as admitted:
+                assert admitted
+                assert path_workers.parents(level, jobs, client, unit, unit) is None
+            with node.mapped_files(first, reserve=packed) as again:
+                assert again
+        with monkeypatch.context() as patch:
+            patch.setattr(resources.resource, "getrlimit", lambda kind: (24, 24))
+            assert path_workers.parents(level, jobs, client, unit, unit) is None
+
+        def error(*args, **kwargs):
+            raise OSError("mapped write failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(path_workers.pickle, "dump", error)
+            with pytest.raises(OSError, match="mapped write failed"):
+                path_workers.parents(level, jobs, client, unit, unit)
+        assert not list(tmp_path.iterdir())
+        assert (client.cpus, client.held, client.starting) == (1, 2*unit, 0)
         found = path_workers.parents(level, jobs, client, unit, unit)
         assert found is not None
         assert client.cpus == 1 and client.held == 2*unit
@@ -580,3 +903,22 @@ def test_parallel_join_slots_and_paths_agree_with_an_inline_parent(tmp_path):
         _close(record["final"], prior["final"])
         for name in ("first", "stop", "count", "converged", "count_ambiguous", "untested"):
             assert record[name] == prior[name]
+
+    # Cancel after real child submission, while the join coordinator
+    # is awaiting its first reply. The process and map must both retire.
+    cancelled = Future()
+
+    def interrupt(*args, **kwargs):
+        cancelled.set_exception(InterruptedError("invocation cancelled"))
+        return set(), set()
+
+    with (_workload(node, 2, node.capacity, 90., cancelled=cancelled) as client,
+          client.setup(workspace=2*unit), monkeypatch.context() as patch):
+        patch.setattr(path_workers, "wait", interrupt)
+        with pytest.raises(InterruptedError, match="cancelled"):
+            path_workers.parents(level, jobs, client, unit, unit)
+        assert not list(tmp_path.iterdir())
+        assert (client.cpus, client.held, client.starting) == (1, 2*unit, 0)
+    _check_grant(node)
+    with _workload(node, 2, node.capacity, 1) as client, client.setup(2) as slots:
+        assert slots == 2

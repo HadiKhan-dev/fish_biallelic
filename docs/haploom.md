@@ -1,5 +1,10 @@
 # Haploom
 
+**Founder count.** The development target is reliable inference through
+20 distinct founder haplotypes. The search can return a larger panel.
+Treat results above 20 as exploratory. Even within the supported range,
+poorly represented or indistinguishable founders may remain unresolved.
+
 To infer founder haplotypes from allele depths and a genetic map, start
 with [local founder discovery](haploom-discovery.md). The worked example
 follows a small synthetic VCF through quality control, family inference
@@ -7,6 +12,8 @@ and selection of a panel for each marker block. It shows how to look up a
 founder allele, a competing panel and an unresolved call. The
 [local evaluator](haploom-discovery.md#evaluate-a-simulated-discovery-run)
 checks matching and coverage against the hidden truth of a simulated run.
+
+Continue with [chromosome assembly](haploom-assembly.md).
 
 See also [running and resuming experiments](haploom-execution.md),
 [simulation and scoring](#generate-a-cross-and-evaluate-predictions),
@@ -1085,8 +1092,8 @@ A call takes O(N L K²) work. For B tracts the forward sweep saves about
 message once while moving backward. Per active worker allow
 O(K² √B + L) scratch, in addition to shared panel and map, data and
 input conversions. The returned arrays use 8N(4L + QK²) bytes. Query
-only the sites needed. At N = 2,500 and K = 30 each requested marker
-adds 18 MB. Large calls use compiled kernels and can incur compilation
+only the sites needed. At N = 2,500, each requested marker adds 8 MB at
+K = 20, or 18 MB in a K = 30 stress test. Large calls use compiled kernels and can incur compilation
 or cache load on first use. Independent samples can be processed in
 separate batches without changing the model.
 

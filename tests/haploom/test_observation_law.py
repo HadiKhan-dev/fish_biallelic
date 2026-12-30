@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 
 from haploom.ancestry import paint
+from haploom import local
 from haploom.observation_law import (
-    STRICT_RATE,
     UNCALLED,
     UNEXPLAINED,
     CopySupport,
@@ -148,6 +148,7 @@ def test_one_named_partner_predicts_dosage_under_the_same_cell_redraw_as_discove
     result = estimate_outliers([part])
     assert result.informative == 3 and result.diagnostic is not None
     _check(result.known_mass, 0.)
+    # The half-count resolution is retained as a diagnostic.
     _check(result.floor, .5/3)
     _check(result.diagnostic.floor, result.floor)
     joint = [np.log(np.exp(observation_law(logs, q, outlier=e).log_likelihood) @ one).sum()
@@ -208,7 +209,8 @@ def test_empty_absent_or_rate_invariant_mass_is_unidentified():
         out = estimate_outliers(parts)
         assert not out.estimated and not out.censored and not out.at_lower_bound
         assert out.raw_rate is None and out.diagnostic is None and out.grid_maximum is None
-        _check(out.rate, STRICT_RATE)
+        odds = np.sqrt(np.prod([p/(1.-p) for p in (out.grid[0], out.grid[-1])]))
+        _check(out.rate, odds/(1.+odds))
 
 
 def _bernoulli(counts, length):
@@ -219,17 +221,52 @@ def _bernoulli(counts, length):
     return pilot_scores(gl, [0, 0, 1], np.ones_like(discordant), [1, 0, 0], [0, 0, 0])
 
 
-def test_rate_bound_and_floor_are_separate_from_single_cell_diagnostic_support():
+def test_regularized_rate_responds_continuously_from_no_information():
     low = estimate_outliers([_bernoulli([0] * 100, 1)])
     assert low.estimated and low.at_lower_bound and not low.censored
     assert low.diagnostic is None
-    _check(low.rate, .005)
+    empty = estimate_outliers([])
+    match = estimate_outliers([_bernoulli([0], 1)])
+    miss = estimate_outliers([_bernoulli([1], 1)])
+    odds = np.sqrt(np.prod([p/(1.-p) for p in (low.grid[0], low.grid[-1])]))
+    _check(empty.rate, odds/(1.+odds))
+    assert 0 < low.rate < match.rate < empty.rate < miss.rate < 2*empty.rate
     _check(low.raw_rate, low.grid[0])
     # One cell cannot identify both representation and redraw.
     # With equal origin odds, P(discordance) = (1+r)/2.
     high = estimate_outliers([_bernoulli([1, 1, 1, 0], 1)])
     assert high.censored and not high.at_lower_bound
-    _check(high.rate, high.grid[-1])
+    assert empty.rate < high.rate < high.grid[-1]
+    _check(high.raw_rate, high.grid[-1])
+
+
+def _check_prior_mode(fit, score):
+    from scipy.special import logit
+
+    # The continuous optimum must beat the discrete posterior grid.
+    x = logit(fit.grid)
+    center = (x[0]+x[-1])/2
+    distance = x[-1]-x[0]
+    def penalty(z):
+        return 6*((z-center)/distance)**2
+    r = fit.rate
+    actual = 3*(np.log(r)+49*np.log1p(-r))+np.log1p(r**50)
+    assert actual-penalty(logit(r)) >= np.max(score-penalty(x))-1.e-6
+    assert estimate_outliers([]).rate < fit.rate < fit.raw_rate
+
+
+@pytest.mark.parametrize("miss", [0, 1])
+def test_one_pilot_rate_across_production_and_standalone_callers(miss):
+    # Five matches put the working rate below the half-cell diagnostic.
+    # One observed discordance raises it above, using the same estimate.
+    parts = [_bernoulli([0], 2), _bernoulli([miss], 3)]
+    standalone = estimate_outliers(parts)
+    managed = local.estimate_outliers(iter(parts))
+    assert (standalone.rate > standalone.floor) == bool(miss)
+    assert abs(standalone.rate-standalone.floor) > .01
+    _check(managed.rate, standalone.rate)
+    _check(managed.raw_rate, standalone.raw_rate)
+    _check(local.estimate_outliers([]).rate, estimate_outliers([]).rate)
 
 
 def test_missing_stretch_cannot_set_a_whole_studys_redraw_rate():
@@ -241,7 +278,8 @@ def test_missing_stretch_cannot_set_a_whole_studys_redraw_rate():
     score = 3*(np.log(r) + 49*np.log1p(-r)) + np.log1p(r**50)
     _check(fit.relative_log_likelihood, score-score.max())
     # The .02 optimum is between grid points. Check within .01 percentage point.
-    np.testing.assert_allclose(fit.rate, .02, atol=1.e-4, rtol=1.e-9)
+    np.testing.assert_allclose(fit.raw_rate, .02, atol=1.e-4, rtol=1.e-9)
+    _check_prior_mode(fit, score)
     assert not fit.censored
 
 
@@ -252,7 +290,7 @@ def test_discordant_stretches_and_exact_upper_boundary_stay_censored():
     for length in (32, 700):
         out = estimate_outliers([_bernoulli([length], length)])
         assert out.estimated and out.censored and not out.at_lower_bound
-        _check(out.rate, out.grid[-1])
+        _check(out.rate, estimate_outliers([]).rate)
         _check(out.raw_rate, out.grid[-1])
         _check(out.grid_maximum, out.grid[-1])
         assert out.diagnostic is not None
@@ -266,13 +304,13 @@ def test_discordant_stretches_and_exact_upper_boundary_stay_censored():
     gl = np.broadcast_to(alt_hom, (100, 115, 3)).copy()
     fin = estimate_outliers([pilot_scores(gl, q, np.ones((100, 115), bool), [1., 0., 0.], [0., 0., 0.])])
     assert fin.estimated and fin.censored and not fin.at_lower_bound
-    _check(fin.rate, fin.grid[-1])
+    _check(fin.rate, estimate_outliers([]).rate)
     # Exact stationary point at the upper boundary (slope[-1] == 0) must still
     # report censored=True rather than duplicating the boundary as interior.
     edge = estimate_outliers([_bernoulli([3], 10)])
     assert edge.estimated and edge.censored and not edge.at_lower_bound
     _check(edge.raw_rate, edge.grid[-1])
-    _check(edge.rate, edge.grid[-1])
+    assert estimate_outliers([]).rate < edge.rate < edge.grid[-1]
 
 
 def test_scored_two_rate_diagnostic_keeps_primary_estimate():
@@ -280,7 +318,7 @@ def test_scored_two_rate_diagnostic_keeps_primary_estimate():
     out = estimate_outliers([_bernoulli(counts[:4], 300), _bernoulli(counts[4:], 300)])
     # Check the grid exactly against its likelihood below. Allow
     # interpolation error of less than a quarter redraw in 2,100 cells.
-    np.testing.assert_allclose(out.rate, counts.mean()/300, atol=.25/2100, rtol=1.e-9)
+    np.testing.assert_allclose(out.raw_rate, counts.mean()/300, atol=.25/2100, rtol=1.e-9)
     pair = out.diagnostic
     assert pair.units == 7 and pair.low < pair.high and pair.gain_nats > 100.
     assert pair.low in out.grid and pair.high in out.grid

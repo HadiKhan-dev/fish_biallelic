@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from haploom import chromosome, local, path_data, path_report, path_search, path_store
+from haploom import chromosome, local, path_data, path_report, path_search, path_store, path_sum
 
 
 def _close(actual, expected):
@@ -158,9 +158,10 @@ def test_real_reselection_resolves_the_winner_and_every_rival(tmp_path, monkeypa
         np.testing.assert_array_equal(saved.paths, fresh.paths)
         for b, label in enumerate(reloaded.blocks):
             assert np.all((saved.paths[:, b] >= 0) & (saved.paths[:, b] < len(rows[label].calls)))
-        expected = path_search.fit(grid, fresh.paths.T, fresh.frequency)
-        again = path_search.fit(recovered, saved.paths.T, saved.frequency)
-        _close(again.log_likelihood, expected.log_likelihood)
+        _close(saved.frequency, fresh.frequency)
+        expected = path_sum.score(*grid.args(fresh.paths.T, fresh.frequency))
+        again = path_sum.score(*recovered.args(saved.paths.T, saved.frequency))
+        _close(again, expected)
     np.testing.assert_array_equal(fitted.origin, reloaded.origin)
     np.testing.assert_array_equal(reloaded.origin == 0, reloaded.calls < 0)
     assert not np.any(reloaded.origin & chromosome.EXTERNAL)
@@ -385,6 +386,181 @@ def test_resume_charges_the_stored_rosters_including_rivals(tmp_path):
     np.testing.assert_array_equal(winner.paths, panel(32).paths)
     np.testing.assert_array_equal(rival.paths, panel(33).paths)
 
+    # A settled fit and an earlier opponent can share path storage.
+    # Comparison recognizes a prior visit by identity, even if another
+    # independent fit has exactly the same labels in a different array.
+    from haploom.path_hierarchy import Child, Continuation
+
+    repeated = replace(winner, score=-9.)
+    child = Child(0, 1, winner.paths, winner.frequency)
+    trial = path_search.FirstStart((), (winner.paths,), (repeated,), (winner,),
+                                   ((winner, panel(32), rival),))
+    with path_store.writing(path, "key", progress_minutes=0) as writer:
+        writer.save([], Continuation([child], [], [], (), trial))
+    with path_store.writing(path, "key") as writer:
+        with pytest.raises(local.LargerPanel) as short:
+            writer.resume(32)
+        assert short.value.args == (33,)
+        writer.reload()
+        _, stage = writer.resume(33)
+    first, independent, wide = stage.root.groups[0]
+    assert first is stage.root.polished[0]
+    assert first.paths is stage.root.settled[0].paths is stage.root.retained[0]
+    assert independent.paths is not first.paths
+    np.testing.assert_array_equal(wide.paths, rival.paths)
+
+
+def test_deferred_root_checkpoint_freezes_the_completed_start(tmp_path, monkeypatch):
+    from haploom import path_transmission
+
+    pair = np.array([[0, 1, 0, 1], [1, 0, 1, 0]], np.int8)
+    data = _observations(np.tile(pair, (1, 3)))
+    blocks = [local.LocalResult(i, i+4, np.arange(i, i+4), None, _rows(pair)) for i in range(0, 12, 4)]
+
+    def fit(writer=None):
+        return chromosome._assemble(data, blocks, [0, 1, 2], np.linspace(0., .002, 12), .01, map, 0,
+                                    row_room=32, progress=writer)
+
+    expected = fit()
+
+    def pressure(*args, **kwargs):
+        # Ownership and any second offer have already extended the
+        # history. Only the first complete start may be in the snapshot.
+        raise local.LargerPanel(33)
+
+    path = tmp_path/"part"
+    with monkeypatch.context() as patch:
+        patch.setattr(path_transmission, "resolve", pressure)
+        with path_store.writing(path, "fit", progress_minutes=60) as writer:
+            with pytest.raises(local.LargerPanel):
+                fit(writer)
+
+    original = path_search._search
+
+    def check(grid, start, *args):
+        assert start is not grid.initial
+        return original(grid, start, *args)
+
+    monkeypatch.setattr(path_search, "_search", check)
+    with path_store.writing(path, "fit") as writer:
+        actual = fit(writer)
+        assert writer.stats["root_start_reused"] == 1
+    assert [row["operation"] for row in actual.history] == [row["operation"] for row in expected.history]
+    np.testing.assert_array_equal(actual.calls, expected.calls)
+    np.testing.assert_array_equal(actual.paths, expected.paths)
+    _close(actual.frequency, expected.frequency)
+    assert len(actual.alternatives) == len(expected.alternatives)
+    for a, b in zip(actual.alternatives, expected.alternatives, strict=True):
+        np.testing.assert_array_equal(a.paths, b.paths)
+        _close(a.score, b.score)
+
+
+@pytest.mark.parametrize("interrupt", ["copy", "rows", "mesh"])
+def test_restart_last_complete_level_and_rebuild_boundary_report(tmp_path, monkeypatch, interrupt):
+    import shutil
+
+    from haploom import path_hierarchy, path_levels, path_mesh
+
+    # Twelve connected blocks need two levels. Independent libraries
+    # observe one last block, so its unresolved boundary must persist.
+    sites = np.arange(13*4)
+    pair = np.array([[0, 1, 0, 1], [1, 0, 1, 0]], np.int8)
+    words = np.tile(np.repeat(pair, 8, axis=0), 13)
+    seen = (np.arange(16)[:, None] % 2) == (sites >= 48)
+    gl = np.where(2*words[..., None] == np.arange(3), 0., -8.)
+    axis = sites*.0001
+    data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), seen,
+                                  1+sites, depth=12*seen, outlier=0., gaps=np.diff(axis))
+    blocks = [local.LocalResult(i, i+4, sites[i:i+4], None, _rows(pair)) for i in range(0, len(sites), 4)]
+
+    def fit(writer=None, room=32):
+        return chromosome._assemble(data, blocks, list(range(len(blocks))), axis, .01, map, 0,
+                                    row_room=room, progress=writer)
+
+    plans = []
+    batches = path_levels.batches
+
+    def record(*args, **kw):
+        plan = batches(*args, **kw)
+        if not plan.done:
+            plans.append([vars(b) for b in plan.boundaries])
+        return plan
+
+    with monkeypatch.context() as patch:
+        patch.setattr(path_levels, "batches", record)
+        expected = fit()
+    assert len(plans) == 2
+
+    # A grant change before the normal clock tick must also save L1.
+    error = dict(copy=InterruptedError, rows=local.LargerPanel, mesh=path_mesh.LargerMesh)[interrupt]
+    merge = path_hierarchy._merge
+    attempts = []
+
+    def pause(*args):
+        level = args[6]  # _merge receives the planning level after its children.
+        attempts.append(level)
+        if level == 2:
+            raise error(64)
+        return merge(*args)
+
+    path = tmp_path/"component"
+    with monkeypatch.context() as patch:
+        patch.setattr(path_hierarchy, "_merge", pause)
+        with path_store.writing(path, "fit", progress_minutes=0 if interrupt == "copy" else 60) as writer:
+            with pytest.raises(error):
+                fit(writer)
+            assert writer.stats["progress_bytes_written"] > 0
+    # Count the actual non-singleton batches that were completed in
+    # the clean first level. The partition can be balanced several ways.
+    first = next(e for e in expected.history if e["operation"] == "assembly level")
+    joins = len(first["batches"])
+    assert joins >= 2 and attempts == [1]*joins + [2]
+    if interrupt == "copy":
+        target = tmp_path/"copy"/path.name
+        target.parent.mkdir()
+        shutil.copyfile(path, target)
+        path_store.verify(target, "fit", provisional=path_store.pending(path))
+        path = target
+
+    def resume(*args):
+        assert args[6] == 2
+        return merge(*args)
+
+    monkeypatch.setattr(path_hierarchy, "_merge", resume)
+    with path_store.writing(path, "fit") as writer:
+        with pytest.raises(local.LargerPanel):
+            writer.resume(1)
+        writer.reload()
+        actual = fit(writer, room=16)
+        assert writer.stats["levels_reused"] == 1 and not writer.stats["panels_reused"]
+        writer.append(actual)
+        writer.finish(chromosome.release((actual,)))
+    assert not path_store.pending(path)
+    assembly = path_store.read(path, "fit")
+    actual, = assembly.components
+    for name in ("calls", "origin", "paths", "withheld"):
+        np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
+    _close(actual.alt_probability, expected.alt_probability)
+    _close(actual.frequency, expected.frequency)
+    assert actual.breaks == expected.breaks and actual.identity_flags == expected.identity_flags
+    assert actual.history[-1]["untested_row_cuts"] == expected.history[-1]["untested_row_cuts"] > 0
+
+    folder = tmp_path/"report"
+    path_report.write_tables(folder, [("x", assembly)])
+    with (folder/"assembly_search.tsv").open() as stream:
+        levels = [json.loads(row["details"]) for row in csv.DictReader(stream, dialect="excel-tab")
+                  if row["operation"] == "assembly level"]
+    live = {}
+    for event, full in zip(levels, plans, strict=True):
+        for change in event["boundary_updates"]:
+            assert live.get(change["cut"]) != change
+            live[change["cut"]] = change
+        assert list(live.values()) == full
+        for batch in event["batches"]:
+            for cut in range(batch["first"]+1, batch["stop"]):
+                live.pop(cut, None)
+    assert list(live) == [12]
+
 
 def test_replay_every_feedback_and_panel_boundary_once(tmp_path, monkeypatch):
     # A softened two-word dictionary changes only its probabilities.
@@ -409,18 +585,19 @@ def test_replay_every_feedback_and_panel_boundary_once(tmp_path, monkeypatch):
 
     def interrupt(writer, completed, searched):
         save(writer, completed, searched)
-        stops.append((len(completed), searched is not None))
+        kind = "feedback" if searched is None else "panel" if isinstance(searched, tuple) else "start"
+        stops.append((len(completed), kind))
         raise InterruptedError("checkpoint cut")
 
     with monkeypatch.context() as patch:
         patch.setattr(path_store._Writer, "save", interrupt)
-        for reused in (0, 1, 2):
+        for reused in (0, 1, 2, 2):
             with path_store.writing(path, "key", progress_minutes=0) as writer:
                 with pytest.raises(InterruptedError, match="checkpoint cut"):
                     fit(writer)
                 assert writer.stats["feedback_reused"] == reused
                 assert writer.stats["progress_bytes_written"] > 0
-    assert stops == [(1, False), (2, False), (2, True)]
+    assert stops == [(1, "feedback"), (2, "feedback"), (2, "start"), (2, "panel")]
     assert not path_store.info(path).complete
 
     def repeated(*args, **kwargs):
@@ -445,12 +622,88 @@ def test_replay_every_feedback_and_panel_boundary_once(tmp_path, monkeypatch):
     for event, row in zip(expected.history, rows, strict=True):
         if event["operation"] in ("selection", "initial", "decision"):
             fields = json.loads(row["details"])
-            assert 1 <= fields["updates"] <= fields["sweeps"]
-            assert isinstance(fields["terminal_converged"], bool)
-            for name in ("updates", "converged", "sweeps", "terminal_converged"):
+            assert 1 <= fields["sweeps"] <= path_search._FREQUENCY_UPDATES
+            assert isinstance(fields["converged"], bool)
+            for name in ("converged", "sweeps"):
                 assert fields[name] == event[name]
     assert actual.reselections[0].block == 7
     np.testing.assert_array_equal(actual.paths, expected.paths)
     np.testing.assert_array_equal(actual.calls, expected.calls)
     _close(actual.frequency, expected.frequency)
     _close(actual.alt_probability, expected.alt_probability)
+
+
+@pytest.mark.parametrize("resource", ["rows", "mesh"])
+def test_sibling_readmission_keeps_other_completed_joins(tmp_path, monkeypatch, resource):
+    from haploom import path_hierarchy, path_mesh
+
+    pair = np.array([[0, 1, 0, 1], [1, 0, 1, 0]], np.int8)
+    data = _observations(np.tile(pair, (1, 12)))
+    blocks = [local.LocalResult(i, i+4, np.arange(i, i+4), None, _rows(pair)) for i in range(0, 48, 4)]
+
+    def fit(writer=None):
+        return chromosome._assemble(data, blocks, tuple(range(12)), np.linspace(0., .002, 48),
+                                    .01, map, 0, row_room=32, progress=writer)
+
+    expected = fit()
+    seen = []
+    error = local.LargerPanel if resource == "rows" else path_mesh.LargerMesh
+    merge = path_hierarchy._merge
+
+    def admit(*args):
+        children, level = args[5:7]
+        if level == 1:
+            seen.append((children[0].lo, children[-1].hi))
+            if seen[-1] == (4, 8) and seen.count((4, 8)) == 1:
+                raise error(64)
+        return merge(*args)
+
+    monkeypatch.setattr(path_hierarchy, "_merge", admit)
+    path = tmp_path/"admission"
+    with path_store.writing(path, "fit", progress_minutes=60) as writer:
+        with pytest.raises(error):
+            fit(writer)
+        assert writer.stats["progress_bytes_written"] > 0
+    with path_store.writing(path, "fit") as writer:
+        actual = fit(writer)
+        writer.append(actual)
+        writer.finish(chromosome.release((actual,)))
+    assert seen == [(0, 4), (4, 8), (8, 12), (4, 8)]
+    np.testing.assert_array_equal(actual.paths, expected.paths)
+    np.testing.assert_array_equal(actual.calls, expected.calls)
+    _close(actual.frequency, expected.frequency)
+    assert actual.identity_flags == expected.identity_flags and actual.breaks == expected.breaks
+    assert [e["operation"] for e in actual.history] == [e["operation"] for e in expected.history]
+
+
+def test_unlinked_terminal_block_preserves_completed_children_and_their_archive(monkeypatch):
+    # Neither group observes the other island. The first twelve blocks
+    # are linked by the same samples as in their standalone assembly.
+    sites = np.arange(13*4)
+    pair = np.array([[0, 1, 0, 1], [1, 0, 1, 0]], np.int8)
+    words = np.tile(np.repeat(pair, 8, axis=0), 13)
+    seen = (np.arange(16)[:, None] % 2) == (sites >= 48)
+    gl = np.where(2*words[..., None] == np.arange(3), 0., -8.)
+    axis = sites*.0001
+    data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), seen,
+                                  1+sites, depth=12*seen, outlier=0., gaps=np.diff(axis))
+    blocks = [local.LocalResult(i, i+4, sites[i:i+4], None, _rows(pair)) for i in range(0, len(sites), 4)]
+
+    def fit(n):
+        return chromosome._assemble(data, blocks[:n], tuple(range(n)), axis, .01, map, 0)
+
+    linked = fit(12)
+    offered = []
+    solve = path_search.solve
+
+    def inspect(grid, section, data, gaps, joined, *args, **kwargs):
+        if len(section) == len(blocks):
+            assert joined is not None
+            offered.append([a for a, _ in grid.archive])
+        return solve(grid, section, data, gaps, joined, *args, **kwargs)
+
+    monkeypatch.setattr(path_search, "solve", inspect)
+    full = fit(13)
+    assert offered == [[0, 4, 8]]
+    assert full.breaks == (48,) and not linked.breaks
+    assert sorted(map(tuple, full.calls[:, :48])) == sorted(map(tuple, linked.calls))

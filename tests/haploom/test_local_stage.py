@@ -3,8 +3,10 @@
 import csv
 import json
 import subprocess
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
+from threading import Event, get_ident
+from time import monotonic
 
 import numpy as np
 import pytest
@@ -19,24 +21,50 @@ BIN = ROOT / "bin/haploom"
 
 def test_optional_workers_leave_a_turn_and_room_for_the_next_block():
     from contextlib import ExitStack
+    from dataclasses import replace
+    from functools import partial
     from operator import call
 
     n, width = 132, 64
     nbytes = (local_stage._retained(4 << 20, n, 2*width, 32)
-              + local_stage._space(n, width, 32)[0]+2*local_stage._INTERPRETER+(1 << 20))
+              + 2*local_stage._space(n, width, 32)[0]+2*local_stage._INTERPRETER+(1 << 20))
     node = NodeBudget(2, nbytes, resident_bytes=0)
 
     def enter(stack, rows):
         plan = local_stage._retained(4 << 20, n, 2*width, rows)
         size = plan + local_stage._space(n, width, rows)[0]
-        return plan, stack.enter_context(local_stage._operators(node, .5, None, 2*n*width, size))
+        return plan, stack.enter_context(local_stage._operators(node, 60, None, n, [width]*64, size, rows=rows))
 
     with _workload(node, 2, node.capacity, .5) as client:
         with ExitStack() as stack:
             with _workload(node, 2, node.capacity, .5) as peer, peer.setup(2):
+                # A busy peer can delay the first fit. The memory
+                # reservation for lazy workers needs no extra CPU.
                 plan, execute = enter(stack, 32)
-                assert execute is call
+                assert execute is not call
+                assert node.snapshot().cpus == 2
             with local_stage._jobs(client, plan, n, width):
+                # Exercise a real child, including transfer, startup charge,
+                # ordered sample batches and the width-growth reply.
+                local = local_stage.local
+                seen = np.ones((n, 8), bool)
+                dosage = (np.arange(n) % 3)[:, None, None]
+                gl = np.broadcast_to(np.where(dosage == np.arange(3), 0., -10.), (n, 8, 3))
+                block = local.LocalBlock(gl, np.broadcast_to([.25, .5, .25], gl.shape),
+                                         seen, np.zeros(7), row_room=32)
+                starts = np.repeat(np.arange(2, dtype=np.int8)[:, None], 8, axis=1)
+                release = partial(local._release, swapped=None, outlier=.001, mass=.01, starts=(starts,))
+                expected = release(block)
+                actual = execute(release, block)
+                np.testing.assert_array_equal(actual.calls, expected.calls)
+                # Continuous probabilities can differ in reduction order.
+                np.testing.assert_allclose(actual.alt_probability, expected.alt_probability,
+                                           rtol=1.e-8, atol=1.e-9)
+                team = execute.args[1]
+                assert sum(team.progress) > 0 and team.starting < 2*local_stage._INTERPRETER
+                with pytest.raises(local.LargerPanel) as raised:
+                    execute(release, replace(block, row_room=1))
+                assert raised.value.args[0] > 1 and len(team.slots) == 2
                 assert node.snapshot().cpus == 1
 
         def attempt(*, rows):
@@ -52,8 +80,125 @@ def test_optional_workers_leave_a_turn_and_room_for_the_next_block():
     assert node.snapshot().cpus == 0 and node.snapshot().reserved_bytes == 0
 
 
+def test_contig_admission_preserves_the_memory_of_the_admitted_workers():
+    # A chromosome replaces one active block, not every block in its queue.
+    block = local_stage._space(116, 360)[0]
+    archive = 5*block
+    for lanes in (1, 2):
+        size = 2*(block + local_stage._INTERPRETER) + lanes*archive
+        node = NodeBudget(2, size, resident_bytes=0)
+        with local_stage._operators(node, 5, None, 116, [360]*80, archive+block) as execute:
+            _, team = execute.args
+            assert len(team.slots) == 2 and team.lanes == lanes
+        assert node.snapshot().reserved_bytes == 0
+
+
+def test_process_budget_counts_wide_blocks_and_lends_idle_sample_lanes():
+    from operator import call
+
+    # Exercise the actual pool builder within the test's two CPU slots.
+    size = local_stage._space(116, 360)[0]
+    node = NodeBudget(2, 2*(size + local_stage._INTERPRETER) + (1 << 20), resident_bytes=0)
+    for count in (1, 2, 8, 80):
+        with local_stage._operators(node, 5, None, 116, [360]*count, size) as execute:
+            if count < 80:
+                assert execute is call
+            else:
+                _, team = execute.args
+                assert len(team.slots) == 2
+        assert node.snapshot().reserved_bytes == 0
+
+
+def test_short_queues_need_both_startup_work_and_contention():
+    # Planning needs no actual pool. Probe the two original short
+    # feedback jobs and the heavy queues which used just five CPUs.
+    assert local_stage._processes(4, 64, [96, 96]) == 0
+    assert local_stage._processes(128, 64, [256, 256]) == 0
+    for count in (3, 6, 11):
+        assert local_stage._processes(128, 2500, [64]*count) == count
+    assert local_stage._processes(128, 320, [64]*6) == 6
+
+
+@pytest.mark.parametrize("sites,workspace", [(np.int64(4), 0), (360, np.int64(512 << 20))])
+def test_progress_counters_follow_the_admitted_pool_size(sites, workspace):
+    # A small projected marker count or the remaining RAM can set the
+    # limit. Both bounds come from arrays in the discovery pilot.
+    size = local_stage._space(116, sites)[0]
+    # The compulsory workspace covers the first block. Give a third
+    # block RAM in the cell-limited case and only two in the RAM limit.
+    admitted = 2 if workspace else 3
+    node = NodeBudget(4, int(workspace+admitted*(size+local_stage._INTERPRETER)+(1 << 20)), resident_bytes=0)
+    with local_stage._operators(node, 5, None, 116, [sites]*32, workspace+size) as execute:
+        _, team = execute.args
+        assert len(team.progress) == len(team.slots) == 2
+    assert node.snapshot().reserved_bytes == 0
+
+
+@pytest.mark.parametrize("peer_busy", [False, True])
+def test_running_child_borrows_from_a_finished_peer_and_returns_its_scratch(monkeypatch, peer_busy):
+    # Exercise the actual dispatch, wait loop and sample slices with both
+    # sides in the test process so the handover can be synchronized.
+    from contextlib import nullcontext
+    from haploom.local import LocalBlock
+
+    n, sites = 2 * local_stage._BATCH, 128
+    work, scratch = local_stage._space(n, sites)
+    node = NodeBudget(2, 2 << 30, resident_bytes=0)
+    ready, resume = Event(), Event()
+    tile = np.zeros((n, sites, 3))
+    data = LocalBlock(tile, tile, np.ones((n, sites), bool), np.zeros(sites-1))
+
+    def fit(block):
+        ready.set()
+        assert resume.wait(3)
+        until = monotonic() + 3
+        while monotonic() < until:
+            owners = {}
+            block.map_work(lambda i: owners.update({i: get_ident()}), range(2))
+            assert sorted(owners) == [0, 1]
+            if owners[0] != owners[1]:
+                return node.snapshot()
+            Event().wait(.002)
+        raise AssertionError("no sample helper after the other block returned")
+
+    with (_workload(node, 2, node.capacity, 5) as team, _workload(node, 2, node.capacity, 5) as owner,
+          _workload(node, 2, node.capacity, 5) as peer, ThreadPoolExecutor(1) as main,
+          ThreadPoolExecutor(1) as worker):
+        assert team.reserve_pool(1, local_stage._INTERPRETER, work)
+        team.rows = 32
+        team.slots, team.progress, team.helpers = [0], [0], [0]
+        monkeypatch.setattr(local_stage, "_progress", team.progress, raising=False)
+        monkeypatch.setattr(local_stage, "_helpers", team.helpers, raising=False)
+        with owner.setup(workspace=work):
+            base = node.snapshot().reserved_bytes
+            with peer.setup() if peer_busy else nullcontext():
+                future = main.submit(local_stage._dispatch, worker, team, fit, data)
+                assert ready.wait(3)
+                # An idle lane at dispatch used to strand the calculation
+                # in the caller while the admitted child sat unused.
+                assert not team.slots
+                if peer_busy:
+                    assert not team.borrow_idle(scratch)
+            resume.set()
+            used = future.result(timeout=5)
+            assert (used.cpus, used.reserved_bytes) == (2, base+scratch)
+            assert (node.snapshot().cpus, node.snapshot().reserved_bytes) == (1, base)
+        team.retired(local_stage._INTERPRETER)
+    assert node.snapshot().cpus == node.snapshot().reserved_bytes == 0
+
+
+def test_sample_help_never_queues_behind_an_existing_memory_limit():
+    node = NodeBudget(2, 8 << 20, resident_bytes=0)
+    with _workload(node, 2, node.capacity, 1) as owner, owner.setup(workspace=6 << 20):
+        assert not owner.borrow_idle(3 << 20)
+        assert not owner.waiting and node.snapshot().cpus == 1
+        assert owner.borrow_idle(2 << 20)
+        assert node.snapshot().reserved_bytes == node.capacity
+        owner.release(2 << 20)
+    assert node.snapshot().cpus == node.snapshot().reserved_bytes == 0
+
+
 def test_growth_reply_releases_the_startup_charge():
-    from concurrent.futures import ThreadPoolExecutor
 
     node = NodeBudget(2, 1 << 30, resident_bytes=0)
     def fit(count):
@@ -126,6 +271,66 @@ def test_uneven_blocks_borrow_exact_width_and_return_each_grant(rows):
     assert node.snapshot().cpus == 0 and node.snapshot().reserved_bytes == 0
 
 
+def test_panel_growth_keeps_the_deadline_of_a_progressing_sibling():
+    from haploom.local import LargerPanel
+
+    node = NodeBudget(2, 1 << 30, resident_bytes=0)
+    started = Event()
+    finished = []
+    with _workload(node, 2, node.capacity, .4, cancelled=Future()) as client:
+        def compute(index):
+            if index == 0:
+                assert started.wait(2)
+                raise LargerPanel(37)
+            started.set()
+            # Longer than one timeout, but each wave renews this block.
+            for step in range(6):
+                Event().wait(.1)
+                local_stage._advance(client)
+            return index
+
+        with pytest.raises(LargerPanel, match="37"):
+            with local_stage._jobs(client, 0, 8, 10) as (blocks, _):
+                list(blocks(compute, range(2), commit=finished.append))
+        assert finished == [(1, 1)]
+        client.check()
+    assert not node.snapshot().reserved_bytes
+
+
+def test_sibling_reports_the_original_failure_during_checkpoint_drain():
+    node = NodeBudget(3, 1 << 30, resident_bytes=0)
+    error = Future()
+    busy, stopped = Event(), Event()
+
+    def write_failure(_):
+        assert busy.wait(3)
+        raise OSError("simulated quota error in first chromosome")
+
+    def fit(i):
+        if i:
+            busy.set()
+            assert stopped.wait(4)
+        return i
+
+    def first():
+        with _workload(node, 2, node.capacity, 6., cancelled=error) as client:
+            with local_stage._jobs(client, 0, 8, 10) as (blocks, _):
+                list(blocks(fit, range(2), commit=write_failure))
+
+    with _workload(node, 1, node.capacity, 6., cancelled=error) as peer, ThreadPoolExecutor(1) as team:
+        owner = team.submit(first)
+        try:
+            assert isinstance(error.exception(timeout=4), OSError)
+            assert not owner.done()
+            with pytest.raises(OSError, match="simulated quota error"):
+                peer.check()
+        finally:
+            stopped.set()
+        with pytest.raises(OSError, match="simulated quota error"):
+            owner.result(timeout=4)
+    assert node.snapshot().cpus == 0 and node.snapshot().reserved_bytes == 0
+
+
 def test_failed_late_block_stops_refill_while_first_block_is_busy():
     node = NodeBudget(2, 1 << 30, resident_bytes=0)
     failed, extra = Event(), Event()
@@ -189,6 +394,118 @@ def _stamps(folder):
     return {p.relative_to(folder): runs._stamp(p) for p in folder.rglob("*") if p.is_file()}
 
 
+@pytest.mark.parametrize("phase", ["initial", "selected"])
+@pytest.mark.parametrize("growth", [False, True])
+def test_resume_keeps_a_later_finished_block_across_replanning_or_interruption(tmp_path, phase, growth):
+    from functools import partial
+    from haploom import local
+
+    path, key = tmp_path/"chromosome", ("same observations", "same map")
+    spans = ((0, 4), (4, 8), (8, 14))
+    widths = [end-start for start, end in spans]
+
+    def load(i):
+        at = np.arange(*spans[i])
+        dose = (np.arange(8)[:, None] + at) % 3
+        gl = np.log(np.where(dose[..., None] == np.arange(3), 1., .02))
+        q = np.broadcast_to([.25, .5, .25], gl.shape)
+        block = local.LocalBlock(gl, q, np.ones_like(dose, bool), np.zeros(len(at)-1))
+        return at, local._projected(block, dose+3, 10*at, None, None)
+
+    expected = local._contig(spans, load, .01, None, map)
+    later, saved = Event(), Event()
+    attempts = []
+    interrupt = local.LargerPanel if growth else InterruptedError
+
+    def run(cpus, first):
+        node = NodeBudget(cpus, 1 << 30, resident_bytes=0)
+        with (_workload(node, cpus, node.capacity, 10, cancelled=Future()) as client,
+              local_stage._jobs(client, 2 << 20, 8, 6) as (blocks, _),
+              local_store.panel_progress(path, key, spans) as stream):
+            target = getattr(stream, phase)
+            if first:
+                store = getattr(stream, "append_"+phase)
+
+                def commit(entry):
+                    store(entry)
+                    if entry[0] == 2:
+                        saved.set()
+
+                setattr(stream, "append_"+phase, commit)
+            else:
+                assert 2 in target and 0 not in target
+
+            def fetch(i):
+                stage = "initial" if len(stream.initial) < len(spans) else "selected"
+                if stage == phase:
+                    attempts.append((first, i))
+                    if first and i == 0:
+                        # During growth force a sibling to be in flight.
+                        # During interruption require its durable commit.
+                        assert (later if growth else saved).wait(6)
+                        raise interrupt(33)
+                    if i == 2:
+                        later.set()
+                return load(i)
+
+            jobs = partial(blocks, width=widths.__getitem__)
+            result = local._contig(spans, fetch, .01, None, jobs, stream)
+            stream.finish(result)
+        assert node.snapshot().cpus == 0 and node.snapshot().reserved_bytes == 0
+
+    with pytest.raises(interrupt):
+        run(2, True)
+    run(1, False)
+    assert (False, 0) in attempts and (False, 2) not in attempts
+    actual = local_store.read_panels(path, key)
+    for a, b in zip(actual.blocks, expected.blocks, strict=True):
+        np.testing.assert_array_equal(a.indices, b.indices)
+        for left, right in ((a.initial, b.initial), (a.selected, b.selected)):
+            np.testing.assert_array_equal(left.calls, right.calls)
+            # Smaller than meaningful prediction changes after fitting.
+            np.testing.assert_allclose(left.marginal_alt(), right.marginal_alt(), rtol=1e-8, atol=1e-9)
+
+
+@pytest.mark.parametrize("target, count", [(None, 4), (.1, 10), (.25, 4)])
+def test_frozen_block_target_reaches_pilot_panels_and_chromosome(tmp_path, target, count):
+    from haploom.observations import read_inference, write_observations
+    from haploom.simulation import Observations
+
+    names = tuple(f"s{i}" for i in range(12))
+    bp = np.arange(1, 1001)*200
+    ad = np.zeros((len(names), len(bp), 2), np.int32)
+    ad[:6, :, 0] = 12
+    ad[6:, :, 1] = 12
+    write_observations(tmp_path/"study.bcf", names, {"a": 200000}, [Observations("a", names, bp, ad)])
+    cfg = tmp_path/"study.toml"
+    text = ('[input]\nkind="vcf"\nvcf="study.bcf"\n[quality]\n'
+            'site_filter="off"\nsample_filter="off"\nread_calibration=false\n'
+            '[genetic_map]\nrate_cm_per_mb=5.0\nrate_estimate="ignore"\n')
+    cfg.write_text(text + ("" if target is None else f"[discovery]\ntarget_cm={target}\n"))
+    root = tmp_path/"run"
+    node = NodeBudget.application(2, "3GiB")
+    first = runs.run(cfg, output=root, stop_after="discovery", budget=node)
+    frozen = read_inference(runs._location(root)/"input")["discovery"]["target_cm"]
+    assert frozen == first["discovery"]["a"]["target_cm"] == (target or .25)  # stored setting
+    with family_stage.families(root, budget=node) as family:
+        assert len(family.pilot["blocks"]["a"]) == count
+    assert first["discovery"]["a"]["blocks"] == count
+    assert runs.run(root, stop_after="discovery", budget=node)["discovery"]["a"]["reused"]
+    cfg.write_text(text + f"[discovery]\ntarget_cm={.25 if target == .1 else .1}\n")
+    with pytest.raises(ValueError, match="discovery.target_cm changed"):
+        runs.run(cfg, output=root, stop_after="discovery", budget=node)
+
+    runs.assembly(root, feedback_rounds=1, budget=node)
+    with api.open_results(root, budget=node).assembly("a") as result:
+        # Each transfer bin carries its source block ID. A wider block
+        # can span several bins without becoming several L1 children.
+        assigned = np.full(len(bp), -1)
+        for part in result.components:
+            widths = np.diff(np.r_[part.starts, len(part.indices)])
+            assigned[part.indices] = np.repeat(part.blocks, widths)
+        np.testing.assert_array_equal(assigned, np.repeat(np.arange(count), len(bp)//count))
+
+
 def test_one_included_pilot_all_configured_family_and_explicit_discovery(tmp_path):
     root = tmp_path / "run"
     node = NodeBudget.application(4, "2GiB")
@@ -196,6 +513,8 @@ def test_one_included_pilot_all_configured_family_and_explicit_discovery(tmp_pat
     assert first["stage"] == "discovery" and first["state"] == "complete"
     assert list(first["discovery"]) == ["chr2"]
     assert first["relatedness"]["pilot_source"] == "discovery"
+    pilot = first["relatedness"]
+    assert pilot["pilot_estimated"] == (pilot["pilot_informative"] > 0)
     with family_stage.families(root, budget=node) as family:
         assert family.contigs == ("chr2", "chr1")
         assert list(family.pilot["blocks"]) == ["chr2"]
@@ -205,6 +524,8 @@ def test_one_included_pilot_all_configured_family_and_explicit_discovery(tmp_pat
         assert local.blocks[0].stop == first["quality"]["chr2"]["kept"]
     before = runs.status(root)
     assert before["discovery"]["chr2"]["tables_current"]
+    status = subprocess.run([BIN, "status", root], capture_output=True, text=True, check=True, timeout=60)
+    assert status.stdout.splitlines()[0] == f"Run {before['state']} (stage discovery)"
     assert before["discovery"]["chr1"]["state"] == "missing"
     view = api.open_results(root, budget=node)
     assert view.product_identity("discovery", "chr1") is None
@@ -417,3 +738,106 @@ def test_pilot_interruption_reuses_committed_units_without_changing_axes(tmp_pat
             np.testing.assert_array_equal(a.family_of,b.family_of)
             np.testing.assert_array_equal(a.parents,b.parents)
             assert a.pilot["blocks"] == b.pilot["blocks"]
+
+
+def test_managed_fold_reuse_follows_actual_map_and_training_revision(tmp_path, monkeypatch):
+    """Changing one pilot worker's reservation never restricts discovery on its peer."""
+    from dataclasses import replace
+
+    from haploom import local
+    from haploom.observations import write_observations
+    from haploom.simulation import Observations
+
+    names = tuple(f"sample{j}" for j in range(20))
+    counts = np.zeros((20, 32, 2), np.int32)
+    counts[:10, :, 0] = np.arange(4, 14)[:, None]
+    counts[10:, :, 1] = np.arange(8, 18)[:, None]
+    positions = np.arange(1, 33)*1000
+    rows = [Observations(c, names, positions+i, counts) for i, c in enumerate(("a", "b"))]
+    write_observations(tmp_path/"source.bcf", names, {"a": 40000, "b": 40000}, rows)
+    cfg = tmp_path/"source.toml"
+    cfg.write_text('[input]\nkind="vcf"\nvcf="source.bcf"\n[quality]\nsite_filter="off"\n'
+                   'sample_filter="off"\nread_calibration=false\n'
+                   '[genetic_map]\nrate_cm_per_mb=5.0\nrate_estimate="ignore"\n')
+    node = NodeBudget.application(1, "2GiB")
+    root = tmp_path/"full"
+    pilot_block = local_stage._pilot_block
+    attempts = []
+
+    def need_more(data):
+        attempts.append((int(data.bp[0]), data.block.row_room))
+        if data.bp[0] == 1000 and data.block.row_room < 64:
+            raise local.LargerPanel(64)
+        return pilot_block(data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(local_stage, "_pilot_block", need_more)
+        baseline = runs.run(cfg, output=root, budget=node, stop_after="relatedness")
+    assert (1000, 64) in attempts and (1001, 64) in attempts
+    for folder, cut in (("changed", "relatedness"), ("adopted", "relatedness"), ("supplied", "quality")):
+        runs.copy_run(root, tmp_path/folder, through=cut, budget=node)
+
+    fits, requests = [], []
+    train = local._Validation.nominations
+    original = local._discover
+
+    def observe(validation):
+        fits.append(int(validation.data.bp[0]))
+        return train(validation)
+
+    def inspect(data, outlier, previous):
+        requests.append((data.block.row_room, previous is not None))
+        return original(data, outlier, previous)
+
+    monkeypatch.setattr(local._Validation, "nominations", observe)
+    monkeypatch.setattr(local, "_discover", inspect)
+    runs.run(root, budget=node, stop_after="discovery")
+    assert not fits and requests == [(32, True), (32, True)]
+    outlier = baseline["relatedness"]["pilot_outlier"]
+    supplied = tmp_path/"supplied"
+    runs.run(supplied, budget=node, stop_after="discovery", outlier_rate=outlier)
+    assert sorted(fits) == [1000, 1001]
+    for c in ("a", "b"):
+        # The open reader owns the only CPU until its context closes.
+        with local_stage.panels(root, c, budget=node, timeout_s=10) as cached:
+            first, = cached.blocks
+            calls, alt = first.selected.calls.copy(), first.selected.marginal_alt()
+        with local_stage.panels(supplied, c, budget=node, timeout_s=10) as fresh:
+            other, = fresh.blocks
+            np.testing.assert_array_equal(calls, other.selected.calls)
+            # Independent reductions should agree well inside scientific precision.
+            np.testing.assert_allclose(alt, other.selected.marginal_alt(), rtol=1e-8, atol=1e-9)
+
+    fits.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(family_stage, "_revision", lambda: "revised-training-code")
+        with pytest.warns(UserWarning, match="relatedness"):
+            runs.run(tmp_path/"changed", budget=node, stop_after="discovery", reuse_records=["relatedness"])
+    assert sorted(fits) == [1000, 1001]
+
+    # Change only the working rate. The boundaries stay put and both
+    # discovery and assembly must see the amended projected distances.
+    fits.clear()
+    product = tmp_path/"adopted"
+    working, evidence = local_stage._working_map, local_stage._evidence
+    spans = []
+
+    def adopt(owner, rate, settings):
+        return working(owner, replace(rate, decision="adopted", working_rate_cm_per_mb=3.), settings)
+
+    def capture(row, current):
+        assessment, gaps = evidence(row, current)
+        spans.append((assessment.contig, gaps))
+        return assessment, gaps
+
+    monkeypatch.setattr(local_stage, "_working_map", adopt)
+    monkeypatch.setattr(local_stage, "_evidence", capture)
+    runs.run(product, budget=node, stop_after="discovery")
+    assert sorted(fits) == [1000, 1001]
+    split = len(spans)
+    runs.assembly(product, feedback_rounds=0, budget=node)
+    for phase in (spans[:split], spans[split:]):
+        assert {c for c, _ in phase} == {"a", "b"}
+        for _, gaps in phase:
+            # Independent cM/Mb to Morgan conversion for these 1 kb gaps.
+            np.testing.assert_allclose(gaps, np.full(31, 3e-5), rtol=1e-9, atol=1e-10)

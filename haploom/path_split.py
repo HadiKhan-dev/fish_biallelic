@@ -15,7 +15,7 @@ from numba import literally, njit
 
 from .local_sweep import _add, _log, _mul
 from .path_cycle import _classes, _incident, _rank, _scores, _signature, _tile_width
-from .path_search import _SCORE_TOLERANCE, _continuity, _row_code
+from .path_search import _SCORE_TOLERANCE, _continuity, _marked_cuts, _row_code
 from .path_sum import _LOG_TINY, _advance, _pack, _transfer
 
 
@@ -279,7 +279,8 @@ def split_moves(grid, panel, *, messages, limit=None, next_limit=0):
                 for side, i, j in np.argwhere(endpoints > tol)]
         return edits, record, bound, ends
 
-    ranks, replacements, tied, tied_rows = {}, {}, [], set()
+    ranks, replacements, tied = {}, {}, []
+    tied_rows = np.zeros((k, bins), bool)
     floor = -np.inf
     following = np.full((k, k), bins, np.int64)
     # As cuts move left, only the next mismatch for each pair changes.
@@ -294,7 +295,8 @@ def split_moves(grid, panel, *, messages, limit=None, next_limit=0):
         floor = max(floor, bound)
         if record:
             tied.append(record)
-            tied_rows.update((a, b) for a in record["rows"])
+            for a in record["rows"]:
+                tied_rows[a, b] = True
         for edit in ends:
             _, i, j, side, gain = edit
             # _signature removes the left source of a splice. For a
@@ -322,12 +324,12 @@ def split_moves(grid, panel, *, messages, limit=None, next_limit=0):
         if len(ranked) < limit:
             for b, i, j, h, gain in ranks.values():
                 if abs(gain-threshold) <= tol:
-                    affected.update(((i, b), (j, b), (h, b)))
+                    affected[i, b] = affected[j, b] = affected[h, b] = True
         if len(ends) < limit:
             for b, i, j, _, gain in replacements.values():
                 if abs(gain-cutoff) <= tol:
-                    affected.update(((i, b), (j, b)))
-        unresolved = tuple(sorted(affected))
+                    affected[i, b] = affected[j, b] = True
+        unresolved = _marked_cuts(affected)
         return Splits(ranked, total-len(ranked), tuple(tied), unresolved, ends, len(replacements)-len(ends), narrower)
 
     return select(limit, select(next_limit) if next_limit else None)
