@@ -142,11 +142,16 @@ software never substitutes for missing biological or mathematical justification.
 
 ### 2.5 Design requirements
 
-One pipeline that works up to K = 30 founders [5 Oct]: no caps sized for small K that break or decide results at
-larger K, nothing exponential in K, no stage above O(K^3 log K) [relaxed from O(K^3), 15 Dec]; prefer better algorithms
-to budgets. Check K-dependence (caps, budgets, costs, integer widths) by code analysis and synthetic kernel benchmarks,
-not full simulations unless asked. Keep one unified route: remove superseded modes and relict code after the checks in
-§2.3.
+Haploom 5.0 supports founder inference through K = 20 distinct founder haplotypes [29 Dec]. Keep one
+probabilistic search above and below 20. Larger candidates and outputs remain allowed. Do not clip an estimated
+count, truncate a beam or change priors, thresholds or scoring at 20. Treat K > 20 as exploratory. Report its
+accuracy and cost separately. Keep K = 30 as a stress check. For simulated evidence group by the generating K,
+and report represented K and the estimate separately. Never infer a real cross's true K from its fitted count.
+
+Apply resource bounds to the actual working width, including when proposals exceed 20. No exponential work in K.
+Check the outer loops, caps, memory, integer widths and synthetic scaling before full runs. Keep a unified route
+and remove superseded modes after the checks in §2.3. For Haploom, work/HAPLOOM_V5_PROMPT.md §8 governs the
+complexity limits. The following historical limits apply to 4.58.
 
 Complexity and scaling audits [15 Dec]: must trace call graphs line by line across outer loops, backstops, chunk
 restarts, and RAM with a per-file sign-off table; AST/regex scans are triage only and may never be cited as proving a
@@ -178,7 +183,7 @@ bound or an all-clear. Target bounds: `<= O(K^3 log K)` in `K`, `O(L)` in chromo
   |---|---|---|---|---|---|
   | Docs / non-numerical / minor bug fix | Affected folder (+ `check_docs` if docs/schema changed) | None | Only if CLI, engine, checkpoints or cross-stage contracts changed | None | None |
   | Speedup / refactor (same science) | Affected folder | Saved-input replay of affected stage: identical decisions, faster, core use >= 0.8 | Only if kernels, engine or checkpoint layout changed | None | None |
-  | Design / model / estimator change | Affected folder + new unit tests | Estimator truth check first (if applicable), stage prototypes, K = 30 check, core use >= 0.8 | Once before RC if cross-stage behaviour changed | None during dev | One adversarial review |
+  | Design / model / estimator change | Affected folder + new unit tests | Estimator truth check first (if applicable), stage prototypes, K = 20 check and K = 30 stress, core use >= 0.8 | Once before RC if cross-stage behaviour changed | None during dev | One adversarial review |
   | Patch release (fixes/speedups only) | Included in full suite | Done per item | Once on 1 full node | None for pure ops/CLI; `TroMau` + 1–2 affected arms if numerical | None beyond item checks |
   | Numbered release (model/science changes) | Included in full suite | Done per item | Once on 1 full node | Once integrated: 7 standing + 0–4 temp stress arms vs prior release (+ 1 exclusive `TroMau` timing run if perf changed) | Done per design item |
 
@@ -657,13 +662,22 @@ not ask again and insert no separate benchmark unless a new material risk appear
 
 ### 5.6 Durable state, interruptions and the clock
 
-- Keep durable project outputs, checkpoints, run logs and handoffs on shared project RDS. Put personal caches and
-  other bulk working files under `/rds/user/ahk39/hpc-work`. Reserve `/home/ahk39` for small configuration and
-  live tool state. Use node-local scratch only for reproducible, disposable data.
-  Before running the suite or submitting a job, set `XDG_CACHE_HOME=/rds/user/ahk39/hpc-work/.home-storage/.cache`
-  and `HR_SUITE_RUNS=$XDG_CACHE_HOME/haplotype-reconstruction/suite-runs` in the job environment. Verify that both
-  resolve to RDS from the launch environment. The suite and Numba cache otherwise fall back to the home cache.
-  Write outputs atomically where practical (temporary file, validate, rename).
+- **CSD3 storage [29 Dec].** Use shared project RDS for project outputs, checkpoints, logs and handoffs. Use a
+  private directory on the project mount for compiler caches, suite runs, environment trees, package caches and
+  other high-file-count work. Keep personal RDS below 100,000 entries. Reserve home and personal RDS for small
+  configuration and live user or tool state. Node-local scratch is for reproducible disposable work.
+- From the checkout root, run `source tools/csd3_cache.sh || exit 1` before a suite, compilation, replay or job
+  submission and inside the worker before importing Python packages. It sets and checks `XDG_CACHE_HOME`,
+  `NUMBA_CACHE_DIR` and `HR_SUITE_RUNS` together. Use the default relocated cache or set `HAPLOOM_CAMPAIGN_CACHE`
+  to an existing owner-only project directory shared by compatible jobs. Reuse warmed entries. Never recreate a
+  missing cache or software link on personal RDS, fall back to home, or override a checked path with a personal one.
+  If project storage is unavailable, report the mount or path failure and restore access before starting bulk work.
+- At campaign start, capacity checks and handoff, check **both** free entries and bytes with `df -i` and `df -h`
+  on `/rds/user/ahk39/hpc-work` and the resolved project cache. Investigate upward drift or a 100,000-entry
+  warning immediately. Check the physical targets of old paths, move new bulk writes to project storage and
+  verify the count again. Keep the original Conda paths as links into the private project area. Respect §3.4
+  and §7.3 for any further changes or cleanup. Never remove active leases, sessions or scientific results to
+  relieve cache pressure. Write outputs atomically where practical (temporary file, validate, rename).
 - Keep a progress file with each step, its outcome and a `NEXT:` line; check for an existing result before redoing
   work; write results before returning. A cut-off agent is interrupted, not passed or failed. Coordinators keep the
   plan, handoff notes and status log on project storage.
