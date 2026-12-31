@@ -19,7 +19,7 @@ from .resources import NodeBudget, _delegate, _formatters, _Replies, _workers, _
 from .variants import export_counter
 
 _MODULES = ("quality", "quality_stage", "quality_store", "site_quality", "sample_quality",
-            "read_dependence", "emissions", "dosages", "evidence", "variants", "records")
+            "read_dependence", "emissions", "dosages", "evidence", "variants", "records", "observation_law")
 
 
 def _locations(home, state, name, options, code):
@@ -165,7 +165,8 @@ def _summary(client, folder, identity, fit, reuse, cold_sites, helpers):
         return dict(input=len(fit.positions_bp), kept=len(fit.kept), discovery=int(fit.discovery.sum()),
                     span_morgans=float(fit.intervals_morgans.sum()), fallback_bp=int(fit.fallback_bp.sum()),
                     site_applied=fit.sites.applied, site_reason=fit.sites.reason,
-                    calibration=fit.fit.diagnostics["status"], flags=(
+                    calibration=fit.fit.diagnostics["status"], marker_incidence=fit.fit.marker_incidence,
+                    flags=(
                         int(fit.libraries.flagged.sum()) if fit.libraries is not None else 0),
                     reused=reuse, rendered=rendered, output=str(folder))
 
@@ -374,7 +375,7 @@ def _open(directory, contig, node, timeout_s, workers):
             runs._named([contig], state["contigs"], "contigs")
             _, options, code = _settings(home, state)
             ad, source, identity, folder = _locations(home, state, contig, options, code)
-        prepare(("read-emissions", "dosage-frequencies"), node, timeout_s=timeout_s)
+        prepare(("read-emissions", "dosage-frequencies", "marker-mixture"), node, timeout_s=timeout_s)
         size, _ = _reserve(client, ad, len(state["samples"]), state["bounds"][contig])
         with client.setup():
             reader = handles.enter_context(records.observation_reader(ad, source, index_bytes=size))

@@ -96,7 +96,7 @@ def _read(path, identity, threads=1):
 
 
 def _tasks(populations):
-    tasks = ["dosage-frequencies", "read-emissions", "family-transmission", "family-sums",
+    tasks = ["dosage-frequencies", "read-emissions", "marker-mixture", "family-transmission", "family-sums",
              "family-slot-availability", "family-evidence", "family-classes", "family-contrasts", "family-links",
              "family-rate-pairs", "family-grid"]
     if populations == 2:

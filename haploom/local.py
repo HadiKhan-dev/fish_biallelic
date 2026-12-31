@@ -19,8 +19,7 @@ from .observation_law import (
     CopySupport,
     estimate_outliers,
     _inputs as _dosage_inputs,
-    _mix,
-    _probabilities,
+    _redraw,
     _project,
     pilot_blocks,
     pilot_scores,
@@ -29,6 +28,7 @@ from .observation_law import (
 from .scenario import DEFAULT_DISCOVERY_CM, discovery_morgans
 
 if TYPE_CHECKING:
+    from .evidence import _MarkerBasis
     from .local_release import Calibration, LocalRelease
 
 
@@ -199,6 +199,7 @@ class Projected:
     bp: np.ndarray
     swapped: np.ndarray | None
     reach_bp: np.ndarray | None = None
+    measurement: _MarkerBasis | None = None
 
     @property
     def depth(self):
@@ -236,7 +237,7 @@ def kernel_tasks():
         "local-radii", "local-intervals", "local-yield", "local-contenders", "local-separation",
         "local-birth-cells", "local-birth", "local-flow", "local-swap", "local-contacts", "local-bridges",
         "local-phase", "local-paired-edits", "local-children", "local-mates",
-        "dosage-frequencies", "pilot-pairs",
+        "dosage-frequencies", "pilot-pairs", "marker-mixture",
     )
 
 
@@ -295,24 +296,18 @@ def _split(data):
         return None
     train, test = rows
 
-    training = _libraries(raw, train)
-    full, background = cohort(training.log_gl, training.observed, leave_one_out=True)
-    return (replace(training, background=background),
+    basis = data.measurement
+    prior = raw.log_gl if basis is None else basis.founder
+    full, background = cohort(prior[train], raw.observed[train], leave_one_out=True)
+    if basis is not None:
+        # The chromosome incidence and read parameters are fixed QC
+        # estimates. Recompute the marker votes on the training fold.
+        peers = np.broadcast_to(full, raw.log_gl.shape).copy()
+        peers[train] = background
+        gl, skew = basis.apply(full, peers, held=test)
+        raw = replace(raw, log_gl=gl, heterozygote_skew=skew)
+    return (replace(_libraries(raw, train), background=background),
             replace(_libraries(raw, test), background=np.broadcast_to(full, (len(test), *full.shape))), test)
-
-
-def _redraw(gl, background, rate, skew):
-    """One whole-genotype redraw on raw or background-centered logs."""
-    rate = np.broadcast_to(_probabilities(rate, "outlier"), gl.shape[:-1])
-    mixed = _mix(gl, background, rate[..., None])
-    if skew is not None:
-        # Only a retained heterozygote has a copy preference. Its
-        # posterior weight vanishes for an impossible heterozygote.
-        het = mixed[..., 1]
-        with np.errstate(divide="ignore", under="ignore"):
-            retained = np.log1p(-rate) + gl[..., 1]
-            skew = skew * np.exp(retained - np.where(np.isfinite(het), het, 0.))
-    return mixed, skew
 
 
 def _observations(block, rate):

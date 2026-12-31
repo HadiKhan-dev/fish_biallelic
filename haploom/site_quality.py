@@ -325,7 +325,10 @@ def _depth_core(depth, spread):
 
     exposed = np.isfinite(depth)
     use = exposed & np.isfinite(spread)
-    if np.count_nonzero(use) >= _CALIBRATION_SITES:
+    # A short contig can still identify a depth cluster. Use the joint
+    # fit when all exposed markers support dispersion or its own sample
+    # reaches the usual screening size.
+    if np.count_nonzero(use) >= min(_CALIBRATION_SITES, np.count_nonzero(exposed)):
         pair = np.column_stack((depth[use], spread[use]))
     else:
         # No estimable dispersion (e.g. one library). Fit the observed
@@ -526,7 +529,9 @@ def _tail(signal, *, two_sided, center, width=None, total_depth=False):
     values = signal[np.isfinite(signal)]
     n = len(values)
     flags = np.zeros(len(signal), bool)
-    if n < _CALIBRATION_SITES:
+    # The depth tail also supplies soft copy evidence on short axes.
+    # Only the caller decides whether to remove markers.
+    if not n or (not total_depth and n < _CALIBRATION_SITES):
         return flags, TailFit(n, reason="too few eligible sites")
     scale = width if width is not None else float(np.median(np.abs(signal[np.isfinite(signal)])) / ndtri(.75))
     if not scale:
@@ -595,8 +600,9 @@ def fit_sites(stats, *, enabled=True, drop_uninformative=True, classifier_error=
     alone. Sorting the four tails costs O(L log L) work and O(L) space.
     """
     depth, dispersion, difference, het, carriers = stats[:, :5].T
-    inactive = inactive_screen(len(stats), enabled=enabled, exposed=np.count_nonzero(np.isfinite(depth)))
-    if inactive is not None:
+    exposed = np.count_nonzero(np.isfinite(depth))
+    inactive = inactive_screen(len(stats), enabled=enabled, exposed=exposed)
+    if not enabled or not exposed:
         return inactive
 
     bits = np.zeros(len(stats), np.uint8)
@@ -615,8 +621,13 @@ def fit_sites(stats, *, enabled=True, drop_uninformative=True, classifier_error=
                                             width=width, total_depth=i == 0)
             bits[flags] |= 1 << (i+1)
         extra = _copy_weights(depth-fits["r1"].center, fits["r1"])
-        flags, fits["r3"] = _wrong_reads(stats[:, 5:7], stats[:, 7:9], het, weights)
-        bits[flags] |= 8
+        if inactive is None:
+            flags, fits["r3"] = _wrong_reads(stats[:, 5:7], stats[:, 7:9], het, weights)
+            bits[flags] |= 8
+    if inactive is not None:
+        # Lack of support for hard exclusions does not imply a clean
+        # diploid read distribution at every marker.
+        return replace(inactive, extra_weight=extra)
     fits["r3"] = replace(fits["r3"], classifier_error=classifier_error)
     imbalance = np.divide(difference, np.sqrt(het), where=het >= 1, out=np.full(len(stats), np.nan))
     flags, fits["r4"] = _tail(imbalance, two_sided=True, center=0.)

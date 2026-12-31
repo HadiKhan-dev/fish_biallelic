@@ -8,10 +8,11 @@ act through founder weights. The original sample axis never changes.
 from dataclasses import dataclass, replace
 
 import numpy as np
-from scipy.special import logsumexp, xlogy
+from scipy.special import expit, logit, logsumexp, xlogy
 
 from .dosages import cohort
 from .emissions import ReadFit, emissions
+from .observation_law import _integrate, _project, _redraw
 from .read_dependence import ReadDependence
 from .sample_quality import SampleQuality
 from .site_quality import SiteQuality
@@ -71,10 +72,54 @@ class _TileReads:
         return replace(self, coding=code, fit=fit)
 
     def emit(self, ordered):
+        return self.project(ordered)[0]
+
+    def project(self, ordered):
+        """Keep the calibration inputs only while discovery can resplit the rows."""
         skew = np.empty(self.ad.shape[:2]) if ordered else None
-        log_gl, seen, founder, _, loo = _laws(self.ad, self.fit, self.clean, exclude=True,
-                                              coding=self.coding, skew_out=skew, extra_weight=self.extra)
-        return EvidenceTile(self.original, self.ad, seen, log_gl, founder, loo, self.coding, skew)
+        gl, seen, founder, _, loo, basis = _laws(self.ad, self.fit, self.clean, exclude=True,
+                                                coding=self.coding, skew_out=skew, extra_weight=self.extra)
+        return EvidenceTile(self.original, self.ad, seen, gl, founder, loo, self.coding, skew), basis
+
+
+@dataclass(frozen=True)
+class _MarkerBasis:
+    """Read evidence before borrowing any marker-specific signal across libraries."""
+
+    raw: np.ndarray
+    founder: np.ndarray
+    skew: np.ndarray | None
+    scale: np.ndarray
+    clean: np.ndarray
+    incidence: float
+
+    def comparisons(self, frequencies):
+        # One fitted genotype distribution for both marker hypotheses.
+        # Multiplying separately refitted leave-one-out predictions here
+        # charges only the clean law for estimation. At one read that can
+        # make an ordinary balanced marker look systematically discordant.
+        ratio = self.scale + _project(self.raw, frequencies)
+        # With probability 1-w this library has the uninformative count
+        # law U under either hypothesis. Its contribution relative to U
+        # is therefore (1-w) + w M/U. This is continuous down to w=0.
+        weights = self.clean
+        with np.errstate(divide="ignore"):
+            votes = np.logaddexp(np.log1p(-weights), np.log(weights) + ratio.T)
+        return np.ascontiguousarray(votes)
+
+    def apply(self, frequencies, background, *, held=()):
+        votes = self.comparisons(frequencies)
+        # A held library can use its own counts, but cannot influence
+        # the marker response of a training row or another held library.
+        votes[:, held] = 0.
+        _integrate(votes, np.empty(0), self.incidence)
+        # After observing this library's counts the uninformative share
+        # is e U / ((1-e) M + e U). Keep the sign on the informative part.
+        # Only the recipient's prediction uses that library's exclusion.
+        gap = _project(self.raw, background)
+        weight = expit(logit(votes.T) - (self.scale + gap))
+        center = gap if self.founder is self.raw else _project(self.founder, background)
+        return _redraw(self.founder, center[..., None], weight, self.skew)
 
 
 @dataclass(frozen=True)
@@ -155,7 +200,7 @@ class Assessment:
         be multiplied to fit a joint genotype or founder configuration.
         """
         weight = self.sites.weights(original) if original is not None else None
-        _, _, _, _, prior = _laws(ad, self.fit, self.clean, exclude=True, coding=coding, extra_weight=weight)
+        _, _, _, _, prior, _ = _laws(ad, self.fit, self.clean, exclude=True, coding=coding, extra_weight=weight)
         conditional, _ = emissions(ad, self.fit, coding=coding, extra_weight=weight)
         conditional += np.log(prior)
         return conditional - logsumexp(conditional, axis=2, keepdims=True)
@@ -175,12 +220,14 @@ def clean_weights(libraries, samples):
     return np.ones(samples) if libraries is None else libraries.clean_weight
 
 
-def _laws(ad, fit, clean, *, exclude, coding=None, skew_out=None, extra_weight=None):
+def _laws(ad, fit, clean, *, exclude, coding=None, skew_out=None, extra_weight=None, factors=None):
     # An estimated sign from other libraries is useful for a single-cell
     # prediction. Multiplying those conditional scores reuses the same AD,
     # and an estimated background can contain the omitted row indirectly.
+    incidence = fit.marker_incidence if fit is not None else 0.
+    scale = np.empty(ad.shape[:2]) if factors is not None or (exclude and incidence > 0.) else None
     log_gl, seen = emissions(ad, fit, independent=True, coding=coding, skew_out=skew_out,
-                             extra_weight=extra_weight)
+                             extra_weight=extra_weight, count_scale=scale)
     founder = log_gl
     down = clean < 1
     if np.any(down):
@@ -198,10 +245,21 @@ def _laws(ad, fit, clean, *, exclude, coding=None, skew_out=None, extra_weight=N
                 skew_out[down] *= np.exp(own[..., 1] - mixed[..., 1])
         founder[down] = mixed - mixed.max(axis=2, keepdims=True)
     frequencies, loo = cohort(founder, seen, leave_one_out=exclude)
-    return log_gl, seen, founder, frequencies, loo
+    basis = None
+    if scale is not None:
+        scale[~seen] = 0.
+        basis = _MarkerBasis(log_gl, founder, None if skew_out is None else skew_out.copy(),
+                             scale, clean, incidence)
+        if factors is not None:
+            _integrate(basis.comparisons(frequencies), factors, 0.)
+        else:
+            founder, adjusted = basis.apply(frequencies, loo)
+            if skew_out is not None:
+                skew_out[:] = adjusted
+    return log_gl, seen, founder, frequencies, loo, basis
 
 
-def site_support(ad, fit, clean, active_weight, *, coding=None, extra_weight=None):
+def site_support(ad, fit, clean, active_weight, *, coding=None, extra_weight=None, factors=None):
     """Return depth, repeatable information, cohort frequencies and coverage.
 
     Draw one active person by clean weight, then two independent dosages
@@ -210,7 +268,8 @@ def site_support(ad, fit, clean, active_weight, *, coding=None, extra_weight=Non
     both draws, hence no covariance. Perfect dosage resolution gives the
     full genotype entropy. Identical posteriors give zero information.
     """
-    gl, seen, _, q, _ = _laws(ad, fit, clean, exclude=False, coding=coding, extra_weight=extra_weight)
+    gl, seen, _, q, _, _ = _laws(ad, fit, clean, exclude=False, coding=coding,
+                              extra_weight=extra_weight, factors=factors)
     depth = np.sum(ad, axis=(0, 2), dtype=np.int64, where=seen[:, :, None])
     w = seen*clean[:, None] / (active_weight or 1.)
     with np.errstate(under="ignore"):

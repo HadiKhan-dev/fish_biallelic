@@ -6,6 +6,7 @@ sample rows and use the same checkpoint in the other direction.
 """
 
 from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import replace
 from itertools import islice
 
 import numpy as np
@@ -14,6 +15,7 @@ from . import records
 from .emissions import fit_read_tiles, sparse_bound, sparse_workspace
 from .evidence import Assessment, clean_weights, discovery_support, export_counts, site_support
 from .read_dependence import _edges, finish_dependence, read_margins, read_moments
+from .observation_law import marker_incidence
 from .resources import _Replies
 from .sample_quality import fit_library, merge_sites, private_sites, summarize_samples
 from .site_quality import (
@@ -130,7 +132,7 @@ def switches(quality):
 
 def kernel_tasks():
     """One single-threaded kernel per active worker."""
-    return ("read-margins", "read-moments", "neighbor-weights", "dosage-frequencies",
+    return ("read-margins", "read-moments", "neighbor-weights", "dosage-frequencies", "marker-mixture",
             "read-emissions", "read-gradient", "read-index", "read-predict", "sample-em")
 
 
@@ -162,8 +164,7 @@ def _dependence(reader, bp, passing, rows, client, calibrate):
 def _screen(reader, bp, tiles, rows, options, client):
     """Observe r1–4 before sharing and private QC. Only r5 depends on clean weights."""
     n = len(reader.samples)
-    site = inactive_screen(len(bp), enabled=options["site_filter"])
-    if site is None:
+    if options["site_filter"] and len(bp):
         totals = np.zeros((n, 2), np.int64)
         stats = np.empty((len(bp), 18))
         for span, (part, moments) in tiles(lambda span, ad: survey(ad)):
@@ -176,6 +177,8 @@ def _screen(reader, bp, tiles, rows, options, client):
         with client.setup():
             site = fit_sites(stats, classifier_error=error)
         del stats
+    else:
+        site = inactive_screen(len(bp), enabled=options["site_filter"])
     passing = site.passing
     sharing, extra = None, 0
     if len(bp):
@@ -432,15 +435,21 @@ def analyze(reader, client, options, count, *, pool=None):
         observed_samples = np.empty(len(kept), np.int64)
         information = np.empty(len(kept))
         frequencies = np.empty((len(kept), 3))
+        factors = np.empty(len(kept)) if options["read_calibration"] else None
 
     def support(span, ad):
         return site_support(ad, fit, clean, active_weight, coding=coding[span],
-                            extra_weight=site.weights(kept[span]))
+                            extra_weight=site.weights(kept[span]),
+                            factors=None if factors is None else factors[span])
 
     for where, result in tiles(support, kept):
         depth[where], information[where], frequencies[where], observed_samples[where] = result
     export = _export(site, bp, reader, clean, tiles, count, client)
     with client.setup():
+        if factors is not None:
+            # The incidence belongs to the complete retained chromosome.
+            # Tile cuts and later discovery boundaries cannot change it.
+            fit = replace(fit, marker_incidence=marker_incidence(factors))
         discovery, information = discovery_support(depth, information)
         gaps, uncovered = _gaps(reader, kept)
         return Assessment(reader.input_id, reader.contig, reader.samples, bp, site, libraries, sharing, fit, kept,

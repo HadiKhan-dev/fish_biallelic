@@ -483,12 +483,13 @@ class _BlockReads:
     rows: local.PanelRoom | int | None
 
     def project(self):
-        tile = self.reads.emit(ordered=True)
+        tile, basis = self.reads.project(ordered=True)
         observed = tile.observed & (self.reads.clean[:, None] > 0.)
         room = local.PanelRoom.limits(self.rows)
         block = local.LocalBlock(tile.founder, tile.background, observed, self.gaps, self.map_work,
                                  room.rows, tile.heterozygote_skew, archive_room=room.archive)
-        return local._projected(block, cell_depth(tile.ad), self.bp, tile.coding < 0, self.sharing)
+        projected = local._projected(block, cell_depth(tile.ad), self.bp, tile.coding < 0, self.sharing)
+        return replace(projected, measurement=basis)
 
 
 def _block_reads(fit, reader, gaps, start, stop, sample_jobs, rows):

@@ -346,7 +346,7 @@ def write_tables(directory, assessment, *, distribute=None, progress=None) -> li
                len(a.sharing.upper_bp) if a.sharing else None,
                totals["AD"], totals["GT"], totals[0], totals[1], totals[-1],
                qc.minor_sites if qc else None, qc.minor_ties if qc else None, sites.carrier_ties,
-               d["status"], d.get("reason"), *(d.get(key) for key in support))
+               d["status"], d.get("reason"), a.fit.marker_incidence, *(d.get(key) for key in support))
     parameters = " ".join(f"m{i}_{key}" for i in range(len(a.fit.models))
                           for key in ("error", "folded_balance", "heterozygosity"))
     return [
@@ -354,7 +354,7 @@ def write_tables(directory, assessment, *, distribute=None, progress=None) -> li
               "samples original kept discovery excluded site_enabled site_applied site_reason background_reason "
               "site_error balance_low balance_high classifier_error sample_applied sample_reason assessed flagged segments "
               "lag_bins source_ad source_gt common_ref common_alt common_tie "
-              "minor_sites minor_ties r5_ties read_status read_reason "
+              "minor_sites minor_ties r5_ties read_status read_reason marker_incidence "
               + " ".join(support), (summary,)),
         markers,
         table("rules.tsv",

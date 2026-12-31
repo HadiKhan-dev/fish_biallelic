@@ -19,7 +19,7 @@ from .local_sweep import VOTE_TOLERANCE as _ROUNDING
 from .local import WITHHOLD, LargerPanel, LocalBlock, PanelRoom, archive_rows
 from .local_copy import REDRAWS_PER_MORGAN, _component_gains, _stripes, bit_logs, copying
 from .local_search import PanelSearch, _loss_mask, _word_mass, component_odds, prior_odds
-from .observation_law import CopySupport, copy_support
+from .observation_law import CopySupport, _failure_rate, copy_support
 
 
 
@@ -694,25 +694,6 @@ def heldout(forecast, test: LocalBlock, mass) -> CalibrationTerms:
     # Such a site cannot distinguish their relative incidence.
     ratio = np.subtract(fair, panel, out=np.zeros(length), where=np.isfinite(fair))
     return CalibrationTerms(ratio, int(test.observed.sum()))
-
-
-def _failure_rate(ratios):
-    """Concave two-model mixture MLE on the held-out site log ratios."""
-    with np.errstate(over="ignore"):
-        if np.expm1(ratios).sum() <= 0.:
-            return 0.
-        if np.expm1(-ratios).sum() <= 0.:
-            return 1.
-    lo, hi = 0., 1.
-    contrast = np.tanh(.5 * ratios)
-    # A bisection interval narrower than the score round-off convention.
-    while hi - lo > _ROUNDING:
-        mid = (lo + hi) / 2.
-        if np.sum(contrast / (1. + (2 * mid - 1.) * contrast)) > 0.:
-            lo = mid
-        else:
-            hi = mid
-    return (lo + hi) / 2.
 
 
 def _failure_terms(terms, rate, width):

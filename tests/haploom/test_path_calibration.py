@@ -35,7 +35,8 @@ def _direct(x):
     # on the complete set. Only the per-library posterior omits a factor.
     clean = x.prod(axis=1)
     gain = np.array([_moments(row)[0] for row in x]) - clean
-    incidence = brentq(lambda p: np.sum(gain/(clean+p*gain)), 0., 1.)
+    # The log prior contributes -1/(1-p) to the derivative.
+    incidence = brentq(lambda p: (1.-p)*np.sum(gain/(clean+p*gain))-1., 0., 1.)
     expected = np.empty_like(x)
     for j, row in enumerate(x):
         for i in range(len(row)):
@@ -68,7 +69,9 @@ def test_continuous_response_and_axis_reversal():
 
 
 def test_no_discordance_evidence():
-    for log_x in (np.zeros((3, 7)), np.full((3, 7), np.log(2.))):
+    # A tiny preference for erasure used to attenuate every library
+    # by roughly one half even at one uninformative marker.
+    for log_x in (np.zeros((3, 7)), np.full((3, 7), np.log(2.)), np.full((1, 20), -1.e-4)):
         rate, extra = _rates(log_x)
         _close(rate, 0.)
         _close(extra, np.zeros_like(log_x))
@@ -89,7 +92,7 @@ def test_omitting_the_only_impossible_prediction(impossible):
     # Site likelihoods are proportional to e and (1-e)**n. Integrating
     # the latter gives the central binomial coefficient divided by 4**n.
     mass = comb(2*n, n)/4**n
-    prior = .5/(1-mass)
+    prior = brentq(lambda p: (1.-2*p)*(1.-p*(1.-mass))-p*(1.-p)*(1.-mass), 0., 1.)
     _close(rate, prior)
     expected = np.full(n, .75)
     expected[n//2] = .5*prior
@@ -105,13 +108,19 @@ def test_concentrated_posteriors_and_reflection():
     one = np.arange(n) == n//2
     logs = np.stack((row, -row, np.full(n, -np.inf), np.where(one, -np.inf, _EXTREME)))
     rate, extra = _rates(logs)
-    _close(rate, 1.)
+    # Four incompatible clean predictions and one clean pseudo-marker.
+    _close(rate, .8)
     # After omitting one sample the remaining n-1 Bernoulli outcomes
     # and the two half-counts give total beta shape n.
     _close(extra[0], (bad.sum()+.5-bad)/n)
     _close(extra[1], 1.-extra[0])
     _close(extra[2], 1.-.5/n)
-    _close(extra[3], (1.5-one)/n)
+    expected = (1.5-one)/n
+    # Omitting the only discordant library leaves n-1 concordant
+    # observations and the clean point mass in the denominator.
+    mass = np.exp(np.log(1.-.5/np.arange(1, n)).sum())
+    expected[one] *= .8*mass/(.2+.8*mass)
+    _close(extra[3], expected)
 
 def test_marker_prediction_marginalizes_aliases_and_the_unknown_partner():
     from haploom import chromosome, path_data

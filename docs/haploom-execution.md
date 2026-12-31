@@ -191,11 +191,14 @@ them off. An explicit auto on a native design selects off. Reopening the
 published observations uses their frozen choices. To change a scientific
 setting, start a separate run.
 
-Site filtering needs at least 1,000 markers with depth exposure on that
-chromosome. A different chromosome may have a different depth and error
-distribution. Short scaffolds can therefore lack a fitted screen even if
-the combined input is large. Check `site_applied` and `site_reason` in
-the chromosome receipt before interpreting a zero flag count. The first four rules
+Removing sites requires at least 1,000 markers with depth exposure on
+that chromosome. Short scaffolds keep all sites through this screen.
+When site filtering is enabled, a depth cluster can still give these
+markers a continuous `extra_copy_weight`. Disabling the site filter also
+disables this depth calculation. Check `site_applied` and `site_reason`
+in the chromosome receipt before interpreting a zero flag count.
+
+The first four rules
 use total depth, variation between samples, unexpected reads in apparent
 homozygotes and imbalance in apparent heterozygotes. The fifth considers
 expected support for the two less frequent genotypes combined. A site
@@ -228,6 +231,25 @@ share a technical problem they may dominate that population. A broad
 loss in coverage may then go undetected. If the fit fails to converge,
 the report marks these three rules unavailable.
 
+### Reliability of founder evidence
+
+With `read_calibration = true`, Haploom estimates how often retained
+markers show more variation in their allele counts than the ordinary
+read model predicts. This runs on short and long chromosomes alike.
+The resulting `marker_incidence` in the chromosome receipt and
+`summary.tsv` estimates how prevalent such markers are. The weight for
+an individual observation also depends on its counts and the other
+libraries at that marker. A zero incidence preserves the existing
+likelihoods. It can indicate insufficient information, especially at
+low depth, and does not establish that the markers are free of errors.
+With read calibration disabled, this adjustment is off.
+
+The [discovery calculation](haploom-discovery.md#how-much-to-trust-a-marker)
+uses this estimate for founder likelihoods. It preserves the raw
+genotype likelihoods and the marker list. The depth estimate below
+enters the ordinary count model before Haploom tests for residual
+discordance.
+
 ### When several copies map to one region
 
 A site with unusually high total depth can signal reads from another
@@ -235,7 +257,8 @@ genomic copy. Nearby sites can have ordinary depth and still include
 some of those reads. Otherwise a repeated ALT contribution can look
 like a new founder. Read the two summaries together.
 
-* In `rules.tsv`, `context_cut` for r1 is the absolute displacement
+* When the exclusion screen applies, `rules.tsv` reports `context_cut`
+  for r1. This is the absolute displacement
   from the fitted center that defines the largest tail with at most
   1% expected clean observations.
   The removal threshold `cut` also limits the estimated number of
@@ -352,7 +375,7 @@ Blank fields indicate unavailable results.
 
 | Table | Interpretation |
 | --- | --- |
-| `summary.tsv` | Original, retained and discovery counts, exclusions and reasons for skipped fits |
+| `summary.tsv` | Original, retained and discovery counts, exclusions, reasons for skipped fits and the fitted `marker_incidence` for founder evidence |
 | `markers.tsv` | Original positions, axis indices, flags, information, dosage frequencies, strict-majority export support and map gaps |
 | `rules.tsv` | Applicability, fitted cutoffs, overlaps and unique removals |
 | `libraries.tsv` | Input sample order, private-read scores, clean weights, conditional power limits, curve estimates and fitted read parameters |

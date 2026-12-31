@@ -214,7 +214,7 @@ def _requirements():
         "path-refit": ("path_refit", "_refit", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), cube.copy(readonly=True), flags,
             counts.copy(readonly=True), integer, integer, pair, matrix, matrix, t.boolean[:, ::1], t.boolean[:, ::1])),
-        "path-calibration": ("path_calibration", "_integrate", None, (matrix, vector, real)),
+        "marker-mixture": ("observation_law", "_integrate", None, (matrix, vector, real)),
         "path-forecast": ("path_calibration", "_forecast", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), flags, cube.copy(readonly=True),
             matrix.copy(readonly=True), bp, bp, cube.copy(readonly=True), counts.copy(readonly=True),
@@ -348,7 +348,7 @@ def _select(tasks):
     if "assembly" in wanted:
         wanted.remove("assembly")
         # The path input uses linked observations even without feedback.
-        wanted.add("local-roles")
+        wanted.update(("local-roles", "marker-mixture"))
         wanted.update(name for name in inventory if name.startswith("path-"))
     unknown = wanted - inventory.keys() - {"all"}
     if unknown:

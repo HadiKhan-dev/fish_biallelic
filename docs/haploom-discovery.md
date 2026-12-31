@@ -83,6 +83,50 @@ keeps this choice. To change it, use a new run directory. The direct
 Python functions `haploom.local.pilot` and `haploom.local.discover`
 accept the same `target_cm` keyword.
 
+## How much to trust a marker
+
+A recurrent sequencing error can look like a new founder that differs
+from a genuine founder at just one marker. Haploom estimates the
+reliability of the read evidence before searching over founder counts.
+It uses the same calculation at every depth, with no assumed number
+of founders.
+
+At a marker, let M be the ordinary probability of a library's counts.
+Average the three calibrated genotype likelihoods using the pooled
+dosage distribution. For the alternative U, the ALT read fraction is
+unknown. Integrating a binomial observation with a Beta(½,½) prior
+gives U proportional to B(ALT + ½, REF + ½) / π. The same binomial
+coefficient cancels in the comparison. Both likelihoods use the
+absolute count scale. For a library of clean weight w, the ratio used
+to assess the marker is (1 − w) + w M/U. A missing or excluded library
+supplies a factor of one.
+
+At an affected marker, the chance e of the alternative read process
+has a Beta(½,½) prior. Multiply the library likelihoods conditional
+on e and integrate over that single fraction. Fit the prevalence of
+affected markers once per retained chromosome, with a Beta(1,2)
+prior that contributes one clean observation. The prevalence is
+independent of tile boundaries and the discovery target. Related
+libraries and linked markers can make the apparent support stronger
+than the independent likelihood suggests.
+
+Each library uses the predictive mean of e after omitting its own
+direct factor. For the recipient's count likelihood M, use dosage
+frequencies fitted without that recipient. If the predicted fraction
+is r, the background share is r U / ((1 − r) M + r U). Only the
+remaining share supports a particular read orientation. The relative
+support for candidate sequences changes continuously. With one read
+and balanced dosages, either allele has probability one half under
+both hypotheses. Such a site cannot identify its own error rate.
+
+During sample holdout, the training rows alone supply the pooled
+dosage distribution, the individual training exclusions and the
+marker votes. The fitted chromosome incidence, read parameters, site
+list and library quality decisions remain fixed upstream. Direct
+numerical callers providing already transformed likelihoods must
+ensure their inputs allow any claimed holdout. The managed raw-count
+reader can reconstruct the training evidence.
+
 ## Choose the outlier probability
 
 The automatic pilot estimates the probability that a sample's genotype

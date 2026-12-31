@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from functools import cache
 
 import numpy as np
-from scipy.special import expit
+from scipy.special import betaln, expit
 
 from ._arrays import DENSE_DEPTH, check_entries, integer_order, marker_positions, real_array
 
@@ -44,6 +44,7 @@ class ReadFit:
     weights: np.ndarray
     shared_sign: np.ndarray
     diagnostics: dict
+    marker_incidence: float = 0.  # Prevalence of markers with additional read discordance.
 
     def __post_init__(self):
         # Index only occupied stretches, once per fitted or restored law.
@@ -220,7 +221,7 @@ def _observed(ad):
     return (first >= 0) & (second >= 0) & ((first > 0) | (second > 0))
 
 
-def _emit(ad, models, weights, shared_sign, coding=None, skew_out=None, extra_weight=None):
+def _emit(ad, models, weights, shared_sign, coding=None, skew_out=None, extra_weight=None, count_scale=None):
     seen = _observed(ad)
     # 64-bit arithmetic before summing the counts. When even one component
     # is unavailable the total depth is unknown. Preserve that in the mask.
@@ -262,7 +263,13 @@ def _emit(ad, models, weights, shared_sign, coding=None, skew_out=None, extra_we
                 result = values
             else:
                 np.logaddexp(result, values, out=result)
-    result -= np.maximum(np.maximum(result[...,0], result[...,2]), result[...,1])[...,None]
+    peak = np.maximum(np.maximum(result[...,0], result[...,2]), result[...,1])
+    if count_scale is not None:
+        # Unknown ALT fraction with Jeffreys' prior. Both likelihoods
+        # omit the same binomial coefficient. Keep their relative scale
+        # before centering the three genotype likelihoods.
+        count_scale[:] = peak + math.log(math.pi) - betaln(r+.5, a+.5)
+    result -= peak[...,None]
     result[~seen] = 0.
     if skew_out is not None:
         skew_out[~seen] = 0.
@@ -292,7 +299,7 @@ def _fixed(n):
     return ReadLaw("fixed", np.full(n, .02), np.full(n, .5), 0., np.zeros(n))
 
 
-def emissions(ad, fit=None, *, independent=False, coding=None, skew_out=None, extra_weight=None):
+def emissions(ad, fit=None, *, independent=False, coding=None, skew_out=None, extra_weight=None, count_scale=None):
     """Return maximum-zero log GLs and the complete positive-depth mask.
 
     Pass a ReadFit for the same ordered samples. Omit it for the fixed
@@ -304,7 +311,9 @@ def emissions(ad, fit=None, *, independent=False, coding=None, skew_out=None, ex
     probabilities. With independent signs, skew_out can receive the
     representative-read contrast in a float64 array [sample, site].
     extra_weight[site] is a fixed regional sensitivity to reads from a
-    third copy. Its allele and presence are marginalized in the cell
+    third copy. An optional count_scale buffer receives the log ratio
+    of the maximum genotype likelihood to a free read fraction, one
+    value per cell. The extra allele and its presence are marginalized in the cell
     likelihood. This approximation does not resolve a shared paralog.
     Work and space scale with cells at any depth.
     """
@@ -312,9 +321,10 @@ def emissions(ad, fit=None, *, independent=False, coding=None, skew_out=None, ex
     if skew_out is not None and not independent:
         raise ValueError("ordered founder evidence requires independent signs")
     if fit is None:
-        return _emit(ad, (_fixed(len(ad)),), (1.,), (0.,), skew_out=skew_out, extra_weight=extra_weight)
+        return _emit(ad, (_fixed(len(ad)),), (1.,), (0.,), skew_out=skew_out,
+                     extra_weight=extra_weight, count_scale=count_scale)
     shared = np.zeros_like(fit.shared_sign) if independent else fit.shared_sign
-    return _emit(ad, fit.models, fit.weights, shared, coding, skew_out, extra_weight)
+    return _emit(ad, fit.models, fit.weights, shared, coding, skew_out, extra_weight, count_scale)
 
 
 # A row of triangular counts through 32 reads needs 289 int64 counters,

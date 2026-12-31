@@ -96,13 +96,14 @@ def test_sparse_projection_between_observations_uses_bp_and_unequal_depth():
         at = np.searchsorted(keep, original)
         d = depth[:, at]
 
-        def emit(*, ordered):
+        def project(*, ordered):
             assert ordered
-            return SimpleNamespace(observed=d > 0, ad=np.stack((d, d*0), axis=2),
+            tile = SimpleNamespace(observed=d > 0, ad=np.stack((d, d*0), axis=2),
                                    founder=gl[:, at], background=bg[:, at], coding=np.ones(len(at)),
                                    heterozygote_skew=skew[:, at])
+            return tile, None  # Fixed likelihoods, no marker calibration.
 
-        return SimpleNamespace(clean=clean, emit=emit)
+        return SimpleNamespace(clean=clean, project=project)
 
     fit = SimpleNamespace(kept=keep, positions_bp=bp, discovery=discovery, sharing=sharing, _read=read)
     at, managed = local_stage._projection(fit, None, gaps, 0, 5, map, 16)

@@ -11,6 +11,7 @@ import hashlib
 import heapq
 import math
 from dataclasses import dataclass
+from math import asin, cos, exp, log, log1p, pi, sin, sqrt
 from operator import index
 
 import numpy as np
@@ -59,6 +60,221 @@ def _mix(first, second, rate):
     with np.errstate(divide="ignore"):
         answer = np.logaddexp(first + np.log1p(-rate), second + np.log(rate))
     return np.where(first == second, first, answer)
+
+
+def _redraw(gl, background, rate, skew):
+    """One whole-genotype redraw on raw or background-centered logs."""
+    rate = np.broadcast_to(_probabilities(rate, "outlier"), gl.shape[:-1])
+    mixed = _mix(gl, background, rate[..., None])
+    if skew is not None:
+        # Only a retained heterozygote has a copy preference. Its
+        # posterior weight vanishes for an impossible heterozygote.
+        het = mixed[..., 1]
+        with np.errstate(divide="ignore", under="ignore"):
+            retained = np.log1p(-rate) + gl[..., 1]
+            skew = skew * np.exp(retained - np.where(np.isfinite(het), het, 0.))
+    return mixed, skew
+
+
+# Mixture fractions and neutral likelihood ratios are indistinguishable
+# below the resolution used for carrier support and numerical ties.
+_MIX_TOLERANCE = 1.e-10
+
+
+def _failure_rate(ratios):
+    """Concave two-model mixture MLE on the held-out site log ratios."""
+    with np.errstate(over="ignore"):
+        if np.expm1(ratios).sum() <= 0.:
+            return 0.
+        if np.expm1(-ratios).sum() <= 0.:
+            return 1.
+    lo, hi = 0., 1.
+    contrast = np.tanh(.5 * ratios)
+    # A bisection interval narrower than the score round-off convention.
+    while hi - lo > _MIX_TOLERANCE:
+        mid = (lo + hi) / 2.
+        if np.sum(contrast / (1. + (2 * mid - 1.) * contrast)) > 0.:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.
+
+
+# Under e=sin(angle)^2 the arcsine measure is uniform. Forty-eight
+# Legendre points on the occupied interval agree with exact moments
+# within 1e-9 even on the concentrated 10,000-library controls.
+_NODES, _WEIGHTS = np.polynomial.legendre.leggauss(48)
+_NODES = .5*(_NODES + 1.)
+_WEIGHTS = .5*_WEIGHTS
+
+
+@njit
+def _density(a, b, keep, redraw):
+    """Compensate for long products close to the mode."""
+    value = error = 0.
+    for i in range(len(a)):
+        term = log(keep*a[i] + redraw*b[i]) - error
+        updated = value + term
+        error = (updated-value) - term
+        value = updated
+    return value
+
+
+@njit
+def _limits(a, b):
+    """Bracket all one-library deletions with one concave log likelihood.
+
+    At distance at least d=1/(N+1) from both endpoints, eliminating
+    any one factor can increase the scaled product at most 1/d times.
+    On the omitted tail the remaining product is at most another
+    factor exp(1) larger than at the cut, by concavity (or the
+    corresponding endpoint product bound). The integral has at least
+    order d times the peak mass. Cutting 32-2 log d nats below a
+    lower bound to the peak loses less than 2e-13 relatively.
+    """
+    left, right = 0., 1.
+    # One binary64 mantissa suffices. A tangent supplies an upper
+    # bound on the gain from continuing toward either endpoint.
+    for _ in range(53):
+        t = .5*(left+right)
+        if t <= left or t >= right:
+            t = left if right >= 1. else right
+            break
+        slope = 0.
+        for i in range(len(a)):
+            slope += (b[i]-a[i])/((1.-t)*a[i]+t*b[i])
+        if slope > 0.:
+            if (1.-t)*slope <= 1.:
+                break
+            left = t
+        else:
+            if -t*slope <= 1.:
+                break
+            right = t
+
+    d = 1./(len(a)+1.)
+    floor = _density(a, b, 1.-t, t) - 32. + 2.*log(d)
+    lower, upper = 0., 1.
+    for side in range(2):
+        outside, inside = float(side), t
+        for _ in range(53):
+            u = .5*(outside+inside)
+            if not 0. < u < 1.:
+                break
+            if _density(a, b, 1.-u, u) < floor:
+                outside = u
+            else:
+                inside = u
+            # A loose upper bracket suffices for quadrature.
+            if abs(outside-t) <= 1.125*abs(inside-t):
+                break
+        if d <= outside <= 1.-d:
+            if side:
+                upper = outside
+            else:
+                lower = outside
+    return asin(sqrt(lower)), asin(sqrt(upper))
+
+
+@njit(cache=True, nogil=True)
+def _integrate(values, factors, incidence):
+    """One shared arcsine nuisance fraction per marker when discordant.
+
+    Each entry is log(clean/alternative). With a nonempty factors output
+    integrate the per-marker likelihood against the clean atom. Otherwise
+    overwrite each cell with the mean fraction given every other library.
+
+    Both passes stream the same scaled quadrature. Extra storage is
+    linear in libraries per worker, with no node axis per library.
+    """
+    n = values.shape[1]
+    a, b, prefix = np.empty(n), np.empty(n), np.empty(n)
+    keep, redraw, mass = np.empty_like(_NODES), np.empty_like(_NODES), np.empty_like(_NODES)
+    prior = log(incidence)-log1p(-incidence) if 0. < incidence < 1. else 0.
+    for s in range(len(values)):
+        total = 0.
+        for i in range(n):
+            # Divide each factor by max(x,1). The positive quadrature
+            # factors remain finite even if one clean prediction is zero.
+            x = values[s, i]
+            a[i], b[i] = exp(min(x, 0.)), exp(min(-x, 0.))
+            prefix[i] = total
+            total += min(x, 0.)
+        lo, hi = _limits(a, b)
+        peak = -np.inf
+        for j in range(len(mass)):
+            theta = lo + _NODES[j]*(hi-lo)
+            u, v = sin(theta)**2, cos(theta)**2
+            if u < v:
+                v = 1.-u
+            else:
+                u = 1.-v
+            keep[j], redraw[j] = v, u
+            mass[j] = _density(a, b, v, u)
+            peak = max(peak, mass[j])
+        scale = 0.
+        for j in range(len(mass)):
+            mass[j] = _WEIGHTS[j]*exp(mass[j]-peak)
+            scale += mass[j]
+        offset = peak + log(2.*(hi-lo)/pi)
+        if factors.size:
+            factors[s] = log(scale) + offset - total
+            continue
+
+        # Interior nodes have positive denominators. The clean atom
+        # uses exclusive sums, including when one term is -infinity.
+        suffix = 0.
+        for i in range(n-1, -1, -1):
+            z = first = 0.
+            for j in range(len(mass)):
+                w = mass[j]/(keep[j]*a[i]+redraw[j]*b[i])
+                z += w
+                first += redraw[j]*w
+            odds = log(z) + offset - (prefix[i]+suffix)
+            suffix += min(values[s, i], 0.)
+            post = incidence
+            if 0. < incidence < 1.:
+                t = odds + prior
+                u = exp(-abs(t))
+                post = (1. if t >= 0. else u)/(1.+u)
+            values[s, i] = post*(first/z)
+
+
+def marker_incidence(factors):
+    """Fit the chance of discordance from one log Bayes factor per marker.
+
+    A Beta(1,2) prior adds one clean observation, keeping an unidentified
+    mixture at zero. A neutral marker supplies no evidence either way.
+    """
+    return _failure_rate(np.r_[factors[np.abs(factors) > _MIX_TOLERANCE], -np.inf])
+
+
+def _rates(log_ratio, map_work=map):
+    """Consume a site × library working matrix. Return incidence and cell means."""
+    rows, n = log_ratio.shape
+    # Work in marker tiles of roughly 8,192 cells. Keep all libraries
+    # for a marker on one worker for both sides of the reduction.
+    step = max(1, 8192//max(1, n))
+    starts = range(0, rows, step)
+    factors = np.empty(rows)
+    empty = np.empty(0)
+
+    def estimate(start):
+        part = slice(start, start+step)
+        _integrate(log_ratio[part], factors[part], 0.)
+
+    def omit(start):
+        _integrate(log_ratio[start:start+step], empty, incidence)
+
+    for _ in map_work(estimate, starts):
+        pass
+    incidence = marker_incidence(factors)
+    if incidence > 0.:
+        for _ in map_work(omit, starts):
+            pass
+    else:
+        log_ratio.fill(0.)
+    return incidence, log_ratio
 
 
 @dataclass(frozen=True)

@@ -132,7 +132,7 @@ def test_recoding_keeps_the_small_opposing_mass_through_local_storage(tmp_path, 
         d, info, *_ = site_support(ad, law, np.ones(n), n)
         use, info = discovery_support(d, info)
         coding = law.coding(ref, alt, sites+1)
-        _, seen, gl, _, bg = _laws(ad, law, np.ones(n), coding=coding, exclude=True)
+        _, seen, gl, _, bg, _ = _laws(ad, law, np.ones(n), coding=coding, exclude=True)
         gap = np.zeros(length-1)
         opts = dict(bp=sites+1, outlier=0., depth=ad.sum(-1), swapped=coding < 0)
         fit = local.discover(gl, bg, seen, gap, use, info, **opts)
